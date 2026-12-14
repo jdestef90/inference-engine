@@ -1,0 +1,225 @@
+# M1 Local Inference Engine (`m1infer`) — v1 Architecture Spec
+
+A single-user, stripped-down Apple M1 (16 GiB unified memory) text LLM inference engine built in native C++20 / Objective-C++ directly on Metal, optimizing prompt processing / prefill / TTFT across **Cold Prefills**, branched **Warm Prefix Turns**, and **Model-Swap Turns** with `0.00 MiB` macOS memory paging.
+
+> **Canonical vocabulary:** All domain terms in this spec follow [`GLOSSARY.md`](../GLOSSARY.md). Architectural rationale and considered alternatives live in [`docs/adr/0001`–`0007`](adr/).
+
+---
+
+## 1. Problem Statement & Target Hardware
+
+Current local serving on the target M1 (`llama-server` + `bmoe-server-0.55.1` + `llama-swap`) suffers from three structural TTFT bottlenecks documented in [`docs/benchmarks/m1-16gb-baseline.md`](benchmarks/m1-16gb-baseline.md):
+
+1. **Process-respawn swaps wipe 100% of KV state**: `llama-swap` kills and respawns child servers on every model switch, causing `34.0–152.9s` return TTFT (`cache_n = 0`) and `34.4–40.2s` MoE cold loads.
+2. **Branched-prefix misses on hybrid-SSM MoEs**: `bmoe` misses branched prefixes on `Qwen3.6-35B-A3B` (`37.12s` vs `0.52s` on `Qwen3.5-4B`) because it lacks **Prefix Checkpoints** for non-trimmable recurrent state.
+3. **Runtime overhead & barrier-heavy prefill**: `llama.cpp` / `bmoe` lose real-world TTFT to `512`-token prefill chunks, separate `Q8_0`-to-`F16` KV materialization passes, 3-kernel `MUL_MAT_ID` MoE barriers, and unaligned random `pread()`s across raw GGUF expert tensors.
+
+### Target Hardware & Host Floor
+
+| Component | Specification |
+|---|---|
+| **Host** | Base Apple M1 Mac Mini, 16 GiB unified memory (`~68.25 GB/s` bandwidth), 8-core CPU (4P/4E), 8-core GPU (Metal 4), 16-core ANE |
+| **OS & Toolchain** | macOS 26.6.2 (Build `25G83`), `iogpu.wired_limit_mb = 14336`, `clang++`, `cmake` (no Xcode `MetalToolchain` or Python runtime required to build/run) |
+| **Post-Cleanup Idle Floor** | `~1.40–1.44 GiB` headless idle (`1.817 GiB` observed `Wired+Anon+Comp`), leaving `13.5–14.0 GiB` **Memory Ledger** headroom (validated in [host cleanup](https://github.com/jdestef90/inference-engine/issues/14)) |
+
+**Primary goal:** `≥ 2×` real-world TTFT improvement over the baseline, `≥ 1×` decode tok/s parity, `0.00 MiB` macOS swap growth inside 16 GiB, and native on-demand model switching with clean coexistence alongside an external multimodal engine.
+
+---
+
+## 2. User Stories & Core Operational Scenarios
+
+1. As a local coding-agent user (e.g., OpenCode over LAN), I want **Warm Prefix Turns**—both linear continuations and branched sub-agent forks—to reuse **Prefix State** (attention **KV Pages** plus hybrid **Prefix Checkpoints**) so TTFT drops from `37–51s` to sub-second on hybrid-SSM MoEs.
+2. As a single user switching between dense and MoE models, I want **Model-Swap Turns** to flush outgoing **Prefix State** to the NVMe **Prefix Store**, release 100% of outgoing GPU/RAM buffers before loading the incoming model, and restore persisted prefixes in `< 200 ms`.
+3. As a user configuring model personas, I want same-weight aliases in `models.json` (e.g., `Gemma-4-26B-A4B` / `Gemma-4-26B-A4B-Code`) to switch in `0 ms` without unloading weights or **Prefix State**.
+4. As an operator running an external multimodal engine on the same 16 GiB host, I want `m1infer serve` to start unloaded (`~50 MiB`), auto-evict idle models after `600s` (configurable), and expose synchronous `POST /unload` (with optional `force=true`) that returns `200` only after resident model memory reaches `0`.
+5. As a user with large MoE GGUF models, I want `m1infer pack` to losslessly convert an **Expert-Streamed** MoE into a self-contained 16 KiB-aligned **Weight Pack** (`.m1pack`) for single-`pread()` expert misses, while still allowing raw `.gguf` execution as an automatic fallback.
+6. As an agent client using reasoning and tool-calling models (`qwen35`/`qwen35moe`, `gemma4`), I want `minja` chat-template rendering, native streaming `delta.reasoning_content` / `delta.tool_calls` parsing, `reasoning_budget` enforcement, and SSE `: keep-alive` heartbeats during swaps and long prefills.
+7. As a user cancelling a long **Cold Prefill** mid-flight, I want `m1infer` to abort cleanly at the next `2,048`-token chunk boundary while committing completed **KV Pages** and an abort-boundary **Prefix Checkpoint** so retrying with a minor edit is nearly instant.
+8. As a host operator, I want the **Memory Ledger** to enforce a `13.5 GiB` default ceiling (up to `14.0 GiB` via `--max-memory-gib`), react to live macOS memory pressure by shedding caches and stepping down chunks rather than paging to swap, and fail fast with `400 context_length_exceeded` rather than silently truncating prompts.
+9. As a developer verifying engine correctness and speed, I want fast offline C++ `ctest` unit/kernel tests plus an on-demand Python parity and benchmark suite (`--dump-logits`, `F16` KV toggle) gated against [`docs/benchmarks/m1-16gb-baseline.json`](benchmarks/m1-16gb-baseline.json).
+
+---
+
+## 3. Decision Index
+
+| Artifact | Scope & Role |
+|---|---|
+| [`ADR-0001`](adr/0001-direct-metal-gpu-first-substrate.md) | Single-binary C++20/Obj-C++ Direct Metal GPU-first substrate; adapted GEMM math + 3 custom kernels + v2 ANE seam |
+| [`ADR-0002`](adr/0002-checkpointed-paged-prefix-cache.md) | 256-token `Q8_0` **KV Page** radix tree, hybrid **Prefix Checkpoints**, active-context-first spill, uncompressed 16 KiB NVMe **Prefix Store** |
+| [`ADR-0003`](adr/0003-v1-model-surface-and-weight-pack.md) | Locked `qwen35`/`qwen35moe` + `gemma4` surface (4 models + `gemma4-assistant`), 7 quant formats, lossless `.m1pack` **Weight Pack**, scan-resistant **Expert Cache** + **Prefill Staging Ring** |
+| [`ADR-0004`](adr/0004-direct-metal-pipeline-and-streaming.md) | `2,048`-token prefill chunks, 3 zero-copy Metal regions, 3 custom kernels, two-mode `F_NOCACHE` NVMe streaming via `MTLSharedEvent`, **Prefill Runner** seam, GPU top-k/CPU sampling, GPU-chained MTP |
+| [`ADR-0005`](adr/0005-cmake-build-shader-packaging-and-vendored-deps.md) | `m1infer` CLI (`serve`/`pack`/`bench`), static libs (`core`/`weights`/`metal`/`server`), embedded `.metal` + `MTLBinaryArchive`, 4 vendored deps, two-tier verification |
+| [`ADR-0006`](adr/0006-memory-ledger-and-model-coordinator.md) | `13.5 GiB` **Memory Ledger** (`14.0 GiB` max), fixed load-time **Residency Mode** partitions, zero-overlap **Model-Swap Turns**, `600s` idle-evict, `POST /unload`, pressure backpressure |
+| [`ADR-0007`](adr/0007-http-api-streaming-and-abort-contract.md) | Minimal OpenAI HTTP/SSE API, `models.json` + `0 ms` aliases, `minja` + family streaming parsers, bounded FIFO queue (`8`), `2,048`-chunk abort preservation |
+| [Baseline Report](benchmarks/m1-16gb-baseline.md) | Empirical M1 16 GB baseline (`llama-server`, `bmoe`, `llama-swap`) & raw JSON ([`m1-16gb-baseline.json`](benchmarks/m1-16gb-baseline.json)) |
+| [Hot-Path Prototype](https://github.com/jdestef90/inference-engine/issues/9) | Validated `MTLBinaryArchive` (`0.30 ms`), bit-exact `GatedDeltaNet` SSM checkpoints (`151×`), `0.93–1.22s` **Model-Swap Turns** (`28×–126×`), `~91%` NVMe overlap, `0.00 MiB` swap up to `14.0 GiB`; surfaced `vm_allocate` & GEMV invariants |
+
+---
+
+## 4. Build Architecture & Module Boundaries
+
+### Binary & Internal Static Libraries
+
+Single native C++20 CLI binary **`m1infer`** with three subcommands (`serve`, `pack`, `bench`) backed by four internal CMake static libraries and separate CTest executables:
+
+```
+m1infer (CLI: serve | pack | bench)
+ ├── server  (cpp-httplib HTTP/1.1 + SSE, FIFO queue, models.json, minja + streaming parsers)
+ ├── core    (Memory Ledger, Model Coordinator, Paged Radix Tree, Prefix Store, tokenizers, sampler, Prefill Runner)
+ ├── weights (GGUF parser, .m1pack reader/writer, model metadata & tensor descriptors)
+ └── metal   (Isolated .mm/-fobjc-arc Obj-C++ bridge, MTLBinaryArchive cache, command buffers, F_NOCACHE I/O + MTLSharedEvent)
+```
+
+- **Compiler flags**: Release `-std=c++20 -O3 -mcpu=apple-m1`; Debug/Sanitizer option `-O1 -g -fsanitize=address,undefined`; `-Wall -Wextra -Wpedantic` on first-party targets only (`third_party/` included as `SYSTEM`).
+- **Objective-C++ isolation**: `.mm` and `-fobjc-arc` apply strictly to `metal`.
+- **Apple frameworks**: `Metal` and `Foundation` linked to `metal`; `Accelerate` linked to `core` for CPU-side reference math and small vector ops.
+- **Vendored `third_party/` (exactly 4 zero-dependency libs)**:
+  1. `cpp-httplib` (HTTP/1.1 + SSE)
+  2. `nlohmann/json` (wrapped behind thin `.cpp` translation units so header parsing never slows core rebuilds)
+  3. `minja` (Jinja2 chat-template subset for GGUF `tokenizer.chat_template`)
+  4. `doctest` (test-only; never linked into `m1infer`)
+- **Embedded `.metal` shaders & cache**: Pure-CMake build-time script embeds all `.metal` sources as C++ byte arrays with a build-time SHA-256 hash (zero Python or Xcode `MetalToolchain` build dependency). Supports `--shader-dir <path>` developer override and `--no-shader-cache`. Compiled GPU pipelines cache atomically in `~/Library/Caches/m1infer/shaders/` via `MTLBinaryArchive`, keyed by shader SHA-256 + macOS/GPU version, and auto-rebuild on mismatch.
+
+---
+
+## 5. Locked v1 Model Surface & Binary Weight Formats
+
+### Target Models & Residency Modes
+
+| Model ID | GGUF Arch | File Size | Structure | Residency Mode |
+|---|---|---:|---|---|
+| **`Qwen3.5-4B`** | `qwen35` | `2.71 GiB` | 32L: 24 `GatedDeltaNet` SSM + 8 full attn (`16Q/4KV`, `d=256`), SwiGLU dense | **RAM-Resident** (direct `.gguf`) |
+| **`Gemma-4-12b`** | `gemma4` | `8.01 GiB` (+ `444 MiB` `mtp-gemma-4-12b-it.gguf`) | 48L: 5:1 SWA-1024 (`8KV`, `d=256`) + global (`1KV`, `d=512`), GeGLU dense + 4L `Q8_0` MTP | **RAM-Resident** (direct `.gguf`) |
+| **`Gemma-4-26B-A4B`** | `gemma4` | `12.68 GiB` (`2.40 GiB` dense + `10.26 GiB` experts) | 30L: 5:1 SWA-1024 + global (`2KV`), 128/8 MoE | **Expert-Streamed** (`.m1pack` / `.gguf` fallback) |
+| **`Qwen3.6-35B-A3B`** | `qwen35moe` | `18.35 GiB` (`~1.60 GiB` dense + `15.94 GiB` `IQ4_XS` experts) | 40 activeL (30 SSM + 10 full attn), 256/8 MoE + shared expert *(skip `blk.40`)* | **Expert-Streamed** (`.m1pack` / `.gguf` fallback) |
+
+- **Quantization matrix (7 formats + `F32`/`F16`, zero `BF16`)**: `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`.
+- **Tokenizers**: Native C++ `qwen35` byte-BPE and `gemma4` tokenizers driven directly from GGUF / `.m1pack` metadata.
+
+### `.m1pack` v1 Binary Weight Pack Contract (`m1infer pack`)
+
+1. **Header (16 KiB-aligned)**: Magic `"M1PK"`, `format_version = 1`, `xxHash64` checksum covering header and index tables, model architecture metadata offsets.
+2. **Verbatim GGUF KV metadata blob**: Preserves all GGUF metadata keys verbatim so tokenizers and `minja` chat templates behave identically without an external sidecar.
+3. **Contiguous pinned dense region (16 KiB-aligned)**: All embeddings, norms, attention, SSM, router, and shared-expert tensors packed sequentially for single-shot `F_NOCACHE` cold loading.
+4. **Expert extent table & 16 KiB-aligned payload**: Indexed by `(layer, expert_id)`, packing `gate`, `up`, and `down` projection blocks side by side on 16 KiB boundaries with zero re-quantization (exact bit-for-bit parity with raw GGUF), collapsing 2–3 random unaligned `pread()`s per expert miss into **1 aligned `pread()`**.
+
+---
+
+## 6. Direct Metal Execution Pipeline, Custom Kernels & NVMe Streaming
+
+### Command-Buffer Cadence & Zero-Copy Memory Regions
+
+- **Prefill**: Adaptive `2,048`-token chunks (stepping `2,048 → 1,024 → 512` under macOS memory pressure).
+- **Decode**: 1 double-buffered `MTLCommandBuffer` per decode token.
+- **Three `MTLResourceStorageModeShared` regions** (all tracked by **Memory Ledger**):
+  1. **Pinned & Expert Pool**: 16 KiB page-aligned `newBufferWithBytesNoCopy:` regions for direct NVMe-to-GPU `pread()`.
+  2. **Paged KV Pool**: 256-token `Q8_0` **KV Pages** (`K=Q8_0, V=Q8_0`; opt-in `F16` diagnostic toggle).
+  3. **Activation Scratch**: Single layer-aliased `MTLHeap`.
+- **Prototype #9 Reclamation Invariant**: All large `newBufferWithBytesNoCopy:` host allocations MUST be backed by `vm_allocate`/`vm_deallocate` (or `mmap(MAP_ANON)`/`munmap`) rather than `posix_memalign`/`free` so synchronous clean-unload and **Model-Swap Turns** drop `phys_footprint` immediately instead of deferring OS reclamation.
+
+### Kernel Boundary & Precision Contract
+
+- **Adapted `ggml-metal` Quantized Math**: Vectorized GEMM/GEMV shaders for the 7 locked quant formats (no `ggml` graph runtime). **Prototype #9 Bandwidth Invariant**: Decode GEMV kernels MUST retain `ggml-metal`'s vectorized inner loops to match baseline memory-bandwidth utilization on M1 (`~68.25 GB/s`).
+- **Three Custom Metal Kernels**:
+  1. **Inline `Q8_0` 256-token Paged-KV FlashAttention** (global & SWA-1024; zero `F16` materialization barrier; opt-in `F16` parity path).
+  2. **Fused MoE Top-k Gather-GEMM** (reads directly from **Expert Cache** and **Prefill Staging Ring**, replacing `MUL_MAT_ID`'s 3-kernel + full-barrier sequence).
+  3. **Fused Chunkwise `GatedDeltaNet` Hybrid-SSM Scan** (processes prefill chunks on GPU and emits exact `FP32` snapshots at **Prefix Checkpoint** boundaries).
+- **Math precision**: `F16` inter-layer activations; `FP32` RMSNorm, RoPE, softmax, GEMM accumulators, and strict `FP32` `GatedDeltaNet` SSM state.
+
+### Two-Mode NVMe Expert Streaming & `Expert Cache`
+
+- **Transport**: 4 async I/O worker threads issuing `pread()` + `F_NOCACHE` directly into `MTLResourceStorageModeShared` buffers, synchronized with Metal via `MTLSharedEvent`.
+- **Mode A — Prefill (`≥ 256` tokens)**: Proactive next-layer prefetch into the double-buffered **Prefill Staging Ring** (`~700–832 MiB`), hiding ~90%+ of NVMe latency without polluting hot decode experts.
+- **Mode B — Decode & Small Turns (`< 256` tokens)**: **Cached-first wave splitting**—dispatch shared expert + **Expert Cache** hits immediately while streaming missing experts in parallel via `MTLSharedEvent`.
+- **Eviction**: Frequency-biased **SLRU / TinyLFU** **Expert Cache** targeting `≥ 90%` warm hit rate on `Qwen3.6-35B-A3B`.
+
+### `Prefill Runner`, Sampling, & External MTP
+
+- **`Prefill Runner` seam (v2 ANE hook)**: Layer-stage execution interface accepting `(activation_chunk, layer_weights_view, active_prefix_state)` and producing `(updated_activations, written_kv_pages, prefix_checkpoints)`, keeping the prefix tree, **Prefix Store**, decode loop, and HTTP server decoupled from the compute backend.
+- **Split sampling**: GPU top-k pre-filter (`≤ 256` candidates, `< 2 KiB` transfer) + CPU final sampling (temperature, top-p, top-k, min-p, penalties, stop tokens), guaranteeing deterministic greedy argmax at `temperature: 0`.
+- **External MTP (`Gemma-4-12b` + `gemma4-assistant`)**: Chain up to `K = 4` (adaptive) draft steps 100% on GPU with zero CPU round-trips, verify `K+1` tokens in one batched `Gemma-4-12b` Metal pass, and roll back rejected tail tokens in place inside the active **KV Page**.
+
+---
+
+## 7. Checkpointed Paged Prefix Cache & NVMe Prefix Store
+
+- **Structure**: **Paged Block Radix Tree** using **256-token `Q8_0` KV Pages** (copy-on-write across branches, exact token-level trimming on the active tail page, strict longest-common-prefix matching only—no RoPE shifting).
+- **Polymorphic layer-state seam**: Every layer exposes `PagedGlobalKV`, `SlidingWindowKV` (CoW 256-token pages), or `OpaqueCheckpointState` (`FP32` SSM/conv + auxiliary state).
+- **Automatic Prefix Checkpoints**: Captured at (1) end of `system` + tool definitions, (2) end of each completed turn, (3) every `4,096` tokens in long prefills, and (4) fast `< 1 ms` abort-boundary capture if `≥ 1,024` new tokens ran since the last checkpoint.
+- **Active-context-first spill invariant**: Historical in-RAM **Prefix Checkpoints** use a `≤ 40%` soft cap of **Prefix State** RAM and spill to the **Prefix Store** first (down to `0` historical checkpoints in RAM) as active context grows. Cold RAM pages evict via reference-counted, branch-aware LRU (unshared leaves → older side branches → shared trunks).
+- **NVMe Prefix Store**:
+  - Default directory: `~/Library/Caches/m1infer/prefix-store/` (overridable via `--prefix-store-dir`; disk quota `--prefix-store-gib`, default `16`, LRU-evicted).
+  - Format: Uncompressed, 16 KiB-aligned per-segment binary extents + atomic manifest with `xxHash64` checksums, keyed by `(model_file_fingerprint, cache_format_version, kv_quant, token_hash_chain)`.
+  - Write policy: Synchronous flush on swap, unload, graceful shutdown, and RAM eviction for prefixes `≥ 512` tokens; throttled async write-behind for `≥ 2,048`-token prefills (automatically paused whenever NVMe expert streaming is active).
+
+---
+
+## 8. 16 GB Memory Ledger & Zero-Overlap Model Coordinator
+
+### Budget Partition & Pressure Valve
+
+- **Ceiling**: **`13.5 GiB` default hard ceiling** (overridable up to `14.0 GiB` via `--max-memory-gib`) + live `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` listener.
+- **Fixed load-time Residency Mode partitions**:
+  - **RAM-Resident** (`Qwen3.5-4B` `2.71 GiB`, `Gemma-4-12b` + MTP `8.45 GiB`): pinned weights + `~0.50–0.55 GiB` scratch, with `100%` of remaining budget (`~10.2 GiB` / `~4.5 GiB`) available as lazy **Prefix State**.
+  - **Expert-Streamed** (`Qwen3.6-35B-A3B`, `Gemma-4-26B-A4B`): pinned non-experts (`1.60–2.40 GiB`) + permanently reserved **Prefill Staging Ring** (`~700–832 MiB`) + activation scratch (`~0.35 GiB`) + fixed `1.75 GiB` lazy **Prefix State** cap (`~150K–220K` tokens) + `100%` of remaining budget (`~8.3–9.0 GiB`) for the **Expert Cache**.
+
+### Zero-Overlap Coordinator & Coexistence Contract
+
+1. **Idle startup**: `m1infer serve` boots unloaded (`~50 MiB` RSS, optional `--preload <model>`).
+2. **Same-weight aliases**: Switch in `0 ms` without unloading.
+3. **Cross-model Model-Swap Turn (5-step zero-overlap)**: drain/cancel active request → flush eligible **Prefix State** (`≥ 512` tokens) to **Prefix Store** → release `100%` of outgoing Metal/`vm_allocate` buffers and verify GPU idle + `0 MiB` model ledger → load incoming model/pools → restore matching prefix from **Prefix Store**.
+4. **Multimodal coexistence**: Configurable `idle_evict_sec` (default `600`, `0` = disabled) + synchronous `POST /unload` (drains active turn, or aborts immediately with `force=true`, flushes **Prefix State**, releases 100% of model RAM, responds `200` only after resident model bytes reach `0`).
+5. **Context & memory-pressure backpressure**: Effective max context is `min(model_arch_max, ledger_prefix_capacity)`. Oversized prompts fail fast with `400 context_length_exceeded` (reporting `prompt_tokens` and `max_context_tokens`); generation hitting the cap ends with `finish_reason: "length"`. Under macOS memory pressure: shed cold **Prefix State** → trim **Expert Cache** in `256 MiB` steps → step prefill chunks down (`2,048 → 1,024 → 512`) → return retryable `503 Service Unavailable`.
+
+---
+
+## 9. HTTP API, Registry, Streaming Parsers, Queue & Operational Defaults
+
+- **Routes**: `POST /v1/chat/completions`, `POST /v1/completions`, `GET /v1/models`, `GET /v1/models/{id}`, `GET /health`, `GET /status` (active model, **Residency Mode**, **Memory Ledger** partition, **Prefix Store** stats, queue depth), `POST /unload` (`?force=true` or `{"force": true}`).
+- **Bind & auth**: Defaults to `127.0.0.1:8080` (`--host`, `--port`), optional `--api-key` (ignores dummy `Bearer` headers when unset).
+- **Registry (`--config models.json` + `--model <path>` shorthand)**: Maps model/alias IDs to `.m1pack`/`.gguf` path, optional draft model, sampling defaults (`temperature`, `top_p`, `top_k`, `min_p`, `reasoning_budget`), and `idle_evict_sec`. Precedence: request > `models.json` > engine default.
+- **Templates & family streaming parsers**: `minja` renders GGUF chat templates (`tools`, multi-turn `tool_calls`/`tool`). Native C++ streaming parsers emit `delta.reasoning_content` and `delta.tool_calls` (`finish_reason: "tool_calls"`) for `qwen35`/`qwen35moe` (`<think>...</think>`, XML `<tool_call><function=...>`) and `gemma4` (`<|channel>thought...<channel|>`, `<|tool_call>call:...<tool_call|>`), enforcing `reasoning_budget` (`>0` injects family closing tag at cap, `0` disables, `-1` unlimited) and falling back to raw `delta.content` on malformed/truncated tool calls.
+- **Errors & field handling**: OpenAI JSON error envelope (`{"error": {"message", "type", "code"}}`): `400` on `context_length_exceeded`, image/audio parts, `n > 1`, `logprobs: true`, `json_schema`, or forced tool grammars; `401` on key mismatch; `404` on unknown model; `503` + `Retry-After` on full queue, active unload, or memory pressure. Harmless SDK metadata (`store`, `user`, `metadata`, `parallel_tool_calls`, `n: 1`) is ignored.
+- **SSE wire contract**: `text/event-stream` (`data: {...}\n\n`, ending with `data: [DONE]\n\n`) with `: keep-alive\n\n` heartbeats during **Model-Swap Turns** and between `2,048`-token prefill chunks. Emits `usage` (`prompt_tokens_details.cached_tokens`) and `timings` (`prompt_n`, `cache_n`, `prompt_ms`, `prompt_per_second`, `predicted_n`, `predicted_ms`, `predicted_per_second`, `swap_ms`, `prefix_restore_ms`).
+- **Queue & abort contract**: Bounded FIFO queue (max depth `8`, instant drop on disconnect). Poll disconnect before every `2,048`-token prefill chunk and every decode token: drain active `MTLCommandBuffer`, commit completed `256`-token **KV Pages** + `< 1 ms` abort-boundary **Prefix Checkpoint** (if `≥ 1,024` new tokens ran), and discard partial chunk or incomplete assistant tail.
+- **Logging & graceful shutdown**: Single-line `key=value` logs to `stderr` (`--log-level info|debug|warn|error`); `SIGINT`/`SIGTERM` drain/abort cleanly and flush eligible `≥ 512`-token **Prefix State** to **Prefix Store** before exiting.
+
+---
+
+## 10. Testing Strategy, Verification Seams & Quantitative Release Gates
+
+### Two-Tier Verification Architecture
+
+- **Tier 1 (`ctest`)**: Offline C++ unit and synthetic Metal kernel tests (`doctest`) covering GGUF/`.m1pack` parsing, `qwen35`/`gemma4` tokenizers, `minja` + streaming parsers, Paged Radix Tree / **Prefix Store** extents, **Memory Ledger** accounting, and synthetic Metal kernel math—requiring zero large model weights.
+- **Tier 2 (`scripts/`, stdlib Python 3)**: On-demand parity and M1 benchmark harness extending [`scripts/benchmark_baseline.py`](../scripts/benchmark_baseline.py) against [`docs/benchmarks/m1-16gb-baseline.json`](benchmarks/m1-16gb-baseline.json), using `m1infer bench --dump-logits`, the `F16` KV toggle, and `POST /unload` + `GET /status` (wired to CMake targets such as `bench`).
+
+### Quantitative v1 Release Gates
+
+| Gate | Hard Pass/Fail Threshold |
+|---|---|
+| **Numerical Parity** | Greedy `temp=0` top-1 exact match (1st token + 32-token continuation) and logit cosine `≥ 0.999` (`≥ 0.9999` with `F16` KV toggle) across all 4 models on **Cold Prefills** and branched **Warm Prefix Turns** |
+| **TTFT & Cold Load** | `≥ 2×` real-world TTFT improvement on branched **Warm Prefix Turns** and **Model-Swap Turns** (target `≥ 10×` on hybrid-SSM branches & swaps); `≥ 3×` MoE cold-load speedup (`< 5s` vs `34.4–40.2s`); `≥ 1.0×` dense **Cold Prefill** speed |
+| **Decode Parity** | **RAM-Resident**: `≥ 1.0×` (`Qwen3.5-4B` `≥ 16.0 t/s`, `Gemma-4-12b` w/ MTP `≥ 9.6 t/s`); **Expert-Streamed**: `≥ 0.95×` floor / `≥ 1.0×` target (`Gemma-4-26B-A4B` `≥ 8.5 t/s` / target `8.9+`, `Qwen3.6-35B-A3B` `≥ 10.5 t/s` / target `11.0+` with `≥ 90%` warm **Expert Cache** hit rate) |
+| **Zero Swap & Unload** | `0.00 MiB` macOS `vm.swapusage` delta across a full 4-model rotation at `13.5 GiB` default ceiling; `< 50 MiB` process `phys_footprint` within `2s` of synchronous `POST /unload` |
+
+---
+
+## 11. Vertical Milestone Progression (M1–M6)
+
+1. **M1 — `RAM-Resident` `Qwen3.5-4B` Tracer Bullet**: CMake layout, embedded `.metal` + `MTLBinaryArchive`, **Memory Ledger** (`vm_allocate` zero-copy pools), GGUF loader, `qwen35` tokenizer, **Prefill Runner** + decode loop (`GatedDeltaNet` SSM + inline `Q8_0` paged FlashAttention), verified via `m1infer bench --dump-logits`.
+2. **M2 — Paged Prefix Cache & NVMe `Prefix Store`**: 256-token `Q8_0` **KV Pages** radix tree, structural + `4,096`-token **Prefix Checkpoints** with active-context-first spill, and 16 KiB-aligned **Prefix Store** verified on branched **Warm Prefix Turns** and restarts.
+3. **M3 — `m1infer serve` HTTP API & Zero-Overlap Model Coordinator**: OpenAI endpoints, `models.json` registry + `0 ms` aliases, `minja` + `qwen35` streaming reasoning/tool-call parser, SSE heartbeats/`timings`, bounded FIFO queue (`8`), `2,048`-chunk abort preservation, `POST /unload`, `600s` idle-evict, and zero-overlap **Model-Swap Turns**.
+4. **M4 — `gemma4` Family + GPU-Chained External MTP (`Gemma-4-12b`)**: SWA-1024 + global attention, GeGLU, `gemma4` tokenizer & streaming parser, and GPU-chained `K=4` `gemma4-assistant` MTP drafting with in-place tail **KV Page** rollback.
+5. **M5 — Lossless `Weight Pack` & `Expert-Streamed` MoEs (`Qwen3.6-35B-A3B`, `Gemma-4-26B-A4B`)**: `m1infer pack` + raw `.gguf` fallback, fused MoE top-k gather-GEMM, 4-thread `F_NOCACHE` `pread` + `MTLSharedEvent` overlap (**Prefill Staging Ring** + cached-first wave splitting), scan-resistant SLRU/TinyLFU **Expert Cache**, and live macOS memory-pressure trim-down.
+6. **M6 — Full M1 16 GB Parity & Benchmark Gate**: Updated Tier-2 Python suite against [`docs/benchmarks/m1-16gb-baseline.json`](benchmarks/m1-16gb-baseline.json) validating all 4 models, rotation swaps, and zero swap growth.
+
+---
+
+## 12. Out of Scope (v1)
+
+- Multimodal / vision inference (served by external engine; v1 provides clean unload/idle-evict coexistence only).
+- Non-Apple-Silicon backends (CUDA, Vulkan, ROCm, x86 CPU), embeddings, audio/image generation, distributed serving, and multi-tenant continuous batching.
+- Universal model-zoo support beyond `qwen35`/`qwen35moe` and `gemma4`.
+- ANE / CoreML cold-prefill backend (deferred to v2 behind the **Prefill Runner** seam).
+- `qwen4exp` (`Qwen4-35B-A3B`) architecture (Hyper-Connections, `BF16` Sparse Attention Indexer, NVMe N-gram PLE table, split-GGUF) and `Qwen3.6-35B-A3B` embedded `blk.40` SSM MTP rollback.
+- GBNF grammar-constrained decoding (`response_format: json_schema` / forced `tool_choice` grammars; v1 supports `tool_choice: "auto" | "none"` and returns `400` on unsupported constrained grammars).
