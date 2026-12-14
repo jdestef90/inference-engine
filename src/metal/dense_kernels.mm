@@ -116,6 +116,9 @@ const char* embed_kernel_name(QuantType t) {
         case QuantType::Q5_K: return "embed_lookup_q5_k";
         case QuantType::Q6_K: return "embed_lookup_q6_k";
         case QuantType::IQ4_XS: return "embed_lookup_iq4_xs";
+        case QuantType::IQ4_NL:
+        case QuantType::IQ3_S:
+            throw std::invalid_argument("unsupported QuantType in embed_kernel_name");
     }
     throw std::invalid_argument("unknown QuantType in embed_kernel_name");
 }
