@@ -1044,3 +1044,90 @@ TEST_SUITE("DenseKernels") {
         }
     }
 }
+
+TEST_CASE("Embed lookup, deinterleave_q_gate, and sigmoid_mul ops") {
+    TestEnv env;
+
+    SUBCASE("encode_embed_lookup quantized types") {
+        const std::uint32_t vocab = 16;
+        const std::uint32_t dim = 256;
+        for (QuantType qt : {QuantType::Q6_K, QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::IQ4_XS}) {
+            const auto qdata = make_random_quant(qt, vocab, dim, 901 + static_cast<int>(qt));
+            const std::vector<std::uint32_t> ids = {3, 0, 15, 7};
+            ZeroCopyBuffer embd_buf(qdata.bytes.size());
+            ZeroCopyBuffer ids_buf(ids.size() * sizeof(std::uint32_t));
+            ZeroCopyBuffer out_buf(ids.size() * dim * sizeof(std::uint16_t));
+            std::memcpy(embd_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+            std::memcpy(ids_buf.contents(), ids.data(), ids.size() * sizeof(std::uint32_t));
+
+            void* cmd = env.kernels.new_command_buffer();
+            env.kernels.encode_embed_lookup(cmd, qt,
+                                            embd_buf.native_buffer(), 0,
+                                            ids_buf.native_buffer(), 0,
+                                            out_buf.native_buffer(), 0,
+                                            static_cast<std::uint32_t>(ids.size()), dim, true);
+            env.kernels.commit_and_wait(cmd);
+
+            const auto* out_f16 = static_cast<const std::uint16_t*>(out_buf.contents());
+            for (std::size_t t = 0; t < ids.size(); ++t) {
+                for (std::uint32_t j = 0; j < dim; ++j) {
+                    const float got = f16_to_f32(out_f16[t * dim + j]);
+                    const float ref = qdata.ref_f32[ids[t] * dim + j];
+                    CHECK(std::abs(got - ref) <= 1e-2f + 1e-2f * std::abs(ref));
+                }
+            }
+        }
+    }
+
+    SUBCASE("encode_deinterleave_q_gate and encode_sigmoid_mul") {
+        const std::uint32_t n_tokens = 3;
+        const std::uint32_t n_heads = 4;
+        const std::uint32_t d_head = 64;
+        const std::uint32_t total = n_tokens * n_heads * d_head;
+
+        const auto src_f32 = make_random_f32(total * 2, 1234, 2.0f);
+        std::vector<std::uint16_t> src_f16(total * 2);
+        for (std::size_t i = 0; i < src_f32.size(); ++i) {
+            src_f16[i] = f32_to_f16(src_f32[i]);
+        }
+
+        ZeroCopyBuffer src_buf(src_f16.size() * sizeof(std::uint16_t));
+        ZeroCopyBuffer q_buf(total * sizeof(std::uint16_t));
+        ZeroCopyBuffer gate_buf(total * sizeof(std::uint16_t));
+        ZeroCopyBuffer out_buf(total * sizeof(std::uint16_t));
+        std::memcpy(src_buf.contents(), src_f16.data(), src_f16.size() * sizeof(std::uint16_t));
+
+        void* cmd = env.kernels.new_command_buffer();
+        env.kernels.encode_deinterleave_q_gate(cmd,
+                                               src_buf.native_buffer(), 0,
+                                               q_buf.native_buffer(), 0,
+                                               gate_buf.native_buffer(), 0,
+                                               n_tokens, n_heads, d_head, true);
+        env.kernels.encode_sigmoid_mul(cmd,
+                                       q_buf.native_buffer(), 0,
+                                       gate_buf.native_buffer(), 0,
+                                       out_buf.native_buffer(), 0,
+                                       total, true);
+        env.kernels.commit_and_wait(cmd);
+
+        const auto* q_got = static_cast<const std::uint16_t*>(q_buf.contents());
+        const auto* gate_got = static_cast<const std::uint16_t*>(gate_buf.contents());
+        const auto* out_got = static_cast<const std::uint16_t*>(out_buf.contents());
+
+        for (std::uint32_t t = 0; t < n_tokens; ++t) {
+            for (std::uint32_t h = 0; h < n_heads; ++h) {
+                for (std::uint32_t d = 0; d < d_head; ++d) {
+                    const std::uint32_t dst_idx = (t * n_heads + h) * d_head + d;
+                    const std::uint32_t q_src_idx = (t * n_heads + h) * (2 * d_head) + d;
+                    const std::uint32_t g_src_idx = q_src_idx + d_head;
+                    const float ref_q = f16_to_f32(src_f16[q_src_idx]);
+                    const float ref_g = f16_to_f32(src_f16[g_src_idx]);
+                    const float ref_out = ref_q / (1.0f + std::exp(-ref_g));
+                    CHECK(f16_to_f32(q_got[dst_idx]) == doctest::Approx(ref_q).epsilon(1e-3));
+                    CHECK(f16_to_f32(gate_got[dst_idx]) == doctest::Approx(ref_g).epsilon(1e-3));
+                    CHECK(std::abs(f16_to_f32(out_got[dst_idx]) - ref_out) <= 5e-3f);
+                }
+            }
+        }
+    }
+}

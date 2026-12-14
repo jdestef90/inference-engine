@@ -1,0 +1,278 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/qwen35_runner.hpp>
+#include <m1infer/core/ram_resident_loader.hpp>
+#include <m1infer/core/sampler.hpp>
+#include <m1infer/weights/gguf.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+using m1infer::core::MemoryLedger;
+using m1infer::core::Qwen35Runner;
+using m1infer::core::Qwen35RunnerOptions;
+using m1infer::core::RamResidentModelPool;
+using m1infer::core::Sampler;
+using m1infer::core::SamplingParams;
+using m1infer::metal::KvQuantType;
+using m1infer::weights::GgmlType;
+using m1infer::weights::GgufFile;
+using m1infer::weights::GgufKvType;
+
+struct TempFile {
+    std::filesystem::path path;
+    ~TempFile() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
+void append_u32(std::vector<std::uint8_t>& buf, std::uint32_t v) {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+    buf.insert(buf.end(), p, p + 4);
+}
+void append_u64(std::vector<std::uint8_t>& buf, std::uint64_t v) {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+    buf.insert(buf.end(), p, p + 8);
+}
+void append_f32(std::vector<std::uint8_t>& buf, float v) {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+    buf.insert(buf.end(), p, p + 4);
+}
+void append_str(std::vector<std::uint8_t>& buf, std::string_view s) {
+    append_u64(buf, s.size());
+    buf.insert(buf.end(), s.begin(), s.end());
+}
+void append_kv_str(std::vector<std::uint8_t>& buf, std::string_view k, std::string_view v) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::String));
+    append_str(buf, v);
+}
+void append_kv_u32(std::vector<std::uint8_t>& buf, std::string_view k, std::uint32_t v) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Uint32));
+    append_u32(buf, v);
+}
+void append_kv_f32(std::vector<std::uint8_t>& buf, std::string_view k, float v) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Float32));
+    append_f32(buf, v);
+}
+
+std::uint16_t f32_to_f16(float x) {
+    __fp16 h = static_cast<__fp16>(x);
+    std::uint16_t bits = 0;
+    std::memcpy(&bits, &h, 2);
+    return bits;
+}
+
+struct TensorSpec {
+    std::string name;
+    std::vector<std::uint64_t> dims;
+    GgmlType type;
+    std::vector<std::uint8_t> data;
+    std::uint64_t offset = 0;
+};
+
+TensorSpec make_f32_tensor(std::string name, std::vector<std::uint64_t> dims, float fill_val) {
+    std::size_t n = 1;
+    for (auto d : dims) n *= d;
+    std::vector<std::uint8_t> data(n * 4);
+    auto* p = reinterpret_cast<float*>(data.data());
+    for (std::size_t i = 0; i < n; ++i) p[i] = fill_val;
+    return {std::move(name), std::move(dims), GgmlType::F32, std::move(data), 0};
+}
+
+TensorSpec make_f16_tensor(std::string name, std::vector<std::uint64_t> dims, std::mt19937& rng, float scale) {
+    std::size_t n = 1;
+    for (auto d : dims) n *= d;
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<std::uint8_t> data(n * 2);
+    auto* p = reinterpret_cast<std::uint16_t*>(data.data());
+    for (std::size_t i = 0; i < n; ++i) p[i] = f32_to_f16(dist(rng));
+    return {std::move(name), std::move(dims), GgmlType::F16, std::move(data), 0};
+}
+
+void write_synthetic_qwen35_gguf(const std::filesystem::path& path) {
+    constexpr std::uint32_t d_model = 256;
+    constexpr std::uint32_t d_ff = 512;
+    constexpr std::uint32_t n_q_heads = 4;
+    constexpr std::uint32_t n_kv_heads = 2;
+    constexpr std::uint32_t d_head = 128;
+    constexpr std::uint32_t ssm_k_heads = 2;
+    constexpr std::uint32_t ssm_v_heads = 4;
+    constexpr std::uint32_t ssm_d_head = 128;
+    constexpr std::uint32_t ssm_inner = ssm_v_heads * ssm_d_head; // 512
+    constexpr std::uint32_t ssm_qkv = (2 * ssm_k_heads + ssm_v_heads) * ssm_d_head; // 1024
+    constexpr std::uint32_t vocab = 256;
+
+    std::mt19937 rng(2026);
+    std::vector<TensorSpec> tensors;
+    tensors.push_back(make_f16_tensor("token_embd.weight", {d_model, vocab}, rng, 0.05f));
+    tensors.push_back(make_f32_tensor("output_norm.weight", {d_model}, 1.0f));
+
+    // blk.0: SSM layer
+    tensors.push_back(make_f32_tensor("blk.0.attn_norm.weight", {d_model}, 1.0f));
+    tensors.push_back(make_f32_tensor("blk.0.post_attention_norm.weight", {d_model}, 1.0f));
+    tensors.push_back(make_f16_tensor("blk.0.attn_qkv.weight", {d_model, ssm_qkv}, rng, 0.04f));
+    tensors.push_back(make_f16_tensor("blk.0.attn_gate.weight", {d_model, ssm_inner}, rng, 0.04f));
+    tensors.push_back(make_f32_tensor("blk.0.ssm_a", {ssm_v_heads}, -0.05f));
+    tensors.push_back(make_f32_tensor("blk.0.ssm_dt.bias", {ssm_v_heads}, 0.1f));
+    tensors.push_back(make_f16_tensor("blk.0.ssm_alpha.weight", {d_model, ssm_v_heads}, rng, 0.04f));
+    tensors.push_back(make_f16_tensor("blk.0.ssm_beta.weight", {d_model, ssm_v_heads}, rng, 0.04f));
+    tensors.push_back(make_f32_tensor("blk.0.ssm_conv1d.weight", {4, ssm_qkv}, 0.25f));
+    tensors.push_back(make_f32_tensor("blk.0.ssm_norm.weight", {ssm_d_head}, 1.0f));
+    tensors.push_back(make_f16_tensor("blk.0.ssm_out.weight", {ssm_inner, d_model}, rng, 0.04f));
+    tensors.push_back(make_f16_tensor("blk.0.ffn_gate.weight", {d_model, d_ff}, rng, 0.04f));
+    tensors.push_back(make_f16_tensor("blk.0.ffn_up.weight", {d_model, d_ff}, rng, 0.04f));
+    tensors.push_back(make_f16_tensor("blk.0.ffn_down.weight", {d_ff, d_model}, rng, 0.04f));
+
+    // blk.1: Full-attention layer
+    tensors.push_back(make_f32_tensor("blk.1.attn_norm.weight", {d_model}, 1.0f));
+    tensors.push_back(make_f32_tensor("blk.1.post_attention_norm.weight", {d_model}, 1.0f));
+    tensors.push_back(make_f16_tensor("blk.1.attn_q.weight", {d_model, n_q_heads * d_head * 2}, rng, 0.04f));
+    tensors.push_back(make_f16_tensor("blk.1.attn_k.weight", {d_model, n_kv_heads * d_head}, rng, 0.04f));
+    tensors.push_back(make_f16_tensor("blk.1.attn_v.weight", {d_model, n_kv_heads * d_head}, rng, 0.04f));
+    tensors.push_back(make_f16_tensor("blk.1.attn_output.weight", {n_q_heads * d_head, d_model}, rng, 0.04f));
+    tensors.push_back(make_f32_tensor("blk.1.attn_q_norm.weight", {d_head}, 1.0f));
+    tensors.push_back(make_f32_tensor("blk.1.attn_k_norm.weight", {d_head}, 1.0f));
+    tensors.push_back(make_f16_tensor("blk.1.ffn_gate.weight", {d_model, d_ff}, rng, 0.04f));
+    tensors.push_back(make_f16_tensor("blk.1.ffn_up.weight", {d_model, d_ff}, rng, 0.04f));
+    tensors.push_back(make_f16_tensor("blk.1.ffn_down.weight", {d_ff, d_model}, rng, 0.04f));
+
+    std::vector<std::uint8_t> hdr;
+    append_u32(hdr, 0x46554747u); // GGUF
+    append_u32(hdr, 3u);          // v3
+    append_u64(hdr, tensors.size());
+    constexpr std::uint64_t kv_count = 16;
+    append_u64(hdr, kv_count);
+
+    append_kv_str(hdr, "general.architecture", "qwen35");
+    append_kv_u32(hdr, "qwen35.block_count", 2);
+    append_kv_u32(hdr, "qwen35.context_length", 2048);
+    append_kv_u32(hdr, "qwen35.embedding_length", d_model);
+    append_kv_u32(hdr, "qwen35.feed_forward_length", d_ff);
+    append_kv_u32(hdr, "qwen35.attention.head_count", n_q_heads);
+    append_kv_u32(hdr, "qwen35.attention.head_count_kv", n_kv_heads);
+    append_kv_u32(hdr, "qwen35.attention.key_length", d_head);
+    append_kv_u32(hdr, "qwen35.attention.value_length", d_head);
+    append_kv_f32(hdr, "qwen35.attention.layer_norm_rms_epsilon", 1e-6f);
+    append_kv_u32(hdr, "qwen35.full_attention_interval", 2);
+    append_kv_f32(hdr, "qwen35.rope.freq_base", 10000000.0f);
+    append_kv_u32(hdr, "qwen35.rope.dimension_count", 64);
+    append_kv_u32(hdr, "qwen35.ssm.conv_kernel", 4);
+    append_kv_u32(hdr, "qwen35.ssm.state_size", ssm_d_head);
+    append_kv_u32(hdr, "qwen35.ssm.group_count", ssm_k_heads);
+    // Note: time_step_rank is kv #17 — let's keep kv_count accurate!
+    // Wait: let's patch kv_count at byte 16..24 after writing KVs.
+    append_kv_u32(hdr, "qwen35.ssm.time_step_rank", ssm_v_heads);
+
+    const std::uint64_t actual_kv_count = 17;
+    std::memcpy(hdr.data() + 16, &actual_kv_count, 8);
+
+    std::uint64_t cur_off = 0;
+    for (auto& t : tensors) {
+        cur_off = (cur_off + 31ULL) & ~31ULL;
+        t.offset = cur_off;
+        cur_off += t.data.size();
+
+        append_str(hdr, t.name);
+        append_u32(hdr, static_cast<std::uint32_t>(t.dims.size()));
+        for (auto d : t.dims) append_u64(hdr, d);
+        append_u32(hdr, static_cast<std::uint32_t>(t.type));
+        append_u64(hdr, t.offset);
+    }
+
+    while (hdr.size() % 32 != 0) hdr.push_back(0);
+
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    std::vector<std::uint8_t> payload(cur_off, 0);
+    for (const auto& t : tensors) {
+        std::memcpy(payload.data() + t.offset, t.data.data(), t.data.size());
+    }
+    out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+}
+
+double cosine_similarity(const std::vector<float>& a, const std::vector<float>& b) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        dot += static_cast<double>(a[i]) * b[i];
+        na += static_cast<double>(a[i]) * a[i];
+        nb += static_cast<double>(b[i]) * b[i];
+    }
+    return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+}
+
+} // namespace
+
+TEST_CASE("Qwen35Runner chunked prefill vs decode parity and greedy determinism") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35.gguf"};
+    write_synthetic_qwen35_gguf(tmp.path);
+
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    auto pool = RamResidentModelPool::load(gguf, ledger);
+
+    Qwen35RunnerOptions opts;
+    opts.max_chunk_tokens = 4; // Force multi-chunk prefill on a 6-token prompt
+    Qwen35Runner runner(gguf, pool, opts);
+
+    const std::vector<std::int32_t> prompt = {1, 5, 17, 42, 99, 7};
+
+    // 1. Chunked prefill (F16 KV)
+    auto state_chunked_f16 = runner.create_prefix_state(512, KvQuantType::F16);
+    const auto logits_chunked_f16 = runner.eval_logits_f32(prompt, state_chunked_f16);
+    REQUIRE(logits_chunked_f16.size() == 256);
+
+    // 2. Token-by-token evaluation (F16 KV)
+    auto state_tok_f16 = runner.create_prefix_state(512, KvQuantType::F16);
+    std::vector<float> logits_tok_f16;
+    for (std::uint32_t i = 0; i < prompt.size(); ++i) {
+        std::span<const std::int32_t> one(&prompt[i], 1);
+        logits_tok_f16 = runner.eval_logits_f32(one, state_tok_f16, i);
+    }
+    CHECK(cosine_similarity(logits_chunked_f16, logits_tok_f16) >= 0.999);
+
+    auto argmax = [](const std::vector<float>& v) -> std::int32_t {
+        return static_cast<std::int32_t>(
+            std::distance(v.begin(), std::max_element(v.begin(), v.end())));
+    };
+    CHECK(argmax(logits_chunked_f16) == argmax(logits_tok_f16));
+
+    // 3. Q8_0 KV vs F16 KV parity
+    auto state_q8 = runner.create_prefix_state(512, KvQuantType::Q8_0);
+    const auto logits_q8 = runner.eval_logits_f32(prompt, state_q8);
+    CHECK(cosine_similarity(logits_chunked_f16, logits_q8) >= 0.995);
+
+    // 4. Decode loop determinism at temperature = 0
+    auto run_decode = [&]() {
+        auto st = runner.create_prefix_state(512, KvQuantType::Q8_0);
+        runner.prefill(prompt, st, 0);
+        std::vector<std::int32_t> gen;
+        SamplingParams sp;
+        sp.temperature = 0.0f;
+        std::mt19937_64 rng(0);
+        std::int32_t cur = argmax(logits_q8);
+        gen.push_back(cur);
+        for (std::uint32_t step = 0; step < 5; ++step) {
+            auto cands = runner.decode_step(cur, static_cast<std::uint32_t>(prompt.size() + step), st);
+            auto res = Sampler::sample(cands, sp, gen, rng);
+            cur = res.token_id;
+            gen.push_back(cur);
+        }
+        return gen;
+    };
+    CHECK(run_decode() == run_decode());
+}

@@ -18,6 +18,7 @@ struct GatedDeltaNetConfig {
     float norm_eps = 1e-6f;
     float l2_eps = 1e-12f;
     float q_scale = 0.0f; // 0.0f = 1.0f / sqrt(d_head)
+    bool ssm_a_is_log = true; // true: a_exp = -exp(ssm_a); false: a_exp = ssm_a (GGUF)
 
     std::uint32_t qkv_dim() const {
         return (2 * n_k_heads + n_v_heads) * d_head;
@@ -98,6 +99,20 @@ public:
                  GatedDeltaNetState& state,
                  void* out_f16,
                  std::uint32_t n_tokens);
+
+    void forward_offset(void* cmd_buf,
+                        const GatedDeltaNetConfig& cfg,
+                        void* qkv_f16, std::size_t qkv_offset,
+                        void* alpha_f16, std::size_t alpha_offset,
+                        void* beta_f16, std::size_t beta_offset,
+                        void* gate_f16, std::size_t gate_offset,
+                        const void* conv_weight_f32, std::size_t conv_weight_offset,
+                        const void* ssm_a_f32, std::size_t ssm_a_offset,
+                        const void* ssm_dt_bias_f32, std::size_t ssm_dt_bias_offset,
+                        const void* ssm_norm_weight_f32, std::size_t ssm_norm_offset,
+                        GatedDeltaNetState& state,
+                        void* out_f16, std::size_t out_offset,
+                        std::uint32_t n_tokens);
 
 private:
     struct Impl;

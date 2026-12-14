@@ -2,6 +2,7 @@
 
 #include <m1infer/metal/gated_delta_net.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
+#include "scoped_encoder.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -22,6 +23,7 @@ struct alignas(16) GdnParams {
     float norm_eps;
     float l2_eps;
     float q_scale;
+    std::uint32_t ssm_a_is_log;
 };
 
 void validate_config(const GatedDeltaNetConfig& cfg) {
@@ -115,6 +117,25 @@ void GatedDeltaNet::forward(void* cmd_buf,
                             GatedDeltaNetState& state,
                             void* out_f16,
                             std::uint32_t n_tokens) {
+    forward_offset(cmd_buf, cfg,
+                   qkv_f16, 0, alpha_f16, 0, beta_f16, 0, gate_f16, 0,
+                   conv_weight_f32, 0, ssm_a_f32, 0, ssm_dt_bias_f32, 0,
+                   ssm_norm_weight_f32, 0, state, out_f16, 0, n_tokens);
+}
+
+void GatedDeltaNet::forward_offset(void* cmd_buf,
+                                   const GatedDeltaNetConfig& cfg,
+                                   void* qkv_f16, std::size_t qkv_offset,
+                                   void* alpha_f16, std::size_t alpha_offset,
+                                   void* beta_f16, std::size_t beta_offset,
+                                   void* gate_f16, std::size_t gate_offset,
+                                   const void* conv_weight_f32, std::size_t conv_weight_offset,
+                                   const void* ssm_a_f32, std::size_t ssm_a_offset,
+                                   const void* ssm_dt_bias_f32, std::size_t ssm_dt_bias_offset,
+                                   const void* ssm_norm_weight_f32, std::size_t ssm_norm_offset,
+                                   GatedDeltaNetState& state,
+                                   void* out_f16, std::size_t out_offset,
+                                   std::uint32_t n_tokens) {
     if (n_tokens == 0) {
         return;
     }
@@ -140,16 +161,16 @@ void GatedDeltaNet::forward(void* cmd_buf,
         cfg.norm_eps,
         cfg.l2_eps,
         q_scale,
+        cfg.ssm_a_is_log ? 1u : 0u,
     };
-
-    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd_buf;
 
     // Pass 1: causal conv1d + SiLU + conv_state update
     {
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
         [enc setComputePipelineState:impl_->conv1d_pso];
-        [enc setBuffer:(__bridge id<MTLBuffer>)qkv_f16 offset:0 atIndex:0];
-        [enc setBuffer:(__bridge id<MTLBuffer>)conv_weight_f32 offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)qkv_f16 offset:qkv_offset atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(conv_weight_f32) offset:conv_weight_offset atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)state.conv_buffer() offset:0 atIndex:2];
         [enc setBuffer:(__bridge id<MTLBuffer>)impl_->conv_scratch.native_buffer() offset:0 atIndex:3];
         [enc setBytes:&params length:sizeof(params) atIndex:4];
@@ -158,28 +179,27 @@ void GatedDeltaNet::forward(void* cmd_buf,
         const NSUInteger tg_count = (qkv_dim + threads_per_tg - 1) / threads_per_tg;
         [enc dispatchThreadgroups:MTLSizeMake(tg_count, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(threads_per_tg, 1, 1)];
-        [enc endEncoding];
     }
 
     // Pass 2: fused chunkwise GatedDeltaNet scan + RMSNorm + SiLU(gate)
     {
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
         [enc setComputePipelineState:impl_->scan_pso];
         [enc setBuffer:(__bridge id<MTLBuffer>)impl_->conv_scratch.native_buffer() offset:0 atIndex:0];
-        [enc setBuffer:(__bridge id<MTLBuffer>)alpha_f16 offset:0 atIndex:1];
-        [enc setBuffer:(__bridge id<MTLBuffer>)beta_f16 offset:0 atIndex:2];
-        [enc setBuffer:(__bridge id<MTLBuffer>)gate_f16 offset:0 atIndex:3];
-        [enc setBuffer:(__bridge id<MTLBuffer>)ssm_a_f32 offset:0 atIndex:4];
-        [enc setBuffer:(__bridge id<MTLBuffer>)ssm_dt_bias_f32 offset:0 atIndex:5];
-        [enc setBuffer:(__bridge id<MTLBuffer>)ssm_norm_weight_f32 offset:0 atIndex:6];
+        [enc setBuffer:(__bridge id<MTLBuffer>)alpha_f16 offset:alpha_offset atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)beta_f16 offset:beta_offset atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)gate_f16 offset:gate_offset atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(ssm_a_f32) offset:ssm_a_offset atIndex:4];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(ssm_dt_bias_f32) offset:ssm_dt_bias_offset atIndex:5];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(ssm_norm_weight_f32) offset:ssm_norm_offset atIndex:6];
         [enc setBuffer:(__bridge id<MTLBuffer>)state.ssm_buffer() offset:0 atIndex:7];
-        [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:0 atIndex:8];
+        [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:8];
         [enc setBytes:&params length:sizeof(params) atIndex:9];
 
-        // One threadgroup per V head, 256 threads (2 threads per d_head=128 column).
+        // One threadgroup per V head, 512 threads (4 threads per d_head=128 column).
         [enc dispatchThreadgroups:MTLSizeMake(cfg.n_v_heads, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding];
+            threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
     }
 }
 

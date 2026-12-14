@@ -55,6 +55,16 @@ public:
                    std::uint32_t start_pos,
                    std::uint32_t n_tokens);
 
+    void append_kv_offset(void* cmd_buf,
+                          const PagedAttentionConfig& cfg,
+                          void* k_in_f16, std::size_t k_in_offset,
+                          void* v_in_f16, std::size_t v_in_offset,
+                          void* k_pages_buf,
+                          void* v_pages_buf,
+                          void* page_table_buf,
+                          std::uint32_t start_pos,
+                          std::uint32_t n_tokens);
+
     // Executes causal (and optional SWA) paged-KV FlashAttention for `n_q_tokens`
     // queries ([n_q_tokens, n_q_heads, d_head] in F16) starting at `q_start_pos`,
     // attending over logical KV positions [0, kv_len), writing `out_f16`
@@ -69,6 +79,17 @@ public:
                  std::uint32_t q_start_pos,
                  std::uint32_t n_q_tokens,
                  std::uint32_t kv_len);
+
+    void forward_offset(void* cmd_buf,
+                        const PagedAttentionConfig& cfg,
+                        void* q_in_f16, std::size_t q_in_offset,
+                        void* k_pages_buf,
+                        void* v_pages_buf,
+                        void* page_table_buf,
+                        void* out_f16, std::size_t out_offset,
+                        std::uint32_t q_start_pos,
+                        std::uint32_t n_q_tokens,
+                        std::uint32_t kv_len);
 
 private:
     struct Impl;

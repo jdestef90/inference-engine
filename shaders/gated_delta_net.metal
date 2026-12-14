@@ -12,6 +12,7 @@ struct gdn_Params {
     float norm_eps;
     float l2_eps;
     float q_scale;
+    uint ssm_a_is_log;
 };
 
 inline float gdn_silu(float x) {
@@ -85,18 +86,17 @@ kernel void gdn_chunk_scan(
     uint sg [[simdgroup_index_in_threadgroup]])
 {
     const uint vh = tgid.x;
-    const uint gqa = p.n_v_heads / p.n_k_heads;
-    const uint kh = vh / gqa;
+    const uint kh = vh % p.n_k_heads;
 
-    const uint j = tid >> 1;
-    const uint half_idx = tid & 1;
-    const uint half_d = p.d_head >> 1;
-    const uint i_start = half_idx * half_d;
+    const uint j = tid >> 2;
+    const uint q_idx = tid & 3;
+    const uint quarter_d = p.d_head >> 2;
+    const uint i_start = q_idx * quarter_d;
 
-    float s_reg[64];
+    float s_reg[32];
     const ulong ssm_base = ulong(vh) * p.d_head * p.d_head;
     if (j < p.d_head) {
-        for (uint ii = 0; ii < half_d; ++ii) {
+        for (uint ii = 0; ii < quarter_d; ++ii) {
             s_reg[ii] = ssm_state[ssm_base + ulong(i_start + ii) * p.d_head + j];
         }
     }
@@ -108,7 +108,7 @@ kernel void gdn_chunk_scan(
 
     const ulong k_offset = ulong(p.n_k_heads) * p.d_head;
     const ulong v_offset = 2 * k_offset;
-    const float a_exp = -exp(ssm_a[vh]);
+    const float a_exp = (p.ssm_a_is_log != 0) ? -exp(ssm_a[vh]) : ssm_a[vh];
     const float dt_bias = ssm_dt_bias[vh];
 
     for (uint t = 0; t < p.n_tokens; ++t) {
@@ -149,25 +149,28 @@ kernel void gdn_chunk_scan(
 
         float sk_part = 0.0f;
         if (j < p.d_head) {
-            for (uint ii = 0; ii < half_d; ++ii) {
+            for (uint ii = 0; ii < quarter_d; ++ii) {
+                s_reg[ii] *= exp_g;
                 sk_part += s_reg[ii] * tg_k[i_start + ii];
             }
         }
-        const float sk = sk_part + simd_shuffle_xor(sk_part, 1);
+        float sk = sk_part + simd_shuffle_xor(sk_part, 1);
+        sk += simd_shuffle_xor(sk, 2);
         const float v_j =
             (j < p.d_head) ? conv_out[t_qkv_base + v_offset + ulong(vh) * p.d_head + j] : 0.0f;
         const float delta = beta * (v_j - sk);
 
         float o_part = 0.0f;
         if (j < p.d_head) {
-            for (uint ii = 0; ii < half_d; ++ii) {
-                const float s_new = exp_g * s_reg[ii] + tg_k[i_start + ii] * delta;
+            for (uint ii = 0; ii < quarter_d; ++ii) {
+                const float s_new = s_reg[ii] + tg_k[i_start + ii] * delta;
                 s_reg[ii] = s_new;
                 o_part += s_new * tg_q[i_start + ii];
             }
         }
-        const float o_j = o_part + simd_shuffle_xor(o_part, 1);
-        if (half_idx == 0 && j < p.d_head) {
+        float o_j = o_part + simd_shuffle_xor(o_part, 1);
+        o_j += simd_shuffle_xor(o_j, 2);
+        if (q_idx == 0 && j < p.d_head) {
             tg_o[j] = o_j;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -194,7 +197,7 @@ kernel void gdn_chunk_scan(
     }
 
     if (j < p.d_head) {
-        for (uint ii = 0; ii < half_d; ++ii) {
+        for (uint ii = 0; ii < quarter_d; ++ii) {
             ssm_state[ssm_base + ulong(i_start + ii) * p.d_head + j] = s_reg[ii];
         }
     }

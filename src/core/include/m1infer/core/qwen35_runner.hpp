@@ -1,0 +1,204 @@
+#pragma once
+
+#include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/prefill_runner.hpp>
+#include <m1infer/core/ram_resident_loader.hpp>
+#include <m1infer/metal/dense_kernels.hpp>
+#include <m1infer/metal/gated_delta_net.hpp>
+#include <m1infer/metal/paged_attention.hpp>
+#include <m1infer/metal/shader_runtime.hpp>
+#include <m1infer/metal/zero_copy_buffer.hpp>
+#include <m1infer/weights/gguf.hpp>
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace m1infer::core {
+
+struct Qwen35Config {
+    std::uint32_t n_layers = 32;
+    std::uint32_t d_model = 2560;
+    std::uint32_t d_ff = 9216;
+    std::uint32_t n_q_heads = 16;
+    std::uint32_t n_kv_heads = 4;
+    std::uint32_t d_head = 256;
+    std::uint32_t full_attention_interval = 4;
+    float rms_norm_eps = 1e-6f;
+    float rope_freq_base = 10000000.0f;
+    std::uint32_t rope_rot_dim = 64;
+
+    // GatedDeltaNet SSM parameters
+    std::uint32_t ssm_conv_kernel = 4;
+    std::uint32_t ssm_state_size = 128;
+    std::uint32_t ssm_group_count = 16;
+    std::uint32_t ssm_time_step_rank = 32;
+
+    std::uint32_t vocab_size = 248320;
+    std::uint32_t context_length = 262144;
+    std::int32_t eos_token_id = 248046;
+
+    static Qwen35Config from_gguf(const weights::GgufFile& gguf);
+
+    bool is_full_attention(std::uint32_t layer_idx) const {
+        return full_attention_interval > 0 && ((layer_idx + 1) % full_attention_interval) == 0;
+    }
+
+    metal::GatedDeltaNetConfig ssm_config() const {
+        metal::GatedDeltaNetConfig c;
+        c.n_k_heads = ssm_group_count;
+        c.n_v_heads = ssm_time_step_rank;
+        c.d_head = ssm_state_size;
+        c.conv_kernel = ssm_conv_kernel;
+        c.norm_eps = rms_norm_eps;
+        c.ssm_a_is_log = false;
+        return c;
+    }
+
+    metal::PagedAttentionConfig attn_config(metal::KvQuantType kv_type) const {
+        metal::PagedAttentionConfig c;
+        c.n_q_heads = n_q_heads;
+        c.n_kv_heads = n_kv_heads;
+        c.d_head = d_head;
+        c.page_tokens = 256;
+        c.window_size = 0;
+        c.kv_type = kv_type;
+        return c;
+    }
+};
+
+struct PrefillStats {
+    std::uint32_t tokens_processed = 0;
+    double elapsed_ms = 0.0;
+    double tok_per_sec() const {
+        return elapsed_ms > 0.0 ? (static_cast<double>(tokens_processed) * 1000.0 / elapsed_ms) : 0.0;
+    }
+};
+
+// Concrete Metal PrefillRunner for Qwen3.5 (qwen35) operating over a single
+// layer-aliased ZeroCopyBuffer activation scratch.
+class Qwen35PrefillRunner final : public PrefillRunner {
+public:
+    Qwen35PrefillRunner(const Qwen35Config& cfg,
+                        metal::DenseKernels& kernels,
+                        metal::PagedAttention& paged_attn,
+                        metal::GatedDeltaNet& gdn,
+                        std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens);
+
+    PrefillStageResult run_layer_stage(void* cmd_buf,
+                                       const ActivationChunk& activation_chunk,
+                                       const LayerWeightsView& layer_weights,
+                                       ActivePrefixState& active_prefix_state) override;
+
+    std::uint32_t max_chunk_tokens() const override { return max_chunk_tokens_; }
+    void set_max_chunk_tokens(std::uint32_t chunk_tokens) override;
+
+    // Scratch buffer accessors for embedding / output norm / LM head.
+    void* hidden_buffer() const { return scratch_.native_buffer(); }
+    std::size_t hidden_offset() const { return off_hidden_; }
+    void* norm_buffer() const { return scratch_.native_buffer(); }
+    std::size_t norm_offset() const { return off_norm_; }
+    void* logits_buffer() const { return scratch_.native_buffer(); }
+    std::size_t logits_offset() const { return off_logits_; }
+    void* topk_scratch_buffer() const { return scratch_.native_buffer(); }
+    std::size_t topk_scratch_offset() const { return off_topk_scratch_; }
+    void* token_ids_buffer() const { return scratch_.native_buffer(); }
+    std::size_t token_ids_offset() const { return off_token_ids_; }
+    void* token_ids_ptr() const {
+        return static_cast<std::uint8_t*>(scratch_.contents()) + off_token_ids_;
+    }
+    std::uint64_t scratch_bytes() const { return scratch_.size(); }
+
+private:
+    Qwen35Config cfg_;
+    metal::DenseKernels& kernels_;
+    metal::PagedAttention& paged_attn_;
+    metal::GatedDeltaNet& gdn_;
+    std::uint32_t max_chunk_tokens_;
+
+    metal::ZeroCopyBuffer scratch_;
+    // Layer-aliased offsets inside scratch_
+    std::size_t off_hidden_ = 0;
+    std::size_t off_norm_ = 0;
+    std::size_t off_qkv_ = 0;      // aliases with ffn_gate
+    std::size_t off_q_ = 0;        // aliases with ffn_up
+    std::size_t off_gate_ = 0;     // attn_gate / q_gate
+    std::size_t off_k_ = 0;
+    std::size_t off_v_ = 0;
+    std::size_t off_alpha_ = 0;
+    std::size_t off_beta_ = 0;
+    std::size_t off_attn_out_ = 0;
+    std::size_t off_logits_ = 0;
+    std::size_t off_topk_scratch_ = 0;
+    std::size_t off_token_ids_ = 0;
+};
+
+struct Qwen35RunnerOptions {
+    std::string shader_dir;
+    bool no_shader_cache = false;
+    std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
+};
+
+// End-to-end RAM-Resident Qwen3.5-4B execution engine owning the Metal
+// device, ShaderRuntime, kernels, PrefillRunner, and double-buffered decode
+// command buffers.
+class Qwen35Runner {
+public:
+    Qwen35Runner(const weights::GgufFile& gguf,
+                 const RamResidentModelPool& pool,
+                 const Qwen35RunnerOptions& opts = {});
+    ~Qwen35Runner();
+
+    Qwen35Runner(const Qwen35Runner&) = delete;
+    Qwen35Runner& operator=(const Qwen35Runner&) = delete;
+
+    const Qwen35Config& config() const { return cfg_; }
+    Qwen35PrefillRunner& prefill_runner() { return *prefill_runner_; }
+
+    ActivePrefixState create_prefix_state(
+        std::uint32_t max_seq_len,
+        metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) const;
+
+    // Runs adaptive chunked Cold Prefill over `tokens` starting at `start_pos`.
+    PrefillStats prefill(std::span<const std::int32_t> tokens,
+                         ActivePrefixState& state,
+                         std::uint32_t start_pos = 0);
+
+    // Single-token double-buffered MTLCommandBuffer decode step.
+    // Returns top-k candidates sorted descending by logit.
+    std::span<const metal::TopKCandidate> decode_step(
+        std::int32_t token_id,
+        std::uint32_t pos,
+        ActivePrefixState& state,
+        std::uint32_t top_k = 256);
+
+    // Evaluates `tokens` and returns full vocab_size FP32 logits for the last token.
+    std::vector<float> eval_logits_f32(std::span<const std::int32_t> tokens,
+                                       ActivePrefixState& state,
+                                       std::uint32_t start_pos = 0);
+
+private:
+    void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
+
+    Qwen35Config cfg_;
+    metal::MetalDevice device_;
+    metal::ShaderRuntime shader_runtime_;
+    metal::DenseKernels kernels_;
+    metal::PagedAttention paged_attn_;
+    metal::GatedDeltaNet gdn_;
+
+    std::vector<LayerWeightsView> layers_;
+    TensorSlice token_embd_;
+    TensorSlice output_norm_;
+    TensorSlice output_weight_;
+
+    std::unique_ptr<Qwen35PrefillRunner> prefill_runner_;
+
+    // Double-buffered decode command buffers & top-k output staging
+    metal::ZeroCopyBuffer topk_out_buf_[2];
+    void* pending_decode_cmd_[2] = {nullptr, nullptr};
+    std::uint32_t decode_slot_ = 0;
+};
+
+} // namespace m1infer::core

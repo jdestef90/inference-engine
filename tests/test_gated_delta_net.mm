@@ -77,7 +77,6 @@ std::vector<float> cpu_gdn_step_by_step(const GatedDeltaNetConfig& cfg,
     const std::uint32_t inner_size = cfg.inner_size();
     const std::uint32_t K = cfg.conv_kernel;
     const std::uint32_t hist = cfg.conv_history_len();
-    const std::uint32_t gqa = cfg.n_v_heads / cfg.n_k_heads;
     const float q_scale = (cfg.q_scale == 0.0f)
                               ? (1.0f / std::sqrt(static_cast<float>(cfg.d_head)))
                               : cfg.q_scale;
@@ -121,7 +120,7 @@ std::vector<float> cpu_gdn_step_by_step(const GatedDeltaNetConfig& cfg,
         const std::uint32_t v_offset = 2 * cfg.n_k_heads * cfg.d_head;
 
         for (std::uint32_t vh = 0; vh < cfg.n_v_heads; ++vh) {
-            const std::uint32_t kh = vh / gqa;
+            const std::uint32_t kh = vh % cfg.n_k_heads;
             const float* q_raw = &conv_x[kh * cfg.d_head];
             const float* k_raw = &conv_x[k_offset + kh * cfg.d_head];
             const float* v_vec = &conv_x[v_offset + vh * cfg.d_head];
@@ -155,12 +154,13 @@ std::vector<float> cpu_gdn_step_by_step(const GatedDeltaNetConfig& cfg,
             for (std::uint32_t j = 0; j < cfg.d_head; ++j) {
                 float sk = 0.0f;
                 for (std::uint32_t i = 0; i < cfg.d_head; ++i) {
+                    S[i * cfg.d_head + j] *= exp_g;
                     sk += S[i * cfg.d_head + j] * k_norm[i];
                 }
                 const float delta = beta * (v_vec[j] - sk);
                 float o_j = 0.0f;
                 for (std::uint32_t i = 0; i < cfg.d_head; ++i) {
-                    const float s_new = exp_g * S[i * cfg.d_head + j] + k_norm[i] * delta;
+                    const float s_new = S[i * cfg.d_head + j] + k_norm[i] * delta;
                     S[i * cfg.d_head + j] = s_new;
                     o_j += s_new * q_norm[i];
                 }

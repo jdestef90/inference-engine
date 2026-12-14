@@ -49,6 +49,14 @@ m1infer_add_test(test_qwen35_tokenizer
   SOURCES test_qwen35_tokenizer.cpp
   LIBS m1infer::core)
 
+m1infer_add_test(test_sampler
+  SOURCES test_sampler.cpp
+  LIBS m1infer::core)
+
+m1infer_add_test(test_qwen35_runner
+  SOURCES test_qwen35_runner.cpp
+  LIBS m1infer::core)
+
 # On-demand live Qwen3.5-4B verification binary (not registered with ctest).
 add_executable(verify_live_qwen35 verify_live_qwen35.cpp)
 target_link_libraries(verify_live_qwen35 PRIVATE m1infer_flags m1infer::core)

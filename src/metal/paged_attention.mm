@@ -2,6 +2,7 @@
 
 #include <m1infer/metal/paged_attention.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
+#include "scoped_encoder.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -97,17 +98,30 @@ void PagedAttention::append_kv(void* cmd_buf,
                                void* page_table_buf,
                                std::uint32_t start_pos,
                                std::uint32_t n_tokens) {
+    append_kv_offset(cmd_buf, cfg, k_in_f16, 0, v_in_f16, 0,
+                     k_pages_buf, v_pages_buf, page_table_buf, start_pos, n_tokens);
+}
+
+void PagedAttention::append_kv_offset(void* cmd_buf,
+                                      const PagedAttentionConfig& cfg,
+                                      void* k_in_f16, std::size_t k_in_offset,
+                                      void* v_in_f16, std::size_t v_in_offset,
+                                      void* k_pages_buf,
+                                      void* v_pages_buf,
+                                      void* page_table_buf,
+                                      std::uint32_t start_pos,
+                                      std::uint32_t n_tokens) {
     if (n_tokens == 0) {
         return;
     }
     validate_config(cfg);
-    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd_buf;
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    detail::ScopedComputeEncoder se(cmd_buf);
+    id<MTLComputeCommandEncoder> enc = se.enc;
     id<MTLComputePipelineState> pso =
         (cfg.kv_type == KvQuantType::Q8_0) ? impl_->append_q8_0 : impl_->append_f16;
     [enc setComputePipelineState:pso];
-    [enc setBuffer:(__bridge id<MTLBuffer>)k_in_f16 offset:0 atIndex:0];
-    [enc setBuffer:(__bridge id<MTLBuffer>)v_in_f16 offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)k_in_f16 offset:k_in_offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)v_in_f16 offset:v_in_offset atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)k_pages_buf offset:0 atIndex:2];
     [enc setBuffer:(__bridge id<MTLBuffer>)v_pages_buf offset:0 atIndex:3];
     [enc setBuffer:(__bridge id<MTLBuffer>)page_table_buf offset:0 atIndex:4];
@@ -125,7 +139,6 @@ void PagedAttention::append_kv(void* cmd_buf,
         MTLSize tg_size = MTLSizeMake(32, 1, 1);
         [enc dispatchThreadgroups:tg_count threadsPerThreadgroup:tg_size];
     }
-    [enc endEncoding];
 }
 
 void PagedAttention::forward(void* cmd_buf,
@@ -138,20 +151,34 @@ void PagedAttention::forward(void* cmd_buf,
                              std::uint32_t q_start_pos,
                              std::uint32_t n_q_tokens,
                              std::uint32_t kv_len) {
+    forward_offset(cmd_buf, cfg, q_in_f16, 0, k_pages_buf, v_pages_buf,
+                   page_table_buf, out_f16, 0, q_start_pos, n_q_tokens, kv_len);
+}
+
+void PagedAttention::forward_offset(void* cmd_buf,
+                                    const PagedAttentionConfig& cfg,
+                                    void* q_in_f16, std::size_t q_in_offset,
+                                    void* k_pages_buf,
+                                    void* v_pages_buf,
+                                    void* page_table_buf,
+                                    void* out_f16, std::size_t out_offset,
+                                    std::uint32_t q_start_pos,
+                                    std::uint32_t n_q_tokens,
+                                    std::uint32_t kv_len) {
     if (n_q_tokens == 0) {
         return;
     }
     validate_config(cfg);
-    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd_buf;
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    detail::ScopedComputeEncoder se(cmd_buf);
+    id<MTLComputeCommandEncoder> enc = se.enc;
     id<MTLComputePipelineState> pso =
         (cfg.kv_type == KvQuantType::Q8_0) ? impl_->fwd_q8_0 : impl_->fwd_f16;
     [enc setComputePipelineState:pso];
-    [enc setBuffer:(__bridge id<MTLBuffer>)q_in_f16 offset:0 atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)q_in_f16 offset:q_in_offset atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)k_pages_buf offset:0 atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)v_pages_buf offset:0 atIndex:2];
     [enc setBuffer:(__bridge id<MTLBuffer>)page_table_buf offset:0 atIndex:3];
-    [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:0 atIndex:4];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:4];
     FaParams params = make_params(cfg, q_start_pos, n_q_tokens, kv_len);
     [enc setBytes:&params length:sizeof(params) atIndex:5];
 
@@ -160,7 +187,6 @@ void PagedAttention::forward(void* cmd_buf,
     MTLSize tg_count = MTLSizeMake(n_q_tiles, cfg.n_q_heads, 1);
     MTLSize tg_size = MTLSizeMake(32, sg_per_tg, 1);
     [enc dispatchThreadgroups:tg_count threadsPerThreadgroup:tg_size];
-    [enc endEncoding];
 }
 
 } // namespace m1infer::metal
