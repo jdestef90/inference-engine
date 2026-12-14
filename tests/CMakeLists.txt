@@ -76,3 +76,7 @@ set_source_files_properties(test_gated_delta_net.mm
 m1infer_add_test(test_weight_pack
   SOURCES test_weight_pack.cpp
   LIBS m1infer::weights)
+
+m1infer_add_test(test_prefix_cache
+  SOURCES test_prefix_cache.cpp
+  LIBS m1infer::core)

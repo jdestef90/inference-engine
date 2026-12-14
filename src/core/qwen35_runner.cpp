@@ -307,15 +307,15 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
         paged_attn_.append_kv_offset(cmd_buf, active_prefix_state.attn_cfg,
                                      sb, off_k_,
                                      sb, off_v_,
-                                     kv.k_pages.native_buffer(),
-                                     kv.v_pages.native_buffer(),
+                                     kv.k_buf(),
+                                     kv.v_buf(),
                                      active_prefix_state.page_table_buf.native_buffer(),
                                      activation_chunk.start_pos, M);
 
         paged_attn_.forward_offset(cmd_buf, active_prefix_state.attn_cfg,
                                    sb, off_q_,
-                                   kv.k_pages.native_buffer(),
-                                   kv.v_pages.native_buffer(),
+                                   kv.k_buf(),
+                                   kv.v_buf(),
                                    active_prefix_state.page_table_buf.native_buffer(),
                                    sb, off_attn_out_,
                                    activation_chunk.start_pos, M, kv_len);
@@ -615,6 +615,339 @@ std::vector<float> Qwen35Runner::eval_logits_f32(std::span<const std::int32_t> t
     const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
     const std::uint32_t rem = total % prefill_runner_->max_chunk_tokens();
     const std::uint32_t last_row = (rem == 0 ? prefill_runner_->max_chunk_tokens() : rem) - 1u;
+
+    void* cmd = kernels_.new_command_buffer();
+    run_lm_head(cmd, last_row);
+    kernels_.commit_and_wait(cmd);
+
+    const auto* logits_ptr = reinterpret_cast<const float*>(
+        static_cast<const std::uint8_t*>(
+            prefill_runner_->token_ids_ptr()) -
+        prefill_runner_->token_ids_offset() +
+        prefill_runner_->logits_offset());
+    return std::vector<float>(logits_ptr, logits_ptr + cfg_.vocab_size);
+}
+
+Qwen35PrefixPool::Qwen35PrefixPool(const Qwen35Config& cfg,
+                                   MemoryLedger& ledger,
+                                   std::uint32_t max_pool_pages,
+                                   std::uint64_t max_ram_bytes,
+                                   metal::KvQuantType kv_type,
+                                   PrefixSpillCallback spill_cb)
+    : cfg_(cfg)
+    , ledger_(&ledger)
+    , max_pool_pages_(std::max<std::uint32_t>(1, max_pool_pages))
+    , kv_type_(kv_type)
+    , attn_cfg_(cfg.attn_config(kv_type)) {
+    const std::size_t page_bytes = metal::PagedAttention::kv_page_bytes(attn_cfg_);
+    const std::size_t pool_bytes_per_kv = static_cast<std::size_t>(max_pool_pages_) * page_bytes;
+    const auto ssm_cfg = cfg_.ssm_config();
+    const std::size_t ssm_cp_bytes =
+        static_cast<std::size_t>(ssm_cfg.conv_history_len()) * ssm_cfg.qkv_dim() * sizeof(float) +
+        static_cast<std::size_t>(ssm_cfg.n_v_heads) * ssm_cfg.d_head * ssm_cfg.d_head * sizeof(float);
+
+    std::uint32_t n_attn = 0;
+    PrefixCacheConfig cache_cfg;
+    cache_cfg.page_tokens = attn_cfg_.page_tokens;
+    cache_cfg.spill_callback = std::move(spill_cb);
+
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        if (cfg_.is_full_attention(l)) {
+            ++n_attn;
+            cache_cfg.layers.push_back({l, LayerStateKind::PagedGlobalKV, 2ULL * page_bytes, 0, 0});
+        } else {
+            cache_cfg.layers.push_back({l, LayerStateKind::OpaqueCheckpointState, 0, 0, ssm_cp_bytes});
+        }
+    }
+
+    const std::uint64_t total_kv_bytes = static_cast<std::uint64_t>(n_attn) * 2ULL * pool_bytes_per_kv;
+    reserved_bytes_ = ledger_->reserve(total_kv_bytes, LedgerCategory::PrefixState);
+
+    try {
+        k_pools_.reserve(n_attn);
+        v_pools_.reserve(n_attn);
+        for (std::uint32_t i = 0; i < n_attn; ++i) {
+            k_pools_.emplace_back(pool_bytes_per_kv);
+            v_pools_.emplace_back(pool_bytes_per_kv);
+        }
+    } catch (...) {
+        k_pools_.clear();
+        v_pools_.clear();
+        ledger_->release(reserved_bytes_, LedgerCategory::PrefixState);
+        reserved_bytes_ = 0;
+        throw;
+    }
+
+    cache_cfg.max_ram_bytes = max_ram_bytes > 0
+        ? max_ram_bytes
+        : (total_kv_bytes + 512ULL * 1024ULL * 1024ULL);
+
+    const std::size_t row_bytes = (kv_type_ == metal::KvQuantType::Q8_0)
+        ? (static_cast<std::size_t>(attn_cfg_.d_head) / 32u) * 34u
+        : static_cast<std::size_t>(attn_cfg_.d_head) * sizeof(std::uint16_t);
+    const std::size_t head_stride = static_cast<std::size_t>(attn_cfg_.page_tokens) * row_bytes;
+
+    cache_cfg.cow_page_copy = [this, page_bytes, row_bytes, head_stride](
+                                  std::uint32_t src_pid, std::uint32_t dst_pid, std::uint32_t valid_tokens) {
+        if (src_pid >= max_pool_pages_ || dst_pid >= max_pool_pages_) {
+            throw std::out_of_range("Qwen35PrefixPool: physical page ID exceeds pool capacity");
+        }
+        const std::size_t copy_bytes = static_cast<std::size_t>(valid_tokens) * row_bytes;
+        for (std::size_t i = 0; i < k_pools_.size(); ++i) {
+            auto* k_base = static_cast<std::uint8_t*>(k_pools_[i].contents());
+            auto* v_base = static_cast<std::uint8_t*>(v_pools_[i].contents());
+            for (std::uint32_t h = 0; h < attn_cfg_.n_kv_heads; ++h) {
+                const std::size_t src_off = static_cast<std::size_t>(src_pid) * page_bytes + h * head_stride;
+                const std::size_t dst_off = static_cast<std::size_t>(dst_pid) * page_bytes + h * head_stride;
+                std::memcpy(k_base + dst_off, k_base + src_off, copy_bytes);
+                std::memcpy(v_base + dst_off, v_base + src_off, copy_bytes);
+            }
+        }
+    };
+
+    cache_ = std::make_unique<PrefixCache>(std::move(cache_cfg));
+}
+
+Qwen35PrefixPool::~Qwen35PrefixPool() {
+    release();
+}
+
+void Qwen35PrefixPool::release() {
+    if (cache_) {
+        cache_->clear();
+    }
+    k_pools_.clear();
+    v_pools_.clear();
+    if (ledger_ != nullptr && reserved_bytes_ > 0) {
+        ledger_->release(reserved_bytes_, LedgerCategory::PrefixState);
+        reserved_bytes_ = 0;
+    }
+}
+
+ActivePrefixState Qwen35PrefixPool::create_active_state(std::uint32_t max_seq_len) const {
+    ActivePrefixState st;
+    st.n_layers = cfg_.n_layers;
+    st.page_tokens = attn_cfg_.page_tokens;
+    st.kv_type = kv_type_;
+    st.attn_cfg = attn_cfg_;
+    st.max_pages = std::max<std::uint32_t>(1, (max_seq_len + st.page_tokens - 1u) / st.page_tokens);
+    st.page_table_buf = metal::ZeroCopyBuffer(st.max_pages * sizeof(std::uint32_t));
+
+    const auto ssm_cfg = cfg_.ssm_config();
+    st.layer_state_index.resize(cfg_.n_layers);
+    st.layer_is_full_attention.resize(cfg_.n_layers);
+
+    std::size_t attn_i = 0;
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        const bool is_fa = cfg_.is_full_attention(l);
+        st.layer_is_full_attention[l] = is_fa;
+        if (is_fa) {
+            st.layer_state_index[l] = st.attn_kv.size();
+            ActivePrefixState::AttentionLayerKv kv;
+            kv.layer_idx = l;
+            kv.k_pages_mtl = k_pools_[attn_i].native_buffer();
+            kv.v_pages_mtl = v_pools_[attn_i].native_buffer();
+            ++attn_i;
+            st.attn_kv.push_back(std::move(kv));
+        } else {
+            st.layer_state_index[l] = st.ssm_states.size();
+            metal::GatedDeltaNetState ssm(ssm_cfg);
+            ssm.zero();
+            st.ssm_states.push_back(std::move(ssm));
+        }
+    }
+    return st;
+}
+
+PrefixCheckpointData Qwen35PrefixPool::capture_checkpoint(const ActivePrefixState& state,
+                                                          CheckpointKind kind,
+                                                          std::uint32_t token_pos,
+                                                          std::uint64_t branch_id) const {
+    PrefixCheckpointData cp;
+    cp.kind = kind;
+    cp.token_pos = token_pos;
+    cp.branch_id = branch_id;
+    cp.layer_blobs.resize(state.ssm_states.size());
+    std::uint64_t total_bytes = 0;
+    for (std::size_t i = 0; i < state.ssm_states.size(); ++i) {
+        const auto& ssm = state.ssm_states[i];
+        const std::size_t cb = ssm.conv_bytes();
+        const std::size_t sb = ssm.ssm_bytes();
+        cp.layer_blobs[i].resize(cb + sb);
+        std::memcpy(cp.layer_blobs[i].data(), ssm.conv_ptr(), cb);
+        std::memcpy(cp.layer_blobs[i].data() + cb, ssm.ssm_ptr(), sb);
+        total_bytes += cb + sb;
+    }
+    cp.accounted_bytes = total_bytes;
+    return cp;
+}
+
+void Qwen35PrefixPool::restore_checkpoint(ActivePrefixState& state,
+                                          const PrefixCheckpointData& cp) const {
+    if (cp.layer_blobs.size() != state.ssm_states.size()) {
+        throw std::runtime_error("Qwen35PrefixPool::restore_checkpoint: SSM layer count mismatch");
+    }
+    for (std::size_t i = 0; i < state.ssm_states.size(); ++i) {
+        auto& ssm = state.ssm_states[i];
+        const std::size_t cb = ssm.conv_bytes();
+        const std::size_t sb = ssm.ssm_bytes();
+        if (cp.layer_blobs[i].size() != cb + sb) {
+            throw std::runtime_error("Qwen35PrefixPool::restore_checkpoint: SSM state size mismatch");
+        }
+        std::memcpy(ssm.conv_ptr(), cp.layer_blobs[i].data(), cb);
+        std::memcpy(ssm.ssm_ptr(), cp.layer_blobs[i].data() + cb, sb);
+    }
+}
+
+WarmPrefillResult Qwen35Runner::prefill_warm(std::span<const std::int32_t> tokens,
+                                             Qwen35PrefixPool& pool,
+                                             ActivePrefixState& state,
+                                             const WarmPrefillOptions& opts) {
+    if (tokens.empty()) {
+        return {};
+    }
+    if (tokens.size() > state.max_seq_len()) {
+        throw std::runtime_error("Qwen35Runner::prefill_warm: sequence exceeds ActivePrefixState capacity");
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto& cache = pool.cache();
+    const auto match = cache.lookup(tokens);
+    const std::uint32_t cache_n = match.cache_n;
+    auto plan = cache.begin_branch_write(tokens, match);
+
+    if (plan.page_table.size() > state.max_pages) {
+        cache.abort_branch_write(plan.pin_handle, {}, plan, opts.branch_id, std::nullopt);
+        throw std::runtime_error("Qwen35Runner::prefill_warm: page_table exceeds ActivePrefixState max_pages");
+    }
+    auto* pt = static_cast<std::uint32_t*>(state.page_table_buf.contents());
+    for (std::size_t i = 0; i < plan.page_table.size(); ++i) {
+        pt[i] = plan.page_table[i];
+    }
+
+    if (match.checkpoint != nullptr) {
+        pool.restore_checkpoint(state, *match.checkpoint);
+    } else {
+        state.reset();
+    }
+
+    std::vector<PrefixCheckpointData> captured;
+    const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+    const std::uint32_t periodic = cache.config().periodic_checkpoint_interval;
+    std::uint32_t pos = cache_n;
+
+    while (pos < total) {
+        if (opts.should_abort && opts.should_abort()) {
+            std::optional<PrefixCheckpointData> abort_cp;
+            if (pos - cache_n >= cache.config().abort_checkpoint_min_new_tokens) {
+                abort_cp = pool.capture_checkpoint(state, CheckpointKind::AbortBoundary, pos, opts.branch_id);
+            }
+            cache.abort_branch_write(
+                plan.pin_handle,
+                tokens.subspan(0, pos),
+                plan,
+                opts.branch_id,
+                std::move(abort_cp));
+            state.current_seq_len = pos;
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            return WarmPrefillResult{cache_n, pos - cache_n, ms, ms, true,
+                                     static_cast<std::uint32_t>(captured.size() + (abort_cp ? 1u : 0u))};
+        }
+
+        std::uint32_t next_stop = std::min(total, pos + prefill_runner_->max_chunk_tokens());
+        if (opts.system_prefix_len > pos && opts.system_prefix_len < next_stop) {
+            next_stop = opts.system_prefix_len;
+        }
+        if (periodic > 0) {
+            const std::uint32_t next_periodic = ((pos / periodic) + 1u) * periodic;
+            if (next_periodic > pos && next_periodic < next_stop) {
+                next_stop = next_periodic;
+            }
+        }
+
+        const std::uint32_t chunk_n = next_stop - pos;
+        prefill(tokens.subspan(pos, chunk_n), state, pos);
+        pos = next_stop;
+
+        if (opts.system_prefix_len > 0 && pos == opts.system_prefix_len && pos > cache_n) {
+            captured.push_back(pool.capture_checkpoint(
+                state, CheckpointKind::SystemBoundary, pos, opts.branch_id));
+        } else if (periodic > 0 && (pos % periodic) == 0 && pos < total) {
+            captured.push_back(pool.capture_checkpoint(
+                state, CheckpointKind::Periodic, pos, opts.branch_id));
+        }
+    }
+
+    if (opts.capture_turn_tip && total > cache_n) {
+        captured.push_back(pool.capture_checkpoint(
+            state, CheckpointKind::TurnTip, total, opts.branch_id));
+    }
+
+    const std::uint32_t n_cp = static_cast<std::uint32_t>(captured.size());
+    cache.commit_branch_write(plan.pin_handle, tokens, plan, opts.branch_id, std::move(captured));
+    state.current_seq_len = total;
+
+    const auto t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return WarmPrefillResult{cache_n, total - cache_n, ms, ms, false, n_cp};
+}
+
+std::vector<float> Qwen35Runner::eval_logits_f32_warm(std::span<const std::int32_t> tokens,
+                                                      Qwen35PrefixPool& pool,
+                                                      ActivePrefixState& state,
+                                                      const WarmPrefillOptions& opts,
+                                                      WarmPrefillResult* out_result) {
+    if (tokens.empty()) {
+        throw std::invalid_argument("Qwen35Runner::eval_logits_f32_warm: empty tokens");
+    }
+    const WarmPrefillResult res = prefill_warm(tokens, pool, state, opts);
+    if (out_result != nullptr) {
+        *out_result = res;
+    }
+
+    std::uint32_t last_row = 0;
+    if (res.prompt_n == 0) {
+        // 100% cache hit: evaluate the last token via decode-sized single-row prefill
+        // from the state if needed; otherwise run_lm_head on row 0 after a 1-token eval.
+        const auto m_prev = pool.cache().lookup(tokens.subspan(0, tokens.size() - 1));
+        if (m_prev.checkpoint != nullptr) {
+            pool.restore_checkpoint(state, *m_prev.checkpoint);
+        } else {
+            state.reset();
+        }
+        const std::uint32_t rem_start = m_prev.cache_n;
+        const std::uint32_t rem_n = static_cast<std::uint32_t>(tokens.size()) - rem_start;
+        prefill(tokens.subspan(rem_start, rem_n), state, rem_start);
+        const std::uint32_t chunk_rem = rem_n % prefill_runner_->max_chunk_tokens();
+        last_row = (chunk_rem == 0 ? prefill_runner_->max_chunk_tokens() : chunk_rem) - 1u;
+    } else {
+        // Note: prefill_warm splits at checkpoint boundaries; the last chunk length
+        // is `total - last_chunk_start`, but `prefill()` was called on `chunk_n`.
+        // Re-compute last_row from the final chunk? Even simpler:
+        // `prefill_warm` leaves the last chunk's rows in `hidden_buffer()`, and
+        // `tokens.size()` was split at `system_prefix_len` / `periodic` / `max_chunk_tokens`.
+        // Let's compute the exact last chunk size!
+        const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+        const std::uint32_t periodic = pool.cache().config().periodic_checkpoint_interval;
+        std::uint32_t pos = res.cache_n;
+        std::uint32_t last_chunk_n = 1;
+        while (pos < total) {
+            std::uint32_t next_stop = std::min(total, pos + prefill_runner_->max_chunk_tokens());
+            if (opts.system_prefix_len > pos && opts.system_prefix_len < next_stop) {
+                next_stop = opts.system_prefix_len;
+            }
+            if (periodic > 0) {
+                const std::uint32_t next_periodic = ((pos / periodic) + 1u) * periodic;
+                if (next_periodic > pos && next_periodic < next_stop) {
+                    next_stop = next_periodic;
+                }
+            }
+            last_chunk_n = next_stop - pos;
+            pos = next_stop;
+        }
+        last_row = last_chunk_n - 1u;
+    }
 
     void* cmd = kernels_.new_command_buffer();
     run_lm_head(cmd, last_row);

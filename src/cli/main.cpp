@@ -323,6 +323,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     std::uint32_t chunk_size = m1infer::core::kDefaultPrefillChunkTokens;
     std::uint32_t prompt_tokens_synth = 0;
     bool kv_f16 = false;
+    bool warm_prefix = false;
+    std::uint32_t system_tokens = 6000;
     m1infer::core::SamplingParams sampling;
     std::uint64_t seed = 0;
 
@@ -360,6 +362,10 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             dump_logits_path = need_val("--dump-logits");
         } else if (a == "--kv-f16") {
             kv_f16 = true;
+        } else if (a == "--warm-prefix") {
+            warm_prefix = true;
+        } else if (a == "--system-tokens") {
+            system_tokens = static_cast<std::uint32_t>(std::stoul(need_val("--system-tokens")));
         } else if (a == "--chunk-size") {
             chunk_size = static_cast<std::uint32_t>(std::stoul(need_val("--chunk-size")));
         } else {
@@ -411,7 +417,6 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
         const std::uint32_t max_seq = static_cast<std::uint32_t>(prompt_ids.size()) + max_tokens + 256u;
         const auto kv_type = kv_f16 ? m1infer::metal::KvQuantType::F16
                                     : m1infer::metal::KvQuantType::Q8_0;
-        auto state = runner.create_prefix_state(max_seq, kv_type);
 
         if (runner.config().eos_token_id >= 0) {
             sampling.stop_tokens.push_back(runner.config().eos_token_id);
@@ -419,6 +424,162 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
         if (const std::int32_t im_end = tokenizer.token_to_id("<|im_end|>"); im_end >= 0) {
             sampling.stop_tokens.push_back(im_end);
         }
+
+        if (warm_prefix) {
+            const std::uint32_t sys_len = std::max<std::uint32_t>(512, system_tokens);
+            const std::uint32_t pool_pages = ((sys_len + 2048u) / 256u) * 3u;
+            m1infer::core::Qwen35PrefixPool prefix_pool(
+                runner.config(), ledger, pool_pages, /*max_ram_bytes=*/0, kv_type);
+            auto warm_st = prefix_pool.create_active_state(sys_len + 2048u);
+
+            std::vector<std::int32_t> sys_ids(sys_len);
+            for (std::uint32_t i = 0; i < sys_len; ++i) {
+                sys_ids[i] = static_cast<std::int32_t>(100 + (i % 1000));
+            }
+            auto turn1 = sys_ids;
+            for (std::uint32_t i = 0; i < 64; ++i) {
+                turn1.push_back(static_cast<std::int32_t>(2000 + i));
+            }
+            auto turn2_linear = turn1;
+            for (std::uint32_t i = 0; i < 64; ++i) {
+                turn2_linear.push_back(static_cast<std::int32_t>(3000 + i));
+            }
+            auto turn3_branch = sys_ids;
+            for (std::uint32_t i = 0; i < 64; ++i) {
+                turn3_branch.push_back(static_cast<std::int32_t>(4000 + i));
+            }
+
+            auto run_warm_turn = [&](const char* label,
+                                     std::span<const std::int32_t> t_ids,
+                                     std::uint64_t branch_id,
+                                     std::uint32_t s_len,
+                                     std::vector<float>* out_logits,
+                                     std::vector<std::int32_t>* out_gen) {
+                m1infer::core::WarmPrefillOptions wopts;
+                wopts.branch_id = branch_id;
+                wopts.system_prefix_len = s_len;
+                m1infer::core::WarmPrefillResult wres;
+                const auto dt0 = std::chrono::steady_clock::now();
+                auto logits = runner.eval_logits_f32_warm(t_ids, prefix_pool, warm_st, wopts, &wres);
+                const auto dt_first = std::chrono::steady_clock::now();
+                const double ttft_ms = std::chrono::duration<double, std::milli>(dt_first - dt0).count();
+
+                std::vector<std::int32_t> gen;
+                std::vector<std::int32_t> rec(t_ids.begin(), t_ids.end());
+                std::mt19937_64 rng(seed);
+                if (max_tokens > 0) {
+                    std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
+                    for (std::size_t i = 0; i < logits.size(); ++i) {
+                        cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
+                    }
+                    const std::size_t k = std::min<std::size_t>(256, cands.size());
+                    std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(),
+                                      [](const auto& a, const auto& b) {
+                                          return a.logit != b.logit ? (a.logit > b.logit) : (a.token_id < b.token_id);
+                                      });
+                    auto res = m1infer::core::Sampler::sample(
+                        std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
+                        sampling, rec, rng);
+                    gen.push_back(res.token_id);
+                    rec.push_back(res.token_id);
+                }
+                std::uint32_t dpos = static_cast<std::uint32_t>(t_ids.size());
+                // Ensure decode tokens crossing into a new 256-token page do not
+                // alias physical page 0 in the shared pool.
+                {
+                    auto* pt = static_cast<std::uint32_t*>(warm_st.page_table_buf.contents());
+                    const std::uint32_t used_pages =
+                        (static_cast<std::uint32_t>(t_ids.size()) + 255u) / 256u;
+                    for (std::uint32_t p = used_pages; p < warm_st.max_pages; ++p) {
+                        pt[p] = pool_pages - 1u;
+                    }
+                }
+                while (gen.size() < max_tokens) {
+                    if (!sampling.stop_tokens.empty() &&
+                        std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), gen.back()) !=
+                            sampling.stop_tokens.end()) {
+                        break;
+                    }
+                    const auto cands = runner.decode_step(gen.back(), dpos++, warm_st);
+                    auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng);
+                    gen.push_back(res.token_id);
+                    rec.push_back(res.token_id);
+                    if (res.is_stop) break;
+                }
+                const auto dt1 = std::chrono::steady_clock::now();
+                const double dec_ms = std::chrono::duration<double, std::milli>(dt1 - dt_first).count();
+                const double dec_tps = dec_ms > 0.0 ? (static_cast<double>(gen.size()) * 1000.0 / dec_ms) : 0.0;
+
+                std::cout << std::fixed << std::setprecision(2)
+                          << "turn=" << label
+                          << " cache_n=" << wres.cache_n
+                          << " prompt_n=" << wres.prompt_n
+                          << " prompt_ms=" << wres.prompt_ms
+                          << " ttft_ms=" << ttft_ms
+                          << " predicted_n=" << gen.size()
+                          << " predicted_per_second=" << dec_tps << "\n";
+                if (out_logits) *out_logits = std::move(logits);
+                if (out_gen) *out_gen = std::move(gen);
+            };
+
+            std::vector<float> warm_branch_logits;
+            std::vector<std::int32_t> warm_branch_gen;
+            run_warm_turn("turn1_cold", turn1, 1, sys_len, nullptr, nullptr);
+            run_warm_turn("turn2_linear_warm", turn2_linear, 1, 0, nullptr, nullptr);
+            run_warm_turn("turn3_branched_warm", turn3_branch, 2, 0, &warm_branch_logits, &warm_branch_gen);
+
+            // Cold Prefill parity reference for turn3_branch
+            auto cold_st = runner.create_prefix_state(sys_len + 2048u, kv_type);
+            const auto cold_branch_logits = runner.eval_logits_f32(turn3_branch, cold_st, 0);
+            std::vector<std::int32_t> cold_branch_gen;
+            {
+                std::vector<std::int32_t> rec = turn3_branch;
+                std::mt19937_64 rng(seed);
+                if (max_tokens > 0) {
+                    auto best = static_cast<std::int32_t>(std::distance(
+                        cold_branch_logits.begin(),
+                        std::max_element(cold_branch_logits.begin(), cold_branch_logits.end())));
+                    cold_branch_gen.push_back(best);
+                    rec.push_back(best);
+                }
+                std::uint32_t dpos = static_cast<std::uint32_t>(turn3_branch.size());
+                while (cold_branch_gen.size() < max_tokens) {
+                    if (!sampling.stop_tokens.empty() &&
+                        std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), cold_branch_gen.back()) !=
+                            sampling.stop_tokens.end()) {
+                        break;
+                    }
+                    const auto cands = runner.decode_step(cold_branch_gen.back(), dpos++, cold_st);
+                    auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng);
+                    cold_branch_gen.push_back(res.token_id);
+                    rec.push_back(res.token_id);
+                    if (res.is_stop) break;
+                }
+            }
+
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (std::size_t i = 0; i < warm_branch_logits.size(); ++i) {
+                dot += static_cast<double>(warm_branch_logits[i]) * cold_branch_logits[i];
+                na += static_cast<double>(warm_branch_logits[i]) * warm_branch_logits[i];
+                nb += static_cast<double>(cold_branch_logits[i]) * cold_branch_logits[i];
+            }
+            const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+            std::size_t exact_matches = 0;
+            const std::size_t n_cmp = std::min(warm_branch_gen.size(), cold_branch_gen.size());
+            for (std::size_t i = 0; i < n_cmp; ++i) {
+                if (warm_branch_gen[i] == cold_branch_gen[i]) ++exact_matches;
+            }
+            std::cout << std::setprecision(6)
+                      << "parity branch_cosine=" << cos_sim
+                      << " token_match=" << exact_matches << "/" << n_cmp << "\n";
+
+            prefix_pool.release();
+            pool.unload();
+            std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
+            return (cos_sim >= 0.999 && exact_matches == n_cmp && ledger.reserved_bytes() == 0) ? 0 : 1;
+        }
+
+        auto state = runner.create_prefix_state(max_seq, kv_type);
 
         // Prefill (+ optional full logit dump on last prompt token)
         std::mt19937_64 rng(seed);
