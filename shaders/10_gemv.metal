@@ -460,3 +460,129 @@ kernel void gemv_iq4_xs(device const block_iq4_xs* W [[buffer(0)]],
         }
     }
 }
+
+kernel void gemv_iq4_nl(device const block_iq4_nl* W [[buffer(0)]],
+                        device const void* x [[buffer(1)]],
+                        device void* y [[buffer(2)]],
+                        constant GemvParams& p [[buffer(3)]],
+                        uint tgpig [[threadgroup_position_in_grid]],
+                        uint tiisg [[thread_index_in_simdgroup]],
+                        uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgpig * GEMV_NSG + sgitg) * GEMV_NR;
+    if (row0 >= p.N) {
+        return;
+    }
+
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool y_f16 = (p.flags & 2u) != 0;
+    const uint nb = p.K / QK8_0;
+
+    // 32 threads: 8 blocks per step (ib_step = tiisg >> 2), 4 bytes per thread (il = (tiisg & 3) * 4)
+    const uint ib_step = tiisg >> 2;
+    const uint il = (tiisg & 3u) * 4u;
+
+    float sumf[GEMV_NR] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint ib0 = 0; ib0 < nb; ib0 += 8u) {
+        const uint ib = ib0 + ib_step;
+        if (ib < nb) {
+            const uint base_x = ib * QK8_0 + il;
+            const float4 x_lo = load_act4_f32(x, base_x, x_f16);
+            const float4 x_hi = load_act4_f32(x, base_x + 16u, x_f16);
+
+            for (uint r = 0; r < GEMV_NR; ++r) {
+                if (row0 + r < p.N) {
+                    device const block_iq4_nl* b = W + size_t(row0 + r) * nb + ib;
+                    const float d = float(b->d);
+                    const uint8_t q0 = b->qs[il + 0u];
+                    const uint8_t q1 = b->qs[il + 1u];
+                    const uint8_t q2 = b->qs[il + 2u];
+                    const uint8_t q3 = b->qs[il + 3u];
+                    const float4 w_lo = float4(
+                        float(kvalues_iq4nl[q0 & 0x0Fu]),
+                        float(kvalues_iq4nl[q1 & 0x0Fu]),
+                        float(kvalues_iq4nl[q2 & 0x0Fu]),
+                        float(kvalues_iq4nl[q3 & 0x0Fu]));
+                    const float4 w_hi = float4(
+                        float(kvalues_iq4nl[q0 >> 4]),
+                        float(kvalues_iq4nl[q1 >> 4]),
+                        float(kvalues_iq4nl[q2 >> 4]),
+                        float(kvalues_iq4nl[q3 >> 4]));
+                    sumf[r] += d * (dot(w_lo, x_lo) + dot(w_hi, x_hi));
+                }
+            }
+        }
+    }
+
+    for (uint r = 0; r < GEMV_NR; ++r) {
+        sumf[r] = simd_sum(sumf[r]);
+        if (tiisg == 0 && (row0 + r) < p.N) {
+            store_act_f32(y, row0 + r, sumf[r], y_f16);
+        }
+    }
+}
+
+kernel void gemv_iq3_s(device const block_iq3_s* W [[buffer(0)]],
+                       device const void* x [[buffer(1)]],
+                       device void* y [[buffer(2)]],
+                       constant GemvParams& p [[buffer(3)]],
+                       uint tgpig [[threadgroup_position_in_grid]],
+                       uint tiisg [[thread_index_in_simdgroup]],
+                       uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgpig * GEMV_NSG + sgitg) * GEMV_NR;
+    if (row0 >= p.N) {
+        return;
+    }
+
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool y_f16 = (p.flags & 2u) != 0;
+    const uint nb = p.K / QK_K;
+
+    // 32 threads: ib_sub in [0, 7] (sub-block of 32), l in [0, 3] (8 elements per thread)
+    const uint ib_sub = tiisg >> 2;
+    const uint l = tiisg & 3u;
+
+    float sumf[GEMV_NR] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint ib = 0; ib < nb; ++ib) {
+        const uint base_x = ib * QK_K + ib_sub * 32u + l * 8u;
+        const float4 x_lo = load_act4_f32(x, base_x, x_f16);
+        const float4 x_hi = load_act4_f32(x, base_x + 4u, x_f16);
+
+        for (uint r = 0; r < GEMV_NR; ++r) {
+            if (row0 + r < p.N) {
+                device const block_iq3_s* b = W + size_t(row0 + r) * nb + ib;
+                const uint8_t s_byte = b->scales[ib_sub >> 1];
+                const uint s4 = (ib_sub & 1u) ? (s_byte >> 4) : (s_byte & 0x0Fu);
+                const float db = float(b->d) * float(1u + 2u * s4);
+
+                const uint qh_byte = b->qh[ib_sub];
+                const uint qs_off = ib_sub * 8u + 2u * l;
+                const uint idx1 = uint(b->qs[qs_off + 0u]) | ((qh_byte << (8u - 2u * l)) & 256u);
+                const uint idx2 = uint(b->qs[qs_off + 1u]) | ((qh_byte << (7u - 2u * l)) & 256u);
+                const uint32_t g1 = iq3s_grid[idx1];
+                const uint32_t g2 = iq3s_grid[idx2];
+                const uint sign_byte = b->signs[ib_sub * 4u + l];
+
+                const float4 w1 = float4(
+                    float((g1 >>  0) & 0xFFu) * ((sign_byte & 0x01u) ? -1.0f : 1.0f),
+                    float((g1 >>  8) & 0xFFu) * ((sign_byte & 0x02u) ? -1.0f : 1.0f),
+                    float((g1 >> 16) & 0xFFu) * ((sign_byte & 0x04u) ? -1.0f : 1.0f),
+                    float((g1 >> 24) & 0xFFu) * ((sign_byte & 0x08u) ? -1.0f : 1.0f));
+                const float4 w2 = float4(
+                    float((g2 >>  0) & 0xFFu) * ((sign_byte & 0x10u) ? -1.0f : 1.0f),
+                    float((g2 >>  8) & 0xFFu) * ((sign_byte & 0x20u) ? -1.0f : 1.0f),
+                    float((g2 >> 16) & 0xFFu) * ((sign_byte & 0x40u) ? -1.0f : 1.0f),
+                    float((g2 >> 24) & 0xFFu) * ((sign_byte & 0x80u) ? -1.0f : 1.0f));
+                sumf[r] += db * (dot(w1, x_lo) + dot(w2, x_hi));
+            }
+        }
+    }
+
+    for (uint r = 0; r < GEMV_NR; ++r) {
+        sumf[r] = simd_sum(sumf[r]);
+        if (tiisg == 0 && (row0 + r) < p.N) {
+            store_act_f32(y, row0 + r, sumf[r], y_f16);
+        }
+    }
+}

@@ -16,6 +16,8 @@ enum class QuantType : std::uint8_t {
     Q5_K = 4,
     Q6_K = 5,
     IQ4_XS = 6,
+    IQ4_NL = 7,
+    IQ3_S = 8,
 };
 
 struct TopKCandidate {
