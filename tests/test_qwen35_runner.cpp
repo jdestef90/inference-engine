@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/prefix_store.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/core/sampler.hpp>
@@ -358,6 +359,133 @@ TEST_CASE("Slice 4: Qwen35Runner linear and branched Warm Prefix Turns match Col
         CHECK(prefix_pool.cache().stats().cow_copies == 1);
 
         prefix_pool.release();
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Slice 5 (Ticket 22): Qwen35PrefixPool cross-restart PrefixStore restore and active-tip eviction restore parity") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_ps.gguf"};
+    write_synthetic_qwen35_gguf(tmp.path);
+
+    const auto store_dir = std::filesystem::temp_directory_path() / "m1infer_synth_ps_dir";
+    std::error_code ec;
+    std::filesystem::remove_all(store_dir, ec);
+    struct DirCleanup {
+        std::filesystem::path p;
+        ~DirCleanup() {
+            std::error_code e;
+            std::filesystem::remove_all(p, e);
+        }
+    } cleanup{store_dir};
+
+    auto gguf = GgufFile::open(tmp.path);
+    const std::uint64_t fp = m1infer::core::PrefixStore::compute_model_fingerprint(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger);
+        Qwen35RunnerOptions opts;
+        opts.max_chunk_tokens = 64;
+        Qwen35Runner runner(gguf, model_pool, opts);
+
+        std::vector<std::int32_t> prefix(560);
+        for (std::size_t i = 0; i < prefix.size(); ++i) {
+            prefix[i] = static_cast<std::int32_t>((i * 11 + 5) % 256);
+        }
+        auto full_prompt = prefix;
+        for (int i = 0; i < 32; ++i) {
+            full_prompt.push_back((i * 17 + 19) % 256);
+        }
+
+        // Cold Prefill parity reference.
+        auto cold_st = runner.create_prefix_state(1024, KvQuantType::F16);
+        const auto cold_logits = runner.eval_logits_f32(full_prompt, cold_st);
+        auto argmax = [](const std::vector<float>& v) -> std::int32_t {
+            return static_cast<std::int32_t>(
+                std::distance(v.begin(), std::max_element(v.begin(), v.end())));
+        };
+
+        // 1. Cross-restart flush & restore.
+        {
+            m1infer::core::PrefixStore store(
+                m1infer::core::PrefixStoreConfig{.store_dir = store_dir});
+            m1infer::core::Qwen35PrefixPool pool1(
+                runner.config(), ledger, /*max_pool_pages=*/8, /*max_ram_bytes=*/0, KvQuantType::F16);
+            pool1.attach_prefix_store(&store, fp);
+            auto st1 = pool1.create_active_state(1024);
+
+            m1infer::core::WarmPrefillOptions w1;
+            w1.branch_id = 1;
+            (void)runner.eval_logits_f32_warm(prefix, pool1, st1, w1);
+            CHECK(pool1.flush_to_prefix_store() >= 1);
+            pool1.release();
+        }
+
+        {
+            m1infer::core::PrefixStore store2(
+                m1infer::core::PrefixStoreConfig{.store_dir = store_dir});
+            m1infer::core::Qwen35PrefixPool pool2(
+                runner.config(), ledger, /*max_pool_pages=*/8, /*max_ram_bytes=*/0, KvQuantType::F16);
+            pool2.attach_prefix_store(&store2, fp);
+            auto st2 = pool2.create_active_state(1024);
+
+            m1infer::core::WarmPrefillOptions w2;
+            w2.branch_id = 2;
+            m1infer::core::WarmPrefillResult r2;
+            const auto warm_logits = runner.eval_logits_f32_warm(full_prompt, pool2, st2, w2, &r2);
+            CHECK(r2.restored_from_prefix_store);
+            CHECK(r2.cache_n == 560);
+            CHECK(r2.prompt_n == 32);
+            CHECK(cosine_similarity(cold_logits, warm_logits) >= 0.9999);
+            CHECK(argmax(cold_logits) == argmax(warm_logits));
+            pool2.release();
+        }
+
+        // 2. Evicted active branch tip flush & restore under tight max_pool_pages = 4.
+        {
+            std::filesystem::remove_all(store_dir, ec);
+            m1infer::core::PrefixStore store3(
+                m1infer::core::PrefixStoreConfig{.store_dir = store_dir});
+            m1infer::core::Qwen35PrefixPool pool3(
+                runner.config(), ledger, /*max_pool_pages=*/4, /*max_ram_bytes=*/0, KvQuantType::F16);
+            pool3.attach_prefix_store(&store3, fp);
+            auto st3 = pool3.create_active_state(1024);
+
+            std::vector<std::int32_t> branch_a(512);
+            std::vector<std::int32_t> branch_b(512);
+            std::vector<std::int32_t> branch_c(512);
+            for (std::size_t i = 0; i < 512; ++i) {
+                branch_a[i] = static_cast<std::int32_t>((i * 3 + 1) % 256);
+                branch_b[i] = static_cast<std::int32_t>((i * 5 + 77) % 256);
+                branch_c[i] = static_cast<std::int32_t>((i * 7 + 150) % 256);
+            }
+            auto branch_a_ext = branch_a;
+            for (int i = 0; i < 24; ++i) {
+                branch_a_ext.push_back((i * 13 + 9) % 256);
+            }
+
+            auto cold_a_st = runner.create_prefix_state(1024, KvQuantType::F16);
+            const auto cold_a_logits = runner.eval_logits_f32(branch_a_ext, cold_a_st);
+
+            (void)runner.eval_logits_f32_warm(branch_a, pool3, st3, {.branch_id = 10});
+            (void)runner.eval_logits_f32_warm(branch_b, pool3, st3, {.branch_id = 11});
+            (void)runner.eval_logits_f32_warm(branch_c, pool3, st3, {.branch_id = 12});
+
+            // Branch A's active tip must have been evicted from RAM and spilled to PrefixStore.
+            CHECK(pool3.cache().lookup(branch_a).cache_n == 0);
+            CHECK(pool3.cache().stats().tip_spills >= 1);
+
+            m1infer::core::WarmPrefillResult ra;
+            const auto warm_a_logits = runner.eval_logits_f32_warm(
+                branch_a_ext, pool3, st3, {.branch_id = 10}, &ra);
+            CHECK(ra.restored_from_prefix_store);
+            CHECK(ra.cache_n == 512);
+            CHECK(ra.prompt_n == 24);
+            CHECK(cosine_similarity(cold_a_logits, warm_a_logits) >= 0.9999);
+            CHECK(argmax(cold_a_logits) == argmax(warm_a_logits));
+            pool3.release();
+        }
+
         model_pool.unload();
     }
     CHECK(ledger.reserved_bytes() == 0);

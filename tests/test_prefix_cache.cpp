@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include <m1infer/core/prefix_cache.hpp>
+#include <m1infer/weights/xxhash64.hpp>
 
 #include <cstdint>
 #include <vector>
@@ -317,4 +318,72 @@ TEST_CASE("Slice 3: Branch-aware refcounted LRU and 3-session interleaved simula
     // Shared 4K system trunk should still be in RAM (branch-aware LRU evicts
     // unshared leaves / older side branches before shared trunks).
     CHECK(cache.lookup(sys_prefix).lcp_tokens == 4096);
+}
+
+TEST_CASE("Slice 1 (Ticket 22): Streaming XxHash64 parity and PrefixCache max_physical_pages + snapshot_flushable_prefixes") {
+    // 1. Streaming XxHash64 matches one-shot xxhash64 across sizes and split points.
+    std::vector<std::uint8_t> data(1000);
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<std::uint8_t>((i * 37 + 13) & 0xFFu);
+    }
+    for (std::size_t len : {std::size_t{0}, std::size_t{1}, std::size_t{4}, std::size_t{31},
+                            std::size_t{32}, std::size_t{33}, std::size_t{1000}}) {
+        const std::uint64_t expected = m1infer::weights::xxhash64(data.data(), len, 0x123456789ABCDEF0ULL);
+        for (std::size_t step : {std::size_t{1}, std::size_t{7}, std::size_t{32}, std::size_t{64}}) {
+            m1infer::weights::XxHash64 h(0x123456789ABCDEF0ULL);
+            for (std::size_t off = 0; off < len; off += step) {
+                h.update(data.data() + off, std::min(step, len - off));
+            }
+            CHECK(h.digest() == expected);
+        }
+    }
+
+    // 2. max_physical_pages enforces pool capacity via LRU leaf eviction.
+    std::vector<PrefixSpillRecord> spills;
+    PrefixCacheConfig cfg;
+    cfg.page_tokens = 256;
+    cfg.max_physical_pages = 4;
+    cfg.max_ram_bytes = 64ULL << 20;
+    cfg.layers.push_back({0, LayerStateKind::PagedGlobalKV, 4096, 0, 0});
+    cfg.layers.push_back({1, LayerStateKind::OpaqueCheckpointState, 0, 0, 1024});
+    cfg.spill_callback = [&](const PrefixSpillRecord& rec) {
+        spills.push_back(rec);
+    };
+    PrefixCache cache(std::move(cfg));
+
+    auto b1 = make_tokens(512, 1000); // 2 pages
+    auto b2 = make_tokens(512, 5000); // 2 pages
+    auto b3 = make_tokens(512, 9000); // 2 pages -> forces eviction of b1
+
+    auto commit = [&](std::span<const std::int32_t> t, std::uint64_t bid) {
+        auto m = cache.lookup(t);
+        auto p = cache.begin_branch_write(t, m);
+        PrefixCheckpointData cp;
+        cp.kind = CheckpointKind::TurnTip;
+        cp.token_pos = static_cast<std::uint32_t>(t.size());
+        cp.branch_id = bid;
+        cp.accounted_bytes = 1024;
+        cp.layer_blobs = {{static_cast<std::uint8_t>(bid)}};
+        cache.commit_branch_write(p.pin_handle, t, p, bid, {std::move(cp)});
+    };
+
+    commit(b1, 1);
+    commit(b2, 2);
+    CHECK(cache.stats().active_physical_pages == 4);
+    commit(b3, 3);
+    CHECK(cache.stats().active_physical_pages <= 4);
+    CHECK(cache.stats().page_evictions >= 2);
+    CHECK(cache.stats().tip_spills >= 1);
+    REQUIRE(!spills.empty());
+    CHECK(spills.front().is_branch_tip);
+    CHECK(spills.front().physical_page_ids.size() == 2);
+
+    // 3. snapshot_flushable_prefixes returns resident >= 512-token entries.
+    const auto snaps = cache.snapshot_flushable_prefixes(512);
+    CHECK(snaps.size() == 2);
+    for (const auto& s : snaps) {
+        CHECK(s.tokens.size() == 512);
+        CHECK(s.physical_page_ids.size() == 2);
+        CHECK(s.has_checkpoint);
+    }
 }

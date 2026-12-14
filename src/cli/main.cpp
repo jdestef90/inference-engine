@@ -6,6 +6,7 @@
 // until tickets #23 (serve), #28 (pack), and #32 (bench).
 
 #include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/prefix_store.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35_tokenizer.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
@@ -39,6 +40,8 @@ struct GlobalOptions {
     double max_memory_gib = m1infer::core::MemoryLedger::kDefaultCeilingGiB;
     std::string shader_dir;
     bool no_shader_cache = false;
+    std::string prefix_store_dir;
+    double prefix_store_gib = 16.0;
 };
 
 void print_usage(std::ostream& out) {
@@ -57,6 +60,9 @@ Global options:
   --shader-dir <path>      Load .metal sources from a directory instead of
                            the embedded sources
   --no-shader-cache        Bypass the MTLBinaryArchive shader cache
+  --prefix-store-dir <dir> Persistent NVMe Prefix Store directory
+                           (default ~/Library/Caches/m1infer/prefix-store/)
+  --prefix-store-gib <GiB> Prefix Store disk quota in GiB (default 16.0)
   -h, --help               Show this help
   --version                Show version information
 )";
@@ -107,6 +113,31 @@ std::string parse_globals(const std::vector<std::string>& args, GlobalOptions& o
         }
         if (arg == "--no-shader-cache") {
             opts.no_shader_cache = true;
+            continue;
+        }
+        if (arg == "--prefix-store-dir") {
+            if (i + 1 >= args.size()) {
+                error = "--prefix-store-dir requires a path";
+                return {};
+            }
+            opts.prefix_store_dir = args[++i];
+            continue;
+        }
+        if (arg == "--prefix-store-gib") {
+            if (i + 1 >= args.size()) {
+                error = "--prefix-store-gib requires a value";
+                return {};
+            }
+            try {
+                opts.prefix_store_gib = std::stod(args[++i]);
+                if (opts.prefix_store_gib <= 0.0) {
+                    error = "--prefix-store-gib must be > 0";
+                    return {};
+                }
+            } catch (const std::exception&) {
+                error = "--prefix-store-gib expects a number, got '" + args[i] + "'";
+                return {};
+            }
             continue;
         }
         if (!arg.empty() && arg[0] == '-') {
@@ -324,6 +355,13 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     std::uint32_t prompt_tokens_synth = 0;
     bool kv_f16 = false;
     bool warm_prefix = false;
+    bool prefix_store_flush = false;
+    bool prefix_store_restore = false;
+    bool verify_parity = false;
+    bool prefix_store_evict_test = false;
+    bool prefix_store_64k_bench = false;
+    std::string ps_dir = globals.prefix_store_dir;
+    double ps_gib = globals.prefix_store_gib;
     std::uint32_t system_tokens = 6000;
     m1infer::core::SamplingParams sampling;
     std::uint64_t seed = 0;
@@ -364,6 +402,20 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             kv_f16 = true;
         } else if (a == "--warm-prefix") {
             warm_prefix = true;
+        } else if (a == "--prefix-store-dir") {
+            ps_dir = need_val("--prefix-store-dir");
+        } else if (a == "--prefix-store-gib") {
+            ps_gib = std::stod(need_val("--prefix-store-gib"));
+        } else if (a == "--prefix-store-flush") {
+            prefix_store_flush = true;
+        } else if (a == "--prefix-store-restore") {
+            prefix_store_restore = true;
+        } else if (a == "--verify-parity") {
+            verify_parity = true;
+        } else if (a == "--prefix-store-evict-test") {
+            prefix_store_evict_test = true;
+        } else if (a == "--prefix-store-64k-bench") {
+            prefix_store_64k_bench = true;
         } else if (a == "--system-tokens") {
             system_tokens = static_cast<std::uint32_t>(std::stoul(need_val("--system-tokens")));
         } else if (a == "--chunk-size") {
@@ -423,6 +475,370 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
         }
         if (const std::int32_t im_end = tokenizer.token_to_id("<|im_end|>"); im_end >= 0) {
             sampling.stop_tokens.push_back(im_end);
+        }
+
+        if (prefix_store_flush || prefix_store_restore || prefix_store_evict_test || prefix_store_64k_bench) {
+            m1infer::core::PrefixStoreConfig ps_cfg;
+            if (!ps_dir.empty()) {
+                ps_cfg.store_dir = ps_dir;
+            }
+            ps_cfg.max_bytes = static_cast<std::uint64_t>(ps_gib * 1024.0 * 1024.0 * 1024.0);
+            m1infer::core::PrefixStore pstore(ps_cfg);
+            const std::uint64_t model_fp =
+                m1infer::core::PrefixStore::compute_model_fingerprint(model_path);
+
+            auto sample_from_logits = [&](const std::vector<float>& logits,
+                                          std::span<const std::int32_t> ctx,
+                                          m1infer::core::ActivePrefixState& st) {
+                std::vector<std::int32_t> gen;
+                std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
+                std::mt19937_64 rng(seed);
+                if (max_tokens > 0) {
+                    std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
+                    for (std::size_t i = 0; i < logits.size(); ++i) {
+                        cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
+                    }
+                    const std::size_t k = std::min<std::size_t>(256, cands.size());
+                    std::partial_sort(
+                        cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(),
+                        [](const auto& a, const auto& b) {
+                            return a.logit != b.logit ? (a.logit > b.logit) : (a.token_id < b.token_id);
+                        });
+                    auto res = m1infer::core::Sampler::sample(
+                        std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
+                        sampling, rec, rng);
+                    gen.push_back(res.token_id);
+                    rec.push_back(res.token_id);
+                }
+                std::uint32_t dpos = static_cast<std::uint32_t>(ctx.size());
+                while (gen.size() < max_tokens) {
+                    if (!sampling.stop_tokens.empty() &&
+                        std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), gen.back()) !=
+                            sampling.stop_tokens.end()) {
+                        break;
+                    }
+                    const auto cands = runner.decode_step(gen.back(), dpos++, st);
+                    auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng);
+                    gen.push_back(res.token_id);
+                    rec.push_back(res.token_id);
+                    if (res.is_stop) break;
+                }
+                return gen;
+            };
+
+            auto check_parity = [&](const std::vector<float>& warm_logits,
+                                    const std::vector<std::int32_t>& warm_gen,
+                                    std::span<const std::int32_t> full_tokens,
+                                    std::uint32_t seq_cap) -> bool {
+                auto cold_st = runner.create_prefix_state(seq_cap, kv_type);
+                const auto cold_logits = runner.eval_logits_f32(full_tokens, cold_st, 0);
+                const auto cold_gen = sample_from_logits(cold_logits, full_tokens, cold_st);
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (std::size_t i = 0; i < warm_logits.size(); ++i) {
+                    dot += static_cast<double>(warm_logits[i]) * cold_logits[i];
+                    na += static_cast<double>(warm_logits[i]) * warm_logits[i];
+                    nb += static_cast<double>(cold_logits[i]) * cold_logits[i];
+                }
+                const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+                std::size_t exact = 0;
+                const std::size_t n_cmp = std::min(warm_gen.size(), cold_gen.size());
+                for (std::size_t i = 0; i < n_cmp; ++i) {
+                    if (warm_gen[i] == cold_gen[i]) ++exact;
+                }
+                std::cout << std::setprecision(6)
+                          << "parity cosine=" << cos_sim
+                          << " token_match=" << exact << "/" << n_cmp << "\n";
+                return cos_sim >= 0.999 && exact == n_cmp;
+            };
+
+            if (prefix_store_64k_bench) {
+                const std::uint32_t branch_len = std::max<std::uint32_t>(512, system_tokens);
+                const std::uint32_t branch_pages = (branch_len + 255u) / 256u;
+                const std::uint32_t pool_pages = branch_pages + 16u;
+
+                const auto attn_cfg = runner.config().attn_config(kv_type);
+                const std::uint64_t page_bytes_per_layer =
+                    m1infer::metal::PagedAttention::kv_page_bytes(attn_cfg);
+                std::uint32_t n_attn = 0;
+                for (std::uint32_t l = 0; l < runner.config().n_layers; ++l) {
+                    if (runner.config().is_full_attention(l)) ++n_attn;
+                }
+                const std::uint64_t bytes_per_kv_page =
+                    static_cast<std::uint64_t>(n_attn) * 2ULL * page_bytes_per_layer;
+                const auto ssm_cfg = runner.config().ssm_config();
+                const std::uint64_t ssm_cp_bytes =
+                    static_cast<std::uint64_t>(runner.config().n_layers - n_attn) *
+                    (static_cast<std::uint64_t>(ssm_cfg.conv_history_len()) * ssm_cfg.qkv_dim() * sizeof(float) +
+                     static_cast<std::uint64_t>(ssm_cfg.n_v_heads) * ssm_cfg.d_head * ssm_cfg.d_head * sizeof(float));
+                // Allow branch_a (branch_pages + 1 TurnTip) to fit, while a 512-token branch_b
+                // forces eviction of branch_a's active tip to PrefixStore.
+                const std::uint64_t max_ram_bytes =
+                    static_cast<std::uint64_t>(branch_pages) * bytes_per_kv_page +
+                    ssm_cp_bytes + 1024ULL;
+
+                m1infer::core::Qwen35PrefixPool prefix_pool(
+                    runner.config(), ledger, pool_pages, max_ram_bytes, kv_type);
+                prefix_pool.attach_prefix_store(&pstore, model_fp);
+
+                std::vector<std::int32_t> branch_a(branch_len);
+                for (std::uint32_t i = 0; i < branch_len; ++i) {
+                    branch_a[i] = static_cast<std::int32_t>(100 + (i % 1000));
+                }
+                std::vector<std::int32_t> branch_b(512);
+                for (std::uint32_t i = 0; i < 512; ++i) {
+                    branch_b[i] = static_cast<std::int32_t>(5100 + (i % 1000));
+                }
+
+                // Populate branch_a KV pages and SSM checkpoint deterministically.
+                auto& cache = prefix_pool.cache();
+                auto m_a = cache.lookup(branch_a);
+                auto p_a = cache.begin_branch_write(branch_a, m_a);
+                auto kv_view = prefix_pool.kv_pool_view();
+                for (std::uint32_t pi = 0; pi < branch_pages; ++pi) {
+                    const std::uint32_t pid = p_a.page_table[pi];
+                    for (std::uint32_t l = 0; l < n_attn; ++l) {
+                        auto* kp = static_cast<std::uint8_t*>(kv_view.k_pools[l]) +
+                                   static_cast<std::size_t>(pid) * page_bytes_per_layer;
+                        auto* vp = static_cast<std::uint8_t*>(kv_view.v_pools[l]) +
+                                   static_cast<std::size_t>(pid) * page_bytes_per_layer;
+                        std::memset(kp, static_cast<int>((pi + l * 7 + 1) & 0xFF), page_bytes_per_layer);
+                        std::memset(vp, static_cast<int>((pi + l * 13 + 5) & 0xFF), page_bytes_per_layer);
+                    }
+                }
+                auto st_tmp = prefix_pool.create_active_state(branch_len + 256u);
+                auto cp_a = prefix_pool.capture_checkpoint(
+                    st_tmp, m1infer::core::CheckpointKind::TurnTip, branch_len, /*branch_id=*/1);
+                for (std::size_t l = 0; l < cp_a.layer_blobs.size(); ++l) {
+                    if (!cp_a.layer_blobs[l].empty()) {
+                        cp_a.layer_blobs[l][0] = static_cast<std::uint8_t>((l + 1) & 0xFF);
+                        cp_a.layer_blobs[l].back() = static_cast<std::uint8_t>((l * 3 + 7) & 0xFF);
+                    }
+                }
+                const auto expected_cp_blobs = cp_a.layer_blobs;
+                cache.commit_branch_write(p_a.pin_handle, branch_a, p_a, /*branch_id=*/1, {std::move(cp_a)});
+
+                // Commit competing branch_b -> evicts branch_a's active tip to PrefixStore.
+                auto m_b = cache.lookup(branch_b);
+                auto p_b = cache.begin_branch_write(branch_b, m_b);
+                auto cp_b = prefix_pool.capture_checkpoint(
+                    st_tmp, m1infer::core::CheckpointKind::TurnTip, 512, /*branch_id=*/2);
+                cache.commit_branch_write(p_b.pin_handle, branch_b, p_b, /*branch_id=*/2, {std::move(cp_b)});
+
+                const auto after_evict = cache.lookup(branch_a);
+                const auto cache_st = cache.stats();
+                std::cout << "bench64k cache_n_after_evict=" << after_evict.cache_n
+                          << " tip_spills=" << cache_st.tip_spills << "\n";
+
+                double restore_ms = 0.0;
+                const bool restored = prefix_pool.try_restore_from_prefix_store(
+                    branch_a, /*branch_id=*/1, &restore_ms);
+                const auto after_restore = cache.lookup(branch_a);
+
+                bool bit_exact = restored &&
+                                 (after_evict.cache_n == 0) &&
+                                 (cache_st.tip_spills >= 1) &&
+                                 (after_restore.cache_n == branch_len) &&
+                                 (after_restore.page_table.size() == branch_pages) &&
+                                 (after_restore.checkpoint != nullptr) &&
+                                 (after_restore.checkpoint->layer_blobs == expected_cp_blobs);
+                if (bit_exact) {
+                    for (std::uint32_t pi = 0; pi < branch_pages && bit_exact; ++pi) {
+                        const std::uint32_t pid = after_restore.page_table[pi];
+                        for (std::uint32_t l = 0; l < n_attn; ++l) {
+                            const auto* kp = static_cast<const std::uint8_t*>(kv_view.k_pools[l]) +
+                                             static_cast<std::size_t>(pid) * page_bytes_per_layer;
+                            const auto* vp = static_cast<const std::uint8_t*>(kv_view.v_pools[l]) +
+                                             static_cast<std::size_t>(pid) * page_bytes_per_layer;
+                            const std::uint8_t ek = static_cast<std::uint8_t>((pi + l * 7 + 1) & 0xFF);
+                            const std::uint8_t ev = static_cast<std::uint8_t>((pi + l * 13 + 5) & 0xFF);
+                            if (kp[0] != ek || kp[page_bytes_per_layer - 1] != ek ||
+                                vp[0] != ev || vp[page_bytes_per_layer - 1] != ev) {
+                                bit_exact = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                std::cout << std::fixed << std::setprecision(2)
+                          << "bench64k restored=" << (restored ? 1 : 0)
+                          << " cache_n=" << after_restore.cache_n
+                          << " prefix_restore_ms=" << restore_ms
+                          << " bit_exact=" << (bit_exact ? 1 : 0) << "\n";
+
+                prefix_pool.release();
+                pool.unload();
+                std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
+                return (bit_exact && restore_ms < 500.0 && ledger.reserved_bytes() == 0) ? 0 : 1;
+            }
+
+            if (prefix_store_evict_test) {
+                const std::uint32_t branch_len = std::max<std::uint32_t>(512, system_tokens);
+                const std::uint32_t branch_pages = (branch_len + 255u) / 256u;
+                const std::uint32_t pool_pages = branch_pages + 16u;
+
+                const auto attn_cfg = runner.config().attn_config(kv_type);
+                const std::uint64_t page_bytes_per_layer =
+                    m1infer::metal::PagedAttention::kv_page_bytes(attn_cfg);
+                std::uint32_t n_attn = 0;
+                for (std::uint32_t l = 0; l < runner.config().n_layers; ++l) {
+                    if (runner.config().is_full_attention(l)) ++n_attn;
+                }
+                const std::uint64_t bytes_per_kv_page =
+                    static_cast<std::uint64_t>(n_attn) * 2ULL * page_bytes_per_layer;
+                const auto ssm_cfg = runner.config().ssm_config();
+                const std::uint64_t ssm_cp_bytes =
+                    static_cast<std::uint64_t>(runner.config().n_layers - n_attn) *
+                    (static_cast<std::uint64_t>(ssm_cfg.conv_history_len()) * ssm_cfg.qkv_dim() * sizeof(float) +
+                     static_cast<std::uint64_t>(ssm_cfg.n_v_heads) * ssm_cfg.d_head * ssm_cfg.d_head * sizeof(float));
+                const std::uint64_t max_ram_bytes =
+                    static_cast<std::uint64_t>(branch_pages) * bytes_per_kv_page +
+                    ssm_cp_bytes + 4ULL * 1024ULL * 1024ULL;
+
+                m1infer::core::Qwen35PrefixPool prefix_pool(
+                    runner.config(), ledger, pool_pages, max_ram_bytes, kv_type);
+                prefix_pool.attach_prefix_store(&pstore, model_fp);
+                auto st = prefix_pool.create_active_state(branch_len + 2048u);
+
+                std::vector<std::int32_t> branch_a(branch_len);
+                for (std::uint32_t i = 0; i < branch_len; ++i) {
+                    branch_a[i] = static_cast<std::int32_t>(100 + (i % 1000));
+                }
+                std::vector<std::int32_t> branch_b(512);
+                for (std::uint32_t i = 0; i < 512; ++i) {
+                    branch_b[i] = static_cast<std::int32_t>(2100 + (i % 1000));
+                }
+                std::vector<std::int32_t> suffix_64(64);
+                for (std::uint32_t i = 0; i < 64; ++i) {
+                    suffix_64[i] = static_cast<std::int32_t>(4000 + i);
+                }
+                auto branch_a_ext = branch_a;
+                branch_a_ext.insert(branch_a_ext.end(), suffix_64.begin(), suffix_64.end());
+
+                // 1. Single Cold Prefill of branch_a.
+                (void)runner.prefill_warm(branch_a, prefix_pool, st, {.branch_id = 1});
+
+                // 2. Capture exact parity reference on branch_a + suffix_64 using spare tail pages
+                //    so branch_a's committed pages [0..branch_pages-1] remain untouched.
+                std::vector<float> ref_logits;
+                std::vector<std::int32_t> ref_gen;
+                {
+                    auto ref_st = prefix_pool.create_active_state(branch_len + 2048u);
+                    const auto a_match = prefix_pool.cache().lookup(branch_a);
+                    auto* ref_pt = static_cast<std::uint32_t*>(ref_st.page_table_buf.contents());
+                    for (std::uint32_t p = 0; p < a_match.page_table.size(); ++p) {
+                        ref_pt[p] = a_match.page_table[p];
+                    }
+                    for (std::uint32_t p = static_cast<std::uint32_t>(a_match.page_table.size());
+                         p < ref_st.max_pages; ++p) {
+                        ref_pt[p] = pool_pages - 1u;
+                    }
+                    if (a_match.checkpoint != nullptr) {
+                        prefix_pool.restore_checkpoint(ref_st, *a_match.checkpoint);
+                    }
+                    ref_logits = runner.eval_logits_f32(suffix_64, ref_st, branch_len);
+                    ref_gen = sample_from_logits(ref_logits, branch_a_ext, ref_st);
+                }
+
+                // 3. Run competing 512-token branch_b -> forces eviction of branch_a's active tip.
+                (void)runner.prefill_warm(branch_b, prefix_pool, st, {.branch_id = 2});
+
+                const auto after_evict = prefix_pool.cache().lookup(branch_a);
+                const auto cache_st = prefix_pool.cache().stats();
+                std::cout << "evict_check cache_n_after_evict=" << after_evict.cache_n
+                          << " tip_spills=" << cache_st.tip_spills
+                          << " page_evictions=" << cache_st.page_evictions << "\n";
+
+                // 4. Restore branch_a from PrefixStore and extend with suffix_64.
+                m1infer::core::WarmPrefillResult wres;
+                const auto warm_logits = runner.eval_logits_f32_warm(
+                    branch_a_ext, prefix_pool, st, {.branch_id = 1}, &wres);
+                {
+                    auto* pt = static_cast<std::uint32_t*>(st.page_table_buf.contents());
+                    const std::uint32_t used_pages =
+                        (static_cast<std::uint32_t>(branch_a_ext.size()) + 255u) / 256u;
+                    for (std::uint32_t p = used_pages; p < st.max_pages; ++p) {
+                        pt[p] = pool_pages - 1u;
+                    }
+                }
+                const auto warm_gen = sample_from_logits(warm_logits, branch_a_ext, st);
+                std::cout << std::fixed << std::setprecision(2)
+                          << "evict_restore restored=" << (wres.restored_from_prefix_store ? 1 : 0)
+                          << " cache_n=" << wres.cache_n
+                          << " prompt_n=" << wres.prompt_n
+                          << " prefix_restore_ms=" << wres.prefix_restore_ms
+                          << " ttft_ms=" << wres.ttft_ms << "\n";
+
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (std::size_t i = 0; i < warm_logits.size(); ++i) {
+                    dot += static_cast<double>(warm_logits[i]) * ref_logits[i];
+                    na += static_cast<double>(warm_logits[i]) * warm_logits[i];
+                    nb += static_cast<double>(ref_logits[i]) * ref_logits[i];
+                }
+                const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+                std::size_t exact = 0;
+                const std::size_t n_cmp = std::min(warm_gen.size(), ref_gen.size());
+                for (std::size_t i = 0; i < n_cmp; ++i) {
+                    if (warm_gen[i] == ref_gen[i]) ++exact;
+                }
+                std::cout << std::setprecision(6)
+                          << "parity cosine=" << cos_sim
+                          << " token_match=" << exact << "/" << n_cmp << "\n";
+
+                const bool ok = wres.restored_from_prefix_store &&
+                                (after_evict.cache_n == 0) &&
+                                (cache_st.tip_spills >= 1) &&
+                                (cos_sim >= 0.999) &&
+                                (exact == n_cmp);
+                prefix_pool.release();
+                pool.unload();
+                std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
+                return (ok && ledger.reserved_bytes() == 0) ? 0 : 1;
+            }
+
+            const std::uint32_t seq_cap = static_cast<std::uint32_t>(prompt_ids.size()) + max_tokens + 2048u;
+            const std::uint32_t pool_pages = ((seq_cap + 255u) / 256u) + 8u;
+            m1infer::core::Qwen35PrefixPool prefix_pool(
+                runner.config(), ledger, pool_pages, /*max_ram_bytes=*/0, kv_type);
+            prefix_pool.attach_prefix_store(&pstore, model_fp);
+            auto st = prefix_pool.create_active_state(seq_cap);
+
+            m1infer::core::WarmPrefillResult wres;
+            const auto warm_logits = runner.eval_logits_f32_warm(
+                prompt_ids, prefix_pool, st, {.branch_id = 1}, &wres);
+            {
+                auto* pt = static_cast<std::uint32_t*>(st.page_table_buf.contents());
+                const std::uint32_t used_pages =
+                    (static_cast<std::uint32_t>(prompt_ids.size()) + 255u) / 256u;
+                for (std::uint32_t p = used_pages; p < st.max_pages; ++p) {
+                    pt[p] = pool_pages - 1u;
+                }
+            }
+            const auto warm_gen = sample_from_logits(warm_logits, prompt_ids, st);
+
+            std::size_t flushed = 0;
+            if (prefix_store_flush) {
+                flushed = prefix_pool.flush_to_prefix_store();
+            }
+            const auto ps_stats = pstore.stats();
+            std::cout << std::fixed << std::setprecision(2)
+                      << "prefix_store restored=" << (wres.restored_from_prefix_store ? 1 : 0)
+                      << " cache_n=" << wres.cache_n
+                      << " prompt_n=" << wres.prompt_n
+                      << " prefix_restore_ms=" << wres.prefix_restore_ms
+                      << " ttft_ms=" << wres.ttft_ms
+                      << " flushed=" << flushed
+                      << " store_segments=" << ps_stats.segment_count
+                      << " store_bytes=" << ps_stats.total_disk_bytes << "\n";
+
+            bool parity_ok = true;
+            if (verify_parity) {
+                parity_ok = check_parity(warm_logits, warm_gen, prompt_ids, seq_cap);
+            }
+            prefix_pool.release();
+            pool.unload();
+            std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
+            return (parity_ok && ledger.reserved_bytes() == 0) ? 0 : 1;
         }
 
         if (warm_prefix) {

@@ -103,4 +103,88 @@ std::uint64_t xxhash64(const void* data, std::size_t len, std::uint64_t seed) {
     return avalanche(h);
 }
 
+XxHash64::XxHash64(std::uint64_t seed)
+    : seed_(seed)
+    , v1_(seed + kPrime1 + kPrime2)
+    , v2_(seed + kPrime2)
+    , v3_(seed)
+    , v4_(seed - kPrime1) {}
+
+void XxHash64::update(const void* data, std::size_t len) {
+    if (len == 0 || data == nullptr) {
+        return;
+    }
+    const auto* p = static_cast<const std::uint8_t*>(data);
+    const std::uint8_t* const end = p + len;
+    total_len_ += static_cast<std::uint64_t>(len);
+
+    if (mem_size_ + len < 32) {
+        std::memcpy(mem_ + mem_size_, p, len);
+        mem_size_ += len;
+        return;
+    }
+
+    if (mem_size_ > 0) {
+        const std::size_t fill = 32 - mem_size_;
+        std::memcpy(mem_ + mem_size_, p, fill);
+        v1_ = round(v1_, read_u64_le(mem_ + 0));
+        v2_ = round(v2_, read_u64_le(mem_ + 8));
+        v3_ = round(v3_, read_u64_le(mem_ + 16));
+        v4_ = round(v4_, read_u64_le(mem_ + 24));
+        p += fill;
+        mem_size_ = 0;
+    }
+
+    while (p + 32 <= end) {
+        v1_ = round(v1_, read_u64_le(p + 0));
+        v2_ = round(v2_, read_u64_le(p + 8));
+        v3_ = round(v3_, read_u64_le(p + 16));
+        v4_ = round(v4_, read_u64_le(p + 24));
+        p += 32;
+    }
+
+    if (p < end) {
+        mem_size_ = static_cast<std::size_t>(end - p);
+        std::memcpy(mem_, p, mem_size_);
+    }
+}
+
+std::uint64_t XxHash64::digest() const {
+    std::uint64_t h = 0;
+    if (total_len_ >= 32) {
+        h = std::rotl(v1_, 1) + std::rotl(v2_, 7) + std::rotl(v3_, 12) + std::rotl(v4_, 18);
+        h = merge_round(h, v1_);
+        h = merge_round(h, v2_);
+        h = merge_round(h, v3_);
+        h = merge_round(h, v4_);
+    } else {
+        h = seed_ + kPrime5;
+    }
+
+    h += total_len_;
+
+    const std::uint8_t* p = mem_;
+    const std::uint8_t* const end = mem_ + mem_size_;
+    while (p + 8 <= end) {
+        const std::uint64_t k1 = round(0, read_u64_le(p));
+        h ^= k1;
+        h = std::rotl(h, 27) * kPrime1 + kPrime4;
+        p += 8;
+    }
+
+    if (p + 4 <= end) {
+        h ^= static_cast<std::uint64_t>(read_u32_le(p)) * kPrime1;
+        h = std::rotl(h, 23) * kPrime2 + kPrime3;
+        p += 4;
+    }
+
+    while (p < end) {
+        h ^= static_cast<std::uint64_t>(*p) * kPrime5;
+        h = std::rotl(h, 11) * kPrime1;
+        ++p;
+    }
+
+    return avalanche(h);
+}
+
 } // namespace m1infer::weights

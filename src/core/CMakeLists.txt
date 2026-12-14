@@ -7,6 +7,7 @@ target_sources(m1infer_core
   PRIVATE
     memory_ledger.cpp
     prefix_cache.cpp
+    prefix_store.cpp
     ram_resident_loader.cpp
     qwen35_tokenizer.cpp
     sampler.cpp

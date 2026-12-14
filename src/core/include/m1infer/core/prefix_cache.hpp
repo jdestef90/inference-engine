@@ -75,6 +75,7 @@ using PrefixSpillCallback = std::function<void(const PrefixSpillRecord&)>;
 
 struct PrefixCacheConfig {
     std::uint32_t page_tokens = kDefaultKvPageTokens;
+    std::uint32_t max_physical_pages = 0; // 0 = unbounded by page count (bounded by max_ram_bytes)
     std::uint64_t max_ram_bytes = 1ULL << 30; // 1 GiB default
     double historical_checkpoint_soft_cap_ratio = 0.40; // <= 40% soft cap
     std::uint32_t periodic_checkpoint_interval = 4096;
@@ -170,6 +171,12 @@ public:
 
     // Returns physical page refcount (for testing CoW & branch-aware LRU).
     std::uint32_t page_refcount(std::uint32_t phys_page_id) const;
+
+    // Collects all flushable Prefix State records >= `min_tokens` currently
+    // resident in the radix tree (checkpoints for hybrid models, or leaves for
+    // pure-attention models) without evicting them.
+    std::vector<PrefixSpillRecord> snapshot_flushable_prefixes(
+        std::uint32_t min_tokens = 512) const;
 
     PrefixCacheStats stats() const;
     void clear();

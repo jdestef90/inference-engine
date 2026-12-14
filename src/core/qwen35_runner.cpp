@@ -638,8 +638,10 @@ Qwen35PrefixPool::Qwen35PrefixPool(const Qwen35Config& cfg,
     , ledger_(&ledger)
     , max_pool_pages_(std::max<std::uint32_t>(1, max_pool_pages))
     , kv_type_(kv_type)
-    , attn_cfg_(cfg.attn_config(kv_type)) {
-    const std::size_t page_bytes = metal::PagedAttention::kv_page_bytes(attn_cfg_);
+    , attn_cfg_(cfg.attn_config(kv_type))
+    , page_bytes_per_layer_(metal::PagedAttention::kv_page_bytes(attn_cfg_))
+    , user_spill_cb_(std::move(spill_cb)) {
+    const std::size_t page_bytes = page_bytes_per_layer_;
     const std::size_t pool_bytes_per_kv = static_cast<std::size_t>(max_pool_pages_) * page_bytes;
     const auto ssm_cfg = cfg_.ssm_config();
     const std::size_t ssm_cp_bytes =
@@ -649,7 +651,23 @@ Qwen35PrefixPool::Qwen35PrefixPool(const Qwen35Config& cfg,
     std::uint32_t n_attn = 0;
     PrefixCacheConfig cache_cfg;
     cache_cfg.page_tokens = attn_cfg_.page_tokens;
-    cache_cfg.spill_callback = std::move(spill_cb);
+    cache_cfg.max_physical_pages = max_pool_pages_;
+    cache_cfg.spill_callback = [this](const PrefixSpillRecord& rec) {
+        if (prefix_store_ != nullptr &&
+            rec.tokens.size() >= prefix_store_->config().min_sync_flush_tokens &&
+            (!cache_->has_opaque_state() || rec.has_checkpoint)) {
+            prefix_store_->flush_sync(
+                prefix_store_scope(),
+                rec.tokens,
+                rec.physical_page_ids,
+                kv_pool_view(),
+                rec.has_checkpoint ? &rec.checkpoint : nullptr,
+                rec.is_branch_tip);
+        }
+        if (user_spill_cb_) {
+            user_spill_cb_(rec);
+        }
+    };
 
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         if (cfg_.is_full_attention(l)) {
@@ -713,6 +731,10 @@ Qwen35PrefixPool::~Qwen35PrefixPool() {
 }
 
 void Qwen35PrefixPool::release() {
+    if (prefix_store_ != nullptr && cache_) {
+        flush_to_prefix_store();
+        prefix_store_ = nullptr;
+    }
     if (cache_) {
         cache_->clear();
     }
@@ -799,6 +821,165 @@ void Qwen35PrefixPool::restore_checkpoint(ActivePrefixState& state,
     }
 }
 
+void Qwen35PrefixPool::attach_prefix_store(PrefixStore* store,
+                                             std::uint64_t model_file_fingerprint) {
+    prefix_store_ = store;
+    model_file_fingerprint_ = model_file_fingerprint;
+}
+
+PrefixStoreScope Qwen35PrefixPool::prefix_store_scope() const {
+    PrefixStoreScope scope;
+    scope.model_file_fingerprint = model_file_fingerprint_;
+    scope.cache_format_version = kPrefixStoreFormatVersion;
+    scope.kv_quant = (kv_type_ == metal::KvQuantType::F16)
+        ? PrefixKvQuant::F16
+        : PrefixKvQuant::Q8_0;
+    scope.page_tokens = attn_cfg_.page_tokens;
+    scope.num_kv_layers = static_cast<std::uint32_t>(k_pools_.size());
+    scope.num_opaque_layers = static_cast<std::uint32_t>(cfg_.n_layers - k_pools_.size());
+    scope.kv_page_bytes_per_layer = page_bytes_per_layer_;
+    return scope;
+}
+
+KvPoolView Qwen35PrefixPool::kv_pool_view() const {
+    KvPoolView view;
+    view.page_bytes_per_layer = page_bytes_per_layer_;
+    view.k_pools.reserve(k_pools_.size());
+    view.v_pools.reserve(v_pools_.size());
+    for (std::size_t i = 0; i < k_pools_.size(); ++i) {
+        view.k_pools.push_back(k_pools_[i].contents());
+        view.v_pools.push_back(v_pools_[i].contents());
+    }
+    return view;
+}
+
+std::size_t Qwen35PrefixPool::flush_to_prefix_store() {
+    if (prefix_store_ == nullptr || !cache_) {
+        return 0;
+    }
+    prefix_store_->drain_async_writes();
+    const auto scope = prefix_store_scope();
+    const auto view = kv_pool_view();
+    const auto recs = cache_->snapshot_flushable_prefixes(
+        prefix_store_->config().min_sync_flush_tokens);
+    std::size_t flushed = 0;
+    for (const auto& rec : recs) {
+        if (cache_->has_opaque_state() && !rec.has_checkpoint) {
+            continue;
+        }
+        const auto meta = prefix_store_->flush_sync(
+            scope,
+            rec.tokens,
+            rec.physical_page_ids,
+            view,
+            rec.has_checkpoint ? &rec.checkpoint : nullptr,
+            rec.is_branch_tip);
+        if (meta.has_value()) {
+            ++flushed;
+        }
+    }
+    return flushed;
+}
+
+bool Qwen35PrefixPool::try_restore_from_prefix_store(std::span<const std::int32_t> tokens,
+                                                     std::uint64_t branch_id,
+                                                     double* out_restore_ms) {
+    if (prefix_store_ == nullptr || !cache_ || tokens.empty()) {
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto scope = prefix_store_scope();
+    const auto matches = prefix_store_->find_best_matches(scope, tokens);
+    if (matches.empty()) {
+        return false;
+    }
+
+    const auto ram_match = cache_->lookup(tokens);
+    if (ram_match.cache_n >= matches.front().token_count) {
+        return false;
+    }
+
+    const auto view = kv_pool_view();
+    for (const auto& m : matches) {
+        if (ram_match.cache_n >= m.token_count) {
+            break;
+        }
+        prefix_store_->pin_segment(m.segment_id);
+        PrefixLookupResult empty_match;
+        auto plan = cache_->begin_branch_write(tokens.subspan(0, m.token_count), empty_match);
+        auto rr = prefix_store_->restore_segment(m.segment_id, plan.page_table, view);
+        prefix_store_->unpin_segment(m.segment_id);
+
+        if (!rr.ok) {
+            cache_->abort_branch_write(plan.pin_handle, {}, plan, branch_id, std::nullopt);
+            if (rr.corrupted) {
+                continue;
+            }
+            return false;
+        }
+
+        std::vector<PrefixCheckpointData> cps;
+        if (rr.checkpoint.has_value()) {
+            rr.checkpoint->branch_id = branch_id;
+            cps.push_back(std::move(*rr.checkpoint));
+        }
+        cache_->commit_branch_write(plan.pin_handle, rr.tokens, plan, branch_id, std::move(cps));
+        if (out_restore_ms != nullptr) {
+            const auto t1 = std::chrono::steady_clock::now();
+            *out_restore_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
+        return true;
+    }
+    return false;
+}
+
+void Qwen35PrefixPool::maybe_enqueue_async_write_behind(
+    std::span<const std::int32_t> tokens,
+    std::span<const std::uint32_t> page_table,
+    const PrefixCheckpointData* checkpoint,
+    bool is_branch_tip,
+    std::uint32_t newly_evaluated_tokens) {
+    if (prefix_store_ == nullptr ||
+        newly_evaluated_tokens < prefix_store_->config().min_async_write_tokens ||
+        tokens.size() < prefix_store_->config().min_async_write_tokens) {
+        return;
+    }
+    if (cache_->has_opaque_state() && checkpoint == nullptr) {
+        return;
+    }
+
+    OwnedPrefixPayload payload;
+    payload.scope = prefix_store_scope();
+    payload.tokens.assign(tokens.begin(), tokens.end());
+    payload.is_branch_tip = is_branch_tip;
+
+    const std::size_t n_layers = k_pools_.size();
+    const std::size_t n_pages = page_table.size();
+    payload.k_pages.resize(n_layers);
+    payload.v_pages.resize(n_layers);
+    for (std::size_t l = 0; l < n_layers; ++l) {
+        payload.k_pages[l].resize(n_pages * page_bytes_per_layer_);
+        payload.v_pages[l].resize(n_pages * page_bytes_per_layer_);
+        const auto* k_base = static_cast<const std::uint8_t*>(k_pools_[l].contents());
+        const auto* v_base = static_cast<const std::uint8_t*>(v_pools_[l].contents());
+        for (std::size_t p = 0; p < n_pages; ++p) {
+            const std::uint32_t pid = page_table[p];
+            if (pid == kInvalidKvPageId) continue;
+            std::memcpy(payload.k_pages[l].data() + p * page_bytes_per_layer_,
+                        k_base + static_cast<std::size_t>(pid) * page_bytes_per_layer_,
+                        page_bytes_per_layer_);
+            std::memcpy(payload.v_pages[l].data() + p * page_bytes_per_layer_,
+                        v_base + static_cast<std::size_t>(pid) * page_bytes_per_layer_,
+                        page_bytes_per_layer_);
+        }
+    }
+    if (checkpoint != nullptr) {
+        payload.has_checkpoint = true;
+        payload.checkpoint = *checkpoint;
+    }
+    prefix_store_->enqueue_async_write(std::move(payload));
+}
+
 WarmPrefillResult Qwen35Runner::prefill_warm(std::span<const std::int32_t> tokens,
                                              Qwen35PrefixPool& pool,
                                              ActivePrefixState& state,
@@ -811,6 +992,9 @@ WarmPrefillResult Qwen35Runner::prefill_warm(std::span<const std::int32_t> token
     }
 
     const auto t0 = std::chrono::steady_clock::now();
+    double restore_ms = 0.0;
+    const bool restored = pool.try_restore_from_prefix_store(tokens, opts.branch_id, &restore_ms);
+
     auto& cache = pool.cache();
     const auto match = cache.lookup(tokens);
     const std::uint32_t cache_n = match.cache_n;
@@ -851,7 +1035,7 @@ WarmPrefillResult Qwen35Runner::prefill_warm(std::span<const std::int32_t> token
             state.current_seq_len = pos;
             const auto t1 = std::chrono::steady_clock::now();
             const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            return WarmPrefillResult{cache_n, pos - cache_n, ms, ms, true,
+            return WarmPrefillResult{cache_n, pos - cache_n, ms, ms, restore_ms, restored, true,
                                      static_cast<std::uint32_t>(captured.size() + (abort_cp ? 1u : 0u))};
         }
 
@@ -885,12 +1069,25 @@ WarmPrefillResult Qwen35Runner::prefill_warm(std::span<const std::int32_t> token
     }
 
     const std::uint32_t n_cp = static_cast<std::uint32_t>(captured.size());
+    std::optional<PrefixCheckpointData> async_cp;
+    if (!captured.empty() && captured.back().token_pos == total) {
+        async_cp = captured.back();
+    }
     cache.commit_branch_write(plan.pin_handle, tokens, plan, opts.branch_id, std::move(captured));
     state.current_seq_len = total;
 
+    if (total > cache_n) {
+        pool.maybe_enqueue_async_write_behind(
+            tokens,
+            plan.page_table,
+            async_cp ? &*async_cp : nullptr,
+            opts.capture_turn_tip,
+            total - cache_n);
+    }
+
     const auto t1 = std::chrono::steady_clock::now();
     const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    return WarmPrefillResult{cache_n, total - cache_n, ms, ms, false, n_cp};
+    return WarmPrefillResult{cache_n, total - cache_n, ms, ms, restore_ms, restored, false, n_cp};
 }
 
 std::vector<float> Qwen35Runner::eval_logits_f32_warm(std::span<const std::int32_t> tokens,

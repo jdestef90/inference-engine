@@ -2,6 +2,7 @@
 
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_cache.hpp>
+#include <m1infer/core/prefix_store.hpp>
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/metal/dense_kernels.hpp>
@@ -153,6 +154,8 @@ struct WarmPrefillResult {
     std::uint32_t prompt_n = 0;
     double prompt_ms = 0.0;
     double ttft_ms = 0.0;
+    double prefix_restore_ms = 0.0;
+    bool restored_from_prefix_store = false;
     bool aborted = false;
     std::uint32_t checkpoints_captured = 0;
 };
@@ -191,6 +194,31 @@ public:
     void restore_checkpoint(ActivePrefixState& state,
                             const PrefixCheckpointData& cp) const;
 
+    // Attaches an NVMe PrefixStore for synchronous spill/flush, async write-behind,
+    // and cross-restart / post-eviction prefix restore.
+    void attach_prefix_store(PrefixStore* store, std::uint64_t model_file_fingerprint);
+    PrefixStore* prefix_store() const { return prefix_store_; }
+    PrefixStoreScope prefix_store_scope() const;
+    KvPoolView kv_pool_view() const;
+
+    // Synchronously flushes all eligible resident prefixes (>= min_sync_flush_tokens)
+    // to the attached PrefixStore (used on swap/unload/shutdown).
+    std::size_t flush_to_prefix_store();
+
+    // Attempts to restore a longer matching prefix from the attached PrefixStore
+    // into the in-memory radix tree.
+    bool try_restore_from_prefix_store(std::span<const std::int32_t> tokens,
+                                       std::uint64_t branch_id,
+                                       double* out_restore_ms = nullptr);
+
+    // Enqueues a throttled async write-behind job if `newly_evaluated_tokens`
+    // meets `PrefixStoreConfig::min_async_write_tokens`.
+    void maybe_enqueue_async_write_behind(std::span<const std::int32_t> tokens,
+                                          std::span<const std::uint32_t> page_table,
+                                          const PrefixCheckpointData* checkpoint,
+                                          bool is_branch_tip,
+                                          std::uint32_t newly_evaluated_tokens);
+
     // Releases all ZeroCopyBuffers and MemoryLedger reservations (idempotent).
     void release();
 
@@ -200,7 +228,11 @@ private:
     std::uint32_t max_pool_pages_ = 0;
     metal::KvQuantType kv_type_ = metal::KvQuantType::Q8_0;
     metal::PagedAttentionConfig attn_cfg_{};
+    std::uint64_t page_bytes_per_layer_ = 0;
     std::uint64_t reserved_bytes_ = 0;
+    PrefixStore* prefix_store_ = nullptr;
+    std::uint64_t model_file_fingerprint_ = 0;
+    PrefixSpillCallback user_spill_cb_;
 
     std::vector<metal::ZeroCopyBuffer> k_pools_;
     std::vector<metal::ZeroCopyBuffer> v_pools_;

@@ -83,6 +83,16 @@ struct PrefixCache::Impl {
 
     std::uint32_t allocate_page() {
         evict_if_needed(bytes_per_kv_page);
+        if (cfg.max_physical_pages > 0 &&
+            free_page_ids.empty() &&
+            page_ref_counts.size() >= cfg.max_physical_pages) {
+            while (free_page_ids.empty()) {
+                if (!evict_one_lru_leaf()) {
+                    throw std::runtime_error(
+                        "PrefixCache: physical page pool exhausted (all pages pinned)");
+                }
+            }
+        }
         std::uint32_t pid = kInvalidKvPageId;
         if (!free_page_ids.empty()) {
             pid = free_page_ids.back();
@@ -270,6 +280,22 @@ struct PrefixCache::Impl {
         }
     }
 
+    PrefixSpillRecord make_checkpoint_spill_record(const RadixNode* node,
+                                                   const StoredCheckpoint& cp) const {
+        PrefixSpillRecord rec;
+        rec.tokens = collect_path_tokens(node, cp.data->token_pos);
+        rec.physical_page_ids = collect_path_pages(node);
+        const std::uint32_t needed_pages =
+            (cp.data->token_pos + cfg.page_tokens - 1u) / cfg.page_tokens;
+        if (rec.physical_page_ids.size() > needed_pages) {
+            rec.physical_page_ids.resize(needed_pages);
+        }
+        rec.has_checkpoint = true;
+        rec.checkpoint = *cp.data;
+        rec.is_branch_tip = cp.is_branch_tip;
+        return rec;
+    }
+
     bool evict_one_lru_historical_checkpoint() {
         std::vector<RadixNode*> nodes;
         collect_nodes(root.get(), nodes);
@@ -296,10 +322,7 @@ struct PrefixCache::Impl {
         best_node->checkpoints.erase(best_node->checkpoints.begin() + static_cast<std::ptrdiff_t>(best_idx));
 
         if (cfg.spill_callback) {
-            PrefixSpillRecord rec;
-            rec.tokens = collect_path_tokens(best_node, cp.data->token_pos);
-            rec.has_checkpoint = true;
-            rec.checkpoint = *cp.data;
+            PrefixSpillRecord rec = make_checkpoint_spill_record(best_node, cp);
             rec.is_branch_tip = false;
             cfg.spill_callback(rec);
         }
@@ -340,7 +363,10 @@ struct PrefixCache::Impl {
             }
         }
 
-        if (cfg.spill_callback && (has_tip || victim->page_id != kInvalidKvPageId)) {
+        const bool should_spill = has_tip ||
+                                  !victim->checkpoints.empty() ||
+                                  (!has_opaque_state && victim->page_id != kInvalidKvPageId);
+        if (cfg.spill_callback && should_spill) {
             PrefixSpillRecord rec;
             rec.tokens = collect_path_tokens(victim);
             rec.physical_page_ids = collect_path_pages(victim);
@@ -619,6 +645,10 @@ PrefixCache::BranchWritePlan PrefixCache::begin_branch_write(
             pin.allocated_pages.push_back(pid);
             plan.page_table[p] = pid;
         }
+        if (first_new_page < pt_size) {
+            std::sort(plan.page_table.begin() + static_cast<std::ptrdiff_t>(first_new_page),
+                      plan.page_table.end());
+        }
     }
 
     plan.pin_handle = impl_->next_pin_handle++;
@@ -777,6 +807,47 @@ std::uint32_t PrefixCache::page_refcount(std::uint32_t phys_page_id) const {
 
 PrefixCacheStats PrefixCache::stats() const {
     return impl_->stats;
+}
+
+std::vector<PrefixSpillRecord> PrefixCache::snapshot_flushable_prefixes(
+    std::uint32_t min_tokens) const {
+    std::vector<PrefixSpillRecord> out;
+    std::vector<RadixNode*> nodes;
+    impl_->collect_nodes(impl_->root.get(), nodes);
+
+    if (impl_->has_opaque_state) {
+        for (const RadixNode* n : nodes) {
+            for (const auto& cp : n->checkpoints) {
+                if (cp.data->token_pos < min_tokens) {
+                    continue;
+                }
+                PrefixSpillRecord rec = impl_->make_checkpoint_spill_record(n, cp);
+                if (rec.tokens.size() < min_tokens) {
+                    continue;
+                }
+                out.push_back(std::move(rec));
+            }
+        }
+    } else {
+        for (const RadixNode* n : nodes) {
+            if (n == impl_->root.get() || !n->children.empty()) {
+                continue;
+            }
+            if (n->end_pos() < min_tokens) {
+                continue;
+            }
+            PrefixSpillRecord rec;
+            rec.tokens = impl_->collect_path_tokens(n);
+            if (rec.tokens.size() < min_tokens) {
+                continue;
+            }
+            rec.physical_page_ids = impl_->collect_path_pages(n);
+            rec.has_checkpoint = false;
+            rec.is_branch_tip = true;
+            out.push_back(std::move(rec));
+        }
+    }
+    return out;
 }
 
 void PrefixCache::clear() {
