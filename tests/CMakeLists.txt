@@ -44,3 +44,15 @@ m1infer_add_test(test_qwen35_tokenizer
 # On-demand live Qwen3.5-4B verification binary (not registered with ctest).
 add_executable(verify_live_qwen35 verify_live_qwen35.cpp)
 target_link_libraries(verify_live_qwen35 PRIVATE m1infer_flags m1infer::core)
+
+m1infer_add_test(test_paged_attention
+  SOURCES test_paged_attention.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_paged_attention.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+m1infer_add_test(test_gated_delta_net
+  SOURCES test_gated_delta_net.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_gated_delta_net.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
