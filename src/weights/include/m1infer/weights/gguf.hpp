@@ -132,6 +132,16 @@ public:
     std::uint64_t alignment() const { return alignment_; }
     std::uint64_t tensor_data_offset() const { return tensor_data_offset_; }
     std::uint64_t file_size() const { return file_size_; }
+    std::uint64_t kv_blob_offset() const { return kv_blob_offset_; }
+    std::uint64_t kv_blob_size() const { return kv_blob_size_; }
+
+    const std::unordered_map<std::string, GgufKvValue>& kv() const { return kv_; }
+
+    // Parses a verbatim GGUF v3 KV metadata blob (starting immediately after kv_count).
+    static std::unordered_map<std::string, GgufKvValue> parse_kv_blob(
+        const std::uint8_t* data,
+        std::size_t size,
+        std::uint64_t kv_count);
 
     const std::string& architecture() const { return architecture_; }
     std::uint64_t active_tensor_bytes() const { return active_tensor_bytes_; }
@@ -163,6 +173,8 @@ private:
     std::uint64_t alignment_ = kDefaultAlignment;
     std::uint64_t tensor_data_offset_ = 0;
     std::uint64_t file_size_ = 0;
+    std::uint64_t kv_blob_offset_ = 0;
+    std::uint64_t kv_blob_size_ = 0;
     std::string architecture_;
     std::uint64_t active_tensor_bytes_ = 0;
 
