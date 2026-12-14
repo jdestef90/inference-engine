@@ -9,13 +9,15 @@ target_sources(m1infer_metal
     zero_copy_buffer.mm
     shader_runtime.mm
     dense_kernels.mm
+    paged_attention.mm
+    gated_delta_net.mm
     sha256.cpp)
 
 target_include_directories(m1infer_metal
   PUBLIC include)
 
 # -fobjc-arc strictly on .mm files in this library.
-set_source_files_properties(zero_copy_buffer.mm shader_runtime.mm dense_kernels.mm
+set_source_files_properties(zero_copy_buffer.mm shader_runtime.mm dense_kernels.mm paged_attention.mm gated_delta_net.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 target_link_libraries(m1infer_metal
@@ -37,7 +39,9 @@ m1infer_embed_shaders(m1infer_metal M1INFER_METAL_SHADERS_HEADER
     "${PROJECT_SOURCE_DIR}/shaders/20_gemm.metal"
     "${PROJECT_SOURCE_DIR}/shaders/30_ops.metal"
     "${PROJECT_SOURCE_DIR}/shaders/40_topk.metal"
-    "${PROJECT_SOURCE_DIR}/shaders/smoke.metal")
+    "${PROJECT_SOURCE_DIR}/shaders/smoke.metal"
+    "${PROJECT_SOURCE_DIR}/shaders/flash_attention.metal"
+    "${PROJECT_SOURCE_DIR}/shaders/gated_delta_net.metal")
 
 target_compile_definitions(m1infer_metal
   PUBLIC M1INFER_EMBEDDED_SHADER_HEADER="${PROJECT_BINARY_DIR}/src/metal/shaders/m1infer_metal_shaders.hpp")

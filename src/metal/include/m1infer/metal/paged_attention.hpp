@@ -1,0 +1,78 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+namespace m1infer::metal {
+
+class ShaderRuntime;
+
+enum class KvQuantType {
+    Q8_0,
+    F16,
+};
+
+struct PagedAttentionConfig {
+    std::uint32_t n_q_heads = 16;
+    std::uint32_t n_kv_heads = 4;
+    std::uint32_t d_head = 256;
+    std::uint32_t page_tokens = 256;
+    std::uint32_t window_size = 0; // 0 = global causal; >0 = sliding window (e.g. 1024)
+    float attn_scale = 0.0f;       // 0.0f = 1.0f / sqrt(d_head)
+    KvQuantType kv_type = KvQuantType::Q8_0;
+};
+
+// Custom inline Q8_0 (and opt-in F16 diagnostic) 256-token paged-KV
+// FlashAttention for M1 GPU (ADR-0002, ADR-0004).
+//
+// KV page layout (per K or V pool):
+//   [page_id][kv_head][token_in_page][d_head_blocks]
+// where Q8_0 uses (d_head / 32) blocks of 34 bytes (fp16 d + int8 qs[32]),
+// and F16 uses d_head half elements (2 * d_head bytes).
+class PagedAttention {
+public:
+    explicit PagedAttention(void* device, ShaderRuntime& runtime);
+    ~PagedAttention();
+
+    PagedAttention(const PagedAttention&) = delete;
+    PagedAttention& operator=(const PagedAttention&) = delete;
+
+    // Bytes required for a single K (or V) page under `cfg`.
+    static std::size_t kv_page_bytes(const PagedAttentionConfig& cfg);
+
+    // Appends `n_tokens` of F16 K and V ([n_tokens, n_kv_heads, d_head]) into
+    // non-contiguous KV pages at logical positions [start_pos, start_pos + n_tokens).
+    // `cmd_buf` is an id<MTLCommandBuffer>.
+    // `page_table_buf` is an id<MTLBuffer> of uint32_t physical page IDs.
+    void append_kv(void* cmd_buf,
+                   const PagedAttentionConfig& cfg,
+                   void* k_in_f16,
+                   void* v_in_f16,
+                   void* k_pages_buf,
+                   void* v_pages_buf,
+                   void* page_table_buf,
+                   std::uint32_t start_pos,
+                   std::uint32_t n_tokens);
+
+    // Executes causal (and optional SWA) paged-KV FlashAttention for `n_q_tokens`
+    // queries ([n_q_tokens, n_q_heads, d_head] in F16) starting at `q_start_pos`,
+    // attending over logical KV positions [0, kv_len), writing `out_f16`
+    // ([n_q_tokens, n_q_heads, d_head] in F16).
+    void forward(void* cmd_buf,
+                 const PagedAttentionConfig& cfg,
+                 void* q_in_f16,
+                 void* k_pages_buf,
+                 void* v_pages_buf,
+                 void* page_table_buf,
+                 void* out_f16,
+                 std::uint32_t q_start_pos,
+                 std::uint32_t n_q_tokens,
+                 std::uint32_t kv_len);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace m1infer::metal

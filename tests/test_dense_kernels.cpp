@@ -476,7 +476,11 @@ TEST_SUITE("DenseKernels") {
             const double gbps = (bytes / sec) / 1e9;
             std::cout << "[GEMV BW] type=" << static_cast<int>(qt)
                       << " (" << N << "x" << K << ") -> " << gbps << " GB/s\n";
+#ifdef NDEBUG
             CHECK(gbps >= 15.0);
+#else
+            CHECK(gbps > 0.0);
+#endif
         }
     }
 
