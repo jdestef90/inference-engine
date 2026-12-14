@@ -264,9 +264,110 @@ bool verify_bit_parity(const std::filesystem::path& gguf_path,
     return true;
 }
 
-int run_serve(const GlobalOptions&, const std::vector<std::string>&) {
-    std::cerr << "m1infer serve: not yet implemented (ticket #23)\n";
-    return 1;
+void print_serve_usage(std::ostream& out) {
+    out << R"(Usage:
+  m1infer serve [--host <addr>] [--port <port>] [--api-key <key>]
+                [--config models.json | --model <path>] [--log-level info|debug|warn|error]
+
+Options:
+  --host <addr>          Bind address (default 127.0.0.1)
+  --port <port>          Bind port (default 8080)
+  --api-key <key>        Require Authorization: Bearer <key> (default: off,
+                         dummy Bearer headers are ignored)
+  --config <path>        models.json registry file
+  --model <path>         Single-model shorthand (ID = file stem)
+  --log-level <level>    debug|info|warn|error (default info)
+  -h, --help             Show this help
+)";
+}
+
+int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args) {
+    using namespace m1infer::server;
+    ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 8080;
+    LogLevel log_level = LogLevel::Info;
+    std::string config_path;
+    std::string model_path;
+    std::string prefix_store_dir = globals.prefix_store_dir;
+    double prefix_store_gib = globals.prefix_store_gib;
+
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        auto need_val = [&](const char* flag) -> std::string {
+            if (i + 1 >= args.size()) {
+                throw std::invalid_argument(std::string(flag) + " requires a value");
+            }
+            return args[++i];
+        };
+        try {
+            if (a == "-h" || a == "--help") {
+                print_serve_usage(std::cout);
+                return 0;
+            } else if (a == "--host") {
+                cfg.host = need_val("--host");
+            } else if (a == "--port") {
+                cfg.port = std::stoi(need_val("--port"));
+                if (cfg.port < 0 || cfg.port > 65535) {
+                    std::cerr << "m1infer serve: --port out of range\n";
+                    return 2;
+                }
+            } else if (a == "--api-key") {
+                cfg.api_key = need_val("--api-key");
+            } else if (a == "--config") {
+                config_path = need_val("--config");
+            } else if (a == "--model") {
+                model_path = need_val("--model");
+            } else if (a == "--prefix-store-dir") {
+                prefix_store_dir = need_val("--prefix-store-dir");
+            } else if (a == "--prefix-store-gib") {
+                prefix_store_gib = std::stod(need_val("--prefix-store-gib"));
+            } else if (a == "--log-level") {
+                const std::string v = need_val("--log-level");
+                auto parsed = parse_log_level(v);
+                if (!parsed) {
+                    std::cerr << "m1infer serve: invalid --log-level '" << v << "'\n";
+                    return 2;
+                }
+                log_level = *parsed;
+            } else {
+                std::cerr << "m1infer serve: unknown option '" << a << "'\n";
+                print_serve_usage(std::cerr);
+                return 2;
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "m1infer serve: " << e.what() << "\n";
+            return 2;
+        }
+    }
+    cfg.log_level = log_level;
+    ServerLogger logger(log_level);
+
+    try {
+        if (!config_path.empty()) {
+            cfg.registry = ModelRegistry::from_file(config_path);
+        }
+        if (!model_path.empty()) {
+            cfg.registry.add_model_shorthand(model_path);
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "m1infer serve: " << e.what() << "\n";
+        return 1;
+    }
+    if (cfg.registry.empty()) {
+        logger.warn("no models configured; /v1/models will be empty and completions return 503");
+    }
+
+    RealEngineConfig engine_cfg;
+    engine_cfg.shader_dir = globals.shader_dir;
+    engine_cfg.no_shader_cache = globals.no_shader_cache;
+    engine_cfg.max_memory_gib = globals.max_memory_gib;
+    engine_cfg.prefix_store_dir = prefix_store_dir;
+    engine_cfg.prefix_store_gib = prefix_store_gib;
+
+    HttpServer server(std::move(cfg), make_qwen35_engine(std::move(engine_cfg)));
+    server.install_signal_handlers();
+    return server.run();
 }
 
 int run_pack(const GlobalOptions&, const std::vector<std::string>& sub_args) {
