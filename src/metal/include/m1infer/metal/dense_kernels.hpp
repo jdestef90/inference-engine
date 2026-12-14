@@ -58,10 +58,17 @@ public:
     DenseKernels& operator=(const DenseKernels&) = delete;
 
     // Creates a retained id<MTLCommandBuffer> (opaque handle).
-    // Must be passed to commit_and_wait() or release_command_buffer().
+    // Must be passed to commit_and_wait(), commit_async(), or release_command_buffer().
     void* new_command_buffer();
     void commit_and_wait(void* command_buffer);
+    void commit_async(void* command_buffer);
+    void wait_completed(void* command_buffer);
     void release_command_buffer(void* command_buffer);
+
+    // Optional shared compute encoder for batching all layer dispatches
+    // without per-op encoder barriers.
+    void* begin_compute_encoder(void* command_buffer);
+    void end_compute_encoder(void* encoder);
 
     // Vectorized decode GEMV: y = W * x, where W is [N, K] row-major in `wtype`,
     // x is [K] (F16 if x_is_f16, else F32), y is [N] (F16 if y_is_f16, else F32).
@@ -167,6 +174,45 @@ public:
                              std::uint32_t count,
                              float scale = 1.0f,
                              bool io_is_f16 = true);
+
+    // Embedding lookup: dequantizes rows `token_ids[0..n_tokens)` from `embd_buf`
+    // ([vocab_size, n_embd] row-major in `wtype`) into `out_buf` ([n_tokens, n_embd]).
+    void encode_embed_lookup(void* command_buffer,
+                             QuantType wtype,
+                             const void* embd_buf,
+                             std::size_t embd_offset,
+                             const void* token_ids_buf,
+                             std::size_t token_ids_offset,
+                             void* out_buf,
+                             std::size_t out_offset,
+                             std::uint32_t n_tokens,
+                             std::uint32_t n_embd,
+                             bool out_is_f16 = true);
+
+    // Splits interleaved [n_tokens, n_heads, 2 * d_head] (Q, gate) into
+    // q_out [n_tokens, n_heads, d_head] and gate_out [n_tokens, n_heads, d_head].
+    void encode_deinterleave_q_gate(void* command_buffer,
+                                    const void* q_gate_buf,
+                                    std::size_t q_gate_offset,
+                                    void* q_out_buf,
+                                    std::size_t q_out_offset,
+                                    void* gate_out_buf,
+                                    std::size_t gate_out_offset,
+                                    std::uint32_t n_tokens,
+                                    std::uint32_t n_heads,
+                                    std::uint32_t d_head,
+                                    bool io_is_f16 = true);
+
+    // Sigmoid gating multiply: out[i] = x[i] * sigmoid(gate[i]) (FP32 internal math).
+    void encode_sigmoid_mul(void* command_buffer,
+                            const void* x_buf,
+                            std::size_t x_offset,
+                            const void* gate_buf,
+                            std::size_t gate_offset,
+                            void* out_buf,
+                            std::size_t out_offset,
+                            std::uint32_t count,
+                            bool io_is_f16 = true);
 
     // GPU top-k pre-filter: selects exact top-k (1 <= k <= 256) candidates
     // sorted descending by logit (ties broken by smaller token_id).

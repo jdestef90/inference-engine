@@ -82,6 +82,19 @@ struct ElementwiseParams {
     uint flags; // bit 0: io_is_f16
 };
 
+struct EmbedParams {
+    uint n_tokens;
+    uint n_embd;
+    uint flags; // bit 0: out_is_f16
+};
+
+struct DeinterleaveParams {
+    uint n_tokens;
+    uint n_heads;
+    uint d_head;
+    uint flags; // bit 0: io_is_f16
+};
+
 struct TopKCandidate {
     float logit;
     uint token_id;

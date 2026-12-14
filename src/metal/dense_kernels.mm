@@ -1,5 +1,6 @@
 #include <m1infer/metal/dense_kernels.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
+#include "scoped_encoder.hpp"
 
 #import <Foundation/Foundation.h>
 #include <Metal/Metal.h>
@@ -50,6 +51,19 @@ struct ElementwiseParams {
     std::uint32_t flags;
 };
 
+struct EmbedParams {
+    std::uint32_t n_tokens;
+    std::uint32_t n_embd;
+    std::uint32_t flags;
+};
+
+struct DeinterleaveParams {
+    std::uint32_t n_tokens;
+    std::uint32_t n_heads;
+    std::uint32_t d_head;
+    std::uint32_t flags;
+};
+
 struct TopKParams {
     std::uint32_t vocab_size;
     std::uint32_t k;
@@ -87,6 +101,19 @@ const char* gemm_kernel_name(QuantType t) {
         case QuantType::IQ4_XS: return "gemm_iq4_xs";
     }
     throw std::invalid_argument("unknown QuantType in gemm_kernel_name");
+}
+
+const char* embed_kernel_name(QuantType t) {
+    switch (t) {
+        case QuantType::F32: return "embed_lookup_f32";
+        case QuantType::F16: return "embed_lookup_f16";
+        case QuantType::Q8_0: return "embed_lookup_q8_0";
+        case QuantType::Q4_K: return "embed_lookup_q4_k";
+        case QuantType::Q5_K: return "embed_lookup_q5_k";
+        case QuantType::Q6_K: return "embed_lookup_q6_k";
+        case QuantType::IQ4_XS: return "embed_lookup_iq4_xs";
+    }
+    throw std::invalid_argument("unknown QuantType in embed_kernel_name");
 }
 
 } // namespace
@@ -172,10 +199,47 @@ void DenseKernels::commit_and_wait(void* command_buffer) {
     }
 }
 
+void DenseKernels::commit_async(void* command_buffer) {
+    if (command_buffer == nullptr) {
+        return;
+    }
+    id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)command_buffer;
+    [cmd commit];
+}
+
+void DenseKernels::wait_completed(void* command_buffer) {
+    if (command_buffer == nullptr) {
+        return;
+    }
+    id<MTLCommandBuffer> cmd = (__bridge_transfer id<MTLCommandBuffer>)command_buffer;
+    [cmd waitUntilCompleted];
+    if (cmd.status == MTLCommandBufferStatusError) {
+        std::string msg = "Metal command buffer failed";
+        if (cmd.error != nil) {
+            msg += ": ";
+            msg += cmd.error.localizedDescription.UTF8String;
+        }
+        throw std::runtime_error(msg);
+    }
+}
+
 void DenseKernels::release_command_buffer(void* command_buffer) {
     if (command_buffer != nullptr) {
         id<MTLCommandBuffer> cmd = (__bridge_transfer id<MTLCommandBuffer>)command_buffer;
         (void)cmd;
+    }
+}
+
+void* DenseKernels::begin_compute_encoder(void* command_buffer) {
+    id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)command_buffer;
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    return (__bridge_retained void*)enc;
+}
+
+void DenseKernels::end_compute_encoder(void* encoder) {
+    if (encoder != nullptr) {
+        id<MTLComputeCommandEncoder> enc = (__bridge_transfer id<MTLComputeCommandEncoder>)encoder;
+        [enc endEncoding];
     }
 }
 
@@ -194,13 +258,13 @@ void DenseKernels::encode_gemv(void* command_buffer,
     if (N == 0 || K == 0) {
         return;
     }
-    id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)command_buffer;
     id<MTLBuffer> w = (__bridge id<MTLBuffer>)const_cast<void*>(w_buf);
     id<MTLBuffer> x = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
     id<MTLBuffer> y = (__bridge id<MTLBuffer>)y_buf;
 
     id<MTLComputePipelineState> pso = impl_->pso(gemv_kernel_name(wtype));
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pso];
     [enc setBuffer:w offset:w_offset atIndex:0];
     [enc setBuffer:x offset:x_offset atIndex:1];
@@ -218,7 +282,6 @@ void DenseKernels::encode_gemv(void* command_buffer,
     const std::uint32_t num_tgs = ceil_div(N, kRowsPerTG);
     [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    [enc endEncoding];
 }
 
 void DenseKernels::encode_gemm(void* command_buffer,
@@ -237,13 +300,13 @@ void DenseKernels::encode_gemm(void* command_buffer,
     if (M == 0 || N == 0 || K == 0) {
         return;
     }
-    id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)command_buffer;
     id<MTLBuffer> w = (__bridge id<MTLBuffer>)const_cast<void*>(w_buf);
     id<MTLBuffer> a = (__bridge id<MTLBuffer>)const_cast<void*>(a_buf);
     id<MTLBuffer> c = (__bridge id<MTLBuffer>)c_buf;
 
     id<MTLComputePipelineState> pso = impl_->pso(gemm_kernel_name(wtype));
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pso];
     [enc setBuffer:w offset:w_offset atIndex:0];
     [enc setBuffer:a offset:a_offset atIndex:1];
@@ -260,7 +323,6 @@ void DenseKernels::encode_gemm(void* command_buffer,
     constexpr std::uint32_t kTile = 32;
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kTile), ceil_div(M, kTile), 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    [enc endEncoding];
 }
 
 void DenseKernels::encode_rmsnorm(void* command_buffer,
@@ -280,13 +342,13 @@ void DenseKernels::encode_rmsnorm(void* command_buffer,
     if (rows == 0 || dim == 0) {
         return;
     }
-    id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)command_buffer;
     id<MTLBuffer> x = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
     id<MTLBuffer> w = (__bridge id<MTLBuffer>)const_cast<void*>(weight_buf);
     id<MTLBuffer> out = (__bridge id<MTLBuffer>)out_buf;
 
     id<MTLComputePipelineState> pso = impl_->pso("rmsnorm_f32");
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pso];
     [enc setBuffer:x offset:x_offset atIndex:0];
     [enc setBuffer:w offset:weight_offset_bytes atIndex:1];
@@ -303,7 +365,6 @@ void DenseKernels::encode_rmsnorm(void* command_buffer,
 
     [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc endEncoding];
 }
 
 void DenseKernels::encode_rope(void* command_buffer,
@@ -326,13 +387,13 @@ void DenseKernels::encode_rope(void* command_buffer,
     if (total_pairs == 0) {
         return;
     }
-    id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)command_buffer;
     id<MTLBuffer> x = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
     id<MTLBuffer> out = (__bridge id<MTLBuffer>)out_buf;
     id<MTLBuffer> pos = (__bridge id<MTLBuffer>)const_cast<void*>(positions_buf);
 
     id<MTLComputePipelineState> pso = impl_->pso("rope_f32");
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pso];
     [enc setBuffer:x offset:x_offset atIndex:0];
     [enc setBuffer:out offset:out_offset atIndex:1];
@@ -357,10 +418,9 @@ void DenseKernels::encode_rope(void* command_buffer,
     constexpr std::uint32_t kThreads = 256;
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(total_pairs, kThreads), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(kThreads, 1, 1)];
-    [enc endEncoding];
 }
 
-static void encode_elementwise(id<MTLCommandBuffer> cmd,
+static void encode_elementwise(void* command_buffer,
                                id<MTLComputePipelineState> pso,
                                const void* a_buf,
                                std::size_t a_offset,
@@ -378,7 +438,8 @@ static void encode_elementwise(id<MTLCommandBuffer> cmd,
     id<MTLBuffer> b = (__bridge id<MTLBuffer>)const_cast<void*>(b_buf);
     id<MTLBuffer> out = (__bridge id<MTLBuffer>)out_buf;
 
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pso];
     [enc setBuffer:a offset:a_offset atIndex:0];
     [enc setBuffer:b offset:b_offset atIndex:1];
@@ -390,7 +451,6 @@ static void encode_elementwise(id<MTLCommandBuffer> cmd,
     constexpr std::uint32_t kThreads = 256;
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(count, kThreads), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(kThreads, 1, 1)];
-    [enc endEncoding];
 }
 
 void DenseKernels::encode_swiglu(void* command_buffer,
@@ -402,7 +462,7 @@ void DenseKernels::encode_swiglu(void* command_buffer,
                                  std::size_t out_offset,
                                  std::uint32_t count,
                                  bool io_is_f16) {
-    encode_elementwise((__bridge id<MTLCommandBuffer>)command_buffer,
+    encode_elementwise(command_buffer,
                        impl_->pso("swiglu_op"),
                        gate_buf, gate_offset, up_buf, up_offset,
                        out_buf, out_offset, count, 1.0f, io_is_f16);
@@ -417,7 +477,7 @@ void DenseKernels::encode_geglu(void* command_buffer,
                                 std::size_t out_offset,
                                 std::uint32_t count,
                                 bool io_is_f16) {
-    encode_elementwise((__bridge id<MTLCommandBuffer>)command_buffer,
+    encode_elementwise(command_buffer,
                        impl_->pso("geglu_op"),
                        gate_buf, gate_offset, up_buf, up_offset,
                        out_buf, out_offset, count, 1.0f, io_is_f16);
@@ -433,7 +493,7 @@ void DenseKernels::encode_residual_add(void* command_buffer,
                                        std::uint32_t count,
                                        float scale,
                                        bool io_is_f16) {
-    encode_elementwise((__bridge id<MTLCommandBuffer>)command_buffer,
+    encode_elementwise(command_buffer,
                        impl_->pso("residual_add_op"),
                        a_buf, a_offset, b_buf, b_offset,
                        out_buf, out_offset, count, scale, io_is_f16);
@@ -468,7 +528,6 @@ void DenseKernels::encode_topk(void* command_buffer,
     const std::uint32_t num_groups = std::min<std::uint32_t>(
         kTopKMaxGroups, ceil_div(vocab_size, 256u));
 
-    id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)command_buffer;
     id<MTLBuffer> logits = (__bridge id<MTLBuffer>)const_cast<void*>(logits_buf);
     id<MTLBuffer> out = (__bridge id<MTLBuffer>)out_candidates_buf;
     id<MTLBuffer> scratch = (__bridge id<MTLBuffer>)scratch_buf;
@@ -476,41 +535,143 @@ void DenseKernels::encode_topk(void* command_buffer,
     TopKParams params{vocab_size, k, num_groups, logits_are_f16 ? 1u : 0u};
 
     if (num_groups == 1u) {
+        detail::ScopedComputeEncoder se(command_buffer);
+        id<MTLComputeCommandEncoder> enc1 = se.enc;
         id<MTLComputePipelineState> pso1 = impl_->pso("topk_pass1");
-        id<MTLComputeCommandEncoder> enc1 = [cmd computeCommandEncoder];
         [enc1 setComputePipelineState:pso1];
         [enc1 setBuffer:logits offset:logits_offset atIndex:0];
         [enc1 setBuffer:out offset:out_offset atIndex:1];
         [enc1 setBytes:&params length:sizeof(params) atIndex:2];
         [enc1 dispatchThreadgroups:MTLSizeMake(1, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc1 endEncoding];
         return;
     }
 
     {
+        detail::ScopedComputeEncoder se(command_buffer);
+        id<MTLComputeCommandEncoder> enc1 = se.enc;
         id<MTLComputePipelineState> pso1 = impl_->pso("topk_pass1");
-        id<MTLComputeCommandEncoder> enc1 = [cmd computeCommandEncoder];
         [enc1 setComputePipelineState:pso1];
         [enc1 setBuffer:logits offset:logits_offset atIndex:0];
         [enc1 setBuffer:scratch offset:scratch_offset atIndex:1];
         [enc1 setBytes:&params length:sizeof(params) atIndex:2];
         [enc1 dispatchThreadgroups:MTLSizeMake(num_groups, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc1 endEncoding];
     }
 
     {
+        detail::ScopedComputeEncoder se(command_buffer);
+        id<MTLComputeCommandEncoder> enc2 = se.enc;
         id<MTLComputePipelineState> pso2 = impl_->pso("topk_pass2");
-        id<MTLComputeCommandEncoder> enc2 = [cmd computeCommandEncoder];
         [enc2 setComputePipelineState:pso2];
         [enc2 setBuffer:scratch offset:scratch_offset atIndex:0];
         [enc2 setBuffer:out offset:out_offset atIndex:1];
         [enc2 setBytes:&params length:sizeof(params) atIndex:2];
         [enc2 dispatchThreadgroups:MTLSizeMake(1, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc2 endEncoding];
     }
+}
+
+void DenseKernels::encode_embed_lookup(void* command_buffer,
+                                       QuantType wtype,
+                                       const void* embd_buf,
+                                       std::size_t embd_offset,
+                                       const void* token_ids_buf,
+                                       std::size_t token_ids_offset,
+                                       void* out_buf,
+                                       std::size_t out_offset,
+                                       std::uint32_t n_tokens,
+                                       std::uint32_t n_embd,
+                                       bool out_is_f16) {
+    const std::uint32_t total = n_tokens * n_embd;
+    if (total == 0) {
+        return;
+    }
+    id<MTLBuffer> embd = (__bridge id<MTLBuffer>)const_cast<void*>(embd_buf);
+    id<MTLBuffer> ids = (__bridge id<MTLBuffer>)const_cast<void*>(token_ids_buf);
+    id<MTLBuffer> out = (__bridge id<MTLBuffer>)out_buf;
+
+    id<MTLComputePipelineState> pso = impl_->pso(embed_kernel_name(wtype));
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:embd offset:embd_offset atIndex:0];
+    [enc setBuffer:ids offset:token_ids_offset atIndex:1];
+    [enc setBuffer:out offset:out_offset atIndex:2];
+
+    EmbedParams params{n_tokens, n_embd, out_is_f16 ? 1u : 0u};
+    [enc setBytes:&params length:sizeof(params) atIndex:3];
+
+    constexpr std::uint32_t kThreads = 256;
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(total, kThreads), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(kThreads, 1, 1)];
+}
+
+void DenseKernels::encode_deinterleave_q_gate(void* command_buffer,
+                                              const void* q_gate_buf,
+                                              std::size_t q_gate_offset,
+                                              void* q_out_buf,
+                                              std::size_t q_out_offset,
+                                              void* gate_out_buf,
+                                              std::size_t gate_out_offset,
+                                              std::uint32_t n_tokens,
+                                              std::uint32_t n_heads,
+                                              std::uint32_t d_head,
+                                              bool io_is_f16) {
+    const std::uint32_t total = n_tokens * n_heads * d_head;
+    if (total == 0) {
+        return;
+    }
+    id<MTLBuffer> q_gate = (__bridge id<MTLBuffer>)const_cast<void*>(q_gate_buf);
+    id<MTLBuffer> q_out = (__bridge id<MTLBuffer>)q_out_buf;
+    id<MTLBuffer> gate_out = (__bridge id<MTLBuffer>)gate_out_buf;
+
+    id<MTLComputePipelineState> pso = impl_->pso("deinterleave_q_gate_op");
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:q_gate offset:q_gate_offset atIndex:0];
+    [enc setBuffer:q_out offset:q_out_offset atIndex:1];
+    [enc setBuffer:gate_out offset:gate_out_offset atIndex:2];
+
+    DeinterleaveParams params{n_tokens, n_heads, d_head, io_is_f16 ? 1u : 0u};
+    [enc setBytes:&params length:sizeof(params) atIndex:3];
+
+    constexpr std::uint32_t kThreads = 256;
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(total, kThreads), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(kThreads, 1, 1)];
+}
+
+void DenseKernels::encode_sigmoid_mul(void* command_buffer,
+                                      const void* x_buf,
+                                      std::size_t x_offset,
+                                      const void* gate_buf,
+                                      std::size_t gate_offset,
+                                      void* out_buf,
+                                      std::size_t out_offset,
+                                      std::uint32_t count,
+                                      bool io_is_f16) {
+    if (count == 0) {
+        return;
+    }
+    id<MTLBuffer> x = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
+    id<MTLBuffer> gate = (__bridge id<MTLBuffer>)const_cast<void*>(gate_buf);
+    id<MTLBuffer> out = (__bridge id<MTLBuffer>)out_buf;
+
+    id<MTLComputePipelineState> pso = impl_->pso("sigmoid_mul_op");
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:x offset:x_offset atIndex:0];
+    [enc setBuffer:gate offset:gate_offset atIndex:1];
+    [enc setBuffer:out offset:out_offset atIndex:2];
+
+    ElementwiseParams params{count, 1.0f, io_is_f16 ? 1u : 0u};
+    [enc setBytes:&params length:sizeof(params) atIndex:3];
+
+    constexpr std::uint32_t kThreads = 256;
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(count, kThreads), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(kThreads, 1, 1)];
 }
 
 } // namespace m1infer::metal

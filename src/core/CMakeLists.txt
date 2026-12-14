@@ -7,7 +7,9 @@ target_sources(m1infer_core
   PRIVATE
     memory_ledger.cpp
     ram_resident_loader.cpp
-    qwen35_tokenizer.cpp)
+    qwen35_tokenizer.cpp
+    sampler.cpp
+    qwen35_runner.cpp)
 
 target_include_directories(m1infer_core
   PUBLIC include)

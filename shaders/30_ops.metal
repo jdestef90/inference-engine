@@ -138,3 +138,192 @@ kernel void residual_add_op(device const void* a [[buffer(0)]],
     const float vb = load_act_f32(b, gid, io_f16);
     store_act_f32(out, gid, va + p.scale * vb, io_f16);
 }
+
+kernel void deinterleave_q_gate_op(device const void* q_gate [[buffer(0)]],
+                                   device void* q_out [[buffer(1)]],
+                                   device void* gate_out [[buffer(2)]],
+                                   constant DeinterleaveParams& p [[buffer(3)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    const uint total = p.n_tokens * p.n_heads * p.d_head;
+    if (gid >= total) {
+        return;
+    }
+    const bool io_f16 = (p.flags & 1u) != 0;
+    const uint d = gid % p.d_head;
+    const uint th = gid / p.d_head;
+    const uint src_base = th * (2u * p.d_head);
+    store_act_f32(q_out, gid, load_act_f32(q_gate, src_base + d, io_f16), io_f16);
+    store_act_f32(gate_out, gid, load_act_f32(q_gate, src_base + p.d_head + d, io_f16), io_f16);
+}
+
+kernel void sigmoid_mul_op(device const void* x [[buffer(0)]],
+                           device const void* gate [[buffer(1)]],
+                           device void* out [[buffer(2)]],
+                           constant ElementwiseParams& p [[buffer(3)]],
+                           uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.count) {
+        return;
+    }
+    const bool io_f16 = (p.flags & 1u) != 0;
+    const float vx = load_act_f32(x, gid, io_f16);
+    const float vg = load_act_f32(gate, gid, io_f16);
+    const float sig = 1.0f / (1.0f + exp(-vg));
+    store_act_f32(out, gid, vx * sig, io_f16);
+}
+
+kernel void embed_lookup_f32(device const float* embd [[buffer(0)]],
+                             device const uint* token_ids [[buffer(1)]],
+                             device void* out [[buffer(2)]],
+                             constant EmbedParams& p [[buffer(3)]],
+                             uint gid [[thread_position_in_grid]]) {
+    const uint total = p.n_tokens * p.n_embd;
+    if (gid >= total) return;
+    const uint tok = gid / p.n_embd;
+    const uint col = gid % p.n_embd;
+    const uint row = token_ids[tok];
+    store_act_f32(out, gid, embd[size_t(row) * p.n_embd + col], (p.flags & 1u) != 0);
+}
+
+kernel void embed_lookup_f16(device const half* embd [[buffer(0)]],
+                             device const uint* token_ids [[buffer(1)]],
+                             device void* out [[buffer(2)]],
+                             constant EmbedParams& p [[buffer(3)]],
+                             uint gid [[thread_position_in_grid]]) {
+    const uint total = p.n_tokens * p.n_embd;
+    if (gid >= total) return;
+    const uint tok = gid / p.n_embd;
+    const uint col = gid % p.n_embd;
+    const uint row = token_ids[tok];
+    store_act_f32(out, gid, float(embd[size_t(row) * p.n_embd + col]), (p.flags & 1u) != 0);
+}
+
+kernel void embed_lookup_q8_0(device const block_q8_0* embd [[buffer(0)]],
+                              device const uint* token_ids [[buffer(1)]],
+                              device void* out [[buffer(2)]],
+                              constant EmbedParams& p [[buffer(3)]],
+                              uint gid [[thread_position_in_grid]]) {
+    const uint total = p.n_tokens * p.n_embd;
+    if (gid >= total) return;
+    const uint tok = gid / p.n_embd;
+    const uint col = gid % p.n_embd;
+    const uint row = token_ids[tok];
+    const uint nb = p.n_embd / QK8_0;
+    device const block_q8_0* b = embd + size_t(row) * nb + (col / QK8_0);
+    const float v = float(b->d) * float(b->qs[col % QK8_0]);
+    store_act_f32(out, gid, v, (p.flags & 1u) != 0);
+}
+
+kernel void embed_lookup_q4_k(device const block_q4_k* embd [[buffer(0)]],
+                              device const uint* token_ids [[buffer(1)]],
+                              device void* out [[buffer(2)]],
+                              constant EmbedParams& p [[buffer(3)]],
+                              uint gid [[thread_position_in_grid]]) {
+    const uint total = p.n_tokens * p.n_embd;
+    if (gid >= total) return;
+    const uint tok = gid / p.n_embd;
+    const uint col = gid % p.n_embd;
+    const uint row = token_ids[tok];
+    const uint nb = p.n_embd / QK_K;
+    device const block_q4_k* b = embd + size_t(row) * nb + (col / QK_K);
+    const uint e = col % QK_K;
+    const uint sb = e >> 5;
+    const uint l = e & 31u;
+    const uint pair = sb >> 1;
+    const uint qbyte = b->qs[pair * 32u + l];
+    const uint q = ((sb & 1u) != 0) ? (qbyte >> 4) : (qbyte & 0x0Fu);
+    uint sc = 0;
+    uint mn = 0;
+    if (sb < 4u) {
+        sc = b->scales[sb] & 0x3Fu;
+        mn = b->scales[sb + 4u] & 0x3Fu;
+    } else {
+        sc = (b->scales[sb + 4u] & 0x0Fu) | ((b->scales[sb - 4u] >> 6) << 4);
+        mn = (b->scales[sb + 4u] >> 4) | ((b->scales[sb] >> 6) << 4);
+    }
+    const float v = float(b->d) * float(sc) * float(q) - float(b->dmin) * float(mn);
+    store_act_f32(out, gid, v, (p.flags & 1u) != 0);
+}
+
+kernel void embed_lookup_q5_k(device const block_q5_k* embd [[buffer(0)]],
+                              device const uint* token_ids [[buffer(1)]],
+                              device void* out [[buffer(2)]],
+                              constant EmbedParams& p [[buffer(3)]],
+                              uint gid [[thread_position_in_grid]]) {
+    const uint total = p.n_tokens * p.n_embd;
+    if (gid >= total) return;
+    const uint tok = gid / p.n_embd;
+    const uint col = gid % p.n_embd;
+    const uint row = token_ids[tok];
+    const uint nb = p.n_embd / QK_K;
+    device const block_q5_k* b = embd + size_t(row) * nb + (col / QK_K);
+    const uint e = col % QK_K;
+    const uint sb = e >> 5;
+    const uint l = e & 31u;
+    const uint pair = sb >> 1;
+    const uint qbyte = b->qs[pair * 32u + l];
+    const uint ql = ((sb & 1u) != 0) ? (qbyte >> 4) : (qbyte & 0x0Fu);
+    const uint qh = (b->qh[l] >> sb) & 1u;
+    const uint q = ql | (qh << 4);
+    uint sc = 0;
+    uint mn = 0;
+    if (sb < 4u) {
+        sc = b->scales[sb] & 0x3Fu;
+        mn = b->scales[sb + 4u] & 0x3Fu;
+    } else {
+        sc = (b->scales[sb + 4u] & 0x0Fu) | ((b->scales[sb - 4u] >> 6) << 4);
+        mn = (b->scales[sb + 4u] >> 4) | ((b->scales[sb] >> 6) << 4);
+    }
+    const float v = float(b->d) * float(sc) * float(q) - float(b->dmin) * float(mn);
+    store_act_f32(out, gid, v, (p.flags & 1u) != 0);
+}
+
+kernel void embed_lookup_q6_k(device const block_q6_k* embd [[buffer(0)]],
+                              device const uint* token_ids [[buffer(1)]],
+                              device void* out [[buffer(2)]],
+                              constant EmbedParams& p [[buffer(3)]],
+                              uint gid [[thread_position_in_grid]]) {
+    const uint total = p.n_tokens * p.n_embd;
+    if (gid >= total) return;
+    const uint tok = gid / p.n_embd;
+    const uint col = gid % p.n_embd;
+    const uint row = token_ids[tok];
+    const uint nb = p.n_embd / QK_K;
+    device const block_q6_k* b = embd + size_t(row) * nb + (col / QK_K);
+    const uint e = col % QK_K;
+    const uint half_idx = e >> 7;
+    const uint eh = e & 127u;
+    const uint q_idx = eh >> 5;
+    const uint l = eh & 31u;
+    const uint ql_byte = b->ql[64u * half_idx + (q_idx & 1u) * 32u + l];
+    const uint ql4 = (q_idx >= 2u) ? (ql_byte >> 4) : (ql_byte & 0x0Fu);
+    const uint qh_byte = b->qh[32u * half_idx + l];
+    const uint qh2 = (qh_byte >> (2u * q_idx)) & 3u;
+    const int q = int(ql4 | (qh2 << 4)) - 32;
+    const int sc = int(b->scales[8u * half_idx + q_idx * 2u + (l >> 4)]);
+    const float v = float(b->d) * float(sc) * float(q);
+    store_act_f32(out, gid, v, (p.flags & 1u) != 0);
+}
+
+kernel void embed_lookup_iq4_xs(device const block_iq4_xs* embd [[buffer(0)]],
+                                device const uint* token_ids [[buffer(1)]],
+                                device void* out [[buffer(2)]],
+                                constant EmbedParams& p [[buffer(3)]],
+                                uint gid [[thread_position_in_grid]]) {
+    const uint total = p.n_tokens * p.n_embd;
+    if (gid >= total) return;
+    const uint tok = gid / p.n_embd;
+    const uint col = gid % p.n_embd;
+    const uint row = token_ids[tok];
+    const uint nb = p.n_embd / QK_K;
+    device const block_iq4_xs* b = embd + size_t(row) * nb + (col / QK_K);
+    const uint e = col % QK_K;
+    const uint sb = e >> 5;
+    const uint l = e & 31u;
+    const uint low4 = (b->scales_l[sb >> 1] >> (4u * (sb & 1u))) & 0x0Fu;
+    const uint high2 = (b->scales_h >> (2u * sb)) & 3u;
+    const int ls = int(low4 | (high2 << 4)) - 32;
+    const uint qb = b->qs[sb * 16u + (l & 15u)];
+    const uint q = (l >= 16u) ? (qb >> 4) : (qb & 0x0Fu);
+    const float v = float(b->d) * float(ls) * float(kvalues_iq4nl[q]);
+    store_act_f32(out, gid, v, (p.flags & 1u) != 0);
+}
