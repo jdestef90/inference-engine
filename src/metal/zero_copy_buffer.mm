@@ -26,6 +26,8 @@ struct ZeroCopyBuffer::Impl {
     id<MTLBuffer> buffer = nil;
 };
 
+ZeroCopyBuffer::ZeroCopyBuffer() = default;
+
 ZeroCopyBuffer::~ZeroCopyBuffer() {
     release();
 }
