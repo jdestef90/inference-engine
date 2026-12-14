@@ -84,3 +84,7 @@ m1infer_add_test(test_prefix_cache
 m1infer_add_test(test_prefix_store
   SOURCES test_prefix_store.cpp
   LIBS m1infer::core)
+
+m1infer_add_test(test_server
+  SOURCES test_server.cpp
+  LIBS m1infer::server m1infer::httplib)
