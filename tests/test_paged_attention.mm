@@ -1,0 +1,278 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#import <Metal/Metal.h>
+
+#include <m1infer/metal/paged_attention.hpp>
+#include <m1infer/metal/shader_runtime.hpp>
+#include <m1infer/metal/zero_copy_buffer.hpp>
+#include M1INFER_EMBEDDED_SHADER_HEADER
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <random>
+#include <vector>
+
+namespace {
+
+using namespace m1infer::metal;
+
+std::vector<std::uint16_t> to_f16(const std::vector<float>& src) {
+    std::vector<std::uint16_t> dst(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        __fp16 h = static_cast<__fp16>(src[i]);
+        std::uint16_t bits = 0;
+        std::memcpy(&bits, &h, sizeof(bits));
+        dst[i] = bits;
+    }
+    return dst;
+}
+
+std::vector<float> from_f16(const std::uint16_t* src, std::size_t n) {
+    std::vector<float> dst(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        __fp16 h;
+        std::memcpy(&h, &src[i], sizeof(h));
+        dst[i] = static_cast<float>(h);
+    }
+    return dst;
+}
+
+// Independent CPU FP32 causal/SWA GQA reference operating on F16-quantized Q/K/V
+// (matching the F16 inter-layer activation boundary).
+std::vector<float> cpu_attention_ref(const std::vector<float>& q_f32,
+                                     const std::vector<float>& k_f32,
+                                     const std::vector<float>& v_f32,
+                                     const PagedAttentionConfig& cfg,
+                                     std::uint32_t q_start_pos,
+                                     std::uint32_t n_q_tokens,
+                                     std::uint32_t kv_len) {
+    const std::uint32_t gqa = cfg.n_q_heads / cfg.n_kv_heads;
+    const float scale = (cfg.attn_scale == 0.0f)
+                            ? (1.0f / std::sqrt(static_cast<float>(cfg.d_head)))
+                            : cfg.attn_scale;
+    std::vector<float> out(static_cast<std::size_t>(n_q_tokens) * cfg.n_q_heads * cfg.d_head, 0.0f);
+
+    for (std::uint32_t qi = 0; qi < n_q_tokens; ++qi) {
+        const std::uint32_t q_pos = q_start_pos + qi;
+        for (std::uint32_t qh = 0; qh < cfg.n_q_heads; ++qh) {
+            const std::uint32_t kvh = qh / gqa;
+            const float* q_ptr = &q_f32[(qi * cfg.n_q_heads + qh) * cfg.d_head];
+
+            std::uint32_t k_begin = 0;
+            if (cfg.window_size > 0 && q_pos + 1 > cfg.window_size) {
+                k_begin = q_pos + 1 - cfg.window_size;
+            }
+            const std::uint32_t k_end = std::min(kv_len, q_pos + 1);
+
+            float m = -std::numeric_limits<float>::infinity();
+            std::vector<float> scores(k_end - k_begin, 0.0f);
+            for (std::uint32_t kp = k_begin; kp < k_end; ++kp) {
+                const float* k_ptr = &k_f32[(kp * cfg.n_kv_heads + kvh) * cfg.d_head];
+                float dot = 0.0f;
+                for (std::uint32_t d = 0; d < cfg.d_head; ++d) {
+                    dot += q_ptr[d] * k_ptr[d];
+                }
+                const float s = dot * scale;
+                scores[kp - k_begin] = s;
+                m = std::max(m, s);
+            }
+
+            float l = 0.0f;
+            for (float& s : scores) {
+                s = std::exp(s - m);
+                l += s;
+            }
+            const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+
+            float* o_ptr = &out[(qi * cfg.n_q_heads + qh) * cfg.d_head];
+            for (std::uint32_t kp = k_begin; kp < k_end; ++kp) {
+                const float p = scores[kp - k_begin] * inv_l;
+                const float* v_ptr = &v_f32[(kp * cfg.n_kv_heads + kvh) * cfg.d_head];
+                for (std::uint32_t d = 0; d < cfg.d_head; ++d) {
+                    o_ptr[d] += p * v_ptr[d];
+                }
+            }
+        }
+    }
+    return out;
+}
+
+struct MetalEnv {
+    id<MTLDevice> device = nil;
+    id<MTLCommandQueue> queue = nil;
+    std::unique_ptr<ShaderRuntime> runtime;
+
+    MetalEnv() {
+        device = MTLCreateSystemDefaultDevice();
+        REQUIRE((device != nil));
+        queue = [device newCommandQueue];
+        REQUIRE((queue != nil));
+        ShaderLibraryOptions opts;
+        opts.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
+        opts.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
+        opts.no_shader_cache = true;
+        runtime = std::make_unique<ShaderRuntime>((__bridge void*)device, std::move(opts));
+    }
+};
+
+void run_paged_attention_case(MetalEnv& env,
+                              const PagedAttentionConfig& cfg,
+                              std::uint32_t kv_len,
+                              std::uint32_t q_start_pos,
+                              std::uint32_t n_q_tokens,
+                              const std::vector<std::uint32_t>& page_table,
+                              float max_abs_tol,
+                              std::uint32_t seed) {
+    PagedAttention pa((__bridge void*)env.device, *env.runtime);
+
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+
+    std::vector<float> k_f32(static_cast<std::size_t>(kv_len) * cfg.n_kv_heads * cfg.d_head);
+    std::vector<float> v_f32(static_cast<std::size_t>(kv_len) * cfg.n_kv_heads * cfg.d_head);
+    std::vector<float> q_f32(static_cast<std::size_t>(n_q_tokens) * cfg.n_q_heads * cfg.d_head);
+    for (float& x : k_f32) x = dist(rng);
+    for (float& x : v_f32) x = dist(rng);
+    for (float& x : q_f32) x = dist(rng);
+
+    auto k_f16_vec = to_f16(k_f32);
+    auto v_f16_vec = to_f16(v_f32);
+    auto q_f16_vec = to_f16(q_f32);
+
+    // Round-trip through F16 so CPU reference sees the exact same F16 inputs.
+    auto k_ref_in = from_f16(k_f16_vec.data(), k_f16_vec.size());
+    auto v_ref_in = from_f16(v_f16_vec.data(), v_f16_vec.size());
+    auto q_ref_in = from_f16(q_f16_vec.data(), q_f16_vec.size());
+    auto expected = cpu_attention_ref(q_ref_in, k_ref_in, v_ref_in, cfg, q_start_pos, n_q_tokens, kv_len);
+
+    ZeroCopyBuffer k_in_buf(k_f16_vec.size() * sizeof(std::uint16_t));
+    ZeroCopyBuffer v_in_buf(v_f16_vec.size() * sizeof(std::uint16_t));
+    ZeroCopyBuffer q_in_buf(q_f16_vec.size() * sizeof(std::uint16_t));
+    ZeroCopyBuffer out_buf(q_f16_vec.size() * sizeof(std::uint16_t));
+    std::memcpy(k_in_buf.contents(), k_f16_vec.data(), k_f16_vec.size() * sizeof(std::uint16_t));
+    std::memcpy(v_in_buf.contents(), v_f16_vec.data(), v_f16_vec.size() * sizeof(std::uint16_t));
+    std::memcpy(q_in_buf.contents(), q_f16_vec.data(), q_f16_vec.size() * sizeof(std::uint16_t));
+    std::memset(out_buf.contents(), 0, out_buf.size());
+
+    const std::uint32_t n_phys_pages =
+        *std::max_element(page_table.begin(), page_table.end()) + 1;
+    const std::size_t page_bytes = PagedAttention::kv_page_bytes(cfg);
+    ZeroCopyBuffer k_pages_buf(n_phys_pages * page_bytes);
+    ZeroCopyBuffer v_pages_buf(n_phys_pages * page_bytes);
+    ZeroCopyBuffer pt_buf(page_table.size() * sizeof(std::uint32_t));
+    std::memset(k_pages_buf.contents(), 0, k_pages_buf.size());
+    std::memset(v_pages_buf.contents(), 0, v_pages_buf.size());
+    std::memcpy(pt_buf.contents(), page_table.data(), page_table.size() * sizeof(std::uint32_t));
+
+    id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+    pa.append_kv((__bridge void*)cb,
+                 cfg,
+                 k_in_buf.native_buffer(),
+                 v_in_buf.native_buffer(),
+                 k_pages_buf.native_buffer(),
+                 v_pages_buf.native_buffer(),
+                 pt_buf.native_buffer(),
+                 0,
+                 kv_len);
+    pa.forward((__bridge void*)cb,
+               cfg,
+               q_in_buf.native_buffer(),
+               k_pages_buf.native_buffer(),
+               v_pages_buf.native_buffer(),
+               pt_buf.native_buffer(),
+               out_buf.native_buffer(),
+               q_start_pos,
+               n_q_tokens,
+               kv_len);
+    [cb commit];
+    [cb waitUntilCompleted];
+    REQUIRE([cb status] == MTLCommandBufferStatusCompleted);
+
+    auto actual = from_f16(static_cast<const std::uint16_t*>(out_buf.contents()), expected.size());
+    float max_err = 0.0f;
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        max_err = std::max(max_err, std::abs(actual[i] - expected[i]));
+    }
+    CHECK(max_err < max_abs_tol);
+}
+
+} // namespace
+
+TEST_CASE("PagedAttention Q8_0 prefill across non-contiguous 256-token pages (16Q/4KV, d=256)") {
+    MetalEnv env;
+    PagedAttentionConfig cfg;
+    cfg.n_q_heads = 16;
+    cfg.n_kv_heads = 4;
+    cfg.d_head = 256;
+    cfg.page_tokens = 256;
+    cfg.kv_type = KvQuantType::Q8_0;
+
+    // 300 tokens -> 2 logical pages, mapped non-contiguously to physical pages 2 and 0.
+    run_paged_attention_case(env, cfg, /*kv_len=*/300, /*q_start_pos=*/0, /*n_q_tokens=*/300, {2, 0}, 1.5e-2f, 42);
+}
+
+TEST_CASE("PagedAttention Q8_0 single-token decode (16Q/2KV, d=256)") {
+    MetalEnv env;
+    PagedAttentionConfig cfg;
+    cfg.n_q_heads = 16;
+    cfg.n_kv_heads = 2;
+    cfg.d_head = 256;
+    cfg.page_tokens = 256;
+    cfg.kv_type = KvQuantType::Q8_0;
+
+    // 521 tokens across 3 non-contiguous pages {3, 0, 1}, decode at pos 520.
+    run_paged_attention_case(env, cfg, /*kv_len=*/521, /*q_start_pos=*/520, /*n_q_tokens=*/1, {3, 0, 1}, 1.5e-2f, 101);
+}
+
+TEST_CASE("PagedAttention Q8_0 d=512 prefill and decode (16Q/1KV)") {
+    MetalEnv env;
+    PagedAttentionConfig cfg;
+    cfg.n_q_heads = 16;
+    cfg.n_kv_heads = 1;
+    cfg.d_head = 512;
+    cfg.page_tokens = 256;
+    cfg.kv_type = KvQuantType::Q8_0;
+
+    // Prefill 270 tokens across {1, 0}
+    run_paged_attention_case(env, cfg, /*kv_len=*/270, /*q_start_pos=*/0, /*n_q_tokens=*/270, {1, 0}, 1.5e-2f, 202);
+    // Decode 1 token at pos 269
+    run_paged_attention_case(env, cfg, /*kv_len=*/270, /*q_start_pos=*/269, /*n_q_tokens=*/1, {1, 0}, 1.5e-2f, 203);
+}
+
+TEST_CASE("PagedAttention Q8_0 sliding-window attention (16Q/8KV, d=256, window=128)") {
+    MetalEnv env;
+    PagedAttentionConfig cfg;
+    cfg.n_q_heads = 16;
+    cfg.n_kv_heads = 8;
+    cfg.d_head = 256;
+    cfg.page_tokens = 256;
+    cfg.window_size = 128;
+    cfg.kv_type = KvQuantType::Q8_0;
+
+    run_paged_attention_case(env, cfg, /*kv_len=*/300, /*q_start_pos=*/100, /*n_q_tokens=*/200, {1, 2}, 1.5e-2f, 303);
+}
+
+TEST_CASE("PagedAttention opt-in F16 KV diagnostic path (16Q/4KV d=256 & 16Q/1KV d=512)") {
+    MetalEnv env;
+    {
+        PagedAttentionConfig cfg;
+        cfg.n_q_heads = 16;
+        cfg.n_kv_heads = 4;
+        cfg.d_head = 256;
+        cfg.page_tokens = 256;
+        cfg.kv_type = KvQuantType::F16;
+        run_paged_attention_case(env, cfg, /*kv_len=*/300, /*q_start_pos=*/0, /*n_q_tokens=*/300, {2, 0}, 2.0e-3f, 404);
+    }
+    {
+        PagedAttentionConfig cfg;
+        cfg.n_q_heads = 16;
+        cfg.n_kv_heads = 1;
+        cfg.d_head = 512;
+        cfg.page_tokens = 256;
+        cfg.kv_type = KvQuantType::F16;
+        run_paged_attention_case(env, cfg, /*kv_len=*/270, /*q_start_pos=*/269, /*n_q_tokens=*/1, {1, 0}, 2.0e-3f, 405);
+    }
+}

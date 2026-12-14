@@ -28,3 +28,15 @@ m1infer_add_test(test_zero_copy_buffer
   LIBS m1infer::metal)
 set_source_files_properties(test_zero_copy_buffer.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+m1infer_add_test(test_paged_attention
+  SOURCES test_paged_attention.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_paged_attention.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+m1infer_add_test(test_gated_delta_net
+  SOURCES test_gated_delta_net.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_gated_delta_net.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
