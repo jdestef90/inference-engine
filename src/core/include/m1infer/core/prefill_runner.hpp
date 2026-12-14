@@ -73,6 +73,11 @@ struct ActivePrefixState {
         std::uint32_t layer_idx = 0;
         metal::ZeroCopyBuffer k_pages;
         metal::ZeroCopyBuffer v_pages;
+        void* k_pages_mtl = nullptr;
+        void* v_pages_mtl = nullptr;
+
+        void* k_buf() const { return k_pages_mtl ? k_pages_mtl : k_pages.native_buffer(); }
+        void* v_buf() const { return v_pages_mtl ? v_pages_mtl : v_pages.native_buffer(); }
     };
 
     std::uint32_t n_layers = 0;

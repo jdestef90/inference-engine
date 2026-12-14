@@ -276,3 +276,89 @@ TEST_CASE("Qwen35Runner chunked prefill vs decode parity and greedy determinism"
     };
     CHECK(run_decode() == run_decode());
 }
+
+TEST_CASE("Slice 4: Qwen35Runner linear and branched Warm Prefix Turns match Cold Prefill logits with 0 ledger leaks") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_warm.gguf"};
+    write_synthetic_qwen35_gguf(tmp.path);
+
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger);
+        Qwen35RunnerOptions opts;
+        opts.max_chunk_tokens = 64;
+        Qwen35Runner runner(gguf, model_pool, opts);
+
+        // Build prompts:
+        //   sys: 280 tokens (1 full 256-token page + 24 tokens in page 1 -> tests tail CoW!)
+        //   turn1: sys + 20 tokens = 300 tokens
+        //   turn2_linear: turn1 + 40 tokens = 340 tokens
+        //   turn3_branch: sys + 45 different tokens = 325 tokens
+        std::vector<std::int32_t> sys(280);
+        for (std::size_t i = 0; i < sys.size(); ++i) {
+            sys[i] = static_cast<std::int32_t>((i * 7 + 3) % 256);
+        }
+        auto turn1 = sys;
+        for (int i = 0; i < 20; ++i) turn1.push_back((i * 11 + 5) % 256);
+
+        auto turn2_linear = turn1;
+        for (int i = 0; i < 40; ++i) turn2_linear.push_back((i * 13 + 17) % 256);
+
+        auto turn3_branch = sys;
+        for (int i = 0; i < 45; ++i) turn3_branch.push_back((i * 19 + 101) % 256);
+
+        // Cold Prefill baselines (F16 KV)
+        auto cold_st2 = runner.create_prefix_state(512, KvQuantType::F16);
+        const auto cold_logits2 = runner.eval_logits_f32(turn2_linear, cold_st2);
+
+        auto cold_st3 = runner.create_prefix_state(512, KvQuantType::F16);
+        const auto cold_logits3 = runner.eval_logits_f32(turn3_branch, cold_st3);
+
+        // Warm Prefix Turns using Qwen35PrefixPool
+        m1infer::core::Qwen35PrefixPool prefix_pool(
+            runner.config(), ledger, /*max_pool_pages=*/16, /*max_ram_bytes=*/0, KvQuantType::F16);
+        CHECK(prefix_pool.reserved_ledger_bytes() > 0);
+
+        auto warm_st = prefix_pool.create_active_state(512);
+
+        // Turn 1 (cold into cache, captures SystemBoundary at 280 and TurnTip at 300)
+        m1infer::core::WarmPrefillOptions w1_opts;
+        w1_opts.branch_id = 1;
+        w1_opts.system_prefix_len = 280;
+        m1infer::core::WarmPrefillResult r1;
+        (void)runner.eval_logits_f32_warm(turn1, prefix_pool, warm_st, w1_opts, &r1);
+        CHECK(r1.cache_n == 0);
+        CHECK(r1.prompt_n == 300);
+        CHECK(r1.checkpoints_captured == 2); // SystemBoundary(280) + TurnTip(300)
+
+        // Turn 2: Linear Warm Prefix Turn (reuses 300 tokens, evaluates 40)
+        m1infer::core::WarmPrefillOptions w2_opts;
+        w2_opts.branch_id = 1;
+        m1infer::core::WarmPrefillResult r2;
+        const auto warm_logits2 = runner.eval_logits_f32_warm(turn2_linear, prefix_pool, warm_st, w2_opts, &r2);
+        CHECK(r2.cache_n == 300);
+        CHECK(r2.prompt_n == 40);
+        CHECK(cosine_similarity(cold_logits2, warm_logits2) >= 0.9999);
+
+        auto argmax = [](const std::vector<float>& v) -> std::int32_t {
+            return static_cast<std::int32_t>(
+                std::distance(v.begin(), std::max_element(v.begin(), v.end())));
+        };
+        CHECK(argmax(cold_logits2) == argmax(warm_logits2));
+
+        // Turn 3: Branched Warm Prefix Turn (diverges at 280 -> reuses 280 tokens via SystemBoundary + CoW!)
+        m1infer::core::WarmPrefillOptions w3_opts;
+        w3_opts.branch_id = 2;
+        m1infer::core::WarmPrefillResult r3;
+        const auto warm_logits3 = runner.eval_logits_f32_warm(turn3_branch, prefix_pool, warm_st, w3_opts, &r3);
+        CHECK(r3.cache_n == 280);
+        CHECK(r3.prompt_n == 45);
+        CHECK(cosine_similarity(cold_logits3, warm_logits3) >= 0.9999);
+        CHECK(argmax(cold_logits3) == argmax(warm_logits3));
+        CHECK(prefix_pool.cache().stats().cow_copies == 1);
+
+        prefix_pool.release();
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}

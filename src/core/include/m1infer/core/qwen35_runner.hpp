@@ -1,6 +1,7 @@
 #pragma once
 
 #include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/prefix_cache.hpp>
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/metal/dense_kernels.hpp>
@@ -140,6 +141,72 @@ struct Qwen35RunnerOptions {
     std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
 };
 
+struct WarmPrefillOptions {
+    std::uint64_t branch_id = 1;
+    std::uint32_t system_prefix_len = 0;
+    bool capture_turn_tip = true;
+    std::function<bool()> should_abort;
+};
+
+struct WarmPrefillResult {
+    std::uint32_t cache_n = 0;
+    std::uint32_t prompt_n = 0;
+    double prompt_ms = 0.0;
+    double ttft_ms = 0.0;
+    bool aborted = false;
+    std::uint32_t checkpoints_captured = 0;
+};
+
+// Shared ZeroCopyBuffer KV Page pool + PrefixCache for Qwen3.5, accounted in
+// MemoryLedger under LedgerCategory::PrefixState.
+class Qwen35PrefixPool {
+public:
+    Qwen35PrefixPool(const Qwen35Config& cfg,
+                     MemoryLedger& ledger,
+                     std::uint32_t max_pool_pages,
+                     std::uint64_t max_ram_bytes = 0,
+                     metal::KvQuantType kv_type = metal::KvQuantType::Q8_0,
+                     PrefixSpillCallback spill_cb = {});
+    ~Qwen35PrefixPool();
+
+    Qwen35PrefixPool(const Qwen35PrefixPool&) = delete;
+    Qwen35PrefixPool& operator=(const Qwen35PrefixPool&) = delete;
+
+    PrefixCache& cache() { return *cache_; }
+    const PrefixCache& cache() const { return *cache_; }
+    std::uint32_t max_pool_pages() const { return max_pool_pages_; }
+    metal::KvQuantType kv_type() const { return kv_type_; }
+    std::uint64_t reserved_ledger_bytes() const { return reserved_bytes_; }
+
+    // Creates a lightweight ActivePrefixState bound to this shared KV pool.
+    ActivePrefixState create_active_state(std::uint32_t max_seq_len) const;
+
+    // Captures a PrefixCheckpointData snapshot from `state`'s SSM layers.
+    PrefixCheckpointData capture_checkpoint(const ActivePrefixState& state,
+                                            CheckpointKind kind,
+                                            std::uint32_t token_pos,
+                                            std::uint64_t branch_id) const;
+
+    // Restores `state`'s SSM layers from a PrefixCheckpointData snapshot.
+    void restore_checkpoint(ActivePrefixState& state,
+                            const PrefixCheckpointData& cp) const;
+
+    // Releases all ZeroCopyBuffers and MemoryLedger reservations (idempotent).
+    void release();
+
+private:
+    Qwen35Config cfg_;
+    MemoryLedger* ledger_ = nullptr;
+    std::uint32_t max_pool_pages_ = 0;
+    metal::KvQuantType kv_type_ = metal::KvQuantType::Q8_0;
+    metal::PagedAttentionConfig attn_cfg_{};
+    std::uint64_t reserved_bytes_ = 0;
+
+    std::vector<metal::ZeroCopyBuffer> k_pools_;
+    std::vector<metal::ZeroCopyBuffer> v_pools_;
+    std::unique_ptr<PrefixCache> cache_;
+};
+
 // End-to-end RAM-Resident Qwen3.5-4B execution engine owning the Metal
 // device, ShaderRuntime, kernels, PrefillRunner, and double-buffered decode
 // command buffers.
@@ -165,6 +232,13 @@ public:
                          ActivePrefixState& state,
                          std::uint32_t start_pos = 0);
 
+    // Runs a Warm Prefix Turn over `tokens` using `pool`'s Radix Tree and
+    // automatic Prefix Checkpoints (SystemBoundary, Periodic 4096, TurnTip, AbortBoundary).
+    WarmPrefillResult prefill_warm(std::span<const std::int32_t> tokens,
+                                   Qwen35PrefixPool& pool,
+                                   ActivePrefixState& state,
+                                   const WarmPrefillOptions& opts = {});
+
     // Single-token double-buffered MTLCommandBuffer decode step.
     // Returns top-k candidates sorted descending by logit.
     std::span<const metal::TopKCandidate> decode_step(
@@ -177,6 +251,13 @@ public:
     std::vector<float> eval_logits_f32(std::span<const std::int32_t> tokens,
                                        ActivePrefixState& state,
                                        std::uint32_t start_pos = 0);
+
+    // Warm Prefix Turn variant of eval_logits_f32.
+    std::vector<float> eval_logits_f32_warm(std::span<const std::int32_t> tokens,
+                                            Qwen35PrefixPool& pool,
+                                            ActivePrefixState& state,
+                                            const WarmPrefillOptions& opts = {},
+                                            WarmPrefillResult* out_result = nullptr);
 
 private:
     void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);

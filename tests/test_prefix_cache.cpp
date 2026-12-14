@@ -1,0 +1,320 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include <m1infer/core/prefix_cache.hpp>
+
+#include <cstdint>
+#include <vector>
+
+namespace {
+
+using namespace m1infer::core;
+
+std::vector<std::int32_t> make_tokens(std::uint32_t count, std::int32_t base = 1000) {
+    std::vector<std::int32_t> t(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        t[i] = base + static_cast<std::int32_t>(i);
+    }
+    return t;
+}
+
+PrefixCacheConfig make_pure_kv_config(std::uint64_t max_ram_bytes = 64ULL << 20) {
+    PrefixCacheConfig cfg;
+    cfg.page_tokens = 256;
+    cfg.max_ram_bytes = max_ram_bytes;
+    cfg.layers.push_back({0, LayerStateKind::PagedGlobalKV, 4096, 0, 0});
+    return cfg;
+}
+
+} // namespace
+
+TEST_CASE("Slice 1: Radix-tree LCP lookup, CoW branching, and exact tail-page trimming") {
+    struct CowCopyEvent {
+        std::uint32_t src;
+        std::uint32_t dst;
+        std::uint32_t valid_tokens;
+    };
+    std::vector<CowCopyEvent> cow_events;
+
+    PrefixCacheConfig cfg = make_pure_kv_config();
+    cfg.cow_page_copy = [&](std::uint32_t src, std::uint32_t dst, std::uint32_t valid_tokens) {
+        cow_events.push_back({src, dst, valid_tokens});
+    };
+
+    PrefixCache cache(std::move(cfg));
+
+    // Turn 1: 300 tokens -> 1 full 256-token page (P0) + 44-token partial tail page (P1).
+    auto turn1 = make_tokens(300, 100);
+    auto m1 = cache.lookup(turn1);
+    CHECK(m1.lcp_tokens == 0);
+    CHECK(m1.cache_n == 0);
+    CHECK(m1.page_table.empty());
+
+    auto p1 = cache.begin_branch_write(turn1, m1);
+    CHECK(p1.start_pos == 0);
+    REQUIRE(p1.page_table.size() == 2);
+    const std::uint32_t page0 = p1.page_table[0];
+    const std::uint32_t page1 = p1.page_table[1];
+    CHECK(page0 != page1);
+    cache.commit_branch_write(p1.pin_handle, turn1, p1, /*branch_id=*/1);
+
+    // Exact match returns all 300 tokens.
+    auto m_exact = cache.lookup(turn1);
+    CHECK(m_exact.lcp_tokens == 300);
+    CHECK(m_exact.cache_n == 300);
+    REQUIRE(m_exact.page_table.size() == 2);
+    CHECK(m_exact.page_table[0] == page0);
+    CHECK(m_exact.page_table[1] == page1);
+
+    // Turn 2: diverges at token 280 (24 tokens into page1).
+    // Must reuse page0 (zero-copy) and CoW-copy only 24 valid tokens from page1 -> page2.
+    auto turn2 = make_tokens(280, 100);
+    for (int i = 0; i < 40; ++i) {
+        turn2.push_back(9000 + i);
+    }
+    auto m2 = cache.lookup(turn2);
+    CHECK(m2.lcp_tokens == 280);
+    CHECK(m2.cache_n == 280);
+    CHECK(m2.tail_needs_cow);
+    REQUIRE(m2.page_table.size() == 2);
+    CHECK(m2.page_table[0] == page0);
+
+    auto p2 = cache.begin_branch_write(turn2, m2);
+    CHECK(p2.start_pos == 280);
+    REQUIRE(p2.page_table.size() == 2);
+    CHECK(p2.page_table[0] == page0); // Shared!
+    CHECK(p2.page_table[1] != page1); // CoW copy!
+    REQUIRE(cow_events.size() == 1);
+    CHECK(cow_events[0].src == page1);
+    CHECK(cow_events[0].dst == p2.page_table[1]);
+    CHECK(cow_events[0].valid_tokens == 24);
+    cache.commit_branch_write(p2.pin_handle, turn2, p2, /*branch_id=*/2);
+
+    // Both Turn 1 (300 tokens) and Turn 2 (320 tokens) remain intact and distinct.
+    auto m1_after = cache.lookup(turn1);
+    CHECK(m1_after.lcp_tokens == 300);
+    CHECK(m1_after.page_table[0] == page0);
+    CHECK(m1_after.page_table[1] == page1);
+
+    auto m2_after = cache.lookup(turn2);
+    CHECK(m2_after.lcp_tokens == 320);
+    CHECK(m2_after.page_table[0] == page0);
+    CHECK(m2_after.page_table[1] == p2.page_table[1]);
+    CHECK(cache.page_refcount(page0) >= 1);
+    CHECK(cache.stats().cow_copies == 1);
+}
+
+TEST_CASE("Slice 2: Hybrid checkpoint snapping, <= 40% historical soft cap, and active-context-first eviction") {
+    constexpr std::uint64_t kMb = 1024ULL * 1024ULL;
+    // Total RAM cap = 100 MiB -> 40% historical soft cap = 40 MiB.
+    // Each KV page = 1 MiB (256 tokens). Each checkpoint = 15 MiB.
+    std::vector<PrefixSpillRecord> spills;
+
+    PrefixCacheConfig cfg;
+    cfg.page_tokens = 256;
+    cfg.max_ram_bytes = 100 * kMb;
+    cfg.historical_checkpoint_soft_cap_ratio = 0.40;
+    cfg.layers.push_back({0, LayerStateKind::PagedGlobalKV, 1 * kMb, 0, 0});
+    cfg.layers.push_back({1, LayerStateKind::OpaqueCheckpointState, 0, 0, 15 * kMb});
+    cfg.spill_callback = [&](const PrefixSpillRecord& rec) {
+        spills.push_back(rec);
+    };
+
+    PrefixCache cache(std::move(cfg));
+
+    // Commit a 16,384-token (64 pages = 64 MiB) branch with:
+    // - SystemBoundary at 1,024 (15 MiB)
+    // - Periodic checkpoints at 4,096, 8,192, 12,288 (3 * 15 MiB = 45 MiB -> exceeds 40 MiB soft cap!)
+    // - TurnTip at 16,384 (15 MiB, active branch tip)
+    auto tokens = make_tokens(16384, 5000);
+    auto m = cache.lookup(tokens);
+    auto plan = cache.begin_branch_write(tokens, m);
+
+    std::vector<PrefixCheckpointData> cps;
+    for (std::uint32_t pos : {1024u, 4096u, 8192u, 12288u}) {
+        PrefixCheckpointData cp;
+        cp.kind = (pos == 1024u) ? CheckpointKind::SystemBoundary : CheckpointKind::Periodic;
+        cp.token_pos = pos;
+        cp.branch_id = 1;
+        cp.accounted_bytes = 15 * kMb;
+        cps.push_back(std::move(cp));
+    }
+    {
+        PrefixCheckpointData tip;
+        tip.kind = CheckpointKind::TurnTip;
+        tip.token_pos = 16384;
+        tip.branch_id = 1;
+        tip.accounted_bytes = 15 * kMb;
+        cps.push_back(std::move(tip));
+    }
+
+    cache.commit_branch_write(plan.pin_handle, tokens, plan, /*branch_id=*/1, std::move(cps));
+
+    const auto st = cache.stats();
+    // 64 MiB KV pages + 15 MiB TurnTip = 79 MiB, leaving <= 21 MiB for historical checkpoints!
+    // Historical checkpoints must have spilled down to <= 15 MiB (and <= 40 MiB soft cap)
+    // WITHOUT evicting any of the 64 active KV pages or the TurnTip!
+    CHECK(st.active_physical_pages == 64);
+    CHECK(st.active_tip_checkpoints == 1);
+    CHECK(st.historical_checkpoints_ram_bytes <= 40 * kMb);
+    CHECK(st.total_ram_bytes <= 100 * kMb);
+    CHECK(st.historical_spills >= 3);
+    CHECK(st.tip_spills == 0);
+    CHECK(st.page_evictions == 0);
+
+    // Hybrid lookup on a divergent branch at token 14,000 must snap back to a surviving
+    // checkpoint <= 14,000 (or 0 if all historicals <= 14,000 were spilled to make room for active KV!).
+    auto branch = make_tokens(14000, 5000);
+    branch.push_back(999999);
+    auto mb = cache.lookup(branch);
+    CHECK(mb.lcp_tokens == 14000);
+    CHECK(mb.cache_n <= 12288);
+    if (mb.cache_n > 0) {
+        REQUIRE(mb.checkpoint != nullptr);
+        CHECK(mb.checkpoint->token_pos == mb.cache_n);
+    }
+
+    // Now grow active context to 85 pages (85 MiB + 15 MiB TurnTip = 100 MiB) ->
+    // historical checkpoints must drop to 0 before any active KV page is evicted!
+    auto long_tokens = make_tokens(21760, 5000); // 85 pages
+    auto ml = cache.lookup(long_tokens);
+    auto pl = cache.begin_branch_write(long_tokens, ml);
+    PrefixCheckpointData tip2;
+    tip2.kind = CheckpointKind::TurnTip;
+    tip2.token_pos = 21760;
+    tip2.branch_id = 1;
+    tip2.accounted_bytes = 15 * kMb;
+    cache.commit_branch_write(pl.pin_handle, long_tokens, pl, /*branch_id=*/1, {tip2});
+
+    const auto st2 = cache.stats();
+    CHECK(st2.active_historical_checkpoints == 0);
+    CHECK(st2.historical_checkpoints_ram_bytes == 0);
+    CHECK(st2.total_ram_bytes <= 100 * kMb);
+}
+
+TEST_CASE("Slice 2b: Abort-boundary checkpoint threshold (>= 1,024 new tokens)") {
+    constexpr std::uint64_t kMb = 1024ULL * 1024ULL;
+    PrefixCacheConfig cfg;
+    cfg.page_tokens = 256;
+    cfg.max_ram_bytes = 64 * kMb;
+    cfg.abort_checkpoint_min_new_tokens = 1024;
+    cfg.layers.push_back({0, LayerStateKind::PagedGlobalKV, 4096, 0, 0});
+    cfg.layers.push_back({1, LayerStateKind::OpaqueCheckpointState, 0, 0, 1 * kMb});
+
+    PrefixCache cache(std::move(cfg));
+
+    // Abort with only 512 new tokens -> NO abort checkpoint saved.
+    auto t_short = make_tokens(512, 10);
+    auto m1 = cache.lookup(t_short);
+    auto p1 = cache.begin_branch_write(t_short, m1);
+    PrefixCheckpointData cp_short;
+    cp_short.accounted_bytes = 1 * kMb;
+    cache.abort_branch_write(p1.pin_handle, t_short, p1, /*branch_id=*/1, cp_short);
+    CHECK(cache.lookup(t_short).cache_n == 0);
+
+    // Abort with 1,024 new tokens -> AbortBoundary checkpoint IS saved and reusable.
+    auto t_ok = make_tokens(1024, 2000);
+    auto m2 = cache.lookup(t_ok);
+    auto p2 = cache.begin_branch_write(t_ok, m2);
+    PrefixCheckpointData cp_ok;
+    cp_ok.accounted_bytes = 1 * kMb;
+    cache.abort_branch_write(p2.pin_handle, t_ok, p2, /*branch_id=*/2, cp_ok);
+    auto m2_after = cache.lookup(t_ok);
+    CHECK(m2_after.cache_n == 1024);
+    REQUIRE(m2_after.checkpoint != nullptr);
+    CHECK(m2_after.checkpoint->kind == CheckpointKind::AbortBoundary);
+}
+
+TEST_CASE("Slice 3: Branch-aware refcounted LRU and 3-session interleaved simulation (~64K + 2x ~16-32K + ~2K)") {
+    // Simulate 3 concurrent sessions + 1 stray turn exceeding RAM cap:
+    //   Main session: ~64K tokens (250 pages)
+    //   Subagent A:   ~24K tokens (94 pages), sharing 4K system prefix with Main
+    //   Subagent B:   ~20K tokens (78 pages), sharing 4K system prefix with Main
+    //   Stray turn:   ~2K  tokens (8 pages), unshared
+    // Total unique pages ~ 250 + 78 + 62 + 8 = 398 pages.
+    // Set RAM cap so ~280 pages + 2 tip checkpoints fit in RAM, forcing synchronous spill
+    // of evicted branch KV pages and tip checkpoints!
+    constexpr std::uint64_t kPageBytes = 1024; // 1 KiB synthetic page
+    constexpr std::uint64_t kTipBytes = 16 * 1024; // 16 KiB synthetic tip checkpoint
+    constexpr std::uint64_t kMaxRam = 280 * kPageBytes + 2 * kTipBytes;
+
+    struct SpilledTip {
+        std::vector<std::int32_t> tokens;
+        PrefixCheckpointData checkpoint;
+    };
+    std::vector<SpilledTip> spilled_tips;
+
+    PrefixCacheConfig cfg;
+    cfg.page_tokens = 256;
+    cfg.max_ram_bytes = kMaxRam;
+    cfg.layers.push_back({0, LayerStateKind::PagedGlobalKV, kPageBytes, 0, 0});
+    cfg.layers.push_back({1, LayerStateKind::OpaqueCheckpointState, 0, 0, kTipBytes});
+    cfg.spill_callback = [&](const PrefixSpillRecord& rec) {
+        if (rec.is_branch_tip && rec.has_checkpoint) {
+            spilled_tips.push_back({rec.tokens, rec.checkpoint});
+        }
+    };
+
+    PrefixCache cache(std::move(cfg));
+
+    const auto sys_prefix = make_tokens(4096, 100);
+    auto make_session = [&](std::uint32_t total_len, std::int32_t salt) {
+        auto t = sys_prefix;
+        auto extra = make_tokens(total_len - 4096, salt);
+        t.insert(t.end(), extra.begin(), extra.end());
+        return t;
+    };
+
+    const auto main_tokens = make_session(64000, 100000);
+    const auto sub_a_tokens = make_session(24576, 200000);
+    const auto sub_b_tokens = make_session(20480, 300000);
+    const auto stray_tokens = make_tokens(2048, 400000);
+
+    auto run_turn = [&](std::span<const std::int32_t> tokens, std::uint64_t branch_id) {
+        auto m = cache.lookup(tokens);
+        auto p = cache.begin_branch_write(tokens, m);
+        PrefixCheckpointData tip;
+        tip.kind = CheckpointKind::TurnTip;
+        tip.token_pos = static_cast<std::uint32_t>(tokens.size());
+        tip.branch_id = branch_id;
+        tip.accounted_bytes = kTipBytes;
+        tip.layer_blobs = {{static_cast<std::uint8_t>(branch_id)}};
+        cache.commit_branch_write(p.pin_handle, tokens, p, branch_id, {std::move(tip)});
+    };
+
+    run_turn(main_tokens, 1);
+    run_turn(sub_a_tokens, 2);
+    run_turn(sub_b_tokens, 3);
+    run_turn(stray_tokens, 4);
+
+    const auto st = cache.stats();
+    CHECK(st.total_ram_bytes <= kMaxRam);
+    CHECK(st.tip_spills > 0);
+    CHECK(st.page_evictions > 0);
+
+    // Verify all 3 active branch tips (1, 2, 3) are recoverable: either still
+    // resident in RAM OR present in `spilled_tips` with exact token_pos and payload!
+    auto is_recoverable = [&](std::span<const std::int32_t> tokens, std::uint64_t branch_id) -> bool {
+        auto m = cache.lookup(tokens);
+        if (m.cache_n == tokens.size() && m.checkpoint && m.checkpoint->branch_id == branch_id) {
+            return true;
+        }
+        for (const auto& s : spilled_tips) {
+            if (s.checkpoint.branch_id == branch_id &&
+                s.checkpoint.token_pos == tokens.size() &&
+                s.tokens.size() == tokens.size() &&
+                std::equal(s.tokens.begin(), s.tokens.end(), tokens.begin())) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    CHECK(is_recoverable(main_tokens, 1));
+    CHECK(is_recoverable(sub_a_tokens, 2));
+    CHECK(is_recoverable(sub_b_tokens, 3));
+
+    // Shared 4K system trunk should still be in RAM (branch-aware LRU evicts
+    // unshared leaves / older side branches before shared trunks).
+    CHECK(cache.lookup(sys_prefix).lcp_tokens == 4096);
+}
