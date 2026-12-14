@@ -11,8 +11,7 @@ target_include_directories(m1infer_core
   PUBLIC include)
 
 target_link_libraries(m1infer_core
-  PUBLIC m1infer_flags
-  PRIVATE m1infer::nlohmann_json)
+  PUBLIC m1infer_flags)
 
 # Accelerate for CPU-side reference math and small vector ops (ADR-0005).
 target_link_libraries(m1infer_core PUBLIC "-framework Accelerate")

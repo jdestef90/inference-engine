@@ -40,9 +40,11 @@ xcuserdata/
 *.dylib
 *.dll
 
-# Executables
-m1infer
-test_*
+# Executables (built binaries, not source directories)
+/build/src/cli/m1infer
+/tests/test_memory_ledger
+/tests/test_shader_runtime
+/tests/test_zero_copy_buffer
 
 # Generated shader headers (created by CMake at build time)
 src/metal/shaders/m1infer_metal_shaders.cpp

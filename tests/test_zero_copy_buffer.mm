@@ -21,6 +21,24 @@
 
 namespace {
 
+constexpr std::uint64_t kDeltaTolerance = 8ULL * 1024 * 1024;
+
+std::uint64_t baseline_tolerance(std::size_t touched_bytes) {
+#if defined(__SANITIZE_ADDRESS__)
+    return kDeltaTolerance + (touched_bytes / 8) + (8ULL * 1024 * 1024);
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    return kDeltaTolerance + (touched_bytes / 8) + (8ULL * 1024 * 1024);
+#else
+    (void)touched_bytes;
+    return kDeltaTolerance;
+#endif
+#else
+    (void)touched_bytes;
+    return kDeltaTolerance;
+#endif
+}
+
 // Current process phys_footprint in bytes (task_vm_info.phys_footprint).
 std::uint64_t phys_footprint_bytes() {
     task_vm_info_data_t info;
@@ -51,6 +69,7 @@ TEST_CASE("ZeroCopyBuffer reclaims phys_footprint immediately on release") {
     
     std::uint64_t baseline_footprint = phys_footprint_bytes();
     std::uint64_t baseline_swap = swap_used_bytes();
+    std::uint64_t allocated_footprint = 0;
     
     {
         m1infer::metal::ZeroCopyBuffer buffer(size);
@@ -58,7 +77,7 @@ TEST_CASE("ZeroCopyBuffer reclaims phys_footprint immediately on release") {
         // Touch the buffer to ensure it's committed.
         std::memset(buffer.contents(), 0xAB, size);
         
-        std::uint64_t allocated_footprint = phys_footprint_bytes();
+        allocated_footprint = phys_footprint_bytes();
         std::uint64_t allocated_swap = swap_used_bytes();
         
         // The footprint must have grown by at least the buffer size.
@@ -68,18 +87,14 @@ TEST_CASE("ZeroCopyBuffer reclaims phys_footprint immediately on release") {
         CHECK(allocated_swap <= baseline_swap);
     }
     
-    // After release, phys_footprint must drop immediately (within a small tolerance
-    // for allocator overhead and other process activity).
+    // After release, phys_footprint must drop immediately back near baseline
+    // (rather than deferring OS reclamation).
     std::uint64_t released_footprint = phys_footprint_bytes();
     std::uint64_t released_swap = swap_used_bytes();
     
-    // Under sanitizers (ASan/UBSan), the runtime adds significant overhead and
-    // may not reclaim memory as aggressively. We verify the buffer was reclaimed
-    // by checking that the footprint doesn't exceed baseline + buffer_size + overhead.
-    // In Release builds, this should be much tighter (baseline + small tolerance).
-    const std::uint64_t overhead_tolerance = 8ULL * 1024 * 1024; // 8 MiB for Release
-    const std::uint64_t max_footprint = baseline_footprint + size + overhead_tolerance;
-    CHECK(released_footprint <= max_footprint);
+    CHECK(released_footprint < allocated_footprint);
+    CHECK(allocated_footprint - released_footprint >= size - kDeltaTolerance);
+    CHECK(released_footprint <= baseline_footprint + baseline_tolerance(size));
     
     // Swap must not have grown at all (0.00 MiB growth invariant).
     CHECK(released_swap <= baseline_swap);
@@ -89,6 +104,7 @@ TEST_CASE("ZeroCopyBuffer supports multiple concurrent allocations") {
     const std::size_t size = 64ULL * 1024 * 1024;
     
     std::uint64_t baseline_footprint = phys_footprint_bytes();
+    std::uint64_t allocated_footprint = 0;
     
     {
         m1infer::metal::ZeroCopyBuffer buf1(size);
@@ -99,14 +115,12 @@ TEST_CASE("ZeroCopyBuffer supports multiple concurrent allocations") {
         std::memset(buf2.contents(), 0x02, size);
         std::memset(buf3.contents(), 0x03, size);
         
-        std::uint64_t allocated_footprint = phys_footprint_bytes();
+        allocated_footprint = phys_footprint_bytes();
         CHECK(allocated_footprint >= baseline_footprint + (3 * size));
     }
     
     std::uint64_t released_footprint = phys_footprint_bytes();
-    // Under sanitizers, allow for runtime overhead. The key invariant is that
-    // the buffers were reclaimed (footprint doesn't exceed baseline + 3*buffer_size).
-    const std::uint64_t overhead_tolerance = 8ULL * 1024 * 1024;
-    const std::uint64_t max_footprint = baseline_footprint + (3 * size) + overhead_tolerance;
-    CHECK(released_footprint <= max_footprint);
+    CHECK(released_footprint < allocated_footprint);
+    CHECK(allocated_footprint - released_footprint >= (3 * size) - kDeltaTolerance);
+    CHECK(released_footprint <= baseline_footprint + baseline_tolerance(3 * size));
 }

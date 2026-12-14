@@ -63,6 +63,12 @@ public:
     // Returns an opaque handle (id<MTLFunction>) or nullptr when missing.
     void* function(std::string_view name);
 
+    // Builds or retrieves a cached compute pipeline state for `name`,
+    // reusing the loaded MTLBinaryArchive when caching is enabled.
+    // Returns an opaque handle (id<MTLComputePipelineState>).
+    // Throws std::runtime_error if the function is missing or pipeline creation fails.
+    void* compute_pipeline(std::string_view name);
+
     // The SHA-256 fingerprint identifying the current shader sources
     // (build-time fingerprint for embedded sources, computed over the
     // directory contents for --shader-dir).

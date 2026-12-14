@@ -13,6 +13,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -100,6 +101,8 @@ struct ShaderRuntime::Impl {
     id<MTLDevice> device = nil;
     ShaderLibraryOptions options;
     id<MTLLibrary> library = nil;
+    id<MTLBinaryArchive> archive = nil;
+    std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
     std::string fingerprint;
     std::string cache_path;
     bool loaded_from_cache = false;
@@ -155,14 +158,30 @@ void* ShaderRuntime::library() {
         std::string cache_dir = impl_->options.cache_dir.empty()
                                     ? default_cache_dir()
                                     : impl_->options.cache_dir;
+        std::vector<std::filesystem::path> stale_fingerprint_files;
+        bool had_existing_file = false;
+        bool had_stale_fingerprint = false;
         if (use_cache && !cache_dir.empty()) {
             std::error_code ec;
             std::filesystem::create_directories(cache_dir, ec);
-            NSString* key = [NSString stringWithFormat:@"%@-%@-%@",
-                                                 [NSString stringWithUTF8String:impl_->fingerprint.c_str()],
-                                                 macos_version_tag(),
-                                                 gpu_version_tag(impl_->device)];
-            impl_->cache_path = cache_dir + "/" + [key UTF8String] + ".m1bin";
+            const std::string suffix =
+                std::string("-") + [macos_version_tag() UTF8String] + "-" +
+                [gpu_version_tag(impl_->device) UTF8String] + ".m1bin";
+            impl_->cache_path = cache_dir + "/" + impl_->fingerprint + suffix;
+            had_existing_file = std::filesystem::exists(impl_->cache_path, ec);
+
+            for (const auto& entry : std::filesystem::directory_iterator(cache_dir, ec)) {
+                if (!entry.is_regular_file(ec)) {
+                    continue;
+                }
+                const std::string fname = entry.path().filename().string();
+                if (fname.size() >= suffix.size() &&
+                    fname.compare(fname.size() - suffix.size(), suffix.size(), suffix) == 0 &&
+                    entry.path() != std::filesystem::path(impl_->cache_path)) {
+                    stale_fingerprint_files.push_back(entry.path());
+                }
+            }
+            had_stale_fingerprint = !stale_fingerprint_files.empty();
         }
 
         // --- Compile ------------------------------------------------------------
@@ -198,13 +217,15 @@ void* ShaderRuntime::library() {
         // real function drives the cache-hit probe; all resolvable candidates
         // are stored when the archive is (re)built.
         if (use_cache && !impl_->cache_path.empty()) {
-            std::vector<MTLComputePipelineDescriptor*> descriptors;
+            std::vector<std::pair<std::string, MTLComputePipelineDescriptor*>> descriptors;
             std::vector<std::string> candidates = impl_->options.function_names;
             if (candidates.empty()) {
                 candidates.emplace_back(sources[0].first);
             }
             for (const auto& candidate : candidates) {
-                NSString* fn_name = [NSString stringWithUTF8String:candidate.c_str()];
+                NSString* fn_name = [[NSString alloc] initWithBytes:candidate.data()
+                                                             length:candidate.size()
+                                                           encoding:NSUTF8StringEncoding];
                 id<MTLFunction> fn = [lib newFunctionWithName:fn_name];
                 if (fn == nil) {
                     continue;
@@ -212,7 +233,7 @@ void* ShaderRuntime::library() {
                 MTLComputePipelineDescriptor* desc =
                     [[MTLComputePipelineDescriptor alloc] init];
                 desc.computeFunction = fn;
-                descriptors.push_back(desc);
+                descriptors.emplace_back(candidate, desc);
             }
 
             if (!descriptors.empty()) {
@@ -226,26 +247,29 @@ void* ShaderRuntime::library() {
                     [impl_->device newBinaryArchiveWithDescriptor:archive_desc error:&archive_error];
 
                 bool cache_hit = false;
+                id<MTLComputePipelineState> probe = nil;
                 if (archive != nil && archive_error == nil) {
                     // Probe: does the archive already contain the compiled
                     // function? MTLPipelineOptionFailOnBinaryArchiveMiss makes
                     // pipeline creation fail if the function isn't archived.
-                    MTLComputePipelineDescriptor* probe_desc = descriptors[0];
+                    MTLComputePipelineDescriptor* probe_desc = descriptors[0].second;
                     probe_desc.binaryArchives = @[ archive ];
                     NSError* probe_error = nil;
-                    id<MTLComputePipelineState> probe =
-                        [impl_->device newComputePipelineStateWithDescriptor:probe_desc
-                                                                     options:MTLPipelineOptionFailOnBinaryArchiveMiss
-                                                                  reflection:nil
-                                                                       error:&probe_error];
+                    probe = [impl_->device
+                        newComputePipelineStateWithDescriptor:probe_desc
+                                                      options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                   reflection:nil
+                                                        error:&probe_error];
                     cache_hit = (probe != nil && probe_error == nil);
                 }
 
                 if (cache_hit) {
+                    impl_->archive = archive;
+                    impl_->pipelines[descriptors[0].first] = probe;
                     impl_->loaded_from_cache = true;
                 } else {
-                    // Cache miss or stale archive: rebuild and repopulate.
-                    if (archive != nil && archive_error == nil) {
+                    // Cache miss or stale/mismatched archive: rebuild and repopulate.
+                    if (had_existing_file || had_stale_fingerprint) {
                         impl_->rebuilt_after_mismatch = true;
                     }
                     MTLBinaryArchiveDescriptor* fresh_desc =
@@ -255,7 +279,8 @@ void* ShaderRuntime::library() {
                     id<MTLBinaryArchive> fresh_archive =
                         [impl_->device newBinaryArchiveWithDescriptor:fresh_desc error:&fresh_error];
                     if (fresh_archive != nil && fresh_error == nil) {
-                        for (MTLComputePipelineDescriptor* desc : descriptors) {
+                        for (const auto& [fn_key, desc] : descriptors) {
+                            (void)fn_key;
                             NSError* add_error = nil;
                             [fresh_archive addComputePipelineFunctionsWithDescriptor:desc error:&add_error];
                         }
@@ -274,6 +299,11 @@ void* ShaderRuntime::library() {
                         } else {
                             unlink([tmp_path UTF8String]);
                         }
+                        impl_->archive = fresh_archive;
+                        for (const auto& stale_path : stale_fingerprint_files) {
+                            std::error_code rm_ec;
+                            std::filesystem::remove(stale_path, rm_ec);
+                        }
                     }
                 }
             }
@@ -288,8 +318,52 @@ void* ShaderRuntime::function(std::string_view name) {
         library();
     }
     @autoreleasepool {
-        NSString* fn_name = [NSString stringWithUTF8String:name.data()];
+        NSString* fn_name = [[NSString alloc] initWithBytes:name.data()
+                                                     length:name.size()
+                                                   encoding:NSUTF8StringEncoding];
         return (__bridge void*)[impl_->library newFunctionWithName:fn_name];
+    }
+}
+
+void* ShaderRuntime::compute_pipeline(std::string_view name) {
+    if (impl_->library == nil) {
+        library();
+    }
+    const std::string key(name);
+    auto it = impl_->pipelines.find(key);
+    if (it != impl_->pipelines.end()) {
+        return (__bridge void*)it->second;
+    }
+
+    @autoreleasepool {
+        NSString* fn_name = [[NSString alloc] initWithBytes:name.data()
+                                                     length:name.size()
+                                                   encoding:NSUTF8StringEncoding];
+        id<MTLFunction> fn = [impl_->library newFunctionWithName:fn_name];
+        if (fn == nil) {
+            throw std::runtime_error("ShaderRuntime: function not found: " + key);
+        }
+
+        NSError* error = nil;
+        id<MTLComputePipelineState> pso = nil;
+        if (impl_->archive != nil && !impl_->options.no_shader_cache) {
+            MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+            desc.computeFunction = fn;
+            desc.binaryArchives = @[ impl_->archive ];
+            pso = [impl_->device newComputePipelineStateWithDescriptor:desc
+                                                               options:MTLPipelineOptionNone
+                                                            reflection:nil
+                                                                 error:&error];
+        } else {
+            pso = [impl_->device newComputePipelineStateWithFunction:fn error:&error];
+        }
+        if (pso == nil) {
+            throw std::runtime_error(
+                "ShaderRuntime: pipeline creation failed for " + key + ": " +
+                (error ? [[error localizedDescription] UTF8String] : "unknown error"));
+        }
+        impl_->pipelines.emplace(key, pso);
+        return (__bridge void*)pso;
     }
 }
 

@@ -184,12 +184,46 @@ TEST_SUITE("ShaderRuntime") {
                 }
             }
 
-            // --- Second run: warm cache, must load from cache.
+            // --- Second run: warm cache, must load from cache and execute via cached pipeline.
             {
                 m1infer::metal::ShaderRuntime runtime((__bridge void*)device, options);
                 CHECK(runtime.library() != nullptr);
                 CHECK(runtime.loaded_from_cache());
                 CHECK_FALSE(runtime.rebuilt_after_mismatch());
+
+                void* pso_handle = runtime.compute_pipeline("smoke_scale_bias");
+                CHECK(pso_handle != nullptr);
+                id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)pso_handle;
+
+                const uint32_t count = 16;
+                std::vector<float> in_data(count, 2.0f);
+                std::vector<float> out_data(count, 0.0f);
+                const float scale = 3.0f;
+                const float bias = 1.0f;
+                id<MTLBuffer> in_buf = [device newBufferWithBytes:in_data.data() length:sizeof(float) * count options:MTLResourceStorageModeShared];
+                id<MTLBuffer> out_buf = [device newBufferWithBytes:out_data.data() length:sizeof(float) * count options:MTLResourceStorageModeShared];
+                id<MTLBuffer> scale_buf = [device newBufferWithBytes:&scale length:sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bias_buf = [device newBufferWithBytes:&bias length:sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> count_buf = [device newBufferWithBytes:&count length:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+
+                id<MTLCommandQueue> queue = [device newCommandQueue];
+                id<MTLCommandBuffer> cmd = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:in_buf offset:0 atIndex:0];
+                [enc setBuffer:out_buf offset:0 atIndex:1];
+                [enc setBuffer:scale_buf offset:0 atIndex:2];
+                [enc setBuffer:bias_buf offset:0 atIndex:3];
+                [enc setBuffer:count_buf offset:0 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+
+                const float* out_ptr = static_cast<const float*>(out_buf.contents);
+                for (uint32_t i = 0; i < count; ++i) {
+                    CHECK(out_ptr[i] == doctest::Approx(7.0f));
+                }
             }
 
             std::filesystem::remove_all(cache_dir);
@@ -240,6 +274,7 @@ TEST_SUITE("ShaderRuntime") {
                 m1infer::metal::ShaderRuntime runtime((__bridge void*)device, options);
                 CHECK(runtime.library() != nullptr);
                 CHECK_FALSE(runtime.loaded_from_cache());
+                CHECK(runtime.rebuilt_after_mismatch());
                 // The cache file was rewritten (still exists, now valid).
                 CHECK(std::filesystem::exists(cache_path));
             }
@@ -315,6 +350,67 @@ TEST_SUITE("ShaderRuntime") {
             CHECK_FALSE(runtime.loaded_from_cache());
             CHECK_FALSE(std::filesystem::exists(cache_dir));
 
+            std::filesystem::remove_all(cache_dir);
+        }
+    }
+
+    TEST_CASE("fingerprint mismatch triggers automatic cache rebuild") {
+        @autoreleasepool {
+            id<MTLDevice> device = make_device();
+
+            const auto shader_dir =
+                std::filesystem::temp_directory_path() / "m1infer_shader_test_fp_src";
+            const auto cache_dir =
+                std::filesystem::temp_directory_path() / "m1infer_shader_test_fp_cache";
+            std::filesystem::remove_all(shader_dir);
+            std::filesystem::remove_all(cache_dir);
+
+            write_file(shader_dir / "dir_kernel.metal", kDirShader);
+
+            m1infer::metal::ShaderLibraryOptions options;
+            options.shader_dir = shader_dir.string();
+            options.function_names = {"dir_kernel"};
+            options.cache_dir = cache_dir.string();
+
+            std::string path_v1;
+            {
+                m1infer::metal::ShaderRuntime runtime((__bridge void*)device, options);
+                CHECK(runtime.library() != nullptr);
+                CHECK_FALSE(runtime.loaded_from_cache());
+                CHECK_FALSE(runtime.rebuilt_after_mismatch());
+                path_v1 = runtime.cache_path();
+                CHECK(std::filesystem::exists(path_v1));
+            }
+
+            // Modify shader source so its SHA-256 fingerprint changes.
+            const char* kDirShaderV2 = R"metal(#include <metal_stdlib>
+using namespace metal;
+kernel void dir_kernel(device float* out [[buffer(0)]],
+                       uint tid [[thread_position_in_grid]]) {
+    out[tid] = 2.0f;
+}
+)metal";
+            write_file(shader_dir / "dir_kernel.metal", kDirShaderV2);
+
+            {
+                m1infer::metal::ShaderRuntime runtime((__bridge void*)device, options);
+                CHECK(runtime.library() != nullptr);
+                CHECK_FALSE(runtime.loaded_from_cache());
+                CHECK(runtime.rebuilt_after_mismatch());
+                CHECK(runtime.cache_path() != path_v1);
+                CHECK(std::filesystem::exists(runtime.cache_path()));
+                CHECK_FALSE(std::filesystem::exists(path_v1));
+            }
+
+            // Next run with v2 must hit the rebuilt cache cleanly.
+            {
+                m1infer::metal::ShaderRuntime runtime((__bridge void*)device, options);
+                CHECK(runtime.library() != nullptr);
+                CHECK(runtime.loaded_from_cache());
+                CHECK_FALSE(runtime.rebuilt_after_mismatch());
+            }
+
+            std::filesystem::remove_all(shader_dir);
             std::filesystem::remove_all(cache_dir);
         }
     }
