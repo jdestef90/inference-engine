@@ -1,0 +1,6 @@
+build/
+.scratch_PROTOTYPE/
+*.m1pack
+*.bin
+*.metallib
+*.metal_archive
