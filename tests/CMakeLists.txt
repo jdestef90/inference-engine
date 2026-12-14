@@ -28,3 +28,7 @@ m1infer_add_test(test_zero_copy_buffer
   LIBS m1infer::metal)
 set_source_files_properties(test_zero_copy_buffer.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+m1infer_add_test(test_dense_kernels
+  SOURCES test_dense_kernels.cpp
+  LIBS m1infer::metal "-framework Accelerate")
