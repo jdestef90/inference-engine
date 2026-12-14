@@ -64,3 +64,7 @@ m1infer_add_test(test_gated_delta_net
   LIBS m1infer::metal)
 set_source_files_properties(test_gated_delta_net.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+m1infer_add_test(test_weight_pack
+  SOURCES test_weight_pack.cpp
+  LIBS m1infer::weights)

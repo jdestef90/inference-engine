@@ -5,7 +5,6 @@
 
 namespace m1infer::weights {
 
-// Bootstrap stub (ticket #17 implements the real GGUF loader).
-inline std::string_view version() { return "m1infer weights 0.1.0 (stub)"; }
+inline std::string_view version() { return "m1infer weights 0.1.0"; }
 
 } // namespace m1infer::weights

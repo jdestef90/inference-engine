@@ -1,0 +1,860 @@
+#include <m1infer/weights/weight_pack.hpp>
+#include <m1infer/weights/xxhash64.hpp>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <limits>
+#include <map>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace m1infer::weights {
+
+namespace {
+
+constexpr std::uint64_t kDenseTensorAlignment = 32;
+constexpr std::size_t kStreamBufferBytes = 8ULL * 1024 * 1024; // 8 MiB bounded copy buffer
+
+#pragma pack(push, 1)
+struct M1PackHeader {
+    char magic[4];
+    std::uint32_t format_version;
+    std::uint32_t flags;
+    std::uint32_t reserved0;
+    std::uint64_t checksum;
+    char architecture[32];
+    std::uint32_t layer_count;
+    std::uint32_t expert_count;
+    std::uint64_t kv_count;
+    std::uint64_t kv_blob_offset;
+    std::uint64_t kv_blob_size;
+    std::uint64_t dense_table_offset;
+    std::uint64_t dense_tensor_count;
+    std::uint64_t expert_table_offset;
+    std::uint64_t expert_extent_count;
+    std::uint64_t dense_region_offset;
+    std::uint64_t dense_region_size;
+    std::uint64_t expert_region_offset;
+    std::uint64_t expert_region_size;
+    std::uint64_t file_size;
+};
+
+struct M1PackDenseEntry {
+    char name[128];
+    std::uint32_t n_dims;
+    std::uint32_t type;
+    std::uint64_t dims[4];
+    std::uint64_t region_offset;
+    std::uint64_t byte_size;
+};
+
+struct M1PackExpertEntry {
+    std::uint32_t layer;
+    std::uint32_t expert_id;
+    std::uint64_t file_offset;
+    std::uint64_t aligned_size;
+    std::uint64_t payload_size;
+    std::uint32_t gate_offset;
+    std::uint32_t gate_size;
+    std::uint32_t up_offset;
+    std::uint32_t up_size;
+    std::uint32_t down_offset;
+    std::uint32_t down_size;
+    std::uint32_t gate_type;
+    std::uint32_t up_type;
+    std::uint32_t down_type;
+    std::uint8_t is_fused_gate_up;
+    std::uint8_t reserved[7];
+};
+#pragma pack(pop)
+
+static_assert(sizeof(M1PackHeader) <= kWeightPackPageSize);
+static_assert(std::is_trivially_copyable_v<M1PackHeader>);
+static_assert(std::is_trivially_copyable_v<M1PackDenseEntry>);
+static_assert(std::is_trivially_copyable_v<M1PackExpertEntry>);
+
+std::uint64_t align_up(std::uint64_t v, std::uint64_t alignment) {
+    return ((v + alignment - 1) / alignment) * alignment;
+}
+
+std::uint64_t expert_key(std::uint32_t layer, std::uint32_t expert_id) {
+    return (static_cast<std::uint64_t>(layer) << 32) | expert_id;
+}
+
+struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f) : fd(f) {}
+    ~ScopedFd() {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+};
+
+void pread_exact(int fd, void* dst, std::size_t n_bytes, std::uint64_t offset) {
+    auto* out = static_cast<std::uint8_t*>(dst);
+    std::size_t done = 0;
+    while (done < n_bytes) {
+        const ssize_t r = ::pread(fd, out + done, n_bytes - done,
+                                  static_cast<off_t>(offset + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            throw WeightPackError("pread() failed");
+        }
+        if (r == 0) {
+            throw WeightPackError("unexpected EOF during pread()");
+        }
+        done += static_cast<std::size_t>(r);
+    }
+}
+
+void write_exact(int fd, const void* src, std::size_t n_bytes) {
+    const auto* in = static_cast<const std::uint8_t*>(src);
+    std::size_t done = 0;
+    while (done < n_bytes) {
+        const ssize_t w = ::write(fd, in + done, n_bytes - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            throw WeightPackError("write() failed");
+        }
+        done += static_cast<std::size_t>(w);
+    }
+}
+
+void write_zeros(int fd, std::uint64_t n_bytes, std::vector<std::uint8_t>& scratch) {
+    std::fill(scratch.begin(), scratch.end(), 0);
+    std::uint64_t remaining = n_bytes;
+    while (remaining > 0) {
+        const std::size_t chunk = static_cast<std::size_t>(
+            std::min<std::uint64_t>(remaining, scratch.size()));
+        write_exact(fd, scratch.data(), chunk);
+        remaining -= chunk;
+    }
+}
+
+void copy_file_range(int src_fd,
+                     std::uint64_t src_offset,
+                     int dst_fd,
+                     std::uint64_t n_bytes,
+                     std::vector<std::uint8_t>& scratch) {
+    std::uint64_t remaining = n_bytes;
+    std::uint64_t cur = src_offset;
+    while (remaining > 0) {
+        const std::size_t chunk = static_cast<std::size_t>(
+            std::min<std::uint64_t>(remaining, scratch.size()));
+        pread_exact(src_fd, scratch.data(), chunk, cur);
+        write_exact(dst_fd, scratch.data(), chunk);
+        cur += chunk;
+        remaining -= chunk;
+    }
+}
+
+enum class ExpertTensorKind { None, Gate, Up, Down, GateUp };
+
+struct ParsedBlockName {
+    bool is_blk = false;
+    std::uint32_t layer = 0;
+    ExpertTensorKind expert_kind = ExpertTensorKind::None;
+};
+
+ParsedBlockName parse_block_name(std::string_view name) {
+    ParsedBlockName res;
+    if (!name.starts_with("blk.")) {
+        return res;
+    }
+    const std::size_t dot = name.find('.', 4);
+    if (dot == std::string_view::npos || dot == 4) {
+        return res;
+    }
+    std::uint32_t layer = 0;
+    for (std::size_t i = 4; i < dot; ++i) {
+        if (name[i] < '0' || name[i] > '9') {
+            return res;
+        }
+        layer = layer * 10u + static_cast<std::uint32_t>(name[i] - '0');
+    }
+    res.is_blk = true;
+    res.layer = layer;
+    const std::string_view suffix = name.substr(dot + 1);
+    if (suffix == "ffn_gate_exps.weight") {
+        res.expert_kind = ExpertTensorKind::Gate;
+    } else if (suffix == "ffn_up_exps.weight") {
+        res.expert_kind = ExpertTensorKind::Up;
+    } else if (suffix == "ffn_down_exps.weight") {
+        res.expert_kind = ExpertTensorKind::Down;
+    } else if (suffix == "ffn_gate_up_exps.weight") {
+        res.expert_kind = ExpertTensorKind::GateUp;
+    }
+    return res;
+}
+
+struct LayerExpertTensors {
+    const TensorDescriptor* gate = nullptr;
+    const TensorDescriptor* up = nullptr;
+    const TensorDescriptor* down = nullptr;
+    const TensorDescriptor* gate_up = nullptr;
+};
+
+struct ClassifiedTensors {
+    std::vector<const TensorDescriptor*> dense_src;
+    std::map<std::uint32_t, LayerExpertTensors> expert_layers;
+    std::uint32_t layer_count = 0;
+    std::uint32_t expert_count = 0;
+};
+
+ClassifiedTensors classify_gguf_tensors(const GgufFile& src) {
+    ClassifiedTensors out;
+    std::uint32_t max_layer_seen = 0;
+    bool has_blk_tensor = false;
+
+    for (const auto& t : src.tensors()) {
+        const ParsedBlockName parsed = parse_block_name(t.name);
+        if (parsed.is_blk) {
+            has_blk_tensor = true;
+            max_layer_seen = std::max(max_layer_seen, parsed.layer);
+        }
+        switch (parsed.expert_kind) {
+        case ExpertTensorKind::None:
+            out.dense_src.push_back(&t);
+            break;
+        case ExpertTensorKind::Gate:
+            out.expert_layers[parsed.layer].gate = &t;
+            break;
+        case ExpertTensorKind::Up:
+            out.expert_layers[parsed.layer].up = &t;
+            break;
+        case ExpertTensorKind::Down:
+            out.expert_layers[parsed.layer].down = &t;
+            break;
+        case ExpertTensorKind::GateUp:
+            out.expert_layers[parsed.layer].gate_up = &t;
+            break;
+        }
+    }
+
+    out.layer_count = has_blk_tensor ? (max_layer_seen + 1) : 0;
+
+    for (const auto& [layer, group] : out.expert_layers) {
+        const bool is_fused = (group.gate_up != nullptr);
+        if (is_fused) {
+            if (!group.down || group.gate || group.up) {
+                throw WeightPackError("incomplete fused MoE expert tensors in layer " +
+                                      std::to_string(layer));
+            }
+        } else {
+            if (!group.gate || !group.up || !group.down) {
+                throw WeightPackError("incomplete separate MoE expert tensors in layer " +
+                                      std::to_string(layer));
+            }
+        }
+        const TensorDescriptor* primary = is_fused ? group.gate_up : group.gate;
+        if (primary->n_dims != 3 || primary->dims[2] == 0) {
+            throw WeightPackError("expected 3D expert tensor in layer " + std::to_string(layer));
+        }
+        const std::uint32_t layer_experts = static_cast<std::uint32_t>(primary->dims[2]);
+        if (out.expert_count == 0) {
+            out.expert_count = layer_experts;
+        } else if (out.expert_count != layer_experts) {
+            throw WeightPackError("inconsistent expert_count across layers");
+        }
+        if (group.down->n_dims != 3 || group.down->dims[2] != out.expert_count ||
+            group.down->byte_size % out.expert_count != 0 ||
+            primary->byte_size % out.expert_count != 0) {
+            throw WeightPackError("invalid expert tensor shape in layer " + std::to_string(layer));
+        }
+        if (!is_fused && (group.up->n_dims != 3 || group.up->dims[2] != out.expert_count ||
+                          group.up->byte_size % out.expert_count != 0)) {
+            throw WeightPackError("invalid up expert tensor shape in layer " +
+                                  std::to_string(layer));
+        }
+    }
+    return out;
+}
+
+std::uint64_t compute_index_checksum(const M1PackHeader& hdr,
+                                     const std::vector<M1PackDenseEntry>& dense_entries,
+                                     const std::vector<M1PackExpertEntry>& expert_entries) {
+    M1PackHeader zero_hdr = hdr;
+    zero_hdr.checksum = 0;
+
+    const std::size_t dense_bytes = dense_entries.size() * sizeof(M1PackDenseEntry);
+    const std::size_t expert_bytes = expert_entries.size() * sizeof(M1PackExpertEntry);
+    std::vector<std::uint8_t> buf(sizeof(M1PackHeader) + dense_bytes + expert_bytes);
+    std::memcpy(buf.data(), &zero_hdr, sizeof(M1PackHeader));
+    if (dense_bytes > 0) {
+        std::memcpy(buf.data() + sizeof(M1PackHeader), dense_entries.data(), dense_bytes);
+    }
+    if (expert_bytes > 0) {
+        std::memcpy(buf.data() + sizeof(M1PackHeader) + dense_bytes,
+                    expert_entries.data(), expert_bytes);
+    }
+    return xxhash64(buf.data(), buf.size(), 0);
+}
+
+} // namespace
+
+PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
+                               const std::filesystem::path& output_m1pack,
+                               const PackOptions& options) {
+    const GgufFile src = GgufFile::open(input_gguf);
+    ScopedFd src_fd(::open(input_gguf.c_str(), O_RDONLY));
+    if (src_fd.fd < 0) {
+        throw WeightPackError("failed to open input GGUF: " + input_gguf.string());
+    }
+
+    const ClassifiedTensors classified = classify_gguf_tensors(src);
+    const auto& dense_src = classified.dense_src;
+    const auto& expert_layers = classified.expert_layers;
+    const std::uint32_t layer_count = classified.layer_count;
+    const std::uint32_t expert_count = classified.expert_count;
+
+    // Plan layout offsets.
+    const std::uint64_t kv_blob_offset = kWeightPackPageSize;
+    const std::uint64_t kv_blob_size = src.kv_blob_size();
+    const std::uint64_t dense_table_offset = align_up(kv_blob_offset + kv_blob_size,
+                                                      kWeightPackPageSize);
+
+    std::vector<M1PackDenseEntry> dense_entries;
+    dense_entries.reserve(dense_src.size());
+    std::uint64_t dense_cursor = 0;
+    for (const TensorDescriptor* t : dense_src) {
+        if (t->name.size() >= sizeof(M1PackDenseEntry::name)) {
+            throw WeightPackError("tensor name exceeds 127 bytes: " + t->name);
+        }
+        dense_cursor = align_up(dense_cursor, kDenseTensorAlignment);
+        M1PackDenseEntry entry{};
+        std::memcpy(entry.name, t->name.data(), t->name.size());
+        entry.n_dims = t->n_dims;
+        entry.type = static_cast<std::uint32_t>(t->type);
+        for (std::uint32_t d = 0; d < 4; ++d) {
+            entry.dims[d] = t->dims[d];
+        }
+        entry.region_offset = dense_cursor;
+        entry.byte_size = t->byte_size;
+        dense_entries.push_back(entry);
+        dense_cursor += t->byte_size;
+    }
+    const std::uint64_t dense_region_size = align_up(dense_cursor, kWeightPackPageSize);
+
+    const std::uint64_t dense_table_bytes = dense_entries.size() * sizeof(M1PackDenseEntry);
+    const std::uint64_t expert_table_offset = dense_table_offset + dense_table_bytes;
+    const std::uint64_t total_experts =
+        static_cast<std::uint64_t>(expert_layers.size()) * expert_count;
+    const std::uint64_t expert_table_bytes = total_experts * sizeof(M1PackExpertEntry);
+
+    const std::uint64_t dense_region_offset =
+        align_up(expert_table_offset + expert_table_bytes, kWeightPackPageSize);
+    const std::uint64_t expert_region_offset =
+        align_up(dense_region_offset + dense_region_size, kWeightPackPageSize);
+
+    std::vector<M1PackExpertEntry> expert_entries;
+    expert_entries.reserve(static_cast<std::size_t>(total_experts));
+    std::uint64_t expert_cursor = expert_region_offset;
+
+    for (const auto& [layer, group] : expert_layers) {
+        const bool is_fused = (group.gate_up != nullptr);
+        const std::uint64_t g_sz =
+            (is_fused ? group.gate_up->byte_size : group.gate->byte_size) / expert_count;
+        const std::uint64_t u_sz = is_fused ? 0 : (group.up->byte_size / expert_count);
+        const std::uint64_t d_sz = group.down->byte_size / expert_count;
+        const std::uint64_t payload_sz = g_sz + u_sz + d_sz;
+        const std::uint64_t aligned_sz = align_up(payload_sz, kWeightPackPageSize);
+
+        for (std::uint32_t e = 0; e < expert_count; ++e) {
+            M1PackExpertEntry entry{};
+            entry.layer = layer;
+            entry.expert_id = e;
+            entry.file_offset = expert_cursor;
+            entry.aligned_size = aligned_sz;
+            entry.payload_size = payload_sz;
+            entry.gate_offset = 0;
+            entry.gate_size = static_cast<std::uint32_t>(g_sz);
+            entry.up_offset = is_fused ? 0 : static_cast<std::uint32_t>(g_sz);
+            entry.up_size = static_cast<std::uint32_t>(u_sz);
+            entry.down_offset = static_cast<std::uint32_t>(g_sz + u_sz);
+            entry.down_size = static_cast<std::uint32_t>(d_sz);
+            entry.gate_type = static_cast<std::uint32_t>(
+                is_fused ? group.gate_up->type : group.gate->type);
+            entry.up_type = static_cast<std::uint32_t>(
+                is_fused ? group.gate_up->type : group.up->type);
+            entry.down_type = static_cast<std::uint32_t>(group.down->type);
+            entry.is_fused_gate_up = is_fused ? 1 : 0;
+            expert_entries.push_back(entry);
+            expert_cursor += aligned_sz;
+        }
+    }
+    const std::uint64_t expert_region_size = expert_cursor - expert_region_offset;
+    const std::uint64_t total_file_size = expert_cursor;
+
+    M1PackHeader hdr{};
+    std::memcpy(hdr.magic, WeightPack::kMagic.data(), 4);
+    hdr.format_version = WeightPack::kFormatVersion;
+    if (src.architecture().size() >= sizeof(hdr.architecture)) {
+        throw WeightPackError("architecture name exceeds 31 bytes");
+    }
+    std::memcpy(hdr.architecture, src.architecture().data(), src.architecture().size());
+    hdr.layer_count = layer_count;
+    hdr.expert_count = expert_count;
+    hdr.kv_count = src.kv_count();
+    hdr.kv_blob_offset = kv_blob_offset;
+    hdr.kv_blob_size = kv_blob_size;
+    hdr.dense_table_offset = dense_table_offset;
+    hdr.dense_tensor_count = dense_entries.size();
+    hdr.expert_table_offset = expert_table_offset;
+    hdr.expert_extent_count = expert_entries.size();
+    hdr.dense_region_offset = dense_region_offset;
+    hdr.dense_region_size = dense_region_size;
+    hdr.expert_region_offset = expert_region_offset;
+    hdr.expert_region_size = expert_region_size;
+    hdr.file_size = total_file_size;
+    hdr.checksum = compute_index_checksum(hdr, dense_entries, expert_entries);
+
+    if (output_m1pack.has_parent_path()) {
+        std::filesystem::create_directories(output_m1pack.parent_path());
+    }
+    const std::filesystem::path tmp_path =
+        output_m1pack.string() + ".tmp-" + std::to_string(::getpid());
+
+    {
+        ScopedFd out_fd(::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644));
+        if (out_fd.fd < 0) {
+            throw WeightPackError("failed to create output .m1pack: " + tmp_path.string());
+        }
+
+        std::vector<std::uint8_t> scratch(kStreamBufferBytes, 0);
+
+        // 1. 16 KiB header page.
+        write_exact(out_fd.fd, &hdr, sizeof(hdr));
+        write_zeros(out_fd.fd, kWeightPackPageSize - sizeof(hdr), scratch);
+
+        // 2. Verbatim GGUF KV blob + padding to dense_table_offset.
+        copy_file_range(src_fd.fd, src.kv_blob_offset(), out_fd.fd, kv_blob_size, scratch);
+        write_zeros(out_fd.fd, dense_table_offset - (kv_blob_offset + kv_blob_size), scratch);
+
+        // 3. Dense tensor table + expert extent table + padding to dense_region_offset.
+        if (dense_table_bytes > 0) {
+            write_exact(out_fd.fd, dense_entries.data(), dense_table_bytes);
+        }
+        if (expert_table_bytes > 0) {
+            write_exact(out_fd.fd, expert_entries.data(), expert_table_bytes);
+        }
+        write_zeros(out_fd.fd, dense_region_offset - (expert_table_offset + expert_table_bytes),
+                    scratch);
+
+        // 4. Pinned dense region.
+        std::uint64_t written_dense = 0;
+        for (std::size_t i = 0; i < dense_src.size(); ++i) {
+            const auto& entry = dense_entries[i];
+            if (entry.region_offset > written_dense) {
+                write_zeros(out_fd.fd, entry.region_offset - written_dense, scratch);
+                written_dense = entry.region_offset;
+            }
+            copy_file_range(src_fd.fd, dense_src[i]->file_offset, out_fd.fd,
+                            entry.byte_size, scratch);
+            written_dense += entry.byte_size;
+        }
+        if (dense_region_size > written_dense) {
+            write_zeros(out_fd.fd, dense_region_size - written_dense, scratch);
+        }
+
+        // 5. Expert extents (16 KiB-aligned, gate/up/down side by side).
+        std::size_t ext_idx = 0;
+        for (const auto& [layer, group] : expert_layers) {
+            (void)layer;
+            const bool is_fused = (group.gate_up != nullptr);
+            for (std::uint32_t e = 0; e < expert_count; ++e) {
+                const auto& ext = expert_entries[ext_idx++];
+                const std::uint64_t g_src =
+                    (is_fused ? group.gate_up->file_offset : group.gate->file_offset) +
+                    static_cast<std::uint64_t>(e) * ext.gate_size;
+                copy_file_range(src_fd.fd, g_src, out_fd.fd, ext.gate_size, scratch);
+
+                if (!is_fused) {
+                    const std::uint64_t u_src =
+                        group.up->file_offset + static_cast<std::uint64_t>(e) * ext.up_size;
+                    copy_file_range(src_fd.fd, u_src, out_fd.fd, ext.up_size, scratch);
+                }
+
+                const std::uint64_t d_src =
+                    group.down->file_offset + static_cast<std::uint64_t>(e) * ext.down_size;
+                copy_file_range(src_fd.fd, d_src, out_fd.fd, ext.down_size, scratch);
+
+                if (ext.aligned_size > ext.payload_size) {
+                    write_zeros(out_fd.fd, ext.aligned_size - ext.payload_size, scratch);
+                }
+            }
+        }
+    }
+
+    std::filesystem::rename(tmp_path, output_m1pack);
+
+    if (options.verify_after_write) {
+        (void)WeightPack::open(output_m1pack);
+    }
+
+    PackResult result;
+    result.output_path = output_m1pack;
+    result.architecture = src.architecture();
+    result.layer_count = layer_count;
+    result.expert_count = expert_count;
+    result.dense_tensor_count = dense_entries.size();
+    result.expert_extent_count = expert_entries.size();
+    result.dense_region_size = dense_region_size;
+    result.expert_region_size = expert_region_size;
+    result.total_file_size = total_file_size;
+    result.checksum = hdr.checksum;
+    return result;
+}
+
+WeightPack WeightPack::open(const std::filesystem::path& path) {
+    ScopedFd fd(::open(path.c_str(), O_RDONLY));
+    if (fd.fd < 0) {
+        throw WeightPackError("failed to open weight file: " + path.string());
+    }
+    struct stat st {};
+    if (::fstat(fd.fd, &st) != 0 || st.st_size < 4) {
+        throw WeightPackError("invalid weight file: " + path.string());
+    }
+    const std::uint64_t actual_size = static_cast<std::uint64_t>(st.st_size);
+
+    char magic[4] = {};
+    pread_exact(fd.fd, magic, 4, 0);
+
+    if (std::memcmp(magic, "GGUF", 4) == 0) {
+        const GgufFile src = GgufFile::open(path);
+        const ClassifiedTensors classified = classify_gguf_tensors(src);
+
+        WeightPack wp;
+        wp.is_m1pack_ = false;
+        wp.path_ = path;
+        wp.architecture_ = src.architecture();
+        wp.format_version_ = 0;
+        wp.layer_count_ = classified.layer_count;
+        wp.expert_count_ = classified.expert_count;
+        wp.file_size_ = src.file_size();
+        wp.kv_count_ = src.kv_count();
+        wp.kv_ = src.kv();
+
+        wp.dense_tensors_.reserve(classified.dense_src.size());
+        for (const TensorDescriptor* t : classified.dense_src) {
+            DenseTensorDescriptor d;
+            d.name = t->name;
+            d.n_dims = t->n_dims;
+            d.dims = t->dims;
+            d.type = t->type;
+            d.region_offset = t->offset;
+            d.file_offset = t->file_offset;
+            d.byte_size = t->byte_size;
+            wp.dense_index_.emplace(d.name, wp.dense_tensors_.size());
+            wp.dense_tensors_.push_back(std::move(d));
+        }
+
+        const std::uint32_t n_exp = classified.expert_count;
+        wp.expert_extents_.reserve(classified.expert_layers.size() * n_exp);
+        for (const auto& [layer, group] : classified.expert_layers) {
+            const bool is_fused = (group.gate_up != nullptr);
+            const std::uint64_t g_sz =
+                (is_fused ? group.gate_up->byte_size : group.gate->byte_size) / n_exp;
+            const std::uint64_t u_sz = is_fused ? 0 : (group.up->byte_size / n_exp);
+            const std::uint64_t d_sz = group.down->byte_size / n_exp;
+            const std::uint64_t payload_sz = g_sz + u_sz + d_sz;
+
+            for (std::uint32_t e = 0; e < n_exp; ++e) {
+                ExpertExtent ext;
+                ext.layer = layer;
+                ext.expert_id = e;
+                ext.payload_size = payload_sz;
+                ext.aligned_size = align_up(payload_sz, kWeightPackPageSize);
+                ext.gate_offset = 0;
+                ext.gate_size = static_cast<std::uint32_t>(g_sz);
+                ext.up_offset = is_fused ? 0 : static_cast<std::uint32_t>(g_sz);
+                ext.up_size = static_cast<std::uint32_t>(u_sz);
+                ext.down_offset = static_cast<std::uint32_t>(g_sz + u_sz);
+                ext.down_size = static_cast<std::uint32_t>(d_sz);
+                ext.gate_type = is_fused ? group.gate_up->type : group.gate->type;
+                ext.up_type = is_fused ? group.gate_up->type : group.up->type;
+                ext.down_type = group.down->type;
+                ext.is_fused_gate_up = is_fused;
+                ext.raw_gate_file_offset =
+                    (is_fused ? group.gate_up->file_offset : group.gate->file_offset) +
+                    static_cast<std::uint64_t>(e) * g_sz;
+                ext.raw_up_file_offset = is_fused ? 0 : (group.up->file_offset +
+                                                         static_cast<std::uint64_t>(e) * u_sz);
+                ext.raw_down_file_offset =
+                    group.down->file_offset + static_cast<std::uint64_t>(e) * d_sz;
+                wp.expert_index_.emplace(expert_key(layer, e), wp.expert_extents_.size());
+                wp.expert_extents_.push_back(ext);
+            }
+        }
+        return wp;
+    }
+
+    if (std::memcmp(magic, kMagic.data(), 4) != 0) {
+        throw WeightPackError("unrecognized weight file magic (expected M1PK or GGUF): " +
+                              path.string());
+    }
+
+    if (actual_size < kWeightPackPageSize) {
+        throw WeightPackError(".m1pack file smaller than 16 KiB header: " + path.string());
+    }
+
+    M1PackHeader hdr{};
+    pread_exact(fd.fd, &hdr, sizeof(hdr), 0);
+
+    if (hdr.format_version != kFormatVersion) {
+        throw WeightPackError("unsupported .m1pack format_version: " +
+                              std::to_string(hdr.format_version));
+    }
+    if (hdr.file_size != actual_size) {
+        throw WeightPackError(".m1pack file size mismatch");
+    }
+    if (hdr.dense_region_offset % kWeightPackPageSize != 0 ||
+        hdr.dense_region_size % kWeightPackPageSize != 0 ||
+        hdr.expert_region_offset % kWeightPackPageSize != 0 ||
+        hdr.expert_region_size % kWeightPackPageSize != 0) {
+        throw WeightPackError(".m1pack region offsets/sizes are not 16 KiB aligned");
+    }
+    if (hdr.kv_blob_offset + hdr.kv_blob_size > actual_size ||
+        hdr.dense_region_offset + hdr.dense_region_size > actual_size ||
+        hdr.expert_region_offset + hdr.expert_region_size > actual_size) {
+        throw WeightPackError(".m1pack region exceeds file size");
+    }
+
+    const std::size_t dense_table_bytes =
+        static_cast<std::size_t>(hdr.dense_tensor_count) * sizeof(M1PackDenseEntry);
+    const std::size_t expert_table_bytes =
+        static_cast<std::size_t>(hdr.expert_extent_count) * sizeof(M1PackExpertEntry);
+    if (hdr.dense_table_offset + dense_table_bytes > actual_size ||
+        hdr.expert_table_offset + expert_table_bytes > actual_size) {
+        throw WeightPackError(".m1pack index tables exceed file size");
+    }
+
+    std::vector<M1PackDenseEntry> dense_entries(static_cast<std::size_t>(hdr.dense_tensor_count));
+    if (dense_table_bytes > 0) {
+        pread_exact(fd.fd, dense_entries.data(), dense_table_bytes, hdr.dense_table_offset);
+    }
+    std::vector<M1PackExpertEntry> expert_entries(static_cast<std::size_t>(hdr.expert_extent_count));
+    if (expert_table_bytes > 0) {
+        pread_exact(fd.fd, expert_entries.data(), expert_table_bytes, hdr.expert_table_offset);
+    }
+
+    const std::uint64_t expected_checksum =
+        compute_index_checksum(hdr, dense_entries, expert_entries);
+    if (expected_checksum != hdr.checksum) {
+        throw WeightPackError(".m1pack xxHash64 checksum mismatch");
+    }
+
+    WeightPack wp;
+    wp.is_m1pack_ = true;
+    wp.path_ = path;
+    wp.format_version_ = hdr.format_version;
+    wp.architecture_ = std::string(hdr.architecture,
+                                   ::strnlen(hdr.architecture, sizeof(hdr.architecture)));
+    wp.layer_count_ = hdr.layer_count;
+    wp.expert_count_ = hdr.expert_count;
+    wp.file_size_ = hdr.file_size;
+    wp.checksum_ = hdr.checksum;
+    wp.dense_region_offset_ = hdr.dense_region_offset;
+    wp.dense_region_size_ = hdr.dense_region_size;
+    wp.expert_region_offset_ = hdr.expert_region_offset;
+    wp.expert_region_size_ = hdr.expert_region_size;
+    wp.kv_count_ = hdr.kv_count;
+
+    if (hdr.kv_blob_size > 0) {
+        std::vector<std::uint8_t> kv_blob(static_cast<std::size_t>(hdr.kv_blob_size));
+        pread_exact(fd.fd, kv_blob.data(), kv_blob.size(), hdr.kv_blob_offset);
+        wp.kv_ = GgufFile::parse_kv_blob(kv_blob.data(), kv_blob.size(), hdr.kv_count);
+    }
+
+    wp.dense_tensors_.reserve(dense_entries.size());
+    for (const auto& e : dense_entries) {
+        DenseTensorDescriptor d;
+        d.name = std::string(e.name, ::strnlen(e.name, sizeof(e.name)));
+        d.n_dims = e.n_dims;
+        for (std::uint32_t i = 0; i < 4; ++i) d.dims[i] = e.dims[i];
+        d.type = static_cast<GgmlType>(e.type);
+        d.region_offset = e.region_offset;
+        d.file_offset = hdr.dense_region_offset + e.region_offset;
+        d.byte_size = e.byte_size;
+        if (d.region_offset + d.byte_size > hdr.dense_region_size) {
+            throw WeightPackError("dense tensor out of bounds: " + d.name);
+        }
+        wp.dense_index_.emplace(d.name, wp.dense_tensors_.size());
+        wp.dense_tensors_.push_back(std::move(d));
+    }
+
+    wp.expert_extents_.reserve(expert_entries.size());
+    for (const auto& e : expert_entries) {
+        if (e.file_offset % kWeightPackPageSize != 0 ||
+            e.aligned_size % kWeightPackPageSize != 0 ||
+            e.file_offset + e.aligned_size > hdr.file_size) {
+            throw WeightPackError("expert extent unaligned or out of bounds");
+        }
+        ExpertExtent ext;
+        ext.layer = e.layer;
+        ext.expert_id = e.expert_id;
+        ext.file_offset = e.file_offset;
+        ext.aligned_size = e.aligned_size;
+        ext.payload_size = e.payload_size;
+        ext.gate_offset = e.gate_offset;
+        ext.gate_size = e.gate_size;
+        ext.up_offset = e.up_offset;
+        ext.up_size = e.up_size;
+        ext.down_offset = e.down_offset;
+        ext.down_size = e.down_size;
+        ext.gate_type = static_cast<GgmlType>(e.gate_type);
+        ext.up_type = static_cast<GgmlType>(e.up_type);
+        ext.down_type = static_cast<GgmlType>(e.down_type);
+        ext.is_fused_gate_up = (e.is_fused_gate_up != 0);
+        wp.expert_index_.emplace(expert_key(ext.layer, ext.expert_id),
+                                 wp.expert_extents_.size());
+        wp.expert_extents_.push_back(ext);
+    }
+
+    return wp;
+}
+
+const DenseTensorDescriptor* WeightPack::find_dense_tensor(std::string_view name) const {
+    const auto it = dense_index_.find(std::string(name));
+    return it == dense_index_.end() ? nullptr : &dense_tensors_[it->second];
+}
+
+const ExpertExtent* WeightPack::find_expert(std::uint32_t layer, std::uint32_t expert_id) const {
+    const auto it = expert_index_.find(expert_key(layer, expert_id));
+    return it == expert_index_.end() ? nullptr : &expert_extents_[it->second];
+}
+
+void WeightPack::read_expert(std::uint32_t layer,
+                             std::uint32_t expert_id,
+                             void* dst,
+                             std::size_t dst_bytes) const {
+    const ExpertExtent* ext = find_expert(layer, expert_id);
+    if (!ext) {
+        throw WeightPackError("expert extent not found: layer=" + std::to_string(layer) +
+                              " expert=" + std::to_string(expert_id));
+    }
+    ScopedFd fd(::open(path_.c_str(), O_RDONLY));
+    if (fd.fd < 0) {
+        throw WeightPackError("failed to open weight file for expert read");
+    }
+    if (is_m1pack_) {
+        if (dst_bytes < ext->aligned_size) {
+            throw WeightPackError("destination buffer smaller than aligned_size");
+        }
+        pread_exact(fd.fd, dst, static_cast<std::size_t>(ext->aligned_size), ext->file_offset);
+    } else {
+        if (dst_bytes < ext->payload_size) {
+            throw WeightPackError("destination buffer smaller than payload_size");
+        }
+        auto* out = static_cast<std::uint8_t*>(dst);
+        pread_exact(fd.fd, out + ext->gate_offset, ext->gate_size, ext->raw_gate_file_offset);
+        if (!ext->is_fused_gate_up && ext->up_size > 0) {
+            pread_exact(fd.fd, out + ext->up_offset, ext->up_size, ext->raw_up_file_offset);
+        }
+        pread_exact(fd.fd, out + ext->down_offset, ext->down_size, ext->raw_down_file_offset);
+    }
+}
+
+bool WeightPack::has_kv(std::string_view key) const {
+    return kv_.contains(std::string(key));
+}
+
+const GgufKvValue* WeightPack::find_kv(std::string_view key) const {
+    const auto it = kv_.find(std::string(key));
+    return it == kv_.end() ? nullptr : &it->second;
+}
+
+std::string WeightPack::get_string(std::string_view key) const {
+    const auto* kv = find_kv(key);
+    if (!kv) throw WeightPackError("missing KV key: " + std::string(key));
+    const auto* p = std::get_if<std::string>(&kv->data);
+    if (!p) throw WeightPackError("KV key is not string: " + std::string(key));
+    return *p;
+}
+
+std::string WeightPack::get_string_or(std::string_view key, std::string_view fallback) const {
+    const auto* kv = find_kv(key);
+    if (!kv) return std::string(fallback);
+    const auto* p = std::get_if<std::string>(&kv->data);
+    return p ? *p : std::string(fallback);
+}
+
+std::uint32_t WeightPack::get_u32(std::string_view key) const {
+    const auto* kv = find_kv(key);
+    if (!kv) throw WeightPackError("missing KV key: " + std::string(key));
+    if (const auto* p = std::get_if<std::uint32_t>(&kv->data)) return *p;
+    if (const auto* p = std::get_if<std::int32_t>(&kv->data); p && *p >= 0) {
+        return static_cast<std::uint32_t>(*p);
+    }
+    throw WeightPackError("KV key is not uint32: " + std::string(key));
+}
+
+std::int32_t WeightPack::get_i32(std::string_view key) const {
+    const auto* kv = find_kv(key);
+    if (!kv) throw WeightPackError("missing KV key: " + std::string(key));
+    if (const auto* p = std::get_if<std::int32_t>(&kv->data)) return *p;
+    if (const auto* p = std::get_if<std::uint32_t>(&kv->data);
+        p && *p <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
+        return static_cast<std::int32_t>(*p);
+    }
+    throw WeightPackError("KV key is not int32: " + std::string(key));
+}
+
+std::uint64_t WeightPack::get_u64(std::string_view key) const {
+    const auto* kv = find_kv(key);
+    if (!kv) throw WeightPackError("missing KV key: " + std::string(key));
+    if (const auto* p = std::get_if<std::uint64_t>(&kv->data)) return *p;
+    if (const auto* p = std::get_if<std::uint32_t>(&kv->data)) return *p;
+    throw WeightPackError("KV key is not uint64: " + std::string(key));
+}
+
+float WeightPack::get_f32(std::string_view key) const {
+    const auto* kv = find_kv(key);
+    if (!kv) throw WeightPackError("missing KV key: " + std::string(key));
+    if (const auto* p = std::get_if<float>(&kv->data)) return *p;
+    throw WeightPackError("KV key is not float32: " + std::string(key));
+}
+
+bool WeightPack::get_bool(std::string_view key) const {
+    const auto* kv = find_kv(key);
+    if (!kv) throw WeightPackError("missing KV key: " + std::string(key));
+    if (const auto* p = std::get_if<bool>(&kv->data)) return *p;
+    throw WeightPackError("KV key is not bool: " + std::string(key));
+}
+
+bool WeightPack::get_bool_or(std::string_view key, bool fallback) const {
+    const auto* kv = find_kv(key);
+    if (!kv) return fallback;
+    const auto* p = std::get_if<bool>(&kv->data);
+    return p ? *p : fallback;
+}
+
+const std::vector<std::string>& WeightPack::get_string_array(std::string_view key) const {
+    const auto* kv = find_kv(key);
+    if (!kv) throw WeightPackError("missing KV key: " + std::string(key));
+    const auto* p = std::get_if<std::vector<std::string>>(&kv->data);
+    if (!p) throw WeightPackError("KV key is not string array: " + std::string(key));
+    return *p;
+}
+
+const std::vector<std::int32_t>& WeightPack::get_i32_array(std::string_view key) const {
+    const auto* kv = find_kv(key);
+    if (!kv) throw WeightPackError("missing KV key: " + std::string(key));
+    const auto* p = std::get_if<std::vector<std::int32_t>>(&kv->data);
+    if (!p) throw WeightPackError("KV key is not int32 array: " + std::string(key));
+    return *p;
+}
+
+const std::vector<float>& WeightPack::get_f32_array(std::string_view key) const {
+    const auto* kv = find_kv(key);
+    if (!kv) throw WeightPackError("missing KV key: " + std::string(key));
+    const auto* p = std::get_if<std::vector<float>>(&kv->data);
+    if (!p) throw WeightPackError("KV key is not float32 array: " + std::string(key));
+    return *p;
+}
+
+} // namespace m1infer::weights
