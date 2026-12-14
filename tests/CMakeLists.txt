@@ -1,0 +1,30 @@
+# CTest binaries (doctest). doctest links into test targets only — never
+# into m1infer (ADR-0005).
+
+function(m1infer_add_test name)
+  cmake_parse_arguments(ARG "" "" "SOURCES;LIBS" ${ARGN})
+  add_executable(${name} ${ARG_SOURCES})
+  target_link_libraries(${name}
+    PRIVATE m1infer_flags m1infer::doctest ${ARG_LIBS})
+  add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+m1infer_add_test(test_memory_ledger
+  SOURCES test_memory_ledger.cpp
+  LIBS m1infer::core)
+
+# ShaderRuntime end-to-end test: .mm so it can drive Metal directly.
+# -fobjc-arc matches the metal library's Obj-C++ convention.
+m1infer_add_test(test_shader_runtime
+  SOURCES test_shader_runtime.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_shader_runtime.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+# ZeroCopyBuffer reclamation invariant test: .mm because it wraps MTLBuffer.
+# Verifies phys_footprint drops immediately on release with 0.00 MiB swap growth.
+m1infer_add_test(test_zero_copy_buffer
+  SOURCES test_zero_copy_buffer.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_zero_copy_buffer.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

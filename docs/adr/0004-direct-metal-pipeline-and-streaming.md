@@ -1,0 +1,22 @@
+---
+status: accepted
+---
+
+# Direct Metal execution pipeline, 3-kernel custom boundary, and two-mode NVMe expert streaming
+
+We will structure the v1 Direct Metal execution runtime around adaptive `2,048`-token prefill chunks (with 1 double-buffered Metal command buffer per decode token and runtime `.metal` compilation cached in a persistent `MTLBinaryArchive`), three explicit zero-copy `MTLResourceStorageModeShared` memory regions (page-aligned `newBufferWithBytesNoCopy:` pinned/expert buffers, a 256-token `Q8_0` paged KV pool, and a single layer-aliased activation scratch `MTLHeap`), three custom Metal hot-spot kernels paired with adapted `ggml-metal` quantized GEMM/GEMV math, two-mode `pread()`/`F_NOCACHE` NVMe expert streaming synced via `MTLSharedEvent`, a `Prefill Runner` layer-stage seam for optional v2 ANE cold prefill, and split GPU top-k (`≤ 256`) / CPU final sampling (with GPU-chained `gemma4-assistant` MTP drafting).
+
+Baseline profiling and primary-source analysis showed that `llama.cpp` and `bmoe` lose real-world TTFT to small `512`-token prefill chunks, separate `Q8_0`-to-`F16` KV materialization passes, 3-kernel + full-barrier `MUL_MAT_ID` MoE dispatches, OS file-cache pressure on out-of-RAM expert streaming, and CPU-GPU stalls. Owning the Metal command-buffer loop directly lets SSD `pread()` (`F_NOCACHE`, 4 I/O worker threads) land directly into GPU-readable unified memory with zero extra copies and zero macOS page-cache bloat, while splitting MoE overlap by prompt size—proactive next-layer prefetch into the double-buffered **Prefill Staging Ring** on chunks `≥ 256` tokens, and **cached-first wave splitting** (running the shared expert + **Expert Cache** hits while missing experts stream in parallel) on decode and small turns—hides NVMe latency without needing to predict router outputs ahead of time.
+
+## Considered Options
+
+- **Fixed `512`-token (`llama-server`) or `8,192`-token (`bmoe`) prefill chunks**: `512` leaves M1 GPU occupancy and MoE batching under-utilized; `8,192` bloats activation scratch RAM and competes with the **Expert Cache** inside 16 GB. Adaptive `2,048`-token chunks balance throughput, scratch footprint, and clean `4,096`-token **Prefix Checkpoint** / abort boundaries.
+- **`mmap` for Expert-Streamed MoE weights**: Lets macOS fault 10–16 GiB of expert pages into the unified OS file cache, risking hidden memory pressure and swap thrashing on 16 GB. Direct `pread()` with `F_NOCACHE` on the 16 KiB-aligned **Weight Pack** keeps memory residency deterministic.
+- **Per-op linear-projection seam vs. whole-request seam for v2 ANE**: Per-op dispatch adds indirection on every matmul in the Metal hot loop; whole-request handoff cannot cooperate with hybrid SSM/MoE layers and paged `Q8_0` **KV Pages**. A layer-stage **Prefill Runner** hits the exact granularity needed for v2 ANE dense-layer offload.
+- **100% GPU sampling vs. full-vocab CPU sampling**: Copying 152K–262K logits (~1 MiB/token) to CPU wastes bandwidth and stalls decode; 100% GPU sampling adds complex stateful penalty/min-p shaders for ~3–4 µs savings at 9–16 tok/s. GPU top-k (`≤ 256`, `<2 KiB`) + CPU final sampling gets full flexibility at ~5 µs/token while keeping `gemma4-assistant` MTP draft chains 100% on GPU.
+
+## Consequences
+
+- **Exact v1 kernel split**: Adapt/vendor quantized GEMM/GEMV math for the 7 locked GGUF formats (`Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`) from `ggml-metal`, and author 3 custom Metal kernels: (1) inline `Q8_0` 256-token paged-KV FlashAttention (with opt-in `F16` KV parity toggle), (2) fused MoE top-k gather-GEMM reading directly from **Expert Cache** and **Prefill Staging Ring**, and (3) fused chunkwise `GatedDeltaNet` hybrid-SSM scan writing `FP32` snapshots at **Prefix Checkpoint** boundaries.
+- **Math precision & parity gate**: `F16` inter-layer activations with `FP32` RMSNorm, RoPE, softmax, GEMM accumulators, and strict `FP32` hybrid-SSM state; verified by automated logit-parity tests against `llama-server` and `bmoe` across all 4 v1 models on both **Cold Prefills** and branched **Warm Prefix Turns**.
+- **Speculative draft & tokenizer boundaries**: `gemma4-assistant` chains up to `K = 4` (adaptive) draft steps on GPU with zero CPU round-trips, verified in one batched Metal pass on `Gemma-4-12b` with in-place tail **KV Page** rollback; tokenization (`qwen35` byte-BPE and `gemma4` only) and minimal Jinja2 chat-template rendering run natively in C++ from GGUF/**Weight Pack** metadata.

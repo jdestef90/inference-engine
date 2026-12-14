@@ -1,0 +1,105 @@
+// Memory Ledger seam tests (ticket #16, ADR-0006).
+//
+// Verifies the ledger's public accounting behavior: ceiling enforcement,
+// page alignment, per-category tracking, and release semantics.
+
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include <m1infer/core/memory_ledger.hpp>
+
+#include <stdexcept>
+
+using namespace m1infer::core;
+
+TEST_CASE("default ceiling is 13.5 GiB") {
+    MemoryLedger ledger;
+    CHECK(ledger.ceiling_gib() == doctest::Approx(13.5));
+    CHECK(ledger.ceiling_bytes() == 13.5 * MemoryLedger::kBytesPerGiB);
+}
+
+TEST_CASE("ceiling is overridable up to 14.0 GiB") {
+    MemoryLedger ledger(14.0);
+    CHECK(ledger.ceiling_gib() == doctest::Approx(14.0));
+    CHECK(ledger.ceiling_bytes() == 14.0 * MemoryLedger::kBytesPerGiB);
+}
+
+TEST_CASE("validated_ceiling_gib rejects values above 14.0 or non-positive") {
+    CHECK(MemoryLedger::validated_ceiling_gib(13.5) == doctest::Approx(13.5));
+    CHECK(MemoryLedger::validated_ceiling_gib(14.0) == doctest::Approx(14.0));
+    CHECK_THROWS_AS(MemoryLedger::validated_ceiling_gib(14.1), std::invalid_argument);
+    CHECK_THROWS_AS(MemoryLedger::validated_ceiling_gib(0), std::invalid_argument);
+    CHECK_THROWS_AS(MemoryLedger::validated_ceiling_gib(-1.0), std::invalid_argument);
+}
+
+TEST_CASE("constructor rejects ceilings above 14.0 GiB") {
+    CHECK_THROWS_AS(MemoryLedger(14.5), std::invalid_argument);
+    CHECK_NOTHROW(MemoryLedger(13.5));
+    CHECK_NOTHROW(MemoryLedger(14.0));
+}
+
+TEST_CASE("reserve tracks bytes and counts per category") {
+    MemoryLedger ledger;
+    const auto reserved = ledger.reserve(1024 * 1024, LedgerCategory::Weights);
+    CHECK(reserved == page_align(1024 * 1024));
+    CHECK(ledger.reserved_bytes() == reserved);
+    CHECK(ledger.reserved_bytes(LedgerCategory::Weights) == reserved);
+    CHECK(ledger.usage(LedgerCategory::Weights).reservation_count == 1);
+    CHECK(ledger.available_bytes() == ledger.ceiling_bytes() - reserved);
+}
+
+TEST_CASE("reserve page-aligns small allocations") {
+    MemoryLedger ledger;
+    CHECK(ledger.reserve(1, LedgerCategory::Scratch) == kPageSize);
+    CHECK(ledger.reserve(kPageSize, LedgerCategory::Scratch) == kPageSize);
+    CHECK(ledger.reserve(kPageSize + 1, LedgerCategory::Scratch) == 2 * kPageSize);
+}
+
+TEST_CASE("reserve rejects allocations exceeding the ceiling") {
+    MemoryLedger ledger(1.0); // 1 GiB ceiling for a fast test
+    const std::uint64_t one_gib = MemoryLedger::kBytesPerGiB;
+    CHECK_NOTHROW(ledger.reserve(one_gib - kPageSize, LedgerCategory::Weights));
+    CHECK_THROWS_AS(ledger.reserve(kPageSize * 2, LedgerCategory::Weights), std::bad_alloc);
+    // Failed reservation must not mutate accounting.
+    CHECK(ledger.reserved_bytes() == one_gib - kPageSize);
+}
+
+TEST_CASE("release returns bytes to the category and total") {
+    MemoryLedger ledger;
+    const auto a = ledger.reserve(3 * kPageSize, LedgerCategory::PrefixState);
+    const auto b = ledger.reserve(2 * kPageSize, LedgerCategory::Caches);
+    CHECK(ledger.reserved_bytes() == a + b);
+
+    ledger.release(a, LedgerCategory::PrefixState);
+    CHECK(ledger.reserved_bytes() == b);
+    CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == 0);
+    CHECK(ledger.usage(LedgerCategory::PrefixState).reservation_count == 0);
+
+    ledger.release(b, LedgerCategory::Caches);
+    CHECK(ledger.reserved_bytes() == 0);
+    CHECK(ledger.available_bytes() == ledger.ceiling_bytes());
+}
+
+TEST_CASE("release of an untracked reservation throws") {
+    MemoryLedger ledger;
+    ledger.reserve(kPageSize, LedgerCategory::Weights);
+    CHECK_THROWS_AS(ledger.release(kPageSize, LedgerCategory::Caches), std::out_of_range);
+    CHECK_THROWS_AS(ledger.release(2 * kPageSize, LedgerCategory::Weights), std::out_of_range);
+}
+
+TEST_CASE("categories reports all four tracked categories") {
+    MemoryLedger ledger;
+    const auto cats = ledger.categories();
+    REQUIRE(cats.size() == 4);
+    CHECK(cats[0] == LedgerCategory::Weights);
+    CHECK(cats[1] == LedgerCategory::Caches);
+    CHECK(cats[2] == LedgerCategory::Scratch);
+    CHECK(cats[3] == LedgerCategory::PrefixState);
+}
+
+TEST_CASE("to_string maps categories to ledger vocabulary") {
+    CHECK(to_string(LedgerCategory::Weights) == "weights");
+    CHECK(to_string(LedgerCategory::Caches) == "caches");
+    CHECK(to_string(LedgerCategory::Scratch) == "scratch");
+    CHECK(to_string(LedgerCategory::PrefixState) == "prefix_state");
+}

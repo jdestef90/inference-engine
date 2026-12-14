@@ -1,0 +1,23 @@
+---
+status: accepted
+---
+
+# Single-binary CMake layout, embedded runtime Metal shaders, and minimal vendored dependencies
+
+We will build the engine as a single native C++20 CLI binary named **`m1infer`** with subcommands (`serve`, `pack`, `bench`) composed from modular internal CMake static libraries (`core`, `weights`, `metal`, `server`) and separate CTest test binaries, embed `.metal` shader sources directly at build time via a pure CMake script (cached across runs in `~/Library/Caches/m1infer/shaders/` via `MTLBinaryArchive`), vendor exactly four tiny zero-dependency libraries in `third_party/` (`cpp-httplib`, `nlohmann/json`, `minja`, and test-only `doctest`), and verify correctness and speed via a two-tier suite (fast offline C++ `ctest` + on-demand stdlib Python parity and M1 benchmark harness).
+
+Building a single binary eliminates version drift between the **Weight Pack** writer (`pack`) and reader (`serve`) with effectively zero runtime overhead (macOS demand paging and lazy Metal initialization mean unused subcommands consume neither GPU init time nor meaningful RAM), while internal static libraries preserve clean module and test link boundaries with Objective-C++ (`.mm` + `-fobjc-arc`) isolated strictly to the thin Metal bridge. Because the target M1 lacks Xcode's offline `MetalToolchain`, baking `.metal` sources plus a build-time SHA-256 fingerprint via pure CMake keeps compilation strictly `clang++` + `cmake` with zero Python or Xcode build dependency, while `--shader-dir` preserves instant shader iteration during development and keyed, atomically written `MTLBinaryArchive` caches eliminate repeated runtime shader compile latency. Vendoring four self-contained libraries for non-differentiating edge plumbing avoids reinventing HTTP/SSE, JSON, or GGUF Jinja2 templates while keeping builds 100% offline and reproducible and leaving all core inference, GGUF/**Weight Pack**, and tokenizer code in-house.
+
+## Considered Options
+
+- **Separate executables (`m1infer-server`, `m1infer-pack`, `m1infer-bench`)**: Enforces link-level isolation per executable (e.g., `pack` without `Metal.framework`), but risks version skew between packer and server and complicates distribution for negligible runtime or link-time benefit.
+- **Loose `.metal` files on disk or offline `xcrun metal` `.metallib` compilation**: Offline `.metallib` is unavailable without Xcode's `MetalToolchain`; loose files alone break single-binary portability (combining build-time embedding with `--shader-dir` gives both portability and fast iteration).
+- **Zero third-party libraries or external Homebrew/`FetchContent` packages**: Hand-rolling HTTP/1.1+SSE, JSON, and Jinja2 template parsing burns weeks on non-core plumbing, while Homebrew or network `FetchContent` makes builds fragile across offline or upgraded environments.
+- **All-C++ full-model parity and benchmark runner**: Duplicates existing baseline benchmark logic (`scripts/benchmark_baseline.py`) and adds C++ HTTP-client plumbing for cross-engine comparisons against `llama-server` and `bmoe`.
+
+## Consequences
+
+- **Compiler flags & Apple frameworks**: Release uses C++20 with `-O3 -mcpu=apple-m1`; Debug/Sanitizer option enables `-O1 -g -fsanitize=address,undefined`; strict warnings (`-Wall -Wextra -Wpedantic`) apply to first-party code only (`third_party/` included as `SYSTEM`); `-fobjc-arc` applies only to `.mm` files in the Metal bridge; Apple frameworks link `Metal` + `Foundation` to the bridge and `Accelerate` for CPU-side reference math and small vector ops.
+- **Shader cache safety**: `MTLBinaryArchive` caches in `~/Library/Caches/m1infer/shaders/` are keyed by embedded shader SHA-256 + macOS build/GPU version, written atomically, auto-rebuilt on mismatch, and bypassable via `--no-shader-cache`.
+- **Isolated `third_party/` compile cost**: `nlohmann/json` and `minja` are wrapped behind thin `.cpp` translation units so header parsing never slows rebuilds of core engine files; `doctest` links only into test targets.
+- **Automated parity & benchmark gate**: `ctest` runs fast offline C++ unit and synthetic Metal kernel tests with no model weights required; `scripts/` hosts a zero-dependency Python harness comparing against `llama-server`/`bmoe` via a `--dump-logits` CLI hook (plus ADR-0004's `F16` KV diagnostic toggle) with a hard gate of greedy `temp=0` top-1 exact match and logit cosine similarity ≥ `0.999` across all 4 v1 models on **Cold Prefills** and branched **Warm Prefix Turns**, alongside apples-to-apples M1 TTFT/decode/swap checks against `m1-16gb-baseline.json` (wired to CMake convenience targets such as `bench`).

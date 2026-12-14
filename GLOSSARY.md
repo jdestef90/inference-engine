@@ -1,0 +1,57 @@
+# M1 Local Inference Engine
+
+A single-user local text LLM serving engine tailored for Apple M1 (16 GB unified memory), optimizing prompt-processing TTFT across multi-turn sessions and on-demand model switches with zero memory paging.
+
+## Language
+
+**Cold Prefill**:
+Prompt evaluation with zero reusable cached state for the prompt prefix.
+_Avoid_: Full prefill, uncached prompt
+
+**Warm Prefix Turn**:
+Prompt evaluation that reuses an in-memory cached prefix—whether a linear continuation or a branched divergence—and evaluates only the uncached suffix.
+_Avoid_: Cache hit turn, hot turn
+
+**Model-Swap Turn**:
+Prompt evaluation immediately following an in-process unload and reload of a different model, restoring persisted prefix state from storage when available.
+_Avoid_: Cold switch, respawn turn
+
+**Residency Mode**:
+How a model's weights occupy unified memory during execution: either **RAM-Resident** (all weights held in unified memory) or **Expert-Streamed** (dense layers pinned in unified memory while cold MoE experts stream from storage through a bounded expert cache).
+_Avoid_: Offload mode, hybrid loading
+
+**Prefix State**:
+The reusable per-prefix inference state required to resume generation at a token boundary, comprising attention key-value entries and—for hybrid models—recurrent SSM/convolution or sliding-window state.
+_Avoid_: KV cache (when referring to hybrid models), slot state
+
+**KV Page**:
+A fixed-length block of attention key-value entries shared across branching prefixes in unified memory and mirrored to persistent storage.
+_Avoid_: KV chunk, KV slab, cache block
+
+**Prefix Checkpoint**:
+A saved snapshot of non-trimmable layer state (recurrent SSM state or sliding-window attention state) anchored at a token boundary so branched turns can resume without re-evaluating from token zero.
+_Avoid_: SSM snapshot, ctx checkpoint, state dump
+
+**Prefix Store**:
+The bounded, persistent on-disk store of Prefix State retained across model swaps and engine restarts.
+_Avoid_: KV disk cache, swap file
+
+**Weight Pack**:
+A self-contained, lossless local weight file for an Expert-Streamed model that stores pinned dense weights contiguously and groups each MoE expert's projection weights side by side on aligned storage boundaries.
+_Avoid_: Sidecar pack, repacked GGUF, cache file
+
+**Expert Cache**:
+A bounded unified-memory cache holding frequently routed individual MoE experts across layers with scan-resistant eviction for decode and Warm Prefix Turns.
+_Avoid_: Weight cache, LRU expert pool
+
+**Prefill Staging Ring**:
+A bounded, double-buffered unified-memory ring used during large prefills to stream uncached MoE experts from storage without evicting hot entries from the Expert Cache.
+_Avoid_: Scratch buffer, streaming buffer, rolling tray
+
+**Prefill Runner**:
+The layer-stage execution seam that advances a chunk of token activations through a model's layers and updates Prefix State, decoupling prefill compute backends from the prefix tree, Prefix Store, and decode loop.
+_Avoid_: Prefill engine, graph executor, backend hook
+
+**Memory Ledger**:
+The single unified-memory accounting authority that tracks resident allocations across weights, caches, scratch buffers, and Prefix State against the zero-swap ceiling and computes each model's effective context limit.
+_Avoid_: Memory manager, RAM budget, allocator
