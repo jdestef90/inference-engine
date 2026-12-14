@@ -106,6 +106,48 @@ private:
     std::size_t buf_end_ = 0;
 };
 
+class MemoryBlobReader {
+public:
+    MemoryBlobReader(const std::uint8_t* data, std::size_t size)
+        : data_(data), size_(size) {}
+
+    std::uint64_t offset() const { return pos_; }
+
+    void read_bytes(void* dst, std::size_t n) {
+        if (n > size_ - pos_) {
+            throw GgufError("unexpected EOF while reading GGUF KV blob");
+        }
+        if (n > 0) {
+            std::memcpy(dst, data_ + pos_, n);
+            pos_ += n;
+        }
+    }
+
+    template <typename T>
+    T read_pod() {
+        T val{};
+        read_bytes(&val, sizeof(T));
+        return val;
+    }
+
+    std::string read_string() {
+        const std::uint64_t len = read_pod<std::uint64_t>();
+        if (len > kMaxStringBytes || len > size_ - pos_) {
+            throw GgufError("invalid GGUF string length in KV blob");
+        }
+        std::string s(static_cast<std::size_t>(len), '\0');
+        if (len > 0) {
+            read_bytes(s.data(), static_cast<std::size_t>(len));
+        }
+        return s;
+    }
+
+private:
+    const std::uint8_t* data_ = nullptr;
+    std::size_t size_ = 0;
+    std::size_t pos_ = 0;
+};
+
 bool is_valid_kv_type(std::uint32_t raw) {
     return raw <= static_cast<std::uint32_t>(GgufKvType::Float64);
 }
@@ -132,10 +174,11 @@ bool is_skipped_tensor(std::string_view arch, std::string_view name) {
     return false;
 }
 
-GgufKvValue read_kv_value(BufferedFdReader& reader, GgufKvType type);
+template <typename Reader>
+GgufKvValue read_kv_value(Reader& reader, GgufKvType type);
 
-template <typename T>
-std::vector<T> read_pod_array(BufferedFdReader& reader, std::uint64_t len) {
+template <typename T, typename Reader>
+std::vector<T> read_pod_array(Reader& reader, std::uint64_t len) {
     std::vector<T> out;
     out.resize(static_cast<std::size_t>(len));
     if (len > 0) {
@@ -144,39 +187,41 @@ std::vector<T> read_pod_array(BufferedFdReader& reader, std::uint64_t len) {
     return out;
 }
 
-void skip_scalar_array(BufferedFdReader& reader, GgufKvType elem_type, std::uint64_t len) {
+template <typename Reader>
+void skip_scalar_array(Reader& reader, GgufKvType elem_type, std::uint64_t len) {
     for (std::uint64_t i = 0; i < len; ++i) {
         (void)read_kv_value(reader, elem_type);
     }
 }
 
-GgufKvValue read_kv_value(BufferedFdReader& reader, GgufKvType type) {
+template <typename Reader>
+GgufKvValue read_kv_value(Reader& reader, GgufKvType type) {
     GgufKvValue val;
     val.type = type;
     switch (type) {
     case GgufKvType::Uint8:
-        val.data = reader.read_pod<std::uint8_t>();
+        val.data = reader.template read_pod<std::uint8_t>();
         return val;
     case GgufKvType::Int8:
-        val.data = reader.read_pod<std::int8_t>();
+        val.data = reader.template read_pod<std::int8_t>();
         return val;
     case GgufKvType::Uint16:
-        val.data = reader.read_pod<std::uint16_t>();
+        val.data = reader.template read_pod<std::uint16_t>();
         return val;
     case GgufKvType::Int16:
-        val.data = reader.read_pod<std::int16_t>();
+        val.data = reader.template read_pod<std::int16_t>();
         return val;
     case GgufKvType::Uint32:
-        val.data = reader.read_pod<std::uint32_t>();
+        val.data = reader.template read_pod<std::uint32_t>();
         return val;
     case GgufKvType::Int32:
-        val.data = reader.read_pod<std::int32_t>();
+        val.data = reader.template read_pod<std::int32_t>();
         return val;
     case GgufKvType::Float32:
-        val.data = reader.read_pod<float>();
+        val.data = reader.template read_pod<float>();
         return val;
     case GgufKvType::Bool: {
-        const std::uint8_t b = reader.read_pod<std::uint8_t>();
+        const std::uint8_t b = reader.template read_pod<std::uint8_t>();
         if (b > 1) {
             throw GgufError("invalid boolean value in GGUF KV");
         }
@@ -187,16 +232,16 @@ GgufKvValue read_kv_value(BufferedFdReader& reader, GgufKvType type) {
         val.data = reader.read_string();
         return val;
     case GgufKvType::Uint64:
-        val.data = reader.read_pod<std::uint64_t>();
+        val.data = reader.template read_pod<std::uint64_t>();
         return val;
     case GgufKvType::Int64:
-        val.data = reader.read_pod<std::int64_t>();
+        val.data = reader.template read_pod<std::int64_t>();
         return val;
     case GgufKvType::Float64:
-        val.data = reader.read_pod<double>();
+        val.data = reader.template read_pod<double>();
         return val;
     case GgufKvType::Array: {
-        const std::uint32_t raw_elem = reader.read_pod<std::uint32_t>();
+        const std::uint32_t raw_elem = reader.template read_pod<std::uint32_t>();
         if (!is_valid_kv_type(raw_elem)) {
             throw GgufError("unknown GGUF array element type");
         }
@@ -204,7 +249,7 @@ GgufKvValue read_kv_value(BufferedFdReader& reader, GgufKvType type) {
         if (!is_scalar_kv_type(elem_type)) {
             throw GgufError("nested GGUF arrays are not supported");
         }
-        const std::uint64_t len = reader.read_pod<std::uint64_t>();
+        const std::uint64_t len = reader.template read_pod<std::uint64_t>();
         if (len > kMaxArrayElements) {
             throw GgufError("GGUF array exceeds maximum element count");
         }
@@ -374,6 +419,7 @@ GgufFile GgufFile::open(const std::filesystem::path& path) {
         throw GgufError("GGUF tensor_count or kv_count exceeds sanity limit");
     }
 
+    file.kv_blob_offset_ = reader.offset();
     for (std::uint64_t i = 0; i < file.kv_count_; ++i) {
         std::string key = reader.read_string();
         const std::uint32_t raw_type = reader.read_pod<std::uint32_t>();
@@ -383,6 +429,7 @@ GgufFile GgufFile::open(const std::filesystem::path& path) {
         GgufKvValue val = read_kv_value(reader, static_cast<GgufKvType>(raw_type));
         file.kv_.insert_or_assign(std::move(key), std::move(val));
     }
+    file.kv_blob_size_ = reader.offset() - file.kv_blob_offset_;
 
     if (const auto* align_kv = file.find_kv("general.alignment")) {
         std::uint64_t a = 0;
@@ -456,6 +503,31 @@ GgufFile GgufFile::open(const std::filesystem::path& path) {
     }
 
     return file;
+}
+
+std::unordered_map<std::string, GgufKvValue> GgufFile::parse_kv_blob(
+    const std::uint8_t* data,
+    std::size_t size,
+    std::uint64_t kv_count) {
+    if (kv_count > kMaxKvCount) {
+        throw GgufError("GGUF kv_count exceeds sanity limit");
+    }
+    MemoryBlobReader reader(data, size);
+    std::unordered_map<std::string, GgufKvValue> kv;
+    kv.reserve(static_cast<std::size_t>(kv_count));
+    for (std::uint64_t i = 0; i < kv_count; ++i) {
+        std::string key = reader.read_string();
+        const std::uint32_t raw_type = reader.read_pod<std::uint32_t>();
+        if (!is_valid_kv_type(raw_type)) {
+            throw GgufError("unknown GGUF KV type for key: " + key);
+        }
+        GgufKvValue val = read_kv_value(reader, static_cast<GgufKvType>(raw_type));
+        kv.insert_or_assign(std::move(key), std::move(val));
+    }
+    if (reader.offset() != size) {
+        throw GgufError("GGUF KV blob has trailing unparsed bytes");
+    }
+    return kv;
 }
 
 const TensorDescriptor* GgufFile::find_tensor(std::string_view name) const {

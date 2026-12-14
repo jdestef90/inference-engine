@@ -86,6 +86,8 @@ const char* gemv_kernel_name(QuantType t) {
         case QuantType::Q5_K: return "gemv_q5_k";
         case QuantType::Q6_K: return "gemv_q6_k";
         case QuantType::IQ4_XS: return "gemv_iq4_xs";
+        case QuantType::IQ4_NL: return "gemv_iq4_nl";
+        case QuantType::IQ3_S: return "gemv_iq3_s";
     }
     throw std::invalid_argument("unknown QuantType in gemv_kernel_name");
 }
@@ -99,6 +101,8 @@ const char* gemm_kernel_name(QuantType t) {
         case QuantType::Q5_K: return "gemm_q5_k";
         case QuantType::Q6_K: return "gemm_q6_k";
         case QuantType::IQ4_XS: return "gemm_iq4_xs";
+        case QuantType::IQ4_NL: return "gemm_iq4_nl";
+        case QuantType::IQ3_S: return "gemm_iq3_s";
     }
     throw std::invalid_argument("unknown QuantType in gemm_kernel_name");
 }
