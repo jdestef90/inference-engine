@@ -6,7 +6,9 @@ add_library(m1infer::weights ALIAS m1infer_weights)
 target_sources(m1infer_weights
   PRIVATE
     weights.cpp
-    gguf.cpp)
+    gguf.cpp
+    xxhash64.cpp
+    weight_pack.cpp)
 
 target_include_directories(m1infer_weights
   PUBLIC include)
