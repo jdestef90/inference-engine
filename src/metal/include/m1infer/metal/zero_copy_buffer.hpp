@@ -17,7 +17,7 @@ namespace m1infer::metal {
 // the vm_allocate pages directly (no copy into Metal-managed storage).
 class ZeroCopyBuffer {
 public:
-    ZeroCopyBuffer() = default;
+    ZeroCopyBuffer();
     ~ZeroCopyBuffer();
 
     // Move-only.
