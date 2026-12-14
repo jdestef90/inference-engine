@@ -1,0 +1,51 @@
+#pragma once
+
+#include <cstddef>
+#include <memory>
+#include <string>
+
+namespace m1infer::metal {
+
+// Page-aligned, zero-copy MTLResourceStorageModeShared buffer backed by
+// vm_allocate/vm_deallocate (ADR-0006, prototype #9 reclamation invariant).
+//
+// Large zero-copy Metal pools MUST be backed by vm_allocate rather than
+// posix_memalign/free so synchronous clean-unload and Model-Swap Turns drop
+// phys_footprint immediately instead of deferring OS reclamation.
+//
+// The MTLBuffer is created with newBufferWithBytesNoCopy: so the GPU reads
+// the vm_allocate pages directly (no copy into Metal-managed storage).
+class ZeroCopyBuffer {
+public:
+    ZeroCopyBuffer() = default;
+    ~ZeroCopyBuffer();
+
+    // Move-only.
+    ZeroCopyBuffer(const ZeroCopyBuffer&) = delete;
+    ZeroCopyBuffer& operator=(const ZeroCopyBuffer&) = delete;
+    ZeroCopyBuffer(ZeroCopyBuffer&& other) noexcept;
+    ZeroCopyBuffer& operator=(ZeroCopyBuffer&& other) noexcept;
+
+    // Allocates `bytes` (rounded up to a 16 KiB page multiple) via
+    // vm_allocate and wraps it in a shared-storage MTLBuffer with a
+    // no-op deallocator (we own the lifetime).
+    // Throws std::bad_alloc if vm_allocate or buffer creation fails.
+    explicit ZeroCopyBuffer(std::size_t bytes);
+
+    void* contents() const;
+    std::size_t size() const;
+    bool valid() const;
+
+    // MTLBuffer as an opaque handle (id<MTLBuffer>).
+    void* native_buffer() const;
+
+    // Explicitly releases the vm_allocate region and the MTLBuffer.
+    // Idempotent. After release(), valid() == false.
+    void release();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace m1infer::metal
