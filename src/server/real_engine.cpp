@@ -8,6 +8,8 @@
 #include <m1infer/core/sampler.hpp>
 #include <m1infer/weights/gguf.hpp>
 
+#include <malloc/malloc.h>
+
 #include <algorithm>
 #include <chrono>
 #include <mutex>
@@ -44,12 +46,42 @@ public:
         return meta_chat_template_;
     }
 
+    void load_model(const ModelEntry& entry, const std::function<void()>& on_keepalive) override {
+        ensure_loaded(entry, on_keepalive);
+    }
+
+    std::uint64_t resident_model_bytes() const override { return ledger_.reserved_bytes(); }
+
+    std::size_t shed_cold_prefix_state() override {
+        if (!prefix_pool_) return 0;
+        const std::size_t flushed = prefix_pool_->flush_to_prefix_store();
+        prefix_pool_->cache().clear(); // cold Prefix State shed after flushing
+        return flushed;
+    }
+
+    void set_prefill_chunk_tokens(std::uint32_t tokens) override {
+        desired_chunk_tokens_ = tokens;
+        if (runner_) runner_->prefill_runner().set_max_chunk_tokens(tokens);
+    }
+
+    std::uint32_t prefill_chunk_tokens() const override {
+        return runner_ ? runner_->prefill_runner().max_chunk_tokens() : desired_chunk_tokens_;
+    }
+
     GenerationResult generate(const ModelEntry& entry, std::string_view rendered_prompt,
                               const ResolvedSampling& sampling, std::uint32_t max_tokens,
                               std::uint64_t seed, const GenerationCallbacks& callbacks) override {
         GenerationResult result;
-        double swap_ms = 0.0;
-        ensure_loaded(entry, callbacks.on_keepalive, swap_ms);
+        const bool already_loaded =
+            runner_ && loaded_path_ == entry.canonical_path();
+        const auto t_load0 = std::chrono::steady_clock::now();
+        ensure_loaded(entry, callbacks.on_keepalive);
+        const double swap_ms =
+            already_loaded
+                ? 0.0
+                : std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                            t_load0)
+                      .count();
         result.swapped = swap_ms > 0.0;
         result.timings.swap_ms = swap_ms;
 
@@ -200,6 +232,7 @@ public:
         st.ledger_scratch_bytes = ledger_.usage(core::LedgerCategory::Scratch).reserved_bytes;
         st.ledger_prefix_state_bytes =
             ledger_.usage(core::LedgerCategory::PrefixState).reserved_bytes;
+        st.prefill_chunk_tokens = prefill_chunk_tokens();
         if (prefix_store_) {
             const auto ps = prefix_store_->stats();
             st.prefix_store_bytes = ps.total_disk_bytes;
@@ -227,9 +260,25 @@ public:
             pool_->unload();
             pool_.reset();
         }
+        prefix_store_.reset(); // release store threads/object with the model
         loaded_id_.clear();
         loaded_path_.clear();
         pool_pages_ = 0;
+        // Drop tokenizer/metadata too: after unload the process must be back
+        // at the unloaded footprint, and the next load re-reads the header.
+        {
+            std::lock_guard<std::mutex> lock(meta_mutex_);
+            meta_loaded_ = false;
+            meta_path_.clear();
+            meta_arch_.clear();
+            meta_context_ = 262144;
+            meta_chat_template_.clear();
+            meta_tokenizer_.reset();
+        }
+        // Return freed malloc pages to the OS so phys_footprint drops
+        // promptly (the synchronous clean-unload contract), instead of
+        // leaving allocator arenas resident until the next pressure event.
+        (void)malloc_zone_pressure_relief(nullptr, 0);
     }
 
 private:
@@ -248,28 +297,44 @@ private:
         meta_loaded_ = true;
     }
 
-    void ensure_loaded(const ModelEntry& entry,
-                       const std::function<void()>& on_keepalive, double& swap_ms_out) {
+    void ensure_loaded(const ModelEntry& entry, const std::function<void()>& on_keepalive) {
         const auto canonical = entry.canonical_path();
         if (runner_ && loaded_path_ == canonical) {
-            swap_ms_out = 0.0;
+            loaded_id_ = entry.id; // same-weight alias: adopt the new id, 0 ms
             return;
         }
-        if (runner_) unload(); // zero-overlap swap: flush + release outgoing first
+        if (runner_) {
+            // Zero-overlap swap steps 1-3: flush + release 100% of the
+            // outgoing model, then verify GPU/ledger idle before any load.
+            if (on_keepalive) on_keepalive();
+            unload();
+            if (ledger_.reserved_bytes() != 0) {
+                throw std::runtime_error(
+                    "zero-overlap invariant violated: " +
+                    std::to_string(ledger_.reserved_bytes()) +
+                    " ledger bytes remain after releasing the outgoing model");
+            }
+            if (on_keepalive) on_keepalive();
+        }
         ensure_metadata(entry);
         if (meta_arch_ != "qwen35") {
             throw std::runtime_error("m1infer serve: unsupported architecture '" + meta_arch_ +
                                      "' (qwen35moe/gemma4 runners land in later tickets)");
         }
         if (on_keepalive) on_keepalive();
-        const auto t0 = std::chrono::steady_clock::now();
         const auto gguf = weights::GgufFile::open(entry.path);
         pool_ = std::make_unique<core::RamResidentModelPool>(
             core::RamResidentModelPool::load(gguf, ledger_));
         core::Qwen35RunnerOptions ropts;
         ropts.shader_dir = cfg_.shader_dir;
         ropts.no_shader_cache = cfg_.no_shader_cache;
+        // Always allocate scratch at the 2048 ceiling so a memory-pressure
+        // step-down can later be restored; apply the desired chunk after.
+        ropts.max_chunk_tokens = core::kDefaultPrefillChunkTokens;
         runner_ = std::make_unique<core::Qwen35Runner>(gguf, *pool_, ropts);
+        if (desired_chunk_tokens_ != core::kDefaultPrefillChunkTokens) {
+            runner_->prefill_runner().set_max_chunk_tokens(desired_chunk_tokens_);
+        }
 
         core::PrefixStoreConfig ps_cfg;
         if (!cfg_.prefix_store_dir.empty()) ps_cfg.store_dir = cfg_.prefix_store_dir;
@@ -279,8 +344,6 @@ private:
         loaded_path_ = canonical;
         loaded_id_ = entry.id;
         create_prefix_pool(64);
-        swap_ms_out =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
 
     void create_prefix_pool(std::uint32_t pages) {
@@ -329,6 +392,7 @@ private:
     std::unique_ptr<core::PrefixStore> prefix_store_;
     std::filesystem::path loaded_path_;
     std::string loaded_id_;
+    std::uint32_t desired_chunk_tokens_ = 2048;
     std::uint32_t pool_pages_ = 0;
     std::uint32_t last_prompt_token_count_ = 0;
 };

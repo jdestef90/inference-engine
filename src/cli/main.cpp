@@ -276,6 +276,8 @@ Options:
                          dummy Bearer headers are ignored)
   --config <path>        models.json registry file
   --model <path>         Single-model shorthand (ID = file stem)
+  --preload <model>      Load a model (registry ID or GGUF path) at boot
+                         instead of starting unloaded (ADR-0006)
   --log-level <level>    debug|info|warn|error (default info)
   -h, --help             Show this help
 )";
@@ -289,6 +291,7 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
     LogLevel log_level = LogLevel::Info;
     std::string config_path;
     std::string model_path;
+    std::string preload_model;
     std::string prefix_store_dir = globals.prefix_store_dir;
     double prefix_store_gib = globals.prefix_store_gib;
 
@@ -318,6 +321,8 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
                 config_path = need_val("--config");
             } else if (a == "--model") {
                 model_path = need_val("--model");
+            } else if (a == "--preload") {
+                preload_model = need_val("--preload");
             } else if (a == "--prefix-store-dir") {
                 prefix_store_dir = need_val("--prefix-store-dir");
             } else if (a == "--prefix-store-gib") {
@@ -349,6 +354,15 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
         }
         if (!model_path.empty()) {
             cfg.registry.add_model_shorthand(model_path);
+        }
+        if (!preload_model.empty()) {
+            if (cfg.registry.find(preload_model)) {
+                cfg.preload_model = preload_model;
+            } else {
+                // Treat as a weight path: register its shorthand ID.
+                cfg.registry.add_model_shorthand(preload_model);
+                cfg.preload_model = ModelRegistry::model_id_from_path(preload_model);
+            }
         }
     } catch (const std::exception& e) {
         std::cerr << "m1infer serve: " << e.what() << "\n";

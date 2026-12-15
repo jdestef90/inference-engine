@@ -532,7 +532,17 @@ public:
     std::atomic<int> flush_calls{0};
     std::atomic<long> last_flush_result{-1};
     std::uint32_t last_prompt_tokens = 0;
-    bool loaded_flag = true;
+    bool loaded_flag = false; // boots unloaded unless preloaded / first turn loads
+    std::atomic<int> load_calls{0};
+    std::atomic<int> unload_calls{0};
+    std::atomic<int> load_delay_ms{0};
+    std::atomic<int> shed_calls{0};
+    std::mutex chunk_mutex;
+    std::vector<std::size_t> trim_steps;
+    std::vector<std::uint32_t> chunk_values;
+    std::uint32_t chunk_tokens = 2048;
+    std::string loaded_id_str;
+    std::string loaded_path_str;
 
     std::uint32_t max_context_tokens(const ModelEntry&) override { return context_tokens; }
     std::uint32_t prompt_token_count(const ModelEntry&, std::string_view text) override {
@@ -552,9 +562,48 @@ public:
         return "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
                "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
     }
-    GenerationResult generate(const ModelEntry&, std::string_view prompt,
+    void load_model(const ModelEntry& entry, const std::function<void()>& on_keepalive) override {
+        ++load_calls;
+        loaded_flag = true;
+        loaded_id_str = entry.id;
+        loaded_path_str = entry.path.string();
+        if (on_keepalive) on_keepalive();
+        for (int i = 0; i < load_delay_ms.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    void unload() override {
+        loaded_flag = false;
+        ++unload_calls;
+        loaded_id_str.clear();
+        loaded_path_str.clear();
+    }
+    std::size_t shed_cold_prefix_state() override {
+        ++shed_calls;
+        return 1;
+    }
+    bool trim_expert_cache(std::size_t bytes) override {
+        std::lock_guard<std::mutex> lock(chunk_mutex);
+        trim_steps.push_back(bytes);
+        return true;
+    }
+    void set_prefill_chunk_tokens(std::uint32_t tokens) override {
+        std::lock_guard<std::mutex> lock(chunk_mutex);
+        chunk_tokens = tokens;
+        chunk_values.push_back(tokens);
+    }
+    std::uint32_t prefill_chunk_tokens() const override {
+        return const_cast<FakeEngine*>(this)->chunk_tokens;
+    }
+
+    GenerationResult generate(const ModelEntry& entry, std::string_view prompt,
                               const ResolvedSampling&, std::uint32_t, std::uint64_t,
                               const GenerationCallbacks& cbs) override {
+        if (!loaded_flag) { // auto-load fallback for direct engine use in tests
+            loaded_flag = true;
+            loaded_id_str = entry.id;
+            loaded_path_str = entry.path.string();
+        }
         entered.store(true);
         {
             std::lock_guard<std::mutex> lock(seen_mutex);
@@ -604,12 +653,13 @@ public:
     EngineStatus status() const override {
         EngineStatus st;
         st.loaded = loaded_flag;
-        st.model_id = "fake-model";
-        st.residency_mode = "RAM-Resident";
+        st.model_id = loaded_id_str.empty() ? "fake-model" : loaded_id_str;
+        st.residency_mode = loaded_flag ? "RAM-Resident" : "";
         st.ledger_ceiling_bytes = 1000;
-        st.ledger_reserved_bytes = 42;
-        st.ledger_weights_bytes = 42;
+        st.ledger_reserved_bytes = loaded_flag ? 42 : 0;
+        st.ledger_weights_bytes = loaded_flag ? 42 : 0;
         st.prefix_store_segments = 1;
+        st.prefill_chunk_tokens = chunk_tokens;
         return st;
     }
     std::size_t flush_prefix_state_on_shutdown() override {
@@ -618,7 +668,6 @@ public:
         last_flush_result.store(result);
         return static_cast<std::size_t>(result);
     }
-    void unload() override { loaded_flag = false; }
 };
 
 struct TestServer {
@@ -626,21 +675,28 @@ struct TestServer {
     FakeEngine* fake = nullptr;
     int port = 0;
     explicit TestServer(std::unique_ptr<FakeEngine> engine, const std::string& api_key = "",
-                        std::uint32_t queue_depth = kDefaultQueueMaxDepth)
-        : server(make_cfg(api_key, queue_depth), std::move(engine)) {
+                        std::uint32_t queue_depth = kDefaultQueueMaxDepth,
+                        const std::string& registry_json = "",
+                        const std::string& preload_model = "fake-model")
+        : server(make_cfg(api_key, queue_depth, registry_json, preload_model), std::move(engine)) {
         REQUIRE(server.start());
         port = server.actual_port();
         REQUIRE(port > 0);
     }
-    static ServerConfig make_cfg(const std::string& api_key, std::uint32_t queue_depth) {
+    static ServerConfig make_cfg(const std::string& api_key, std::uint32_t queue_depth,
+                                 const std::string& registry_json = "",
+                                 const std::string& preload_model = "fake-model") {
         ServerConfig cfg;
         cfg.host = "127.0.0.1";
         cfg.port = 0;
         cfg.api_key = api_key;
         cfg.log_level = LogLevel::Error;
         cfg.queue_max_depth = queue_depth;
+        cfg.preload_model = preload_model;
         cfg.registry = ModelRegistry::from_json(
-            R"({"models": {"fake-model": {"path": "/tmp/fake.gguf", "temperature": 0.7}}})");
+            registry_json.empty()
+                ? R"({"models": {"fake-model": {"path": "/tmp/fake.gguf", "temperature": 0.7}}})"
+                : registry_json);
         return cfg;
     }
     httplib::Client client() const {
@@ -1113,6 +1169,209 @@ TEST_CASE("SIGTERM triggers clean shutdown flush of >=512-token Prefix State") {
     CHECK(marker == "1:1");
     std::filesystem::remove(port_file, ec);
     std::filesystem::remove(marker_file, ec);
+}
+
+TEST_CASE("http: boots unloaded, loads on first turn, and --preload loads at boot") {
+    auto owned = make_fake({"hi"});
+    FakeEngine* fake = owned.get();
+    TestServer ts(std::move(owned), "", kDefaultQueueMaxDepth, "", /*preload_model=*/"");
+    CHECK(fake->load_calls.load() == 0);
+    CHECK_FALSE(fake->loaded_flag);
+    auto cli = ts.client();
+    auto status = cli.Get("/status");
+    REQUIRE(status);
+    CHECK(status->body.find(R"("active_model":null)") != std::string::npos);
+    CHECK(status->body.find(R"("coordinator_state":"unloaded")") != std::string::npos);
+
+    auto res = cli.Post("/v1/chat/completions", chat_body("first turn prompt"), "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(fake->load_calls.load() == 1);
+    CHECK(fake->loaded_flag);
+
+    // Default TestServer preloads fake-model, so boot is loaded there.
+    auto owned2 = make_fake({"hi"});
+    FakeEngine* fake2 = owned2.get();
+    TestServer ts2(std::move(owned2));
+    CHECK(fake2->load_calls.load() >= 1);
+    CHECK(fake2->loaded_flag);
+}
+
+TEST_CASE("http: POST /unload?force=true cancels the active turn and returns at zero bytes") {
+    auto owned = make_fake({"x"});
+    FakeEngine* fake = owned.get();
+    owned->block_generate = true;
+    TestServer ts(std::move(owned));
+    int gen_status = -1;
+    std::thread gen_thread([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/v1/chat/completions", chat_body("blocked prompt words"), "application/json");
+        if (r) gen_status = r->status;
+    });
+    REQUIRE(wait_until([&] { return fake->entered.load(); }));
+    const auto t0 = std::chrono::steady_clock::now();
+    auto cli = ts.client();
+    auto res = cli.Post("/unload?force=true", "{}", "application/json");
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->body.find(R"("resident_bytes":0)") != std::string::npos);
+    CHECK(elapsed_ms < 2000.0);
+    CHECK_FALSE(fake->loaded_flag);
+    gen_thread.join();
+    CHECK(fake->aborted_count.load() >= 1); // the turn was cancelled, not drained to completion
+    (void)gen_status;
+
+    // Body form {"force":true} is accepted too (model already unloaded here).
+    auto again = cli.Post("/unload", R"({"force":true})", "application/json");
+    REQUIRE(again);
+    CHECK(again->status == 200);
+    CHECK(again->body.find(R"("resident_bytes":0)") != std::string::npos);
+}
+
+TEST_CASE("http: POST /unload drains the active turn and 503s new turns during unload") {
+    auto owned = make_fake({"x"});
+    FakeEngine* fake = owned.get();
+    owned->block_generate = true;
+    TestServer ts(std::move(owned));
+    int gen_status = -1;
+    std::thread gen_thread([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/v1/chat/completions", chat_body("draining prompt words"), "application/json");
+        if (r) gen_status = r->status;
+    });
+    REQUIRE(wait_until([&] { return fake->entered.load(); }));
+    std::atomic<bool> unload_done{false};
+    int unload_status = -1;
+    std::thread unload_thread([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/unload", "{}", "application/json");
+        if (r) unload_status = r->status;
+        unload_done.store(true);
+    });
+    // Give the unload handler time to enter the draining state.
+    REQUIRE(wait_until([&] {
+        auto cli = ts.client();
+        auto s = cli.Get("/status");
+        return s && s->body.find(R"("coordinator_state":"unloading")") != std::string::npos;
+    }));
+    CHECK_FALSE(unload_done.load()); // 200 only after the drain completes
+    {
+        auto cli = ts.client();
+        auto rejected = cli.Post("/v1/chat/completions", chat_body("new turn during unload"),
+                                 "application/json");
+        REQUIRE(rejected);
+        CHECK(rejected->status == 503);
+        CHECK(rejected->body.find("unload") != std::string::npos);
+    }
+    fake->release.store(true);
+    gen_thread.join();
+    unload_thread.join();
+    CHECK(gen_status == 200);
+    CHECK(unload_status == 200);
+    CHECK_FALSE(fake->loaded_flag);
+    CHECK(fake->aborted_count.load() == 0); // drain let the turn finish naturally
+}
+
+TEST_CASE("http: idle_evict_sec automatically flushes and unloads after inactivity") {
+    auto owned = make_fake({"x"});
+    FakeEngine* fake = owned.get();
+    TestServer ts(std::move(owned), "", kDefaultQueueMaxDepth,
+                  R"({"models": {"fake-model": {"path": "/tmp/fake.gguf", "idle_evict_sec": 1}}})");
+    REQUIRE(fake->loaded_flag); // preloaded at boot
+    CHECK(wait_until([&] { return !fake->loaded_flag; }, 8000));
+    CHECK(fake->unload_calls.load() >= 1);
+    CHECK(fake->flush_calls.load() >= 1);
+    auto cli = ts.client();
+    auto status = cli.Get("/status");
+    REQUIRE(status);
+    CHECK(status->body.find(R"("active_model":null)") != std::string::npos);
+}
+
+TEST_CASE("http: memory pressure ladder steps the chunk down then returns retryable 503") {
+    auto owned = make_fake({"x"});
+    FakeEngine* fake = owned.get();
+    TestServer ts(std::move(owned));
+    auto cli = ts.client();
+
+    ts.server.handle_memory_pressure(MemoryPressureLevel::Warn); // shed
+    CHECK(fake->shed_calls.load() >= 1);
+    ts.server.handle_memory_pressure(MemoryPressureLevel::Warn); // expert trim
+    ts.server.handle_memory_pressure(MemoryPressureLevel::Warn); // chunk 1024
+    CHECK(fake->chunk_tokens == 1024);
+    ts.server.handle_memory_pressure(MemoryPressureLevel::Warn); // chunk 512
+    CHECK(fake->chunk_tokens == 512);
+    auto ok = cli.Post("/v1/chat/completions", chat_body("still accepted prompt"), "application/json");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+
+    ts.server.handle_memory_pressure(MemoryPressureLevel::Warn); // reject new turns
+    auto rejected = cli.Post("/v1/chat/completions", chat_body("rejected prompt words"),
+                             "application/json");
+    REQUIRE(rejected);
+    CHECK(rejected->status == 503);
+    CHECK(rejected->body.find("memory_pressure") != std::string::npos);
+    CHECK(rejected->get_header_value("Retry-After") == "1");
+
+    auto status = cli.Get("/status");
+    REQUIRE(status);
+    CHECK(status->body.find(R"("prefill_chunk_tokens":512)") != std::string::npos);
+
+    ts.server.handle_memory_pressure(MemoryPressureLevel::Normal);
+    CHECK(fake->chunk_tokens == 2048);
+    auto after = cli.Post("/v1/chat/completions", chat_body("accepted again prompt"), "application/json");
+    REQUIRE(after);
+    CHECK(after->status == 200);
+}
+
+TEST_CASE("http: cross-model swap turn keeps SSE alive and reports swap_ms; alias reports 0") {
+    auto owned = make_fake({"swap-ok"});
+    FakeEngine* fake = owned.get();
+    owned->load_delay_ms.store(3);
+    TestServer ts(std::move(owned), "", kDefaultQueueMaxDepth,
+                  R"({"models": {
+                    "fake-a": {"path": "/tmp/a.gguf"},
+                    "fake-a-alias": {"path": "/tmp/a.gguf"},
+                    "fake-b": {"path": "/tmp/b.gguf"}
+                  }})",
+                  /*preload_model=*/"fake-a");
+    REQUIRE(fake->loaded_flag);
+    REQUIRE(fake->loaded_path_str.find("a.gguf") != std::string::npos);
+    const int loads_after_preload = fake->load_calls.load();
+    const int unloads_after_preload = fake->unload_calls.load();
+    auto cli = ts.client();
+
+    auto streamed = cli.Post("/v1/chat/completions",
+                             R"({"model":"fake-b","stream":true,"messages":[{"role":"user","content":"swap prompt here"}]})",
+                             "application/json");
+    REQUIRE(streamed);
+    CHECK(streamed->status == 200);
+    CHECK(streamed->body.find(": keep-alive") != std::string::npos);
+    CHECK(streamed->body.find(R"("swap_ms":0.0,)") == std::string::npos); // a real swap was timed
+    CHECK(fake->load_calls.load() == loads_after_preload + 1);
+    CHECK(fake->unload_calls.load() == unloads_after_preload + 1); // outgoing released before load
+    CHECK(fake->loaded_path_str.find("b.gguf") != std::string::npos);
+
+    // Swap back via the alias id: a cross-model swap again...
+    auto back = cli.Post("/v1/chat/completions",
+                         R"({"model":"fake-a-alias","messages":[{"role":"user","content":"back prompt"}]})",
+                         "application/json");
+    REQUIRE(back);
+    CHECK(back->status == 200);
+    CHECK(back->body.find(R"("swap_ms":0.0,)") == std::string::npos);
+    CHECK(fake->load_calls.load() == loads_after_preload + 2);
+    CHECK(fake->loaded_path_str.find("a.gguf") != std::string::npos);
+
+    // ...then the sibling alias id for the same weights switches in 0 ms.
+    auto alias = cli.Post("/v1/chat/completions",
+                          R"({"model":"fake-a","messages":[{"role":"user","content":"again prompt"}]})",
+                          "application/json");
+    REQUIRE(alias);
+    CHECK(alias->status == 200);
+    CHECK(alias->body.find(R"("swap_ms":0.0,)") != std::string::npos); // same weights: 0 ms
+    CHECK(fake->load_calls.load() == loads_after_preload + 2);          // no reload for the alias turn
+    CHECK(fake->unload_calls.load() == unloads_after_preload + 2);
 }
 
 } // namespace

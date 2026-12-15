@@ -156,7 +156,8 @@ Qwen35PrefillRunner::Qwen35PrefillRunner(const Qwen35Config& cfg,
     , kernels_(kernels)
     , paged_attn_(paged_attn)
     , gdn_(gdn)
-    , max_chunk_tokens_(std::max<std::uint32_t>(1, max_chunk_tokens)) {
+    , max_chunk_tokens_(std::max<std::uint32_t>(1, max_chunk_tokens))
+    , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, max_chunk_tokens)) {
     const std::size_t M = max_chunk_tokens_;
     const std::size_t f16 = sizeof(std::uint16_t);
 
@@ -209,7 +210,7 @@ Qwen35PrefillRunner::Qwen35PrefillRunner(const Qwen35Config& cfg,
 }
 
 void Qwen35PrefillRunner::set_max_chunk_tokens(std::uint32_t chunk_tokens) {
-    if (chunk_tokens == 0 || chunk_tokens > max_chunk_tokens_) {
+    if (chunk_tokens == 0 || chunk_tokens > allocated_max_chunk_tokens_) {
         throw std::invalid_argument(
             "Qwen35PrefillRunner::set_max_chunk_tokens: must be in [1, allocated_max_chunk_tokens]");
     }
