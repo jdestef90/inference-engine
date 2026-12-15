@@ -492,3 +492,34 @@ TEST_CASE("Gemma4PrefixPool flushes to PrefixStore and restores across restarts"
     }
     CHECK(ledger.reserved_bytes() == 0);
 }
+
+TEST_CASE("Gemma4PrefillRunner: chunk size step-down 2048 -> 1024 -> 512 and recovery -> 2048") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_chunk.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    auto model_pool = RamResidentModelPool::load(gguf, ledger);
+    m1infer::core::Gemma4RunnerOptions opts;
+    opts.max_chunk_tokens = 2048;
+    Gemma4Runner runner(gguf, model_pool, opts);
+
+    auto& prefill = runner.prefill_runner();
+    CHECK(prefill.max_chunk_tokens() == 2048);
+
+    prefill.set_max_chunk_tokens(1024);
+    CHECK(prefill.max_chunk_tokens() == 1024);
+
+    prefill.set_max_chunk_tokens(512);
+    CHECK(prefill.max_chunk_tokens() == 512);
+
+    // Recovery back to 2048 must succeed without throwing.
+    prefill.set_max_chunk_tokens(2048);
+    CHECK(prefill.max_chunk_tokens() == 2048);
+
+    // Values outside [1, allocated_max_chunk_tokens] must still throw.
+    CHECK_THROWS_AS(prefill.set_max_chunk_tokens(0), std::invalid_argument);
+    CHECK_THROWS_AS(prefill.set_max_chunk_tokens(2049), std::invalid_argument);
+
+    model_pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
