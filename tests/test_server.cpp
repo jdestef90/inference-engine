@@ -14,10 +14,14 @@
 #include <csignal>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 
 namespace {
 
@@ -380,6 +384,124 @@ TEST_CASE("prefix-affinity queue: longest prefix wins, starvation aging bounds s
     CHECK(Queue::select_next_index({"only"}, {0}, "") == 0);
 }
 
+TEST_CASE("prefix-affinity queue: resident-tip extension jumps queue, starvation bound forces oldest waiter") {
+    using Queue = PrefixAffinityQueue;
+    auto claim = [&](Queue& q, const Queue::Ticket& t) {
+        // The ticket must already be chosen; a bounded wait claims it.
+        CHECK(q.wait_turn_for(t, std::chrono::milliseconds(100)) == Queue::WaitResult::Chosen);
+    };
+    Queue q;
+    Queue::Ticket a, u, e1, e2, e3;
+    REQUIRE(q.try_enqueue("base prompt", a));
+    claim(q, a);
+    // Unrelated waiter queues first, then a resident-tip extension.
+    REQUIRE(q.try_enqueue("unrelated", u));
+    REQUIRE(q.try_enqueue("base prompt ext1", e1));
+    q.finish(a, "base prompt");
+    // Extension runs ahead of the unrelated waiter (skip #1 for u).
+    CHECK(q.wait_turn_for(u, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
+    claim(q, e1);
+    REQUIRE(q.try_enqueue("base prompt ext2", e2));
+    REQUIRE(q.try_enqueue("base prompt ext3", e3));
+    q.finish(e1, "base prompt ext1");
+    // Extension again wins over u (skip #2 for u); e2/e3 tie -> FIFO e2.
+    CHECK(q.wait_turn_for(u, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
+    CHECK(q.wait_turn_for(e3, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
+    claim(q, e2);
+    // u has now been skipped twice: starvation aging forces it next even
+    // though e3 extends the resident tip better.
+    q.finish(e2, "base prompt ext2");
+    CHECK(q.wait_turn_for(e3, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
+    claim(q, u);
+    q.finish(u, "unrelated");
+    claim(q, e3);
+    q.finish(e3, "base prompt ext3");
+    CHECK(q.depth() == 0);
+    CHECK(q.active_count() == 0);
+}
+
+TEST_CASE("prefix-affinity queue: FIFO tie-break and default depth 8 with 503-style rejection") {
+    using Queue = PrefixAffinityQueue;
+    Queue q; // default max depth 8
+    Queue::Ticket a, x, y;
+    REQUIRE(q.try_enqueue("first", a));
+    REQUIRE(q.wait_turn(a) == Queue::WaitResult::Chosen);
+    REQUIRE(q.try_enqueue("aaa", x));
+    REQUIRE(q.try_enqueue("aab", y));
+    q.finish(a, "zzz"); // neither extends "zzz": FIFO decides
+    CHECK(q.wait_turn_for(y, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
+    CHECK(q.wait_turn_for(x, std::chrono::milliseconds(100)) == Queue::WaitResult::Chosen);
+    q.finish(x, "aaa");
+    CHECK(q.wait_turn(y) == Queue::WaitResult::Chosen);
+    q.finish(y, "aab");
+
+    Queue full;
+    Queue::Ticket head;
+    REQUIRE(full.try_enqueue("head", head));
+    REQUIRE(full.wait_turn(head) == Queue::WaitResult::Chosen);
+    for (int i = 0; i < 8; ++i) {
+        Queue::Ticket t;
+        REQUIRE(full.try_enqueue("waiter " + std::to_string(i), t));
+    }
+    CHECK(full.depth() == 8);
+    Queue::Ticket ninth;
+    CHECK_FALSE(full.try_enqueue("one too many", ninth)); // caller returns 503 + Retry-After
+    CHECK(full.depth() == 8);
+}
+
+TEST_CASE("prefix-affinity queue: disconnected waiter is dropped instantly, even when chosen") {
+    using Queue = PrefixAffinityQueue;
+    Queue q;
+    Queue::Ticket a, d, n;
+    REQUIRE(q.try_enqueue("base prompt", a));
+    REQUIRE(q.wait_turn(a) == Queue::WaitResult::Chosen);
+    REQUIRE(q.try_enqueue("base prompt ext", d)); // would be chosen next
+    REQUIRE(q.try_enqueue("unrelated", n));
+    q.finish(a, "base prompt"); // d is now the chosen ticket
+    // Disconnect is reported before d ever claims its turn: it must be
+    // dropped (not activated) and the next waiter promoted instead.
+    CHECK(q.wait_turn_for(d, std::chrono::milliseconds(10), [] { return true; }) ==
+          Queue::WaitResult::Aborted);
+    CHECK(q.depth() == 1);
+    CHECK(q.wait_turn(n) == Queue::WaitResult::Chosen);
+    q.finish(n, "unrelated");
+    CHECK(q.depth() == 0);
+}
+
+TEST_CASE("prefix-affinity queue: wait_turn_for returns Timeout while another turn is active") {
+    PrefixAffinityQueue queue;
+    PrefixAffinityQueue::Ticket active, waiter;
+    REQUIRE(queue.try_enqueue("active prompt", active));
+    REQUIRE(queue.wait_turn(active) == PrefixAffinityQueue::WaitResult::Chosen);
+    REQUIRE(queue.try_enqueue("waiting prompt", waiter));
+
+    // A bounded wait on a non-chosen ticket must time out (streaming handler
+    // relies on Timeout to emit SSE keep-alives while queued), not block
+    // until chosen. Run on a thread so a regression cannot hang the suite:
+    // force-release it via the abort probe if it does not return in time.
+    std::atomic<bool> abort_now{false};
+    std::atomic<int> result{-1};
+    std::thread t([&] {
+        auto r = queue.wait_turn_for(waiter, std::chrono::milliseconds(20),
+                                     [&] { return abort_now.load(); });
+        result.store(static_cast<int>(r));
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (result.load() < 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const bool returned_promptly = result.load() >= 0;
+    if (!returned_promptly) abort_now.store(true);
+    t.join();
+    CHECK(returned_promptly);
+    if (returned_promptly) {
+        CHECK(result.load() == static_cast<int>(PrefixAffinityQueue::WaitResult::Timeout));
+        queue.finish(active, "active prompt");
+        CHECK(queue.wait_turn(waiter) == PrefixAffinityQueue::WaitResult::Chosen);
+        queue.finish(waiter, "waiting prompt");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HTTP integration tests with a fake generation engine
 // ---------------------------------------------------------------------------
@@ -392,6 +514,21 @@ public:
     bool block_generate = false;
     std::atomic<bool> entered{false};
     std::atomic<bool> release{false};
+    std::atomic<int> token_delay_ms{0};
+    std::atomic<int> aborted_count{0};
+    std::mutex seen_mutex;
+    std::vector<std::string> seen_prompts;
+    std::vector<std::string> prompts_seen() {
+        std::lock_guard<std::mutex> lock(seen_mutex);
+        return seen_prompts;
+    }
+    std::size_t count_seen(std::string_view needle) {
+        std::size_t n = 0;
+        for (const auto& p : prompts_seen()) {
+            if (p.find(needle) != std::string::npos) ++n;
+        }
+        return n;
+    }
     std::atomic<int> flush_calls{0};
     std::atomic<long> last_flush_result{-1};
     std::uint32_t last_prompt_tokens = 0;
@@ -419,10 +556,15 @@ public:
                               const ResolvedSampling&, std::uint32_t, std::uint64_t,
                               const GenerationCallbacks& cbs) override {
         entered.store(true);
+        {
+            std::lock_guard<std::mutex> lock(seen_mutex);
+            seen_prompts.emplace_back(prompt);
+        }
         last_prompt_tokens = prompt_token_count(ModelEntry{}, prompt);
+        auto aborted = [&]() { return cbs.should_abort && cbs.should_abort(); };
         if (block_generate) {
             while (!release.load()) {
-                if (cbs.should_abort && cbs.should_abort()) break;
+                if (aborted()) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
@@ -434,8 +576,26 @@ public:
         r.timings.cache_n = cached_tokens;
         r.timings.prompt_ms = 1.5;
         r.timings.prefix_restore_ms = 0.25;
+        if (aborted()) {
+            ++aborted_count;
+            r.stop = StopKind::Aborted;
+            return r;
+        }
+        std::int64_t emitted = 0;
         for (const auto& piece : pieces) {
+            // Poll disconnect before every decode token, like the real engine.
+            if (aborted()) {
+                ++aborted_count;
+                r.stop = StopKind::Aborted;
+                r.timings.predicted_n = emitted;
+                return r;
+            }
             if (cbs.on_token) cbs.on_token(piece);
+            ++emitted;
+            for (int i = 0; i < token_delay_ms.load(); ++i) {
+                if (aborted()) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
         r.timings.predicted_n = static_cast<std::int64_t>(pieces.size());
         r.timings.predicted_ms = 0.5 * static_cast<double>(pieces.size());
@@ -704,6 +864,182 @@ TEST_CASE("http: full queue returns 503 with Retry-After") {
     t2.join();
     CHECK(first_status == 200);
     CHECK(second_status == 200);
+}
+
+bool wait_until(const std::function<bool()>& pred, int timeout_ms = 5000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return pred();
+}
+
+int raw_connect(int port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<std::uint16_t>(port));
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    timeval tv{};
+    tv.tv_sec = 10;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    return fd;
+}
+
+bool raw_send_all(int fd, const std::string& data) {
+    std::size_t sent = 0;
+    while (sent < data.size()) {
+        const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
+        if (n <= 0) return false;
+        sent += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+std::string http_post_request(const std::string& body) {
+    return "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+           std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+}
+
+std::string chat_body(const std::string& content, bool stream = false) {
+    std::string b = "{\"model\":\"fake-model\",\"messages\":[{\"role\":\"user\",\"content\":\"" + content + "\"}]";
+    if (stream) b += ",\"stream\":true";
+    return b + "}";
+}
+
+TEST_CASE("http: resident-tip extension runs ahead of unrelated waiter") {
+    auto owned = make_fake({"done"});
+    FakeEngine* fake = owned.get();
+    owned->block_generate = true;
+    TestServer ts(std::move(owned));
+    int s1 = -1, s2 = -1, s3 = -1;
+    std::thread t1([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/v1/chat/completions", chat_body("shared base prompt here now please"), "application/json");
+        if (r) s1 = r->status;
+    });
+    REQUIRE(wait_until([&] { return fake->entered.load(); }));
+    std::thread t2([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/v1/chat/completions", chat_body("completely unrelated zebra prompt"), "application/json");
+        if (r) s2 = r->status;
+    });
+    REQUIRE(wait_until([&] { return ts.server.queue_depth() == 1; }));
+    std::thread t3([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/v1/chat/completions", chat_body("shared base prompt here now please extended tail"), "application/json");
+        if (r) s3 = r->status;
+    });
+    REQUIRE(wait_until([&] { return ts.server.queue_depth() == 2; }));
+    fake->release.store(true);
+    t1.join(); t2.join(); t3.join();
+    CHECK(s1 == 200); CHECK(s2 == 200); CHECK(s3 == 200);
+    const auto seen = fake->prompts_seen();
+    REQUIRE(seen.size() == 3);
+    CHECK(seen[1].find("extended tail") != std::string::npos);
+    CHECK(seen[2].find("zebra") != std::string::npos);
+}
+
+TEST_CASE("http: disconnected queued client is dropped instantly and never generates") {
+    auto owned = make_fake({"done"});
+    FakeEngine* fake = owned.get();
+    owned->block_generate = true;
+    TestServer ts(std::move(owned));
+    int s1 = -1;
+    std::thread t1([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/v1/chat/completions", chat_body("blocker prompt words here"), "application/json");
+        if (r) s1 = r->status;
+    });
+    REQUIRE(wait_until([&] { return fake->entered.load(); }));
+    const int fd = raw_connect(ts.port);
+    REQUIRE(fd >= 0);
+    REQUIRE(raw_send_all(fd, http_post_request(chat_body("dropme unique queued prompt"))));
+    REQUIRE(wait_until([&] { return ts.server.queue_depth() == 1; }));
+    ::close(fd); // client disconnects while queued behind the blocker
+    CHECK(wait_until([&] { return ts.server.queue_depth() == 0; }));
+    CHECK(fake->count_seen("dropme") == 0);
+    fake->release.store(true);
+    t1.join();
+    CHECK(s1 == 200);
+    auto cli = ts.client();
+    auto after = cli.Post("/v1/chat/completions", chat_body("after drop prompt"), "application/json");
+    REQUIRE(after);
+    CHECK(after->status == 200);
+    CHECK(fake->count_seen("dropme") == 0);
+    CHECK(fake->count_seen("after drop") == 1);
+}
+
+TEST_CASE("http: queue depth 8 at default returns 503 with Retry-After for the ninth waiter") {
+    auto owned = make_fake({"done"});
+    FakeEngine* fake = owned.get();
+    owned->block_generate = true;
+    TestServer ts(std::move(owned)); // default queue depth 8
+    int s1 = -1;
+    std::thread t1([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/v1/chat/completions", chat_body("blocker prompt words"), "application/json");
+        if (r) s1 = r->status;
+    });
+    REQUIRE(wait_until([&] { return fake->entered.load(); }));
+    std::vector<std::thread> waiters;
+    std::vector<int> statuses(8, -1);
+    for (int i = 0; i < 8; ++i) {
+        waiters.emplace_back([&, i] {
+            auto cli = ts.client();
+            auto r = cli.Post("/v1/chat/completions", chat_body("queued prompt number " + std::to_string(i)), "application/json");
+            if (r) statuses[static_cast<std::size_t>(i)] = r->status;
+        });
+    }
+    REQUIRE(wait_until([&] { return ts.server.queue_depth() == 8; }));
+    {
+        auto cli = ts.client();
+        auto rejected = cli.Post("/v1/chat/completions", chat_body("ninth waiter prompt"), "application/json");
+        REQUIRE(rejected);
+        CHECK(rejected->status == 503);
+        CHECK(rejected->get_header_value("Retry-After") == "1");
+        CHECK(rejected->body.find("queue_full") != std::string::npos);
+    }
+    fake->release.store(true);
+    t1.join();
+    for (auto& t : waiters) t.join();
+    CHECK(s1 == 200);
+    for (int s : statuses) CHECK(s == 200);
+}
+
+TEST_CASE("http: disconnect mid-decode aborts generation and engine serves the next request") {
+    std::vector<std::string> pieces;
+    for (int i = 0; i < 50; ++i) pieces.push_back("w" + std::to_string(i) + " ");
+    auto owned = make_fake(pieces);
+    FakeEngine* fake = owned.get();
+    owned->token_delay_ms.store(15);
+    TestServer ts(std::move(owned));
+    const int fd = raw_connect(ts.port);
+    REQUIRE(fd >= 0);
+    REQUIRE(raw_send_all(fd, http_post_request(chat_body("stream me please now", /*stream=*/true))));
+    std::string received;
+    char buf[1024];
+    while (received.find("\"content\":\"w0") == std::string::npos) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        REQUIRE(n > 0);
+        received.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+    CHECK(wait_until([&] { return fake->aborted_count.load() >= 1; }));
+    CHECK(wait_until([&] { return ts.server.queue_depth() == 0 && ts.server.queue_depth() == 0; }));
+    fake->token_delay_ms.store(0);
+    auto cli = ts.client();
+    auto after = cli.Post("/v1/chat/completions", chat_body("healthy retry prompt"), "application/json");
+    REQUIRE(after);
+    CHECK(after->status == 200);
+    CHECK(after->body.find("w49") != std::string::npos);
 }
 
 TEST_CASE("shutdown flushes >=512-token Prefix State through the engine") {

@@ -122,6 +122,7 @@ void PrefixAffinityQueue::pick_next_locked() {
     for (std::size_t i = 0; i < waiters_.size(); ++i) {
         if (i != idx) ++waiters_[i].skips;
     }
+    cv_.notify_all();
 }
 
 void PrefixAffinityQueue::erase_waiter_locked(std::uint64_t id) {
@@ -144,12 +145,6 @@ PrefixAffinityQueue::WaitResult PrefixAffinityQueue::wait_turn_for(
     const std::function<bool()>& should_abort) {
     std::unique_lock<std::mutex> lock(mutex_);
     while (true) {
-        if (chosen_id_.has_value() && *chosen_id_ == ticket.id) {
-            chosen_id_.reset();
-            active_id_ = ticket.id;
-            erase_waiter_locked(ticket.id);
-            return WaitResult::Chosen;
-        }
         if (shutting_down_ || (should_abort && should_abort())) {
             erase_waiter_locked(ticket.id);
             if (chosen_id_.has_value() && *chosen_id_ == ticket.id) {
@@ -159,13 +154,25 @@ PrefixAffinityQueue::WaitResult PrefixAffinityQueue::wait_turn_for(
             lock.unlock();
             return WaitResult::Aborted;
         }
-        cv_.wait_for(lock, poll);
+        if (chosen_id_.has_value() && *chosen_id_ == ticket.id) {
+            chosen_id_.reset();
+            active_id_ = ticket.id;
+            erase_waiter_locked(ticket.id);
+            return WaitResult::Chosen;
+        }
+        if (cv_.wait_for(lock, poll) == std::cv_status::timeout) {
+            return WaitResult::Timeout;
+        }
     }
 }
 
 PrefixAffinityQueue::WaitResult PrefixAffinityQueue::wait_turn(
     const Ticket& ticket, const std::function<bool()>& should_abort) {
-    return wait_turn_for(ticket, std::chrono::milliseconds(50), should_abort);
+    while (true) {
+        const auto result =
+            wait_turn_for(ticket, std::chrono::milliseconds(50), should_abort);
+        if (result != WaitResult::Timeout) return result;
+    }
 }
 
 void PrefixAffinityQueue::finish(const Ticket& ticket, std::string completed_prompt) {
@@ -364,9 +371,13 @@ bool HttpServer::start() {
         out.result = engine_->generate(*prep.entry, prep.rendered_prompt, prep.sampling,
                                        prep.max_tokens, prep.request.seed, cbs);
         if (prep.request.is_chat) {
-            ParsedDelta tail = parser.flush();
-            if (!tail.reasoning_content.empty() || !tail.content.empty() || !tail.tool_calls.empty()) {
-                on_delta(tail);
+            if (out.result.stop != StopKind::Aborted) {
+                // On abort the incomplete assistant tail is discarded:
+                // neither flushed through the parser nor emitted downstream.
+                ParsedDelta tail = parser.flush();
+                if (!tail.reasoning_content.empty() || !tail.content.empty() || !tail.tool_calls.empty()) {
+                    on_delta(tail);
+                }
             }
             out.reasoning = parser.reasoning_text();
             out.content = parser.content_text();
@@ -570,6 +581,13 @@ bool HttpServer::start() {
                     sink.done();
                     impl_->queue.finish(ticket, prep.rendered_prompt);
                     return true;
+                }
+                if (out.result.stop == StopKind::Aborted) {
+                    // Client disconnected (or shutdown): discard the tail,
+                    // emit no finish/[DONE] chunk into the dead stream.
+                    sink.done();
+                    impl_->queue.finish(ticket, prep.rendered_prompt);
+                    return false;
                 }
                 const std::string usage = prep.request.include_usage
                                               ? usage_json(out.result.prompt_tokens,

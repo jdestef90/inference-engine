@@ -98,8 +98,12 @@ public:
                                        ? wres.prompt_ms
                                        : std::chrono::duration<double, std::milli>(t_prefill1 - t_prefill0).count();
         result.timings.cache_n = wres.cache_n;
-        result.timings.prompt_n =
-            static_cast<std::int64_t>(ids.size()) - static_cast<std::int64_t>(wres.cache_n);
+        // On abort, only wres.prompt_n tokens actually ran (up to the chunk
+        // boundary); the un-evaluated remainder was discarded.
+        result.timings.prompt_n = wres.aborted
+                                      ? static_cast<std::int64_t>(wres.prompt_n)
+                                      : static_cast<std::int64_t>(ids.size()) -
+                                            static_cast<std::int64_t>(wres.cache_n);
         result.timings.prefix_restore_ms = wres.prefix_restore_ms;
         last_prompt_token_count_ = static_cast<std::uint32_t>(ids.size());
 
