@@ -92,3 +92,17 @@ m1infer_add_test(test_server
 m1infer_add_test(test_model_coordinator
   SOURCES test_model_coordinator.cpp
   LIBS m1infer::server)
+
+m1infer_add_test(test_expert_streamed
+  SOURCES test_expert_streamed.cpp
+  LIBS m1infer::core)
+
+m1infer_add_test(test_qwen35moe_runner
+  SOURCES test_qwen35moe_runner.cpp
+  LIBS m1infer::core)
+
+m1infer_add_test(test_shared_event_sync
+  SOURCES test_shared_event_sync.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_shared_event_sync.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

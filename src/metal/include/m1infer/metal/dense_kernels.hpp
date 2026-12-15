@@ -216,6 +216,19 @@ public:
                             std::uint32_t count,
                             bool io_is_f16 = true);
 
+    // Per-row sigmoid scale: out[row, i] = x[row, i] * sigmoid(scales[row]),
+    // where scales is FP32 [rows]. Used for the qwen35moe shared-expert gate.
+    void encode_row_sigmoid_scale_mul(void* command_buffer,
+                                      const void* x_buf,
+                                      std::size_t x_offset,
+                                      const void* scales_buf,
+                                      std::size_t scales_offset,
+                                      void* out_buf,
+                                      std::size_t out_offset,
+                                      std::uint32_t rows,
+                                      std::uint32_t dim,
+                                      bool io_is_f16 = true);
+
     // GPU top-k pre-filter: selects exact top-k (1 <= k <= 256) candidates
     // sorted descending by logit (ties broken by smaller token_id).
     // Returns at most k * 8 <= 2048 bytes in out_candidates_buf.

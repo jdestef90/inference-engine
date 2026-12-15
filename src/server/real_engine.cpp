@@ -1,12 +1,16 @@
 #include <m1infer/server/generation_engine.hpp>
 
+#include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_store.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35_tokenizer.hpp>
+#include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/core/sampler.hpp>
+#include <m1infer/metal/paged_attention.hpp>
 #include <m1infer/weights/gguf.hpp>
+#include <m1infer/weights/weight_pack.hpp>
 
 #include <malloc/malloc.h>
 
@@ -62,10 +66,21 @@ public:
     void set_prefill_chunk_tokens(std::uint32_t tokens) override {
         desired_chunk_tokens_ = tokens;
         if (runner_) runner_->prefill_runner().set_max_chunk_tokens(tokens);
+        if (moe_runner_) moe_runner_->set_max_chunk_tokens(tokens);
     }
 
     std::uint32_t prefill_chunk_tokens() const override {
+        if (moe_runner_) return moe_runner_->max_chunk_tokens();
         return runner_ ? runner_->prefill_runner().max_chunk_tokens() : desired_chunk_tokens_;
+    }
+
+    // Memory-pressure ladder step 2 (ADR-0006): 256 MiB-step Expert Cache
+    // trim wired into the coordinator callback seam.
+    bool trim_expert_cache(std::size_t bytes) override {
+        if (moe_pool_) {
+            return moe_pool_->trim_expert_cache(bytes);
+        }
+        return GenerationEngine::trim_expert_cache(bytes);
     }
 
     GenerationResult generate(const ModelEntry& entry, std::string_view rendered_prompt,
@@ -73,7 +88,7 @@ public:
                               std::uint64_t seed, const GenerationCallbacks& callbacks) override {
         GenerationResult result;
         const bool already_loaded =
-            runner_ && loaded_path_ == entry.canonical_path();
+            (runner_ || moe_runner_) && loaded_path_ == entry.canonical_path();
         const auto t_load0 = std::chrono::steady_clock::now();
         ensure_loaded(entry, callbacks.on_keepalive);
         const double swap_ms =
@@ -86,9 +101,20 @@ public:
         result.timings.swap_ms = swap_ms;
 
         ensure_metadata(entry);
-        if (meta_arch_ != "qwen35") {
+        if (meta_arch_ != "qwen35" && meta_arch_ != "qwen35moe") {
             throw std::runtime_error("m1infer serve: unsupported architecture '" + meta_arch_ +
-                                     "' (qwen35 runner only in v1)");
+                                     "' (qwen35/qwen35moe runners supported in v1)");
+        }
+        // Pause Prefix Store async write-behind while expert streaming runs.
+        struct StreamingBusyGuard {
+            core::PrefixStore* store = nullptr;
+            ~StreamingBusyGuard() {
+                if (store != nullptr) store->set_expert_streaming_busy(false);
+            }
+        } busy_guard;
+        if (moe_runner_ && prefix_store_) {
+            prefix_store_->set_expert_streaming_busy(true);
+            busy_guard.store = prefix_store_.get();
         }
         auto ids = meta_tokenizer_->encode(rendered_prompt, /*parse_special=*/true);
         if (ids.empty()) {
@@ -107,8 +133,8 @@ public:
         params.top_p = sampling.top_p;
         params.top_k = sampling.top_k;
         params.min_p = sampling.min_p;
-        if (runner_->config().eos_token_id >= 0) {
-            params.stop_tokens.push_back(runner_->config().eos_token_id);
+        if (active_config().eos_token_id >= 0) {
+            params.stop_tokens.push_back(active_config().eos_token_id);
         }
         if (const std::int32_t im_end = meta_tokenizer_->token_to_id("<|im_end|>"); im_end >= 0) {
             params.stop_tokens.push_back(im_end);
@@ -124,7 +150,11 @@ public:
         };
         core::WarmPrefillResult wres;
         const auto t_prefill0 = std::chrono::steady_clock::now();
-        const auto logits = runner_->eval_logits_f32_warm(ids, *prefix_pool_, state, wopts, &wres);
+        const auto logits = moe_runner_
+                                ? moe_runner_->eval_logits_f32_warm(ids, *prefix_pool_, state,
+                                                                    wopts, &wres)
+                                : runner_->eval_logits_f32_warm(ids, *prefix_pool_, state, wopts,
+                                                                &wres);
         const auto t_prefill1 = std::chrono::steady_clock::now();
         result.timings.prompt_ms = wres.prompt_ms > 0.0
                                        ? wres.prompt_ms
@@ -202,7 +232,9 @@ public:
                 result.stop = StopKind::Aborted;
                 break;
             }
-            const auto cands = runner_->decode_step(generated.back(), pos++, state);
+            const std::span<const metal::TopKCandidate> cands =
+                moe_runner_ ? moe_runner_->decode_step(generated.back(), pos++, state)
+                            : runner_->decode_step(generated.back(), pos++, state);
             auto res = core::Sampler::sample(cands, params, recent, rng);
             if (res.token_id < 0 || res.is_stop) break;
             emit_token(res.token_id);
@@ -219,7 +251,7 @@ public:
 
     EngineStatus status() const override {
         EngineStatus st;
-        st.loaded = runner_ != nullptr;
+        st.loaded = runner_ != nullptr || moe_runner_ != nullptr;
         st.model_id = loaded_id_;
         if (st.loaded) {
             st.residency_mode = meta_arch_ == "qwen35moe" ? "Expert-Streamed" : "RAM-Resident";
@@ -256,6 +288,11 @@ public:
             prefix_pool_.reset();
         }
         runner_.reset();
+        moe_runner_.reset();
+        if (moe_pool_) {
+            moe_pool_->unload();
+            moe_pool_.reset();
+        }
         if (pool_) {
             pool_->unload();
             pool_.reset();
@@ -286,24 +323,42 @@ private:
         const auto canonical = entry.canonical_path();
         std::lock_guard<std::mutex> lock(meta_mutex_);
         if (meta_loaded_ && meta_path_ == canonical) return;
-        const auto gguf = weights::GgufFile::open(entry.path);
-        meta_arch_ = gguf.architecture();
-        meta_context_ = gguf.has_kv("qwen35.context_length")
-                            ? gguf.get_u32("qwen35.context_length")
-                            : 262144u;
-        meta_chat_template_ = gguf.get_string_or("tokenizer.chat_template", "");
-        meta_tokenizer_ = core::Qwen35Tokenizer::from_gguf(gguf);
+        const auto pack = weights::WeightPack::open(entry.path);
+        meta_arch_ = pack.architecture();
+        const std::string ctx_key = meta_arch_ + ".context_length";
+        meta_context_ = pack.has_kv(ctx_key) ? pack.get_u32(ctx_key) : 262144u;
+        meta_chat_template_ = pack.get_string_or("tokenizer.chat_template", "");
+        meta_tokenizer_ = core::Qwen35Tokenizer::from_weight_pack(pack);
         meta_path_ = canonical;
         meta_loaded_ = true;
     }
 
+    const core::Qwen35Config& active_config() const {
+        return moe_runner_ ? moe_cfg_ : runner_->config();
+    }
+
+    std::uint32_t moe_prefix_page_cap() const {
+        if (!moe_pool_) return UINT32_MAX;
+        const auto& cfg = moe_cfg_;
+        std::uint32_t n_attn = 0;
+        for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.is_full_attention(l)) ++n_attn;
+        }
+        const std::uint64_t page_bytes =
+            metal::PagedAttention::kv_page_bytes(cfg.attn_config(metal::KvQuantType::Q8_0));
+        const std::uint64_t per_page = static_cast<std::uint64_t>(n_attn) * 2ULL * page_bytes;
+        if (per_page == 0) return UINT32_MAX;
+        const std::uint64_t cap = moe_pool_->budget().prefix_state_cap_bytes / per_page;
+        return cap > 0 ? static_cast<std::uint32_t>(cap) : 1;
+    }
+
     void ensure_loaded(const ModelEntry& entry, const std::function<void()>& on_keepalive) {
         const auto canonical = entry.canonical_path();
-        if (runner_ && loaded_path_ == canonical) {
+        if ((runner_ || moe_runner_) && loaded_path_ == canonical) {
             loaded_id_ = entry.id; // same-weight alias: adopt the new id, 0 ms
             return;
         }
-        if (runner_) {
+        if (runner_ || moe_runner_) {
             // Zero-overlap swap steps 1-3: flush + release 100% of the
             // outgoing model, then verify GPU/ledger idle before any load.
             if (on_keepalive) on_keepalive();
@@ -317,11 +372,37 @@ private:
             if (on_keepalive) on_keepalive();
         }
         ensure_metadata(entry);
-        if (meta_arch_ != "qwen35") {
+        if (meta_arch_ != "qwen35" && meta_arch_ != "qwen35moe") {
             throw std::runtime_error("m1infer serve: unsupported architecture '" + meta_arch_ +
-                                     "' (qwen35moe/gemma4 runners land in later tickets)");
+                                     "' (qwen35/qwen35moe runners supported in v1)");
         }
         if (on_keepalive) on_keepalive();
+        if (meta_arch_ == "qwen35moe") {
+            const auto pack = weights::WeightPack::open(entry.path);
+            moe_cfg_ = core::Qwen35Config::from_weight_pack(pack);
+            moe_pool_ = std::make_unique<core::ExpertStreamedModelPool>(
+                core::ExpertStreamedModelPool::load(pack, ledger_));
+            core::Qwen35MoeRunnerOptions ropts;
+            ropts.shader_dir = cfg_.shader_dir;
+            ropts.no_shader_cache = cfg_.no_shader_cache;
+            ropts.max_chunk_tokens = core::kDefaultPrefillChunkTokens;
+            moe_runner_ =
+                std::make_unique<core::Qwen35MoeRunner>(*moe_pool_, moe_cfg_, &ledger_, ropts);
+            if (desired_chunk_tokens_ != core::kDefaultPrefillChunkTokens) {
+                moe_runner_->set_max_chunk_tokens(desired_chunk_tokens_);
+            }
+            core::PrefixStoreConfig ps_cfg;
+            if (!cfg_.prefix_store_dir.empty()) ps_cfg.store_dir = cfg_.prefix_store_dir;
+            ps_cfg.max_bytes =
+                static_cast<std::uint64_t>(cfg_.prefix_store_gib * 1024.0 * 1024.0 * 1024.0);
+            prefix_store_ = std::make_unique<core::PrefixStore>(ps_cfg);
+            prefix_store_->set_expert_streaming_busy_hook(
+                [this]() { return moe_pool_ && moe_pool_->streamer().busy(); });
+            loaded_path_ = canonical;
+            loaded_id_ = entry.id;
+            create_prefix_pool(64);
+            return;
+        }
         const auto gguf = weights::GgufFile::open(entry.path);
         pool_ = std::make_unique<core::RamResidentModelPool>(
             core::RamResidentModelPool::load(gguf, ledger_));
@@ -347,8 +428,11 @@ private:
     }
 
     void create_prefix_pool(std::uint32_t pages) {
+        if (moe_pool_) {
+            pages = std::min(pages, moe_prefix_page_cap());
+        }
         prefix_pool_ = std::make_unique<core::Qwen35PrefixPool>(
-            runner_->config(), ledger_, pages, /*max_ram_bytes=*/0, metal::KvQuantType::Q8_0);
+            active_config(), ledger_, pages, /*max_ram_bytes=*/0, metal::KvQuantType::Q8_0);
         if (prefix_store_) {
             prefix_pool_->attach_prefix_store(
                 prefix_store_.get(), core::PrefixStore::compute_model_fingerprint(loaded_path_));
@@ -357,7 +441,7 @@ private:
     }
 
     void ensure_pool_capacity(std::uint32_t seq_cap) {
-        const std::uint32_t needed = std::max<std::uint32_t>(64, (seq_cap + 255u) / 256u + 8u);
+        std::uint32_t needed = std::max<std::uint32_t>(64, (seq_cap + 255u) / 256u + 8u);
         if (prefix_pool_ && pool_pages_ >= needed) return;
         if (prefix_pool_) {
             (void)prefix_pool_->flush_to_prefix_store();
@@ -366,8 +450,11 @@ private:
         }
         // Preserve the model fingerprint across pool recreation.
         const auto path = loaded_path_;
+        if (moe_pool_) {
+            needed = std::min(needed, moe_prefix_page_cap());
+        }
         prefix_pool_ = std::make_unique<core::Qwen35PrefixPool>(
-            runner_->config(), ledger_, needed, /*max_ram_bytes=*/0, metal::KvQuantType::Q8_0);
+            active_config(), ledger_, needed, /*max_ram_bytes=*/0, metal::KvQuantType::Q8_0);
         if (prefix_store_) {
             prefix_pool_->attach_prefix_store(
                 prefix_store_.get(), core::PrefixStore::compute_model_fingerprint(path));
@@ -388,6 +475,9 @@ private:
 
     std::unique_ptr<core::RamResidentModelPool> pool_;
     std::unique_ptr<core::Qwen35Runner> runner_;
+    std::unique_ptr<core::ExpertStreamedModelPool> moe_pool_;
+    std::unique_ptr<core::Qwen35MoeRunner> moe_runner_;
+    core::Qwen35Config moe_cfg_{};
     std::unique_ptr<core::Qwen35PrefixPool> prefix_pool_;
     std::unique_ptr<core::PrefixStore> prefix_store_;
     std::filesystem::path loaded_path_;

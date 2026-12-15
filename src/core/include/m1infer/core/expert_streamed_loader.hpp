@@ -1,0 +1,90 @@
+#pragma once
+
+#include <m1infer/core/expert_streamed.hpp>
+#include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/metal/zero_copy_buffer.hpp>
+#include <m1infer/weights/weight_pack.hpp>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace m1infer::core {
+
+struct LoadedDenseTensorView {
+    weights::DenseTensorDescriptor descriptor;
+    std::uint64_t buffer_offset = 0;
+    void* data = nullptr;
+};
+
+struct ExpertStreamedLoadOptions {
+    std::uint64_t scratch_bytes = kExpertStreamedScratchBytes;
+    std::uint64_t prefix_state_cap_bytes = kExpertStreamedPrefixCapBytes;
+    std::uint32_t io_workers = 4;
+    // Test/synthetic override: cap the allocated Expert Cache pool at this
+    // many bytes instead of the full budget remainder (0 = full budget).
+    std::uint64_t expert_cache_capacity_bytes_override = 0;
+};
+
+// Owns an Expert-Streamed model's pinned dense weights, Expert Cache pool,
+// Prefill Staging Ring, SLRU/TinyLFU Expert Cache, and NVMe streamer.
+class ExpertStreamedModelPool {
+public:
+    ExpertStreamedModelPool() = default;
+    ~ExpertStreamedModelPool();
+    ExpertStreamedModelPool(const ExpertStreamedModelPool&) = delete;
+    ExpertStreamedModelPool& operator=(const ExpertStreamedModelPool&) = delete;
+    ExpertStreamedModelPool(ExpertStreamedModelPool&& other) noexcept;
+    ExpertStreamedModelPool& operator=(ExpertStreamedModelPool&& other) noexcept;
+
+    static ExpertStreamedModelPool load(const weights::WeightPack& pack, MemoryLedger& ledger,
+                                        const ExpertStreamedLoadOptions& opts = {});
+
+    void unload() noexcept;
+    bool trim_expert_cache(std::size_t bytes);
+
+    bool is_loaded() const { return is_loaded_; }
+    const ExpertStreamedBudget& budget() const { return budget_; }
+    const weights::WeightPack& weight_pack() const { return pack_; }
+    const metal::ZeroCopyBuffer& dense_buffer() const { return dense_buffer_; }
+    const metal::ZeroCopyBuffer& expert_cache_buffer() const { return cache_buffer_; }
+    const metal::ZeroCopyBuffer& staging_ring_buffer() const { return ring_buffer_; }
+    // The cache/streamer are mutated by the runner during generation even
+    // through a const pool handle (unique_ptr pointee mutability).
+    ExpertCache& expert_cache() const { return *cache_; }
+    ExpertStreamer& streamer() const { return *streamer_; }
+
+    const std::vector<LoadedDenseTensorView>& tensors() const { return tensors_; }
+    const LoadedDenseTensorView* find_tensor(std::string_view name) const;
+
+    std::uint64_t slot_stride_bytes() const { return slot_stride_; }
+    std::uint32_t gate_offset_in_slot() const { return gate_offset_; }
+    std::uint32_t up_offset_in_slot() const { return up_offset_; }
+    std::uint32_t down_offset_in_slot() const { return down_offset_; }
+    std::uint32_t expert_count() const { return pack_.expert_count(); }
+    std::uint64_t resident_bytes() const;
+
+private:
+    MemoryLedger* ledger_ = nullptr;
+    ExpertStreamedBudget budget_{};
+    weights::WeightPack pack_;
+    metal::ZeroCopyBuffer dense_buffer_;
+    metal::ZeroCopyBuffer cache_buffer_;
+    metal::ZeroCopyBuffer ring_buffer_;
+    std::unique_ptr<ExpertCache> cache_;
+    std::unique_ptr<ExpertStreamer> streamer_;
+    std::vector<LoadedDenseTensorView> tensors_;
+    std::unordered_map<std::string, std::size_t> tensor_index_;
+    std::uint64_t slot_stride_ = 0;
+    std::uint32_t gate_offset_ = 0;
+    std::uint32_t up_offset_ = 0;
+    std::uint32_t down_offset_ = 0;
+    std::uint64_t pinned_reserved_ = 0;
+    std::uint64_t staging_reserved_ = 0;
+    bool is_loaded_ = false;
+};
+
+} // namespace m1infer::core

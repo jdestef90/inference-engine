@@ -20,6 +20,12 @@ std::size_t align_up_pages(std::size_t bytes) {
 
 } // namespace
 
+std::uint64_t max_buffer_length(const void* device) {
+    id<MTLDevice> dev = device != nullptr ? (__bridge id<MTLDevice>)device
+                                          : MTLCreateSystemDefaultDevice();
+    return dev == nil ? 0 : static_cast<std::uint64_t>(dev.maxBufferLength);
+}
+
 struct ZeroCopyBuffer::Impl {
     void* address = nullptr;
     std::size_t size = 0;

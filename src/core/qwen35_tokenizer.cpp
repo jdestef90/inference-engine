@@ -336,6 +336,30 @@ Qwen35Tokenizer Qwen35Tokenizer::from_gguf(const weights::GgufFile& gguf) {
     return Qwen35Tokenizer(tokens, std::move(token_types), merges, bos, eos, pad, add_bos);
 }
 
+Qwen35Tokenizer Qwen35Tokenizer::from_weight_pack(const weights::WeightPack& pack) {
+    const std::string model = pack.get_string_or("tokenizer.ggml.model", "");
+    if (model != "gpt2") {
+        throw weights::GgufError("expected tokenizer.ggml.model == 'gpt2', got: " + model);
+    }
+    const auto& tokens = pack.get_string_array("tokenizer.ggml.tokens");
+    std::vector<std::int32_t> token_types;
+    if (pack.has_kv("tokenizer.ggml.token_type")) {
+        token_types = pack.get_i32_array("tokenizer.ggml.token_type");
+    }
+    const auto& merges = pack.get_string_array("tokenizer.ggml.merges");
+    const std::int32_t bos = pack.has_kv("tokenizer.ggml.bos_token_id")
+                                 ? static_cast<std::int32_t>(pack.get_u32("tokenizer.ggml.bos_token_id"))
+                                 : -1;
+    const std::int32_t eos = pack.has_kv("tokenizer.ggml.eos_token_id")
+                                 ? static_cast<std::int32_t>(pack.get_u32("tokenizer.ggml.eos_token_id"))
+                                 : -1;
+    const std::int32_t pad = pack.has_kv("tokenizer.ggml.padding_token_id")
+                                 ? static_cast<std::int32_t>(pack.get_u32("tokenizer.ggml.padding_token_id"))
+                                 : -1;
+    const bool add_bos = pack.get_bool_or("tokenizer.ggml.add_bos_token", false);
+    return Qwen35Tokenizer(tokens, std::move(token_types), merges, bos, eos, pad, add_bos);
+}
+
 std::vector<std::int32_t> Qwen35Tokenizer::encode(std::string_view text,
                                                   bool parse_special) const {
     std::vector<std::int32_t> out;
