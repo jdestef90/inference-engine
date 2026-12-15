@@ -12,6 +12,7 @@ target_sources(m1infer_core
     qwen35_tokenizer.cpp
     gemma4_tokenizer.cpp
     gemma4_runner.cpp
+    gemma4_mtp.cpp
     sampler.cpp
     expert_streamed.cpp
     expert_streamed_loader.cpp
