@@ -422,4 +422,375 @@ std::string make_completion_id(bool chat) {
     return oss.str();
 }
 
+namespace {
+
+SamplingSettings parse_registry_sampling(const json& obj) {
+    SamplingSettings s;
+    if (obj.contains("temperature") && obj["temperature"].is_number()) {
+        s.temperature = obj["temperature"].get<float>();
+    }
+    if (obj.contains("top_p") && obj["top_p"].is_number()) {
+        s.top_p = obj["top_p"].get<float>();
+    }
+    if (obj.contains("top_k") && obj["top_k"].is_number()) {
+        s.top_k = obj["top_k"].get<std::uint32_t>();
+    }
+    if (obj.contains("min_p") && obj["min_p"].is_number()) {
+        s.min_p = obj["min_p"].get<float>();
+    }
+    if (obj.contains("reasoning_budget") && obj["reasoning_budget"].is_number()) {
+        s.reasoning_budget = obj["reasoning_budget"].get<std::int64_t>();
+    }
+    return s;
+}
+
+ModelEntry parse_registry_entry(const std::string& id, const json& obj) {
+    if (!obj.is_object()) {
+        throw std::runtime_error("models.json: entry '" + id + "' must be an object");
+    }
+    ModelEntry entry;
+    entry.id = id;
+    if (!obj.contains("path") || !obj["path"].is_string() ||
+        obj["path"].get<std::string>().empty()) {
+        throw std::runtime_error("models.json: entry '" + id + "' is missing a 'path'");
+    }
+    entry.path = obj["path"].get<std::string>();
+    if (obj.contains("draft_model") && obj["draft_model"].is_string()) {
+        entry.draft_model = obj["draft_model"].get<std::string>();
+    } else if (obj.contains("draft") && obj["draft"].is_string()) {
+        entry.draft_model = obj["draft"].get<std::string>();
+    }
+    if (obj.contains("idle_evict_sec") && obj["idle_evict_sec"].is_number()) {
+        entry.idle_evict_sec = obj["idle_evict_sec"].get<std::uint32_t>();
+    }
+    entry.defaults = parse_registry_sampling(obj);
+    return entry;
+}
+
+json parse_ordered_or_throw(std::string_view text, const char* what) {
+    try {
+        return json::parse(text);
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string(what) + ": invalid JSON: " + e.what());
+    }
+}
+
+struct GemmaValueParser {
+    std::string_view s;
+    std::size_t pos = 0;
+    bool ok = true;
+
+    static bool is_ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+    static std::string_view trim_sv(std::string_view v) {
+        while (!v.empty() && is_ws(v.front())) v.remove_prefix(1);
+        while (!v.empty() && is_ws(v.back())) v.remove_suffix(1);
+        return v;
+    }
+
+    void skip_ws() {
+        while (pos < s.size() && is_ws(s[pos])) ++pos;
+    }
+
+    bool consume(std::string_view kw) {
+        if (s.substr(pos).starts_with(kw)) {
+            const std::size_t after = pos + kw.size();
+            if (after == s.size() || s[after] == ',' || s[after] == '}' ||
+                s[after] == ']' || is_ws(s[after])) {
+                pos = after;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool parse_delimited_string(std::string& out) {
+        constexpr std::string_view kDelim = "<|\"|>";
+        if (!s.substr(pos).starts_with(kDelim)) return false;
+        pos += kDelim.size();
+        const std::size_t end = s.find(kDelim, pos);
+        if (end == std::string_view::npos) return false;
+        out.assign(s.substr(pos, end - pos));
+        pos = end + kDelim.size();
+        return true;
+    }
+
+    json parse_value() {
+        skip_ws();
+        if (pos >= s.size()) {
+            ok = false;
+            return {};
+        }
+        const char c = s[pos];
+        if (c == '<') {
+            std::string str;
+            if (!parse_delimited_string(str)) {
+                ok = false;
+                return {};
+            }
+            return json(str);
+        }
+        if (c == '{') {
+            ++pos;
+            json obj = json::object();
+            skip_ws();
+            if (pos < s.size() && s[pos] == '}') {
+                ++pos;
+                return obj;
+            }
+            while (ok) {
+                skip_ws();
+                std::string key;
+                if (pos < s.size() && s[pos] == '<') {
+                    if (!parse_delimited_string(key)) {
+                        ok = false;
+                        return {};
+                    }
+                } else {
+                    const std::size_t key_begin = pos;
+                    while (pos < s.size() && s[pos] != ':' && s[pos] != ',' && s[pos] != '}') {
+                        ++pos;
+                    }
+                    key = std::string(trim_sv(s.substr(key_begin, pos - key_begin)));
+                    if (key.empty()) {
+                        ok = false;
+                        return {};
+                    }
+                }
+                skip_ws();
+                if (pos >= s.size() || s[pos] != ':') {
+                    ok = false;
+                    return {};
+                }
+                ++pos;
+                obj[key] = parse_value();
+                if (!ok) return {};
+                skip_ws();
+                if (pos < s.size() && s[pos] == ',') {
+                    ++pos;
+                    continue;
+                }
+                if (pos < s.size() && s[pos] == '}') {
+                    ++pos;
+                    break;
+                }
+                ok = false;
+                return {};
+            }
+            return obj;
+        }
+        if (c == '[') {
+            ++pos;
+            json arr = json::array();
+            skip_ws();
+            if (pos < s.size() && s[pos] == ']') {
+                ++pos;
+                return arr;
+            }
+            while (ok) {
+                arr.push_back(parse_value());
+                if (!ok) return {};
+                skip_ws();
+                if (pos < s.size() && s[pos] == ',') {
+                    ++pos;
+                    continue;
+                }
+                if (pos < s.size() && s[pos] == ']') {
+                    ++pos;
+                    break;
+                }
+                ok = false;
+                return {};
+            }
+            return arr;
+        }
+        if (consume("null")) return json(nullptr);
+        if (consume("true")) return json(true);
+        if (consume("false")) return json(false);
+        const std::size_t begin = pos;
+        while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' &&
+               !is_ws(s[pos])) {
+            ++pos;
+        }
+        auto parsed = json::parse(s.substr(begin, pos - begin), nullptr, false);
+        if (parsed.is_discarded() || !parsed.is_number()) {
+            ok = false;
+            return {};
+        }
+        return parsed;
+    }
+};
+
+} // namespace
+
+ModelRegistry ModelRegistry::from_json(std::string_view json_text) {
+    json root;
+    try {
+        root = json::parse(json_text);
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string("models.json: invalid JSON: ") + e.what());
+    }
+    ModelRegistry reg;
+    if (root.is_object() && root.contains("models")) {
+        const json& models = root["models"];
+        if (models.is_object()) {
+            for (auto it = models.begin(); it != models.end(); ++it) {
+                reg.add_entry(parse_registry_entry(it.key(), it.value()));
+            }
+        } else if (models.is_array()) {
+            for (const auto& item : models) {
+                if (!item.contains("id") || !item["id"].is_string()) {
+                    throw std::runtime_error("models.json: array entry is missing 'id'");
+                }
+                reg.add_entry(parse_registry_entry(item["id"].get<std::string>(), item));
+            }
+        } else {
+            throw std::runtime_error("models.json: 'models' must be an object or array");
+        }
+        return reg;
+    }
+    if (root.is_object()) {
+        for (auto it = root.begin(); it != root.end(); ++it) {
+            reg.add_entry(parse_registry_entry(it.key(), it.value()));
+        }
+        return reg;
+    }
+    if (root.is_array()) {
+        for (const auto& item : root) {
+            if (!item.contains("id") || !item["id"].is_string()) {
+                throw std::runtime_error("models.json: array entry is missing 'id'");
+            }
+            reg.add_entry(parse_registry_entry(item["id"].get<std::string>(), item));
+        }
+        return reg;
+    }
+    throw std::runtime_error("models.json: top level must be an object or array");
+}
+
+std::string server_status_json(const ServerStatusPayload& status) {
+    const auto& st = status.engine;
+    json body{
+        {"status", "ok"},
+        {"active_model", st.loaded ? json(st.model_id) : json(nullptr)},
+        {"residency_mode", st.loaded ? json(st.residency_mode) : json(nullptr)},
+        {"memory_ledger",
+         {{"ceiling_bytes", st.ledger_ceiling_bytes},
+          {"reserved_bytes", st.ledger_reserved_bytes},
+          {"weights_bytes", st.ledger_weights_bytes},
+          {"caches_bytes", st.ledger_caches_bytes},
+          {"scratch_bytes", st.ledger_scratch_bytes},
+          {"prefix_state_bytes", st.ledger_prefix_state_bytes}}},
+        {"prefix_store",
+         {{"segments", st.prefix_store_segments},
+          {"total_disk_bytes", st.prefix_store_bytes},
+          {"sync_flushes", st.prefix_store_sync_flushes}}},
+        {"queue_depth", status.queue_depth},
+        {"active_requests", status.active_requests},
+        {"coordinator_state", std::string(status.coordinator_state)},
+        {"coordinator_model",
+         status.coordinator_loaded ? json(std::string(status.coordinator_model)) : json(nullptr)},
+        {"idle_evict_sec", status.idle_evict_sec},
+        {"last_swap_ms", status.last_swap_ms},
+        {"memory_pressure",
+         {{"rung", status.pressure_rung},
+          {"rejecting_new_turns", status.rejecting_new_turns},
+          {"prefill_chunk_tokens", status.prefill_chunk_tokens}}},
+    };
+    return body.dump();
+}
+
+std::optional<bool> parse_unload_force_json(std::string_view body) {
+    if (body.empty()) return std::nullopt;
+    try {
+        auto j = json::parse(body);
+        if (j.is_object() && j.contains("force") && j["force"].is_boolean()) {
+            return j["force"].get<bool>();
+        }
+    } catch (const std::exception&) {
+    }
+    return std::nullopt;
+}
+
+std::string unload_result_json(std::uint64_t resident_bytes, std::size_t flushed_segments) {
+    json body{{"unloaded", true},
+              {"resident_bytes", resident_bytes},
+              {"flushed_segments", flushed_segments}};
+    return body.dump();
+}
+
+std::vector<ChatTemplateMessage> parse_chat_messages_json(std::string_view messages_json) {
+    const json messages = parse_ordered_or_throw(messages_json, "chat template messages");
+    auto text_of = [](const json& msg) -> std::string {
+        if (!msg.contains("content") || msg["content"].is_null()) return {};
+        if (msg["content"].is_string()) return msg["content"].get<std::string>();
+        std::string joined;
+        if (msg["content"].is_array()) {
+            for (const auto& part : msg["content"]) {
+                if (part.is_object() && part.contains("text") && part["text"].is_string()) {
+                    joined += part["text"].get<std::string>();
+                }
+            }
+        }
+        return joined;
+    };
+    std::vector<ChatTemplateMessage> out;
+    for (const auto& msg : messages) {
+        ChatTemplateMessage item;
+        item.role = msg.contains("role") && msg["role"].is_string()
+                        ? msg["role"].get<std::string>()
+                        : "user";
+        item.text = text_of(msg);
+        if (msg.contains("tool_calls") && msg["tool_calls"].is_array()) {
+            for (const auto& tc : msg["tool_calls"]) {
+                item.tool_calls_json.push_back(tc.dump());
+            }
+        }
+        out.push_back(std::move(item));
+    }
+    return out;
+}
+
+std::vector<std::string> parse_chat_tools_json(std::string_view tools_json) {
+    if (tools_json.empty()) return {};
+    const json tools = parse_ordered_or_throw(tools_json, "chat template tools");
+    std::vector<std::string> out;
+    if (tools.is_array()) {
+        for (const auto& tool : tools) {
+            out.push_back(tool.dump());
+        }
+    }
+    return out;
+}
+
+std::string json_object_from_kv_pairs(
+    const std::vector<std::pair<std::string, std::string>>& kvs) {
+    json args = json::object();
+    for (const auto& [k, v] : kvs) {
+        if (v.empty()) {
+            args[k] = "";
+        } else {
+            auto parsed = json::parse(v, nullptr, /*allow_exceptions=*/false);
+            if (!parsed.is_discarded()) {
+                args[k] = std::move(parsed);
+            } else {
+                args[k] = v;
+            }
+        }
+    }
+    return args.dump();
+}
+
+std::optional<std::string> parse_gemma_tool_args_json(std::string_view args_text) {
+    GemmaValueParser parser{args_text, 0, true};
+    json args = parser.parse_value();
+    if (!parser.ok || !args.is_object()) {
+        return std::nullopt;
+    }
+    parser.skip_ws();
+    if (parser.pos != parser.s.size()) {
+        return std::nullopt;
+    }
+    return args.dump();
+}
+
 } // namespace m1infer::server

@@ -1,4 +1,5 @@
 #include <m1infer/core/gemma4_runner.hpp>
+#include <m1infer/core/quant_utils.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -21,24 +22,6 @@ constexpr std::size_t align256(std::size_t v) {
     return (v + 255u) & ~std::size_t(255u);
 }
 
-metal::QuantType to_metal_quant(weights::GgmlType t) {
-    switch (t) {
-        case weights::GgmlType::F32: return metal::QuantType::F32;
-        case weights::GgmlType::F16: return metal::QuantType::F16;
-        case weights::GgmlType::Q8_0: return metal::QuantType::Q8_0;
-        case weights::GgmlType::Q4_K: return metal::QuantType::Q4_K;
-        case weights::GgmlType::Q5_K: return metal::QuantType::Q5_K;
-        case weights::GgmlType::Q6_K: return metal::QuantType::Q6_K;
-        case weights::GgmlType::IQ4_XS: return metal::QuantType::IQ4_XS;
-        case weights::GgmlType::IQ4_NL: return metal::QuantType::IQ4_NL;
-        case weights::GgmlType::IQ3_S: return metal::QuantType::IQ3_S;
-        default:
-            throw std::runtime_error(
-                std::string("Gemma4Runner: unsupported tensor quant type: ") +
-                std::string(weights::to_string(t)));
-    }
-}
-
 TensorSlice require_tensor(const RamResidentModelPool& pool, std::string_view name) {
     const auto* tv = pool.find_tensor(name);
     if (tv == nullptr) {
@@ -48,7 +31,7 @@ TensorSlice require_tensor(const RamResidentModelPool& pool, std::string_view na
     TensorSlice s;
     s.mtl_buffer = pool.buffer().native_buffer();
     s.offset = tv->buffer_offset;
-    s.qtype = to_metal_quant(tv->descriptor.type);
+    s.qtype = to_metal_quant(tv->descriptor.type, "Gemma4Runner");
     for (int i = 0; i < 4; ++i) s.ne[i] = tv->descriptor.dims[i];
     return s;
 }

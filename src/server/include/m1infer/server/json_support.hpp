@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace m1infer::server {
@@ -89,5 +90,36 @@ std::string stream_chunk_json(std::string_view id, std::string_view model,
 std::string model_object_json(const ModelEntry& entry);
 std::string models_list_json(const ModelRegistry& registry);
 std::string make_completion_id(bool chat);
+
+struct ServerStatusPayload {
+    EngineStatus engine;
+    std::uint32_t queue_depth = 0;
+    std::uint32_t active_requests = 0;
+    std::string_view coordinator_state;
+    bool coordinator_loaded = false;
+    std::string_view coordinator_model;
+    std::uint32_t idle_evict_sec = 0;
+    double last_swap_ms = 0.0;
+    int pressure_rung = 0;
+    bool rejecting_new_turns = false;
+    std::uint32_t prefill_chunk_tokens = 2048;
+};
+
+std::string server_status_json(const ServerStatusPayload& status);
+std::optional<bool> parse_unload_force_json(std::string_view body);
+std::string unload_result_json(std::uint64_t resident_bytes, std::size_t flushed_segments);
+
+struct ChatTemplateMessage {
+    std::string role;
+    std::string text;
+    std::vector<std::string> tool_calls_json;
+};
+
+std::vector<ChatTemplateMessage> parse_chat_messages_json(std::string_view messages_json);
+std::vector<std::string> parse_chat_tools_json(std::string_view tools_json);
+
+std::string json_object_from_kv_pairs(
+    const std::vector<std::pair<std::string, std::string>>& kvs);
+std::optional<std::string> parse_gemma_tool_args_json(std::string_view args_text);
 
 } // namespace m1infer::server
