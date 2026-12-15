@@ -1,0 +1,361 @@
+#include <m1infer/core/expert_streamed_loader.hpp>
+#include <m1infer/core/ram_resident_loader.hpp>
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+#include <new>
+#include <stdexcept>
+#include <utility>
+
+namespace m1infer::core {
+
+namespace {
+
+std::uint64_t align_up_u64(std::uint64_t v, std::uint64_t alignment) {
+    return (v + alignment - 1) / alignment * alignment;
+}
+
+constexpr std::uint64_t kSlotAlign = 256;
+
+void pread_exact(int fd, void* dst, std::uint64_t n_bytes, std::uint64_t file_offset) {
+    auto* out = static_cast<std::uint8_t*>(dst);
+    std::uint64_t done = 0;
+    while (done < n_bytes) {
+        const std::uint64_t chunk = std::min<std::uint64_t>(n_bytes - done, 256ULL * 1024 * 1024);
+        const ssize_t r = ::pread(fd, out + done, static_cast<std::size_t>(chunk),
+                                  static_cast<off_t>(file_offset + done));
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            throw std::runtime_error("ExpertStreamedModelPool: pread() failed");
+        }
+        if (r == 0) {
+            throw std::runtime_error("ExpertStreamedModelPool: unexpected EOF during pread()");
+        }
+        done += static_cast<std::uint64_t>(r);
+    }
+}
+
+struct LedgerHookState {
+    MemoryLedger* ledger = nullptr;
+    std::uint64_t slot_bytes = 0;
+};
+
+} // namespace
+
+ExpertStreamedModelPool::~ExpertStreamedModelPool() {
+    unload();
+}
+
+ExpertStreamedModelPool::ExpertStreamedModelPool(ExpertStreamedModelPool&& other) noexcept
+    : ledger_(std::exchange(other.ledger_, nullptr)),
+      budget_(std::exchange(other.budget_, ExpertStreamedBudget{})),
+      pack_(std::move(other.pack_)),
+      dense_buffer_(std::move(other.dense_buffer_)),
+      cache_buffer_(std::move(other.cache_buffer_)),
+      ring_buffer_(std::move(other.ring_buffer_)),
+      cache_(std::move(other.cache_)),
+      streamer_(std::move(other.streamer_)),
+      tensors_(std::move(other.tensors_)),
+      tensor_index_(std::move(other.tensor_index_)),
+      layer_layouts_(std::move(other.layer_layouts_)),
+      slot_stride_(std::exchange(other.slot_stride_, 0)),
+      gate_offset_(std::exchange(other.gate_offset_, 0)),
+      up_offset_(std::exchange(other.up_offset_, 0)),
+      down_offset_(std::exchange(other.down_offset_, 0)),
+      pinned_reserved_(std::exchange(other.pinned_reserved_, 0)),
+      staging_reserved_(std::exchange(other.staging_reserved_, 0)),
+      is_loaded_(std::exchange(other.is_loaded_, false)) {}
+
+ExpertStreamedModelPool& ExpertStreamedModelPool::operator=(
+    ExpertStreamedModelPool&& other) noexcept {
+    if (this != &other) {
+        unload();
+        ledger_ = std::exchange(other.ledger_, nullptr);
+        budget_ = std::exchange(other.budget_, ExpertStreamedBudget{});
+        pack_ = std::move(other.pack_);
+        dense_buffer_ = std::move(other.dense_buffer_);
+        cache_buffer_ = std::move(other.cache_buffer_);
+        ring_buffer_ = std::move(other.ring_buffer_);
+        cache_ = std::move(other.cache_);
+        streamer_ = std::move(other.streamer_);
+        tensors_ = std::move(other.tensors_);
+        tensor_index_ = std::move(other.tensor_index_);
+        layer_layouts_ = std::move(other.layer_layouts_);
+        slot_stride_ = std::exchange(other.slot_stride_, 0);
+        gate_offset_ = std::exchange(other.gate_offset_, 0);
+        up_offset_ = std::exchange(other.up_offset_, 0);
+        down_offset_ = std::exchange(other.down_offset_, 0);
+        pinned_reserved_ = std::exchange(other.pinned_reserved_, 0);
+        staging_reserved_ = std::exchange(other.staging_reserved_, 0);
+        is_loaded_ = std::exchange(other.is_loaded_, false);
+    }
+    return *this;
+}
+
+ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack& pack,
+                                                      MemoryLedger& ledger,
+                                                      const ExpertStreamedLoadOptions& opts) {
+    if (pack.expert_extents().empty()) {
+        throw std::runtime_error(
+            "ExpertStreamedModelPool: weight pack has no MoE expert extents");
+    }
+    const auto& first = pack.expert_extents().front();
+    // Slot stride fits the largest expert payload: layers may differ in quant
+    // types/sizes (Gemma-4-26B-A4B last layer), resolved per layer below.
+    std::uint64_t max_payload = first.payload_size;
+    for (const auto& e : pack.expert_extents()) {
+        max_payload = std::max(max_payload, e.payload_size);
+        if (e.gate_offset + e.gate_size > e.payload_size ||
+            e.down_offset + e.down_size > e.payload_size ||
+            (!e.is_fused_gate_up && e.up_offset + e.up_size > e.payload_size)) {
+            throw std::runtime_error(
+                "ExpertStreamedModelPool: expert extent exceeds its payload");
+        }
+        if (e.is_fused_gate_up && (e.gate_size % 2u) != 0) {
+            throw std::runtime_error(
+                "ExpertStreamedModelPool: fused gate_up extent is not evenly splittable");
+        }
+    }
+    const std::uint64_t slot_stride = align_up_u64(max_payload, kSlotAlign);
+    // Per-layer layouts, validated uniform within each layer.
+    std::vector<ExpertLayerLayout> layouts(pack.layer_count());
+    std::vector<char> layout_seen(pack.layer_count(), 0);
+    for (const auto& e : pack.expert_extents()) {
+        if (e.layer >= layouts.size()) {
+            layouts.resize(e.layer + 1);
+            layout_seen.resize(e.layer + 1, 0);
+        }
+        ExpertLayerLayout lay;
+        lay.gate_offset = e.gate_offset;
+        lay.up_offset = e.is_fused_gate_up ? e.gate_offset + e.gate_size / 2u : e.up_offset;
+        lay.down_offset = e.down_offset;
+        lay.gate_type = e.gate_type;
+        lay.up_type = e.up_type;
+        lay.down_type = e.down_type;
+        lay.fused_gate_up = e.is_fused_gate_up;
+        if (!layout_seen[e.layer]) {
+            layouts[e.layer] = lay;
+            layout_seen[e.layer] = 1;
+        } else {
+            const auto& prev = layouts[e.layer];
+            if (prev.gate_offset != lay.gate_offset || prev.up_offset != lay.up_offset ||
+                prev.down_offset != lay.down_offset || prev.gate_type != lay.gate_type ||
+                prev.up_type != lay.up_type || prev.down_type != lay.down_type ||
+                prev.fused_gate_up != lay.fused_gate_up) {
+                throw std::runtime_error(
+                    "ExpertStreamedModelPool: non-uniform expert layout within a layer");
+            }
+        }
+    }
+
+    // Packed dense-pool offsets (32-byte aligned, like the RAM-Resident pool).
+    std::vector<std::uint64_t> offsets;
+    offsets.reserve(pack.dense_tensors().size());
+    std::uint64_t cursor = 0;
+    for (const auto& t : pack.dense_tensors()) {
+        cursor = align_up_u64(cursor, kTensorPoolAlignment);
+        offsets.push_back(cursor);
+        cursor += t.byte_size;
+    }
+
+    const ExpertStreamedBudget budget = compute_expert_streamed_budget(
+        ledger, cursor, slot_stride, pack.expert_count(), opts.scratch_bytes,
+        opts.prefix_state_cap_bytes);
+    const std::uint64_t capacity_bytes =
+        opts.expert_cache_capacity_bytes_override > 0
+            ? opts.expert_cache_capacity_bytes_override
+            : budget.expert_cache_capacity_bytes;
+    std::uint64_t capacity_slots = capacity_bytes / slot_stride;
+    // The pool is a single MTLBuffer: stay under the device buffer-length
+    // limit (8.88 GiB on M1), which is inside the ADR-0006 ~8.3-9.0 GiB
+    // Expert Cache range.
+    const std::uint64_t max_buffer = metal::max_buffer_length(nullptr);
+    if (max_buffer > 0) {
+        capacity_slots = std::min(capacity_slots, max_buffer / slot_stride);
+    }
+    if (capacity_slots == 0) {
+        throw std::bad_alloc();
+    }
+
+    ExpertStreamedModelPool pool;
+    pool.ledger_ = &ledger;
+    pool.budget_ = budget;
+    pool.pack_ = pack;
+    pool.slot_stride_ = slot_stride;
+    pool.gate_offset_ = first.gate_offset;
+    pool.up_offset_ = layouts[first.layer].up_offset;
+    pool.down_offset_ = first.down_offset;
+    pool.layer_layouts_ = layouts;
+
+    bool reserved_weights = false;
+    bool reserved_staging = false;
+    try {
+        if (budget.pinned_bytes > 0) {
+            ledger.reserve(budget.pinned_bytes, LedgerCategory::Weights);
+            reserved_weights = true;
+            pool.pinned_reserved_ = budget.pinned_bytes;
+        }
+        if (budget.staging_ring_bytes > 0) {
+            ledger.reserve(budget.staging_ring_bytes, LedgerCategory::Scratch);
+            reserved_staging = true;
+            pool.staging_reserved_ = budget.staging_ring_bytes;
+        }
+
+        pool.dense_buffer_ = metal::ZeroCopyBuffer(static_cast<std::size_t>(budget.pinned_bytes));
+        // Create the large Expert Cache / staging ring Metal buffers before
+        // touching dense pages with pread(): untouched vm_allocate-backed
+        // buffers create reliably, and their pages become resident only as
+        // experts stream in.
+        pool.cache_buffer_ =
+            metal::ZeroCopyBuffer(static_cast<std::size_t>(capacity_slots * slot_stride));
+        pool.ring_buffer_ =
+            metal::ZeroCopyBuffer(static_cast<std::size_t>(budget.staging_ring_bytes));
+
+        const int raw_fd = ::open(pack.path().c_str(), O_RDONLY);
+        if (raw_fd < 0) {
+            throw std::runtime_error("ExpertStreamedModelPool: failed to open " +
+                                     pack.path().string());
+        }
+        struct ScopedFd {
+            int fd = -1;
+            ~ScopedFd() {
+                if (fd >= 0) {
+                    ::close(fd);
+                }
+            }
+        } scoped{raw_fd};
+        if (::fcntl(scoped.fd, F_NOCACHE, 1) != 0) {
+            throw std::runtime_error("ExpertStreamedModelPool: fcntl(F_NOCACHE) failed");
+        }
+
+        auto* base = static_cast<std::uint8_t*>(pool.dense_buffer_.contents());
+        pool.tensors_.reserve(pack.dense_tensors().size());
+        pool.tensor_index_.reserve(pack.dense_tensors().size());
+        for (std::size_t i = 0; i < pack.dense_tensors().size(); ++i) {
+            const auto& desc = pack.dense_tensors()[i];
+            void* dst = base + offsets[i];
+            if (desc.byte_size > 0) {
+                pread_exact(scoped.fd, dst, desc.byte_size, desc.file_offset);
+            }
+            LoadedDenseTensorView view;
+            view.descriptor = desc;
+            view.buffer_offset = offsets[i];
+            view.data = dst;
+            pool.tensor_index_.emplace(desc.name, pool.tensors_.size());
+            pool.tensors_.push_back(std::move(view));
+        }
+
+        pool.cache_ = std::make_unique<ExpertCache>(capacity_slots * slot_stride, slot_stride);
+        auto hook_state = std::make_shared<LedgerHookState>();
+        hook_state->ledger = &ledger;
+        hook_state->slot_bytes = slot_stride;
+        pool.cache_->set_ledger_hooks(
+            [hook_state]() {
+                if (hook_state->ledger == nullptr) {
+                    return true;
+                }
+                try {
+                    hook_state->ledger->reserve(
+                        static_cast<std::uint64_t>(page_align(hook_state->slot_bytes)),
+                        LedgerCategory::Caches);
+                    return true;
+                } catch (const std::bad_alloc&) {
+                    return false;
+                }
+            },
+            [hook_state]() {
+                if (hook_state->ledger != nullptr) {
+                    hook_state->ledger->release(
+                        static_cast<std::uint64_t>(page_align(hook_state->slot_bytes)),
+                        LedgerCategory::Caches);
+                }
+            });
+        // The hook state must die with the pool's ledger tracking: keep it
+        // reachable through the cache hooks only (they own the shared_ptr).
+
+        pool.streamer_ = std::make_unique<ExpertStreamer>(pack.path(), opts.io_workers);
+        pool.is_loaded_ = true;
+        return pool;
+    } catch (...) {
+        if (pool.cache_) {
+            pool.cache_->clear();
+        }
+        pool.streamer_.reset();
+        pool.cache_buffer_.release();
+        pool.ring_buffer_.release();
+        pool.dense_buffer_.release();
+        if (reserved_staging) {
+            ledger.release(budget.staging_ring_bytes, LedgerCategory::Scratch);
+        }
+        if (reserved_weights) {
+            ledger.release(budget.pinned_bytes, LedgerCategory::Weights);
+        }
+        throw;
+    }
+}
+
+void ExpertStreamedModelPool::unload() noexcept {
+    if (!is_loaded_) {
+        return;
+    }
+    // Stop writers before freeing any buffer they could target.
+    streamer_.reset();
+    if (cache_) {
+        cache_->clear(); // releases per-slot ledger reservations via hooks
+        cache_.reset();
+    }
+    cache_buffer_.release();
+    ring_buffer_.release();
+    dense_buffer_.release();
+    tensors_.clear();
+    tensor_index_.clear();
+    layer_layouts_.clear();
+    if (ledger_ != nullptr) {
+        if (staging_reserved_ > 0) {
+            ledger_->release(staging_reserved_, LedgerCategory::Scratch);
+        }
+        if (pinned_reserved_ > 0) {
+            ledger_->release(pinned_reserved_, LedgerCategory::Weights);
+        }
+    }
+    ledger_ = nullptr;
+    pinned_reserved_ = 0;
+    staging_reserved_ = 0;
+    budget_ = ExpertStreamedBudget{};
+    is_loaded_ = false;
+}
+
+bool ExpertStreamedModelPool::trim_expert_cache(std::size_t bytes) {
+    if (!is_loaded_ || !cache_) {
+        return false;
+    }
+    return cache_->trim_bytes(bytes) > 0;
+}
+
+std::uint64_t ExpertStreamedModelPool::resident_bytes() const {
+    if (!is_loaded_) {
+        return 0;
+    }
+    return pinned_reserved_ + staging_reserved_ +
+           page_align(cache_ ? cache_->resident_bytes() : 0);
+}
+
+ExpertLayerLayout ExpertStreamedModelPool::expert_layout(std::uint32_t layer) const {
+    if (layer >= layer_layouts_.size()) {
+        throw std::out_of_range("ExpertStreamedModelPool: no expert layout for layer " +
+                                std::to_string(layer));
+    }
+    return layer_layouts_[layer];
+}
+
+const LoadedDenseTensorView* ExpertStreamedModelPool::find_tensor(std::string_view name) const {
+    const auto it = tensor_index_.find(std::string(name));
+    return it == tensor_index_.end() ? nullptr : &tensors_[it->second];
+}
+
+} // namespace m1infer::core

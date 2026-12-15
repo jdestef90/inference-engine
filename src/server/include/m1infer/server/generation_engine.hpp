@@ -1,0 +1,202 @@
+#pragma once
+
+#include <m1infer/server/model_registry.hpp>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace m1infer::server {
+
+// Prefix State at or above this many tokens is flushed to the Prefix Store
+// on graceful shutdown (ADR-0007, ARCHITECTURE.md §9).
+inline constexpr std::uint32_t kMinShutdownFlushTokens = 512;
+
+struct GenerationCallbacks {
+    std::function<void()> on_keepalive;          // prefill chunk / swap heartbeat
+    std::function<bool()> should_abort;          // client disconnect / shutdown
+    std::function<void(std::string_view)> on_token; // raw decoded token piece
+};
+
+enum class StopKind { Stop, Length, Aborted };
+
+struct Timings {
+    std::int64_t prompt_n = 0;
+    std::int64_t cache_n = 0;
+    std::int64_t predicted_n = 0;
+    double prompt_ms = 0.0;
+    double predicted_ms = 0.0;
+    double swap_ms = 0.0;
+    double prefix_restore_ms = 0.0;
+};
+
+struct GenerationResult {
+    std::uint32_t prompt_tokens = 0;
+    Timings timings;
+    StopKind stop = StopKind::Stop;
+    bool swapped = false; // this turn loaded/swapped the model weights
+};
+
+struct EngineStatus {
+    bool loaded = false;
+    std::string model_id;
+    std::string residency_mode; // "RAM-Resident" / "Expert-Streamed" / ""
+    std::uint64_t ledger_ceiling_bytes = 0;
+    std::uint64_t ledger_reserved_bytes = 0;
+    std::uint64_t ledger_weights_bytes = 0;
+    std::uint64_t ledger_caches_bytes = 0;
+    std::uint64_t ledger_scratch_bytes = 0;
+    std::uint64_t ledger_prefix_state_bytes = 0;
+    std::uint64_t prefix_store_bytes = 0;
+    std::uint32_t prefix_store_segments = 0;
+    std::uint64_t prefix_store_sync_flushes = 0;
+    std::uint32_t prefill_chunk_tokens = 2048;
+};
+
+// Generation seam between the HTTP layer and a concrete model runner.
+// chat_template() may return "" (HTTP layer falls back to ChatML).
+class GenerationEngine {
+public:
+    virtual ~GenerationEngine() = default;
+
+    virtual std::uint32_t max_context_tokens(const ModelEntry& entry) = 0;
+    virtual std::uint32_t prompt_token_count(const ModelEntry& entry,
+                                             std::string_view rendered_prompt) = 0;
+    virtual std::string chat_template(const ModelEntry& entry) = 0;
+    virtual GenerationResult generate(const ModelEntry& entry,
+                                      std::string_view rendered_prompt,
+                                      const ResolvedSampling& sampling,
+                                      std::uint32_t max_tokens,
+                                      std::uint64_t seed,
+                                      const GenerationCallbacks& callbacks) = 0;
+    virtual EngineStatus status() const = 0;
+    // GGUF architecture of `entry` ("qwen35", "gemma4", ...), used by the
+    // HTTP layer to select the family-native streaming parser. Default ""
+    // keeps the qwen35 parser (test fakes).
+    virtual std::string architecture(const ModelEntry& entry) {
+        (void)entry;
+        return "";
+    }
+    // Flushes eligible >=512-token Prefix State; returns segments flushed.
+    virtual std::size_t flush_prefix_state_on_shutdown() = 0;
+    virtual void unload() = 0;
+
+    // Loads `entry`'s weights/pools (no-op when already resident). Invoked by
+    // the Model Coordinator inside the zero-overlap swap protocol, after the
+    // outgoing model was flushed, released, and verified at 0 resident bytes.
+    virtual void load_model(const ModelEntry& entry,
+                            const std::function<void()>& on_keepalive);
+    // Resident model bytes per the Memory Ledger (0 when unloaded).
+    virtual std::uint64_t resident_model_bytes() const;
+    // Memory-pressure ladder step 1: flush then shed cold in-RAM Prefix State.
+    // Returns segments shed/flushed.
+    virtual std::size_t shed_cold_prefix_state();
+    // Memory-pressure ladder step 2: trim the Expert Cache by up to `bytes`.
+    // Forwards to the pluggable callback when one is registered; dense
+    // RAM-Resident engines have no expert cache and return false.
+    virtual bool trim_expert_cache(std::size_t bytes);
+    virtual void set_expert_cache_trim_callback(std::function<bool(std::size_t)> callback);
+    // Memory-pressure ladder step 3: prefill chunk step-down (2048->1024->512).
+    virtual void set_prefill_chunk_tokens(std::uint32_t tokens);
+    virtual std::uint32_t prefill_chunk_tokens() const;
+    // Tokenizes a rendered prompt for the prefix-affinity queue (token-level
+    // affinity, finding #7). Default {} = tokenization unavailable, in which
+    // case queue selection falls back explicitly to FIFO.
+    virtual std::vector<std::int32_t> tokenize_prompt(const ModelEntry& entry,
+                                                      std::string_view rendered_prompt);
+
+protected:
+    std::function<bool(std::size_t)> expert_cache_trim_callback_;
+};
+
+inline void GenerationEngine::load_model(const ModelEntry&,
+                                         const std::function<void()>& on_keepalive) {
+    if (on_keepalive) on_keepalive();
+}
+
+inline std::uint64_t GenerationEngine::resident_model_bytes() const {
+    const EngineStatus st = status();
+    return st.loaded ? st.ledger_reserved_bytes : 0;
+}
+
+inline std::size_t GenerationEngine::shed_cold_prefix_state() {
+    return 0;
+}
+
+inline bool GenerationEngine::trim_expert_cache(std::size_t bytes) {
+    return expert_cache_trim_callback_ ? expert_cache_trim_callback_(bytes) : false;
+}
+
+inline void GenerationEngine::set_expert_cache_trim_callback(
+    std::function<bool(std::size_t)> callback) {
+    expert_cache_trim_callback_ = std::move(callback);
+}
+
+inline void GenerationEngine::set_prefill_chunk_tokens(std::uint32_t) {}
+
+inline std::uint32_t GenerationEngine::prefill_chunk_tokens() const {
+    return 2048;
+}
+
+inline std::vector<std::int32_t> GenerationEngine::tokenize_prompt(const ModelEntry&,
+                                                                   std::string_view) {
+    return {};
+}
+
+// --- System/tools prefix boundary (finding #4) -----------------------------
+// The serve path renders the full chat template into one string; the
+// system+tools preamble is everything before the first user turn when a
+// system turn precedes it. Tokenizing that preamble separately can diverge
+// at the boundary token (BPE merge across the cut), so the usable boundary
+// is the common token prefix of the preamble tokenization and the full
+// prompt tokenization -- always a true token boundary of the full prompt.
+inline std::size_t system_tools_prefix_end(std::string_view rendered,
+                                           std::string_view system_marker,
+                                           std::string_view user_marker) {
+    const std::size_t sys = rendered.find(system_marker);
+    const std::size_t usr = rendered.find(user_marker);
+    if (sys == std::string_view::npos || usr == std::string_view::npos || usr <= sys) return 0;
+    return usr;
+}
+
+inline std::uint32_t common_token_prefix_len(std::span<const std::int32_t> a,
+                                             std::span<const std::int32_t> b) {
+    const std::size_t n = std::min(a.size(), b.size());
+    std::size_t i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return static_cast<std::uint32_t>(i);
+}
+
+inline std::uint32_t system_prefix_token_len(std::string_view rendered,
+                                             std::string_view system_marker,
+                                             std::string_view user_marker,
+                                             std::span<const std::int32_t> full_ids,
+                                             std::span<const std::int32_t> prefix_ids) {
+    if (system_tools_prefix_end(rendered, system_marker, user_marker) == 0) return 0;
+    return common_token_prefix_len(full_ids, prefix_ids);
+}
+
+struct RealEngineConfig {
+    std::string shader_dir;
+    bool no_shader_cache = false;
+    // Optional gemma4-assistant MTP draft override (serve --draft-model);
+    // per-model models.json `draft_model` takes precedence (ticket #27).
+    std::filesystem::path draft_model_path;
+    double max_memory_gib = 13.5;
+    std::filesystem::path prefix_store_dir; // empty = default
+    double prefix_store_gib = 16.0;
+};
+
+// Real Metal engine dispatching on GGUF architecture: qwen35 and gemma4
+// RAM-Resident runners (throws std::runtime_error for unsupported
+// architectures such as qwen35moe) and on GGUF load failures.
+std::unique_ptr<GenerationEngine> make_unified_engine(RealEngineConfig cfg);
+
+} // namespace m1infer::server

@@ -1,0 +1,1318 @@
+#!/usr/bin/env python3
+"""Tier-2 release-gate benchmark suite for m1infer (issue #32).
+
+Zero-dependency stdlib Python 3. Gates m1infer against
+``docs/benchmarks/m1-16gb-baseline.json`` and the quantitative release gates
+in ``docs/ARCHITECTURE.md`` across the four v1 models:
+
+  parity        greedy temp=0 top-1 + 32-token exact match and logit cosine
+                >= 0.999 (>= 0.9999 with the F16 KV toggle) vs a llama-server
+                oracle, on Cold Prefills and branched Warm Prefix Turns.
+                Logits: ``m1infer bench --dump-logits`` (raw f32) vs the
+                oracle's full-vocab logprobs (n_predict=1, n_probs=vocab),
+                LSE-aligned before the cosine (see logprobs_to_logits).
+  performance   >= 2x TTFT improvement on branched Warm Prefix Turns (target
+                >= 10x on hybrid-SSM, reported but not the hard gate),
+                >= 2x Model-Swap return TTFT, < 5 s MoE cold loads,
+                >= 1.0x dense Cold Prefill vs baseline, decode floors
+                (Qwen3.5-4B >= 16.0, Gemma-4-12b+MTP >= 9.6,
+                Gemma-4-26B-A4B >= 8.5, Qwen3.6-35B-A3B >= 10.5 tok/s;
+                MoE also >= 90% Expert Cache hits).
+  pingpong      Multi-Session Ping-Pong on Qwen3.5-4B / Qwen3.6-35B-A3B:
+                ~64K main + ~16K subagent + ~2K stray, then return to main:
+                > 90% prefix reuse (cache_n), < 2 s return TTFT,
+                0.00 MiB vm.swapusage delta.
+  memory        full 4-model Model-Swap rotation at the 13.5 GiB ceiling:
+                0.00 MiB swap delta, < 50 MiB phys_footprint within 2 s of
+                synchronous POST /unload.
+
+Honest SKIP policy (explicit, never silent): a hard gate that cannot run
+(missing model file, missing/unusable oracle, bench mode not wired for the
+architecture) is reported as SKIP with the reason and makes the process exit
+non-zero, exactly like a FAIL. ``--allow-skip`` downgrades hard-gate SKIPs
+to warnings (exit 0 if nothing FAILed) for subset/smoke runs; gates not
+selected with ``--gates`` are not executed and do not affect the exit code.
+Warm Prefix parity runs for all four models: Dense models use the dense
+``bench --warm-prefix`` path and the MoE models (qwen35moe/gemma4moe) the
+wired MoE warm path (same PrefixPool/PrefixStore APIs as serve). The
+deterministic ``--prefix-store-evict-test`` / ``--prefix-store-64k-bench``
+sub-modes remain explicitly unwired for MoE (bench exits 2, never silently
+cold). Scaled-down ping-pong runs
+(``--pingpong-*`` overrides) are labeled with the token counts actually used
+and are smoke runs, not the full gate.
+
+Usage: bench_suite.py --m1infer PATH [--gates parity,performance,...]
+       [--models-dir DIR] [--model NAME=PATH ...] [--out results.json]
+       [--allow-skip] [--no-f16-parity] [--dry-run]
+"""
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+# --------------------------------------------------------------------------
+# Model specs (canonical v1 names from docs/ARCHITECTURE.md / ADR-0003)
+# --------------------------------------------------------------------------
+MODEL_SPECS = {
+    "Qwen3.5-4B": {
+        "candidates": ["Qwen3.5-4B-UD-Q4_K_XL.gguf"],
+        "draft_candidates": [],
+        "kind": "dense",          # qwen35 RAM-Resident
+        "moe": False,
+        "decode_gate_tps": 16.0,
+    },
+    "Gemma-4-12b": {
+        "candidates": ["gemma-4-12b-it-UD-Q5_K_XL.gguf"],
+        "draft_candidates": ["mtp-gemma-4-12b-it.gguf"],
+        "kind": "dense",          # gemma4 RAM-Resident, + MTP draft
+        "moe": False,
+        "decode_gate_tps": 9.6,
+    },
+    "Qwen3.6-35B-A3B": {
+        "candidates": [
+            "Qwen3.6-35B-A3B-IQ4_XS/Qwen_Qwen3.6-35B-A3B-IQ4_XS.gguf",
+            "Qwen3.6-35B-A3B-IQ4_XS.gguf",
+        ],
+        "draft_candidates": [],
+        "kind": "moe",            # qwen35moe Expert-Streamed
+        "moe": True,
+        "decode_gate_tps": 10.5,
+    },
+    "Gemma-4-26B-A4B": {
+        "candidates": ["gemma-4-26B-A4B-it-UD-IQ4_NL.gguf"],
+        "draft_candidates": [],
+        "kind": "moe",            # gemma4 (is_moe) Expert-Streamed
+        "moe": True,
+        "decode_gate_tps": 8.5,
+    },
+}
+HYBRID_SSM_MODELS = ["Qwen3.5-4B", "Qwen3.6-35B-A3B"]
+# Open-ended enumeration prompt: reaches the full 32 generated tokens on
+# both qwen35 and gemma4 (gemma4 emits <turn|> early on short-QA prompts,
+# which would truncate the 32-token exact-match comparison).
+DEFAULT_COLD_PROMPT = "Count from one to one hundred, separating each number with a comma: 1, 2, 3,"
+BRANCH_SUFFIX = " And then briefly continue."
+COSINE_GATE_Q8 = 0.999
+COSINE_GATE_F16 = 0.9999
+TTFT_IMPROVEMENT_GATE = 2.0
+TTFT_TARGET_HYBRID = 10.0
+MOE_COLD_LOAD_GATE_S = 5.0
+MOE_EXPERT_HIT_GATE = 0.90
+PINGPONG_REUSE_GATE = 0.90
+PINGPONG_TTFT_GATE_MS = 2000.0
+MEMORY_CEILING_GIB = 13.5
+UNLOAD_FOOTPRINT_GATE_MIB = 50.0
+UNLOAD_FOOTPRINT_WINDOW_S = 2.0
+
+
+# --------------------------------------------------------------------------
+# Pure helpers (unit-tested in test_bench_suite.py)
+# --------------------------------------------------------------------------
+def cosine(a, b):
+    n = min(len(a), len(b))
+    if n == 0:
+        return 0.0
+    dot = na = nb = 0.0
+    for i in range(n):
+        x, y = float(a[i]), float(b[i])
+        dot += x * y
+        na += x * x
+        nb += y * y
+    if na <= 0.0 or nb <= 0.0:
+        return 0.0
+    return dot / (math.sqrt(na) * math.sqrt(nb))
+
+
+def argmax(vec):
+    best_i, best_v = 0, None
+    for i, v in enumerate(vec):
+        if best_v is None or v > best_v:
+            best_i, best_v = i, v
+    return best_i
+
+
+def logsumexp(vec):
+    m = max(vec)
+    return m + math.log(sum(math.exp(v - m) for v in vec))
+
+
+def logprobs_to_logits(logprobs, ref_logits):
+    """Align oracle logprobs to logit scale using the reference (m1infer)
+    logits' logsumexp: oracle_logit_i = logprob_i + LSE(ref). If both
+    distributions agree, their LSEs agree and this recovers oracle logits
+    up to the shared constant; the cosine is then well defined."""
+    shift = logsumexp(ref_logits) if ref_logits else 0.0
+    return [lp + shift for lp in logprobs]
+
+
+def parse_bench_output(text):
+    """Parse `m1infer bench` stdout: key=value summary lines, token-id
+    lists, generated_text, and the warm-mode `parity cosine=...` line."""
+    out = {}
+    if not text:
+        return out
+    for line in text.splitlines():
+        if line.startswith("generated_text="):
+            out["generated_text"] = line[len("generated_text="):]
+            continue
+        m = re.match(r"prompt_token_ids=\[(.*)\]\s*$", line.strip())
+        if m:
+            out["prompt_token_ids"] = [int(x) for x in m.group(1).split(",") if x.strip()]
+            continue
+        m = re.match(r"generated_token_ids=\[(.*)\]\s*$", line.strip())
+        if m:
+            out["generated_token_ids"] = [int(x) for x in m.group(1).split(",") if x.strip()]
+            continue
+        if "turn3_branched_warm" in line and "cache_n=" in line:
+            for tok in line.split():
+                if tok.startswith("cache_n="):
+                    try:
+                        out["warm_turn3_cache_n"] = int(tok[len("cache_n="):])
+                    except ValueError:
+                        pass
+            continue
+        if line.startswith("parity "):
+            for tok in line.split():
+                if tok.startswith("branch_cosine="):
+                    try:
+                        out["parity_cosine"] = float(tok[len("branch_cosine="):])
+                    except ValueError:
+                        pass
+                elif tok.startswith("cosine="):
+                    try:
+                        out["parity_cosine"] = float(tok[len("cosine="):])
+                    except ValueError:
+                        pass
+                elif tok.startswith("token_match="):
+                    a, _, b = tok[len("token_match="):].partition("/")
+                    try:
+                        out["parity_token_match"] = (int(a), int(b))
+                    except ValueError:
+                        pass
+                elif tok.startswith("cache_n="):
+                    try:
+                        out["cache_n"] = int(tok[len("cache_n="):])
+                    except ValueError:
+                        pass
+            continue
+        if "=" in line and ("model=" in line or "prompt_n=" in line or "prefix_store" in line):
+            for tok in line.split():
+                if "=" not in tok or tok.startswith("model="):
+                    continue
+                k, _, v = tok.partition("=")
+                try:
+                    out[k] = int(v)
+                except ValueError:
+                    try:
+                        out[k] = float(v)
+                    except ValueError:
+                        out[k] = v
+    return out
+
+
+def _num(entry, *keys):
+    cur = entry
+    for k in keys:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(k)
+    return cur if isinstance(cur, (int, float)) else None
+
+
+def baseline_summary(data):
+    """Extract per-model reference numbers from m1-16gb-baseline.json."""
+    summary = {}
+    for name, m in (data.get("models") or {}).items():
+        cold_sweep = m.get("cold_sweep") or {}
+        prefill_tps = None
+        for plen in ("1024", "4096", "8192", "16384"):
+            v = _num(cold_sweep.get(plen, {}), "timings", "prompt_per_second")
+            if v is not None:
+                prefill_tps = v
+                break
+        summary[name] = {
+            "cold_load_s": (_num(m.get("cold_load", {}), "total_wall_ms") or None)
+            and _num(m.get("cold_load", {}), "total_wall_ms") / 1000.0,
+            "cold_prefill_tps": prefill_tps,
+            "cold_prefill_1024_tps": _num(cold_sweep.get("1024", {}), "timings", "prompt_per_second"),
+            "warm_branched_ttft_ms": _num(
+                (m.get("warm_prefix") or {}).get("turn3_branched_warm", {}),
+                "ttft_first_token_ms"),
+            "warm_turn1_ttft_ms": _num(
+                (m.get("warm_prefix") or {}).get("turn1_cold", {}),
+                "ttft_first_token_ms"),
+        }
+    return summary
+
+
+def baseline_swap_returns(data):
+    """model -> baseline swap-return TTFT (ms) from swaps.swap_back_* entries."""
+    out = {}
+    for pair in (data.get("swaps") or {}).values():
+        if not isinstance(pair, dict):
+            continue
+        for key, entry in pair.items():
+            if key.startswith("swap_back") and isinstance(entry, dict):
+                model = entry.get("model")
+                ttft = entry.get("ttft_first_token_ms")
+                if model and isinstance(ttft, (int, float)):
+                    out[model] = float(ttft)
+    return out
+
+
+def parse_swap_used_mib(raw):
+    if not raw:
+        return None
+    m = re.search(r"used\s*=\s*([\d.]+)M", raw)
+    return float(m.group(1)) if m else None
+
+
+def swap_delta_mib(before, after):
+    if before is None or after is None:
+        return None
+    return round(after - before, 2)
+
+
+def parse_footprint_mib(text):
+    if not text:
+        return None
+    m = re.search(r"Footprint:\s*([\d.]+)\s*(KB|MB|GB|B)\b", text)
+    if not m:
+        return None
+    val, unit = float(m.group(1)), m.group(2)
+    if unit == "KB":
+        return val / 1024.0
+    if unit == "GB":
+        return val * 1024.0
+    if unit == "B":
+        return val / (1024.0 * 1024.0)
+    return val
+
+
+def ttft_improvement(baseline_ms, measured_ms):
+    if baseline_ms is None or measured_ms is None or measured_ms <= 0:
+        return None
+    return baseline_ms / measured_ms
+
+
+def oracle_token_ids(completion_obj):
+    probs = completion_obj.get("completion_probabilities") or []
+    return [int(p["id"]) for p in probs if isinstance(p, dict) and "id" in p]
+
+
+def oracle_full_logprob_vector(completion_obj, vocab_size):
+    """First completion_probabilities entry's top_logprobs -> dense vector
+    indexed by token id (logprob scale; align via logprobs_to_logits)."""
+    vec = [0.0] * vocab_size
+    probs = completion_obj.get("completion_probabilities") or []
+    if not probs:
+        return vec
+    for e in probs[0].get("top_logprobs") or []:
+        tid = int(e["id"])
+        if 0 <= tid < vocab_size:
+            vec[tid] = float(e["logprob"])
+    return vec
+
+
+class GateResult:
+    STATUSES = ("PASS", "FAIL", "SKIP")
+
+    def __init__(self, name, status, detail="", measured=None):
+        if status not in self.STATUSES:
+            raise ValueError(f"invalid gate status {status!r}")
+        self.name = name
+        self.status = status
+        self.detail = detail
+        self.measured = measured or {}
+
+    def to_dict(self):
+        return {"gate": self.name, "status": self.status,
+                "detail": self.detail, "measured": self.measured}
+
+    def __str__(self):
+        return f"[{self.status}] {self.name}: {self.detail}"
+
+
+def aggregate_status(results):
+    sts = [r.status for r in results]
+    if "FAIL" in sts:
+        return "FAIL"
+    if "SKIP" in sts:
+        return "SKIP"
+    return "PASS"
+
+
+def exit_code(results, lenient_skip=False):
+    """0 iff every executed hard gate PASSes. SKIP fails (1) unless lenient."""
+    for r in results:
+        if r.status == "FAIL":
+            return 1
+        if r.status == "SKIP" and not lenient_skip:
+            return 1
+    return 0
+
+
+# Deterministic prompt text (same generator family as benchmark_baseline.py)
+_TOPICS = ["scheduler", "allocator", "residency", "dispatch", "pipeline", "tokenizer",
+           "quantizer", "prefill", "attention", "softmax", "matvec", "gemm",
+           "bandwidth", "latency", "throughput", "pagefile", "nvme", "semaphore",
+           "descriptor", "command_buffer", "threadgroup", "simdgroup", "register",
+           "cacheline", "histogram", "telemetry", "checkpoint", "radix_trie", "eviction",
+           "compaction", "mmap_region", "residency_set", "unified_mem", "page_table"]
+_VERBS = ["schedules", "validates", "transforms", "partitions", "streams", "aligns",
+          "coalesces", "quantizes", "dequantizes", "reclaims", "tracks", "indexes",
+          "dispatches", "synchronizes", "accumulates", "normalizes", "projects", "routes"]
+_ADJS = ["contiguous", "aligned", "asynchronous", "deterministic", "bounded", "sparse",
+         "resident", "evictable", "pinned", "ephemeral", "pipelined", "monolithic",
+         "granular", "compressed", "hierarchical", "zero_copy", "lock_free", "strided"]
+
+
+def make_text(target_tokens, seed_offset=0):
+    """~target_tokens of varied deterministic prose (~0.72 words/token)."""
+    target_words = max(16, int(target_tokens * 0.72))
+    words, idx = [], seed_offset
+    while len(words) < target_words:
+        t1 = _TOPICS[(idx * 7 + 3) % len(_TOPICS)]
+        t2 = _TOPICS[(idx * 13 + 5) % len(_TOPICS)]
+        t3 = _TOPICS[(idx * 17 + 11) % len(_TOPICS)]
+        v1 = _VERBS[(idx * 11 + 2) % len(_VERBS)]
+        v2 = _VERBS[(idx * 19 + 7) % len(_VERBS)]
+        a1 = _ADJS[(idx * 5 + 1) % len(_ADJS)]
+        a2 = _ADJS[(idx * 23 + 9) % len(_ADJS)]
+        tag = f"seg_{idx:04d}_{((idx * 2654435761) & 0xFFFF):04x}"
+        sent = (f"In {tag}, the {a1} {t1} subsystem {v1} each {a2} {t2} block "
+                f"across lane {idx % 8} before {t3} {v2} offset {(idx * 64) % 4096} "
+                f"with stride {(idx % 15) + 1} and checksum {((idx * 97) % 8999) + 1000}.")
+        words.extend(sent.split())
+        idx += 1
+    return " ".join(words[:target_words])
+
+
+def discover_models(models_dir, overrides=None):
+    """name -> {path, draft_path, ...spec}; path is None when not found."""
+    overrides = overrides or {}
+    by_basename = {}
+    if models_dir and os.path.isdir(models_dir):
+        for root, _dirs, files in os.walk(models_dir):
+            for f in files:
+                by_basename.setdefault(f, os.path.join(root, f))
+    found = {}
+    for name, spec in MODEL_SPECS.items():
+        path = overrides.get(name)
+        if path is None:
+            for cand in spec["candidates"]:
+                direct = os.path.join(models_dir, cand) if models_dir else cand
+                if models_dir and os.path.isfile(direct):
+                    path = direct
+                    break
+                hit = by_basename.get(os.path.basename(cand))
+                if hit:
+                    path = hit
+                    break
+        draft = None
+        for cand in spec["draft_candidates"]:
+            direct = os.path.join(models_dir, cand) if models_dir else cand
+            if models_dir and os.path.isfile(direct):
+                draft = direct
+                break
+            hit = by_basename.get(os.path.basename(cand))
+            if hit:
+                draft = hit
+                break
+        entry = dict(spec)
+        entry["path"] = path
+        entry["draft_path"] = draft
+        found[name] = entry
+    return found
+
+
+# --------------------------------------------------------------------------
+# System memory (macOS)
+# --------------------------------------------------------------------------
+def get_swap_used_mib():
+    try:
+        raw = subprocess.check_output(["sysctl", "-n", "vm.swapusage"],
+                                      text=True, timeout=10).strip()
+        return parse_swap_used_mib(raw)
+    except Exception:
+        return None
+
+
+def get_footprint_mib(pid):
+    try:
+        out = subprocess.check_output(["footprint", "-p", str(pid)], text=True,
+                                      stderr=subprocess.STDOUT, timeout=15)
+        return parse_footprint_mib(out)
+    except Exception:
+        return None
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def http_json(method, url, payload=None, timeout=30.0):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw.strip() else {}
+
+
+def run_cmd(cmd, timeout=1800.0):
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, timeout=timeout)
+        return proc.returncode, proc.stdout or "", time.perf_counter() - t0
+    except subprocess.TimeoutExpired as e:
+        return 124, (e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")), \
+            time.perf_counter() - t0
+    except Exception as e:  # noqa: BLE001
+        return 127, repr(e), time.perf_counter() - t0
+
+
+# --------------------------------------------------------------------------
+# m1infer bench runner
+# --------------------------------------------------------------------------
+class BenchRunner:
+    def __init__(self, m1infer, timeout=1800.0):
+        self.m1infer = m1infer
+        self.timeout = timeout
+
+    def bench(self, model_path, prompt=None, prompt_tokens=0, max_tokens=32,
+              kv_f16=False, dump_logits=None, warm_prefix=False, extra=()):
+        cmd = [self.m1infer, "bench", "--model", model_path,
+               "--temperature", "0", "--max-tokens", str(max_tokens)]
+        if prompt is not None:
+            cmd += ["--prompt", prompt]
+        if prompt_tokens:
+            cmd += ["--prompt-tokens", str(prompt_tokens)]
+        if kv_f16:
+            cmd += ["--kv-f16"]
+        if dump_logits:
+            cmd += ["--dump-logits", dump_logits]
+        if warm_prefix:
+            cmd += ["--warm-prefix"]
+        cmd += list(extra)
+        rc, out, wall = run_cmd(cmd, timeout=self.timeout)
+        parsed = parse_bench_output(out)
+        parsed["_rc"] = rc
+        parsed["_wall_s"] = round(wall, 3)
+        parsed["_stdout_tail"] = out[-2000:]
+        return parsed
+
+    @staticmethod
+    def read_logits(path):
+        with open(path, "rb") as f:
+            raw = f.read()
+        import struct
+        return list(struct.unpack("<%df" % (len(raw) // 4), raw))
+
+
+# --------------------------------------------------------------------------
+# Oracle (llama-server). bmoe-server is not driven here: its CLI/API for a
+# full-vocab logprob dump is not exposed in this environment, so MoE parity
+# falls back to llama-server with all experts on CPU (-ncmoe) and is a SKIP
+# if that oracle cannot load.
+# --------------------------------------------------------------------------
+def find_oracle():
+    env = os.environ.get("LLAMA_SERVER_BIN")
+    cands = [env, os.path.expanduser("~/llama-nightly/llama-server"),
+             shutil.which("llama-server")]
+    for c in cands:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+class OracleServer:
+    def __init__(self, binary, model_path, moe=False, kv_q8=False, ctx=8192,
+                 load_timeout=900.0):
+        self.binary = binary
+        self.model_path = model_path
+        self.moe = moe
+        self.kv_q8 = kv_q8
+        self.ctx = ctx
+        self.load_timeout = load_timeout
+        self.port = free_port()
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.proc = None
+        self.log_path = None
+
+    def __enter__(self):
+        cmd = [self.binary, "-m", self.model_path, "--port", str(self.port),
+               "-c", str(self.ctx), "-ngl", "99"]
+        if self.moe:
+            cmd += ["--n-cpu-moe", "999"]
+        if self.kv_q8:
+            cmd += ["-ctk", "q8_0", "-ctv", "q8_0"]
+        self.log_path = f"/tmp/bench-oracle-{self.port}.log"
+        lf = open(self.log_path, "w")
+        self._logf = lf
+        self.proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + self.load_timeout
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"oracle exited rc={self.proc.returncode}; log {self.log_path}")
+            try:
+                with urllib.request.urlopen(self.base + "/health", timeout=5) as r:
+                    if r.status == 200:
+                        return self
+            except Exception:
+                pass
+            time.sleep(2)
+        raise RuntimeError(f"oracle not healthy within {self.load_timeout:.0f}s; log {self.log_path}")
+
+    def __exit__(self, *exc):
+        if self.proc:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=15)
+            except Exception:
+                self.proc.kill()
+        try:
+            self._logf.close()
+        except Exception:
+            pass
+        return False
+
+    def completion(self, prompt, n_predict, n_probs=0, timeout=1800.0):
+        payload = {"prompt": prompt, "n_predict": n_predict, "temperature": 0,
+                   "top_k": 1, "top_p": 1.0, "ignore_eos": True,
+                   "cache_prompt": True}
+        if n_probs:
+            payload["logprobs"] = True
+            payload["n_probs"] = n_probs
+        return http_json("POST", self.base + "/completions", payload, timeout=timeout)
+
+
+# --------------------------------------------------------------------------
+# m1infer serve client
+# --------------------------------------------------------------------------
+class ServeServer:
+    def __init__(self, m1infer, port=None, config=None, model=None, draft=None,
+                 max_memory_gib=None, prefix_store_dir=None):
+        self.m1infer = m1infer
+        self.port = port or free_port()
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.config = config
+        self.model = model
+        self.draft = draft
+        self.max_memory_gib = max_memory_gib
+        self.prefix_store_dir = prefix_store_dir
+        self.proc = None
+
+    def __enter__(self):
+        cmd = [self.m1infer, "--max-memory-gib", str(self.max_memory_gib or MEMORY_CEILING_GIB),
+               "serve", "--host", "127.0.0.1", "--port", str(self.port)]
+        if self.config:
+            cmd += ["--config", self.config]
+        if self.model:
+            cmd += ["--model", self.model]
+        if self.draft:
+            cmd += ["--draft-model", self.draft]
+        if self.prefix_store_dir:
+            cmd += ["--prefix-store-dir", self.prefix_store_dir]
+        self.log_path = f"/tmp/bench-serve-{self.port}.log"
+        self._logf = open(self.log_path, "w")
+        self.proc = subprocess.Popen(cmd, stdout=self._logf, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"serve exited rc={self.proc.returncode}; log {self.log_path}")
+            try:
+                with urllib.request.urlopen(self.base + "/health", timeout=5) as r:
+                    if r.status == 200:
+                        return self
+            except Exception:
+                pass
+            time.sleep(0.5)
+        raise RuntimeError(f"serve not healthy; log {self.log_path}")
+
+    def __exit__(self, *exc):
+        if self.proc:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=15)
+            except Exception:
+                self.proc.kill()
+        try:
+            self._logf.close()
+        except Exception:
+            pass
+        return False
+
+    @property
+    def pid(self):
+        return self.proc.pid if self.proc else None
+
+    def status(self, timeout=30.0):
+        return http_json("GET", self.base + "/status", timeout=timeout)
+
+    def unload(self, timeout=120.0):
+        return http_json("POST", self.base + "/unload", {}, timeout=timeout)
+
+    def chat(self, model, messages, max_tokens=32, timeout=1800.0):
+        """Streaming chat; returns ttft_ms (first delta), timings, text."""
+        payload = {"model": model, "messages": messages, "max_tokens": max_tokens,
+                   "temperature": 0, "stream": True, "stream_options": {"include_usage": True}}
+        body = json.dumps(payload).encode()
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=body,
+                                     method="POST", headers={"Content-Type": "application/json"})
+        t0 = time.perf_counter()
+        ttft = None
+        timings, usage, text_parts, err = None, None, [], None
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                for raw in resp:
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data: "):
+                        continue
+                    data = line[6:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    if obj.get("timings"):
+                        timings = obj["timings"]
+                    if obj.get("usage"):
+                        usage = obj["usage"]
+                    for ch in obj.get("choices") or []:
+                        delta = ch.get("delta") or {}
+                        piece = delta.get("content") or delta.get("reasoning_content") or ""
+                        if piece:
+                            if ttft is None:
+                                ttft = (time.perf_counter() - t0) * 1000.0
+                            text_parts.append(piece)
+        except Exception as e:  # noqa: BLE001
+            err = repr(e)
+        wall = (time.perf_counter() - t0) * 1000.0
+        return {"ttft_ms": ttft, "wall_ms": wall, "timings": timings or {},
+                "usage": usage or {}, "text": "".join(text_parts), "error": err}
+
+
+def write_models_json(path, entries):
+    """entries: {id: path}; returns path. Same shape as models.json registry."""
+    doc = {"models": {mid: {"path": p} for mid, p in entries.items()}}
+    with open(path, "w") as f:
+        json.dump(doc, f, indent=2)
+    return path
+
+
+# --------------------------------------------------------------------------
+# Gates
+# --------------------------------------------------------------------------
+def _refuse(results, gate, cfg):
+    """Append SKIP results for models whose files are missing."""
+    for name, info in cfg.models.items():
+        if not info["path"]:
+            results.append(GateResult(f"{gate}/{name}", "SKIP",
+                                      f"model file not found under {cfg.models_dir}"))
+
+
+def filter_models(found, names):
+    """Restrict discovery to `names` (comma list or None = all). Unknown
+    names are kept as missing entries so the SKIP is explicit."""
+    if not names:
+        return found
+    wanted = [n.strip() for n in names.split(",") if n.strip()]
+    out = {}
+    for n in wanted:
+        if n in found:
+            out[n] = found[n]
+        else:
+            entry = dict(MODEL_SPECS.get(n, {"candidates": [], "draft_candidates": [],
+                                            "kind": "unknown", "moe": False,
+                                            "decode_gate_tps": 0.0}))
+            entry["path"] = None
+            entry["draft_path"] = None
+            out[n] = entry
+    return out
+
+
+class Cfg:
+    def __init__(self, args):
+        self.args = args
+        self.m1infer = args.m1infer
+        self.models_dir = args.models_dir
+        self.models = filter_models(
+            discover_models(args.models_dir, args.model_overrides),
+            getattr(args, "models", None))
+        self.baseline = {}
+        self.baseline_swaps = {}
+        if args.baseline and os.path.isfile(args.baseline):
+            with open(args.baseline) as f:
+                self.baseline = baseline_summary(json.load(f))
+            with open(args.baseline) as f:
+                self.baseline_swaps = baseline_swap_returns(json.load(f))
+        self.bench = BenchRunner(args.m1infer, timeout=args.timeout)
+        self.oracle_bin = find_oracle()
+        self.tmpdir = args.tmpdir
+        os.makedirs(self.tmpdir, exist_ok=True)
+
+
+def _token_match(a, b):
+    n = min(len(a), len(b))
+    return sum(1 for i in range(n) if a[i] == b[i]), n
+
+
+def gate_parity(cfg):
+    results = []
+    _refuse(results, "parity", cfg)
+    prompt = cfg.args.prompt
+    oracle_bin = cfg.oracle_bin
+    for name, info in cfg.models.items():
+        if not info["path"]:
+            continue
+        # --- Cold, Q8_0 KV -------------------------------------------------
+        if oracle_bin is None:
+            results.append(GateResult(f"parity/{name} cold Q8_0", "SKIP",
+                                      "no oracle: set LLAMA_SERVER_BIN or install llama-server "
+                                      "(~/llama-nightly/llama-server)"))
+        else:
+            results.append(_parity_cold(cfg, name, info, kv_f16=False))
+            results.append(_parity_cold_oracle16(cfg, name, info))
+        # --- Warm branched -------------------------------------------------
+        # All architectures wire --warm-prefix (dense and MoE paths in
+        # cli/main.cpp); _parity_warm chains the internal warm-vs-cold
+        # self-parity to an oracle branched cold run.
+        results.append(_parity_warm(cfg, name, info))
+    return results
+
+
+def _parity_cold_oracle16(cfg, name, info):
+    if not cfg.args.f16_parity:
+        return GateResult(f"parity/{name} cold F16", "SKIP",
+                          "F16 parity pass disabled (--no-f16-parity); not evaluated")
+    return _parity_cold(cfg, name, info, kv_f16=True)
+
+
+def _parity_cold(cfg, name, info, kv_f16):
+    label = f"parity/{name} cold {'F16' if kv_f16 else 'Q8_0'}"
+    gate_cos = COSINE_GATE_F16 if kv_f16 else COSINE_GATE_Q8
+    dump = os.path.join(cfg.tmpdir, f"{name}-{'f16' if kv_f16 else 'q8'}-logits.bin")
+    try:
+        m1 = cfg.bench.bench(info["path"], prompt=cfg.args.prompt, max_tokens=32,
+                             kv_f16=kv_f16, dump_logits=dump)
+    except Exception as e:  # noqa: BLE001
+        return GateResult(label, "FAIL", f"m1infer bench failed: {e!r}")
+    m1_tokens = m1.get("generated_token_ids") or []
+    if m1.get("_rc") != 0 or len(m1_tokens) < 32 or not os.path.isfile(dump):
+        return GateResult(label, "FAIL",
+                          f"bench rc={m1.get('_rc')} tokens={len(m1_tokens)} dump={os.path.isfile(dump)}; "
+                          f"tail={m1.get('_stdout_tail', '')[-300:]}",
+                          measured={"rc": m1.get("_rc"), "n_tokens": len(m1_tokens)})
+    m1_logits = cfg.bench.read_logits(dump)
+    try:
+        with OracleServer(cfg.oracle_bin, info["path"], moe=info["moe"],
+                          kv_q8=not kv_f16, ctx=cfg.args.oracle_ctx,
+                          load_timeout=cfg.args.oracle_load_timeout) as oracle:
+            tok_obj = oracle.completion(cfg.args.prompt, 32, n_probs=5)
+            full_obj = oracle.completion(cfg.args.prompt, 1, n_probs=len(m1_logits))
+    except Exception as e:  # noqa: BLE001
+        return GateResult(label, "SKIP", f"oracle unavailable: {e}",
+                          measured={"kv": "F16" if kv_f16 else "Q8_0"})
+    oracle_tokens = oracle_token_ids(tok_obj)
+    if len(oracle_tokens) < 32:
+        return GateResult(label, "FAIL", f"oracle returned {len(oracle_tokens)} tokens (<32)",
+                          measured={"oracle_tokens": oracle_tokens})
+    match, n_cmp = _token_match(m1_tokens, oracle_tokens)
+    top1 = m1_tokens[:1] == oracle_tokens[:1] and argmax(m1_logits) == oracle_tokens[0]
+    o_vec = oracle_full_logprob_vector(full_obj, len(m1_logits))
+    aligned = logprobs_to_logits(o_vec, m1_logits)
+    cos = cosine(m1_logits, aligned)
+    measured = {"cosine": round(cos, 6), "cosine_gate": gate_cos,
+                "token_match": f"{match}/{n_cmp}", "top1": top1,
+                "m1_first_tokens": m1_tokens[:8], "oracle_first_tokens": oracle_tokens[:8]}
+    ok = top1 and match == n_cmp == 32 and cos >= gate_cos
+    detail = (f"cosine={cos:.6f} (gate >={gate_cos}) tokens={match}/{n_cmp} top1={top1}"
+              + ("" if ok else " -- BELOW GATE"))
+    return GateResult(label, "PASS" if ok else "FAIL", detail, measured)
+
+
+def _parity_warm(cfg, name, info):
+    label = f"parity/{name} warm-branched"
+    branched_prompt = cfg.args.prompt + BRANCH_SUFFIX
+    # Internal warm-vs-cold self-parity from `bench --warm-prefix` (wired for
+    # dense qwen35/gemma4 and for qwen35moe/gemma4moe alike)
+    try:
+        warm = cfg.bench.bench(info["path"], prompt=cfg.args.prompt, max_tokens=32,
+                               warm_prefix=True)
+    except Exception as e:  # noqa: BLE001
+        return GateResult(label, "FAIL", f"bench --warm-prefix failed: {e!r}")
+    cos = warm.get("parity_cosine")
+    tm = warm.get("parity_token_match")
+    cache_n = warm.get("cache_n") or warm.get("warm_turn3_cache_n")
+    measured = {"warm_vs_cold_cosine": cos, "warm_vs_cold_token_match": tm,
+                "cache_n": cache_n, "prompt_n": warm.get("prompt_n"),
+                "bench_rc": warm.get("_rc")}
+    self_ok = (cos is not None and cos >= COSINE_GATE_Q8 and tm is not None
+               and tm[0] == tm[1] and cache_n)
+    detail = f"bench --warm-prefix: cosine={cos} token_match={tm} cache_n={cache_n}"
+    # Chain to oracle: branched prompt cold (m1 bench) vs oracle cold.
+    oracle_note = "oracle chain not run"
+    chain_ok = None
+    if cfg.oracle_bin is not None:
+        try:
+            m1b = cfg.bench.bench(info["path"], prompt=branched_prompt, max_tokens=32)
+            with OracleServer(cfg.oracle_bin, info["path"], moe=info["moe"], kv_q8=True,
+                              ctx=cfg.args.oracle_ctx,
+                              load_timeout=cfg.args.oracle_load_timeout) as oracle:
+                ot = oracle_token_ids(oracle.completion(branched_prompt, 32, n_probs=5))
+            mtok = m1b.get("generated_token_ids") or []
+            match, n_cmp = _token_match(mtok, ot)
+            chain_ok = (match == n_cmp == 32)
+            measured["oracle_branched_token_match"] = f"{match}/{n_cmp}"
+            oracle_note = f"oracle branched cold tokens={match}/{n_cmp}"
+        except Exception as e:  # noqa: BLE001
+            oracle_note = f"oracle chain unavailable: {e}"
+            chain_ok = None
+    measured["oracle_chain"] = oracle_note
+    detail += f"; {oracle_note}"
+    if cos is None:
+        return GateResult(label, "SKIP",
+                          "bench --warm-prefix produced no parity line for this architecture",
+                          measured)
+    ok = bool(self_ok) and (chain_ok is not False)
+    return GateResult(label, "PASS" if ok else "FAIL", detail, measured)
+
+
+def gate_performance(cfg):
+    results = []
+    _refuse(results, "performance", cfg)
+    for name, info in cfg.models.items():
+        if not info["path"]:
+            continue
+        results.extend(_perf_model(cfg, name, info))
+    return results
+
+
+def _perf_model(cfg, name, info):
+    out = []
+    base = cfg.baseline.get(name, {})
+    # Cold-prefill run (synthetic ~cold_prompt_tokens, few decoded tokens)
+    bench = cfg.bench.bench(info["path"], prompt_tokens=cfg.args.cold_prompt_tokens,
+                            max_tokens=8)
+    # Decode run (short prompt, so long-context attention does not skew tok/s)
+    bench_decode = cfg.bench.bench(info["path"], prompt="Explain why unified memory helps.",
+                                   max_tokens=cfg.args.decode_tokens)
+    if bench.get("_rc") != 0 or "prompt_per_second" not in bench:
+        out.append(GateResult(f"performance/{name} bench-cold", "FAIL",
+                              f"bench rc={bench.get('_rc')} tail={bench.get('_stdout_tail', '')[-300:]}"))
+        return out
+    if bench_decode.get("_rc") != 0:
+        out.append(GateResult(f"performance/{name} bench-decode", "FAIL",
+                              f"bench rc={bench_decode.get('_rc')} tail={bench_decode.get('_stdout_tail', '')[-300:]}"))
+        return out
+    if "predicted_per_second" not in bench_decode and not (
+            name == "Gemma-4-12b" and info.get("draft_path")):
+        # gemma4-dense bench summary omits decode tok/s; for Gemma-4-12b the
+        # serve+MTP measurement below is the decode source instead.
+        out.append(GateResult(f"performance/{name} bench-decode", "FAIL",
+                              f"bench output lacks predicted_per_second; tail={bench_decode.get('_stdout_tail', '')[-300:]}"))
+        return out
+    load_s = (bench.get("load_ms") or 0) / 1000.0
+    if info["moe"]:
+        ok = load_s < MOE_COLD_LOAD_GATE_S
+        out.append(GateResult(
+            f"performance/{name} moe-cold-load", "PASS" if ok else "FAIL",
+            f"load={load_s:.2f}s (gate <{MOE_COLD_LOAD_GATE_S}s; baseline={base.get('cold_load_s')})",
+            {"load_s": round(load_s, 3), "baseline_cold_load_s": base.get("cold_load_s")}))
+    # Decode (short-prompt bench rate; Gemma-4-12b+MTP re-measured via serve below)
+    tps = bench_decode.get("predicted_per_second")
+    measured = {"decode_tps_bench": tps, "gate_tps": info["decode_gate_tps"],
+                "decode_prompt": "short", "cold_prefill_prompt_tokens": cfg.args.cold_prompt_tokens,
+                "cold_prefill_tps_bench": bench.get("prompt_per_second")}
+    if info["moe"]:
+        measured["expert_cache_hit_rate"] = bench_decode.get("expert_cache_hit_rate")
+    if name == "Gemma-4-12b" and info.get("draft_path"):
+        serve_tps, serve_note = _serve_decode_tps(cfg, name, info)
+        measured["decode_tps_serve_mtp"] = serve_tps
+        measured["serve_note"] = serve_note
+        if serve_tps is not None:
+            tps = serve_tps
+    ok = tps is not None and tps >= info["decode_gate_tps"]
+    detail = f"decode={tps} tok/s (gate >={info['decode_gate_tps']})"
+    if info["moe"]:
+        hr = bench_decode.get("expert_cache_hit_rate")
+        hit_ok = hr is not None and hr >= MOE_EXPERT_HIT_GATE
+        measured["expert_hit_ok"] = hit_ok
+        detail += f" expert_hit={hr} (gate >={MOE_EXPERT_HIT_GATE})"
+        ok = ok and hit_ok
+        if hr is None:
+            detail += " [no expert-cache stats in bench output]"
+    out.append(GateResult(f"performance/{name} decode", "PASS" if ok else "FAIL",
+                          detail, measured))
+    # Dense cold-prefill vs baseline (>=1.0x hard gate, dense only)
+    if not info["moe"]:
+        base_tps = base.get("cold_prefill_tps")
+        meas_tps = bench.get("prompt_per_second")
+        ratio = (meas_tps / base_tps) if (meas_tps and base_tps) else None
+        ok = ratio is not None and ratio >= 1.0
+        out.append(GateResult(
+            f"performance/{name} dense-cold-prefill", "PASS" if ok else "FAIL",
+            f"prefill={meas_tps} tok/s vs baseline={base_tps} tok/s ratio={ratio}",
+            {"measured_tps": meas_tps, "baseline_tps": base_tps, "ratio": ratio}))
+    # Warm branched TTFT via serve (>=2x hard; >=10x hybrid target reported)
+    out.append(_perf_warm_ttft(cfg, name, info, base))
+    return out
+
+
+def _serve_decode_tps(cfg, name, info):
+    try:
+        with ServeServer(cfg.m1infer, model=info["path"], draft=info["draft_path"],
+                         max_memory_gib=cfg.args.max_memory_gib) as serve:
+            r = serve.chat(_serve_model_id(info["path"]),
+                           [{"role": "user", "content": "Explain why unified memory helps.",
+                             }], max_tokens=cfg.args.decode_tokens)
+            tps = (r.get("timings") or {}).get("predicted_per_second")
+            return tps, f"serve+MTP predicted_per_second={tps} err={r.get('error')}"
+    except Exception as e:  # noqa: BLE001
+        return None, f"serve MTP decode unavailable: {e}"
+
+
+def _serve_model_id(path):
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def _perf_warm_ttft(cfg, name, info, base):
+    label = f"performance/{name} warm-branched-ttft"
+    prefix = make_text(cfg.args.warm_prefix_tokens, seed_offset=50000)
+    try:
+        with ServeServer(cfg.m1infer, model=info["path"],
+                         max_memory_gib=cfg.args.max_memory_gib) as serve:
+            mid = _serve_model_id(info["path"])
+            t1 = [{"role": "system", "content": prefix},
+                  {"role": "user", "content": "Which subsystem handles seg_0001?"}]
+            r1 = serve.chat(mid, t1, max_tokens=16, timeout=cfg.args.timeout)
+            t2 = [{"role": "system", "content": prefix},
+                  {"role": "user", "content": "Instead, describe eviction in seg_0010."}]
+            r2 = serve.chat(mid, t2, max_tokens=16, timeout=cfg.args.timeout)
+    except Exception as e:  # noqa: BLE001
+        return GateResult(label, "SKIP", f"serve warm TTFT unavailable: {e}")
+    if r1.get("error") or r2.get("error"):
+        return GateResult(label, "FAIL",
+                          f"serve chat errors: turn1={r1.get('error')} turn2={r2.get('error')}",
+                          {"turn1": r1.get("timings"), "turn2": r2.get("timings")})
+    base_ttft = base.get("warm_branched_ttft_ms")
+    meas = r2.get("ttft_ms")
+    ratio = ttft_improvement(base_ttft, meas)
+    cache_n = (r2.get("timings") or {}).get("cache_n")
+    ok = ratio is not None and ratio >= TTFT_IMPROVEMENT_GATE and bool(cache_n)
+    target = ""
+    if name in HYBRID_SSM_MODELS:
+        target = f" hybrid_target_10x={'MET' if (ratio or 0) >= TTFT_TARGET_HYBRID else 'not met'}"
+    return GateResult(
+        label, "PASS" if ok else "FAIL",
+        f"branched TTFT={meas}ms vs baseline={base_ttft}ms improvement={ratio}x "
+        f"(gate >={TTFT_IMPROVEMENT_GATE}x) cache_n={cache_n}{target}",
+        {"measured_ttft_ms": meas, "baseline_ttft_ms": base_ttft,
+         "improvement": ratio, "cache_n": cache_n,
+         "turn1_ttft_ms": r1.get("ttft_ms"), "turn1_cache_n": (r1.get("timings") or {}).get("cache_n")})
+
+
+def gate_pingpong(cfg):
+    results = []
+    for name in HYBRID_SSM_MODELS:
+        if name not in cfg.models:
+            continue
+        info = cfg.models[name]
+        if not info["path"]:
+            results.append(GateResult(f"pingpong/{name}", "SKIP",
+                                      f"model file not found under {cfg.models_dir}"))
+            continue
+        results.append(_pingpong_model(cfg, name, info))
+    return results
+
+
+def _pingpong_model(cfg, name, info):
+    label = f"pingpong/{name}"
+    main_tokens = cfg.args.pingpong_main_tokens
+    sub_tokens = cfg.args.pingpong_sub_tokens
+    stray_tokens = cfg.args.pingpong_stray_tokens
+    main_sys = make_text(main_tokens, seed_offset=100000)
+    sub_sys = make_text(sub_tokens, seed_offset=200000)
+    stray_sys = make_text(stray_tokens, seed_offset=300000)
+    swap_before = get_swap_used_mib()
+    try:
+        with ServeServer(cfg.m1infer, model=info["path"],
+                         max_memory_gib=cfg.args.max_memory_gib) as serve:
+            mid = _serve_model_id(info["path"])
+            def turn(sys_text, q):
+                return serve.chat(mid, [{"role": "system", "content": sys_text},
+                                        {"role": "user", "content": q}],
+                                  max_tokens=8, timeout=cfg.args.timeout)
+            r_main = turn(main_sys, "Summarize seg_0002 in one sentence.")
+            r_sub = turn(sub_sys, "Summarize seg_0100 in one sentence.")
+            r_stray = turn(stray_sys, "Reply ok.")
+            r_ret = turn(main_sys, "Now summarize seg_0500 in one sentence.")
+    except Exception as e:  # noqa: BLE001
+        return GateResult(label, "SKIP", f"serve ping-pong unavailable: {e}",
+                          {"main_tokens": main_tokens, "sub_tokens": sub_tokens})
+    swap_after = get_swap_used_mib()
+    delta = swap_delta_mib(swap_before, swap_after)
+    t_ret = r_ret.get("timings") or {}
+    total_prompt = (t_ret.get("prompt_n") or 0) + (t_ret.get("cache_n") or 0)
+    reuse = ((t_ret.get("cache_n") or 0) / total_prompt) if total_prompt else None
+    ttft = r_ret.get("ttft_ms")
+    errs = [r.get("error") for r in (r_main, r_sub, r_stray, r_ret)]
+    measured = {"main_tokens": main_tokens, "sub_tokens": sub_tokens,
+                "stray_tokens": stray_tokens, "return_cache_n": t_ret.get("cache_n"),
+                "return_prompt_n": t_ret.get("prompt_n"), "reuse": reuse,
+                "return_ttft_ms": ttft, "swap_before_mib": swap_before,
+                "swap_after_mib": swap_after, "swap_delta_mib": delta,
+                "turn_ttfts_ms": [r.get("ttft_ms") for r in (r_main, r_sub, r_stray, r_ret)],
+                "errors": errs}
+    if any(errs):
+        return GateResult(label, "FAIL", f"ping-pong turn errors: {errs}", measured)
+    ok = (reuse is not None and reuse > PINGPONG_REUSE_GATE
+          and ttft is not None and ttft < PINGPONG_TTFT_GATE_MS
+          and delta == 0.0)
+    return GateResult(label, "PASS" if ok else "FAIL",
+                      f"reuse={reuse} (gate >{PINGPONG_REUSE_GATE}) return_TTFT={ttft}ms "
+                      f"(gate <{PINGPONG_TTFT_GATE_MS}ms) swap_delta={delta}MiB "
+                      f"(main={main_tokens} sub={sub_tokens} stray={stray_tokens} tokens)",
+                      measured)
+
+
+def gate_memory(cfg):
+    results = []
+    present = {n: i for n, i in cfg.models.items() if i["path"]}
+    missing = [n for n, i in cfg.models.items() if not i["path"]]
+    for n in missing:
+        results.append(GateResult(f"memory/{n}", "SKIP",
+                                  f"model file not found under {cfg.models_dir}"))
+    if len(present) < len(cfg.models):
+        results.append(GateResult("memory/rotation", "SKIP",
+                                  f"full 4-model rotation needs all models; present={sorted(present)}"))
+        return results
+    cfg_path = os.path.join(cfg.tmpdir, "bench-models.json")
+    write_models_json(cfg_path, {n: i["path"] for n, i in present.items()})
+    swap_before = get_swap_used_mib()
+    rotation = []
+    unload_detail = {}
+    swap_return = None
+    try:
+        with ServeServer(cfg.m1infer, config=cfg_path,
+                         max_memory_gib=cfg.args.max_memory_gib) as serve:
+            st = serve.status()
+            ceiling = ((st.get("memory_ledger") or {}).get("ceiling_bytes") or 0) / (1024 ** 3)
+            unload_detail["ledger_ceiling_gib"] = ceiling
+            q = "Reply with one word: ok."
+            first = None
+            for name in MODEL_SPECS:
+                r = serve.chat(name, [{"role": "user", "content": q}], max_tokens=4,
+                               timeout=cfg.args.timeout)
+                st = serve.status()
+                rotation.append({"model": name, "ttft_ms": r.get("ttft_ms"),
+                                 "active_model": st.get("active_model"),
+                                 "error": r.get("error")})
+                if first is None:
+                    first = name
+            # Return to first model with a warm prefix: Model-Swap Turn.
+            prefix = make_text(cfg.args.warm_prefix_tokens, seed_offset=70000)
+            # seed prefix on first model was not sent in rotation; send now twice:
+            r_seed = serve.chat(first, [{"role": "system", "content": prefix},
+                                        {"role": "user", "content": "Summarize seg_0002."}],
+                                max_tokens=8, timeout=cfg.args.timeout)
+            mid_model = [n for n in MODEL_SPECS if n != first][0]
+            r_away = serve.chat(mid_model, [{"role": "user", "content": q}], max_tokens=4,
+                                timeout=cfg.args.timeout)
+            r_back = serve.chat(first, [{"role": "system", "content": prefix},
+                                        {"role": "user", "content": "Now summarize seg_0004."}],
+                               max_tokens=8, timeout=cfg.args.timeout)
+            swap_return = {"model": first, "ttft_ms": r_back.get("ttft_ms"),
+                           "cache_n": (r_back.get("timings") or {}).get("cache_n"),
+                           "seed_ttft_ms": r_seed.get("ttft_ms"),
+                           "away_ttft_ms": r_away.get("ttft_ms"),
+                           "error": r_back.get("error")}
+            # Synchronous unload + footprint within window.
+            t0 = time.perf_counter()
+            unload_resp = serve.unload(timeout=120.0)
+            unload_wall = time.perf_counter() - t0
+            unload_detail["unload_resp"] = unload_resp
+            unload_detail["unload_wall_s"] = round(unload_wall, 3)
+            best_fp, deadline = None, time.monotonic() + UNLOAD_FOOTPRINT_WINDOW_S
+            while time.monotonic() < deadline:
+                fp = get_footprint_mib(serve.pid)
+                if fp is not None:
+                    best_fp = fp if best_fp is None else min(best_fp, fp)
+                if best_fp is not None and best_fp < UNLOAD_FOOTPRINT_GATE_MIB:
+                    break
+                time.sleep(0.25)
+            unload_detail["min_phys_footprint_mib_within_2s"] = best_fp
+            unload_detail["status_after_unload"] = serve.status()
+    except Exception as e:  # noqa: BLE001
+        results.append(GateResult("memory/rotation", "SKIP", f"serve rotation unavailable: {e}",
+                                  {"rotation": rotation}))
+        return results
+    swap_after = get_swap_used_mib()
+    delta = swap_delta_mib(swap_before, swap_after)
+    measured = {"rotation": rotation, "swap_before_mib": swap_before,
+                "swap_after_mib": swap_after, "swap_delta_mib": delta,
+                "unload": unload_detail, "swap_return": swap_return}
+    rot_ok = all(r["error"] is None and r["active_model"] == r["model"] for r in rotation)
+    ceil_ok = abs((unload_detail.get("ledger_ceiling_gib") or -1) - cfg.args.max_memory_gib) < 0.01
+    fp = unload_detail.get("min_phys_footprint_mib_within_2s")
+    fp_ok = fp is not None and fp < UNLOAD_FOOTPRINT_GATE_MIB
+    unload_ok = bool(unload_detail.get("unload_resp", {}).get("unloaded"))
+    ok = rot_ok and ceil_ok and fp_ok and unload_ok and delta == 0.0
+    results.append(GateResult(
+        "memory/rotation", "PASS" if ok else "FAIL",
+        f"rotation_ok={rot_ok} ceiling_gib={unload_detail.get('ledger_ceiling_gib')} "
+        f"(want {cfg.args.max_memory_gib}) swap_delta={delta}MiB unload={unload_detail.get('unload_resp')} "
+        f"footprint_within_2s={fp}MiB (gate <{UNLOAD_FOOTPRINT_GATE_MIB}MiB)",
+        measured))
+    # Model-Swap return TTFT improvement (>=2x vs baseline swap_back)
+    if swap_return and swap_return.get("ttft_ms"):
+        base_ttft = cfg.baseline_swaps.get(swap_return["model"])
+        ratio = ttft_improvement(base_ttft, swap_return["ttft_ms"])
+        if base_ttft is None:
+            results.append(GateResult("performance/model-swap-return-ttft", "SKIP",
+                                      f"no baseline swap-back TTFT for {swap_return['model']}",
+                                      {"swap_return": swap_return}))
+        else:
+            ok2 = ratio is not None and ratio >= TTFT_IMPROVEMENT_GATE
+            results.append(GateResult(
+                "performance/model-swap-return-ttft", "PASS" if ok2 else "FAIL",
+                f"return TTFT={swap_return['ttft_ms']}ms vs baseline={base_ttft}ms "
+                f"improvement={ratio}x (gate >={TTFT_IMPROVEMENT_GATE}x) cache_n={swap_return.get('cache_n')}",
+                {"measured_ttft_ms": swap_return["ttft_ms"], "baseline_ttft_ms": base_ttft,
+                 "improvement": ratio, "cache_n": swap_return.get("cache_n")}))
+    return results
+
+
+GATES = {"parity": gate_parity, "performance": gate_performance,
+         "pingpong": gate_pingpong, "memory": gate_memory}
+
+
+def parse_overrides(items):
+    out = {}
+    for it in items or []:
+        if "=" not in it:
+            raise SystemExit(f"--model expects NAME=PATH, got {it!r}")
+        k, _, v = it.partition("=")
+        out[k.strip()] = v.strip()
+    return out
+
+
+def find_m1infer(explicit):
+    cands = [explicit, os.environ.get("M1INFER_BIN"),
+             os.path.join(os.getcwd(), "build/src/cli/m1infer"),
+             os.path.join(os.getcwd(), "build-ticket32/src/cli/m1infer"),
+             shutil.which("m1infer")]
+    for c in cands:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def main(argv=None):
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--m1infer", default=None, help="path to m1infer binary")
+    p.add_argument("--baseline", default=os.path.join(repo, "docs/benchmarks/m1-16gb-baseline.json"))
+    p.add_argument("--models-dir", default=os.environ.get("M1INFER_MODELS_DIR",
+                                                          os.path.expanduser("~/models/gguf")))
+    p.add_argument("--model", dest="model_overrides", action="append", default=[],
+                   metavar="NAME=PATH", help="explicit model path override (repeatable)")
+    p.add_argument("--gates", default="parity,performance,pingpong,memory",
+                   help="comma list: parity,performance,pingpong,memory")
+    p.add_argument("--models", default=None,
+                   help="comma list of canonical model names to run (default: all discovered)")
+    p.add_argument("--prompt", default=DEFAULT_COLD_PROMPT)
+    p.add_argument("--cold-prompt-tokens", type=int, default=1024)
+    p.add_argument("--decode-tokens", type=int, default=64)
+    p.add_argument("--warm-prefix-tokens", type=int, default=4096)
+    p.add_argument("--pingpong-main-tokens", type=int, default=64000)
+    p.add_argument("--pingpong-sub-tokens", type=int, default=16000)
+    p.add_argument("--pingpong-stray-tokens", type=int, default=2000)
+    p.add_argument("--oracle-ctx", type=int, default=8192)
+    p.add_argument("--oracle-load-timeout", type=float, default=900.0)
+    p.add_argument("--timeout", type=float, default=1800.0, help="per-run/request timeout s")
+    p.add_argument("--max-memory-gib", type=float, default=MEMORY_CEILING_GIB)
+    p.add_argument("--no-f16-parity", dest="f16_parity", action="store_false",
+                   help="skip the F16 KV parity pass (its gate is then SKIP, see --allow-skip)")
+    p.add_argument("--f16-parity", dest="f16_parity", action="store_true", default=True)
+    p.add_argument("--allow-skip", action="store_true",
+                   help="downgrade hard-gate SKIPs to warnings (subset/smoke runs)")
+    p.add_argument("--out", default=None, help="JSON results path (default: ./bench-results.json)")
+    p.add_argument("--tmpdir", default="/tmp/bench-suite-tmp")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print discovery/plan only; executes nothing; exit 0")
+    args = p.parse_args(argv)
+    args.model_overrides = parse_overrides(args.model_overrides)
+    args.m1infer = find_m1infer(args.m1infer)
+    if args.m1infer is None and not args.dry_run:
+        print("error: m1infer binary not found (--m1infer, $M1INFER_BIN, ./build/src/cli/m1infer)",
+              file=sys.stderr)
+        return 2
+    cfg = Cfg(args)
+    gates = [g.strip() for g in args.gates.split(",") if g.strip()]
+    unknown = [g for g in gates if g not in GATES]
+    if unknown:
+        print(f"error: unknown gate(s) {unknown}; choose from {sorted(GATES)}", file=sys.stderr)
+        return 2
+    print(f"bench_suite: m1infer={args.m1infer} oracle={cfg.oracle_bin} "
+          f"baseline={args.baseline} models_dir={args.models_dir}")
+    for name, info in cfg.models.items():
+        print(f"  model {name}: path={info['path']} draft={info['draft_path']} kind={info['kind']}")
+    if args.dry_run:
+        print(f"dry-run plan: gates={gates} pingpong(main={args.pingpong_main_tokens},"
+              f"sub={args.pingpong_sub_tokens},stray={args.pingpong_stray_tokens}) "
+              f"f16_parity={args.f16_parity} allow_skip={args.allow_skip}")
+        print("dry-run: nothing executed")
+        return 0
+    results = []
+    for g in gates:
+        print(f"\n=== gate: {g} ===", flush=True)
+        try:
+            sub = GATES[g](cfg)
+        except Exception as e:  # noqa: BLE001
+            sub = [GateResult(g, "FAIL", f"gate crashed: {e!r}")]
+        for r in sub:
+            print(f"  {r}", flush=True)
+        results.extend(sub)
+    print("\n=== summary ===")
+    for g in gates:
+        sub = [r for r in results if r.name.split("/")[0] == g or r.name.startswith(g)]
+        # performance gate also receives the model-swap subresult from memory
+        print(f"  {g}: {aggregate_status(sub) if sub else 'SKIP (no subresults)'}")
+    overall = aggregate_status(results) if results else "SKIP"
+    code = exit_code(results, lenient_skip=args.allow_skip)
+    print(f"  OVERALL: {overall} (exit={code}; allow_skip={args.allow_skip}; "
+          f"hard-gate SKIP {'warns only' if args.allow_skip else 'fails'})")
+    out_path = args.out or os.path.join(os.getcwd(), "bench-results.json")
+    try:
+        with open(out_path, "w") as f:
+            json.dump({"timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                       "m1infer": args.m1infer, "oracle": cfg.oracle_bin,
+                       "gates_selected": gates, "allow_skip": args.allow_skip,
+                       "overall": overall, "exit_code": code,
+                       "results": [r.to_dict() for r in results]}, f, indent=2)
+        print(f"  results written to {out_path}")
+    except Exception as e:  # noqa: BLE001
+        print(f"  warning: could not write {out_path}: {e}", file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,281 @@
+#pragma once
+
+#include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/weights/weight_pack.hpp>
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <list>
+#include <mutex>
+#include <optional>
+#include <queue>
+#include <span>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace m1infer::core {
+
+// ---------------------------------------------------------------------------
+// Expert-Streamed Memory Ledger partition (ADR-0006)
+// ---------------------------------------------------------------------------
+
+inline constexpr std::uint64_t kExpertStreamedScratchBytes = (35ULL << 30) / 100ULL; // ~0.35 GiB
+inline constexpr std::uint64_t kExpertStreamedPrefixCapBytes = (175ULL << 30) / 100ULL; // 1.75 GiB
+inline constexpr std::uint64_t kExpertStreamedMaxStagingBytes = 832ULL * 1024 * 1024;
+inline constexpr std::uint64_t kExpertCacheTrimStepBytes = 256ULL * 1024 * 1024;
+// Small-turn / decode threshold for cached-first wave splitting (ADR-0004).
+inline constexpr std::uint32_t kModeBMaxTokens = 256;
+
+struct ExpertStreamedBudget {
+    std::uint64_t ceiling_bytes = 0;
+    std::uint64_t pinned_bytes = 0;              // page-aligned non-expert weights
+    std::uint64_t staging_ring_bytes = 0;         // double-buffered Prefill Staging Ring
+    std::uint32_t staging_slots_per_side = 0;
+    std::uint64_t scratch_bytes = 0;              // page-aligned activation scratch allowance
+    std::uint64_t prefix_state_cap_bytes = 0;     // fixed lazy Prefix State cap
+    std::uint64_t expert_cache_capacity_bytes = 0; // remaining budget for the Expert Cache
+    std::uint64_t slot_bytes = 0;                  // per-expert slot stride
+};
+
+// Computes the fixed Expert-Streamed load-time partition (ADR-0006): pinned
+// non-experts + permanently reserved double-buffered Prefill Staging Ring +
+// ~0.35 GiB scratch + fixed 1.75 GiB lazy Prefix State cap + Expert Cache
+// from the remaining budget. Throws std::bad_alloc when it cannot fit.
+ExpertStreamedBudget compute_expert_streamed_budget(
+    const MemoryLedger& ledger, std::uint64_t pinned_bytes, std::uint64_t slot_bytes,
+    std::uint32_t expert_count, std::uint64_t scratch_bytes = kExpertStreamedScratchBytes,
+    std::uint64_t prefix_state_cap_bytes = kExpertStreamedPrefixCapBytes);
+
+// ---------------------------------------------------------------------------
+// Expert keys and the SLRU/TinyLFU Expert Cache (ADR-0003/0006)
+// ---------------------------------------------------------------------------
+
+inline std::uint64_t expert_key(std::uint32_t layer, std::uint32_t expert_id) {
+    return (static_cast<std::uint64_t>(layer) << 32) | expert_id;
+}
+
+// Scan-resistant bounded cache of individual MoE experts across layers.
+// Segmented LRU: one-hit wonders live in a small probation segment and are
+// evicted first; repeated hits (TinyLFU sketch frequency >= threshold)
+// promote entries to the protected segment. Memory-ledger reserve/release
+// hooks fire per slot gained/lost so the ledger can track resident cache
+// bytes lazily while the underlying pool buffer is sized at load time.
+class ExpertCache {
+public:
+    struct Stats {
+        std::uint64_t hits = 0;
+        std::uint64_t misses = 0;
+        std::uint64_t inserts = 0;
+        std::uint64_t evictions = 0;
+        std::uint64_t trims = 0;
+        double hit_rate() const {
+            const std::uint64_t total = hits + misses;
+            return total > 0 ? static_cast<double>(hits) / static_cast<double>(total) : 0.0;
+        }
+    };
+
+    ExpertCache(std::uint64_t capacity_bytes, std::uint64_t slot_bytes);
+    ~ExpertCache() = default;
+    ExpertCache(const ExpertCache&) = delete;
+    ExpertCache& operator=(const ExpertCache&) = delete;
+
+    // Returns the slot index for `key`, recording a hit (and promoting on
+    // repeated hits), or nullopt while counting a miss.
+    std::optional<std::uint32_t> lookup(std::uint64_t key);
+    bool contains(std::uint64_t key) const;
+
+    // Admits `key` into a (possibly evicted) slot. Returns nullopt when the
+    // ledger hook refuses a new reservation under pressure.
+    std::optional<std::uint32_t> insert(std::uint64_t key);
+
+    // Evicts coldest-first (probation LRU, then protected LRU) until at
+    // least `bytes` were evicted or the cache is empty. Returns evicted bytes.
+    std::uint64_t trim_bytes(std::uint64_t bytes);
+    void clear();
+
+    void set_ledger_hooks(std::function<bool()> on_acquire_slot,
+                          std::function<void()> on_release_slot) {
+        acquire_hook_ = std::move(on_acquire_slot);
+        release_hook_ = std::move(on_release_slot);
+    }
+
+    std::uint64_t capacity_bytes() const { return capacity_slots_ * slot_bytes_; }
+    std::uint32_t capacity_slots() const { return capacity_slots_; }
+    std::uint64_t slot_bytes() const { return slot_bytes_; }
+    std::uint32_t resident_count() const { return static_cast<std::uint32_t>(index_.size()); }
+    std::uint64_t resident_bytes() const { return resident_count() * slot_bytes_; }
+    const Stats& stats() const { return stats_; }
+
+private:
+    struct Entry {
+        std::uint64_t key = 0;
+        std::uint32_t freq = 0;
+        int segment = 0; // 0 probation, 1 protected
+        std::list<std::uint32_t>::iterator lru_it;
+    };
+
+    void touch_freq(std::uint64_t key);
+    void record_hit(std::uint32_t slot);
+    void rebalance();
+    void evict_slot(std::uint32_t slot);
+    void remove_from_lru(Entry& e);
+    void push_mru(int segment, std::uint32_t slot);
+
+    std::uint64_t slot_bytes_ = 0;
+    std::uint32_t capacity_slots_ = 0;
+    std::uint32_t probation_cap_slots_ = 0;
+    std::uint32_t protected_cap_slots_ = 0;
+    std::vector<Entry> entries_;
+    std::vector<std::uint32_t> free_slots_;
+    std::unordered_map<std::uint64_t, std::uint32_t> index_;
+    std::unordered_map<std::uint64_t, std::uint32_t> freq_sketch_;
+    std::list<std::uint32_t> probation_lru_; // front = coldest
+    std::list<std::uint32_t> protected_lru_; // front = coldest
+    std::uint64_t sketch_accesses_ = 0;
+    Stats stats_{};
+    std::function<bool()> acquire_hook_;
+    std::function<void()> release_hook_;
+};
+
+// ---------------------------------------------------------------------------
+// MoE router (CPU final stage of the split GPU top-k pipeline, ADR-0004)
+// ---------------------------------------------------------------------------
+
+struct RouterTopK {
+    std::vector<std::uint32_t> ids;
+    std::vector<float> weights; // softmax probabilities renormalized over top-k
+};
+
+// Softmax over `logits` (one token's router row), top-k selection by
+// probability (ties broken by smaller expert id). Weights are the raw
+// softmax probabilities (qwen35moe norm_topk_prob=false semantics, verified
+// against llama.cpp greedy parity); pass renormalize=true for models that
+// renormalize the top-k mass to sum to 1.
+RouterTopK compute_router_topk(std::span<const float> logits, std::uint32_t top_k,
+                               bool renormalize = false);
+
+// ---------------------------------------------------------------------------
+// Two-mode streaming plans (ADR-0004)
+// ---------------------------------------------------------------------------
+
+struct ExpertPlacement {
+    std::uint32_t expert_id = 0;
+    std::uint32_t pool_id = 0; // 0 = Expert Cache, 1 = Prefill Staging Ring
+    std::uint32_t slot_index = 0;
+};
+
+struct LayerPlan {
+    std::vector<ExpertPlacement> placements;     // one per needed expert, in needed order
+    std::vector<std::uint32_t> experts_to_stream; // ring misses, in load order
+    std::vector<std::uint32_t> ring_slots;        // parallel to experts_to_stream
+};
+
+// Mode A (chunks >= 256 tokens): cache hits stay in the Expert Cache, every
+// other needed expert streams into the Prefill Staging Ring. Nothing is
+// inserted into the Expert Cache, so a large prefill sweep cannot evict hot
+// decode experts. Throws std::invalid_argument when the misses exceed the
+// staging slots available for this wave.
+LayerPlan plan_mode_a(ExpertCache& cache, std::uint32_t layer,
+                      std::span<const std::uint32_t> needed_experts, std::uint32_t ring_slots);
+
+struct DecodePartition {
+    std::vector<ExpertPlacement> cached; // pool_id 0 placements (deduped)
+    std::vector<std::uint32_t> misses;   // deduped miss expert ids, route order
+};
+
+// Mode B (decode / <256 tokens): partition one token's routed experts into
+// Expert Cache hits (dispatched immediately) and misses (streamed in
+// parallel while the shared expert and cached wave run).
+DecodePartition partition_decode_token(ExpertCache& cache, std::uint32_t layer,
+                                       std::span<const std::uint32_t> routed_experts);
+
+// ---------------------------------------------------------------------------
+// Async NVMe expert streamer: 4 F_NOCACHE pread workers (ADR-0004)
+// ---------------------------------------------------------------------------
+
+class ExpertStreamer {
+public:
+    struct Job {
+        std::uint64_t file_offset = 0;
+        void* dst = nullptr;
+        std::size_t bytes = 0;
+    };
+
+    struct Stats {
+        std::uint64_t jobs_completed = 0;
+        std::uint64_t bytes_completed = 0;
+    };
+
+    struct BatchState {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::uint64_t remaining = 0;
+        bool finished = false;
+        bool complete_notified = false;
+        std::exception_ptr error;
+        std::function<void()> on_complete;
+    };
+
+    class Batch {
+    public:
+        Batch() = default;
+        explicit Batch(std::shared_ptr<BatchState> state) : state_(std::move(state)) {}
+        // Registers a callback invoked exactly once by the worker that
+        // finishes the last job (or immediately, on the calling thread, when
+        // the batch already finished). This is the shared-event seam: GPU
+        // waits are encoded while I/O is in flight and signalled from here,
+        // so the CPU never has to batch.wait() before encoding. wait()
+        // remains the proper CPU sync point and still surfaces I/O errors.
+        void set_on_complete(std::function<void()> callback);
+        void wait();
+        bool valid() const { return state_ != nullptr; }
+
+    private:
+        std::shared_ptr<BatchState> state_;
+    };
+
+    explicit ExpertStreamer(const std::filesystem::path& path, std::uint32_t workers = 4);
+    ~ExpertStreamer();
+    ExpertStreamer(const ExpertStreamer&) = delete;
+    ExpertStreamer& operator=(const ExpertStreamer&) = delete;
+
+    Batch submit(std::vector<Job> jobs);
+    bool busy() const { return pending_jobs_.load(std::memory_order_acquire) > 0; }
+    Stats stats() const {
+        return {jobs_completed_.load(std::memory_order_relaxed),
+                bytes_completed_.load(std::memory_order_relaxed)};
+    }
+    const std::filesystem::path& path() const { return path_; }
+
+private:
+    struct WorkItem {
+        Job job;
+        std::shared_ptr<BatchState> batch;
+    };
+    void worker_loop(int fd);
+    void enqueue(Job job, std::shared_ptr<BatchState> batch);
+
+    std::filesystem::path path_;
+    std::vector<std::thread> workers_;
+    std::vector<int> worker_fds_;
+    std::mutex queue_mutex_;
+    std::condition_variable queue_cv_;
+    std::queue<WorkItem> queue_;
+    bool shutdown_ = false;
+    std::atomic<std::uint64_t> pending_jobs_{0};
+    std::atomic<std::uint64_t> jobs_completed_{0};
+    std::atomic<std::uint64_t> bytes_completed_{0};
+};
+
+// Translates one expert extent into streamer jobs: a single aligned pread
+// for .m1pack payloads, or the 2-3 separate raw-GGUF slices (gate/up/down
+// at their packed offsets inside the destination slot).
+std::vector<ExpertStreamer::Job> expert_stream_jobs(const weights::ExpertExtent& ext,
+                                                    bool is_m1pack, void* dst);
+
+} // namespace m1infer::core

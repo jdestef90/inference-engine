@@ -5,13 +5,29 @@ add_library(m1infer::core ALIAS m1infer_core)
 
 target_sources(m1infer_core
   PRIVATE
-    memory_ledger.cpp)
+    memory_ledger.cpp
+    prefix_cache.cpp
+    prefix_store.cpp
+    ram_resident_loader.cpp
+    qwen35_tokenizer.cpp
+    gemma4_tokenizer.cpp
+    gemma4_runner.cpp
+    gemma4moe_runner.cpp
+    gemma4_mtp.cpp
+    sampler.cpp
+    expert_streamed.cpp
+    expert_streamed_loader.cpp
+    qwen35moe_runner.cpp
+    qwen35_runner.cpp)
 
 target_include_directories(m1infer_core
   PUBLIC include)
 
 target_link_libraries(m1infer_core
-  PUBLIC m1infer_flags)
+  PUBLIC
+    m1infer_flags
+    m1infer::weights
+    m1infer::metal)
 
 # Accelerate for CPU-side reference math and small vector ops (ADR-0005).
 target_link_libraries(m1infer_core PUBLIC "-framework Accelerate")

@@ -1,0 +1,520 @@
+#include <m1infer/core/expert_streamed.hpp>
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <new>
+#include <stdexcept>
+#include <utility>
+
+namespace m1infer::core {
+
+namespace {
+
+void pread_exact(int fd, void* dst, std::size_t n_bytes, std::uint64_t file_offset) {
+    auto* out = static_cast<std::uint8_t*>(dst);
+    std::size_t done = 0;
+    while (done < n_bytes) {
+        const ssize_t r =
+            ::pread(fd, out + done, n_bytes - done, static_cast<off_t>(file_offset + done));
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            throw std::runtime_error("ExpertStreamer: pread() failed");
+        }
+        if (r == 0) {
+            throw std::runtime_error("ExpertStreamer: unexpected EOF during pread()");
+        }
+        done += static_cast<std::size_t>(r);
+    }
+}
+
+int open_nocache_fd(const std::filesystem::path& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        throw std::runtime_error("ExpertStreamer: failed to open " + path.string());
+    }
+    if (::fcntl(fd, F_NOCACHE, 1) != 0) {
+        ::close(fd);
+        throw std::runtime_error("ExpertStreamer: fcntl(F_NOCACHE) failed on " + path.string());
+    }
+    return fd;
+}
+
+} // namespace
+
+ExpertStreamedBudget compute_expert_streamed_budget(const MemoryLedger& ledger,
+                                                    std::uint64_t pinned_bytes,
+                                                    std::uint64_t slot_bytes,
+                                                    std::uint32_t expert_count,
+                                                    std::uint64_t scratch_bytes,
+                                                    std::uint64_t prefix_state_cap_bytes) {
+    if (slot_bytes == 0 || expert_count == 0) {
+        throw std::invalid_argument("compute_expert_streamed_budget: zero slot/expert count");
+    }
+    ExpertStreamedBudget b;
+    b.ceiling_bytes = ledger.ceiling_bytes();
+    b.pinned_bytes = page_align(pinned_bytes);
+    b.scratch_bytes = page_align(scratch_bytes);
+    b.prefix_state_cap_bytes = page_align(prefix_state_cap_bytes);
+    b.slot_bytes = slot_bytes;
+
+    const std::uint64_t full_ring = 2ULL * expert_count * slot_bytes;
+    std::uint64_t slots_per_side = 0;
+    if (full_ring <= kExpertStreamedMaxStagingBytes) {
+        slots_per_side = expert_count;
+    } else {
+        slots_per_side = kExpertStreamedMaxStagingBytes / (2ULL * slot_bytes);
+    }
+    if (slots_per_side == 0) {
+        throw std::bad_alloc();
+    }
+    b.staging_slots_per_side = static_cast<std::uint32_t>(slots_per_side);
+    b.staging_ring_bytes = page_align(2ULL * slots_per_side * slot_bytes);
+
+    const std::uint64_t fixed = b.pinned_bytes + b.staging_ring_bytes + b.scratch_bytes +
+                                b.prefix_state_cap_bytes;
+    if (fixed > b.ceiling_bytes) {
+        throw std::bad_alloc();
+    }
+    b.expert_cache_capacity_bytes = b.ceiling_bytes - fixed;
+    return b;
+}
+
+// ---------------------------------------------------------------------------
+// ExpertCache
+// ---------------------------------------------------------------------------
+
+ExpertCache::ExpertCache(std::uint64_t capacity_bytes, std::uint64_t slot_bytes)
+    : slot_bytes_(slot_bytes) {
+    if (slot_bytes == 0) {
+        throw std::invalid_argument("ExpertCache: slot_bytes must be > 0");
+    }
+    capacity_slots_ = static_cast<std::uint32_t>(capacity_bytes / slot_bytes);
+    if (capacity_slots_ == 0) {
+        throw std::invalid_argument("ExpertCache: capacity smaller than one slot");
+    }
+    probation_cap_slots_ = std::max<std::uint32_t>(1, capacity_slots_ / 5);
+    protected_cap_slots_ = capacity_slots_ > probation_cap_slots_
+                               ? capacity_slots_ - probation_cap_slots_
+                               : 0;
+    entries_.resize(capacity_slots_);
+    for (std::uint32_t i = capacity_slots_; i-- > 0;) {
+        free_slots_.push_back(i);
+    }
+}
+
+void ExpertCache::touch_freq(std::uint64_t key) {
+    std::uint32_t& f = freq_sketch_[key];
+    if (f < 15) {
+        ++f;
+    }
+    if (++sketch_accesses_ >= 1024) {
+        sketch_accesses_ = 0;
+        for (auto& [k, v] : freq_sketch_) {
+            (void)k;
+            v /= 2;
+        }
+    }
+}
+
+void ExpertCache::push_mru(int segment, std::uint32_t slot) {
+    Entry& e = entries_[slot];
+    e.segment = segment;
+    auto& lru = segment == 0 ? probation_lru_ : protected_lru_;
+    lru.push_back(slot);
+    e.lru_it = std::prev(lru.end());
+}
+
+void ExpertCache::remove_from_lru(Entry& e) {
+    auto& lru = e.segment == 0 ? probation_lru_ : protected_lru_;
+    lru.erase(e.lru_it);
+}
+
+void ExpertCache::record_hit(std::uint32_t slot) {
+    Entry& e = entries_[slot];
+    remove_from_lru(e);
+    const int seg = (e.segment == 0 && e.freq >= 3) ? 1 : e.segment;
+    push_mru(seg, slot);
+    rebalance();
+}
+
+void ExpertCache::rebalance() {
+    while (protected_lru_.size() > protected_cap_slots_ && protected_cap_slots_ > 0) {
+        const std::uint32_t demote = protected_lru_.front();
+        remove_from_lru(entries_[demote]);
+        push_mru(0, demote);
+    }
+    // Probation may borrow unused protected capacity; it is only drained
+    // (coldest-first) when an insert needs room in a full cache, which is
+    // what makes the cache scan-resistant without wasting slots.
+}
+
+void ExpertCache::evict_slot(std::uint32_t slot) {
+    Entry& e = entries_[slot];
+    const std::uint64_t key = e.key;
+    remove_from_lru(e);
+    index_.erase(key);
+    if (release_hook_) {
+        release_hook_();
+    }
+    free_slots_.push_back(slot);
+}
+
+std::optional<std::uint32_t> ExpertCache::lookup(std::uint64_t key) {
+    touch_freq(key);
+    const auto it = index_.find(key);
+    if (it == index_.end()) {
+        ++stats_.misses;
+        return std::nullopt;
+    }
+    ++stats_.hits;
+    Entry& e = entries_[it->second];
+    e.freq = freq_sketch_[key];
+    record_hit(it->second);
+    // record_hit may promote/move; the slot index is stable.
+    return it->second;
+}
+
+bool ExpertCache::contains(std::uint64_t key) const {
+    return index_.find(key) != index_.end();
+}
+
+std::optional<std::uint32_t> ExpertCache::insert(std::uint64_t key) {
+    touch_freq(key);
+    if (const auto it = index_.find(key); it != index_.end()) {
+        ++stats_.hits;
+        entries_[it->second].freq = freq_sketch_[key];
+        record_hit(it->second);
+        return it->second;
+    }
+
+    if (free_slots_.empty()) {
+        // Evict the coldest probation entry (TinyLFU admission: protected
+        // entries are only displaced when no probation candidate exists).
+        std::uint32_t victim = 0;
+        if (!probation_lru_.empty()) {
+            victim = probation_lru_.front();
+        } else if (!protected_lru_.empty()) {
+            victim = protected_lru_.front();
+            // Admission control: a one-hit candidate may not displace a
+            // frequently-hit protected expert.
+            if (freq_sketch_[key] < entries_[victim].freq) {
+                return std::nullopt;
+            }
+        } else {
+            return std::nullopt;
+        }
+        evict_slot(victim);
+        ++stats_.evictions;
+    }
+
+    if (acquire_hook_ && !acquire_hook_()) {
+        return std::nullopt;
+    }
+    const std::uint32_t slot = free_slots_.back();
+    free_slots_.pop_back();
+    Entry& e = entries_[slot];
+    e.key = key;
+    e.freq = freq_sketch_[key];
+    index_.emplace(key, slot);
+    push_mru(0, slot);
+    ++stats_.inserts;
+    rebalance();
+    if (!contains(key)) {
+        // Rebalance evicted the newcomer itself under a full cache; the
+        // caller falls back to the staging ring for this wave.
+        return std::nullopt;
+    }
+    return slot;
+}
+
+std::uint64_t ExpertCache::trim_bytes(std::uint64_t bytes) {
+    ++stats_.trims;
+    std::uint64_t evicted = 0;
+    while (evicted < bytes && resident_count() > 0) {
+        std::uint32_t victim = 0;
+        if (!probation_lru_.empty()) {
+            victim = probation_lru_.front();
+        } else {
+            victim = protected_lru_.front();
+        }
+        evict_slot(victim);
+        ++stats_.evictions;
+        evicted += slot_bytes_;
+    }
+    return evicted;
+}
+
+void ExpertCache::clear() {
+    while (resident_count() > 0) {
+        const std::uint32_t victim =
+            !probation_lru_.empty() ? probation_lru_.front() : protected_lru_.front();
+        evict_slot(victim);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------
+
+RouterTopK compute_router_topk(std::span<const float> logits, std::uint32_t top_k,
+                               bool renormalize) {
+    RouterTopK out;
+    if (logits.empty() || top_k == 0) {
+        return out;
+    }
+    const std::size_t n = logits.size();
+    const std::uint32_t k = std::min<std::uint32_t>(top_k, static_cast<std::uint32_t>(n));
+
+    float max_logit = logits[0];
+    for (float v : logits) {
+        max_logit = std::max(max_logit, v);
+    }
+    std::vector<float> probs(n);
+    double sum = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        probs[i] = std::exp(static_cast<double>(logits[i] - max_logit));
+        sum += probs[i];
+    }
+    std::vector<std::uint32_t> order(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        order[i] = static_cast<std::uint32_t>(i);
+    }
+    std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k), order.end(),
+                      [&](std::uint32_t a, std::uint32_t b) {
+                          return probs[a] != probs[b] ? probs[a] > probs[b] : a < b;
+                      });
+    out.ids.resize(k);
+    out.weights.resize(k);
+    double topk_sum = 0.0;
+    for (std::uint32_t i = 0; i < k; ++i) {
+        out.ids[i] = order[i];
+        out.weights[i] = static_cast<float>(probs[order[i]] / sum);
+        topk_sum += out.weights[i];
+    }
+    if (renormalize && topk_sum > 0.0) {
+        for (float& w : out.weights) {
+            w = static_cast<float>(w / topk_sum);
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Mode planning
+// ---------------------------------------------------------------------------
+
+LayerPlan plan_mode_a(ExpertCache& cache, std::uint32_t layer,
+                      std::span<const std::uint32_t> needed_experts, std::uint32_t ring_slots) {
+    LayerPlan plan;
+    plan.placements.reserve(needed_experts.size());
+    std::uint32_t next_ring_slot = 0;
+    for (const std::uint32_t expert_id : needed_experts) {
+        if (const auto slot = cache.lookup(expert_key(layer, expert_id)); slot.has_value()) {
+            plan.placements.push_back({expert_id, 0u, *slot});
+        } else {
+            if (next_ring_slot >= ring_slots) {
+                throw std::invalid_argument(
+                    "plan_mode_a: staging ring too small for this wave's misses");
+            }
+            plan.placements.push_back({expert_id, 1u, next_ring_slot});
+            plan.experts_to_stream.push_back(expert_id);
+            plan.ring_slots.push_back(next_ring_slot);
+            ++next_ring_slot;
+        }
+    }
+    return plan;
+}
+
+DecodePartition partition_decode_token(ExpertCache& cache, std::uint32_t layer,
+                                       std::span<const std::uint32_t> routed_experts) {
+    DecodePartition out;
+    for (const std::uint32_t expert_id : routed_experts) {
+        if (std::find(out.misses.begin(), out.misses.end(), expert_id) != out.misses.end()) {
+            continue;
+        }
+        bool already_cached = false;
+        for (const auto& p : out.cached) {
+            if (p.expert_id == expert_id) {
+                already_cached = true;
+                break;
+            }
+        }
+        if (already_cached) {
+            continue;
+        }
+        if (const auto slot = cache.lookup(expert_key(layer, expert_id)); slot.has_value()) {
+            out.cached.push_back({expert_id, 0u, *slot});
+        } else {
+            out.misses.push_back(expert_id);
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// ExpertStreamer
+// ---------------------------------------------------------------------------
+
+ExpertStreamer::ExpertStreamer(const std::filesystem::path& path, std::uint32_t workers)
+    : path_(path) {
+    const std::uint32_t n = std::max<std::uint32_t>(1, workers);
+    try {
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const int fd = open_nocache_fd(path_);
+            worker_fds_.push_back(fd);
+            workers_.emplace_back([this, fd]() { worker_loop(fd); });
+        }
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            shutdown_ = true;
+        }
+        queue_cv_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        for (int fd : worker_fds_) {
+            ::close(fd);
+        }
+        throw;
+    }
+}
+
+ExpertStreamer::~ExpertStreamer() {
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        shutdown_ = true;
+    }
+    queue_cv_.notify_all();
+    for (auto& t : workers_) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    for (int fd : worker_fds_) {
+        ::close(fd);
+    }
+}
+
+void ExpertStreamer::enqueue(Job job, std::shared_ptr<BatchState> batch) {
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        queue_.push(WorkItem{job, std::move(batch)});
+    }
+    queue_cv_.notify_one();
+}
+
+ExpertStreamer::Batch ExpertStreamer::submit(std::vector<Job> jobs) {
+    auto state = std::make_shared<BatchState>();
+    state->remaining = jobs.size();
+    state->finished = jobs.empty();
+    pending_jobs_.fetch_add(jobs.size(), std::memory_order_acq_rel);
+    for (auto& job : jobs) {
+        enqueue(job, state);
+    }
+    return Batch(std::move(state));
+}
+
+void ExpertStreamer::worker_loop(int fd) {
+    for (;;) {
+        WorkItem item;
+        {
+            std::unique_lock<std::mutex> lock(queue_mutex_);
+            queue_cv_.wait(lock, [this]() { return shutdown_ || !queue_.empty(); });
+            if (queue_.empty()) {
+                if (shutdown_) {
+                    return;
+                }
+                continue;
+            }
+            item = std::move(queue_.front());
+            queue_.pop();
+        }
+        std::exception_ptr error;
+        try {
+            if (item.job.bytes > 0) {
+                pread_exact(fd, item.job.dst, item.job.bytes, item.job.file_offset);
+            }
+        } catch (...) {
+            error = std::current_exception();
+        }
+        jobs_completed_.fetch_add(1, std::memory_order_relaxed);
+        bytes_completed_.fetch_add(item.job.bytes, std::memory_order_relaxed);
+        pending_jobs_.fetch_sub(1, std::memory_order_acq_rel);
+
+        BatchState& state = *item.batch;
+        std::function<void()> completion_callback;
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            if (error && !state.error) {
+                state.error = error;
+            }
+            if (--state.remaining == 0) {
+                state.finished = true;
+                if (state.on_complete && !state.complete_notified) {
+                    state.complete_notified = true;
+                    completion_callback = std::move(state.on_complete);
+                }
+            }
+        }
+        if (completion_callback) completion_callback();
+        state.cv.notify_all();
+    }
+}
+
+void ExpertStreamer::Batch::set_on_complete(std::function<void()> callback) {
+    if (!state_ || !callback) return;
+    std::function<void()> fire_now;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->finished) {
+            if (!state_->complete_notified) {
+                state_->complete_notified = true;
+                fire_now = std::move(callback);
+            }
+        } else {
+            state_->on_complete = std::move(callback);
+        }
+    }
+    if (fire_now) fire_now();
+}
+
+void ExpertStreamer::Batch::wait() {
+    if (!state_) {
+        return;
+    }
+    std::exception_ptr error;
+    {
+        std::unique_lock<std::mutex> lock(state_->mutex);
+        state_->cv.wait(lock, [this]() { return state_->finished; });
+        error = state_->error;
+    }
+    if (error) {
+        std::rethrow_exception(error);
+    }
+}
+
+std::vector<ExpertStreamer::Job> expert_stream_jobs(const weights::ExpertExtent& ext,
+                                                    bool is_m1pack, void* dst) {
+    auto* base = static_cast<std::uint8_t*>(dst);
+    if (is_m1pack) {
+        return {{ext.file_offset, dst, static_cast<std::size_t>(ext.aligned_size)}};
+    }
+    std::vector<ExpertStreamer::Job> jobs;
+    jobs.push_back({ext.raw_gate_file_offset, base + ext.gate_offset, ext.gate_size});
+    if (!ext.is_fused_gate_up && ext.up_size > 0) {
+        jobs.push_back({ext.raw_up_file_offset, base + ext.up_offset, ext.up_size});
+    }
+    jobs.push_back({ext.raw_down_file_offset, base + ext.down_offset, ext.down_size});
+    return jobs;
+}
+
+} // namespace m1infer::core

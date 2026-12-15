@@ -28,3 +28,111 @@ m1infer_add_test(test_zero_copy_buffer
   LIBS m1infer::metal)
 set_source_files_properties(test_zero_copy_buffer.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+m1infer_add_test(test_dense_kernels
+  SOURCES test_dense_kernels.cpp
+  LIBS m1infer::metal "-framework Accelerate")
+
+m1infer_add_test(test_moe_kernels
+  SOURCES test_moe_kernels.cpp
+  LIBS m1infer::metal "-framework Accelerate")
+
+m1infer_add_test(test_gguf
+  SOURCES test_gguf.cpp
+  LIBS m1infer::weights)
+
+m1infer_add_test(test_ram_resident_loader
+  SOURCES test_ram_resident_loader.cpp
+  LIBS m1infer::core)
+
+m1infer_add_test(test_qwen35_tokenizer
+  SOURCES test_qwen35_tokenizer.cpp
+  LIBS m1infer::core)
+
+m1infer_add_test(test_gemma4_tokenizer
+  SOURCES test_gemma4_tokenizer.cpp
+  LIBS m1infer::core)
+
+m1infer_add_test(test_sampler
+  SOURCES test_sampler.cpp
+  LIBS m1infer::core)
+
+m1infer_add_test(test_qwen35_runner
+  SOURCES test_qwen35_runner.cpp
+  LIBS m1infer::core)
+
+m1infer_add_test(test_gemma4_runner
+  SOURCES test_gemma4_runner.cpp
+  LIBS m1infer::core)
+
+m1infer_add_test(test_gemma4_mtp
+  SOURCES test_gemma4_mtp.cpp
+  LIBS m1infer::core)
+
+# On-demand live Qwen3.5-4B verification binary (not registered with ctest).
+add_executable(verify_live_qwen35 verify_live_qwen35.cpp)
+target_link_libraries(verify_live_qwen35 PRIVATE m1infer_flags m1infer::core)
+
+# On-demand live Gemma-4-12b MTP verification binary (not registered with ctest).
+add_executable(verify_live_gemma4_mtp verify_live_gemma4_mtp.cpp)
+target_link_libraries(verify_live_gemma4_mtp PRIVATE m1infer_flags m1infer::core)
+
+m1infer_add_test(test_paged_attention
+  SOURCES test_paged_attention.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_paged_attention.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+m1infer_add_test(test_gated_delta_net
+  SOURCES test_gated_delta_net.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_gated_delta_net.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+m1infer_add_test(test_weight_pack
+  SOURCES test_weight_pack.cpp
+  LIBS m1infer::weights)
+
+m1infer_add_test(test_prefix_cache
+  SOURCES test_prefix_cache.cpp
+  LIBS m1infer::core)
+
+m1infer_add_test(test_prefix_store
+  SOURCES test_prefix_store.cpp
+  LIBS m1infer::core)
+
+m1infer_add_test(test_server
+  SOURCES test_server.cpp
+  LIBS m1infer::server m1infer::httplib)
+
+m1infer_add_test(test_gemma4_parser
+  SOURCES test_gemma4_parser.cpp
+  LIBS m1infer::server)
+
+m1infer_add_test(test_gemma4_attention
+  SOURCES test_gemma4_attention.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_gemma4_attention.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+m1infer_add_test(test_model_coordinator
+  SOURCES test_model_coordinator.cpp
+  LIBS m1infer::server)
+
+m1infer_add_test(test_expert_streamed
+  SOURCES test_expert_streamed.cpp
+  LIBS m1infer::core)
+
+m1infer_add_test(test_qwen35moe_runner
+  SOURCES test_qwen35moe_runner.cpp
+  LIBS m1infer::core)
+
+m1infer_add_test(test_gemma4moe_runner
+  SOURCES test_gemma4moe_runner.cpp
+  LIBS m1infer::core m1infer::server)
+
+m1infer_add_test(test_shared_event_sync
+  SOURCES test_shared_event_sync.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_shared_event_sync.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

@@ -1,0 +1,192 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <vector>
+
+namespace m1infer::core {
+
+inline constexpr std::uint32_t kDefaultKvPageTokens = 256;
+inline constexpr std::uint32_t kInvalidKvPageId = 0xFFFFFFFFu;
+
+// Polymorphic layer-state seam (ADR-0002, ARCHITECTURE.md §7).
+enum class LayerStateKind {
+    PagedGlobalKV,
+    SlidingWindowKV,
+    OpaqueCheckpointState,
+};
+
+struct LayerStateSpec {
+    std::uint32_t layer_idx = 0;
+    LayerStateKind kind = LayerStateKind::PagedGlobalKV;
+    // For PagedGlobalKV / SlidingWindowKV: bytes per 256-token KV Page (K + V).
+    std::uint64_t kv_page_bytes = 0;
+    // For SlidingWindowKV: sliding window size in tokens (e.g. 1024).
+    std::uint32_t window_size = 0;
+    // For OpaqueCheckpointState: bytes per layer snapshot (e.g. FP32 SSM + conv).
+    std::uint64_t checkpoint_bytes = 0;
+};
+
+enum class CheckpointKind {
+    SystemBoundary,
+    TurnTip,
+    Periodic,
+    AbortBoundary,
+};
+
+// Snapshot of non-trimmable layer state (OpaqueCheckpointState) anchored at a
+// token boundary.
+struct PrefixCheckpointData {
+    CheckpointKind kind = CheckpointKind::TurnTip;
+    std::uint32_t token_pos = 0;
+    std::uint64_t branch_id = 0;
+    // One blob per OpaqueCheckpointState layer (or empty in metadata-only tests).
+    std::vector<std::vector<std::uint8_t>> layer_blobs;
+    // Accounted RAM size in bytes (defaults to sum of layer_blobs if 0).
+    std::uint64_t accounted_bytes = 0;
+
+    std::uint64_t effective_bytes() const {
+        if (accounted_bytes > 0) {
+            return accounted_bytes;
+        }
+        std::uint64_t sum = 0;
+        for (const auto& b : layer_blobs) {
+            sum += b.size();
+        }
+        return sum;
+    }
+};
+
+// Synchronous spill record emitted before RAM reclamation when historical
+// checkpoints or evicted branch KV Pages + tip Prefix Checkpoints are flushed.
+struct PrefixSpillRecord {
+    std::vector<std::int32_t> tokens;
+    std::vector<std::uint32_t> physical_page_ids;
+    bool has_checkpoint = false;
+    PrefixCheckpointData checkpoint;
+    bool is_branch_tip = false;
+};
+
+using PrefixSpillCallback = std::function<void(const PrefixSpillRecord&)>;
+
+struct PrefixCacheConfig {
+    std::uint32_t page_tokens = kDefaultKvPageTokens;
+    std::uint32_t max_physical_pages = 0; // 0 = unbounded by page count (bounded by max_ram_bytes)
+    std::uint64_t max_ram_bytes = 1ULL << 30; // 1 GiB default
+    double historical_checkpoint_soft_cap_ratio = 0.40; // <= 40% soft cap
+    std::uint32_t periodic_checkpoint_interval = 4096;
+    std::uint32_t abort_checkpoint_min_new_tokens = 1024;
+    std::vector<LayerStateSpec> layers;
+    // Optional callback invoked synchronously before evicting KV Pages / checkpoints.
+    PrefixSpillCallback spill_callback;
+    // Optional callback invoked when a physical KV page needs CoW copy:
+    // (src_page_id, dst_page_id, valid_tokens_in_page).
+    std::function<void(std::uint32_t, std::uint32_t, std::uint32_t)> cow_page_copy;
+};
+
+struct PrefixLookupResult {
+    // Exact longest common prefix of tokens in the radix tree.
+    std::uint32_t lcp_tokens = 0;
+    // Usable cached token count (equals lcp_tokens for pure-attention models,
+    // or snaps to the latest Prefix Checkpoint <= lcp_tokens for hybrid models).
+    std::uint32_t cache_n = 0;
+    // Physical page IDs for logical pages [0 .. ceil(cache_n / page_tokens)).
+    std::vector<std::uint32_t> page_table;
+    // True if the tail page (cache_n % page_tokens != 0) needs CoW before writing.
+    bool tail_needs_cow = false;
+    // Latest Prefix Checkpoint at `cache_n` (if hybrid / checkpointed).
+    std::shared_ptr<const PrefixCheckpointData> checkpoint;
+    // Opaque handle to the matched node (0 if root / empty).
+    std::uint64_t matched_node_id = 0;
+};
+
+struct PrefixCacheStats {
+    std::uint64_t kv_pages_ram_bytes = 0;
+    std::uint64_t tip_checkpoints_ram_bytes = 0;
+    std::uint64_t historical_checkpoints_ram_bytes = 0;
+    std::uint64_t total_ram_bytes = 0;
+    std::uint32_t active_physical_pages = 0;
+    std::uint32_t active_tip_checkpoints = 0;
+    std::uint32_t active_historical_checkpoints = 0;
+    std::uint64_t cow_copies = 0;
+    std::uint64_t historical_spills = 0;
+    std::uint64_t tip_spills = 0;
+    std::uint64_t page_evictions = 0;
+};
+
+// In-memory Paged Block Radix Tree & two-tier Prefix Checkpoint manager
+// (GLOSSARY: Prefix State, KV Page, Prefix Checkpoint; ADR-0002).
+class PrefixCache {
+public:
+    explicit PrefixCache(PrefixCacheConfig cfg);
+    ~PrefixCache();
+
+    PrefixCache(const PrefixCache&) = delete;
+    PrefixCache& operator=(const PrefixCache&) = delete;
+
+    const PrefixCacheConfig& config() const { return cfg_; }
+    bool has_opaque_state() const { return has_opaque_state_; }
+    std::uint64_t bytes_per_kv_page() const { return bytes_per_kv_page_; }
+
+    // Strict longest-common-prefix lookup (no RoPE shifting).
+    PrefixLookupResult lookup(std::span<const std::int32_t> tokens);
+
+    // Prepares a writable page table for appending `tokens` starting from
+    // `lookup_result.cache_n`, allocating new physical KV pages and performing
+    // CoW on any shared partial tail page. Pins the active branch until
+    // `unpin_branch` is called.
+    struct BranchWritePlan {
+        std::uint64_t pin_handle = 0;
+        std::uint32_t start_pos = 0;
+        // Full page table covering [0 .. ceil(tokens.size() / page_tokens)).
+        std::vector<std::uint32_t> page_table;
+    };
+    BranchWritePlan begin_branch_write(std::span<const std::int32_t> tokens,
+                                       const PrefixLookupResult& match);
+
+    // Commits the written tokens and optional Prefix Checkpoints into the radix
+    // tree, unpinning `pin_handle`.
+    void commit_branch_write(std::uint64_t pin_handle,
+                             std::span<const std::int32_t> tokens,
+                             const BranchWritePlan& plan,
+                             std::uint64_t branch_id,
+                             std::vector<PrefixCheckpointData> checkpoints = {});
+
+    // Aborts an in-flight branch write, unpinning `pin_handle` and optionally
+    // committing any completed pages + an AbortBoundary checkpoint if
+    // `completed_tokens - start_pos >= abort_checkpoint_min_new_tokens`.
+    void abort_branch_write(std::uint64_t pin_handle,
+                            std::span<const std::int32_t> completed_tokens,
+                            const BranchWritePlan& plan,
+                            std::uint64_t branch_id,
+                            std::optional<PrefixCheckpointData> abort_checkpoint = std::nullopt);
+
+    // Attaches a checkpoint to an already-committed prefix (e.g. end of turn).
+    void add_checkpoint(std::span<const std::int32_t> tokens,
+                        PrefixCheckpointData checkpoint);
+
+    // Returns physical page refcount (for testing CoW & branch-aware LRU).
+    std::uint32_t page_refcount(std::uint32_t phys_page_id) const;
+
+    // Collects all flushable Prefix State records >= `min_tokens` currently
+    // resident in the radix tree (checkpoints for hybrid models, or leaves for
+    // pure-attention models) without evicting them.
+    std::vector<PrefixSpillRecord> snapshot_flushable_prefixes(
+        std::uint32_t min_tokens = 512) const;
+
+    PrefixCacheStats stats() const;
+    void clear();
+
+private:
+    struct Impl;
+    PrefixCacheConfig cfg_;
+    bool has_opaque_state_ = false;
+    std::uint64_t bytes_per_kv_page_ = 0;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace m1infer::core

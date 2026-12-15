@@ -1,0 +1,857 @@
+#include <m1infer/core/prefix_cache.hpp>
+
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace m1infer::core {
+
+namespace {
+
+struct StoredCheckpoint {
+    std::shared_ptr<PrefixCheckpointData> data;
+    std::uint64_t bytes = 0;
+    std::uint64_t last_access_seq = 0;
+    bool is_branch_tip = false;
+};
+
+struct RadixNode {
+    std::uint64_t id = 0;
+    RadixNode* parent = nullptr;
+    std::vector<std::unique_ptr<RadixNode>> children;
+    std::vector<std::int32_t> tokens;
+    std::uint32_t start_pos = 0;
+    std::uint32_t page_id = kInvalidKvPageId;
+    std::uint32_t pin_count = 0;
+    std::uint64_t last_access_seq = 0;
+    std::vector<StoredCheckpoint> checkpoints;
+
+    std::uint32_t end_pos() const {
+        return start_pos + static_cast<std::uint32_t>(tokens.size());
+    }
+};
+
+struct ActivePin {
+    std::vector<std::uint64_t> node_ids;
+    std::vector<std::uint32_t> allocated_pages;
+};
+
+} // namespace
+
+struct PrefixCache::Impl {
+    PrefixCacheConfig cfg;
+    bool has_opaque_state = false;
+    std::uint64_t bytes_per_kv_page = 0;
+
+    std::unique_ptr<RadixNode> root;
+    std::uint64_t next_node_id = 1;
+    std::uint64_t access_seq = 0;
+    std::uint64_t next_pin_handle = 1;
+
+    std::vector<std::uint32_t> page_ref_counts;
+    std::vector<std::uint32_t> free_page_ids;
+    std::unordered_map<std::uint64_t, ActivePin> active_pins;
+
+    PrefixCacheStats stats;
+
+    explicit Impl(PrefixCacheConfig c) : cfg(std::move(c)) {
+        if (cfg.page_tokens == 0) {
+            cfg.page_tokens = kDefaultKvPageTokens;
+        }
+        for (const auto& layer : cfg.layers) {
+            if (layer.kind == LayerStateKind::OpaqueCheckpointState) {
+                has_opaque_state = true;
+            } else {
+                bytes_per_kv_page += layer.kv_page_bytes;
+            }
+        }
+        reset_tree();
+    }
+
+    void reset_tree() {
+        root = std::make_unique<RadixNode>();
+        root->id = 0;
+        next_node_id = 1;
+        access_seq = 0;
+        next_pin_handle = 1;
+        page_ref_counts.clear();
+        free_page_ids.clear();
+        active_pins.clear();
+        stats = PrefixCacheStats{};
+    }
+
+    std::uint32_t allocate_page() {
+        evict_if_needed(bytes_per_kv_page);
+        if (cfg.max_physical_pages > 0 &&
+            free_page_ids.empty() &&
+            page_ref_counts.size() >= cfg.max_physical_pages) {
+            while (free_page_ids.empty()) {
+                if (!evict_one_lru_leaf()) {
+                    throw std::runtime_error(
+                        "PrefixCache: physical page pool exhausted (all pages pinned)");
+                }
+            }
+        }
+        std::uint32_t pid = kInvalidKvPageId;
+        if (!free_page_ids.empty()) {
+            pid = free_page_ids.back();
+            free_page_ids.pop_back();
+        } else {
+            pid = static_cast<std::uint32_t>(page_ref_counts.size());
+            page_ref_counts.push_back(0);
+        }
+        page_ref_counts[pid] = 1;
+        stats.active_physical_pages += 1;
+        stats.kv_pages_ram_bytes = static_cast<std::uint64_t>(stats.active_physical_pages) * bytes_per_kv_page;
+        update_total_ram();
+        return pid;
+    }
+
+    void retain_page(std::uint32_t pid) {
+        if (pid == kInvalidKvPageId || pid >= page_ref_counts.size()) {
+            return;
+        }
+        if (page_ref_counts[pid] == 0) {
+            stats.active_physical_pages += 1;
+        }
+        page_ref_counts[pid] += 1;
+        stats.kv_pages_ram_bytes = static_cast<std::uint64_t>(stats.active_physical_pages) * bytes_per_kv_page;
+        update_total_ram();
+    }
+
+    void release_page(std::uint32_t pid) {
+        if (pid == kInvalidKvPageId || pid >= page_ref_counts.size() || page_ref_counts[pid] == 0) {
+            return;
+        }
+        page_ref_counts[pid] -= 1;
+        if (page_ref_counts[pid] == 0) {
+            free_page_ids.push_back(pid);
+            stats.active_physical_pages -= 1;
+            stats.kv_pages_ram_bytes = static_cast<std::uint64_t>(stats.active_physical_pages) * bytes_per_kv_page;
+            update_total_ram();
+        }
+    }
+
+    void update_total_ram() {
+        stats.total_ram_bytes = stats.kv_pages_ram_bytes +
+                                stats.tip_checkpoints_ram_bytes +
+                                stats.historical_checkpoints_ram_bytes;
+    }
+
+    RadixNode* find_node_by_id(RadixNode* cur, std::uint64_t id) const {
+        if (!cur) return nullptr;
+        if (cur->id == id) return cur;
+        for (const auto& ch : cur->children) {
+            if (auto* found = find_node_by_id(ch.get(), id)) {
+                return found;
+            }
+        }
+        return nullptr;
+    }
+
+    void pin_path(RadixNode* leaf, ActivePin& pin) {
+        for (RadixNode* cur = leaf; cur != nullptr && cur != root.get(); cur = cur->parent) {
+            cur->pin_count += 1;
+            cur->last_access_seq = ++access_seq;
+            pin.node_ids.push_back(cur->id);
+        }
+    }
+
+    void unpin_handle(std::uint64_t pin_handle) {
+        auto it = active_pins.find(pin_handle);
+        if (it == active_pins.end()) {
+            return;
+        }
+        for (std::uint64_t nid : it->second.node_ids) {
+            if (RadixNode* n = find_node_by_id(root.get(), nid)) {
+                if (n->pin_count > 0) {
+                    n->pin_count -= 1;
+                }
+            }
+        }
+        for (std::uint32_t pid : it->second.allocated_pages) {
+            release_page(pid);
+        }
+        active_pins.erase(it);
+    }
+
+    // Splits `node` at `offset` (0 < offset < node->tokens.size()), creating a
+    // suffix child that shares `node->page_id` (refcount incremented).
+    RadixNode* split_node(RadixNode* node, std::size_t offset) {
+        auto suffix = std::make_unique<RadixNode>();
+        suffix->id = next_node_id++;
+        suffix->parent = node;
+        suffix->tokens.assign(node->tokens.begin() + static_cast<std::ptrdiff_t>(offset),
+                              node->tokens.end());
+        suffix->start_pos = node->start_pos + static_cast<std::uint32_t>(offset);
+        suffix->page_id = node->page_id;
+        if (suffix->page_id != kInvalidKvPageId) {
+            retain_page(suffix->page_id);
+        }
+        suffix->pin_count = node->pin_count;
+        suffix->last_access_seq = node->last_access_seq;
+
+        suffix->children = std::move(node->children);
+        for (auto& ch : suffix->children) {
+            ch->parent = suffix.get();
+        }
+
+        // Partition checkpoints by split boundary.
+        const std::uint32_t split_pos = suffix->start_pos;
+        std::vector<StoredCheckpoint> keep_prefix;
+        for (auto& cp : node->checkpoints) {
+            if (cp.data->token_pos > split_pos) {
+                suffix->checkpoints.push_back(std::move(cp));
+            } else {
+                keep_prefix.push_back(std::move(cp));
+            }
+        }
+        node->checkpoints = std::move(keep_prefix);
+        node->tokens.resize(offset);
+
+        RadixNode* suffix_ptr = suffix.get();
+        node->children.clear();
+        node->children.push_back(std::move(suffix));
+        return suffix_ptr;
+    }
+
+    std::vector<std::int32_t> collect_path_tokens(const RadixNode* node,
+                                                  std::uint32_t max_pos = std::numeric_limits<std::uint32_t>::max()) const {
+        std::vector<const RadixNode*> path;
+        for (const RadixNode* cur = node; cur != nullptr && cur != root.get(); cur = cur->parent) {
+            path.push_back(cur);
+        }
+        std::reverse(path.begin(), path.end());
+        std::vector<std::int32_t> out;
+        for (const RadixNode* n : path) {
+            for (std::size_t i = 0; i < n->tokens.size(); ++i) {
+                if (n->start_pos + i >= max_pos) {
+                    return out;
+                }
+                out.push_back(n->tokens[i]);
+            }
+        }
+        return out;
+    }
+
+    std::vector<std::uint32_t> collect_path_pages(const RadixNode* node) const {
+        std::vector<const RadixNode*> path;
+        for (const RadixNode* cur = node; cur != nullptr && cur != root.get(); cur = cur->parent) {
+            path.push_back(cur);
+        }
+        std::reverse(path.begin(), path.end());
+        std::vector<std::uint32_t> pages;
+        if (bytes_per_kv_page == 0 || path.empty()) {
+            return pages;
+        }
+        for (const RadixNode* n : path) {
+            if (n->page_id == kInvalidKvPageId) continue;
+            const std::uint32_t lp = n->start_pos / cfg.page_tokens;
+            if (lp >= pages.size()) {
+                pages.resize(lp + 1, kInvalidKvPageId);
+            }
+            pages[lp] = n->page_id;
+        }
+        return pages;
+    }
+
+    // Demotes any existing TurnTip checkpoint on ancestors of `branch_leaf`
+    // belonging to the same `branch_id` into historical checkpoints.
+    void demote_prior_branch_tips(RadixNode* node, std::uint64_t branch_id) {
+        for (RadixNode* cur = node; cur != nullptr; cur = cur->parent) {
+            for (auto& cp : cur->checkpoints) {
+                if (cp.is_branch_tip && cp.data->branch_id == branch_id) {
+                    cp.is_branch_tip = false;
+                    stats.tip_checkpoints_ram_bytes -= cp.bytes;
+                    stats.active_tip_checkpoints -= 1;
+                    stats.historical_checkpoints_ram_bytes += cp.bytes;
+                    stats.active_historical_checkpoints += 1;
+                }
+            }
+        }
+    }
+
+    void collect_nodes(RadixNode* cur, std::vector<RadixNode*>& out) const {
+        if (!cur) return;
+        out.push_back(cur);
+        for (const auto& ch : cur->children) {
+            collect_nodes(ch.get(), out);
+        }
+    }
+
+    PrefixSpillRecord make_checkpoint_spill_record(const RadixNode* node,
+                                                   const StoredCheckpoint& cp) const {
+        PrefixSpillRecord rec;
+        rec.tokens = collect_path_tokens(node, cp.data->token_pos);
+        rec.physical_page_ids = collect_path_pages(node);
+        const std::uint32_t needed_pages =
+            (cp.data->token_pos + cfg.page_tokens - 1u) / cfg.page_tokens;
+        if (rec.physical_page_ids.size() > needed_pages) {
+            rec.physical_page_ids.resize(needed_pages);
+        }
+        rec.has_checkpoint = true;
+        rec.checkpoint = *cp.data;
+        rec.is_branch_tip = cp.is_branch_tip;
+        return rec;
+    }
+
+    bool evict_one_lru_historical_checkpoint() {
+        std::vector<RadixNode*> nodes;
+        collect_nodes(root.get(), nodes);
+
+        RadixNode* best_node = nullptr;
+        std::size_t best_idx = 0;
+        std::uint64_t best_seq = std::numeric_limits<std::uint64_t>::max();
+
+        for (RadixNode* n : nodes) {
+            for (std::size_t i = 0; i < n->checkpoints.size(); ++i) {
+                const auto& cp = n->checkpoints[i];
+                if (!cp.is_branch_tip && cp.last_access_seq < best_seq) {
+                    best_seq = cp.last_access_seq;
+                    best_node = n;
+                    best_idx = i;
+                }
+            }
+        }
+        if (!best_node) {
+            return false;
+        }
+
+        StoredCheckpoint cp = std::move(best_node->checkpoints[best_idx]);
+        best_node->checkpoints.erase(best_node->checkpoints.begin() + static_cast<std::ptrdiff_t>(best_idx));
+
+        if (cfg.spill_callback) {
+            PrefixSpillRecord rec = make_checkpoint_spill_record(best_node, cp);
+            rec.is_branch_tip = false;
+            cfg.spill_callback(rec);
+        }
+
+        stats.historical_checkpoints_ram_bytes -= cp.bytes;
+        stats.active_historical_checkpoints -= 1;
+        stats.historical_spills += 1;
+        update_total_ram();
+        return true;
+    }
+
+    bool evict_one_lru_leaf() {
+        std::vector<RadixNode*> nodes;
+        collect_nodes(root.get(), nodes);
+
+        RadixNode* victim = nullptr;
+        std::uint64_t best_seq = std::numeric_limits<std::uint64_t>::max();
+        for (RadixNode* n : nodes) {
+            if (n == root.get() || !n->children.empty() || n->pin_count > 0) {
+                continue;
+            }
+            if (n->last_access_seq < best_seq) {
+                best_seq = n->last_access_seq;
+                victim = n;
+            }
+        }
+        if (!victim || !victim->parent) {
+            return false;
+        }
+
+        bool has_tip = false;
+        std::size_t tip_idx = 0;
+        for (std::size_t i = 0; i < victim->checkpoints.size(); ++i) {
+            if (victim->checkpoints[i].is_branch_tip) {
+                has_tip = true;
+                tip_idx = i;
+                break;
+            }
+        }
+
+        const bool should_spill = has_tip ||
+                                  !victim->checkpoints.empty() ||
+                                  (!has_opaque_state && victim->page_id != kInvalidKvPageId);
+        if (cfg.spill_callback && should_spill) {
+            PrefixSpillRecord rec;
+            rec.tokens = collect_path_tokens(victim);
+            rec.physical_page_ids = collect_path_pages(victim);
+            if (has_tip) {
+                rec.has_checkpoint = true;
+                rec.checkpoint = *victim->checkpoints[tip_idx].data;
+                rec.is_branch_tip = true;
+            } else if (!victim->checkpoints.empty()) {
+                rec.has_checkpoint = true;
+                rec.checkpoint = *victim->checkpoints.back().data;
+                rec.is_branch_tip = false;
+            }
+            cfg.spill_callback(rec);
+        }
+
+        for (const auto& cp : victim->checkpoints) {
+            if (cp.is_branch_tip) {
+                stats.tip_checkpoints_ram_bytes -= cp.bytes;
+                stats.active_tip_checkpoints -= 1;
+                stats.tip_spills += 1;
+            } else {
+                stats.historical_checkpoints_ram_bytes -= cp.bytes;
+                stats.active_historical_checkpoints -= 1;
+                stats.historical_spills += 1;
+            }
+        }
+        victim->checkpoints.clear();
+
+        if (victim->page_id != kInvalidKvPageId) {
+            const std::uint32_t before_pages = stats.active_physical_pages;
+            release_page(victim->page_id);
+            if (stats.active_physical_pages < before_pages) {
+                stats.page_evictions += 1;
+            }
+            victim->page_id = kInvalidKvPageId;
+        }
+
+        RadixNode* parent = victim->parent;
+        auto& siblings = parent->children;
+        siblings.erase(
+            std::remove_if(siblings.begin(), siblings.end(),
+                           [victim](const std::unique_ptr<RadixNode>& p) { return p.get() == victim; }),
+            siblings.end());
+        update_total_ram();
+        return true;
+    }
+
+    void enforce_historical_soft_cap() {
+        const std::uint64_t soft_cap = static_cast<std::uint64_t>(
+            static_cast<double>(cfg.max_ram_bytes) * cfg.historical_checkpoint_soft_cap_ratio);
+        while (stats.historical_checkpoints_ram_bytes > soft_cap) {
+            if (!evict_one_lru_historical_checkpoint()) {
+                break;
+            }
+        }
+    }
+
+    void evict_if_needed(std::uint64_t needed_bytes) {
+        enforce_historical_soft_cap();
+        while (stats.total_ram_bytes + needed_bytes > cfg.max_ram_bytes) {
+            if (stats.historical_checkpoints_ram_bytes > 0 && evict_one_lru_historical_checkpoint()) {
+                continue;
+            }
+            if (!evict_one_lru_leaf()) {
+                break;
+            }
+        }
+    }
+
+    void attach_checkpoint_to_node(RadixNode* node, PrefixCheckpointData cp_data) {
+        const std::uint64_t bytes = cp_data.effective_bytes();
+        const bool is_tip = (cp_data.kind == CheckpointKind::TurnTip);
+
+        // Protect `node` and its ancestors from eviction while making room for `bytes`.
+        for (RadixNode* cur = node; cur != nullptr && cur != root.get(); cur = cur->parent) {
+            cur->pin_count += 1;
+        }
+
+        if (is_tip) {
+            demote_prior_branch_tips(node, cp_data.branch_id);
+        }
+
+        evict_if_needed(bytes);
+
+        for (RadixNode* cur = node; cur != nullptr && cur != root.get(); cur = cur->parent) {
+            if (cur->pin_count > 0) {
+                cur->pin_count -= 1;
+            }
+        }
+
+        for (auto it = node->checkpoints.begin(); it != node->checkpoints.end(); ++it) {
+            if (it->data->token_pos == cp_data.token_pos) {
+                if (it->is_branch_tip) {
+                    stats.tip_checkpoints_ram_bytes -= it->bytes;
+                    stats.active_tip_checkpoints -= 1;
+                } else {
+                    stats.historical_checkpoints_ram_bytes -= it->bytes;
+                    stats.active_historical_checkpoints -= 1;
+                }
+                node->checkpoints.erase(it);
+                break;
+            }
+        }
+
+        StoredCheckpoint stored;
+        stored.data = std::make_shared<PrefixCheckpointData>(std::move(cp_data));
+        stored.bytes = bytes;
+        stored.last_access_seq = ++access_seq;
+        stored.is_branch_tip = is_tip;
+
+        if (is_tip) {
+            stats.tip_checkpoints_ram_bytes += bytes;
+            stats.active_tip_checkpoints += 1;
+        } else {
+            stats.historical_checkpoints_ram_bytes += bytes;
+            stats.active_historical_checkpoints += 1;
+        }
+        node->checkpoints.push_back(std::move(stored));
+        update_total_ram();
+        enforce_historical_soft_cap();
+    }
+};
+
+PrefixCache::PrefixCache(PrefixCacheConfig cfg)
+    : cfg_(cfg)
+    , impl_(std::make_unique<Impl>(std::move(cfg))) {
+    has_opaque_state_ = impl_->has_opaque_state;
+    bytes_per_kv_page_ = impl_->bytes_per_kv_page;
+}
+
+PrefixCache::~PrefixCache() = default;
+
+PrefixLookupResult PrefixCache::lookup(std::span<const std::int32_t> tokens) {
+    PrefixLookupResult res;
+    if (tokens.empty()) {
+        return res;
+    }
+
+    RadixNode* cur = impl_->root.get();
+    std::uint32_t pos = 0;
+    const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+
+    std::vector<std::uint32_t> full_pages;
+    std::shared_ptr<const PrefixCheckpointData> best_cp;
+    RadixNode* best_cp_node = impl_->root.get();
+    RadixNode* last_matched_node = impl_->root.get();
+    std::uint32_t last_match_len = 0;
+
+    while (pos < total) {
+        RadixNode* child = nullptr;
+        for (const auto& ch : cur->children) {
+            if (!ch->tokens.empty() && ch->tokens[0] == tokens[pos]) {
+                child = ch.get();
+                break;
+            }
+        }
+        if (!child) {
+            break;
+        }
+
+        std::uint32_t m = 0;
+        const std::uint32_t limit = std::min<std::uint32_t>(
+            static_cast<std::uint32_t>(child->tokens.size()), total - pos);
+        while (m < limit && child->tokens[m] == tokens[pos + m]) {
+            ++m;
+        }
+        child->last_access_seq = ++impl_->access_seq;
+
+        if (impl_->bytes_per_kv_page > 0 && child->page_id != kInvalidKvPageId) {
+            const std::uint32_t lp = child->start_pos / impl_->cfg.page_tokens;
+            if (lp >= full_pages.size()) {
+                full_pages.resize(lp + 1, kInvalidKvPageId);
+            }
+            full_pages[lp] = child->page_id;
+        }
+
+        for (auto& cp : child->checkpoints) {
+            if (cp.data->token_pos <= child->start_pos + m) {
+                cp.last_access_seq = impl_->access_seq;
+                if (!best_cp || cp.data->token_pos >= best_cp->token_pos) {
+                    best_cp = cp.data;
+                    best_cp_node = child;
+                }
+            }
+        }
+
+        pos += m;
+        last_matched_node = child;
+        last_match_len = m;
+        if (m < child->tokens.size()) {
+            break;
+        }
+        cur = child;
+    }
+
+    res.lcp_tokens = pos;
+    if (impl_->has_opaque_state) {
+        if (best_cp) {
+            res.cache_n = best_cp->token_pos;
+            res.checkpoint = best_cp;
+            res.matched_node_id = best_cp_node->id;
+        } else {
+            res.cache_n = 0;
+            res.matched_node_id = 0;
+        }
+    } else {
+        res.cache_n = pos;
+        res.matched_node_id = last_matched_node->id;
+    }
+
+    if (res.cache_n > 0 && impl_->bytes_per_kv_page > 0) {
+        const std::uint32_t needed_pages =
+            (res.cache_n + impl_->cfg.page_tokens - 1u) / impl_->cfg.page_tokens;
+        if (full_pages.size() >= needed_pages) {
+            res.page_table.assign(full_pages.begin(),
+                                  full_pages.begin() + static_cast<std::ptrdiff_t>(needed_pages));
+        } else {
+            res.page_table = std::move(full_pages);
+        }
+    }
+
+    const std::uint32_t tail_rem = res.cache_n % impl_->cfg.page_tokens;
+    if (tail_rem != 0 && !res.page_table.empty()) {
+        const std::uint32_t tail_pid = res.page_table.back();
+        const bool is_leaf_end = (res.cache_n == pos) &&
+                                 (last_match_len == last_matched_node->tokens.size()) &&
+                                 last_matched_node->children.empty() &&
+                                 (page_refcount(tail_pid) == 1);
+        res.tail_needs_cow = !is_leaf_end;
+    }
+
+    return res;
+}
+
+PrefixCache::BranchWritePlan PrefixCache::begin_branch_write(
+    std::span<const std::int32_t> tokens, const PrefixLookupResult& match) {
+    BranchWritePlan plan;
+    plan.start_pos = match.cache_n;
+
+    ActivePin pin;
+    if (match.matched_node_id != 0) {
+        if (RadixNode* matched = impl_->find_node_by_id(impl_->root.get(), match.matched_node_id)) {
+            impl_->pin_path(matched, pin);
+        }
+    }
+
+    const std::uint32_t pt_size = tokens.empty()
+        ? 0u
+        : (static_cast<std::uint32_t>(tokens.size()) + impl_->cfg.page_tokens - 1u) / impl_->cfg.page_tokens;
+
+    if (impl_->bytes_per_kv_page > 0 && pt_size > 0) {
+        plan.page_table.resize(pt_size, kInvalidKvPageId);
+        const std::uint32_t copy_pages = std::min<std::uint32_t>(
+            static_cast<std::uint32_t>(match.page_table.size()), pt_size);
+        for (std::uint32_t i = 0; i < copy_pages; ++i) {
+            plan.page_table[i] = match.page_table[i];
+        }
+
+        const std::uint32_t tail_rem = match.cache_n % impl_->cfg.page_tokens;
+        if (tail_rem != 0 && match.tail_needs_cow && !match.page_table.empty()) {
+            const std::uint32_t tail_idx = match.cache_n / impl_->cfg.page_tokens;
+            const std::uint32_t src_pid = match.page_table[tail_idx];
+            const std::uint32_t dst_pid = impl_->allocate_page();
+            pin.allocated_pages.push_back(dst_pid);
+            if (impl_->cfg.cow_page_copy) {
+                impl_->cfg.cow_page_copy(src_pid, dst_pid, tail_rem);
+            }
+            impl_->stats.cow_copies += 1;
+            plan.page_table[tail_idx] = dst_pid;
+        }
+
+        const std::uint32_t first_new_page =
+            (match.cache_n + impl_->cfg.page_tokens - 1u) / impl_->cfg.page_tokens;
+        for (std::uint32_t p = first_new_page; p < pt_size; ++p) {
+            const std::uint32_t pid = impl_->allocate_page();
+            pin.allocated_pages.push_back(pid);
+            plan.page_table[p] = pid;
+        }
+        if (first_new_page < pt_size) {
+            std::sort(plan.page_table.begin() + static_cast<std::ptrdiff_t>(first_new_page),
+                      plan.page_table.end());
+        }
+    }
+
+    plan.pin_handle = impl_->next_pin_handle++;
+    impl_->active_pins.emplace(plan.pin_handle, std::move(pin));
+    return plan;
+}
+
+void PrefixCache::commit_branch_write(std::uint64_t pin_handle,
+                                      std::span<const std::int32_t> tokens,
+                                      const BranchWritePlan& plan,
+                                      std::uint64_t branch_id,
+                                      std::vector<PrefixCheckpointData> checkpoints) {
+    std::sort(checkpoints.begin(), checkpoints.end(),
+              [](const PrefixCheckpointData& a, const PrefixCheckpointData& b) {
+                  return a.token_pos < b.token_pos;
+              });
+
+    RadixNode* cur = impl_->root.get();
+    std::uint32_t pos = 0;
+    const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+    std::vector<RadixNode*> path_nodes;
+
+    while (pos < total) {
+        RadixNode* child = nullptr;
+        for (const auto& ch : cur->children) {
+            if (!ch->tokens.empty() && ch->tokens[0] == tokens[pos]) {
+                child = ch.get();
+                break;
+            }
+        }
+
+        if (child) {
+            std::uint32_t m = 0;
+            const std::uint32_t limit = std::min<std::uint32_t>(
+                static_cast<std::uint32_t>(child->tokens.size()), total - pos);
+            while (m < limit && child->tokens[m] == tokens[pos + m]) {
+                ++m;
+            }
+            if (m < child->tokens.size()) {
+                impl_->split_node(child, m);
+            }
+            child->last_access_seq = ++impl_->access_seq;
+            path_nodes.push_back(child);
+            pos += m;
+            cur = child;
+            continue;
+        }
+
+        const std::uint32_t lp = pos / impl_->cfg.page_tokens;
+        const std::uint32_t page_end = (lp + 1u) * impl_->cfg.page_tokens;
+        const std::uint32_t chunk_end = std::min(total, page_end);
+        const std::uint32_t chunk_len = chunk_end - pos;
+
+        auto node = std::make_unique<RadixNode>();
+        node->id = impl_->next_node_id++;
+        node->parent = cur;
+        node->start_pos = pos;
+        node->tokens.assign(tokens.begin() + static_cast<std::ptrdiff_t>(pos),
+                            tokens.begin() + static_cast<std::ptrdiff_t>(chunk_end));
+        node->last_access_seq = ++impl_->access_seq;
+
+        if (impl_->bytes_per_kv_page > 0 && lp < plan.page_table.size()) {
+            node->page_id = plan.page_table[lp];
+            impl_->retain_page(node->page_id);
+        }
+
+        RadixNode* node_ptr = node.get();
+        cur->children.push_back(std::move(node));
+        path_nodes.push_back(node_ptr);
+        pos += chunk_len;
+        cur = node_ptr;
+    }
+
+    for (RadixNode* n : path_nodes) {
+        n->pin_count += 1;
+    }
+
+    for (auto& cp : checkpoints) {
+        if (cp.branch_id == 0) {
+            cp.branch_id = branch_id;
+        }
+        if (cp.token_pos == 0) {
+            impl_->attach_checkpoint_to_node(impl_->root.get(), std::move(cp));
+            continue;
+        }
+        for (RadixNode* n : path_nodes) {
+            if (cp.token_pos > n->start_pos && cp.token_pos <= n->end_pos()) {
+                impl_->attach_checkpoint_to_node(n, std::move(cp));
+                break;
+            }
+        }
+    }
+
+    for (RadixNode* n : path_nodes) {
+        if (n->pin_count > 0) {
+            n->pin_count -= 1;
+        }
+    }
+
+    impl_->unpin_handle(pin_handle);
+}
+
+void PrefixCache::abort_branch_write(std::uint64_t pin_handle,
+                                     std::span<const std::int32_t> completed_tokens,
+                                     const BranchWritePlan& plan,
+                                     std::uint64_t branch_id,
+                                     std::optional<PrefixCheckpointData> abort_checkpoint) {
+    std::vector<PrefixCheckpointData> cps;
+    const std::uint32_t new_tokens = completed_tokens.size() > plan.start_pos
+        ? static_cast<std::uint32_t>(completed_tokens.size()) - plan.start_pos
+        : 0u;
+    if (abort_checkpoint.has_value() && new_tokens >= impl_->cfg.abort_checkpoint_min_new_tokens) {
+        abort_checkpoint->kind = CheckpointKind::AbortBoundary;
+        abort_checkpoint->token_pos = static_cast<std::uint32_t>(completed_tokens.size());
+        abort_checkpoint->branch_id = branch_id;
+        cps.push_back(std::move(*abort_checkpoint));
+    }
+    if (completed_tokens.size() > plan.start_pos) {
+        commit_branch_write(pin_handle, completed_tokens, plan, branch_id, std::move(cps));
+    } else {
+        impl_->unpin_handle(pin_handle);
+    }
+}
+
+void PrefixCache::add_checkpoint(std::span<const std::int32_t> tokens,
+                                 PrefixCheckpointData checkpoint) {
+    RadixNode* cur = impl_->root.get();
+    std::uint32_t pos = 0;
+    const std::uint32_t target = std::min<std::uint32_t>(
+        checkpoint.token_pos, static_cast<std::uint32_t>(tokens.size()));
+    while (pos < target) {
+        RadixNode* child = nullptr;
+        for (const auto& ch : cur->children) {
+            if (!ch->tokens.empty() && ch->tokens[0] == tokens[pos]) {
+                child = ch.get();
+                break;
+            }
+        }
+        if (!child) break;
+        const std::uint32_t rem = target - pos;
+        if (rem <= child->tokens.size()) {
+            impl_->attach_checkpoint_to_node(child, std::move(checkpoint));
+            return;
+        }
+        pos += static_cast<std::uint32_t>(child->tokens.size());
+        cur = child;
+    }
+}
+
+std::uint32_t PrefixCache::page_refcount(std::uint32_t phys_page_id) const {
+    if (phys_page_id == kInvalidKvPageId || phys_page_id >= impl_->page_ref_counts.size()) {
+        return 0;
+    }
+    return impl_->page_ref_counts[phys_page_id];
+}
+
+PrefixCacheStats PrefixCache::stats() const {
+    return impl_->stats;
+}
+
+std::vector<PrefixSpillRecord> PrefixCache::snapshot_flushable_prefixes(
+    std::uint32_t min_tokens) const {
+    std::vector<PrefixSpillRecord> out;
+    std::vector<RadixNode*> nodes;
+    impl_->collect_nodes(impl_->root.get(), nodes);
+
+    if (impl_->has_opaque_state) {
+        for (const RadixNode* n : nodes) {
+            for (const auto& cp : n->checkpoints) {
+                if (cp.data->token_pos < min_tokens) {
+                    continue;
+                }
+                PrefixSpillRecord rec = impl_->make_checkpoint_spill_record(n, cp);
+                if (rec.tokens.size() < min_tokens) {
+                    continue;
+                }
+                out.push_back(std::move(rec));
+            }
+        }
+    } else {
+        for (const RadixNode* n : nodes) {
+            if (n == impl_->root.get() || !n->children.empty()) {
+                continue;
+            }
+            if (n->end_pos() < min_tokens) {
+                continue;
+            }
+            PrefixSpillRecord rec;
+            rec.tokens = impl_->collect_path_tokens(n);
+            if (rec.tokens.size() < min_tokens) {
+                continue;
+            }
+            rec.physical_page_ids = impl_->collect_path_pages(n);
+            rec.has_checkpoint = false;
+            rec.is_branch_tip = true;
+            out.push_back(std::move(rec));
+        }
+    }
+    return out;
+}
+
+void PrefixCache::clear() {
+    impl_->reset_tree();
+}
+
+} // namespace m1infer::core

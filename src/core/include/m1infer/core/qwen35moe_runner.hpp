@@ -1,0 +1,142 @@
+#pragma once
+
+#include <m1infer/core/expert_streamed.hpp>
+#include <m1infer/core/expert_streamed_loader.hpp>
+#include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/prefix_cache.hpp>
+#include <m1infer/core/prefill_runner.hpp>
+#include <m1infer/core/qwen35_runner.hpp>
+#include <m1infer/metal/dense_kernels.hpp>
+#include <m1infer/metal/gated_delta_net.hpp>
+#include <m1infer/metal/moe_kernels.hpp>
+#include <m1infer/metal/paged_attention.hpp>
+#include <m1infer/metal/shader_runtime.hpp>
+#include <m1infer/metal/shared_event_sync.hpp>
+#include <m1infer/metal/zero_copy_buffer.hpp>
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace m1infer::core {
+
+struct Qwen35MoeRunnerOptions {
+    std::string shader_dir;
+    bool no_shader_cache = false;
+    std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
+};
+
+// End-to-end Expert-Streamed Qwen3.6-35B-A3B (qwen35moe) runner: pinned
+// dense layers plus two-mode NVMe expert streaming through the Expert
+// Cache and Prefill Staging Ring.
+class Qwen35MoeRunner {
+public:
+    Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen35Config& cfg,
+                    MemoryLedger* ledger, const Qwen35MoeRunnerOptions& opts = {});
+    ~Qwen35MoeRunner();
+
+    Qwen35MoeRunner(const Qwen35MoeRunner&) = delete;
+    Qwen35MoeRunner& operator=(const Qwen35MoeRunner&) = delete;
+
+    const Qwen35Config& config() const { return cfg_; }
+    // Per-layer expert slot layout + quant types (finding #3: layers may
+    // differ; dispatch uses these, never the first layer's extents).
+    const ExpertLayerLayout& layer_expert_layout(std::uint32_t layer) const {
+        return layers_.at(layer).expert_layout;
+    }
+    std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
+    void set_max_chunk_tokens(std::uint32_t chunk_tokens);
+    std::uint64_t scratch_reserved_bytes() const { return scratch_reserved_; }
+    const ExpertCache::Stats& expert_cache_stats() const { return pool_->expert_cache().stats(); }
+
+    ActivePrefixState create_prefix_state(
+        std::uint32_t max_seq_len,
+        metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) const;
+
+    PrefillStats prefill(std::span<const std::int32_t> tokens, ActivePrefixState& state,
+                         std::uint32_t start_pos = 0);
+
+    WarmPrefillResult prefill_warm(std::span<const std::int32_t> tokens, Qwen35PrefixPool& pool,
+                                   ActivePrefixState& state, const WarmPrefillOptions& opts = {});
+
+    std::span<const metal::TopKCandidate> decode_step(std::int32_t token_id, std::uint32_t pos,
+                                                      ActivePrefixState& state,
+                                                      std::uint32_t top_k = 256);
+
+    std::vector<float> eval_logits_f32(std::span<const std::int32_t> tokens,
+                                       ActivePrefixState& state, std::uint32_t start_pos = 0);
+
+    std::vector<float> eval_logits_f32_warm(std::span<const std::int32_t> tokens,
+                                            Qwen35PrefixPool& pool, ActivePrefixState& state,
+                                            const WarmPrefillOptions& opts = {},
+                                            WarmPrefillResult* out_result = nullptr);
+
+private:
+    struct LayerView {
+        std::uint32_t layer_idx = 0;
+        TensorSlice attn_norm;
+        TensorSlice post_attention_norm;
+        TensorSlice router;         // ffn_gate_inp [d_model, n_experts]
+        TensorSlice shexp_gate_inp; // ffn_gate_inp_shexp [d_model]
+        TensorSlice shexp_gate;
+        TensorSlice shexp_up;
+        TensorSlice shexp_down;
+        // SSM
+        TensorSlice attn_qkv, attn_gate, ssm_a, ssm_dt_bias, ssm_alpha, ssm_beta, ssm_conv1d,
+            ssm_norm, ssm_out;
+        // Full attention
+        TensorSlice attn_q, attn_k, attn_v, attn_output, attn_q_norm, attn_k_norm;
+        bool is_full_attention = false;
+        ExpertLayerLayout expert_layout;
+    };
+
+    void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
+    void run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
+                        const ActivationChunk& act);
+    void run_shared_expert(void* cmd_buf, const LayerView& lw, std::uint32_t tokens);
+    void run_chunk(std::uint32_t chunk_tokens, std::uint32_t start_pos, ActivePrefixState& state);
+    struct ExpertLoadItem {
+        std::uint32_t expert_id = 0;
+        std::uint32_t pool_id = 0; // 0 = Expert Cache, 1 = Prefill Staging Ring
+        std::uint32_t slot_index = 0;
+    };
+    ExpertStreamer::Batch submit_expert_loads(std::uint32_t layer,
+                                              const std::vector<ExpertLoadItem>& items,
+                                              std::uint32_t ring_side);
+
+    Qwen35Config cfg_;
+    const ExpertStreamedModelPool* pool_ = nullptr;
+    MemoryLedger* ledger_ = nullptr;
+    metal::MetalDevice device_;
+    metal::ShaderRuntime shader_runtime_;
+    metal::DenseKernels kernels_;
+    metal::PagedAttention paged_attn_;
+    metal::GatedDeltaNet gdn_;
+    metal::MoEKernels moe_kernels_;
+    metal::SharedEventSync shared_event_;
+
+    std::vector<LayerView> layers_;
+    TensorSlice token_embd_;
+    TensorSlice output_norm_;
+    TensorSlice output_weight_;
+
+    std::uint32_t max_chunk_tokens_ = kDefaultPrefillChunkTokens;
+    std::uint32_t allocated_max_chunk_tokens_ = kDefaultPrefillChunkTokens;
+
+    metal::ZeroCopyBuffer scratch_;
+    std::uint64_t scratch_reserved_ = 0;
+    std::size_t off_hidden_ = 0, off_norm_ = 0, off_qkv_ = 0, off_q_ = 0, off_gate_ = 0,
+        off_k_ = 0, off_v_ = 0, off_alpha_ = 0, off_beta_ = 0, off_attn_out_ = 0, off_logits_ = 0,
+        off_topk_scratch_ = 0, off_token_ids_ = 0, off_router_logits_ = 0, off_shexp_scalar_ = 0,
+        off_ffn_gate_ = 0, off_ffn_up_ = 0, off_shared_out_ = 0, off_moe_out_ = 0,
+        off_moe_out2_ = 0, off_moe_scratch_ = 0, off_topk_ids_ = 0, off_topk_weights_ = 0,
+        off_slot_table_ = 0, off_wave_ids_ = 0, off_wave_weights_ = 0;
+
+    metal::ZeroCopyBuffer topk_out_buf_[2];
+    void* pending_decode_cmd_[2] = {nullptr, nullptr};
+    std::uint32_t decode_slot_ = 0;
+};
+
+} // namespace m1infer::core

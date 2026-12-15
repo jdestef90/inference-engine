@@ -1,0 +1,254 @@
+#include <m1infer/metal/moe_kernels.hpp>
+#include <m1infer/metal/shader_runtime.hpp>
+
+#import <Foundation/Foundation.h>
+#include <Metal/Metal.h>
+
+#include <stdexcept>
+
+namespace m1infer::metal {
+
+namespace {
+
+struct MoEParams {
+    std::uint32_t num_tokens;
+    std::uint32_t num_experts;
+    std::uint32_t top_k;
+    std::uint32_t d_model;
+    std::uint32_t d_ff_exp;
+    std::uint32_t wtype;
+    std::uint32_t activation;
+    std::uint32_t flags;
+    std::uint32_t slot_stride_bytes;
+    std::uint32_t gate_offset_in_slot;
+    std::uint32_t up_offset_in_slot;
+    std::uint32_t down_offset_in_slot;
+    std::uint32_t down_wtype;
+};
+
+constexpr std::uint32_t ceil_div(std::uint32_t a, std::uint32_t b) {
+    return (a + b - 1u) / b;
+}
+
+constexpr std::size_t align16(std::size_t v) {
+    return (v + 15u) & ~std::size_t(15u);
+}
+
+struct PrefillScratchLayout {
+    std::size_t indirect_gate_up_off;
+    std::size_t indirect_down_off;
+    std::size_t expert_counts_off;
+    std::size_t expert_offsets_off;
+    std::size_t sorted_pairs_off;
+    std::size_t tile_info_off;
+    std::size_t h_off;
+    std::size_t y_off;
+    std::size_t total_bytes;
+};
+
+PrefillScratchLayout compute_prefill_layout(std::uint32_t num_tokens,
+                                            std::uint32_t num_experts,
+                                            std::uint32_t top_k,
+                                            std::uint32_t d_model,
+                                            std::uint32_t d_ff_exp) {
+    const std::size_t total_pairs = static_cast<std::size_t>(num_tokens) * top_k;
+    const std::size_t max_tiles = total_pairs / 32u + num_experts;
+    PrefillScratchLayout l{};
+    std::size_t cur = 0;
+    l.indirect_gate_up_off = cur; cur += 16u;
+    l.indirect_down_off = cur;    cur += 16u;
+    l.expert_counts_off = cur;    cur += align16(static_cast<std::size_t>(num_experts) * 4u);
+    l.expert_offsets_off = cur;   cur += align16(static_cast<std::size_t>(num_experts + 1u) * 4u);
+    l.sorted_pairs_off = cur;     cur += align16(total_pairs * 4u);
+    l.tile_info_off = cur;        cur += align16(max_tiles * 12u);
+    l.h_off = cur;                cur += align16(total_pairs * d_ff_exp * sizeof(float));
+    l.y_off = cur;                cur += align16(total_pairs * d_model * sizeof(float));
+    l.total_bytes = cur;
+    return l;
+}
+
+} // namespace
+
+struct MoEKernels::Impl {
+    ShaderRuntime& runtime;
+    explicit Impl(ShaderRuntime& rt) : runtime(rt) {}
+
+    id<MTLComputePipelineState> pipeline(const char* name) {
+        return (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline(name);
+    }
+};
+
+MoEKernels::MoEKernels(void* /*device*/, ShaderRuntime& runtime)
+    : impl_(std::make_unique<Impl>(runtime)) {}
+
+MoEKernels::~MoEKernels() = default;
+
+std::size_t MoEKernels::scratch_bytes(std::uint32_t num_tokens,
+                                      std::uint32_t num_experts,
+                                      std::uint32_t top_k,
+                                      std::uint32_t d_model,
+                                      std::uint32_t d_ff_exp) {
+    if (num_tokens <= 1u) {
+        return static_cast<std::size_t>(top_k) * d_ff_exp * sizeof(float);
+    }
+    return compute_prefill_layout(num_tokens, num_experts, top_k, d_model, d_ff_exp).total_bytes;
+}
+
+void MoEKernels::encode_moe_forward(void* command_buffer,
+                                      QuantType wtype,
+                                      QuantType down_wtype,
+                                      MoEActivation activation,
+                                      const void* expert_cache_buf,
+                                      std::size_t expert_cache_offset,
+                                      const void* staging_ring_buf,
+                                      std::size_t staging_ring_offset,
+                                      const void* slot_table_buf,
+                                      std::size_t slot_table_offset,
+                                      std::size_t slot_stride_bytes,
+                                      std::size_t gate_offset_in_slot,
+                                      std::size_t up_offset_in_slot,
+                                      std::size_t down_offset_in_slot,
+                                      const void* down_scale_buf,
+                                      std::size_t down_scale_offset,
+                                      const void* x_buf,
+                                      std::size_t x_offset,
+                                      const void* topk_ids_buf,
+                                      std::size_t topk_ids_offset,
+                                      const void* topk_weights_buf,
+                                      std::size_t topk_weights_offset,
+                                      void* out_buf,
+                                      std::size_t out_offset,
+                                      void* scratch_buf,
+                                      std::size_t scratch_offset,
+                                      std::uint32_t num_tokens,
+                                      std::uint32_t num_experts,
+                                      std::uint32_t top_k,
+                                      std::uint32_t d_model,
+                                      std::uint32_t d_ff_exp,
+                                      bool x_is_f16,
+                                      bool out_is_f16) {
+    if (num_tokens == 0 || num_experts == 0 || top_k == 0 || d_model == 0 || d_ff_exp == 0) {
+        return;
+    }
+
+    id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)command_buffer;
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    if (enc == nil) {
+        throw std::runtime_error("failed to create MTLComputeCommandEncoder");
+    }
+
+    const MoEParams params{
+        num_tokens,
+        num_experts,
+        top_k,
+        d_model,
+        d_ff_exp,
+        static_cast<std::uint32_t>(wtype),
+        static_cast<std::uint32_t>(activation),
+        (x_is_f16 ? 1u : 0u) | (out_is_f16 ? 2u : 0u) | (down_scale_buf != nullptr ? 4u : 0u),
+        static_cast<std::uint32_t>(slot_stride_bytes),
+        static_cast<std::uint32_t>(gate_offset_in_slot),
+        static_cast<std::uint32_t>(up_offset_in_slot),
+        static_cast<std::uint32_t>(down_offset_in_slot),
+        static_cast<std::uint32_t>(down_wtype),
+    };
+
+    id<MTLBuffer> cache_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(expert_cache_buf);
+    id<MTLBuffer> ring_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(
+        staging_ring_buf != nullptr ? staging_ring_buf : expert_cache_buf);
+    const NSUInteger ring_off = staging_ring_buf != nullptr ? staging_ring_offset : expert_cache_offset;
+    id<MTLBuffer> slot_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(slot_table_buf);
+    id<MTLBuffer> x_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
+    id<MTLBuffer> ids_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(topk_ids_buf);
+    id<MTLBuffer> w_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(topk_weights_buf);
+    id<MTLBuffer> out_mtl = (__bridge id<MTLBuffer>)out_buf;
+    id<MTLBuffer> scratch_mtl = (__bridge id<MTLBuffer>)scratch_buf;
+    id<MTLBuffer> scale_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(
+        down_scale_buf != nullptr ? down_scale_buf : topk_weights_buf);
+    const NSUInteger scale_off = down_scale_buf != nullptr ? down_scale_offset : topk_weights_offset;
+
+    if (num_tokens == 1u) {
+        // 1. Gate + Up + Activation
+        [enc setComputePipelineState:impl_->pipeline("moe_gate_up_gemv")];
+        [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
+        [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
+        [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
+        [enc setBuffer:x_mtl offset:x_offset atIndex:3];
+        [enc setBuffer:ids_mtl offset:topk_ids_offset atIndex:4];
+        [enc setBuffer:scratch_mtl offset:scratch_offset atIndex:5];
+        [enc setBytes:&params length:sizeof(params) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_ff_exp, 16u), top_k, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+
+        // 2. Down + Weighted Top-k Reduction
+        [enc setComputePipelineState:impl_->pipeline("moe_down_reduce_gemv")];
+        [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
+        [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
+        [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
+        [enc setBuffer:scale_mtl offset:scale_off atIndex:3];
+        [enc setBuffer:scratch_mtl offset:scratch_offset atIndex:4];
+        [enc setBuffer:ids_mtl offset:topk_ids_offset atIndex:5];
+        [enc setBuffer:w_mtl offset:topk_weights_offset atIndex:6];
+        [enc setBuffer:out_mtl offset:out_offset atIndex:7];
+        [enc setBytes:&params length:sizeof(params) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_model, 16u), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    } else {
+        const auto lay = compute_prefill_layout(num_tokens, num_experts, top_k, d_model, d_ff_exp);
+
+        // 1. Count & bin (token, k_idx) pairs by expert_id + build indirect dispatch args
+        [enc setComputePipelineState:impl_->pipeline("moe_count_and_bin")];
+        [enc setBuffer:ids_mtl offset:topk_ids_offset atIndex:0];
+        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.expert_counts_off atIndex:1];
+        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.expert_offsets_off atIndex:2];
+        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.sorted_pairs_off atIndex:3];
+        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.tile_info_off atIndex:4];
+        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.indirect_gate_up_off atIndex:5];
+        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.indirect_down_off atIndex:6];
+        [enc setBytes:&params length:sizeof(params) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        // 2. Indirect Tiled Gather-GEMM (Gate + Up + Activation)
+        [enc setComputePipelineState:impl_->pipeline("moe_gate_up_gemm")];
+        [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
+        [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
+        [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
+        [enc setBuffer:x_mtl offset:x_offset atIndex:3];
+        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.sorted_pairs_off atIndex:4];
+        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.tile_info_off atIndex:5];
+        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.h_off atIndex:6];
+        [enc setBytes:&params length:sizeof(params) atIndex:7];
+        [enc dispatchThreadgroupsWithIndirectBuffer:scratch_mtl
+                               indirectBufferOffset:scratch_offset + lay.indirect_gate_up_off
+                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        // 3. Indirect Tiled Gather-GEMM (Down)
+        [enc setComputePipelineState:impl_->pipeline("moe_down_gemm")];
+        [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
+        [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
+        [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
+        [enc setBuffer:scale_mtl offset:scale_off atIndex:3];
+        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.h_off atIndex:4];
+        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.sorted_pairs_off atIndex:5];
+        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.tile_info_off atIndex:6];
+        [enc setBuffer:w_mtl offset:topk_weights_offset atIndex:7];
+        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.y_off atIndex:8];
+        [enc setBytes:&params length:sizeof(params) atIndex:9];
+        [enc dispatchThreadgroupsWithIndirectBuffer:scratch_mtl
+                               indirectBufferOffset:scratch_offset + lay.indirect_down_off
+                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        // 4. Deterministic FP32 top-k weighted reduction
+        [enc setComputePipelineState:impl_->pipeline("moe_reduce_tokens")];
+        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.y_off atIndex:0];
+        [enc setBuffer:out_mtl offset:out_offset atIndex:1];
+        [enc setBytes:&params length:sizeof(params) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_model, 256u), num_tokens, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    [enc endEncoding];
+}
+
+} // namespace m1infer::metal

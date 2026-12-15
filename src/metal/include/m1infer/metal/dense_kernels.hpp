@@ -1,0 +1,273 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+namespace m1infer::metal {
+
+class ShaderRuntime;
+
+enum class QuantType : std::uint8_t {
+    F32 = 0,
+    F16 = 1,
+    Q8_0 = 2,
+    Q4_K = 3,
+    Q5_K = 4,
+    Q6_K = 5,
+    IQ4_XS = 6,
+    IQ4_NL = 7,
+    IQ3_S = 8,
+};
+
+struct TopKCandidate {
+    float logit;
+    std::uint32_t token_id;
+};
+static_assert(sizeof(TopKCandidate) == 8, "TopKCandidate must be 8 bytes");
+
+// RAII wrapper around id<MTLDevice> so pure C++20 callers (and tests)
+// can acquire the default M1 Metal device without Objective-C++.
+class MetalDevice {
+public:
+    MetalDevice();
+    ~MetalDevice();
+
+    MetalDevice(const MetalDevice&) = delete;
+    MetalDevice& operator=(const MetalDevice&) = delete;
+    MetalDevice(MetalDevice&& other) noexcept;
+    MetalDevice& operator=(MetalDevice&& other) noexcept;
+
+    void* handle() const noexcept { return device_; }
+
+private:
+    void* device_ = nullptr;
+};
+
+// Dispatch wrapper for dense quantized Metal GEMM/GEMV and core transformer
+// kernels (RMSNorm, RoPE, SwiGLU, GeGLU, residual add, GPU top-k pre-filter).
+//
+// All encode_* methods accept an opaque id<MTLCommandBuffer> (from
+// new_command_buffer()) and opaque id<MTLBuffer> handles (e.g., from
+// ZeroCopyBuffer::native_buffer()) with byte offsets, allowing callers to
+// batch an entire transformer layer into one command buffer.
+class DenseKernels {
+public:
+    DenseKernels(void* device, ShaderRuntime& runtime);
+    ~DenseKernels();
+
+    DenseKernels(const DenseKernels&) = delete;
+    DenseKernels& operator=(const DenseKernels&) = delete;
+
+    // Creates a retained id<MTLCommandBuffer> (opaque handle).
+    // Must be passed to commit_and_wait(), commit_async(), or release_command_buffer().
+    void* new_command_buffer();
+    void commit_and_wait(void* command_buffer);
+    void commit_async(void* command_buffer);
+    void wait_completed(void* command_buffer);
+    void release_command_buffer(void* command_buffer);
+
+    // Optional shared compute encoder for batching all layer dispatches
+    // without per-op encoder barriers.
+    void* begin_compute_encoder(void* command_buffer);
+    void end_compute_encoder(void* encoder);
+
+    // Vectorized decode GEMV: y = W * x, where W is [N, K] row-major in `wtype`,
+    // x is [K] (F16 if x_is_f16, else F32), y is [N] (F16 if y_is_f16, else F32).
+    void encode_gemv(void* command_buffer,
+                     QuantType wtype,
+                     const void* w_buf,
+                     std::size_t w_offset,
+                     const void* x_buf,
+                     std::size_t x_offset,
+                     void* y_buf,
+                     std::size_t y_offset,
+                     std::uint32_t N,
+                     std::uint32_t K,
+                     bool x_is_f16 = true,
+                     bool y_is_f16 = true);
+
+    // Tiled prefill GEMM: C = A * W^T, where A is [M, K] row-major,
+    // W is [N, K] row-major in `wtype`, C is [M, N] row-major.
+    void encode_gemm(void* command_buffer,
+                     QuantType wtype,
+                     const void* w_buf,
+                     std::size_t w_offset,
+                     const void* a_buf,
+                     std::size_t a_offset,
+                     void* c_buf,
+                     std::size_t c_offset,
+                     std::uint32_t M,
+                     std::uint32_t N,
+                     std::uint32_t K,
+                     bool a_is_f16 = true,
+                     bool c_is_f16 = true);
+
+    // FP32-precision RMSNorm over [rows, dim]:
+    // out[r, i] = (x[r, i] * rsqrt(mean(x[r, :]^2) + eps)) * (weight[i] + weight_offset)
+    // Handles standard RMSNorm (weight_offset = 0.0f), Gemma4 (1 + weight)
+    // (weight_offset = 1.0f), and per-head Q/K norm (rows = num_tokens * num_heads, dim = head_dim).
+    void encode_rmsnorm(void* command_buffer,
+                        const void* x_buf,
+                        std::size_t x_offset,
+                        const void* weight_buf,
+                        std::size_t weight_offset_bytes,
+                        void* out_buf,
+                        std::size_t out_offset,
+                        std::uint32_t rows,
+                        std::uint32_t dim,
+                        float eps,
+                        float weight_offset = 0.0f,
+                        bool x_is_f16 = true,
+                        bool weight_is_f16 = false,
+                        bool out_is_f16 = true,
+                        bool has_weight = true);
+
+    // FP32-precision RoPE over [num_tokens, num_heads, head_dim] (in-place or out-of-place):
+    // Supports standard interleaved (is_neox = false) and NeoX split-half (is_neox = true),
+    // partial rotary (rot_dim <= head_dim), and per-token positions buffer (or pos_offset + tok_idx
+    // when positions_buf == nullptr).
+    void encode_rope(void* command_buffer,
+                     const void* x_buf,
+                     std::size_t x_offset,
+                     void* out_buf,
+                     std::size_t out_offset,
+                     const void* positions_buf,
+                     std::size_t positions_offset,
+                     std::uint32_t num_tokens,
+                     std::uint32_t num_heads,
+                     std::uint32_t head_dim,
+                     std::uint32_t rot_dim,
+                     std::uint32_t pos_offset,
+                     float freq_base,
+                     float freq_scale = 1.0f,
+                     bool is_neox = true,
+                     bool io_is_f16 = true,
+                     std::uint32_t freq_dim = 0);
+
+    // SwiGLU: out[i] = silu(gate[i]) * up[i] (FP32 internal math).
+    void encode_swiglu(void* command_buffer,
+                       const void* gate_buf,
+                       std::size_t gate_offset,
+                       const void* up_buf,
+                       std::size_t up_offset,
+                       void* out_buf,
+                       std::size_t out_offset,
+                       std::uint32_t count,
+                       bool io_is_f16 = true);
+
+    // GeGLU: out[i] = gelu_tanh(gate[i]) * up[i] (FP32 internal math).
+    void encode_geglu(void* command_buffer,
+                      const void* gate_buf,
+                      std::size_t gate_offset,
+                      const void* up_buf,
+                      std::size_t up_offset,
+                      void* out_buf,
+                      std::size_t out_offset,
+                      std::uint32_t count,
+                      bool io_is_f16 = true);
+
+    // Final-logit softcapping (Gemma): out[i] = cap * tanh(x[i] / cap), in place.
+    void encode_softcap(void* command_buffer,
+                        void* x_buf,
+                        std::size_t x_offset,
+                        std::uint32_t count,
+                        float cap,
+                        bool io_is_f16 = false);
+
+    // Residual add: out[i] = a[i] + scale * b[i] (FP32 internal math).
+    void encode_residual_add(void* command_buffer,
+                             const void* a_buf,
+                             std::size_t a_offset,
+                             const void* b_buf,
+                             std::size_t b_offset,
+                             void* out_buf,
+                             std::size_t out_offset,
+                             std::uint32_t count,
+                             float scale = 1.0f,
+                             bool io_is_f16 = true);
+
+    // Embedding lookup: dequantizes rows `token_ids[0..n_tokens)` from `embd_buf`
+    // ([vocab_size, n_embd] row-major in `wtype`) into `out_buf` ([n_tokens, n_embd]).
+    void encode_embed_lookup(void* command_buffer,
+                             QuantType wtype,
+                             const void* embd_buf,
+                             std::size_t embd_offset,
+                             const void* token_ids_buf,
+                             std::size_t token_ids_offset,
+                             void* out_buf,
+                             std::size_t out_offset,
+                             std::uint32_t n_tokens,
+                             std::uint32_t n_embd,
+                             bool out_is_f16 = true);
+
+    // Splits interleaved [n_tokens, n_heads, 2 * d_head] (Q, gate) into
+    // q_out [n_tokens, n_heads, d_head] and gate_out [n_tokens, n_heads, d_head].
+    void encode_deinterleave_q_gate(void* command_buffer,
+                                    const void* q_gate_buf,
+                                    std::size_t q_gate_offset,
+                                    void* q_out_buf,
+                                    std::size_t q_out_offset,
+                                    void* gate_out_buf,
+                                    std::size_t gate_out_offset,
+                                    std::uint32_t n_tokens,
+                                    std::uint32_t n_heads,
+                                    std::uint32_t d_head,
+                                    bool io_is_f16 = true);
+
+    // Sigmoid gating multiply: out[i] = x[i] * sigmoid(gate[i]) (FP32 internal math).
+    void encode_sigmoid_mul(void* command_buffer,
+                            const void* x_buf,
+                            std::size_t x_offset,
+                            const void* gate_buf,
+                            std::size_t gate_offset,
+                            void* out_buf,
+                            std::size_t out_offset,
+                            std::uint32_t count,
+                            bool io_is_f16 = true);
+
+    // Per-row sigmoid scale: out[row, i] = x[row, i] * sigmoid(scales[row]),
+    // where scales is FP32 [rows]. Used for the qwen35moe shared-expert gate.
+    void encode_row_sigmoid_scale_mul(void* command_buffer,
+                                      const void* x_buf,
+                                      std::size_t x_offset,
+                                      const void* scales_buf,
+                                      std::size_t scales_offset,
+                                      void* out_buf,
+                                      std::size_t out_offset,
+                                      std::uint32_t rows,
+                                      std::uint32_t dim,
+                                      bool io_is_f16 = true);
+
+    // GPU top-k pre-filter: selects exact top-k (1 <= k <= 256) candidates
+    // sorted descending by logit (ties broken by smaller token_id).
+    // Returns at most k * 8 <= 2048 bytes in out_candidates_buf.
+    // scratch_buf must have at least topk_scratch_bytes(vocab_size, k) bytes.
+    static std::size_t topk_scratch_bytes(std::uint32_t vocab_size, std::uint32_t k);
+
+    // Copies candidates[0].token_id (the GPU top-1) into `out_token_ids_buf`
+    // so a chained consumer (e.g. the next MTP draft step's embedding lookup)
+    // reads it on-GPU with no CPU round-trip (ticket #27).
+    void encode_extract_top1_token(void* command_buffer,
+                                   const void* candidates_buf,
+                                   std::size_t candidates_offset,
+                                   void* out_token_ids_buf,
+                                   std::size_t out_offset);
+
+    void encode_topk(void* command_buffer,
+                     const void* logits_buf,
+                     std::size_t logits_offset,
+                     void* out_candidates_buf,
+                     std::size_t out_offset,
+                     void* scratch_buf,
+                     std::size_t scratch_offset,
+                     std::uint32_t vocab_size,
+                     std::uint32_t k,
+                     bool logits_are_f16 = false);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace m1infer::metal

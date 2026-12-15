@@ -1,0 +1,149 @@
+#pragma once
+
+#include <m1infer/core/expert_streamed.hpp>
+#include <m1infer/core/expert_streamed_loader.hpp>
+#include <m1infer/core/gemma4_runner.hpp>
+#include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/prefix_cache.hpp>
+#include <m1infer/core/prefill_runner.hpp>
+#include <m1infer/core/qwen35_runner.hpp> // WarmPrefillOptions / WarmPrefillResult
+#include <m1infer/metal/dense_kernels.hpp>
+#include <m1infer/metal/moe_kernels.hpp>
+#include <m1infer/metal/paged_attention.hpp>
+#include <m1infer/metal/shader_runtime.hpp>
+#include <m1infer/metal/shared_event_sync.hpp>
+#include <m1infer/metal/zero_copy_buffer.hpp>
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace m1infer::core {
+
+struct Gemma4MoeRunnerOptions {
+    std::string shader_dir;
+    bool no_shader_cache = false;
+    std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
+};
+
+// End-to-end Expert-Streamed Gemma-4-26B-A4B (gemma4 MoE) runner: pinned
+// dense layers (attention + shared GeGLU branch + router + norms) plus
+// two-mode NVMe expert streaming through the Expert Cache and Prefill
+// Staging Ring. Per-layer FFN follows llama.cpp's gemma4 MoE graph:
+//   shared  = post_ffw_norm_1(GeGLU_dense(ffn_norm(attn_out)))
+//   moe_in  = pre_ffw_norm_2(attn_out); routed experts on moe_in
+//   router  = ffn_gate_inp(rms_no_weight(attn_out) * gate_inp_scale / sqrt(d))
+//   moe     = post_ffw_norm_2(experts(moe_in) * down_exps_scale)
+//   out     = attn_out + post_ffw_norm(shared + moe), then layer scale
+class Gemma4MoeRunner {
+public:
+    Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemma4Config& cfg,
+                    MemoryLedger* ledger, const Gemma4MoeRunnerOptions& opts = {});
+    ~Gemma4MoeRunner();
+
+    Gemma4MoeRunner(const Gemma4MoeRunner&) = delete;
+    Gemma4MoeRunner& operator=(const Gemma4MoeRunner&) = delete;
+
+    const Gemma4Config& config() const { return cfg_; }
+    std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
+    void set_max_chunk_tokens(std::uint32_t chunk_tokens);
+    std::uint64_t scratch_reserved_bytes() const { return scratch_reserved_; }
+    const ExpertCache::Stats& expert_cache_stats() const { return pool_->expert_cache().stats(); }
+
+    ActivePrefixState create_prefix_state(
+        std::uint32_t max_seq_len,
+        metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) const;
+
+    PrefillStats prefill(std::span<const std::int32_t> tokens, ActivePrefixState& state,
+                         std::uint32_t start_pos = 0);
+
+    WarmPrefillResult prefill_warm(std::span<const std::int32_t> tokens, Gemma4PrefixPool& pool,
+                                   ActivePrefixState& state, const WarmPrefillOptions& opts = {});
+
+    std::span<const metal::TopKCandidate> decode_step(std::int32_t token_id, std::uint32_t pos,
+                                                      ActivePrefixState& state,
+                                                      std::uint32_t top_k = 256);
+
+    std::vector<float> eval_logits_f32(std::span<const std::int32_t> tokens,
+                                       ActivePrefixState& state, std::uint32_t start_pos = 0);
+
+    std::vector<float> eval_logits_f32_warm(std::span<const std::int32_t> tokens,
+                                            Gemma4PrefixPool& pool, ActivePrefixState& state,
+                                            const WarmPrefillOptions& opts = {},
+                                            WarmPrefillResult* out_result = nullptr);
+
+private:
+    struct LayerView {
+        std::uint32_t layer_idx = 0;
+        TensorSlice attn_norm;
+        TensorSlice post_attention_norm;
+        TensorSlice ffn_norm;
+        TensorSlice post_ffw_norm;
+        TensorSlice post_ffw_norm_1;
+        TensorSlice post_ffw_norm_2;
+        TensorSlice pre_ffw_norm_2;
+        TensorSlice attn_q, attn_k, attn_v, attn_output, attn_q_norm, attn_k_norm;
+        bool has_attn_v = false;
+        // Dense (shared) GeGLU branch.
+        TensorSlice ffn_gate, ffn_up, ffn_down;
+        // Router.
+        TensorSlice router;       // ffn_gate_inp.weight [d_model, n_experts]
+        TensorSlice router_scale; // ffn_gate_inp.scale [d_model]
+        // Per-expert down scale (optional).
+        TensorSlice down_scale;
+        bool has_down_scale = false;
+        float layer_output_scale = 1.0f;
+        bool has_layer_output_scale = false;
+        // Per-layer expert slot layout / quants (from the streamed pool).
+        ExpertLayerLayout expert_layout;
+    };
+
+    void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
+    void run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
+                        const ActivationChunk& act);
+    void run_dense_branch(void* cmd_buf, const LayerView& lw, std::uint32_t tokens);
+    void run_chunk(std::uint32_t chunk_tokens, std::uint32_t start_pos, ActivePrefixState& state);
+    struct ExpertLoadItem {
+        std::uint32_t expert_id = 0;
+        std::uint32_t pool_id = 0; // 0 = Expert Cache, 1 = Prefill Staging Ring
+        std::uint32_t slot_index = 0;
+    };
+    ExpertStreamer::Batch submit_expert_loads(std::uint32_t layer,
+                                              const std::vector<ExpertLoadItem>& items,
+                                              std::uint32_t ring_side);
+
+    Gemma4Config cfg_;
+    const ExpertStreamedModelPool* pool_ = nullptr;
+    MemoryLedger* ledger_ = nullptr;
+    metal::MetalDevice device_;
+    metal::ShaderRuntime shader_runtime_;
+    metal::DenseKernels kernels_;
+    metal::PagedAttention paged_attn_;
+    metal::MoEKernels moe_kernels_;
+    metal::SharedEventSync shared_event_;
+
+    std::vector<LayerView> layers_;
+    TensorSlice token_embd_;
+    TensorSlice output_norm_;
+    TensorSlice output_weight_;
+
+    std::uint32_t max_chunk_tokens_ = kDefaultPrefillChunkTokens;
+    std::uint32_t allocated_max_chunk_tokens_ = kDefaultPrefillChunkTokens;
+
+    metal::ZeroCopyBuffer scratch_;
+    std::uint64_t scratch_reserved_ = 0;
+    std::size_t off_hidden_ = 0, off_norm_ = 0, off_zero_ = 0, off_q_ = 0, off_k_ = 0, off_v_ = 0,
+        off_attn_out_ = 0, off_logits_ = 0, off_topk_scratch_ = 0, off_token_ids_ = 0,
+        off_router_logits_ = 0, off_ffn_gate_ = 0, off_ffn_up_ = 0, off_shared_out_ = 0,
+        off_moe_in_ = 0, off_moe_out_ = 0, off_moe_out2_ = 0, off_moe_scratch_ = 0,
+        off_topk_ids_ = 0, off_topk_weights_ = 0, off_slot_table_ = 0, off_wave_ids_ = 0,
+        off_wave_weights_ = 0;
+
+    metal::ZeroCopyBuffer topk_out_buf_[2];
+    void* pending_decode_cmd_[2] = {nullptr, nullptr};
+    std::uint32_t decode_slot_ = 0;
+};
+
+} // namespace m1infer::core

@@ -1,0 +1,268 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include <m1infer/weights/gguf.hpp>
+
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace m1infer::weights;
+
+class GgufBuilder {
+public:
+    void write_u32(std::uint32_t v) { append(&v, sizeof(v)); }
+    void write_i32(std::int32_t v) { append(&v, sizeof(v)); }
+    void write_u64(std::uint64_t v) { append(&v, sizeof(v)); }
+    void write_f32(float v) { append(&v, sizeof(v)); }
+    void write_u8(std::uint8_t v) { append(&v, sizeof(v)); }
+
+    void write_str(std::string_view s) {
+        write_u64(s.size());
+        append(s.data(), s.size());
+    }
+
+    void write_header(std::uint32_t version, std::uint64_t tensor_count, std::uint64_t kv_count) {
+        append("GGUF", 4);
+        write_u32(version);
+        write_u64(tensor_count);
+        write_u64(kv_count);
+    }
+
+    void write_kv_string(std::string_view key, std::string_view val) {
+        write_str(key);
+        write_u32(static_cast<std::uint32_t>(GgufKvType::String));
+        write_str(val);
+    }
+
+    void write_kv_u32(std::string_view key, std::uint32_t val) {
+        write_str(key);
+        write_u32(static_cast<std::uint32_t>(GgufKvType::Uint32));
+        write_u32(val);
+    }
+
+    void write_kv_f32(std::string_view key, float val) {
+        write_str(key);
+        write_u32(static_cast<std::uint32_t>(GgufKvType::Float32));
+        write_f32(val);
+    }
+
+    void write_kv_bool(std::string_view key, bool val) {
+        write_str(key);
+        write_u32(static_cast<std::uint32_t>(GgufKvType::Bool));
+        write_u8(val ? 1 : 0);
+    }
+
+    void write_kv_str_array(std::string_view key, const std::vector<std::string>& vals) {
+        write_str(key);
+        write_u32(static_cast<std::uint32_t>(GgufKvType::Array));
+        write_u32(static_cast<std::uint32_t>(GgufKvType::String));
+        write_u64(vals.size());
+        for (const auto& v : vals) {
+            write_str(v);
+        }
+    }
+
+    void write_tensor_info(std::string_view name,
+                           const std::vector<std::uint64_t>& dims,
+                           GgmlType type,
+                           std::uint64_t offset) {
+        write_str(name);
+        write_u32(static_cast<std::uint32_t>(dims.size()));
+        for (auto d : dims) {
+            write_u64(d);
+        }
+        write_u32(static_cast<std::uint32_t>(type));
+        write_u64(offset);
+    }
+
+    void pad_to(std::size_t alignment) {
+        while (buf.size() % alignment != 0) {
+            buf.push_back(0);
+        }
+    }
+
+    void append_zero_bytes(std::size_t n) {
+        buf.resize(buf.size() + n, 0);
+    }
+
+    std::vector<std::uint8_t> buf;
+
+private:
+    void append(const void* p, std::size_t n) {
+        const auto* b = static_cast<const std::uint8_t*>(p);
+        buf.insert(buf.end(), b, b + n);
+    }
+};
+
+struct TempFile {
+    std::filesystem::path path;
+    explicit TempFile(std::string_view name, const std::vector<std::uint8_t>& data) {
+        path = std::filesystem::temp_directory_path() / name;
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    }
+    ~TempFile() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
+} // namespace
+
+TEST_CASE("GgufFile parses valid GGUF v3 header, KV metadata, and tensor descriptors") {
+    GgufBuilder b;
+    b.write_header(3, 2, 5);
+    b.write_kv_string("general.architecture", "qwen35");
+    b.write_kv_u32("qwen35.block_count", 32);
+    b.write_kv_f32("qwen35.rope.freq_base", 10000000.0f);
+    b.write_kv_bool("tokenizer.ggml.add_bos_token", false);
+    b.write_kv_str_array("tokenizer.ggml.tokens", {"!", "a", "<|im_end|>"});
+
+    // Tensor 0: 64 F32 elements = 256 bytes at offset 0
+    b.write_tensor_info("output_norm.weight", {64}, GgmlType::F32, 0);
+    // Tensor 1: 64 Q8_0 elements = 2 blocks * 34 bytes = 68 bytes at offset 256
+    b.write_tensor_info("blk.0.ssm_out.weight", {32, 2}, GgmlType::Q8_0, 256);
+
+    b.pad_to(32);
+    const std::uint64_t expected_data_offset = b.buf.size();
+    b.append_zero_bytes(256 + 68);
+
+    TempFile tmp("m1infer_test_valid.gguf", b.buf);
+    GgufFile gguf = GgufFile::open(tmp.path);
+
+    CHECK(gguf.version() == 3);
+    CHECK(gguf.tensor_count() == 2);
+    CHECK(gguf.kv_count() == 5);
+    CHECK(gguf.alignment() == 32);
+    CHECK(gguf.tensor_data_offset() == expected_data_offset);
+    CHECK(gguf.architecture() == "qwen35");
+    CHECK(gguf.get_u32("qwen35.block_count") == 32);
+    CHECK(gguf.get_f32("qwen35.rope.freq_base") == doctest::Approx(10000000.0f));
+    CHECK(gguf.get_bool("tokenizer.ggml.add_bos_token") == false);
+    CHECK(gguf.get_string_array("tokenizer.ggml.tokens") ==
+          std::vector<std::string>{"!", "a", "<|im_end|>"});
+
+    CHECK(gguf.tensors().size() == 2);
+    CHECK(gguf.active_tensor_bytes() == 256 + 68);
+    CHECK(gguf.skipped_tensor_count() == 0);
+
+    const auto* t0 = gguf.find_tensor("output_norm.weight");
+    REQUIRE(t0 != nullptr);
+    CHECK(t0->type == GgmlType::F32);
+    CHECK(t0->byte_size == 256);
+    CHECK(t0->file_offset == expected_data_offset);
+
+    const auto* t1 = gguf.find_tensor("blk.0.ssm_out.weight");
+    REQUIRE(t1 != nullptr);
+    CHECK(t1->type == GgmlType::Q8_0);
+    CHECK(t1->byte_size == 68);
+    CHECK(t1->file_offset == expected_data_offset + 256);
+}
+
+TEST_CASE("GgufFile rejects malformed files, unsupported arch, and unsupported active quant") {
+    SUBCASE("bad magic") {
+        std::vector<std::uint8_t> data(32, 0);
+        std::memcpy(data.data(), "NOPE", 4);
+        TempFile tmp("m1infer_bad_magic.gguf", data);
+        CHECK_THROWS_AS(GgufFile::open(tmp.path), GgufError);
+    }
+
+    SUBCASE("unsupported version v2") {
+        GgufBuilder b;
+        b.write_header(2, 0, 0);
+        TempFile tmp("m1infer_bad_ver.gguf", b.buf);
+        CHECK_THROWS_AS(GgufFile::open(tmp.path), GgufError);
+    }
+
+    SUBCASE("truncated header") {
+        std::vector<std::uint8_t> data = {'G', 'G', 'U', 'F', 3, 0, 0, 0};
+        TempFile tmp("m1infer_trunc.gguf", data);
+        CHECK_THROWS_AS(GgufFile::open(tmp.path), GgufError);
+    }
+
+    SUBCASE("tensor extends past EOF") {
+        GgufBuilder b;
+        b.write_header(3, 1, 1);
+        b.write_kv_string("general.architecture", "qwen35");
+        b.write_tensor_info("output_norm.weight", {64}, GgmlType::F32, 0);
+        b.pad_to(32);
+        b.append_zero_bytes(128); // needs 256
+        TempFile tmp("m1infer_eof.gguf", b.buf);
+        CHECK_THROWS_AS(GgufFile::open(tmp.path), GgufError);
+    }
+
+    SUBCASE("unsupported architecture") {
+        GgufBuilder b;
+        b.write_header(3, 0, 1);
+        b.write_kv_string("general.architecture", "qwen4exp");
+        TempFile tmp("m1infer_bad_arch.gguf", b.buf);
+        CHECK_THROWS_AS(GgufFile::open(tmp.path), GgufError);
+    }
+
+    SUBCASE("BF16 on active tensor is rejected") {
+        GgufBuilder b;
+        b.write_header(3, 1, 1);
+        b.write_kv_string("general.architecture", "qwen35");
+        b.write_tensor_info("blk.0.ffn_gate_inp.weight", {16}, GgmlType::BF16, 0);
+        b.pad_to(32);
+        b.append_zero_bytes(32);
+        TempFile tmp("m1infer_bad_bf16.gguf", b.buf);
+        CHECK_THROWS_AS(GgufFile::open(tmp.path), GgufError);
+    }
+}
+
+TEST_CASE("GgufFile supports all 7 v1 quant types + F16/F32 and skips qwen35moe blk.40 BF16") {
+    GgufBuilder b;
+    b.write_header(3, 11, 1);
+    b.write_kv_string("general.architecture", "qwen35moe");
+
+    struct Spec {
+        const char* name;
+        std::vector<std::uint64_t> dims;
+        GgmlType type;
+        std::uint64_t bytes;
+    };
+    const std::vector<Spec> specs = {
+        {"t_f32", {32}, GgmlType::F32, 128},
+        {"t_f16", {32}, GgmlType::F16, 64},
+        {"t_q8_0", {32}, GgmlType::Q8_0, 34},
+        {"t_q6_k", {256}, GgmlType::Q6_K, 210},
+        {"t_q5_k", {256}, GgmlType::Q5_K, 176},
+        {"t_q4_k", {256}, GgmlType::Q4_K, 144},
+        {"t_iq4_xs", {256}, GgmlType::IQ4_XS, 136},
+        {"t_iq4_nl", {32}, GgmlType::IQ4_NL, 18},
+        {"t_iq3_s", {256}, GgmlType::IQ3_S, 110},
+        // blk.40 BF16 tensors on qwen35moe must be skipped, not rejected:
+        {"blk.40.ffn_gate_inp.weight", {16}, GgmlType::BF16, 32},
+        {"blk.40.ffn_gate_inp_shexp.weight", {16}, GgmlType::BF16, 32},
+    };
+
+    std::uint64_t off = 0;
+    std::uint64_t expected_active_bytes = 0;
+    for (const auto& s : specs) {
+        b.write_tensor_info(s.name, s.dims, s.type, off);
+        off += s.bytes;
+        if (std::string_view(s.name).rfind("blk.40.", 0) != 0) {
+            expected_active_bytes += s.bytes;
+        }
+    }
+    b.pad_to(32);
+    b.append_zero_bytes(off);
+
+    TempFile tmp("m1infer_qwen35moe_blk40.gguf", b.buf);
+    GgufFile gguf = GgufFile::open(tmp.path);
+
+    CHECK(gguf.architecture() == "qwen35moe");
+    CHECK(gguf.tensors().size() == 9);
+    CHECK(gguf.skipped_tensor_count() == 2);
+    CHECK(gguf.active_tensor_bytes() == expected_active_bytes);
+    CHECK(gguf.find_tensor("blk.40.ffn_gate_inp.weight") == nullptr);
+    CHECK(gguf.find_tensor("t_iq3_s") != nullptr);
+}

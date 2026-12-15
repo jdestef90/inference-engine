@@ -1,0 +1,286 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include <m1infer/core/expert_streamed.hpp>
+#include <m1infer/core/memory_ledger.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace m1infer::core;
+
+constexpr std::uint64_t MiB = 1024ULL * 1024ULL;
+constexpr std::uint64_t GiB = 1024ULL * MiB;
+
+TEST_SUITE("ExpertStreamed budget") {
+    TEST_CASE("fixed load-time partition for Qwen3.6-35B-A3B-like sizes") {
+        MemoryLedger ledger(13.5);
+        const std::uint64_t pinned = 1800ULL * MiB; // ~1.76 GiB dense region
+        const std::uint64_t slot = 1671168;          // IQ4_XS expert payload stride
+        const auto b = compute_expert_streamed_budget(ledger, pinned, slot, 256);
+        CHECK(b.ceiling_bytes == ledger.ceiling_bytes());
+        CHECK(b.pinned_bytes == page_align(pinned));
+        CHECK(b.prefix_state_cap_bytes == (175ULL * GiB / 100ULL)); // fixed 1.75 GiB
+        CHECK(b.scratch_bytes >= 340ULL * MiB);
+        CHECK(b.scratch_bytes <= 370ULL * MiB);
+        CHECK(b.staging_ring_bytes >= 700ULL * MiB);
+        CHECK(b.staging_ring_bytes <= 832ULL * MiB);
+        CHECK(b.staging_slots_per_side == 256);
+        CHECK(b.staging_ring_bytes == 2ULL * 256ULL * slot);
+        CHECK(b.expert_cache_capacity_bytes >= 8300ULL * MiB);
+        CHECK(b.expert_cache_capacity_bytes <= 9100ULL * MiB);
+        const std::uint64_t sum = b.pinned_bytes + b.staging_ring_bytes + b.scratch_bytes +
+                                  b.prefix_state_cap_bytes + b.expert_cache_capacity_bytes;
+        CHECK(sum <= ledger.ceiling_bytes());
+        CHECK(ledger.ceiling_bytes() - sum < 16ULL * MiB);
+    }
+
+    TEST_CASE("rejects pinned weights that cannot fit the partition") {
+        MemoryLedger ledger(13.5);
+        CHECK_THROWS_AS(compute_expert_streamed_budget(ledger, 13ULL * GiB, 1671168, 256),
+                        std::bad_alloc);
+    }
+}
+
+TEST_SUITE("ExpertCache SLRU/TinyLFU") {
+    TEST_CASE("one-hit-wonder scan does not evict hot protected experts") {
+        // 10 slots of 64 MiB; probation holds 20% (2 slots).
+        ExpertCache cache(10ULL * 64ULL * MiB, 64ULL * MiB);
+        std::vector<std::uint64_t> hot;
+        for (std::uint32_t e = 0; e < 4; ++e) {
+            const auto key = expert_key(0, e);
+            hot.push_back(key);
+            auto slot = cache.insert(key);
+            REQUIRE(slot.has_value());
+            // Repeated hits promote to the protected segment.
+            for (int i = 0; i < 5; ++i) {
+                REQUIRE(cache.lookup(key).has_value());
+            }
+        }
+        // Large prefill-style scan: many distinct experts touched once.
+        for (std::uint32_t e = 100; e < 300; ++e) {
+            (void)cache.insert(expert_key(0, e));
+        }
+        for (const auto key : hot) {
+            CHECK(cache.contains(key));
+        }
+        CHECK(cache.resident_bytes() == cache.capacity_bytes());
+        CHECK(cache.stats().hits >= 20);
+    }
+
+    TEST_CASE("256 MiB pressure trim evicts coldest first in roughly one step") {
+        ExpertCache cache(20ULL * 64ULL * MiB, 64ULL * MiB);
+        for (std::uint32_t e = 0; e < 20; ++e) {
+            REQUIRE(cache.insert(expert_key(1, e)).has_value());
+        }
+        REQUIRE(cache.resident_count() == 20);
+        const std::uint64_t before = cache.resident_bytes();
+        const std::uint64_t evicted = cache.trim_bytes(256ULL * MiB);
+        CHECK(evicted >= 256ULL * MiB);
+        CHECK(evicted <= 256ULL * MiB + 64ULL * MiB);
+        CHECK(cache.resident_bytes() == before - evicted);
+        // Coldest (earliest inserted, never re-touched) went first.
+        CHECK_FALSE(cache.contains(expert_key(1, 0)));
+        CHECK(cache.contains(expert_key(1, 19)));
+    }
+
+    TEST_CASE("ledger hooks reserve on insert and release on trim") {
+        std::int64_t ledger_delta = 0;
+        ExpertCache cache(4ULL * MiB, MiB);
+        cache.set_ledger_hooks(
+            [&]() {
+                ledger_delta += static_cast<std::int64_t>(MiB);
+                return true;
+            },
+            [&]() { ledger_delta -= static_cast<std::int64_t>(MiB); });
+        REQUIRE(cache.insert(expert_key(0, 0)).has_value());
+        REQUIRE(cache.insert(expert_key(0, 1)).has_value());
+        CHECK(ledger_delta == static_cast<std::int64_t>(2 * MiB));
+        (void)cache.trim_bytes(MiB);
+        CHECK(ledger_delta == static_cast<std::int64_t>(MiB));
+        cache.clear();
+        CHECK(ledger_delta == 0);
+    }
+}
+
+TEST_SUITE("Router top-k") {
+    TEST_CASE("softmax + top-k + renormalize matches literal expectations") {
+        // Logits ln(1), ln(2), ln(3), ln(4): softmax probs are 0.1,0.2,0.3,0.4.
+        // Top-2 renormalized: 4/7 and 3/7.
+        const float logits[4] = {0.0f, std::log(2.0f), std::log(3.0f), std::log(4.0f)};
+        const auto r = compute_router_topk(std::span<const float>(logits), 2,
+                                           /*renormalize=*/true);
+        REQUIRE(r.ids.size() == 2);
+        CHECK(r.ids[0] == 3);
+        CHECK(r.ids[1] == 2);
+        CHECK(r.weights[0] == doctest::Approx(4.0 / 7.0).epsilon(1e-5));
+        CHECK(r.weights[1] == doctest::Approx(3.0 / 7.0).epsilon(1e-5));
+        // Default (qwen35moe): raw softmax probabilities, no renormalization.
+        const auto raw = compute_router_topk(std::span<const float>(logits), 2);
+        REQUIRE(raw.ids.size() == 2);
+        CHECK(raw.weights[0] == doctest::Approx(0.4).epsilon(1e-5));
+        CHECK(raw.weights[1] == doctest::Approx(0.3).epsilon(1e-5));
+    }
+}
+
+TEST_SUITE("Mode planning") {
+    TEST_CASE("Mode A streams misses into the ring without inserting into the cache") {
+        ExpertCache cache(8ULL * MiB, MiB);
+        REQUIRE(cache.insert(expert_key(3, 7)).has_value());
+        REQUIRE(cache.insert(expert_key(3, 9)).has_value());
+        const std::uint64_t resident_before = cache.resident_bytes();
+        std::vector<std::uint32_t> needed(256);
+        std::iota(needed.begin(), needed.end(), 0u);
+        const auto plan = plan_mode_a(cache, 3, needed, /*ring_slots=*/256);
+        CHECK(plan.experts_to_stream.size() == 254);
+        CHECK(plan.ring_slots.size() == 254);
+        // Cached placements point at the Expert Cache pool (0).
+        bool saw7 = false, saw9 = false;
+        for (const auto& p : plan.placements) {
+            if (p.expert_id == 7) {
+                saw7 = p.pool_id == 0;
+            }
+            if (p.expert_id == 9) {
+                saw9 = p.pool_id == 0;
+            }
+        }
+        CHECK(saw7);
+        CHECK(saw9);
+        // Scan resistance: a prefill sweep must not pollute the Expert Cache.
+        CHECK(cache.resident_bytes() == resident_before);
+        CHECK_FALSE(cache.contains(expert_key(3, 0)));
+    }
+
+    TEST_CASE("Mode B partitions a decode token into cache hits and misses") {
+        ExpertCache cache(8ULL * MiB, MiB);
+        auto slot5 = cache.insert(expert_key(2, 5));
+        REQUIRE(slot5.has_value());
+        const std::uint32_t ids[4] = {5, 9, 12, 5};
+        const auto part = partition_decode_token(cache, 2, std::span<const std::uint32_t>(ids));
+        REQUIRE(part.cached.size() == 1); // expert 5 (deduped)
+        CHECK(part.cached[0].expert_id == 5);
+        CHECK(part.cached[0].slot_index == *slot5);
+        REQUIRE(part.misses.size() == 2);
+        CHECK(part.misses[0] == 9);
+        CHECK(part.misses[1] == 12);
+    }
+}
+
+TEST_SUITE("ExpertStreamer") {
+    TEST_CASE("4 F_NOCACHE workers land exact bytes from a plain file") {
+        const auto path = std::filesystem::temp_directory_path() / "m1infer_streamer_test.bin";
+        {
+            std::ofstream out(path, std::ios::binary);
+            std::vector<std::uint8_t> data(1ULL * MiB);
+            for (std::size_t i = 0; i < data.size(); ++i) {
+                data[i] = static_cast<std::uint8_t>((i * 31u + 7u) & 0xFFu);
+            }
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        }
+        std::vector<std::uint8_t> reference(1ULL * MiB);
+        {
+            std::ifstream in(path, std::ios::binary);
+            in.read(reinterpret_cast<char*>(reference.data()),
+                    static_cast<std::streamsize>(reference.size()));
+        }
+
+        ExpertStreamer streamer(path, 4);
+        CHECK_FALSE(streamer.busy());
+        std::vector<std::vector<std::uint8_t>> bufs(8, std::vector<std::uint8_t>(64 * 1024, 0));
+        std::vector<ExpertStreamer::Job> jobs;
+        for (std::uint32_t i = 0; i < 8; ++i) {
+            jobs.push_back({static_cast<std::uint64_t>(i) * 64 * 1024, bufs[i].data(),
+                            bufs[i].size()});
+        }
+        auto batch = streamer.submit(jobs);
+        CHECK(streamer.busy());
+        batch.wait();
+        CHECK_FALSE(streamer.busy());
+        for (std::uint32_t i = 0; i < 8; ++i) {
+            CHECK(std::memcmp(bufs[i].data(), reference.data() + i * 64 * 1024,
+                              bufs[i].size()) == 0);
+        }
+        CHECK(streamer.stats().jobs_completed == 8);
+        CHECK(streamer.stats().bytes_completed == 8ULL * 64 * 1024);
+        std::filesystem::remove(path);
+    }
+
+    TEST_CASE("completion callback fires from workers without a CPU wait (shared-event seam)") {
+        // Finding #2: the MoE runners must encode the GPU wait on the shared
+        // event while I/O is still in flight and have the worker signal it on
+        // completion. That requires a completion callback: the CPU must not
+        // batch.wait() before encoding. The callback must fire on its own,
+        // exactly once, and a late-registered callback on an already-finished
+        // batch must fire immediately. wait() afterwards still surfaces.
+        const auto path = std::filesystem::temp_directory_path() / "m1infer_streamer_cb_test.bin";
+        {
+            std::ofstream out(path, std::ios::binary);
+            std::vector<std::uint8_t> data(64 * 1024, 0xAB);
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        }
+        ExpertStreamer streamer(path, 2);
+        std::vector<std::uint8_t> buf(64 * 1024, 0);
+        auto batch = streamer.submit({{0, buf.data(), buf.size()}});
+        std::atomic<int> fired{0};
+        batch.set_on_complete([&]() { fired.fetch_add(1); });
+        // No batch.wait() yet: the callback alone must observe completion.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (fired.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(fired.load() == 1);
+        batch.wait(); // proper sync point: still joins cleanly afterwards
+        CHECK(fired.load() == 1); // exactly once
+
+        auto done = streamer.submit({{0, buf.data(), buf.size()}});
+        done.wait();
+        std::atomic<int> late{0};
+        done.set_on_complete([&]() { late.fetch_add(1); });
+        CHECK(late.load() == 1); // already-finished batch fires immediately
+        std::filesystem::remove(path);
+    }
+
+    TEST_CASE("expert extent translation: 1 job for .m1pack, 3 for raw GGUF offsets") {
+        m1infer::weights::ExpertExtent ext;
+        ext.gate_offset = 0;
+        ext.gate_size = 100;
+        ext.up_offset = 100;
+        ext.up_size = 100;
+        ext.down_offset = 200;
+        ext.down_size = 100;
+        ext.payload_size = 300;
+        ext.aligned_size = 16384;
+        ext.file_offset = 1ULL * MiB;
+        ext.raw_gate_file_offset = 5000;
+        ext.raw_up_file_offset = 9000;
+        ext.raw_down_file_offset = 13000;
+        char storage[400] = {};
+        const auto packed = expert_stream_jobs(ext, /*is_m1pack=*/true, storage);
+        REQUIRE(packed.size() == 1);
+        CHECK(packed[0].file_offset == 1ULL * MiB);
+        CHECK(packed[0].bytes == 16384);
+        const auto raw = expert_stream_jobs(ext, /*is_m1pack=*/false, storage);
+        REQUIRE(raw.size() == 3);
+        CHECK(raw[0].file_offset == 5000);
+        CHECK(raw[1].file_offset == 9000);
+        CHECK(raw[2].file_offset == 13000);
+        CHECK(raw[1].dst == static_cast<void*>(storage + 100));
+        CHECK(raw[2].dst == static_cast<void*>(storage + 200));
+    }
+}
+
+} // namespace

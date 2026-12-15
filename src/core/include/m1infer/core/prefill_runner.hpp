@@ -1,0 +1,130 @@
+#pragma once
+
+#include <m1infer/metal/dense_kernels.hpp>
+#include <m1infer/metal/gated_delta_net.hpp>
+#include <m1infer/metal/paged_attention.hpp>
+#include <m1infer/metal/zero_copy_buffer.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace m1infer::core {
+
+inline constexpr std::uint32_t kDefaultPrefillChunkTokens = 2048;
+
+struct TensorSlice {
+    const void* mtl_buffer = nullptr;
+    std::size_t offset = 0;
+    metal::QuantType qtype = metal::QuantType::F32;
+    std::uint64_t ne[4] = {1, 1, 1, 1};
+};
+
+// Non-owning view into a single layer's resident weights (RAM-Resident or
+// Expert-Streamed pinned dense weights).
+struct LayerWeightsView {
+    std::uint32_t layer_idx = 0;
+    bool is_full_attention = false;
+
+    // Common norms & dense FFN (SwiGLU)
+    TensorSlice attn_norm;
+    TensorSlice post_attention_norm;
+    TensorSlice ffn_gate;
+    TensorSlice ffn_up;
+    TensorSlice ffn_down;
+    // Gemma4 sandwich norms / output scale (unused by qwen35).
+    TensorSlice ffn_norm;
+    TensorSlice ffn_post_norm;
+    float layer_output_scale = 1.0f;
+    bool has_layer_output_scale = false;
+
+    // GatedDeltaNet SSM weights (!is_full_attention)
+    TensorSlice attn_qkv;
+    TensorSlice attn_gate;
+    TensorSlice ssm_a;
+    TensorSlice ssm_dt_bias;
+    TensorSlice ssm_alpha;
+    TensorSlice ssm_beta;
+    TensorSlice ssm_conv1d;
+    TensorSlice ssm_norm;
+    TensorSlice ssm_out;
+
+    // Full-attention weights (is_full_attention)
+    TensorSlice attn_q;
+    TensorSlice attn_k;
+    TensorSlice attn_v;
+    TensorSlice attn_output;
+    TensorSlice attn_q_norm;
+    TensorSlice attn_k_norm;
+};
+
+struct ActivationChunk {
+    void* mtl_buffer = nullptr;
+    std::size_t offset = 0;
+    std::uint32_t n_tokens = 0;
+    std::uint32_t start_pos = 0;
+    std::uint32_t d_model = 0;
+};
+
+struct PrefixCheckpointRef {
+    std::uint32_t layer_idx = 0;
+    std::uint32_t token_pos = 0;
+};
+
+// Per-request active Prefix State (KV Pages for full-attention layers +
+// strict FP32 GatedDeltaNetState for hybrid SSM layers).
+struct ActivePrefixState {
+    struct AttentionLayerKv {
+        std::uint32_t layer_idx = 0;
+        metal::ZeroCopyBuffer k_pages;
+        metal::ZeroCopyBuffer v_pages;
+        void* k_pages_mtl = nullptr;
+        void* v_pages_mtl = nullptr;
+
+        void* k_buf() const { return k_pages_mtl ? k_pages_mtl : k_pages.native_buffer(); }
+        void* v_buf() const { return v_pages_mtl ? v_pages_mtl : v_pages.native_buffer(); }
+    };
+
+    std::uint32_t n_layers = 0;
+    std::uint32_t page_tokens = 256;
+    std::uint32_t max_pages = 0;
+    std::uint32_t current_seq_len = 0;
+    metal::KvQuantType kv_type = metal::KvQuantType::Q8_0;
+    metal::PagedAttentionConfig attn_cfg{};
+
+    metal::ZeroCopyBuffer page_table_buf; // uint32_t[max_pages] identity map for tracer bullet
+    std::vector<AttentionLayerKv> attn_kv;
+    std::vector<metal::GatedDeltaNetState> ssm_states;
+    // Maps layer_idx -> index in attn_kv or ssm_states
+    std::vector<std::size_t> layer_state_index;
+    std::vector<bool> layer_is_full_attention;
+
+    std::uint32_t max_seq_len() const { return max_pages * page_tokens; }
+    std::uint64_t allocated_bytes() const;
+    void reset();
+};
+
+struct PrefillStageResult {
+    ActivationChunk updated_activations;
+    std::vector<std::uint32_t> written_kv_pages;
+    std::vector<PrefixCheckpointRef> prefix_checkpoints;
+};
+
+// Layer-stage execution seam (GLOSSARY.md, ARCHITECTURE.md §6):
+// advances a chunk of token activations through one layer and updates
+// ActivePrefixState, decoupling compute backends from the prefix tree,
+// Prefix Store, and decode loop.
+class PrefillRunner {
+public:
+    virtual ~PrefillRunner() = default;
+
+    virtual PrefillStageResult run_layer_stage(void* cmd_buf,
+                                               const ActivationChunk& activation_chunk,
+                                               const LayerWeightsView& layer_weights,
+                                               ActivePrefixState& active_prefix_state) = 0;
+
+    virtual std::uint32_t max_chunk_tokens() const = 0;
+    virtual void set_max_chunk_tokens(std::uint32_t chunk_tokens) = 0;
+};
+
+} // namespace m1infer::core

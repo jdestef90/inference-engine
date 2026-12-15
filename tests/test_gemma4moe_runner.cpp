@@ -1,0 +1,526 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include <m1infer/core/expert_streamed_loader.hpp>
+#include <m1infer/core/gemma4_runner.hpp>
+#include <m1infer/core/gemma4moe_runner.hpp>
+#include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/server/generation_engine.hpp>
+#include <m1infer/server/model_registry.hpp>
+#include <m1infer/weights/gguf.hpp>
+#include <m1infer/weights/weight_pack.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace m1infer::core;
+using m1infer::weights::GgmlType;
+using m1infer::weights::GgufKvType;
+
+struct TempFile {
+    std::filesystem::path path;
+    ~TempFile() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
+void append_u32(std::vector<std::uint8_t>& buf, std::uint32_t v) {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+    buf.insert(buf.end(), p, p + 4);
+}
+void append_u64(std::vector<std::uint8_t>& buf, std::uint64_t v) {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+    buf.insert(buf.end(), p, p + 8);
+}
+void append_f32(std::vector<std::uint8_t>& buf, float v) {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+    buf.insert(buf.end(), p, p + 4);
+}
+void append_str(std::vector<std::uint8_t>& buf, std::string_view s) {
+    append_u64(buf, s.size());
+    buf.insert(buf.end(), s.begin(), s.end());
+}
+void append_kv_str(std::vector<std::uint8_t>& buf, std::string_view k, std::string_view v) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::String));
+    append_str(buf, v);
+}
+void append_kv_u32(std::vector<std::uint8_t>& buf, std::string_view k, std::uint32_t v) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Uint32));
+    append_u32(buf, v);
+}
+void append_kv_f32(std::vector<std::uint8_t>& buf, std::string_view k, float v) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Float32));
+    append_f32(buf, v);
+}
+void append_kv_u32_array(std::vector<std::uint8_t>& buf, std::string_view k,
+                         const std::vector<std::uint32_t>& vals) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Array));
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Uint32));
+    append_u64(buf, vals.size());
+    for (auto v : vals) append_u32(buf, v);
+}
+void append_kv_str_array(std::vector<std::uint8_t>& buf, std::string_view k,
+                         const std::vector<std::string>& vals) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Array));
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::String));
+    append_u64(buf, vals.size());
+    for (const auto& v : vals) append_str(buf, v);
+}
+void append_kv_i32_array(std::vector<std::uint8_t>& buf, std::string_view k,
+                         const std::vector<std::int32_t>& vals) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Array));
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Int32));
+    append_u64(buf, vals.size());
+    for (auto v : vals) append_u32(buf, static_cast<std::uint32_t>(v));
+}
+void append_kv_bool_array(std::vector<std::uint8_t>& buf, std::string_view k,
+                          const std::vector<std::uint8_t>& vals) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Array));
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Bool));
+    append_u64(buf, vals.size());
+    buf.insert(buf.end(), vals.begin(), vals.end());
+}
+
+std::uint16_t f32_to_f16(float x) {
+    __fp16 h = static_cast<__fp16>(x);
+    std::uint16_t bits = 0;
+    std::memcpy(&bits, &h, 2);
+    return bits;
+}
+
+struct TensorSpec {
+    std::string name;
+    std::vector<std::uint64_t> dims;
+    GgmlType type;
+    std::vector<std::uint8_t> data;
+    std::uint64_t offset = 0;
+};
+
+TensorSpec make_f32_tensor(std::string name, std::vector<std::uint64_t> dims, float fill) {
+    std::size_t n = 1;
+    for (auto d : dims) n *= d;
+    std::vector<std::uint8_t> data(n * 4);
+    auto* p = reinterpret_cast<float*>(data.data());
+    for (std::size_t i = 0; i < n; ++i) p[i] = fill;
+    return {std::move(name), std::move(dims), GgmlType::F32, std::move(data), 0};
+}
+TensorSpec make_f32_random(std::string name, std::vector<std::uint64_t> dims, std::mt19937& rng,
+                           float scale) {
+    std::size_t n = 1;
+    for (auto d : dims) n *= d;
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<std::uint8_t> data(n * 4);
+    auto* p = reinterpret_cast<float*>(data.data());
+    for (std::size_t i = 0; i < n; ++i) p[i] = dist(rng);
+    return {std::move(name), std::move(dims), GgmlType::F32, std::move(data), 0};
+}
+TensorSpec make_f32_seq(std::string name, std::vector<std::uint64_t> dims, float base, float step) {
+    std::size_t n = 1;
+    for (auto d : dims) n *= d;
+    std::vector<std::uint8_t> data(n * 4);
+    auto* p = reinterpret_cast<float*>(data.data());
+    for (std::size_t i = 0; i < n; ++i) p[i] = base + step * static_cast<float>(i % 97);
+    return {std::move(name), std::move(dims), GgmlType::F32, std::move(data), 0};
+}
+TensorSpec make_f16_tensor(std::string name, std::vector<std::uint64_t> dims, std::mt19937& rng,
+                           float scale) {
+    std::size_t n = 1;
+    for (auto d : dims) n *= d;
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<std::uint8_t> data(n * 2);
+    auto* p = reinterpret_cast<std::uint16_t*>(data.data());
+    for (std::size_t i = 0; i < n; ++i) p[i] = f32_to_f16(dist(rng));
+    return {std::move(name), std::move(dims), GgmlType::F16, std::move(data), 0};
+}
+
+constexpr std::uint32_t kDModel = 256;
+constexpr std::uint32_t kDenseFF = 512;
+constexpr std::uint32_t kExpertFF = 128;
+constexpr std::uint32_t kExperts = 8;
+constexpr std::uint32_t kTopK = 2;
+constexpr std::uint32_t kVocab = 256;
+
+// Synthetic 6-layer gemma4 MoE: 5 SWA (kv=2, d=64) + 1 global (kv=1, d=128,
+// no attn_v). Experts are fused ffn_gate_up_exps in F16 with ffn_down_exps in
+// F32 (mixed quant per expert, as in the real IQ3_S/IQ4_NL 26B file).
+void write_synthetic_gemma4moe_gguf(const std::filesystem::path& path) {
+    constexpr std::uint32_t n_q = 4;
+    const std::vector<std::uint32_t> kv_expected = {2, 2, 2, 2, 2, 1};
+
+    std::mt19937 rng(4242);
+    std::vector<TensorSpec> tensors;
+    tensors.push_back(make_f16_tensor("token_embd.weight", {kDModel, kVocab}, rng, 0.05f));
+    tensors.push_back(make_f32_tensor("output_norm.weight", {kDModel}, 1.0f));
+
+    for (std::uint32_t l = 0; l < 6; ++l) {
+        const bool swa = l < 5;
+        const std::uint32_t d_head = swa ? 64u : 128u;
+        const std::uint32_t n_kv = kv_expected[l];
+        const std::string p = "blk." + std::to_string(l) + ".";
+        tensors.push_back(make_f32_tensor(p + "attn_norm.weight", {kDModel}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "post_attention_norm.weight", {kDModel}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "ffn_norm.weight", {kDModel}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "post_ffw_norm.weight", {kDModel}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "post_ffw_norm_1.weight", {kDModel}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "post_ffw_norm_2.weight", {kDModel}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "pre_ffw_norm_2.weight", {kDModel}, 1.0f));
+        tensors.push_back(make_f16_tensor(p + "attn_q.weight", {kDModel, n_q * d_head}, rng, 0.04f));
+        tensors.push_back(make_f32_tensor(p + "attn_q_norm.weight", {d_head}, 1.0f));
+        tensors.push_back(make_f16_tensor(p + "attn_k.weight", {kDModel, n_kv * d_head}, rng, 0.04f));
+        tensors.push_back(make_f32_tensor(p + "attn_k_norm.weight", {d_head}, 1.0f));
+        if (swa) {
+            tensors.push_back(make_f16_tensor(p + "attn_v.weight", {kDModel, n_kv * d_head}, rng, 0.04f));
+        }
+        tensors.push_back(make_f16_tensor(p + "attn_output.weight", {n_q * d_head, kDModel}, rng, 0.04f));
+        // Dense (shared) GeGLU branch.
+        tensors.push_back(make_f16_tensor(p + "ffn_gate.weight", {kDModel, kDenseFF}, rng, 0.04f));
+        tensors.push_back(make_f16_tensor(p + "ffn_up.weight", {kDModel, kDenseFF}, rng, 0.04f));
+        tensors.push_back(make_f16_tensor(p + "ffn_down.weight", {kDenseFF, kDModel}, rng, 0.04f));
+        // Router: F32 weights, non-trivial per-dim input scale (~32 in the real file).
+        tensors.push_back(make_f32_random(p + "ffn_gate_inp.weight", {kDModel, kExperts}, rng, 0.05f));
+        tensors.push_back(make_f32_seq(p + "ffn_gate_inp.scale", {kDModel}, 28.0f, 0.05f));
+        // Experts: fused gate_up F16, down F32, per-expert down scale != 1.
+        tensors.push_back(make_f16_tensor(p + "ffn_gate_up_exps.weight",
+                                          {kDModel, 2 * kExpertFF, kExperts}, rng, 0.04f));
+        tensors.push_back(make_f32_random(p + "ffn_down_exps.weight",
+                                          {kExpertFF, kDModel, kExperts}, rng, 0.04f));
+        tensors.push_back(make_f32_seq(p + "ffn_down_exps.scale", {kExperts}, 0.7f, 0.11f));
+        tensors.push_back(make_f32_tensor(p + "layer_output_scale.weight", {1}, l == 2 ? 0.5f : 1.0f));
+    }
+
+    std::vector<std::uint8_t> kvs;
+    std::uint64_t kv_count = 0;
+    auto ks = [&](std::string_view k, std::string_view v) { append_kv_str(kvs, k, v); ++kv_count; };
+    auto ku = [&](std::string_view k, std::uint32_t v) { append_kv_u32(kvs, k, v); ++kv_count; };
+    auto kf = [&](std::string_view k, float v) { append_kv_f32(kvs, k, v); ++kv_count; };
+    ks("general.architecture", "gemma4");
+    ku("gemma4.block_count", 6);
+    ku("gemma4.context_length", 8192);
+    ku("gemma4.embedding_length", kDModel);
+    ku("gemma4.feed_forward_length", kDenseFF);
+    ku("gemma4.expert_count", kExperts);
+    ku("gemma4.expert_used_count", kTopK);
+    ku("gemma4.expert_feed_forward_length", kExpertFF);
+    ku("gemma4.attention.head_count", n_q);
+    kf("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+    ku("gemma4.attention.key_length", 128);
+    ku("gemma4.attention.value_length", 128);
+    ku("gemma4.attention.key_length_swa", 64);
+    ku("gemma4.attention.value_length_swa", 64);
+    ku("gemma4.attention.sliding_window", 1024);
+    append_kv_bool_array(kvs, "gemma4.attention.sliding_window_pattern", {1, 1, 1, 1, 1, 0});
+    ++kv_count;
+    append_kv_u32_array(kvs, "gemma4.attention.head_count_kv", kv_expected);
+    ++kv_count;
+    kf("gemma4.rope.freq_base", 1000000.0f);
+    kf("gemma4.rope.freq_base_swa", 10000.0f);
+    ku("gemma4.rope.dimension_count", 128);
+    ku("gemma4.rope.dimension_count_swa", 64);
+    kf("gemma4.final_logit_softcapping", 30.0f);
+    ku("gemma4.attention.shared_kv_layers", 0);
+    ku("gemma4.embedding_length_per_layer_input", 0);
+    ku("tokenizer.ggml.eos_token_id", 106);
+    // Minimal gemma4 tokenizer vocab so serve-engine metadata loads work:
+    // specials + metaspace + single letters/digits + unique fillers (256).
+    ks("tokenizer.ggml.model", "gemma4");
+    ks("tokenizer.chat_template", "{{ content }}");
+    ku("tokenizer.ggml.bos_token_id", 2);
+    ku("tokenizer.ggml.padding_token_id", 0);
+    ku("tokenizer.ggml.unknown_token_id", 3);
+    {
+        std::vector<std::string> toks = {"<pad>", "<eos>", "<bos>", "\xE2\x96\x81"};
+        for (char c = 'a'; c <= 'z'; ++c) toks.push_back(std::string(1, c));
+        for (char c = 'A'; c <= 'Z'; ++c) toks.push_back(std::string(1, c));
+        for (char c = '0'; c <= '9'; ++c) toks.push_back(std::string(1, c));
+        while (toks.size() < kVocab) toks.push_back("f" + std::to_string(toks.size()));
+        append_kv_str_array(kvs, "tokenizer.ggml.tokens", toks);
+        ++kv_count;
+        std::vector<std::int32_t> types(kVocab, 1);
+        types[0] = types[1] = types[2] = 3;
+        append_kv_i32_array(kvs, "tokenizer.ggml.token_type", types);
+        ++kv_count;
+        append_kv_str_array(kvs, "tokenizer.ggml.merges", {});
+        ++kv_count;
+    }
+
+    std::vector<std::uint8_t> hdr;
+    append_u32(hdr, 0x46554747u);
+    append_u32(hdr, 3u);
+    append_u64(hdr, tensors.size());
+    append_u64(hdr, kv_count);
+    hdr.insert(hdr.end(), kvs.begin(), kvs.end());
+
+    std::uint64_t cur_off = 0;
+    for (auto& t : tensors) {
+        cur_off = (cur_off + 31ULL) & ~31ULL;
+        t.offset = cur_off;
+        cur_off += t.data.size();
+        append_str(hdr, t.name);
+        append_u32(hdr, static_cast<std::uint32_t>(t.dims.size()));
+        for (auto d : t.dims) append_u64(hdr, d);
+        append_u32(hdr, static_cast<std::uint32_t>(t.type));
+        append_u64(hdr, t.offset);
+    }
+    while (hdr.size() % 32 != 0) hdr.push_back(0);
+
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    std::vector<std::uint8_t> payload(cur_off, 0);
+    for (const auto& t : tensors) {
+        std::memcpy(payload.data() + t.offset, t.data.data(), t.data.size());
+    }
+    out.write(reinterpret_cast<const char*>(payload.data()),
+              static_cast<std::streamsize>(payload.size()));
+}
+
+double cosine_similarity(const std::vector<float>& a, const std::vector<float>& b) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+        dot += static_cast<double>(a[i]) * b[i];
+        na += static_cast<double>(a[i]) * a[i];
+        nb += static_cast<double>(b[i]) * b[i];
+    }
+    return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+}
+
+std::int32_t argmax_of(const std::vector<float>& v) {
+    return static_cast<std::int32_t>(std::distance(v.begin(), std::max_element(v.begin(), v.end())));
+}
+
+} // namespace
+
+TEST_CASE("Gemma4Config parses gemma4 MoE fields from GGUF and Weight Pack") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_cfg.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path);
+
+    const auto gguf = m1infer::weights::GgufFile::open(tmp.path);
+    const auto cfg = Gemma4Config::from_gguf(gguf);
+    CHECK(cfg.is_moe);
+    CHECK(cfg.n_layers == 6);
+    CHECK(cfg.n_experts == kExperts);
+    CHECK(cfg.top_k_experts == kTopK);
+    CHECK(cfg.expert_ff == kExpertFF);
+    CHECK(cfg.d_ff == kDenseFF);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    CHECK_FALSE(pack.is_m1pack());
+    const auto pcfg = Gemma4Config::from_weight_pack(pack);
+    CHECK(pcfg.is_moe);
+    CHECK(pcfg.n_layers == 6);
+    CHECK(pcfg.n_experts == kExperts);
+    CHECK(pcfg.top_k_experts == kTopK);
+    CHECK(pcfg.expert_ff == kExpertFF);
+    CHECK(pcfg.n_kv_heads(5) == 1);
+    CHECK(pcfg.is_swa(0));
+    CHECK_FALSE(pcfg.is_swa(5));
+}
+
+TEST_CASE("ExpertStreamedModelPool loads fused mixed-quant gemma4 experts with per-layer layout") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_pool.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path);
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    REQUIRE(pack.expert_count() == kExperts);
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    const std::uint64_t gate_up_bytes = static_cast<std::uint64_t>(kDModel) * 2 * kExpertFF * 2;
+    const std::uint64_t down_bytes = static_cast<std::uint64_t>(kExpertFF) * kDModel * 4;
+    const std::uint64_t payload = gate_up_bytes + down_bytes;
+    const std::uint64_t slot_expect = (payload + 255u) / 256u * 256u;
+    lopts.expert_cache_capacity_bytes_override = 16 * slot_expect;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+    CHECK(pool.is_loaded());
+    CHECK(pool.slot_stride_bytes() == slot_expect);
+    CHECK(pool.budget().staging_slots_per_side == kExperts);
+
+    const auto layout = pool.expert_layout(0);
+    CHECK(layout.fused_gate_up);
+    CHECK(layout.gate_offset == 0u);
+    // Fused gate_up slice splits in half: gate rows first, then up rows.
+    CHECK(layout.up_offset == gate_up_bytes / 2);
+    CHECK(layout.down_offset == gate_up_bytes);
+    CHECK(layout.gate_type == GgmlType::F16);
+    CHECK(layout.down_type == GgmlType::F32);
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Gemma4MoeRunner synthetic: Mode A/B parity, warm turn, and .m1pack parity") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path);
+
+    std::vector<std::int32_t> tokens(300);
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(10 + (i * 7) % 200);
+    }
+
+    MemoryLedger ledger(13.5);
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Gemma4Config::from_weight_pack(pack);
+    ExpertStreamedLoadOptions lopts;
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL; // placeholder capacity calc below
+    const std::uint64_t payload = static_cast<std::uint64_t>(kDModel) * 2 * kExpertFF * 2 +
+                                  static_cast<std::uint64_t>(kExpertFF) * kDModel * 4;
+    lopts.expert_cache_capacity_bytes_override = 16 * ((payload + 255u) / 256u * 256u);
+    (void)slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+    REQUIRE(pool.is_loaded());
+
+    Gemma4MoeRunnerOptions ropts;
+    ropts.max_chunk_tokens = 300;
+    ropts.no_shader_cache = true;
+    auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+    CHECK(ledger.reserved_bytes() <= ledger.ceiling_bytes());
+
+    // Mode A: one 300-token prefill chunk -> logits.
+    auto state_a = runner->create_prefix_state(4096, m1infer::metal::KvQuantType::F16);
+    const auto logits_a = runner->eval_logits_f32(tokens, state_a, 0);
+    REQUIRE(logits_a.size() == cfg.vocab_size);
+    const auto argmax_a = argmax_of(logits_a);
+    // Mode A must not pollute the Expert Cache with the prefill sweep.
+    CHECK(pool.expert_cache().resident_count() == 0);
+
+    // Mode B: token-by-token decode over the same tokens must agree on the
+    // final top-1 (prefill/decode parity).
+    auto state_b = runner->create_prefix_state(4096, m1infer::metal::KvQuantType::F16);
+    std::uint32_t top1_b = 0;
+    float top1_logit_b = 0;
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        const auto cands = runner->decode_step(tokens[i], i, state_b);
+        if (i + 1 == tokens.size()) {
+            top1_b = cands[0].token_id;
+            top1_logit_b = cands[0].logit;
+        }
+    }
+    CHECK(static_cast<std::int32_t>(top1_b) == argmax_a);
+    // Token-by-token eval (GEMV path) full logits vs chunked prefill (GEMM
+    // path): cosine parity as in the dense Gemma4 runner test; the decode
+    // top-1 logit must match the token-by-token eval logit closely.
+    auto state_tok = runner->create_prefix_state(4096, m1infer::metal::KvQuantType::F16);
+    std::vector<float> logits_tok;
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        logits_tok = runner->eval_logits_f32(std::span<const std::int32_t>(&tokens[i], 1),
+                                             state_tok, i);
+    }
+    // 300-token chunked GEMM vs 300 single-token GEMV steps accumulate
+    // differently through MoE layers on random synthetic weights; 0.99 is
+    // the dense-runner Q8_0 precedent, with exact argmax equality above.
+    CHECK(cosine_similarity(logits_a, logits_tok) >= 0.99);
+    CHECK(argmax_of(logits_tok) == argmax_a);
+    CHECK(top1_logit_b == doctest::Approx(logits_tok[argmax_a]).epsilon(0.02));
+    CHECK(pool.expert_cache().resident_count() > 0);
+    CHECK(pool.expert_cache().stats().inserts > 0);
+
+    // Determinism: repeating the decode loop hits the warm cache.
+    const std::uint64_t hits_before = pool.expert_cache().stats().hits;
+    auto state_b2 = runner->create_prefix_state(4096, m1infer::metal::KvQuantType::F16);
+    std::uint32_t top1_b2 = 0;
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        const auto cands = runner->decode_step(tokens[i], i, state_b2);
+        if (i + 1 == tokens.size()) top1_b2 = cands[0].token_id;
+    }
+    CHECK(top1_b2 == top1_b);
+    CHECK(pool.expert_cache().stats().hits > hits_before);
+
+    // Warm Prefix Turn parity: branched suffix vs cold prefill.
+    Gemma4PrefixPool prefix_pool(cfg, ledger, 32);
+    auto branched = tokens;
+    for (std::uint32_t i = 250; i < branched.size(); ++i) {
+        branched[i] = static_cast<std::int32_t>(500 + i) % 256;
+    }
+    branched.resize(280);
+    auto warm_state = prefix_pool.create_active_state(4096);
+    const auto warm_logits = runner->eval_logits_f32_warm(branched, prefix_pool, warm_state);
+    auto cold_state = runner->create_prefix_state(4096);
+    const auto cold_logits = runner->eval_logits_f32(branched, cold_state, 0);
+    CHECK(cosine_similarity(warm_logits, cold_logits) >= 0.999);
+    CHECK(argmax_of(warm_logits) == argmax_of(cold_logits));
+
+    // .m1pack path: repacked weights must reproduce the raw-.gguf logits.
+    TempFile packed{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe.m1pack"};
+    const auto res = m1infer::weights::pack_gguf_to_m1pack(tmp.path, packed.path);
+    CHECK(res.expert_count == kExperts);
+    const auto pack2 = m1infer::weights::WeightPack::open(packed.path);
+    CHECK(pack2.is_m1pack());
+    const auto cfg2 = Gemma4Config::from_weight_pack(pack2);
+    CHECK(cfg2.is_moe);
+    auto pool2 = ExpertStreamedModelPool::load(pack2, ledger, lopts);
+    auto runner2 = std::make_unique<Gemma4MoeRunner>(pool2, cfg2, &ledger, ropts);
+    auto state_p = runner2->create_prefix_state(4096, m1infer::metal::KvQuantType::F16);
+    const auto logits_p = runner2->eval_logits_f32(tokens, state_p, 0);
+    CHECK(cosine_similarity(logits_a, logits_p) >= 0.9999);
+    CHECK(argmax_of(logits_p) == argmax_a);
+
+    prefix_pool.release();
+    runner2.reset();
+    pool2.unload();
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("serve: Gemma-4-26B-A4B / -Code same-weight aliases switch in 0 ms with Prefix State retained") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_serve.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path);
+
+    // models.json-style registry: two ids, one weight file.
+    auto reg = m1infer::server::ModelRegistry::from_json(
+        std::string("{\"models\": {"
+                    "\"Gemma-4-26B-A4B\": {\"path\": \"") +
+        tmp.path.string() +
+        "\"}, \"Gemma-4-26B-A4B-Code\": {\"path\": \"" + tmp.path.string() + "\"}}}");
+    const auto* base_entry = reg.find("Gemma-4-26B-A4B");
+    const auto* code_entry = reg.find("Gemma-4-26B-A4B-Code");
+    REQUIRE(base_entry != nullptr);
+    REQUIRE(code_entry != nullptr);
+    CHECK(m1infer::server::ModelRegistry::same_weights(*base_entry, *code_entry));
+
+    m1infer::server::RealEngineConfig ecfg;
+    ecfg.no_shader_cache = true;
+    ecfg.max_memory_gib = 13.5;
+    ecfg.prefix_store_dir = std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_ps";
+    auto engine = m1infer::server::make_unified_engine(ecfg);
+    CHECK(engine->architecture(*base_entry) == "gemma4");
+
+    m1infer::server::ResolvedSampling sampling; // greedy defaults
+    m1infer::server::GenerationCallbacks cbs;
+    const auto r1 = engine->generate(*base_entry, "aaabbb", sampling, 2, 0, cbs);
+    CHECK(r1.swapped);
+    CHECK(r1.timings.swap_ms > 0.0);
+    CHECK(r1.prompt_tokens > 0);
+    const auto st1 = engine->status();
+    CHECK(st1.loaded);
+    CHECK(st1.model_id == "Gemma-4-26B-A4B");
+    CHECK(st1.residency_mode == "Expert-Streamed");
+    const std::uint64_t reserved1 = st1.ledger_reserved_bytes;
+    CHECK(reserved1 > 0);
+
+    // Alias switch: same weights, 0 ms, no reload, Prefix State retained.
+    const auto r2 = engine->generate(*code_entry, "aaabbb", sampling, 2, 0, cbs);
+    CHECK_FALSE(r2.swapped);
+    CHECK(r2.timings.swap_ms == 0.0);
+    CHECK(r2.timings.cache_n == static_cast<std::int64_t>(r1.prompt_tokens));
+    const auto st2 = engine->status();
+    CHECK(st2.model_id == "Gemma-4-26B-A4B-Code");
+    CHECK(st2.ledger_reserved_bytes == reserved1);
+
+    engine->unload();
+    CHECK(engine->status().ledger_reserved_bytes == 0);
+}
