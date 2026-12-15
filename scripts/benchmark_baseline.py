@@ -13,7 +13,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 
-BASE_URL = "http://127.0.0.1:8080"
+BASE_URL = os.environ.get("M1INFER_BASE_URL", "http://127.0.0.1:8080")
 LOG_PATH = "/Users/justin/Library/Logs/llama-swap.log"
 OUT_JSON = os.environ.get(
     "BENCH_OUT_JSON",
@@ -81,14 +81,29 @@ def http_get_json(path: str, timeout: float = 15.0):
         return json.loads(raw) if raw.strip() else {}
 
 
+def http_post_json(path: str, payload=None, timeout: float = 60.0):
+    body = json.dumps(payload or {}).encode("utf-8")
+    req = urllib.request.Request(
+        BASE_URL + path, data=body, method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw.strip() else {}
+
+
 def unload_all(wait_s: float = 2.0):
-    req = urllib.request.Request(BASE_URL + "/unload", method="GET")
-    with urllib.request.urlopen(req, timeout=30.0) as resp:
-        resp.read()
-    deadline = time.monotonic() + 30.0
+    # m1infer serve: synchronous POST /unload (legacy llama-swap used
+    # GET /unload); completion is signalled by GET /status active_model=null
+    # (legacy llama-swap used GET /running).
+    http_post_json("/unload", {}, timeout=120.0)
+    deadline = time.monotonic() + 60.0
     while time.monotonic() < deadline:
-        running = http_get_json("/running").get("running", [])
-        if not running:
+        try:
+            status = http_get_json("/status")
+        except Exception:
+            status = {}
+        if status.get("active_model") is None:
             time.sleep(wait_s)
             return True
         time.sleep(0.5)
@@ -139,7 +154,7 @@ def find_inference_pids():
             parts = line.strip().split(None, 3)
             if len(parts) == 4:
                 pid, rss_kb, vsz_kb, comm = parts
-                if "llama-server" in comm or "bmoe-server" in comm:
+                if "llama-server" in comm or "bmoe-server" in comm or "m1infer" in comm:
                     pids.append({
                         "pid": int(pid),
                         "rss_mib": round(int(rss_kb) / 1024.0, 1),

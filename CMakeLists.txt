@@ -70,3 +70,34 @@ add_subdirectory(src/cli)
 # ---------------------------------------------------------------------------
 enable_testing()
 add_subdirectory(tests)
+
+# ---------------------------------------------------------------------------
+# Tier-2 release-gate benchmark suite (#32): zero-dependency stdlib Python 3
+# harness gating m1infer against docs/benchmarks/m1-16gb-baseline.json.
+# `cmake --build <build> --target bench` runs the full multi-model suite
+# (hours on a 16 GB M1: parity oracle loads, ~64K-token ping-pong, 4-model
+# swap rotation); use --dry-run / --gates subsets for smoke checks, e.g.
+#   python3 scripts/bench_suite.py --m1infer <build>/src/cli/m1infer --dry-run
+# The harness exits non-zero if any hard release gate FAILs or is SKIPped
+# (missing model/oracle/not-wired bench mode) unless --allow-skip is given.
+# ---------------------------------------------------------------------------
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_FOUND)
+  add_custom_target(bench
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/bench_suite.py
+            --m1infer $<TARGET_FILE:m1infer>
+            --baseline ${CMAKE_CURRENT_SOURCE_DIR}/docs/benchmarks/m1-16gb-baseline.json
+            ${M1INFER_BENCH_ARGS}
+    DEPENDS m1infer
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    COMMENT "Tier-2 release-gate bench suite (#32): full run gates parity/performance/pingpong/memory"
+    USES_TERMINAL)
+  add_test(NAME bench_suite_unit
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_bench_suite.py)
+else()
+  add_custom_target(bench
+    COMMAND ${CMAKE_COMMAND} -E echo "Python3 not found: bench suite (#32) unavailable"
+    COMMENT "bench target unavailable without Python3")
+endif()
