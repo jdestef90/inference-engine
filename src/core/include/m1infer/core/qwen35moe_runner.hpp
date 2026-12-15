@@ -28,6 +28,26 @@ struct Qwen35MoeRunnerOptions {
     std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
 };
 
+class Qwen35MoeRunner;
+
+// Concrete Metal PrefillRunner seam for Expert-Streamed Qwen3.6-35B-A3B
+// (GLOSSARY: Prefill Runner, ADR-0004).
+class Qwen35MoePrefillRunner final : public PrefillRunner {
+public:
+    explicit Qwen35MoePrefillRunner(Qwen35MoeRunner& owner) : owner_(owner) {}
+
+    PrefillStageResult run_layer_stage(void* cmd_buf,
+                                       const ActivationChunk& activation_chunk,
+                                       const LayerWeightsView& layer_weights,
+                                       ActivePrefixState& active_prefix_state) override;
+
+    std::uint32_t max_chunk_tokens() const override;
+    void set_max_chunk_tokens(std::uint32_t chunk_tokens) override;
+
+private:
+    Qwen35MoeRunner& owner_;
+};
+
 // End-to-end Expert-Streamed Qwen3.6-35B-A3B (qwen35moe) runner: pinned
 // dense layers plus two-mode NVMe expert streaming through the Expert
 // Cache and Prefill Staging Ring.
@@ -49,6 +69,13 @@ public:
     std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
     void set_max_chunk_tokens(std::uint32_t chunk_tokens);
     std::uint64_t scratch_reserved_bytes() const { return scratch_reserved_; }
+    void* scratch_heap() const { return scratch_.native_heap(); }
+    void* hidden_buffer() const { return scratch_.native_buffer(); }
+    std::size_t hidden_offset() const { return off_hidden_; }
+    const LayerWeightsView& layer_weights_view(std::uint32_t layer) const {
+        return layer_weights_views_.at(layer);
+    }
+    PrefillRunner& prefill_runner() { return *prefill_runner_; }
     const ExpertCache::Stats& expert_cache_stats() const { return pool_->expert_cache().stats(); }
 
     ActivePrefixState create_prefix_state(
@@ -92,6 +119,21 @@ private:
         ExpertLayerLayout expert_layout;
     };
 
+    friend class Qwen35MoePrefillRunner;
+    PrefillStageResult run_layer_stage_impl(const ActivationChunk& activation_chunk,
+                                            const LayerWeightsView& layer_weights,
+                                            ActivePrefixState& active_prefix_state);
+
+    struct ModeAPrefetch {
+        bool active = false;
+        std::uint32_t layer = 0;
+        std::uint32_t side = 0;
+        std::uint64_t event_value = 0;
+        ExpertStreamer::Batch batch;
+        std::vector<std::int32_t> ring_slot_of;
+    };
+    ModeAPrefetch maybe_prefetch(std::uint32_t layer, std::uint32_t side);
+
     void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
     void run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
                         const ActivationChunk& act);
@@ -118,14 +160,17 @@ private:
     metal::SharedEventSync shared_event_;
 
     std::vector<LayerView> layers_;
+    std::vector<LayerWeightsView> layer_weights_views_;
     TensorSlice token_embd_;
     TensorSlice output_norm_;
     TensorSlice output_weight_;
+    std::unique_ptr<Qwen35MoePrefillRunner> prefill_runner_;
+    ModeAPrefetch cur_prefetch_;
 
     std::uint32_t max_chunk_tokens_ = kDefaultPrefillChunkTokens;
     std::uint32_t allocated_max_chunk_tokens_ = kDefaultPrefillChunkTokens;
 
-    metal::ZeroCopyBuffer scratch_;
+    metal::ScratchHeap scratch_;
     std::uint64_t scratch_reserved_ = 0;
     std::size_t off_hidden_ = 0, off_norm_ = 0, off_qkv_ = 0, off_q_ = 0, off_gate_ = 0,
         off_k_ = 0, off_v_ = 0, off_alpha_ = 0, off_beta_ = 0, off_attn_out_ = 0, off_logits_ = 0,
@@ -133,9 +178,8 @@ private:
         off_ffn_gate_ = 0, off_ffn_up_ = 0, off_shared_out_ = 0, off_moe_out_ = 0,
         off_moe_out2_ = 0, off_moe_scratch_ = 0, off_topk_ids_ = 0, off_topk_weights_ = 0,
         off_slot_table_ = 0, off_wave_ids_ = 0, off_wave_weights_ = 0;
+    std::size_t off_topk_out_[2] = {0, 0};
 
-    metal::ZeroCopyBuffer topk_out_buf_[2];
-    void* pending_decode_cmd_[2] = {nullptr, nullptr};
     std::uint32_t decode_slot_ = 0;
 };
 

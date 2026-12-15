@@ -632,3 +632,57 @@ TEST_CASE("quant_utils: to_metal_quant covers all 7 v1 quant formats plus F16/F3
     }
     CHECK(threw);
 }
+
+TEST_CASE("Qwen35Runner reserves layer-aliased MTLHeap scratch in MemoryLedger and returns to 0 on destroy") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_heap.gguf"};
+    write_synthetic_qwen35_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger, /*scratch_bytes=*/0);
+        CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) == 0);
+        {
+            Qwen35RunnerOptions opts;
+            opts.max_chunk_tokens = 64;
+            Qwen35Runner runner(gguf, model_pool, opts, &ledger);
+            CHECK(runner.scratch_reserved_bytes() > 0);
+            CHECK(runner.prefill_runner().scratch_heap() != nullptr);
+            CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) ==
+                  runner.scratch_reserved_bytes());
+        }
+        CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) == 0);
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Qwen35Runner double-buffers decode command buffers across alternating slots") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_dbuf.gguf"};
+    write_synthetic_qwen35_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    auto model_pool = RamResidentModelPool::load(gguf, ledger, /*scratch_bytes=*/0);
+    Qwen35RunnerOptions opts;
+    opts.max_chunk_tokens = 64;
+    Qwen35Runner runner(gguf, model_pool, opts, &ledger);
+
+    CHECK(runner.decode_slot() == 0);
+    CHECK_FALSE(runner.has_pending_decode_cmd(0));
+    CHECK_FALSE(runner.has_pending_decode_cmd(1));
+
+    auto state = runner.create_prefix_state(128);
+    const std::vector<std::int32_t> prompt = {1, 2, 3, 4};
+    runner.prefill(prompt, state, 0);
+
+    const auto s0 = runner.decode_step(5, 4, state, 16);
+    CHECK(s0.size() == 16);
+    CHECK(runner.decode_slot() == 1);
+    CHECK_FALSE(runner.has_pending_decode_cmd(0));
+    CHECK(runner.has_pending_decode_cmd(1));
+
+    const auto s1 = runner.decode_step(s0[0].token_id, 5, state, 16);
+    CHECK(s1.size() == 16);
+    CHECK(runner.decode_slot() == 0);
+    CHECK(runner.has_pending_decode_cmd(0));
+    CHECK_FALSE(runner.has_pending_decode_cmd(1));
+}

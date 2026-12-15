@@ -91,14 +91,17 @@ struct PrefillStats {
 };
 
 // Concrete Metal PrefillRunner for Qwen3.5 (qwen35) operating over a single
-// layer-aliased ZeroCopyBuffer activation scratch.
+// layer-aliased MTLHeap activation scratch.
 class Qwen35PrefillRunner final : public PrefillRunner {
 public:
     Qwen35PrefillRunner(const Qwen35Config& cfg,
                         metal::DenseKernels& kernels,
                         metal::PagedAttention& paged_attn,
                         metal::GatedDeltaNet& gdn,
-                        std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens);
+                        std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens,
+                        MemoryLedger* ledger = nullptr,
+                        const void* device = nullptr);
+    ~Qwen35PrefillRunner() override;
 
     PrefillStageResult run_layer_stage(void* cmd_buf,
                                        const ActivationChunk& activation_chunk,
@@ -108,7 +111,7 @@ public:
     std::uint32_t max_chunk_tokens() const override { return max_chunk_tokens_; }
     void set_max_chunk_tokens(std::uint32_t chunk_tokens) override;
 
-    // Scratch buffer accessors for embedding / output norm / LM head.
+    // Scratch buffer accessors for embedding / output norm / LM head / decode top-k.
     void* hidden_buffer() const { return scratch_.native_buffer(); }
     std::size_t hidden_offset() const { return off_hidden_; }
     void* norm_buffer() const { return scratch_.native_buffer(); }
@@ -117,24 +120,34 @@ public:
     std::size_t logits_offset() const { return off_logits_; }
     void* topk_scratch_buffer() const { return scratch_.native_buffer(); }
     std::size_t topk_scratch_offset() const { return off_topk_scratch_; }
+    void* topk_out_buffer(std::uint32_t /*slot*/) const { return scratch_.native_buffer(); }
+    std::size_t topk_out_offset(std::uint32_t slot) const { return off_topk_out_[slot & 1u]; }
+    const metal::TopKCandidate* topk_out_ptr(std::uint32_t slot) const {
+        return reinterpret_cast<const metal::TopKCandidate*>(
+            static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_out_[slot & 1u]);
+    }
     void* token_ids_buffer() const { return scratch_.native_buffer(); }
     std::size_t token_ids_offset() const { return off_token_ids_; }
     void* token_ids_ptr() const {
         return static_cast<std::uint8_t*>(scratch_.contents()) + off_token_ids_;
     }
     std::uint64_t scratch_bytes() const { return scratch_.size(); }
+    std::uint64_t scratch_reserved_bytes() const { return scratch_reserved_; }
+    void* scratch_heap() const { return scratch_.native_heap(); }
 
 private:
     Qwen35Config cfg_;
     metal::DenseKernels& kernels_;
     metal::PagedAttention& paged_attn_;
     metal::GatedDeltaNet& gdn_;
+    MemoryLedger* ledger_ = nullptr;
     std::uint32_t max_chunk_tokens_;
     // Scratch was allocated for this many tokens; the current chunk may be
     // stepped down (memory pressure) and restored up to this ceiling.
     std::uint32_t allocated_max_chunk_tokens_;
 
-    metal::ZeroCopyBuffer scratch_;
+    metal::ScratchHeap scratch_;
+    std::uint64_t scratch_reserved_ = 0;
     // Layer-aliased offsets inside scratch_
     std::size_t off_hidden_ = 0;
     std::size_t off_norm_ = 0;
@@ -148,6 +161,7 @@ private:
     std::size_t off_attn_out_ = 0;
     std::size_t off_logits_ = 0;
     std::size_t off_topk_scratch_ = 0;
+    std::size_t off_topk_out_[2] = {0, 0};
     std::size_t off_token_ids_ = 0;
 };
 
@@ -261,7 +275,8 @@ class Qwen35Runner {
 public:
     Qwen35Runner(const weights::GgufFile& gguf,
                  const RamResidentModelPool& pool,
-                 const Qwen35RunnerOptions& opts = {});
+                 const Qwen35RunnerOptions& opts = {},
+                 MemoryLedger* ledger = nullptr);
     ~Qwen35Runner();
 
     Qwen35Runner(const Qwen35Runner&) = delete;
@@ -269,6 +284,13 @@ public:
 
     const Qwen35Config& config() const { return cfg_; }
     Qwen35PrefillRunner& prefill_runner() { return *prefill_runner_; }
+    std::uint64_t scratch_reserved_bytes() const {
+        return prefill_runner_->scratch_reserved_bytes();
+    }
+    std::uint32_t decode_slot() const { return decode_slot_; }
+    bool has_pending_decode_cmd(std::uint32_t slot) const {
+        return pending_decode_cmd_[slot & 1u] != nullptr;
+    }
 
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
@@ -323,8 +345,7 @@ private:
 
     std::unique_ptr<Qwen35PrefillRunner> prefill_runner_;
 
-    // Double-buffered decode command buffers & top-k output staging
-    metal::ZeroCopyBuffer topk_out_buf_[2];
+    // Double-buffered decode command buffers & top-k output staging (inside ScratchHeap)
     void* pending_decode_cmd_[2] = {nullptr, nullptr};
     std::uint32_t decode_slot_ = 0;
 };

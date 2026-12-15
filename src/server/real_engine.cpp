@@ -173,7 +173,7 @@ struct Gemma4Traits {
         dopts.no_shader_cache = cfg.no_shader_cache;
         extra.draft_runner = std::make_unique<core::Gemma4AssistantRunner>(
             draft_gguf, *extra.draft_pool, target_runner.target_embedding(),
-            target_runner.config(), dopts);
+            target_runner.config(), dopts, &ledger);
     }
     template <typename EmitFn>
     static bool run_mtp_decode(ExtraState& extra, DenseRunner& runner, PrefixPool& prefix_pool,
@@ -664,14 +664,14 @@ private:
 
         const auto gguf = weights::GgufFile::open(entry.path);
         pool_ = std::make_unique<core::RamResidentModelPool>(
-            core::RamResidentModelPool::load(gguf, ledger_));
+            core::RamResidentModelPool::load(gguf, ledger_, /*scratch_bytes=*/0));
         DenseRunnerOptions ropts;
         ropts.shader_dir = cfg_.shader_dir;
         ropts.no_shader_cache = cfg_.no_shader_cache;
         // Always allocate scratch at the 2048 ceiling so a memory-pressure
         // step-down can later be restored; apply the desired chunk after.
         ropts.max_chunk_tokens = core::kDefaultPrefillChunkTokens;
-        runner_ = std::make_unique<DenseRunner>(gguf, *pool_, ropts);
+        runner_ = std::make_unique<DenseRunner>(gguf, *pool_, ropts, &ledger_);
         if (desired_chunk_tokens_ != core::kDefaultPrefillChunkTokens) {
             runner_->prefill_runner().set_max_chunk_tokens(desired_chunk_tokens_);
         }

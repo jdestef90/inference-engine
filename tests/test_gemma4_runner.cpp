@@ -523,3 +523,57 @@ TEST_CASE("Gemma4PrefillRunner: chunk size step-down 2048 -> 1024 -> 512 and rec
     model_pool.unload();
     CHECK(ledger.reserved_bytes() == 0);
 }
+
+TEST_CASE("Gemma4Runner reserves layer-aliased MTLHeap scratch in MemoryLedger and returns to 0 on destroy") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_heap.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger, /*scratch_bytes=*/0);
+        CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) == 0);
+        {
+            m1infer::core::Gemma4RunnerOptions opts;
+            opts.max_chunk_tokens = 64;
+            Gemma4Runner runner(gguf, model_pool, opts, &ledger);
+            CHECK(runner.scratch_reserved_bytes() > 0);
+            CHECK(runner.prefill_runner().scratch_heap() != nullptr);
+            CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) ==
+                  runner.scratch_reserved_bytes());
+        }
+        CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) == 0);
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Gemma4Runner double-buffers decode command buffers across alternating slots") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_dbuf.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    auto model_pool = RamResidentModelPool::load(gguf, ledger, /*scratch_bytes=*/0);
+    m1infer::core::Gemma4RunnerOptions opts;
+    opts.max_chunk_tokens = 64;
+    Gemma4Runner runner(gguf, model_pool, opts, &ledger);
+
+    CHECK(runner.decode_slot() == 0);
+    CHECK_FALSE(runner.has_pending_decode_cmd(0));
+    CHECK_FALSE(runner.has_pending_decode_cmd(1));
+
+    auto state = runner.create_prefix_state(128);
+    const std::vector<std::int32_t> prompt = {1, 2, 3, 4};
+    runner.prefill(prompt, state, 0);
+
+    const auto s0 = runner.decode_step(5, 4, state, 16);
+    CHECK(s0.size() == 16);
+    CHECK(runner.decode_slot() == 1);
+    CHECK_FALSE(runner.has_pending_decode_cmd(0));
+    CHECK(runner.has_pending_decode_cmd(1));
+
+    const auto s1 = runner.decode_step(s0[0].token_id, 5, state, 16);
+    CHECK(s1.size() == 16);
+    CHECK(runner.decode_slot() == 0);
+    CHECK(runner.has_pending_decode_cmd(0));
+    CHECK_FALSE(runner.has_pending_decode_cmd(1));
+}

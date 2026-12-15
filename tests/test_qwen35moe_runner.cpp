@@ -388,4 +388,38 @@ TEST_CASE("Qwen35MoeRunner synthetic: mixed expert quant types across layers dis
     CHECK(ledger.reserved_bytes() == 0);
 }
 
+TEST_CASE("Qwen35MoeRunner exposes PrefillRunner seam and MTLHeap scratch tracked in MemoryLedger") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_seam.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path);
+    auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    auto cfg = Qwen35Config::from_weight_pack(pack);
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.expert_cache_capacity_bytes_override = 16ULL * 3ULL * kDModel * kExpertFF * 4ULL;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen35MoeRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 256;
+    auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+    CHECK(runner->scratch_heap() != nullptr);
+    CHECK(runner->scratch_reserved_bytes() > 0);
+
+    m1infer::core::PrefillRunner& seam = runner->prefill_runner();
+    CHECK(seam.max_chunk_tokens() == 256);
+    seam.set_max_chunk_tokens(128);
+    CHECK(runner->max_chunk_tokens() == 128);
+    seam.set_max_chunk_tokens(256);
+
+    auto state = runner->create_prefix_state(512);
+    m1infer::core::ActivationChunk chunk{
+        runner->hidden_buffer(), runner->hidden_offset(), 2, 0, cfg.d_model};
+    const auto res = seam.run_layer_stage(nullptr, chunk, runner->layer_weights_view(0), state);
+    CHECK(res.updated_activations.n_tokens == 2);
+
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
 } // namespace
