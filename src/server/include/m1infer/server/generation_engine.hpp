@@ -74,6 +74,13 @@ public:
                                       std::uint64_t seed,
                                       const GenerationCallbacks& callbacks) = 0;
     virtual EngineStatus status() const = 0;
+    // GGUF architecture of `entry` ("qwen35", "gemma4", ...), used by the
+    // HTTP layer to select the family-native streaming parser. Default ""
+    // keeps the qwen35 parser (test fakes).
+    virtual std::string architecture(const ModelEntry& entry) {
+        (void)entry;
+        return "";
+    }
     // Flushes eligible >=512-token Prefix State; returns segments flushed.
     virtual std::size_t flush_prefix_state_on_shutdown() = 0;
     virtual void unload() = 0;
@@ -138,9 +145,10 @@ struct RealEngineConfig {
     double prefix_store_gib = 16.0;
 };
 
-// RAM-Resident qwen35 engine (the v1 tracer-bullet runner). Throws
-// std::runtime_error for unsupported architectures (qwen35moe/gemma4
-// runners land in later tickets) and on GGUF load failures.
+// Real Metal engine dispatching on GGUF architecture: qwen35 and gemma4
+// RAM-Resident runners (throws std::runtime_error for unsupported
+// architectures such as qwen35moe) and on GGUF load failures. The
+// historical make_qwen35_engine name is retained for the CLI call site.
 std::unique_ptr<GenerationEngine> make_qwen35_engine(RealEngineConfig cfg);
 
 } // namespace m1infer::server

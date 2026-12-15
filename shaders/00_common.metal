@@ -153,6 +153,7 @@ struct RopeParams {
     uint pos_offset;
     float freq_base;
     float freq_scale;
+    uint freq_dim; // denominator for the frequency exponent; 0 = rot_dim (proportional RoPE: freq_dim > rot_dim)
     uint flags; // bit 0: is_neox, bit 1: io_is_f16, bit 2: has_positions_buf
 };
 

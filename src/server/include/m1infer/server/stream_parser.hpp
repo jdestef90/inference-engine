@@ -99,4 +99,62 @@ private:
     bool drop_leading_continuations_ = false; // after dropping a partial UTF-8 tail
 };
 
+// Streaming translator for gemma4 native output:
+//   `<|channel>thought...<channel|>`      -> delta.reasoning_content
+//   `<|tool_call>call:name{...}<tool_call|>` -> delta.tool_calls
+//   everything else                        -> delta.content
+// Tool-call arguments use the Gemma DSL from the chat template:
+// strings are `<|"|>...<|"|>`-delimited, numbers/booleans/null are bare,
+// and objects/arrays nest with bare (or delimited) keys. Malformed or
+// truncated tool calls fall back to raw delta.content. reasoning_budget
+// semantics mirror Qwen35StreamParser.
+class Gemma4StreamParser {
+public:
+    explicit Gemma4StreamParser(StreamParserOptions opts = {});
+
+    ParsedDelta push(std::string_view piece);
+    ParsedDelta push_token(std::string_view piece);
+    ParsedDelta force_close_reasoning();
+    ParsedDelta flush();
+
+    bool in_reasoning() const;
+    bool reasoning_closed() const { return reasoning_closed_; }
+    bool budget_exhausted() const { return budget_exhausted_; }
+    std::int64_t reasoning_tokens() const { return reasoning_tokens_; }
+    const std::string& reasoning_text() const { return reasoning_text_; }
+    const std::string& content_text() const { return content_text_; }
+    const std::vector<ToolCallDelta>& tool_calls() const { return tool_calls_; }
+    std::string finish_reason(bool hit_length) const;
+
+    static constexpr std::string_view kChannelOpen = "<|channel>";
+    static constexpr std::string_view kChannelClose = "<channel|>";
+    static constexpr std::string_view kThoughtName = "thought";
+    static constexpr std::string_view kToolCallOpen = "<|tool_call>";
+    static constexpr std::string_view kToolCallClose = "<tool_call|>";
+    static constexpr std::string_view kStrDelim = "<|\"|>";
+
+private:
+    enum class Mode { Initial, ChannelName, Reasoning, Content, ToolCall };
+
+    ParsedDelta process(bool final);
+    ParsedDelta clean_close_reasoning();
+    static std::size_t incomplete_utf8_tail_len(std::string_view s);
+    void emit_reasoning(ParsedDelta& delta, std::string_view text);
+    void emit_content(ParsedDelta& delta, std::string_view text);
+
+    StreamParserOptions opts_{};
+    Mode mode_ = Mode::Initial;
+    std::string pending_;
+    std::string tool_raw_;
+    std::string reasoning_text_;
+    std::string content_text_;
+    std::vector<ToolCallDelta> tool_calls_;
+    std::int64_t reasoning_tokens_ = 0;
+    bool reasoning_closed_ = false;
+    bool budget_exhausted_ = false;
+    bool strip_leading_newline_ = false; // consume one '\n' after "thought"
+    int next_tool_index_ = 0;
+    bool tool_sequence_ = false;
+};
+
 } // namespace m1infer::server

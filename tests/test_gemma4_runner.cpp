@@ -1,0 +1,494 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include <m1infer/core/gemma4_runner.hpp>
+#include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/prefix_store.hpp>
+#include <m1infer/core/ram_resident_loader.hpp>
+#include <m1infer/core/sampler.hpp>
+#include <m1infer/weights/gguf.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+using m1infer::core::Gemma4Config;
+using m1infer::core::Gemma4PrefixPool;
+using m1infer::core::Gemma4Runner;
+using m1infer::core::MemoryLedger;
+using m1infer::core::RamResidentModelPool;
+using m1infer::core::Sampler;
+using m1infer::core::SamplingParams;
+using m1infer::metal::KvQuantType;
+using m1infer::weights::GgmlType;
+using m1infer::weights::GgufFile;
+using m1infer::weights::GgufKvType;
+
+struct TempFile {
+    std::filesystem::path path;
+    ~TempFile() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
+void append_u32(std::vector<std::uint8_t>& buf, std::uint32_t v) {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+    buf.insert(buf.end(), p, p + 4);
+}
+void append_u64(std::vector<std::uint8_t>& buf, std::uint64_t v) {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+    buf.insert(buf.end(), p, p + 8);
+}
+void append_f32(std::vector<std::uint8_t>& buf, float v) {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+    buf.insert(buf.end(), p, p + 4);
+}
+void append_str(std::vector<std::uint8_t>& buf, std::string_view s) {
+    append_u64(buf, s.size());
+    buf.insert(buf.end(), s.begin(), s.end());
+}
+void append_kv_str(std::vector<std::uint8_t>& buf, std::string_view k, std::string_view v) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::String));
+    append_str(buf, v);
+}
+void append_kv_u32(std::vector<std::uint8_t>& buf, std::string_view k, std::uint32_t v) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Uint32));
+    append_u32(buf, v);
+}
+void append_kv_f32(std::vector<std::uint8_t>& buf, std::string_view k, float v) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Float32));
+    append_f32(buf, v);
+}
+void append_kv_u32_array(std::vector<std::uint8_t>& buf, std::string_view k,
+                         const std::vector<std::uint32_t>& vals) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Array));
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Uint32));
+    append_u64(buf, vals.size());
+    for (auto v : vals) append_u32(buf, v);
+}
+void append_kv_bool_array(std::vector<std::uint8_t>& buf, std::string_view k,
+                          const std::vector<std::uint8_t>& vals) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Array));
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Bool));
+    append_u64(buf, vals.size());
+    buf.insert(buf.end(), vals.begin(), vals.end());
+}
+
+std::uint16_t f32_to_f16(float x) {
+    __fp16 h = static_cast<__fp16>(x);
+    std::uint16_t bits = 0;
+    std::memcpy(&bits, &h, 2);
+    return bits;
+}
+
+struct TensorSpec {
+    std::string name;
+    std::vector<std::uint64_t> dims;
+    GgmlType type;
+    std::vector<std::uint8_t> data;
+    std::uint64_t offset = 0;
+};
+
+TensorSpec make_f32_tensor(std::string name, std::vector<std::uint64_t> dims, float fill) {
+    std::size_t n = 1;
+    for (auto d : dims) n *= d;
+    std::vector<std::uint8_t> data(n * 4);
+    auto* p = reinterpret_cast<float*>(data.data());
+    for (std::size_t i = 0; i < n; ++i) p[i] = fill;
+    return {std::move(name), std::move(dims), GgmlType::F32, std::move(data), 0};
+}
+
+TensorSpec make_f16_tensor(std::string name, std::vector<std::uint64_t> dims,
+                           std::mt19937& rng, float scale) {
+    std::size_t n = 1;
+    for (auto d : dims) n *= d;
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<std::uint8_t> data(n * 2);
+    auto* p = reinterpret_cast<std::uint16_t*>(data.data());
+    for (std::size_t i = 0; i < n; ++i) p[i] = f32_to_f16(dist(rng));
+    return {std::move(name), std::move(dims), GgmlType::F16, std::move(data), 0};
+}
+
+// Synthetic 6-layer gemma4: 5 SWA (kv=2, d=64) + 1 global (kv=1, d=128, no attn_v).
+void write_synthetic_gemma4_gguf(const std::filesystem::path& path) {
+    constexpr std::uint32_t d_model = 256;
+    constexpr std::uint32_t d_ff = 512;
+    constexpr std::uint32_t n_q = 4;
+    constexpr std::uint32_t vocab = 256;
+    const std::vector<std::uint32_t> kv_expected = {2, 2, 2, 2, 2, 1};
+
+    std::mt19937 rng(2026);
+    std::vector<TensorSpec> tensors;
+    tensors.push_back(make_f16_tensor("token_embd.weight", {d_model, vocab}, rng, 0.05f));
+    tensors.push_back(make_f32_tensor("output_norm.weight", {d_model}, 1.0f));
+
+    for (std::uint32_t l = 0; l < 6; ++l) {
+        const bool swa = l < 5;
+        const std::uint32_t d_head = swa ? 64u : 128u;
+        const std::uint32_t n_kv = kv_expected[l];
+        const std::string p = "blk." + std::to_string(l) + ".";
+        tensors.push_back(make_f32_tensor(p + "attn_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "post_attention_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "ffn_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "post_ffw_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f16_tensor(p + "attn_q.weight", {d_model, n_q * d_head}, rng, 0.04f));
+        tensors.push_back(make_f32_tensor(p + "attn_q_norm.weight", {d_head}, 1.0f));
+        tensors.push_back(make_f16_tensor(p + "attn_k.weight", {d_model, n_kv * d_head}, rng, 0.04f));
+        tensors.push_back(make_f32_tensor(p + "attn_k_norm.weight", {d_head}, 1.0f));
+        if (swa) {
+            tensors.push_back(make_f16_tensor(p + "attn_v.weight", {d_model, n_kv * d_head}, rng, 0.04f));
+        }
+        tensors.push_back(make_f16_tensor(p + "attn_output.weight", {n_q * d_head, d_model}, rng, 0.04f));
+        tensors.push_back(make_f16_tensor(p + "ffn_gate.weight", {d_model, d_ff}, rng, 0.04f));
+        tensors.push_back(make_f16_tensor(p + "ffn_up.weight", {d_model, d_ff}, rng, 0.04f));
+        tensors.push_back(make_f16_tensor(p + "ffn_down.weight", {d_ff, d_model}, rng, 0.04f));
+        tensors.push_back(make_f32_tensor(p + "layer_output_scale.weight", {1}, l == 2 ? 0.5f : 1.0f));
+    }
+
+    std::vector<std::uint8_t> kvs;
+    std::uint64_t kv_count = 0;
+    auto ks = [&](std::string_view k, std::string_view v) { append_kv_str(kvs, k, v); ++kv_count; };
+    auto ku = [&](std::string_view k, std::uint32_t v) { append_kv_u32(kvs, k, v); ++kv_count; };
+    auto kf = [&](std::string_view k, float v) { append_kv_f32(kvs, k, v); ++kv_count; };
+    ks("general.architecture", "gemma4");
+    ku("gemma4.block_count", 6);
+    ku("gemma4.context_length", 8192);
+    ku("gemma4.embedding_length", d_model);
+    ku("gemma4.feed_forward_length", d_ff);
+    ku("gemma4.attention.head_count", n_q);
+    kf("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+    ku("gemma4.attention.key_length", 128);
+    ku("gemma4.attention.value_length", 128);
+    ku("gemma4.attention.key_length_swa", 64);
+    ku("gemma4.attention.value_length_swa", 64);
+    ku("gemma4.attention.sliding_window", 1024);
+    append_kv_bool_array(kvs, "gemma4.attention.sliding_window_pattern", {1, 1, 1, 1, 1, 0});
+    ++kv_count;
+    append_kv_u32_array(kvs, "gemma4.attention.head_count_kv", kv_expected);
+    ++kv_count;
+    kf("gemma4.rope.freq_base", 1000000.0f);
+    kf("gemma4.rope.freq_base_swa", 10000.0f);
+    ku("gemma4.rope.dimension_count", 128);
+    ku("gemma4.rope.dimension_count_swa", 64);
+    kf("gemma4.final_logit_softcapping", 30.0f);
+    ku("gemma4.attention.shared_kv_layers", 0);
+    ku("gemma4.embedding_length_per_layer_input", 0);
+    ku("tokenizer.ggml.eos_token_id", 106);
+
+    std::vector<std::uint8_t> hdr;
+    append_u32(hdr, 0x46554747u);
+    append_u32(hdr, 3u);
+    append_u64(hdr, tensors.size());
+    append_u64(hdr, kv_count);
+    hdr.insert(hdr.end(), kvs.begin(), kvs.end());
+
+    std::uint64_t cur_off = 0;
+    for (auto& t : tensors) {
+        cur_off = (cur_off + 31ULL) & ~31ULL;
+        t.offset = cur_off;
+        cur_off += t.data.size();
+        append_str(hdr, t.name);
+        append_u32(hdr, static_cast<std::uint32_t>(t.dims.size()));
+        for (auto d : t.dims) append_u64(hdr, d);
+        append_u32(hdr, static_cast<std::uint32_t>(t.type));
+        append_u64(hdr, t.offset);
+    }
+    while (hdr.size() % 32 != 0) hdr.push_back(0);
+
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    std::vector<std::uint8_t> payload(cur_off, 0);
+    for (const auto& t : tensors) {
+        std::memcpy(payload.data() + t.offset, t.data.data(), t.data.size());
+    }
+    out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+}
+
+double cosine_similarity(const std::vector<float>& a, const std::vector<float>& b) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        dot += static_cast<double>(a[i]) * b[i];
+        na += static_cast<double>(a[i]) * a[i];
+        nb += static_cast<double>(b[i]) * b[i];
+    }
+    return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+}
+
+std::int32_t argmax_of(const std::vector<float>& v) {
+    return static_cast<std::int32_t>(std::distance(v.begin(), std::max_element(v.begin(), v.end())));
+}
+
+} // namespace
+
+TEST_CASE("Gemma4Config parses 5:1 SWA/global pattern from GGUF metadata") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_cfg.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    const auto cfg = Gemma4Config::from_gguf(gguf);
+    CHECK(cfg.n_layers == 6);
+    CHECK(cfg.is_swa(0));
+    CHECK(cfg.is_swa(4));
+    CHECK(!cfg.is_swa(5));
+    CHECK(cfg.n_kv_heads(0) == 2);
+    CHECK(cfg.n_kv_heads(5) == 1);
+    CHECK(cfg.head_dim(0) == 64);
+    CHECK(cfg.head_dim(5) == 128);
+    CHECK(cfg.window_size(0) == 1024);
+    CHECK(cfg.window_size(5) == 0);
+    CHECK(cfg.attn_config(0, KvQuantType::Q8_0).attn_scale == 1.0f);
+    CHECK(cfg.n_swa_layers() == 5);
+    CHECK(cfg.final_logit_softcapping == 30.0f);
+    CHECK(cfg.vocab_size == 256);
+    // Uniform padded stride covers both layer shapes.
+    CHECK(cfg.uniform_page_stride_bytes(KvQuantType::Q8_0) >=
+          m1infer::metal::PagedAttention::kv_page_bytes(cfg.attn_config(5, KvQuantType::Q8_0)));
+}
+
+TEST_CASE("Gemma4Runner chunked prefill matches token-by-token and decode is deterministic") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    auto pool = RamResidentModelPool::load(gguf, ledger);
+
+    m1infer::core::Gemma4RunnerOptions opts;
+    opts.max_chunk_tokens = 4;
+    Gemma4Runner runner(gguf, pool, opts);
+
+    const std::vector<std::int32_t> prompt = {1, 5, 17, 42, 99, 7, 200, 3};
+
+    auto st_chunked = runner.create_prefix_state(512, KvQuantType::F16);
+    const auto logits_chunked = runner.eval_logits_f32(prompt, st_chunked);
+    REQUIRE(logits_chunked.size() == 256);
+    // Softcap bounds logits to (-30, 30).
+    for (float v : logits_chunked) {
+        CHECK(std::abs(v) < 30.0f);
+    }
+
+    auto st_tok = runner.create_prefix_state(512, KvQuantType::F16);
+    std::vector<float> logits_tok;
+    for (std::uint32_t i = 0; i < prompt.size(); ++i) {
+        logits_tok = runner.eval_logits_f32(
+            std::span<const std::int32_t>(&prompt[i], 1), st_tok, i);
+    }
+    CHECK(cosine_similarity(logits_chunked, logits_tok) >= 0.999);
+    CHECK(argmax_of(logits_chunked) == argmax_of(logits_tok));
+
+    auto st_q8 = runner.create_prefix_state(512, KvQuantType::Q8_0);
+    const auto logits_q8 = runner.eval_logits_f32(prompt, st_q8);
+    CHECK(cosine_similarity(logits_chunked, logits_q8) >= 0.99);
+
+    auto run_decode = [&]() {
+        auto st = runner.create_prefix_state(512, KvQuantType::Q8_0);
+        runner.prefill(prompt, st, 0);
+        std::vector<std::int32_t> gen;
+        SamplingParams sp;
+        sp.temperature = 0.0f;
+        std::mt19937_64 rng(0);
+        std::int32_t cur = argmax_of(logits_q8);
+        gen.push_back(cur);
+        for (int step = 0; step < 5; ++step) {
+            auto cands = runner.decode_step(
+                cur, static_cast<std::uint32_t>(prompt.size() + step), st);
+            auto res = Sampler::sample(cands, sp, gen, rng);
+            cur = res.token_id;
+            gen.push_back(cur);
+        }
+        return gen;
+    };
+    CHECK(run_decode() == run_decode());
+}
+
+TEST_CASE("Gemma4PrefixPool SlidingWindowKV checkpoint captures window tail and restores it") {
+    Gemma4Config cfg;
+    cfg.n_layers = 6;
+    cfg.d_model = 64;
+    cfg.d_ff = 128;
+    cfg.n_q_heads = 4;
+    cfg.sliding_window_pattern = {true, true, true, true, true, false};
+    cfg.n_kv_heads_per_layer = {2, 2, 2, 2, 2, 1};
+    cfg.key_length = 128;
+    cfg.key_length_swa = 64;
+    cfg.value_length = 128;
+    cfg.value_length_swa = 64;
+    cfg.sliding_window = 256;
+
+    MemoryLedger ledger(13.5);
+    Gemma4PrefixPool pool(cfg, ledger, 4, 0, KvQuantType::Q8_0);
+    auto state = pool.create_active_state(1024);
+
+    // Dress every KV page with deterministic bytes; remember token 299/head 0 K row.
+    const auto view = pool.kv_pool_view();
+    const std::size_t stride = pool.uniform_page_stride_bytes();
+    std::vector<std::uint8_t> saved_row;
+    for (std::size_t l = 0; l < 6; ++l) {
+        auto* kbase = static_cast<std::uint8_t*>(view.k_pools[l]);
+        auto* vbase = static_cast<std::uint8_t*>(view.v_pools[l]);
+        for (std::size_t i = 0; i < 4 * stride; ++i) {
+            kbase[i] = static_cast<std::uint8_t>((i * 31 + l * 7) & 0xFF);
+            vbase[i] = static_cast<std::uint8_t>((i * 17 + l * 11) & 0xFF);
+        }
+        if (l == 0) {
+            const std::size_t row_bytes = 2 * 34; // d=64 Q8_0
+            const std::size_t head_stride = 256 * row_bytes;
+            const std::uint32_t t = 299;
+            const std::size_t off = (t / 256) * stride + (t % 256) * row_bytes;
+            saved_row.assign(kbase + off, kbase + off + row_bytes);
+            (void)head_stride;
+        }
+    }
+
+    const auto cp = pool.capture_checkpoint(state, m1infer::core::CheckpointKind::TurnTip, 300, 7);
+    CHECK(cp.layer_blobs.size() == 5);
+    // Window tail = tokens [44, 300): 256 tokens per SWA layer.
+    const std::size_t row_bytes = 2 * 34;
+    CHECK(cp.layer_blobs[0].size() == 256u * 2u * row_bytes * 2u);
+    CHECK(cp.accounted_bytes > 0);
+
+    // Wipe pools, then restore and verify the saved row is back in place.
+    for (std::size_t l = 0; l < 6; ++l) {
+        std::memset(view.k_pools[l], 0, 4 * stride);
+        std::memset(view.v_pools[l], 0, 4 * stride);
+    }
+    pool.restore_checkpoint(state, cp);
+    const auto* kbase0 = static_cast<const std::uint8_t*>(view.k_pools[0]);
+    const std::uint32_t t = 299;
+    const std::size_t off = (t / 256) * stride + (t % 256) * row_bytes;
+    CHECK(std::memcmp(kbase0 + off, saved_row.data(), saved_row.size()) == 0);
+    pool.release();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Gemma4 warm linear and branched turns match Cold Prefill logits") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_warm.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger);
+        m1infer::core::Gemma4RunnerOptions opts;
+        opts.max_chunk_tokens = 64;
+        Gemma4Runner runner(gguf, model_pool, opts);
+
+        std::vector<std::int32_t> sys(280);
+        for (std::size_t i = 0; i < sys.size(); ++i) sys[i] = (i * 7 + 3) % 256;
+        auto turn1 = sys;
+        for (int i = 0; i < 20; ++i) turn1.push_back((i * 11 + 5) % 256);
+        auto turn2_linear = turn1;
+        for (int i = 0; i < 40; ++i) turn2_linear.push_back((i * 13 + 17) % 256);
+        auto turn3_branch = sys;
+        for (int i = 0; i < 45; ++i) turn3_branch.push_back((i * 19 + 101) % 256);
+
+        auto cold_st2 = runner.create_prefix_state(512, KvQuantType::F16);
+        const auto cold_logits2 = runner.eval_logits_f32(turn2_linear, cold_st2);
+        auto cold_st3 = runner.create_prefix_state(512, KvQuantType::F16);
+        const auto cold_logits3 = runner.eval_logits_f32(turn3_branch, cold_st3);
+
+        Gemma4PrefixPool prefix_pool(runner.config(), ledger, 16, 0, KvQuantType::F16);
+        auto warm_st = prefix_pool.create_active_state(512);
+
+        m1infer::core::WarmPrefillOptions w1;
+        w1.branch_id = 1;
+        w1.system_prefix_len = 280;
+        m1infer::core::WarmPrefillResult r1;
+        (void)runner.eval_logits_f32_warm(turn1, prefix_pool, warm_st, w1, &r1);
+        CHECK(r1.cache_n == 0);
+        CHECK(r1.prompt_n == 300);
+        CHECK(r1.checkpoints_captured == 2);
+
+        m1infer::core::WarmPrefillResult r2;
+        const auto warm_logits2 = runner.eval_logits_f32_warm(
+            turn2_linear, prefix_pool, warm_st, {.branch_id = 1}, &r2);
+        CHECK(r2.cache_n == 300);
+        CHECK(r2.prompt_n == 40);
+        CHECK(cosine_similarity(cold_logits2, warm_logits2) >= 0.9999);
+        CHECK(argmax_of(cold_logits2) == argmax_of(warm_logits2));
+
+        m1infer::core::WarmPrefillResult r3;
+        const auto warm_logits3 = runner.eval_logits_f32_warm(
+            turn3_branch, prefix_pool, warm_st, {.branch_id = 2}, &r3);
+        CHECK(r3.cache_n == 280);
+        CHECK(r3.prompt_n == 45);
+        CHECK(cosine_similarity(cold_logits3, warm_logits3) >= 0.9999);
+        CHECK(argmax_of(cold_logits3) == argmax_of(warm_logits3));
+        CHECK(prefix_pool.cache().stats().cow_copies >= 1);
+
+        prefix_pool.release();
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Gemma4PrefixPool flushes to PrefixStore and restores across restarts") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_ps.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+    const auto store_dir = std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_ps_dir";
+    std::error_code ec;
+    std::filesystem::remove_all(store_dir, ec);
+    struct DirCleanup {
+        std::filesystem::path p;
+        ~DirCleanup() {
+            std::error_code e;
+            std::filesystem::remove_all(p, e);
+        }
+    } cleanup{store_dir};
+
+    auto gguf = GgufFile::open(tmp.path);
+    const std::uint64_t fp = m1infer::core::PrefixStore::compute_model_fingerprint(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger);
+        m1infer::core::Gemma4RunnerOptions opts;
+        opts.max_chunk_tokens = 64;
+        Gemma4Runner runner(gguf, model_pool, opts);
+
+        std::vector<std::int32_t> prefix(560);
+        for (std::size_t i = 0; i < prefix.size(); ++i) prefix[i] = (i * 11 + 5) % 256;
+        auto full_prompt = prefix;
+        for (int i = 0; i < 32; ++i) full_prompt.push_back((i * 17 + 19) % 256);
+
+        auto cold_st = runner.create_prefix_state(1024, KvQuantType::F16);
+        const auto cold_logits = runner.eval_logits_f32(full_prompt, cold_st);
+
+        {
+            m1infer::core::PrefixStore store(m1infer::core::PrefixStoreConfig{.store_dir = store_dir});
+            Gemma4PrefixPool pool1(runner.config(), ledger, 8, 0, KvQuantType::F16);
+            pool1.attach_prefix_store(&store, fp);
+            auto st1 = pool1.create_active_state(1024);
+            (void)runner.eval_logits_f32_warm(prefix, pool1, st1, {.branch_id = 1});
+            CHECK(pool1.flush_to_prefix_store() >= 1);
+            pool1.release();
+        }
+        {
+            m1infer::core::PrefixStore store2(m1infer::core::PrefixStoreConfig{.store_dir = store_dir});
+            Gemma4PrefixPool pool2(runner.config(), ledger, 8, 0, KvQuantType::F16);
+            pool2.attach_prefix_store(&store2, fp);
+            auto st2 = pool2.create_active_state(1024);
+            m1infer::core::WarmPrefillResult r2;
+            const auto warm_logits =
+                runner.eval_logits_f32_warm(full_prompt, pool2, st2, {.branch_id = 2}, &r2);
+            CHECK(r2.restored_from_prefix_store);
+            CHECK(r2.cache_n == 560);
+            CHECK(r2.prompt_n == 32);
+            CHECK(cosine_similarity(cold_logits, warm_logits) >= 0.9999);
+            CHECK(argmax_of(cold_logits) == argmax_of(warm_logits));
+            pool2.release();
+        }
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}

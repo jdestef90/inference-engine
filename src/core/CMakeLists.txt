@@ -10,6 +10,8 @@ target_sources(m1infer_core
     prefix_store.cpp
     ram_resident_loader.cpp
     qwen35_tokenizer.cpp
+    gemma4_tokenizer.cpp
+    gemma4_runner.cpp
     sampler.cpp
     expert_streamed.cpp
     expert_streamed_loader.cpp

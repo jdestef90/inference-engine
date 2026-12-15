@@ -21,6 +21,11 @@ struct PagedAttentionConfig {
     std::uint32_t window_size = 0; // 0 = global causal; >0 = sliding window (e.g. 1024)
     float attn_scale = 0.0f;       // 0.0f = 1.0f / sqrt(d_head)
     KvQuantType kv_type = KvQuantType::Q8_0;
+    // Physical page stride in this pool, in bytes. 0 = tightly packed
+    // (n_kv_heads * page_tokens * row_bytes). Heterogeneous layer shapes
+    // (e.g. Gemma4 SWA vs global) may pad to a uniform stride so one
+    // physical page size serves every KV layer in the Prefix Store.
+    std::uint32_t page_stride_bytes = 0;
 };
 
 // Custom inline Q8_0 (and opt-in F16 diagnostic) 256-token paged-KV

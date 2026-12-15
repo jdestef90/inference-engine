@@ -49,12 +49,20 @@ m1infer_add_test(test_qwen35_tokenizer
   SOURCES test_qwen35_tokenizer.cpp
   LIBS m1infer::core)
 
+m1infer_add_test(test_gemma4_tokenizer
+  SOURCES test_gemma4_tokenizer.cpp
+  LIBS m1infer::core)
+
 m1infer_add_test(test_sampler
   SOURCES test_sampler.cpp
   LIBS m1infer::core)
 
 m1infer_add_test(test_qwen35_runner
   SOURCES test_qwen35_runner.cpp
+  LIBS m1infer::core)
+
+m1infer_add_test(test_gemma4_runner
+  SOURCES test_gemma4_runner.cpp
   LIBS m1infer::core)
 
 # On-demand live Qwen3.5-4B verification binary (not registered with ctest).
@@ -88,6 +96,16 @@ m1infer_add_test(test_prefix_store
 m1infer_add_test(test_server
   SOURCES test_server.cpp
   LIBS m1infer::server m1infer::httplib)
+
+m1infer_add_test(test_gemma4_parser
+  SOURCES test_gemma4_parser.cpp
+  LIBS m1infer::server)
+
+m1infer_add_test(test_gemma4_attention
+  SOURCES test_gemma4_attention.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_gemma4_attention.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 m1infer_add_test(test_model_coordinator
   SOURCES test_model_coordinator.cpp

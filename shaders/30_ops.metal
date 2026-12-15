@@ -42,7 +42,7 @@ kernel void rmsnorm_f32(device const void* x [[buffer(0)]],
     const float inv_rms = s_sg[0];
     for (uint i = tid; i < p.dim; i += 256u) {
         const float v = load_act_f32(x, base + i, x_f16);
-        const float w = load_act_f32(weight, i, w_f16) + p.weight_offset;
+        const float w = (p.flags & 8u) ? 1.0f : load_act_f32(weight, i, w_f16) + p.weight_offset;
         store_act_f32(out, base + i, v * inv_rms * w, out_f16);
     }
 }
@@ -80,7 +80,8 @@ kernel void rope_f32(device const void* x [[buffer(0)]],
 
     const uint pos_i = has_pos ? positions[tok] : (p.pos_offset + tok);
     const float pos = float(pos_i) * p.freq_scale;
-    const float theta = pos * pow(p.freq_base, -2.0f * float(pair_in_head) / float(p.rot_dim));
+    const float denom = (p.freq_dim != 0u) ? float(p.freq_dim) : float(p.rot_dim);
+    const float theta = pos * pow(p.freq_base, -2.0f * float(pair_in_head) / denom);
     const float c = cos(theta);
     const float s = sin(theta);
 
@@ -121,8 +122,29 @@ kernel void geglu_op(device const void* gate [[buffer(0)]],
     const float u = load_act_f32(up, gid, io_f16);
     constexpr float kSqrt2OverPi = 0.7978845608f;
     const float inner = kSqrt2OverPi * (g + 0.044715f * g * g * g);
-    const float gelu = 0.5f * g * (1.0f + tanh(inner));
+    // Metal tanh() evaluates via exp(2x) and returns NaN for |x| >~ 44
+    // (exp overflow inf/inf) instead of saturating; clamp to the saturated
+    // region (tanh(15) == 1 - 9e-14 in FP32).
+    const float gelu = 0.5f * g * (1.0f + tanh(clamp(inner, -15.0f, 15.0f)));
     store_act_f32(out, gid, gelu * u, io_f16);
+}
+
+// Final-logit softcapping (Gemma): out = cap * tanh(x / cap). Buffer 1 is
+// an unused dummy binding so this can ride the shared elementwise encoder.
+kernel void softcap_op(device void* x [[buffer(0)]],
+                       device const void* unused [[buffer(1)]],
+                       device void* out [[buffer(2)]],
+                       constant ElementwiseParams& p [[buffer(3)]],
+                       uint gid [[thread_position_in_grid]]) {
+    (void)unused;
+    if (gid >= p.count) {
+        return;
+    }
+    const bool io_f16 = (p.flags & 1u) != 0;
+    const float cap = p.scale;
+    const float v = load_act_f32(x, gid, io_f16);
+    const float soft = cap * tanh(clamp(v / cap, -15.0f, 15.0f));
+    store_act_f32(out, gid, soft, io_f16);
 }
 
 kernel void residual_add_op(device const void* a [[buffer(0)]],
