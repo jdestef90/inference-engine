@@ -1,5 +1,6 @@
 #include <m1infer/core/memory_ledger.hpp>
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace m1infer::core {
@@ -52,6 +53,20 @@ MemoryLedger::CategoryUsage MemoryLedger::usage(LedgerCategory category) const {
 std::vector<LedgerCategory> MemoryLedger::categories() const {
     return {LedgerCategory::Weights, LedgerCategory::Caches,
             LedgerCategory::Scratch, LedgerCategory::PrefixState};
+}
+
+std::uint32_t compute_effective_max_context_tokens(
+    std::uint32_t model_arch_max,
+    std::uint64_t prefix_state_budget_bytes,
+    std::uint64_t bytes_per_kv_page,
+    std::uint32_t page_tokens) {
+    if (bytes_per_kv_page == 0 || page_tokens == 0) {
+        return model_arch_max;
+    }
+    const std::uint64_t max_pages = prefix_state_budget_bytes / bytes_per_kv_page;
+    const std::uint64_t ledger_cap = max_pages * static_cast<std::uint64_t>(page_tokens);
+    return static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(model_arch_max, ledger_cap));
 }
 
 } // namespace m1infer::core
