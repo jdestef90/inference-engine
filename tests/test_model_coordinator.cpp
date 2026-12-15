@@ -524,6 +524,34 @@ TEST_CASE("unified engine: chunk step-down and pressure rungs reach the picked e
     CHECK(engine->prefill_chunk_tokens() == 2048);
 }
 
+TEST_CASE("coordinator: rung-1 shed and rung-2 expert cache trim synchronize with active turn") {
+    auto fake = std::make_unique<FakeEngine>();
+    FakeEngine* f = fake.get();
+    ModelCoordinator coord(fake.get());
+    coord.preload(entry_a());
+
+    {
+        auto lease = coord.acquire_turn(entry_a(), {});
+        REQUIRE(lease.valid());
+        coord.handle_memory_pressure(MemoryPressureLevel::Critical);
+        // Active turn holds turn_mutex_: neither shed nor trim may race it.
+        CHECK(f->shed_calls == 0);
+        CHECK(f->trim_steps.empty());
+        CHECK(f->chunk == 512);
+        CHECK_FALSE(coord.accepting_turns());
+    }
+
+    coord.handle_memory_pressure(MemoryPressureLevel::Normal);
+    CHECK(f->chunk == 2048);
+    CHECK(coord.accepting_turns());
+
+    // With no active turn, Critical runs both shed and trim.
+    coord.handle_memory_pressure(MemoryPressureLevel::Critical);
+    CHECK(f->shed_calls == 1);
+    REQUIRE(f->trim_steps.size() == 1);
+    CHECK(f->trim_steps[0] == 256ULL * 1024 * 1024);
+}
+
 TEST_CASE("core ModelCoordinator: installs and cancels macOS memory-pressure listener") {
     auto fake = std::make_unique<FakeEngine>();
     m1infer::core::ModelCoordinator coord(fake.get());

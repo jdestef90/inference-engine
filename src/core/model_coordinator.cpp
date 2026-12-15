@@ -250,7 +250,7 @@ void ModelCoordinator::handle_memory_pressure(MemoryPressureLevel level) {
             if (have_turn_lock) (void)engine_->shed_cold_prefix_state();
             break;
         case 2: // pluggable Expert Cache trim, 256 MiB steps
-            (void)engine_->trim_expert_cache(kExpertCacheTrimStepBytes);
+            if (have_turn_lock) (void)engine_->trim_expert_cache(kExpertCacheTrimStepBytes);
             break;
         case 3:
             engine_->set_prefill_chunk_tokens(kCoordinatorMidChunkTokens);

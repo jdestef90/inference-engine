@@ -84,7 +84,7 @@ struct Qwen35Traits {
     static std::string context_key(std::string_view arch) {
         return std::string(arch) + ".context_length";
     }
-    static std::uint64_t moe_page_bytes(const Config& cfg) {
+    static std::uint64_t kv_bytes_per_page(const Config& cfg) {
         std::uint32_t n_attn = 0;
         for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
             if (cfg.is_full_attention(l)) ++n_attn;
@@ -144,7 +144,7 @@ struct Gemma4Traits {
     static std::string context_key(std::string_view) {
         return "gemma4.context_length";
     }
-    static std::uint64_t moe_page_bytes(const Config& cfg) {
+    static std::uint64_t kv_bytes_per_page(const Config& cfg) {
         return static_cast<std::uint64_t>(cfg.n_layers) * 2ULL *
                cfg.uniform_page_stride_bytes(metal::KvQuantType::Q8_0);
     }
@@ -235,7 +235,26 @@ public:
 
     std::uint32_t max_context_tokens(const ModelEntry& entry) override {
         ensure_metadata(entry);
-        return meta_context_;
+        const auto canonical = entry.canonical_path();
+        std::uint64_t prefix_budget_bytes = 0;
+        if (meta_is_moe_) {
+            prefix_budget_bytes = moe_pool_
+                ? moe_pool_->budget().prefix_state_cap_bytes
+                : std::min(core::page_align(core::kExpertStreamedPrefixCapBytes),
+                           ledger_.ceiling_bytes());
+        } else if (pool_ && loaded_path_ == canonical) {
+            prefix_budget_bytes =
+                ledger_.available_bytes() +
+                ledger_.reserved_bytes(core::LedgerCategory::PrefixState);
+        } else {
+            const std::uint64_t aligned_weights = core::page_align(meta_weights_bytes_);
+            prefix_budget_bytes = ledger_.ceiling_bytes() > aligned_weights
+                ? ledger_.ceiling_bytes() - aligned_weights
+                : 0;
+        }
+        return core::compute_effective_max_context_tokens(
+            meta_context_, prefix_budget_bytes, meta_kv_bytes_per_page_,
+            core::kDefaultKvPageTokens);
     }
 
     std::uint32_t prompt_token_count(const ModelEntry& entry,
@@ -568,6 +587,9 @@ public:
             meta_path_.clear();
             meta_arch_.clear();
             meta_context_ = 262144;
+            meta_is_moe_ = false;
+            meta_kv_bytes_per_page_ = 0;
+            meta_weights_bytes_ = 0;
             meta_chat_template_.clear();
             meta_tokenizer_.reset();
         }
@@ -591,6 +613,14 @@ private:
         meta_arch_ = pack.architecture();
         const std::string ctx_key = Traits::context_key(meta_arch_);
         meta_context_ = pack.has_kv(ctx_key) ? pack.get_u32(ctx_key) : 262144u;
+        const auto model_cfg = Config::from_weight_pack(pack);
+        meta_is_moe_ = Traits::is_moe_arch(meta_arch_, model_cfg);
+        meta_kv_bytes_per_page_ = Traits::kv_bytes_per_page(model_cfg);
+        meta_weights_bytes_ = 0;
+        for (const auto& t : pack.dense_tensors()) {
+            meta_weights_bytes_ =
+                ((meta_weights_bytes_ + 31ULL) / 32ULL) * 32ULL + t.byte_size;
+        }
         meta_chat_template_ = pack.get_string_or("tokenizer.chat_template", "");
         meta_tokenizer_ = Tokenizer::from_weight_pack(pack);
         meta_path_ = canonical;
@@ -603,10 +633,18 @@ private:
 
     std::uint32_t moe_prefix_page_cap() const {
         if (!moe_pool_) return UINT32_MAX;
-        const std::uint64_t per_page = Traits::moe_page_bytes(moe_cfg_);
+        const std::uint64_t per_page = Traits::kv_bytes_per_page(moe_cfg_);
         if (per_page == 0) return UINT32_MAX;
         const std::uint64_t cap = moe_pool_->budget().prefix_state_cap_bytes / per_page;
         return cap > 0 ? static_cast<std::uint32_t>(cap) : 1;
+    }
+
+    std::uint64_t prefix_state_ram_cap_bytes() const {
+        if (moe_pool_) {
+            return moe_pool_->budget().prefix_state_cap_bytes;
+        }
+        return ledger_.available_bytes() +
+               ledger_.reserved_bytes(core::LedgerCategory::PrefixState);
     }
 
     core::PrefixStoreConfig make_prefix_store_config() const {
@@ -699,7 +737,8 @@ private:
             pages = std::min(pages, moe_prefix_page_cap());
         }
         prefix_pool_ = std::make_unique<PrefixPool>(
-            active_config(), ledger_, pages, /*max_ram_bytes=*/0, metal::KvQuantType::Q8_0);
+            active_config(), ledger_, pages, prefix_state_ram_cap_bytes(),
+            metal::KvQuantType::Q8_0);
         if (prefix_store_) {
             prefix_pool_->attach_prefix_store(
                 prefix_store_.get(), core::PrefixStore::compute_model_fingerprint(loaded_path_));
@@ -731,6 +770,9 @@ private:
     std::filesystem::path meta_path_;
     std::string meta_arch_;
     std::uint32_t meta_context_ = 262144;
+    bool meta_is_moe_ = false;
+    std::uint64_t meta_kv_bytes_per_page_ = 0;
+    std::uint64_t meta_weights_bytes_ = 0;
     std::string meta_chat_template_;
     std::optional<Tokenizer> meta_tokenizer_;
 

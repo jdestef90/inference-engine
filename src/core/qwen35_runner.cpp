@@ -683,6 +683,7 @@ Qwen35PrefixPool::Qwen35PrefixPool(const Qwen35Config& cfg,
     PrefixCacheConfig cache_cfg;
     cache_cfg.page_tokens = attn_cfg_.page_tokens;
     cache_cfg.max_physical_pages = max_pool_pages_;
+    cache_cfg.ledger = ledger_;
     cache_cfg.spill_callback = [this](const PrefixSpillRecord& rec) {
         if (prefix_store_ != nullptr &&
             rec.tokens.size() >= prefix_store_->config().min_sync_flush_tokens &&

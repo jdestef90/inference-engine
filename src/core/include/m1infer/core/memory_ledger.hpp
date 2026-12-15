@@ -91,4 +91,13 @@ private:
     std::uint64_t count_by_category_[4] = {0, 0, 0, 0};
 };
 
+// Computes effective max context tokens as min(model_arch_max, ledger_prefix_capacity),
+// where ledger_prefix_capacity is derived from the Prefix State RAM budget and
+// bytes per KV Page (ADR-0006).
+std::uint32_t compute_effective_max_context_tokens(
+    std::uint32_t model_arch_max,
+    std::uint64_t prefix_state_budget_bytes,
+    std::uint64_t bytes_per_kv_page,
+    std::uint32_t page_tokens = 256);
+
 } // namespace m1infer::core

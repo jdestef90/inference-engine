@@ -181,6 +181,7 @@ private:
     Gemma4Config cfg_;
     metal::DenseKernels& kernels_;
     metal::PagedAttention& paged_attn_;
+    std::uint32_t allocated_max_chunk_tokens_;
     std::uint32_t max_chunk_tokens_;
 
     metal::ZeroCopyBuffer scratch_;

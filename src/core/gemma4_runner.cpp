@@ -217,7 +217,8 @@ Gemma4PrefillRunner::Gemma4PrefillRunner(const Gemma4Config& cfg,
     : cfg_(cfg)
     , kernels_(kernels)
     , paged_attn_(paged_attn)
-    , max_chunk_tokens_(std::max<std::uint32_t>(1, max_chunk_tokens)) {
+    , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, max_chunk_tokens))
+    , max_chunk_tokens_(allocated_max_chunk_tokens_) {
     const std::size_t M = max_chunk_tokens_;
     const std::size_t f16 = sizeof(std::uint16_t);
 
@@ -265,7 +266,7 @@ Gemma4PrefillRunner::Gemma4PrefillRunner(const Gemma4Config& cfg,
 }
 
 void Gemma4PrefillRunner::set_max_chunk_tokens(std::uint32_t chunk_tokens) {
-    if (chunk_tokens == 0 || chunk_tokens > max_chunk_tokens_) {
+    if (chunk_tokens == 0 || chunk_tokens > allocated_max_chunk_tokens_) {
         throw std::invalid_argument(
             "Gemma4PrefillRunner::set_max_chunk_tokens: must be in [1, allocated_max]");
     }
@@ -404,6 +405,7 @@ Gemma4PrefixPool::Gemma4PrefixPool(const Gemma4Config& cfg,
     PrefixCacheConfig cache_cfg;
     cache_cfg.page_tokens = 256;
     cache_cfg.max_physical_pages = max_pool_pages_;
+    cache_cfg.ledger = ledger_;
     cache_cfg.spill_callback = [this](const PrefixSpillRecord& rec) {
         if (prefix_store_ != nullptr &&
             rec.tokens.size() >= prefix_store_->config().min_sync_flush_tokens) {
