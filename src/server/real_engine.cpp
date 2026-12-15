@@ -342,7 +342,10 @@ public:
             busy_guard.store = prefix_store_.get();
         }
 
-        auto ids = meta_tokenizer_->encode(rendered_prompt, /*parse_special=*/true);
+        auto ids = !callbacks.pretokenized_prompt.empty()
+                       ? std::vector<std::int32_t>(callbacks.pretokenized_prompt.begin(),
+                                                   callbacks.pretokenized_prompt.end())
+                       : meta_tokenizer_->encode(rendered_prompt, /*parse_special=*/true);
         if (ids.empty()) {
             ids.push_back(meta_tokenizer_->bos_token_id() >= 0
                               ? meta_tokenizer_->bos_token_id()
