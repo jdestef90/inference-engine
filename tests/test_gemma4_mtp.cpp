@@ -1,0 +1,636 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include <m1infer/core/gemma4_mtp.hpp>
+#include <m1infer/core/gemma4_runner.hpp>
+#include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/ram_resident_loader.hpp>
+#include <m1infer/weights/gguf.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+using m1infer::core::Gemma4AssistantConfig;
+using m1infer::core::Gemma4Config;
+using m1infer::core::Gemma4PrefixPool;
+using m1infer::core::MemoryLedger;
+using m1infer::metal::KvQuantType;
+using m1infer::weights::GgmlType;
+using m1infer::weights::GgufFile;
+using m1infer::weights::GgufKvType;
+
+struct TempFile {
+    std::filesystem::path path;
+    ~TempFile() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
+void append_u32(std::vector<std::uint8_t>& buf, std::uint32_t v) {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+    buf.insert(buf.end(), p, p + 4);
+}
+void append_u64(std::vector<std::uint8_t>& buf, std::uint64_t v) {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+    buf.insert(buf.end(), p, p + 8);
+}
+void append_f32(std::vector<std::uint8_t>& buf, float v) {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+    buf.insert(buf.end(), p, p + 4);
+}
+void append_str(std::vector<std::uint8_t>& buf, std::string_view s) {
+    append_u64(buf, s.size());
+    buf.insert(buf.end(), s.begin(), s.end());
+}
+void append_kv_str(std::vector<std::uint8_t>& buf, std::string_view k, std::string_view v) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::String));
+    append_str(buf, v);
+}
+void append_kv_u32(std::vector<std::uint8_t>& buf, std::string_view k, std::uint32_t v) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Uint32));
+    append_u32(buf, v);
+}
+void append_kv_f32(std::vector<std::uint8_t>& buf, std::string_view k, float v) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Float32));
+    append_f32(buf, v);
+}
+void append_kv_u32_array(std::vector<std::uint8_t>& buf, std::string_view k,
+                         const std::vector<std::uint32_t>& vals) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Array));
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Uint32));
+    append_u64(buf, vals.size());
+    for (auto v : vals) append_u32(buf, v);
+}
+void append_kv_bool_array(std::vector<std::uint8_t>& buf, std::string_view k,
+                          const std::vector<std::uint8_t>& vals) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Array));
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Bool));
+    append_u64(buf, vals.size());
+    buf.insert(buf.end(), vals.begin(), vals.end());
+}
+
+std::uint16_t f32_to_f16(float x) {
+    __fp16 h = static_cast<__fp16>(x);
+    std::uint16_t bits = 0;
+    std::memcpy(&bits, &h, 2);
+    return bits;
+}
+
+struct TensorSpec {
+    std::string name;
+    std::vector<std::uint64_t> dims;
+    GgmlType type;
+    std::vector<std::uint8_t> data;
+    std::uint64_t offset = 0;
+};
+
+TensorSpec make_f32_tensor(std::string name, std::vector<std::uint64_t> dims, float fill) {
+    std::size_t n = 1;
+    for (auto d : dims) n *= d;
+    std::vector<std::uint8_t> data(n * 4);
+    auto* p = reinterpret_cast<float*>(data.data());
+    for (std::size_t i = 0; i < n; ++i) p[i] = fill;
+    return {std::move(name), std::move(dims), GgmlType::F32, std::move(data), 0};
+}
+
+TensorSpec make_f16_tensor(std::string name, std::vector<std::uint64_t> dims,
+                           std::mt19937& rng, float scale) {
+    std::size_t n = 1;
+    for (auto d : dims) n *= d;
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<std::uint8_t> data(n * 2);
+    auto* p = reinterpret_cast<std::uint16_t*>(data.data());
+    for (std::size_t i = 0; i < n; ++i) p[i] = f32_to_f16(dist(rng));
+    return {std::move(name), std::move(dims), GgmlType::F16, std::move(data), 0};
+}
+
+void write_gguf(const std::filesystem::path& path, std::vector<TensorSpec>& tensors,
+                std::vector<std::uint8_t>& kvs, std::uint64_t kv_count) {
+    std::vector<std::uint8_t> hdr;
+    append_u32(hdr, 0x46554747u);
+    append_u32(hdr, 3u);
+    append_u64(hdr, tensors.size());
+    append_u64(hdr, kv_count);
+    hdr.insert(hdr.end(), kvs.begin(), kvs.end());
+
+    std::uint64_t cur_off = 0;
+    for (auto& t : tensors) {
+        cur_off = (cur_off + 31ULL) & ~31ULL;
+        t.offset = cur_off;
+        cur_off += t.data.size();
+        append_str(hdr, t.name);
+        append_u32(hdr, static_cast<std::uint32_t>(t.dims.size()));
+        for (auto d : t.dims) append_u64(hdr, d);
+        append_u32(hdr, static_cast<std::uint32_t>(t.type));
+        append_u64(hdr, t.offset);
+    }
+    while (hdr.size() % 32 != 0) hdr.push_back(0);
+
+    std::ofstream out(path, std::ios::binary);
+    REQUIRE(out.good());
+    out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    std::vector<std::uint8_t> payload(cur_off, 0);
+    for (const auto& t : tensors) {
+        std::memcpy(payload.data() + t.offset, t.data.data(), t.data.size());
+    }
+    out.write(reinterpret_cast<const char*>(payload.data()),
+              static_cast<std::streamsize>(payload.size()));
+}
+
+// Synthetic gemma4-assistant: 4 layers (3 SWA + 1 global shared-KV), no K/V
+// projections, nextn pre/post projections, backbone width = target d_model.
+void write_synthetic_assistant_gguf(const std::filesystem::path& path, std::uint32_t seed = 777) {
+    constexpr std::uint32_t d_model = 64;
+    constexpr std::uint32_t backbone = 256;
+    constexpr std::uint32_t d_ff = 128;
+    constexpr std::uint32_t n_q = 4;
+    constexpr std::uint32_t vocab = 256;
+    const std::vector<std::uint32_t> kv_expected = {2, 2, 2, 1};
+
+    std::mt19937 rng(seed);
+    std::vector<TensorSpec> tensors;
+    tensors.push_back(make_f16_tensor("token_embd.weight", {d_model, vocab}, rng, 0.05f));
+    tensors.push_back(make_f32_tensor("output_norm.weight", {d_model}, 1.0f));
+    tensors.push_back(make_f16_tensor("nextn.pre_projection.weight", {2 * backbone, d_model}, rng, 0.04f));
+    tensors.push_back(make_f16_tensor("nextn.post_projection.weight", {d_model, backbone}, rng, 0.04f));
+
+    for (std::uint32_t l = 0; l < 4; ++l) {
+        const bool swa = l < 3;
+        const std::uint32_t d_head = swa ? 64u : 128u;
+        const std::string p = "blk." + std::to_string(l) + ".";
+        tensors.push_back(make_f32_tensor(p + "attn_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "post_attention_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "ffn_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "post_ffw_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f16_tensor(p + "attn_q.weight", {d_model, n_q * d_head}, rng, 0.04f));
+        tensors.push_back(make_f32_tensor(p + "attn_q_norm.weight", {d_head}, 1.0f));
+        tensors.push_back(make_f16_tensor(p + "attn_output.weight", {n_q * d_head, d_model}, rng, 0.04f));
+        tensors.push_back(make_f16_tensor(p + "ffn_gate.weight", {d_model, d_ff}, rng, 0.04f));
+        tensors.push_back(make_f16_tensor(p + "ffn_up.weight", {d_model, d_ff}, rng, 0.04f));
+        tensors.push_back(make_f16_tensor(p + "ffn_down.weight", {d_ff, d_model}, rng, 0.04f));
+        tensors.push_back(make_f32_tensor(p + "layer_output_scale.weight", {1}, 1.0f));
+    }
+
+    std::vector<std::uint8_t> kvs;
+    std::uint64_t kv_count = 0;
+    auto ks = [&](std::string_view k, std::string_view v) { append_kv_str(kvs, k, v); ++kv_count; };
+    auto ku = [&](std::string_view k, std::uint32_t v) { append_kv_u32(kvs, k, v); ++kv_count; };
+    auto kf = [&](std::string_view k, float v) { append_kv_f32(kvs, k, v); ++kv_count; };
+    ks("general.architecture", "gemma4-assistant");
+    ku("gemma4-assistant.block_count", 4);
+    ku("gemma4-assistant.context_length", 8192);
+    ku("gemma4-assistant.embedding_length", d_model);
+    ku("gemma4-assistant.embedding_length_out", backbone);
+    ku("gemma4-assistant.feed_forward_length", d_ff);
+    ku("gemma4-assistant.attention.head_count", n_q);
+    kf("gemma4-assistant.attention.layer_norm_rms_epsilon", 1e-6f);
+    ku("gemma4-assistant.attention.key_length", 128);
+    ku("gemma4-assistant.attention.value_length", 128);
+    ku("gemma4-assistant.attention.key_length_swa", 64);
+    ku("gemma4-assistant.attention.value_length_swa", 64);
+    ku("gemma4-assistant.attention.sliding_window", 1024);
+    ku("gemma4-assistant.attention.shared_kv_layers", 4);
+    ku("gemma4-assistant.nextn_predict_layers", 4);
+    ku("gemma4-assistant.embedding_length_per_layer_input", 0);
+    append_kv_bool_array(kvs, "gemma4-assistant.attention.sliding_window_pattern", {1, 1, 1, 0});
+    ++kv_count;
+    append_kv_u32_array(kvs, "gemma4-assistant.attention.head_count_kv", kv_expected);
+    ++kv_count;
+    kf("gemma4-assistant.rope.freq_base", 1000000.0f);
+    kf("gemma4-assistant.rope.freq_base_swa", 10000.0f);
+    ku("gemma4-assistant.rope.dimension_count", 128);
+    ku("gemma4-assistant.rope.dimension_count_swa", 64);
+    ku("tokenizer.ggml.eos_token_id", 106);
+
+    write_gguf(path, tensors, kvs, kv_count);
+}
+
+// Synthetic 6-layer gemma4 target (mirrors tests/test_gemma4_runner.cpp):
+// 5 SWA (kv=2, d=64) + 1 global (kv=1, d=128, no attn_v), d_model=256.
+// structured=true zeroes every projection/FFN matrix: the residual stream
+// is then the token embedding itself and the greedy argmax is the last
+// input token by a wide margin, so GEMM-vs-GEMV numeric noise cannot flip
+// tokens (the identity test exercises verify/rollback, not tie-breaking).
+void write_synthetic_gemma4_gguf(const std::filesystem::path& path, std::uint32_t seed = 2026,
+                                 bool structured = false) {
+    const float wscale = structured ? 0.0f : 0.04f;
+    constexpr std::uint32_t d_model = 256;
+    constexpr std::uint32_t d_ff = 512;
+    constexpr std::uint32_t n_q = 4;
+    constexpr std::uint32_t vocab = 256;
+    const std::vector<std::uint32_t> kv_expected = {2, 2, 2, 2, 2, 1};
+
+    std::mt19937 rng(seed);
+    std::vector<TensorSpec> tensors;
+    tensors.push_back(make_f16_tensor("token_embd.weight", {d_model, vocab}, rng, 0.05f));
+    tensors.push_back(make_f32_tensor("output_norm.weight", {d_model}, 1.0f));
+
+    for (std::uint32_t l = 0; l < 6; ++l) {
+        const bool swa = l < 5;
+        const std::uint32_t d_head = swa ? 64u : 128u;
+        const std::uint32_t n_kv = kv_expected[l];
+        const std::string p = "blk." + std::to_string(l) + ".";
+        tensors.push_back(make_f32_tensor(p + "attn_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "post_attention_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "ffn_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "post_ffw_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f16_tensor(p + "attn_q.weight", {d_model, n_q * d_head}, rng, wscale));
+        tensors.push_back(make_f32_tensor(p + "attn_q_norm.weight", {d_head}, 1.0f));
+        tensors.push_back(make_f16_tensor(p + "attn_k.weight", {d_model, n_kv * d_head}, rng, wscale));
+        tensors.push_back(make_f32_tensor(p + "attn_k_norm.weight", {d_head}, 1.0f));
+        if (swa) {
+            tensors.push_back(make_f16_tensor(p + "attn_v.weight", {d_model, n_kv * d_head}, rng, wscale));
+        }
+        tensors.push_back(make_f16_tensor(p + "attn_output.weight", {n_q * d_head, d_model}, rng, wscale));
+        tensors.push_back(make_f16_tensor(p + "ffn_gate.weight", {d_model, d_ff}, rng, wscale));
+        tensors.push_back(make_f16_tensor(p + "ffn_up.weight", {d_model, d_ff}, rng, wscale));
+        tensors.push_back(make_f16_tensor(p + "ffn_down.weight", {d_ff, d_model}, rng, wscale));
+        tensors.push_back(make_f32_tensor(p + "layer_output_scale.weight", {1}, 1.0f));
+    }
+
+    std::vector<std::uint8_t> kvs;
+    std::uint64_t kv_count = 0;
+    auto ks = [&](std::string_view k, std::string_view v) { append_kv_str(kvs, k, v); ++kv_count; };
+    auto ku = [&](std::string_view k, std::uint32_t v) { append_kv_u32(kvs, k, v); ++kv_count; };
+    auto kf = [&](std::string_view k, float v) { append_kv_f32(kvs, k, v); ++kv_count; };
+    ks("general.architecture", "gemma4");
+    ku("gemma4.block_count", 6);
+    ku("gemma4.context_length", 8192);
+    ku("gemma4.embedding_length", d_model);
+    ku("gemma4.feed_forward_length", d_ff);
+    ku("gemma4.attention.head_count", n_q);
+    kf("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+    ku("gemma4.attention.key_length", 128);
+    ku("gemma4.attention.value_length", 128);
+    ku("gemma4.attention.key_length_swa", 64);
+    ku("gemma4.attention.value_length_swa", 64);
+    ku("gemma4.attention.sliding_window", 1024);
+    append_kv_bool_array(kvs, "gemma4.attention.sliding_window_pattern", {1, 1, 1, 1, 1, 0});
+    ++kv_count;
+    append_kv_u32_array(kvs, "gemma4.attention.head_count_kv", kv_expected);
+    ++kv_count;
+    kf("gemma4.rope.freq_base", 1000000.0f);
+    kf("gemma4.rope.freq_base_swa", 10000.0f);
+    ku("gemma4.rope.dimension_count", 128);
+    ku("gemma4.rope.dimension_count_swa", 64);
+    kf("gemma4.final_logit_softcapping", 30.0f);
+    ku("gemma4.attention.shared_kv_layers", 0);
+    ku("gemma4.embedding_length_per_layer_input", 0);
+    ku("tokenizer.ggml.eos_token_id", 106);
+
+    write_gguf(path, tensors, kvs, kv_count);
+}
+
+Gemma4Config make_synthetic_target_config() {
+    Gemma4Config cfg;
+    cfg.n_layers = 6;
+    cfg.d_model = 256;
+    cfg.d_ff = 512;
+    cfg.n_q_heads = 4;
+    cfg.sliding_window_pattern = {true, true, true, true, true, false};
+    cfg.n_kv_heads_per_layer = {2, 2, 2, 2, 2, 1};
+    cfg.key_length = 128;
+    cfg.key_length_swa = 64;
+    cfg.value_length = 128;
+    cfg.value_length_swa = 64;
+    cfg.sliding_window = 1024;
+    return cfg;
+}
+
+} // namespace
+
+TEST_CASE("Gemma4AssistantConfig parses gemma4-assistant shared-KV metadata") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_assistant.gguf"};
+    write_synthetic_assistant_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    const auto cfg = Gemma4AssistantConfig::from_gguf(gguf);
+    CHECK(cfg.n_layers == 4);
+    CHECK(cfg.d_model == 64);
+    CHECK(cfg.backbone_dim == 256);
+    CHECK(cfg.d_ff == 128);
+    CHECK(cfg.n_q_heads == 4);
+    CHECK(cfg.is_swa(0));
+    CHECK(cfg.is_swa(2));
+    CHECK(!cfg.is_swa(3));
+    CHECK(cfg.n_kv_heads(0) == 2);
+    CHECK(cfg.n_kv_heads(3) == 1);
+    CHECK(cfg.head_dim(0) == 64);
+    CHECK(cfg.head_dim(3) == 128);
+    CHECK(cfg.shared_kv_layers == 4);
+    CHECK(cfg.vocab_size == 256);
+
+    // Draft SWA layers read the target's last SWA layer KV; the draft global
+    // layer reads the target's last global layer KV (HF/llama shared-KV rule).
+    const auto target = make_synthetic_target_config();
+    CHECK(m1infer::core::gemma4_last_swa_layer(target) == 4);
+    CHECK(m1infer::core::gemma4_last_global_layer(target) == 5);
+    CHECK(cfg.shared_kv_source_layer(0, target) == 4);
+    CHECK(cfg.shared_kv_source_layer(2, target) == 4);
+    CHECK(cfg.shared_kv_source_layer(3, target) == 5);
+}
+
+TEST_CASE("Gemma4 MTP pinned budget is 8.45 GiB and admits main plus draft weights") {
+    constexpr std::uint64_t kGiB = 1ULL << 30;
+    CHECK(m1infer::core::kGemma4MtpPinnedBudgetBytes ==
+          static_cast<std::uint64_t>(8.45 * static_cast<double>(kGiB)));
+    // Real pair: ~8.0 GiB target file + 444 MiB draft assistant.
+    const std::uint64_t main_weights = 8ULL * kGiB;
+    const std::uint64_t draft_weights = 444ULL * 1024 * 1024;
+    CHECK(m1infer::core::gemma4_mtp_within_pinned_budget(main_weights, draft_weights));
+    CHECK_FALSE(m1infer::core::gemma4_mtp_within_pinned_budget(main_weights + kGiB, draft_weights));
+    CHECK_FALSE(m1infer::core::gemma4_mtp_within_pinned_budget(1, 0, 0));
+    CHECK(m1infer::core::gemma4_mtp_pinned_bytes(main_weights, draft_weights) ==
+          m1infer::core::page_align(main_weights) + m1infer::core::page_align(draft_weights));
+}
+
+TEST_CASE("Gemma4 MTP adaptive draft length stays within K<=4 and reacts to acceptance") {
+    m1infer::core::Gemma4MtpAdaptiveK k;
+    CHECK(k.current() == 4);
+    // Full acceptance keeps (or grows to) the cap, never above it.
+    CHECK(k.next_after_round(/*accepted=*/4, /*offered=*/4) == 4);
+    // Rejection after 1 accepted draft shrinks next round to 2.
+    CHECK(k.next_after_round(1, 4) == 2);
+    // Immediate rejection shrinks to 1 but never 0.
+    CHECK(k.next_after_round(0, 2) == 1);
+    // Recovery grows by one per fully-accepted round.
+    CHECK(k.next_after_round(1, 1) == 2);
+    CHECK(k.next_after_round(2, 2) == 3);
+    CHECK(k.next_after_round(3, 3) == 4);
+    CHECK(k.next_after_round(4, 4) == 4);
+    for (std::uint32_t accepted = 0; accepted <= 4; ++accepted) {
+        const std::uint32_t nxt = k.next_after_round(accepted, 4);
+        CHECK(nxt >= 1);
+        CHECK(nxt <= m1infer::core::kGemma4MtpMaxDraftSteps);
+    }
+    k.reset();
+    CHECK(k.current() == 4);
+    CHECK_THROWS_AS(k.next_after_round(5, 4), std::invalid_argument);
+}
+
+TEST_CASE("Gemma4 KV tail rollback truncates in place across a KV Page boundary") {
+    const auto cfg = make_synthetic_target_config();
+    MemoryLedger ledger(13.5);
+    Gemma4PrefixPool pool(cfg, ledger, 4, 0, KvQuantType::Q8_0);
+    auto state = pool.create_active_state(1024);
+
+    const auto view = pool.kv_pool_view();
+    const std::size_t stride = pool.uniform_page_stride_bytes();
+    const std::size_t row_bytes_swa = 2 * 34;    // d=64 Q8_0
+    const std::size_t row_bytes_global = 1 * 136; // d=128 Q8_0: (128/32)*34
+    auto dress = [&](std::uint32_t token) {
+        const std::uint32_t phys = token / 256;
+        const std::uint32_t in_page = token % 256;
+        for (std::size_t l = 0; l < 6; ++l) {
+            const bool swa = l < 5;
+            const std::size_t row_bytes = swa ? row_bytes_swa : row_bytes_global;
+            const std::uint32_t n_heads = swa ? 2u : 1u;
+            const std::size_t head_stride = 256 * row_bytes;
+            auto* kbase = static_cast<std::uint8_t*>(view.k_pools[l]);
+            auto* vbase = static_cast<std::uint8_t*>(view.v_pools[l]);
+            for (std::uint32_t h = 0; h < n_heads; ++h) {
+                const std::size_t off = static_cast<std::size_t>(phys) * stride +
+                                        static_cast<std::size_t>(h) * head_stride +
+                                        static_cast<std::size_t>(in_page) * row_bytes;
+                std::memset(kbase + off, static_cast<int>(0xA0 + token), row_bytes);
+                std::memset(vbase + off, static_cast<int>(0xB0 + token), row_bytes);
+            }
+        }
+    };
+    for (std::uint32_t t = 248; t < 260; ++t) dress(t);
+    state.current_seq_len = 260;
+
+    auto row_is = [&](std::size_t layer, bool is_k, std::uint32_t token, std::uint8_t expect) {
+        const bool swa = layer < 5;
+        const std::size_t row_bytes = swa ? row_bytes_swa : row_bytes_global;
+        const std::size_t head_stride = 256 * row_bytes;
+        const auto* base = static_cast<const std::uint8_t*>(
+            is_k ? view.k_pools[layer] : view.v_pools[layer]);
+        const std::size_t off = static_cast<std::size_t>(token / 256) * stride +
+                                static_cast<std::size_t>(token % 256) * row_bytes;
+        for (std::size_t i = 0; i < row_bytes; ++i) {
+            if (base[off + i] != expect) return false;
+        }
+        (void)head_stride;
+        return true;
+    };
+
+    // Roll back from 260 to 253: crosses the page boundary at token 256.
+    const auto res = pool.rollback_kv_tail(state, 253);
+    CHECK(state.current_seq_len == 253);
+    CHECK(res.old_len == 260);
+    CHECK(res.new_len == 253);
+    CHECK(res.tokens_rolled_back == 7);
+    CHECK(res.first_page == 0);
+    CHECK(res.last_page == 1);
+    for (std::uint32_t t = 253; t < 260; ++t) {
+        for (std::size_t l = 0; l < 6; ++l) {
+            CHECK(row_is(l, true, t, 0));
+            CHECK(row_is(l, false, t, 0));
+        }
+    }
+    // Untouched prefix stays intact on both sides of the boundary.
+    CHECK(row_is(0, true, 248, static_cast<std::uint8_t>(0xA0 + 248)));
+    CHECK(row_is(5, true, 252, static_cast<std::uint8_t>(0xA0 + 252)));
+    CHECK(row_is(5, false, 252, static_cast<std::uint8_t>(0xB0 + 252)));
+
+    // Rollback to an exact page boundary, then reject a forward rollback.
+    state.current_seq_len = 258;
+    const auto res2 = pool.rollback_kv_tail(state, 256);
+    CHECK(res2.tokens_rolled_back == 2);
+    CHECK(res2.first_page == 1);
+    CHECK(res2.last_page == 1);
+    CHECK(state.current_seq_len == 256);
+    CHECK_THROWS_AS(pool.rollback_kv_tail(state, 257), std::invalid_argument);
+    CHECK_THROWS_AS(pool.rollback_kv_tail(state, 257), std::invalid_argument);
+    // No-op rollback is allowed and touches nothing.
+    const auto res3 = pool.rollback_kv_tail(state, 256);
+    CHECK(res3.tokens_rolled_back == 0);
+
+    pool.release();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Owned-state KV tail rollback truncates without touching the prefix") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_mtp_target_rb.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    auto pool = m1infer::core::RamResidentModelPool::load(gguf, ledger);
+    m1infer::core::Gemma4RunnerOptions opts;
+    opts.max_chunk_tokens = 64;
+    m1infer::core::Gemma4Runner runner(gguf, pool, opts);
+
+    auto state = runner.create_prefix_state(512, KvQuantType::Q8_0);
+    const std::vector<std::int32_t> prompt = {1, 5, 17, 42, 99, 7, 200, 3, 9, 11};
+    runner.prefill(prompt, state, 0);
+    CHECK(state.current_seq_len == 10);
+    const auto saved_len = state.current_seq_len;
+    // Append three evaluated tokens, snapshot the prefix byte, roll back.
+    const auto& kv0 = state.attn_kv[state.layer_state_index[0]];
+    auto* kbase = static_cast<std::uint8_t*>(kv0.k_pages.contents());
+    const std::size_t stride = runner.config().uniform_page_stride_bytes(KvQuantType::Q8_0);
+    const std::uint8_t before = kbase[0];
+    (void)runner.decode_step(3, 10, state);
+    (void)runner.decode_step(4, 11, state);
+    (void)runner.decode_step(5, 12, state);
+    CHECK(state.current_seq_len == 13);
+    const auto res = m1infer::core::rollback_gemma4_kv_tail(runner.config(), state, saved_len);
+    CHECK(res.tokens_rolled_back == 3);
+    CHECK(state.current_seq_len == saved_len);
+    CHECK(kbase[0] == before);
+    // Rolled-back rows are physically zeroed (head 0, tokens 10..12, layer 0).
+    const std::size_t row_bytes = 2 * 34;
+    for (std::uint32_t t = 10; t < 13; ++t) {
+        for (std::size_t i = 0; i < row_bytes; ++i) {
+            CHECK(kbase[t * row_bytes + i] == 0);
+        }
+    }
+    (void)stride;
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("verify_batch row argmax matches sequential decode_step argmax (synthetic)") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_mtp_verify.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    auto pool = m1infer::core::RamResidentModelPool::load(gguf, ledger);
+    m1infer::core::Gemma4RunnerOptions opts;
+    opts.max_chunk_tokens = 64;
+    m1infer::core::Gemma4Runner runner(gguf, pool, opts);
+
+    const std::vector<std::int32_t> prompt = {1, 5, 17, 42, 99, 7, 200, 3, 9, 11, 13, 250};
+    const std::vector<std::int32_t> batch = {250, 204, 146, 110, 24};
+
+    std::vector<std::int32_t> sequential;
+    {
+        auto st = runner.create_prefix_state(512, KvQuantType::Q8_0);
+        runner.prefill(prompt, st, 0);
+        std::uint32_t pos = static_cast<std::uint32_t>(prompt.size());
+        for (auto tok : batch) {
+            const auto cands = runner.decode_step(tok, pos++, st);
+            sequential.push_back(static_cast<std::int32_t>(cands[0].token_id));
+        }
+    }
+    std::vector<std::int32_t> batched;
+    {
+        auto st = runner.create_prefix_state(512, KvQuantType::Q8_0);
+        runner.prefill(prompt, st, 0);
+        const auto res = runner.verify_batch(
+            batch, st, static_cast<std::uint32_t>(prompt.size()));
+        batched = res.row_argmax;
+        CHECK(res.row_h_nextn_f16.size() == batch.size());
+        for (const auto& row : res.row_h_nextn_f16) CHECK(row.size() == 256);
+    }
+    INFO("sequential=argmax vs batched mismatch count");
+    CHECK(batched == sequential);
+    pool.unload();
+}
+
+TEST_CASE("Speculative greedy tokens match non-draft greedy bit-for-bit (synthetic)") {
+    TempFile tmp_t{std::filesystem::temp_directory_path() / "m1infer_synth_mtp_target.gguf"};
+    TempFile tmp_d{std::filesystem::temp_directory_path() / "m1infer_synth_mtp_draft.gguf"};
+    write_synthetic_gemma4_gguf(tmp_t.path, 2026, /*structured=*/true);
+    write_synthetic_assistant_gguf(tmp_d.path);
+    auto gguf_t = GgufFile::open(tmp_t.path);
+    auto gguf_d = GgufFile::open(tmp_d.path);
+    MemoryLedger ledger(13.5);
+    auto pool_t = m1infer::core::RamResidentModelPool::load(gguf_t, ledger);
+    auto pool_d = m1infer::core::RamResidentModelPool::load(
+        gguf_d, ledger, /*scratch_bytes=*/0);
+    // Pinned pair fits the true budget helper and is ledger-accounted.
+    CHECK(m1infer::core::gemma4_mtp_within_pinned_budget(pool_t.budget().weights_bytes,
+                                                         pool_d.budget().weights_bytes));
+    CHECK(ledger.usage(m1infer::core::LedgerCategory::Weights).reserved_bytes >=
+          pool_t.budget().weights_bytes + pool_d.budget().weights_bytes);
+
+    m1infer::core::Gemma4RunnerOptions opts;
+    opts.max_chunk_tokens = 64;
+    m1infer::core::Gemma4Runner runner(gguf_t, pool_t, opts);
+    m1infer::core::Gemma4AssistantRunner draft(gguf_d, pool_d, runner.target_embedding(),
+                                               runner.config());
+
+    const std::vector<std::int32_t> prompt = {1, 5, 17, 42, 99, 7, 200, 3, 9, 11, 13, 250};
+    constexpr std::uint32_t kGen = 24;
+
+    // Non-draft greedy reference (own runner; the #27 identity criterion).
+    std::vector<std::int32_t> reference;
+    {
+        auto st = runner.create_prefix_state(512, KvQuantType::Q8_0);
+        const auto logits = runner.eval_logits_f32(prompt, st, 0);
+        std::int32_t cur = static_cast<std::int32_t>(
+            std::distance(logits.begin(), std::max_element(logits.begin(), logits.end())));
+        reference.push_back(cur);
+        std::uint32_t pos = static_cast<std::uint32_t>(prompt.size());
+        while (reference.size() < kGen) {
+            const auto cands = runner.decode_step(cur, pos++, st);
+            REQUIRE(!cands.empty());
+            cur = static_cast<std::int32_t>(cands[0].token_id);
+            reference.push_back(cur);
+        }
+    }
+
+    // Speculative greedy: same target, draft-chained rounds + batched verify.
+    std::vector<std::int32_t> speculative;
+    m1infer::core::Gemma4MtpStats stats;
+    std::uint64_t chain_buffers_before = 0;
+    {
+        auto st = runner.create_prefix_state(512, KvQuantType::Q8_0);
+        const auto logits = runner.eval_logits_f32(prompt, st, 0);
+        std::int32_t first = static_cast<std::int32_t>(
+            std::distance(logits.begin(), std::max_element(logits.begin(), logits.end())));
+        speculative.push_back(first);
+        m1infer::core::Gemma4MtpSpeculator spec(
+            runner, draft,
+            [&runner](m1infer::core::ActivePrefixState& s, std::uint32_t new_len) {
+                (void)m1infer::core::rollback_gemma4_kv_tail(runner.config(), s, new_len);
+            });
+        spec.reset(first, static_cast<std::uint32_t>(prompt.size()),
+                   runner.last_h_nextn_f16());
+        chain_buffers_before = draft.chain_command_buffers();
+        while (speculative.size() < kGen) {
+            const auto round = spec.step(
+                st, static_cast<std::uint32_t>(kGen - speculative.size()));
+            REQUIRE(!round.emitted.empty());
+            for (auto tok : round.emitted) {
+                if (speculative.size() >= kGen) break;
+                speculative.push_back(tok);
+            }
+        }
+        stats = spec.stats();
+        // Every round is one GPU draft chain (one command buffer) + one
+        // batched verify pass; no per-token target decode steps.
+        CHECK(draft.chain_command_buffers() - chain_buffers_before == stats.draft_rounds);
+        CHECK(draft.chain_cpu_waits() - chain_buffers_before == stats.draft_rounds);
+        CHECK(draft.chain_steps_executed() == stats.drafts_offered);
+        CHECK(stats.rounds < kGen);
+        CHECK(stats.tokens_emitted == kGen - 1);
+        CHECK(stats.drafts_offered <= stats.rounds * m1infer::core::kGemma4MtpMaxDraftSteps);
+    }
+
+    INFO("drafts offered=" << stats.drafts_offered
+                           << " accepted=" << stats.drafts_accepted
+                           << " rounds=" << stats.rounds
+                           << " rollbacks=" << stats.rollbacks);
+    CHECK(speculative == reference);
+
+    pool_t.unload();
+    pool_d.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}

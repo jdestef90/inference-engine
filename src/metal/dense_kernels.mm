@@ -538,6 +538,23 @@ std::size_t DenseKernels::topk_scratch_bytes(std::uint32_t vocab_size, std::uint
     return static_cast<std::size_t>(groups) * clamped_k * sizeof(TopKCandidate);
 }
 
+void DenseKernels::encode_extract_top1_token(void* command_buffer,
+                                             const void* candidates_buf,
+                                             std::size_t candidates_offset,
+                                             void* out_token_ids_buf,
+                                             std::size_t out_offset) {
+    id<MTLBuffer> cands = (__bridge id<MTLBuffer>)const_cast<void*>(candidates_buf);
+    id<MTLBuffer> out = (__bridge id<MTLBuffer>)out_token_ids_buf;
+    id<MTLComputePipelineState> pso = impl_->pso("extract_top1_token");
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:cands offset:candidates_offset atIndex:0];
+    [enc setBuffer:out offset:out_offset atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
 void DenseKernels::encode_topk(void* command_buffer,
                                const void* logits_buf,
                                std::size_t logits_offset,

@@ -792,6 +792,14 @@ Gemma4Runner::Gemma4Runner(const weights::GgufFile& gguf,
     const std::size_t topk_bytes = 256u * sizeof(metal::TopKCandidate);
     topk_out_buf_[0] = metal::ZeroCopyBuffer(topk_bytes);
     topk_out_buf_[1] = metal::ZeroCopyBuffer(topk_bytes);
+
+    allocated_chunk_tokens_ = opts.max_chunk_tokens;
+    constexpr std::size_t kVerifyMaxRows = 5; // K_MAX (4) + 1
+    verify_logits_buf_ =
+        metal::ZeroCopyBuffer(kVerifyMaxRows * cfg_.vocab_size * sizeof(float));
+    verify_h_buf_ =
+        metal::ZeroCopyBuffer(kVerifyMaxRows * cfg_.d_model * sizeof(std::uint16_t));
+    verify_topk_buf_ = metal::ZeroCopyBuffer(kVerifyMaxRows * sizeof(metal::TopKCandidate));
 }
 
 Gemma4Runner::~Gemma4Runner() {
@@ -844,6 +852,7 @@ void Gemma4Runner::scale_embeddings(void* enc, std::uint32_t n_tokens) {
 }
 
 void Gemma4Runner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
+    last_h_in_verify_ = false;
     void* sb = prefill_runner_->hidden_buffer();
     const std::size_t row_off = prefill_runner_->hidden_offset() +
         static_cast<std::size_t>(token_row_idx) * cfg_.d_model * sizeof(std::uint16_t);
@@ -950,6 +959,104 @@ std::span<const metal::TopKCandidate> Gemma4Runner::decode_step(
 
     const auto* ptr = static_cast<const metal::TopKCandidate*>(topk_out_buf_[slot].contents());
     return std::span<const metal::TopKCandidate>(ptr, k);
+}
+
+Gemma4VerifyResult Gemma4Runner::verify_batch(std::span<const std::int32_t> tokens,
+                                              ActivePrefixState& state,
+                                              std::uint32_t start_pos) {
+    const std::uint32_t m = static_cast<std::uint32_t>(tokens.size());
+    if (m == 0 || m > 5) {
+        throw std::invalid_argument("Gemma4Runner::verify_batch: row count must be in [1, 5]");
+    }
+    if (m > allocated_chunk_tokens_) {
+        throw std::invalid_argument(
+            "Gemma4Runner::verify_batch: rows exceed allocated chunk tokens");
+    }
+    if (start_pos + m > state.max_seq_len()) {
+        throw std::runtime_error("Gemma4Runner::verify_batch: sequence exceeds capacity");
+    }
+    auto* ids = static_cast<std::uint32_t*>(prefill_runner_->token_ids_ptr());
+    for (std::uint32_t i = 0; i < m; ++i) ids[i] = static_cast<std::uint32_t>(tokens[i]);
+
+    void* cmd = kernels_.new_command_buffer();
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    kernels_.encode_embed_lookup(enc, token_embd_.qtype,
+                                 token_embd_.mtl_buffer, token_embd_.offset,
+                                 prefill_runner_->token_ids_buffer(),
+                                 prefill_runner_->token_ids_offset(),
+                                 prefill_runner_->hidden_buffer(),
+                                 prefill_runner_->hidden_offset(),
+                                 m, cfg_.d_model, true);
+    scale_embeddings(enc, m);
+    ActivationChunk act{prefill_runner_->hidden_buffer(),
+                        prefill_runner_->hidden_offset(), m, start_pos, cfg_.d_model};
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        act = prefill_runner_->run_layer_stage(enc, act, layers_[l], state).updated_activations;
+    }
+    // Per-row post-final-norm hidden (h_nextn) doubles as the LM-head input.
+    void* sb = prefill_runner_->hidden_buffer();
+    kernels_.encode_rmsnorm(enc, sb, prefill_runner_->hidden_offset(),
+                            output_norm_.mtl_buffer, output_norm_.offset,
+                            verify_h_buf_.native_buffer(), 0,
+                            m, cfg_.d_model, cfg_.rms_norm_eps,
+                            0.0f, true, false, true);
+    encode_linear(kernels_, enc, output_weight_,
+                  verify_h_buf_.native_buffer(), 0,
+                  verify_logits_buf_.native_buffer(), 0,
+                  m, true, false);
+    if (cfg_.final_logit_softcapping > 0.0f) {
+        kernels_.encode_softcap(enc, verify_logits_buf_.native_buffer(), 0,
+                                m * cfg_.vocab_size, cfg_.final_logit_softcapping, false);
+    }
+    for (std::uint32_t r = 0; r < m; ++r) {
+        kernels_.encode_topk(enc,
+                             verify_logits_buf_.native_buffer(),
+                             static_cast<std::size_t>(r) * cfg_.vocab_size * sizeof(float),
+                             verify_topk_buf_.native_buffer(),
+                             static_cast<std::size_t>(r) * sizeof(metal::TopKCandidate),
+                             prefill_runner_->topk_scratch_buffer(),
+                             prefill_runner_->topk_scratch_offset(),
+                             cfg_.vocab_size, 1u, false);
+    }
+    kernels_.end_compute_encoder(enc);
+    kernels_.commit_and_wait(cmd);
+    ++verify_command_buffers_;
+    state.current_seq_len = start_pos + m;
+    last_h_in_verify_ = true;
+    last_verify_rows_ = m;
+
+    Gemma4VerifyResult res;
+    res.row_argmax.resize(m);
+    res.row_h_nextn_f16.resize(m);
+    const auto* cands = static_cast<const metal::TopKCandidate*>(verify_topk_buf_.contents());
+    const auto* h_ptr = static_cast<const std::uint16_t*>(verify_h_buf_.contents());
+    for (std::uint32_t r = 0; r < m; ++r) {
+        res.row_argmax[r] = static_cast<std::int32_t>(cands[r].token_id);
+        res.row_h_nextn_f16[r].assign(h_ptr + static_cast<std::size_t>(r) * cfg_.d_model,
+                                      h_ptr + static_cast<std::size_t>(r + 1) * cfg_.d_model);
+    }
+    return res;
+}
+
+std::vector<std::uint16_t> Gemma4Runner::last_h_nextn_f16() const {
+    if (last_h_in_verify_) {
+        // Rows are known only to the last verify_batch caller; the most
+        // recent row is the last one written.
+        const auto* h_ptr = static_cast<const std::uint16_t*>(verify_h_buf_.contents());
+        // Row count is tracked by the caller-visible result; use the final
+        // row of the most recent (<=5-row) pass via stored row count below.
+        const std::uint32_t rows = last_verify_rows_;
+        if (rows == 0) return {};
+        const std::uint32_t last = rows - 1;
+        return std::vector<std::uint16_t>(
+            h_ptr + static_cast<std::size_t>(last) * cfg_.d_model,
+            h_ptr + static_cast<std::size_t>(last + 1) * cfg_.d_model);
+    }
+    const auto* base = static_cast<const std::uint8_t*>(
+        prefill_runner_->token_ids_ptr()) -
+        prefill_runner_->token_ids_offset() + prefill_runner_->norm_offset();
+    const auto* row = reinterpret_cast<const std::uint16_t*>(base);
+    return std::vector<std::uint16_t>(row, row + cfg_.d_model);
 }
 
 std::vector<float> Gemma4Runner::eval_logits_f32(std::span<const std::int32_t> tokens,

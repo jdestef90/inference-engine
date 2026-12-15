@@ -3,6 +3,7 @@
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_store.hpp>
+#include <m1infer/core/gemma4_mtp.hpp>
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/gemma4_tokenizer.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
@@ -639,16 +640,52 @@ public:
         }
         std::uint32_t pos = static_cast<std::uint32_t>(ids.size());
         bool hit_length = gen_cap > 0 && generated.size() >= gen_cap;
-        while (!hit_length && generated.size() < gen_cap) {
-            if (callbacks.should_abort && callbacks.should_abort()) {
-                result.stop = StopKind::Aborted;
-                break;
+        const bool use_mtp = draft_runner_ != nullptr && sampling.temperature == 0.0f &&
+                             !generated.empty();
+        if (use_mtp) {
+            // GPU-chained gemma4-assistant MTP (ticket #27): greedy only —
+            // verification accepts on exact argmax equality, so the emitted
+            // stream is bit-identical to the non-draft greedy path above.
+            core::Gemma4MtpSpeculator spec(
+                *runner_, *draft_runner_,
+                [this](core::ActivePrefixState& s, std::uint32_t new_len) {
+                    (void)prefix_pool_->rollback_kv_tail(s, new_len);
+                });
+            spec.reset(generated.back(), static_cast<std::uint32_t>(ids.size()),
+                       runner_->last_h_nextn_f16());
+            bool stop_hit = false;
+            while (!hit_length && generated.size() < gen_cap && !stop_hit) {
+                if (callbacks.should_abort && callbacks.should_abort()) {
+                    result.stop = StopKind::Aborted;
+                    break;
+                }
+                const auto round = spec.step(
+                    state, static_cast<std::uint32_t>(gen_cap - generated.size()));
+                for (std::int32_t tok : round.emitted) {
+                    if (std::find(params.stop_tokens.begin(), params.stop_tokens.end(),
+                                  tok) != params.stop_tokens.end()) {
+                        stop_hit = true;
+                        break;
+                    }
+                    emit_token(tok);
+                    if (generated.size() >= gen_cap) {
+                        hit_length = true;
+                        break;
+                    }
+                }
             }
-            const auto cands = runner_->decode_step(generated.back(), pos++, state);
-            auto res = core::Sampler::sample(cands, params, recent, rng);
-            if (res.token_id < 0 || res.is_stop) break;
-            emit_token(res.token_id);
-            if (generated.size() >= gen_cap) hit_length = true;
+        } else {
+            while (!hit_length && generated.size() < gen_cap) {
+                if (callbacks.should_abort && callbacks.should_abort()) {
+                    result.stop = StopKind::Aborted;
+                    break;
+                }
+                const auto cands = runner_->decode_step(generated.back(), pos++, state);
+                auto res = core::Sampler::sample(cands, params, recent, rng);
+                if (res.token_id < 0 || res.is_stop) break;
+                emit_token(res.token_id);
+                if (generated.size() >= gen_cap) hit_length = true;
+            }
         }
         if (hit_length && generated.size() >= gen_cap) {
             result.stop = StopKind::Length;
@@ -701,6 +738,11 @@ public:
             prefix_pool_->release();
             prefix_pool_.reset();
         }
+        draft_runner_.reset();
+        if (draft_pool_) {
+            draft_pool_->unload();
+            draft_pool_.reset();
+        }
         runner_.reset();
         if (pool_) {
             pool_->unload();
@@ -749,6 +791,31 @@ private:
         ropts.shader_dir = cfg_.shader_dir;
         ropts.no_shader_cache = cfg_.no_shader_cache;
         runner_ = std::make_unique<core::Gemma4Runner>(gguf, *pool_, ropts);
+
+        // Optional gemma4-assistant MTP draft (ticket #27): models.json
+        // `draft_model` wins over the serve --draft-model override. The
+        // pair must fit the 8.45 GiB pinned budget inside the same ledger.
+        const std::filesystem::path draft_path =
+            entry.draft_model.empty() ? cfg_.draft_model_path
+                                      : std::filesystem::path(entry.draft_model);
+        if (!draft_path.empty()) {
+            const auto draft_gguf = weights::GgufFile::open(draft_path);
+            draft_pool_ = std::make_unique<core::RamResidentModelPool>(
+                core::RamResidentModelPool::load(draft_gguf, ledger_,
+                                                 /*scratch_bytes=*/0));
+            if (!core::gemma4_mtp_within_pinned_budget(pool_->budget().weights_bytes,
+                                                       draft_pool_->budget().weights_bytes)) {
+                throw std::runtime_error(
+                    "m1infer serve: Gemma-4-12b + gemma4-assistant pinned weights exceed "
+                    "the 8.45 GiB MTP budget");
+            }
+            core::Gemma4AssistantRunnerOptions dopts;
+            dopts.shader_dir = cfg_.shader_dir;
+            dopts.no_shader_cache = cfg_.no_shader_cache;
+            draft_runner_ = std::make_unique<core::Gemma4AssistantRunner>(
+                draft_gguf, *draft_pool_, runner_->target_embedding(), runner_->config(),
+                dopts);
+        }
 
         core::PrefixStoreConfig ps_cfg;
         if (!cfg_.prefix_store_dir.empty()) ps_cfg.store_dir = cfg_.prefix_store_dir;
@@ -804,6 +871,8 @@ private:
 
     std::unique_ptr<core::RamResidentModelPool> pool_;
     std::unique_ptr<core::Gemma4Runner> runner_;
+    std::unique_ptr<core::RamResidentModelPool> draft_pool_;
+    std::unique_ptr<core::Gemma4AssistantRunner> draft_runner_;
     std::unique_ptr<core::Gemma4PrefixPool> prefix_pool_;
     std::unique_ptr<core::PrefixStore> prefix_store_;
     std::filesystem::path loaded_path_;

@@ -1,3 +1,14 @@
+// GPU-side top-1 extraction for chained speculative drafting (ticket #27):
+// copies candidates[0].token_id into a token-id buffer so the next draft
+// step's embedding lookup consumes it with no CPU round-trip.
+kernel void extract_top1_token(device const TopKCandidate* candidates [[buffer(0)]],
+                               device uint* out_token_ids [[buffer(1)]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    if (tid == 0u) {
+        out_token_ids[0] = candidates[0].token_id;
+    }
+}
+
 // Exact GPU top-k pre-filter (1 <= k <= 256) using two-pass bitonic merge-sort
 // in threadgroup memory. Ties are broken deterministically by smaller token_id.
 
