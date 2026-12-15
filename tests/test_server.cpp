@@ -460,6 +460,20 @@ TEST_CASE("system-prefix boundary: tokenized system+tools prefix clamped to full
     CHECK(common_token_prefix_len(full, prefix) == 4);
 }
 
+TEST_CASE("Ticket #37: gemma4 system-prefix boundary uses <|turn>system and <|turn>user") {
+    const std::string gemma4_rendered =
+        "<|turn>system\nYou are helpful.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n";
+    const std::vector<std::int32_t> full = {10, 11, 12, 13, 14, 15, 16};
+    const std::vector<std::int32_t> prefix = {10, 11, 12, 13, 99};
+    CHECK(system_tools_prefix_end(gemma4_rendered, "<|turn>system", "<|turn>user") ==
+          gemma4_rendered.find("<|turn>user"));
+    CHECK(system_prefix_token_len(gemma4_rendered, "<|turn>system", "<|turn>user", full,
+                                  prefix) == 4);
+    // Legacy <start_of_turn> markers must not match gemma4 rendered prompts.
+    CHECK(system_tools_prefix_end(gemma4_rendered, "<start_of_turn>system",
+                                  "<start_of_turn>user") == 0);
+}
+
 TEST_CASE("prefix-affinity queue: resident-tip extension jumps queue, starvation bound forces oldest waiter") {
     using Queue = PrefixAffinityQueue;
     auto claim = [&](Queue& q, const Queue::Ticket& t) {
