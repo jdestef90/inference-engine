@@ -1,7 +1,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
-#include <m1infer/server/model_coordinator.hpp>
+#include <m1infer/core/model_coordinator.hpp>
+#include <m1infer/server/generation_engine.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -12,6 +13,7 @@
 
 namespace {
 
+using namespace m1infer::core;
 using namespace m1infer::server;
 using namespace std::chrono_literals;
 
@@ -520,6 +522,15 @@ TEST_CASE("unified engine: chunk step-down and pressure rungs reach the picked e
     CHECK_FALSE(engine->trim_expert_cache(256ULL * 1024 * 1024));
     engine->set_prefill_chunk_tokens(2048);
     CHECK(engine->prefill_chunk_tokens() == 2048);
+}
+
+TEST_CASE("core ModelCoordinator: installs and cancels macOS memory-pressure listener") {
+    auto fake = std::make_unique<FakeEngine>();
+    m1infer::core::ModelCoordinator coord(fake.get());
+    CHECK(coord.install_memory_pressure_listener());
+    // Idempotent second install returns true.
+    CHECK(coord.install_memory_pressure_listener());
+    coord.cancel_memory_pressure_listener();
 }
 
 } // namespace

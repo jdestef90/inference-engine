@@ -1,8 +1,7 @@
 #include <m1infer/server/chat_template.hpp>
+#include <m1infer/server/json_support.hpp>
 
 #include <minja/chat-template.hpp>
-
-#include <nlohmann/json.hpp>
 
 #include <stdexcept>
 
@@ -40,44 +39,26 @@ std::string render_chat_template(std::string_view template_source, std::string_v
 
 std::string fallback_chat_template(std::string_view messages_json, std::string_view tools_json,
                                    bool add_generation_prompt) {
-    const ordered_json messages = parse_or_throw(messages_json, "chat template messages");
+    const auto messages = parse_chat_messages_json(messages_json);
     std::string out;
-    auto text_of = [](const ordered_json& msg) -> std::string {
-        if (!msg.contains("content") || msg["content"].is_null()) return {};
-        if (msg["content"].is_string()) return msg["content"].get<std::string>();
-        std::string joined;
-        if (msg["content"].is_array()) {
-            for (const auto& part : msg["content"]) {
-                if (part.is_object() && part.contains("text") && part["text"].is_string()) {
-                    joined += part["text"].get<std::string>();
-                }
-            }
-        }
-        return joined;
-    };
     if (!tools_json.empty()) {
-        const ordered_json tools = parse_or_throw(tools_json, "chat template tools");
-        if (tools.is_array() && !tools.empty()) {
+        const auto tools = parse_chat_tools_json(tools_json);
+        if (!tools.empty()) {
             out += "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>";
             for (const auto& tool : tools) {
-                out += "\n" + tool.dump();
+                out += "\n" + tool;
             }
             out += "</tools><|im_end|>\n";
         }
     }
     for (const auto& msg : messages) {
-        const std::string role = msg.contains("role") && msg["role"].is_string()
-                                     ? msg["role"].get<std::string>()
-                                     : "user";
-        if (role == "tool") {
-            out += "<|im_start|>user\n<tool_response>\n" + text_of(msg) + "\n</tool_response><|im_end|>\n";
+        if (msg.role == "tool") {
+            out += "<|im_start|>user\n<tool_response>\n" + msg.text + "\n</tool_response><|im_end|>\n";
             continue;
         }
-        out += "<|im_start|>" + role + "\n" + text_of(msg);
-        if (msg.contains("tool_calls") && msg["tool_calls"].is_array()) {
-            for (const auto& tc : msg["tool_calls"]) {
-                out += "\n<tool_call>\n" + tc.dump() + "\n</tool_call>";
-            }
+        out += "<|im_start|>" + msg.role + "\n" + msg.text;
+        for (const auto& tc : msg.tool_calls_json) {
+            out += "\n<tool_call>\n" + tc + "\n</tool_call>";
         }
         out += "<|im_end|>\n";
     }

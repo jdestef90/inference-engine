@@ -1,3 +1,4 @@
+#include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
@@ -21,22 +22,6 @@ constexpr std::size_t align256(std::size_t v) {
     return (v + 255u) & ~std::size_t(255u);
 }
 
-metal::QuantType to_metal_quant(weights::GgmlType t) {
-    switch (t) {
-        case weights::GgmlType::F32: return metal::QuantType::F32;
-        case weights::GgmlType::F16: return metal::QuantType::F16;
-        case weights::GgmlType::Q8_0: return metal::QuantType::Q8_0;
-        case weights::GgmlType::Q4_K: return metal::QuantType::Q4_K;
-        case weights::GgmlType::Q5_K: return metal::QuantType::Q5_K;
-        case weights::GgmlType::Q6_K: return metal::QuantType::Q6_K;
-        case weights::GgmlType::IQ4_XS: return metal::QuantType::IQ4_XS;
-        default:
-            throw std::runtime_error(
-                std::string("Qwen35Runner: unsupported tensor quant type: ") +
-                std::string(weights::to_string(t)));
-    }
-}
-
 TensorSlice require_tensor(const RamResidentModelPool& pool,
                            std::string_view name) {
     const auto* tv = pool.find_tensor(name);
@@ -47,7 +32,7 @@ TensorSlice require_tensor(const RamResidentModelPool& pool,
     TensorSlice s;
     s.mtl_buffer = pool.buffer().native_buffer();
     s.offset = tv->buffer_offset;
-    s.qtype = to_metal_quant(tv->descriptor.type);
+    s.qtype = to_metal_quant(tv->descriptor.type, "Qwen35Runner");
     for (int i = 0; i < 4; ++i) {
         s.ne[i] = tv->descriptor.dims[i];
     }

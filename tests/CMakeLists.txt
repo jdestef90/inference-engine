@@ -117,7 +117,7 @@ set_source_files_properties(test_gemma4_attention.mm
 
 m1infer_add_test(test_model_coordinator
   SOURCES test_model_coordinator.cpp
-  LIBS m1infer::server)
+  LIBS m1infer::core m1infer::server)
 
 m1infer_add_test(test_expert_streamed
   SOURCES test_expert_streamed.cpp

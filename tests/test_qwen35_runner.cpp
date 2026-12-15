@@ -3,6 +3,7 @@
 
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_store.hpp>
+#include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/core/sampler.hpp>
@@ -606,4 +607,28 @@ TEST_CASE("Slice 6c (Ticket 24): abort preserves Periodic checkpoint captured in
         model_pool.unload();
     }
     CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("quant_utils: to_metal_quant covers all 7 v1 quant formats plus F16/F32") {
+    using m1infer::core::to_metal_quant;
+    using m1infer::metal::QuantType;
+
+    CHECK(to_metal_quant(GgmlType::F32) == QuantType::F32);
+    CHECK(to_metal_quant(GgmlType::F16) == QuantType::F16);
+    CHECK(to_metal_quant(GgmlType::Q8_0) == QuantType::Q8_0);
+    CHECK(to_metal_quant(GgmlType::Q6_K) == QuantType::Q6_K);
+    CHECK(to_metal_quant(GgmlType::Q5_K) == QuantType::Q5_K);
+    CHECK(to_metal_quant(GgmlType::Q4_K) == QuantType::Q4_K);
+    CHECK(to_metal_quant(GgmlType::IQ4_XS) == QuantType::IQ4_XS);
+    CHECK(to_metal_quant(GgmlType::IQ4_NL) == QuantType::IQ4_NL);
+    CHECK(to_metal_quant(GgmlType::IQ3_S) == QuantType::IQ3_S);
+
+    bool threw = false;
+    try {
+        (void)to_metal_quant(GgmlType::Q2_K, "TestRunner");
+    } catch (const std::runtime_error& e) {
+        threw = true;
+        CHECK(std::string(e.what()).find("TestRunner") != std::string::npos);
+    }
+    CHECK(threw);
 }
