@@ -37,7 +37,7 @@ struct StreamingBusyGuard {
     }
 };
 
-core::SamplingResult sample_from_full_logits(
+core::SampleResult sample_from_full_logits(
     const std::vector<float>& full_logits,
     const core::SamplingParams& params,
     std::span<const std::int32_t> recent,
