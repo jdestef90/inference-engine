@@ -123,6 +123,34 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
         lw.expert_layout = pool.expert_layout(l);
     }
 
+    layer_weights_views_.resize(cfg_.n_layers);
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        const auto& src = layers_[l];
+        auto& dst = layer_weights_views_[l];
+        dst.layer_idx = l;
+        dst.is_full_attention = src.is_full_attention;
+        dst.attn_norm = src.attn_norm;
+        dst.post_attention_norm = src.post_attention_norm;
+        dst.ffn_gate = src.shexp_gate;
+        dst.ffn_up = src.shexp_up;
+        dst.ffn_down = src.shexp_down;
+        dst.attn_qkv = src.attn_qkv;
+        dst.attn_gate = src.attn_gate;
+        dst.ssm_a = src.ssm_a;
+        dst.ssm_dt_bias = src.ssm_dt_bias;
+        dst.ssm_alpha = src.ssm_alpha;
+        dst.ssm_beta = src.ssm_beta;
+        dst.ssm_conv1d = src.ssm_conv1d;
+        dst.ssm_norm = src.ssm_norm;
+        dst.ssm_out = src.ssm_out;
+        dst.attn_q = src.attn_q;
+        dst.attn_k = src.attn_k;
+        dst.attn_v = src.attn_v;
+        dst.attn_output = src.attn_output;
+        dst.attn_q_norm = src.attn_q_norm;
+        dst.attn_k_norm = src.attn_k_norm;
+    }
+
     // Scratch layout for the allocated chunk ceiling.
     const std::size_t M = allocated_max_chunk_tokens_;
     const auto ssm_cfg = cfg_.ssm_config();
@@ -168,25 +196,38 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     off_topk_scratch_ = cur;
     cur = align256(cur + std::max<std::size_t>(
                              metal::DenseKernels::topk_scratch_bytes(cfg_.vocab_size, 256), 256));
+    const std::size_t topk_bytes = 256u * sizeof(metal::TopKCandidate);
+    off_topk_out_[0] = cur;
+    cur = align256(cur + topk_bytes);
+    off_topk_out_[1] = cur;
+    cur = align256(cur + topk_bytes);
     off_token_ids_ = cur; cur = align256(cur + M * sizeof(std::uint32_t));
 
-    scratch_ = metal::ZeroCopyBuffer(cur);
+    scratch_ = metal::ScratchHeap(cur, device_.handle());
     if (ledger_ != nullptr) {
-        scratch_reserved_ = ledger_->reserve(page_align(cur), LedgerCategory::Scratch);
+        scratch_reserved_ = ledger_->reserve(page_align(scratch_.size()), LedgerCategory::Scratch);
     }
+    prefill_runner_ = std::make_unique<Qwen35MoePrefillRunner>(*this);
+}
 
-    const std::size_t topk_bytes = 256u * sizeof(metal::TopKCandidate);
-    topk_out_buf_[0] = metal::ZeroCopyBuffer(topk_bytes);
-    topk_out_buf_[1] = metal::ZeroCopyBuffer(topk_bytes);
+PrefillStageResult Qwen35MoePrefillRunner::run_layer_stage(
+    void* /*cmd_buf*/,
+    const ActivationChunk& activation_chunk,
+    const LayerWeightsView& layer_weights,
+    ActivePrefixState& active_prefix_state) {
+    return owner_.run_layer_stage_impl(activation_chunk, layer_weights, active_prefix_state);
+}
+
+std::uint32_t Qwen35MoePrefillRunner::max_chunk_tokens() const {
+    return owner_.max_chunk_tokens();
+}
+
+void Qwen35MoePrefillRunner::set_max_chunk_tokens(std::uint32_t chunk_tokens) {
+    owner_.set_max_chunk_tokens(chunk_tokens);
 }
 
 Qwen35MoeRunner::~Qwen35MoeRunner() {
-    for (int i = 0; i < 2; ++i) {
-        if (pending_decode_cmd_[i] != nullptr) {
-            kernels_.release_command_buffer(pending_decode_cmd_[i]);
-            pending_decode_cmd_[i] = nullptr;
-        }
-    }
+    scratch_.release();
     if (ledger_ != nullptr && scratch_reserved_ > 0) {
         ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
         scratch_reserved_ = 0;
@@ -359,6 +400,34 @@ ExpertStreamer::Batch Qwen35MoeRunner::submit_expert_loads(std::uint32_t layer,
     return pool_->streamer().submit(std::move(jobs));
 }
 
+Qwen35MoeRunner::ModeAPrefetch Qwen35MoeRunner::maybe_prefetch(std::uint32_t layer,
+                                                                 std::uint32_t side) {
+    ModeAPrefetch pf;
+    pf.layer = layer;
+    pf.side = side;
+    pf.ring_slot_of.assign(cfg_.n_experts, -1);
+    ExpertCache& cache = pool_->expert_cache();
+    const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+    std::vector<ExpertLoadItem> items;
+    for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
+        if (!cache.contains(expert_key(layer, e))) {
+            pf.ring_slot_of[e] = static_cast<std::int32_t>(items.size());
+            items.push_back({e, 1u, static_cast<std::uint32_t>(items.size())});
+        }
+    }
+    if (items.size() > slots_per_side) {
+        return pf; // too many misses: caller falls back to per-wave loads
+    }
+    pf.event_value = shared_event_.next_value();
+    pf.batch = submit_expert_loads(layer, items, side);
+    // Finding #2: signal the shared event from the worker on I/O
+    // completion; the GPU wait is encoded later, while this batch may
+    // still be in flight -- never batch.wait() before encoding.
+    pf.batch.set_on_complete([this, ev = pf.event_value]() { shared_event_.signal(ev); });
+    pf.active = true;
+    return pf;
+}
+
 void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                                 ActivePrefixState& state) {
     void* sb = scratch_.native_buffer();
@@ -371,6 +440,21 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         kernels_.commit_and_wait(cmd);
     }
     ActivationChunk act{sb, off_hidden_, chunk_n, start_pos, cfg_.d_model};
+    const bool mode_a = chunk_n >= kModeBMaxTokens;
+    cur_prefetch_ = mode_a ? maybe_prefetch(0, 0) : ModeAPrefetch{};
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        act = prefill_runner_->run_layer_stage(nullptr, act, layer_weights_views_[l], state)
+                  .updated_activations;
+    }
+    cur_prefetch_ = {};
+}
+
+PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(const ActivationChunk& act,
+                                                          const LayerWeightsView& layer_weights,
+                                                          ActivePrefixState& state) {
+    const std::uint32_t l = layer_weights.layer_idx;
+    const std::uint32_t chunk_n = act.n_tokens;
+    void* sb = scratch_.native_buffer();
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
@@ -439,50 +523,17 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                                      count, 1.0f, true);
     };
 
-    struct Prefetch {
-        bool active = false;
-        std::uint32_t side = 0;
-        std::uint64_t event_value = 0;
-        ExpertStreamer::Batch batch;
-        std::vector<std::int32_t> ring_slot_of; // expert -> ring slot, -1 = cached
-    };
-    auto maybe_prefetch = [&](std::uint32_t layer, std::uint32_t side) {
-        Prefetch pf;
-        pf.side = side;
-        pf.ring_slot_of.assign(cfg_.n_experts, -1);
-        std::vector<ExpertLoadItem> items;
-        for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-            if (!cache.contains(expert_key(layer, e))) {
-                pf.ring_slot_of[e] = static_cast<std::int32_t>(items.size());
-                items.push_back({e, 1u, static_cast<std::uint32_t>(items.size())});
-            }
-        }
-        if (items.size() > slots_per_side) {
-            return pf; // too many misses: caller falls back to per-wave loads
-        }
-        pf.event_value = shared_event_.next_value();
-        pf.batch = submit_expert_loads(layer, items, side);
-        // Finding #2: signal the shared event from the worker on I/O
-        // completion; the GPU wait is encoded later, while this batch may
-        // still be in flight -- never batch.wait() before encoding.
-        pf.batch.set_on_complete(
-            [this, ev = pf.event_value]() { shared_event_.signal(ev); });
-        pf.active = true;
-        return pf;
-    };
-
-    Prefetch cur_prefetch;
-    if (mode_a) {
-        cur_prefetch = maybe_prefetch(0, 0);
+    ModeAPrefetch& cur_prefetch = cur_prefetch_;
+    if (cur_prefetch.active && cur_prefetch.layer != l) {
+        cur_prefetch = {};
     }
-
-    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+    {
         const auto& lw = layers_[l];
         void* cmd = kernels_.new_command_buffer();
         void* enc = kernels_.begin_compute_encoder(cmd);
         run_attn_phase(enc, lw, state, act);
         kernels_.end_compute_encoder(enc);
-        Prefetch next_prefetch;
+        ModeAPrefetch next_prefetch;
         if (mode_a) {
             kernels_.commit_async(cmd);
             if (l + 1 < cfg_.n_layers) {
@@ -742,6 +793,10 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
             }
         }
     }
+
+    PrefillStageResult result;
+    result.updated_activations = act;
+    return result;
 }
 
 PrefillStats Qwen35MoeRunner::prefill(std::span<const std::int32_t> tokens,
@@ -790,13 +845,14 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
     const std::uint32_t k =
         std::clamp<std::uint32_t>(top_k, 1u, std::min<std::uint32_t>(256u, cfg_.vocab_size));
     kernels_.encode_topk(enc, scratch_.native_buffer(), off_logits_,
-                         topk_out_buf_[slot].native_buffer(), 0, scratch_.native_buffer(),
+                         scratch_.native_buffer(), off_topk_out_[slot], scratch_.native_buffer(),
                          off_topk_scratch_, cfg_.vocab_size, k, false);
     kernels_.end_compute_encoder(enc);
     kernels_.commit_async(cmd);
     kernels_.wait_completed(cmd);
     state.current_seq_len = pos + 1u;
-    const auto* ptr = static_cast<const metal::TopKCandidate*>(topk_out_buf_[slot].contents());
+    const auto* ptr = reinterpret_cast<const metal::TopKCandidate*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_out_[slot]);
     return std::span<const metal::TopKCandidate>(ptr, k);
 }
 

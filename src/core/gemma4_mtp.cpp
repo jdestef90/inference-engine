@@ -259,13 +259,15 @@ Gemma4AssistantRunner::Gemma4AssistantRunner(const weights::GgufFile& draft_gguf
                                              const RamResidentModelPool& draft_pool,
                                              const TensorSlice& target_embedding,
                                              const Gemma4Config& target_cfg,
-                                             const Gemma4AssistantRunnerOptions& opts)
+                                             const Gemma4AssistantRunnerOptions& opts,
+                                             MemoryLedger* ledger)
     : cfg_(Gemma4AssistantConfig::from_gguf(draft_gguf))
     , target_cfg_(target_cfg)
     , target_embedding_(target_embedding)
     , shader_runtime_(device_.handle(), make_draft_shader_options(opts))
     , kernels_(device_.handle(), shader_runtime_)
-    , paged_attn_(device_.handle(), shader_runtime_) {
+    , paged_attn_(device_.handle(), shader_runtime_)
+    , ledger_(ledger) {
     if (cfg_.backbone_dim != target_cfg_.d_model) {
         throw std::runtime_error(
             "Gemma4AssistantRunner: backbone_dim != target d_model");
@@ -360,12 +362,21 @@ Gemma4AssistantRunner::Gemma4AssistantRunner(const weights::GgufFile& draft_gguf
     off_token_ids_ = cur;
     cur = align256_bytes(cur + 64 * sizeof(std::uint32_t));
 
-    scratch_ = metal::ZeroCopyBuffer(cur);
+    scratch_ = metal::ScratchHeap(cur, device_.handle());
+    if (ledger_ != nullptr) {
+        scratch_reserved_ = ledger_->reserve(page_align(scratch_.size()), LedgerCategory::Scratch);
+    }
     std::memset(static_cast<std::uint8_t*>(scratch_.contents()) + off_zero_, 0,
                 zero_cols * f16);
 }
 
-Gemma4AssistantRunner::~Gemma4AssistantRunner() = default;
+Gemma4AssistantRunner::~Gemma4AssistantRunner() {
+    scratch_.release();
+    if (ledger_ != nullptr && scratch_reserved_ > 0) {
+        ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
+        scratch_reserved_ = 0;
+    }
+}
 
 std::vector<std::int32_t> Gemma4AssistantRunner::draft_chain(
     std::int32_t first_token,

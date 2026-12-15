@@ -150,7 +150,10 @@ public:
     Gemma4PrefillRunner(const Gemma4Config& cfg,
                         metal::DenseKernels& kernels,
                         metal::PagedAttention& paged_attn,
-                        std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens);
+                        std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens,
+                        MemoryLedger* ledger = nullptr,
+                        const void* device = nullptr);
+    ~Gemma4PrefillRunner() override;
 
     PrefillStageResult run_layer_stage(void* cmd_buf,
                                        const ActivationChunk& activation_chunk,
@@ -170,21 +173,45 @@ public:
     std::size_t logits_offset() const { return off_logits_; }
     void* topk_scratch_buffer() const { return scratch_.native_buffer(); }
     std::size_t topk_scratch_offset() const { return off_topk_scratch_; }
+    void* topk_out_buffer(std::uint32_t /*slot*/) const { return scratch_.native_buffer(); }
+    std::size_t topk_out_offset(std::uint32_t slot) const { return off_topk_out_[slot & 1u]; }
+    const metal::TopKCandidate* topk_out_ptr(std::uint32_t slot) const {
+        return reinterpret_cast<const metal::TopKCandidate*>(
+            static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_out_[slot & 1u]);
+    }
+    void* verify_logits_buffer() const { return scratch_.native_buffer(); }
+    std::size_t verify_logits_offset() const { return off_verify_logits_; }
+    void* verify_h_buffer() const { return scratch_.native_buffer(); }
+    std::size_t verify_h_offset() const { return off_verify_h_; }
+    const std::uint16_t* verify_h_ptr() const {
+        return reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(scratch_.contents()) + off_verify_h_);
+    }
+    void* verify_topk_buffer() const { return scratch_.native_buffer(); }
+    std::size_t verify_topk_offset() const { return off_verify_topk_; }
+    const metal::TopKCandidate* verify_topk_ptr() const {
+        return reinterpret_cast<const metal::TopKCandidate*>(
+            static_cast<const std::uint8_t*>(scratch_.contents()) + off_verify_topk_);
+    }
     void* token_ids_buffer() const { return scratch_.native_buffer(); }
     std::size_t token_ids_offset() const { return off_token_ids_; }
     void* token_ids_ptr() const {
         return static_cast<std::uint8_t*>(scratch_.contents()) + off_token_ids_;
     }
     std::uint64_t scratch_bytes() const { return scratch_.size(); }
+    std::uint64_t scratch_reserved_bytes() const { return scratch_reserved_; }
+    void* scratch_heap() const { return scratch_.native_heap(); }
 
 private:
     Gemma4Config cfg_;
     metal::DenseKernels& kernels_;
     metal::PagedAttention& paged_attn_;
+    MemoryLedger* ledger_ = nullptr;
     std::uint32_t allocated_max_chunk_tokens_;
     std::uint32_t max_chunk_tokens_;
 
-    metal::ZeroCopyBuffer scratch_;
+    metal::ScratchHeap scratch_;
+    std::uint64_t scratch_reserved_ = 0;
     std::size_t off_hidden_ = 0;
     std::size_t off_norm_ = 0;
     std::size_t off_zero_ = 0;
@@ -196,6 +223,10 @@ private:
     std::size_t off_ffn_up_ = 0;
     std::size_t off_logits_ = 0;
     std::size_t off_topk_scratch_ = 0;
+    std::size_t off_topk_out_[2] = {0, 0};
+    std::size_t off_verify_logits_ = 0;
+    std::size_t off_verify_h_ = 0;
+    std::size_t off_verify_topk_ = 0;
     std::size_t off_token_ids_ = 0;
 };
 
@@ -312,7 +343,8 @@ class Gemma4Runner {
 public:
     Gemma4Runner(const weights::GgufFile& gguf,
                  const RamResidentModelPool& pool,
-                 const Gemma4RunnerOptions& opts = {});
+                 const Gemma4RunnerOptions& opts = {},
+                 MemoryLedger* ledger = nullptr);
     ~Gemma4Runner();
 
     Gemma4Runner(const Gemma4Runner&) = delete;
@@ -320,6 +352,13 @@ public:
 
     const Gemma4Config& config() const { return cfg_; }
     Gemma4PrefillRunner& prefill_runner() { return *prefill_runner_; }
+    std::uint64_t scratch_reserved_bytes() const {
+        return prefill_runner_->scratch_reserved_bytes();
+    }
+    std::uint32_t decode_slot() const { return decode_slot_; }
+    bool has_pending_decode_cmd(std::uint32_t slot) const {
+        return pending_decode_cmd_[slot & 1u] != nullptr;
+    }
 
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
@@ -382,15 +421,10 @@ private:
 
     std::unique_ptr<Gemma4PrefillRunner> prefill_runner_;
 
-    metal::ZeroCopyBuffer topk_out_buf_[2];
     void* pending_decode_cmd_[2] = {nullptr, nullptr};
     std::uint32_t decode_slot_ = 0;
 
     std::uint32_t allocated_chunk_tokens_ = 2048;
-    // Batched-verify row buffers (max 5 rows = K_MAX + 1, ticket #27).
-    metal::ZeroCopyBuffer verify_logits_buf_;
-    metal::ZeroCopyBuffer verify_h_buf_;
-    metal::ZeroCopyBuffer verify_topk_buf_;
     std::uint64_t verify_command_buffers_ = 0;
     bool last_h_in_verify_ = false;
     std::uint32_t last_verify_rows_ = 0;

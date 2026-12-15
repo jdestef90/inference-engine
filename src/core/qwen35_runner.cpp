@@ -173,11 +173,14 @@ Qwen35PrefillRunner::Qwen35PrefillRunner(const Qwen35Config& cfg,
                                          metal::DenseKernels& kernels,
                                          metal::PagedAttention& paged_attn,
                                          metal::GatedDeltaNet& gdn,
-                                         std::uint32_t max_chunk_tokens)
+                                         std::uint32_t max_chunk_tokens,
+                                         MemoryLedger* ledger,
+                                         const void* device)
     : cfg_(cfg)
     , kernels_(kernels)
     , paged_attn_(paged_attn)
     , gdn_(gdn)
+    , ledger_(ledger)
     , max_chunk_tokens_(std::max<std::uint32_t>(1, max_chunk_tokens))
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, max_chunk_tokens)) {
     const std::size_t M = max_chunk_tokens_;
@@ -225,10 +228,26 @@ Qwen35PrefillRunner::Qwen35PrefillRunner(const Qwen35Config& cfg,
     off_topk_scratch_ = cur;
     cur = align256(cur + std::max<std::size_t>(
         metal::DenseKernels::topk_scratch_bytes(cfg_.vocab_size, 256), 256));
+    const std::size_t topk_bytes = 256u * sizeof(metal::TopKCandidate);
+    off_topk_out_[0] = cur;
+    cur = align256(cur + topk_bytes);
+    off_topk_out_[1] = cur;
+    cur = align256(cur + topk_bytes);
     off_token_ids_ = cur;
     cur = align256(cur + M * sizeof(std::uint32_t));
 
-    scratch_ = metal::ZeroCopyBuffer(cur);
+    scratch_ = metal::ScratchHeap(cur, device);
+    if (ledger_ != nullptr) {
+        scratch_reserved_ = ledger_->reserve(page_align(scratch_.size()), LedgerCategory::Scratch);
+    }
+}
+
+Qwen35PrefillRunner::~Qwen35PrefillRunner() {
+    scratch_.release();
+    if (ledger_ != nullptr && scratch_reserved_ > 0) {
+        ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
+        scratch_reserved_ = 0;
+    }
 }
 
 void Qwen35PrefillRunner::set_max_chunk_tokens(std::uint32_t chunk_tokens) {
@@ -397,7 +416,8 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
 
 Qwen35Runner::Qwen35Runner(const weights::GgufFile& gguf,
                            const RamResidentModelPool& pool,
-                           const Qwen35RunnerOptions& opts)
+                           const Qwen35RunnerOptions& opts,
+                           MemoryLedger* ledger)
     : cfg_(Qwen35Config::from_gguf(gguf))
     , shader_runtime_(device_.handle(), make_shader_options(opts))
     , kernels_(device_.handle(), shader_runtime_)
@@ -445,11 +465,7 @@ Qwen35Runner::Qwen35Runner(const weights::GgufFile& gguf,
     }
 
     prefill_runner_ = std::make_unique<Qwen35PrefillRunner>(
-        cfg_, kernels_, paged_attn_, gdn_, opts.max_chunk_tokens);
-
-    const std::size_t topk_bytes = 256u * sizeof(metal::TopKCandidate);
-    topk_out_buf_[0] = metal::ZeroCopyBuffer(topk_bytes);
-    topk_out_buf_[1] = metal::ZeroCopyBuffer(topk_bytes);
+        cfg_, kernels_, paged_attn_, gdn_, opts.max_chunk_tokens, ledger, device_.handle());
 }
 
 Qwen35Runner::~Qwen35Runner() {
@@ -584,12 +600,18 @@ std::span<const metal::TopKCandidate> Qwen35Runner::decode_step(std::int32_t tok
         throw std::runtime_error("Qwen35Runner::decode_step: position exceeds ActivePrefixState capacity");
     }
     const std::uint32_t slot = decode_slot_ & 1u;
-    decode_slot_ ^= 1u;
+    const std::uint32_t next_slot = slot ^ 1u;
+    decode_slot_ = next_slot;
 
     auto* ids = static_cast<std::uint32_t*>(prefill_runner_->token_ids_ptr());
     ids[0] = static_cast<std::uint32_t>(token_id);
 
-    void* cmd = kernels_.new_command_buffer();
+    void* cmd = pending_decode_cmd_[slot];
+    if (cmd == nullptr) {
+        cmd = kernels_.new_command_buffer();
+    } else {
+        pending_decode_cmd_[slot] = nullptr;
+    }
     void* enc = kernels_.begin_compute_encoder(cmd);
     kernels_.encode_embed_lookup(enc, token_embd_.qtype,
                                  token_embd_.mtl_buffer, token_embd_.offset,
@@ -614,16 +636,19 @@ std::span<const metal::TopKCandidate> Qwen35Runner::decode_step(std::int32_t tok
     const std::uint32_t k = std::clamp<std::uint32_t>(top_k, 1u, std::min<std::uint32_t>(256u, cfg_.vocab_size));
     kernels_.encode_topk(enc,
                          prefill_runner_->logits_buffer(), prefill_runner_->logits_offset(),
-                         topk_out_buf_[slot].native_buffer(), 0,
+                         prefill_runner_->topk_out_buffer(slot), prefill_runner_->topk_out_offset(slot),
                          prefill_runner_->topk_scratch_buffer(), prefill_runner_->topk_scratch_offset(),
                          cfg_.vocab_size, k, /*logits_are_f16=*/false);
 
     kernels_.end_compute_encoder(enc);
     kernels_.commit_async(cmd);
+    if (pending_decode_cmd_[next_slot] == nullptr) {
+        pending_decode_cmd_[next_slot] = kernels_.new_command_buffer();
+    }
     kernels_.wait_completed(cmd);
     state.current_seq_len = pos + 1u;
 
-    const auto* ptr = static_cast<const metal::TopKCandidate*>(topk_out_buf_[slot].contents());
+    const auto* ptr = prefill_runner_->topk_out_ptr(slot);
     return std::span<const metal::TopKCandidate>(ptr, k);
 }
 

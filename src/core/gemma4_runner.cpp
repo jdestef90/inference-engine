@@ -208,10 +208,13 @@ Gemma4Config Gemma4Config::from_weight_pack(const weights::WeightPack& pack) {
 Gemma4PrefillRunner::Gemma4PrefillRunner(const Gemma4Config& cfg,
                                          metal::DenseKernels& kernels,
                                          metal::PagedAttention& paged_attn,
-                                         std::uint32_t max_chunk_tokens)
+                                         std::uint32_t max_chunk_tokens,
+                                         MemoryLedger* ledger,
+                                         const void* device)
     : cfg_(cfg)
     , kernels_(kernels)
     , paged_attn_(paged_attn)
+    , ledger_(ledger)
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, max_chunk_tokens))
     , max_chunk_tokens_(allocated_max_chunk_tokens_) {
     const std::size_t M = max_chunk_tokens_;
@@ -250,14 +253,37 @@ Gemma4PrefillRunner::Gemma4PrefillRunner(const Gemma4Config& cfg,
     off_topk_scratch_ = cur;
     cur = align256(cur + std::max<std::size_t>(
         metal::DenseKernels::topk_scratch_bytes(cfg_.vocab_size, 256), 256));
+    const std::size_t topk_bytes = 256u * sizeof(metal::TopKCandidate);
+    off_topk_out_[0] = cur;
+    cur = align256(cur + topk_bytes);
+    off_topk_out_[1] = cur;
+    cur = align256(cur + topk_bytes);
+    constexpr std::size_t kVerifyMaxRows = 5; // K_MAX (4) + 1
+    off_verify_logits_ = cur;
+    cur = align256(cur + kVerifyMaxRows * cfg_.vocab_size * sizeof(float));
+    off_verify_h_ = cur;
+    cur = align256(cur + kVerifyMaxRows * cfg_.d_model * sizeof(std::uint16_t));
+    off_verify_topk_ = cur;
+    cur = align256(cur + kVerifyMaxRows * sizeof(metal::TopKCandidate));
     off_token_ids_ = cur;
     cur = align256(cur + M * sizeof(std::uint32_t));
 
-    scratch_ = metal::ZeroCopyBuffer(cur);
+    scratch_ = metal::ScratchHeap(cur, device);
+    if (ledger_ != nullptr) {
+        scratch_reserved_ = ledger_->reserve(page_align(scratch_.size()), LedgerCategory::Scratch);
+    }
     // The zero region must stay all-zero: it is the additive identity for
     // in-place scaling (residual_add with a = zero, b = scale * x).
     std::memset(static_cast<std::uint8_t*>(scratch_.contents()) + off_zero_, 0,
                 M * zero_cols * f16);
+}
+
+Gemma4PrefillRunner::~Gemma4PrefillRunner() {
+    scratch_.release();
+    if (ledger_ != nullptr && scratch_reserved_ > 0) {
+        ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
+        scratch_reserved_ = 0;
+    }
 }
 
 void Gemma4PrefillRunner::set_max_chunk_tokens(std::uint32_t chunk_tokens) {
@@ -758,7 +784,8 @@ void Gemma4PrefixPool::maybe_enqueue_async_write_behind(
 
 Gemma4Runner::Gemma4Runner(const weights::GgufFile& gguf,
                            const RamResidentModelPool& pool,
-                           const Gemma4RunnerOptions& opts)
+                           const Gemma4RunnerOptions& opts,
+                           MemoryLedger* ledger)
     : cfg_(Gemma4Config::from_gguf(gguf))
     , shader_runtime_(device_.handle(), make_shader_options(opts))
     , kernels_(device_.handle(), shader_runtime_)
@@ -815,19 +842,9 @@ Gemma4Runner::Gemma4Runner(const weights::GgufFile& gguf,
     }
 
     prefill_runner_ = std::make_unique<Gemma4PrefillRunner>(
-        cfg_, kernels_, paged_attn_, opts.max_chunk_tokens);
-
-    const std::size_t topk_bytes = 256u * sizeof(metal::TopKCandidate);
-    topk_out_buf_[0] = metal::ZeroCopyBuffer(topk_bytes);
-    topk_out_buf_[1] = metal::ZeroCopyBuffer(topk_bytes);
+        cfg_, kernels_, paged_attn_, opts.max_chunk_tokens, ledger, device_.handle());
 
     allocated_chunk_tokens_ = opts.max_chunk_tokens;
-    constexpr std::size_t kVerifyMaxRows = 5; // K_MAX (4) + 1
-    verify_logits_buf_ =
-        metal::ZeroCopyBuffer(kVerifyMaxRows * cfg_.vocab_size * sizeof(float));
-    verify_h_buf_ =
-        metal::ZeroCopyBuffer(kVerifyMaxRows * cfg_.d_model * sizeof(std::uint16_t));
-    verify_topk_buf_ = metal::ZeroCopyBuffer(kVerifyMaxRows * sizeof(metal::TopKCandidate));
 }
 
 Gemma4Runner::~Gemma4Runner() {
@@ -951,11 +968,17 @@ std::span<const metal::TopKCandidate> Gemma4Runner::decode_step(
         throw std::runtime_error("Gemma4Runner::decode_step: position exceeds capacity");
     }
     const std::uint32_t slot = decode_slot_ & 1u;
-    decode_slot_ ^= 1u;
+    const std::uint32_t next_slot = slot ^ 1u;
+    decode_slot_ = next_slot;
     auto* ids = static_cast<std::uint32_t*>(prefill_runner_->token_ids_ptr());
     ids[0] = static_cast<std::uint32_t>(token_id);
 
-    void* cmd = kernels_.new_command_buffer();
+    void* cmd = pending_decode_cmd_[slot];
+    if (cmd == nullptr) {
+        cmd = kernels_.new_command_buffer();
+    } else {
+        pending_decode_cmd_[slot] = nullptr;
+    }
     void* enc = kernels_.begin_compute_encoder(cmd);
     kernels_.encode_embed_lookup(enc, token_embd_.qtype,
                                  token_embd_.mtl_buffer, token_embd_.offset,
@@ -976,16 +999,20 @@ std::span<const metal::TopKCandidate> Gemma4Runner::decode_step(
         top_k, 1u, std::min<std::uint32_t>(256u, cfg_.vocab_size));
     kernels_.encode_topk(enc,
                          prefill_runner_->logits_buffer(), prefill_runner_->logits_offset(),
-                         topk_out_buf_[slot].native_buffer(), 0,
+                         prefill_runner_->topk_out_buffer(slot),
+                         prefill_runner_->topk_out_offset(slot),
                          prefill_runner_->topk_scratch_buffer(),
                          prefill_runner_->topk_scratch_offset(),
                          cfg_.vocab_size, k, false);
     kernels_.end_compute_encoder(enc);
     kernels_.commit_async(cmd);
+    if (pending_decode_cmd_[next_slot] == nullptr) {
+        pending_decode_cmd_[next_slot] = kernels_.new_command_buffer();
+    }
     kernels_.wait_completed(cmd);
     state.current_seq_len = pos + 1u;
 
-    const auto* ptr = static_cast<const metal::TopKCandidate*>(topk_out_buf_[slot].contents());
+    const auto* ptr = prefill_runner_->topk_out_ptr(slot);
     return std::span<const metal::TopKCandidate>(ptr, k);
 }
 
@@ -1025,23 +1052,29 @@ Gemma4VerifyResult Gemma4Runner::verify_batch(std::span<const std::int32_t> toke
     void* sb = prefill_runner_->hidden_buffer();
     kernels_.encode_rmsnorm(enc, sb, prefill_runner_->hidden_offset(),
                             output_norm_.mtl_buffer, output_norm_.offset,
-                            verify_h_buf_.native_buffer(), 0,
+                            prefill_runner_->verify_h_buffer(),
+                            prefill_runner_->verify_h_offset(),
                             m, cfg_.d_model, cfg_.rms_norm_eps,
                             0.0f, true, false, true);
     encode_linear(kernels_, enc, output_weight_,
-                  verify_h_buf_.native_buffer(), 0,
-                  verify_logits_buf_.native_buffer(), 0,
+                  prefill_runner_->verify_h_buffer(),
+                  prefill_runner_->verify_h_offset(),
+                  prefill_runner_->verify_logits_buffer(),
+                  prefill_runner_->verify_logits_offset(),
                   m, true, false);
     if (cfg_.final_logit_softcapping > 0.0f) {
-        kernels_.encode_softcap(enc, verify_logits_buf_.native_buffer(), 0,
+        kernels_.encode_softcap(enc, prefill_runner_->verify_logits_buffer(),
+                                prefill_runner_->verify_logits_offset(),
                                 m * cfg_.vocab_size, cfg_.final_logit_softcapping, false);
     }
     for (std::uint32_t r = 0; r < m; ++r) {
         kernels_.encode_topk(enc,
-                             verify_logits_buf_.native_buffer(),
-                             static_cast<std::size_t>(r) * cfg_.vocab_size * sizeof(float),
-                             verify_topk_buf_.native_buffer(),
-                             static_cast<std::size_t>(r) * sizeof(metal::TopKCandidate),
+                             prefill_runner_->verify_logits_buffer(),
+                             prefill_runner_->verify_logits_offset() +
+                                 static_cast<std::size_t>(r) * cfg_.vocab_size * sizeof(float),
+                             prefill_runner_->verify_topk_buffer(),
+                             prefill_runner_->verify_topk_offset() +
+                                 static_cast<std::size_t>(r) * sizeof(metal::TopKCandidate),
                              prefill_runner_->topk_scratch_buffer(),
                              prefill_runner_->topk_scratch_offset(),
                              cfg_.vocab_size, 1u, false);
@@ -1056,8 +1089,8 @@ Gemma4VerifyResult Gemma4Runner::verify_batch(std::span<const std::int32_t> toke
     Gemma4VerifyResult res;
     res.row_argmax.resize(m);
     res.row_h_nextn_f16.resize(m);
-    const auto* cands = static_cast<const metal::TopKCandidate*>(verify_topk_buf_.contents());
-    const auto* h_ptr = static_cast<const std::uint16_t*>(verify_h_buf_.contents());
+    const auto* cands = prefill_runner_->verify_topk_ptr();
+    const auto* h_ptr = prefill_runner_->verify_h_ptr();
     for (std::uint32_t r = 0; r < m; ++r) {
         res.row_argmax[r] = static_cast<std::int32_t>(cands[r].token_id);
         res.row_h_nextn_f16[r].assign(h_ptr + static_cast<std::size_t>(r) * cfg_.d_model,
@@ -1070,7 +1103,7 @@ std::vector<std::uint16_t> Gemma4Runner::last_h_nextn_f16() const {
     if (last_h_in_verify_) {
         // Rows are known only to the last verify_batch caller; the most
         // recent row is the last one written.
-        const auto* h_ptr = static_cast<const std::uint16_t*>(verify_h_buf_.contents());
+        const auto* h_ptr = prefill_runner_->verify_h_ptr();
         // Row count is tracked by the caller-visible result; use the final
         // row of the most recent (<=5-row) pass via stored row count below.
         const std::uint32_t rows = last_verify_rows_;
