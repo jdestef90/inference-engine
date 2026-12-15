@@ -69,13 +69,8 @@ void encode_linear(metal::DenseKernels& kernels,
                    bool y_is_f16 = true) {
     const std::uint32_t K = static_cast<std::uint32_t>(w.ne[0]);
     const std::uint32_t N = static_cast<std::uint32_t>(w.ne[1]);
-    if (M == 1u) {
-        kernels.encode_gemv(cmd_buf, w.qtype, w.mtl_buffer, w.offset,
-                            x_buf, x_offset, y_buf, y_offset, N, K, x_is_f16, y_is_f16);
-    } else {
-        kernels.encode_gemm(cmd_buf, w.qtype, w.mtl_buffer, w.offset,
-                            x_buf, x_offset, y_buf, y_offset, M, N, K, x_is_f16, y_is_f16);
-    }
+    kernels.encode_linear(cmd_buf, w.qtype, w.mtl_buffer, w.offset,
+                          x_buf, x_offset, y_buf, y_offset, M, N, K, x_is_f16, y_is_f16);
 }
 
 metal::ShaderLibraryOptions make_shader_options(const Gemma4RunnerOptions& opts) {

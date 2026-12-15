@@ -39,6 +39,7 @@ m1infer_embed_shaders(m1infer_metal M1INFER_METAL_SHADERS_HEADER
   SOURCES
     "${PROJECT_SOURCE_DIR}/shaders/00_common.metal"
     "${PROJECT_SOURCE_DIR}/shaders/10_gemv.metal"
+    "${PROJECT_SOURCE_DIR}/shaders/15_gemv_batch.metal"
     "${PROJECT_SOURCE_DIR}/shaders/20_gemm.metal"
     "${PROJECT_SOURCE_DIR}/shaders/30_ops.metal"
     "${PROJECT_SOURCE_DIR}/shaders/40_topk.metal"

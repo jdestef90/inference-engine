@@ -104,6 +104,8 @@ const char* quant_suffix(QuantType t) {
 
 std::string gemv_kernel_name(QuantType t) { return "gemv_" + std::string(quant_suffix(t)); }
 
+std::string gemv_batch_kernel_name(QuantType t) { return "gemv_batch_" + std::string(quant_suffix(t)); }
+
 std::string gemm_kernel_name(QuantType t) { return "gemm_" + std::string(quant_suffix(t)); }
 
 std::string embed_kernel_name(QuantType t) {
@@ -274,11 +276,14 @@ void DenseKernels::encode_gemv(void* command_buffer,
     };
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
-    // 2 simdgroups * 4 rows/simdgroup = 8 rows per threadgroup (64 threads)
-    constexpr std::uint32_t kRowsPerTG = 8;
+    // 4 simdgroups * 4 rows/simdgroup = 16 rows per threadgroup (128 threads),
+    // except Q4_K / IQ4_XS which use 2 simdgroups * 4 rows/simdgroup = 8 rows (64 threads).
+    const bool use_64 = (wtype == QuantType::Q4_K || wtype == QuantType::IQ4_XS);
+    const std::uint32_t kRowsPerTG = use_64 ? 8u : 16u;
     const std::uint32_t num_tgs = ceil_div(N, kRowsPerTG);
+    const std::uint32_t threads_per_tg = use_64 ? 64u : 128u;
     [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(threads_per_tg, 1, 1)];
 }
 
 void DenseKernels::encode_gemm(void* command_buffer,
@@ -320,6 +325,83 @@ void DenseKernels::encode_gemm(void* command_buffer,
     constexpr std::uint32_t kTile = 32;
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kTile), ceil_div(M, kTile), 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void DenseKernels::encode_gemv_batch(void* command_buffer,
+                                     QuantType wtype,
+                                     const void* w_buf,
+                                     std::size_t w_offset,
+                                     const void* x_buf,
+                                     std::size_t x_offset,
+                                     void* y_buf,
+                                     std::size_t y_offset,
+                                     std::uint32_t M,
+                                     std::uint32_t N,
+                                     std::uint32_t K,
+                                     bool x_is_f16,
+                                     bool y_is_f16) {
+    if (M == 0 || N == 0 || K == 0) {
+        return;
+    }
+    if (M == 1u) {
+        encode_gemv(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
+                    N, K, x_is_f16, y_is_f16);
+        return;
+    }
+    if (M > 8u) {
+        encode_gemm(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
+                    M, N, K, x_is_f16, y_is_f16);
+        return;
+    }
+    id<MTLBuffer> w = (__bridge id<MTLBuffer>)const_cast<void*>(w_buf);
+    id<MTLBuffer> x = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
+    id<MTLBuffer> y = (__bridge id<MTLBuffer>)y_buf;
+
+    id<MTLComputePipelineState> pso = impl_->pso(gemv_batch_kernel_name(wtype).c_str());
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:w offset:w_offset atIndex:0];
+    [enc setBuffer:x offset:x_offset atIndex:1];
+    [enc setBuffer:y offset:y_offset atIndex:2];
+
+    GemmParams params{
+        M,
+        N,
+        K,
+        (x_is_f16 ? 1u : 0u) | (y_is_f16 ? 2u : 0u),
+    };
+    [enc setBytes:&params length:sizeof(params) atIndex:3];
+
+    // 4 simdgroups * 1 row/simdgroup = 4 rows per threadgroup (128 threads)
+    constexpr std::uint32_t kRowsPerTG = 4;
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kRowsPerTG), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void DenseKernels::encode_linear(void* command_buffer,
+                                 QuantType wtype,
+                                 const void* w_buf,
+                                 std::size_t w_offset,
+                                 const void* x_buf,
+                                 std::size_t x_offset,
+                                 void* y_buf,
+                                 std::size_t y_offset,
+                                 std::uint32_t M,
+                                 std::uint32_t N,
+                                 std::uint32_t K,
+                                 bool x_is_f16,
+                                 bool y_is_f16) {
+    if (M == 1u) {
+        encode_gemv(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
+                    N, K, x_is_f16, y_is_f16);
+    } else if (M <= 8u) {
+        encode_gemv_batch(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
+                          M, N, K, x_is_f16, y_is_f16);
+    } else {
+        encode_gemm(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
+                    M, N, K, x_is_f16, y_is_f16);
+    }
 }
 
 void DenseKernels::encode_rmsnorm(void* command_buffer,
