@@ -1306,6 +1306,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 static_cast<std::uint32_t>(prompt_ids.size()) + max_tokens + 2048u;
             std::vector<std::int32_t> generated;
             double prefill_ms = 0.0;
+            double decode_ms = 0.0;
             bool ok = true;
 
             if (use_warm) {
@@ -1335,7 +1336,10 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 const auto t1 = std::chrono::steady_clock::now();
                 prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 if (!dump_logits(logits1)) return 1;
+                const auto dt0 = std::chrono::steady_clock::now();
                 generated = gen_from(logits1, prompt_ids, st);
+                const auto dt1 = std::chrono::steady_clock::now();
+                decode_ms = std::chrono::duration<double, std::milli>(dt1 - dt0).count();
 
                 // Branched/linear second turn vs Cold Prefill self-parity.
                 auto suffix = gtokenizer.encode(" And then briefly continue.", true);
@@ -1389,11 +1393,17 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 const auto t1 = std::chrono::steady_clock::now();
                 prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 if (!dump_logits(logits)) return 1;
+                const auto dt0 = std::chrono::steady_clock::now();
                 generated = gen_from(logits, prompt_ids, st);
+                const auto dt1 = std::chrono::steady_clock::now();
+                decode_ms = std::chrono::duration<double, std::milli>(dt1 - dt0).count();
             }
 
             const double prompt_tps = prefill_ms > 0.0
                 ? static_cast<double>(prompt_ids.size()) * 1000.0 / prefill_ms
+                : 0.0;
+            const double decode_tps = (decode_ms > 0.0 && !generated.empty())
+                ? (static_cast<double>(generated.size()) * 1000.0 / decode_ms)
                 : 0.0;
             std::cout << std::fixed << std::setprecision(2)
                       << "model=" << model_path
@@ -1401,7 +1411,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                       << " prompt_n=" << prompt_ids.size()
                       << " predicted_n=" << generated.size()
                       << " prefill_ms=" << prefill_ms
-                      << " prompt_per_second=" << prompt_tps << "\n";
+                      << " prompt_per_second=" << prompt_tps
+                      << " decode_ms=" << decode_ms
+                      << " predicted_per_second=" << decode_tps << "\n";
             std::cout << "prompt_token_ids=[";
             for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
                 if (i > 0) std::cout << ",";

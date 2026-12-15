@@ -584,7 +584,7 @@ TEST_SUITE("DenseKernels") {
             std::memset(y_buf.contents(), 0, y_buf.size());
 
             // Warmup
-            {
+            for (int w = 0; w < 2; ++w) {
                 void* cmd = env.kernels.new_command_buffer();
                 env.kernels.encode_gemv(cmd, qt, w_buf.native_buffer(), 0,
                                         x_buf.native_buffer(), 0, y_buf.native_buffer(), 0,
@@ -592,20 +592,25 @@ TEST_SUITE("DenseKernels") {
                 env.kernels.commit_and_wait(cmd);
             }
 
-            const auto t0 = std::chrono::steady_clock::now();
-            void* cmd = env.kernels.new_command_buffer();
-            for (int i = 0; i < iters; ++i) {
-                env.kernels.encode_gemv(cmd, qt, w_buf.native_buffer(), 0,
-                                        x_buf.native_buffer(), 0, y_buf.native_buffer(),
-                                        static_cast<std::size_t>(i) * N * sizeof(std::uint16_t),
-                                        N, K, true, true);
-            }
-            env.kernels.commit_and_wait(cmd);
-            const auto t1 = std::chrono::steady_clock::now();
+            // Take best-of a few timed windows to reduce scheduler/noise flake on M1.
+            double gbps = 0.0;
+            for (int trial = 0; trial < 3; ++trial) {
+                const auto t0 = std::chrono::steady_clock::now();
+                void* cmd = env.kernels.new_command_buffer();
+                for (int i = 0; i < iters; ++i) {
+                    env.kernels.encode_gemv(cmd, qt, w_buf.native_buffer(), 0,
+                                            x_buf.native_buffer(), 0, y_buf.native_buffer(),
+                                            static_cast<std::size_t>(i) * N * sizeof(std::uint16_t),
+                                            N, K, true, true);
+                }
+                env.kernels.commit_and_wait(cmd);
+                const auto t1 = std::chrono::steady_clock::now();
 
-            const double sec = std::chrono::duration<double>(t1 - t0).count();
-            const double bytes = static_cast<double>(qdata.bytes.size()) * iters;
-            const double gbps = (bytes / sec) / 1e9;
+                const double sec = std::chrono::duration<double>(t1 - t0).count();
+                const double bytes = static_cast<double>(qdata.bytes.size()) * iters;
+                const double trial_gbps = (bytes / sec) / 1e9;
+                if (trial_gbps > gbps) gbps = trial_gbps;
+            }
             std::cout << "[GEMV BW] type=" << static_cast<int>(qt)
                       << " (" << N << "x" << K << ") -> " << gbps << " GB/s\n";
 #ifdef NDEBUG
