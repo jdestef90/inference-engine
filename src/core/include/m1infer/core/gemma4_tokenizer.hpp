@@ -1,6 +1,7 @@
 #pragma once
 
 #include <m1infer/weights/gguf.hpp>
+#include <m1infer/weights/weight_pack.hpp>
 
 #include <cstdint>
 #include <span>
@@ -39,6 +40,7 @@ public:
                     bool add_bos_token = false);
 
     static Gemma4Tokenizer from_gguf(const weights::GgufFile& gguf);
+    static Gemma4Tokenizer from_weight_pack(const weights::WeightPack& pack);
 
     std::vector<std::int32_t> encode(std::string_view text,
                                      bool parse_special = true) const;

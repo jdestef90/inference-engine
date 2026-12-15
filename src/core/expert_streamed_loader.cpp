@@ -62,6 +62,7 @@ ExpertStreamedModelPool::ExpertStreamedModelPool(ExpertStreamedModelPool&& other
       streamer_(std::move(other.streamer_)),
       tensors_(std::move(other.tensors_)),
       tensor_index_(std::move(other.tensor_index_)),
+      layer_layouts_(std::move(other.layer_layouts_)),
       slot_stride_(std::exchange(other.slot_stride_, 0)),
       gate_offset_(std::exchange(other.gate_offset_, 0)),
       up_offset_(std::exchange(other.up_offset_, 0)),
@@ -84,6 +85,7 @@ ExpertStreamedModelPool& ExpertStreamedModelPool::operator=(
         streamer_ = std::move(other.streamer_);
         tensors_ = std::move(other.tensors_);
         tensor_index_ = std::move(other.tensor_index_);
+        layer_layouts_ = std::move(other.layer_layouts_);
         slot_stride_ = std::exchange(other.slot_stride_, 0);
         gate_offset_ = std::exchange(other.gate_offset_, 0);
         up_offset_ = std::exchange(other.up_offset_, 0);
@@ -103,16 +105,51 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
             "ExpertStreamedModelPool: weight pack has no MoE expert extents");
     }
     const auto& first = pack.expert_extents().front();
-    const std::uint64_t slot_stride = align_up_u64(first.payload_size, kSlotAlign);
+    // Slot stride fits the largest expert payload: layers may differ in quant
+    // types/sizes (Gemma-4-26B-A4B last layer), resolved per layer below.
+    std::uint64_t max_payload = first.payload_size;
     for (const auto& e : pack.expert_extents()) {
-        if (e.payload_size != first.payload_size || e.gate_offset != first.gate_offset ||
-            e.up_offset != first.up_offset || e.down_offset != first.down_offset ||
-            e.gate_size != first.gate_size || e.up_size != first.up_size ||
-            e.down_size != first.down_size ||
-            e.is_fused_gate_up != first.is_fused_gate_up || e.gate_type != first.gate_type ||
-            e.down_type != first.down_type) {
+        max_payload = std::max(max_payload, e.payload_size);
+        if (e.gate_offset + e.gate_size > e.payload_size ||
+            e.down_offset + e.down_size > e.payload_size ||
+            (!e.is_fused_gate_up && e.up_offset + e.up_size > e.payload_size)) {
             throw std::runtime_error(
-                "ExpertStreamedModelPool: non-uniform expert extents are unsupported");
+                "ExpertStreamedModelPool: expert extent exceeds its payload");
+        }
+        if (e.is_fused_gate_up && (e.gate_size % 2u) != 0) {
+            throw std::runtime_error(
+                "ExpertStreamedModelPool: fused gate_up extent is not evenly splittable");
+        }
+    }
+    const std::uint64_t slot_stride = align_up_u64(max_payload, kSlotAlign);
+    // Per-layer layouts, validated uniform within each layer.
+    std::vector<ExpertLayerLayout> layouts(pack.layer_count());
+    std::vector<char> layout_seen(pack.layer_count(), 0);
+    for (const auto& e : pack.expert_extents()) {
+        if (e.layer >= layouts.size()) {
+            layouts.resize(e.layer + 1);
+            layout_seen.resize(e.layer + 1, 0);
+        }
+        ExpertLayerLayout lay;
+        lay.gate_offset = e.gate_offset;
+        lay.up_offset = e.is_fused_gate_up ? e.gate_offset + e.gate_size / 2u : e.up_offset;
+        lay.down_offset = e.down_offset;
+        lay.gate_type = e.gate_type;
+        lay.up_type = e.up_type;
+        lay.down_type = e.down_type;
+        lay.fused_gate_up = e.is_fused_gate_up;
+        if (!layout_seen[e.layer]) {
+            layouts[e.layer] = lay;
+            layout_seen[e.layer] = 1;
+        } else {
+            const auto& prev = layouts[e.layer];
+            if (prev.gate_offset != lay.gate_offset || prev.up_offset != lay.up_offset ||
+                prev.down_offset != lay.down_offset || prev.gate_type != lay.gate_type ||
+                prev.up_type != lay.up_type || prev.down_type != lay.down_type ||
+                prev.fused_gate_up != lay.fused_gate_up) {
+                throw std::runtime_error(
+                    "ExpertStreamedModelPool: non-uniform expert layout within a layer");
+            }
         }
     }
 
@@ -151,8 +188,9 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
     pool.pack_ = pack;
     pool.slot_stride_ = slot_stride;
     pool.gate_offset_ = first.gate_offset;
-    pool.up_offset_ = first.up_offset;
+    pool.up_offset_ = layouts[first.layer].up_offset;
     pool.down_offset_ = first.down_offset;
+    pool.layer_layouts_ = layouts;
 
     bool reserved_weights = false;
     bool reserved_staging = false;
@@ -276,6 +314,7 @@ void ExpertStreamedModelPool::unload() noexcept {
     dense_buffer_.release();
     tensors_.clear();
     tensor_index_.clear();
+    layer_layouts_.clear();
     if (ledger_ != nullptr) {
         if (staging_reserved_ > 0) {
             ledger_->release(staging_reserved_, LedgerCategory::Scratch);
@@ -304,6 +343,14 @@ std::uint64_t ExpertStreamedModelPool::resident_bytes() const {
     }
     return pinned_reserved_ + staging_reserved_ +
            page_align(cache_ ? cache_->resident_bytes() : 0);
+}
+
+ExpertLayerLayout ExpertStreamedModelPool::expert_layout(std::uint32_t layer) const {
+    if (layer >= layer_layouts_.size()) {
+        throw std::out_of_range("ExpertStreamedModelPool: no expert layout for layer " +
+                                std::to_string(layer));
+    }
+    return layer_layouts_[layer];
 }
 
 const LoadedDenseTensorView* ExpertStreamedModelPool::find_tensor(std::string_view name) const {

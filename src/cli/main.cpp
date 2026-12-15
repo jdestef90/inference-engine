@@ -7,6 +7,7 @@
 
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/gemma4_tokenizer.hpp>
+#include <m1infer/core/gemma4moe_runner.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_store.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
@@ -718,6 +719,169 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             moe_pool.unload();
             std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
             return ledger.reserved_bytes() == 0 ? 0 : 1;
+        }
+        if (bench_pack.architecture() == "gemma4") {
+            const auto gemma_cfg = m1infer::core::Gemma4Config::from_weight_pack(bench_pack);
+            if (gemma_cfg.is_moe) {
+                if (prefix_store_flush || prefix_store_restore || prefix_store_evict_test ||
+                    prefix_store_64k_bench) {
+                    std::cerr << "m1infer bench: prefix-store bench modes are not wired for "
+                                 "gemma4moe (use serve)\n";
+                    return 2;
+                }
+                if (warm_prefix) {
+                    std::cerr << "m1infer bench: note: --warm-prefix runs cold generation for "
+                                 "gemma4moe here; warm turns are verified via serve\n";
+                }
+                const auto t_load0 = std::chrono::steady_clock::now();
+                m1infer::core::MemoryLedger ledger(globals.max_memory_gib);
+                auto moe_pool = m1infer::core::ExpertStreamedModelPool::load(bench_pack, ledger);
+                const double load_ms = std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() - t_load0)
+                                           .count();
+                const auto tokenizer =
+                    m1infer::core::Gemma4Tokenizer::from_weight_pack(bench_pack);
+                m1infer::core::Gemma4MoeRunnerOptions ropts;
+                ropts.shader_dir = globals.shader_dir;
+                ropts.no_shader_cache = globals.no_shader_cache;
+                ropts.max_chunk_tokens = chunk_size;
+                auto moe_runner = std::make_unique<m1infer::core::Gemma4MoeRunner>(
+                    moe_pool, gemma_cfg, &ledger, ropts);
+
+                std::vector<std::int32_t> prompt_ids;
+                if (prompt_tokens_synth > 0) {
+                    prompt_ids.resize(prompt_tokens_synth);
+                    for (std::uint32_t i = 0; i < prompt_tokens_synth; ++i) {
+                        prompt_ids[i] = static_cast<std::int32_t>(100 + (i % 1000));
+                    }
+                } else {
+                    prompt_ids = tokenizer.encode(prompt, /*parse_special=*/true);
+                }
+                if (prompt_ids.empty()) {
+                    std::cerr << "m1infer bench: prompt tokenized to 0 tokens\n";
+                    return 1;
+                }
+                const std::uint32_t max_seq =
+                    static_cast<std::uint32_t>(prompt_ids.size()) + max_tokens + 256u;
+                const auto kv_type = kv_f16 ? m1infer::metal::KvQuantType::F16
+                                            : m1infer::metal::KvQuantType::Q8_0;
+                if (gemma_cfg.eos_token_id >= 0) {
+                    sampling.stop_tokens.push_back(gemma_cfg.eos_token_id);
+                }
+                if (const std::int32_t turn_end = tokenizer.token_to_id("<turn|>"); turn_end >= 0 &&
+                    std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), turn_end) ==
+                        sampling.stop_tokens.end()) {
+                    sampling.stop_tokens.push_back(turn_end);
+                }
+                auto state = moe_runner->create_prefix_state(max_seq, kv_type);
+                std::mt19937_64 rng(seed);
+                std::vector<std::int32_t> generated;
+                std::vector<std::int32_t> recent = prompt_ids;
+                m1infer::core::PrefillStats pstats{};
+                std::chrono::steady_clock::time_point dt0;
+                if (!dump_logits_path.empty()) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    auto first_logits = moe_runner->eval_logits_f32(prompt_ids, state, 0);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    pstats.tokens_processed = static_cast<std::uint32_t>(prompt_ids.size());
+                    pstats.elapsed_ms =
+                        std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    std::ofstream lf(dump_logits_path, std::ios::binary);
+                    if (!lf) {
+                        std::cerr << "m1infer bench: failed to open --dump-logits '"
+                                  << dump_logits_path << "'\n";
+                        return 1;
+                    }
+                    lf.write(reinterpret_cast<const char*>(first_logits.data()),
+                             static_cast<std::streamsize>(first_logits.size() * sizeof(float)));
+                    dt0 = std::chrono::steady_clock::now();
+                    if (max_tokens > 0) {
+                        std::vector<m1infer::metal::TopKCandidate> cands(first_logits.size());
+                        for (std::size_t i = 0; i < first_logits.size(); ++i) {
+                            cands[i] = {first_logits[i], static_cast<std::uint32_t>(i)};
+                        }
+                        const std::size_t k = std::min<std::size_t>(256, cands.size());
+                        std::partial_sort(
+                            cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(),
+                            [](const auto& a, const auto& b) {
+                                return a.logit != b.logit ? (a.logit > b.logit)
+                                                          : (a.token_id < b.token_id);
+                            });
+                        auto res = m1infer::core::Sampler::sample(
+                            std::span<const m1infer::metal::TopKCandidate>(cands.data(), k), sampling,
+                            recent, rng);
+                        generated.push_back(res.token_id);
+                        recent.push_back(res.token_id);
+                    }
+                } else {
+                    if (prompt_ids.size() > 1) {
+                        pstats = moe_runner->prefill(
+                            std::span<const std::int32_t>(prompt_ids.data(), prompt_ids.size() - 1),
+                            state, 0);
+                    }
+                    dt0 = std::chrono::steady_clock::now();
+                    if (max_tokens > 0) {
+                        const auto cands = moe_runner->decode_step(
+                            prompt_ids.back(), static_cast<std::uint32_t>(prompt_ids.size() - 1), state);
+                        auto res = m1infer::core::Sampler::sample(cands, sampling, recent, rng);
+                        generated.push_back(res.token_id);
+                        recent.push_back(res.token_id);
+                    }
+                }
+                std::uint32_t pos = static_cast<std::uint32_t>(prompt_ids.size());
+                while (generated.size() < max_tokens) {
+                    if (!sampling.stop_tokens.empty() &&
+                        std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
+                                  generated.back()) != sampling.stop_tokens.end()) {
+                        break;
+                    }
+                    const auto cands = moe_runner->decode_step(generated.back(), pos++, state);
+                    auto res = m1infer::core::Sampler::sample(cands, sampling, recent, rng);
+                    generated.push_back(res.token_id);
+                    recent.push_back(res.token_id);
+                    if (res.is_stop) {
+                        break;
+                    }
+                }
+                const auto dt1 = std::chrono::steady_clock::now();
+                const double decode_ms =
+                    std::chrono::duration<double, std::milli>(dt1 - dt0).count();
+                const double decode_tps =
+                    decode_ms > 0.0 ? (static_cast<double>(generated.size()) * 1000.0 / decode_ms)
+                                    : 0.0;
+                const std::string gen_text =
+                    tokenizer.decode(generated, /*skip_special_tokens=*/false);
+                const auto cache_stats = moe_pool.expert_cache().stats();
+                std::cout << std::fixed << std::setprecision(2)
+                          << "model=" << model_path << " kv_type=" << (kv_f16 ? "F16" : "Q8_0")
+                          << " prompt_n=" << prompt_ids.size()
+                          << " predicted_n=" << generated.size()
+                          << " prefill_ms=" << pstats.elapsed_ms
+                          << " prompt_per_second=" << pstats.tok_per_sec()
+                          << " decode_ms=" << decode_ms
+                          << " predicted_per_second=" << decode_tps
+                          << " load_ms=" << load_ms
+                          << " expert_cache_hits=" << cache_stats.hits
+                          << " expert_cache_misses=" << cache_stats.misses
+                          << " expert_cache_hit_rate=" << cache_stats.hit_rate() << "\n";
+                std::cout << "prompt_token_ids=[";
+                for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
+                    if (i > 0) std::cout << ",";
+                    std::cout << prompt_ids[i];
+                }
+                std::cout << "]\n";
+                std::cout << "generated_token_ids=[";
+                for (std::size_t i = 0; i < generated.size(); ++i) {
+                    if (i > 0) std::cout << ",";
+                    std::cout << generated[i];
+                }
+                std::cout << "]\n";
+                std::cout << "generated_text=" << gen_text << "\n";
+                moe_runner.reset();
+                moe_pool.unload();
+                std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
+                return ledger.reserved_bytes() == 0 ? 0 : 1;
+            }
         }
         m1infer::core::MemoryLedger ledger(globals.max_memory_gib);
         const auto gguf = m1infer::weights::GgufFile::open(model_path);

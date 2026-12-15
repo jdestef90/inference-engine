@@ -457,16 +457,17 @@ struct TestEnv {
     }
 };
 
-void run_moe_case(TestEnv& env,
-                  QuantType wtype,
-                  MoEActivation act,
-                  bool use_down_scale,
-                  std::uint32_t num_tokens,
-                  std::uint32_t num_experts,
-                  std::uint32_t top_k,
-                  std::uint32_t d_model,
-                  std::uint32_t d_ff_exp,
-                  std::uint32_t seed) {
+void run_moe_case_impl(TestEnv& env,
+                       QuantType wtype,
+                       QuantType down_wtype,
+                       MoEActivation act,
+                       bool use_down_scale,
+                       std::uint32_t num_tokens,
+                       std::uint32_t num_experts,
+                       std::uint32_t top_k,
+                       std::uint32_t d_model,
+                       std::uint32_t d_ff_exp,
+                       std::uint32_t seed) {
     INFO("wtype=" << static_cast<int>(wtype)
          << " act=" << static_cast<int>(act)
          << " tokens=" << num_tokens
@@ -475,7 +476,7 @@ void run_moe_case(TestEnv& env,
 
     const std::size_t gate_bytes = static_cast<std::size_t>(d_ff_exp) * quant_row_bytes(wtype, d_model);
     const std::size_t up_bytes = gate_bytes;
-    const std::size_t down_bytes = static_cast<std::size_t>(d_model) * quant_row_bytes(wtype, d_ff_exp);
+    const std::size_t down_bytes = static_cast<std::size_t>(d_model) * quant_row_bytes(down_wtype, d_ff_exp);
     const std::size_t gate_offset = 0;
     const std::size_t up_offset = gate_bytes;
     const std::size_t down_offset = gate_bytes + up_bytes;
@@ -505,7 +506,7 @@ void run_moe_case(TestEnv& env,
     for (std::uint32_t e = 0; e < num_experts; ++e) {
         auto mg = make_random_quant_matrix(wtype, d_ff_exp, d_model, seed + e * 3u + 0u);
         auto mu = make_random_quant_matrix(wtype, d_ff_exp, d_model, seed + e * 3u + 1u);
-        auto md = make_random_quant_matrix(wtype, d_model, d_ff_exp, seed + e * 3u + 2u);
+        auto md = make_random_quant_matrix(down_wtype, d_model, d_ff_exp, seed + e * 3u + 2u);
         w_gate_ref[e] = std::move(mg.ref_f32);
         w_up_ref[e] = std::move(mu.ref_f32);
         w_down_ref[e] = std::move(md.ref_f32);
@@ -603,7 +604,7 @@ void run_moe_case(TestEnv& env,
 
     void* cmd = env.dense.new_command_buffer();
     env.moe.encode_moe_forward(
-        cmd, wtype, act,
+        cmd, wtype, down_wtype, act,
         expert_cache_buf.native_buffer(), 0,
         staging_ring_buf.native_buffer(), 0,
         slot_table_buf.native_buffer(), 0,
@@ -626,6 +627,20 @@ void run_moe_case(TestEnv& env,
     }
 }
 
+void run_moe_case(TestEnv& env,
+                  QuantType wtype,
+                  MoEActivation act,
+                  bool use_down_scale,
+                  std::uint32_t num_tokens,
+                  std::uint32_t num_experts,
+                  std::uint32_t top_k,
+                  std::uint32_t d_model,
+                  std::uint32_t d_ff_exp,
+                  std::uint32_t seed) {
+    run_moe_case_impl(env, wtype, wtype, act, use_down_scale, num_tokens, num_experts, top_k,
+                      d_model, d_ff_exp, seed);
+}
+
 } // namespace
 
 TEST_SUITE("MoEKernels") {
@@ -641,6 +656,16 @@ TEST_SUITE("MoEKernels") {
         run_moe_case(env, QuantType::IQ4_XS, MoEActivation::SwiGLU, false, 37, 16, 4, 256, 256, 404);
         run_moe_case(env, QuantType::IQ4_XS, MoEActivation::SwiGLU, false, 2048, 256, 8, 256, 256, 505);
         run_moe_case(env, QuantType::IQ4_XS, MoEActivation::GeGLU, true, 2048, 128, 8, 256, 256, 606);
+    }
+
+    TEST_CASE("Mixed gate/down quants (Gemma-4-26B-A4B IQ3_S gate_up + IQ4_NL down) decode & prefill") {
+        TestEnv env;
+        run_moe_case_impl(env, QuantType::IQ3_S, QuantType::IQ4_NL, MoEActivation::GeGLU, true,
+                          1, 16, 4, 256, 256, 909);
+        run_moe_case_impl(env, QuantType::IQ3_S, QuantType::IQ4_NL, MoEActivation::GeGLU, true,
+                          37, 128, 8, 256, 256, 1010);
+        run_moe_case_impl(env, QuantType::IQ4_NL, QuantType::Q8_0, MoEActivation::GeGLU, true,
+                          37, 16, 4, 256, 256, 1111);
     }
 
     TEST_CASE("All 9 weight formats (F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, IQ3_S) in decode & prefill") {

@@ -23,6 +23,7 @@ struct MoEParams {
     std::uint32_t gate_offset_in_slot;
     std::uint32_t up_offset_in_slot;
     std::uint32_t down_offset_in_slot;
+    std::uint32_t down_wtype;
 };
 
 constexpr std::uint32_t ceil_div(std::uint32_t a, std::uint32_t b) {
@@ -95,6 +96,7 @@ std::size_t MoEKernels::scratch_bytes(std::uint32_t num_tokens,
 
 void MoEKernels::encode_moe_forward(void* command_buffer,
                                       QuantType wtype,
+                                      QuantType down_wtype,
                                       MoEActivation activation,
                                       const void* expert_cache_buf,
                                       std::size_t expert_cache_offset,
@@ -148,6 +150,7 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         static_cast<std::uint32_t>(gate_offset_in_slot),
         static_cast<std::uint32_t>(up_offset_in_slot),
         static_cast<std::uint32_t>(down_offset_in_slot),
+        static_cast<std::uint32_t>(down_wtype),
     };
 
     id<MTLBuffer> cache_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(expert_cache_buf);
