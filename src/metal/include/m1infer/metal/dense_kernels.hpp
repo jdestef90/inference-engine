@@ -245,6 +245,15 @@ public:
     // scratch_buf must have at least topk_scratch_bytes(vocab_size, k) bytes.
     static std::size_t topk_scratch_bytes(std::uint32_t vocab_size, std::uint32_t k);
 
+    // Copies candidates[0].token_id (the GPU top-1) into `out_token_ids_buf`
+    // so a chained consumer (e.g. the next MTP draft step's embedding lookup)
+    // reads it on-GPU with no CPU round-trip (ticket #27).
+    void encode_extract_top1_token(void* command_buffer,
+                                   const void* candidates_buf,
+                                   std::size_t candidates_offset,
+                                   void* out_token_ids_buf,
+                                   std::size_t out_offset);
+
     void encode_topk(void* command_buffer,
                      const void* logits_buf,
                      std::size_t logits_offset,

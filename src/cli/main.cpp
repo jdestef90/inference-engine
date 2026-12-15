@@ -283,6 +283,8 @@ Options:
   --model <path>         Single-model shorthand (ID = file stem)
   --preload <model>      Load a model (registry ID or GGUF path) at boot
                          instead of starting unloaded (ADR-0006)
+  --draft-model <path>   gemma4-assistant MTP draft GGUF for Gemma-4-12b
+                         (overridden by models.json draft_model; #27)
   --log-level <level>    debug|info|warn|error (default info)
   -h, --help             Show this help
 )";
@@ -297,6 +299,7 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
     std::string config_path;
     std::string model_path;
     std::string preload_model;
+    std::string draft_model_path;
     std::string prefix_store_dir = globals.prefix_store_dir;
     double prefix_store_gib = globals.prefix_store_gib;
 
@@ -328,6 +331,8 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
                 model_path = need_val("--model");
             } else if (a == "--preload") {
                 preload_model = need_val("--preload");
+            } else if (a == "--draft-model") {
+                draft_model_path = need_val("--draft-model");
             } else if (a == "--prefix-store-dir") {
                 prefix_store_dir = need_val("--prefix-store-dir");
             } else if (a == "--prefix-store-gib") {
@@ -380,6 +385,7 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
     RealEngineConfig engine_cfg;
     engine_cfg.shader_dir = globals.shader_dir;
     engine_cfg.no_shader_cache = globals.no_shader_cache;
+    engine_cfg.draft_model_path = draft_model_path;
     engine_cfg.max_memory_gib = globals.max_memory_gib;
     engine_cfg.prefix_store_dir = prefix_store_dir;
     engine_cfg.prefix_store_gib = prefix_store_gib;

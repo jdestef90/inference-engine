@@ -198,6 +198,14 @@ private:
     std::size_t off_token_ids_ = 0;
 };
 
+// Result of one batched verification pass (ticket #27): per-row greedy
+// argmax plus each row's post-final-norm hidden state (the MTP h_nextn
+// pairing input, F16 rows of d_model).
+struct Gemma4VerifyResult {
+    std::vector<std::int32_t> row_argmax;
+    std::vector<std::vector<std::uint16_t>> row_h_nextn_f16;
+};
+
 struct Gemma4RunnerOptions {
     std::string shader_dir;
     bool no_shader_cache = false;
@@ -263,6 +271,18 @@ public:
                                           std::uint32_t newly_evaluated_tokens);
     void release();
 
+    // In-place tail rollback for speculative decoding (ticket #27): zeroes
+    // KV rows [new_len, current_seq_len) across KV Page boundaries inside
+    // the active state and truncates its length. Defined in gemma4_mtp.cpp.
+    struct KvTailRollback {
+        std::uint32_t old_len = 0;
+        std::uint32_t new_len = 0;
+        std::uint32_t tokens_rolled_back = 0;
+        std::uint32_t first_page = 0;
+        std::uint32_t last_page = 0;
+    };
+    KvTailRollback rollback_kv_tail(ActivePrefixState& state, std::uint32_t new_len);
+
 private:
     // CPU base pointer for layer l's K (or V) rows in `state` (pool-backed
     // states share this pool's buffers; standalone states own theirs).
@@ -321,6 +341,21 @@ public:
                                        ActivePrefixState& state,
                                        std::uint32_t start_pos = 0);
 
+    // Single batched verification pass over `tokens` (1..5 rows) starting at
+    // `start_pos`: one Metal command buffer evaluates all rows, appends KV,
+    // and returns per-row argmax + h_nextn. Used by MTP verification (#27).
+    Gemma4VerifyResult verify_batch(std::span<const std::int32_t> tokens,
+                                    ActivePrefixState& state,
+                                    std::uint32_t start_pos);
+    std::uint64_t verify_command_buffers() const { return verify_command_buffers_; }
+    std::uint32_t allocated_chunk_tokens() const { return allocated_chunk_tokens_; }
+
+    // Post-final-norm hidden row (F16, d_model) of the last evaluated token
+    // from eval_logits_f32*/decode_step/verify_batch — the MTP pairing input.
+    std::vector<std::uint16_t> last_h_nextn_f16() const;
+    // Target token embedding slice (the assistant embeds tokens with it).
+    const TensorSlice& target_embedding() const { return token_embd_; }
+
     std::vector<float> eval_logits_f32_warm(std::span<const std::int32_t> tokens,
                                             Gemma4PrefixPool& pool,
                                             ActivePrefixState& state,
@@ -347,6 +382,15 @@ private:
     metal::ZeroCopyBuffer topk_out_buf_[2];
     void* pending_decode_cmd_[2] = {nullptr, nullptr};
     std::uint32_t decode_slot_ = 0;
+
+    std::uint32_t allocated_chunk_tokens_ = 2048;
+    // Batched-verify row buffers (max 5 rows = K_MAX + 1, ticket #27).
+    metal::ZeroCopyBuffer verify_logits_buf_;
+    metal::ZeroCopyBuffer verify_h_buf_;
+    metal::ZeroCopyBuffer verify_topk_buf_;
+    std::uint64_t verify_command_buffers_ = 0;
+    bool last_h_in_verify_ = false;
+    std::uint32_t last_verify_rows_ = 0;
 };
 
 } // namespace m1infer::core

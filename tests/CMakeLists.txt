@@ -65,9 +65,17 @@ m1infer_add_test(test_gemma4_runner
   SOURCES test_gemma4_runner.cpp
   LIBS m1infer::core)
 
+m1infer_add_test(test_gemma4_mtp
+  SOURCES test_gemma4_mtp.cpp
+  LIBS m1infer::core)
+
 # On-demand live Qwen3.5-4B verification binary (not registered with ctest).
 add_executable(verify_live_qwen35 verify_live_qwen35.cpp)
 target_link_libraries(verify_live_qwen35 PRIVATE m1infer_flags m1infer::core)
+
+# On-demand live Gemma-4-12b MTP verification binary (not registered with ctest).
+add_executable(verify_live_gemma4_mtp verify_live_gemma4_mtp.cpp)
+target_link_libraries(verify_live_gemma4_mtp PRIVATE m1infer_flags m1infer::core)
 
 m1infer_add_test(test_paged_attention
   SOURCES test_paged_attention.mm
