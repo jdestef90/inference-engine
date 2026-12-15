@@ -120,7 +120,8 @@ public:
                         float weight_offset = 0.0f,
                         bool x_is_f16 = true,
                         bool weight_is_f16 = false,
-                        bool out_is_f16 = true);
+                        bool out_is_f16 = true,
+                        bool has_weight = true);
 
     // FP32-precision RoPE over [num_tokens, num_heads, head_dim] (in-place or out-of-place):
     // Supports standard interleaved (is_neox = false) and NeoX split-half (is_neox = true),
@@ -141,7 +142,8 @@ public:
                      float freq_base,
                      float freq_scale = 1.0f,
                      bool is_neox = true,
-                     bool io_is_f16 = true);
+                     bool io_is_f16 = true,
+                     std::uint32_t freq_dim = 0);
 
     // SwiGLU: out[i] = silu(gate[i]) * up[i] (FP32 internal math).
     void encode_swiglu(void* command_buffer,
@@ -164,6 +166,14 @@ public:
                       std::size_t out_offset,
                       std::uint32_t count,
                       bool io_is_f16 = true);
+
+    // Final-logit softcapping (Gemma): out[i] = cap * tanh(x[i] / cap), in place.
+    void encode_softcap(void* command_buffer,
+                        void* x_buf,
+                        std::size_t x_offset,
+                        std::uint32_t count,
+                        float cap,
+                        bool io_is_f16 = false);
 
     // Residual add: out[i] = a[i] + scale * b[i] (FP32 internal math).
     void encode_residual_add(void* command_buffer,

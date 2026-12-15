@@ -42,6 +42,7 @@ struct RopeParams {
     std::uint32_t pos_offset;
     float freq_base;
     float freq_scale;
+    std::uint32_t freq_dim;
     std::uint32_t flags;
 };
 
@@ -345,12 +346,13 @@ void DenseKernels::encode_rmsnorm(void* command_buffer,
                                   float weight_offset,
                                   bool x_is_f16,
                                   bool weight_is_f16,
-                                  bool out_is_f16) {
+                                  bool out_is_f16,
+                                  bool has_weight) {
     if (rows == 0 || dim == 0) {
         return;
     }
     id<MTLBuffer> x = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
-    id<MTLBuffer> w = (__bridge id<MTLBuffer>)const_cast<void*>(weight_buf);
+    id<MTLBuffer> w = has_weight ? (__bridge id<MTLBuffer>)const_cast<void*>(weight_buf) : x;
     id<MTLBuffer> out = (__bridge id<MTLBuffer>)out_buf;
 
     id<MTLComputePipelineState> pso = impl_->pso("rmsnorm_f32");
@@ -366,7 +368,8 @@ void DenseKernels::encode_rmsnorm(void* command_buffer,
         dim,
         eps,
         weight_offset,
-        (x_is_f16 ? 1u : 0u) | (weight_is_f16 ? 2u : 0u) | (out_is_f16 ? 4u : 0u),
+        (x_is_f16 ? 1u : 0u) | (weight_is_f16 ? 2u : 0u) | (out_is_f16 ? 4u : 0u) |
+            (has_weight ? 0u : 8u),
     };
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
@@ -389,7 +392,8 @@ void DenseKernels::encode_rope(void* command_buffer,
                                float freq_base,
                                float freq_scale,
                                bool is_neox,
-                               bool io_is_f16) {
+                               bool io_is_f16,
+                               std::uint32_t freq_dim) {
     const std::uint32_t total_pairs = num_tokens * num_heads * (head_dim / 2u);
     if (total_pairs == 0) {
         return;
@@ -418,6 +422,7 @@ void DenseKernels::encode_rope(void* command_buffer,
         pos_offset,
         freq_base,
         freq_scale,
+        freq_dim,
         (is_neox ? 1u : 0u) | (io_is_f16 ? 2u : 0u) | (pos != nil ? 4u : 0u),
     };
     [enc setBytes:&params length:sizeof(params) atIndex:3];
@@ -488,6 +493,18 @@ void DenseKernels::encode_geglu(void* command_buffer,
                        impl_->pso("geglu_op"),
                        gate_buf, gate_offset, up_buf, up_offset,
                        out_buf, out_offset, count, 1.0f, io_is_f16);
+}
+
+void DenseKernels::encode_softcap(void* command_buffer,
+                                  void* x_buf,
+                                  std::size_t x_offset,
+                                  std::uint32_t count,
+                                  float cap,
+                                  bool io_is_f16) {
+    encode_elementwise(command_buffer,
+                       impl_->pso("softcap_op"),
+                       x_buf, x_offset, x_buf, x_offset,
+                       x_buf, x_offset, count, cap, io_is_f16);
 }
 
 void DenseKernels::encode_residual_add(void* command_buffer,

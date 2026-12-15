@@ -10,6 +10,7 @@ struct fa_Params {
     uint q_start_pos;
     uint n_q_tokens;
     uint kv_len;
+    uint page_stride_override; // 0 = derive; otherwise stride in kernel index units (bytes for Q8_0, elements for F16)
     float attn_scale;
 };
 
@@ -37,7 +38,8 @@ kernel void fa_append_kv_q8_0(
     const ulong in_offset =
         (ulong(tok_idx) * p.n_kv_heads + kvh) * p.d_head + (b << 5) + lane;
 
-    const ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * n_blocks * 34;
+    ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * n_blocks * 34;
+    if (p.page_stride_override != 0u) page_stride = p.page_stride_override;
     const ulong head_stride = ulong(p.page_tokens) * n_blocks * 34;
     const ulong tok_stride = ulong(n_blocks) * 34;
     const ulong blk_offset =
@@ -94,7 +96,8 @@ kernel void fa_append_kv_f16(
     const ulong in_offset =
         (ulong(tok_idx) * p.n_kv_heads + kvh) * p.d_head + (b << 5) + lane;
 
-    const ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * p.d_head;
+    ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * p.d_head;
+    if (p.page_stride_override != 0u) page_stride = p.page_stride_override;
     const ulong head_stride = ulong(p.page_tokens) * p.d_head;
     const ulong tok_stride = p.d_head;
     const ulong out_offset =
@@ -150,7 +153,8 @@ kernel void fa_paged_q8_0(
         const uint p_begin = k_begin / p.page_tokens;
         const uint p_end = (k_end + p.page_tokens - 1) / p.page_tokens;
 
-        const ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * n_blocks * 34;
+        ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * n_blocks * 34;
+    if (p.page_stride_override != 0u) page_stride = p.page_stride_override;
         const ulong head_stride = ulong(p.page_tokens) * n_blocks * 34;
         const ulong tok_stride = ulong(n_blocks) * 34;
 
@@ -239,7 +243,8 @@ kernel void fa_paged_f16(
         const uint p_begin = k_begin / p.page_tokens;
         const uint p_end = (k_end + p.page_tokens - 1) / p.page_tokens;
 
-        const ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * p.d_head;
+        ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * p.d_head;
+    if (p.page_stride_override != 0u) page_stride = p.page_stride_override;
         const ulong head_stride = ulong(p.page_tokens) * p.d_head;
         const ulong tok_stride = p.d_head;
 

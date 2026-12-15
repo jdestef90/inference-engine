@@ -20,6 +20,7 @@ struct alignas(16) FaParams {
     std::uint32_t q_start_pos;
     std::uint32_t n_q_tokens;
     std::uint32_t kv_len;
+    std::uint32_t page_stride_override;
     float attn_scale;
 };
 
@@ -43,6 +44,13 @@ FaParams make_params(const PagedAttentionConfig& cfg,
     if (scale == 0.0f) {
         scale = 1.0f / std::sqrt(static_cast<float>(cfg.d_head));
     }
+    std::uint32_t stride_override = 0;
+    if (cfg.page_stride_bytes > 0) {
+        // Kernel index units: bytes for Q8_0 (uchar), elements for F16.
+        stride_override = (cfg.kv_type == KvQuantType::Q8_0)
+                              ? cfg.page_stride_bytes
+                              : cfg.page_stride_bytes / 2u;
+    }
     return FaParams{
         cfg.n_q_heads,
         cfg.n_kv_heads,
@@ -52,6 +60,7 @@ FaParams make_params(const PagedAttentionConfig& cfg,
         q_start_pos,
         n_q_tokens,
         kv_len,
+        stride_override,
         scale,
     };
 }

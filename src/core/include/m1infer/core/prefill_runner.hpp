@@ -32,6 +32,11 @@ struct LayerWeightsView {
     TensorSlice ffn_gate;
     TensorSlice ffn_up;
     TensorSlice ffn_down;
+    // Gemma4 sandwich norms / output scale (unused by qwen35).
+    TensorSlice ffn_norm;
+    TensorSlice ffn_post_norm;
+    float layer_output_scale = 1.0f;
+    bool has_layer_output_scale = false;
 
     // GatedDeltaNet SSM weights (!is_full_attention)
     TensorSlice attn_qkv;

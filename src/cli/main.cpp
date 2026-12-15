@@ -5,6 +5,8 @@
 // --shader-dir, --no-shader-cache). The subcommands themselves are stubs
 // until tickets #23 (serve), #28 (pack), and #32 (bench).
 
+#include <m1infer/core/gemma4_runner.hpp>
+#include <m1infer/core/gemma4_tokenizer.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_store.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
@@ -544,6 +546,213 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     try {
         m1infer::core::MemoryLedger ledger(globals.max_memory_gib);
         const auto gguf = m1infer::weights::GgufFile::open(model_path);
+
+        if (gguf.architecture() == "gemma4") {
+            auto gpool = m1infer::core::RamResidentModelPool::load(gguf, ledger);
+            const auto gtokenizer = m1infer::core::Gemma4Tokenizer::from_gguf(gguf);
+            m1infer::core::Gemma4RunnerOptions gropts;
+            gropts.shader_dir = globals.shader_dir;
+            gropts.no_shader_cache = globals.no_shader_cache;
+            gropts.max_chunk_tokens = chunk_size;
+            m1infer::core::Gemma4Runner grunner(gguf, gpool, gropts);
+
+            std::vector<std::int32_t> prompt_ids;
+            if (prompt_tokens_synth > 0) {
+                prompt_ids.resize(prompt_tokens_synth);
+                for (std::uint32_t i = 0; i < prompt_tokens_synth; ++i) {
+                    prompt_ids[i] = static_cast<std::int32_t>(100 + (i % 1000));
+                }
+            } else {
+                prompt_ids = gtokenizer.encode(prompt, true);
+            }
+            if (prompt_ids.empty()) {
+                std::cerr << "m1infer bench: prompt tokenized to 0 tokens\n";
+                return 1;
+            }
+            const auto kv_type = kv_f16 ? m1infer::metal::KvQuantType::F16
+                                        : m1infer::metal::KvQuantType::Q8_0;
+            if (grunner.config().eos_token_id >= 0) {
+                sampling.stop_tokens.push_back(grunner.config().eos_token_id);
+            }
+            if (const std::int32_t turn_end = gtokenizer.token_to_id("<turn|>"); turn_end >= 0 &&
+                std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), turn_end) ==
+                    sampling.stop_tokens.end()) {
+                sampling.stop_tokens.push_back(turn_end);
+            }
+
+            auto gen_from = [&](const std::vector<float>& logits,
+                                std::span<const std::int32_t> ctx,
+                                m1infer::core::ActivePrefixState& st) {
+                std::vector<std::int32_t> gen;
+                std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
+                std::mt19937_64 rng(seed);
+                if (max_tokens > 0) {
+                    std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
+                    for (std::size_t i = 0; i < logits.size(); ++i) {
+                        cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
+                    }
+                    const std::size_t k = std::min<std::size_t>(256, cands.size());
+                    std::partial_sort(
+                        cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k),
+                        cands.end(),
+                        [](const auto& a, const auto& b) {
+                            return a.logit != b.logit ? (a.logit > b.logit)
+                                                      : (a.token_id < b.token_id);
+                        });
+                    auto res = m1infer::core::Sampler::sample(
+                        std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
+                        sampling, rec, rng);
+                    gen.push_back(res.token_id);
+                    rec.push_back(res.token_id);
+                }
+                std::uint32_t dpos = static_cast<std::uint32_t>(ctx.size());
+                while (gen.size() < max_tokens) {
+                    if (!sampling.stop_tokens.empty() &&
+                        std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
+                                  gen.back()) != sampling.stop_tokens.end()) {
+                        break;
+                    }
+                    const auto cands = grunner.decode_step(gen.back(), dpos++, st);
+                    auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng);
+                    gen.push_back(res.token_id);
+                    rec.push_back(res.token_id);
+                    if (res.is_stop) break;
+                }
+                return gen;
+            };
+
+            auto dump_logits = [&](const std::vector<float>& logits) -> bool {
+                if (dump_logits_path.empty()) return true;
+                std::ofstream lf(dump_logits_path, std::ios::binary);
+                if (!lf) {
+                    std::cerr << "m1infer bench: failed to open --dump-logits '"
+                              << dump_logits_path << "'\n";
+                    return false;
+                }
+                lf.write(reinterpret_cast<const char*>(logits.data()),
+                         static_cast<std::streamsize>(logits.size() * sizeof(float)));
+                return true;
+            };
+
+            const bool use_warm =
+                warm_prefix || prefix_store_flush || prefix_store_restore;
+            const std::uint32_t seq_cap =
+                static_cast<std::uint32_t>(prompt_ids.size()) + max_tokens + 2048u;
+            std::vector<std::int32_t> generated;
+            double prefill_ms = 0.0;
+            bool ok = true;
+
+            if (use_warm) {
+                const bool use_store = prefix_store_flush || prefix_store_restore;
+                std::unique_ptr<m1infer::core::PrefixStore> pstore;
+                if (use_store) {
+                    m1infer::core::PrefixStoreConfig ps_cfg;
+                    if (!ps_dir.empty()) ps_cfg.store_dir = ps_dir;
+                    ps_cfg.max_bytes = static_cast<std::uint64_t>(
+                        ps_gib * 1024.0 * 1024.0 * 1024.0);
+                    pstore = std::make_unique<m1infer::core::PrefixStore>(ps_cfg);
+                }
+                const std::uint32_t pool_pages = ((seq_cap + 255u) / 256u) + 16u;
+                m1infer::core::Gemma4PrefixPool prefix_pool(
+                    grunner.config(), ledger, pool_pages, 0, kv_type);
+                if (pstore) {
+                    prefix_pool.attach_prefix_store(
+                        pstore.get(),
+                        m1infer::core::PrefixStore::compute_model_fingerprint(model_path));
+                }
+                auto st = prefix_pool.create_active_state(seq_cap);
+
+                const auto t0 = std::chrono::steady_clock::now();
+                m1infer::core::WarmPrefillResult wres1;
+                const auto logits1 = grunner.eval_logits_f32_warm(
+                    prompt_ids, prefix_pool, st, {.branch_id = 1}, &wres1);
+                const auto t1 = std::chrono::steady_clock::now();
+                prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                if (!dump_logits(logits1)) return 1;
+                generated = gen_from(logits1, prompt_ids, st);
+
+                // Branched/linear second turn vs Cold Prefill self-parity.
+                auto suffix = gtokenizer.encode(" And then briefly continue.", true);
+                if (!suffix.empty() &&
+                    suffix.front() == gtokenizer.bos_token_id()) {
+                    suffix.erase(suffix.begin());
+                }
+                auto turn2 = prompt_ids;
+                turn2.insert(turn2.end(), suffix.begin(), suffix.end());
+                m1infer::core::WarmPrefillResult wres2;
+                const auto warm_logits2 = grunner.eval_logits_f32_warm(
+                    turn2, prefix_pool, st, {.branch_id = 1}, &wres2);
+                const auto warm_gen2 = gen_from(warm_logits2, turn2, st);
+
+                auto cold_st = grunner.create_prefix_state(seq_cap, kv_type);
+                const auto cold_logits2 = grunner.eval_logits_f32(turn2, cold_st, 0);
+                const auto cold_gen2 = gen_from(cold_logits2, turn2, cold_st);
+
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (std::size_t i = 0; i < warm_logits2.size(); ++i) {
+                    dot += static_cast<double>(warm_logits2[i]) * cold_logits2[i];
+                    na += static_cast<double>(warm_logits2[i]) * warm_logits2[i];
+                    nb += static_cast<double>(cold_logits2[i]) * cold_logits2[i];
+                }
+                const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+                std::size_t exact = 0;
+                const std::size_t n_cmp = std::min(warm_gen2.size(), cold_gen2.size());
+                for (std::size_t i = 0; i < n_cmp; ++i) {
+                    if (warm_gen2[i] == cold_gen2[i]) ++exact;
+                }
+                std::cout << std::setprecision(6)
+                          << "parity cosine=" << cos_sim << " token_match=" << exact << "/"
+                          << n_cmp << " cache_n=" << wres2.cache_n
+                          << " restored=" << (wres2.restored_from_prefix_store ? 1 : 0) << "\n";
+                ok = cos_sim >= 0.999 && exact == n_cmp;
+
+                std::size_t flushed = 0;
+                if (prefix_store_flush) flushed = prefix_pool.flush_to_prefix_store();
+                if (pstore) {
+                    const auto ps = pstore->stats();
+                    std::cout << "prefix_store cache_n=" << wres2.cache_n
+                              << " flushed=" << flushed
+                              << " store_segments=" << ps.segment_count
+                              << " store_bytes=" << ps.total_disk_bytes << "\n";
+                }
+                prefix_pool.release();
+            } else {
+                auto st = grunner.create_prefix_state(seq_cap, kv_type);
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto logits = grunner.eval_logits_f32(prompt_ids, st, 0);
+                const auto t1 = std::chrono::steady_clock::now();
+                prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                if (!dump_logits(logits)) return 1;
+                generated = gen_from(logits, prompt_ids, st);
+            }
+
+            const double prompt_tps = prefill_ms > 0.0
+                ? static_cast<double>(prompt_ids.size()) * 1000.0 / prefill_ms
+                : 0.0;
+            std::cout << std::fixed << std::setprecision(2)
+                      << "model=" << model_path
+                      << " kv_type=" << (kv_f16 ? "F16" : "Q8_0")
+                      << " prompt_n=" << prompt_ids.size()
+                      << " predicted_n=" << generated.size()
+                      << " prefill_ms=" << prefill_ms
+                      << " prompt_per_second=" << prompt_tps << "\n";
+            std::cout << "prompt_token_ids=[";
+            for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
+                if (i > 0) std::cout << ",";
+                std::cout << prompt_ids[i];
+            }
+            std::cout << "]\n";
+            std::cout << "generated_token_ids=[";
+            for (std::size_t i = 0; i < generated.size(); ++i) {
+                if (i > 0) std::cout << ",";
+                std::cout << generated[i];
+            }
+            std::cout << "]\n";
+            std::cout << "generated_text="
+                      << gtokenizer.decode(generated, false) << "\n";
+            return ok ? 0 : 1;
+        }
+
         auto pool = m1infer::core::RamResidentModelPool::load(gguf, ledger);
         const auto tokenizer = m1infer::core::Qwen35Tokenizer::from_gguf(gguf);
 
