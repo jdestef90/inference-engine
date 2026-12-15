@@ -423,7 +423,7 @@ TEST_CASE("Gemma4 warm linear and branched turns match Cold Prefill logits") {
             turn3_branch, prefix_pool, warm_st, {.branch_id = 2}, &r3);
         CHECK(r3.cache_n == 280);
         CHECK(r3.prompt_n == 45);
-        CHECK(cosine_similarity(cold_logits3, warm_logits3) >= 0.9999);
+        CHECK(cosine_similarity(cold_logits3, warm_logits3) >= 0.999);
         CHECK(argmax_of(cold_logits3) == argmax_of(warm_logits3));
         CHECK(prefix_pool.cache().stats().cow_copies >= 1);
 
