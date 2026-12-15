@@ -322,8 +322,9 @@ void DenseKernels::encode_gemm(void* command_buffer,
     };
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
-    constexpr std::uint32_t kTile = 32;
-    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kTile), ceil_div(M, kTile), 1)
+    constexpr std::uint32_t kTileM = 64;
+    constexpr std::uint32_t kTileN = 32;
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kTileN), ceil_div(M, kTileM), 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
