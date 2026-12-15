@@ -656,6 +656,33 @@ PrefixCache::BranchWritePlan PrefixCache::begin_branch_write(
     return plan;
 }
 
+std::uint32_t PrefixCache::allocate_decode_page(std::uint64_t pin_handle,
+                                                  BranchWritePlan& plan) {
+    auto it = impl_->active_pins.find(pin_handle);
+    if (it == impl_->active_pins.end()) {
+        throw std::invalid_argument("PrefixCache::allocate_decode_page: unknown pin_handle");
+    }
+    if (impl_->bytes_per_kv_page == 0) {
+        return kInvalidKvPageId;
+    }
+    const std::uint32_t pid = impl_->allocate_page();
+    it->second.allocated_pages.push_back(pid);
+    plan.page_table.push_back(pid);
+    return pid;
+}
+
+void PrefixCache::expand_physical_pages(std::uint32_t new_max_physical_pages,
+                                          std::uint64_t new_max_ram_bytes) {
+    if (new_max_physical_pages > impl_->cfg.max_physical_pages) {
+        impl_->cfg.max_physical_pages = new_max_physical_pages;
+        cfg_.max_physical_pages = new_max_physical_pages;
+    }
+    if (new_max_ram_bytes > impl_->cfg.max_ram_bytes) {
+        impl_->cfg.max_ram_bytes = new_max_ram_bytes;
+        cfg_.max_ram_bytes = new_max_ram_bytes;
+    }
+}
+
 void PrefixCache::commit_branch_write(std::uint64_t pin_handle,
                                       std::span<const std::int32_t> tokens,
                                       const BranchWritePlan& plan,

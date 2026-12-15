@@ -1,3 +1,4 @@
+#include <m1infer/core/prefix_pool_utils.hpp>
 #include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
 
@@ -710,6 +711,9 @@ Qwen35PrefixPool::Qwen35PrefixPool(const Qwen35Config& cfg,
 
     const std::uint64_t total_kv_bytes = static_cast<std::uint64_t>(n_attn) * 2ULL * pool_bytes_per_kv;
     reserved_bytes_ = ledger_->reserve(total_kv_bytes, LedgerCategory::PrefixState);
+    if (reserved_bytes_ > 0) {
+        reserved_chunks_.push_back(reserved_bytes_);
+    }
 
     try {
         k_pools_.reserve(n_attn);
@@ -721,8 +725,7 @@ Qwen35PrefixPool::Qwen35PrefixPool(const Qwen35Config& cfg,
     } catch (...) {
         k_pools_.clear();
         v_pools_.clear();
-        ledger_->release(reserved_bytes_, LedgerCategory::PrefixState);
-        reserved_bytes_ = 0;
+        release_kv_pool_ledger(ledger_, reserved_bytes_, reserved_chunks_);
         throw;
     }
 
@@ -760,6 +763,13 @@ Qwen35PrefixPool::~Qwen35PrefixPool() {
     release();
 }
 
+bool Qwen35PrefixPool::grow(std::uint32_t new_max_pool_pages) {
+    if (!cache_) return false;
+    return grow_kv_pool_buffers(
+        k_pools_, v_pools_, page_bytes_per_layer_, max_pool_pages_,
+        ledger_, reserved_bytes_, reserved_chunks_, *cache_, new_max_pool_pages);
+}
+
 void Qwen35PrefixPool::release() {
     if (prefix_store_ != nullptr && cache_) {
         flush_to_prefix_store();
@@ -770,10 +780,7 @@ void Qwen35PrefixPool::release() {
     }
     k_pools_.clear();
     v_pools_.clear();
-    if (ledger_ != nullptr && reserved_bytes_ > 0) {
-        ledger_->release(reserved_bytes_, LedgerCategory::PrefixState);
-        reserved_bytes_ = 0;
-    }
+    release_kv_pool_ledger(ledger_, reserved_bytes_, reserved_chunks_);
 }
 
 ActivePrefixState Qwen35PrefixPool::create_active_state(std::uint32_t max_seq_len) const {

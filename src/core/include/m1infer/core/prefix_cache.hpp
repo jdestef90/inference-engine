@@ -148,6 +148,17 @@ public:
     BranchWritePlan begin_branch_write(std::span<const std::int32_t> tokens,
                                        const PrefixLookupResult& match);
 
+    // Dynamically allocates one physical KV page for an active decode write
+    // pinned by `pin_handle`, appending it to `plan.page_table` and tracking
+    // it under `pin_handle` for commit or abort cleanup.
+    std::uint32_t allocate_decode_page(std::uint64_t pin_handle,
+                                       BranchWritePlan& plan);
+
+    // Expands the physical page capacity (and optionally max_ram_bytes) without
+    // destroying any live cached branches or checkpoints.
+    void expand_physical_pages(std::uint32_t new_max_physical_pages,
+                               std::uint64_t new_max_ram_bytes = 0);
+
     // Commits the written tokens and optional Prefix Checkpoints into the radix
     // tree, unpinning `pin_handle`.
     void commit_branch_write(std::uint64_t pin_handle,
