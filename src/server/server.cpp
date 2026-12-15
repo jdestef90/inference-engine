@@ -435,6 +435,7 @@ bool HttpServer::start() {
             inject_close_pending = false;
             return true;
         };
+        cbs.pretokenized_prompt = prep.prompt_tokens;
         // Coordinator turn lease: performs the zero-overlap load/swap protocol
         // before generation and reports swap timings back to the caller.
         auto lease = impl_->coordinator->acquire_turn(*prep.entry, on_keepalive);
@@ -513,7 +514,9 @@ bool HttpServer::start() {
                 prep.prompt_tokens.clear();
             }
             const std::uint32_t prompt_tokens =
-                engine_->prompt_token_count(*prep.entry, prep.rendered_prompt);
+                !prep.prompt_tokens.empty()
+                    ? static_cast<std::uint32_t>(prep.prompt_tokens.size())
+                    : engine_->prompt_token_count(*prep.entry, prep.rendered_prompt);
             const std::uint32_t max_ctx = engine_->max_context_tokens(*prep.entry);
             if (prompt_tokens > max_ctx) {
                 ApiError e;

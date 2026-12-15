@@ -28,6 +28,9 @@ struct GenerationCallbacks {
     // engine must inject the family closing tag into the active decode state
     // before sampling subsequent tokens.
     std::function<bool()> should_inject_reasoning_close;
+    // Optional: pre-tokenized prompt IDs from the HTTP layer to avoid
+    // re-tokenizing the full prompt inside GenerationEngine::generate.
+    std::span<const std::int32_t> pretokenized_prompt{};
 };
 
 enum class StopKind { Stop, Length, Aborted };

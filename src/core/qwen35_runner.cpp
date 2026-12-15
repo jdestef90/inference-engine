@@ -1141,10 +1141,29 @@ WarmPrefillResult Qwen35Runner::prefill_warm(std::span<const std::int32_t> token
     if (!captured.empty() && captured.back().token_pos == total) {
         async_cp = captured.back();
     }
+    std::vector<PrefixCheckpointData> extra_store_cps;
+    for (const auto& cp : captured) {
+        if (cp.token_pos > cache_n && cp.token_pos < total &&
+            (cp.kind == CheckpointKind::SystemBoundary || cp.kind == CheckpointKind::Periodic)) {
+            extra_store_cps.push_back(cp);
+        }
+    }
     cache.commit_branch_write(plan.pin_handle, tokens, plan, opts.branch_id, std::move(captured));
     state.current_seq_len = total;
 
     if (total > cache_n) {
+        for (const auto& cp : extra_store_cps) {
+            const std::size_t cp_pages =
+                (static_cast<std::size_t>(cp.token_pos) + 255u) / 256u;
+            pool.maybe_enqueue_async_write_behind(
+                tokens.subspan(0, cp.token_pos),
+                std::span<const std::uint32_t>(
+                    plan.page_table.data(),
+                    std::min(cp_pages, plan.page_table.size())),
+                &cp,
+                /*is_branch_tip=*/false,
+                cp.token_pos - cache_n);
+        }
         pool.maybe_enqueue_async_write_behind(
             tokens,
             plan.page_table,
@@ -1181,7 +1200,13 @@ std::vector<float> Qwen35Runner::eval_logits_f32_warm(std::span<const std::int32
     if (res.prompt_n == 0) {
         // 100% cache hit: evaluate the last token via decode-sized single-row prefill
         // from the state if needed; otherwise run_lm_head on row 0 after a 1-token eval.
-        const auto m_prev = pool.cache().lookup(tokens.subspan(0, tokens.size() - 1));
+        const auto prev_tokens = tokens.subspan(0, tokens.size() - 1);
+        auto m_prev = pool.cache().lookup(prev_tokens);
+        if (m_prev.cache_n == 0 && !prev_tokens.empty()) {
+            if (pool.try_restore_from_prefix_store(prev_tokens, opts.branch_id)) {
+                m_prev = pool.cache().lookup(prev_tokens);
+            }
+        }
         if (m_prev.checkpoint != nullptr) {
             pool.restore_checkpoint(state, *m_prev.checkpoint);
         } else {
