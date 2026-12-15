@@ -115,7 +115,8 @@ constexpr std::uint32_t kSharedFF = 256;
 constexpr std::uint32_t kExperts = 8;
 constexpr std::uint32_t kTopK = 2;
 
-void add_layer_common(std::vector<TensorSpec>& tensors, std::mt19937& rng, std::uint32_t l) {
+void add_layer_common(std::vector<TensorSpec>& tensors, std::mt19937& rng, std::uint32_t l,
+                      bool mixed_expert_types = false) {
     const std::string p = "blk." + std::to_string(l) + ".";
     tensors.push_back(make_f32_tensor(p + "attn_norm.weight", {kDModel}, 1.0f));
     tensors.push_back(make_f32_tensor(p + "post_attention_norm.weight", {kDModel}, 1.0f));
@@ -124,12 +125,19 @@ void add_layer_common(std::vector<TensorSpec>& tensors, std::mt19937& rng, std::
     tensors.push_back(make_f16_tensor(p + "ffn_gate_shexp.weight", {kDModel, kSharedFF}, rng, 0.04f));
     tensors.push_back(make_f16_tensor(p + "ffn_up_shexp.weight", {kDModel, kSharedFF}, rng, 0.04f));
     tensors.push_back(make_f16_tensor(p + "ffn_down_shexp.weight", {kSharedFF, kDModel}, rng, 0.04f));
-    tensors.push_back(make_f16_tensor(p + "ffn_gate_exps.weight", {kDModel, kExpertFF, kExperts}, rng, 0.04f));
-    tensors.push_back(make_f16_tensor(p + "ffn_up_exps.weight", {kDModel, kExpertFF, kExperts}, rng, 0.04f));
-    tensors.push_back(make_f16_tensor(p + "ffn_down_exps.weight", {kExpertFF, kDModel, kExperts}, rng, 0.04f));
+    // Finding #3: with mixed_expert_types, layer 1 experts are F32 while
+    // layer 0 stay F16 -- dispatch must use per-layer extents, not layer 0's.
+    auto make_exp = [&](const std::string& name, std::vector<std::uint64_t> dims) {
+        if (mixed_expert_types && l == 1) return make_f32_random(name, dims, rng, 0.04f);
+        return make_f16_tensor(name, dims, rng, 0.04f);
+    };
+    tensors.push_back(make_exp(p + "ffn_gate_exps.weight", {kDModel, kExpertFF, kExperts}));
+    tensors.push_back(make_exp(p + "ffn_up_exps.weight", {kDModel, kExpertFF, kExperts}));
+    tensors.push_back(make_exp(p + "ffn_down_exps.weight", {kExpertFF, kDModel, kExperts}));
 }
 
-void write_synthetic_qwen35moe_gguf(const std::filesystem::path& path) {
+void write_synthetic_qwen35moe_gguf(const std::filesystem::path& path,
+                                    bool mixed_expert_types = false) {
     constexpr std::uint32_t n_q = 4, n_kv = 2, d_head = 128;
     constexpr std::uint32_t ssm_k = 2, ssm_v = 4, ssm_d = 128;
     constexpr std::uint32_t ssm_inner = ssm_v * ssm_d;
@@ -142,7 +150,7 @@ void write_synthetic_qwen35moe_gguf(const std::filesystem::path& path) {
     tensors.push_back(make_f16_tensor("output.weight", {kDModel, vocab}, rng, 0.05f));
 
     // blk.0 SSM
-    add_layer_common(tensors, rng, 0);
+    add_layer_common(tensors, rng, 0, mixed_expert_types);
     tensors.push_back(make_f16_tensor("blk.0.attn_qkv.weight", {kDModel, ssm_qkv}, rng, 0.04f));
     tensors.push_back(make_f16_tensor("blk.0.attn_gate.weight", {kDModel, ssm_inner}, rng, 0.04f));
     tensors.push_back(make_f32_tensor("blk.0.ssm_a", {ssm_v}, -0.05f));
@@ -154,7 +162,7 @@ void write_synthetic_qwen35moe_gguf(const std::filesystem::path& path) {
     tensors.push_back(make_f16_tensor("blk.0.ssm_out.weight", {ssm_inner, kDModel}, rng, 0.04f));
 
     // blk.1 full attention
-    add_layer_common(tensors, rng, 1);
+    add_layer_common(tensors, rng, 1, mixed_expert_types);
     tensors.push_back(make_f16_tensor("blk.1.attn_q.weight", {kDModel, n_q * d_head * 2}, rng, 0.04f));
     tensors.push_back(make_f16_tensor("blk.1.attn_k.weight", {kDModel, n_kv * d_head}, rng, 0.04f));
     tensors.push_back(make_f16_tensor("blk.1.attn_v.weight", {kDModel, n_kv * d_head}, rng, 0.04f));
@@ -317,6 +325,64 @@ TEST_CASE("Qwen35MoeRunner synthetic: config, load, Mode A/B parity, warm turn")
     CHECK(cosine(warm_logits, cold_logits) > 0.999);
 
     prefix_pool.release();
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Qwen35MoeRunner synthetic: mixed expert quant types across layers dispatch per-layer") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_mixed.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path, /*mixed_expert_types=*/true);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen35Config::from_weight_pack(pack);
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    const std::uint64_t mixed_slot_bytes = 3ULL * kDModel * kExpertFF * 4ULL; // F32 layer
+    lopts.expert_cache_capacity_bytes_override = 16 * mixed_slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    // Pool layouts differ per layer...
+    CHECK(pool.expert_layout(0).gate_type == GgmlType::F16);
+    CHECK(pool.expert_layout(0).down_type == GgmlType::F16);
+    CHECK(pool.expert_layout(1).gate_type == GgmlType::F32);
+    CHECK(pool.expert_layout(1).down_type == GgmlType::F32);
+    const bool offsets_differ =
+        pool.expert_layout(1).gate_offset != pool.expert_layout(0).gate_offset ||
+        pool.expert_layout(1).down_offset != pool.expert_layout(0).down_offset;
+    CHECK(offsets_differ);
+
+    Qwen35MoeRunnerOptions ropts;
+    ropts.max_chunk_tokens = 300;
+    ropts.no_shader_cache = true;
+    auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+    // ...and the runner's per-layer views mirror them (not extents.front()).
+    for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+        const auto& want = pool.expert_layout(l);
+        const auto& got = runner->layer_expert_layout(l);
+        CHECK(got.gate_type == want.gate_type);
+        CHECK(got.up_type == want.up_type);
+        CHECK(got.down_type == want.down_type);
+        CHECK(got.gate_offset == want.gate_offset);
+        CHECK(got.up_offset == want.up_offset);
+        CHECK(got.down_offset == want.down_offset);
+    }
+
+    // End-to-end on the mixed-layout model: finite logits, deterministic.
+    std::vector<std::int32_t> tokens(300);
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(10 + (i * 7) % 200);
+    }
+    auto state = runner->create_prefix_state(4096);
+    const auto logits = runner->eval_logits_f32(tokens, state, 0);
+    REQUIRE(logits.size() == cfg.vocab_size);
+    for (float v : logits) {
+        CHECK(std::isfinite(v));
+    }
+    auto state2 = runner->create_prefix_state(4096);
+    const auto logits2 = runner->eval_logits_f32(tokens, state2, 0);
+    CHECK(logits == logits2);
+
     runner.reset();
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0);

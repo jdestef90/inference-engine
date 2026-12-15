@@ -11,8 +11,13 @@ cmake --build build --target bench            # full suite (hours on a 16 GiB M1
 python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer --dry-run
 python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer \
     --gates parity --model Qwen3.5-4B=/path/to/model.gguf --allow-skip
-ctest -R bench_suite_unit                      # harness-logic unit tests
+python3 scripts/test_bench_suite.py            # harness-logic unit tests (standalone)
 ```
+
+Tier split (ADR-0005/ARCHITECTURE.md §10): Tier-2 (`bench` target and this
+Python suite) is **not** registered with CTest — Tier-1 `ctest` stays the
+fast doctest suite. Run the harness-logic tests standalone (above); they
+need no models or GPU.
 
 ## Gates
 
@@ -30,12 +35,15 @@ a bench mode not wired for the architecture — is reported as **SKIP with the
 reason** and the process **exits non-zero**, exactly like a FAIL.
 `--allow-skip` downgrades hard-gate SKIPs to warnings (exit 0 if nothing
 FAILed) for subset/smoke runs; gates not selected with `--gates` are not
-executed and do not affect the exit code. Known not-wired case (#30):
-`m1infer bench --warm-prefix` / prefix-store bench modes return
-"not wired for qwen35moe/gemma4moe (use serve)", so Warm Prefix parity for
-Qwen3.6-35B-A3B and Gemma-4-26B-A4B is a SKIP; dense models use
-`bench --warm-prefix` internal warm-vs-cold parity chained to an oracle
-cold run on the same branched prompt. Results are written as JSON
+executed and do not affect the exit code.
+`m1infer bench --warm-prefix` / `--prefix-store-flush` /
+`--prefix-store-restore` are wired for all four models (dense and MoE paths
+share the serve PrefixPool/PrefixStore warm APIs), and Warm Prefix parity
+uses `bench --warm-prefix` internal warm-vs-cold parity chained to an
+oracle cold run on the same branched prompt. The deterministic
+`--prefix-store-evict-test` / `--prefix-store-64k-bench` sub-modes remain
+explicitly unwired for the MoE models: the bench exits 2 with a clear
+message, never a silent cold run. Results are written as JSON
 (`--out`, default `./bench-results.json`).
 
 `scripts/benchmark_baseline.py` (the legacy baseline collector) was updated

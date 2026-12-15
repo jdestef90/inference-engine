@@ -108,14 +108,8 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     if (pool.expert_count() != cfg_.n_experts) {
         throw std::runtime_error("Qwen35MoeRunner: expert count mismatch with weight pack");
     }
-    // Uniform expert quant type across gate/up/down is required by the
-    // single-wtype fused MoE kernel interface.
-    const auto& extents = pool.weight_pack().expert_extents();
-    if (!extents.empty() &&
-        (extents.front().gate_type != extents.front().down_type ||
-         extents.front().gate_type != extents.front().up_type)) {
-        throw std::runtime_error("Qwen35MoeRunner: mixed expert quant types unsupported");
-    }
+    // Per-layer expert layouts (quant types + slot offsets) are resolved
+    // per layer below, as in Gemma4MoeRunner: layers may differ.
 
     token_embd_ = require_tensor(pool, "token_embd.weight");
     output_norm_ = require_tensor(pool, "output_norm.weight");
@@ -154,6 +148,7 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
             lw.attn_q_norm = require_tensor(pool, p + "attn_q_norm.weight");
             lw.attn_k_norm = require_tensor(pool, p + "attn_k_norm.weight");
         }
+        lw.expert_layout = pool.expert_layout(l);
     }
 
     // Scratch layout for the allocated chunk ceiling.
@@ -405,8 +400,6 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
-    const metal::QuantType expert_wtype =
-        to_metal_quant(pool_->weight_pack().expert_extents().front().gate_type);
 
     auto* slot_table_ptr =
         reinterpret_cast<metal::MoEExpertSlot*>(static_cast<std::uint8_t*>(scratch_.contents()) +
@@ -459,15 +452,18 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
             out[t] = static_cast<float>(acc);
         }
     };
-    auto encode_moe = [&](void* cmd, std::uint32_t token_begin, std::uint32_t token_count,
-                          std::uint32_t topk, std::size_t ids_off, std::size_t weights_off,
-                          std::size_t moe_out_off, std::uint32_t ring_side) {
+    auto encode_moe = [&](void* cmd, const LayerView& lw, std::uint32_t token_begin,
+                          std::uint32_t token_count, std::uint32_t topk, std::size_t ids_off,
+                          std::size_t weights_off, std::size_t moe_out_off,
+                          std::uint32_t ring_side) {
         moe_kernels_.encode_moe_forward(
-            cmd, expert_wtype, expert_wtype, metal::MoEActivation::SwiGLU, pool_->expert_cache_buffer().native_buffer(),
-            0, pool_->staging_ring_buffer().native_buffer(),
+            cmd, to_metal_quant(lw.expert_layout.gate_type),
+            to_metal_quant(lw.expert_layout.down_type), metal::MoEActivation::SwiGLU,
+            pool_->expert_cache_buffer().native_buffer(), 0,
+            pool_->staging_ring_buffer().native_buffer(),
             static_cast<std::size_t>(ring_side) * slots_per_side * pool_->slot_stride_bytes(),
-            sb, off_slot_table_, pool_->slot_stride_bytes(), pool_->gate_offset_in_slot(),
-            pool_->up_offset_in_slot(), pool_->down_offset_in_slot(), nullptr, 0, sb,
+            sb, off_slot_table_, pool_->slot_stride_bytes(), lw.expert_layout.gate_offset,
+            lw.expert_layout.up_offset, lw.expert_layout.down_offset, nullptr, 0, sb,
             off_norm_ + static_cast<std::size_t>(token_begin) * cfg_.d_model * sizeof(std::uint16_t),
             sb, ids_off, sb, weights_off, sb, moe_out_off, sb, off_moe_scratch_, token_count,
             cfg_.n_experts, topk, cfg_.d_model, cfg_.expert_ff, true, true);
@@ -509,6 +505,11 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         }
         pf.event_value = shared_event_.next_value();
         pf.batch = submit_expert_loads(layer, items, side);
+        // Finding #2: signal the shared event from the worker on I/O
+        // completion; the GPU wait is encoded later, while this batch may
+        // still be in flight -- never batch.wait() before encoding.
+        pf.batch.set_on_complete(
+            [this, ev = pf.event_value]() { shared_event_.signal(ev); });
         pf.active = true;
         return pf;
     };
@@ -538,8 +539,8 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
 
         if (mode_a) {
             if (cur_prefetch.active) {
-                cur_prefetch.batch.wait();
-                shared_event_.signal(cur_prefetch.event_value);
+                // I/O may still be in flight; the worker signals
+                // cur_prefetch.event_value on completion (maybe_prefetch).
                 std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
                 for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
                     if (const auto slot = cache.lookup(expert_key(l, e)); slot.has_value()) {
@@ -553,10 +554,16 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                 void* cmd2 = kernels_.new_command_buffer();
                 shared_event_.encode_wait(cmd2, cur_prefetch.event_value);
                 run_shared_expert(cmd2, lw, chunk_n);
-                encode_moe(cmd2, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_, off_topk_weights_,
+                encode_moe(cmd2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_, off_topk_weights_,
                            off_moe_out_, cur_prefetch.side);
                 residual_adds(cmd2, true, false);
                 kernels_.commit_async(cmd2);
+                try {
+                    cur_prefetch.batch.wait();
+                } catch (...) {
+                    kernels_.wait_completed(cmd2);
+                    throw;
+                }
                 kernels_.wait_completed(cmd2);
             } else {
                 // Wave fallback: split tokens so each wave's ring misses fit.
@@ -605,10 +612,10 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                         items.push_back(
                             {plan.experts_to_stream[i], 1u, plan.ring_slots[i]});
                     }
-                    auto batch = submit_expert_loads(l, items, cur_prefetch.side);
                     const std::uint64_t ev = shared_event_.next_value();
-                    batch.wait();
-                    shared_event_.signal(ev);
+                    auto batch = submit_expert_loads(l, items, cur_prefetch.side);
+                    batch.set_on_complete(
+                        [this, ev]() { shared_event_.signal(ev); });
                     std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
                     for (const auto& p : plan.placements) {
                         by_expert[p.expert_id] = p;
@@ -620,7 +627,7 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                         run_shared_expert(cmd2, lw, chunk_n);
                         first_wave = false;
                     }
-                    encode_moe(cmd2, w0, w1 - w0, cfg_.top_k_experts,
+                    encode_moe(cmd2, lw, w0, w1 - w0, cfg_.top_k_experts,
                                off_topk_ids_ + static_cast<std::size_t>(w0) * cfg_.top_k_experts * 4,
                                off_topk_weights_ +
                                    static_cast<std::size_t>(w0) * cfg_.top_k_experts * 4,
@@ -631,6 +638,12 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                         residual_adds(cmd2, true, false);
                     }
                     kernels_.commit_async(cmd2);
+                    try {
+                        batch.wait();
+                    } catch (...) {
+                        kernels_.wait_completed(cmd2);
+                        throw;
+                    }
                     kernels_.wait_completed(cmd2);
                 }
             }
@@ -678,7 +691,7 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                     }
                 }
                 build_slot_table(by_expert);
-                encode_moe(cmd1, 0, 1, n_cached_wave, off_wave_ids_, off_wave_weights_,
+                encode_moe(cmd1, lw, 0, 1, n_cached_wave, off_wave_ids_, off_wave_weights_,
                            off_moe_out_, 0);
             }
             kernels_.commit_async(cmd1);
@@ -697,10 +710,9 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                     ++next_ring_slot;
                 }
             }
-            auto batch = submit_expert_loads(l, items, 0);
             const std::uint64_t ev = shared_event_.next_value();
-            batch.wait();
-            shared_event_.signal(ev);
+            auto batch = submit_expert_loads(l, items, 0);
+            batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
 
             void* cmd2 = kernels_.new_command_buffer();
             shared_event_.encode_wait(cmd2, ev);
@@ -726,17 +738,24 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                         }
                     }
                     build_slot_table(by_expert);
-                    encode_moe(cmd2, 0, 1, n_miss_wave, off_wave_ids_, off_wave_weights_,
+                    encode_moe(cmd2, lw, 0, 1, n_miss_wave, off_wave_ids_, off_wave_weights_,
                                off_moe_out2_, 0);
                 }
                 residual_adds(cmd2, decode_wave_split, has_miss_wave);
             } else {
                 build_slot_table(by_expert);
-                encode_moe(cmd2, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_, off_topk_weights_,
+                encode_moe(cmd2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_, off_topk_weights_,
                            off_moe_out_, 0);
                 residual_adds(cmd2, true, false);
             }
             kernels_.commit_async(cmd2);
+            try {
+                batch.wait();
+            } catch (...) {
+                if (cmd1 != nullptr) kernels_.wait_completed(cmd1);
+                kernels_.wait_completed(cmd2);
+                throw;
+            }
             if (cmd1 != nullptr) {
                 kernels_.wait_completed(cmd1);
             }

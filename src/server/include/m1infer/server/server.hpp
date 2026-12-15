@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -40,9 +41,12 @@ private:
 };
 
 // Bounded prefix-affinity queue (ADR-0007): one active turn, up to
-// max_depth waiters. The next waiter prefers the longest common prefix
-// with the last completed prompt, bounded by max 2 consecutive skips per
-// waiter (starvation aging), FIFO tie-breaking.
+// max_depth waiters. The next waiter prefers the longest common *token*
+// prefix with the last completed prompt (finding #7: rendered-string LCP
+// is not the token boundary the Prefix Cache reuses), bounded by max 2
+// consecutive skips per waiter (starvation aging), FIFO tie-breaking.
+// Explicit fallback: when tokenization is unavailable (empty token vectors
+// for the last completed prompt or a candidate), selection is FIFO.
 class PrefixAffinityQueue {
 public:
     explicit PrefixAffinityQueue(std::uint32_t max_depth = kDefaultQueueMaxDepth);
@@ -52,27 +56,32 @@ public:
     };
     enum class WaitResult { Chosen, Aborted, Timeout };
 
-    // False when the queue is full or shut down.
-    bool try_enqueue(std::string prompt_key, Ticket& out);
+    // False when the queue is full or shut down. `prompt_tokens` are the
+    // candidate's token ids (engine tokenization of the rendered prompt);
+    // empty = tokenization unavailable -> FIFO fallback for this waiter.
+    bool try_enqueue(std::vector<std::int32_t> prompt_tokens, Ticket& out);
     WaitResult wait_turn(const Ticket& ticket,
                          const std::function<bool()>& should_abort = {});
     WaitResult wait_turn_for(const Ticket& ticket, std::chrono::milliseconds poll,
                              const std::function<bool()>& should_abort = {});
-    void finish(const Ticket& ticket, std::string completed_prompt);
+    void finish(const Ticket& ticket, std::vector<std::int32_t> completed_tokens);
     void shutdown();
 
     std::uint32_t depth() const; // waiting (not active)
     std::uint32_t active_count() const;
 
-    // Selection policy, exposed for tests: index into waiting_prompts.
-    static std::size_t select_next_index(const std::vector<std::string>& waiting_prompts,
-                                         const std::vector<std::uint32_t>& skips,
-                                         std::string_view last_completed);
+    // Selection policy, exposed for tests: index into waiting token lists.
+    // Token-level common prefix vs `last_completed_tokens`; FIFO when that
+    // list is empty (tokenization unavailable / nothing completed yet).
+    static std::size_t select_next_index(
+        const std::vector<std::vector<std::int32_t>>& waiting_tokens,
+        const std::vector<std::uint32_t>& skips,
+        std::span<const std::int32_t> last_completed_tokens);
 
 private:
     struct Waiter {
         std::uint64_t id = 0;
-        std::string prompt_key;
+        std::vector<std::int32_t> prompt_tokens;
         std::uint32_t skips = 0;
     };
     void pick_next_locked();
@@ -83,7 +92,7 @@ private:
     std::vector<Waiter> waiters_; // FIFO enqueue order
     std::optional<std::uint64_t> active_id_;
     std::optional<std::uint64_t> chosen_id_;
-    std::string last_completed_;
+    std::vector<std::int32_t> last_completed_tokens_;
     std::uint32_t max_depth_ = kDefaultQueueMaxDepth;
     std::uint64_t next_id_ = 1;
     bool shutting_down_ = false;

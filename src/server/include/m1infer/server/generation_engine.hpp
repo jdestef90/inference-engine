@@ -2,13 +2,16 @@
 
 #include <m1infer/server/model_registry.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace m1infer::server {
 
@@ -103,6 +106,11 @@ public:
     // Memory-pressure ladder step 3: prefill chunk step-down (2048->1024->512).
     virtual void set_prefill_chunk_tokens(std::uint32_t tokens);
     virtual std::uint32_t prefill_chunk_tokens() const;
+    // Tokenizes a rendered prompt for the prefix-affinity queue (token-level
+    // affinity, finding #7). Default {} = tokenization unavailable, in which
+    // case queue selection falls back explicitly to FIFO.
+    virtual std::vector<std::int32_t> tokenize_prompt(const ModelEntry& entry,
+                                                      std::string_view rendered_prompt);
 
 protected:
     std::function<bool(std::size_t)> expert_cache_trim_callback_;
@@ -137,6 +145,44 @@ inline std::uint32_t GenerationEngine::prefill_chunk_tokens() const {
     return 2048;
 }
 
+inline std::vector<std::int32_t> GenerationEngine::tokenize_prompt(const ModelEntry&,
+                                                                   std::string_view) {
+    return {};
+}
+
+// --- System/tools prefix boundary (finding #4) -----------------------------
+// The serve path renders the full chat template into one string; the
+// system+tools preamble is everything before the first user turn when a
+// system turn precedes it. Tokenizing that preamble separately can diverge
+// at the boundary token (BPE merge across the cut), so the usable boundary
+// is the common token prefix of the preamble tokenization and the full
+// prompt tokenization -- always a true token boundary of the full prompt.
+inline std::size_t system_tools_prefix_end(std::string_view rendered,
+                                           std::string_view system_marker,
+                                           std::string_view user_marker) {
+    const std::size_t sys = rendered.find(system_marker);
+    const std::size_t usr = rendered.find(user_marker);
+    if (sys == std::string_view::npos || usr == std::string_view::npos || usr <= sys) return 0;
+    return usr;
+}
+
+inline std::uint32_t common_token_prefix_len(std::span<const std::int32_t> a,
+                                             std::span<const std::int32_t> b) {
+    const std::size_t n = std::min(a.size(), b.size());
+    std::size_t i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return static_cast<std::uint32_t>(i);
+}
+
+inline std::uint32_t system_prefix_token_len(std::string_view rendered,
+                                             std::string_view system_marker,
+                                             std::string_view user_marker,
+                                             std::span<const std::int32_t> full_ids,
+                                             std::span<const std::int32_t> prefix_ids) {
+    if (system_tools_prefix_end(rendered, system_marker, user_marker) == 0) return 0;
+    return common_token_prefix_len(full_ids, prefix_ids);
+}
+
 struct RealEngineConfig {
     std::string shader_dir;
     bool no_shader_cache = false;
@@ -150,8 +196,7 @@ struct RealEngineConfig {
 
 // Real Metal engine dispatching on GGUF architecture: qwen35 and gemma4
 // RAM-Resident runners (throws std::runtime_error for unsupported
-// architectures such as qwen35moe) and on GGUF load failures. The
-// historical make_qwen35_engine name is retained for the CLI call site.
-std::unique_ptr<GenerationEngine> make_qwen35_engine(RealEngineConfig cfg);
+// architectures such as qwen35moe) and on GGUF load failures.
+std::unique_ptr<GenerationEngine> make_unified_engine(RealEngineConfig cfg);
 
 } // namespace m1infer::server

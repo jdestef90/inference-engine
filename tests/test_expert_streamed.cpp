@@ -5,6 +5,8 @@
 #include <m1infer/core/memory_ledger.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -12,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -212,6 +215,42 @@ TEST_SUITE("ExpertStreamer") {
         }
         CHECK(streamer.stats().jobs_completed == 8);
         CHECK(streamer.stats().bytes_completed == 8ULL * 64 * 1024);
+        std::filesystem::remove(path);
+    }
+
+    TEST_CASE("completion callback fires from workers without a CPU wait (shared-event seam)") {
+        // Finding #2: the MoE runners must encode the GPU wait on the shared
+        // event while I/O is still in flight and have the worker signal it on
+        // completion. That requires a completion callback: the CPU must not
+        // batch.wait() before encoding. The callback must fire on its own,
+        // exactly once, and a late-registered callback on an already-finished
+        // batch must fire immediately. wait() afterwards still surfaces.
+        const auto path = std::filesystem::temp_directory_path() / "m1infer_streamer_cb_test.bin";
+        {
+            std::ofstream out(path, std::ios::binary);
+            std::vector<std::uint8_t> data(64 * 1024, 0xAB);
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        }
+        ExpertStreamer streamer(path, 2);
+        std::vector<std::uint8_t> buf(64 * 1024, 0);
+        auto batch = streamer.submit({{0, buf.data(), buf.size()}});
+        std::atomic<int> fired{0};
+        batch.set_on_complete([&]() { fired.fetch_add(1); });
+        // No batch.wait() yet: the callback alone must observe completion.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (fired.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(fired.load() == 1);
+        batch.wait(); // proper sync point: still joins cleanly afterwards
+        CHECK(fired.load() == 1); // exactly once
+
+        auto done = streamer.submit({{0, buf.data(), buf.size()}});
+        done.wait();
+        std::atomic<int> late{0};
+        done.set_on_complete([&]() { late.fetch_add(1); });
+        CHECK(late.load() == 1); // already-finished batch fires immediately
         std::filesystem::remove(path);
     }
 

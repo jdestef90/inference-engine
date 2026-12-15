@@ -59,6 +59,13 @@ public:
         ensure_loaded(entry, on_keepalive);
     }
 
+    std::vector<std::int32_t> tokenize_prompt(const ModelEntry& entry,
+                                              std::string_view rendered_prompt) override {
+        ensure_metadata(entry);
+        if (!meta_tokenizer_) return {};
+        return meta_tokenizer_->encode(rendered_prompt, /*parse_special=*/true);
+    }
+
     std::uint64_t resident_model_bytes() const override { return ledger_.reserved_bytes(); }
 
     std::size_t shed_cold_prefix_state() override {
@@ -147,7 +154,22 @@ public:
 
         auto state = prefix_pool_->create_active_state(seq_cap);
         core::WarmPrefillOptions wopts;
+        // branch_id kept at 1: serve turns are serialized by the prefix queue
+        // and the coordinator turn mutex, so there is exactly one live branch
+        // per turn sequence; divergence is resolved by cache lookup within it.
         wopts.branch_id = 1;
+        // System-boundary checkpoint (finding #4): capture Prefix State at
+        // the end of the system+tools preamble (before the first user turn),
+        // tokenized from the rendered prompt and clamped to a true token
+        // boundary of the full prompt.
+        if (const std::size_t sys_end = system_tools_prefix_end(
+                rendered_prompt, "<|im_start|>system", "<|im_start|>user");
+            sys_end > 0) {
+            const auto prefix_ids = meta_tokenizer_->encode(
+                rendered_prompt.substr(0, sys_end), /*parse_special=*/true);
+            wopts.system_prefix_len = system_prefix_token_len(
+                rendered_prompt, "<|im_start|>system", "<|im_start|>user", ids, prefix_ids);
+        }
         wopts.should_abort = [&]() {
             if (callbacks.should_abort && callbacks.should_abort()) return true;
             if (callbacks.on_keepalive) callbacks.on_keepalive();
@@ -529,6 +551,21 @@ public:
         ensure_loaded(entry, on_keepalive, swap_ms);
     }
 
+    std::vector<std::int32_t> tokenize_prompt(const ModelEntry& entry,
+                                              std::string_view rendered_prompt) override {
+        ensure_metadata(entry);
+        if (!meta_tokenizer_) return {};
+        return meta_tokenizer_->encode(rendered_prompt, /*parse_special=*/true);
+    }
+
+    // Memory-pressure ladder step 1 (ADR-0006), mirroring Qwen35Engine.
+    std::size_t shed_cold_prefix_state() override {
+        if (!prefix_pool_) return 0;
+        const std::size_t flushed = prefix_pool_->flush_to_prefix_store();
+        prefix_pool_->cache().clear(); // cold Prefix State shed after flushing
+        return flushed;
+    }
+
     void set_prefill_chunk_tokens(std::uint32_t tokens) override {
         desired_chunk_tokens_ = tokens;
         if (runner_) runner_->prefill_runner().set_max_chunk_tokens(tokens);
@@ -600,7 +637,23 @@ public:
 
         auto state = prefix_pool_->create_active_state(seq_cap);
         core::WarmPrefillOptions wopts;
+        // branch_id kept at 1: serve turns are serialized by the prefix queue
+        // and the coordinator turn mutex, so there is exactly one live branch
+        // per turn sequence; divergence is resolved by cache lookup within it.
         wopts.branch_id = 1;
+        // System-boundary checkpoint (finding #4): capture Prefix State at
+        // the end of the system+tools preamble (before the first user turn),
+        // tokenized from the rendered prompt and clamped to a true token
+        // boundary of the full prompt.
+        if (const std::size_t sys_end = system_tools_prefix_end(
+                rendered_prompt, "<start_of_turn>system", "<start_of_turn>user");
+            sys_end > 0) {
+            const auto prefix_ids = meta_tokenizer_->encode(
+                rendered_prompt.substr(0, sys_end), /*parse_special=*/true);
+            wopts.system_prefix_len = system_prefix_token_len(
+                rendered_prompt, "<start_of_turn>system", "<start_of_turn>user", ids,
+                prefix_ids);
+        }
         wopts.should_abort = [&]() {
             if (callbacks.should_abort && callbacks.should_abort()) return true;
             if (callbacks.on_keepalive) callbacks.on_keepalive();
@@ -1005,6 +1058,10 @@ public:
     std::string chat_template(const ModelEntry& entry) override {
         return pick(entry)->chat_template(entry);
     }
+    std::vector<std::int32_t> tokenize_prompt(const ModelEntry& entry,
+                                              std::string_view rendered_prompt) override {
+        return pick(entry)->tokenize_prompt(entry, rendered_prompt);
+    }
     GenerationResult generate(const ModelEntry& entry, std::string_view rendered_prompt,
                               const ResolvedSampling& sampling, std::uint32_t max_tokens,
                               std::uint64_t seed, const GenerationCallbacks& callbacks) override {
@@ -1014,6 +1071,57 @@ public:
         if (gemma_ && gemma_->status().loaded) return gemma_->status();
         if (qwen_ && qwen_->status().loaded) return qwen_->status();
         return engine().status();
+    }
+    // Finding #1: --preload goes through load_model, so it must reach the
+    // picked per-architecture engine and really load weights; the inherited
+    // base-class no-op previously let the coordinator claim Loaded over
+    // empty pools. Cross-arch loads first release the other engine to keep
+    // the zero-overlap invariant (the coordinator unload protocol normally
+    // already did this via unload() below).
+    void load_model(const ModelEntry& entry, const std::function<void()>& on_keepalive) override {
+        GenerationEngine* picked = pick(entry);
+        if (picked == gemma_.get()) {
+            if (qwen_) qwen_->unload();
+        } else if (gemma_) {
+            gemma_->unload();
+        }
+        if (desired_chunk_tokens_ != 2048) picked->set_prefill_chunk_tokens(desired_chunk_tokens_);
+        picked->load_model(entry, on_keepalive);
+    }
+    std::uint64_t resident_model_bytes() const override {
+        std::uint64_t n = 0;
+        if (qwen_) n += qwen_->resident_model_bytes();
+        if (gemma_) n += gemma_->resident_model_bytes();
+        return n;
+    }
+    std::size_t shed_cold_prefix_state() override {
+        std::size_t n = 0;
+        if (qwen_) n += qwen_->shed_cold_prefix_state();
+        if (gemma_) n += gemma_->shed_cold_prefix_state();
+        return n;
+    }
+    bool trim_expert_cache(std::size_t bytes) override {
+        bool trimmed = false;
+        if (qwen_) trimmed = qwen_->trim_expert_cache(bytes) || trimmed;
+        if (gemma_) trimmed = gemma_->trim_expert_cache(bytes) || trimmed;
+        return trimmed;
+    }
+    void set_expert_cache_trim_callback(std::function<bool(std::size_t)> callback) override {
+        trim_callback_ = callback;
+        if (qwen_) qwen_->set_expert_cache_trim_callback(callback);
+        if (gemma_) gemma_->set_expert_cache_trim_callback(callback);
+    }
+    void set_prefill_chunk_tokens(std::uint32_t tokens) override {
+        desired_chunk_tokens_ = tokens;
+        if (qwen_) qwen_->set_prefill_chunk_tokens(tokens);
+        if (gemma_) gemma_->set_prefill_chunk_tokens(tokens);
+    }
+    std::uint32_t prefill_chunk_tokens() const override {
+        if (gemma_ && gemma_->status().loaded) return gemma_->prefill_chunk_tokens();
+        if (qwen_ && qwen_->status().loaded) return qwen_->prefill_chunk_tokens();
+        if (gemma_) return gemma_->prefill_chunk_tokens();
+        if (qwen_) return qwen_->prefill_chunk_tokens();
+        return desired_chunk_tokens_;
     }
     std::string architecture(const ModelEntry& entry) override {
         return pick(entry)->architecture(entry);
@@ -1049,12 +1157,24 @@ private:
         return arch;
     }
     GenerationEngine& engine() const {
-        if (!qwen_) qwen_ = std::make_unique<Qwen35Engine>(cfg_);
+        if (!qwen_) {
+            qwen_ = std::make_unique<Qwen35Engine>(cfg_);
+            if (trim_callback_) qwen_->set_expert_cache_trim_callback(trim_callback_);
+            if (desired_chunk_tokens_ != 2048) {
+                qwen_->set_prefill_chunk_tokens(desired_chunk_tokens_);
+            }
+        }
         return *qwen_;
     }
     GenerationEngine* pick(const ModelEntry& entry) {
         if (peek_architecture(entry) == "gemma4") {
-            if (!gemma_) gemma_ = std::make_unique<Gemma4Engine>(cfg_);
+            if (!gemma_) {
+                gemma_ = std::make_unique<Gemma4Engine>(cfg_);
+                if (trim_callback_) gemma_->set_expert_cache_trim_callback(trim_callback_);
+                if (desired_chunk_tokens_ != 2048) {
+                    gemma_->set_prefill_chunk_tokens(desired_chunk_tokens_);
+                }
+            }
             return gemma_.get();
         }
         return &engine();
@@ -1065,11 +1185,13 @@ private:
     mutable std::unique_ptr<GenerationEngine> gemma_;
     mutable std::mutex arch_mutex_;
     mutable std::map<std::string, std::string> arch_cache_;
+    std::uint32_t desired_chunk_tokens_ = 2048;
+    std::function<bool(std::size_t)> trim_callback_;
 };
 
 } // namespace
 
-std::unique_ptr<GenerationEngine> make_qwen35_engine(RealEngineConfig cfg) {
+std::unique_ptr<GenerationEngine> make_unified_engine(RealEngineConfig cfg) {
     return std::make_unique<UnifiedEngine>(std::move(cfg));
 }
 

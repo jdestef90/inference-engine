@@ -16,6 +16,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <thread>
 #include <unistd.h>
 #include <sys/socket.h>
@@ -371,17 +372,92 @@ TEST_CASE("error envelope: context_length_exceeded carries token fields") {
     CHECK(j.find(R"("max_context_tokens":128)") != std::string::npos);
 }
 
-TEST_CASE("prefix-affinity queue: longest prefix wins, starvation aging bounds skips") {
+
+// Word->id tokenization for queue tests: equal words share ids, distinct
+// words differ, mirroring the engine tokenize_prompt seam.
+std::vector<std::int32_t> tok_ids(std::string_view text) {
+    static std::unordered_map<std::string, std::int32_t> ids;
+    static std::int32_t next_id = 1;
+    std::vector<std::int32_t> out;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\n' || text[i] == '\t')) ++i;
+        const std::size_t begin = i;
+        while (i < text.size() && text[i] != ' ' && text[i] != '\n' && text[i] != '\t') ++i;
+        if (begin < i) {
+            const std::string word(text.substr(begin, i - begin));
+            auto [it, inserted] = ids.try_emplace(word, next_id);
+            if (inserted) ++next_id;
+            out.push_back(it->second);
+        }
+    }
+    return out;
+}
+
+TEST_CASE("prefix-affinity queue: longest token prefix wins, starvation aging bounds skips") {
     using Queue = PrefixAffinityQueue;
     // Waiting: [other, matches-last-long] ; last completed prefers index 1.
-    CHECK(Queue::select_next_index({"unrelated prompt", "shared prefix REST"},
-                                   {0, 0}, "shared prefix BASE") == 1);
+    CHECK(Queue::select_next_index({tok_ids("unrelated prompt"), tok_ids("shared prefix REST")},
+                                   {0, 0}, tok_ids("shared prefix BASE")) == 1);
     // A waiter skipped twice wins next even against a better prefix match.
-    CHECK(Queue::select_next_index({"shared prefix NEW", "old waiter"},
-                                   {0, 2}, "shared prefix BASE") == 1);
+    CHECK(Queue::select_next_index({tok_ids("shared prefix NEW"), tok_ids("old waiter")},
+                                   {0, 2}, tok_ids("shared prefix BASE")) == 1);
     // FIFO tie-break.
-    CHECK(Queue::select_next_index({"aaa", "aab"}, {0, 0}, "zzz") == 0);
-    CHECK(Queue::select_next_index({"only"}, {0}, "") == 0);
+    CHECK(Queue::select_next_index({tok_ids("aaa"), tok_ids("aab")}, {0, 0}, tok_ids("zzz")) == 0);
+    CHECK(Queue::select_next_index({tok_ids("only")}, {0}, {}) == 0);
+}
+
+TEST_CASE("prefix-affinity queue: token-level LCP, not rendered-string LCP (finding #7)") {
+    using Queue = PrefixAffinityQueue;
+    // String LCP would pick index 0 ("sharedpre..." shares a long char run
+    // inside its first token-ish word), but token LCP is 1 vs 2: index 1
+    // extends the last completed token sequence further.
+    const auto last = tok_ids("alpha beta gamma");
+    const std::vector<std::vector<std::int32_t>> waiting = {
+        tok_ids("alphaX"),               // 0 shared tokens (word differs)
+        tok_ids("alpha beta delta"),     // 2 shared tokens
+    };
+    CHECK(Queue::select_next_index(waiting, {0, 0}, last) == 1);
+}
+
+TEST_CASE("prefix-affinity queue: empty tokenization falls back explicitly to FIFO") {
+    using Queue = PrefixAffinityQueue;
+    // No last-completed tokens (tokenizer unavailable): FIFO, index 0 --
+    // even though a string match would have picked index 1.
+    CHECK(Queue::select_next_index({tok_ids("unrelated"), tok_ids("aa bb cc")}, {0, 0}, {}) == 0);
+    // Candidates with empty tokens score 0 and lose to a real token match.
+    CHECK(Queue::select_next_index({{}, tok_ids("aa bb")}, {0, 0}, tok_ids("aa bb cc")) == 1);
+    // End-to-end queue fallback: enqueue without tokens -> FIFO order.
+    Queue q;
+    Queue::Ticket a, x, y;
+    REQUIRE(q.try_enqueue({}, a));
+    REQUIRE(q.wait_turn(a) == Queue::WaitResult::Chosen);
+    REQUIRE(q.try_enqueue({}, x));
+    REQUIRE(q.try_enqueue({}, y));
+    q.finish(a, {});
+    CHECK(q.wait_turn_for(y, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
+    CHECK(q.wait_turn_for(x, std::chrono::milliseconds(100)) == Queue::WaitResult::Chosen);
+    q.finish(x, {});
+    CHECK(q.wait_turn(y) == Queue::WaitResult::Chosen);
+    q.finish(y, {});
+}
+
+TEST_CASE("system-prefix boundary: tokenized system+tools prefix clamped to full-prompt tokens") {
+    const std::string rendered =
+        "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n";
+    const std::vector<std::int32_t> full = {1, 2, 3, 4, 5, 6};
+    // Prefix tokenization agrees on the first 4 tokens then diverges at the
+    // boundary merge: usable checkpoint length is the common prefix (4).
+    const std::vector<std::int32_t> prefix = {1, 2, 3, 4, 99};
+    CHECK(system_prefix_token_len(rendered, "<|im_start|>system", "<|im_start|>user", full,
+                                  prefix) == 4);
+    // No system turn -> no boundary.
+    CHECK(system_prefix_token_len("<|im_start|>user\nHi", "<|im_start|>system",
+                                  "<|im_start|>user", full, prefix) == 0);
+    // System after user (out of order) -> no boundary.
+    CHECK(system_prefix_token_len("<|im_start|>user\nHi<|im_start|>system\nlate",
+                                  "<|im_start|>system", "<|im_start|>user", full, prefix) == 0);
+    CHECK(common_token_prefix_len(full, prefix) == 4);
 }
 
 TEST_CASE("prefix-affinity queue: resident-tip extension jumps queue, starvation bound forces oldest waiter") {
@@ -392,30 +468,30 @@ TEST_CASE("prefix-affinity queue: resident-tip extension jumps queue, starvation
     };
     Queue q;
     Queue::Ticket a, u, e1, e2, e3;
-    REQUIRE(q.try_enqueue("base prompt", a));
+    REQUIRE(q.try_enqueue(tok_ids("base prompt"), a));
     claim(q, a);
     // Unrelated waiter queues first, then a resident-tip extension.
-    REQUIRE(q.try_enqueue("unrelated", u));
-    REQUIRE(q.try_enqueue("base prompt ext1", e1));
-    q.finish(a, "base prompt");
+    REQUIRE(q.try_enqueue(tok_ids("unrelated"), u));
+    REQUIRE(q.try_enqueue(tok_ids("base prompt ext1"), e1));
+    q.finish(a, tok_ids("base prompt"));
     // Extension runs ahead of the unrelated waiter (skip #1 for u).
     CHECK(q.wait_turn_for(u, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
     claim(q, e1);
-    REQUIRE(q.try_enqueue("base prompt ext2", e2));
-    REQUIRE(q.try_enqueue("base prompt ext3", e3));
-    q.finish(e1, "base prompt ext1");
+    REQUIRE(q.try_enqueue(tok_ids("base prompt ext2"), e2));
+    REQUIRE(q.try_enqueue(tok_ids("base prompt ext3"), e3));
+    q.finish(e1, tok_ids("base prompt ext1"));
     // Extension again wins over u (skip #2 for u); e2/e3 tie -> FIFO e2.
     CHECK(q.wait_turn_for(u, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
     CHECK(q.wait_turn_for(e3, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
     claim(q, e2);
     // u has now been skipped twice: starvation aging forces it next even
     // though e3 extends the resident tip better.
-    q.finish(e2, "base prompt ext2");
+    q.finish(e2, tok_ids("base prompt ext2"));
     CHECK(q.wait_turn_for(e3, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
     claim(q, u);
-    q.finish(u, "unrelated");
+    q.finish(u, tok_ids("unrelated"));
     claim(q, e3);
-    q.finish(e3, "base prompt ext3");
+    q.finish(e3, tok_ids("base prompt ext3"));
     CHECK(q.depth() == 0);
     CHECK(q.active_count() == 0);
 }
@@ -424,28 +500,28 @@ TEST_CASE("prefix-affinity queue: FIFO tie-break and default depth 8 with 503-st
     using Queue = PrefixAffinityQueue;
     Queue q; // default max depth 8
     Queue::Ticket a, x, y;
-    REQUIRE(q.try_enqueue("first", a));
+    REQUIRE(q.try_enqueue(tok_ids("first"), a));
     REQUIRE(q.wait_turn(a) == Queue::WaitResult::Chosen);
-    REQUIRE(q.try_enqueue("aaa", x));
-    REQUIRE(q.try_enqueue("aab", y));
-    q.finish(a, "zzz"); // neither extends "zzz": FIFO decides
+    REQUIRE(q.try_enqueue(tok_ids("aaa"), x));
+    REQUIRE(q.try_enqueue(tok_ids("aab"), y));
+    q.finish(a, tok_ids("zzz")); // neither extends "zzz": FIFO decides
     CHECK(q.wait_turn_for(y, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
     CHECK(q.wait_turn_for(x, std::chrono::milliseconds(100)) == Queue::WaitResult::Chosen);
-    q.finish(x, "aaa");
+    q.finish(x, tok_ids("aaa"));
     CHECK(q.wait_turn(y) == Queue::WaitResult::Chosen);
-    q.finish(y, "aab");
+    q.finish(y, tok_ids("aab"));
 
     Queue full;
     Queue::Ticket head;
-    REQUIRE(full.try_enqueue("head", head));
+    REQUIRE(full.try_enqueue(tok_ids("head"), head));
     REQUIRE(full.wait_turn(head) == Queue::WaitResult::Chosen);
     for (int i = 0; i < 8; ++i) {
         Queue::Ticket t;
-        REQUIRE(full.try_enqueue("waiter " + std::to_string(i), t));
+        REQUIRE(full.try_enqueue(tok_ids("waiter " + std::to_string(i)), t));
     }
     CHECK(full.depth() == 8);
     Queue::Ticket ninth;
-    CHECK_FALSE(full.try_enqueue("one too many", ninth)); // caller returns 503 + Retry-After
+    CHECK_FALSE(full.try_enqueue(tok_ids("one too many"), ninth)); // caller returns 503 + Retry-After
     CHECK(full.depth() == 8);
 }
 
@@ -453,27 +529,27 @@ TEST_CASE("prefix-affinity queue: disconnected waiter is dropped instantly, even
     using Queue = PrefixAffinityQueue;
     Queue q;
     Queue::Ticket a, d, n;
-    REQUIRE(q.try_enqueue("base prompt", a));
+    REQUIRE(q.try_enqueue(tok_ids("base prompt"), a));
     REQUIRE(q.wait_turn(a) == Queue::WaitResult::Chosen);
-    REQUIRE(q.try_enqueue("base prompt ext", d)); // would be chosen next
-    REQUIRE(q.try_enqueue("unrelated", n));
-    q.finish(a, "base prompt"); // d is now the chosen ticket
+    REQUIRE(q.try_enqueue(tok_ids("base prompt ext"), d)); // would be chosen next
+    REQUIRE(q.try_enqueue(tok_ids("unrelated"), n));
+    q.finish(a, tok_ids("base prompt")); // d is now the chosen ticket
     // Disconnect is reported before d ever claims its turn: it must be
     // dropped (not activated) and the next waiter promoted instead.
     CHECK(q.wait_turn_for(d, std::chrono::milliseconds(10), [] { return true; }) ==
           Queue::WaitResult::Aborted);
     CHECK(q.depth() == 1);
     CHECK(q.wait_turn(n) == Queue::WaitResult::Chosen);
-    q.finish(n, "unrelated");
+    q.finish(n, tok_ids("unrelated"));
     CHECK(q.depth() == 0);
 }
 
 TEST_CASE("prefix-affinity queue: wait_turn_for returns Timeout while another turn is active") {
     PrefixAffinityQueue queue;
     PrefixAffinityQueue::Ticket active, waiter;
-    REQUIRE(queue.try_enqueue("active prompt", active));
+    REQUIRE(queue.try_enqueue(tok_ids("active prompt"), active));
     REQUIRE(queue.wait_turn(active) == PrefixAffinityQueue::WaitResult::Chosen);
-    REQUIRE(queue.try_enqueue("waiting prompt", waiter));
+    REQUIRE(queue.try_enqueue(tok_ids("waiting prompt"), waiter));
 
     // A bounded wait on a non-chosen ticket must time out (streaming handler
     // relies on Timeout to emit SSE keep-alives while queued), not block
@@ -496,9 +572,9 @@ TEST_CASE("prefix-affinity queue: wait_turn_for returns Timeout while another tu
     CHECK(returned_promptly);
     if (returned_promptly) {
         CHECK(result.load() == static_cast<int>(PrefixAffinityQueue::WaitResult::Timeout));
-        queue.finish(active, "active prompt");
+        queue.finish(active, tok_ids("active prompt"));
         CHECK(queue.wait_turn(waiter) == PrefixAffinityQueue::WaitResult::Chosen);
-        queue.finish(waiter, "waiting prompt");
+        queue.finish(waiter, tok_ids("waiting prompt"));
     }
 }
 
@@ -544,6 +620,20 @@ public:
     std::string loaded_id_str;
     std::string loaded_path_str;
 
+    std::vector<std::int32_t> tokenize_prompt(const ModelEntry&, std::string_view text) override {
+        std::vector<std::int32_t> out;
+        std::size_t i = 0;
+        while (i < text.size()) {
+            while (i < text.size() && (text[i] == ' ' || text[i] == '\n' || text[i] == '\t' || text[i] == '\r')) ++i;
+            const std::size_t begin = i;
+            while (i < text.size() && text[i] != ' ' && text[i] != '\n' && text[i] != '\t' && text[i] != '\r') ++i;
+            if (begin < i) {
+                const auto h = std::hash<std::string>{}(std::string(text.substr(begin, i - begin)));
+                out.push_back(static_cast<std::int32_t>(h & 0x7fffffffu) + 1);
+            }
+        }
+        return out;
+    }
     std::uint32_t max_context_tokens(const ModelEntry&) override { return context_tokens; }
     std::uint32_t prompt_token_count(const ModelEntry&, std::string_view text) override {
         std::uint32_t words = 0;

@@ -91,6 +91,57 @@ TEST_SUITE("SharedEventSync") {
     }
 }
 
+TEST_SUITE("SharedEventSyncOrdering") {
+    // Finding #2 regression shape: the MoE runners encode [waitForEvent:]
+    // and commit while expert-streaming I/O is still in flight; the worker
+    // signals the event only when its preads land. Under the old inverted
+    // ordering (CPU batch.wait() -> signal -> encode_wait) the GPU sat idle
+    // for the whole I/O. Here the wait must already be encoded+committed
+    // before the simulated I/O completes: the command buffer must stay
+    // incomplete (and the output untouched) until the delayed signal.
+    TEST_CASE("GPU wait is encoded while I/O is in flight, then released by the signal") {
+        MetalDevice probe;
+        Env env;
+        SharedEventSync sync(probe.handle());
+        const std::uint64_t value = sync.next_value();
+
+        constexpr std::uint32_t kCount = 64;
+        ZeroCopyBuffer a_buf(kCount * 2), b_buf(kCount * 2), out_buf(kCount * 2);
+        auto* a = static_cast<std::uint16_t*>(a_buf.contents());
+        auto* b = static_cast<std::uint16_t*>(b_buf.contents());
+        auto* out = static_cast<std::uint16_t*>(out_buf.contents());
+        for (std::uint32_t i = 0; i < kCount; ++i) {
+            a[i] = f32_to_f16(1.5f);
+            b[i] = f32_to_f16(2.0f);
+            out[i] = f32_to_f16(-99.0f);
+        }
+
+        // Simulated streamer worker: "I/O" takes 150 ms, then signals -- the
+        // same completion side the ExpertStreamer callback now runs on.
+        std::thread io_worker([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            a[0] = f32_to_f16(10.0f); // data lands with the signal
+            sync.signal(value);
+        });
+
+        void* cmd = env.dense.new_command_buffer();
+        sync.encode_wait(cmd, value); // encoded while I/O is in flight
+        env.dense.encode_residual_add(cmd, a_buf.native_buffer(), 0, b_buf.native_buffer(), 0,
+                                      out_buf.native_buffer(), 0, kCount, 1.0f, true);
+        env.dense.commit_async(cmd);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        id<MTLCommandBuffer> mtl_cmd = (__bridge id<MTLCommandBuffer>)cmd;
+        CHECK(mtl_cmd.status != MTLCommandBufferStatusCompleted);
+        CHECK(f16_to_f32(out[0]) == doctest::Approx(-99.0));
+
+        env.dense.wait_completed(cmd);
+        io_worker.join();
+        CHECK(f16_to_f32(out[0]) == doctest::Approx(12.0).epsilon(1e-3)); // 10 + 2: ran after landing
+        CHECK(f16_to_f32(out[1]) == doctest::Approx(3.5).epsilon(1e-3));
+    }
+}
+
 TEST_SUITE("RowSigmoidScale") {
     TEST_CASE("per-row sigmoid scales rows independently") {
         MetalDevice probe;

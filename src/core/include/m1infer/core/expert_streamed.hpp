@@ -216,13 +216,22 @@ public:
         std::condition_variable cv;
         std::uint64_t remaining = 0;
         bool finished = false;
+        bool complete_notified = false;
         std::exception_ptr error;
+        std::function<void()> on_complete;
     };
 
     class Batch {
     public:
         Batch() = default;
         explicit Batch(std::shared_ptr<BatchState> state) : state_(std::move(state)) {}
+        // Registers a callback invoked exactly once by the worker that
+        // finishes the last job (or immediately, on the calling thread, when
+        // the batch already finished). This is the shared-event seam: GPU
+        // waits are encoded while I/O is in flight and signalled from here,
+        // so the CPU never has to batch.wait() before encoding. wait()
+        // remains the proper CPU sync point and still surfaces I/O errors.
+        void set_on_complete(std::function<void()> callback);
         void wait();
         bool valid() const { return state_ != nullptr; }
 
