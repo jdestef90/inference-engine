@@ -944,6 +944,7 @@ TEST_SUITE("DenseKernels") {
             {1, 17, 256},
             {19, 65, 512},
             {64, 128, 512},
+            {67, 131, 512},
         };
         for (QuantType qt : qtypes) {
             INFO("GEMM QuantType=" << static_cast<int>(qt));
@@ -986,6 +987,60 @@ TEST_SUITE("DenseKernels") {
                     CHECK(std::abs(got - c_ref[i]) <= tol);
                 }
             }
+        }
+    }
+
+    TEST_CASE("GEMM prefill throughput microbenchmark across quantized formats") {
+        TestEnv env;
+        const std::uint32_t M = 256;
+        const std::uint32_t N = 4096;
+        const std::uint32_t K = 4096;
+        const int iters = 5;
+
+        const QuantType qtypes[] = {
+            QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::Q8_0,
+            QuantType::IQ4_XS, QuantType::IQ4_NL, QuantType::IQ3_S
+        };
+
+        ZeroCopyBuffer a_buf(static_cast<std::size_t>(M) * K * sizeof(std::uint16_t));
+        ZeroCopyBuffer c_buf(static_cast<std::size_t>(M) * N * sizeof(std::uint16_t));
+        std::memset(a_buf.contents(), 0, a_buf.size());
+        std::memset(c_buf.contents(), 0, c_buf.size());
+
+        for (QuantType qt : qtypes) {
+            const auto qdata = make_random_quant(qt, N, K, 7000 + static_cast<int>(qt));
+            ZeroCopyBuffer w_buf(qdata.bytes.size());
+            std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+
+            // Warmup
+            {
+                void* cmd = env.kernels.new_command_buffer();
+                env.kernels.encode_gemm(cmd, qt, w_buf.native_buffer(), 0,
+                                        a_buf.native_buffer(), 0,
+                                        c_buf.native_buffer(), 0,
+                                        M, N, K, true, true);
+                env.kernels.commit_and_wait(cmd);
+            }
+
+            const auto t0 = std::chrono::steady_clock::now();
+            void* cmd = env.kernels.new_command_buffer();
+            for (int it = 0; it < iters; ++it) {
+                env.kernels.encode_gemm(cmd, qt, w_buf.native_buffer(), 0,
+                                        a_buf.native_buffer(), 0,
+                                        c_buf.native_buffer(), 0,
+                                        M, N, K, true, true);
+            }
+            env.kernels.commit_and_wait(cmd);
+            const auto t1 = std::chrono::steady_clock::now();
+
+            const double sec = std::chrono::duration<double>(t1 - t0).count();
+            const double ms = (sec / iters) * 1e3;
+            const double flops = 2.0 * static_cast<double>(M) * N * K * iters;
+            const double tflops = (flops / sec) / 1e12;
+            std::cout << "[GEMM TFLOPS] type=" << static_cast<int>(qt)
+                      << " (" << M << "x" << N << "x" << K << ") -> "
+                      << ms << " ms (" << tflops << " TFLOPS)\n";
+            CHECK(tflops > 0.0);
         }
     }
 
