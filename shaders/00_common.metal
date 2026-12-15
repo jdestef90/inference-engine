@@ -163,6 +163,12 @@ struct ElementwiseParams {
     uint flags; // bit 0: io_is_f16
 };
 
+struct RowScaleParams {
+    uint count;
+    uint dim;
+    uint flags; // bit 0: io_is_f16
+};
+
 struct EmbedParams {
     uint n_tokens;
     uint n_embd;

@@ -2,6 +2,7 @@
 
 #include <m1infer/server/model_registry.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -53,6 +54,7 @@ struct EngineStatus {
     std::uint64_t prefix_store_bytes = 0;
     std::uint32_t prefix_store_segments = 0;
     std::uint64_t prefix_store_sync_flushes = 0;
+    std::uint32_t prefill_chunk_tokens = 2048;
 };
 
 // Generation seam between the HTTP layer and a concrete model runner.
@@ -82,7 +84,58 @@ public:
     // Flushes eligible >=512-token Prefix State; returns segments flushed.
     virtual std::size_t flush_prefix_state_on_shutdown() = 0;
     virtual void unload() = 0;
+
+    // Loads `entry`'s weights/pools (no-op when already resident). Invoked by
+    // the Model Coordinator inside the zero-overlap swap protocol, after the
+    // outgoing model was flushed, released, and verified at 0 resident bytes.
+    virtual void load_model(const ModelEntry& entry,
+                            const std::function<void()>& on_keepalive);
+    // Resident model bytes per the Memory Ledger (0 when unloaded).
+    virtual std::uint64_t resident_model_bytes() const;
+    // Memory-pressure ladder step 1: flush then shed cold in-RAM Prefix State.
+    // Returns segments shed/flushed.
+    virtual std::size_t shed_cold_prefix_state();
+    // Memory-pressure ladder step 2: trim the Expert Cache by up to `bytes`.
+    // Forwards to the pluggable callback when one is registered; dense
+    // RAM-Resident engines have no expert cache and return false.
+    virtual bool trim_expert_cache(std::size_t bytes);
+    virtual void set_expert_cache_trim_callback(std::function<bool(std::size_t)> callback);
+    // Memory-pressure ladder step 3: prefill chunk step-down (2048->1024->512).
+    virtual void set_prefill_chunk_tokens(std::uint32_t tokens);
+    virtual std::uint32_t prefill_chunk_tokens() const;
+
+protected:
+    std::function<bool(std::size_t)> expert_cache_trim_callback_;
 };
+
+inline void GenerationEngine::load_model(const ModelEntry&,
+                                         const std::function<void()>& on_keepalive) {
+    if (on_keepalive) on_keepalive();
+}
+
+inline std::uint64_t GenerationEngine::resident_model_bytes() const {
+    const EngineStatus st = status();
+    return st.loaded ? st.ledger_reserved_bytes : 0;
+}
+
+inline std::size_t GenerationEngine::shed_cold_prefix_state() {
+    return 0;
+}
+
+inline bool GenerationEngine::trim_expert_cache(std::size_t bytes) {
+    return expert_cache_trim_callback_ ? expert_cache_trim_callback_(bytes) : false;
+}
+
+inline void GenerationEngine::set_expert_cache_trim_callback(
+    std::function<bool(std::size_t)> callback) {
+    expert_cache_trim_callback_ = std::move(callback);
+}
+
+inline void GenerationEngine::set_prefill_chunk_tokens(std::uint32_t) {}
+
+inline std::uint32_t GenerationEngine::prefill_chunk_tokens() const {
+    return 2048;
+}
 
 struct RealEngineConfig {
     std::string shader_dir;

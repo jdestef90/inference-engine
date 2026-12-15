@@ -10,6 +10,8 @@ target_sources(m1infer_server
     chat_template.cpp
     stream_parser.cpp
     model_registry.cpp
+    model_coordinator.cpp
+    memory_pressure.mm
     real_engine.cpp)
 
 target_include_directories(m1infer_server

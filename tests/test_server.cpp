@@ -14,10 +14,14 @@
 #include <csignal>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 
 namespace {
 
@@ -380,6 +384,124 @@ TEST_CASE("prefix-affinity queue: longest prefix wins, starvation aging bounds s
     CHECK(Queue::select_next_index({"only"}, {0}, "") == 0);
 }
 
+TEST_CASE("prefix-affinity queue: resident-tip extension jumps queue, starvation bound forces oldest waiter") {
+    using Queue = PrefixAffinityQueue;
+    auto claim = [&](Queue& q, const Queue::Ticket& t) {
+        // The ticket must already be chosen; a bounded wait claims it.
+        CHECK(q.wait_turn_for(t, std::chrono::milliseconds(100)) == Queue::WaitResult::Chosen);
+    };
+    Queue q;
+    Queue::Ticket a, u, e1, e2, e3;
+    REQUIRE(q.try_enqueue("base prompt", a));
+    claim(q, a);
+    // Unrelated waiter queues first, then a resident-tip extension.
+    REQUIRE(q.try_enqueue("unrelated", u));
+    REQUIRE(q.try_enqueue("base prompt ext1", e1));
+    q.finish(a, "base prompt");
+    // Extension runs ahead of the unrelated waiter (skip #1 for u).
+    CHECK(q.wait_turn_for(u, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
+    claim(q, e1);
+    REQUIRE(q.try_enqueue("base prompt ext2", e2));
+    REQUIRE(q.try_enqueue("base prompt ext3", e3));
+    q.finish(e1, "base prompt ext1");
+    // Extension again wins over u (skip #2 for u); e2/e3 tie -> FIFO e2.
+    CHECK(q.wait_turn_for(u, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
+    CHECK(q.wait_turn_for(e3, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
+    claim(q, e2);
+    // u has now been skipped twice: starvation aging forces it next even
+    // though e3 extends the resident tip better.
+    q.finish(e2, "base prompt ext2");
+    CHECK(q.wait_turn_for(e3, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
+    claim(q, u);
+    q.finish(u, "unrelated");
+    claim(q, e3);
+    q.finish(e3, "base prompt ext3");
+    CHECK(q.depth() == 0);
+    CHECK(q.active_count() == 0);
+}
+
+TEST_CASE("prefix-affinity queue: FIFO tie-break and default depth 8 with 503-style rejection") {
+    using Queue = PrefixAffinityQueue;
+    Queue q; // default max depth 8
+    Queue::Ticket a, x, y;
+    REQUIRE(q.try_enqueue("first", a));
+    REQUIRE(q.wait_turn(a) == Queue::WaitResult::Chosen);
+    REQUIRE(q.try_enqueue("aaa", x));
+    REQUIRE(q.try_enqueue("aab", y));
+    q.finish(a, "zzz"); // neither extends "zzz": FIFO decides
+    CHECK(q.wait_turn_for(y, std::chrono::milliseconds(10)) == Queue::WaitResult::Timeout);
+    CHECK(q.wait_turn_for(x, std::chrono::milliseconds(100)) == Queue::WaitResult::Chosen);
+    q.finish(x, "aaa");
+    CHECK(q.wait_turn(y) == Queue::WaitResult::Chosen);
+    q.finish(y, "aab");
+
+    Queue full;
+    Queue::Ticket head;
+    REQUIRE(full.try_enqueue("head", head));
+    REQUIRE(full.wait_turn(head) == Queue::WaitResult::Chosen);
+    for (int i = 0; i < 8; ++i) {
+        Queue::Ticket t;
+        REQUIRE(full.try_enqueue("waiter " + std::to_string(i), t));
+    }
+    CHECK(full.depth() == 8);
+    Queue::Ticket ninth;
+    CHECK_FALSE(full.try_enqueue("one too many", ninth)); // caller returns 503 + Retry-After
+    CHECK(full.depth() == 8);
+}
+
+TEST_CASE("prefix-affinity queue: disconnected waiter is dropped instantly, even when chosen") {
+    using Queue = PrefixAffinityQueue;
+    Queue q;
+    Queue::Ticket a, d, n;
+    REQUIRE(q.try_enqueue("base prompt", a));
+    REQUIRE(q.wait_turn(a) == Queue::WaitResult::Chosen);
+    REQUIRE(q.try_enqueue("base prompt ext", d)); // would be chosen next
+    REQUIRE(q.try_enqueue("unrelated", n));
+    q.finish(a, "base prompt"); // d is now the chosen ticket
+    // Disconnect is reported before d ever claims its turn: it must be
+    // dropped (not activated) and the next waiter promoted instead.
+    CHECK(q.wait_turn_for(d, std::chrono::milliseconds(10), [] { return true; }) ==
+          Queue::WaitResult::Aborted);
+    CHECK(q.depth() == 1);
+    CHECK(q.wait_turn(n) == Queue::WaitResult::Chosen);
+    q.finish(n, "unrelated");
+    CHECK(q.depth() == 0);
+}
+
+TEST_CASE("prefix-affinity queue: wait_turn_for returns Timeout while another turn is active") {
+    PrefixAffinityQueue queue;
+    PrefixAffinityQueue::Ticket active, waiter;
+    REQUIRE(queue.try_enqueue("active prompt", active));
+    REQUIRE(queue.wait_turn(active) == PrefixAffinityQueue::WaitResult::Chosen);
+    REQUIRE(queue.try_enqueue("waiting prompt", waiter));
+
+    // A bounded wait on a non-chosen ticket must time out (streaming handler
+    // relies on Timeout to emit SSE keep-alives while queued), not block
+    // until chosen. Run on a thread so a regression cannot hang the suite:
+    // force-release it via the abort probe if it does not return in time.
+    std::atomic<bool> abort_now{false};
+    std::atomic<int> result{-1};
+    std::thread t([&] {
+        auto r = queue.wait_turn_for(waiter, std::chrono::milliseconds(20),
+                                     [&] { return abort_now.load(); });
+        result.store(static_cast<int>(r));
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (result.load() < 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const bool returned_promptly = result.load() >= 0;
+    if (!returned_promptly) abort_now.store(true);
+    t.join();
+    CHECK(returned_promptly);
+    if (returned_promptly) {
+        CHECK(result.load() == static_cast<int>(PrefixAffinityQueue::WaitResult::Timeout));
+        queue.finish(active, "active prompt");
+        CHECK(queue.wait_turn(waiter) == PrefixAffinityQueue::WaitResult::Chosen);
+        queue.finish(waiter, "waiting prompt");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HTTP integration tests with a fake generation engine
 // ---------------------------------------------------------------------------
@@ -392,10 +514,35 @@ public:
     bool block_generate = false;
     std::atomic<bool> entered{false};
     std::atomic<bool> release{false};
+    std::atomic<int> token_delay_ms{0};
+    std::atomic<int> aborted_count{0};
+    std::mutex seen_mutex;
+    std::vector<std::string> seen_prompts;
+    std::vector<std::string> prompts_seen() {
+        std::lock_guard<std::mutex> lock(seen_mutex);
+        return seen_prompts;
+    }
+    std::size_t count_seen(std::string_view needle) {
+        std::size_t n = 0;
+        for (const auto& p : prompts_seen()) {
+            if (p.find(needle) != std::string::npos) ++n;
+        }
+        return n;
+    }
     std::atomic<int> flush_calls{0};
     std::atomic<long> last_flush_result{-1};
     std::uint32_t last_prompt_tokens = 0;
-    bool loaded_flag = true;
+    bool loaded_flag = false; // boots unloaded unless preloaded / first turn loads
+    std::atomic<int> load_calls{0};
+    std::atomic<int> unload_calls{0};
+    std::atomic<int> load_delay_ms{0};
+    std::atomic<int> shed_calls{0};
+    std::mutex chunk_mutex;
+    std::vector<std::size_t> trim_steps;
+    std::vector<std::uint32_t> chunk_values;
+    std::uint32_t chunk_tokens = 2048;
+    std::string loaded_id_str;
+    std::string loaded_path_str;
 
     std::uint32_t max_context_tokens(const ModelEntry&) override { return context_tokens; }
     std::uint32_t prompt_token_count(const ModelEntry&, std::string_view text) override {
@@ -415,14 +562,58 @@ public:
         return "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
                "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
     }
-    GenerationResult generate(const ModelEntry&, std::string_view prompt,
+    void load_model(const ModelEntry& entry, const std::function<void()>& on_keepalive) override {
+        ++load_calls;
+        loaded_flag = true;
+        loaded_id_str = entry.id;
+        loaded_path_str = entry.path.string();
+        if (on_keepalive) on_keepalive();
+        for (int i = 0; i < load_delay_ms.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    void unload() override {
+        loaded_flag = false;
+        ++unload_calls;
+        loaded_id_str.clear();
+        loaded_path_str.clear();
+    }
+    std::size_t shed_cold_prefix_state() override {
+        ++shed_calls;
+        return 1;
+    }
+    bool trim_expert_cache(std::size_t bytes) override {
+        std::lock_guard<std::mutex> lock(chunk_mutex);
+        trim_steps.push_back(bytes);
+        return true;
+    }
+    void set_prefill_chunk_tokens(std::uint32_t tokens) override {
+        std::lock_guard<std::mutex> lock(chunk_mutex);
+        chunk_tokens = tokens;
+        chunk_values.push_back(tokens);
+    }
+    std::uint32_t prefill_chunk_tokens() const override {
+        return const_cast<FakeEngine*>(this)->chunk_tokens;
+    }
+
+    GenerationResult generate(const ModelEntry& entry, std::string_view prompt,
                               const ResolvedSampling&, std::uint32_t, std::uint64_t,
                               const GenerationCallbacks& cbs) override {
+        if (!loaded_flag) { // auto-load fallback for direct engine use in tests
+            loaded_flag = true;
+            loaded_id_str = entry.id;
+            loaded_path_str = entry.path.string();
+        }
         entered.store(true);
+        {
+            std::lock_guard<std::mutex> lock(seen_mutex);
+            seen_prompts.emplace_back(prompt);
+        }
         last_prompt_tokens = prompt_token_count(ModelEntry{}, prompt);
+        auto aborted = [&]() { return cbs.should_abort && cbs.should_abort(); };
         if (block_generate) {
             while (!release.load()) {
-                if (cbs.should_abort && cbs.should_abort()) break;
+                if (aborted()) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
@@ -434,8 +625,26 @@ public:
         r.timings.cache_n = cached_tokens;
         r.timings.prompt_ms = 1.5;
         r.timings.prefix_restore_ms = 0.25;
+        if (aborted()) {
+            ++aborted_count;
+            r.stop = StopKind::Aborted;
+            return r;
+        }
+        std::int64_t emitted = 0;
         for (const auto& piece : pieces) {
+            // Poll disconnect before every decode token, like the real engine.
+            if (aborted()) {
+                ++aborted_count;
+                r.stop = StopKind::Aborted;
+                r.timings.predicted_n = emitted;
+                return r;
+            }
             if (cbs.on_token) cbs.on_token(piece);
+            ++emitted;
+            for (int i = 0; i < token_delay_ms.load(); ++i) {
+                if (aborted()) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
         r.timings.predicted_n = static_cast<std::int64_t>(pieces.size());
         r.timings.predicted_ms = 0.5 * static_cast<double>(pieces.size());
@@ -444,12 +653,13 @@ public:
     EngineStatus status() const override {
         EngineStatus st;
         st.loaded = loaded_flag;
-        st.model_id = "fake-model";
-        st.residency_mode = "RAM-Resident";
+        st.model_id = loaded_id_str.empty() ? "fake-model" : loaded_id_str;
+        st.residency_mode = loaded_flag ? "RAM-Resident" : "";
         st.ledger_ceiling_bytes = 1000;
-        st.ledger_reserved_bytes = 42;
-        st.ledger_weights_bytes = 42;
+        st.ledger_reserved_bytes = loaded_flag ? 42 : 0;
+        st.ledger_weights_bytes = loaded_flag ? 42 : 0;
         st.prefix_store_segments = 1;
+        st.prefill_chunk_tokens = chunk_tokens;
         return st;
     }
     std::size_t flush_prefix_state_on_shutdown() override {
@@ -458,7 +668,6 @@ public:
         last_flush_result.store(result);
         return static_cast<std::size_t>(result);
     }
-    void unload() override { loaded_flag = false; }
 };
 
 struct TestServer {
@@ -466,21 +675,28 @@ struct TestServer {
     FakeEngine* fake = nullptr;
     int port = 0;
     explicit TestServer(std::unique_ptr<FakeEngine> engine, const std::string& api_key = "",
-                        std::uint32_t queue_depth = kDefaultQueueMaxDepth)
-        : server(make_cfg(api_key, queue_depth), std::move(engine)) {
+                        std::uint32_t queue_depth = kDefaultQueueMaxDepth,
+                        const std::string& registry_json = "",
+                        const std::string& preload_model = "fake-model")
+        : server(make_cfg(api_key, queue_depth, registry_json, preload_model), std::move(engine)) {
         REQUIRE(server.start());
         port = server.actual_port();
         REQUIRE(port > 0);
     }
-    static ServerConfig make_cfg(const std::string& api_key, std::uint32_t queue_depth) {
+    static ServerConfig make_cfg(const std::string& api_key, std::uint32_t queue_depth,
+                                 const std::string& registry_json = "",
+                                 const std::string& preload_model = "fake-model") {
         ServerConfig cfg;
         cfg.host = "127.0.0.1";
         cfg.port = 0;
         cfg.api_key = api_key;
         cfg.log_level = LogLevel::Error;
         cfg.queue_max_depth = queue_depth;
+        cfg.preload_model = preload_model;
         cfg.registry = ModelRegistry::from_json(
-            R"({"models": {"fake-model": {"path": "/tmp/fake.gguf", "temperature": 0.7}}})");
+            registry_json.empty()
+                ? R"({"models": {"fake-model": {"path": "/tmp/fake.gguf", "temperature": 0.7}}})"
+                : registry_json);
         return cfg;
     }
     httplib::Client client() const {
@@ -706,6 +922,182 @@ TEST_CASE("http: full queue returns 503 with Retry-After") {
     CHECK(second_status == 200);
 }
 
+bool wait_until(const std::function<bool()>& pred, int timeout_ms = 5000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return pred();
+}
+
+int raw_connect(int port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<std::uint16_t>(port));
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    timeval tv{};
+    tv.tv_sec = 10;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    return fd;
+}
+
+bool raw_send_all(int fd, const std::string& data) {
+    std::size_t sent = 0;
+    while (sent < data.size()) {
+        const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
+        if (n <= 0) return false;
+        sent += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+std::string http_post_request(const std::string& body) {
+    return "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+           std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+}
+
+std::string chat_body(const std::string& content, bool stream = false) {
+    std::string b = "{\"model\":\"fake-model\",\"messages\":[{\"role\":\"user\",\"content\":\"" + content + "\"}]";
+    if (stream) b += ",\"stream\":true";
+    return b + "}";
+}
+
+TEST_CASE("http: resident-tip extension runs ahead of unrelated waiter") {
+    auto owned = make_fake({"done"});
+    FakeEngine* fake = owned.get();
+    owned->block_generate = true;
+    TestServer ts(std::move(owned));
+    int s1 = -1, s2 = -1, s3 = -1;
+    std::thread t1([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/v1/chat/completions", chat_body("shared base prompt here now please"), "application/json");
+        if (r) s1 = r->status;
+    });
+    REQUIRE(wait_until([&] { return fake->entered.load(); }));
+    std::thread t2([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/v1/chat/completions", chat_body("completely unrelated zebra prompt"), "application/json");
+        if (r) s2 = r->status;
+    });
+    REQUIRE(wait_until([&] { return ts.server.queue_depth() == 1; }));
+    std::thread t3([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/v1/chat/completions", chat_body("shared base prompt here now please extended tail"), "application/json");
+        if (r) s3 = r->status;
+    });
+    REQUIRE(wait_until([&] { return ts.server.queue_depth() == 2; }));
+    fake->release.store(true);
+    t1.join(); t2.join(); t3.join();
+    CHECK(s1 == 200); CHECK(s2 == 200); CHECK(s3 == 200);
+    const auto seen = fake->prompts_seen();
+    REQUIRE(seen.size() == 3);
+    CHECK(seen[1].find("extended tail") != std::string::npos);
+    CHECK(seen[2].find("zebra") != std::string::npos);
+}
+
+TEST_CASE("http: disconnected queued client is dropped instantly and never generates") {
+    auto owned = make_fake({"done"});
+    FakeEngine* fake = owned.get();
+    owned->block_generate = true;
+    TestServer ts(std::move(owned));
+    int s1 = -1;
+    std::thread t1([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/v1/chat/completions", chat_body("blocker prompt words here"), "application/json");
+        if (r) s1 = r->status;
+    });
+    REQUIRE(wait_until([&] { return fake->entered.load(); }));
+    const int fd = raw_connect(ts.port);
+    REQUIRE(fd >= 0);
+    REQUIRE(raw_send_all(fd, http_post_request(chat_body("dropme unique queued prompt"))));
+    REQUIRE(wait_until([&] { return ts.server.queue_depth() == 1; }));
+    ::close(fd); // client disconnects while queued behind the blocker
+    CHECK(wait_until([&] { return ts.server.queue_depth() == 0; }));
+    CHECK(fake->count_seen("dropme") == 0);
+    fake->release.store(true);
+    t1.join();
+    CHECK(s1 == 200);
+    auto cli = ts.client();
+    auto after = cli.Post("/v1/chat/completions", chat_body("after drop prompt"), "application/json");
+    REQUIRE(after);
+    CHECK(after->status == 200);
+    CHECK(fake->count_seen("dropme") == 0);
+    CHECK(fake->count_seen("after drop") == 1);
+}
+
+TEST_CASE("http: queue depth 8 at default returns 503 with Retry-After for the ninth waiter") {
+    auto owned = make_fake({"done"});
+    FakeEngine* fake = owned.get();
+    owned->block_generate = true;
+    TestServer ts(std::move(owned)); // default queue depth 8
+    int s1 = -1;
+    std::thread t1([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/v1/chat/completions", chat_body("blocker prompt words"), "application/json");
+        if (r) s1 = r->status;
+    });
+    REQUIRE(wait_until([&] { return fake->entered.load(); }));
+    std::vector<std::thread> waiters;
+    std::vector<int> statuses(8, -1);
+    for (int i = 0; i < 8; ++i) {
+        waiters.emplace_back([&, i] {
+            auto cli = ts.client();
+            auto r = cli.Post("/v1/chat/completions", chat_body("queued prompt number " + std::to_string(i)), "application/json");
+            if (r) statuses[static_cast<std::size_t>(i)] = r->status;
+        });
+    }
+    REQUIRE(wait_until([&] { return ts.server.queue_depth() == 8; }));
+    {
+        auto cli = ts.client();
+        auto rejected = cli.Post("/v1/chat/completions", chat_body("ninth waiter prompt"), "application/json");
+        REQUIRE(rejected);
+        CHECK(rejected->status == 503);
+        CHECK(rejected->get_header_value("Retry-After") == "1");
+        CHECK(rejected->body.find("queue_full") != std::string::npos);
+    }
+    fake->release.store(true);
+    t1.join();
+    for (auto& t : waiters) t.join();
+    CHECK(s1 == 200);
+    for (int s : statuses) CHECK(s == 200);
+}
+
+TEST_CASE("http: disconnect mid-decode aborts generation and engine serves the next request") {
+    std::vector<std::string> pieces;
+    for (int i = 0; i < 50; ++i) pieces.push_back("w" + std::to_string(i) + " ");
+    auto owned = make_fake(pieces);
+    FakeEngine* fake = owned.get();
+    owned->token_delay_ms.store(15);
+    TestServer ts(std::move(owned));
+    const int fd = raw_connect(ts.port);
+    REQUIRE(fd >= 0);
+    REQUIRE(raw_send_all(fd, http_post_request(chat_body("stream me please now", /*stream=*/true))));
+    std::string received;
+    char buf[1024];
+    while (received.find("\"content\":\"w0") == std::string::npos) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        REQUIRE(n > 0);
+        received.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+    CHECK(wait_until([&] { return fake->aborted_count.load() >= 1; }));
+    CHECK(wait_until([&] { return ts.server.queue_depth() == 0 && ts.server.queue_depth() == 0; }));
+    fake->token_delay_ms.store(0);
+    auto cli = ts.client();
+    auto after = cli.Post("/v1/chat/completions", chat_body("healthy retry prompt"), "application/json");
+    REQUIRE(after);
+    CHECK(after->status == 200);
+    CHECK(after->body.find("w49") != std::string::npos);
+}
+
 TEST_CASE("shutdown flushes >=512-token Prefix State through the engine") {
     auto owned = make_fake({"x"});
     FakeEngine* fake = owned.get();
@@ -777,6 +1169,209 @@ TEST_CASE("SIGTERM triggers clean shutdown flush of >=512-token Prefix State") {
     CHECK(marker == "1:1");
     std::filesystem::remove(port_file, ec);
     std::filesystem::remove(marker_file, ec);
+}
+
+TEST_CASE("http: boots unloaded, loads on first turn, and --preload loads at boot") {
+    auto owned = make_fake({"hi"});
+    FakeEngine* fake = owned.get();
+    TestServer ts(std::move(owned), "", kDefaultQueueMaxDepth, "", /*preload_model=*/"");
+    CHECK(fake->load_calls.load() == 0);
+    CHECK_FALSE(fake->loaded_flag);
+    auto cli = ts.client();
+    auto status = cli.Get("/status");
+    REQUIRE(status);
+    CHECK(status->body.find(R"("active_model":null)") != std::string::npos);
+    CHECK(status->body.find(R"("coordinator_state":"unloaded")") != std::string::npos);
+
+    auto res = cli.Post("/v1/chat/completions", chat_body("first turn prompt"), "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(fake->load_calls.load() == 1);
+    CHECK(fake->loaded_flag);
+
+    // Default TestServer preloads fake-model, so boot is loaded there.
+    auto owned2 = make_fake({"hi"});
+    FakeEngine* fake2 = owned2.get();
+    TestServer ts2(std::move(owned2));
+    CHECK(fake2->load_calls.load() >= 1);
+    CHECK(fake2->loaded_flag);
+}
+
+TEST_CASE("http: POST /unload?force=true cancels the active turn and returns at zero bytes") {
+    auto owned = make_fake({"x"});
+    FakeEngine* fake = owned.get();
+    owned->block_generate = true;
+    TestServer ts(std::move(owned));
+    int gen_status = -1;
+    std::thread gen_thread([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/v1/chat/completions", chat_body("blocked prompt words"), "application/json");
+        if (r) gen_status = r->status;
+    });
+    REQUIRE(wait_until([&] { return fake->entered.load(); }));
+    const auto t0 = std::chrono::steady_clock::now();
+    auto cli = ts.client();
+    auto res = cli.Post("/unload?force=true", "{}", "application/json");
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->body.find(R"("resident_bytes":0)") != std::string::npos);
+    CHECK(elapsed_ms < 2000.0);
+    CHECK_FALSE(fake->loaded_flag);
+    gen_thread.join();
+    CHECK(fake->aborted_count.load() >= 1); // the turn was cancelled, not drained to completion
+    (void)gen_status;
+
+    // Body form {"force":true} is accepted too (model already unloaded here).
+    auto again = cli.Post("/unload", R"({"force":true})", "application/json");
+    REQUIRE(again);
+    CHECK(again->status == 200);
+    CHECK(again->body.find(R"("resident_bytes":0)") != std::string::npos);
+}
+
+TEST_CASE("http: POST /unload drains the active turn and 503s new turns during unload") {
+    auto owned = make_fake({"x"});
+    FakeEngine* fake = owned.get();
+    owned->block_generate = true;
+    TestServer ts(std::move(owned));
+    int gen_status = -1;
+    std::thread gen_thread([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/v1/chat/completions", chat_body("draining prompt words"), "application/json");
+        if (r) gen_status = r->status;
+    });
+    REQUIRE(wait_until([&] { return fake->entered.load(); }));
+    std::atomic<bool> unload_done{false};
+    int unload_status = -1;
+    std::thread unload_thread([&] {
+        auto cli = ts.client();
+        auto r = cli.Post("/unload", "{}", "application/json");
+        if (r) unload_status = r->status;
+        unload_done.store(true);
+    });
+    // Give the unload handler time to enter the draining state.
+    REQUIRE(wait_until([&] {
+        auto cli = ts.client();
+        auto s = cli.Get("/status");
+        return s && s->body.find(R"("coordinator_state":"unloading")") != std::string::npos;
+    }));
+    CHECK_FALSE(unload_done.load()); // 200 only after the drain completes
+    {
+        auto cli = ts.client();
+        auto rejected = cli.Post("/v1/chat/completions", chat_body("new turn during unload"),
+                                 "application/json");
+        REQUIRE(rejected);
+        CHECK(rejected->status == 503);
+        CHECK(rejected->body.find("unload") != std::string::npos);
+    }
+    fake->release.store(true);
+    gen_thread.join();
+    unload_thread.join();
+    CHECK(gen_status == 200);
+    CHECK(unload_status == 200);
+    CHECK_FALSE(fake->loaded_flag);
+    CHECK(fake->aborted_count.load() == 0); // drain let the turn finish naturally
+}
+
+TEST_CASE("http: idle_evict_sec automatically flushes and unloads after inactivity") {
+    auto owned = make_fake({"x"});
+    FakeEngine* fake = owned.get();
+    TestServer ts(std::move(owned), "", kDefaultQueueMaxDepth,
+                  R"({"models": {"fake-model": {"path": "/tmp/fake.gguf", "idle_evict_sec": 1}}})");
+    REQUIRE(fake->loaded_flag); // preloaded at boot
+    CHECK(wait_until([&] { return !fake->loaded_flag; }, 8000));
+    CHECK(fake->unload_calls.load() >= 1);
+    CHECK(fake->flush_calls.load() >= 1);
+    auto cli = ts.client();
+    auto status = cli.Get("/status");
+    REQUIRE(status);
+    CHECK(status->body.find(R"("active_model":null)") != std::string::npos);
+}
+
+TEST_CASE("http: memory pressure ladder steps the chunk down then returns retryable 503") {
+    auto owned = make_fake({"x"});
+    FakeEngine* fake = owned.get();
+    TestServer ts(std::move(owned));
+    auto cli = ts.client();
+
+    ts.server.handle_memory_pressure(MemoryPressureLevel::Warn); // shed
+    CHECK(fake->shed_calls.load() >= 1);
+    ts.server.handle_memory_pressure(MemoryPressureLevel::Warn); // expert trim
+    ts.server.handle_memory_pressure(MemoryPressureLevel::Warn); // chunk 1024
+    CHECK(fake->chunk_tokens == 1024);
+    ts.server.handle_memory_pressure(MemoryPressureLevel::Warn); // chunk 512
+    CHECK(fake->chunk_tokens == 512);
+    auto ok = cli.Post("/v1/chat/completions", chat_body("still accepted prompt"), "application/json");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+
+    ts.server.handle_memory_pressure(MemoryPressureLevel::Warn); // reject new turns
+    auto rejected = cli.Post("/v1/chat/completions", chat_body("rejected prompt words"),
+                             "application/json");
+    REQUIRE(rejected);
+    CHECK(rejected->status == 503);
+    CHECK(rejected->body.find("memory_pressure") != std::string::npos);
+    CHECK(rejected->get_header_value("Retry-After") == "1");
+
+    auto status = cli.Get("/status");
+    REQUIRE(status);
+    CHECK(status->body.find(R"("prefill_chunk_tokens":512)") != std::string::npos);
+
+    ts.server.handle_memory_pressure(MemoryPressureLevel::Normal);
+    CHECK(fake->chunk_tokens == 2048);
+    auto after = cli.Post("/v1/chat/completions", chat_body("accepted again prompt"), "application/json");
+    REQUIRE(after);
+    CHECK(after->status == 200);
+}
+
+TEST_CASE("http: cross-model swap turn keeps SSE alive and reports swap_ms; alias reports 0") {
+    auto owned = make_fake({"swap-ok"});
+    FakeEngine* fake = owned.get();
+    owned->load_delay_ms.store(3);
+    TestServer ts(std::move(owned), "", kDefaultQueueMaxDepth,
+                  R"({"models": {
+                    "fake-a": {"path": "/tmp/a.gguf"},
+                    "fake-a-alias": {"path": "/tmp/a.gguf"},
+                    "fake-b": {"path": "/tmp/b.gguf"}
+                  }})",
+                  /*preload_model=*/"fake-a");
+    REQUIRE(fake->loaded_flag);
+    REQUIRE(fake->loaded_path_str.find("a.gguf") != std::string::npos);
+    const int loads_after_preload = fake->load_calls.load();
+    const int unloads_after_preload = fake->unload_calls.load();
+    auto cli = ts.client();
+
+    auto streamed = cli.Post("/v1/chat/completions",
+                             R"({"model":"fake-b","stream":true,"messages":[{"role":"user","content":"swap prompt here"}]})",
+                             "application/json");
+    REQUIRE(streamed);
+    CHECK(streamed->status == 200);
+    CHECK(streamed->body.find(": keep-alive") != std::string::npos);
+    CHECK(streamed->body.find(R"("swap_ms":0.0,)") == std::string::npos); // a real swap was timed
+    CHECK(fake->load_calls.load() == loads_after_preload + 1);
+    CHECK(fake->unload_calls.load() == unloads_after_preload + 1); // outgoing released before load
+    CHECK(fake->loaded_path_str.find("b.gguf") != std::string::npos);
+
+    // Swap back via the alias id: a cross-model swap again...
+    auto back = cli.Post("/v1/chat/completions",
+                         R"({"model":"fake-a-alias","messages":[{"role":"user","content":"back prompt"}]})",
+                         "application/json");
+    REQUIRE(back);
+    CHECK(back->status == 200);
+    CHECK(back->body.find(R"("swap_ms":0.0,)") == std::string::npos);
+    CHECK(fake->load_calls.load() == loads_after_preload + 2);
+    CHECK(fake->loaded_path_str.find("a.gguf") != std::string::npos);
+
+    // ...then the sibling alias id for the same weights switches in 0 ms.
+    auto alias = cli.Post("/v1/chat/completions",
+                          R"({"model":"fake-a","messages":[{"role":"user","content":"again prompt"}]})",
+                          "application/json");
+    REQUIRE(alias);
+    CHECK(alias->status == 200);
+    CHECK(alias->body.find(R"("swap_ms":0.0,)") != std::string::npos); // same weights: 0 ms
+    CHECK(fake->load_calls.load() == loads_after_preload + 2);          // no reload for the alias turn
+    CHECK(fake->unload_calls.load() == unloads_after_preload + 2);
 }
 
 } // namespace

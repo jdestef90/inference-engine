@@ -1,6 +1,7 @@
 #pragma once
 
 #include <m1infer/server/generation_engine.hpp>
+#include <m1infer/server/model_coordinator.hpp>
 #include <m1infer/server/model_registry.hpp>
 
 #include <atomic>
@@ -95,6 +96,10 @@ struct ServerConfig {
     LogLevel log_level = LogLevel::Info;
     ModelRegistry registry;
     std::uint32_t queue_max_depth = kDefaultQueueMaxDepth;
+    // Registry id to load at boot; empty = boot unloaded (ADR-0006).
+    std::string preload_model;
+    // Pluggable Expert Cache trim callback for the memory-pressure ladder.
+    std::function<bool(std::size_t)> expert_cache_trim_callback;
 };
 
 // OpenAI-compatible HTTP/1.1 + SSE server (ADR-0007). Owns the generation
@@ -125,6 +130,15 @@ public:
 
     std::uint32_t queue_depth() const;
     const ServerLogger& logger() const { return logger_; }
+
+    // Zero-Overlap Model Coordinator owning residency/idle/unload/pressure.
+    ModelCoordinator& coordinator();
+    // Drives one rung of the memory-pressure ladder (the DISPATCH_SOURCE_TYPE_
+    // MEMORYPRESSURE listener calls this with the live pressure level).
+    void handle_memory_pressure(MemoryPressureLevel level);
+    // Registers the live macOS memory-pressure listener. Returns false when
+    // installation fails (pressure handling then stays manual/test-driven).
+    bool install_memory_pressure_listener();
 
 private:
     struct Impl;

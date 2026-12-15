@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -112,32 +114,54 @@ void ActivePrefixState::reset() {
     }
 }
 
-Qwen35Config Qwen35Config::from_gguf(const weights::GgufFile& gguf) {
-    if (gguf.architecture() != "qwen35") {
-        throw std::runtime_error("Qwen35Config: expected architecture 'qwen35', got '" +
-                                 gguf.architecture() + "'");
-    }
-    Qwen35Config cfg;
-    cfg.n_layers = gguf.get_u32("qwen35.block_count");
-    cfg.d_model = gguf.get_u32("qwen35.embedding_length");
-    cfg.d_ff = gguf.get_u32("qwen35.feed_forward_length");
-    cfg.n_q_heads = gguf.get_u32("qwen35.attention.head_count");
-    cfg.n_kv_heads = gguf.get_u32("qwen35.attention.head_count_kv");
-    cfg.d_head = gguf.get_u32("qwen35.attention.key_length");
-    cfg.full_attention_interval = gguf.get_u32("qwen35.full_attention_interval");
-    cfg.rms_norm_eps = gguf.get_f32("qwen35.attention.layer_norm_rms_epsilon");
-    cfg.rope_freq_base = gguf.get_f32("qwen35.rope.freq_base");
-    cfg.rope_rot_dim = gguf.get_u32("qwen35.rope.dimension_count");
-    cfg.ssm_conv_kernel = gguf.get_u32("qwen35.ssm.conv_kernel");
-    cfg.ssm_state_size = gguf.get_u32("qwen35.ssm.state_size");
-    cfg.ssm_group_count = gguf.get_u32("qwen35.ssm.group_count");
-    cfg.ssm_time_step_rank = gguf.get_u32("qwen35.ssm.time_step_rank");
-    cfg.context_length = gguf.get_u32("qwen35.context_length");
+namespace {
 
-    if (const auto* embd = gguf.find_tensor("token_embd.weight")) {
-        cfg.vocab_size = static_cast<std::uint32_t>(embd->dims[1]);
+template <typename Source>
+Qwen35Config config_from_kv(const Source& src, const std::string& arch,
+                            const std::function<std::optional<std::uint64_t>()>& vocab_of) {
+    if (arch != "qwen35" && arch != "qwen35moe") {
+        throw std::runtime_error("Qwen35Config: expected architecture 'qwen35'/'qwen35moe', got '" +
+                                 arch + "'");
     }
-    if (const auto* eos = gguf.find_kv("tokenizer.ggml.eos_token_id")) {
+    const std::string p = arch + ".";
+    Qwen35Config cfg;
+    cfg.architecture = arch;
+    cfg.is_moe = arch == "qwen35moe";
+    const std::uint32_t block_count = src.get_u32(p + "block_count");
+    if (cfg.is_moe) {
+        cfg.nextn_predict_layers =
+            src.has_kv(p + "nextn_predict_layers") ? src.get_u32(p + "nextn_predict_layers") : 0;
+        if (cfg.nextn_predict_layers > block_count) {
+            throw std::runtime_error("Qwen35Config: nextn_predict_layers exceeds block_count");
+        }
+        cfg.n_layers = block_count - cfg.nextn_predict_layers;
+        cfg.n_experts = src.get_u32(p + "expert_count");
+        cfg.top_k_experts = src.get_u32(p + "expert_used_count");
+        cfg.expert_ff = src.get_u32(p + "expert_feed_forward_length");
+        cfg.shared_ff = src.get_u32(p + "expert_shared_feed_forward_length");
+        cfg.d_ff = cfg.expert_ff;
+    } else {
+        cfg.n_layers = block_count;
+        cfg.d_ff = src.get_u32(p + "feed_forward_length");
+    }
+    cfg.d_model = src.get_u32(p + "embedding_length");
+    cfg.n_q_heads = src.get_u32(p + "attention.head_count");
+    cfg.n_kv_heads = src.get_u32(p + "attention.head_count_kv");
+    cfg.d_head = src.get_u32(p + "attention.key_length");
+    cfg.full_attention_interval = src.get_u32(p + "full_attention_interval");
+    cfg.rms_norm_eps = src.get_f32(p + "attention.layer_norm_rms_epsilon");
+    cfg.rope_freq_base = src.get_f32(p + "rope.freq_base");
+    cfg.rope_rot_dim = src.get_u32(p + "rope.dimension_count");
+    cfg.ssm_conv_kernel = src.get_u32(p + "ssm.conv_kernel");
+    cfg.ssm_state_size = src.get_u32(p + "ssm.state_size");
+    cfg.ssm_group_count = src.get_u32(p + "ssm.group_count");
+    cfg.ssm_time_step_rank = src.get_u32(p + "ssm.time_step_rank");
+    cfg.context_length = src.get_u32(p + "context_length");
+
+    if (const auto vocab = vocab_of()) {
+        cfg.vocab_size = static_cast<std::uint32_t>(*vocab);
+    }
+    if (const auto* eos = src.find_kv("tokenizer.ggml.eos_token_id")) {
         if (std::holds_alternative<std::uint32_t>(eos->data)) {
             cfg.eos_token_id = static_cast<std::int32_t>(std::get<std::uint32_t>(eos->data));
         } else if (std::holds_alternative<std::int32_t>(eos->data)) {
@@ -145,6 +169,26 @@ Qwen35Config Qwen35Config::from_gguf(const weights::GgufFile& gguf) {
         }
     }
     return cfg;
+}
+
+} // namespace
+
+Qwen35Config Qwen35Config::from_gguf(const weights::GgufFile& gguf) {
+    return config_from_kv(gguf, gguf.architecture(), [&gguf]() -> std::optional<std::uint64_t> {
+        if (const auto* embd = gguf.find_tensor("token_embd.weight")) {
+            return embd->dims[1];
+        }
+        return std::nullopt;
+    });
+}
+
+Qwen35Config Qwen35Config::from_weight_pack(const weights::WeightPack& pack) {
+    return config_from_kv(pack, pack.architecture(), [&pack]() -> std::optional<std::uint64_t> {
+        if (const auto* embd = pack.find_dense_tensor("token_embd.weight")) {
+            return embd->dims[1];
+        }
+        return std::nullopt;
+    });
 }
 
 Qwen35PrefillRunner::Qwen35PrefillRunner(const Qwen35Config& cfg,
@@ -156,7 +200,8 @@ Qwen35PrefillRunner::Qwen35PrefillRunner(const Qwen35Config& cfg,
     , kernels_(kernels)
     , paged_attn_(paged_attn)
     , gdn_(gdn)
-    , max_chunk_tokens_(std::max<std::uint32_t>(1, max_chunk_tokens)) {
+    , max_chunk_tokens_(std::max<std::uint32_t>(1, max_chunk_tokens))
+    , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, max_chunk_tokens)) {
     const std::size_t M = max_chunk_tokens_;
     const std::size_t f16 = sizeof(std::uint16_t);
 
@@ -209,7 +254,7 @@ Qwen35PrefillRunner::Qwen35PrefillRunner(const Qwen35Config& cfg,
 }
 
 void Qwen35PrefillRunner::set_max_chunk_tokens(std::uint32_t chunk_tokens) {
-    if (chunk_tokens == 0 || chunk_tokens > max_chunk_tokens_) {
+    if (chunk_tokens == 0 || chunk_tokens > allocated_max_chunk_tokens_) {
         throw std::invalid_argument(
             "Qwen35PrefillRunner::set_max_chunk_tokens: must be in [1, allocated_max_chunk_tokens]");
     }
@@ -1022,21 +1067,34 @@ WarmPrefillResult Qwen35Runner::prefill_warm(std::span<const std::int32_t> token
 
     while (pos < total) {
         if (opts.should_abort && opts.should_abort()) {
-            std::optional<PrefixCheckpointData> abort_cp;
-            if (pos - cache_n >= cache.config().abort_checkpoint_min_new_tokens) {
-                abort_cp = pool.capture_checkpoint(state, CheckpointKind::AbortBoundary, pos, opts.branch_id);
+            // Preserve any Periodic/SystemBoundary checkpoints captured in
+            // this run, and add an AbortBoundary checkpoint only when at
+            // least abort_checkpoint_min_new_tokens ran since the last
+            // checkpoint (the cache-hit checkpoint at cache_n, or the most
+            // recent captured checkpoint).
+            const std::uint32_t last_cp_pos =
+                captured.empty() ? cache_n : captured.back().token_pos;
+            std::vector<PrefixCheckpointData> commit_cps = captured;
+            if (pos - last_cp_pos >= cache.config().abort_checkpoint_min_new_tokens) {
+                commit_cps.push_back(pool.capture_checkpoint(
+                    state, CheckpointKind::AbortBoundary, pos, opts.branch_id));
             }
-            cache.abort_branch_write(
-                plan.pin_handle,
-                tokens.subspan(0, pos),
-                plan,
-                opts.branch_id,
-                std::move(abort_cp));
+            const std::uint32_t n_cp = static_cast<std::uint32_t>(commit_cps.size());
+            if (pos > cache_n) {
+                cache.commit_branch_write(
+                    plan.pin_handle,
+                    tokens.subspan(0, pos),
+                    plan,
+                    opts.branch_id,
+                    std::move(commit_cps));
+            } else {
+                cache.abort_branch_write(
+                    plan.pin_handle, tokens.subspan(0, pos), plan, opts.branch_id, std::nullopt);
+            }
             state.current_seq_len = pos;
             const auto t1 = std::chrono::steady_clock::now();
             const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            return WarmPrefillResult{cache_n, pos - cache_n, ms, ms, restore_ms, restored, true,
-                                     static_cast<std::uint32_t>(captured.size() + (abort_cp ? 1u : 0u))};
+            return WarmPrefillResult{cache_n, pos - cache_n, ms, ms, restore_ms, restored, true, n_cp};
         }
 
         std::uint32_t next_stop = std::min(total, pos + prefill_runner_->max_chunk_tokens());
@@ -1101,6 +1159,12 @@ std::vector<float> Qwen35Runner::eval_logits_f32_warm(std::span<const std::int32
     const WarmPrefillResult res = prefill_warm(tokens, pool, state, opts);
     if (out_result != nullptr) {
         *out_result = res;
+    }
+    if (res.aborted) {
+        // The submitted chunk drained at the abort boundary; there is no
+        // valid last-token row to run the LM head over. Callers observe
+        // WarmPrefillResult::aborted and must discard this empty result.
+        return {};
     }
 
     std::uint32_t last_row = 0;

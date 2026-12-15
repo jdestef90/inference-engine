@@ -13,6 +13,9 @@ target_sources(m1infer_core
     gemma4_tokenizer.cpp
     gemma4_runner.cpp
     sampler.cpp
+    expert_streamed.cpp
+    expert_streamed_loader.cpp
+    qwen35moe_runner.cpp
     qwen35_runner.cpp)
 
 target_include_directories(m1infer_core

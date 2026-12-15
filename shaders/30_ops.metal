@@ -193,6 +193,22 @@ kernel void sigmoid_mul_op(device const void* x [[buffer(0)]],
     store_act_f32(out, gid, vx * sig, io_f16);
 }
 
+// Per-row sigmoid scale: out[row, i] = x[row, i] * sigmoid(scales[row]).
+// Used for the qwen35moe shared-expert gate (one scalar per token row).
+kernel void row_sigmoid_scale_mul_op(device const void* x [[buffer(0)]],
+                                     device const float* scales [[buffer(1)]],
+                                     device void* out [[buffer(2)]],
+                                     constant RowScaleParams& p [[buffer(3)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.count) {
+        return;
+    }
+    const bool io_f16 = (p.flags & 1u) != 0;
+    const uint row = (p.dim == 0u) ? 0u : gid / p.dim;
+    const float sig = 1.0f / (1.0f + exp(-scales[row]));
+    store_act_f32(out, gid, load_act_f32(x, gid, io_f16) * sig, io_f16);
+}
+
 kernel void embed_lookup_f32(device const float* embd [[buffer(0)]],
                              device const uint* token_ids [[buffer(1)]],
                              device void* out [[buffer(2)]],

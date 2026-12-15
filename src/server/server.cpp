@@ -122,6 +122,7 @@ void PrefixAffinityQueue::pick_next_locked() {
     for (std::size_t i = 0; i < waiters_.size(); ++i) {
         if (i != idx) ++waiters_[i].skips;
     }
+    cv_.notify_all();
 }
 
 void PrefixAffinityQueue::erase_waiter_locked(std::uint64_t id) {
@@ -144,12 +145,6 @@ PrefixAffinityQueue::WaitResult PrefixAffinityQueue::wait_turn_for(
     const std::function<bool()>& should_abort) {
     std::unique_lock<std::mutex> lock(mutex_);
     while (true) {
-        if (chosen_id_.has_value() && *chosen_id_ == ticket.id) {
-            chosen_id_.reset();
-            active_id_ = ticket.id;
-            erase_waiter_locked(ticket.id);
-            return WaitResult::Chosen;
-        }
         if (shutting_down_ || (should_abort && should_abort())) {
             erase_waiter_locked(ticket.id);
             if (chosen_id_.has_value() && *chosen_id_ == ticket.id) {
@@ -159,13 +154,25 @@ PrefixAffinityQueue::WaitResult PrefixAffinityQueue::wait_turn_for(
             lock.unlock();
             return WaitResult::Aborted;
         }
-        cv_.wait_for(lock, poll);
+        if (chosen_id_.has_value() && *chosen_id_ == ticket.id) {
+            chosen_id_.reset();
+            active_id_ = ticket.id;
+            erase_waiter_locked(ticket.id);
+            return WaitResult::Chosen;
+        }
+        if (cv_.wait_for(lock, poll) == std::cv_status::timeout) {
+            return WaitResult::Timeout;
+        }
     }
 }
 
 PrefixAffinityQueue::WaitResult PrefixAffinityQueue::wait_turn(
     const Ticket& ticket, const std::function<bool()>& should_abort) {
-    return wait_turn_for(ticket, std::chrono::milliseconds(50), should_abort);
+    while (true) {
+        const auto result =
+            wait_turn_for(ticket, std::chrono::milliseconds(50), should_abort);
+        if (result != WaitResult::Timeout) return result;
+    }
 }
 
 void PrefixAffinityQueue::finish(const Ticket& ticket, std::string completed_prompt) {
@@ -201,13 +208,45 @@ std::uint32_t PrefixAffinityQueue::active_count() const {
 struct HttpServer::Impl {
     httplib::Server svr;
     PrefixAffinityQueue queue;
-    std::mutex engine_mutex;
+    std::unique_ptr<ModelCoordinator> coordinator;
     std::thread listen_thread;
+    std::thread idle_thread;
+    std::atomic<bool> idle_stop{false};
+    void* pressure_source = nullptr; // dispatch source, owned while serving
     std::atomic<int> port{0};
     std::shared_ptr<void> handler_keepalive; // owns HandlerFns while serving
 
-    explicit Impl(std::uint32_t queue_depth) : queue(queue_depth) {}
+    Impl(std::uint32_t queue_depth, GenerationEngine* engine)
+        : queue(queue_depth), coordinator(std::make_unique<ModelCoordinator>(engine)) {}
 };
+
+// memory_pressure.mm (Objective-C++ dispatch blocks).
+void* install_memory_pressure_listener(void (*callback)(int level, void* ctx), void* user_ctx);
+void cancel_memory_pressure_listener(void* source);
+
+std::string_view to_string(CoordinatorState state) {
+    switch (state) {
+    case CoordinatorState::Loaded: return "loaded";
+    case CoordinatorState::Unloading: return "unloading";
+    case CoordinatorState::Unloaded: return "unloaded";
+    }
+    return "unloaded";
+}
+
+ApiError reject_error(const ModelCoordinator& coordinator) {
+    ApiError e;
+    e.status = 503;
+    e.type = "server_error";
+    e.retry_after = true;
+    if (coordinator.reject_reason() == ModelCoordinator::RejectReason::MemoryPressure) {
+        e.code = "memory_pressure";
+        e.message = "memory pressure: retry later";
+    } else {
+        e.code = "unloading";
+        e.message = "model is unloading; retry shortly";
+    }
+    return e;
+}
 
 namespace {
 
@@ -258,7 +297,34 @@ HttpServer::HttpServer(ServerConfig cfg, std::unique_ptr<GenerationEngine> engin
     : cfg_(std::move(cfg)),
       engine_(std::move(engine)),
       logger_(cfg_.log_level),
-      impl_(std::make_unique<Impl>(cfg_.queue_max_depth)) {}
+      impl_(std::make_unique<Impl>(cfg_.queue_max_depth, engine_.get())) {
+    if (engine_ && cfg_.expert_cache_trim_callback) {
+        engine_->set_expert_cache_trim_callback(cfg_.expert_cache_trim_callback);
+    }
+}
+
+ModelCoordinator& HttpServer::coordinator() { return *impl_->coordinator; }
+
+void HttpServer::handle_memory_pressure(MemoryPressureLevel level) {
+    impl_->coordinator->handle_memory_pressure(level);
+}
+
+bool HttpServer::install_memory_pressure_listener() {
+    if (impl_->pressure_source) return true;
+    auto callback = [](int level, void* user_ctx) {
+        auto* self = static_cast<HttpServer*>(user_ctx);
+        const MemoryPressureLevel parsed = level >= 2   ? MemoryPressureLevel::Critical
+                                           : level == 1 ? MemoryPressureLevel::Warn
+                                                      : MemoryPressureLevel::Normal;
+        self->handle_memory_pressure(parsed);
+    };
+    impl_->pressure_source = ::m1infer::server::install_memory_pressure_listener(callback, this);
+    if (!impl_->pressure_source) {
+        logger_.warn("memory-pressure listener unavailable; manual handling only");
+        return false;
+    }
+    return true;
+}
 
 HttpServer::~HttpServer() {
     if (started_.load()) shutdown();
@@ -353,7 +419,9 @@ bool HttpServer::start() {
         Qwen35StreamParser qwen_parser(popts);
         Gemma4StreamParser gemma_parser(popts);
         GenerationCallbacks cbs;
-        cbs.should_abort = should_abort;
+        cbs.should_abort = [this, should_abort]() {
+            return (should_abort && should_abort()) || impl_->coordinator->cancel_requested();
+        };
         cbs.on_keepalive = on_keepalive;
         cbs.on_token = [&](std::string_view piece) {
             if (prep.request.is_chat) {
@@ -368,13 +436,25 @@ bool HttpServer::start() {
                 on_raw_token(piece);
             }
         };
-        std::lock_guard<std::mutex> lock(impl_->engine_mutex);
+        // Coordinator turn lease: performs the zero-overlap load/swap protocol
+        // before generation and reports swap timings back to the caller.
+        auto lease = impl_->coordinator->acquire_turn(*prep.entry, on_keepalive);
         out.result = engine_->generate(*prep.entry, prep.rendered_prompt, prep.sampling,
                                        prep.max_tokens, prep.request.seed, cbs);
+        if (lease.outcome().swapped) {
+            out.result.swapped = true;
+            out.result.timings.swap_ms = lease.outcome().swap_ms;
+        } else if (lease.outcome().alias_same_weight) {
+            out.result.timings.swap_ms = 0.0; // 0 ms same-weight alias switch
+        }
         if (prep.request.is_chat) {
-            ParsedDelta tail = use_gemma4_parser ? gemma_parser.flush() : qwen_parser.flush();
-            if (!tail.reasoning_content.empty() || !tail.content.empty() || !tail.tool_calls.empty()) {
-                on_delta(tail);
+            if (out.result.stop != StopKind::Aborted) {
+                // On abort the incomplete assistant tail is discarded:
+                // neither flushed through the parser nor emitted downstream.
+                ParsedDelta tail = use_gemma4_parser ? gemma_parser.flush() : qwen_parser.flush();
+                if (!tail.reasoning_content.empty() || !tail.content.empty() || !tail.tool_calls.empty()) {
+                    on_delta(tail);
+                }
             }
             out.reasoning = use_gemma4_parser ? gemma_parser.reasoning_text()
                                               : qwen_parser.reasoning_text();
@@ -465,6 +545,13 @@ bool HttpServer::start() {
         const std::string model_id = prep.entry->id;
         auto disconnect_probe = [fn = req.is_connection_closed]() { return fn && fn(); };
 
+        // New turns are rejected (retryable 503) while an unload is in
+        // progress or the memory-pressure ladder is at its final rung.
+        if (!impl_->coordinator->accepting_turns()) {
+            fns->send_error(req, res, reject_error(*impl_->coordinator));
+            return;
+        }
+
         if (!prep.request.stream) {
             PrefixAffinityQueue::Ticket ticket;
             if (!impl_->queue.try_enqueue(prep.rendered_prompt, ticket)) {
@@ -477,9 +564,16 @@ bool HttpServer::start() {
                 fns->send_error(req, res, std::move(e));
                 return;
             }
-            auto waited = impl_->queue.wait_turn(
-                ticket, [&] { return disconnect_probe() || should_stop(); });
-            if (waited != PrefixAffinityQueue::WaitResult::Chosen) return;
+            auto waited = impl_->queue.wait_turn(ticket, [&] {
+                return disconnect_probe() || should_stop() ||
+                       !impl_->coordinator->accepting_turns();
+            });
+            if (waited != PrefixAffinityQueue::WaitResult::Chosen) {
+                if (!impl_->coordinator->accepting_turns() && !disconnect_probe()) {
+                    fns->send_error(req, res, reject_error(*impl_->coordinator));
+                }
+                return;
+            }
             DriverOut out;
             int status = 200;
             std::string body;
@@ -495,6 +589,9 @@ bool HttpServer::start() {
                                                       usage, timings)
                                : completion_json(completion_id, model_id, out.content,
                                                  out.finish_reason, usage, timings);
+            } catch (const ModelCoordinator::UnavailableError&) {
+                status = 503;
+                body = reject_error(*impl_->coordinator).to_json();
             } catch (const std::exception& e) {
                 status = 500;
                 ApiError e2;
@@ -506,6 +603,7 @@ bool HttpServer::start() {
             }
             impl_->queue.finish(ticket, prep.rendered_prompt);
             res.status = status;
+            if (status == 503) res.set_header("Retry-After", "1");
             res.set_content(body, "application/json");
             logger_.info("request method=" + req.method + " path=" + req.path +
                          " model=" + model_id);
@@ -545,8 +643,10 @@ bool HttpServer::start() {
                 // Wait for our queue turn, heartbeating meanwhile.
                 while (true) {
                     auto waited = impl_->queue.wait_turn_for(
-                        ticket, std::chrono::milliseconds(100),
-                        [&] { return disconnect_probe() || should_stop(); });
+                        ticket, std::chrono::milliseconds(100), [&] {
+                            return disconnect_probe() || should_stop() ||
+                                   !impl_->coordinator->accepting_turns();
+                        });
                     if (waited == PrefixAffinityQueue::WaitResult::Timeout) {
                         if (!write_str(sink, kKeepAlive)) return false;
                         continue;
@@ -572,6 +672,13 @@ bool HttpServer::start() {
                             stream_ok = emit_chunk("", std::string(piece), {}, "", "", "");
                         },
                         out);
+                } catch (const ModelCoordinator::UnavailableError&) {
+                    const ApiError e2 = reject_error(*impl_->coordinator);
+                    (void)write_str(sink, sse_data(e2.to_json()));
+                    (void)write_str(sink, sse_data("[DONE]"));
+                    sink.done();
+                    impl_->queue.finish(ticket, prep.rendered_prompt);
+                    return true;
                 } catch (const std::exception& e) {
                     ApiError e2;
                     e2.status = 500;
@@ -583,6 +690,13 @@ bool HttpServer::start() {
                     sink.done();
                     impl_->queue.finish(ticket, prep.rendered_prompt);
                     return true;
+                }
+                if (out.result.stop == StopKind::Aborted) {
+                    // Client disconnected (or shutdown): discard the tail,
+                    // emit no finish/[DONE] chunk into the dead stream.
+                    sink.done();
+                    impl_->queue.finish(ticket, prep.rendered_prompt);
+                    return false;
                 }
                 const std::string usage = prep.request.include_usage
                                               ? usage_json(out.result.prompt_tokens,
@@ -648,6 +762,16 @@ bool HttpServer::start() {
               {"sync_flushes", st.prefix_store_sync_flushes}}},
             {"queue_depth", impl_->queue.depth()},
             {"active_requests", impl_->queue.active_count()},
+            {"coordinator_state", std::string(to_string(impl_->coordinator->state()))},
+            {"coordinator_model",
+             impl_->coordinator->loaded() ? nlohmann::json(impl_->coordinator->loaded_model_id())
+                                          : nlohmann::json(nullptr)},
+            {"idle_evict_sec", impl_->coordinator->idle_evict_sec()},
+            {"last_swap_ms", impl_->coordinator->last_swap_ms()},
+            {"memory_pressure",
+             {{"rung", impl_->coordinator->pressure_rung()},
+              {"rejecting_new_turns", impl_->coordinator->rejecting_new_turns()},
+              {"prefill_chunk_tokens", impl_->coordinator->prefill_chunk_tokens()}}},
         };
         res.set_content(body.dump(), "application/json");
     });
@@ -667,21 +791,17 @@ bool HttpServer::start() {
             } catch (const std::exception&) {
             }
         }
-        if (impl_->queue.active_count() > 0 && !force) {
-            ApiError e;
-            e.status = 503;
-            e.type = "server_error";
-            e.code = "unloading";
-            e.message = "a generation is active; retry with force=true to unload now";
-            e.retry_after = true;
-            fns->send_error(req, res, std::move(e));
-            return;
-        }
-        std::lock_guard<std::mutex> lock(impl_->engine_mutex);
-        std::size_t flushed = 0;
+        // Synchronous unload through the coordinator: drains the active turn
+        // by default, cancels it with force=true, rejects new turns with 503
+        // while unloading, and answers 200 only after resident bytes reach 0.
         try {
-            flushed = engine_->flush_prefix_state_on_shutdown();
-            engine_->unload();
+            const UnloadResult result = impl_->coordinator->unload(UnloadOptions{.force = force});
+            nlohmann::json body{{"unloaded", true},
+                                {"resident_bytes", result.resident_bytes},
+                                {"flushed_segments", result.flushed_segments}};
+            res.set_content(body.dump(), "application/json");
+        } catch (const ModelCoordinator::UnavailableError&) {
+            fns->send_error(req, res, reject_error(*impl_->coordinator));
         } catch (const std::exception& e) {
             ApiError e2;
             e2.status = 500;
@@ -689,10 +809,7 @@ bool HttpServer::start() {
             e2.code = "internal_error";
             e2.message = e.what();
             fns->send_error(req, res, std::move(e2));
-            return;
         }
-        nlohmann::json body{{"unloaded", true}, {"resident_bytes", 0}, {"flushed_segments", flushed}};
-        res.set_content(body.dump(), "application/json");
     });
     svr.set_error_handler([](const httplib::Request& req, httplib::Response& res) {
         if (res.status == 404 && res.body.empty()) {
@@ -722,6 +839,38 @@ bool HttpServer::start() {
     impl_->port.store(port);
     impl_->listen_thread = std::thread([this] { impl_->svr.listen_after_bind(); });
     svr.wait_until_ready();
+
+    // Optional --preload: boot loaded instead of the ADR-0006 unloaded default.
+    if (!cfg_.preload_model.empty()) {
+        const ModelEntry* preload = cfg_.registry.find(cfg_.preload_model);
+        if (!preload) {
+            logger_.error("preload model '" + cfg_.preload_model + "' not found in registry");
+            stop();
+            return false;
+        }
+        try {
+            impl_->coordinator->preload(*preload);
+            logger_.info("preloaded model=" + preload->id);
+        } catch (const std::exception& e) {
+            logger_.error(std::string("preload failed: ") + e.what());
+            stop();
+            return false;
+        }
+    }
+
+    impl_->idle_stop.store(false);
+    impl_->idle_thread = std::thread([this] {
+        while (!impl_->idle_stop.load()) {
+            try {
+                if (impl_->coordinator->tick_idle()) {
+                    logger_.info("idle eviction unloaded the resident model");
+                }
+            } catch (const std::exception&) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    });
+
     started_.store(true);
     logger_.info("listening host=" + cfg_.host + " port=" + std::to_string(port) +
                  " models=" + std::to_string(cfg_.registry.models().size()));
@@ -730,6 +879,15 @@ bool HttpServer::start() {
 
 void HttpServer::stop() {
     if (!impl_) return;
+    impl_->idle_stop.store(true);
+    if (impl_->idle_thread.joinable() &&
+        impl_->idle_thread.get_id() != std::this_thread::get_id()) {
+        impl_->idle_thread.join();
+    }
+    if (impl_->pressure_source) {
+        cancel_memory_pressure_listener(impl_->pressure_source);
+        impl_->pressure_source = nullptr;
+    }
     try {
         impl_->svr.stop();
     } catch (const std::exception&) {
@@ -747,8 +905,7 @@ void HttpServer::shutdown() {
     impl_->handler_keepalive.reset(); // break HandlerFns self-reference cycle
     if (engine_) {
         try {
-            std::lock_guard<std::mutex> lock(impl_->engine_mutex);
-            const std::size_t flushed = engine_->flush_prefix_state_on_shutdown();
+            const std::size_t flushed = impl_->coordinator->flush_on_shutdown();
             logger_.info("shutdown flushed_segments=" + std::to_string(flushed));
         } catch (const std::exception& e) {
             logger_.warn(std::string("shutdown flush failed: ") + e.what());
@@ -759,6 +916,10 @@ void HttpServer::shutdown() {
 
 int HttpServer::run() {
     if (!start()) return 1;
+    // Production serving path installs the live macOS memory-pressure
+    // listener (embedders using start() directly may call
+    // install_memory_pressure_listener() themselves).
+    (void)install_memory_pressure_listener();
     while (!should_stop()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
