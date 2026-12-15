@@ -118,6 +118,9 @@ private:
     metal::PagedAttention& paged_attn_;
     metal::GatedDeltaNet& gdn_;
     std::uint32_t max_chunk_tokens_;
+    // Scratch was allocated for this many tokens; the current chunk may be
+    // stepped down (memory pressure) and restored up to this ceiling.
+    std::uint32_t allocated_max_chunk_tokens_;
 
     metal::ZeroCopyBuffer scratch_;
     // Layer-aliased offsets inside scratch_
