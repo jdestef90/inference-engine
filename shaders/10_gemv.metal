@@ -217,6 +217,35 @@ inline void unpack_q4k_pair(uint ir, device const uint8_t* scales,
     }
 }
 
+inline float q4k_block_dot(uint4 hdr, uint4 q128, uint sh, bool hi_ir,
+                           half4 x_lo0, half4 x_lo1, half4 x_lo2, half4 x_lo3,
+                           half4 x_hi0, half4 x_hi1, half4 x_hi2, half4 x_hi3,
+                           float sum_x_lo, float sum_x_hi) {
+    const float2 dd = float2(as_type<half2>(hdr.x));
+    const uint32_t km0 = hdr.y;
+    const uint32_t km1 = hdr.z;
+    const uint32_t km2 = hdr.w;
+    const uint32_t lo = (km2 >> sh) & 0xFFFFu;
+    const uint32_t hi0 = (km0 >> sh) & 0xFFFFu;
+    const uint32_t hi1 = (km1 >> sh) & 0xFFFFu;
+    const float sc0 = float(select((km0 >> sh) & 0x3Fu, (lo & 0x0Fu) | (((hi0 >> 6) << 4) & 0x30u), hi_ir));
+    const float sc1 = float(select((km0 >> (sh + 8u)) & 0x3Fu, ((lo >> 8) & 0x0Fu) | (((hi0 >> 14) << 4) & 0x30u), hi_ir));
+    const float m0  = float(select((km1 >> sh) & 0x3Fu, ((lo >> 4) & 0x0Fu) | (((hi1 >> 6) << 4) & 0x30u), hi_ir));
+    const float m1  = float(select((km1 >> (sh + 8u)) & 0x3Fu, ((lo >> 12) & 0x0Fu) | (((hi1 >> 14) << 4) & 0x30u), hi_ir));
+
+    const uchar4 q0 = as_type<uchar4>(q128.x);
+    const uchar4 q1 = as_type<uchar4>(q128.y);
+    const uchar4 q2 = as_type<uchar4>(q128.z);
+    const uchar4 q3 = as_type<uchar4>(q128.w);
+
+    const float dot_lo = dot(float4(q0 & 0x0Fu), float4(x_lo0)) + dot(float4(q1 & 0x0Fu), float4(x_lo1))
+                       + dot(float4(q2 & 0x0Fu), float4(x_lo2)) + dot(float4(q3 & 0x0Fu), float4(x_lo3));
+    const float dot_hi = dot(float4(q0 >> 4),    float4(x_hi0)) + dot(float4(q1 >> 4),    float4(x_hi1))
+                       + dot(float4(q2 >> 4),    float4(x_hi2)) + dot(float4(q3 >> 4),    float4(x_hi3));
+
+    return dd.x * (sc0 * dot_lo + sc1 * dot_hi) - dd.y * (m0 * sum_x_lo + m1 * sum_x_hi);
+}
+
 kernel void gemv_q4_k(device const block_q4_k* W [[buffer(0)]],
                       device const void* x [[buffer(1)]],
                       device void* y [[buffer(2)]],
@@ -235,7 +264,7 @@ kernel void gemv_q4_k(device const block_q4_k* W [[buffer(0)]],
     const bool y_f16 = (p.flags & 2u) != 0;
     const uint nb = p.K / QK_K;
 
-    // 32 threads: 4 blocks per iteration (8 threads per block)
+    // 32 threads: 4 blocks per iteration (8 threads per block, 16 bytes = 32 elems/thread)
     const uint ib_local = tiisg >> 3;
     const uint t8 = tiisg & 7u;
     const uint ir = t8 >> 1;
@@ -288,55 +317,45 @@ kernel void gemv_q4_k(device const block_q4_k* W [[buffer(0)]],
                 const uint4 hdr1 = *reinterpret_cast<device const uint4*>(b1);
                 const uint4 q128_1 = *reinterpret_cast<device const uint4*>(b1->qs + 32u * ir + il);
 
-                for (uint k = 0; k < 2u; ++k) {
-                    const uint4 hdr = (k == 0u) ? hdr0 : hdr1;
-                    const uint4 q128 = (k == 0u) ? q128_0 : q128_1;
-                    const float2 dd = float2(as_type<half2>(hdr.x));
-                    const uint32_t km0 = hdr.y;
-                    const uint32_t km1 = hdr.z;
-                    const uint32_t km2 = hdr.w;
-                    const uint32_t lo = (km2 >> sh) & 0xFFFFu;
-                    const uint32_t hi0 = (km0 >> sh) & 0xFFFFu;
-                    const uint32_t hi1 = (km1 >> sh) & 0xFFFFu;
-                    const float sc0 = float(select((km0 >> sh) & 0x3Fu, (lo & 0x0Fu) | (((hi0 >> 6) << 4) & 0x30u), hi_ir));
-                    const float sc1 = float(select((km0 >> (sh + 8u)) & 0x3Fu, ((lo >> 8) & 0x0Fu) | (((hi0 >> 14) << 4) & 0x30u), hi_ir));
-                    const float m0  = float(select((km1 >> sh) & 0x3Fu, ((lo >> 4) & 0x0Fu) | (((hi1 >> 6) << 4) & 0x30u), hi_ir));
-                    const float m1  = float(select((km1 >> (sh + 8u)) & 0x3Fu, ((lo >> 12) & 0x0Fu) | (((hi1 >> 14) << 4) & 0x30u), hi_ir));
-
-                    const uchar4 q0 = as_type<uchar4>(q128.x);
-                    const uchar4 q1 = as_type<uchar4>(q128.y);
-                    const uchar4 q2 = as_type<uchar4>(q128.z);
-                    const uchar4 q3 = as_type<uchar4>(q128.w);
-
-                    const float dot_lo = dot(float4(q0 & 0x0Fu), float4(x_lo0)) + dot(float4(q1 & 0x0Fu), float4(x_lo1))
-                                       + dot(float4(q2 & 0x0Fu), float4(x_lo2)) + dot(float4(q3 & 0x0Fu), float4(x_lo3));
-                    const float dot_hi = dot(float4(q0 >> 4),    float4(x_hi0)) + dot(float4(q1 >> 4),    float4(x_hi1))
-                                       + dot(float4(q2 >> 4),    float4(x_hi2)) + dot(float4(q3 >> 4),    float4(x_hi3));
-
-                    sumf[r + k] += dd.x * (sc0 * dot_lo + sc1 * dot_hi)
-                                 - dd.y * (m0 * sum_x_lo + m1 * sum_x_hi);
-                }
+                sumf[r + 0u] += q4k_block_dot(hdr0, q128_0, sh, hi_ir,
+                                              x_lo0, x_lo1, x_lo2, x_lo3,
+                                              x_hi0, x_hi1, x_hi2, x_hi3,
+                                              sum_x_lo, sum_x_hi);
+                sumf[r + 1u] += q4k_block_dot(hdr1, q128_1, sh, hi_ir,
+                                              x_lo0, x_lo1, x_lo2, x_lo3,
+                                              x_hi0, x_hi1, x_hi2, x_hi3,
+                                              sum_x_lo, sum_x_hi);
             }
         }
     } else {
         for (uint ib = ib_local; ib < nb; ib += 4u) {
             const uint base_x = ib * QK_K + ir * 64u + il;
-            const half4 x_lo0 = x_f16 ? *reinterpret_cast<device const half4*>(reinterpret_cast<device const half*>(x) + base_x + 0u)
-                                      : half4(*reinterpret_cast<device const float4*>(reinterpret_cast<device const float*>(x) + base_x + 0u));
-            const half4 x_lo1 = x_f16 ? *reinterpret_cast<device const half4*>(reinterpret_cast<device const half*>(x) + base_x + 4u)
-                                      : half4(*reinterpret_cast<device const float4*>(reinterpret_cast<device const float*>(x) + base_x + 4u));
-            const half4 x_lo2 = x_f16 ? *reinterpret_cast<device const half4*>(reinterpret_cast<device const half*>(x) + base_x + 8u)
-                                      : half4(*reinterpret_cast<device const float4*>(reinterpret_cast<device const float*>(x) + base_x + 8u));
-            const half4 x_lo3 = x_f16 ? *reinterpret_cast<device const half4*>(reinterpret_cast<device const half*>(x) + base_x + 12u)
-                                      : half4(*reinterpret_cast<device const float4*>(reinterpret_cast<device const float*>(x) + base_x + 12u));
-            const half4 x_hi0 = x_f16 ? *reinterpret_cast<device const half4*>(reinterpret_cast<device const half*>(x) + base_x + 32u)
-                                      : half4(*reinterpret_cast<device const float4*>(reinterpret_cast<device const float*>(x) + base_x + 32u));
-            const half4 x_hi1 = x_f16 ? *reinterpret_cast<device const half4*>(reinterpret_cast<device const half*>(x) + base_x + 36u)
-                                      : half4(*reinterpret_cast<device const float4*>(reinterpret_cast<device const float*>(x) + base_x + 36u));
-            const half4 x_hi2 = x_f16 ? *reinterpret_cast<device const half4*>(reinterpret_cast<device const half*>(x) + base_x + 40u)
-                                      : half4(*reinterpret_cast<device const float4*>(reinterpret_cast<device const float*>(x) + base_x + 40u));
-            const half4 x_hi3 = x_f16 ? *reinterpret_cast<device const half4*>(reinterpret_cast<device const half*>(x) + base_x + 44u)
-                                      : half4(*reinterpret_cast<device const float4*>(reinterpret_cast<device const float*>(x) + base_x + 44u));
+            half4 x_lo0, x_lo1, x_lo2, x_lo3, x_hi0, x_hi1, x_hi2, x_hi3;
+            if (x_f16) {
+                device const half* xh = reinterpret_cast<device const half*>(x) + base_x;
+                const uint4 vlo0 = *reinterpret_cast<device const uint4*>(xh + 0u);
+                const uint4 vlo1 = *reinterpret_cast<device const uint4*>(xh + 8u);
+                const uint4 vhi0 = *reinterpret_cast<device const uint4*>(xh + 32u);
+                const uint4 vhi1 = *reinterpret_cast<device const uint4*>(xh + 40u);
+                x_lo0 = as_type<half4>(vlo0.xy);
+                x_lo1 = as_type<half4>(vlo0.zw);
+                x_lo2 = as_type<half4>(vlo1.xy);
+                x_lo3 = as_type<half4>(vlo1.zw);
+                x_hi0 = as_type<half4>(vhi0.xy);
+                x_hi1 = as_type<half4>(vhi0.zw);
+                x_hi2 = as_type<half4>(vhi1.xy);
+                x_hi3 = as_type<half4>(vhi1.zw);
+            } else {
+                device const float* xf = reinterpret_cast<device const float*>(x) + base_x;
+                x_lo0 = half4(*reinterpret_cast<device const float4*>(xf + 0u));
+                x_lo1 = half4(*reinterpret_cast<device const float4*>(xf + 4u));
+                x_lo2 = half4(*reinterpret_cast<device const float4*>(xf + 8u));
+                x_lo3 = half4(*reinterpret_cast<device const float4*>(xf + 12u));
+                x_hi0 = half4(*reinterpret_cast<device const float4*>(xf + 32u));
+                x_hi1 = half4(*reinterpret_cast<device const float4*>(xf + 36u));
+                x_hi2 = half4(*reinterpret_cast<device const float4*>(xf + 40u));
+                x_hi3 = half4(*reinterpret_cast<device const float4*>(xf + 44u));
+            }
             const float4 sx_lo = float4(x_lo0) + float4(x_lo1) + float4(x_lo2) + float4(x_lo3);
             const float4 sx_hi = float4(x_hi0) + float4(x_hi1) + float4(x_hi2) + float4(x_hi3);
             const float sum_x_lo = sx_lo.x + sx_lo.y + sx_lo.z + sx_lo.w;
@@ -345,31 +364,11 @@ kernel void gemv_q4_k(device const block_q4_k* W [[buffer(0)]],
             for (uint r = 0; r < nr; ++r) {
                 device const block_q4_k* b = W + size_t(row0 + r) * nb + ib;
                 const uint4 hdr = *reinterpret_cast<device const uint4*>(b);
-                const float2 dd = float2(as_type<half2>(hdr.x));
-                const uint32_t km0 = hdr.y;
-                const uint32_t km1 = hdr.z;
-                const uint32_t km2 = hdr.w;
-                const uint32_t lo = (km2 >> sh) & 0xFFFFu;
-                const uint32_t hi0 = (km0 >> sh) & 0xFFFFu;
-                const uint32_t hi1 = (km1 >> sh) & 0xFFFFu;
-                const float sc0 = float(select((km0 >> sh) & 0x3Fu, (lo & 0x0Fu) | (((hi0 >> 6) << 4) & 0x30u), hi_ir));
-                const float sc1 = float(select((km0 >> (sh + 8u)) & 0x3Fu, ((lo >> 8) & 0x0Fu) | (((hi0 >> 14) << 4) & 0x30u), hi_ir));
-                const float m0  = float(select((km1 >> sh) & 0x3Fu, ((lo >> 4) & 0x0Fu) | (((hi1 >> 6) << 4) & 0x30u), hi_ir));
-                const float m1  = float(select((km1 >> (sh + 8u)) & 0x3Fu, ((lo >> 12) & 0x0Fu) | (((hi1 >> 14) << 4) & 0x30u), hi_ir));
-
                 const uint4 q128 = *reinterpret_cast<device const uint4*>(b->qs + 32u * ir + il);
-                const uchar4 q0 = as_type<uchar4>(q128.x);
-                const uchar4 q1 = as_type<uchar4>(q128.y);
-                const uchar4 q2 = as_type<uchar4>(q128.z);
-                const uchar4 q3 = as_type<uchar4>(q128.w);
-
-                const float dot_lo = dot(float4(q0 & 0x0Fu), float4(x_lo0)) + dot(float4(q1 & 0x0Fu), float4(x_lo1))
-                                   + dot(float4(q2 & 0x0Fu), float4(x_lo2)) + dot(float4(q3 & 0x0Fu), float4(x_lo3));
-                const float dot_hi = dot(float4(q0 >> 4),    float4(x_hi0)) + dot(float4(q1 >> 4),    float4(x_hi1))
-                                   + dot(float4(q2 >> 4),    float4(x_hi2)) + dot(float4(q3 >> 4),    float4(x_hi3));
-
-                sumf[r] += dd.x * (sc0 * dot_lo + sc1 * dot_hi)
-                         - dd.y * (m0 * sum_x_lo + m1 * sum_x_hi);
+                sumf[r] += q4k_block_dot(hdr, q128, sh, hi_ir,
+                                         x_lo0, x_lo1, x_lo2, x_lo3,
+                                         x_hi0, x_hi1, x_hi2, x_hi3,
+                                         sum_x_lo, sum_x_hi);
             }
         }
     }
@@ -535,6 +534,26 @@ constant float kvalues_iq4nl_f[16] = {
        1.0f,   13.0f,  25.0f,  38.0f,  53.0f,  69.0f,  89.0f, 113.0f
 };
 
+inline float iq4xs_block_dot(uint2 hdr, uint2 q64, uint ib_sub,
+                             half4 x_lo0, half4 x_lo1, half4 x_hi0, half4 x_hi1) {
+    const float d = float(as_type<half2>(hdr.x).x);
+    const uint scales_h = hdr.x >> 16;
+    const uint scales_l = hdr.y;
+    const uint low4 = (scales_l >> (4u * ib_sub)) & 0x0Fu;
+    const uint high2 = (scales_h >> (2u * ib_sub)) & 0x03u;
+    const int ls = int(low4 | (high2 << 4)) - 32;
+    const float dl = d * float(ls);
+
+    const uchar4 q0 = as_type<uchar4>(q64.x);
+    const uchar4 q1 = as_type<uchar4>(q64.y);
+    const float4 w_lo0 = float4(kvalues_iq4nl_f[q0.x & 0x0Fu], kvalues_iq4nl_f[q0.y & 0x0Fu], kvalues_iq4nl_f[q0.z & 0x0Fu], kvalues_iq4nl_f[q0.w & 0x0Fu]);
+    const float4 w_lo1 = float4(kvalues_iq4nl_f[q1.x & 0x0Fu], kvalues_iq4nl_f[q1.y & 0x0Fu], kvalues_iq4nl_f[q1.z & 0x0Fu], kvalues_iq4nl_f[q1.w & 0x0Fu]);
+    const float4 w_hi0 = float4(kvalues_iq4nl_f[q0.x >> 4],    kvalues_iq4nl_f[q0.y >> 4],    kvalues_iq4nl_f[q0.z >> 4],    kvalues_iq4nl_f[q0.w >> 4]);
+    const float4 w_hi1 = float4(kvalues_iq4nl_f[q1.x >> 4],    kvalues_iq4nl_f[q1.y >> 4],    kvalues_iq4nl_f[q1.z >> 4],    kvalues_iq4nl_f[q1.w >> 4]);
+    return dl * (dot(w_lo0, float4(x_lo0)) + dot(w_lo1, float4(x_lo1))
+               + dot(w_hi0, float4(x_hi0)) + dot(w_hi1, float4(x_hi1)));
+}
+
 kernel void gemv_iq4_xs(device const block_iq4_xs* W [[buffer(0)]],
                         device const void* x [[buffer(1)]],
                         device void* y [[buffer(2)]],
@@ -590,26 +609,8 @@ kernel void gemv_iq4_xs(device const block_iq4_xs* W [[buffer(0)]],
                 const uint2 hdr1 = *reinterpret_cast<device const uint2*>(b1);
                 const uint2 q64_1 = *reinterpret_cast<device const uint2*>(b1->qs + 16u * ib_sub + il);
 
-                for (uint k = 0; k < 2u; ++k) {
-                    const uint2 hdr = (k == 0u) ? hdr0 : hdr1;
-                    const uint2 q64 = (k == 0u) ? q64_0 : q64_1;
-                    const float d = float(as_type<half2>(hdr.x).x);
-                    const uint scales_h = hdr.x >> 16;
-                    const uint scales_l = hdr.y;
-                    const uint low4 = (scales_l >> (4u * ib_sub)) & 0x0Fu;
-                    const uint high2 = (scales_h >> (2u * ib_sub)) & 0x03u;
-                    const int ls = int(low4 | (high2 << 4)) - 32;
-                    const float dl = d * float(ls);
-
-                    const uchar4 q0 = as_type<uchar4>(q64.x);
-                    const uchar4 q1 = as_type<uchar4>(q64.y);
-                    const float4 w_lo0 = float4(kvalues_iq4nl_f[q0.x & 0x0Fu], kvalues_iq4nl_f[q0.y & 0x0Fu], kvalues_iq4nl_f[q0.z & 0x0Fu], kvalues_iq4nl_f[q0.w & 0x0Fu]);
-                    const float4 w_lo1 = float4(kvalues_iq4nl_f[q1.x & 0x0Fu], kvalues_iq4nl_f[q1.y & 0x0Fu], kvalues_iq4nl_f[q1.z & 0x0Fu], kvalues_iq4nl_f[q1.w & 0x0Fu]);
-                    const float4 w_hi0 = float4(kvalues_iq4nl_f[q0.x >> 4],    kvalues_iq4nl_f[q0.y >> 4],    kvalues_iq4nl_f[q0.z >> 4],    kvalues_iq4nl_f[q0.w >> 4]);
-                    const float4 w_hi1 = float4(kvalues_iq4nl_f[q1.x >> 4],    kvalues_iq4nl_f[q1.y >> 4],    kvalues_iq4nl_f[q1.z >> 4],    kvalues_iq4nl_f[q1.w >> 4]);
-                    sumf[r + k] += dl * (dot(w_lo0, float4(x_lo0)) + dot(w_lo1, float4(x_lo1))
-                                       + dot(w_hi0, float4(x_hi0)) + dot(w_hi1, float4(x_hi1)));
-                }
+                sumf[r + 0u] += iq4xs_block_dot(hdr0, q64_0, ib_sub, x_lo0, x_lo1, x_hi0, x_hi1);
+                sumf[r + 1u] += iq4xs_block_dot(hdr1, q64_1, ib_sub, x_lo0, x_lo1, x_hi0, x_hi1);
             }
         }
     } else {
