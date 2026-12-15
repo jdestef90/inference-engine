@@ -407,10 +407,20 @@ bool HttpServer::start() {
             return (should_abort && should_abort()) || impl_->coordinator->cancel_requested();
         };
         cbs.on_keepalive = on_keepalive;
+        bool inject_close_pending = false;
         cbs.on_token = [&](std::string_view piece) {
             if (prep.request.is_chat) {
+                const bool was_budget_exhausted = use_gemma4_parser
+                                                      ? gemma_parser.budget_exhausted()
+                                                      : qwen_parser.budget_exhausted();
                 ParsedDelta d = use_gemma4_parser ? gemma_parser.push_token(piece)
                                                   : qwen_parser.push_token(piece);
+                const bool now_budget_exhausted = use_gemma4_parser
+                                                      ? gemma_parser.budget_exhausted()
+                                                      : qwen_parser.budget_exhausted();
+                if (!was_budget_exhausted && now_budget_exhausted) {
+                    inject_close_pending = true;
+                }
                 out.raw_text.append(piece);
                 if (!d.reasoning_content.empty() || !d.content.empty() || !d.tool_calls.empty()) {
                     on_delta(d);
@@ -419,6 +429,11 @@ bool HttpServer::start() {
                 out.raw_text.append(piece);
                 on_raw_token(piece);
             }
+        };
+        cbs.should_inject_reasoning_close = [&]() {
+            if (!inject_close_pending) return false;
+            inject_close_pending = false;
+            return true;
         };
         // Coordinator turn lease: performs the zero-overlap load/swap protocol
         // before generation and reports swap timings back to the caller.

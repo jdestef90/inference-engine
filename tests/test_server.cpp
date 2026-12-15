@@ -619,6 +619,11 @@ public:
     std::uint32_t chunk_tokens = 2048;
     std::string loaded_id_str;
     std::string loaded_path_str;
+    std::string arch_str;
+    std::atomic<int> inject_close_calls{0};
+    std::vector<std::string> post_inject_pieces;
+
+    std::string architecture(const ModelEntry&) override { return arch_str; }
 
     std::vector<std::int32_t> tokenize_prompt(const ModelEntry&, std::string_view text) override {
         std::vector<std::int32_t> out;
@@ -721,6 +726,7 @@ public:
             return r;
         }
         std::int64_t emitted = 0;
+        bool switched_post_inject = false;
         for (const auto& piece : pieces) {
             // Poll disconnect before every decode token, like the real engine.
             if (aborted()) {
@@ -731,13 +737,32 @@ public:
             }
             if (cbs.on_token) cbs.on_token(piece);
             ++emitted;
+            if (cbs.should_inject_reasoning_close && cbs.should_inject_reasoning_close()) {
+                ++inject_close_calls;
+                if (!post_inject_pieces.empty()) {
+                    switched_post_inject = true;
+                    break;
+                }
+            }
             for (int i = 0; i < token_delay_ms.load(); ++i) {
                 if (aborted()) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
-        r.timings.predicted_n = static_cast<std::int64_t>(pieces.size());
-        r.timings.predicted_ms = 0.5 * static_cast<double>(pieces.size());
+        if (switched_post_inject) {
+            for (const auto& piece : post_inject_pieces) {
+                if (aborted()) {
+                    ++aborted_count;
+                    r.stop = StopKind::Aborted;
+                    r.timings.predicted_n = emitted;
+                    return r;
+                }
+                if (cbs.on_token) cbs.on_token(piece);
+                ++emitted;
+            }
+        }
+        r.timings.predicted_n = emitted;
+        r.timings.predicted_ms = 0.5 * static_cast<double>(emitted);
         return r;
     }
     EngineStatus status() const override {
@@ -1462,6 +1487,69 @@ TEST_CASE("http: cross-model swap turn keeps SSE alive and reports swap_ms; alia
     CHECK(alias->body.find(R"("swap_ms":0.0,)") != std::string::npos); // same weights: 0 ms
     CHECK(fake->load_calls.load() == loads_after_preload + 2);          // no reload for the alias turn
     CHECK(fake->unload_calls.load() == unloads_after_preload + 2);
+}
+
+TEST_CASE("HTTP chat/completions: reasoning_budget > 0 signals decode-loop close injection for qwen35 and gemma4") {
+    auto engine = std::make_unique<FakeEngine>();
+    FakeEngine* fake = engine.get();
+    TestServer ts(std::move(engine));
+    auto cli = ts.client();
+
+    SUBCASE("qwen35: budget cut mid-UTF-8/tag triggers single injection then tool_calls") {
+        fake->arch_str = "qwen35";
+        fake->inject_close_calls = 0;
+        const std::string e_acute = "\xC3\xA9";
+        fake->pieces = {"<think>", "caf" + e_acute.substr(0, 1), e_acute.substr(1) + "<tool_ca", "ll>still_thinking"};
+        fake->post_inject_pieces = {
+            "<tool_call><function=search><parameter=q>ok</parameter></function></tool_call>"
+        };
+
+        auto res = cli.Post(
+            "/v1/chat/completions",
+            R"({"model":"fake-model","reasoning_budget":2,"stream":false,"messages":[{"role":"user","content":"hi"}]})",
+            "application/json");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(fake->inject_close_calls.load() == 1);
+        CHECK(res->body.find(R"("finish_reason":"tool_calls")") != std::string::npos);
+        CHECK(res->body.find("\"reasoning_content\":\"caf" + e_acute + "\"") != std::string::npos);
+        CHECK(res->body.find("<tool_ca") == std::string::npos);
+        CHECK(res->body.find(R"("name":"search")") != std::string::npos);
+    }
+
+    SUBCASE("gemma4: budget cut mid-thought triggers single injection then content") {
+        fake->arch_str = "gemma4";
+        fake->inject_close_calls = 0;
+        fake->pieces = {"<|channel>thought\n", "step 1 ", "step 2", "leaked_thought"};
+        fake->post_inject_pieces = {"final answer"};
+
+        auto res = cli.Post(
+            "/v1/chat/completions",
+            R"({"model":"fake-model","reasoning_budget":2,"stream":true,"messages":[{"role":"user","content":"hi"}]})",
+            "application/json");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(fake->inject_close_calls.load() == 1);
+        CHECK(res->body.find("final answer") != std::string::npos);
+        CHECK(res->body.find("leaked_thought") == std::string::npos);
+    }
+
+    SUBCASE("natural close before budget does not trigger injection") {
+        fake->arch_str = "qwen35";
+        fake->inject_close_calls = 0;
+        fake->pieces = {"<think>", "short", "</think>", "answer"};
+        fake->post_inject_pieces.clear();
+
+        auto res = cli.Post(
+            "/v1/chat/completions",
+            R"({"model":"fake-model","reasoning_budget":5,"stream":false,"messages":[{"role":"user","content":"hi"}]})",
+            "application/json");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(fake->inject_close_calls.load() == 0);
+        CHECK(res->body.find(R"("reasoning_content":"short")") != std::string::npos);
+        CHECK(res->body.find(R"("content":"answer")") != std::string::npos);
+    }
 }
 
 } // namespace

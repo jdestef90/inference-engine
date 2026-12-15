@@ -72,6 +72,7 @@ struct Qwen35Traits {
     static constexpr const char* kSystemMarker = "<|im_start|>system";
     static constexpr const char* kUserMarker = "<|im_start|>user";
     static constexpr const char* kEndTurnToken = "<|im_end|>";
+    static constexpr std::string_view kReasoningCloseTag = "</think>\n";
     static constexpr const char* kUnsupportedMsg =
         "m1infer serve: unsupported architecture (qwen35/qwen35moe runners supported in v1)";
 
@@ -102,7 +103,7 @@ struct Qwen35Traits {
                                const core::SamplingParams&, std::uint32_t, std::uint32_t,
                                std::vector<std::int32_t>&,
                                const GenerationCallbacks&, GenerationResult&,
-                               EmitFn&&, bool&) {
+                               EmitFn&&, std::uint32_t&, bool&, bool&) {
         return false;
     }
 };
@@ -132,6 +133,7 @@ struct Gemma4Traits {
     static constexpr const char* kSystemMarker = "<start_of_turn>system";
     static constexpr const char* kUserMarker = "<start_of_turn>user";
     static constexpr const char* kEndTurnToken = "<turn|>";
+    static constexpr std::string_view kReasoningCloseTag = "<channel|>";
     static constexpr const char* kUnsupportedMsg =
         "m1infer serve: unsupported architecture (gemma4 runner only)";
 
@@ -184,7 +186,7 @@ struct Gemma4Traits {
                                std::vector<std::int32_t>& generated,
                                const GenerationCallbacks& callbacks,
                                GenerationResult& result, EmitFn&& emit_token,
-                               bool& hit_length) {
+                               std::uint32_t& pos, bool& hit_length, bool& budget_cut) {
         if (!extra.draft_runner || sampling.temperature != 0.0f || generated.empty()) {
             return false;
         }
@@ -215,6 +217,15 @@ struct Gemma4Traits {
                 if (generated.size() >= gen_cap) {
                     hit_length = true;
                     break;
+                }
+                if (callbacks.should_inject_reasoning_close &&
+                    callbacks.should_inject_reasoning_close()) {
+                    const std::uint32_t rollback_len =
+                        prompt_len + static_cast<std::uint32_t>(generated.size()) - 1u;
+                    (void)prefix_pool.rollback_kv_tail(state, rollback_len);
+                    pos = rollback_len;
+                    budget_cut = true;
+                    return false;
                 }
             }
         }
@@ -448,24 +459,66 @@ public:
 
         std::uint32_t pos = static_cast<std::uint32_t>(ids.size());
         bool hit_length = gen_cap > 0 && generated.size() >= gen_cap;
+        bool stop_hit = false;
+        bool budget_cut = !hit_length && !generated.empty() &&
+                          callbacks.should_inject_reasoning_close &&
+                          callbacks.should_inject_reasoning_close();
+
+        auto run_decode_step = [&](std::int32_t tok, std::uint32_t step_pos) {
+            return moe_runner_
+                       ? moe_runner_->decode_step(tok, step_pos, state)
+                       : runner_->decode_step(tok, step_pos, state);
+        };
+        auto maybe_inject_close = [&](bool force_pending) {
+            if (hit_length || stop_hit || generated.empty() || generated.size() >= gen_cap) {
+                return;
+            }
+            const bool should_inject =
+                force_pending ||
+                (callbacks.should_inject_reasoning_close &&
+                 callbacks.should_inject_reasoning_close());
+            if (!should_inject) return;
+            const auto close_ids = meta_tokenizer_->encode(
+                Traits::kReasoningCloseTag, /*parse_special=*/true);
+            auto cands = run_decode_step(generated.back(), pos++);
+            for (std::int32_t cid : close_ids) {
+                recent.push_back(cid);
+                cands = run_decode_step(cid, pos++);
+            }
+            auto next_res = core::Sampler::sample(cands, params, recent, rng);
+            if (next_res.token_id < 0 || next_res.is_stop) {
+                stop_hit = true;
+                return;
+            }
+            emit_token(next_res.token_id);
+            if (generated.size() >= gen_cap) hit_length = true;
+        };
+
         const bool ran_mtp =
-            runner_ && Traits::run_mtp_decode(
-                           extra_, *runner_, *prefix_pool_, state, sampling, params,
-                           static_cast<std::uint32_t>(ids.size()), gen_cap, generated,
-                           callbacks, result, emit_token, hit_length);
+            !budget_cut && !hit_length && runner_ &&
+            Traits::run_mtp_decode(
+                extra_, *runner_, *prefix_pool_, state, sampling, params,
+                static_cast<std::uint32_t>(ids.size()), gen_cap, generated,
+                callbacks, result, emit_token, pos, hit_length, budget_cut);
         if (!ran_mtp) {
-            while (!hit_length && generated.size() < gen_cap) {
+            if (budget_cut) {
+                maybe_inject_close(/*force_pending=*/true);
+                budget_cut = false;
+            }
+            while (!hit_length && !stop_hit && generated.size() < gen_cap) {
                 if (callbacks.should_abort && callbacks.should_abort()) {
                     result.stop = StopKind::Aborted;
                     break;
                 }
-                const auto cands = moe_runner_
-                                       ? moe_runner_->decode_step(generated.back(), pos++, state)
-                                       : runner_->decode_step(generated.back(), pos++, state);
+                const auto cands = run_decode_step(generated.back(), pos++);
                 auto res = core::Sampler::sample(cands, params, recent, rng);
                 if (res.token_id < 0 || res.is_stop) break;
                 emit_token(res.token_id);
-                if (generated.size() >= gen_cap) hit_length = true;
+                if (generated.size() >= gen_cap) {
+                    hit_length = true;
+                    break;
+                }
+                maybe_inject_close(/*force_pending=*/false);
             }
         }
         if (hit_length && generated.size() >= gen_cap) {
