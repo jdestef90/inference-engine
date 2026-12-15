@@ -1,3 +1,4 @@
+#include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
@@ -20,24 +21,6 @@ constexpr std::size_t align256(std::size_t v) {
     return (v + 255u) & ~std::size_t(255u);
 }
 
-metal::QuantType to_metal_quant(weights::GgmlType t) {
-    switch (t) {
-        case weights::GgmlType::F32: return metal::QuantType::F32;
-        case weights::GgmlType::F16: return metal::QuantType::F16;
-        case weights::GgmlType::Q8_0: return metal::QuantType::Q8_0;
-        case weights::GgmlType::Q4_K: return metal::QuantType::Q4_K;
-        case weights::GgmlType::Q5_K: return metal::QuantType::Q5_K;
-        case weights::GgmlType::Q6_K: return metal::QuantType::Q6_K;
-        case weights::GgmlType::IQ4_XS: return metal::QuantType::IQ4_XS;
-        case weights::GgmlType::IQ4_NL: return metal::QuantType::IQ4_NL;
-        case weights::GgmlType::IQ3_S: return metal::QuantType::IQ3_S;
-        default:
-            throw std::runtime_error(
-                std::string("Qwen35MoeRunner: unsupported tensor quant type: ") +
-                std::string(weights::to_string(t)));
-    }
-}
-
 TensorSlice require_tensor(const ExpertStreamedModelPool& pool, std::string_view name) {
     const auto* tv = pool.find_tensor(name);
     if (tv == nullptr) {
@@ -47,7 +30,7 @@ TensorSlice require_tensor(const ExpertStreamedModelPool& pool, std::string_view
     TensorSlice s;
     s.mtl_buffer = pool.dense_buffer().native_buffer();
     s.offset = tv->buffer_offset;
-    s.qtype = to_metal_quant(tv->descriptor.type);
+    s.qtype = to_metal_quant(tv->descriptor.type, "Qwen35MoeRunner");
     for (int i = 0; i < 4; ++i) {
         s.ne[i] = tv->descriptor.dims[i];
     }
@@ -74,12 +57,6 @@ metal::ShaderLibraryOptions make_shader_options(const Qwen35MoeRunnerOptions& op
     }
 #endif
     return slo;
-}
-
-float f16_value(std::uint16_t bits) {
-    __fp16 h;
-    std::memcpy(&h, &bits, 2);
-    return static_cast<float>(h);
 }
 
 } // namespace
@@ -339,6 +316,8 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                             cfg_.rms_norm_eps, 0.0f, true, false, true);
     encode_linear(kernels_, cmd_buf, lw.router, sb, off_norm_, sb, off_router_logits_, M, true,
                   false);
+    encode_linear(kernels_, cmd_buf, lw.shexp_gate_inp, sb, off_norm_, sb, off_shexp_scalar_, M,
+                  true, false);
 }
 
 void Qwen35MoeRunner::run_shared_expert(void* cmd_buf, const LayerView& lw, std::uint32_t tokens) {
@@ -430,23 +409,6 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         }
         return routes;
     };
-    auto compute_shexp_scalars = [&](const LayerView& lw) {
-        const auto* gate_vec = reinterpret_cast<const float*>(
-            static_cast<const std::uint8_t*>(pool_->dense_buffer().contents()) +
-            lw.shexp_gate_inp.offset);
-        const auto* norm = reinterpret_cast<const std::uint16_t*>(
-            static_cast<const std::uint8_t*>(scratch_.contents()) + off_norm_);
-        auto* out = reinterpret_cast<float*>(static_cast<std::uint8_t*>(scratch_.contents()) +
-                                             off_shexp_scalar_);
-        for (std::uint32_t t = 0; t < chunk_n; ++t) {
-            double acc = 0.0;
-            const auto* row = norm + static_cast<std::size_t>(t) * cfg_.d_model;
-            for (std::uint32_t i = 0; i < cfg_.d_model; ++i) {
-                acc += static_cast<double>(f16_value(row[i])) * gate_vec[i];
-            }
-            out[t] = static_cast<float>(acc);
-        }
-    };
     auto encode_moe = [&](void* cmd, const LayerView& lw, std::uint32_t token_begin,
                           std::uint32_t token_count, std::uint32_t topk, std::size_t ids_off,
                           std::size_t weights_off, std::size_t moe_out_off,
@@ -517,7 +479,9 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         const auto& lw = layers_[l];
         void* cmd = kernels_.new_command_buffer();
-        run_attn_phase(cmd, lw, state, act);
+        void* enc = kernels_.begin_compute_encoder(cmd);
+        run_attn_phase(enc, lw, state, act);
+        kernels_.end_compute_encoder(enc);
         Prefetch next_prefetch;
         if (mode_a) {
             kernels_.commit_async(cmd);
@@ -530,7 +494,6 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         }
 
         const auto routes = compute_routes();
-        compute_shexp_scalars(lw);
 
         if (mode_a) {
             if (cur_prefetch.active) {
@@ -548,10 +511,12 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                 build_slot_table(by_expert);
                 void* cmd2 = kernels_.new_command_buffer();
                 shared_event_.encode_wait(cmd2, cur_prefetch.event_value);
-                run_shared_expert(cmd2, lw, chunk_n);
-                encode_moe(cmd2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_, off_topk_weights_,
+                void* enc2 = kernels_.begin_compute_encoder(cmd2);
+                run_shared_expert(enc2, lw, chunk_n);
+                encode_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_, off_topk_weights_,
                            off_moe_out_, cur_prefetch.side);
-                residual_adds(cmd2, true, false);
+                residual_adds(enc2, true, false);
+                kernels_.end_compute_encoder(enc2);
                 kernels_.commit_async(cmd2);
                 try {
                     cur_prefetch.batch.wait();
@@ -618,11 +583,12 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                     build_slot_table(by_expert);
                     void* cmd2 = kernels_.new_command_buffer();
                     shared_event_.encode_wait(cmd2, ev);
+                    void* enc2 = kernels_.begin_compute_encoder(cmd2);
                     if (first_wave) {
-                        run_shared_expert(cmd2, lw, chunk_n);
+                        run_shared_expert(enc2, lw, chunk_n);
                         first_wave = false;
                     }
-                    encode_moe(cmd2, lw, w0, w1 - w0, cfg_.top_k_experts,
+                    encode_moe(enc2, lw, w0, w1 - w0, cfg_.top_k_experts,
                                off_topk_ids_ + static_cast<std::size_t>(w0) * cfg_.top_k_experts * 4,
                                off_topk_weights_ +
                                    static_cast<std::size_t>(w0) * cfg_.top_k_experts * 4,
@@ -630,8 +596,9 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                                cur_prefetch.side);
                     const bool last_wave = w1 == chunk_n;
                     if (last_wave) {
-                        residual_adds(cmd2, true, false);
+                        residual_adds(enc2, true, false);
                     }
+                    kernels_.end_compute_encoder(enc2);
                     kernels_.commit_async(cmd2);
                     try {
                         batch.wait();
@@ -667,58 +634,72 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                     miss_list.push_back(e);
                 }
             }
-            // Wave 1 (immediate): shared expert + cached routed experts.
-            void* cmd1 = kernels_.new_command_buffer();
-            run_shared_expert(cmd1, lw, chunk_n);
-            const bool decode_wave_split = chunk_n == 1 && !cached_list.empty();
-            if (decode_wave_split) {
-                auto* wave_ids = reinterpret_cast<std::uint32_t*>(
-                    static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
-                auto* wave_ws = reinterpret_cast<float*>(
-                    static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
-                std::uint32_t n_cached_wave = 0;
-                for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
-                    const std::uint32_t e = routes[0].ids[k];
-                    if (by_expert.count(e) != 0) {
-                        wave_ids[n_cached_wave] = e;
-                        wave_ws[n_cached_wave] = routes[0].weights[k];
-                        ++n_cached_wave;
+            if (miss_list.empty()) {
+                // Warm-hit collapse: all routed experts are in Expert Cache;
+                // run shared expert + routed experts + residual adds in one
+                // command buffer and one encoder with zero split-wave sync.
+                build_slot_table(by_expert);
+                void* cmd1 = kernels_.new_command_buffer();
+                void* enc1 = kernels_.begin_compute_encoder(cmd1);
+                run_shared_expert(enc1, lw, chunk_n);
+                encode_moe(enc1, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
+                           off_topk_weights_, off_moe_out_, 0);
+                residual_adds(enc1, true, false);
+                kernels_.end_compute_encoder(enc1);
+                kernels_.commit_and_wait(cmd1);
+            } else {
+                // Wave 1 (immediate): shared expert + cached routed experts.
+                void* cmd1 = kernels_.new_command_buffer();
+                void* enc1 = kernels_.begin_compute_encoder(cmd1);
+                run_shared_expert(enc1, lw, chunk_n);
+                const bool decode_wave_split = chunk_n == 1 && !cached_list.empty();
+                if (decode_wave_split) {
+                    auto* wave_ids = reinterpret_cast<std::uint32_t*>(
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
+                    auto* wave_ws = reinterpret_cast<float*>(
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
+                    std::uint32_t n_cached_wave = 0;
+                    for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+                        const std::uint32_t e = routes[0].ids[k];
+                        if (by_expert.count(e) != 0) {
+                            wave_ids[n_cached_wave] = e;
+                            wave_ws[n_cached_wave] = routes[0].weights[k];
+                            ++n_cached_wave;
+                        }
+                    }
+                    build_slot_table(by_expert);
+                    encode_moe(enc1, lw, 0, 1, n_cached_wave, off_wave_ids_, off_wave_weights_,
+                               off_moe_out_, 0);
+                }
+                kernels_.end_compute_encoder(enc1);
+                kernels_.commit_async(cmd1);
+
+                // Stream misses in parallel with wave 1 above: admit into the
+                // Expert Cache when possible, otherwise the staging ring.
+                std::vector<ExpertLoadItem> items;
+                std::uint32_t next_ring_slot = 0;
+                for (const std::uint32_t e : miss_list) {
+                    if (const auto slot = cache.insert(expert_key(l, e)); slot.has_value()) {
+                        by_expert[e] = {e, 0u, *slot};
+                        items.push_back({e, 0u, *slot});
+                    } else {
+                        by_expert[e] = {e, 1u, next_ring_slot};
+                        items.push_back({e, 1u, next_ring_slot});
+                        ++next_ring_slot;
                     }
                 }
-                build_slot_table(by_expert);
-                encode_moe(cmd1, lw, 0, 1, n_cached_wave, off_wave_ids_, off_wave_weights_,
-                           off_moe_out_, 0);
-            }
-            kernels_.commit_async(cmd1);
+                const std::uint64_t ev = shared_event_.next_value();
+                auto batch = submit_expert_loads(l, items, 0);
+                batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
 
-            // Stream misses in parallel with wave 1 above: admit into the
-            // Expert Cache when possible, otherwise the staging ring.
-            std::vector<ExpertLoadItem> items;
-            std::uint32_t next_ring_slot = 0;
-            for (const std::uint32_t e : miss_list) {
-                if (const auto slot = cache.insert(expert_key(l, e)); slot.has_value()) {
-                    by_expert[e] = {e, 0u, *slot};
-                    items.push_back({e, 0u, *slot});
-                } else {
-                    by_expert[e] = {e, 1u, next_ring_slot};
-                    items.push_back({e, 1u, next_ring_slot});
-                    ++next_ring_slot;
-                }
-            }
-            const std::uint64_t ev = shared_event_.next_value();
-            auto batch = submit_expert_loads(l, items, 0);
-            batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
-
-            void* cmd2 = kernels_.new_command_buffer();
-            shared_event_.encode_wait(cmd2, ev);
-            if (chunk_n == 1) {
-                // Wave-1 reads the wave/slot-table buffers being rewritten
-                // below; it must be complete first (streaming above already
-                // overlapped its GPU execution).
-                kernels_.wait_completed(cmd1);
-                cmd1 = nullptr;
-                const bool has_miss_wave = !miss_list.empty();
-                if (has_miss_wave) {
+                void* cmd2 = kernels_.new_command_buffer();
+                shared_event_.encode_wait(cmd2, ev);
+                if (chunk_n == 1) {
+                    // Wave-1 reads the wave/slot-table buffers being rewritten
+                    // below; it must be complete first (streaming above already
+                    // overlapped its GPU execution).
+                    kernels_.wait_completed(cmd1);
+                    cmd1 = nullptr;
                     auto* wave_ids = reinterpret_cast<std::uint32_t*>(
                         static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
                     auto* wave_ws = reinterpret_cast<float*>(
@@ -733,28 +714,32 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                         }
                     }
                     build_slot_table(by_expert);
-                    encode_moe(cmd2, lw, 0, 1, n_miss_wave, off_wave_ids_, off_wave_weights_,
+                    void* enc2 = kernels_.begin_compute_encoder(cmd2);
+                    encode_moe(enc2, lw, 0, 1, n_miss_wave, off_wave_ids_, off_wave_weights_,
                                off_moe_out2_, 0);
+                    residual_adds(enc2, decode_wave_split, true);
+                    kernels_.end_compute_encoder(enc2);
+                } else {
+                    build_slot_table(by_expert);
+                    void* enc2 = kernels_.begin_compute_encoder(cmd2);
+                    encode_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
+                               off_topk_weights_, off_moe_out_, 0);
+                    residual_adds(enc2, true, false);
+                    kernels_.end_compute_encoder(enc2);
                 }
-                residual_adds(cmd2, decode_wave_split, has_miss_wave);
-            } else {
-                build_slot_table(by_expert);
-                encode_moe(cmd2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_, off_topk_weights_,
-                           off_moe_out_, 0);
-                residual_adds(cmd2, true, false);
-            }
-            kernels_.commit_async(cmd2);
-            try {
-                batch.wait();
-            } catch (...) {
-                if (cmd1 != nullptr) kernels_.wait_completed(cmd1);
+                kernels_.commit_async(cmd2);
+                try {
+                    batch.wait();
+                } catch (...) {
+                    if (cmd1 != nullptr) kernels_.wait_completed(cmd1);
+                    kernels_.wait_completed(cmd2);
+                    throw;
+                }
+                if (cmd1 != nullptr) {
+                    kernels_.wait_completed(cmd1);
+                }
                 kernels_.wait_completed(cmd2);
-                throw;
             }
-            if (cmd1 != nullptr) {
-                kernels_.wait_completed(cmd1);
-            }
-            kernels_.wait_completed(cmd2);
         }
     }
 }
@@ -800,12 +785,14 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
     run_chunk(1, pos, state);
 
     void* cmd = kernels_.new_command_buffer();
-    run_lm_head(cmd, 0);
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    run_lm_head(enc, 0);
     const std::uint32_t k =
         std::clamp<std::uint32_t>(top_k, 1u, std::min<std::uint32_t>(256u, cfg_.vocab_size));
-    kernels_.encode_topk(cmd, scratch_.native_buffer(), off_logits_,
+    kernels_.encode_topk(enc, scratch_.native_buffer(), off_logits_,
                          topk_out_buf_[slot].native_buffer(), 0, scratch_.native_buffer(),
                          off_topk_scratch_, cfg_.vocab_size, k, false);
+    kernels_.end_compute_encoder(enc);
     kernels_.commit_async(cmd);
     kernels_.wait_completed(cmd);
     state.current_seq_len = pos + 1u;
@@ -824,7 +811,9 @@ std::vector<float> Qwen35MoeRunner::eval_logits_f32(std::span<const std::int32_t
     const std::uint32_t rem = total % max_chunk_tokens_;
     const std::uint32_t last_row = (rem == 0 ? max_chunk_tokens_ : rem) - 1u;
     void* cmd = kernels_.new_command_buffer();
-    run_lm_head(cmd, last_row);
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    run_lm_head(enc, last_row);
+    kernels_.end_compute_encoder(enc);
     kernels_.commit_and_wait(cmd);
     const auto* logits_ptr = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);
@@ -980,7 +969,9 @@ std::vector<float> Qwen35MoeRunner::eval_logits_f32_warm(std::span<const std::in
         last_row = last_chunk_n - 1u;
     }
     void* cmd = kernels_.new_command_buffer();
-    run_lm_head(cmd, last_row);
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    run_lm_head(enc, last_row);
+    kernels_.end_compute_encoder(enc);
     kernels_.commit_and_wait(cmd);
     const auto* logits_ptr = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);

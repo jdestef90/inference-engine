@@ -79,27 +79,42 @@ inline void moe_gemv_4rows(device const uint8_t* W,
                            bool x_f16,
                            uint tiisg,
                            thread float sumf[4]) {
+    const uint nr = min(4u, N - row0);
     switch (wtype) {
         case 0u: { // F32
             device const float* Wf = reinterpret_cast<device const float*>(W);
-            for (uint k = tiisg; k < K; k += 32u) {
+            const uint k_vec = K & ~3u;
+            for (uint k = tiisg * 4u; k < k_vec; k += 128u) {
+                const float4 xv = moe_load_act4_f32(x, x_offset_elems + k, x_f16);
+                for (uint r = 0; r < nr; ++r) {
+                    const float4 wv = *reinterpret_cast<device const float4*>(
+                        Wf + size_t(row0 + r) * K + k);
+                    sumf[r] += dot(wv, xv);
+                }
+            }
+            for (uint k = k_vec + tiisg; k < K; k += 32u) {
                 const float xv = load_act_f32(x, x_offset_elems + k, x_f16);
-                for (uint r = 0; r < 4u; ++r) {
-                    if (row0 + r < N) {
-                        sumf[r] += Wf[size_t(row0 + r) * K + k] * xv;
-                    }
+                for (uint r = 0; r < nr; ++r) {
+                    sumf[r] += Wf[size_t(row0 + r) * K + k] * xv;
                 }
             }
             break;
         }
         case 1u: { // F16
             device const half* Wh = reinterpret_cast<device const half*>(W);
-            for (uint k = tiisg; k < K; k += 32u) {
+            const uint k_vec = K & ~3u;
+            for (uint k = tiisg * 4u; k < k_vec; k += 128u) {
+                const float4 xv = moe_load_act4_f32(x, x_offset_elems + k, x_f16);
+                for (uint r = 0; r < nr; ++r) {
+                    const float4 wv = float4(*reinterpret_cast<device const half4*>(
+                        Wh + size_t(row0 + r) * K + k));
+                    sumf[r] += dot(wv, xv);
+                }
+            }
+            for (uint k = k_vec + tiisg; k < K; k += 32u) {
                 const float xv = load_act_f32(x, x_offset_elems + k, x_f16);
-                for (uint r = 0; r < 4u; ++r) {
-                    if (row0 + r < N) {
-                        sumf[r] += float(Wh[size_t(row0 + r) * K + k]) * xv;
-                    }
+                for (uint r = 0; r < nr; ++r) {
+                    sumf[r] += float(Wh[size_t(row0 + r) * K + k]) * xv;
                 }
             }
             break;
@@ -115,15 +130,13 @@ inline void moe_gemv_4rows(device const uint8_t* W,
                     const uint bx = x_offset_elems + ib * QK8_0 + il;
                     const float4 x_lo = moe_load_act4_f32(x, bx, x_f16);
                     const float4 x_hi = moe_load_act4_f32(x, bx + 16u, x_f16);
-                    for (uint r = 0; r < 4u; ++r) {
-                        if (row0 + r < N) {
-                            device const block_q8_0* b = Wq + size_t(row0 + r) * nb + ib;
-                            const float4 w_lo = float4(float(b->qs[il + 0]), float(b->qs[il + 1]),
-                                                       float(b->qs[il + 2]), float(b->qs[il + 3]));
-                            const float4 w_hi = float4(float(b->qs[il + 16]), float(b->qs[il + 17]),
-                                                       float(b->qs[il + 18]), float(b->qs[il + 19]));
-                            sumf[r] += float(b->d) * (dot(w_lo, x_lo) + dot(w_hi, x_hi));
-                        }
+                    for (uint r = 0; r < nr; ++r) {
+                        device const block_q8_0* b = Wq + size_t(row0 + r) * nb + ib;
+                        const char4 w_lo = as_type<char4>(
+                            *reinterpret_cast<device const short2*>(b->qs + il));
+                        const char4 w_hi = as_type<char4>(
+                            *reinterpret_cast<device const short2*>(b->qs + il + 16u));
+                        sumf[r] += float(b->d) * (dot(float4(w_lo), x_lo) + dot(float4(w_hi), x_hi));
                     }
                 }
             }
@@ -132,33 +145,46 @@ inline void moe_gemv_4rows(device const uint8_t* W,
         case 3u: { // Q4_K
             device const block_q4_k* Wq = reinterpret_cast<device const block_q4_k*>(W);
             const uint nb = K / QK_K;
-            const uint il = tiisg >> 3;
-            const uint ir = tiisg & 7u;
-            const uint is = il * 2u;
-            const uint n_off = ir * 4u;
-            for (uint ib = 0; ib < nb; ++ib) {
-                const uint bx = x_offset_elems + ib * QK_K + il * 64u + n_off;
-                const float4 x_lo = moe_load_act4_f32(x, bx, x_f16);
-                const float4 x_hi = moe_load_act4_f32(x, bx + 32u, x_f16);
-                for (uint r = 0; r < 4u; ++r) {
-                    if (row0 + r < N) {
-                        device const block_q4_k* b = Wq + size_t(row0 + r) * nb + ib;
-                        uint sc0, mn0, sc1, mn1;
-                        moe_unpack_q4k_scale_min(is + 0u, b->scales, sc0, mn0);
-                        moe_unpack_q4k_scale_min(is + 1u, b->scales, sc1, mn1);
-                        const float d = float(b->d);
-                        const float dmin = float(b->dmin);
-                        const uint qoff = il * 32u + n_off;
-                        const uint8_t q0 = b->qs[qoff + 0u];
-                        const uint8_t q1 = b->qs[qoff + 1u];
-                        const uint8_t q2 = b->qs[qoff + 2u];
-                        const uint8_t q3 = b->qs[qoff + 3u];
-                        const float4 ql = float4(q0 & 0x0Fu, q1 & 0x0Fu, q2 & 0x0Fu, q3 & 0x0Fu);
-                        const float4 qh = float4(q0 >> 4, q1 >> 4, q2 >> 4, q3 >> 4);
-                        const float4 w_lo = (d * float(sc0)) * ql - (dmin * float(mn0));
-                        const float4 w_hi = (d * float(sc1)) * qh - (dmin * float(mn1));
-                        sumf[r] += dot(w_lo, x_lo) + dot(w_hi, x_hi);
-                    }
+            const uint ib_local = tiisg >> 4;
+            const uint t16 = tiisg & 15u;
+            const uint ir = t16 >> 2;
+            const uint il = (t16 & 3u) * 8u;
+            for (uint ib = ib_local; ib < nb; ib += 2u) {
+                const uint bx = x_offset_elems + ib * QK_K + ir * 64u + il;
+                const float4 x_lo0 = moe_load_act4_f32(x, bx + 0u, x_f16);
+                const float4 x_lo1 = moe_load_act4_f32(x, bx + 4u, x_f16);
+                const float4 x_hi0 = moe_load_act4_f32(x, bx + 32u, x_f16);
+                const float4 x_hi1 = moe_load_act4_f32(x, bx + 36u, x_f16);
+                const float sum_x_lo = x_lo0.x + x_lo0.y + x_lo0.z + x_lo0.w +
+                                       x_lo1.x + x_lo1.y + x_lo1.z + x_lo1.w;
+                const float sum_x_hi = x_hi0.x + x_hi0.y + x_hi0.z + x_hi0.w +
+                                       x_hi1.x + x_hi1.y + x_hi1.z + x_hi1.w;
+                for (uint r = 0; r < nr; ++r) {
+                    device const block_q4_k* b = Wq + size_t(row0 + r) * nb + ib;
+                    const float2 dd = float2(*reinterpret_cast<device const half2*>(b));
+                    device const uint32_t* s32 = reinterpret_cast<device const uint32_t*>(b->scales);
+                    const uint32_t km0 = s32[0];
+                    const uint32_t km1 = s32[1];
+                    const uint32_t km2 = s32[2];
+                    const uint sh = 16u * (ir & 1u);
+                    const uint32_t lo = (km2 >> sh) & 0xFFFFu;
+                    const uint32_t hi0 = (km0 >> sh) & 0xFFFFu;
+                    const uint32_t hi1 = (km1 >> sh) & 0xFFFFu;
+                    const bool hi_ir = (ir >= 2u);
+                    const float sc0 = float(select((km0 >> sh) & 0x3Fu, (lo & 0x0Fu) | (((hi0 >> 6) << 4) & 0x30u), hi_ir));
+                    const float sc1 = float(select((km0 >> (sh + 8u)) & 0x3Fu, ((lo >> 8) & 0x0Fu) | (((hi0 >> 14) << 4) & 0x30u), hi_ir));
+                    const float m0  = float(select((km1 >> sh) & 0x3Fu, ((lo >> 4) & 0x0Fu) | (((hi1 >> 6) << 4) & 0x30u), hi_ir));
+                    const float m1  = float(select((km1 >> (sh + 8u)) & 0x3Fu, ((lo >> 12) & 0x0Fu) | (((hi1 >> 14) << 4) & 0x30u), hi_ir));
+
+                    const uint2 q64 = *reinterpret_cast<device const uint2*>(b->qs + 32u * ir + il);
+                    const uchar4 q0 = as_type<uchar4>(q64.x);
+                    const uchar4 q1 = as_type<uchar4>(q64.y);
+
+                    const float dot_lo = dot(float4(q0 & 0x0Fu), x_lo0) + dot(float4(q1 & 0x0Fu), x_lo1);
+                    const float dot_hi = dot(float4(q0 >> 4),    x_hi0) + dot(float4(q1 >> 4),    x_hi1);
+
+                    sumf[r] += dd.x * (sc0 * dot_lo + sc1 * dot_hi)
+                             - dd.y * (m0 * sum_x_lo + m1 * sum_x_hi);
                 }
             }
             break;
@@ -166,36 +192,56 @@ inline void moe_gemv_4rows(device const uint8_t* W,
         case 4u: { // Q5_K
             device const block_q5_k* Wq = reinterpret_cast<device const block_q5_k*>(W);
             const uint nb = K / QK_K;
-            const uint il = tiisg >> 3;
-            const uint ir = tiisg & 7u;
-            const uint is = il * 2u;
-            const uint n_off = ir * 4u;
-            const uint hm1 = 1u << (il * 2u);
-            const uint hm2 = 1u << (il * 2u + 1u);
-            for (uint ib = 0; ib < nb; ++ib) {
-                const uint bx = x_offset_elems + ib * QK_K + il * 64u + n_off;
-                const float4 x_lo = moe_load_act4_f32(x, bx, x_f16);
-                const float4 x_hi = moe_load_act4_f32(x, bx + 32u, x_f16);
-                for (uint r = 0; r < 4u; ++r) {
-                    if (row0 + r < N) {
-                        device const block_q5_k* b = Wq + size_t(row0 + r) * nb + ib;
-                        uint sc0, mn0, sc1, mn1;
-                        moe_unpack_q4k_scale_min(is + 0u, b->scales, sc0, mn0);
-                        moe_unpack_q4k_scale_min(is + 1u, b->scales, sc1, mn1);
-                        const float d = float(b->d);
-                        const float dmin = float(b->dmin);
-                        const uint qoff = il * 32u + n_off;
-                        float4 ql, qh;
-                        for (uint j = 0; j < 4u; ++j) {
-                            const uint8_t qb = b->qs[qoff + j];
-                            const uint8_t qhb = b->qh[n_off + j];
-                            ql[j] = float((qb & 0x0Fu) + ((qhb & hm1) ? 16u : 0u));
-                            qh[j] = float((qb >> 4) + ((qhb & hm2) ? 16u : 0u));
-                        }
-                        const float4 w_lo = (d * float(sc0)) * ql - (dmin * float(mn0));
-                        const float4 w_hi = (d * float(sc1)) * qh - (dmin * float(mn1));
-                        sumf[r] += dot(w_lo, x_lo) + dot(w_hi, x_hi);
-                    }
+            const uint ib_local = tiisg >> 4;
+            const uint t16 = tiisg & 15u;
+            const uint ir = t16 >> 2;
+            const uint il = (t16 & 3u) * 8u;
+            const uint sh0 = 2u * ir;
+            const uint sh1 = 2u * ir + 1u;
+            for (uint ib = ib_local; ib < nb; ib += 2u) {
+                const uint bx = x_offset_elems + ib * QK_K + ir * 64u + il;
+                const float4 x_lo0 = moe_load_act4_f32(x, bx + 0u, x_f16);
+                const float4 x_lo1 = moe_load_act4_f32(x, bx + 4u, x_f16);
+                const float4 x_hi0 = moe_load_act4_f32(x, bx + 32u, x_f16);
+                const float4 x_hi1 = moe_load_act4_f32(x, bx + 36u, x_f16);
+                const float sum_x_lo = x_lo0.x + x_lo0.y + x_lo0.z + x_lo0.w +
+                                       x_lo1.x + x_lo1.y + x_lo1.z + x_lo1.w;
+                const float sum_x_hi = x_hi0.x + x_hi0.y + x_hi0.z + x_hi0.w +
+                                       x_hi1.x + x_hi1.y + x_hi1.z + x_hi1.w;
+                for (uint r = 0; r < nr; ++r) {
+                    device const block_q5_k* b = Wq + size_t(row0 + r) * nb + ib;
+                    const float2 dd = float2(*reinterpret_cast<device const half2*>(b));
+                    device const uint32_t* s32 = reinterpret_cast<device const uint32_t*>(b->scales);
+                    const uint32_t km0 = s32[0];
+                    const uint32_t km1 = s32[1];
+                    const uint32_t km2 = s32[2];
+                    const uint sh = 16u * (ir & 1u);
+                    const uint32_t lo = (km2 >> sh) & 0xFFFFu;
+                    const uint32_t hi0 = (km0 >> sh) & 0xFFFFu;
+                    const uint32_t hi1 = (km1 >> sh) & 0xFFFFu;
+                    const bool hi_ir = (ir >= 2u);
+                    const float sc0 = float(select((km0 >> sh) & 0x3Fu, (lo & 0x0Fu) | (((hi0 >> 6) << 4) & 0x30u), hi_ir));
+                    const float sc1 = float(select((km0 >> (sh + 8u)) & 0x3Fu, ((lo >> 8) & 0x0Fu) | (((hi0 >> 14) << 4) & 0x30u), hi_ir));
+                    const float m0  = float(select((km1 >> sh) & 0x3Fu, ((lo >> 4) & 0x0Fu) | (((hi1 >> 6) << 4) & 0x30u), hi_ir));
+                    const float m1  = float(select((km1 >> (sh + 8u)) & 0x3Fu, ((lo >> 12) & 0x0Fu) | (((hi1 >> 14) << 4) & 0x30u), hi_ir));
+
+                    const uint2 q64 = *reinterpret_cast<device const uint2*>(b->qs + 32u * ir + il);
+                    const uint2 h64 = *reinterpret_cast<device const uint2*>(b->qh + il);
+                    const uchar4 q0 = as_type<uchar4>(q64.x);
+                    const uchar4 q1 = as_type<uchar4>(q64.y);
+                    const uchar4 hm0 = as_type<uchar4>(h64.x);
+                    const uchar4 hm1 = as_type<uchar4>(h64.y);
+
+                    const float4 q_lo0 = float4((q0 & 0x0Fu) | (((hm0 >> sh0) & 1u) << 4));
+                    const float4 q_lo1 = float4((q1 & 0x0Fu) | (((hm1 >> sh0) & 1u) << 4));
+                    const float4 q_hi0 = float4((q0 >> 4)    | (((hm0 >> sh1) & 1u) << 4));
+                    const float4 q_hi1 = float4((q1 >> 4)    | (((hm1 >> sh1) & 1u) << 4));
+
+                    const float dot_lo = dot(q_lo0, x_lo0) + dot(q_lo1, x_lo1);
+                    const float dot_hi = dot(q_hi0, x_hi0) + dot(q_hi1, x_hi1);
+
+                    sumf[r] += dd.x * (sc0 * dot_lo + sc1 * dot_hi)
+                             - dd.y * (m0 * sum_x_lo + m1 * sum_x_hi);
                 }
             }
             break;
@@ -203,46 +249,38 @@ inline void moe_gemv_4rows(device const uint8_t* W,
         case 5u: { // Q6_K
             device const block_q6_k* Wq = reinterpret_cast<device const block_q6_k*>(W);
             const uint nb = K / QK_K;
-            const uint half_idx = tiisg >> 4;
-            const uint l_base = (tiisg & 15u) * 2u;
-            const uint is = l_base >> 4;
-            for (uint ib = 0; ib < nb; ++ib) {
-                const uint bx = x_offset_elems + ib * QK_K + half_idx * 128u + l_base;
-                const float x00 = load_act_f32(x, bx + 0u, x_f16);
-                const float x01 = load_act_f32(x, bx + 1u, x_f16);
-                const float x10 = load_act_f32(x, bx + 32u, x_f16);
-                const float x11 = load_act_f32(x, bx + 33u, x_f16);
-                const float x20 = load_act_f32(x, bx + 64u, x_f16);
-                const float x21 = load_act_f32(x, bx + 65u, x_f16);
-                const float x30 = load_act_f32(x, bx + 96u, x_f16);
-                const float x31 = load_act_f32(x, bx + 97u, x_f16);
-                for (uint r = 0; r < 4u; ++r) {
-                    if (row0 + r < N) {
-                        device const block_q6_k* b = Wq + size_t(row0 + r) * nb + ib;
-                        const float d = float(b->d);
-                        const uint sc_off = half_idx * 8u + is;
-                        const float s0 = d * float(b->scales[sc_off + 0u]);
-                        const float s2 = d * float(b->scales[sc_off + 2u]);
-                        const float s4 = d * float(b->scales[sc_off + 4u]);
-                        const float s6 = d * float(b->scales[sc_off + 6u]);
-                        const uint ql_off = half_idx * 64u + l_base;
-                        const uint qh_off = half_idx * 32u + l_base;
-                        for (uint j = 0; j < 2u; ++j) {
-                            const uint8_t ql0 = b->ql[ql_off + j];
-                            const uint8_t ql1 = b->ql[ql_off + 32u + j];
-                            const uint8_t qh0 = b->qh[qh_off + j];
-                            const int q1 = int((ql0 & 0x0Fu) | (((qh0 >> 0) & 3u) << 4)) - 32;
-                            const int q2 = int((ql1 & 0x0Fu) | (((qh0 >> 2) & 3u) << 4)) - 32;
-                            const int q3 = int((ql0 >> 4)    | (((qh0 >> 4) & 3u) << 4)) - 32;
-                            const int q4 = int((ql1 >> 4)    | (((qh0 >> 6) & 3u) << 4)) - 32;
-                            const float xv0 = (j == 0u) ? x00 : x01;
-                            const float xv1 = (j == 0u) ? x10 : x11;
-                            const float xv2 = (j == 0u) ? x20 : x21;
-                            const float xv3 = (j == 0u) ? x30 : x31;
-                            sumf[r] += s0 * float(q1) * xv0 + s2 * float(q2) * xv1 +
-                                       s4 * float(q3) * xv2 + s6 * float(q4) * xv3;
-                        }
-                    }
+            const uint ib_local = tiisg >> 4;
+            const uint t16 = tiisg & 15u;
+            const uint half_idx = t16 >> 3;
+            const uint il = (t16 & 7u) * 4u;
+            const uint is = il >> 4;
+            for (uint ib = ib_local; ib < nb; ib += 2u) {
+                const uint bx = x_offset_elems + ib * QK_K + half_idx * 128u + il;
+                const float4 x0 = moe_load_act4_f32(x, bx +  0u, x_f16);
+                const float4 x1 = moe_load_act4_f32(x, bx + 32u, x_f16);
+                const float4 x2 = moe_load_act4_f32(x, bx + 64u, x_f16);
+                const float4 x3 = moe_load_act4_f32(x, bx + 96u, x_f16);
+                for (uint r = 0; r < nr; ++r) {
+                    device const block_q6_k* b = Wq + size_t(row0 + r) * nb + ib;
+                    device const uint8_t* ql = b->ql + 64u * half_idx + il;
+                    device const uint8_t* qh = b->qh + 32u * half_idx + il;
+                    device const int8_t* sc = b->scales + 8u * half_idx + is;
+
+                    const uchar4 ql0 = as_type<uchar4>(*reinterpret_cast<device const ushort2*>(ql));
+                    const uchar4 ql1 = as_type<uchar4>(*reinterpret_cast<device const ushort2*>(ql + 32u));
+                    const uchar4 qh0 = as_type<uchar4>(*reinterpret_cast<device const ushort2*>(qh));
+
+                    const float4 q1 = float4(int4((ql0 & 0x0Fu) | (((qh0 >> 0) & 3u) << 4)) - 32);
+                    const float4 q2 = float4(int4((ql1 & 0x0Fu) | (((qh0 >> 2) & 3u) << 4)) - 32);
+                    const float4 q3 = float4(int4((ql0 >> 4)    | (((qh0 >> 4) & 3u) << 4)) - 32);
+                    const float4 q4 = float4(int4((ql1 >> 4)    | (((qh0 >> 6) & 3u) << 4)) - 32);
+
+                    const float d = float(b->d);
+                    const float acc = float(sc[0]) * dot(q1, x0)
+                                    + float(sc[2]) * dot(q2, x1)
+                                    + float(sc[4]) * dot(q3, x2)
+                                    + float(sc[6]) * dot(q4, x3);
+                    sumf[r] += d * acc;
                 }
             }
             break;
@@ -256,26 +294,20 @@ inline void moe_gemv_4rows(device const uint8_t* W,
                 const uint bx = x_offset_elems + ib * QK_K + ib_sub * 32u + il;
                 const float4 x_lo = moe_load_act4_f32(x, bx, x_f16);
                 const float4 x_hi = moe_load_act4_f32(x, bx + 16u, x_f16);
-                for (uint r = 0; r < 4u; ++r) {
-                    if (row0 + r < N) {
-                        device const block_iq4_xs* b = Wq + size_t(row0 + r) * nb + ib;
-                        const uint low4 = (b->scales_l[ib_sub >> 1] >> (4u * (ib_sub & 1u))) & 0x0Fu;
-                        const uint high2 = (b->scales_h >> (2u * ib_sub)) & 0x03u;
-                        const int ls = int(low4 | (high2 << 4)) - 32;
-                        const float dl = float(b->d) * float(ls);
-                        const uint qoff = 16u * ib_sub + il;
-                        const uint8_t q0 = b->qs[qoff + 0u];
-                        const uint8_t q1 = b->qs[qoff + 1u];
-                        const uint8_t q2 = b->qs[qoff + 2u];
-                        const uint8_t q3 = b->qs[qoff + 3u];
-                        const float4 w_lo = float4(
-                            float(kvalues_iq4nl[q0 & 0x0Fu]), float(kvalues_iq4nl[q1 & 0x0Fu]),
-                            float(kvalues_iq4nl[q2 & 0x0Fu]), float(kvalues_iq4nl[q3 & 0x0Fu]));
-                        const float4 w_hi = float4(
-                            float(kvalues_iq4nl[q0 >> 4]), float(kvalues_iq4nl[q1 >> 4]),
-                            float(kvalues_iq4nl[q2 >> 4]), float(kvalues_iq4nl[q3 >> 4]));
-                        sumf[r] += dl * (dot(w_lo, x_lo) + dot(w_hi, x_hi));
-                    }
+                for (uint r = 0; r < nr; ++r) {
+                    device const block_iq4_xs* b = Wq + size_t(row0 + r) * nb + ib;
+                    const uint low4 = (b->scales_l[ib_sub >> 1] >> (4u * (ib_sub & 1u))) & 0x0Fu;
+                    const uint high2 = (b->scales_h >> (2u * ib_sub)) & 0x03u;
+                    const int ls = int(low4 | (high2 << 4)) - 32;
+                    const float dl = float(b->d) * float(ls);
+                    const uchar4 q = *reinterpret_cast<device const uchar4*>(b->qs + 16u * ib_sub + il);
+                    const float4 w_lo = float4(
+                        float(kvalues_iq4nl[q.x & 0x0Fu]), float(kvalues_iq4nl[q.y & 0x0Fu]),
+                        float(kvalues_iq4nl[q.z & 0x0Fu]), float(kvalues_iq4nl[q.w & 0x0Fu]));
+                    const float4 w_hi = float4(
+                        float(kvalues_iq4nl[q.x >> 4]), float(kvalues_iq4nl[q.y >> 4]),
+                        float(kvalues_iq4nl[q.z >> 4]), float(kvalues_iq4nl[q.w >> 4]));
+                    sumf[r] += dl * (dot(w_lo, x_lo) + dot(w_hi, x_hi));
                 }
             }
             break;
@@ -291,22 +323,18 @@ inline void moe_gemv_4rows(device const uint8_t* W,
                     const uint bx = x_offset_elems + ib * QK8_0 + il;
                     const float4 x_lo = moe_load_act4_f32(x, bx, x_f16);
                     const float4 x_hi = moe_load_act4_f32(x, bx + 16u, x_f16);
-                    for (uint r = 0; r < 4u; ++r) {
-                        if (row0 + r < N) {
-                            device const block_iq4_nl* b = Wq + size_t(row0 + r) * nb + ib;
-                            const float d = float(b->d);
-                            const uint8_t q0 = b->qs[il + 0u];
-                            const uint8_t q1 = b->qs[il + 1u];
-                            const uint8_t q2 = b->qs[il + 2u];
-                            const uint8_t q3 = b->qs[il + 3u];
-                            const float4 w_lo = float4(
-                                float(kvalues_iq4nl[q0 & 0x0Fu]), float(kvalues_iq4nl[q1 & 0x0Fu]),
-                                float(kvalues_iq4nl[q2 & 0x0Fu]), float(kvalues_iq4nl[q3 & 0x0Fu]));
-                            const float4 w_hi = float4(
-                                float(kvalues_iq4nl[q0 >> 4]), float(kvalues_iq4nl[q1 >> 4]),
-                                float(kvalues_iq4nl[q2 >> 4]), float(kvalues_iq4nl[q3 >> 4]));
-                            sumf[r] += d * (dot(w_lo, x_lo) + dot(w_hi, x_hi));
-                        }
+                    for (uint r = 0; r < nr; ++r) {
+                        device const block_iq4_nl* b = Wq + size_t(row0 + r) * nb + ib;
+                        const float d = float(b->d);
+                        const uchar4 q = as_type<uchar4>(
+                            *reinterpret_cast<device const ushort2*>(b->qs + il));
+                        const float4 w_lo = float4(
+                            float(kvalues_iq4nl[q.x & 0x0Fu]), float(kvalues_iq4nl[q.y & 0x0Fu]),
+                            float(kvalues_iq4nl[q.z & 0x0Fu]), float(kvalues_iq4nl[q.w & 0x0Fu]));
+                        const float4 w_hi = float4(
+                            float(kvalues_iq4nl[q.x >> 4]), float(kvalues_iq4nl[q.y >> 4]),
+                            float(kvalues_iq4nl[q.z >> 4]), float(kvalues_iq4nl[q.w >> 4]));
+                        sumf[r] += d * (dot(w_lo, x_lo) + dot(w_hi, x_hi));
                     }
                 }
             }
@@ -321,31 +349,30 @@ inline void moe_gemv_4rows(device const uint8_t* W,
                 const uint bx = x_offset_elems + ib * QK_K + ib_sub * 32u + l * 8u;
                 const float4 x_lo = moe_load_act4_f32(x, bx, x_f16);
                 const float4 x_hi = moe_load_act4_f32(x, bx + 4u, x_f16);
-                for (uint r = 0; r < 4u; ++r) {
-                    if (row0 + r < N) {
-                        device const block_iq3_s* b = Wq + size_t(row0 + r) * nb + ib;
-                        const uint8_t s_byte = b->scales[ib_sub >> 1];
-                        const uint s4 = (ib_sub & 1u) ? (s_byte >> 4) : (s_byte & 0x0Fu);
-                        const float db = float(b->d) * float(1u + 2u * s4);
-                        const uint qh_byte = b->qh[ib_sub];
-                        const uint qs_off = ib_sub * 8u + 2u * l;
-                        const uint idx1 = uint(b->qs[qs_off + 0u]) | ((qh_byte << (8u - 2u * l)) & 256u);
-                        const uint idx2 = uint(b->qs[qs_off + 1u]) | ((qh_byte << (7u - 2u * l)) & 256u);
-                        const uint32_t g1 = iq3s_grid[idx1];
-                        const uint32_t g2 = iq3s_grid[idx2];
-                        const uint sign_byte = b->signs[ib_sub * 4u + l];
-                        const float4 w1 = float4(
-                            float((g1 >>  0) & 0xFFu) * ((sign_byte & 0x01u) ? -1.0f : 1.0f),
-                            float((g1 >>  8) & 0xFFu) * ((sign_byte & 0x02u) ? -1.0f : 1.0f),
-                            float((g1 >> 16) & 0xFFu) * ((sign_byte & 0x04u) ? -1.0f : 1.0f),
-                            float((g1 >> 24) & 0xFFu) * ((sign_byte & 0x08u) ? -1.0f : 1.0f));
-                        const float4 w2 = float4(
-                            float((g2 >>  0) & 0xFFu) * ((sign_byte & 0x10u) ? -1.0f : 1.0f),
-                            float((g2 >>  8) & 0xFFu) * ((sign_byte & 0x20u) ? -1.0f : 1.0f),
-                            float((g2 >> 16) & 0xFFu) * ((sign_byte & 0x40u) ? -1.0f : 1.0f),
-                            float((g2 >> 24) & 0xFFu) * ((sign_byte & 0x80u) ? -1.0f : 1.0f));
-                        sumf[r] += db * (dot(w1, x_lo) + dot(w2, x_hi));
-                    }
+                for (uint r = 0; r < nr; ++r) {
+                    device const block_iq3_s* b = Wq + size_t(row0 + r) * nb + ib;
+                    const uint8_t s_byte = b->scales[ib_sub >> 1];
+                    const uint s4 = (ib_sub & 1u) ? (s_byte >> 4) : (s_byte & 0x0Fu);
+                    const float db = float(b->d) * float(1u + 2u * s4);
+                    const uint qh_byte = b->qh[ib_sub];
+                    const uint qs_off = ib_sub * 8u + 2u * l;
+                    const uint qs16 = uint(*reinterpret_cast<device const ushort*>(b->qs + qs_off));
+                    const uint idx1 = (qs16 & 0xFFu) | ((qh_byte << (8u - 2u * l)) & 256u);
+                    const uint idx2 = (qs16 >> 8)     | ((qh_byte << (7u - 2u * l)) & 256u);
+                    const uint32_t g1 = iq3s_grid[idx1];
+                    const uint32_t g2 = iq3s_grid[idx2];
+                    const uint sign_byte = b->signs[ib_sub * 4u + l];
+                    const float4 w1 = float4(
+                        float((g1 >>  0) & 0xFFu) * select(1.0f, -1.0f, (sign_byte & 0x01u) != 0u),
+                        float((g1 >>  8) & 0xFFu) * select(1.0f, -1.0f, (sign_byte & 0x02u) != 0u),
+                        float((g1 >> 16) & 0xFFu) * select(1.0f, -1.0f, (sign_byte & 0x04u) != 0u),
+                        float((g1 >> 24) & 0xFFu) * select(1.0f, -1.0f, (sign_byte & 0x08u) != 0u));
+                    const float4 w2 = float4(
+                        float((g2 >>  0) & 0xFFu) * select(1.0f, -1.0f, (sign_byte & 0x10u) != 0u),
+                        float((g2 >>  8) & 0xFFu) * select(1.0f, -1.0f, (sign_byte & 0x20u) != 0u),
+                        float((g2 >> 16) & 0xFFu) * select(1.0f, -1.0f, (sign_byte & 0x40u) != 0u),
+                        float((g2 >> 24) & 0xFFu) * select(1.0f, -1.0f, (sign_byte & 0x80u) != 0u));
+                    sumf[r] += db * (dot(w1, x_lo) + dot(w2, x_hi));
                 }
             }
             break;

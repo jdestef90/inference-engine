@@ -467,7 +467,8 @@ void run_moe_case_impl(TestEnv& env,
                        std::uint32_t top_k,
                        std::uint32_t d_model,
                        std::uint32_t d_ff_exp,
-                       std::uint32_t seed) {
+                       std::uint32_t seed,
+                       bool use_shared_encoder = false) {
     INFO("wtype=" << static_cast<int>(wtype)
          << " act=" << static_cast<int>(act)
          << " tokens=" << num_tokens
@@ -603,8 +604,9 @@ void run_moe_case_impl(TestEnv& env,
     std::memcpy(w_buf.contents(), topk_weights.data(), topk_weights.size() * sizeof(float));
 
     void* cmd = env.dense.new_command_buffer();
+    void* enc = use_shared_encoder ? env.dense.begin_compute_encoder(cmd) : nullptr;
     env.moe.encode_moe_forward(
-        cmd, wtype, down_wtype, act,
+        use_shared_encoder ? enc : cmd, wtype, down_wtype, act,
         expert_cache_buf.native_buffer(), 0,
         staging_ring_buf.native_buffer(), 0,
         slot_table_buf.native_buffer(), 0,
@@ -617,6 +619,9 @@ void run_moe_case_impl(TestEnv& env,
         scratch_buf.native_buffer(), 0,
         num_tokens, num_experts, top_k, d_model, d_ff_exp,
         true, true);
+    if (use_shared_encoder) {
+        env.dense.end_compute_encoder(enc);
+    }
     env.dense.commit_and_wait(cmd);
 
     const auto* out_gpu = static_cast<const std::uint16_t*>(out_buf.contents());
@@ -679,5 +684,13 @@ TEST_SUITE("MoEKernels") {
             run_moe_case(env, qt, MoEActivation::SwiGLU, false, 1, 8, 4, 256, 256, 700 + static_cast<std::uint32_t>(qt));
             run_moe_case(env, qt, MoEActivation::GeGLU, true, 37, 8, 4, 256, 256, 800 + static_cast<std::uint32_t>(qt));
         }
+    }
+
+    TEST_CASE("Shared compute encoder reuse in decode and prefill") {
+        TestEnv env;
+        run_moe_case_impl(env, QuantType::IQ4_XS, QuantType::IQ4_XS, MoEActivation::SwiGLU, false,
+                          1, 16, 4, 256, 256, 1201, /*use_shared_encoder=*/true);
+        run_moe_case_impl(env, QuantType::IQ3_S, QuantType::IQ4_NL, MoEActivation::GeGLU, true,
+                          37, 16, 4, 256, 256, 1202, /*use_shared_encoder=*/true);
     }
 }

@@ -73,6 +73,8 @@ struct PagedAttention::Impl {
     id<MTLComputePipelineState> append_f16 = nil;
     id<MTLComputePipelineState> fwd_q8_0 = nil;
     id<MTLComputePipelineState> fwd_f16 = nil;
+    id<MTLComputePipelineState> prefill_q8_0 = nil;
+    id<MTLComputePipelineState> prefill_f16 = nil;
 };
 
 PagedAttention::PagedAttention(void* device, ShaderRuntime& runtime)
@@ -85,6 +87,8 @@ PagedAttention::PagedAttention(void* device, ShaderRuntime& runtime)
     impl_->append_f16 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_append_kv_f16");
     impl_->fwd_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_paged_q8_0");
     impl_->fwd_f16 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_paged_f16");
+    impl_->prefill_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_prefill_q8_0");
+    impl_->prefill_f16 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_prefill_f16");
 }
 
 PagedAttention::~PagedAttention() = default;
@@ -180,8 +184,13 @@ void PagedAttention::forward_offset(void* cmd_buf,
     validate_config(cfg);
     detail::ScopedComputeEncoder se(cmd_buf);
     id<MTLComputeCommandEncoder> enc = se.enc;
-    id<MTLComputePipelineState> pso =
-        (cfg.kv_type == KvQuantType::Q8_0) ? impl_->fwd_q8_0 : impl_->fwd_f16;
+    const bool use_tiled_prefill = (n_q_tokens > 1u);
+    id<MTLComputePipelineState> pso = nil;
+    if (use_tiled_prefill) {
+        pso = (cfg.kv_type == KvQuantType::Q8_0) ? impl_->prefill_q8_0 : impl_->prefill_f16;
+    } else {
+        pso = (cfg.kv_type == KvQuantType::Q8_0) ? impl_->fwd_q8_0 : impl_->fwd_f16;
+    }
     [enc setComputePipelineState:pso];
     [enc setBuffer:(__bridge id<MTLBuffer>)q_in_f16 offset:q_in_offset atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)k_pages_buf offset:0 atIndex:1];
@@ -191,11 +200,19 @@ void PagedAttention::forward_offset(void* cmd_buf,
     FaParams params = make_params(cfg, q_start_pos, n_q_tokens, kv_len);
     [enc setBytes:&params length:sizeof(params) atIndex:5];
 
-    const NSUInteger sg_per_tg = (n_q_tokens >= 4) ? 4 : n_q_tokens;
-    const NSUInteger n_q_tiles = (n_q_tokens + sg_per_tg - 1) / sg_per_tg;
-    MTLSize tg_count = MTLSizeMake(n_q_tiles, cfg.n_q_heads, 1);
-    MTLSize tg_size = MTLSizeMake(32, sg_per_tg, 1);
-    [enc dispatchThreadgroups:tg_count threadsPerThreadgroup:tg_size];
+    if (use_tiled_prefill) {
+        constexpr NSUInteger kPrefillBr = 32;
+        const NSUInteger n_q_tiles = (n_q_tokens + kPrefillBr - 1) / kPrefillBr;
+        MTLSize tg_count = MTLSizeMake(n_q_tiles, cfg.n_q_heads, 1);
+        MTLSize tg_size = MTLSizeMake(256, 1, 1);
+        [enc dispatchThreadgroups:tg_count threadsPerThreadgroup:tg_size];
+    } else {
+        const NSUInteger sg_per_tg = (n_q_tokens >= 4) ? 4 : n_q_tokens;
+        const NSUInteger n_q_tiles = (n_q_tokens + sg_per_tg - 1) / sg_per_tg;
+        MTLSize tg_count = MTLSizeMake(n_q_tiles, cfg.n_q_heads, 1);
+        MTLSize tg_size = MTLSizeMake(32, sg_per_tg, 1);
+        [enc dispatchThreadgroups:tg_count threadsPerThreadgroup:tg_size];
+    }
 }
 
 } // namespace m1infer::metal

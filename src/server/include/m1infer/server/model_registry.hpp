@@ -1,5 +1,7 @@
 #pragma once
 
+#include <m1infer/core/model_coordinator.hpp>
+
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -31,15 +33,8 @@ SamplingSettings engine_default_sampling();
 ResolvedSampling resolve_sampling(const SamplingSettings& request,
                                   const SamplingSettings& alias_defaults);
 
-struct ModelEntry {
-    std::string id;
-    std::filesystem::path path;
-    std::string draft_model;
+struct ModelEntry : core::ModelDescriptor {
     SamplingSettings defaults;
-    std::uint32_t idle_evict_sec = 600;
-
-    // Weakly-canonical absolute path: aliases sharing it switch in 0 ms.
-    std::filesystem::path canonical_path() const;
 };
 
 // Single JSON model registry (`--config models.json`, ADR-0007). Accepts a

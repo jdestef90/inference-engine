@@ -1,9 +1,10 @@
 #pragma once
 
-#include <m1infer/server/generation_engine.hpp>
+#include <m1infer/core/expert_streamed.hpp>
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -11,12 +12,11 @@
 #include <stdexcept>
 #include <string>
 
-namespace m1infer::server {
+namespace m1infer::core {
 
 inline constexpr std::uint32_t kCoordinatorDefaultChunkTokens = 2048;
 inline constexpr std::uint32_t kCoordinatorMidChunkTokens = 1024;
 inline constexpr std::uint32_t kCoordinatorMinChunkTokens = 512;
-inline constexpr std::size_t kExpertCacheTrimStepBytes = 256ULL * 1024 * 1024;
 
 enum class CoordinatorState { Unloaded, Loaded, Unloading };
 
@@ -38,23 +38,37 @@ struct SwapOutcome {
     double swap_ms = 0.0; // 0 exactly for a same-weight alias switch
 };
 
+// Minimal model identity passed across the core coordinator seam.
+struct ModelDescriptor {
+    std::string id;
+    std::filesystem::path path;
+    std::string draft_model;
+    std::uint32_t idle_evict_sec = 600;
+
+    // Weakly-canonical absolute path: aliases sharing it switch in 0 ms.
+    std::filesystem::path canonical_path() const;
+};
+
+// Lifecycle seam required by ModelCoordinator inside core.
+class CoordinatedEngine {
+public:
+    virtual ~CoordinatedEngine() = default;
+
+    virtual void load_model(const ModelDescriptor& entry,
+                            const std::function<void()>& on_keepalive) = 0;
+    virtual void unload() = 0;
+    virtual std::size_t flush_prefix_state_on_shutdown() = 0;
+    virtual std::uint64_t resident_model_bytes() const = 0;
+    virtual std::size_t shed_cold_prefix_state() = 0;
+    virtual bool trim_expert_cache(std::size_t bytes) = 0;
+    virtual void set_prefill_chunk_tokens(std::uint32_t tokens) = 0;
+    virtual std::uint32_t prefill_chunk_tokens() const = 0;
+};
+
 // Zero-Overlap Model Coordinator (ADR-0006): the single authority for model
-// residency in the server. It owns the turn mutex, the loaded model's
-// canonical path, idle-eviction bookkeeping, synchronous unload
-// (drain or force-cancel), and the macOS memory-pressure escalation ladder.
-//
-// Protocol for a cross-model Model-Swap Turn, executed inside acquire_turn()
-// before the new model generates:
-//   1. drain/cancel the active turn (the turn mutex guarantees exclusivity;
-//      force-unload sets cancel_requested(), polled by generation callbacks)
-//   2. flush eligible >=512-token Prefix State to the Prefix Store
-//   3. release 100% of outgoing buffers (engine unload) and verify the
-//      resident model ledger is 0 MiB before loading anything incoming
-//   4. load the incoming model/pools (SSE keep-alives fire throughout)
-//   5. Prefix State restore happens in the following generate() prefill
-//      (timings.prefix_restore_ms), from the Prefix Store attached at load.
-// A same-weight alias (same canonical path, different registry id) switches
-// in 0 ms: no flush, no unload, no reload, Prefix State retained.
+// residency. It owns the turn mutex, the loaded model's canonical path,
+// idle-eviction bookkeeping, synchronous unload (drain or force-cancel), and
+// the macOS memory-pressure escalation ladder.
 class ModelCoordinator {
 public:
     enum class RejectReason { None, Unloading, MemoryPressure };
@@ -111,19 +125,20 @@ public:
         SwapOutcome outcome_;
     };
 
-    explicit ModelCoordinator(GenerationEngine* engine, Clock clock = {});
+    explicit ModelCoordinator(CoordinatedEngine* engine, Clock clock = {});
+    ~ModelCoordinator();
     ModelCoordinator(const ModelCoordinator&) = delete;
     ModelCoordinator& operator=(const ModelCoordinator&) = delete;
 
     // Acquires the turn mutex (blocking while another turn runs) and performs
     // the load/swap protocol for `entry`. Throws UnavailableError when the
     // coordinator is unloading or rejecting turns under memory pressure.
-    TurnLease acquire_turn(const ModelEntry& entry,
+    TurnLease acquire_turn(const ModelDescriptor& entry,
                            const std::function<void()>& on_keepalive = {});
 
     // Loads `entry` at boot (--preload) without a generation; starts the
     // idle-eviction clock from now.
-    void preload(const ModelEntry& entry, const std::function<void()>& on_keepalive = {});
+    void preload(const ModelDescriptor& entry, const std::function<void()>& on_keepalive = {});
 
     // Synchronous unload: marks Unloading (new turns get 503), drains the
     // active turn (or cancels it when force), flushes Prefix State, releases
@@ -144,6 +159,11 @@ public:
     //   3 chunk 2048->1024 -> 4 chunk 1024->512 -> 5 reject new turns (503).
     void handle_memory_pressure(MemoryPressureLevel level);
 
+    // Registers / cancels the live macOS DISPATCH_SOURCE_TYPE_MEMORYPRESSURE
+    // listener routed directly to handle_memory_pressure().
+    bool install_memory_pressure_listener();
+    void cancel_memory_pressure_listener();
+
     bool accepting_turns() const;
     RejectReason reject_reason() const;
     CoordinatorState state() const;
@@ -162,12 +182,12 @@ private:
     friend class TurnLease;
     void on_turn_end();
     void check_accepting_locked() const; // state_mutex_ held
-    SwapOutcome ensure_loaded_locked(const ModelEntry& entry,
+    SwapOutcome ensure_loaded_locked(const ModelDescriptor& entry,
                                      const std::function<void()>& on_keepalive);
     void verify_zero_resident_locked(const char* what);
     void touch_activity_locked(); // state_mutex_ held
 
-    GenerationEngine* engine_;
+    CoordinatedEngine* engine_;
     Clock clock_;
 
     mutable std::mutex state_mutex_;
@@ -186,6 +206,7 @@ private:
     std::atomic<bool> cancel_active_{false};
     std::atomic<bool> turn_active_{false};
     std::atomic<double> last_swap_ms_{0.0};
+    void* pressure_source_ = nullptr;
 };
 
-} // namespace m1infer::server
+} // namespace m1infer::core

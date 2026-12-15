@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_cache.hpp>
 #include <m1infer/weights/xxhash64.hpp>
 
@@ -386,4 +387,48 @@ TEST_CASE("Slice 1 (Ticket 22): Streaming XxHash64 parity and PrefixCache max_ph
         CHECK(s.physical_page_ids.size() == 2);
         CHECK(s.has_checkpoint);
     }
+}
+
+TEST_CASE("PrefixCache tracks PrefixCheckpoint memory in MemoryLedger across commit, eviction, and clear") {
+    MemoryLedger ledger(13.5);
+    {
+        PrefixCacheConfig cfg;
+        cfg.page_tokens = 256;
+        cfg.max_ram_bytes = 256ULL * 1024ULL; // 256 KiB cap
+        cfg.historical_checkpoint_soft_cap_ratio = 0.5;
+        cfg.ledger = &ledger;
+        cfg.layers = {
+            {0, LayerStateKind::PagedGlobalKV, 4096, 0, 0},
+            {1, LayerStateKind::OpaqueCheckpointState, 0, 0, 32768},
+        };
+        PrefixCache cache(std::move(cfg));
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == 0);
+
+        auto t1 = make_tokens(256, 10);
+        auto m1 = cache.lookup(t1);
+        auto p1 = cache.begin_branch_write(t1, m1);
+        PrefixCheckpointData cp1;
+        cp1.kind = CheckpointKind::TurnTip;
+        cp1.token_pos = 256;
+        cp1.branch_id = 1;
+        cp1.accounted_bytes = 32768;
+        cache.commit_branch_write(p1.pin_handle, t1, p1, 1, {cp1});
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == page_align(32768));
+
+        // Second branch with 32768-byte checkpoint
+        auto t2 = make_tokens(256, 500);
+        auto m2 = cache.lookup(t2);
+        auto p2 = cache.begin_branch_write(t2, m2);
+        PrefixCheckpointData cp2;
+        cp2.kind = CheckpointKind::TurnTip;
+        cp2.token_pos = 256;
+        cp2.branch_id = 2;
+        cp2.accounted_bytes = 32768;
+        cache.commit_branch_write(p2.pin_handle, t2, p2, 2, {cp2});
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == 2 * page_align(32768));
+
+        cache.clear();
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == 0);
+    }
+    CHECK(ledger.reserved_bytes() == 0);
 }

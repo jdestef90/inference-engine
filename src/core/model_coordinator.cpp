@@ -1,11 +1,19 @@
-#include <m1infer/server/model_coordinator.hpp>
+#include <m1infer/core/model_coordinator.hpp>
+
+#include <m1infer/metal/memory_pressure.hpp>
 
 #include <algorithm>
 #include <utility>
 
-namespace m1infer::server {
+namespace m1infer::core {
 
-ModelCoordinator::ModelCoordinator(GenerationEngine* engine, Clock clock)
+std::filesystem::path ModelDescriptor::canonical_path() const {
+    std::error_code ec;
+    auto abs = std::filesystem::weakly_canonical(std::filesystem::absolute(path, ec), ec);
+    return abs.empty() ? path : abs;
+}
+
+ModelCoordinator::ModelCoordinator(CoordinatedEngine* engine, Clock clock)
     : engine_(engine),
       clock_(clock ? std::move(clock)
                     : Clock([] { return std::chrono::steady_clock::now(); })) {
@@ -14,6 +22,10 @@ ModelCoordinator::ModelCoordinator(GenerationEngine* engine, Clock clock)
     } catch (const std::exception&) {
     }
     if (chunk_tokens_ == 0) chunk_tokens_ = kCoordinatorDefaultChunkTokens;
+}
+
+ModelCoordinator::~ModelCoordinator() {
+    cancel_memory_pressure_listener();
 }
 
 void ModelCoordinator::TurnLease::reset() {
@@ -56,7 +68,7 @@ void ModelCoordinator::verify_zero_resident_locked(const char* what) {
     }
 }
 
-SwapOutcome ModelCoordinator::ensure_loaded_locked(const ModelEntry& entry,
+SwapOutcome ModelCoordinator::ensure_loaded_locked(const ModelDescriptor& entry,
                                                    const std::function<void()>& on_keepalive) {
     const std::filesystem::path canonical = entry.canonical_path();
     {
@@ -103,7 +115,7 @@ SwapOutcome ModelCoordinator::ensure_loaded_locked(const ModelEntry& entry,
     return SwapOutcome{.swapped = true, .alias_same_weight = false, .swap_ms = swap_ms};
 }
 
-ModelCoordinator::TurnLease ModelCoordinator::acquire_turn(const ModelEntry& entry,
+ModelCoordinator::TurnLease ModelCoordinator::acquire_turn(const ModelDescriptor& entry,
                                                            const std::function<void()>& on_keepalive) {
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -119,7 +131,8 @@ ModelCoordinator::TurnLease ModelCoordinator::acquire_turn(const ModelEntry& ent
     return TurnLease(this, std::move(turn_lock), outcome);
 }
 
-void ModelCoordinator::preload(const ModelEntry& entry, const std::function<void()>& on_keepalive) {
+void ModelCoordinator::preload(const ModelDescriptor& entry,
+                               const std::function<void()>& on_keepalive) {
     std::unique_lock<std::mutex> turn_lock(turn_mutex_);
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -237,7 +250,7 @@ void ModelCoordinator::handle_memory_pressure(MemoryPressureLevel level) {
             if (have_turn_lock) (void)engine_->shed_cold_prefix_state();
             break;
         case 2: // pluggable Expert Cache trim, 256 MiB steps
-            (void)engine_->trim_expert_cache(kExpertCacheTrimStepBytes);
+            if (have_turn_lock) (void)engine_->trim_expert_cache(kExpertCacheTrimStepBytes);
             break;
         case 3:
             engine_->set_prefill_chunk_tokens(kCoordinatorMidChunkTokens);
@@ -266,6 +279,26 @@ void ModelCoordinator::handle_memory_pressure(MemoryPressureLevel level) {
         if (rung == 3) chunk_tokens_ = kCoordinatorMidChunkTokens;
         if (rung == 4) chunk_tokens_ = kCoordinatorMinChunkTokens;
         if (rung == 5) rejecting_ = true;
+    }
+}
+
+bool ModelCoordinator::install_memory_pressure_listener() {
+    if (pressure_source_) return true;
+    auto callback = +[](int level, void* ctx) {
+        auto* self = static_cast<ModelCoordinator*>(ctx);
+        const MemoryPressureLevel parsed = level >= 2   ? MemoryPressureLevel::Critical
+                                           : level == 1 ? MemoryPressureLevel::Warn
+                                                        : MemoryPressureLevel::Normal;
+        self->handle_memory_pressure(parsed);
+    };
+    pressure_source_ = ::m1infer::metal::install_memory_pressure_listener(callback, this);
+    return pressure_source_ != nullptr;
+}
+
+void ModelCoordinator::cancel_memory_pressure_listener() {
+    if (pressure_source_) {
+        ::m1infer::metal::cancel_memory_pressure_listener(pressure_source_);
+        pressure_source_ = nullptr;
     }
 }
 
@@ -321,4 +354,4 @@ bool ModelCoordinator::rejecting_new_turns() const {
     return rejecting_;
 }
 
-} // namespace m1infer::server
+} // namespace m1infer::core
