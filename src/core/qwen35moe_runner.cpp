@@ -463,7 +463,7 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                           std::uint32_t topk, std::size_t ids_off, std::size_t weights_off,
                           std::size_t moe_out_off, std::uint32_t ring_side) {
         moe_kernels_.encode_moe_forward(
-            cmd, expert_wtype, metal::MoEActivation::SwiGLU, pool_->expert_cache_buffer().native_buffer(),
+            cmd, expert_wtype, expert_wtype, metal::MoEActivation::SwiGLU, pool_->expert_cache_buffer().native_buffer(),
             0, pool_->staging_ring_buffer().native_buffer(),
             static_cast<std::size_t>(ring_side) * slots_per_side * pool_->slot_stride_bytes(),
             sb, off_slot_table_, pool_->slot_stride_bytes(), pool_->gate_offset_in_slot(),

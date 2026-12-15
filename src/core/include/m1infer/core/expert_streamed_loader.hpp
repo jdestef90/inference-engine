@@ -20,6 +20,21 @@ struct LoadedDenseTensorView {
     void* data = nullptr;
 };
 
+// Per-layer expert slot layout. Layers may differ in quant types and slice
+// sizes (e.g. Gemma-4-26B-A4B: IQ3_S gate_up + IQ4_NL down, with a different
+// last layer), so the layout is resolved per layer instead of assuming one
+// uniform slot. For fused gate_up extents, up_offset points at the second
+// half of the fused slice (gate rows first, then up rows).
+struct ExpertLayerLayout {
+    std::uint32_t gate_offset = 0;
+    std::uint32_t up_offset = 0;
+    std::uint32_t down_offset = 0;
+    weights::GgmlType gate_type = weights::GgmlType::F32;
+    weights::GgmlType up_type = weights::GgmlType::F32;
+    weights::GgmlType down_type = weights::GgmlType::F32;
+    bool fused_gate_up = false;
+};
+
 struct ExpertStreamedLoadOptions {
     std::uint64_t scratch_bytes = kExpertStreamedScratchBytes;
     std::uint64_t prefix_state_cap_bytes = kExpertStreamedPrefixCapBytes;
@@ -60,6 +75,10 @@ public:
     const std::vector<LoadedDenseTensorView>& tensors() const { return tensors_; }
     const LoadedDenseTensorView* find_tensor(std::string_view name) const;
 
+    // Per-layer slot layout + quant types. Throws std::out_of_range for a
+    // layer without experts in the pack.
+    ExpertLayerLayout expert_layout(std::uint32_t layer) const;
+
     std::uint64_t slot_stride_bytes() const { return slot_stride_; }
     std::uint32_t gate_offset_in_slot() const { return gate_offset_; }
     std::uint32_t up_offset_in_slot() const { return up_offset_; }
@@ -78,6 +97,7 @@ private:
     std::unique_ptr<ExpertStreamer> streamer_;
     std::vector<LoadedDenseTensorView> tensors_;
     std::unordered_map<std::string, std::size_t> tensor_index_;
+    std::vector<ExpertLayerLayout> layer_layouts_;
     std::uint64_t slot_stride_ = 0;
     std::uint32_t gate_offset_ = 0;
     std::uint32_t up_offset_ = 0;

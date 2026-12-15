@@ -126,6 +126,29 @@ Gemma4Tokenizer::Gemma4Tokenizer(std::vector<std::string> tokens,
     }
 }
 
+Gemma4Tokenizer Gemma4Tokenizer::from_weight_pack(const weights::WeightPack& pack) {
+    const std::string model = pack.get_string_or("tokenizer.ggml.model", "");
+    if (model != "gemma4") {
+        throw weights::GgufError("expected tokenizer.ggml.model == 'gemma4', got: " + model);
+    }
+    const auto& tokens = pack.get_string_array("tokenizer.ggml.tokens");
+    std::vector<std::int32_t> token_types;
+    if (pack.has_kv("tokenizer.ggml.token_type")) {
+        token_types = pack.get_i32_array("tokenizer.ggml.token_type");
+    }
+    const auto& merges = pack.get_string_array("tokenizer.ggml.merges");
+    auto opt_id = [&](const char* key) -> std::int32_t {
+        return pack.has_kv(key) ? static_cast<std::int32_t>(pack.get_u32(key)) : -1;
+    };
+    const bool add_bos = pack.get_bool_or("tokenizer.ggml.add_bos_token", false);
+    return Gemma4Tokenizer(tokens, std::move(token_types), merges,
+                           opt_id("tokenizer.ggml.bos_token_id"),
+                           opt_id("tokenizer.ggml.eos_token_id"),
+                           opt_id("tokenizer.ggml.padding_token_id"),
+                           opt_id("tokenizer.ggml.unknown_token_id"),
+                           add_bos);
+}
+
 Gemma4Tokenizer Gemma4Tokenizer::from_gguf(const weights::GgufFile& gguf) {
     const std::string model = gguf.get_string_or("tokenizer.ggml.model", "");
     if (model != "gemma4") {

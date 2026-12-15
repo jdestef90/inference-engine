@@ -849,6 +849,22 @@ const std::vector<std::int32_t>& WeightPack::get_i32_array(std::string_view key)
     return *p;
 }
 
+const std::vector<std::uint32_t>& WeightPack::get_u32_array(std::string_view key) const {
+    const auto* kv = find_kv(key);
+    if (!kv) throw WeightPackError("missing KV key: " + std::string(key));
+    const auto* p = std::get_if<std::vector<std::uint32_t>>(&kv->data);
+    if (!p) throw WeightPackError("KV key is not uint32 array: " + std::string(key));
+    return *p;
+}
+
+const std::vector<std::uint8_t>& WeightPack::get_bool_array(std::string_view key) const {
+    const auto* kv = find_kv(key);
+    if (!kv) throw WeightPackError("missing KV key: " + std::string(key));
+    const auto* p = std::get_if<std::vector<std::uint8_t>>(&kv->data);
+    if (!p) throw WeightPackError("KV key is not bool array: " + std::string(key));
+    return *p;
+}
+
 const std::vector<float>& WeightPack::get_f32_array(std::string_view key) const {
     const auto* kv = find_kv(key);
     if (!kv) throw WeightPackError("missing KV key: " + std::string(key));

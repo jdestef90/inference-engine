@@ -130,6 +130,8 @@ public:
     bool get_bool_or(std::string_view key, bool fallback) const;
     const std::vector<std::string>& get_string_array(std::string_view key) const;
     const std::vector<std::int32_t>& get_i32_array(std::string_view key) const;
+    const std::vector<std::uint32_t>& get_u32_array(std::string_view key) const;
+    const std::vector<std::uint8_t>& get_bool_array(std::string_view key) const;
     const std::vector<float>& get_f32_array(std::string_view key) const;
 
 private:

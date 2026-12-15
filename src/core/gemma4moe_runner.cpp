@@ -1,0 +1,990 @@
+#include <m1infer/core/gemma4moe_runner.hpp>
+
+#ifdef M1INFER_EMBEDDED_SHADER_HEADER
+#include M1INFER_EMBEDDED_SHADER_HEADER
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace m1infer::core {
+
+namespace {
+
+constexpr std::size_t align256(std::size_t v) {
+    return (v + 255u) & ~std::size_t(255u);
+}
+
+metal::QuantType to_metal_quant(weights::GgmlType t) {
+    switch (t) {
+        case weights::GgmlType::F32: return metal::QuantType::F32;
+        case weights::GgmlType::F16: return metal::QuantType::F16;
+        case weights::GgmlType::Q8_0: return metal::QuantType::Q8_0;
+        case weights::GgmlType::Q4_K: return metal::QuantType::Q4_K;
+        case weights::GgmlType::Q5_K: return metal::QuantType::Q5_K;
+        case weights::GgmlType::Q6_K: return metal::QuantType::Q6_K;
+        case weights::GgmlType::IQ4_XS: return metal::QuantType::IQ4_XS;
+        case weights::GgmlType::IQ4_NL: return metal::QuantType::IQ4_NL;
+        case weights::GgmlType::IQ3_S: return metal::QuantType::IQ3_S;
+        default:
+            throw std::runtime_error(
+                std::string("Gemma4MoeRunner: unsupported tensor quant type: ") +
+                std::string(weights::to_string(t)));
+    }
+}
+
+TensorSlice require_tensor(const ExpertStreamedModelPool& pool, std::string_view name) {
+    const auto* tv = pool.find_tensor(name);
+    if (tv == nullptr) {
+        throw std::runtime_error("Gemma4MoeRunner: missing required tensor '" +
+                                 std::string(name) + "'");
+    }
+    TensorSlice s;
+    s.mtl_buffer = pool.dense_buffer().native_buffer();
+    s.offset = tv->buffer_offset;
+    s.qtype = to_metal_quant(tv->descriptor.type);
+    for (int i = 0; i < 4; ++i) {
+        s.ne[i] = tv->descriptor.dims[i];
+    }
+    return s;
+}
+
+bool has_tensor(const ExpertStreamedModelPool& pool, std::string_view name) {
+    return pool.find_tensor(name) != nullptr;
+}
+
+void encode_linear(metal::DenseKernels& kernels, void* cmd_buf, const TensorSlice& w,
+                   const void* x_buf, std::size_t x_offset, void* y_buf, std::size_t y_offset,
+                   std::uint32_t M, bool x_is_f16 = true, bool y_is_f16 = true) {
+    const std::uint32_t K = static_cast<std::uint32_t>(w.ne[0]);
+    const std::uint32_t N = static_cast<std::uint32_t>(w.ne[1]);
+    if (M == 1u) {
+        kernels.encode_gemv(cmd_buf, w.qtype, w.mtl_buffer, w.offset, x_buf, x_offset,
+                                    y_buf, y_offset, N, K, x_is_f16, y_is_f16);
+    } else {
+        kernels.encode_gemm(cmd_buf, w.qtype, w.mtl_buffer, w.offset, x_buf, x_offset,
+                                    y_buf, y_offset, M, N, K, x_is_f16, y_is_f16);
+    }
+}
+
+metal::ShaderLibraryOptions make_shader_options(const Gemma4MoeRunnerOptions& opts) {
+    metal::ShaderLibraryOptions slo;
+    slo.shader_dir = opts.shader_dir;
+    slo.no_shader_cache = opts.no_shader_cache;
+#ifdef M1INFER_EMBEDDED_SHADER_HEADER
+    if (slo.shader_dir.empty()) {
+        slo.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
+        slo.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
+    }
+#endif
+    return slo;
+}
+
+} // namespace
+
+Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemma4Config& cfg,
+                                 MemoryLedger* ledger, const Gemma4MoeRunnerOptions& opts)
+    : cfg_(cfg)
+    , pool_(&pool)
+    , ledger_(ledger)
+    , shader_runtime_(device_.handle(), make_shader_options(opts))
+    , kernels_(device_.handle(), shader_runtime_)
+    , paged_attn_(device_.handle(), shader_runtime_)
+    , moe_kernels_(device_.handle(), shader_runtime_)
+    , shared_event_(device_.handle())
+    , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
+    , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens)) {
+    if (!cfg_.is_moe) {
+        throw std::runtime_error("Gemma4MoeRunner: config is not gemma4 MoE");
+    }
+    if (pool.expert_count() != cfg_.n_experts) {
+        throw std::runtime_error("Gemma4MoeRunner: expert count mismatch with weight pack");
+    }
+
+    token_embd_ = require_tensor(pool, "token_embd.weight");
+    output_norm_ = require_tensor(pool, "output_norm.weight");
+    output_weight_ = pool.find_tensor("output.weight") != nullptr
+                         ? require_tensor(pool, "output.weight")
+                         : token_embd_;
+
+    layers_.resize(cfg_.n_layers);
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        auto& lw = layers_[l];
+        lw.layer_idx = l;
+        const std::string p = "blk." + std::to_string(l) + ".";
+        lw.attn_norm = require_tensor(pool, p + "attn_norm.weight");
+        lw.post_attention_norm = require_tensor(pool, p + "post_attention_norm.weight");
+        lw.ffn_norm = require_tensor(pool, p + "ffn_norm.weight");
+        lw.post_ffw_norm = require_tensor(pool, p + "post_ffw_norm.weight");
+        lw.post_ffw_norm_1 = require_tensor(pool, p + "post_ffw_norm_1.weight");
+        lw.post_ffw_norm_2 = require_tensor(pool, p + "post_ffw_norm_2.weight");
+        lw.pre_ffw_norm_2 = require_tensor(pool, p + "pre_ffw_norm_2.weight");
+        lw.attn_q = require_tensor(pool, p + "attn_q.weight");
+        lw.attn_k = require_tensor(pool, p + "attn_k.weight");
+        lw.attn_q_norm = require_tensor(pool, p + "attn_q_norm.weight");
+        lw.attn_k_norm = require_tensor(pool, p + "attn_k_norm.weight");
+        lw.attn_output = require_tensor(pool, p + "attn_output.weight");
+        if (has_tensor(pool, p + "attn_v.weight")) {
+            lw.attn_v = require_tensor(pool, p + "attn_v.weight");
+            lw.has_attn_v = true;
+        }
+        lw.ffn_gate = require_tensor(pool, p + "ffn_gate.weight");
+        lw.ffn_up = require_tensor(pool, p + "ffn_up.weight");
+        lw.ffn_down = require_tensor(pool, p + "ffn_down.weight");
+        lw.router = require_tensor(pool, p + "ffn_gate_inp.weight");
+        lw.router_scale = require_tensor(pool, p + "ffn_gate_inp.scale");
+        if (has_tensor(pool, p + "ffn_down_exps.scale")) {
+            lw.down_scale = require_tensor(pool, p + "ffn_down_exps.scale");
+            lw.has_down_scale = true;
+        }
+        if (has_tensor(pool, p + "layer_output_scale.weight")) {
+            const auto* tv = pool.find_tensor(p + "layer_output_scale.weight");
+            const auto* base = static_cast<const std::uint8_t*>(pool.dense_buffer().contents()) +
+                               tv->buffer_offset;
+            if (tv->descriptor.type == weights::GgmlType::F32) {
+                lw.layer_output_scale = *reinterpret_cast<const float*>(base);
+            } else if (tv->descriptor.type == weights::GgmlType::F16) {
+                lw.layer_output_scale =
+                    static_cast<float>(*reinterpret_cast<const __fp16*>(base));
+            } else {
+                lw.layer_output_scale = 1.0f;
+            }
+            lw.has_layer_output_scale = true;
+        }
+        lw.expert_layout = pool.expert_layout(l);
+    }
+
+    // Scratch layout for the allocated chunk ceiling.
+    const std::size_t M = allocated_max_chunk_tokens_;
+    const std::size_t f16 = 2;
+    const std::size_t q_cols = static_cast<std::size_t>(cfg_.n_q_heads) *
+                               std::max(cfg_.key_length, cfg_.key_length_swa);
+    std::size_t kv_cols = 0;
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        kv_cols = std::max(kv_cols,
+                           static_cast<std::size_t>(cfg_.n_kv_heads(l)) * cfg_.head_dim(l));
+    }
+    const std::size_t zero_cols = std::max<std::size_t>(cfg_.d_model, kv_cols);
+
+    std::size_t cur = 0;
+    off_hidden_ = cur; cur = align256(cur + M * cfg_.d_model * f16);
+    off_norm_ = cur; cur = align256(cur + M * cfg_.d_model * f16);
+    off_zero_ = cur; cur = align256(cur + M * zero_cols * f16);
+    off_q_ = cur; cur = align256(cur + M * q_cols * f16);
+    off_k_ = cur; cur = align256(cur + M * kv_cols * f16);
+    off_v_ = cur; cur = align256(cur + M * kv_cols * f16);
+    off_attn_out_ = cur; cur = align256(cur + M * q_cols * f16);
+    off_ffn_gate_ = cur; cur = align256(cur + M * cfg_.d_ff * f16);
+    off_ffn_up_ = cur; cur = align256(cur + M * cfg_.d_ff * f16);
+    off_shared_out_ = cur; cur = align256(cur + M * cfg_.d_model * f16);
+    off_moe_in_ = cur; cur = align256(cur + M * cfg_.d_model * f16);
+    off_moe_out_ = cur; cur = align256(cur + M * cfg_.d_model * f16);
+    off_moe_out2_ = cur; cur = align256(cur + M * cfg_.d_model * f16);
+    off_router_logits_ = cur; cur = align256(cur + M * cfg_.n_experts * sizeof(float));
+    off_topk_ids_ = cur; cur = align256(cur + M * cfg_.top_k_experts * sizeof(std::uint32_t));
+    off_topk_weights_ = cur; cur = align256(cur + M * cfg_.top_k_experts * sizeof(float));
+    off_wave_ids_ = cur; cur = align256(cur + cfg_.top_k_experts * sizeof(std::uint32_t));
+    off_wave_weights_ = cur; cur = align256(cur + cfg_.top_k_experts * sizeof(float));
+    off_slot_table_ = cur;
+    cur = align256(cur + cfg_.n_experts * sizeof(metal::MoEExpertSlot));
+    const std::size_t moe_scratch =
+        metal::MoEKernels::scratch_bytes(static_cast<std::uint32_t>(M), cfg_.n_experts,
+                                         cfg_.top_k_experts, cfg_.d_model, cfg_.expert_ff);
+    off_moe_scratch_ = cur; cur = align256(cur + std::max<std::size_t>(moe_scratch, 256));
+    off_logits_ = cur; cur = align256(cur + static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float));
+    off_topk_scratch_ = cur;
+    cur = align256(cur + std::max<std::size_t>(
+                             metal::DenseKernels::topk_scratch_bytes(cfg_.vocab_size, 256), 256));
+    off_token_ids_ = cur; cur = align256(cur + M * sizeof(std::uint32_t));
+
+    scratch_ = metal::ZeroCopyBuffer(cur);
+    std::memset(static_cast<std::uint8_t*>(scratch_.contents()) + off_zero_, 0,
+                M * zero_cols * f16);
+    if (ledger_ != nullptr) {
+        scratch_reserved_ = ledger_->reserve(page_align(cur), LedgerCategory::Scratch);
+    }
+
+    const std::size_t topk_bytes = 256u * sizeof(metal::TopKCandidate);
+    topk_out_buf_[0] = metal::ZeroCopyBuffer(topk_bytes);
+    topk_out_buf_[1] = metal::ZeroCopyBuffer(topk_bytes);
+}
+
+Gemma4MoeRunner::~Gemma4MoeRunner() {
+    for (int i = 0; i < 2; ++i) {
+        if (pending_decode_cmd_[i] != nullptr) {
+            kernels_.release_command_buffer(pending_decode_cmd_[i]);
+            pending_decode_cmd_[i] = nullptr;
+        }
+    }
+    if (ledger_ != nullptr && scratch_reserved_ > 0) {
+        ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
+        scratch_reserved_ = 0;
+    }
+}
+
+void Gemma4MoeRunner::set_max_chunk_tokens(std::uint32_t chunk_tokens) {
+    if (chunk_tokens == 0 || chunk_tokens > allocated_max_chunk_tokens_) {
+        throw std::invalid_argument(
+            "Gemma4MoeRunner::set_max_chunk_tokens: must be in [1, allocated_max_chunk_tokens]");
+    }
+    max_chunk_tokens_ = chunk_tokens;
+}
+
+ActivePrefixState Gemma4MoeRunner::create_prefix_state(std::uint32_t max_seq_len,
+                                                         metal::KvQuantType kv_type) const {
+    ActivePrefixState st;
+    st.n_layers = cfg_.n_layers;
+    st.page_tokens = 256;
+    st.kv_type = kv_type;
+    st.attn_cfg = cfg_.padded_attn_config(0, kv_type);
+    st.max_pages = (max_seq_len + st.page_tokens - 1u) / st.page_tokens;
+    if (st.max_pages == 0) {
+        st.max_pages = 1;
+    }
+    st.page_table_buf = metal::ZeroCopyBuffer(st.max_pages * sizeof(std::uint32_t));
+    auto* pt = static_cast<std::uint32_t*>(st.page_table_buf.contents());
+    for (std::uint32_t p = 0; p < st.max_pages; ++p) {
+        pt[p] = p;
+    }
+    const std::size_t page_bytes = cfg_.uniform_page_stride_bytes(kv_type);
+    const std::size_t pool_bytes = static_cast<std::size_t>(st.max_pages) * page_bytes;
+    st.layer_state_index.resize(cfg_.n_layers);
+    st.layer_is_full_attention.assign(cfg_.n_layers, true);
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        st.layer_state_index[l] = st.attn_kv.size();
+        ActivePrefixState::AttentionLayerKv kv;
+        kv.layer_idx = l;
+        kv.k_pages = metal::ZeroCopyBuffer(pool_bytes);
+        kv.v_pages = metal::ZeroCopyBuffer(pool_bytes);
+        st.attn_kv.push_back(std::move(kv));
+    }
+    return st;
+}
+
+void Gemma4MoeRunner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
+    const std::size_t row_off =
+        off_hidden_ + static_cast<std::size_t>(token_row_idx) * cfg_.d_model * sizeof(std::uint16_t);
+    kernels_.encode_rmsnorm(cmd_buf, scratch_.native_buffer(), row_off, output_norm_.mtl_buffer,
+                            output_norm_.offset, scratch_.native_buffer(), off_norm_, 1,
+                            cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false, true);
+    encode_linear(kernels_, cmd_buf, output_weight_, scratch_.native_buffer(), off_norm_,
+                  scratch_.native_buffer(), off_logits_, 1, true, false);
+    if (cfg_.final_logit_softcapping > 0.0f) {
+        kernels_.encode_softcap(cmd_buf, scratch_.native_buffer(), off_logits_, cfg_.vocab_size,
+                                cfg_.final_logit_softcapping, false);
+    }
+}
+
+// Attention phase: leaves attn_out (post-attention residual) in the hidden
+// buffer, mirroring Gemma4PrefillRunner steps 1-6.
+void Gemma4MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
+                                     const ActivationChunk& act) {
+    const std::uint32_t M = act.n_tokens;
+    const std::uint32_t layer = lw.layer_idx;
+    const std::uint32_t d_head = cfg_.head_dim(layer);
+    const std::uint32_t n_kv = cfg_.n_kv_heads(layer);
+    void* sb = scratch_.native_buffer();
+    void* x_buf = act.mtl_buffer;
+    const std::size_t x_off = act.offset;
+
+    auto rms = [&](const void* x, std::size_t xoff, const TensorSlice& w, void* out,
+                   std::size_t ooff, std::uint32_t rows, std::uint32_t dim, bool has_weight) {
+        kernels_.encode_rmsnorm(cmd_buf, x, xoff, w.mtl_buffer, w.offset, out, ooff, rows, dim,
+                                cfg_.rms_norm_eps, 0.0f, true, false, true, has_weight);
+    };
+
+    // 1. Pre-attention RMSNorm (Gemma sandwich: 1 + w).
+    kernels_.encode_rmsnorm(cmd_buf, x_buf, x_off, lw.attn_norm.mtl_buffer, lw.attn_norm.offset,
+                            sb, off_norm_, M, cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false,
+                            true, true);
+
+    // 2. Q/K/V projections (V = pre-norm K on global layers without attn_v).
+    encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_q_, M);
+    encode_linear(kernels_, cmd_buf, lw.attn_k, sb, off_norm_, sb, off_k_, M);
+    const std::uint32_t kv_count = M * n_kv * d_head;
+    if (lw.has_attn_v) {
+        encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M);
+    } else {
+        kernels_.encode_residual_add(cmd_buf, sb, off_zero_, sb, off_k_, sb, off_v_, kv_count,
+                                     1.0f, true);
+    }
+
+    // 3. Per-head Q/K RMSNorm (1 + w); V RMSNorm without weights.
+    kernels_.encode_rmsnorm(cmd_buf, sb, off_q_, lw.attn_q_norm.mtl_buffer,
+                            lw.attn_q_norm.offset, sb, off_q_, M * cfg_.n_q_heads, d_head,
+                            cfg_.rms_norm_eps, 0.0f, true, false, true, true);
+    kernels_.encode_rmsnorm(cmd_buf, sb, off_k_, lw.attn_k_norm.mtl_buffer,
+                            lw.attn_k_norm.offset, sb, off_k_, M * n_kv, d_head,
+                            cfg_.rms_norm_eps, 0.0f, true, false, true, true);
+    rms(sb, off_v_, lw.attn_v, sb, off_v_, M * n_kv, d_head, false);
+
+    // 4. RoPE (per-layer SWA/global dims and bases).
+    const std::uint32_t rot_dim = cfg_.rope_rot_dim(layer);
+    const std::uint32_t freq_dim = cfg_.rope_freq_dim(layer);
+    kernels_.encode_rope(cmd_buf, sb, off_q_, sb, off_q_, nullptr, 0, M, cfg_.n_q_heads, d_head,
+                         rot_dim, act.start_pos, cfg_.rope_base(layer), 1.0f, true, true, freq_dim);
+    kernels_.encode_rope(cmd_buf, sb, off_k_, sb, off_k_, nullptr, 0, M, n_kv, d_head, rot_dim,
+                         act.start_pos, cfg_.rope_base(layer), 1.0f, true, true, freq_dim);
+
+    // 5. Paged FlashAttention (scale 1.0, SWA-1024 on sliding layers).
+    const auto attn_cfg = cfg_.padded_attn_config(layer, state.kv_type);
+    const std::size_t kv_idx = state.layer_state_index[layer];
+    auto& kv = state.attn_kv[kv_idx];
+    const std::uint32_t kv_len = act.start_pos + M;
+    paged_attn_.append_kv_offset(cmd_buf, attn_cfg, sb, off_k_, sb, off_v_, kv.k_buf(), kv.v_buf(),
+                                 state.page_table_buf.native_buffer(), act.start_pos, M);
+    paged_attn_.forward_offset(cmd_buf, attn_cfg, sb, off_q_, kv.k_buf(), kv.v_buf(),
+                               state.page_table_buf.native_buffer(), sb, off_attn_out_,
+                               act.start_pos, M, kv_len);
+
+    // 6. Output projection + post-attention sandwich RMSNorm + residual.
+    encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M);
+    kernels_.encode_rmsnorm(cmd_buf, sb, off_norm_, lw.post_attention_norm.mtl_buffer,
+                            lw.post_attention_norm.offset, sb, off_norm_, M, cfg_.d_model,
+                            cfg_.rms_norm_eps, 0.0f, true, false, true, true);
+    kernels_.encode_residual_add(cmd_buf, x_buf, x_off, sb, off_norm_, x_buf, x_off,
+                                 M * cfg_.d_model, 1.0f, true);
+}
+
+// Dense (shared) GeGLU branch on attn_out (hidden): ffn_norm -> GeGLU ->
+// post_ffw_norm_1, written to off_shared_out_.
+void Gemma4MoeRunner::run_dense_branch(void* cmd_buf, const LayerView& lw, std::uint32_t tokens) {
+    void* sb = scratch_.native_buffer();
+    kernels_.encode_rmsnorm(cmd_buf, sb, off_hidden_, lw.ffn_norm.mtl_buffer, lw.ffn_norm.offset,
+                            sb, off_norm_, tokens, cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true,
+                            false, true, true);
+    encode_linear(kernels_, cmd_buf, lw.ffn_gate, sb, off_norm_, sb, off_ffn_gate_, tokens);
+    encode_linear(kernels_, cmd_buf, lw.ffn_up, sb, off_norm_, sb, off_ffn_up_, tokens);
+    kernels_.encode_geglu(cmd_buf, sb, off_ffn_gate_, sb, off_ffn_up_, sb, off_ffn_gate_,
+                          tokens * cfg_.d_ff, true);
+    encode_linear(kernels_, cmd_buf, lw.ffn_down, sb, off_ffn_gate_, sb, off_shared_out_, tokens);
+    kernels_.encode_rmsnorm(cmd_buf, sb, off_shared_out_, lw.post_ffw_norm_1.mtl_buffer,
+                            lw.post_ffw_norm_1.offset, sb, off_shared_out_, tokens, cfg_.d_model,
+                            cfg_.rms_norm_eps, 0.0f, true, false, true, true);
+}
+
+ExpertStreamer::Batch Gemma4MoeRunner::submit_expert_loads(std::uint32_t layer,
+                                                           const std::vector<ExpertLoadItem>& items,
+                                                           std::uint32_t ring_side) {
+    std::vector<ExpertStreamer::Job> jobs;
+    const auto& pack = pool_->weight_pack();
+    const std::uint64_t side_base =
+        static_cast<std::uint64_t>(ring_side) * pool_->budget().staging_slots_per_side *
+        pool_->slot_stride_bytes();
+    auto* cache_base = static_cast<std::uint8_t*>(pool_->expert_cache_buffer().contents());
+    auto* ring_base = static_cast<std::uint8_t*>(pool_->staging_ring_buffer().contents());
+    for (const auto& item : items) {
+        const auto* ext = pack.find_expert(layer, item.expert_id);
+        if (ext == nullptr) {
+            throw std::runtime_error("Gemma4MoeRunner: expert extent not found");
+        }
+        std::uint8_t* dst = item.pool_id == 0
+                                ? cache_base + static_cast<std::uint64_t>(item.slot_index) *
+                                                   pool_->slot_stride_bytes()
+                                : ring_base + side_base +
+                                      static_cast<std::uint64_t>(item.slot_index) *
+                                          pool_->slot_stride_bytes();
+        auto expert_jobs = expert_stream_jobs(*ext, pack.is_m1pack(), dst);
+        jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
+    }
+    return pool_->streamer().submit(std::move(jobs));
+}
+
+void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
+                                ActivePrefixState& state) {
+    void* sb = scratch_.native_buffer();
+    // Embedding lookup (scaled by sqrt(d_model), Gemma-style) into hidden.
+    {
+        void* cmd = kernels_.new_command_buffer();
+        kernels_.encode_embed_lookup(cmd, token_embd_.qtype, token_embd_.mtl_buffer,
+                                     token_embd_.offset, sb, off_token_ids_, sb, off_hidden_,
+                                     chunk_n, cfg_.d_model, true);
+        kernels_.encode_residual_add(cmd, sb, off_zero_, sb, off_hidden_, sb, off_hidden_,
+                                     chunk_n * cfg_.d_model,
+                                     std::sqrt(static_cast<float>(cfg_.d_model)), true);
+        kernels_.commit_and_wait(cmd);
+    }
+    ActivationChunk act{sb, off_hidden_, chunk_n, start_pos, cfg_.d_model};
+    const bool mode_a = chunk_n >= kModeBMaxTokens;
+    ExpertCache& cache = pool_->expert_cache();
+    const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+
+    auto* slot_table_ptr =
+        reinterpret_cast<metal::MoEExpertSlot*>(static_cast<std::uint8_t*>(scratch_.contents()) +
+                                                off_slot_table_);
+    auto build_slot_table = [&](const std::unordered_map<std::uint32_t, ExpertPlacement>& by_expert) {
+        for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
+            slot_table_ptr[e] = {0u, 0u};
+        }
+        for (const auto& [e, p] : by_expert) {
+            slot_table_ptr[e] = {p.pool_id, p.slot_index};
+        }
+    };
+    // Router logits are computed without the 1/sqrt(d_model) factor (folded
+    // out here on CPU before softmax); top-k weights renormalize to sum 1
+    // (llama.cpp gemma4 norm_w=true).
+    auto compute_routes = [&]() {
+        std::vector<RouterTopK> routes;
+        routes.reserve(chunk_n);
+        auto* logits = reinterpret_cast<float*>(
+            static_cast<std::uint8_t*>(scratch_.contents()) + off_router_logits_);
+        const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(cfg_.d_model));
+        for (std::uint32_t t = 0; t < chunk_n; ++t) {
+            auto* row = logits + static_cast<std::size_t>(t) * cfg_.n_experts;
+            for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) row[e] *= inv_sqrt_d;
+            routes.push_back(compute_router_topk(
+                std::span<const float>(row, cfg_.n_experts), cfg_.top_k_experts,
+                /*renormalize=*/true));
+        }
+        auto* ids = reinterpret_cast<std::uint32_t*>(
+            static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_ids_);
+        auto* ws = reinterpret_cast<float*>(static_cast<std::uint8_t*>(scratch_.contents()) +
+                                            off_topk_weights_);
+        for (std::uint32_t t = 0; t < chunk_n; ++t) {
+            for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+                ids[static_cast<std::size_t>(t) * cfg_.top_k_experts + k] = routes[t].ids[k];
+                ws[static_cast<std::size_t>(t) * cfg_.top_k_experts + k] = routes[t].weights[k];
+            }
+        }
+        return routes;
+    };
+    auto encode_moe = [&](void* cmd, const LayerView& lw, std::uint32_t token_begin,
+                          std::uint32_t token_count, std::uint32_t topk, std::size_t ids_off,
+                          std::size_t weights_off, std::size_t moe_out_off,
+                          std::uint32_t ring_side) {
+        moe_kernels_.encode_moe_forward(
+            cmd, to_metal_quant(lw.expert_layout.gate_type),
+            to_metal_quant(lw.expert_layout.down_type), metal::MoEActivation::GeGLU,
+            pool_->expert_cache_buffer().native_buffer(), 0,
+            pool_->staging_ring_buffer().native_buffer(),
+            static_cast<std::size_t>(ring_side) * slots_per_side * pool_->slot_stride_bytes(), sb,
+            off_slot_table_, pool_->slot_stride_bytes(), lw.expert_layout.gate_offset,
+            lw.expert_layout.up_offset, lw.expert_layout.down_offset,
+            lw.has_down_scale ? pool_->dense_buffer().native_buffer() : nullptr,
+            lw.has_down_scale ? lw.down_scale.offset : 0, sb,
+            off_moe_in_ + static_cast<std::size_t>(token_begin) * cfg_.d_model * sizeof(std::uint16_t),
+            sb, ids_off, sb, weights_off, sb, moe_out_off, sb, off_moe_scratch_, token_count,
+            cfg_.n_experts, topk, cfg_.d_model, cfg_.expert_ff, true, true);
+    };
+    // Combine shared + MoE outputs: moe_out = post_ffw_norm(shared + moe),
+    // hidden += moe_out, then per-layer output scale.
+    auto finish_ffn = [&](void* cmd, const LayerView& lw, bool add_moe_out, bool add_moe_out2) {
+        const std::uint32_t count = chunk_n * cfg_.d_model;
+        // moe_out holds the cached wave when add_moe_out; moe_out2 holds the
+        // streamed miss wave. Combine into moe_out without reading stale data.
+        if (add_moe_out2 && add_moe_out) {
+            kernels_.encode_residual_add(cmd, sb, off_moe_out_, sb, off_moe_out2_, sb, off_moe_out_,
+                                         count, 1.0f, true);
+        } else if (add_moe_out2) {
+            kernels_.encode_residual_add(cmd, sb, off_zero_, sb, off_moe_out2_, sb, off_moe_out_,
+                                         count, 1.0f, true);
+        }
+        if (add_moe_out || add_moe_out2) {
+            // MoE branch sandwich norm before combining with the shared branch.
+            kernels_.encode_rmsnorm(cmd, sb, off_moe_out_, lw.post_ffw_norm_2.mtl_buffer,
+                                    lw.post_ffw_norm_2.offset, sb, off_moe_out_, chunk_n,
+                                    cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false, true,
+                                    true);
+            kernels_.encode_residual_add(cmd, sb, off_shared_out_, sb, off_moe_out_, sb,
+                                         off_moe_out_, count, 1.0f, true);
+        } else {
+            kernels_.encode_residual_add(cmd, sb, off_zero_, sb, off_shared_out_, sb, off_moe_out_,
+                                         count, 1.0f, true);
+        }
+        kernels_.encode_rmsnorm(cmd, sb, off_moe_out_, lw.post_ffw_norm.mtl_buffer,
+                                lw.post_ffw_norm.offset, sb, off_moe_out_, chunk_n, cfg_.d_model,
+                                cfg_.rms_norm_eps, 0.0f, true, false, true, true);
+        kernels_.encode_residual_add(cmd, sb, off_hidden_, sb, off_moe_out_, sb, off_hidden_,
+                                     count, 1.0f, true);
+        if (lw.has_layer_output_scale) {
+            kernels_.encode_residual_add(cmd, sb, off_zero_, sb, off_hidden_, sb, off_hidden_,
+                                         count, lw.layer_output_scale, true);
+        }
+    };
+
+    struct Prefetch {
+        bool active = false;
+        std::uint32_t side = 0;
+        std::uint64_t event_value = 0;
+        ExpertStreamer::Batch batch;
+        std::vector<std::int32_t> ring_slot_of; // expert -> ring slot, -1 = cached
+    };
+    auto maybe_prefetch = [&](std::uint32_t layer, std::uint32_t side) {
+        Prefetch pf;
+        pf.side = side;
+        pf.ring_slot_of.assign(cfg_.n_experts, -1);
+        std::vector<ExpertLoadItem> items;
+        for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
+            if (!cache.contains(expert_key(layer, e))) {
+                pf.ring_slot_of[e] = static_cast<std::int32_t>(items.size());
+                items.push_back({e, 1u, static_cast<std::uint32_t>(items.size())});
+            }
+        }
+        if (items.size() > slots_per_side) {
+            return pf; // too many misses: caller falls back to per-wave loads
+        }
+        pf.event_value = shared_event_.next_value();
+        pf.batch = submit_expert_loads(layer, items, side);
+        pf.active = true;
+        return pf;
+    };
+
+    Prefetch cur_prefetch;
+    if (mode_a) {
+        cur_prefetch = maybe_prefetch(0, 0);
+    }
+
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        const auto& lw = layers_[l];
+        void* cmd = kernels_.new_command_buffer();
+        run_attn_phase(cmd, lw, state, act);
+        run_dense_branch(cmd, lw, chunk_n);
+        // Router input: rmsnorm(attn_out) * gate_inp_scale (weight_offset 0);
+        // moe_in: pre_ffw_norm_2(attn_out) (hidden still holds attn_out).
+        kernels_.encode_rmsnorm(cmd, sb, off_hidden_, lw.router_scale.mtl_buffer,
+                                lw.router_scale.offset, sb, off_norm_, chunk_n, cfg_.d_model,
+                                cfg_.rms_norm_eps, 0.0f, true, false, true, true);
+        encode_linear(kernels_, cmd, lw.router, sb, off_norm_, sb, off_router_logits_, chunk_n,
+                      true, false);
+        kernels_.encode_rmsnorm(cmd, sb, off_hidden_, lw.pre_ffw_norm_2.mtl_buffer,
+                                lw.pre_ffw_norm_2.offset, sb, off_moe_in_, chunk_n, cfg_.d_model,
+                                cfg_.rms_norm_eps, 0.0f, true, false, true, true);
+        Prefetch next_prefetch;
+        if (mode_a) {
+            kernels_.commit_async(cmd);
+            if (l + 1 < cfg_.n_layers) {
+                next_prefetch = maybe_prefetch(l + 1, cur_prefetch.side ^ 1u);
+            }
+            kernels_.wait_completed(cmd);
+        } else {
+            kernels_.commit_and_wait(cmd);
+        }
+
+        const auto routes = compute_routes();
+
+        if (mode_a) {
+            if (cur_prefetch.active) {
+                cur_prefetch.batch.wait();
+                shared_event_.signal(cur_prefetch.event_value);
+                std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
+                for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
+                    if (const auto slot = cache.lookup(expert_key(l, e)); slot.has_value()) {
+                        by_expert[e] = {e, 0u, *slot};
+                    } else {
+                        by_expert[e] = {e, 1u,
+                                        static_cast<std::uint32_t>(cur_prefetch.ring_slot_of[e])};
+                    }
+                }
+                build_slot_table(by_expert);
+                void* cmd2 = kernels_.new_command_buffer();
+                shared_event_.encode_wait(cmd2, cur_prefetch.event_value);
+                encode_moe(cmd2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
+                           off_topk_weights_, off_moe_out_, cur_prefetch.side);
+                finish_ffn(cmd2, lw, true, false);
+                kernels_.commit_async(cmd2);
+                kernels_.wait_completed(cmd2);
+            } else {
+                // Wave fallback: split tokens so each wave's ring misses fit.
+                std::vector<std::pair<std::uint32_t, std::uint32_t>> waves;
+                std::uint32_t wave_begin = 0;
+                std::unordered_set<std::uint32_t> wave_misses;
+                for (std::uint32_t t = 0; t < chunk_n; ++t) {
+                    std::unordered_set<std::uint32_t> add;
+                    for (const std::uint32_t e : routes[t].ids) {
+                        if (!cache.contains(expert_key(l, e))) {
+                            add.insert(e);
+                        }
+                    }
+                    std::size_t merged = wave_misses.size();
+                    for (const auto e : add) {
+                        if (!wave_misses.count(e)) {
+                            ++merged;
+                        }
+                    }
+                    if (t > wave_begin && merged > slots_per_side) {
+                        waves.push_back({wave_begin, t});
+                        wave_begin = t;
+                        wave_misses = add;
+                    } else {
+                        wave_misses.insert(add.begin(), add.end());
+                    }
+                }
+                waves.push_back({wave_begin, chunk_n});
+                for (const auto& [w0, w1] : waves) {
+                    std::vector<std::uint32_t> distinct;
+                    {
+                        std::unordered_set<std::uint32_t> seen;
+                        for (std::uint32_t t = w0; t < w1; ++t) {
+                            for (const std::uint32_t e : routes[t].ids) {
+                                if (seen.insert(e).second) {
+                                    distinct.push_back(e);
+                                }
+                            }
+                        }
+                        std::sort(distinct.begin(), distinct.end());
+                    }
+                    const auto plan = plan_mode_a(cache, l, distinct, slots_per_side);
+                    std::vector<ExpertLoadItem> items;
+                    for (std::size_t i = 0; i < plan.experts_to_stream.size(); ++i) {
+                        items.push_back(
+                            {plan.experts_to_stream[i], 1u, plan.ring_slots[i]});
+                    }
+                    auto batch = submit_expert_loads(l, items, cur_prefetch.side);
+                    const std::uint64_t ev = shared_event_.next_value();
+                    batch.wait();
+                    shared_event_.signal(ev);
+                    std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
+                    for (const auto& p : plan.placements) {
+                        by_expert[p.expert_id] = p;
+                    }
+                    build_slot_table(by_expert);
+                    void* cmd2 = kernels_.new_command_buffer();
+                    shared_event_.encode_wait(cmd2, ev);
+                    encode_moe(cmd2, lw, w0, w1 - w0, cfg_.top_k_experts,
+                               off_topk_ids_ + static_cast<std::size_t>(w0) * cfg_.top_k_experts * 4,
+                               off_topk_weights_ +
+                                   static_cast<std::size_t>(w0) * cfg_.top_k_experts * 4,
+                               off_moe_out_ + static_cast<std::size_t>(w0) * cfg_.d_model * 2,
+                               cur_prefetch.side);
+                    const bool last_wave = w1 == chunk_n;
+                    if (last_wave) {
+                        finish_ffn(cmd2, lw, true, false);
+                    }
+                    kernels_.commit_async(cmd2);
+                    kernels_.wait_completed(cmd2);
+                }
+            }
+            cur_prefetch = std::move(next_prefetch);
+        } else {
+            // Mode B: cached-first wave splitting.
+            std::vector<std::uint32_t> distinct;
+            {
+                std::unordered_set<std::uint32_t> seen;
+                for (const auto& r : routes) {
+                    for (const std::uint32_t e : r.ids) {
+                        if (seen.insert(e).second) {
+                            distinct.push_back(e);
+                        }
+                    }
+                }
+            }
+            std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
+            std::vector<std::uint32_t> cached_list;
+            std::vector<std::uint32_t> miss_list;
+            for (const std::uint32_t e : distinct) {
+                if (const auto slot = cache.lookup(expert_key(l, e)); slot.has_value()) {
+                    by_expert[e] = {e, 0u, *slot};
+                    cached_list.push_back(e);
+                } else {
+                    miss_list.push_back(e);
+                }
+            }
+            // Wave 1 (immediate): cached routed experts (shared/dense branch
+            // already ran alongside the attention phase above).
+            void* cmd1 = kernels_.new_command_buffer();
+            const bool decode_wave_split = chunk_n == 1 && !cached_list.empty();
+            if (decode_wave_split) {
+                auto* wave_ids = reinterpret_cast<std::uint32_t*>(
+                    static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
+                auto* wave_ws = reinterpret_cast<float*>(
+                    static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
+                std::uint32_t n_cached_wave = 0;
+                for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+                    const std::uint32_t e = routes[0].ids[k];
+                    if (by_expert.count(e) != 0) {
+                        wave_ids[n_cached_wave] = e;
+                        wave_ws[n_cached_wave] = routes[0].weights[k];
+                        ++n_cached_wave;
+                    }
+                }
+                build_slot_table(by_expert);
+                encode_moe(cmd1, lw, 0, 1, n_cached_wave, off_wave_ids_, off_wave_weights_,
+                           off_moe_out_, 0);
+            }
+            kernels_.commit_async(cmd1);
+
+            // Stream misses in parallel with wave 1 above: admit into the
+            // Expert Cache when possible, otherwise the staging ring.
+            std::vector<ExpertLoadItem> items;
+            std::uint32_t next_ring_slot = 0;
+            for (const std::uint32_t e : miss_list) {
+                if (const auto slot = cache.insert(expert_key(l, e)); slot.has_value()) {
+                    by_expert[e] = {e, 0u, *slot};
+                    items.push_back({e, 0u, *slot});
+                } else {
+                    by_expert[e] = {e, 1u, next_ring_slot};
+                    items.push_back({e, 1u, next_ring_slot});
+                    ++next_ring_slot;
+                }
+            }
+            auto batch = submit_expert_loads(l, items, 0);
+            const std::uint64_t ev = shared_event_.next_value();
+            batch.wait();
+            shared_event_.signal(ev);
+
+            void* cmd2 = kernels_.new_command_buffer();
+            shared_event_.encode_wait(cmd2, ev);
+            if (chunk_n == 1) {
+                // Wave-1 reads the wave/slot-table buffers being rewritten
+                // below; it must be complete first (streaming above already
+                // overlapped its GPU execution).
+                kernels_.wait_completed(cmd1);
+                cmd1 = nullptr;
+                const bool has_miss_wave = !miss_list.empty();
+                if (has_miss_wave) {
+                    auto* wave_ids = reinterpret_cast<std::uint32_t*>(
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
+                    auto* wave_ws = reinterpret_cast<float*>(
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
+                    std::uint32_t n_miss_wave = 0;
+                    for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+                        const std::uint32_t e = routes[0].ids[k];
+                        if (std::find(miss_list.begin(), miss_list.end(), e) != miss_list.end()) {
+                            wave_ids[n_miss_wave] = e;
+                            wave_ws[n_miss_wave] = routes[0].weights[k];
+                            ++n_miss_wave;
+                        }
+                    }
+                    build_slot_table(by_expert);
+                    encode_moe(cmd2, lw, 0, 1, n_miss_wave, off_wave_ids_, off_wave_weights_,
+                               off_moe_out2_, 0);
+                }
+                finish_ffn(cmd2, lw, decode_wave_split, has_miss_wave);
+            } else {
+                build_slot_table(by_expert);
+                encode_moe(cmd2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
+                           off_topk_weights_, off_moe_out_, 0);
+                finish_ffn(cmd2, lw, true, false);
+            }
+            kernels_.commit_async(cmd2);
+            if (cmd1 != nullptr) {
+                kernels_.wait_completed(cmd1);
+            }
+            kernels_.wait_completed(cmd2);
+        }
+    }
+}
+
+PrefillStats Gemma4MoeRunner::prefill(std::span<const std::int32_t> tokens,
+                                      ActivePrefixState& state, std::uint32_t start_pos) {
+    if (tokens.empty()) {
+        return {};
+    }
+    if (start_pos + tokens.size() > state.max_seq_len()) {
+        throw std::runtime_error("Gemma4MoeRunner::prefill: sequence exceeds capacity");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    std::uint32_t offset = 0;
+    const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+    while (offset < total) {
+        const std::uint32_t chunk_n = std::min(max_chunk_tokens_, total - offset);
+        auto* ids = reinterpret_cast<std::uint32_t*>(
+            static_cast<std::uint8_t*>(scratch_.contents()) + off_token_ids_);
+        for (std::uint32_t i = 0; i < chunk_n; ++i) {
+            ids[i] = static_cast<std::uint32_t>(tokens[offset + i]);
+        }
+        run_chunk(chunk_n, start_pos + offset, state);
+        offset += chunk_n;
+    }
+    state.current_seq_len = start_pos + total;
+    const auto t1 = std::chrono::steady_clock::now();
+    return PrefillStats{total, std::chrono::duration<double, std::milli>(t1 - t0).count()};
+}
+
+std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t token_id,
+                                                                  std::uint32_t pos,
+                                                                  ActivePrefixState& state,
+                                                                  std::uint32_t top_k) {
+    if (pos >= state.max_seq_len()) {
+        throw std::runtime_error("Gemma4MoeRunner::decode_step: position exceeds capacity");
+    }
+    const std::uint32_t slot = decode_slot_ & 1u;
+    decode_slot_ ^= 1u;
+    auto* ids = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(scratch_.contents()) +
+                                                 off_token_ids_);
+    ids[0] = static_cast<std::uint32_t>(token_id);
+    run_chunk(1, pos, state);
+
+    void* cmd = kernels_.new_command_buffer();
+    run_lm_head(cmd, 0);
+    const std::uint32_t k =
+        std::clamp<std::uint32_t>(top_k, 1u, std::min<std::uint32_t>(256u, cfg_.vocab_size));
+    kernels_.encode_topk(cmd, scratch_.native_buffer(), off_logits_,
+                         topk_out_buf_[slot].native_buffer(), 0, scratch_.native_buffer(),
+                         off_topk_scratch_, cfg_.vocab_size, k, false);
+    kernels_.commit_async(cmd);
+    kernels_.wait_completed(cmd);
+    state.current_seq_len = pos + 1u;
+    const auto* ptr = static_cast<const metal::TopKCandidate*>(topk_out_buf_[slot].contents());
+    return std::span<const metal::TopKCandidate>(ptr, k);
+}
+
+std::vector<float> Gemma4MoeRunner::eval_logits_f32(std::span<const std::int32_t> tokens,
+                                                    ActivePrefixState& state,
+                                                    std::uint32_t start_pos) {
+    if (tokens.empty()) {
+        throw std::invalid_argument("Gemma4MoeRunner::eval_logits_f32: empty tokens");
+    }
+    prefill(tokens, state, start_pos);
+    const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+    const std::uint32_t rem = total % max_chunk_tokens_;
+    const std::uint32_t last_row = (rem == 0 ? max_chunk_tokens_ : rem) - 1u;
+    void* cmd = kernels_.new_command_buffer();
+    run_lm_head(cmd, last_row);
+    kernels_.commit_and_wait(cmd);
+    const auto* logits_ptr = reinterpret_cast<const float*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);
+    return std::vector<float>(logits_ptr, logits_ptr + cfg_.vocab_size);
+}
+
+WarmPrefillResult Gemma4MoeRunner::prefill_warm(std::span<const std::int32_t> tokens,
+                                                Gemma4PrefixPool& pool,
+                                                ActivePrefixState& state,
+                                                const WarmPrefillOptions& opts) {
+    if (tokens.empty()) {
+        return {};
+    }
+    if (tokens.size() > state.max_seq_len()) {
+        throw std::runtime_error("Gemma4MoeRunner::prefill_warm: sequence exceeds capacity");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    double restore_ms = 0.0;
+    const bool restored = pool.try_restore_from_prefix_store(tokens, opts.branch_id, &restore_ms);
+
+    auto& cache = pool.cache();
+    const auto match = cache.lookup(tokens);
+    const std::uint32_t cache_n = match.cache_n;
+    auto plan = cache.begin_branch_write(tokens, match);
+    if (plan.page_table.size() > state.max_pages) {
+        cache.abort_branch_write(plan.pin_handle, {}, plan, opts.branch_id, std::nullopt);
+        throw std::runtime_error("Gemma4MoeRunner::prefill_warm: page_table exceeds capacity");
+    }
+    auto* pt = static_cast<std::uint32_t*>(state.page_table_buf.contents());
+    for (std::size_t i = 0; i < plan.page_table.size(); ++i) pt[i] = plan.page_table[i];
+
+    if (match.checkpoint != nullptr) {
+        pool.restore_checkpoint(state, *match.checkpoint);
+    }
+
+    std::vector<PrefixCheckpointData> captured;
+    const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+    const std::uint32_t periodic = cache.config().periodic_checkpoint_interval;
+    std::uint32_t pos = cache_n;
+
+    while (pos < total) {
+        if (opts.should_abort && opts.should_abort()) {
+            std::optional<PrefixCheckpointData> abort_cp;
+            if (pos - cache_n >= cache.config().abort_checkpoint_min_new_tokens) {
+                abort_cp = pool.capture_checkpoint(state, CheckpointKind::AbortBoundary, pos,
+                                                   opts.branch_id);
+            }
+            cache.abort_branch_write(plan.pin_handle, tokens.subspan(0, pos), plan,
+                                     opts.branch_id, std::move(abort_cp));
+            state.current_seq_len = pos;
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            return WarmPrefillResult{cache_n, pos - cache_n, ms, ms, restore_ms, restored, true,
+                                     static_cast<std::uint32_t>(captured.size())};
+        }
+        std::uint32_t next_stop = std::min(total, pos + max_chunk_tokens_);
+        if (opts.system_prefix_len > pos && opts.system_prefix_len < next_stop) {
+            next_stop = opts.system_prefix_len;
+        }
+        if (periodic > 0) {
+            const std::uint32_t next_periodic = ((pos / periodic) + 1u) * periodic;
+            if (next_periodic > pos && next_periodic < next_stop) next_stop = next_periodic;
+        }
+        const std::uint32_t chunk_n = next_stop - pos;
+        prefill(tokens.subspan(pos, chunk_n), state, pos);
+        pos = next_stop;
+
+        if (opts.system_prefix_len > 0 && pos == opts.system_prefix_len && pos > cache_n) {
+            captured.push_back(pool.capture_checkpoint(state, CheckpointKind::SystemBoundary, pos,
+                                                       opts.branch_id));
+        } else if (periodic > 0 && (pos % periodic) == 0 && pos < total) {
+            captured.push_back(pool.capture_checkpoint(state, CheckpointKind::Periodic, pos,
+                                                       opts.branch_id));
+        }
+    }
+
+    if (opts.capture_turn_tip && total > cache_n) {
+        captured.push_back(pool.capture_checkpoint(state, CheckpointKind::TurnTip, total,
+                                                   opts.branch_id));
+    }
+    const std::uint32_t n_cp = static_cast<std::uint32_t>(captured.size());
+    std::optional<PrefixCheckpointData> async_cp;
+    if (!captured.empty() && captured.back().token_pos == total) {
+        async_cp = captured.back();
+    }
+    cache.commit_branch_write(plan.pin_handle, tokens, plan, opts.branch_id, std::move(captured));
+    state.current_seq_len = total;
+
+    if (total > cache_n) {
+        pool.maybe_enqueue_async_write_behind(tokens, plan.page_table,
+                                              async_cp ? &*async_cp : nullptr,
+                                              opts.capture_turn_tip, total - cache_n);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return WarmPrefillResult{cache_n, total - cache_n, ms, ms, restore_ms, restored, false, n_cp};
+}
+
+std::vector<float> Gemma4MoeRunner::eval_logits_f32_warm(std::span<const std::int32_t> tokens,
+                                                         Gemma4PrefixPool& pool,
+                                                         ActivePrefixState& state,
+                                                         const WarmPrefillOptions& opts,
+                                                         WarmPrefillResult* out_result) {
+    if (tokens.empty()) {
+        throw std::invalid_argument("Gemma4MoeRunner::eval_logits_f32_warm: empty tokens");
+    }
+    const WarmPrefillResult res = prefill_warm(tokens, pool, state, opts);
+    if (out_result != nullptr) *out_result = res;
+    if (res.aborted) {
+        return {};
+    }
+
+    std::uint32_t last_row = 0;
+    if (res.prompt_n == 0) {
+        const auto m_prev = pool.cache().lookup(tokens.subspan(0, tokens.size() - 1));
+        if (m_prev.checkpoint != nullptr) {
+            pool.restore_checkpoint(state, *m_prev.checkpoint);
+        }
+        const std::uint32_t rem_start = m_prev.cache_n;
+        const std::uint32_t rem_n = static_cast<std::uint32_t>(tokens.size()) - rem_start;
+        prefill(tokens.subspan(rem_start, rem_n), state, rem_start);
+        const std::uint32_t chunk_rem = rem_n % max_chunk_tokens_;
+        last_row = (chunk_rem == 0 ? max_chunk_tokens_ : chunk_rem) - 1u;
+    } else {
+        const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+        const std::uint32_t periodic = pool.cache().config().periodic_checkpoint_interval;
+        std::uint32_t pos = res.cache_n;
+        std::uint32_t last_chunk_n = 1;
+        while (pos < total) {
+            std::uint32_t next_stop = std::min(total, pos + max_chunk_tokens_);
+            if (opts.system_prefix_len > pos && opts.system_prefix_len < next_stop) {
+                next_stop = opts.system_prefix_len;
+            }
+            if (periodic > 0) {
+                const std::uint32_t next_periodic = ((pos / periodic) + 1u) * periodic;
+                if (next_periodic > pos && next_periodic < next_stop) next_stop = next_periodic;
+            }
+            last_chunk_n = next_stop - pos;
+            pos = next_stop;
+        }
+        last_row = last_chunk_n - 1u;
+    }
+
+    void* cmd = kernels_.new_command_buffer();
+    run_lm_head(cmd, last_row);
+    kernels_.commit_and_wait(cmd);
+    const auto* logits_ptr = reinterpret_cast<const float*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);
+    return std::vector<float>(logits_ptr, logits_ptr + cfg_.vocab_size);
+}
+
+} // namespace m1infer::core

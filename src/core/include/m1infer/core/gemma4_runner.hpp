@@ -55,7 +55,17 @@ struct Gemma4Config {
     std::uint32_t context_length = 262144;
     std::int32_t eos_token_id = 106;
 
+    // gemma4 MoE (Gemma-4-26B-A4B, Expert-Streamed) fields. When is_moe, the
+    // dense ffn_* tensors are the shared GeGLU branch and routed experts
+    // (ffn_gate_up_exps/ffn_down_exps, expert_ff wide) stream through the
+    // Expert Cache / Prefill Staging Ring.
+    bool is_moe = false;
+    std::uint32_t n_experts = 0;
+    std::uint32_t top_k_experts = 0;
+    std::uint32_t expert_ff = 0;
+
     static Gemma4Config from_gguf(const weights::GgufFile& gguf);
+    static Gemma4Config from_weight_pack(const weights::WeightPack& pack);
 
     bool is_swa(std::uint32_t layer) const {
         if (layer < sliding_window_pattern.size()) {

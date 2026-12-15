@@ -41,8 +41,11 @@ public:
                                      std::uint32_t d_model,
                                      std::uint32_t d_ff_exp);
 
+    // `wtype` is the gate/up quant; `down_wtype` is the down-projection
+    // quant (they differ in e.g. Gemma-4-26B-A4B IQ3_S gate_up + IQ4_NL down).
     void encode_moe_forward(void* command_buffer,
                             QuantType wtype,
+                            QuantType down_wtype,
                             MoEActivation activation,
                             const void* expert_cache_buf,
                             std::size_t expert_cache_offset,

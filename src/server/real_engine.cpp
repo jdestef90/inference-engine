@@ -6,6 +6,7 @@
 #include <m1infer/core/gemma4_mtp.hpp>
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/gemma4_tokenizer.hpp>
+#include <m1infer/core/gemma4moe_runner.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35_tokenizer.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
@@ -523,6 +524,29 @@ public:
         return meta_chat_template_;
     }
 
+    void load_model(const ModelEntry& entry, const std::function<void()>& on_keepalive) override {
+        double swap_ms = 0.0;
+        ensure_loaded(entry, on_keepalive, swap_ms);
+    }
+
+    void set_prefill_chunk_tokens(std::uint32_t tokens) override {
+        desired_chunk_tokens_ = tokens;
+        if (runner_) runner_->prefill_runner().set_max_chunk_tokens(tokens);
+        if (moe_runner_) moe_runner_->set_max_chunk_tokens(tokens);
+    }
+
+    std::uint32_t prefill_chunk_tokens() const override {
+        if (moe_runner_) return moe_runner_->max_chunk_tokens();
+        return runner_ ? runner_->prefill_runner().max_chunk_tokens() : desired_chunk_tokens_;
+    }
+
+    bool trim_expert_cache(std::size_t bytes) override {
+        if (moe_pool_) {
+            return moe_pool_->trim_expert_cache(bytes);
+        }
+        return GenerationEngine::trim_expert_cache(bytes);
+    }
+
     GenerationResult generate(const ModelEntry& entry, std::string_view rendered_prompt,
                               const ResolvedSampling& sampling, std::uint32_t max_tokens,
                               std::uint64_t seed, const GenerationCallbacks& callbacks) override {
@@ -536,6 +560,17 @@ public:
         if (meta_arch_ != "gemma4") {
             throw std::runtime_error("m1infer serve: unsupported architecture '" + meta_arch_ +
                                      "' (gemma4 runner only)");
+        }
+        // Pause Prefix Store async write-behind while expert streaming runs.
+        struct StreamingBusyGuard {
+            core::PrefixStore* store = nullptr;
+            ~StreamingBusyGuard() {
+                if (store != nullptr) store->set_expert_streaming_busy(false);
+            }
+        } busy_guard;
+        if (moe_runner_ && prefix_store_) {
+            prefix_store_->set_expert_streaming_busy(true);
+            busy_guard.store = prefix_store_.get();
         }
         auto ids = meta_tokenizer_->encode(rendered_prompt, /*parse_special=*/true);
         if (ids.empty()) {
@@ -554,8 +589,10 @@ public:
         params.top_p = sampling.top_p;
         params.top_k = sampling.top_k;
         params.min_p = sampling.min_p;
-        if (runner_->config().eos_token_id >= 0) {
-            params.stop_tokens.push_back(runner_->config().eos_token_id);
+        const std::int32_t eos_id =
+            moe_runner_ ? moe_cfg_.eos_token_id : runner_->config().eos_token_id;
+        if (eos_id >= 0) {
+            params.stop_tokens.push_back(eos_id);
         }
         if (const std::int32_t im_end = meta_tokenizer_->token_to_id("<turn|>"); im_end >= 0) {
             params.stop_tokens.push_back(im_end);
@@ -571,7 +608,11 @@ public:
         };
         core::WarmPrefillResult wres;
         const auto t_prefill0 = std::chrono::steady_clock::now();
-        const auto logits = runner_->eval_logits_f32_warm(ids, *prefix_pool_, state, wopts, &wres);
+        const auto logits = moe_runner_
+                                ? moe_runner_->eval_logits_f32_warm(ids, *prefix_pool_, state,
+                                                                    wopts, &wres)
+                                : runner_->eval_logits_f32_warm(ids, *prefix_pool_, state, wopts,
+                                                                &wres);
         const auto t_prefill1 = std::chrono::steady_clock::now();
         result.timings.prompt_ms = wres.prompt_ms > 0.0
                                        ? wres.prompt_ms
@@ -680,7 +721,9 @@ public:
                     result.stop = StopKind::Aborted;
                     break;
                 }
-                const auto cands = runner_->decode_step(generated.back(), pos++, state);
+                const auto cands = moe_runner_
+                                       ? moe_runner_->decode_step(generated.back(), pos++, state)
+                                       : runner_->decode_step(generated.back(), pos++, state);
                 auto res = core::Sampler::sample(cands, params, recent, rng);
                 if (res.token_id < 0 || res.is_stop) break;
                 emit_token(res.token_id);
@@ -698,11 +741,12 @@ public:
 
     EngineStatus status() const override {
         EngineStatus st;
-        st.loaded = runner_ != nullptr;
+        st.loaded = runner_ != nullptr || moe_runner_ != nullptr;
         st.model_id = loaded_id_;
         if (st.loaded) {
-            st.residency_mode = "RAM-Resident";
+            st.residency_mode = moe_runner_ ? "Expert-Streamed" : "RAM-Resident";
         }
+        st.prefill_chunk_tokens = prefill_chunk_tokens();
         st.ledger_ceiling_bytes = ledger_.ceiling_bytes();
         st.ledger_reserved_bytes = ledger_.reserved_bytes();
         st.ledger_weights_bytes =
@@ -744,10 +788,16 @@ public:
             draft_pool_.reset();
         }
         runner_.reset();
+        moe_runner_.reset();
+        if (moe_pool_) {
+            moe_pool_->unload();
+            moe_pool_.reset();
+        }
         if (pool_) {
             pool_->unload();
             pool_.reset();
         }
+        prefix_store_.reset();
         loaded_id_.clear();
         loaded_path_.clear();
         pool_pages_ = 0;
@@ -758,39 +808,92 @@ private:
         const auto canonical = entry.canonical_path();
         std::lock_guard<std::mutex> lock(meta_mutex_);
         if (meta_loaded_ && meta_path_ == canonical) return;
-        const auto gguf = weights::GgufFile::open(entry.path);
-        meta_arch_ = gguf.architecture();
-        meta_context_ = gguf.has_kv("gemma4.context_length")
-                            ? gguf.get_u32("gemma4.context_length")
+        // WeightPack::open transparently handles both .m1pack and raw .gguf.
+        const auto pack = weights::WeightPack::open(entry.path);
+        meta_arch_ = pack.architecture();
+        meta_context_ = pack.has_kv("gemma4.context_length")
+                            ? pack.get_u32("gemma4.context_length")
                             : 262144u;
-        meta_chat_template_ = gguf.get_string_or("tokenizer.chat_template", "");
-        meta_tokenizer_ = core::Gemma4Tokenizer::from_gguf(gguf);
+        meta_chat_template_ = pack.get_string_or("tokenizer.chat_template", "");
+        meta_tokenizer_ = core::Gemma4Tokenizer::from_weight_pack(pack);
         meta_path_ = canonical;
         meta_loaded_ = true;
+    }
+
+    std::uint32_t moe_prefix_page_cap() const {
+        if (!moe_pool_) return UINT32_MAX;
+        const std::uint64_t per_page = static_cast<std::uint64_t>(moe_cfg_.n_layers) * 2ULL *
+                                       moe_cfg_.uniform_page_stride_bytes(metal::KvQuantType::Q8_0);
+        if (per_page == 0) return UINT32_MAX;
+        const std::uint64_t cap = moe_pool_->budget().prefix_state_cap_bytes / per_page;
+        return cap > 0 ? static_cast<std::uint32_t>(cap) : 1;
+    }
+
+    const core::Gemma4Config& active_config() const {
+        return moe_runner_ ? moe_cfg_ : runner_->config();
     }
 
     void ensure_loaded(const ModelEntry& entry,
                        const std::function<void()>& on_keepalive, double& swap_ms_out) {
         const auto canonical = entry.canonical_path();
-        if (runner_ && loaded_path_ == canonical) {
+        if ((runner_ || moe_runner_) && loaded_path_ == canonical) {
+            loaded_id_ = entry.id; // same-weight alias: adopt the new id, 0 ms
             swap_ms_out = 0.0;
             return;
         }
-        if (runner_) unload(); // zero-overlap swap: flush + release outgoing first
+        if (runner_ || moe_runner_) unload(); // zero-overlap swap: flush + release outgoing first
         ensure_metadata(entry);
         if (meta_arch_ != "gemma4") {
             throw std::runtime_error("m1infer serve: unsupported architecture '" + meta_arch_ +
-                                     "' (gemma4 RAM-Resident only)");
+                                     "' (gemma4 runner only)");
         }
         if (on_keepalive) on_keepalive();
         const auto t0 = std::chrono::steady_clock::now();
+        const auto pack = weights::WeightPack::open(entry.path);
+        const auto gemma_cfg = core::Gemma4Config::from_weight_pack(pack);
+
+        core::PrefixStoreConfig ps_cfg;
+        if (!cfg_.prefix_store_dir.empty()) ps_cfg.store_dir = cfg_.prefix_store_dir;
+        ps_cfg.max_bytes =
+            static_cast<std::uint64_t>(cfg_.prefix_store_gib * 1024.0 * 1024.0 * 1024.0);
+
+        if (gemma_cfg.is_moe) {
+            // Expert-Streamed Gemma-4-26B-A4B via .m1pack or raw .gguf fallback.
+            moe_cfg_ = gemma_cfg;
+            moe_pool_ = std::make_unique<core::ExpertStreamedModelPool>(
+                core::ExpertStreamedModelPool::load(pack, ledger_));
+            core::Gemma4MoeRunnerOptions ropts;
+            ropts.shader_dir = cfg_.shader_dir;
+            ropts.no_shader_cache = cfg_.no_shader_cache;
+            ropts.max_chunk_tokens = core::kDefaultPrefillChunkTokens;
+            moe_runner_ =
+                std::make_unique<core::Gemma4MoeRunner>(*moe_pool_, moe_cfg_, &ledger_, ropts);
+            if (desired_chunk_tokens_ != core::kDefaultPrefillChunkTokens) {
+                moe_runner_->set_max_chunk_tokens(desired_chunk_tokens_);
+            }
+            prefix_store_ = std::make_unique<core::PrefixStore>(ps_cfg);
+            prefix_store_->set_expert_streaming_busy_hook(
+                [this]() { return moe_pool_ && moe_pool_->streamer().busy(); });
+            loaded_path_ = canonical;
+            loaded_id_ = entry.id;
+            create_prefix_pool(64);
+            swap_ms_out = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+            return;
+        }
+
         const auto gguf = weights::GgufFile::open(entry.path);
         pool_ = std::make_unique<core::RamResidentModelPool>(
             core::RamResidentModelPool::load(gguf, ledger_));
         core::Gemma4RunnerOptions ropts;
         ropts.shader_dir = cfg_.shader_dir;
         ropts.no_shader_cache = cfg_.no_shader_cache;
+        ropts.max_chunk_tokens = core::kDefaultPrefillChunkTokens;
         runner_ = std::make_unique<core::Gemma4Runner>(gguf, *pool_, ropts);
+        if (desired_chunk_tokens_ != core::kDefaultPrefillChunkTokens) {
+            runner_->prefill_runner().set_max_chunk_tokens(desired_chunk_tokens_);
+        }
 
         // Optional gemma4-assistant MTP draft (ticket #27): models.json
         // `draft_model` wins over the serve --draft-model override. The
@@ -817,10 +920,6 @@ private:
                 dopts);
         }
 
-        core::PrefixStoreConfig ps_cfg;
-        if (!cfg_.prefix_store_dir.empty()) ps_cfg.store_dir = cfg_.prefix_store_dir;
-        ps_cfg.max_bytes =
-            static_cast<std::uint64_t>(cfg_.prefix_store_gib * 1024.0 * 1024.0 * 1024.0);
         prefix_store_ = std::make_unique<core::PrefixStore>(ps_cfg);
         loaded_path_ = canonical;
         loaded_id_ = entry.id;
@@ -830,8 +929,11 @@ private:
     }
 
     void create_prefix_pool(std::uint32_t pages) {
+        if (moe_pool_) {
+            pages = std::min(pages, moe_prefix_page_cap());
+        }
         prefix_pool_ = std::make_unique<core::Gemma4PrefixPool>(
-            runner_->config(), ledger_, pages, /*max_ram_bytes=*/0, metal::KvQuantType::Q8_0);
+            active_config(), ledger_, pages, /*max_ram_bytes=*/0, metal::KvQuantType::Q8_0);
         if (prefix_store_) {
             prefix_pool_->attach_prefix_store(
                 prefix_store_.get(), core::PrefixStore::compute_model_fingerprint(loaded_path_));
@@ -840,7 +942,7 @@ private:
     }
 
     void ensure_pool_capacity(std::uint32_t seq_cap) {
-        const std::uint32_t needed = std::max<std::uint32_t>(64, (seq_cap + 255u) / 256u + 8u);
+        std::uint32_t needed = std::max<std::uint32_t>(64, (seq_cap + 255u) / 256u + 8u);
         if (prefix_pool_ && pool_pages_ >= needed) return;
         if (prefix_pool_) {
             (void)prefix_pool_->flush_to_prefix_store();
@@ -849,8 +951,11 @@ private:
         }
         // Preserve the model fingerprint across pool recreation.
         const auto path = loaded_path_;
+        if (moe_pool_) {
+            needed = std::min(needed, moe_prefix_page_cap());
+        }
         prefix_pool_ = std::make_unique<core::Gemma4PrefixPool>(
-            runner_->config(), ledger_, needed, /*max_ram_bytes=*/0, metal::KvQuantType::Q8_0);
+            active_config(), ledger_, needed, /*max_ram_bytes=*/0, metal::KvQuantType::Q8_0);
         if (prefix_store_) {
             prefix_pool_->attach_prefix_store(
                 prefix_store_.get(), core::PrefixStore::compute_model_fingerprint(path));
@@ -871,12 +976,16 @@ private:
 
     std::unique_ptr<core::RamResidentModelPool> pool_;
     std::unique_ptr<core::Gemma4Runner> runner_;
+    std::unique_ptr<core::ExpertStreamedModelPool> moe_pool_;
+    std::unique_ptr<core::Gemma4MoeRunner> moe_runner_;
+    core::Gemma4Config moe_cfg_{};
     std::unique_ptr<core::RamResidentModelPool> draft_pool_;
     std::unique_ptr<core::Gemma4AssistantRunner> draft_runner_;
     std::unique_ptr<core::Gemma4PrefixPool> prefix_pool_;
     std::unique_ptr<core::PrefixStore> prefix_store_;
     std::filesystem::path loaded_path_;
     std::string loaded_id_;
+    std::uint32_t desired_chunk_tokens_ = 2048;
     std::uint32_t pool_pages_ = 0;
     std::uint32_t last_prompt_token_count_ = 0;
 };
@@ -928,9 +1037,13 @@ private:
         if (it != arch_cache_.end()) return it->second;
         std::string arch;
         try {
-            arch = weights::GgufFile::open(entry.path).architecture();
+            arch = weights::WeightPack::open(entry.path).architecture();
         } catch (...) {
-            arch.clear();
+            try {
+                arch = weights::GgufFile::open(entry.path).architecture();
+            } catch (...) {
+                arch.clear();
+            }
         }
         arch_cache_.emplace(canonical, arch);
         return arch;

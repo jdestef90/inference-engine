@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -90,7 +91,8 @@ metal::ShaderLibraryOptions make_shader_options(const Gemma4RunnerOptions& opts)
     return slo;
 }
 
-std::int32_t read_eos(const weights::GgufFile& gguf) {
+template <typename Src>
+std::int32_t read_eos(const Src& gguf) {
     if (const auto* eos = gguf.find_kv("tokenizer.ggml.eos_token_id")) {
         if (std::holds_alternative<std::uint32_t>(eos->data)) {
             return static_cast<std::int32_t>(std::get<std::uint32_t>(eos->data));
@@ -104,7 +106,13 @@ std::int32_t read_eos(const weights::GgufFile& gguf) {
 
 } // namespace
 
-Gemma4Config Gemma4Config::from_gguf(const weights::GgufFile& gguf) {
+namespace {
+
+// Shared gemma4 config parse over GgufFile / WeightPack (both expose the same
+// KV accessor surface). `vocab_size` comes from the token_embd tensor shape,
+// which differs between the two sources.
+template <typename Src>
+Gemma4Config gemma4_config_from(const Src& gguf, std::optional<std::uint32_t> vocab_size) {
     if (gguf.architecture() != "gemma4") {
         throw std::runtime_error("Gemma4Config: expected architecture 'gemma4', got '" +
                                  gguf.architecture() + "'");
@@ -179,11 +187,39 @@ Gemma4Config Gemma4Config::from_gguf(const weights::GgufFile& gguf) {
         cfg.sliding_window_pattern.assign(pat.begin(), pat.end());
     }
 
-    if (const auto* embd = gguf.find_tensor("token_embd.weight")) {
-        cfg.vocab_size = static_cast<std::uint32_t>(embd->dims[1]);
+    if (vocab_size.has_value()) {
+        cfg.vocab_size = *vocab_size;
+    }
+    if (gguf.has_kv("gemma4.expert_count")) {
+        cfg.n_experts = gguf.get_u32("gemma4.expert_count");
+        cfg.is_moe = cfg.n_experts > 0;
+    }
+    if (cfg.is_moe) {
+        cfg.top_k_experts = gguf.has_kv("gemma4.expert_used_count")
+                                ? gguf.get_u32("gemma4.expert_used_count")
+                                : 8;
+        cfg.expert_ff = gguf.get_u32("gemma4.expert_feed_forward_length");
     }
     cfg.eos_token_id = read_eos(gguf);
     return cfg;
+}
+
+} // namespace
+
+Gemma4Config Gemma4Config::from_gguf(const weights::GgufFile& gguf) {
+    std::optional<std::uint32_t> vocab;
+    if (const auto* embd = gguf.find_tensor("token_embd.weight")) {
+        vocab = static_cast<std::uint32_t>(embd->dims[1]);
+    }
+    return gemma4_config_from(gguf, vocab);
+}
+
+Gemma4Config Gemma4Config::from_weight_pack(const weights::WeightPack& pack) {
+    std::optional<std::uint32_t> vocab;
+    if (const auto* embd = pack.find_dense_tensor("token_embd.weight")) {
+        vocab = static_cast<std::uint32_t>(embd->dims[1]);
+    }
+    return gemma4_config_from(pack, vocab);
 }
 
 // ---------------------------------------------------------------------------
@@ -740,6 +776,11 @@ Gemma4Runner::Gemma4Runner(const weights::GgufFile& gguf,
     , shader_runtime_(device_.handle(), make_shader_options(opts))
     , kernels_(device_.handle(), shader_runtime_)
     , paged_attn_(device_.handle(), shader_runtime_) {
+    if (cfg_.is_moe) {
+        throw std::runtime_error(
+            "Gemma4Runner: gemma4 MoE (Gemma-4-26B-A4B) requires the Expert-Streamed "
+            "Gemma4MoeRunner");
+    }
     token_embd_ = require_tensor(pool, "token_embd.weight");
     output_norm_ = require_tensor(pool, "output_norm.weight");
     if (has_tensor(pool, "output.weight")) {

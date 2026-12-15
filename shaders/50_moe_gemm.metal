@@ -21,6 +21,7 @@ struct MoEParams {
     uint gate_offset_in_slot;
     uint up_offset_in_slot;
     uint down_offset_in_slot;
+    uint down_wtype;
 };
 
 inline float4 moe_load_act4_f32(device const void* buf, uint base_idx, bool is_f16) {
@@ -418,7 +419,7 @@ kernel void moe_down_reduce_gemv(device const uint8_t* expert_cache [[buffer(0)]
             expert_cache, staging_ring, slot_table, expert_id, p.slot_stride_bytes, p.down_offset_in_slot);
 
         float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        moe_gemv_4rows(w_down, row0, p.d_model, p.d_ff_exp, p.wtype,
+        moe_gemv_4rows(w_down, row0, p.d_model, p.d_ff_exp, p.down_wtype,
                        h_in, k_idx * p.d_ff_exp, false, tiisg, partial);
         for (uint r = 0; r < 4u; ++r) {
             acc[r] += rw * partial[r];
@@ -824,7 +825,7 @@ kernel void moe_down_gemm(device const uint8_t* expert_cache [[buffer(0)]],
             }
             sa[m_local * MOE_BK + k_local + i] = val;
         }
-        moe_load_b_tile(w_down, p.d_model, p.d_ff_exp, n0, k0, p.wtype, tid, sb);
+        moe_load_b_tile(w_down, p.d_model, p.d_ff_exp, n0, k0, p.down_wtype, tid, sb);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         moe_mma_tile(sa, sb, sgitg, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
