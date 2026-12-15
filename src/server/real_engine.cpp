@@ -72,6 +72,7 @@ struct Qwen35Traits {
     static constexpr const char* kSystemMarker = "<|im_start|>system";
     static constexpr const char* kUserMarker = "<|im_start|>user";
     static constexpr const char* kEndTurnToken = "<|im_end|>";
+    static constexpr std::string_view kReasoningCloseTag = "</think>\n";
     static constexpr const char* kUnsupportedMsg =
         "m1infer serve: unsupported architecture (qwen35/qwen35moe runners supported in v1)";
 
@@ -96,13 +97,13 @@ struct Qwen35Traits {
     static void load_extra(const RealEngineConfig&, const ModelEntry&,
                            core::MemoryLedger&, const core::RamResidentModelPool&,
                            const DenseRunner&, ExtraState&) {}
-    template <typename EmitFn>
+    template <typename EmitFn, typename EnsurePagesFn>
     static bool run_mtp_decode(ExtraState&, DenseRunner&, PrefixPool&,
                                core::ActivePrefixState&, const ResolvedSampling&,
                                const core::SamplingParams&, std::uint32_t, std::uint32_t,
                                std::vector<std::int32_t>&,
                                const GenerationCallbacks&, GenerationResult&,
-                               EmitFn&&, bool&) {
+                               EmitFn&&, EnsurePagesFn&&, std::uint32_t&, bool&, bool&) {
         return false;
     }
 };
@@ -129,9 +130,10 @@ struct Gemma4Traits {
         }
     };
 
-    static constexpr const char* kSystemMarker = "<start_of_turn>system";
-    static constexpr const char* kUserMarker = "<start_of_turn>user";
+    static constexpr const char* kSystemMarker = "<|turn>system";
+    static constexpr const char* kUserMarker = "<|turn>user";
     static constexpr const char* kEndTurnToken = "<turn|>";
+    static constexpr std::string_view kReasoningCloseTag = "<channel|>";
     static constexpr const char* kUnsupportedMsg =
         "m1infer serve: unsupported architecture (gemma4 runner only)";
 
@@ -175,7 +177,7 @@ struct Gemma4Traits {
             draft_gguf, *extra.draft_pool, target_runner.target_embedding(),
             target_runner.config(), dopts, &ledger);
     }
-    template <typename EmitFn>
+    template <typename EmitFn, typename EnsurePagesFn>
     static bool run_mtp_decode(ExtraState& extra, DenseRunner& runner, PrefixPool& prefix_pool,
                                core::ActivePrefixState& state,
                                const ResolvedSampling& sampling,
@@ -184,7 +186,8 @@ struct Gemma4Traits {
                                std::vector<std::int32_t>& generated,
                                const GenerationCallbacks& callbacks,
                                GenerationResult& result, EmitFn&& emit_token,
-                               bool& hit_length) {
+                               EnsurePagesFn&& ensure_pages, std::uint32_t& pos,
+                               bool& hit_length, bool& budget_cut) {
         if (!extra.draft_runner || sampling.temperature != 0.0f || generated.empty()) {
             return false;
         }
@@ -203,6 +206,7 @@ struct Gemma4Traits {
                 result.stop = StopKind::Aborted;
                 break;
             }
+            ensure_pages(state.current_seq_len + core::kGemma4MtpMaxDraftSteps + 1u);
             const auto round = spec.step(
                 state, static_cast<std::uint32_t>(gen_cap - generated.size()));
             for (std::int32_t tok : round.emitted) {
@@ -215,6 +219,15 @@ struct Gemma4Traits {
                 if (generated.size() >= gen_cap) {
                     hit_length = true;
                     break;
+                }
+                if (callbacks.should_inject_reasoning_close &&
+                    callbacks.should_inject_reasoning_close()) {
+                    const std::uint32_t rollback_len =
+                        prompt_len + static_cast<std::uint32_t>(generated.size()) - 1u;
+                    (void)prefix_pool.rollback_kv_tail(state, rollback_len);
+                    pos = rollback_len;
+                    budget_cut = true;
+                    return false;
                 }
             }
         }
@@ -407,14 +420,38 @@ public:
             return result;
         }
 
-        {
-            auto* pt = static_cast<std::uint32_t*>(state.page_table_buf.contents());
-            const std::uint32_t used_pages =
-                (static_cast<std::uint32_t>(ids.size()) + 255u) / 256u;
-            for (std::uint32_t p = used_pages; p < state.max_pages; ++p) {
-                pt[p] = prefix_pool_->max_pool_pages() - 1u;
+        // Open a pinned decode write plan on PrefixCache so post-prompt decode
+        // allocates real physical KV Pages at each 256-token boundary (never
+        // aliasing onto a single shared page or clobbering sibling branches).
+        auto& cache = prefix_pool_->cache();
+        const auto decode_match = cache.lookup(ids);
+        auto decode_plan = cache.begin_branch_write(ids, decode_match);
+        struct DecodePinGuard {
+            core::PrefixCache& cache;
+            core::PrefixCache::BranchWritePlan& plan;
+            std::uint64_t branch_id;
+            bool active = true;
+            ~DecodePinGuard() {
+                if (active) {
+                    cache.abort_branch_write(plan.pin_handle, {}, plan, branch_id, std::nullopt);
+                }
             }
+            void dismiss() { active = false; }
+        } decode_pin_guard{cache, decode_plan, wopts.branch_id};
+
+        auto* pt = static_cast<std::uint32_t*>(state.page_table_buf.contents());
+        for (std::size_t i = 0; i < decode_plan.page_table.size() && i < state.max_pages; ++i) {
+            pt[i] = decode_plan.page_table[i];
         }
+        auto ensure_decode_pages = [&](std::uint32_t target_seq_len) {
+            const std::uint32_t needed_pages =
+                (target_seq_len + core::kDefaultKvPageTokens - 1u) / core::kDefaultKvPageTokens;
+            while (decode_plan.page_table.size() < needed_pages &&
+                   decode_plan.page_table.size() < state.max_pages) {
+                const std::uint32_t idx = static_cast<std::uint32_t>(decode_plan.page_table.size());
+                pt[idx] = cache.allocate_decode_page(decode_plan.pin_handle, decode_plan);
+            }
+        };
 
         std::mt19937_64 rng(seed);
         std::vector<std::int32_t> recent = ids;
@@ -448,28 +485,92 @@ public:
 
         std::uint32_t pos = static_cast<std::uint32_t>(ids.size());
         bool hit_length = gen_cap > 0 && generated.size() >= gen_cap;
+        bool stop_hit = false;
+        bool budget_cut = !hit_length && !generated.empty() &&
+                          callbacks.should_inject_reasoning_close &&
+                          callbacks.should_inject_reasoning_close();
+
+        auto run_decode_step = [&](std::int32_t tok, std::uint32_t step_pos) {
+            ensure_decode_pages(step_pos + 1);
+            return moe_runner_
+                       ? moe_runner_->decode_step(tok, step_pos, state)
+                       : runner_->decode_step(tok, step_pos, state);
+        };
+        auto maybe_inject_close = [&](bool force_pending) {
+            if (hit_length || stop_hit || generated.empty() || generated.size() >= gen_cap) {
+                return;
+            }
+            const bool should_inject =
+                force_pending ||
+                (callbacks.should_inject_reasoning_close &&
+                 callbacks.should_inject_reasoning_close());
+            if (!should_inject) return;
+            const auto close_ids = meta_tokenizer_->encode(
+                Traits::kReasoningCloseTag, /*parse_special=*/true);
+            auto cands = run_decode_step(generated.back(), pos++);
+            for (std::int32_t cid : close_ids) {
+                recent.push_back(cid);
+                cands = run_decode_step(cid, pos++);
+            }
+            auto next_res = core::Sampler::sample(cands, params, recent, rng);
+            if (next_res.token_id < 0 || next_res.is_stop) {
+                stop_hit = true;
+                return;
+            }
+            emit_token(next_res.token_id);
+            if (generated.size() >= gen_cap) hit_length = true;
+        };
+
         const bool ran_mtp =
-            runner_ && Traits::run_mtp_decode(
-                           extra_, *runner_, *prefix_pool_, state, sampling, params,
-                           static_cast<std::uint32_t>(ids.size()), gen_cap, generated,
-                           callbacks, result, emit_token, hit_length);
+            !budget_cut && !hit_length && runner_ &&
+            Traits::run_mtp_decode(
+                extra_, *runner_, *prefix_pool_, state, sampling, params,
+                static_cast<std::uint32_t>(ids.size()), gen_cap, generated,
+                callbacks, result, emit_token, ensure_decode_pages, pos, hit_length,
+                budget_cut);
         if (!ran_mtp) {
-            while (!hit_length && generated.size() < gen_cap) {
+            if (budget_cut) {
+                maybe_inject_close(/*force_pending=*/true);
+                budget_cut = false;
+            }
+            while (!hit_length && !stop_hit && generated.size() < gen_cap) {
                 if (callbacks.should_abort && callbacks.should_abort()) {
                     result.stop = StopKind::Aborted;
                     break;
                 }
-                const auto cands = moe_runner_
-                                       ? moe_runner_->decode_step(generated.back(), pos++, state)
-                                       : runner_->decode_step(generated.back(), pos++, state);
+                const auto cands = run_decode_step(generated.back(), pos++);
                 auto res = core::Sampler::sample(cands, params, recent, rng);
                 if (res.token_id < 0 || res.is_stop) break;
                 emit_token(res.token_id);
-                if (generated.size() >= gen_cap) hit_length = true;
+                if (generated.size() >= gen_cap) {
+                    hit_length = true;
+                    break;
+                }
+                maybe_inject_close(/*force_pending=*/false);
             }
         }
         if (hit_length && generated.size() >= gen_cap) {
             result.stop = StopKind::Length;
+        }
+        const std::uint32_t kv_len = ran_mtp ? state.current_seq_len : pos;
+        if (result.stop == StopKind::Aborted) {
+            // ADR-0007: discard incomplete assistant tail while preserving 100% of prompt Prefix State.
+            cache.abort_branch_write(decode_plan.pin_handle, {}, decode_plan, wopts.branch_id,
+                                     std::nullopt);
+            decode_pin_guard.dismiss();
+        } else if (kv_len > ids.size()) {
+            std::vector<core::PrefixCheckpointData> cps;
+            cps.push_back(prefix_pool_->capture_checkpoint(
+                state, core::CheckpointKind::TurnTip, kv_len, wopts.branch_id));
+            const auto committed_tokens =
+                std::span<const std::int32_t>(recent.data(), kv_len);
+            const auto async_cp = cps.back();
+            cache.commit_branch_write(decode_plan.pin_handle, committed_tokens, decode_plan,
+                                      wopts.branch_id, std::move(cps));
+            decode_pin_guard.dismiss();
+            prefix_pool_->maybe_enqueue_async_write_behind(
+                committed_tokens, decode_plan.page_table, &async_cp,
+                /*is_branch_tip=*/true, kv_len - static_cast<std::uint32_t>(ids.size()));
         }
         result.timings.predicted_n = static_cast<std::int64_t>(generated.size());
         result.timings.predicted_ms =
@@ -702,25 +803,18 @@ private:
 
     void ensure_pool_capacity(std::uint32_t seq_cap) {
         std::uint32_t needed = std::max<std::uint32_t>(64, (seq_cap + 255u) / 256u + 8u);
-        if (prefix_pool_ && pool_pages_ >= needed) return;
-        if (prefix_pool_) {
-            (void)prefix_pool_->flush_to_prefix_store();
-            prefix_pool_->release();
-            prefix_pool_.reset();
-        }
-        // Preserve the model fingerprint across pool recreation.
-        const auto path = loaded_path_;
         if (moe_pool_) {
             needed = std::min(needed, moe_prefix_page_cap());
         }
-        prefix_pool_ = std::make_unique<PrefixPool>(
-            active_config(), ledger_, needed, prefix_state_ram_cap_bytes(),
-            metal::KvQuantType::Q8_0);
-        if (prefix_store_) {
-            prefix_pool_->attach_prefix_store(
-                prefix_store_.get(), core::PrefixStore::compute_model_fingerprint(path));
+        if (prefix_pool_ && pool_pages_ >= needed) return;
+        if (prefix_pool_) {
+            // Grow in-place without destroying live cached branches mid-session.
+            if (prefix_pool_->grow(needed)) {
+                pool_pages_ = prefix_pool_->max_pool_pages();
+            }
+            return;
         }
-        pool_pages_ = needed;
+        create_prefix_pool(needed);
     }
 
     RealEngineConfig cfg_;

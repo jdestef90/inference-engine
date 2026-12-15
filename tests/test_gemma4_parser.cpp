@@ -127,3 +127,39 @@ TEST_CASE("Gemma4StreamParser starts_in_reasoning for continuation prompts") {
     CHECK(p.reasoning_text() == "inner thought");
     CHECK(p.content_text() == "outer");
 }
+
+TEST_CASE("Gemma4StreamParser reasoning_budget truncation mid-UTF-8 drops partial sequence cleanly") {
+    StreamParserOptions opts;
+    opts.reasoning_budget = 1;
+    opts.starts_in_reasoning = true;
+    Gemma4StreamParser p(opts);
+    const std::string e_acute = "\xC3\xA9"; // é
+    auto d0 = p.push_token("caf" + e_acute.substr(0, 1));
+    CHECK(d0.reasoning_just_closed);
+    CHECK(p.budget_exhausted());
+    CHECK(p.reasoning_text() == "caf");
+    p.push_token(e_acute.substr(1) + " rest");
+    p.push_token("after");
+    p.flush();
+    CHECK(p.reasoning_text().find("\xC3") == std::string::npos);
+    CHECK(p.content_text() == " restafter");
+}
+
+TEST_CASE("Gemma4StreamParser reasoning_budget truncation mid-tag/XML fragment then tool call") {
+    StreamParserOptions opts;
+    opts.reasoning_budget = 2;
+    opts.starts_in_reasoning = true;
+    Gemma4StreamParser p(opts);
+    auto d0 = p.push_token("plan:\n```xml\n<tool_ca");
+    CHECK(d0.reasoning_content.find("<tool_ca") == std::string::npos);
+    auto d1 = p.push_token("ll> still thinking");
+    CHECK(d1.reasoning_just_closed);
+    CHECK(p.budget_exhausted());
+    p.push_token("<|tool_call>call:go{x:true}<tool_call|>");
+    p.flush();
+    REQUIRE(p.tool_calls().size() == 1);
+    CHECK(p.tool_calls()[0].name == "go");
+    CHECK(p.tool_calls()[0].arguments == R"({"x":true})");
+    CHECK(p.finish_reason(false) == "tool_calls");
+    CHECK(p.content_text().find("<tool_ca") == std::string::npos);
+}

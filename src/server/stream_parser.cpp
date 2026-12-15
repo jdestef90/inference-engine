@@ -487,6 +487,9 @@ ParsedDelta Gemma4StreamParser::force_close_reasoning() {
 
 ParsedDelta Gemma4StreamParser::clean_close_reasoning() {
     ParsedDelta delta;
+    if (incomplete_utf8_tail_len(pending_) > 0) {
+        drop_leading_continuations_ = true;
+    }
     pending_.clear();
     strip_leading_newline_ = false;
     const std::size_t lt = reasoning_text_.rfind('<');
@@ -554,11 +557,24 @@ ParsedDelta Gemma4StreamParser::process(bool /*final*/) {
             }
             std::size_t safe = pending_.size() - incomplete_utf8_tail_len(pending_);
             safe = std::min(safe, pending_.size() - partial_suffix_len(pending_, kChannelClose));
+            const std::size_t lt = std::string_view(pending_).rfind('<');
+            if (lt != std::string_view::npos &&
+                std::string_view(pending_).find('>', lt) == std::string_view::npos) {
+                safe = std::min(safe, lt);
+            }
             emit_reasoning(delta, std::string_view(pending_).substr(0, safe));
             pending_.erase(0, safe);
             break;
         }
         if (mode_ == Mode::Content) {
+            if (drop_leading_continuations_ && !pending_.empty()) {
+                const auto first = static_cast<unsigned char>(pending_.front());
+                if ((first & 0xC0u) == 0x80u) {
+                    pending_.erase(pending_.begin());
+                    continue;
+                }
+                drop_leading_continuations_ = false;
+            }
             if (!opts_.parse_tool_calls) {
                 const std::size_t safe = pending_.size() - incomplete_utf8_tail_len(pending_);
                 emit_content(delta, std::string_view(pending_).substr(0, safe));

@@ -24,6 +24,10 @@ struct GenerationCallbacks {
     std::function<void()> on_keepalive;          // prefill chunk / swap heartbeat
     std::function<bool()> should_abort;          // client disconnect / shutdown
     std::function<void(std::string_view)> on_token; // raw decoded token piece
+    // Optional: returns true once when reasoning_budget is exhausted and the
+    // engine must inject the family closing tag into the active decode state
+    // before sampling subsequent tokens.
+    std::function<bool()> should_inject_reasoning_close;
 };
 
 enum class StopKind { Stop, Length, Aborted };

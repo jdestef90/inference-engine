@@ -155,6 +155,7 @@ private:
     bool strip_leading_newline_ = false; // consume one '\n' after "thought"
     int next_tool_index_ = 0;
     bool tool_sequence_ = false;
+    bool drop_leading_continuations_ = false;
 };
 
 } // namespace m1infer::server

@@ -248,6 +248,9 @@ public:
                                           bool is_branch_tip,
                                           std::uint32_t newly_evaluated_tokens);
 
+    // Grows physical KV page pool capacity in-place without destroying live branches.
+    bool grow(std::uint32_t new_max_pool_pages);
+
     // Releases all ZeroCopyBuffers and MemoryLedger reservations (idempotent).
     void release();
 
@@ -259,6 +262,7 @@ private:
     metal::PagedAttentionConfig attn_cfg_{};
     std::uint64_t page_bytes_per_layer_ = 0;
     std::uint64_t reserved_bytes_ = 0;
+    std::vector<std::uint64_t> reserved_chunks_;
     PrefixStore* prefix_store_ = nullptr;
     std::uint64_t model_file_fingerprint_ = 0;
     PrefixSpillCallback user_spill_cb_;

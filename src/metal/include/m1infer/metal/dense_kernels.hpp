@@ -87,6 +87,22 @@ public:
                      bool x_is_f16 = true,
                      bool y_is_f16 = true);
 
+    // Weight-reusing small-batch GEMV: Y = X * W^T, where W is [N, K] row-major
+    // in `wtype`, X is [M, K] row-major, Y is [M, N] row-major (2 <= M <= 8).
+    void encode_gemv_batch(void* command_buffer,
+                           QuantType wtype,
+                           const void* w_buf,
+                           std::size_t w_offset,
+                           const void* x_buf,
+                           std::size_t x_offset,
+                           void* y_buf,
+                           std::size_t y_offset,
+                           std::uint32_t M,
+                           std::uint32_t N,
+                           std::uint32_t K,
+                           bool x_is_f16 = true,
+                           bool y_is_f16 = true);
+
     // Tiled prefill GEMM: C = A * W^T, where A is [M, K] row-major,
     // W is [N, K] row-major in `wtype`, C is [M, N] row-major.
     void encode_gemm(void* command_buffer,
@@ -102,6 +118,22 @@ public:
                      std::uint32_t K,
                      bool a_is_f16 = true,
                      bool c_is_f16 = true);
+
+    // Unified linear dispatch: M == 1 -> encode_gemv, 2 <= M <= 8 -> encode_gemv_batch,
+    // M > 8 -> encode_gemm.
+    void encode_linear(void* command_buffer,
+                       QuantType wtype,
+                       const void* w_buf,
+                       std::size_t w_offset,
+                       const void* x_buf,
+                       std::size_t x_offset,
+                       void* y_buf,
+                       std::size_t y_offset,
+                       std::uint32_t M,
+                       std::uint32_t N,
+                       std::uint32_t K,
+                       bool x_is_f16 = true,
+                       bool y_is_f16 = true);
 
     // FP32-precision RMSNorm over [rows, dim]:
     // out[r, i] = (x[r, i] * rsqrt(mean(x[r, :]^2) + eps)) * (weight[i] + weight_offset)

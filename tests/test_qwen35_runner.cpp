@@ -686,3 +686,85 @@ TEST_CASE("Qwen35Runner double-buffers decode command buffers across alternating
     CHECK(runner.has_pending_decode_cmd(0));
     CHECK_FALSE(runner.has_pending_decode_cmd(1));
 }
+
+TEST_CASE("Ticket #37: Qwen35PrefixPool::grow preserves live branches and multi-page decode (>512 tokens) commits TurnTip") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_t37.gguf"};
+    write_synthetic_qwen35_gguf(tmp.path);
+
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger);
+        Qwen35RunnerOptions opts;
+        opts.max_chunk_tokens = 64;
+        Qwen35Runner runner(gguf, model_pool, opts);
+
+        std::vector<std::int32_t> prompt(200);
+        for (std::size_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = static_cast<std::int32_t>((i * 7 + 3) % 256);
+        }
+
+        m1infer::core::Qwen35PrefixPool prefix_pool(runner.config(), ledger, 4, 0, KvQuantType::F16);
+        {
+            auto st1 = prefix_pool.create_active_state(256);
+            (void)runner.eval_logits_f32_warm(prompt, prefix_pool, st1, {.branch_id = 1});
+            REQUIRE(prefix_pool.cache().lookup(prompt).cache_n == 200);
+        }
+
+        // Grow mid-session: live branch must remain intact.
+        CHECK(prefix_pool.grow(16));
+        CHECK(prefix_pool.max_pool_pages() == 16);
+        CHECK(prefix_pool.cache().lookup(prompt).cache_n == 200);
+
+        // Multi-page decode across >= 2 page boundaries (> 512 generated tokens).
+        auto st2 = prefix_pool.create_active_state(1024);
+        const auto logits = runner.eval_logits_f32_warm(prompt, prefix_pool, st2, {.branch_id = 1});
+        auto match = prefix_pool.cache().lookup(prompt);
+        auto plan = prefix_pool.cache().begin_branch_write(prompt, match);
+        auto* pt = static_cast<std::uint32_t*>(st2.page_table_buf.contents());
+        for (std::size_t i = 0; i < plan.page_table.size(); ++i) pt[i] = plan.page_table[i];
+
+        std::vector<std::int32_t> full_seq = prompt;
+        auto argmax_fn = [](const std::vector<float>& v) -> std::int32_t {
+            return static_cast<std::int32_t>(
+                std::distance(v.begin(), std::max_element(v.begin(), v.end())));
+        };
+        std::int32_t cur = argmax_fn(logits);
+        for (std::uint32_t step = 0; step < 560; ++step) {
+            const std::uint32_t pos = static_cast<std::uint32_t>(prompt.size()) + step;
+            const std::uint32_t page_idx = pos / 256u;
+            if (page_idx >= plan.page_table.size()) {
+                pt[page_idx] = prefix_pool.cache().allocate_decode_page(plan.pin_handle, plan);
+            }
+            full_seq.push_back(cur);
+            auto cands = runner.decode_step(cur, pos, st2);
+            cur = cands.empty() ? 0 : cands[0].token_id;
+        }
+        REQUIRE(plan.page_table.size() == 3); // 760 tokens -> 3 pages (0..255, 256..511, 512..759)
+
+        auto cp = prefix_pool.capture_checkpoint(
+            st2, m1infer::core::CheckpointKind::TurnTip,
+            static_cast<std::uint32_t>(full_seq.size()), 1);
+        prefix_pool.cache().commit_branch_write(
+            plan.pin_handle, full_seq, plan, 1, {std::move(cp)});
+
+        // Next turn reusing full_seq + 1 token should hit cache_n == 760.
+        auto next_turn = full_seq;
+        next_turn.push_back(cur);
+        auto cold_st = runner.create_prefix_state(1024, KvQuantType::F16);
+        const auto cold_logits = runner.eval_logits_f32(next_turn, cold_st);
+
+        auto st3 = prefix_pool.create_active_state(1024);
+        m1infer::core::WarmPrefillResult wres;
+        const auto warm_logits = runner.eval_logits_f32_warm(
+            next_turn, prefix_pool, st3, {.branch_id = 1}, &wres);
+        CHECK(wres.cache_n == 760);
+        CHECK(wres.prompt_n == 1);
+        CHECK(cosine_similarity(cold_logits, warm_logits) >= 0.9999);
+        CHECK(argmax_fn(cold_logits) == argmax_fn(warm_logits));
+
+        prefix_pool.release();
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}
