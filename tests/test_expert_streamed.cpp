@@ -113,6 +113,51 @@ TEST_SUITE("ExpertCache SLRU/TinyLFU") {
         cache.clear();
         CHECK(ledger_delta == 0);
     }
+
+    TEST_CASE("TinyLFU scaled decay window keeps MoE decode hit rate >= 0.90") {
+        // MoE decode workload: 500-slot cache, 460 hot experts + cold noise.
+        // With 320+ accesses/token across 40+ layers, a fixed 1024-access
+        // decay window wipes frequencies every ~3 tokens; scaling with
+        // capacity_slots_ keeps hot experts promoted in protected_lru_.
+        ExpertCache cache(500ULL * MiB, MiB);
+        for (int rep = 0; rep < 2; ++rep) {
+            for (std::uint32_t l = 0; l < 46; ++l) {
+                for (std::uint32_t e = 0; e < 10; ++e) {
+                    const auto key = expert_key(l, e);
+                    if (!cache.lookup(key).has_value()) {
+                        (void)cache.insert(key);
+                    }
+                }
+            }
+        }
+        for (std::uint32_t i = 0; i < 40; ++i) {
+            (void)cache.insert(expert_key(99, i));
+        }
+        const std::uint64_t hits_start = cache.stats().hits;
+        const std::uint64_t misses_start = cache.stats().misses;
+        std::uint32_t cold_id = 1000;
+        for (int tok = 0; tok < 40; ++tok) {
+            for (std::uint32_t l = 0; l < 46; ++l) {
+                for (std::uint32_t k = 0; k < 8; ++k) {
+                    const std::uint32_t e = (tok + k) % 10;
+                    const auto key = expert_key(l, e);
+                    if (!cache.lookup(key).has_value()) {
+                        (void)cache.insert(key);
+                    }
+                }
+                if ((l + tok) % 4 == 0) {
+                    const auto cold_key = expert_key(l, cold_id++);
+                    if (!cache.lookup(cold_key).has_value()) {
+                        (void)cache.insert(cold_key);
+                    }
+                }
+            }
+        }
+        const std::uint64_t dh = cache.stats().hits - hits_start;
+        const std::uint64_t dm = cache.stats().misses - misses_start;
+        const double hit_rate = static_cast<double>(dh) / static_cast<double>(dh + dm);
+        CHECK(hit_rate >= 0.90);
+    }
 }
 
 TEST_SUITE("Router top-k") {

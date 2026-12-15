@@ -211,11 +211,12 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
 }
 
 PrefillStageResult Qwen35MoePrefillRunner::run_layer_stage(
-    void* /*cmd_buf*/,
+    void* cmd_buf,
     const ActivationChunk& activation_chunk,
     const LayerWeightsView& layer_weights,
     ActivePrefixState& active_prefix_state) {
-    return owner_.run_layer_stage_impl(activation_chunk, layer_weights, active_prefix_state);
+    return owner_.run_layer_stage_impl(cmd_buf, activation_chunk, layer_weights,
+                                       active_prefix_state);
 }
 
 std::uint32_t Qwen35MoePrefillRunner::max_chunk_tokens() const {
@@ -429,27 +430,57 @@ Qwen35MoeRunner::ModeAPrefetch Qwen35MoeRunner::maybe_prefetch(std::uint32_t lay
 }
 
 void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
-                                ActivePrefixState& state) {
+                                ActivePrefixState& state, bool flush_tail) {
     void* sb = scratch_.native_buffer();
+    const bool mode_a = chunk_n >= kModeBMaxTokens;
+    pipeline_warm_cb_ = !mode_a;
+    pending_warm_cmd_ = nullptr;
+    struct PipelineGuard {
+        Qwen35MoeRunner& self;
+        bool active = true;
+        ~PipelineGuard() {
+            if (!active) return;
+            self.pipeline_warm_cb_ = false;
+            if (self.pending_warm_cmd_ != nullptr) {
+                void* cmd = self.pending_warm_cmd_;
+                self.pending_warm_cmd_ = nullptr;
+                self.kernels_.commit_and_wait(cmd);
+            }
+        }
+    } guard{*this};
+
     // Embedding lookup into the hidden buffer.
     {
         void* cmd = kernels_.new_command_buffer();
         kernels_.encode_embed_lookup(cmd, token_embd_.qtype, token_embd_.mtl_buffer,
                                      token_embd_.offset, sb, off_token_ids_, sb, off_hidden_,
                                      chunk_n, cfg_.d_model, true);
-        kernels_.commit_and_wait(cmd);
+        if (!mode_a) {
+            pending_warm_cmd_ = cmd;
+        } else {
+            kernels_.commit_and_wait(cmd);
+        }
     }
     ActivationChunk act{sb, off_hidden_, chunk_n, start_pos, cfg_.d_model};
-    const bool mode_a = chunk_n >= kModeBMaxTokens;
     cur_prefetch_ = mode_a ? maybe_prefetch(0, 0) : ModeAPrefetch{};
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
-        act = prefill_runner_->run_layer_stage(nullptr, act, layer_weights_views_[l], state)
+        void* pass_cmd = pending_warm_cmd_;
+        pending_warm_cmd_ = nullptr;
+        act = prefill_runner_->run_layer_stage(pass_cmd, act, layer_weights_views_[l], state)
                   .updated_activations;
     }
     cur_prefetch_ = {};
+    pipeline_warm_cb_ = false;
+    if (flush_tail && pending_warm_cmd_ != nullptr) {
+        void* cmd = pending_warm_cmd_;
+        pending_warm_cmd_ = nullptr;
+        kernels_.commit_and_wait(cmd);
+    }
+    guard.active = false;
 }
 
-PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(const ActivationChunk& act,
+PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
+                                                          const ActivationChunk& act,
                                                           const LayerWeightsView& layer_weights,
                                                           ActivePrefixState& state) {
     const std::uint32_t l = layer_weights.layer_idx;
@@ -529,7 +560,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(const ActivationChunk& 
     }
     {
         const auto& lw = layers_[l];
-        void* cmd = kernels_.new_command_buffer();
+        void* cmd = cmd_buf != nullptr ? cmd_buf : kernels_.new_command_buffer();
         void* enc = kernels_.begin_compute_encoder(cmd);
         run_attn_phase(enc, lw, state, act);
         kernels_.end_compute_encoder(enc);
@@ -689,6 +720,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(const ActivationChunk& 
                 // Warm-hit collapse: all routed experts are in Expert Cache;
                 // run shared expert + routed experts + residual adds in one
                 // command buffer and one encoder with zero split-wave sync.
+                // When pipelined inside run_chunk(), defer commit_and_wait so
+                // layer l+1's attention+router encodes into the same command buffer.
                 build_slot_table(by_expert);
                 void* cmd1 = kernels_.new_command_buffer();
                 void* enc1 = kernels_.begin_compute_encoder(cmd1);
@@ -697,7 +730,11 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(const ActivationChunk& 
                            off_topk_weights_, off_moe_out_, 0);
                 residual_adds(enc1, true, false);
                 kernels_.end_compute_encoder(enc1);
-                kernels_.commit_and_wait(cmd1);
+                if (pipeline_warm_cb_) {
+                    pending_warm_cmd_ = cmd1;
+                } else {
+                    kernels_.commit_and_wait(cmd1);
+                }
             } else {
                 // Wave 1 (immediate): shared expert + cached routed experts.
                 void* cmd1 = kernels_.new_command_buffer();
@@ -837,9 +874,10 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
     auto* ids = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(scratch_.contents()) +
                                             off_token_ids_);
     ids[0] = static_cast<std::uint32_t>(token_id);
-    run_chunk(1, pos, state);
+    run_chunk(1, pos, state, /*flush_tail=*/false);
 
-    void* cmd = kernels_.new_command_buffer();
+    void* cmd = pending_warm_cmd_ != nullptr ? pending_warm_cmd_ : kernels_.new_command_buffer();
+    pending_warm_cmd_ = nullptr;
     void* enc = kernels_.begin_compute_encoder(cmd);
     run_lm_head(enc, 0);
     const std::uint32_t k =
