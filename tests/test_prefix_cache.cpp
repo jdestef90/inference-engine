@@ -389,6 +389,122 @@ TEST_CASE("Slice 1 (Ticket 22): Streaming XxHash64 parity and PrefixCache max_ph
     }
 }
 
+TEST_CASE("Ticket #37: Dynamic decode KV Page allocation, TurnTip commit/abort, and pool expansion") {
+    PrefixCacheConfig cfg;
+    cfg.page_tokens = 256;
+    cfg.max_physical_pages = 8;
+    cfg.max_ram_bytes = 64ULL << 20;
+    cfg.layers.push_back({0, LayerStateKind::PagedGlobalKV, 4096, 0, 0});
+    cfg.layers.push_back({1, LayerStateKind::OpaqueCheckpointState, 0, 0, 512});
+    PrefixCache cache(std::move(cfg));
+
+    auto make_cp = [](CheckpointKind kind, std::uint32_t pos, std::uint64_t bid) {
+        PrefixCheckpointData cp;
+        cp.kind = kind;
+        cp.token_pos = pos;
+        cp.branch_id = bid;
+        cp.accounted_bytes = 512;
+        cp.layer_blobs = {{static_cast<std::uint8_t>(bid & 0xFFu)}};
+        return cp;
+    };
+
+    // 1. Sibling branch A: 300 tokens (pages P0, P1).
+    auto branch_a = make_tokens(300, 100);
+    {
+        auto ma = cache.lookup(branch_a);
+        auto pa = cache.begin_branch_write(branch_a, ma);
+        cache.commit_branch_write(pa.pin_handle, branch_a, pa, /*branch_id=*/1,
+                                  {make_cp(CheckpointKind::TurnTip, 300, 1)});
+    }
+    const auto ma_ref = cache.lookup(branch_a);
+    REQUIRE(ma_ref.cache_n == 300);
+    REQUIRE(ma_ref.page_table.size() == 2);
+    const std::uint32_t a_p0 = ma_ref.page_table[0];
+    const std::uint32_t a_p1 = ma_ref.page_table[1];
+
+    // 2. Branch B: shares 200 tokens with A, diverges for 60-token prompt (total 260).
+    auto branch_b = make_tokens(200, 100);
+    for (int i = 0; i < 60; ++i) {
+        branch_b.push_back(5000 + i);
+    }
+    {
+        auto mb = cache.lookup(branch_b);
+        auto pb = cache.begin_branch_write(branch_b, mb);
+        cache.commit_branch_write(pb.pin_handle, branch_b, pb, /*branch_id=*/2,
+                                  {make_cp(CheckpointKind::TurnTip, 260, 2)});
+    }
+
+    // 3. Dynamic decode on Branch B: generate 600 tokens (total 860, crossing 512 and 768).
+    auto mb_dec = cache.lookup(branch_b);
+    REQUIRE(mb_dec.cache_n == 260);
+    auto dec_plan = cache.begin_branch_write(branch_b, mb_dec);
+    REQUIRE(dec_plan.page_table.size() == 2);
+
+    for (int i = 0; i < 600; ++i) {
+        const std::uint32_t pos = 260u + static_cast<std::uint32_t>(i);
+        const std::uint32_t page_idx = pos / 256u;
+        if (page_idx >= dec_plan.page_table.size()) {
+            const std::uint32_t pid = cache.allocate_decode_page(dec_plan.pin_handle, dec_plan);
+            CHECK(pid != kInvalidKvPageId);
+            CHECK(dec_plan.page_table.size() == page_idx + 1);
+            CHECK(dec_plan.page_table.back() == pid);
+        }
+        branch_b.push_back(8000 + i);
+    }
+    REQUIRE(dec_plan.page_table.size() == 4);
+    // All 4 pages in branch B are distinct, and post-prompt pages do not alias A's pages.
+    for (std::size_t i = 0; i < dec_plan.page_table.size(); ++i) {
+        for (std::size_t j = i + 1; j < dec_plan.page_table.size(); ++j) {
+            CHECK(dec_plan.page_table[i] != dec_plan.page_table[j]);
+        }
+        if (i >= 1) {
+            CHECK(dec_plan.page_table[i] != a_p0);
+            CHECK(dec_plan.page_table[i] != a_p1);
+        }
+    }
+
+    // Commit completed assistant turn + TurnTip checkpoint at 860.
+    cache.commit_branch_write(dec_plan.pin_handle, branch_b, dec_plan, /*branch_id=*/2,
+                              {make_cp(CheckpointKind::TurnTip, 860, 2)});
+
+    // Verify completed-turn reuse and sibling A isolation.
+    const auto mb_after = cache.lookup(branch_b);
+    CHECK(mb_after.cache_n == 860);
+    REQUIRE(mb_after.checkpoint != nullptr);
+    CHECK(mb_after.checkpoint->kind == CheckpointKind::TurnTip);
+    CHECK(mb_after.checkpoint->token_pos == 860);
+    CHECK(mb_after.page_table == dec_plan.page_table);
+
+    const auto ma_after = cache.lookup(branch_a);
+    CHECK(ma_after.cache_n == 300);
+    REQUIRE(ma_after.page_table.size() == 2);
+    CHECK(ma_after.page_table[0] == a_p0);
+    CHECK(ma_after.page_table[1] == a_p1);
+
+    // 4. Aborted decode discards incomplete tail pages while preserving prompt.
+    const std::uint32_t pages_before_abort = cache.stats().active_physical_pages;
+    auto abort_prompt = make_tokens(200, 100);
+    auto mc = cache.lookup(abort_prompt);
+    auto pc = cache.begin_branch_write(abort_prompt, mc);
+    (void)cache.allocate_decode_page(pc.pin_handle, pc);
+    cache.abort_branch_write(pc.pin_handle, {}, pc, /*branch_id=*/3, std::nullopt);
+    CHECK(cache.stats().active_physical_pages == pages_before_abort);
+
+    // 5. Pool expansion preserves all live cached branches mid-session.
+    cache.expand_physical_pages(16);
+    CHECK(cache.config().max_physical_pages == 16);
+    CHECK(cache.lookup(branch_a).cache_n == 300);
+    CHECK(cache.lookup(branch_b).cache_n == 860);
+    // Can now allocate beyond the original 8-page cap without evicting A or B.
+    auto pc2 = cache.begin_branch_write(abort_prompt, cache.lookup(abort_prompt));
+    for (int k = 0; k < 4; ++k) {
+        CHECK(cache.allocate_decode_page(pc2.pin_handle, pc2) != kInvalidKvPageId);
+    }
+    cache.abort_branch_write(pc2.pin_handle, {}, pc2, /*branch_id=*/4, std::nullopt);
+    CHECK(cache.lookup(branch_a).cache_n == 300);
+    CHECK(cache.lookup(branch_b).cache_n == 860);
+}
+
 TEST_CASE("PrefixCache tracks PrefixCheckpoint memory in MemoryLedger across commit, eviction, and clear") {
     MemoryLedger ledger(13.5);
     {

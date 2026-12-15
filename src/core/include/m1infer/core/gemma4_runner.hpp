@@ -270,6 +270,7 @@ public:
                                           const PrefixCheckpointData* checkpoint,
                                           bool is_branch_tip,
                                           std::uint32_t newly_evaluated_tokens);
+    bool grow(std::uint32_t new_max_pool_pages);
     void release();
 
     // In-place tail rollback for speculative decoding (ticket #27): zeroes
@@ -295,6 +296,7 @@ private:
     metal::KvQuantType kv_type_ = metal::KvQuantType::Q8_0;
     std::uint64_t page_bytes_per_layer_ = 0;
     std::uint64_t reserved_bytes_ = 0;
+    std::vector<std::uint64_t> reserved_chunks_;
     PrefixStore* prefix_store_ = nullptr;
     std::uint64_t model_file_fingerprint_ = 0;
     PrefixSpillCallback user_spill_cb_;
