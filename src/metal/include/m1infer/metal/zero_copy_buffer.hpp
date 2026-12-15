@@ -6,6 +6,11 @@
 
 namespace m1infer::metal {
 
+// Maximum length of a single MTLBuffer on `device` (id<MTLDevice>;
+// nullptr queries the system default device). Single-buffer pools (e.g.
+// the Expert Cache) must stay under this limit.
+std::uint64_t max_buffer_length(const void* device);
+
 // Page-aligned, zero-copy MTLResourceStorageModeShared buffer backed by
 // vm_allocate/vm_deallocate (ADR-0006, prototype #9 reclamation invariant).
 //

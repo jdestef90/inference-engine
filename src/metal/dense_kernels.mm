@@ -57,6 +57,12 @@ struct EmbedParams {
     std::uint32_t flags;
 };
 
+struct RowScaleParams {
+    std::uint32_t count;
+    std::uint32_t dim;
+    std::uint32_t flags;
+};
+
 struct DeinterleaveParams {
     std::uint32_t n_tokens;
     std::uint32_t n_heads;
@@ -674,6 +680,40 @@ void DenseKernels::encode_sigmoid_mul(void* command_buffer,
     [enc setBuffer:out offset:out_offset atIndex:2];
 
     ElementwiseParams params{count, 1.0f, io_is_f16 ? 1u : 0u};
+    [enc setBytes:&params length:sizeof(params) atIndex:3];
+
+    constexpr std::uint32_t kThreads = 256;
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(count, kThreads), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(kThreads, 1, 1)];
+}
+
+void DenseKernels::encode_row_sigmoid_scale_mul(void* command_buffer,
+                                                const void* x_buf,
+                                                std::size_t x_offset,
+                                                const void* scales_buf,
+                                                std::size_t scales_offset,
+                                                void* out_buf,
+                                                std::size_t out_offset,
+                                                std::uint32_t rows,
+                                                std::uint32_t dim,
+                                                bool io_is_f16) {
+    const std::uint32_t count = rows * dim;
+    if (count == 0) {
+        return;
+    }
+    id<MTLBuffer> x = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
+    id<MTLBuffer> s = (__bridge id<MTLBuffer>)const_cast<void*>(scales_buf);
+    id<MTLBuffer> out = (__bridge id<MTLBuffer>)out_buf;
+
+    id<MTLComputePipelineState> pso = impl_->pso("row_sigmoid_scale_mul_op");
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:x offset:x_offset atIndex:0];
+    [enc setBuffer:s offset:scales_offset atIndex:1];
+    [enc setBuffer:out offset:out_offset atIndex:2];
+
+    RowScaleParams params{count, dim, io_is_f16 ? 1u : 0u};
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
     constexpr std::uint32_t kThreads = 256;

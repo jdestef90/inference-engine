@@ -11,6 +11,7 @@
 #include <m1infer/metal/shader_runtime.hpp>
 #include <m1infer/metal/zero_copy_buffer.hpp>
 #include <m1infer/weights/gguf.hpp>
+#include <m1infer/weights/weight_pack.hpp>
 
 #include <cstdint>
 #include <span>
@@ -41,7 +42,18 @@ struct Qwen35Config {
     std::uint32_t context_length = 262144;
     std::int32_t eos_token_id = 248046;
 
+    // qwen35moe (Expert-Streamed) fields; n_layers counts ACTIVE layers
+    // (blk.40 nextn/MTP layers are excluded when nextn_predict_layers > 0).
+    std::string architecture = "qwen35";
+    bool is_moe = false;
+    std::uint32_t n_experts = 0;
+    std::uint32_t top_k_experts = 8;
+    std::uint32_t expert_ff = 0;
+    std::uint32_t shared_ff = 0;
+    std::uint32_t nextn_predict_layers = 0;
+
     static Qwen35Config from_gguf(const weights::GgufFile& gguf);
+    static Qwen35Config from_weight_pack(const weights::WeightPack& pack);
 
     bool is_full_attention(std::uint32_t layer_idx) const {
         return full_attention_interval > 0 && ((layer_idx + 1) % full_attention_interval) == 0;
