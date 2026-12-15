@@ -41,6 +41,11 @@ public:
     Qwen35MoeRunner& operator=(const Qwen35MoeRunner&) = delete;
 
     const Qwen35Config& config() const { return cfg_; }
+    // Per-layer expert slot layout + quant types (finding #3: layers may
+    // differ; dispatch uses these, never the first layer's extents).
+    const ExpertLayerLayout& layer_expert_layout(std::uint32_t layer) const {
+        return layers_.at(layer).expert_layout;
+    }
     std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
     void set_max_chunk_tokens(std::uint32_t chunk_tokens);
     std::uint64_t scratch_reserved_bytes() const { return scratch_reserved_; }
@@ -84,6 +89,7 @@ private:
         // Full attention
         TensorSlice attn_q, attn_k, attn_v, attn_output, attn_q_norm, attn_k_norm;
         bool is_full_attention = false;
+        ExpertLayerLayout expert_layout;
     };
 
     void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);

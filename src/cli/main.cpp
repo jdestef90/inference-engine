@@ -1,9 +1,9 @@
 // m1infer CLI — single-binary entry point (ADR-0005).
 //
-// Subcommands: serve | pack | bench. Ticket #16 lands the bootstrap:
-// argument parsing, --help surface, and global flags (--max-memory-gib,
-// --shader-dir, --no-shader-cache). The subcommands themselves are stubs
-// until tickets #23 (serve), #28 (pack), and #32 (bench).
+// Subcommands: serve | pack | bench -- all implemented (serve #23 with the
+// Model Coordinator, pack #28, bench #32). Global flags (--max-memory-gib,
+// --shader-dir, --no-shader-cache, --prefix-store-dir/-gib) are parsed
+// before the subcommand; see print_usage / per-subcommand usage below.
 
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/gemma4_tokenizer.hpp>
@@ -390,7 +390,7 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
     engine_cfg.prefix_store_dir = prefix_store_dir;
     engine_cfg.prefix_store_gib = prefix_store_gib;
 
-    HttpServer server(std::move(cfg), make_qwen35_engine(std::move(engine_cfg)));
+    HttpServer server(std::move(cfg), make_unified_engine(std::move(engine_cfg)));
     server.install_signal_handlers();
     return server.run();
 }
@@ -569,15 +569,14 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     try {
         const auto bench_pack = m1infer::weights::WeightPack::open(model_path);
         if (bench_pack.architecture() == "qwen35moe") {
-            if (prefix_store_flush || prefix_store_restore || prefix_store_evict_test ||
-                prefix_store_64k_bench) {
-                std::cerr << "m1infer bench: prefix-store bench modes are not wired for "
-                             "qwen35moe (use serve)\n";
+            if (prefix_store_evict_test || prefix_store_64k_bench) {
+                // Explicitly unwired sub-modes (finding #8): never run these
+                // silently cold. --warm-prefix / --prefix-store-flush /
+                // --prefix-store-restore are wired below via the same
+                // PrefixPool + PrefixStore warm path serve uses.
+                std::cerr << "m1infer bench: --prefix-store-evict-test / "
+                             "--prefix-store-64k-bench are not wired for qwen35moe\n";
                 return 2;
-            }
-            if (warm_prefix) {
-                std::cerr << "m1infer bench: note: --warm-prefix runs cold generation for "
-                             "qwen35moe here; warm turns are verified via serve\n";
             }
             const auto t_load0 = std::chrono::steady_clock::now();
             m1infer::core::MemoryLedger ledger(globals.max_memory_gib);
@@ -616,6 +615,168 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             }
             if (const std::int32_t im_end = tokenizer.token_to_id("<|im_end|>"); im_end >= 0) {
                 sampling.stop_tokens.push_back(im_end);
+            }
+            if (warm_prefix || prefix_store_flush || prefix_store_restore) {
+                // Warm Prefix / PrefixStore bench for MoE (finding #8): the
+                // same PrefixPool + PrefixStore + eval_logits_f32_warm path
+                // serve uses (real_engine.cpp), with warm-vs-cold parity.
+                const bool use_store = prefix_store_flush || prefix_store_restore;
+                std::unique_ptr<m1infer::core::PrefixStore> pstore;
+                if (use_store) {
+                    m1infer::core::PrefixStoreConfig ps_cfg;
+                    if (!ps_dir.empty()) ps_cfg.store_dir = ps_dir;
+                    ps_cfg.max_bytes =
+                        static_cast<std::uint64_t>(ps_gib * 1024.0 * 1024.0 * 1024.0);
+                    pstore = std::make_unique<m1infer::core::PrefixStore>(ps_cfg);
+                }
+                const std::uint32_t seq_cap =
+                    static_cast<std::uint32_t>(prompt_ids.size()) + max_tokens + 2048u;
+                const std::uint32_t pool_pages = ((seq_cap + 255u) / 256u) + 16u;
+                m1infer::core::Qwen35PrefixPool prefix_pool(moe_cfg, ledger, pool_pages, 0, kv_type);
+                if (pstore) {
+                    prefix_pool.attach_prefix_store(
+                        pstore.get(),
+                        m1infer::core::PrefixStore::compute_model_fingerprint(model_path));
+                }
+                auto st = prefix_pool.create_active_state(seq_cap);
+                auto gen_from = [&](const std::vector<float>& logits,
+                                    std::span<const std::int32_t> ctx,
+                                    m1infer::core::ActivePrefixState& run_state,
+                                    bool warm_state) {
+                    std::vector<std::int32_t> gen;
+                    std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
+                    std::mt19937_64 rng2(seed);
+                    if (max_tokens > 0 && !logits.empty()) {
+                        std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
+                        for (std::size_t i = 0; i < logits.size(); ++i) {
+                            cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
+                        }
+                        const std::size_t k = std::min<std::size_t>(256, cands.size());
+                        std::partial_sort(cands.begin(),
+                                          cands.begin() + static_cast<std::ptrdiff_t>(k),
+                                          cands.end(), [](const auto& a, const auto& b) {
+                                              return a.logit != b.logit ? (a.logit > b.logit)
+                                                                        : (a.token_id < b.token_id);
+                                          });
+                        auto res = m1infer::core::Sampler::sample(
+                            std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
+                            sampling, rec, rng2);
+                        gen.push_back(res.token_id);
+                        rec.push_back(res.token_id);
+                    }
+                    if (warm_state) {
+                        auto* pt = static_cast<std::uint32_t*>(run_state.page_table_buf.contents());
+                        const std::uint32_t used_pages =
+                            (static_cast<std::uint32_t>(ctx.size()) + 255u) / 256u;
+                        for (std::uint32_t pi = used_pages; pi < run_state.max_pages; ++pi) {
+                            pt[pi] = pool_pages - 1u;
+                        }
+                    }
+                    std::uint32_t dpos = static_cast<std::uint32_t>(ctx.size());
+                    while (gen.size() < max_tokens) {
+                        if (!sampling.stop_tokens.empty() &&
+                            std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
+                                      gen.back()) != sampling.stop_tokens.end()) {
+                            break;
+                        }
+                        const auto cands = moe_runner->decode_step(gen.back(), dpos++, run_state);
+                        auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng2);
+                        gen.push_back(res.token_id);
+                        rec.push_back(res.token_id);
+                        if (res.is_stop) break;
+                    }
+                    return gen;
+                };
+
+                m1infer::core::WarmPrefillResult wres1;
+                const auto logits1 = moe_runner->eval_logits_f32_warm(
+                    prompt_ids, prefix_pool, st, {.branch_id = 1}, &wres1);
+                if (!dump_logits_path.empty()) {
+                    std::ofstream lf(dump_logits_path, std::ios::binary);
+                    if (!lf) {
+                        std::cerr << "m1infer bench: failed to open --dump-logits '"
+                                  << dump_logits_path << "'\n";
+                        prefix_pool.release();
+                        return 1;
+                    }
+                    lf.write(reinterpret_cast<const char*>(logits1.data()),
+                             static_cast<std::streamsize>(logits1.size() * sizeof(float)));
+                }
+                auto generated = gen_from(logits1, prompt_ids, st, true);
+                std::cout << std::fixed << std::setprecision(2)
+                          << "turn=turn1_warm cache_n=" << wres1.cache_n
+                          << " prompt_n=" << wres1.prompt_n
+                          << " prompt_ms=" << wres1.prompt_ms << "\n";
+
+                std::size_t flushed = 0;
+                if (prefix_store_restore) {
+                    flushed = prefix_pool.flush_to_prefix_store();
+                    prefix_pool.cache().clear(); // turn2 must restore from PrefixStore
+                }
+                auto suffix = tokenizer.encode(" And then briefly continue.", true);
+                if (!suffix.empty() && suffix.front() == tokenizer.bos_token_id()) {
+                    suffix.erase(suffix.begin());
+                }
+                auto turn2 = prompt_ids;
+                turn2.insert(turn2.end(), suffix.begin(), suffix.end());
+                m1infer::core::WarmPrefillResult wres2;
+                const auto logits2 = moe_runner->eval_logits_f32_warm(
+                    turn2, prefix_pool, st, {.branch_id = 1}, &wres2);
+                const auto warm_gen = gen_from(logits2, turn2, st, true);
+
+                auto cold_st = moe_runner->create_prefix_state(seq_cap, kv_type);
+                const auto cold_logits = moe_runner->eval_logits_f32(turn2, cold_st, 0);
+                const auto cold_gen = gen_from(cold_logits, turn2, cold_st, false);
+
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (std::size_t i = 0; i < logits2.size(); ++i) {
+                    dot += static_cast<double>(logits2[i]) * cold_logits[i];
+                    na += static_cast<double>(logits2[i]) * logits2[i];
+                    nb += static_cast<double>(cold_logits[i]) * cold_logits[i];
+                }
+                const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+                std::size_t exact = 0;
+                const std::size_t n_cmp = std::min(warm_gen.size(), cold_gen.size());
+                for (std::size_t i = 0; i < n_cmp; ++i) {
+                    if (warm_gen[i] == cold_gen[i]) ++exact;
+                }
+                std::cout << std::setprecision(6)
+                          << "parity cosine=" << cos_sim << " token_match=" << exact << "/"
+                          << n_cmp << " cache_n=" << wres2.cache_n
+                          << " restored=" << (wres2.restored_from_prefix_store ? 1 : 0) << "\n";
+                bool ok = cos_sim >= 0.999 && exact == n_cmp && n_cmp > 0;
+                if (prefix_store_restore && !wres2.restored_from_prefix_store) {
+                    std::cerr << "m1infer bench: --prefix-store-restore did not restore "
+                                 "from the PrefixStore (flushed="
+                              << flushed
+                              << "); refusing to pass a silently cold run\n";
+                    ok = false;
+                }
+                if (prefix_store_flush) flushed = prefix_pool.flush_to_prefix_store();
+                if (pstore) {
+                    const auto ps = pstore->stats();
+                    std::cout << "prefix_store cache_n=" << wres2.cache_n
+                              << " flushed=" << flushed
+                              << " store_segments=" << ps.segment_count
+                              << " store_bytes=" << ps.total_disk_bytes << "\n";
+                }
+                std::cout << std::fixed << std::setprecision(2)
+                          << "model=" << model_path << " kv_type=" << (kv_f16 ? "F16" : "Q8_0")
+                          << " prompt_n=" << prompt_ids.size()
+                          << " predicted_n=" << generated.size() << "\n";
+                std::cout << "generated_token_ids=[";
+                for (std::size_t i = 0; i < warm_gen.size(); ++i) {
+                    if (i > 0) std::cout << ",";
+                    std::cout << warm_gen[i];
+                }
+                std::cout << "]\n";
+                std::cout << "generated_text="
+                          << tokenizer.decode(warm_gen, false) << "\n";
+                prefix_pool.release();
+                moe_runner.reset();
+                moe_pool.unload();
+                std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
+                return (ok && ledger.reserved_bytes() == 0) ? 0 : 1;
             }
             auto state = moe_runner->create_prefix_state(max_seq, kv_type);
             std::mt19937_64 rng(seed);
@@ -729,15 +890,13 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
         if (bench_pack.architecture() == "gemma4") {
             const auto gemma_cfg = m1infer::core::Gemma4Config::from_weight_pack(bench_pack);
             if (gemma_cfg.is_moe) {
-                if (prefix_store_flush || prefix_store_restore || prefix_store_evict_test ||
-                    prefix_store_64k_bench) {
-                    std::cerr << "m1infer bench: prefix-store bench modes are not wired for "
-                                 "gemma4moe (use serve)\n";
+                if (prefix_store_evict_test || prefix_store_64k_bench) {
+                    // Explicitly unwired sub-modes (finding #8): never run
+                    // these silently cold. --warm-prefix / flush / restore
+                    // are wired below via the serve PrefixPool path.
+                    std::cerr << "m1infer bench: --prefix-store-evict-test / "
+                                 "--prefix-store-64k-bench are not wired for gemma4moe\n";
                     return 2;
-                }
-                if (warm_prefix) {
-                    std::cerr << "m1infer bench: note: --warm-prefix runs cold generation for "
-                                 "gemma4moe here; warm turns are verified via serve\n";
                 }
                 const auto t_load0 = std::chrono::steady_clock::now();
                 m1infer::core::MemoryLedger ledger(globals.max_memory_gib);
@@ -778,6 +937,168 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), turn_end) ==
                         sampling.stop_tokens.end()) {
                     sampling.stop_tokens.push_back(turn_end);
+                }
+                if (warm_prefix || prefix_store_flush || prefix_store_restore) {
+                    // Warm Prefix / PrefixStore bench for MoE (finding #8): the
+                    // same PrefixPool + PrefixStore + eval_logits_f32_warm path
+                    // serve uses (real_engine.cpp), with warm-vs-cold parity.
+                    const bool use_store = prefix_store_flush || prefix_store_restore;
+                    std::unique_ptr<m1infer::core::PrefixStore> pstore;
+                    if (use_store) {
+                        m1infer::core::PrefixStoreConfig ps_cfg;
+                        if (!ps_dir.empty()) ps_cfg.store_dir = ps_dir;
+                        ps_cfg.max_bytes =
+                            static_cast<std::uint64_t>(ps_gib * 1024.0 * 1024.0 * 1024.0);
+                        pstore = std::make_unique<m1infer::core::PrefixStore>(ps_cfg);
+                    }
+                    const std::uint32_t seq_cap =
+                        static_cast<std::uint32_t>(prompt_ids.size()) + max_tokens + 2048u;
+                    const std::uint32_t pool_pages = ((seq_cap + 255u) / 256u) + 16u;
+                    m1infer::core::Gemma4PrefixPool prefix_pool(gemma_cfg, ledger, pool_pages, 0, kv_type);
+                    if (pstore) {
+                        prefix_pool.attach_prefix_store(
+                            pstore.get(),
+                            m1infer::core::PrefixStore::compute_model_fingerprint(model_path));
+                    }
+                    auto st = prefix_pool.create_active_state(seq_cap);
+                    auto gen_from = [&](const std::vector<float>& logits,
+                                        std::span<const std::int32_t> ctx,
+                                        m1infer::core::ActivePrefixState& run_state,
+                                        bool warm_state) {
+                        std::vector<std::int32_t> gen;
+                        std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
+                        std::mt19937_64 rng2(seed);
+                        if (max_tokens > 0 && !logits.empty()) {
+                            std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
+                            for (std::size_t i = 0; i < logits.size(); ++i) {
+                                cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
+                            }
+                            const std::size_t k = std::min<std::size_t>(256, cands.size());
+                            std::partial_sort(cands.begin(),
+                                              cands.begin() + static_cast<std::ptrdiff_t>(k),
+                                              cands.end(), [](const auto& a, const auto& b) {
+                                                  return a.logit != b.logit ? (a.logit > b.logit)
+                                                                            : (a.token_id < b.token_id);
+                                              });
+                            auto res = m1infer::core::Sampler::sample(
+                                std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
+                                sampling, rec, rng2);
+                            gen.push_back(res.token_id);
+                            rec.push_back(res.token_id);
+                        }
+                        if (warm_state) {
+                            auto* pt = static_cast<std::uint32_t*>(run_state.page_table_buf.contents());
+                            const std::uint32_t used_pages =
+                                (static_cast<std::uint32_t>(ctx.size()) + 255u) / 256u;
+                            for (std::uint32_t pi = used_pages; pi < run_state.max_pages; ++pi) {
+                                pt[pi] = pool_pages - 1u;
+                            }
+                        }
+                        std::uint32_t dpos = static_cast<std::uint32_t>(ctx.size());
+                        while (gen.size() < max_tokens) {
+                            if (!sampling.stop_tokens.empty() &&
+                                std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
+                                          gen.back()) != sampling.stop_tokens.end()) {
+                                break;
+                            }
+                            const auto cands = moe_runner->decode_step(gen.back(), dpos++, run_state);
+                            auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng2);
+                            gen.push_back(res.token_id);
+                            rec.push_back(res.token_id);
+                            if (res.is_stop) break;
+                        }
+                        return gen;
+                    };
+
+                    m1infer::core::WarmPrefillResult wres1;
+                    const auto logits1 = moe_runner->eval_logits_f32_warm(
+                        prompt_ids, prefix_pool, st, {.branch_id = 1}, &wres1);
+                    if (!dump_logits_path.empty()) {
+                        std::ofstream lf(dump_logits_path, std::ios::binary);
+                        if (!lf) {
+                            std::cerr << "m1infer bench: failed to open --dump-logits '"
+                                      << dump_logits_path << "'\n";
+                            prefix_pool.release();
+                            return 1;
+                        }
+                        lf.write(reinterpret_cast<const char*>(logits1.data()),
+                                 static_cast<std::streamsize>(logits1.size() * sizeof(float)));
+                    }
+                    auto generated = gen_from(logits1, prompt_ids, st, true);
+                    std::cout << std::fixed << std::setprecision(2)
+                              << "turn=turn1_warm cache_n=" << wres1.cache_n
+                              << " prompt_n=" << wres1.prompt_n
+                              << " prompt_ms=" << wres1.prompt_ms << "\n";
+
+                    std::size_t flushed = 0;
+                    if (prefix_store_restore) {
+                        flushed = prefix_pool.flush_to_prefix_store();
+                        prefix_pool.cache().clear(); // turn2 must restore from PrefixStore
+                    }
+                    auto suffix = tokenizer.encode(" And then briefly continue.", true);
+                    if (!suffix.empty() && suffix.front() == tokenizer.bos_token_id()) {
+                        suffix.erase(suffix.begin());
+                    }
+                    auto turn2 = prompt_ids;
+                    turn2.insert(turn2.end(), suffix.begin(), suffix.end());
+                    m1infer::core::WarmPrefillResult wres2;
+                    const auto logits2 = moe_runner->eval_logits_f32_warm(
+                        turn2, prefix_pool, st, {.branch_id = 1}, &wres2);
+                    const auto warm_gen = gen_from(logits2, turn2, st, true);
+
+                    auto cold_st = moe_runner->create_prefix_state(seq_cap, kv_type);
+                    const auto cold_logits = moe_runner->eval_logits_f32(turn2, cold_st, 0);
+                    const auto cold_gen = gen_from(cold_logits, turn2, cold_st, false);
+
+                    double dot = 0.0, na = 0.0, nb = 0.0;
+                    for (std::size_t i = 0; i < logits2.size(); ++i) {
+                        dot += static_cast<double>(logits2[i]) * cold_logits[i];
+                        na += static_cast<double>(logits2[i]) * logits2[i];
+                        nb += static_cast<double>(cold_logits[i]) * cold_logits[i];
+                    }
+                    const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+                    std::size_t exact = 0;
+                    const std::size_t n_cmp = std::min(warm_gen.size(), cold_gen.size());
+                    for (std::size_t i = 0; i < n_cmp; ++i) {
+                        if (warm_gen[i] == cold_gen[i]) ++exact;
+                    }
+                    std::cout << std::setprecision(6)
+                              << "parity cosine=" << cos_sim << " token_match=" << exact << "/"
+                              << n_cmp << " cache_n=" << wres2.cache_n
+                              << " restored=" << (wres2.restored_from_prefix_store ? 1 : 0) << "\n";
+                    bool ok = cos_sim >= 0.999 && exact == n_cmp && n_cmp > 0;
+                    if (prefix_store_restore && !wres2.restored_from_prefix_store) {
+                        std::cerr << "m1infer bench: --prefix-store-restore did not restore "
+                                     "from the PrefixStore (flushed="
+                                  << flushed
+                                  << "); refusing to pass a silently cold run\n";
+                        ok = false;
+                    }
+                    if (prefix_store_flush) flushed = prefix_pool.flush_to_prefix_store();
+                    if (pstore) {
+                        const auto ps = pstore->stats();
+                        std::cout << "prefix_store cache_n=" << wres2.cache_n
+                                  << " flushed=" << flushed
+                                  << " store_segments=" << ps.segment_count
+                                  << " store_bytes=" << ps.total_disk_bytes << "\n";
+                    }
+                    std::cout << std::fixed << std::setprecision(2)
+                              << "model=" << model_path << " kv_type=" << (kv_f16 ? "F16" : "Q8_0")
+                              << " prompt_n=" << prompt_ids.size()
+                              << " predicted_n=" << generated.size() << "\n";
+                    std::cout << "generated_token_ids=[";
+                    for (std::size_t i = 0; i < warm_gen.size(); ++i) {
+                        if (i > 0) std::cout << ",";
+                        std::cout << warm_gen[i];
+                    }
+                    std::cout << "]\n";
+                    std::cout << "generated_text="
+                              << tokenizer.decode(warm_gen, false) << "\n";
+                    prefix_pool.release();
+                    moe_runner.reset();
+                    moe_pool.unload();
+                    std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
+                    return (ok && ledger.reserved_bytes() == 0) ? 0 : 1;
                 }
                 auto state = moe_runner->create_prefix_state(max_seq, kv_type);
                 std::mt19937_64 rng(seed);

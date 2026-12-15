@@ -530,6 +530,11 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         }
         pf.event_value = shared_event_.next_value();
         pf.batch = submit_expert_loads(layer, items, side);
+        // Finding #2: signal the shared event from the worker on I/O
+        // completion; the GPU wait is encoded later, while this batch may
+        // still be in flight -- never batch.wait() before encoding.
+        pf.batch.set_on_complete(
+            [this, ev = pf.event_value]() { shared_event_.signal(ev); });
         pf.active = true;
         return pf;
     };
@@ -569,8 +574,8 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
 
         if (mode_a) {
             if (cur_prefetch.active) {
-                cur_prefetch.batch.wait();
-                shared_event_.signal(cur_prefetch.event_value);
+                // I/O may still be in flight; the worker signals
+                // cur_prefetch.event_value on completion (maybe_prefetch).
                 std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
                 for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
                     if (const auto slot = cache.lookup(expert_key(l, e)); slot.has_value()) {
@@ -587,6 +592,12 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                            off_topk_weights_, off_moe_out_, cur_prefetch.side);
                 finish_ffn(cmd2, lw, true, false);
                 kernels_.commit_async(cmd2);
+                try {
+                    cur_prefetch.batch.wait();
+                } catch (...) {
+                    kernels_.wait_completed(cmd2);
+                    throw;
+                }
                 kernels_.wait_completed(cmd2);
             } else {
                 // Wave fallback: split tokens so each wave's ring misses fit.
@@ -634,10 +645,10 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                         items.push_back(
                             {plan.experts_to_stream[i], 1u, plan.ring_slots[i]});
                     }
-                    auto batch = submit_expert_loads(l, items, cur_prefetch.side);
                     const std::uint64_t ev = shared_event_.next_value();
-                    batch.wait();
-                    shared_event_.signal(ev);
+                    auto batch = submit_expert_loads(l, items, cur_prefetch.side);
+                    batch.set_on_complete(
+                        [this, ev]() { shared_event_.signal(ev); });
                     std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
                     for (const auto& p : plan.placements) {
                         by_expert[p.expert_id] = p;
@@ -656,6 +667,12 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                         finish_ffn(cmd2, lw, true, false);
                     }
                     kernels_.commit_async(cmd2);
+                    try {
+                        batch.wait();
+                    } catch (...) {
+                        kernels_.wait_completed(cmd2);
+                        throw;
+                    }
                     kernels_.wait_completed(cmd2);
                 }
             }
@@ -722,10 +739,9 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                     ++next_ring_slot;
                 }
             }
-            auto batch = submit_expert_loads(l, items, 0);
             const std::uint64_t ev = shared_event_.next_value();
-            batch.wait();
-            shared_event_.signal(ev);
+            auto batch = submit_expert_loads(l, items, 0);
+            batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
 
             void* cmd2 = kernels_.new_command_buffer();
             shared_event_.encode_wait(cmd2, ev);
@@ -762,6 +778,13 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                 finish_ffn(cmd2, lw, true, false);
             }
             kernels_.commit_async(cmd2);
+            try {
+                batch.wait();
+            } catch (...) {
+                if (cmd1 != nullptr) kernels_.wait_completed(cmd1);
+                kernels_.wait_completed(cmd2);
+                throw;
+            }
             if (cmd1 != nullptr) {
                 kernels_.wait_completed(cmd1);
             }

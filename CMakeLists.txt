@@ -80,6 +80,10 @@ add_subdirectory(tests)
 #   python3 scripts/bench_suite.py --m1infer <build>/src/cli/m1infer --dry-run
 # The harness exits non-zero if any hard release gate FAILs or is SKIPped
 # (missing model/oracle/not-wired bench mode) unless --allow-skip is given.
+# Tier split (ADR-0005/ARCH §10, finding #6): the Tier-2 harness and its
+# Python unit tests are NOT registered with CTest (Tier-1 stays the fast
+# doctest suite). Run the harness-logic tests standalone:
+#   python3 scripts/test_bench_suite.py
 # ---------------------------------------------------------------------------
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_FOUND)
@@ -93,9 +97,6 @@ if(Python3_FOUND)
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     COMMENT "Tier-2 release-gate bench suite (#32): full run gates parity/performance/pingpong/memory"
     USES_TERMINAL)
-  add_test(NAME bench_suite_unit
-    COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_bench_suite.py)
 else()
   add_custom_target(bench
     COMMAND ${CMAKE_COMMAND} -E echo "Python3 not found: bench suite (#32) unavailable"

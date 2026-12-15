@@ -1,5 +1,6 @@
 #include <m1infer/server/server.hpp>
 
+#include <m1infer/metal/memory_pressure.hpp>
 #include <m1infer/server/chat_template.hpp>
 #include <m1infer/server/json_support.hpp>
 
@@ -30,13 +31,6 @@ std::string sanitize_log_line(std::string_view s) {
         }
     }
     return out;
-}
-
-std::size_t common_prefix_len(std::string_view a, std::string_view b) {
-    const std::size_t n = std::min(a.size(), b.size());
-    std::size_t i = 0;
-    while (i < n && a[i] == b[i]) ++i;
-    return i;
 }
 
 bool write_str(httplib::DataSink& sink, const std::string& s) {
@@ -89,16 +83,21 @@ void ServerLogger::log(LogLevel level, std::string_view message) const {
 PrefixAffinityQueue::PrefixAffinityQueue(std::uint32_t max_depth) : max_depth_(max_depth) {}
 
 std::size_t PrefixAffinityQueue::select_next_index(
-    const std::vector<std::string>& waiting_prompts, const std::vector<std::uint32_t>& skips,
-    std::string_view last_completed) {
-    if (waiting_prompts.empty()) return 0;
-    for (std::size_t i = 0; i < waiting_prompts.size() && i < skips.size(); ++i) {
+    const std::vector<std::vector<std::int32_t>>& waiting_tokens,
+    const std::vector<std::uint32_t>& skips,
+    std::span<const std::int32_t> last_completed_tokens) {
+    if (waiting_tokens.empty()) return 0;
+    for (std::size_t i = 0; i < waiting_tokens.size() && i < skips.size(); ++i) {
         if (skips[i] >= 2) return i; // starvation aging bound
     }
+    // Explicit fallback (finding #7): without last-completed tokens there is
+    // no token boundary to match against -- FIFO, never string matching.
+    if (last_completed_tokens.empty()) return 0;
     std::size_t best = 0;
-    std::size_t best_lcp = common_prefix_len(waiting_prompts[0], last_completed);
-    for (std::size_t i = 1; i < waiting_prompts.size(); ++i) {
-        const std::size_t lcp = common_prefix_len(waiting_prompts[i], last_completed);
+    std::uint32_t best_lcp = common_token_prefix_len(waiting_tokens[0], last_completed_tokens);
+    for (std::size_t i = 1; i < waiting_tokens.size(); ++i) {
+        const std::uint32_t lcp =
+            common_token_prefix_len(waiting_tokens[i], last_completed_tokens);
         if (lcp > best_lcp) {
             best_lcp = lcp;
             best = i;
@@ -109,15 +108,15 @@ std::size_t PrefixAffinityQueue::select_next_index(
 
 void PrefixAffinityQueue::pick_next_locked() {
     if (active_id_.has_value() || chosen_id_.has_value() || waiters_.empty()) return;
-    std::vector<std::string> prompts;
+    std::vector<std::vector<std::int32_t>> prompts;
     std::vector<std::uint32_t> skips;
     prompts.reserve(waiters_.size());
     skips.reserve(waiters_.size());
     for (const auto& w : waiters_) {
-        prompts.push_back(w.prompt_key);
+        prompts.push_back(w.prompt_tokens);
         skips.push_back(w.skips);
     }
-    const std::size_t idx = select_next_index(prompts, skips, last_completed_);
+    const std::size_t idx = select_next_index(prompts, skips, last_completed_tokens_);
     chosen_id_ = waiters_[idx].id;
     for (std::size_t i = 0; i < waiters_.size(); ++i) {
         if (i != idx) ++waiters_[i].skips;
@@ -131,11 +130,11 @@ void PrefixAffinityQueue::erase_waiter_locked(std::uint64_t id) {
                    waiters_.end());
 }
 
-bool PrefixAffinityQueue::try_enqueue(std::string prompt_key, Ticket& out) {
+bool PrefixAffinityQueue::try_enqueue(std::vector<std::int32_t> prompt_tokens, Ticket& out) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (shutting_down_ || waiters_.size() >= max_depth_) return false;
     out.id = next_id_++;
-    waiters_.push_back(Waiter{out.id, std::move(prompt_key), 0});
+    waiters_.push_back(Waiter{out.id, std::move(prompt_tokens), 0});
     pick_next_locked();
     return true;
 }
@@ -175,11 +174,12 @@ PrefixAffinityQueue::WaitResult PrefixAffinityQueue::wait_turn(
     }
 }
 
-void PrefixAffinityQueue::finish(const Ticket& ticket, std::string completed_prompt) {
+void PrefixAffinityQueue::finish(const Ticket& ticket,
+                                 std::vector<std::int32_t> completed_tokens) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (active_id_.has_value() && *active_id_ == ticket.id) {
         active_id_.reset();
-        last_completed_ = std::move(completed_prompt);
+        last_completed_tokens_ = std::move(completed_tokens);
         pick_next_locked();
     }
     cv_.notify_all();
@@ -220,10 +220,6 @@ struct HttpServer::Impl {
         : queue(queue_depth), coordinator(std::make_unique<ModelCoordinator>(engine)) {}
 };
 
-// memory_pressure.mm (Objective-C++ dispatch blocks).
-void* install_memory_pressure_listener(void (*callback)(int level, void* ctx), void* user_ctx);
-void cancel_memory_pressure_listener(void* source);
-
 std::string_view to_string(CoordinatorState state) {
     switch (state) {
     case CoordinatorState::Loaded: return "loaded";
@@ -260,6 +256,7 @@ struct PreparedGeneration {
     ParsedRequest request;
     ResolvedSampling sampling;
     std::string rendered_prompt;
+    std::vector<std::int32_t> prompt_tokens; // tokenized rendered prompt (queue affinity)
     bool starts_in_reasoning = false;
     std::uint32_t max_tokens = 1024;
 };
@@ -318,7 +315,7 @@ bool HttpServer::install_memory_pressure_listener() {
                                                       : MemoryPressureLevel::Normal;
         self->handle_memory_pressure(parsed);
     };
-    impl_->pressure_source = ::m1infer::server::install_memory_pressure_listener(callback, this);
+    impl_->pressure_source = ::m1infer::metal::install_memory_pressure_listener(callback, this);
     if (!impl_->pressure_source) {
         logger_.warn("memory-pressure listener unavailable; manual handling only");
         return false;
@@ -505,6 +502,14 @@ bool HttpServer::start() {
                 prep.rendered_prompt = prep.request.prompt_text;
             }
             prep.starts_in_reasoning = is_chat && prompt_ends_in_think(prep.rendered_prompt);
+            // Token-level queue affinity (finding #7): tokenize the rendered
+            // prompt at the engine seam; empty (unavailable) -> FIFO fallback
+            // in PrefixAffinityQueue, never rendered-string matching.
+            try {
+                prep.prompt_tokens = engine_->tokenize_prompt(*prep.entry, prep.rendered_prompt);
+            } catch (const std::exception&) {
+                prep.prompt_tokens.clear();
+            }
             const std::uint32_t prompt_tokens =
                 engine_->prompt_token_count(*prep.entry, prep.rendered_prompt);
             const std::uint32_t max_ctx = engine_->max_context_tokens(*prep.entry);
@@ -554,7 +559,7 @@ bool HttpServer::start() {
 
         if (!prep.request.stream) {
             PrefixAffinityQueue::Ticket ticket;
-            if (!impl_->queue.try_enqueue(prep.rendered_prompt, ticket)) {
+            if (!impl_->queue.try_enqueue(prep.prompt_tokens, ticket)) {
                 ApiError e;
                 e.status = 503;
                 e.type = "server_error";
@@ -601,7 +606,7 @@ bool HttpServer::start() {
                 e2.message = e.what();
                 body = e2.to_json();
             }
-            impl_->queue.finish(ticket, prep.rendered_prompt);
+            impl_->queue.finish(ticket, prep.prompt_tokens);
             res.status = status;
             if (status == 503) res.set_header("Retry-After", "1");
             res.set_content(body, "application/json");
@@ -613,7 +618,7 @@ bool HttpServer::start() {
         // Streaming: generation runs inside the chunked content provider so
         // keep-alives and deltas share the response stream.
         PrefixAffinityQueue::Ticket ticket;
-        if (!impl_->queue.try_enqueue(prep.rendered_prompt, ticket)) {
+        if (!impl_->queue.try_enqueue(prep.prompt_tokens, ticket)) {
             ApiError e;
             e.status = 503;
             e.type = "server_error";
@@ -677,7 +682,7 @@ bool HttpServer::start() {
                     (void)write_str(sink, sse_data(e2.to_json()));
                     (void)write_str(sink, sse_data("[DONE]"));
                     sink.done();
-                    impl_->queue.finish(ticket, prep.rendered_prompt);
+                    impl_->queue.finish(ticket, prep.prompt_tokens);
                     return true;
                 } catch (const std::exception& e) {
                     ApiError e2;
@@ -688,14 +693,14 @@ bool HttpServer::start() {
                     (void)write_str(sink, sse_data(e2.to_json()));
                     (void)write_str(sink, sse_data("[DONE]"));
                     sink.done();
-                    impl_->queue.finish(ticket, prep.rendered_prompt);
+                    impl_->queue.finish(ticket, prep.prompt_tokens);
                     return true;
                 }
                 if (out.result.stop == StopKind::Aborted) {
                     // Client disconnected (or shutdown): discard the tail,
                     // emit no finish/[DONE] chunk into the dead stream.
                     sink.done();
-                    impl_->queue.finish(ticket, prep.rendered_prompt);
+                    impl_->queue.finish(ticket, prep.prompt_tokens);
                     return false;
                 }
                 const std::string usage = prep.request.include_usage
@@ -707,7 +712,7 @@ bool HttpServer::start() {
                 stream_ok = emit_chunk("", "", {}, out.finish_reason, usage, timings) && stream_ok;
                 stream_ok = write_str(sink, sse_data("[DONE]")) && stream_ok;
                 sink.done();
-                impl_->queue.finish(ticket, prep.rendered_prompt);
+                impl_->queue.finish(ticket, prep.prompt_tokens);
                 logger_.info("request method=stream path=/v1/" +
                              std::string(prep.request.is_chat ? "chat/completions" : "completions") +
                              " model=" + model_id);
@@ -885,7 +890,7 @@ void HttpServer::stop() {
         impl_->idle_thread.join();
     }
     if (impl_->pressure_source) {
-        cancel_memory_pressure_listener(impl_->pressure_source);
+        ::m1infer::metal::cancel_memory_pressure_listener(impl_->pressure_source);
         impl_->pressure_source = nullptr;
     }
     try {

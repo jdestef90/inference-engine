@@ -84,50 +84,33 @@ constexpr std::uint32_t ceil_div(std::uint32_t a, std::uint32_t b) {
     return (a + b - 1u) / b;
 }
 
-const char* gemv_kernel_name(QuantType t) {
+// Single shared QuantType -> shader-name suffix mapping (finding: the three
+// per-op switches duplicated it). Per-op entry points compose the prefix;
+// embed_lookup additionally rejects IQ4_NL/IQ3_S, which have no shader.
+const char* quant_suffix(QuantType t) {
     switch (t) {
-        case QuantType::F32: return "gemv_f32";
-        case QuantType::F16: return "gemv_f16";
-        case QuantType::Q8_0: return "gemv_q8_0";
-        case QuantType::Q4_K: return "gemv_q4_k";
-        case QuantType::Q5_K: return "gemv_q5_k";
-        case QuantType::Q6_K: return "gemv_q6_k";
-        case QuantType::IQ4_XS: return "gemv_iq4_xs";
-        case QuantType::IQ4_NL: return "gemv_iq4_nl";
-        case QuantType::IQ3_S: return "gemv_iq3_s";
+        case QuantType::F32: return "f32";
+        case QuantType::F16: return "f16";
+        case QuantType::Q8_0: return "q8_0";
+        case QuantType::Q4_K: return "q4_k";
+        case QuantType::Q5_K: return "q5_k";
+        case QuantType::Q6_K: return "q6_k";
+        case QuantType::IQ4_XS: return "iq4_xs";
+        case QuantType::IQ4_NL: return "iq4_nl";
+        case QuantType::IQ3_S: return "iq3_s";
     }
-    throw std::invalid_argument("unknown QuantType in gemv_kernel_name");
+    throw std::invalid_argument("unknown QuantType in quant_suffix");
 }
 
-const char* gemm_kernel_name(QuantType t) {
-    switch (t) {
-        case QuantType::F32: return "gemm_f32";
-        case QuantType::F16: return "gemm_f16";
-        case QuantType::Q8_0: return "gemm_q8_0";
-        case QuantType::Q4_K: return "gemm_q4_k";
-        case QuantType::Q5_K: return "gemm_q5_k";
-        case QuantType::Q6_K: return "gemm_q6_k";
-        case QuantType::IQ4_XS: return "gemm_iq4_xs";
-        case QuantType::IQ4_NL: return "gemm_iq4_nl";
-        case QuantType::IQ3_S: return "gemm_iq3_s";
-    }
-    throw std::invalid_argument("unknown QuantType in gemm_kernel_name");
-}
+std::string gemv_kernel_name(QuantType t) { return "gemv_" + std::string(quant_suffix(t)); }
 
-const char* embed_kernel_name(QuantType t) {
-    switch (t) {
-        case QuantType::F32: return "embed_lookup_f32";
-        case QuantType::F16: return "embed_lookup_f16";
-        case QuantType::Q8_0: return "embed_lookup_q8_0";
-        case QuantType::Q4_K: return "embed_lookup_q4_k";
-        case QuantType::Q5_K: return "embed_lookup_q5_k";
-        case QuantType::Q6_K: return "embed_lookup_q6_k";
-        case QuantType::IQ4_XS: return "embed_lookup_iq4_xs";
-        case QuantType::IQ4_NL:
-        case QuantType::IQ3_S:
-            throw std::invalid_argument("unsupported QuantType in embed_kernel_name");
+std::string gemm_kernel_name(QuantType t) { return "gemm_" + std::string(quant_suffix(t)); }
+
+std::string embed_kernel_name(QuantType t) {
+    if (t == QuantType::IQ4_NL || t == QuantType::IQ3_S) {
+        throw std::invalid_argument("unsupported QuantType in embed_kernel_name");
     }
-    throw std::invalid_argument("unknown QuantType in embed_kernel_name");
+    return "embed_lookup_" + std::string(quant_suffix(t));
 }
 
 } // namespace
@@ -276,7 +259,7 @@ void DenseKernels::encode_gemv(void* command_buffer,
     id<MTLBuffer> x = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
     id<MTLBuffer> y = (__bridge id<MTLBuffer>)y_buf;
 
-    id<MTLComputePipelineState> pso = impl_->pso(gemv_kernel_name(wtype));
+    id<MTLComputePipelineState> pso = impl_->pso(gemv_kernel_name(wtype).c_str());
     detail::ScopedComputeEncoder se(command_buffer);
     id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pso];
@@ -318,7 +301,7 @@ void DenseKernels::encode_gemm(void* command_buffer,
     id<MTLBuffer> a = (__bridge id<MTLBuffer>)const_cast<void*>(a_buf);
     id<MTLBuffer> c = (__bridge id<MTLBuffer>)c_buf;
 
-    id<MTLComputePipelineState> pso = impl_->pso(gemm_kernel_name(wtype));
+    id<MTLComputePipelineState> pso = impl_->pso(gemm_kernel_name(wtype).c_str());
     detail::ScopedComputeEncoder se(command_buffer);
     id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pso];
@@ -638,7 +621,7 @@ void DenseKernels::encode_embed_lookup(void* command_buffer,
     id<MTLBuffer> ids = (__bridge id<MTLBuffer>)const_cast<void*>(token_ids_buf);
     id<MTLBuffer> out = (__bridge id<MTLBuffer>)out_buf;
 
-    id<MTLComputePipelineState> pso = impl_->pso(embed_kernel_name(wtype));
+    id<MTLComputePipelineState> pso = impl_->pso(embed_kernel_name(wtype).c_str());
     detail::ScopedComputeEncoder se(command_buffer);
     id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pso];

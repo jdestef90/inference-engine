@@ -470,4 +470,56 @@ TEST_CASE("coordinator: critical memory pressure runs the whole ladder in one ev
     CHECK(c1024_pos < c512_pos);
 }
 
+// ---------------------------------------------------------------------------
+// UnifiedEngine live-path delegation (code-review finding #1): the engine the
+// CLI actually builds must forward load/shed/trim/chunk to the picked
+// per-architecture engine. A missing weights file must surface as a throw
+// from load_model -- never as a coordinator "Loaded" claim over empty pools
+// (the old base-class no-op load_model made --preload lie).
+// ---------------------------------------------------------------------------
+
+TEST_CASE("unified engine: load_model for a missing file throws instead of no-op success") {
+    RealEngineConfig ecfg;
+    ecfg.prefix_store_dir = std::filesystem::temp_directory_path() / "m1infer-unified-test-ps";
+    auto engine = make_unified_engine(std::move(ecfg));
+    ModelEntry missing;
+    missing.id = "missing";
+    missing.path = "/tmp/m1infer-definitely-missing-model.gguf";
+
+    bool threw = false;
+    try {
+        engine->load_model(missing, {});
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK_FALSE(engine->status().loaded);
+    CHECK(engine->resident_model_bytes() == 0);
+
+    // The coordinator must not claim Loaded when the real load fails.
+    ModelCoordinator coord(engine.get());
+    bool preload_threw = false;
+    try {
+        coord.preload(missing);
+    } catch (const std::exception&) {
+        preload_threw = true;
+    }
+    CHECK(preload_threw);
+    CHECK_FALSE(coord.loaded());
+    CHECK(coord.state() == CoordinatorState::Unloaded);
+}
+
+TEST_CASE("unified engine: chunk step-down and pressure rungs reach the picked engine") {
+    auto engine = make_unified_engine(RealEngineConfig{});
+    CHECK(engine->prefill_chunk_tokens() == 2048);
+    engine->set_prefill_chunk_tokens(512);
+    CHECK(engine->prefill_chunk_tokens() == 512);
+    // Unloaded: shedding/trimming are honest no-ops delegated to the picked
+    // (unloaded) engine, not fabricated successes.
+    CHECK(engine->shed_cold_prefix_state() == 0);
+    CHECK_FALSE(engine->trim_expert_cache(256ULL * 1024 * 1024));
+    engine->set_prefill_chunk_tokens(2048);
+    CHECK(engine->prefill_chunk_tokens() == 2048);
+}
+
 } // namespace

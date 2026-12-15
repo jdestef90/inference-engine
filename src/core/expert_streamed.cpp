@@ -451,6 +451,7 @@ void ExpertStreamer::worker_loop(int fd) {
         pending_jobs_.fetch_sub(1, std::memory_order_acq_rel);
 
         BatchState& state = *item.batch;
+        std::function<void()> completion_callback;
         {
             std::lock_guard<std::mutex> lock(state.mutex);
             if (error && !state.error) {
@@ -458,10 +459,32 @@ void ExpertStreamer::worker_loop(int fd) {
             }
             if (--state.remaining == 0) {
                 state.finished = true;
+                if (state.on_complete && !state.complete_notified) {
+                    state.complete_notified = true;
+                    completion_callback = std::move(state.on_complete);
+                }
             }
         }
+        if (completion_callback) completion_callback();
         state.cv.notify_all();
     }
+}
+
+void ExpertStreamer::Batch::set_on_complete(std::function<void()> callback) {
+    if (!state_ || !callback) return;
+    std::function<void()> fire_now;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->finished) {
+            if (!state_->complete_notified) {
+                state_->complete_notified = true;
+                fire_now = std::move(callback);
+            }
+        } else {
+            state_->on_complete = std::move(callback);
+        }
+    }
+    if (fire_now) fire_now();
 }
 
 void ExpertStreamer::Batch::wait() {

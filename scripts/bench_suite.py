@@ -32,9 +32,12 @@ architecture) is reported as SKIP with the reason and makes the process exit
 non-zero, exactly like a FAIL. ``--allow-skip`` downgrades hard-gate SKIPs
 to warnings (exit 0 if nothing FAILed) for subset/smoke runs; gates not
 selected with ``--gates`` are not executed and do not affect the exit code.
-Known not-wired case: ``m1infer bench --warm-prefix`` / prefix-store bench
-modes are not wired for qwen35moe / gemma4moe (#30), so Warm Prefix parity
-for the two MoE models is a SKIP, not a pass. Scaled-down ping-pong runs
+Warm Prefix parity runs for all four models: Dense models use the dense
+``bench --warm-prefix`` path and the MoE models (qwen35moe/gemma4moe) the
+wired MoE warm path (same PrefixPool/PrefixStore APIs as serve). The
+deterministic ``--prefix-store-evict-test`` / ``--prefix-store-64k-bench``
+sub-modes remain explicitly unwired for MoE (bench exits 2, never silently
+cold). Scaled-down ping-pong runs
 (``--pingpong-*`` overrides) are labeled with the token counts actually used
 and are smoke runs, not the full gate.
 
@@ -788,13 +791,10 @@ def gate_parity(cfg):
             results.append(_parity_cold(cfg, name, info, kv_f16=False))
             results.append(_parity_cold_oracle16(cfg, name, info))
         # --- Warm branched -------------------------------------------------
-        if info["moe"]:
-            results.append(GateResult(
-                f"parity/{name} warm-branched", "SKIP",
-                "m1infer bench --warm-prefix / prefix-store modes not wired for "
-                "qwen35moe/gemma4moe (#30); gate-skip, not a pass"))
-        else:
-            results.append(_parity_warm_dense(cfg, name, info))
+        # All architectures wire --warm-prefix (dense and MoE paths in
+        # cli/main.cpp); _parity_warm chains the internal warm-vs-cold
+        # self-parity to an oracle branched cold run.
+        results.append(_parity_warm(cfg, name, info))
     return results
 
 
@@ -848,10 +848,11 @@ def _parity_cold(cfg, name, info, kv_f16):
     return GateResult(label, "PASS" if ok else "FAIL", detail, measured)
 
 
-def _parity_warm_dense(cfg, name, info):
+def _parity_warm(cfg, name, info):
     label = f"parity/{name} warm-branched"
     branched_prompt = cfg.args.prompt + BRANCH_SUFFIX
-    # Internal warm-vs-cold self-parity from `bench --warm-prefix` (dense wired)
+    # Internal warm-vs-cold self-parity from `bench --warm-prefix` (wired for
+    # dense qwen35/gemma4 and for qwen35moe/gemma4moe alike)
     try:
         warm = cfg.bench.bench(info["path"], prompt=cfg.args.prompt, max_tokens=32,
                                warm_prefix=True)

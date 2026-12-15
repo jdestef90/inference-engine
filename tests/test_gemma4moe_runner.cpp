@@ -496,7 +496,7 @@ TEST_CASE("serve: Gemma-4-26B-A4B / -Code same-weight aliases switch in 0 ms wit
     ecfg.no_shader_cache = true;
     ecfg.max_memory_gib = 13.5;
     ecfg.prefix_store_dir = std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_ps";
-    auto engine = m1infer::server::make_qwen35_engine(ecfg);
+    auto engine = m1infer::server::make_unified_engine(ecfg);
     CHECK(engine->architecture(*base_entry) == "gemma4");
 
     m1infer::server::ResolvedSampling sampling; // greedy defaults

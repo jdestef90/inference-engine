@@ -2,13 +2,16 @@
 // DISPATCH_SOURCE_TYPE_MEMORYPRESSURE source reporting Normal/Warn/Critical
 // to a C callback. Kept in Objective-C++ because dispatch event handlers are
 // blocks; the context is heap-owned and freed by the source cancel handler.
+// Lives in the metal library per ADR-0005 (finding #5): no .mm outside it.
+
+#include <m1infer/metal/memory_pressure.hpp>
 
 #include <dispatch/dispatch.h>
 
 #include <cstdint>
 #include <cstdlib>
 
-namespace m1infer::server {
+namespace m1infer::metal {
 namespace {
 
 struct PressureContext {
@@ -43,15 +46,17 @@ void* install_memory_pressure_listener(void (*callback)(int level, void* ctx), v
         delete ctx;
     });
     dispatch_resume(source);
-    dispatch_retain(source);
-    return source;
+    // +1 transfer to the opaque handle; cancel_memory_pressure_listener
+    // takes ownership back with __bridge_transfer (ARC forbids explicit
+    // dispatch_retain/dispatch_release).
+    return (__bridge_retained void*)source;
 }
 
 void cancel_memory_pressure_listener(void* raw_source) {
     if (!raw_source) return;
-    auto* source = static_cast<dispatch_source_t>(raw_source);
+    dispatch_source_t source = (__bridge_transfer dispatch_source_t)raw_source;
     dispatch_source_cancel(source);
-    dispatch_release(source); // balances the retain in install
+    // ARC releases the source at scope exit, balancing the retained handle.
 }
 
-} // namespace m1infer::server
+} // namespace m1infer::metal
