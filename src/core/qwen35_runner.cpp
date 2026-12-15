@@ -1022,21 +1022,34 @@ WarmPrefillResult Qwen35Runner::prefill_warm(std::span<const std::int32_t> token
 
     while (pos < total) {
         if (opts.should_abort && opts.should_abort()) {
-            std::optional<PrefixCheckpointData> abort_cp;
-            if (pos - cache_n >= cache.config().abort_checkpoint_min_new_tokens) {
-                abort_cp = pool.capture_checkpoint(state, CheckpointKind::AbortBoundary, pos, opts.branch_id);
+            // Preserve any Periodic/SystemBoundary checkpoints captured in
+            // this run, and add an AbortBoundary checkpoint only when at
+            // least abort_checkpoint_min_new_tokens ran since the last
+            // checkpoint (the cache-hit checkpoint at cache_n, or the most
+            // recent captured checkpoint).
+            const std::uint32_t last_cp_pos =
+                captured.empty() ? cache_n : captured.back().token_pos;
+            std::vector<PrefixCheckpointData> commit_cps = captured;
+            if (pos - last_cp_pos >= cache.config().abort_checkpoint_min_new_tokens) {
+                commit_cps.push_back(pool.capture_checkpoint(
+                    state, CheckpointKind::AbortBoundary, pos, opts.branch_id));
             }
-            cache.abort_branch_write(
-                plan.pin_handle,
-                tokens.subspan(0, pos),
-                plan,
-                opts.branch_id,
-                std::move(abort_cp));
+            const std::uint32_t n_cp = static_cast<std::uint32_t>(commit_cps.size());
+            if (pos > cache_n) {
+                cache.commit_branch_write(
+                    plan.pin_handle,
+                    tokens.subspan(0, pos),
+                    plan,
+                    opts.branch_id,
+                    std::move(commit_cps));
+            } else {
+                cache.abort_branch_write(
+                    plan.pin_handle, tokens.subspan(0, pos), plan, opts.branch_id, std::nullopt);
+            }
             state.current_seq_len = pos;
             const auto t1 = std::chrono::steady_clock::now();
             const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            return WarmPrefillResult{cache_n, pos - cache_n, ms, ms, restore_ms, restored, true,
-                                     static_cast<std::uint32_t>(captured.size() + (abort_cp ? 1u : 0u))};
+            return WarmPrefillResult{cache_n, pos - cache_n, ms, ms, restore_ms, restored, true, n_cp};
         }
 
         std::uint32_t next_stop = std::min(total, pos + prefill_runner_->max_chunk_tokens());
@@ -1101,6 +1114,12 @@ std::vector<float> Qwen35Runner::eval_logits_f32_warm(std::span<const std::int32
     const WarmPrefillResult res = prefill_warm(tokens, pool, state, opts);
     if (out_result != nullptr) {
         *out_result = res;
+    }
+    if (res.aborted) {
+        // The submitted chunk drained at the abort boundary; there is no
+        // valid last-token row to run the LM head over. Callers observe
+        // WarmPrefillResult::aborted and must discard this empty result.
+        return {};
     }
 
     std::uint32_t last_row = 0;

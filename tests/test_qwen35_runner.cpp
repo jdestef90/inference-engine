@@ -490,3 +490,120 @@ TEST_CASE("Slice 5 (Ticket 22): Qwen35PrefixPool cross-restart PrefixStore resto
     }
     CHECK(ledger.reserved_bytes() == 0);
 }
+
+TEST_CASE("Slice 6 (Ticket 24): warm prefill abort at chunk boundary commits pages + AbortBoundary checkpoint, retry is warm and exact") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_abort24.gguf"};
+    write_synthetic_qwen35_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger);
+        Qwen35RunnerOptions opts;
+        opts.max_chunk_tokens = 64;
+        Qwen35Runner runner(gguf, model_pool, opts);
+        std::vector<std::int32_t> tokens(1500);
+        for (std::size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<std::int32_t>((i * 7 + 3) % 256);
+        m1infer::core::Qwen35PrefixPool prefix_pool(runner.config(), ledger, 32, 0, KvQuantType::F16);
+        auto st = prefix_pool.create_active_state(2048);
+        int polls = 0;
+        m1infer::core::WarmPrefillOptions aopts;
+        aopts.branch_id = 1;
+        aopts.should_abort = [&] { return ++polls > 16; };
+        m1infer::core::WarmPrefillResult ares;
+        const auto abort_logits = runner.eval_logits_f32_warm(tokens, prefix_pool, st, aopts, &ares);
+        CHECK(ares.aborted);
+        CHECK(ares.prompt_n == 1024);
+        CHECK(abort_logits.empty());
+        const auto m = prefix_pool.cache().lookup(tokens);
+        CHECK(m.cache_n == 1024);
+        REQUIRE(m.checkpoint != nullptr);
+        CHECK(m.checkpoint->kind == m1infer::core::CheckpointKind::AbortBoundary);
+        auto retry = tokens;
+        retry.resize(1024);
+        for (int i = 0; i < 32; ++i) retry.push_back((i * 29 + 211) % 256);
+        auto cold_st = runner.create_prefix_state(2048, KvQuantType::F16);
+        const auto cold_logits = runner.eval_logits_f32(retry, cold_st);
+        m1infer::core::WarmPrefillResult rres;
+        const auto retry_logits = runner.eval_logits_f32_warm(retry, prefix_pool, st, {.branch_id = 1}, &rres);
+        CHECK_FALSE(rres.aborted);
+        CHECK(rres.cache_n == 1024);
+        CHECK(rres.prompt_n == 32);
+        REQUIRE(retry_logits.size() == 256);
+        CHECK(cosine_similarity(cold_logits, retry_logits) >= 0.9999);
+        prefix_pool.release();
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Slice 6b (Ticket 24): abort before first chunk discards everything and engine stays healthy") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_abort24b.gguf"};
+    write_synthetic_qwen35_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger);
+        Qwen35RunnerOptions opts;
+        opts.max_chunk_tokens = 64;
+        Qwen35Runner runner(gguf, model_pool, opts);
+        std::vector<std::int32_t> tokens(300);
+        for (std::size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<std::int32_t>((i * 11 + 5) % 256);
+        m1infer::core::Qwen35PrefixPool prefix_pool(runner.config(), ledger, 16, 0, KvQuantType::F16);
+        auto st = prefix_pool.create_active_state(512);
+        m1infer::core::WarmPrefillOptions aopts;
+        aopts.branch_id = 1;
+        aopts.should_abort = [] { return true; };
+        m1infer::core::WarmPrefillResult ares;
+        const auto abort_logits = runner.eval_logits_f32_warm(tokens, prefix_pool, st, aopts, &ares);
+        CHECK(ares.aborted);
+        CHECK(ares.prompt_n == 0);
+        CHECK(abort_logits.empty());
+        CHECK(prefix_pool.cache().lookup(tokens).cache_n == 0);
+        m1infer::core::WarmPrefillResult rres;
+        const auto retry_logits = runner.eval_logits_f32_warm(tokens, prefix_pool, st, {.branch_id = 1}, &rres);
+        CHECK_FALSE(rres.aborted);
+        CHECK(rres.cache_n == 0);
+        CHECK(rres.prompt_n == 300);
+        CHECK(retry_logits.size() == 256);
+        prefix_pool.release();
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Slice 6c (Ticket 24): abort preserves Periodic checkpoint captured in the aborted run") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_abort24c.gguf"};
+    write_synthetic_qwen35_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger);
+        Qwen35RunnerOptions opts;
+        opts.max_chunk_tokens = 64;
+        Qwen35Runner runner(gguf, model_pool, opts);
+        std::vector<std::int32_t> turn1(3500);
+        for (std::size_t i = 0; i < turn1.size(); ++i) turn1[i] = static_cast<std::int32_t>((i * 7 + 3) % 256);
+        m1infer::core::Qwen35PrefixPool prefix_pool(runner.config(), ledger, 32, 0, KvQuantType::F16);
+        auto st = prefix_pool.create_active_state(4608);
+        (void)runner.eval_logits_f32_warm(turn1, prefix_pool, st, {.branch_id = 1});
+        REQUIRE(prefix_pool.cache().lookup(turn1).cache_n == 3500);
+        auto turn2 = turn1;
+        for (int i = 0; i < 700; ++i) turn2.push_back((i * 13 + 17) % 256);
+        int polls = 0;
+        m1infer::core::WarmPrefillOptions aopts;
+        aopts.branch_id = 1;
+        aopts.should_abort = [&] { return ++polls >= 12; };
+        m1infer::core::WarmPrefillResult ares;
+        const auto abort_logits = runner.eval_logits_f32_warm(turn2, prefix_pool, st, aopts, &ares);
+        CHECK(ares.aborted);
+        CHECK(ares.prompt_n == 660);
+        CHECK(abort_logits.empty());
+        const auto m = prefix_pool.cache().lookup(turn2);
+        CHECK(m.cache_n == 4096);
+        REQUIRE(m.checkpoint != nullptr);
+        CHECK(m.checkpoint->kind == m1infer::core::CheckpointKind::Periodic);
+        prefix_pool.release();
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}
