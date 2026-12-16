@@ -113,7 +113,9 @@ void ExpertCache::touch_freq(std::uint64_t key) {
     if (f < 15) {
         ++f;
     }
-    if (++sketch_accesses_ >= 1024) {
+    const std::uint64_t decay_window =
+        std::max<std::uint64_t>(4096, static_cast<std::uint64_t>(capacity_slots_) * 10ULL);
+    if (++sketch_accesses_ >= decay_window) {
         sketch_accesses_ = 0;
         for (auto& [k, v] : freq_sketch_) {
             (void)k;
@@ -201,9 +203,11 @@ std::optional<std::uint32_t> ExpertCache::insert(std::uint64_t key) {
             victim = probation_lru_.front();
         } else if (!protected_lru_.empty()) {
             victim = protected_lru_.front();
-            // Admission control: a one-hit candidate may not displace a
+            // Admission control: a low-frequency candidate may not displace a
             // frequently-hit protected expert.
-            if (freq_sketch_[key] < entries_[victim].freq) {
+            const auto vic_it = freq_sketch_.find(entries_[victim].key);
+            const std::uint32_t victim_freq = vic_it != freq_sketch_.end() ? vic_it->second : 0u;
+            if (freq_sketch_[key] < victim_freq) {
                 return std::nullopt;
             }
         } else {

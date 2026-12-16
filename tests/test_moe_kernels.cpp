@@ -693,4 +693,23 @@ TEST_SUITE("MoEKernels") {
         run_moe_case_impl(env, QuantType::IQ3_S, QuantType::IQ4_NL, MoEActivation::GeGLU, true,
                           37, 16, 4, 256, 256, 1202, /*use_shared_encoder=*/true);
     }
+
+    TEST_CASE("Decode multi-block GEMV (2048x768) and non-multiple-of-4 row tail across quantized formats") {
+        TestEnv env;
+        // Non-multiple-of-4 row tails (nr < 4) for both gate_up and down GEMVs:
+        run_moe_case_impl(env, QuantType::IQ4_XS, QuantType::F16, MoEActivation::SwiGLU, false,
+                          1, 8, 4, 256, 259, 1301);
+        run_moe_case_impl(env, QuantType::F16, QuantType::IQ4_XS, MoEActivation::GeGLU, true,
+                          1, 8, 4, 259, 256, 1302);
+
+        // Multi-block decode (d_model=2048 -> 8 QK_K blocks / 64 QK8_0 blocks, d_ff_exp=768 -> 3 QK_K blocks / 24 QK8_0 blocks):
+        const QuantType qtypes[] = {
+            QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K,
+            QuantType::IQ4_XS, QuantType::IQ4_NL, QuantType::IQ3_S
+        };
+        for (QuantType qt : qtypes) {
+            run_moe_case(env, qt, MoEActivation::SwiGLU, false, 1, 16, 8, 2048, 768,
+                         1400 + static_cast<std::uint32_t>(qt));
+        }
+    }
 }
