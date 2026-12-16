@@ -12,7 +12,6 @@
 #include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/core/sampler.hpp>
-#include <m1infer/metal/paged_attention.hpp>
 #include <m1infer/weights/gguf.hpp>
 #include <m1infer/weights/weight_pack.hpp>
 
@@ -86,13 +85,7 @@ struct Qwen35Traits {
         return std::string(arch) + ".context_length";
     }
     static std::uint64_t kv_bytes_per_page(const Config& cfg) {
-        std::uint32_t n_attn = 0;
-        for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
-            if (cfg.is_full_attention(l)) ++n_attn;
-        }
-        const std::uint64_t page_bytes =
-            metal::PagedAttention::kv_page_bytes(cfg.attn_config(metal::KvQuantType::Q8_0));
-        return static_cast<std::uint64_t>(n_attn) * 2ULL * page_bytes;
+        return cfg.kv_bytes_per_page();
     }
     static void load_extra(const RealEngineConfig&, const ModelEntry&,
                            core::MemoryLedger&, const core::RamResidentModelPool&,
@@ -250,18 +243,33 @@ public:
         const auto canonical = entry.canonical_path();
         std::uint64_t prefix_budget_bytes = 0;
         if (meta_is_moe_) {
-            prefix_budget_bytes = moe_pool_
-                ? moe_pool_->budget().prefix_state_cap_bytes
-                : std::min(core::page_align(core::kExpertStreamedPrefixCapBytes),
-                           ledger_.ceiling_bytes());
+            if (moe_pool_) {
+                prefix_budget_bytes = moe_pool_->budget().prefix_state_cap_bytes;
+            } else {
+                // Conservative pre-load estimate: reserve dense weights + staging
+                // ring + scratch + fixed prefix cap within ceiling.
+                const std::uint64_t fixed =
+                    core::page_align(meta_weights_bytes_) +
+                    core::kExpertStreamedMaxStagingBytes +
+                    core::kExpertStreamedScratchBytes;
+                const std::uint64_t cap = std::min(core::page_align(core::kExpertStreamedPrefixCapBytes),
+                                                   ledger_.ceiling_bytes());
+                const std::uint64_t avail = ledger_.ceiling_bytes() > fixed ? ledger_.ceiling_bytes() - fixed : 0;
+                prefix_budget_bytes = std::min(cap, avail);
+            }
         } else if (pool_ && loaded_path_ == canonical) {
+            // Loaded: prefix budget is whatever the ledger can still give to
+            // PrefixState after weights/scratch/draft are already reserved.
             prefix_budget_bytes =
                 ledger_.available_bytes() +
                 ledger_.reserved_bytes(core::LedgerCategory::PrefixState);
         } else {
-            const std::uint64_t aligned_weights = core::page_align(meta_weights_bytes_);
-            prefix_budget_bytes = ledger_.ceiling_bytes() > aligned_weights
-                ? ledger_.ceiling_bytes() - aligned_weights
+            // Pre-load: subtract weights + runner scratch estimate + draft weights.
+            std::uint64_t fixed = core::page_align(meta_weights_bytes_);
+            fixed += meta_runner_scratch_estimate_bytes_;
+            fixed += meta_draft_weights_bytes_;
+            prefix_budget_bytes = ledger_.ceiling_bytes() > fixed
+                ? ledger_.ceiling_bytes() - fixed
                 : 0;
         }
         return core::compute_effective_max_context_tokens(
@@ -352,8 +360,9 @@ public:
                               : 0);
         }
         result.prompt_tokens = static_cast<std::uint32_t>(ids.size());
-        const std::uint32_t room = meta_context_ > ids.size()
-                                       ? meta_context_ - static_cast<std::uint32_t>(ids.size())
+        const std::uint32_t effective_max = max_context_tokens(entry);
+        const std::uint32_t room = effective_max > ids.size()
+                                       ? effective_max - static_cast<std::uint32_t>(ids.size())
                                        : 0;
         const std::uint32_t gen_cap = std::min(max_tokens, room);
         const std::uint32_t seq_cap = static_cast<std::uint32_t>(ids.size()) + gen_cap + 256u;
@@ -679,6 +688,29 @@ private:
             meta_weights_bytes_ =
                 ((meta_weights_bytes_ + 31ULL) / 32ULL) * 32ULL + t.byte_size;
         }
+        // Conservative runner-scratch estimate for pre-load context checks
+        // (dense RAM-Resident runners reserve a ~0.5-0.7 GiB activation heap).
+        // MoE runners reserve scratch from the MoE budget, not the ledger path
+        // we subtract from here, so keep this at 0 for MoE.
+        meta_runner_scratch_estimate_bytes_ = 0;
+        if (!meta_is_moe_) {
+            // Dense runner scratch scales roughly with d_model*vocab and chunk.
+            // Use a conservative fixed 768 MiB estimate (covers Qwen3.5-4B and
+            // Gemma-4-12b at 2048 chunk). Over-estimating is safe (stricter).
+            meta_runner_scratch_estimate_bytes_ = 768ULL * 1024ULL * 1024ULL;
+        }
+        meta_draft_weights_bytes_ = 0;
+        if (!entry.draft_model.empty()) {
+            try {
+                const auto draft = weights::WeightPack::open(entry.draft_model);
+                for (const auto& t : draft.dense_tensors()) {
+                    meta_draft_weights_bytes_ =
+                        ((meta_draft_weights_bytes_ + 31ULL) / 32ULL) * 32ULL + t.byte_size;
+                }
+            } catch (...) {
+                // If draft can't be read, leave at 0; actual load will fail loudly.
+            }
+        }
         meta_chat_template_ = pack.get_string_or("tokenizer.chat_template", "");
         meta_tokenizer_ = Tokenizer::from_weight_pack(pack);
         meta_path_ = canonical;
@@ -831,6 +863,8 @@ private:
     bool meta_is_moe_ = false;
     std::uint64_t meta_kv_bytes_per_page_ = 0;
     std::uint64_t meta_weights_bytes_ = 0;
+    std::uint64_t meta_runner_scratch_estimate_bytes_ = 0;
+    std::uint64_t meta_draft_weights_bytes_ = 0;
     std::string meta_chat_template_;
     std::optional<Tokenizer> meta_tokenizer_;
 
@@ -998,3 +1032,4 @@ std::unique_ptr<GenerationEngine> make_unified_engine(RealEngineConfig cfg) {
 }
 
 } // namespace m1infer::server
+

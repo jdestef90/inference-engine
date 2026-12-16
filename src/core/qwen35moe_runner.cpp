@@ -228,6 +228,11 @@ void Qwen35MoePrefillRunner::set_max_chunk_tokens(std::uint32_t chunk_tokens) {
 
 Qwen35MoeRunner::~Qwen35MoeRunner() {
     scratch_.release();
+    wy_scratch_.release();
+    if (ledger_ != nullptr && wy_scratch_reserved_ > 0) {
+        ledger_->release(wy_scratch_reserved_, LedgerCategory::Scratch);
+        wy_scratch_reserved_ = 0;
+    }
     if (ledger_ != nullptr && scratch_reserved_ > 0) {
         ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
         scratch_reserved_ = 0;
@@ -311,11 +316,34 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
         encode_linear(kernels_, cmd_buf, lw.ssm_beta, sb, off_norm_, sb, off_beta_, M);
         const std::size_t ssm_idx = state.layer_state_index[lw.layer_idx];
         auto& ssm_state = state.ssm_states[ssm_idx];
+        if (M > 1) {
+            const auto ssm = cfg_.ssm_config();
+            const std::uint32_t n_chunks = (M + 63u) / 64u;
+            auto align_up = [](std::size_t v) { return (v + 255u) & ~std::size_t(255u); };
+            const std::size_t qk_bytes = align_up(static_cast<std::size_t>(M) * ssm.n_k_heads * ssm.d_head * sizeof(float));
+            const std::size_t uw_bytes = align_up(static_cast<std::size_t>(M) * ssm.n_v_heads * ssm.d_head * sizeof(float));
+            const std::size_t a_bytes = align_up(static_cast<std::size_t>(n_chunks) * ssm.n_v_heads * 64u * 64u * sizeof(float));
+            const std::size_t gamma_bytes = align_up(static_cast<std::size_t>(M) * ssm.n_v_heads * sizeof(float));
+            const std::size_t gamma_tot_bytes = align_up(static_cast<std::size_t>(n_chunks) * ssm.n_v_heads * sizeof(float));
+            const std::size_t wy_bytes = qk_bytes * 2 + uw_bytes * 2 + a_bytes + gamma_bytes + gamma_tot_bytes;
+            if (!wy_scratch_.valid() || wy_scratch_.size() < wy_bytes) {
+                wy_scratch_.release();
+                if (ledger_ != nullptr && wy_scratch_reserved_ > 0) {
+                    ledger_->release(wy_scratch_reserved_, LedgerCategory::Scratch);
+                    wy_scratch_reserved_ = 0;
+                }
+                wy_scratch_ = metal::ZeroCopyBuffer(wy_bytes);
+                if (ledger_ != nullptr) {
+                    wy_scratch_reserved_ = ledger_->reserve(page_align(wy_scratch_.size()), LedgerCategory::Scratch);
+                }
+            }
+        }
         gdn_.forward_offset(cmd_buf, cfg_.ssm_config(), sb, off_qkv_, sb, off_alpha_, sb,
                             off_beta_, sb, off_gate_, lw.ssm_conv1d.mtl_buffer, lw.ssm_conv1d.offset,
                             lw.ssm_a.mtl_buffer, lw.ssm_a.offset, lw.ssm_dt_bias.mtl_buffer,
                             lw.ssm_dt_bias.offset, lw.ssm_norm.mtl_buffer, lw.ssm_norm.offset,
-                            ssm_state, sb, off_attn_out_, M);
+                            ssm_state, sb, off_attn_out_, M,
+                            wy_scratch_.native_buffer(), 0, wy_scratch_.size());
         encode_linear(kernels_, cmd_buf, lw.ssm_out, sb, off_attn_out_, sb, off_norm_, M);
     } else {
         encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_qkv_, M);

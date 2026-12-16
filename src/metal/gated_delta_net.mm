@@ -93,20 +93,11 @@ struct GatedDeltaNet::Impl {
     id<MTLComputePipelineState> rmsnorm_gate_pso = nil;
     ZeroCopyBuffer conv_scratch{16};
     std::size_t conv_scratch_bytes = 16;
-    ZeroCopyBuffer wy_scratch{16};
-    std::size_t wy_scratch_bytes = 16;
 
     void ensure_scratch(std::size_t needed_bytes) {
         if (needed_bytes > conv_scratch_bytes) {
             conv_scratch = ZeroCopyBuffer(needed_bytes);
             conv_scratch_bytes = conv_scratch.size();
-        }
-    }
-
-    void ensure_wy_scratch(std::size_t needed_bytes) {
-        if (needed_bytes > wy_scratch_bytes) {
-            wy_scratch = ZeroCopyBuffer(needed_bytes);
-            wy_scratch_bytes = wy_scratch.size();
         }
     }
 };
@@ -157,7 +148,10 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
                                    const void* ssm_norm_weight_f32, std::size_t ssm_norm_offset,
                                    GatedDeltaNetState& state,
                                    void* out_f16, std::size_t out_offset,
-                                   std::uint32_t n_tokens) {
+                                   std::uint32_t n_tokens,
+                                   void* wy_scratch_buf,
+                                   std::size_t wy_scratch_offset,
+                                   std::size_t wy_scratch_capacity) {
     if (n_tokens == 0) {
         return;
     }
@@ -241,9 +235,19 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
     const std::size_t off_a = off_w + uw_bytes;
     const std::size_t off_gamma = off_a + a_bytes;
     const std::size_t off_gamma_tot = off_gamma + gamma_bytes;
-    impl_->ensure_wy_scratch(off_gamma_tot + gamma_tot_bytes);
+    const std::size_t wy_bytes = off_gamma_tot + gamma_tot_bytes;
 
-    id<MTLBuffer> wy_buf = (__bridge id<MTLBuffer>)impl_->wy_scratch.native_buffer();
+    id<MTLBuffer> wy_buf = nil;
+    std::size_t wy_base = 0;
+    ZeroCopyBuffer wy_owned;
+    if (wy_scratch_buf != nullptr && wy_scratch_capacity >= wy_scratch_offset + wy_bytes) {
+        wy_buf = (__bridge id<MTLBuffer>)wy_scratch_buf;
+        wy_base = wy_scratch_offset;
+    } else {
+        wy_owned = ZeroCopyBuffer(wy_bytes);
+        wy_buf = (__bridge id<MTLBuffer>)wy_owned.native_buffer();
+        wy_base = 0;
+    }
 
     // Pass 2: intra-chunk WY preparation (100% parallel across n_chunks * n_v_heads)
     {
@@ -255,13 +259,13 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
         [enc setBuffer:(__bridge id<MTLBuffer>)beta_f16 offset:beta_offset atIndex:2];
         [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(ssm_a_f32) offset:ssm_a_offset atIndex:3];
         [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(ssm_dt_bias_f32) offset:ssm_dt_bias_offset atIndex:4];
-        [enc setBuffer:wy_buf offset:off_q atIndex:5];
-        [enc setBuffer:wy_buf offset:off_k atIndex:6];
-        [enc setBuffer:wy_buf offset:off_u atIndex:7];
-        [enc setBuffer:wy_buf offset:off_w atIndex:8];
-        [enc setBuffer:wy_buf offset:off_a atIndex:9];
-        [enc setBuffer:wy_buf offset:off_gamma atIndex:10];
-        [enc setBuffer:wy_buf offset:off_gamma_tot atIndex:11];
+        [enc setBuffer:wy_buf offset:wy_base + off_q atIndex:5];
+        [enc setBuffer:wy_buf offset:wy_base + off_k atIndex:6];
+        [enc setBuffer:wy_buf offset:wy_base + off_u atIndex:7];
+        [enc setBuffer:wy_buf offset:wy_base + off_w atIndex:8];
+        [enc setBuffer:wy_buf offset:wy_base + off_a atIndex:9];
+        [enc setBuffer:wy_buf offset:wy_base + off_gamma atIndex:10];
+        [enc setBuffer:wy_buf offset:wy_base + off_gamma_tot atIndex:11];
         [enc setBytes:&params length:sizeof(params) atIndex:12];
 
         [enc dispatchThreadgroups:MTLSizeMake(n_chunks, cfg.n_v_heads, 1)
@@ -273,13 +277,13 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
         [enc setComputePipelineState:impl_->wy_scan_pso];
-        [enc setBuffer:wy_buf offset:off_q atIndex:0];
-        [enc setBuffer:wy_buf offset:off_k atIndex:1];
-        [enc setBuffer:wy_buf offset:off_u atIndex:2];
-        [enc setBuffer:wy_buf offset:off_w atIndex:3];
-        [enc setBuffer:wy_buf offset:off_a atIndex:4];
-        [enc setBuffer:wy_buf offset:off_gamma atIndex:5];
-        [enc setBuffer:wy_buf offset:off_gamma_tot atIndex:6];
+        [enc setBuffer:wy_buf offset:wy_base + off_q atIndex:0];
+        [enc setBuffer:wy_buf offset:wy_base + off_k atIndex:1];
+        [enc setBuffer:wy_buf offset:wy_base + off_u atIndex:2];
+        [enc setBuffer:wy_buf offset:wy_base + off_w atIndex:3];
+        [enc setBuffer:wy_buf offset:wy_base + off_a atIndex:4];
+        [enc setBuffer:wy_buf offset:wy_base + off_gamma atIndex:5];
+        [enc setBuffer:wy_buf offset:wy_base + off_gamma_tot atIndex:6];
         [enc setBuffer:(__bridge id<MTLBuffer>)state.ssm_buffer() offset:0 atIndex:7];
         [enc setBytes:&params length:sizeof(params) atIndex:8];
 
@@ -293,7 +297,7 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
         [enc setComputePipelineState:impl_->rmsnorm_gate_pso];
-        [enc setBuffer:wy_buf offset:off_u atIndex:0];
+        [enc setBuffer:wy_buf offset:wy_base + off_u atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)gate_f16 offset:gate_offset atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(ssm_norm_weight_f32) offset:ssm_norm_offset atIndex:2];
         [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:3];

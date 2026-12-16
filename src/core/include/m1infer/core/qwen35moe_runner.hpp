@@ -172,6 +172,8 @@ private:
 
     metal::ScratchHeap scratch_;
     std::uint64_t scratch_reserved_ = 0;
+    metal::ZeroCopyBuffer wy_scratch_;
+    std::uint64_t wy_scratch_reserved_ = 0;
     std::size_t off_hidden_ = 0, off_norm_ = 0, off_qkv_ = 0, off_q_ = 0, off_gate_ = 0,
         off_k_ = 0, off_v_ = 0, off_alpha_ = 0, off_beta_ = 0, off_attn_out_ = 0, off_logits_ = 0,
         off_topk_scratch_ = 0, off_token_ids_ = 0, off_router_logits_ = 0, off_shexp_scalar_ = 0,

@@ -507,8 +507,9 @@ Gemma4PrefixPool::~Gemma4PrefixPool() { release(); }
 bool Gemma4PrefixPool::grow(std::uint32_t new_max_pool_pages) {
     if (!cache_) return false;
     return grow_kv_pool_buffers(
-        k_pools_, v_pools_, page_bytes_per_layer_, max_pool_pages_,
-        ledger_, reserved_bytes_, reserved_chunks_, *cache_, new_max_pool_pages);
+        KvPoolGrowState{k_pools_, v_pools_, page_bytes_per_layer_, max_pool_pages_,
+                        ledger_, reserved_bytes_, reserved_chunks_, *cache_},
+        new_max_pool_pages);
 }
 
 void Gemma4PrefixPool::release() {
