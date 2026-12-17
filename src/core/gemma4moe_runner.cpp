@@ -599,7 +599,15 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(cfg_.d_model));
     {
         const auto& lw = layers_[l];
-        void* cmd = cmd_buf != nullptr ? cmd_buf : kernels_.new_command_buffer();
+        // Start the deferred MoE command buffer early so it runs while this
+        // layer's attention phase is being encoded, but keep the attention
+        // phase in its own command buffer: Metal only guarantees ordering
+        // between command buffers by commit order, not between separate
+        // compute encoders inside one command buffer.
+        if (cmd_buf != nullptr) {
+            kernels_.commit_async(cmd_buf);
+        }
+        void* cmd = kernels_.new_command_buffer();
         void* enc = kernels_.begin_compute_encoder(cmd);
         run_attn_phase(enc, lw, state, act);
         run_dense_branch(enc, lw, chunk_n);
@@ -617,6 +625,9 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
                                 lw.pre_ffw_norm_2.offset, sb, off_moe_in_, chunk_n, cfg_.d_model,
                                 cfg_.rms_norm_eps, 0.0f, true, false, true, true);
         kernels_.end_compute_encoder(enc);
+        if (cmd_buf != nullptr) {
+            kernels_.wait_completed(cmd_buf);
+        }
         ModeAPrefetch next_prefetch;
         if (mode_a) {
             kernels_.commit_async(cmd);
@@ -922,8 +933,11 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
     ids[0] = static_cast<std::uint32_t>(token_id);
     run_chunk(1, pos, state, /*flush_tail=*/false);
 
-    void* cmd = pending_warm_cmd_ != nullptr ? pending_warm_cmd_ : kernels_.new_command_buffer();
-    pending_warm_cmd_ = nullptr;
+    if (pending_warm_cmd_ != nullptr) {
+        kernels_.commit_and_wait(pending_warm_cmd_);
+        pending_warm_cmd_ = nullptr;
+    }
+    void* cmd = kernels_.new_command_buffer();
     void* enc = kernels_.begin_compute_encoder(cmd);
     run_lm_head(enc, 0);
     const std::uint32_t k =
