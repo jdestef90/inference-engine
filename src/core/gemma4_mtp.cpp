@@ -466,6 +466,7 @@ std::vector<std::int32_t> Gemma4AssistantRunner::draft_chain(
         rms(enc, sb, off_hidden_, output_norm_, sb, off_norm_, 1u, cfg_.d_model);
         encode_linear_mtp(kernels_, enc, lm_head_, sb, off_norm_, sb, off_logits_, false);
         if (cfg_.final_logit_softcapping > 0.0f) {
+            kernels_.encode_barrier(enc);
             kernels_.encode_softcap(enc, sb, off_logits_, cfg_.vocab_size,
                                     cfg_.final_logit_softcapping, false);
         }

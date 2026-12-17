@@ -291,6 +291,7 @@ void Gemma4MoeRunner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
     encode_linear(kernels_, cmd_buf, output_weight_, scratch_.native_buffer(), off_norm_,
                   scratch_.native_buffer(), off_logits_, 1, true, false);
     if (cfg_.final_logit_softcapping > 0.0f) {
+        kernels_.encode_barrier(cmd_buf);
         kernels_.encode_softcap(cmd_buf, scratch_.native_buffer(), off_logits_, cfg_.vocab_size,
                                 cfg_.final_logit_softcapping, false);
     }

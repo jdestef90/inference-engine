@@ -567,6 +567,17 @@ void DenseKernels::encode_geglu(void* command_buffer,
                        out_buf, out_offset, count, 1.0f, io_is_f16);
 }
 
+void DenseKernels::encode_barrier(void* command_buffer) {
+    if (command_buffer == nullptr) {
+        return;
+    }
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    if (enc != nil) {
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+}
+
 void DenseKernels::encode_softcap(void* command_buffer,
                                   void* x_buf,
                                   std::size_t x_offset,

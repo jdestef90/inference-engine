@@ -199,6 +199,11 @@ public:
                       std::uint32_t count,
                       bool io_is_f16 = true);
 
+    // Execution/memory barrier between dependent dispatches in the same
+    // compute encoder (e.g. an in-place elementwise op reading a buffer a
+    // preceding dispatch just wrote).
+    void encode_barrier(void* command_buffer);
+
     // Final-logit softcapping (Gemma): out[i] = cap * tanh(x[i] / cap), in place.
     void encode_softcap(void* command_buffer,
                         void* x_buf,

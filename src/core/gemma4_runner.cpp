@@ -912,6 +912,9 @@ void Gemma4Runner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
                   sb, prefill_runner_->logits_offset(),
                   1, true, false);
     if (cfg_.final_logit_softcapping > 0.0f) {
+        // The GEMV just wrote the logits; an in-place elementwise pass must
+        // not run until those writes are visible.
+        kernels_.encode_barrier(cmd_buf);
         kernels_.encode_softcap(cmd_buf,
                                 sb, prefill_runner_->logits_offset(),
                                 cfg_.vocab_size, cfg_.final_logit_softcapping, false);
@@ -1064,6 +1067,7 @@ Gemma4VerifyResult Gemma4Runner::verify_batch(std::span<const std::int32_t> toke
                   prefill_runner_->verify_logits_offset(),
                   m, true, false);
     if (cfg_.final_logit_softcapping > 0.0f) {
+        kernels_.encode_barrier(enc);
         kernels_.encode_softcap(enc, prefill_runner_->verify_logits_buffer(),
                                 prefill_runner_->verify_logits_offset(),
                                 m * cfg_.vocab_size, cfg_.final_logit_softcapping, false);
@@ -1131,7 +1135,11 @@ std::vector<float> Gemma4Runner::eval_logits_f32(std::span<const std::int32_t> t
     const std::uint32_t last_row =
         (rem == 0 ? prefill_runner_->max_chunk_tokens() : rem) - 1u;
     void* cmd = kernels_.new_command_buffer();
-    run_lm_head(cmd, last_row);
+    // One encoder for the whole LM head so the barrier before softcapping
+    // orders it against the projection that wrote the logits.
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    run_lm_head(enc, last_row);
+    kernels_.end_compute_encoder(enc);
     kernels_.commit_and_wait(cmd);
     const auto* logits_ptr = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(prefill_runner_->token_ids_ptr()) -
@@ -1298,7 +1306,11 @@ std::vector<float> Gemma4Runner::eval_logits_f32_warm(std::span<const std::int32
     }
 
     void* cmd = kernels_.new_command_buffer();
-    run_lm_head(cmd, last_row);
+    // One encoder for the whole LM head so the barrier before softcapping
+    // orders it against the projection that wrote the logits.
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    run_lm_head(enc, last_row);
+    kernels_.end_compute_encoder(enc);
     kernels_.commit_and_wait(cmd);
     const auto* logits_ptr = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(prefill_runner_->token_ids_ptr()) -
