@@ -182,8 +182,12 @@ void* DenseKernels::new_command_buffer() {
 }
 
 void DenseKernels::commit_and_wait(void* command_buffer) {
+    (void)commit_and_wait_gpu_ms(command_buffer);
+}
+
+double DenseKernels::commit_and_wait_gpu_ms(void* command_buffer) {
     if (command_buffer == nullptr) {
-        return;
+        return 0.0;
     }
     id<MTLCommandBuffer> cmd = (__bridge_transfer id<MTLCommandBuffer>)command_buffer;
     [cmd commit];
@@ -196,6 +200,7 @@ void DenseKernels::commit_and_wait(void* command_buffer) {
         }
         throw std::runtime_error(msg);
     }
+    return (cmd.GPUEndTime - cmd.GPUStartTime) * 1e3;
 }
 
 void DenseKernels::commit_async(void* command_buffer) {
@@ -207,8 +212,12 @@ void DenseKernels::commit_async(void* command_buffer) {
 }
 
 void DenseKernels::wait_completed(void* command_buffer) {
+    (void)wait_completed_gpu_ms(command_buffer);
+}
+
+double DenseKernels::wait_completed_gpu_ms(void* command_buffer) {
     if (command_buffer == nullptr) {
-        return;
+        return 0.0;
     }
     id<MTLCommandBuffer> cmd = (__bridge_transfer id<MTLCommandBuffer>)command_buffer;
     [cmd waitUntilCompleted];
@@ -220,6 +229,7 @@ void DenseKernels::wait_completed(void* command_buffer) {
         }
         throw std::runtime_error(msg);
     }
+    return (cmd.GPUEndTime - cmd.GPUStartTime) * 1e3;
 }
 
 void DenseKernels::release_command_buffer(void* command_buffer) {

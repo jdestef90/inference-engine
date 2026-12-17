@@ -1,6 +1,7 @@
 #include <m1infer/core/prefix_pool_utils.hpp>
 #include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
+#include <m1infer/core/stage_profiler.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -584,6 +585,8 @@ PrefillStats Qwen35Runner::prefill(std::span<const std::int32_t> tokens,
     const auto t0 = std::chrono::steady_clock::now();
     std::uint32_t offset = 0;
     const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+    StageProfiler& prof = StageProfiler::instance();
+    prof.start();
 
     while (offset < total) {
         const std::uint32_t chunk_n = std::min(prefill_runner_->max_chunk_tokens(), total - offset);
@@ -609,8 +612,29 @@ PrefillStats Qwen35Runner::prefill(std::span<const std::int32_t> tokens,
             start_pos + offset,
             cfg_.d_model,
         };
+        if (prof.enabled()) {
+            // Attribute GPU completion time per stage: end the encoder and
+            // wait before each lap so the next stage starts clean.
+            kernels_.end_compute_encoder(enc);
+            kernels_.commit_and_wait(cmd);
+            prof.lap("prefill.embed");
+            cmd = kernels_.new_command_buffer();
+            enc = kernels_.begin_compute_encoder(cmd);
+        }
         for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
             act = prefill_runner_->run_layer_stage(enc, act, layers_[l], state).updated_activations;
+            if (prof.diagnosing()) {
+                kernels_.end_compute_encoder(enc);
+                const double gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
+                prof.lap_gpu("prefill.L" + std::to_string(l) +
+                                 (layers_[l].is_full_attention ? ".attn" : ".gdn"),
+                             gpu_ms);
+                prof.dump("hidden", stage_tag(chunk_n, start_pos + offset, l),
+                          static_cast<const std::uint8_t*>(act.mtl_buffer) + act.offset,
+                          chunk_n * cfg_.d_model, /*src_is_f16=*/true);
+                cmd = kernels_.new_command_buffer();
+                enc = kernels_.begin_compute_encoder(cmd);
+            }
         }
         kernels_.end_compute_encoder(enc);
         kernels_.commit_and_wait(cmd);
@@ -637,6 +661,9 @@ std::span<const metal::TopKCandidate> Qwen35Runner::decode_step(std::int32_t tok
     auto* ids = static_cast<std::uint32_t*>(prefill_runner_->token_ids_ptr());
     ids[0] = static_cast<std::uint32_t>(token_id);
 
+    StageProfiler& prof = StageProfiler::instance();
+    prof.start();
+
     void* cmd = pending_decode_cmd_[slot];
     if (cmd == nullptr) {
         cmd = kernels_.new_command_buffer();
@@ -661,6 +688,18 @@ std::span<const metal::TopKCandidate> Qwen35Runner::decode_step(std::int32_t tok
     };
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         act = prefill_runner_->run_layer_stage(enc, act, layers_[l], state).updated_activations;
+        if (prof.diagnosing()) {
+            kernels_.end_compute_encoder(enc);
+            const double gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
+            prof.lap_gpu("decode.L" + std::to_string(l) +
+                             (layers_[l].is_full_attention ? ".attn" : ".gdn"),
+                         gpu_ms);
+            prof.dump("hidden", stage_tag(1u, pos, l),
+                      static_cast<const std::uint8_t*>(act.mtl_buffer) + act.offset,
+                      cfg_.d_model, /*src_is_f16=*/true);
+            cmd = kernels_.new_command_buffer();
+            enc = kernels_.begin_compute_encoder(cmd);
+        }
     }
 
     run_lm_head(enc, 0u);
@@ -677,6 +716,7 @@ std::span<const metal::TopKCandidate> Qwen35Runner::decode_step(std::int32_t tok
         pending_decode_cmd_[next_slot] = kernels_.new_command_buffer();
     }
     kernels_.wait_completed(cmd);
+    prof.lap("decode.lm_head");
     state.current_seq_len = pos + 1u;
 
     const auto* ptr = prefill_runner_->topk_out_ptr(slot);
@@ -704,6 +744,9 @@ std::vector<float> Qwen35Runner::eval_logits_f32(std::span<const std::int32_t> t
             prefill_runner_->token_ids_ptr()) -
         prefill_runner_->token_ids_offset() +
         prefill_runner_->logits_offset());
+    StageProfiler::instance().dump(
+        "logits", "cold_pos" + std::to_string(start_pos + total - 1u),
+        logits_ptr, cfg_.vocab_size, /*src_is_f16=*/false);
     return std::vector<float>(logits_ptr, logits_ptr + cfg_.vocab_size);
 }
 
@@ -1286,6 +1329,9 @@ std::vector<float> Qwen35Runner::eval_logits_f32_warm(std::span<const std::int32
             prefill_runner_->token_ids_ptr()) -
         prefill_runner_->token_ids_offset() +
         prefill_runner_->logits_offset());
+    StageProfiler::instance().dump(
+        "logits", "warm_pos" + std::to_string(tokens.size() - 1u),
+        logits_ptr, cfg_.vocab_size, /*src_is_f16=*/false);
     return std::vector<float>(logits_ptr, logits_ptr + cfg_.vocab_size);
 }
 

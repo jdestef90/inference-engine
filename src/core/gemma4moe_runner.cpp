@@ -1,5 +1,6 @@
 #include <m1infer/core/gemma4moe_runner.hpp>
 #include <m1infer/core/quant_utils.hpp>
+#include <m1infer/core/stage_profiler.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -446,6 +447,8 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     pipeline_warm_cb_ = !mode_a;
     pending_warm_cmd_ = nullptr;
+    StageProfiler& prof = StageProfiler::instance();
+    prof.start();
     struct PipelineGuard {
         Gemma4MoeRunner& self;
         bool active = true;
@@ -486,7 +489,10 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     if (flush_tail && pending_warm_cmd_ != nullptr) {
         void* cmd = pending_warm_cmd_;
         pending_warm_cmd_ = nullptr;
-        kernels_.commit_and_wait(cmd);
+        prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(cmd));
+        prof.dump("hidden", stage_tag(chunk_n, start_pos, cfg_.n_layers - 1u),
+                  static_cast<const std::uint8_t*>(scratch_.contents()) + off_hidden_,
+                  chunk_n * cfg_.d_model, /*src_is_f16=*/true);
     }
     guard.active = false;
 }
@@ -501,6 +507,20 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+
+    StageProfiler& prof = StageProfiler::instance();
+    const std::string layer_tag =
+        prof.diagnosing() ? stage_tag(chunk_n, act.start_pos, l) : std::string();
+    auto dump_hidden = [&](const std::string& tag) {
+        prof.dump("hidden", tag,
+                  static_cast<const std::uint8_t*>(scratch_.contents()) + off_hidden_,
+                  chunk_n * cfg_.d_model, /*src_is_f16=*/true);
+    };
+    auto dump_ffn_out = [&](const std::string& tag) {
+        prof.dump("ffn_out", tag,
+                  static_cast<const std::uint8_t*>(scratch_.contents()) + off_moe_out_,
+                  chunk_n * cfg_.d_model, /*src_is_f16=*/true);
+    };
 
     auto* slot_table_ptr =
         reinterpret_cast<metal::MoEExpertSlot*>(static_cast<std::uint8_t*>(scratch_.contents()) +
@@ -627,20 +647,30 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
                                 cfg_.rms_norm_eps, 0.0f, true, false, true, true);
         kernels_.end_compute_encoder(enc);
         if (cmd_buf != nullptr) {
-            kernels_.wait_completed(cmd_buf);
+            prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
+                         kernels_.wait_completed_gpu_ms(cmd_buf));
+            if (l > 0) {
+                dump_hidden(stage_tag(chunk_n, act.start_pos, l - 1));
+            }
         }
         ModeAPrefetch next_prefetch;
+        double attn_gpu_ms = 0.0;
         if (mode_a) {
             kernels_.commit_async(cmd);
             if (l + 1 < cfg_.n_layers) {
                 next_prefetch = maybe_prefetch(l + 1, cur_prefetch.side ^ 1u);
             }
-            kernels_.wait_completed(cmd);
+            attn_gpu_ms = kernels_.wait_completed_gpu_ms(cmd);
         } else {
-            kernels_.commit_and_wait(cmd);
+            attn_gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
         }
+        prof.lap_gpu("moe.L" + std::to_string(l) + ".attn", attn_gpu_ms);
 
         const auto routes = compute_routes();
+        prof.lap("moe.router");
+        prof.dump("router", layer_tag,
+                  static_cast<const std::uint8_t*>(scratch_.contents()) + off_router_logits_,
+                  chunk_n * cfg_.n_experts, /*src_is_f16=*/false);
 
         if (mode_a) {
             if (cur_prefetch.active) {
@@ -670,7 +700,9 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
                     kernels_.wait_completed(cmd2);
                     throw;
                 }
-                kernels_.wait_completed(cmd2);
+                prof.lap_gpu("moe.L" + std::to_string(l) + ".prefetch",
+                             kernels_.wait_completed_gpu_ms(cmd2));
+                dump_hidden(layer_tag);
             } else {
                 // Wave fallback: split tokens so each wave's ring misses fit.
                 std::vector<std::pair<std::uint32_t, std::uint32_t>> waves;
@@ -747,7 +779,12 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
                         kernels_.wait_completed(cmd2);
                         throw;
                     }
-                    kernels_.wait_completed(cmd2);
+                    prof.lap_gpu("moe.L" + std::to_string(l) +
+                                     (last_wave ? ".wave_final" : ".wave"),
+                                 kernels_.wait_completed_gpu_ms(cmd2));
+                    if (last_wave) {
+                        dump_hidden(layer_tag);
+                    }
                 }
             }
             cur_prefetch = std::move(next_prefetch);
@@ -791,7 +828,10 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
                 if (pipeline_warm_cb_) {
                     pending_warm_cmd_ = cmd1;
                 } else {
-                    kernels_.commit_and_wait(cmd1);
+                    prof.lap_gpu("moe.L" + std::to_string(l) + ".warm",
+                                 kernels_.commit_and_wait_gpu_ms(cmd1));
+                    dump_hidden(layer_tag);
+                    dump_ffn_out(layer_tag);
                 }
             } else {
                 // Wave 1 (immediate): cached routed experts (shared/dense branch
@@ -884,7 +924,10 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
                 if (cmd1 != nullptr) {
                     kernels_.wait_completed(cmd1);
                 }
-                kernels_.wait_completed(cmd2);
+                prof.lap_gpu("moe.L" + std::to_string(l) + ".miss",
+                             kernels_.wait_completed_gpu_ms(cmd2));
+                dump_hidden(layer_tag);
+                dump_ffn_out(layer_tag);
             }
         }
     }
@@ -934,9 +977,13 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
     ids[0] = static_cast<std::uint32_t>(token_id);
     run_chunk(1, pos, state, /*flush_tail=*/false);
 
+    StageProfiler& prof = StageProfiler::instance();
     if (pending_warm_cmd_ != nullptr) {
-        kernels_.commit_and_wait(pending_warm_cmd_);
+        prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(pending_warm_cmd_));
         pending_warm_cmd_ = nullptr;
+        prof.dump("hidden", stage_tag(1u, pos, cfg_.n_layers - 1u),
+                  static_cast<const std::uint8_t*>(scratch_.contents()) + off_hidden_,
+                  cfg_.d_model, /*src_is_f16=*/true);
     }
     void* cmd = kernels_.new_command_buffer();
     void* enc = kernels_.begin_compute_encoder(cmd);
@@ -948,7 +995,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
                          off_topk_scratch_, cfg_.vocab_size, k, false);
     kernels_.end_compute_encoder(enc);
     kernels_.commit_async(cmd);
-    kernels_.wait_completed(cmd);
+    prof.lap_gpu("moe.lm_head", kernels_.wait_completed_gpu_ms(cmd));
     state.current_seq_len = pos + 1u;
     const auto* ptr = reinterpret_cast<const metal::TopKCandidate*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_out_[slot]);
@@ -972,6 +1019,9 @@ std::vector<float> Gemma4MoeRunner::eval_logits_f32(std::span<const std::int32_t
     kernels_.commit_and_wait(cmd);
     const auto* logits_ptr = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);
+    StageProfiler::instance().dump(
+        "logits", "cold_pos" + std::to_string(start_pos + total - 1u),
+        logits_ptr, cfg_.vocab_size, /*src_is_f16=*/false);
     return std::vector<float>(logits_ptr, logits_ptr + cfg_.vocab_size);
 }
 
@@ -1144,6 +1194,9 @@ std::vector<float> Gemma4MoeRunner::eval_logits_f32_warm(std::span<const std::in
     kernels_.commit_and_wait(cmd);
     const auto* logits_ptr = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);
+    StageProfiler::instance().dump(
+        "logits", "warm_pos" + std::to_string(tokens.size() - 1u),
+        logits_ptr, cfg_.vocab_size, /*src_is_f16=*/false);
     return std::vector<float>(logits_ptr, logits_ptr + cfg_.vocab_size);
 }
 

@@ -67,6 +67,12 @@ public:
     void wait_completed(void* command_buffer);
     void release_command_buffer(void* command_buffer);
 
+    // Same as commit_and_wait()/wait_completed(), but return the command
+    // buffer's own GPU execution time in milliseconds (GPUEndTime -
+    // GPUStartTime) for stage attribution. Returns 0 when the buffer is null.
+    double commit_and_wait_gpu_ms(void* command_buffer);
+    double wait_completed_gpu_ms(void* command_buffer);
+
     // Optional shared compute encoder for batching all layer dispatches
     // without per-op encoder barriers.
     void* begin_compute_encoder(void* command_buffer);

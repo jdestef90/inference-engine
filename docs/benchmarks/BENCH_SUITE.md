@@ -14,6 +14,9 @@ python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer \
 python3 scripts/test_bench_suite.py            # harness-logic unit tests (standalone)
 ```
 
+For per-stage GPU timing and stage dumps/diffs while investigating a gate, see
+[`STAGE_DIAGNOSTICS.md`](STAGE_DIAGNOSTICS.md).
+
 Tier split (ADR-0005/ARCHITECTURE.md §10): Tier-2 (`bench` target and this
 Python suite) is **not** registered with CTest — Tier-1 `ctest` stays the
 fast doctest suite. Run the harness-logic tests standalone (above); they

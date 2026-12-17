@@ -1,0 +1,166 @@
+#include <m1infer/core/stage_profiler.hpp>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
+namespace m1infer::core {
+
+namespace {
+
+std::vector<std::string> split_csv(const char* raw) {
+    std::vector<std::string> out;
+    if (raw == nullptr) {
+        return out;
+    }
+    std::string cur;
+    for (const char c : std::string(raw)) {
+        if (c == ',') {
+            if (!cur.empty()) out.push_back(cur);
+            cur.clear();
+        } else if (c != ' ') {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+std::string sanitize(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '.';
+        if (!ok) c = '_';
+    }
+    return out;
+}
+
+} // namespace
+
+std::string stage_tag(std::uint32_t chunk_n, std::uint32_t start_pos, std::uint32_t layer) {
+    return "chunk" + std::to_string(chunk_n) + "_pos" + std::to_string(start_pos) + "_L" +
+           std::to_string(layer);
+}
+
+StageProfiler::StageProfiler() {
+    const char* profile = std::getenv("M1INFER_STAGE_PROFILE");
+    enabled_ = profile != nullptr && profile[0] != '\0' && std::strcmp(profile, "0") != 0;
+    dump_stages_ = split_csv(std::getenv("M1INFER_STAGE_DUMP"));
+    const char* dir = std::getenv("M1INFER_STAGE_DUMP_DIR");
+    dump_dir_ = (dir != nullptr && dir[0] != '\0') ? dir : "stage-dumps";
+    if (!dump_stages_.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(dump_dir_, ec);
+    }
+    last_ = std::chrono::steady_clock::now();
+}
+
+StageProfiler::~StageProfiler() {
+    report();
+}
+
+StageProfiler& StageProfiler::instance() {
+    static StageProfiler profiler;
+    return profiler;
+}
+
+bool StageProfiler::wants_dump(std::string_view stage) const {
+    if (dump_stages_.empty()) {
+        return false;
+    }
+    for (const auto& s : dump_stages_) {
+        if (s == "all" || s == stage) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void StageProfiler::start() {
+    last_ = std::chrono::steady_clock::now();
+}
+
+void StageProfiler::lap(std::string_view stage) {
+    if (!enabled_) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(now - last_).count();
+    last_ = now;
+    Entry& e = entries_[std::string(stage)];
+    e.seconds += seconds;
+    ++e.count;
+}
+
+void StageProfiler::lap_gpu(std::string_view stage, double gpu_ms) {
+    if (!enabled_) {
+        return;
+    }
+    // Keep the wall-clock chain intact for a following lap(): the GPU time
+    // just recorded covers everything up to now.
+    last_ = std::chrono::steady_clock::now();
+    Entry& e = entries_[std::string(stage)];
+    e.seconds += gpu_ms * 1e-3;
+    ++e.count;
+}
+
+void StageProfiler::dump(std::string_view stage, std::string_view tag, const void* src,
+                         std::size_t count, bool src_is_f16) {
+    if (!wants_dump(stage) || src == nullptr || count == 0) {
+        return;
+    }
+    std::vector<float> f32(count);
+    if (src_is_f16) {
+        const auto* p = static_cast<const __fp16*>(src);
+        for (std::size_t i = 0; i < count; ++i) {
+            f32[i] = static_cast<float>(p[i]);
+        }
+    } else {
+        std::memcpy(f32.data(), src, count * sizeof(float));
+    }
+
+    const std::string file = dump_dir_ + "/" + sanitize(stage) + "__" + sanitize(tag) + ".f32";
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        std::fprintf(stderr, "[stage] failed to open dump file %s\n", file.c_str());
+        return;
+    }
+    out.write(reinterpret_cast<const char*>(f32.data()),
+              static_cast<std::streamsize>(f32.size() * sizeof(float)));
+    out.close();
+    std::ofstream manifest(dump_dir_ + "/manifest.txt", std::ios::app);
+    if (manifest) {
+        manifest << file << " stage=" << stage << " tag=" << tag << " count=" << count
+                 << " src=" << (src_is_f16 ? "f16" : "f32") << "\n";
+    }
+}
+
+void StageProfiler::report() {
+    if (reported_ || entries_.empty()) {
+        return;
+    }
+    reported_ = true;
+    std::vector<std::pair<std::string, Entry>> rows(entries_.begin(), entries_.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        return a.second.seconds > b.second.seconds;
+    });
+    double total = 0.0;
+    for (const auto& row : rows) {
+        total += row.second.seconds;
+    }
+    std::fprintf(stderr, "\n[stage] profile (total %.3f ms)\n", total * 1e3);
+    for (const auto& [name, e] : rows) {
+        const double ms = e.seconds * 1e3;
+        const double pct = total > 0.0 ? 100.0 * e.seconds / total : 0.0;
+        std::fprintf(stderr, "[stage] %-34s %10.3f ms  %6.2f%%  n=%llu  avg=%.3f ms\n",
+                     name.c_str(), ms, pct,
+                     static_cast<unsigned long long>(e.count),
+                     ms / static_cast<double>(std::max<std::uint64_t>(1, e.count)));
+    }
+}
+
+} // namespace m1infer::core
