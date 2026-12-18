@@ -24,6 +24,120 @@
         } \
     }
 
+// Exact small-batch helpers. Each one reproduces, for token row m, the
+// arithmetic of the corresponding M=1 GEMV kernel in exactly the same order
+// (same per-lane block partition, same dot/scale association), so a batched
+// row is bit-identical to decode_step. This is what keeps MTP greedy
+// verification identical to the non-draft path.
+
+inline float gemv_batch_q8_0_exact(device const void* x, uint xm, uint xk,
+                                  bool x_f16, char4 q0, char4 q1, float d) {
+    const float4 xv0 = load_act4_f32(x, xm + xk + 0u, x_f16);
+    const float4 xv1 = load_act4_f32(x, xm + xk + 4u, x_f16);
+    return d * (dot(float4(q0), xv0) + dot(float4(q1), xv1));
+}
+
+inline float gemv_batch_q5_k_exact(device const void* x, uint xm, uint base_x,
+                                  bool x_f16, float4 q_lo0, float4 q_lo1,
+                                  float4 q_hi0, float4 q_hi1, float2 dd,
+                                  float sc0, float sc1, float m0, float m1) {
+    const float4 x_lo0 = load_act4_f32(x, xm + base_x + 0u, x_f16);
+    const float4 x_lo1 = load_act4_f32(x, xm + base_x + 4u, x_f16);
+    const float4 x_hi0 = load_act4_f32(x, xm + base_x + 32u, x_f16);
+    const float4 x_hi1 = load_act4_f32(x, xm + base_x + 36u, x_f16);
+    const float4 sx_lo = x_lo0 + x_lo1;
+    const float4 sx_hi = x_hi0 + x_hi1;
+    const float sum_x_lo = sx_lo.x + sx_lo.y + sx_lo.z + sx_lo.w;
+    const float sum_x_hi = sx_hi.x + sx_hi.y + sx_hi.z + sx_hi.w;
+    const float dot_lo = dot(q_lo0, x_lo0) + dot(q_lo1, x_lo1);
+    const float dot_hi = dot(q_hi0, x_hi0) + dot(q_hi1, x_hi1);
+    return dd.x * (sc0 * dot_lo + sc1 * dot_hi)
+         - dd.y * (m0 * sum_x_lo + m1 * sum_x_hi);
+}
+
+inline float gemv_batch_q6_k_exact(device const void* x, uint xm, uint base_x,
+                                  bool x_f16, float4 q1, float4 q2, float4 q3,
+                                  float4 q4, float d, float s0, float s2,
+                                  float s4, float s6) {
+    const float4 x0 = load_act4_f32(x, xm + base_x + 0u, x_f16);
+    const float4 x1 = load_act4_f32(x, xm + base_x + 32u, x_f16);
+    const float4 x2 = load_act4_f32(x, xm + base_x + 64u, x_f16);
+    const float4 x3 = load_act4_f32(x, xm + base_x + 96u, x_f16);
+    const float acc = s0 * dot(q1, x0)
+                    + s2 * dot(q2, x1)
+                    + s4 * dot(q3, x2)
+                    + s6 * dot(q4, x3);
+    return d * acc;
+}
+
+// Copied from the M=1 Q4_K kernel (10_gemv.metal) to keep its exact
+// half-precision x path and dot/scale association.
+inline float q4k_block_dot_m1(uint4 hdr, uint4 q128, uint sh, bool hi_ir,
+                              half4 x_lo0, half4 x_lo1, half4 x_lo2, half4 x_lo3,
+                              half4 x_hi0, half4 x_hi1, half4 x_hi2, half4 x_hi3,
+                              float sum_x_lo, float sum_x_hi) {
+    const float2 dd = float2(as_type<half2>(hdr.x));
+    const uint32_t km0 = hdr.y;
+    const uint32_t km1 = hdr.z;
+    const uint32_t km2 = hdr.w;
+    const uint32_t lo = (km2 >> sh) & 0xFFFFu;
+    const uint32_t hi0 = (km0 >> sh) & 0xFFFFu;
+    const uint32_t hi1 = (km1 >> sh) & 0xFFFFu;
+    const float sc0 = float(select((km0 >> sh) & 0x3Fu, (lo & 0x0Fu) | (((hi0 >> 6) << 4) & 0x30u), hi_ir));
+    const float sc1 = float(select((km0 >> (sh + 8u)) & 0x3Fu, ((lo >> 8) & 0x0Fu) | (((hi0 >> 14) << 4) & 0x30u), hi_ir));
+    const float m0  = float(select((km1 >> sh) & 0x3Fu, ((lo >> 4) & 0x0Fu) | (((hi1 >> 6) << 4) & 0x30u), hi_ir));
+    const float m1  = float(select((km1 >> (sh + 8u)) & 0x3Fu, ((lo >> 12) & 0x0Fu) | (((hi1 >> 14) << 4) & 0x30u), hi_ir));
+
+    const uchar4 q0 = as_type<uchar4>(q128.x);
+    const uchar4 q1 = as_type<uchar4>(q128.y);
+    const uchar4 q2 = as_type<uchar4>(q128.z);
+    const uchar4 q3 = as_type<uchar4>(q128.w);
+
+    const float dot_lo = dot(float4(q0 & 0x0Fu), float4(x_lo0)) + dot(float4(q1 & 0x0Fu), float4(x_lo1))
+                       + dot(float4(q2 & 0x0Fu), float4(x_lo2)) + dot(float4(q3 & 0x0Fu), float4(x_lo3));
+    const float dot_hi = dot(float4(q0 >> 4),    float4(x_hi0)) + dot(float4(q1 >> 4),    float4(x_hi1))
+                       + dot(float4(q2 >> 4),    float4(x_hi2)) + dot(float4(q3 >> 4),    float4(x_hi3));
+
+    return dd.x * (sc0 * dot_lo + sc1 * dot_hi) - dd.y * (m0 * sum_x_lo + m1 * sum_x_hi);
+}
+
+inline float gemv_batch_q4_k_exact(device const void* x, uint xm, uint base_x,
+                                  bool x_f16, uint4 hdr, uint4 q128, uint sh,
+                                  bool hi_ir) {
+    half4 x_lo0, x_lo1, x_lo2, x_lo3, x_hi0, x_hi1, x_hi2, x_hi3;
+    if (x_f16) {
+        device const half* xh = reinterpret_cast<device const half*>(x) + xm + base_x;
+        const uint4 vlo0 = *reinterpret_cast<device const uint4*>(xh + 0u);
+        const uint4 vlo1 = *reinterpret_cast<device const uint4*>(xh + 8u);
+        const uint4 vhi0 = *reinterpret_cast<device const uint4*>(xh + 32u);
+        const uint4 vhi1 = *reinterpret_cast<device const uint4*>(xh + 40u);
+        x_lo0 = as_type<half4>(vlo0.xy);
+        x_lo1 = as_type<half4>(vlo0.zw);
+        x_lo2 = as_type<half4>(vlo1.xy);
+        x_lo3 = as_type<half4>(vlo1.zw);
+        x_hi0 = as_type<half4>(vhi0.xy);
+        x_hi1 = as_type<half4>(vhi0.zw);
+        x_hi2 = as_type<half4>(vhi1.xy);
+        x_hi3 = as_type<half4>(vhi1.zw);
+    } else {
+        device const float* xf = reinterpret_cast<device const float*>(x) + xm + base_x;
+        x_lo0 = half4(*reinterpret_cast<device const float4*>(xf + 0u));
+        x_lo1 = half4(*reinterpret_cast<device const float4*>(xf + 4u));
+        x_lo2 = half4(*reinterpret_cast<device const float4*>(xf + 8u));
+        x_lo3 = half4(*reinterpret_cast<device const float4*>(xf + 12u));
+        x_hi0 = half4(*reinterpret_cast<device const float4*>(xf + 32u));
+        x_hi1 = half4(*reinterpret_cast<device const float4*>(xf + 36u));
+        x_hi2 = half4(*reinterpret_cast<device const float4*>(xf + 40u));
+        x_hi3 = half4(*reinterpret_cast<device const float4*>(xf + 44u));
+    }
+    const float4 sx_lo = float4(x_lo0) + float4(x_lo1) + float4(x_lo2) + float4(x_lo3);
+    const float4 sx_hi = float4(x_hi0) + float4(x_hi1) + float4(x_hi2) + float4(x_hi3);
+    const float sum_x_lo = sx_lo.x + sx_lo.y + sx_lo.z + sx_lo.w;
+    const float sum_x_hi = sx_hi.x + sx_hi.y + sx_hi.z + sx_hi.w;
+    return q4k_block_dot_m1(hdr, q128, sh, hi_ir, x_lo0, x_lo1, x_lo2, x_lo3,
+                            x_hi0, x_hi1, x_hi2, x_hi3, sum_x_lo, sum_x_hi);
+}
+
 kernel void gemv_batch_f32(device const float* W [[buffer(0)]],
                            device const void* x [[buffer(1)]],
                            device void* y [[buffer(2)]],
@@ -125,12 +239,11 @@ kernel void gemv_batch_q8_0(device const block_q8_0* W [[buffer(0)]],
         device const uint16_t* q16 = reinterpret_cast<device const uint16_t*>(b->qs + il);
         const uint32_t u0 = uint32_t(q16[0]) | (uint32_t(q16[1]) << 16);
         const uint32_t u1 = uint32_t(q16[2]) | (uint32_t(q16[3]) << 16);
-        const float4 w0 = d * float4(as_type<char4>(u0));
-        const float4 w1 = d * float4(as_type<char4>(u1));
+        const char4 q0 = as_type<char4>(u0);
+        const char4 q1 = as_type<char4>(u1);
         const uint xk = ib * QK8_0 + il;
         GEMV_BATCH_ACC_8(M, sum_a, sum_b,
-            dot(w0, load_act4_f32(x, size_t(m) * K + xk + 0u, x_f16)) +
-            dot(w1, load_act4_f32(x, size_t(m) * K + xk + 4u, x_f16)));
+            gemv_batch_q8_0_exact(x, uint(m) * K, xk, x_f16, q0, q1, d));
     }
 
     GEMV_BATCH_STORE_8(y, M, p.N, row, sum_a, sum_b, y_f16);
@@ -154,8 +267,12 @@ kernel void gemv_batch_q4_k(device const block_q4_k* W [[buffer(0)]],
     const uint K = p.K;
     const uint nb = K / QK_K;
 
-    const uint ir = tiisg >> 3;
-    const uint il = (tiisg & 7u) * 4u;
+    // Same per-lane block partition as the M=1 Q4_K kernel: 4 blocks in
+    // flight, 8 threads per block, 16-byte weight reads.
+    const uint ib_local = tiisg >> 3;
+    const uint t8 = tiisg & 7u;
+    const uint ir = t8 >> 1;
+    const uint il = (t8 & 1u) * 16u;
     const uint sh = 16u * (ir & 1u);
     const bool hi_ir = (ir >= 2u);
 
@@ -163,28 +280,13 @@ kernel void gemv_batch_q4_k(device const block_q4_k* W [[buffer(0)]],
     float4 sum_b = 0.0f;
     device const block_q4_k* w_row = W + size_t(row) * nb;
 
-    for (uint ib = 0; ib < nb; ++ib) {
+    for (uint ib = ib_local; ib < nb; ib += 4u) {
         device const block_q4_k* b = w_row + ib;
         const uint4 hdr = *reinterpret_cast<device const uint4*>(b);
-        const float2 dd = float2(as_type<half2>(hdr.x));
-        const uint32_t km0 = hdr.y, km1 = hdr.z, km2 = hdr.w;
-        const uint32_t lo = (km2 >> sh) & 0xFFFFu;
-        const uint32_t hi0 = (km0 >> sh) & 0xFFFFu;
-        const uint32_t hi1 = (km1 >> sh) & 0xFFFFu;
-        const float sc0 = float(select((km0 >> sh) & 0x3Fu, (lo & 0x0Fu) | (((hi0 >> 6) << 4) & 0x30u), hi_ir));
-        const float sc1 = float(select((km0 >> (sh + 8u)) & 0x3Fu, ((lo >> 8) & 0x0Fu) | (((hi0 >> 14) << 4) & 0x30u), hi_ir));
-        const float m0  = float(select((km1 >> sh) & 0x3Fu, ((lo >> 4) & 0x0Fu) | (((hi1 >> 6) << 4) & 0x30u), hi_ir));
-        const float m1  = float(select((km1 >> (sh + 8u)) & 0x3Fu, ((lo >> 12) & 0x0Fu) | (((hi1 >> 14) << 4) & 0x30u), hi_ir));
-
-        const uint32_t q32 = *reinterpret_cast<device const uint32_t*>(b->qs + 32u * ir + il);
-        const uchar4 q0 = as_type<uchar4>(q32);
-        const float4 w_lo = (dd.x * sc0) * float4(q0 & 0x0Fu) - (dd.y * m0);
-        const float4 w_hi = (dd.x * sc1) * float4(q0 >> 4)    - (dd.y * m1);
-
+        const uint4 q128 = *reinterpret_cast<device const uint4*>(b->qs + 32u * ir + il);
         const uint base_x = ib * QK_K + ir * 64u + il;
         GEMV_BATCH_ACC_8(M, sum_a, sum_b,
-            dot(w_lo, load_act4_f32(x, size_t(m) * K + base_x + 0u, x_f16)) +
-            dot(w_hi, load_act4_f32(x, size_t(m) * K + base_x + 32u, x_f16)));
+            gemv_batch_q4_k_exact(x, uint(m) * K, base_x, x_f16, hdr, q128, sh, hi_ir));
     }
 
     GEMV_BATCH_STORE_8(y, M, p.N, row, sum_a, sum_b, y_f16);
@@ -241,22 +343,15 @@ kernel void gemv_batch_q5_k(device const block_q5_k* W [[buffer(0)]],
         const uchar4 hm0 = as_type<uchar4>(h64.x);
         const uchar4 hm1 = as_type<uchar4>(h64.y);
 
-        const float d_sc0 = dd.x * sc0;
-        const float d_sc1 = dd.x * sc1;
-        const float dm0 = dd.y * m0;
-        const float dm1 = dd.y * m1;
-
-        const float4 w_lo0 = d_sc0 * float4((q0 & 0x0Fu) | (((hm0 >> sh0) & 1u) << 4)) - dm0;
-        const float4 w_lo1 = d_sc0 * float4((q1 & 0x0Fu) | (((hm1 >> sh0) & 1u) << 4)) - dm0;
-        const float4 w_hi0 = d_sc1 * float4((q0 >> 4)    | (((hm0 >> sh1) & 1u) << 4)) - dm1;
-        const float4 w_hi1 = d_sc1 * float4((q1 >> 4)    | (((hm1 >> sh1) & 1u) << 4)) - dm1;
+        const float4 q_lo0 = float4((q0 & 0x0Fu) | (((hm0 >> sh0) & 1u) << 4));
+        const float4 q_lo1 = float4((q1 & 0x0Fu) | (((hm1 >> sh0) & 1u) << 4));
+        const float4 q_hi0 = float4((q0 >> 4)    | (((hm0 >> sh1) & 1u) << 4));
+        const float4 q_hi1 = float4((q1 >> 4)    | (((hm1 >> sh1) & 1u) << 4));
 
         const uint base_x = ib * QK_K + ir * 64u + il;
         GEMV_BATCH_ACC_8(M, sum_a, sum_b,
-            dot(w_lo0, load_act4_f32(x, size_t(m) * K + base_x + 0u, x_f16)) +
-            dot(w_lo1, load_act4_f32(x, size_t(m) * K + base_x + 4u, x_f16)) +
-            dot(w_hi0, load_act4_f32(x, size_t(m) * K + base_x + 32u, x_f16)) +
-            dot(w_hi1, load_act4_f32(x, size_t(m) * K + base_x + 36u, x_f16)));
+            gemv_batch_q5_k_exact(x, uint(m) * K, base_x, x_f16, q_lo0, q_lo1,
+                                  q_hi0, q_hi1, dd, sc0, sc1, m0, m1));
     }
 
     GEMV_BATCH_STORE_8(y, M, p.N, row, sum_a, sum_b, y_f16);
@@ -301,17 +396,16 @@ kernel void gemv_batch_q6_k(device const block_q6_k* W [[buffer(0)]],
         const uchar4 qh0 = as_type<uchar4>(*reinterpret_cast<device const ushort2*>(qh));
 
         const float d = float(b->d);
-        const float4 w1 = (d * float(sc[0])) * float4(int4((ql0 & 0x0Fu) | (((qh0 >> 0) & 3u) << 4)) - 32);
-        const float4 w2 = (d * float(sc[2])) * float4(int4((ql1 & 0x0Fu) | (((qh0 >> 2) & 3u) << 4)) - 32);
-        const float4 w3 = (d * float(sc[4])) * float4(int4((ql0 >> 4)    | (((qh0 >> 4) & 3u) << 4)) - 32);
-        const float4 w4 = (d * float(sc[6])) * float4(int4((ql1 >> 4)    | (((qh0 >> 6) & 3u) << 4)) - 32);
+        const float4 q1 = float4(int4((ql0 & 0x0Fu) | (((qh0 >> 0) & 3u) << 4)) - 32);
+        const float4 q2 = float4(int4((ql1 & 0x0Fu) | (((qh0 >> 2) & 3u) << 4)) - 32);
+        const float4 q3 = float4(int4((ql0 >> 4)    | (((qh0 >> 4) & 3u) << 4)) - 32);
+        const float4 q4 = float4(int4((ql1 >> 4)    | (((qh0 >> 6) & 3u) << 4)) - 32);
 
         const uint base_x = ib * QK_K + half_idx * 128u + il;
         GEMV_BATCH_ACC_8(M, sum_a, sum_b,
-            dot(w1, load_act4_f32(x, size_t(m) * K + base_x +  0u, x_f16)) +
-            dot(w2, load_act4_f32(x, size_t(m) * K + base_x + 32u, x_f16)) +
-            dot(w3, load_act4_f32(x, size_t(m) * K + base_x + 64u, x_f16)) +
-            dot(w4, load_act4_f32(x, size_t(m) * K + base_x + 96u, x_f16)));
+            gemv_batch_q6_k_exact(x, uint(m) * K, base_x, x_f16, q1, q2, q3, q4,
+                                  d, float(sc[0]), float(sc[2]), float(sc[4]),
+                                  float(sc[6])));
     }
 
     GEMV_BATCH_STORE_8(y, M, p.N, row, sum_a, sum_b, y_f16);
