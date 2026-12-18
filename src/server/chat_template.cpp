@@ -3,7 +3,10 @@
 
 #include <minja/chat-template.hpp>
 
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace m1infer::server {
 namespace {
@@ -21,7 +24,26 @@ ordered_json parse_or_throw(std::string_view text, const char* what) {
 std::string render_chat_template(std::string_view template_source, std::string_view messages_json,
                                  std::string_view tools_json, bool add_generation_prompt,
                                  std::string_view extra_context_json) {
-    minja::chat_template tmpl(std::string(template_source), {}, {});
+    // Parsing the template source (and the capability probes the constructor
+    // runs) costs hundreds of ms per request for real templates, while the
+    // source is constant for a given model. Cache the parsed template for the
+    // process. apply() is const and the parsed tree is immutable, so shared
+    // read-only use across request threads is safe; only insertion is locked.
+    static std::mutex mutex;
+    static std::unordered_map<std::string, std::shared_ptr<const minja::chat_template>> parsed;
+    std::shared_ptr<const minja::chat_template> tmpl;
+    {
+        const std::string key(template_source);
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = parsed.find(key);
+        if (it == parsed.end()) {
+            it = parsed
+                     .emplace(key, std::make_shared<const minja::chat_template>(
+                                       key, std::string{}, std::string{}))
+                     .first;
+        }
+        tmpl = it->second;
+    }
     minja::chat_template_inputs inputs;
     inputs.messages = parse_or_throw(messages_json, "chat template messages");
     inputs.tools = tools_json.empty() ? ordered_json::array()
@@ -31,7 +53,7 @@ std::string render_chat_template(std::string_view template_source, std::string_v
                                ? ordered_json::object()
                                : parse_or_throw(extra_context_json, "chat template extra context");
     try {
-        return tmpl.apply(inputs);
+        return tmpl->apply(inputs);
     } catch (const std::exception& e) {
         throw std::runtime_error(std::string("chat template rendering failed: ") + e.what());
     }
