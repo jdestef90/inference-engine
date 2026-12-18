@@ -912,15 +912,22 @@ TEST_SUITE("DenseKernels") {
         }
     }
 
-    TEST_CASE("Small-M linear is bit-identical per row to M=1 for decode formats") {
+    TEST_CASE("Small-M linear is bit-identical per row to M=1") {
         // MTP greedy verification is only exact if a batched row reproduces
         // decode_step bit-for-bit. These are the formats Gemma-4-12b uses.
         TestEnv env;
         const QuantType qtypes[] = {QuantType::Q8_0, QuantType::Q4_K,
-                                    QuantType::Q5_K, QuantType::Q6_K};
+                                    QuantType::Q5_K, QuantType::Q6_K,
+                                    QuantType::IQ4_XS, QuantType::IQ4_NL,
+                                    QuantType::IQ3_S};
         struct Shape { std::uint32_t N; std::uint32_t K; bool y_f16; };
         const Shape shapes[] = {
+            {1, 256, true},     // N smaller than one R=4 simdgroup
+            {16, 512, true},    // exactly one R=4 threadgroup
+            {17, 512, false},   // one row past a full R=4 threadgroup
             {37, 512, true},
+            {63, 3840, true},   // N not a multiple of 4*R
+            {65, 512, true},
             {128, 3840, true},  // Gemma layer projection width
             {256, 3840, false}, // LM head writes F32 logits
         };
