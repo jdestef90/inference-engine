@@ -759,6 +759,12 @@ void Gemma4PrefixPool::maybe_enqueue_async_write_behind(
         tokens.size() < prefix_store_->config().min_async_write_tokens) {
         return;
     }
+    const std::uint64_t payload_bytes = estimated_async_payload_bytes(
+        k_pools_.size(), page_table.size(), page_bytes_per_layer_, checkpoint,
+        tokens.size());
+    if (!prefix_store_->async_write_fits(payload_bytes)) {
+        return;
+    }
     OwnedPrefixPayload payload;
     payload.scope = prefix_store_scope();
     payload.tokens.assign(tokens.begin(), tokens.end());

@@ -660,6 +660,9 @@ public:
             meta_chat_template_.clear();
             meta_tokenizer_.reset();
         }
+        // libmalloc's unpurgeable large cache is disabled for `serve` at
+        // startup (see maybe_reexec_without_large_cache in main.cpp); this
+        // still releases whatever free pages the allocator will give back.
         (void)malloc_zone_pressure_relief(nullptr, 0);
     }
 

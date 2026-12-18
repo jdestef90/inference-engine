@@ -564,3 +564,53 @@ TEST_CASE("Slice 4: Throttled async write-behind (>= 2,048 tokens) and expert-st
         CHECK(store.enqueue_async_write(std::move(job2)));
     }
 }
+
+TEST_CASE("Slice 4b: async write-behind queue is RAM-bounded") {
+    TempDir dir("m1infer_ps_async_cap");
+    PrefixStoreConfig cfg;
+    cfg.store_dir = dir.path;
+    cfg.async_write_chunk_bytes = 64ULL * 1024ULL;
+    cfg.max_async_queue_bytes = 1ULL * 1024ULL * 1024ULL; // 1 MiB
+    PrefixStore store(cfg);
+
+    PrefixStoreScope scope;
+    scope.model_file_fingerprint = 0xAAAABBBBCCCCDDDDULL;
+    scope.kv_quant = PrefixKvQuant::Q8_0;
+    scope.page_tokens = 256;
+    scope.num_kv_layers = 1;
+    scope.num_opaque_layers = 0;
+    scope.kv_page_bytes_per_layer = 32ULL * 1024ULL;
+
+    // ~520 KiB per payload: two do not fit in the 1 MiB cap.
+    auto make_job = [&](std::int32_t base) {
+        OwnedPrefixPayload job;
+        job.scope = scope;
+        job.tokens = make_tokens(2048, base);
+        job.k_pages.resize(1, std::vector<std::uint8_t>(8 * 32ULL * 1024ULL, 0x55));
+        job.v_pages.resize(1, std::vector<std::uint8_t>(8 * 32ULL * 1024ULL, 0x66));
+        return job;
+    };
+
+    // Pause the writer so both payloads stay queued.
+    store.set_expert_streaming_busy(true);
+    const auto tokens_a = make_tokens(2048, 10);
+    const auto tokens_b = make_tokens(2048, 5000);
+    CHECK(store.async_write_fits(600ULL * 1024ULL));
+    CHECK(store.enqueue_async_write(make_job(10)));
+    CHECK(store.enqueue_async_write(make_job(5000)));
+    // The oldest payload was dropped to make room for the newest.
+    CHECK(store.stats().async_dropped == 1);
+
+    // An oversized payload is refused before any copy is made.
+    CHECK_FALSE(store.async_write_fits(4ULL * 1024ULL * 1024ULL));
+    OwnedPrefixPayload huge = make_job(9000);
+    huge.k_pages[0].resize(4ULL * 1024ULL * 1024ULL, 0x77);
+    CHECK_FALSE(store.enqueue_async_write(std::move(huge)));
+    CHECK(store.stats().async_rejected >= 1);
+
+    store.set_expert_streaming_busy(false);
+    store.drain_async_writes();
+    CHECK(store.stats().async_completed == 1);
+    CHECK_FALSE(store.find_best_match(scope, tokens_a).has_value());
+    REQUIRE(store.find_best_match(scope, tokens_b).has_value());
+}
