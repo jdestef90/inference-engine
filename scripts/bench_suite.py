@@ -108,6 +108,13 @@ TTFT_IMPROVEMENT_GATE = 2.0
 TTFT_TARGET_HYBRID = 10.0
 MOE_COLD_LOAD_GATE_S = 5.0
 MOE_EXPERT_HIT_GATE = 0.90
+# Decode length used when measuring the MoE Expert Cache hit rate. The hit
+# rate is a warm/steady-state property: a 64-token run from cold is dominated
+# by compulsory first-touch misses (on these two models even an *infinite*
+# cache scores only ~0.81/0.86 there), so the 0.90 gate cannot say anything
+# about the cache policy at that length. Measure over at least the Mode-B
+# decode boundary (256 tokens) instead; the 0.90 threshold itself is unchanged.
+MOE_WARM_DECODE_TOKENS = 256
 PINGPONG_REUSE_GATE = 0.90
 PINGPONG_TTFT_GATE_MS = 2000.0
 MEMORY_CEILING_GIB = 13.5
@@ -118,6 +125,15 @@ UNLOAD_FOOTPRINT_WINDOW_S = 2.0
 # --------------------------------------------------------------------------
 # Pure helpers (unit-tested in test_bench_suite.py)
 # --------------------------------------------------------------------------
+def moe_decode_tokens(requested):
+    """Decode length used for the MoE Expert Cache hit-rate measurement.
+
+    Never shorter than MOE_WARM_DECODE_TOKENS so the rate reflects a warm
+    cache; a caller asking for a longer run keeps its length.
+    """
+    return max(int(requested), MOE_WARM_DECODE_TOKENS)
+
+
 def cosine(a, b):
     n = min(len(a), len(b))
     if n == 0:
@@ -911,9 +927,13 @@ def _perf_model(cfg, name, info):
     # Cold-prefill run (synthetic ~cold_prompt_tokens, few decoded tokens)
     bench = cfg.bench.bench(info["path"], prompt_tokens=cfg.args.cold_prompt_tokens,
                             max_tokens=8)
-    # Decode run (short prompt, so long-context attention does not skew tok/s)
+    # Decode run (short prompt, so long-context attention does not skew tok/s).
+    # MoE runs are extended to the Mode-B boundary so the Expert Cache hit-rate
+    # gate measures a warm cache; see MOE_WARM_DECODE_TOKENS.
+    decode_tokens = moe_decode_tokens(cfg.args.decode_tokens) if info["moe"] \
+        else cfg.args.decode_tokens
     bench_decode = cfg.bench.bench(info["path"], prompt="Explain why unified memory helps.",
-                                   max_tokens=cfg.args.decode_tokens)
+                                   max_tokens=decode_tokens)
     if bench.get("_rc") != 0 or "prompt_per_second" not in bench:
         out.append(GateResult(f"performance/{name} bench-cold", "FAIL",
                               f"bench rc={bench.get('_rc')} tail={bench.get('_stdout_tail', '')[-300:]}"))
@@ -943,6 +963,7 @@ def _perf_model(cfg, name, info):
                 "cold_prefill_tps_bench": bench.get("prompt_per_second")}
     if info["moe"]:
         measured["expert_cache_hit_rate"] = bench_decode.get("expert_cache_hit_rate")
+        measured["expert_cache_decode_tokens"] = decode_tokens
     if name == "Gemma-4-12b" and info.get("draft_path"):
         serve_tps, serve_note = _serve_decode_tps(cfg, name, info)
         measured["decode_tps_serve_mtp"] = serve_tps
