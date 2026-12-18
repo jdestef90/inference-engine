@@ -420,11 +420,20 @@ double median_of(std::vector<double> v) {
     return (n % 2) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
 }
 
-// Robust summary of per-trial bandwidth samples. A slow outlier (host
-// scheduling, thermal dip, a concurrent build) is dropped with a median/MAD
-// filter so one descheduled trial cannot flake the gate. The peak-bandwidth
-// gate uses the best kept window; median/min/CV are reported alongside it so
-// contention stays visible instead of being hidden.
+// Robust summary of per-trial bandwidth samples.
+//
+// Methodology: each trial encodes `iters` GEMV launches in one command buffer
+// and divides (weight bytes * iters) by the GPU execution time reported by the
+// driver (GPUEndTime - GPUStartTime), so CPU encode/scheduling time cannot leak
+// into the number. Trials are interleaved across quant formats so a transient
+// hiccup is spread over all of them instead of penalising one.
+//
+// A slow outlier (host scheduling, thermal dip, a concurrent build) is dropped
+// with a median/MAD filter so one descheduled trial cannot flake the gate.
+// Host contention is one-sided: it can only lower the measured bandwidth, never
+// raise it, so the maximum kept sample is the best estimate of what the kernel
+// achieves when it owns the memory bus, and that is the gate. median/min/CV are
+// printed alongside it so contention stays visible instead of being hidden.
 TrialSummary summarize_trials(const std::vector<double>& samples) {
     TrialSummary s;
     if (samples.empty()) return s;
@@ -712,11 +721,13 @@ TEST_SUITE("DenseKernels") {
                                     " (" + std::to_string(N) + "x" + std::to_string(K) + ")",
                                 s);
 #ifdef NDEBUG
-            // Peak-bandwidth gate: on a shared M1 host the CPU and GPU contend
-            // for the same memory bus, so the median can dip while the kernel
-            // is unchanged. The best long window measures what the kernel
-            // achieves when it has the bus; median/min/CV above expose the
-            // contention.
+            // Peak-bandwidth gate (50 GB/s floor against the ~68.25 GB/s host
+            // ceiling): on a shared M1 host the CPU and GPU contend for the
+            // same memory bus, so the median can dip while the kernel is
+            // unchanged. Contention only lowers samples, so the best kept
+            // window measures what the kernel achieves when it has the bus;
+            // median/min/CV above expose the contention. Do not lower the
+            // floor to make a contended run pass.
             CHECK(s.max >= 50.0);
 #else
             CHECK(s.max > 0.0);

@@ -52,7 +52,10 @@ namespace {
 // MALLOC_SMALL "empty" regions), so POST /unload cannot honour the < 50 MiB
 // footprint contract by relieving pressure alone. MallocLargeCache is read
 // once at process start, so re-exec ourselves before any work when `serve`
-// needs the post-unload guarantee.
+// needs the post-unload guarantee. Setting `MallocLargeCache` in the parent
+// environment (or `M1INFER_NO_REEXEC`) opts out of the re-exec; because the
+// knob is read at process start, the unload gate depends on the environment
+// that launched `m1infer`, not on a runtime toggle.
 void maybe_reexec_without_large_cache(char** argv) {
     if (std::getenv("MallocLargeCache") != nullptr ||
         std::getenv("M1INFER_NO_REEXEC") != nullptr) {

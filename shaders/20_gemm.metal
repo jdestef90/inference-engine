@@ -155,7 +155,7 @@ kernel void gemm_f32(device const float* W [[buffer(0)]],
         for (int j = 0; j < 2; ++j)
             acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    const uint n_local = tid >> 2;         // 0..31
+    const uint n_local = tid >> 2;         // 0..63 (GEMM_BN = 64)
     const uint k_local = (tid & 3u) * 8u;  // 0, 8, 16, 24
     const uint gn = n0 + n_local;
 

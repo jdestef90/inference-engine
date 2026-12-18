@@ -10,6 +10,8 @@
 // flattened over the projections: a threadgroup maps to one (projection,
 // row-block) pair via the cumulative block/row starts, so every row runs the
 // exact same per-row arithmetic as the single-projection kernel.
+// Mirrored by GemvMultiParams in src/metal/dense_kernels.mm (which pins the
+// offsets with static_asserts). Keep field order and widths in sync.
 struct GemvMultiParams {
     uint K;
     uint flags;          // bit 0: x_is_f16, bit 1: y_is_f16
