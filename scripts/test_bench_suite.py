@@ -74,6 +74,18 @@ class TestBenchOutputParsing(unittest.TestCase):
         self.assertEqual(bs.parse_bench_output(""), {})
 
 
+class TestMoeWarmDecodeTokens(unittest.TestCase):
+    def test_moe_decode_extends_to_warm_boundary(self):
+        # 64 tokens from cold is compulsory-miss dominated; the hit-rate gate
+        # must see a warm run, so MoE decode is extended to 256.
+        self.assertEqual(bs.MOE_WARM_DECODE_TOKENS, 256)
+        self.assertEqual(bs.moe_decode_tokens(64), 256)
+        self.assertEqual(bs.moe_decode_tokens(1), 256)
+
+    def test_moe_decode_keeps_longer_requested_run(self):
+        self.assertEqual(bs.moe_decode_tokens(512), 512)
+
+
 class TestBaselineSummary(unittest.TestCase):
     def _data(self):
         return {"models": {
