@@ -39,6 +39,21 @@ std::int32_t argmax_of(const std::vector<float>& v) {
         v.begin(), std::max_element(v.begin(), v.end())));
 }
 
+// Evaluates the prompt and replays `n` already-known tokens into `st`, leaving
+// it at position prompt_len + n. Shared by the reference and diagnostic paths.
+template <typename State>
+void prime_state(m1infer::core::Gemma4Runner& runner,
+                 State& st,
+                 const std::vector<std::int32_t>& prompt_ids,
+                 const std::vector<std::int32_t>& replay,
+                 std::size_t n) {
+    runner.eval_logits_f32(prompt_ids, st, 0);
+    const auto L = static_cast<std::uint32_t>(prompt_ids.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        (void)runner.decode_step(replay[i], L + static_cast<std::uint32_t>(i), st);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -173,10 +188,7 @@ int main(int argc, char** argv) {
             if (start + 6 >= reference.size()) continue;
             const std::uint32_t L = static_cast<std::uint32_t>(prompt_ids.size());
             auto st = runner.create_prefix_state(seq_cap, m1infer::metal::KvQuantType::Q8_0);
-            runner.eval_logits_f32(prompt_ids, st, 0);
-            for (std::size_t i = 0; i < start; ++i) {
-                (void)runner.decode_step(reference[i], L + static_cast<std::uint32_t>(i), st);
-            }
+            prime_state(runner, st, prompt_ids, reference, start);
             const std::vector<std::int32_t> win(reference.begin() + start,
                                                reference.begin() + start + 5);
             const auto res = runner.verify_batch(win, st, L + static_cast<std::uint32_t>(start));
@@ -188,10 +200,7 @@ int main(int argc, char** argv) {
             }
             // Same window through the verify path one row at a time (M=1).
             auto st1 = runner.create_prefix_state(seq_cap, m1infer::metal::KvQuantType::Q8_0);
-            runner.eval_logits_f32(prompt_ids, st1, 0);
-            for (std::size_t i = 0; i < start; ++i) {
-                (void)runner.decode_step(reference[i], L + static_cast<std::uint32_t>(i), st1);
-            }
+            prime_state(runner, st1, prompt_ids, reference, start);
             std::cout << " | m1:";
             for (std::size_t r = 0; r < 5; ++r) {
                 const auto one = runner.verify_batch(

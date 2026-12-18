@@ -1297,8 +1297,11 @@ PrefixStore::RestoreResult PrefixStore::restore_segment(
             if (skip_pages > 0) {
                 // The first `skip_pages` logical pages are already resident and
                 // correct in the destination pool; only read the missing tail.
-                // The stored payload hash covers every page, so it cannot be
-                // checked without re-reading the resident part, and is skipped.
+                // Neither the resident prefix nor the tail is xxHash64-checked
+                // here: the stored payload hash covers every page in order, so
+                // it cannot be checked without re-reading the resident part
+                // (which would defeat the skip). Header and slice descriptors
+                // are still validated above; callers own the resident pages.
                 const std::uint32_t first = std::min(skip_pages, hdr.num_pages);
                 const std::size_t page_bytes =
                     static_cast<std::size_t>(hdr.kv_page_bytes_per_layer);

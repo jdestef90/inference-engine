@@ -163,9 +163,21 @@ public:
     };
 
     // Restores KV Pages and optional Prefix Checkpoint from `segment_id` into
-    // `dst_physical_page_ids` inside `dst_kv_pool`. Pages [0, skip_pages) are
-    // assumed already resident and correct in the destination pool, so their
-    // KV payload is not re-read from disk (it is still hashed for integrity).
+    // `dst_physical_page_ids` inside `dst_kv_pool`.
+    //
+    // Integrity contract:
+    //  - Always verified: segment magic/version/scope fields, file size, the
+    //    header xxHash64, and every slice descriptor's alignment/extent.
+    //  - skip_pages == 0 (cold restore): every KV slice is read from disk and
+    //    checked against its stored payload xxHash64; checkpoint blobs are
+    //    hashed too.
+    //  - skip_pages > 0 (warm restore): pages [0, skip_pages) are assumed
+    //    already resident and correct in the destination pool. They are NOT
+    //    re-read and NOT re-hashed: the stored payload hash covers the whole
+    //    slice, so verifying the resident prefix would require reading it back
+    //    from disk and defeat the skip. The tail pages [skip_pages, num_pages)
+    //    are read but cannot be checked against the full-slice hash either.
+    //    Callers must only skip pages they know are valid.
     // On xxHash64 mismatch or missing extent, deletes the corrupt segment,
     // updates the manifest, and returns {ok = false, corrupted = true}.
     RestoreResult restore_segment(

@@ -673,6 +673,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
                 residual_adds(enc2, true, false);
                 kernels_.end_compute_encoder(enc2);
                 kernels_.commit_async(cmd2);
+                prof.start();
                 try {
                     cur_prefetch.batch.wait();
                 } catch (...) {

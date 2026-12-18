@@ -21,6 +21,12 @@ enum class QuantType : std::uint8_t {
     IQ3_S = 8,
 };
 
+// Number of QuantType values. Per-format pipeline tables index by the raw
+// enum value, so size them with this instead of a literal.
+inline constexpr std::uint32_t kQuantTypeCount = 9;
+static_assert(static_cast<std::uint32_t>(QuantType::IQ3_S) + 1u == kQuantTypeCount,
+              "kQuantTypeCount must cover every QuantType");
+
 struct TopKCandidate {
     float logit;
     std::uint32_t token_id;
@@ -95,7 +101,8 @@ public:
                      bool y_is_f16 = true);
 
     // Weight-reusing small-batch GEMV: Y = X * W^T, where W is [N, K] row-major
-    // in `wtype`, X is [M, K] row-major, Y is [M, N] row-major (2 <= M <= 8).
+    // in `wtype`, X is [M, K] row-major, Y is [M, N] row-major (1 <= M <= 8).
+    // M=1 is included so decode and MTP verification run the same per-row code.
     void encode_gemv_batch(void* command_buffer,
                            QuantType wtype,
                            const void* w_buf,
@@ -152,8 +159,8 @@ public:
                      bool a_is_f16 = true,
                      bool c_is_f16 = true);
 
-    // Unified linear dispatch: M == 1 -> encode_gemv, 2 <= M <= 8 -> encode_gemv_batch,
-    // M > 8 -> encode_gemm.
+    // Unified linear dispatch: 1 <= M <= 8 -> encode_gemv_batch (M=1 included so
+    // decode and MTP verification share one kernel), M > 8 -> encode_gemm.
     void encode_linear(void* command_buffer,
                        QuantType wtype,
                        const void* w_buf,

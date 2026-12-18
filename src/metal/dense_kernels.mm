@@ -73,7 +73,8 @@ struct DeinterleaveParams {
     std::uint32_t flags;
 };
 
-// Must match GemvMultiParams in shaders/15_gemv_batch.metal.
+// Must match GemvMultiParams in shaders/15_gemv_batch.metal: same fields, same
+// order, all 32-bit. The static_asserts below pin the layout the shader reads.
 struct GemvMultiParams {
     std::uint32_t K;
     std::uint32_t flags;
@@ -81,6 +82,12 @@ struct GemvMultiParams {
     std::uint32_t proj_n[4];
     std::uint32_t proj_start[4];
 };
+static_assert(sizeof(GemvMultiParams) == 44, "GemvMultiParams layout drifted from the shader");
+static_assert(offsetof(GemvMultiParams, K) == 0);
+static_assert(offsetof(GemvMultiParams, flags) == 4);
+static_assert(offsetof(GemvMultiParams, n_proj) == 8);
+static_assert(offsetof(GemvMultiParams, proj_n) == 12);
+static_assert(offsetof(GemvMultiParams, proj_start) == 28);
 
 struct TopKParams {
     std::uint32_t vocab_size;
@@ -167,10 +174,10 @@ struct DenseKernels::Impl {
     // Hot decode paths dispatch the same few pipelines thousands of times per
     // token; resolve each per-format pipeline once instead of rebuilding its
     // std::string name and hashing it on every dispatch.
-    id<MTLComputePipelineState> gemv_pso[9] = {};
-    id<MTLComputePipelineState> gemv_batch_pso[9] = {};
-    id<MTLComputePipelineState> gemm_pso[9] = {};
-    id<MTLComputePipelineState> gemv_multi_pso[9] = {};
+    id<MTLComputePipelineState> gemv_pso[kQuantTypeCount] = {};
+    id<MTLComputePipelineState> gemv_batch_pso[kQuantTypeCount] = {};
+    id<MTLComputePipelineState> gemm_pso[kQuantTypeCount] = {};
+    id<MTLComputePipelineState> gemv_multi_pso[kQuantTypeCount] = {};
 
     Impl(id<MTLDevice> d, ShaderRuntime& rt)
         : device(d)
@@ -453,10 +460,11 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
     // 4 simdgroups * 1 row/simdgroup = 4 rows per threadgroup (128 threads).
-    // At M=1 the kernels with an R=4 mapping compute 4 rows per simdgroup, so
-    // the grid is 4x smaller.
     // Formats whose batch kernel has the M=1 R=4 mapping compute 16 rows per
     // threadgroup at M=1, so the grid is 4x smaller.
+    // Keep in sync with the `if (M == 1u)` R=4 mappings in
+    // shaders/15_gemv_batch.metal (Q8_0, Q5_K, Q6_K). The shader and this
+    // dispatch cannot share a constant across languages.
     const bool r4_m1 = (M == 1u) &&
         (wtype == QuantType::Q5_K || wtype == QuantType::Q6_K ||
          wtype == QuantType::Q8_0);
