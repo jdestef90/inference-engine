@@ -229,6 +229,42 @@ kernel void gemv_batch_q8_0(device const block_q8_0* W [[buffer(0)]],
     const uint ib_local = tiisg >> 2;
     const uint il = (tiisg & 3u) * 8u;
 
+    // M=1 decode: 4 rows per simdgroup, each row through the same per-row
+    // helper as the general path (bit-identical arithmetic, shared x loads).
+    if (M == 1u) {
+        const uint row0 = row * 4u;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        device const block_q8_0* w0 = W + size_t(row0) * nb;
+        for (uint ib = ib_local; ib < nb; ib += 8u) {
+            const uint xk = ib * QK8_0 + il;
+#define Q8_ROW(ACC, R) \
+            if (row0 + (R) < p.N) { \
+                device const block_q8_0* b = w0 + size_t(R) * nb + ib; \
+                device const uint16_t* q16 = reinterpret_cast<device const uint16_t*>(b->qs + il); \
+                const uint32_t u0 = uint32_t(q16[0]) | (uint32_t(q16[1]) << 16); \
+                const uint32_t u1 = uint32_t(q16[2]) | (uint32_t(q16[3]) << 16); \
+                (ACC) += gemv_batch_q8_0_exact(x, 0u, xk, x_f16, as_type<char4>(u0), \
+                                              as_type<char4>(u1), float(b->d)); \
+            }
+            Q8_ROW(a0, 0u);
+            Q8_ROW(a1, 1u);
+            Q8_ROW(a2, 2u);
+            Q8_ROW(a3, 3u);
+#undef Q8_ROW
+        }
+        a0 = simd_sum(a0);
+        a1 = simd_sum(a1);
+        a2 = simd_sum(a2);
+        a3 = simd_sum(a3);
+        if (tiisg == 0u) {
+            if (row0 + 0u < p.N) store_act_f32(y, row0 + 0u, a0, y_f16);
+            if (row0 + 1u < p.N) store_act_f32(y, row0 + 1u, a1, y_f16);
+            if (row0 + 2u < p.N) store_act_f32(y, row0 + 2u, a2, y_f16);
+            if (row0 + 3u < p.N) store_act_f32(y, row0 + 3u, a3, y_f16);
+        }
+        return;
+    }
+
     float4 sum_a = 0.0f;
     float4 sum_b = 0.0f;
     device const block_q8_0* w_row = W + size_t(row) * nb;
@@ -319,6 +355,59 @@ kernel void gemv_batch_q5_k(device const block_q5_k* W [[buffer(0)]],
     const uint sh = 16u * (ir & 1u);
     const bool hi_ir = (ir >= 2u);
 
+    // M=1 decode: 4 rows per simdgroup, each row through the same per-row
+    // helper as the general path (bit-identical arithmetic, shared x loads).
+    if (M == 1u) {
+        const uint row0 = row * 4u;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        device const block_q5_k* w0 = W + size_t(row0) * nb;
+        for (uint ib = ib_local; ib < nb; ib += 2u) {
+            const uint base_x = ib * QK_K + ir * 64u + il;
+#define Q5K_ROW(ACC, R) \
+            if (row0 + (R) < p.N) { \
+                device const block_q5_k* b = w0 + size_t(R) * nb + ib; \
+                const float2 dd = float2(*reinterpret_cast<device const half2*>(b)); \
+                device const uint32_t* s32 = reinterpret_cast<device const uint32_t*>(b->scales); \
+                const uint32_t km0 = s32[0], km1 = s32[1], km2 = s32[2]; \
+                const uint32_t lo = (km2 >> sh) & 0xFFFFu; \
+                const uint32_t hi0 = (km0 >> sh) & 0xFFFFu; \
+                const uint32_t hi1 = (km1 >> sh) & 0xFFFFu; \
+                const float sc0 = float(select((km0 >> sh) & 0x3Fu, (lo & 0x0Fu) | (((hi0 >> 6) << 4) & 0x30u), hi_ir)); \
+                const float sc1 = float(select((km0 >> (sh + 8u)) & 0x3Fu, ((lo >> 8) & 0x0Fu) | (((hi0 >> 14) << 4) & 0x30u), hi_ir)); \
+                const float m0  = float(select((km1 >> sh) & 0x3Fu, ((lo >> 4) & 0x0Fu) | (((hi1 >> 6) << 4) & 0x30u), hi_ir)); \
+                const float m1  = float(select((km1 >> (sh + 8u)) & 0x3Fu, ((lo >> 12) & 0x0Fu) | (((hi1 >> 14) << 4) & 0x30u), hi_ir)); \
+                const uint2 q64 = *reinterpret_cast<device const uint2*>(b->qs + 32u * ir + il); \
+                const uint2 h64 = *reinterpret_cast<device const uint2*>(b->qh + il); \
+                const uchar4 q0 = as_type<uchar4>(q64.x); \
+                const uchar4 q1 = as_type<uchar4>(q64.y); \
+                const uchar4 hm0 = as_type<uchar4>(h64.x); \
+                const uchar4 hm1 = as_type<uchar4>(h64.y); \
+                const float4 q_lo0 = float4((q0 & 0x0Fu) | (((hm0 >> sh0) & 1u) << 4)); \
+                const float4 q_lo1 = float4((q1 & 0x0Fu) | (((hm1 >> sh0) & 1u) << 4)); \
+                const float4 q_hi0 = float4((q0 >> 4)    | (((hm0 >> sh1) & 1u) << 4)); \
+                const float4 q_hi1 = float4((q1 >> 4)    | (((hm1 >> sh1) & 1u) << 4)); \
+                (ACC) += gemv_batch_q5_k_exact(x, 0u, base_x, x_f16, q_lo0, q_lo1, \
+                                              q_hi0, q_hi1, dd, sc0, sc1, m0, m1); \
+            }
+            Q5K_ROW(a0, 0u);
+            Q5K_ROW(a1, 1u);
+            Q5K_ROW(a2, 2u);
+            Q5K_ROW(a3, 3u);
+#undef Q5K_ROW
+        }
+        a0 = simd_sum(a0);
+        a1 = simd_sum(a1);
+        a2 = simd_sum(a2);
+        a3 = simd_sum(a3);
+        if (tiisg == 0u) {
+            if (row0 + 0u < p.N) store_act_f32(y, row0 + 0u, a0, y_f16);
+            if (row0 + 1u < p.N) store_act_f32(y, row0 + 1u, a1, y_f16);
+            if (row0 + 2u < p.N) store_act_f32(y, row0 + 2u, a2, y_f16);
+            if (row0 + 3u < p.N) store_act_f32(y, row0 + 3u, a3, y_f16);
+        }
+        return;
+    }
+
     float4 sum_a = 0.0f;
     float4 sum_b = 0.0f;
     device const block_q5_k* w_row = W + size_t(row) * nb;
@@ -380,6 +469,51 @@ kernel void gemv_batch_q6_k(device const block_q6_k* W [[buffer(0)]],
     const uint half_idx = t16 >> 3;
     const uint il = (t16 & 7u) * 4u;
     const uint is = il >> 4;
+
+    // M=1 decode: 4 rows per simdgroup. Each row calls the same per-row helper
+    // as the general path; the identical x loads are commoned up by the
+    // compiler, so the arithmetic is bit-identical for any M.
+    if (M == 1u) {
+        const uint row0 = row * 4u;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        device const block_q6_k* w0 = W + size_t(row0) * nb;
+        for (uint ib = ib_local; ib < nb; ib += 2u) {
+            const uint base_x = ib * QK_K + half_idx * 128u + il;
+#define Q6K_ROW(ACC, R) \
+            if (row0 + (R) < p.N) { \
+                device const block_q6_k* b = w0 + size_t(R) * nb + ib; \
+                device const uint8_t* ql = b->ql + 64u * half_idx + il; \
+                device const uint8_t* qh = b->qh + 32u * half_idx + il; \
+                device const int8_t* sc = b->scales + 8u * half_idx + is; \
+                const uchar4 ql0 = as_type<uchar4>(*reinterpret_cast<device const ushort2*>(ql)); \
+                const uchar4 ql1 = as_type<uchar4>(*reinterpret_cast<device const ushort2*>(ql + 32u)); \
+                const uchar4 qh0 = as_type<uchar4>(*reinterpret_cast<device const ushort2*>(qh)); \
+                const float d = float(b->d); \
+                const float4 q1 = float4(int4((ql0 & 0x0Fu) | (((qh0 >> 0) & 3u) << 4)) - 32); \
+                const float4 q2 = float4(int4((ql1 & 0x0Fu) | (((qh0 >> 2) & 3u) << 4)) - 32); \
+                const float4 q3 = float4(int4((ql0 >> 4)    | (((qh0 >> 4) & 3u) << 4)) - 32); \
+                const float4 q4 = float4(int4((ql1 >> 4)    | (((qh0 >> 6) & 3u) << 4)) - 32); \
+                (ACC) += gemv_batch_q6_k_exact(x, 0u, base_x, x_f16, q1, q2, q3, q4, \
+                                              d, float(sc[0]), float(sc[2]), float(sc[4]), float(sc[6])); \
+            }
+            Q6K_ROW(a0, 0u);
+            Q6K_ROW(a1, 1u);
+            Q6K_ROW(a2, 2u);
+            Q6K_ROW(a3, 3u);
+#undef Q6K_ROW
+        }
+        a0 = simd_sum(a0);
+        a1 = simd_sum(a1);
+        a2 = simd_sum(a2);
+        a3 = simd_sum(a3);
+        if (tiisg == 0u) {
+            if (row0 + 0u < p.N) store_act_f32(y, row0 + 0u, a0, y_f16);
+            if (row0 + 1u < p.N) store_act_f32(y, row0 + 1u, a1, y_f16);
+            if (row0 + 2u < p.N) store_act_f32(y, row0 + 2u, a2, y_f16);
+            if (row0 + 3u < p.N) store_act_f32(y, row0 + 3u, a3, y_f16);
+        }
+        return;
+    }
 
     float4 sum_a = 0.0f;
     float4 sum_b = 0.0f;
