@@ -437,8 +437,15 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
     };
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
-    // 4 simdgroups * 1 row/simdgroup = 4 rows per threadgroup (128 threads)
-    constexpr std::uint32_t kRowsPerTG = 4;
+    // 4 simdgroups * 1 row/simdgroup = 4 rows per threadgroup (128 threads).
+    // At M=1 the kernels with an R=4 mapping compute 4 rows per simdgroup, so
+    // the grid is 4x smaller.
+    // Formats whose batch kernel has the M=1 R=4 mapping compute 16 rows per
+    // threadgroup at M=1, so the grid is 4x smaller.
+    const bool r4_m1 = (M == 1u) &&
+        (wtype == QuantType::Q5_K || wtype == QuantType::Q6_K ||
+         wtype == QuantType::Q8_0);
+    const std::uint32_t kRowsPerTG = r4_m1 ? 16u : 4u;
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kRowsPerTG), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
@@ -456,10 +463,11 @@ void DenseKernels::encode_linear(void* command_buffer,
                                  std::uint32_t K,
                                  bool x_is_f16,
                                  bool y_is_f16) {
+    // M=1 shares the batch kernel with MTP verification: a row is computed
+    // by the same code for any M, so a verified row is bit-identical to the
+    // same row decoded one token at a time. At M=1 the batch kernels with an
+    // R=4 mapping recover the dedicated GEMV's row sharing.
     if (M <= 8u) {
-        // M=1 shares the batch kernel with MTP verification: a row is computed
-        // by the same code for any M, so a verified row is bit-identical to the
-        // same row decoded one token at a time.
         encode_gemv_batch(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset,
                           y_buf, y_offset, M, N, K, x_is_f16, y_is_f16);
     } else {
