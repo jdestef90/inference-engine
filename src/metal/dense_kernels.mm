@@ -155,6 +155,12 @@ struct DenseKernels::Impl {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     ShaderRuntime& runtime;
+    // Hot decode paths dispatch the same few pipelines thousands of times per
+    // token; resolve each per-format pipeline once instead of rebuilding its
+    // std::string name and hashing it on every dispatch.
+    id<MTLComputePipelineState> gemv_pso[9] = {};
+    id<MTLComputePipelineState> gemv_batch_pso[9] = {};
+    id<MTLComputePipelineState> gemm_pso[9] = {};
 
     Impl(id<MTLDevice> d, ShaderRuntime& rt)
         : device(d)
@@ -167,6 +173,22 @@ struct DenseKernels::Impl {
 
     id<MTLComputePipelineState> pso(const char* name) {
         return (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline(name);
+    }
+
+    id<MTLComputePipelineState> gemv(QuantType t) {
+        auto& slot = gemv_pso[static_cast<unsigned>(t)];
+        if (slot == nil) slot = pso(gemv_kernel_name(t).c_str());
+        return slot;
+    }
+    id<MTLComputePipelineState> gemv_batch(QuantType t) {
+        auto& slot = gemv_batch_pso[static_cast<unsigned>(t)];
+        if (slot == nil) slot = pso(gemv_batch_kernel_name(t).c_str());
+        return slot;
+    }
+    id<MTLComputePipelineState> gemm(QuantType t) {
+        auto& slot = gemm_pso[static_cast<unsigned>(t)];
+        if (slot == nil) slot = pso(gemm_kernel_name(t).c_str());
+        return slot;
     }
 };
 
@@ -307,7 +329,7 @@ void DenseKernels::encode_gemv(void* command_buffer,
     id<MTLBuffer> x = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
     id<MTLBuffer> y = (__bridge id<MTLBuffer>)y_buf;
 
-    id<MTLComputePipelineState> pso = impl_->pso(gemv_kernel_name(wtype).c_str());
+    id<MTLComputePipelineState> pso = impl_->gemv(wtype);
     detail::ScopedComputeEncoder se(command_buffer);
     id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pso];
@@ -352,7 +374,7 @@ void DenseKernels::encode_gemm(void* command_buffer,
     id<MTLBuffer> a = (__bridge id<MTLBuffer>)const_cast<void*>(a_buf);
     id<MTLBuffer> c = (__bridge id<MTLBuffer>)c_buf;
 
-    id<MTLComputePipelineState> pso = impl_->pso(gemm_kernel_name(wtype).c_str());
+    id<MTLComputePipelineState> pso = impl_->gemm(wtype);
     detail::ScopedComputeEncoder se(command_buffer);
     id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pso];
@@ -399,7 +421,7 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
     id<MTLBuffer> x = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
     id<MTLBuffer> y = (__bridge id<MTLBuffer>)y_buf;
 
-    id<MTLComputePipelineState> pso = impl_->pso(gemv_batch_kernel_name(wtype).c_str());
+    id<MTLComputePipelineState> pso = impl_->gemv_batch(wtype);
     detail::ScopedComputeEncoder se(command_buffer);
     id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pso];
