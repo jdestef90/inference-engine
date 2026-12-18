@@ -1035,9 +1035,12 @@ bool Qwen35PrefixPool::try_restore_from_prefix_store(std::span<const std::int32_
             break;
         }
         prefix_store_->pin_segment(m.segment_id);
-        PrefixLookupResult empty_match;
-        auto plan = cache_->begin_branch_write(tokens.subspan(0, m.token_count), empty_match);
-        auto rr = prefix_store_->restore_segment(m.segment_id, plan.page_table, view);
+        // Reuse the pages already resident for this prefix so the restore only
+        // reads the missing tail from NVMe instead of the whole segment.
+        auto plan = cache_->begin_branch_write(tokens.subspan(0, m.token_count), ram_match);
+        const std::uint32_t skip_pages =
+            ram_match.cache_n / cache_->config().page_tokens;
+        auto rr = prefix_store_->restore_segment(m.segment_id, plan.page_table, view, skip_pages);
         prefix_store_->unpin_segment(m.segment_id);
 
         if (!rr.ok) {
@@ -1075,6 +1078,12 @@ void Qwen35PrefixPool::maybe_enqueue_async_write_behind(
         return;
     }
     if (cache_->has_opaque_state() && checkpoint == nullptr) {
+        return;
+    }
+    const std::uint64_t payload_bytes = estimated_async_payload_bytes(
+        k_pools_.size(), page_table.size(), page_bytes_per_layer_, checkpoint,
+        tokens.size());
+    if (!prefix_store_->async_write_fits(payload_bytes)) {
         return;
     }
 
