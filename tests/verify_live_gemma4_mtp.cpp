@@ -115,6 +115,106 @@ int main(int argc, char** argv) {
                                 .count();
         }
 
+        // --- Diagnostic: batched verify argmax vs sequential M=1 decode ---
+        // For the same token sequence and identical starting KV, row r of one
+        // M=5 verify must agree with decode_step at position L+r. Also compares
+        // a per-row M=1 verify (same verify code path, batch size 1) to isolate
+        // batch-kernel numerics from the speculator/rollback logic.
+        {
+            const std::uint32_t L = static_cast<std::uint32_t>(prompt_ids.size());
+            const std::size_t rows = std::min<std::size_t>(5, reference.size());
+            std::vector<std::int32_t> batch(reference.begin(), reference.begin() + rows);
+
+            std::vector<std::int32_t> seq;
+            {
+                auto st = runner.create_prefix_state(seq_cap, m1infer::metal::KvQuantType::Q8_0);
+                runner.eval_logits_f32(prompt_ids, st, 0);
+                for (std::size_t r = 0; r < rows; ++r) {
+                    const auto cands = runner.decode_step(batch[r], L + static_cast<std::uint32_t>(r), st);
+                    seq.push_back(static_cast<std::int32_t>(cands[0].token_id));
+                }
+            }
+            std::vector<std::int32_t> one_at_a_time;
+            {
+                auto st = runner.create_prefix_state(seq_cap, m1infer::metal::KvQuantType::Q8_0);
+                runner.eval_logits_f32(prompt_ids, st, 0);
+                for (std::size_t r = 0; r < rows; ++r) {
+                    const auto res = runner.verify_batch(
+                        std::span<const std::int32_t>(batch.data() + r, 1), st,
+                        L + static_cast<std::uint32_t>(r));
+                    one_at_a_time.push_back(res.row_argmax[0]);
+                }
+            }
+            std::vector<std::int32_t> batched;
+            {
+                auto st = runner.create_prefix_state(seq_cap, m1infer::metal::KvQuantType::Q8_0);
+                runner.eval_logits_f32(prompt_ids, st, 0);
+                batched = runner.verify_batch(batch, st, L).row_argmax;
+            }
+            std::cout << "diag_verify_vs_decode";
+            for (std::size_t r = 0; r < rows; ++r) {
+                std::cout << " r" << r
+                          << " seq=" << seq[r]
+                          << " v1=" << one_at_a_time[r] << (one_at_a_time[r] == seq[r] ? "" : "!")
+                          << " vM=" << batched[r] << (batched[r] == seq[r] ? "" : "!");
+            }
+            std::cout << "\n";
+        }
+
+        // --- Diagnostic: replay a valid prefix then verify a 5-row window ---
+        // Rebuilds KV from the reference stream up to `start`, then compares
+        // one M=5 verify against the reference tokens it should predict. A
+        // mismatch here with a fresh state points at batch-kernel numerics.
+        for (std::size_t start : {std::size_t(6), std::size_t(9)}) {
+            if (start + 6 >= reference.size()) continue;
+            const std::uint32_t L = static_cast<std::uint32_t>(prompt_ids.size());
+            auto st = runner.create_prefix_state(seq_cap, m1infer::metal::KvQuantType::Q8_0);
+            runner.eval_logits_f32(prompt_ids, st, 0);
+            for (std::size_t i = 0; i < start; ++i) {
+                (void)runner.decode_step(reference[i], L + static_cast<std::uint32_t>(i), st);
+            }
+            const std::vector<std::int32_t> win(reference.begin() + start,
+                                               reference.begin() + start + 5);
+            const auto res = runner.verify_batch(win, st, L + static_cast<std::uint32_t>(start));
+            std::cout << "diag_replay start=" << start;
+            for (std::size_t r = 0; r < 5; ++r) {
+                const auto expect = reference[start + r + 1];
+                std::cout << " r" << r << "=" << res.row_argmax[r]
+                          << (res.row_argmax[r] == expect ? "" : "!") << "(want " << expect << ")";
+            }
+            // Same window through the verify path one row at a time (M=1).
+            auto st1 = runner.create_prefix_state(seq_cap, m1infer::metal::KvQuantType::Q8_0);
+            runner.eval_logits_f32(prompt_ids, st1, 0);
+            for (std::size_t i = 0; i < start; ++i) {
+                (void)runner.decode_step(reference[i], L + static_cast<std::uint32_t>(i), st1);
+            }
+            std::cout << " | m1:";
+            for (std::size_t r = 0; r < 5; ++r) {
+                const auto one = runner.verify_batch(
+                    std::span<const std::int32_t>(win.data() + r, 1), st1,
+                    L + static_cast<std::uint32_t>(start + r));
+                const auto expect = reference[start + r + 1];
+                std::cout << " r" << r << "=" << one.row_argmax[0]
+                          << (one.row_argmax[0] == expect ? "" : "!");
+                // Hidden-state divergence for the same row (M=5 vs M=1).
+                double max_abs = 0.0;
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                const auto& ha = res.row_h_nextn_f16[r];
+                const auto& hb = one.row_h_nextn_f16[0];
+                for (std::size_t i = 0; i < ha.size(); ++i) {
+                    const double a = static_cast<__fp16>(*reinterpret_cast<const __fp16*>(&ha[i]));
+                    const double b = static_cast<__fp16>(*reinterpret_cast<const __fp16*>(&hb[i]));
+                    max_abs = std::max(max_abs, std::abs(a - b));
+                    dot += a * b;
+                    na += a * a;
+                    nb += b * b;
+                }
+                std::cout << "(dh=" << max_abs << ",cos="
+                          << (na > 0 && nb > 0 ? dot / std::sqrt(na * nb) : 1.0) << ")";
+            }
+            std::cout << "\n";
+        }
+
         // --- Speculative greedy ---
         std::vector<std::int32_t> speculative;
         double spec_decode_ms = 0.0;
@@ -134,12 +234,20 @@ int main(int argc, char** argv) {
             spec.reset(first, static_cast<std::uint32_t>(prompt_ids.size()),
                        runner.last_h_nextn_f16());
             while (speculative.size() < max_tokens) {
+                const std::size_t before = speculative.size();
                 const auto round = spec.step(
                     st, static_cast<std::uint32_t>(max_tokens - speculative.size()));
+                std::cout << "round start=" << before << " k=" << round.offered_drafts
+                          << " acc=" << round.accepted_drafts << " seq_len=" << st.current_seq_len
+                          << " emitted=";
                 for (auto tok : round.emitted) {
                     if (speculative.size() >= max_tokens) break;
+                    const bool ok = speculative.size() < reference.size() &&
+                                    reference[speculative.size()] == tok;
+                    std::cout << tok << (ok ? "" : "!") << " ";
                     speculative.push_back(tok);
                 }
+                std::cout << "\n";
             }
             spec_decode_ms = std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - t0)
