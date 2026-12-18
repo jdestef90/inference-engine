@@ -51,6 +51,13 @@ logits, Expert-Streamed models), `ffn_out` (the FFN branch output after the
 sandwich norms, before it is added to the residual) and `logits` (LM-head
 output, cold and warm paths). `all` dumps every stage.
 
+The dense Gemma4 runner dumps `hidden` per layer too. Its activation scratch
+is `MTLHeap`-aliased, and aliasing resolves per command buffer, so a plain
+CPU read (or a blit in a separate command buffer) can see a different alias
+than the kernels did. Those dumps are therefore copied out with a GPU blit
+encoded in the same command buffer as the layer (`DenseKernels::readback`),
+and enabling them splits the chunk command buffer at layer boundaries.
+
 Dumps are read after the producing command buffer completed, so they are
 consistent; each dump costs a command-buffer wait, so use them on single
 runs, not benchmarks. To compare two prefill chunk sizes, compare the

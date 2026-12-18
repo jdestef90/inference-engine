@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace m1infer::metal {
 
@@ -160,6 +161,15 @@ public:
                         bool weight_is_f16 = false,
                         bool out_is_f16 = true,
                         bool has_weight = true);
+
+    // Encodes a GPU blit of `bytes` from `src_buffer` at `src_offset` into a
+    // fresh host-visible staging buffer on `command_buffer`, then commits and
+    // waits it and returns the copied bytes. Must be encoded into the SAME
+    // command buffer as the producing work: MTLHeap aliasing is resolved per
+    // command buffer, so a separate blit buffer can map the address to a
+    // different alias and read stale data. Consumes `command_buffer`.
+    std::vector<std::uint8_t> readback(void* command_buffer, const void* src_buffer,
+                                      std::size_t src_offset, std::size_t bytes);
 
     // FP32-precision RoPE over [num_tokens, num_heads, head_dim] (in-place or out-of-place):
     // Supports standard interleaved (is_neox = false) and NeoX split-half (is_neox = true),

@@ -1,6 +1,7 @@
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/prefix_pool_utils.hpp>
 #include <m1infer/core/quant_utils.hpp>
+#include <m1infer/core/stage_profiler.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -962,9 +963,30 @@ PrefillStats Gemma4Runner::prefill(std::span<const std::int32_t> tokens,
         ActivationChunk act{prefill_runner_->hidden_buffer(),
                             prefill_runner_->hidden_offset(),
                             chunk_n, start_pos + offset, cfg_.d_model};
+        // Opt-in per-layer hidden dumps (#49): split the chunk command buffer
+        // at layer boundaries only while diagnosing, and blit the aliased
+        // scratch out to a host-visible buffer before reading it. Off by
+        // default; results are unchanged.
+        const bool dump_hidden = StageProfiler::instance().wants_dump("hidden");
+        auto dump_scratch = [&](const std::string& tag, std::size_t offset,
+                                std::size_t elements, bool src_is_f16) {
+            kernels_.end_compute_encoder(enc);
+            const std::size_t bytes = elements * (src_is_f16 ? 2u : 4u);
+            const auto host = kernels_.readback(cmd, prefill_runner_->hidden_buffer(),
+                                               offset, bytes);
+            StageProfiler::instance().dump("hidden", tag, host.data(), elements,
+                                           src_is_f16);
+            cmd = kernels_.new_command_buffer();
+            enc = kernels_.begin_compute_encoder(cmd);
+        };
         for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
             act = prefill_runner_->run_layer_stage(enc, act, layers_[l], state)
                       .updated_activations;
+            if (dump_hidden) {
+                dump_scratch(stage_tag(chunk_n, start_pos + offset, l),
+                             prefill_runner_->hidden_offset(), chunk_n * cfg_.d_model,
+                             true);
+            }
         }
         kernels_.end_compute_encoder(enc);
         kernels_.commit_and_wait(cmd);

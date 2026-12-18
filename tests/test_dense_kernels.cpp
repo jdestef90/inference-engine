@@ -621,6 +621,28 @@ TEST_SUITE("DenseKernels") {
         }
     }
 
+    TEST_CASE("readback blits scratch into host-visible staging with offsets") {
+        TestEnv env;
+        const std::size_t n = 256;
+        ZeroCopyBuffer buf(n * sizeof(float));
+        auto* p = static_cast<float*>(buf.contents());
+        for (std::size_t i = 0; i < n; ++i) p[i] = static_cast<float>(i) * 0.5f - 3.0f;
+
+        void* cmd = env.kernels.new_command_buffer();
+        const auto full = env.kernels.readback(cmd, buf.native_buffer(), 0,
+                                               n * sizeof(float));
+        REQUIRE(full.size() == n * sizeof(float));
+        const auto* q = reinterpret_cast<const float*>(full.data());
+        for (std::size_t i = 0; i < n; ++i) CHECK(q[i] == p[i]);
+
+        void* cmd2 = env.kernels.new_command_buffer();
+        const auto slice = env.kernels.readback(cmd2, buf.native_buffer(),
+                                               16 * sizeof(float), 32 * sizeof(float));
+        REQUIRE(slice.size() == 32 * sizeof(float));
+        const auto* q2 = reinterpret_cast<const float*>(slice.data());
+        for (std::size_t i = 0; i < 32; ++i) CHECK(q2[i] == p[16 + i]);
+    }
+
     TEST_CASE("Small-batch GEMV (M = 2..8) all 9 formats match Accelerate cblas_sgemm") {
         TestEnv env;
 

@@ -6,8 +6,10 @@
 #include <Metal/Metal.h>
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace m1infer::metal {
 
@@ -183,6 +185,40 @@ void* DenseKernels::new_command_buffer() {
 
 void DenseKernels::commit_and_wait(void* command_buffer) {
     (void)commit_and_wait_gpu_ms(command_buffer);
+}
+
+std::vector<std::uint8_t> DenseKernels::readback(void* command_buffer,
+                                                const void* src_buffer,
+                                                std::size_t src_offset,
+                                                std::size_t bytes) {
+    id<MTLBuffer> src = (__bridge id<MTLBuffer>)const_cast<void*>(src_buffer);
+    if (src == nil || bytes == 0) {
+        return {};
+    }
+    id<MTLCommandBuffer> cmd = (__bridge_transfer id<MTLCommandBuffer>)command_buffer;
+    if (cmd == nil) {
+        throw std::runtime_error("DenseKernels::readback: nil command buffer");
+    }
+    id<MTLBuffer> dst = [impl_->device newBufferWithLength:bytes
+                                                  options:MTLResourceStorageModeShared];
+    if (dst == nil) {
+        throw std::bad_alloc();
+    }
+    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    [blit copyFromBuffer:src
+            sourceOffset:src_offset
+                toBuffer:dst
+       destinationOffset:0
+                    size:bytes];
+    [blit endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (cmd.status == MTLCommandBufferStatusError) {
+        throw std::runtime_error("DenseKernels::readback: Metal blit failed");
+    }
+    std::vector<std::uint8_t> out(bytes);
+    std::memcpy(out.data(), [dst contents], bytes);
+    return out;
 }
 
 double DenseKernels::commit_and_wait_gpu_ms(void* command_buffer) {
