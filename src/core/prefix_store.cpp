@@ -1074,7 +1074,8 @@ void PrefixStore::unpin_segment(std::uint64_t segment_id) {
 PrefixStore::RestoreResult PrefixStore::restore_segment(
     std::uint64_t segment_id,
     std::span<const std::uint32_t> dst_physical_page_ids,
-    const KvPoolView& dst_kv_pool) {
+    const KvPoolView& dst_kv_pool,
+    std::uint32_t skip_pages) {
     RestoreResult res;
 
     PrefixStoreSegmentMeta meta{};
@@ -1240,6 +1241,23 @@ PrefixStore::RestoreResult PrefixStore::restore_segment(
             weights::XxHash64 hasher;
             std::uint64_t foff = desc.file_offset;
             constexpr std::size_t kL2ChunkBytes = 2ULL * 1024ULL * 1024ULL;
+            if (skip_pages > 0) {
+                // The first `skip_pages` logical pages are already resident and
+                // correct in the destination pool; only read the missing tail.
+                // The stored payload hash covers every page, so it cannot be
+                // checked without re-reading the resident part, and is skipped.
+                const std::uint32_t first = std::min(skip_pages, hdr.num_pages);
+                const std::size_t page_bytes =
+                    static_cast<std::size_t>(hdr.kv_page_bytes_per_layer);
+                for (std::uint32_t p = first; p < hdr.num_pages; ++p) {
+                    auto* dst = base + static_cast<std::size_t>(dst_physical_page_ids[p]) * page_bytes;
+                    if (!pread_exact(fd.fd, dst, page_bytes,
+                                     desc.file_offset + static_cast<std::uint64_t>(p) * page_bytes)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
             for (const auto& run : dst_runs) {
                 const std::uint64_t dst_off =
                     static_cast<std::uint64_t>(run.first_pid) * hdr.kv_page_bytes_per_layer;

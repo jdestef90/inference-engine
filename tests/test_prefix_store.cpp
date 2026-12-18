@@ -229,6 +229,35 @@ TEST_CASE("Slice 2: 16 KiB extent alignment, atomic manifest persistence, and ex
             }
         }
         CHECK(store.stats().restores == 1);
+
+        // Tail-only restore: pages [0, skip_pages) are trusted resident state
+        // and must not be read or overwritten; only the missing tail is restored.
+        SyntheticKvStorage dst_kv2(2, 8, 4096);
+        for (std::uint32_t l = 0; l < 2; ++l) {
+            std::memset(dst_kv2.k_bufs[l].data() + 2 * 4096, 0xAA, 4096);
+            std::memset(dst_kv2.v_bufs[l].data() + 2 * 4096, 0xBB, 4096);
+        }
+        const auto res2 = store.restore_segment(match->segment_id, dst_pids, dst_kv2.view(),
+                                               /*skip_pages=*/1);
+        REQUIRE(res2.ok);
+        CHECK(res2.tokens == tokens);
+        REQUIRE(res2.checkpoint.has_value());
+        for (std::uint32_t l = 0; l < 2; ++l) {
+            // Resident page (logical 0 -> pid 2) untouched.
+            const auto* rk = dst_kv2.k_bufs[l].data() + 2 * 4096;
+            const auto* rv = dst_kv2.v_bufs[l].data() + 2 * 4096;
+            CHECK(static_cast<unsigned char>(rk[0]) == 0xAAu);
+            CHECK(static_cast<unsigned char>(rv[0]) == 0xBBu);
+            // Tail pages restored bit-for-bit.
+            for (std::size_t i = 1; i < src_pids.size(); ++i) {
+                const auto* sp_k = src_kv.k_bufs[l].data() + static_cast<std::size_t>(src_pids[i]) * 4096;
+                const auto* dp_k = dst_kv2.k_bufs[l].data() + static_cast<std::size_t>(dst_pids[i]) * 4096;
+                CHECK(std::memcmp(sp_k, dp_k, 4096) == 0);
+                const auto* sp_v = src_kv.v_bufs[l].data() + static_cast<std::size_t>(src_pids[i]) * 4096;
+                const auto* dp_v = dst_kv2.v_bufs[l].data() + static_cast<std::size_t>(dst_pids[i]) * 4096;
+                CHECK(std::memcmp(sp_v, dp_v, 4096) == 0);
+            }
+        }
     }
 }
 
