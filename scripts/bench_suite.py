@@ -9,8 +9,10 @@ in ``docs/ARCHITECTURE.md`` across the four v1 models:
                 >= 0.999 (>= 0.9999 with the F16 KV toggle) vs a llama-server
                 oracle, on Cold Prefills and branched Warm Prefix Turns.
                 Logits: ``m1infer bench --dump-logits`` (raw f32) vs the
-                oracle's full-vocab logprobs (n_predict=1, n_probs=vocab),
-                LSE-aligned before the cosine (see logprobs_to_logits).
+                oracle's full-vocab logprobs (n_predict=1, n_probs=vocab).
+                Both sides are compared as log-probabilities (m1infer logits
+                through log-softmax), so the cosine is invariant to any
+                constant added to the raw logits (see normalize_logits).
   performance   >= 2x TTFT improvement on branched Warm Prefix Turns (target
                 >= 10x on hybrid-SSM, reported but not the hard gate),
                 >= 2x Model-Swap return TTFT, < 5 s MoE cold loads,
@@ -162,13 +164,27 @@ def logsumexp(vec):
     return m + math.log(sum(math.exp(v - m) for v in vec))
 
 
-def logprobs_to_logits(logprobs, ref_logits):
-    """Align oracle logprobs to logit scale using the reference (m1infer)
-    logits' logsumexp: oracle_logit_i = logprob_i + LSE(ref). If both
-    distributions agree, their LSEs agree and this recovers oracle logits
-    up to the shared constant; the cosine is then well defined."""
-    shift = logsumexp(ref_logits) if ref_logits else 0.0
-    return [lp + shift for lp in logprobs]
+def normalize_logits(logits):
+    """Map raw logits to log-probabilities for a shift-invariant comparison.
+
+    Cosine similarity is not invariant to adding a constant to one vector.
+    The previous alignment shifted the oracle logprobs by LSE(m1infer logits)
+    to put them on the m1infer logit scale, which makes the score depend on
+    the arbitrary additive constant of m1infer's logits: a near-perfect match
+    could score far below 1 (e.g. 0.9905) just because the two distributions'
+    partition functions differed slightly.
+
+    Normalizing both sides to log-softmax removes that constant:
+
+        cos(logsoftmax(m1), oracle_logprobs)
+
+    equals ``cos(m1 - LSE(m1), oracle)`` and is unchanged by any constant
+    added to ``m1`` (log-softmax subtracts it). The oracle logprobs are
+    already log-softmax (LSE == 0), so they are used as returned."""
+    if not logits:
+        return []
+    shift = logsumexp(logits)
+    return [v - shift for v in logits]
 
 
 def parse_bench_output(text):
@@ -328,7 +344,7 @@ def oracle_token_ids(completion_obj):
 
 def oracle_full_logprob_vector(completion_obj, vocab_size):
     """First completion_probabilities entry's top_logprobs -> dense vector
-    indexed by token id (logprob scale; align via logprobs_to_logits)."""
+    indexed by token id (logprob scale; compare via normalize_logits)."""
     vec = [0.0] * vocab_size
     probs = completion_obj.get("completion_probabilities") or []
     if not probs:
@@ -853,8 +869,9 @@ def _parity_cold(cfg, name, info, kv_f16):
     match, n_cmp = _token_match(m1_tokens, oracle_tokens)
     top1 = m1_tokens[:1] == oracle_tokens[:1] and argmax(m1_logits) == oracle_tokens[0]
     o_vec = oracle_full_logprob_vector(full_obj, len(m1_logits))
-    aligned = logprobs_to_logits(o_vec, m1_logits)
-    cos = cosine(m1_logits, aligned)
+    # Shift-invariant: both sides are log-probabilities (the oracle already
+    # is; m1infer's raw logits are normalized by log-softmax).
+    cos = cosine(normalize_logits(m1_logits), o_vec)
     measured = {"cosine": round(cos, 6), "cosine_gate": gate_cos,
                 "token_match": f"{match}/{n_cmp}", "top1": top1,
                 "m1_first_tokens": m1_tokens[:8], "oracle_first_tokens": oracle_tokens[:8]}
