@@ -52,6 +52,10 @@ int main(int argc, char** argv) {
     if (const std::string v = flag_value(args, "--max-tokens", ""); !v.empty()) {
         max_tokens = static_cast<std::uint32_t>(std::stoul(v));
     }
+    std::uint32_t draft_steps = 0; // 0 = adaptive
+    if (const std::string v = flag_value(args, "--draft-steps", ""); !v.empty()) {
+        draft_steps = static_cast<std::uint32_t>(std::stoul(v));
+    }
     double max_memory_gib = MemoryLedger::kDefaultCeilingGiB;
     if (const std::string v = flag_value(args, "--max-memory-gib", ""); !v.empty()) {
         max_memory_gib = std::stod(v);
@@ -231,6 +235,7 @@ int main(int argc, char** argv) {
                 [&runner](ActivePrefixState& s, std::uint32_t new_len) {
                     (void)rollback_gemma4_kv_tail(runner.config(), s, new_len);
                 });
+            spec.set_fixed_k(draft_steps);
             spec.reset(first, static_cast<std::uint32_t>(prompt_ids.size()),
                        runner.last_h_nextn_f16());
             while (speculative.size() < max_tokens) {
