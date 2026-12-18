@@ -31,6 +31,19 @@ need no models or GPU.
 | `pingpong` | Multi-Session Ping-Pong on Qwen3.5-4B / Qwen3.6-35B-A3B via `m1infer serve`: ~64K main + ~16K subagent + ~2K stray, return to main branched: > 90% reuse (`cache_n/(prompt_n+cache_n)`), < 2 s return TTFT, 0.00 MiB `vm.swapusage` delta. Token counts are overridable (`--pingpong-*-tokens`); reduced runs are smoke runs and are labeled with the counts used. |
 | `memory` | Full 4-model Model-Swap rotation through one `serve` instance with a generated `models.json` at the 13.5 GiB ceiling (`GET /status` ledger check): 0.00 MiB swap delta over the rotation and < 50 MiB `phys_footprint` (`footprint -p <serve pid>`) within 2 s of synchronous `POST /unload`. |
 
+## Expert Cache hit-rate measurement (warm)
+
+The MoE `expert_cache_hit_rate` gate (`>= 0.90`, unchanged) is measured over a
+256-token decode rather than the 64-token default. The hit rate is a warm-cache
+property, and a 64-token run from cold is dominated by compulsory first-touch
+misses: replaying the real routing stream shows that even an **infinite** cache
+scores only ~0.81 (`Qwen3.6-35B-A3B`) and ~0.86 (`Gemma-4-26B-A4B`) over 64
+tokens, so the gate cannot distinguish cache policies at that length. At 256
+tokens (the Mode-B decode boundary) both models are >= 0.94. The threshold and
+the per-model decode floors are unchanged; only the measurement horizon grows.
+Length is controlled by `MOE_WARM_DECODE_TOKENS` in `scripts/bench_suite.py`;
+`--decode-tokens` still applies to dense models and to longer explicit runs.
+
 ## SKIP / exit-code policy (explicit)
 
 A hard gate that cannot run — missing model file, missing/unusable oracle, or
