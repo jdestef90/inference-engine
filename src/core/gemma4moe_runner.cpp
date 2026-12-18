@@ -90,6 +90,9 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
     output_weight_ = pool.find_tensor("output.weight") != nullptr
                          ? require_tensor(pool, "output.weight")
                          : token_embd_;
+    if (pool.find_tensor("rope_freqs.weight") != nullptr) {
+        rope_freqs_ = require_tensor(pool, "rope_freqs.weight");
+    }
 
     layers_.resize(cfg_.n_layers);
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
@@ -341,13 +344,21 @@ void Gemma4MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                             cfg_.rms_norm_eps, 0.0f, true, false, true, true);
     rms(sb, off_v_, lw.attn_v, sb, off_v_, M * n_kv, d_head, false);
 
-    // 4. RoPE (per-layer SWA/global dims and bases).
+    // 4. RoPE (per-layer SWA/global dims and bases; global layers apply the
+    //    GGUF proportional-rope frequency factors).
     const std::uint32_t rot_dim = cfg_.rope_rot_dim(layer);
     const std::uint32_t freq_dim = cfg_.rope_freq_dim(layer);
+    const bool global_layer = !cfg_.is_swa(layer);
+    const void* freq_buf = (global_layer && rope_freqs_.mtl_buffer != nullptr)
+                               ? rope_freqs_.mtl_buffer
+                               : nullptr;
+    const std::size_t freq_off = freq_buf != nullptr ? rope_freqs_.offset : 0;
     kernels_.encode_rope(cmd_buf, sb, off_q_, sb, off_q_, nullptr, 0, M, cfg_.n_q_heads, d_head,
-                         rot_dim, act.start_pos, cfg_.rope_base(layer), 1.0f, true, true, freq_dim);
+                         rot_dim, act.start_pos, cfg_.rope_base(layer), 1.0f, true, true, freq_dim,
+                         freq_buf, freq_off);
     kernels_.encode_rope(cmd_buf, sb, off_k_, sb, off_k_, nullptr, 0, M, n_kv, d_head, rot_dim,
-                         act.start_pos, cfg_.rope_base(layer), 1.0f, true, true, freq_dim);
+                         act.start_pos, cfg_.rope_base(layer), 1.0f, true, true, freq_dim,
+                         freq_buf, freq_off);
 
     // 5. Paged FlashAttention (scale 1.0, SWA-1024 on sliding layers).
     const auto attn_cfg = cfg_.padded_attn_config(layer, state.kv_type);

@@ -210,13 +210,15 @@ Gemma4PrefillRunner::Gemma4PrefillRunner(const Gemma4Config& cfg,
                                          metal::PagedAttention& paged_attn,
                                          std::uint32_t max_chunk_tokens,
                                          MemoryLedger* ledger,
-                                         const void* device)
+                                         const void* device,
+                                         TensorSlice rope_freqs)
     : cfg_(cfg)
     , kernels_(kernels)
     , paged_attn_(paged_attn)
     , ledger_(ledger)
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, max_chunk_tokens))
-    , max_chunk_tokens_(allocated_max_chunk_tokens_) {
+    , max_chunk_tokens_(allocated_max_chunk_tokens_)
+    , rope_freqs_(rope_freqs) {
     const std::size_t M = max_chunk_tokens_;
     const std::size_t f16 = sizeof(std::uint16_t);
 
@@ -340,14 +342,19 @@ PrefillStageResult Gemma4PrefillRunner::run_layer_stage(
     // (first rope_rot_dim dims, frequencies over rope_dim, base 1e6).
     const std::uint32_t rot_dim = cfg_.rope_rot_dim(layer);
     const std::uint32_t freq_dim = cfg_.rope_freq_dim(layer);
+    const bool global_layer = !cfg_.is_swa(layer);
+    const void* freq_buf = (global_layer && rope_freqs_.mtl_buffer != nullptr)
+                               ? rope_freqs_.mtl_buffer
+                               : nullptr;
+    const std::size_t freq_off = freq_buf != nullptr ? rope_freqs_.offset : 0;
     kernels_.encode_rope(cmd_buf, sb, off_q_, sb, off_q_, nullptr, 0,
                          M, cfg_.n_q_heads, d_head, rot_dim,
                          activation_chunk.start_pos, cfg_.rope_base(layer), 1.0f,
-                         true, true, freq_dim);
+                         true, true, freq_dim, freq_buf, freq_off);
     kernels_.encode_rope(cmd_buf, sb, off_k_, sb, off_k_, nullptr, 0,
                          M, n_kv, d_head, rot_dim,
                          activation_chunk.start_pos, cfg_.rope_base(layer), 1.0f,
-                         true, true, freq_dim);
+                         true, true, freq_dim, freq_buf, freq_off);
 
     // 5. Paged FlashAttention (scale 1.0, SWA-1024 on sliding layers).
     const auto attn_cfg = cfg_.padded_attn_config(layer, active_prefix_state.kv_type);
@@ -803,6 +810,9 @@ Gemma4Runner::Gemma4Runner(const weights::GgufFile& gguf,
     } else {
         output_weight_ = token_embd_;
     }
+    if (has_tensor(pool, "rope_freqs.weight")) {
+        rope_freqs_ = require_tensor(pool, "rope_freqs.weight");
+    }
 
     layers_.resize(cfg_.n_layers);
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
@@ -843,7 +853,8 @@ Gemma4Runner::Gemma4Runner(const weights::GgufFile& gguf,
     }
 
     prefill_runner_ = std::make_unique<Gemma4PrefillRunner>(
-        cfg_, kernels_, paged_attn_, opts.max_chunk_tokens, ledger, device_.handle());
+        cfg_, kernels_, paged_attn_, opts.max_chunk_tokens, ledger, device_.handle(),
+        rope_freqs_);
 
     allocated_chunk_tokens_ = opts.max_chunk_tokens;
 }

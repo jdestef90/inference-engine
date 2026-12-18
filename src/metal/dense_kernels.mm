@@ -475,7 +475,9 @@ void DenseKernels::encode_rope(void* command_buffer,
                                float freq_scale,
                                bool is_neox,
                                bool io_is_f16,
-                               std::uint32_t freq_dim) {
+                               std::uint32_t freq_dim,
+                               const void* freq_factors_buf,
+                               std::size_t freq_factors_offset) {
     const std::uint32_t total_pairs = num_tokens * num_heads * (head_dim / 2u);
     if (total_pairs == 0) {
         return;
@@ -495,6 +497,12 @@ void DenseKernels::encode_rope(void* command_buffer,
     } else {
         [enc setBuffer:x offset:0 atIndex:2]; // dummy non-nil binding; unused when flag bit 2 == 0
     }
+    id<MTLBuffer> freq_factors = (__bridge id<MTLBuffer>)const_cast<void*>(freq_factors_buf);
+    if (freq_factors != nil) {
+        [enc setBuffer:freq_factors offset:freq_factors_offset atIndex:4];
+    } else {
+        [enc setBuffer:x offset:0 atIndex:4]; // dummy non-nil binding; unused when flag bit 3 == 0
+    }
 
     RopeParams params{
         num_tokens,
@@ -505,7 +513,8 @@ void DenseKernels::encode_rope(void* command_buffer,
         freq_base,
         freq_scale,
         freq_dim,
-        (is_neox ? 1u : 0u) | (io_is_f16 ? 2u : 0u) | (pos != nil ? 4u : 0u),
+        (is_neox ? 1u : 0u) | (io_is_f16 ? 2u : 0u) | (pos != nil ? 4u : 0u) |
+            (freq_factors != nil ? 8u : 0u),
     };
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 

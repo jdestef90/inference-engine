@@ -173,6 +173,8 @@ private:
     TensorSlice token_embd_;
     TensorSlice output_norm_;
     TensorSlice output_weight_;
+    // Global-layer proportional RoPE factors (rope_freqs.weight), if present.
+    TensorSlice rope_freqs_;
     std::unique_ptr<Gemma4MoePrefillRunner> prefill_runner_;
     ModeAPrefetch cur_prefetch_;
     bool pipeline_warm_cb_ = false;

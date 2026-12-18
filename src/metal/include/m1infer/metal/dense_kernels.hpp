@@ -181,7 +181,9 @@ public:
                      float freq_scale = 1.0f,
                      bool is_neox = true,
                      bool io_is_f16 = true,
-                     std::uint32_t freq_dim = 0);
+                     std::uint32_t freq_dim = 0,
+                     const void* freq_factors_buf = nullptr,
+                     std::size_t freq_factors_offset = 0);
 
     // SwiGLU: out[i] = silu(gate[i]) * up[i] (FP32 internal math).
     void encode_swiglu(void* command_buffer,

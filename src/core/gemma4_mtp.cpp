@@ -292,6 +292,9 @@ Gemma4AssistantRunner::Gemma4AssistantRunner(const weights::GgufFile& draft_gguf
         lm_head_ = require_tensor_mtp(draft_pool, "output.weight");
     }
     output_norm_ = require_tensor_mtp(draft_pool, "output_norm.weight");
+    if (has_tensor_mtp(draft_pool, "rope_freqs.weight")) {
+        rope_freqs_ = require_tensor_mtp(draft_pool, "rope_freqs.weight");
+    }
     pre_proj_ = require_tensor_mtp(draft_pool, "nextn.pre_projection.weight");
     post_proj_ = require_tensor_mtp(draft_pool, "nextn.post_projection.weight");
     if (pre_proj_.ne[0] != 2ULL * cfg_.backbone_dim ||
@@ -436,7 +439,11 @@ std::vector<std::int32_t> Gemma4AssistantRunner::draft_chain(
             kernels_.encode_rope(enc, sb, off_q_, sb, off_q_, nullptr, 0,
                                  1u, cfg_.n_q_heads, d_head, cfg_.rope_rot_dim(l),
                                  draft_pos, cfg_.rope_base(l), 1.0f, true, true,
-                                 cfg_.rope_freq_dim(l));
+                                 cfg_.rope_freq_dim(l),
+                                 cfg_.is_swa(l) || rope_freqs_.mtl_buffer == nullptr
+                                     ? nullptr
+                                     : rope_freqs_.mtl_buffer,
+                                 rope_freqs_.offset);
             const std::uint32_t source = cfg_.shared_kv_source_layer(l, target_cfg_);
             const auto attn_cfg = target_cfg_.padded_attn_config(source, target_state.kv_type);
             const auto& kv = target_state.attn_kv[target_state.layer_state_index[source]];

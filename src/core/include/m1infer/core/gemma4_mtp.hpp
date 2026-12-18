@@ -212,6 +212,8 @@ private:
     TensorSlice pre_proj_;
     TensorSlice post_proj_;
     TensorSlice output_norm_;
+    // Global-layer proportional RoPE factors (rope_freqs.weight), if present.
+    TensorSlice rope_freqs_;
     TensorSlice lm_head_; // draft token_embd (no separate output.weight)
 
     MemoryLedger* ledger_ = nullptr;
