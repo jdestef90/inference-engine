@@ -20,7 +20,10 @@ models readable):
 | stage | where it is recorded |
 | --- | --- |
 | `prefill.embed`, `prefill.L<n>.<attn\|gdn>`, `decode.L<n>.<attn\|gdn>`, `decode.lm_head` | dense Qwen runner |
-| `moe.L<n>.<attn\|warm\|miss\|wave\|wave_final\|prefetch\|moe_deferred>`, `moe.router`, `moe.lm_head`, `moe.tail` | Expert-Streamed Gemma runner |
+| `moe.L<n>.<attn\|warm\|miss\|wave\|wave_final\|wave1\|prefetch\|moe_deferred>`, `moe.router`, `moe.lm_head`, `moe.tail` | Expert-Streamed Gemma and Qwen MoE runners |
+
+`moe.io_wait` is CPU wall time spent waiting for an expert streaming batch
+(NVMe) to land, i.e. decode time that is not hidden behind GPU work.
 
 `gdn` marks GatedDeltaNet/SSM layers, `attn` full-attention layers.
 

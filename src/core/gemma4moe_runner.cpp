@@ -325,9 +325,9 @@ void Gemma4MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                             true, true);
 
     // 2. Q/K/V projections (V = pre-norm K on global layers without attn_v).
+    const std::uint32_t kv_count = M * n_kv * d_head;
     encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_q_, M);
     encode_linear(kernels_, cmd_buf, lw.attn_k, sb, off_norm_, sb, off_k_, M);
-    const std::uint32_t kv_count = M * n_kv * d_head;
     if (lw.has_attn_v) {
         encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M);
     } else {
@@ -657,22 +657,29 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
                                 lw.pre_ffw_norm_2.offset, sb, off_moe_in_, chunk_n, cfg_.d_model,
                                 cfg_.rms_norm_eps, 0.0f, true, false, true, true);
         kernels_.end_compute_encoder(enc);
-        if (cmd_buf != nullptr) {
-            prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
-                         kernels_.wait_completed_gpu_ms(cmd_buf));
-            if (l > 0) {
-                dump_hidden(stage_tag(chunk_n, act.start_pos, l - 1));
-            }
-        }
         ModeAPrefetch next_prefetch;
         double attn_gpu_ms = 0.0;
         if (mode_a) {
+            if (cmd_buf != nullptr) {
+                prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
+                             kernels_.wait_completed_gpu_ms(cmd_buf));
+                if (l > 0) {
+                    dump_hidden(stage_tag(chunk_n, act.start_pos, l - 1));
+                }
+            }
             kernels_.commit_async(cmd);
             if (l + 1 < cfg_.n_layers) {
                 next_prefetch = maybe_prefetch(l + 1, cur_prefetch.side ^ 1u);
             }
             attn_gpu_ms = kernels_.wait_completed_gpu_ms(cmd);
         } else {
+            if (cmd_buf != nullptr) {
+                prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
+                             kernels_.wait_completed_gpu_ms(cmd_buf));
+                if (l > 0) {
+                    dump_hidden(stage_tag(chunk_n, act.start_pos, l - 1));
+                }
+            }
             attn_gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
         }
         prof.lap_gpu("moe.L" + std::to_string(l) + ".attn", attn_gpu_ms);
@@ -711,6 +718,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
                     kernels_.wait_completed(cmd2);
                     throw;
                 }
+                prof.lap("moe.io_wait");
                 prof.lap_gpu("moe.L" + std::to_string(l) + ".prefetch",
                              kernels_.wait_completed_gpu_ms(cmd2));
                 dump_hidden(layer_tag);
@@ -925,6 +933,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
                     kernels_.end_compute_encoder(enc2);
                 }
                 kernels_.commit_async(cmd2);
+                prof.start();
                 try {
                     batch.wait();
                 } catch (...) {
@@ -932,6 +941,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
                     kernels_.wait_completed(cmd2);
                     throw;
                 }
+                prof.lap("moe.io_wait");
                 if (cmd1 != nullptr) {
                     kernels_.wait_completed(cmd1);
                 }

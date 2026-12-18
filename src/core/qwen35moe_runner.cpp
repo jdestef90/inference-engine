@@ -1,5 +1,6 @@
 #include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
+#include <m1infer/core/stage_profiler.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -463,6 +464,8 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     pipeline_warm_cb_ = !mode_a;
     pending_warm_cmd_ = nullptr;
+    StageProfiler& prof = StageProfiler::instance();
+    prof.start();
     struct PipelineGuard {
         Qwen35MoeRunner& self;
         bool active = true;
@@ -486,7 +489,7 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         if (!mode_a) {
             pending_warm_cmd_ = cmd;
         } else {
-            kernels_.commit_and_wait(cmd);
+            prof.lap_gpu("moe.embed", kernels_.commit_and_wait_gpu_ms(cmd));
         }
     }
     ActivationChunk act{sb, off_hidden_, chunk_n, start_pos, cfg_.d_model};
@@ -502,7 +505,7 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     if (flush_tail && pending_warm_cmd_ != nullptr) {
         void* cmd = pending_warm_cmd_;
         pending_warm_cmd_ = nullptr;
-        kernels_.commit_and_wait(cmd);
+        prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(cmd));
     }
     guard.active = false;
 }
@@ -515,6 +518,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
     const std::uint32_t chunk_n = act.n_tokens;
     void* sb = scratch_.native_buffer();
     const bool mode_a = chunk_n >= kModeBMaxTokens;
+    StageProfiler& prof = StageProfiler::instance();
     ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
 
@@ -600,21 +604,28 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
         void* enc = kernels_.begin_compute_encoder(cmd);
         run_attn_phase(enc, lw, state, act);
         kernels_.end_compute_encoder(enc);
-        if (cmd_buf != nullptr) {
-            kernels_.wait_completed(cmd_buf);
-        }
         ModeAPrefetch next_prefetch;
         if (mode_a) {
+            if (cmd_buf != nullptr) {
+                prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
+                             kernels_.wait_completed_gpu_ms(cmd_buf));
+            }
             kernels_.commit_async(cmd);
             if (l + 1 < cfg_.n_layers) {
                 next_prefetch = maybe_prefetch(l + 1, cur_prefetch.side ^ 1u);
             }
             kernels_.wait_completed(cmd);
         } else {
-            kernels_.commit_and_wait(cmd);
+            if (cmd_buf != nullptr) {
+                prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
+                             kernels_.wait_completed_gpu_ms(cmd_buf));
+            }
+            prof.lap_gpu("moe.L" + std::to_string(l) + ".attn",
+                         kernels_.commit_and_wait_gpu_ms(cmd));
         }
 
         const auto routes = compute_routes();
+        prof.lap("moe.router");
 
         if (mode_a) {
             if (cur_prefetch.active) {
@@ -645,6 +656,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
                     kernels_.wait_completed(cmd2);
                     throw;
                 }
+                prof.lap("moe.io_wait");
                 kernels_.wait_completed(cmd2);
             } else {
                 // Wave fallback: split tokens so each wave's ring misses fit.
@@ -772,7 +784,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
                 if (pipeline_warm_cb_) {
                     pending_warm_cmd_ = cmd1;
                 } else {
-                    kernels_.commit_and_wait(cmd1);
+                    prof.lap_gpu("moe.L" + std::to_string(l) + ".warm",
+                                 kernels_.commit_and_wait_gpu_ms(cmd1));
                 }
             } else {
                 // Wave 1 (immediate): shared expert + cached routed experts.
@@ -825,7 +838,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
                     // Wave-1 reads the wave/slot-table buffers being rewritten
                     // below; it must be complete first (streaming above already
                     // overlapped its GPU execution).
-                    kernels_.wait_completed(cmd1);
+                    prof.lap_gpu("moe.L" + std::to_string(l) + ".wave1",
+                                 kernels_.wait_completed_gpu_ms(cmd1));
                     cmd1 = nullptr;
                     auto* wave_ids = reinterpret_cast<std::uint32_t*>(
                         static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
@@ -855,6 +869,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
                     kernels_.end_compute_encoder(enc2);
                 }
                 kernels_.commit_async(cmd2);
+                prof.start();
                 try {
                     batch.wait();
                 } catch (...) {
@@ -862,10 +877,13 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
                     kernels_.wait_completed(cmd2);
                     throw;
                 }
+                prof.lap("moe.io_wait");
                 if (cmd1 != nullptr) {
-                    kernels_.wait_completed(cmd1);
+                    prof.lap_gpu("moe.L" + std::to_string(l) + ".wave1",
+                                 kernels_.wait_completed_gpu_ms(cmd1));
                 }
-                kernels_.wait_completed(cmd2);
+                prof.lap_gpu("moe.L" + std::to_string(l) + ".miss",
+                             kernels_.wait_completed_gpu_ms(cmd2));
             }
         }
     }
@@ -915,8 +933,9 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
     ids[0] = static_cast<std::uint32_t>(token_id);
     run_chunk(1, pos, state, /*flush_tail=*/false);
 
+    StageProfiler& prof = StageProfiler::instance();
     if (pending_warm_cmd_ != nullptr) {
-        kernels_.commit_and_wait(pending_warm_cmd_);
+        prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(pending_warm_cmd_));
         pending_warm_cmd_ = nullptr;
     }
     void* cmd = kernels_.new_command_buffer();
@@ -929,7 +948,7 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
                          off_topk_scratch_, cfg_.vocab_size, k, false);
     kernels_.end_compute_encoder(enc);
     kernels_.commit_async(cmd);
-    kernels_.wait_completed(cmd);
+    prof.lap_gpu("moe.lm_head", kernels_.wait_completed_gpu_ms(cmd));
     state.current_seq_len = pos + 1u;
     const auto* ptr = reinterpret_cast<const metal::TopKCandidate*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_out_[slot]);
