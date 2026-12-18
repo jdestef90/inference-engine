@@ -5,6 +5,19 @@
 
 #define GEMV_BATCH_NSG 4u
 
+// Same-input multi-projection decode GEMV. One dispatch computes several
+// independent y_p = W_p * x projections that all read the same x. The grid is
+// flattened over the projections: a threadgroup maps to one (projection,
+// row-block) pair via the cumulative block/row starts, so every row runs the
+// exact same per-row arithmetic as the single-projection kernel.
+struct GemvMultiParams {
+    uint K;
+    uint flags;          // bit 0: x_is_f16, bit 1: y_is_f16
+    uint n_proj;
+    uint proj_n[4];
+    uint proj_start[4];  // cumulative rows (or 4-row blocks) before projection p
+};
+
 #define GEMV_BATCH_ACC_8(M_VAL, SUM_A, SUM_B, EXPR_FOR_M) \
     if ((M_VAL) > 0u) { const uint m = 0u; (SUM_A).x += (EXPR_FOR_M); } \
     if ((M_VAL) > 1u) { const uint m = 1u; (SUM_A).y += (EXPR_FOR_M); } \
@@ -696,4 +709,145 @@ kernel void gemv_batch_iq3_s(device const block_iq3_s* W [[buffer(0)]],
     }
 
     GEMV_BATCH_STORE_8(y, M, p.N, row, sum_a, sum_b, y_f16);
+}
+
+// ---------------------------------------------------------------------------
+// Same-input multi-projection decode GEMV (M == 1 only).
+// ---------------------------------------------------------------------------
+
+inline uint gemv_multi_proj(uint idx, constant GemvMultiParams& p) {
+    uint proj = 0u;
+    if (p.n_proj > 1u && idx >= p.proj_start[1]) proj = 1u;
+    if (p.n_proj > 2u && idx >= p.proj_start[2]) proj = 2u;
+    if (p.n_proj > 3u && idx >= p.proj_start[3]) proj = 3u;
+    return proj;
+}
+
+kernel void gemv_multi_q8_0(device const block_q8_0* W0 [[buffer(0)]],
+                           device const block_q8_0* W1 [[buffer(1)]],
+                           device const block_q8_0* W2 [[buffer(2)]],
+                           device const block_q8_0* W3 [[buffer(3)]],
+                           device const void* x [[buffer(4)]],
+                           device void* Y0 [[buffer(5)]],
+                           device void* Y1 [[buffer(6)]],
+                           device void* Y2 [[buffer(7)]],
+                           device void* Y3 [[buffer(8)]],
+                           constant GemvMultiParams& p [[buffer(9)]],
+                           uint tgpig [[threadgroup_position_in_grid]],
+                           uint tiisg [[thread_index_in_simdgroup]],
+                           uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint gb = tgpig * GEMV_BATCH_NSG + sgitg;  // 4-row block index
+    const uint proj = gemv_multi_proj(gb, p);
+    if (proj >= p.n_proj) {
+        return;
+    }
+    const uint N = p.proj_n[proj];
+    const uint row0 = (gb - p.proj_start[proj]) * 4u;
+    if (row0 >= N) {
+        return;
+    }
+
+    device const block_q8_0* W = proj == 0u ? W0 : (proj == 1u ? W1 : (proj == 2u ? W2 : W3));
+    device void* y = proj == 0u ? Y0 : (proj == 1u ? Y1 : (proj == 2u ? Y2 : Y3));
+
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool y_f16 = (p.flags & 2u) != 0;
+    const uint K = p.K;
+    const uint nb = K / QK8_0;
+
+    const uint ib_local = tiisg >> 2;
+    const uint il = (tiisg & 3u) * 8u;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    device const block_q8_0* w0 = W + size_t(row0) * nb;
+    for (uint ib = ib_local; ib < nb; ib += 8u) {
+        const uint xk = ib * QK8_0 + il;
+#define Q8_MULTI_ROW(ACC, R) \
+        if (row0 + (R) < N) { \
+            device const block_q8_0* b = w0 + size_t(R) * nb + ib; \
+            device const uint16_t* q16 = reinterpret_cast<device const uint16_t*>(b->qs + il); \
+            const uint32_t u0 = uint32_t(q16[0]) | (uint32_t(q16[1]) << 16); \
+            const uint32_t u1 = uint32_t(q16[2]) | (uint32_t(q16[3]) << 16); \
+            (ACC) += gemv_batch_q8_0_exact(x, 0u, xk, x_f16, as_type<char4>(u0), \
+                                          as_type<char4>(u1), float(b->d)); \
+        }
+        Q8_MULTI_ROW(a0, 0u);
+        Q8_MULTI_ROW(a1, 1u);
+        Q8_MULTI_ROW(a2, 2u);
+        Q8_MULTI_ROW(a3, 3u);
+#undef Q8_MULTI_ROW
+    }
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
+    a2 = simd_sum(a2);
+    a3 = simd_sum(a3);
+    if (tiisg == 0u) {
+        if (row0 + 0u < N) store_act_f32(y, row0 + 0u, a0, y_f16);
+        if (row0 + 1u < N) store_act_f32(y, row0 + 1u, a1, y_f16);
+        if (row0 + 2u < N) store_act_f32(y, row0 + 2u, a2, y_f16);
+        if (row0 + 3u < N) store_act_f32(y, row0 + 3u, a3, y_f16);
+    }
+}
+
+kernel void gemv_multi_iq4_xs(device const block_iq4_xs* W0 [[buffer(0)]],
+                             device const block_iq4_xs* W1 [[buffer(1)]],
+                             device const block_iq4_xs* W2 [[buffer(2)]],
+                             device const block_iq4_xs* W3 [[buffer(3)]],
+                             device const void* x [[buffer(4)]],
+                             device void* Y0 [[buffer(5)]],
+                             device void* Y1 [[buffer(6)]],
+                             device void* Y2 [[buffer(7)]],
+                             device void* Y3 [[buffer(8)]],
+                             constant GemvMultiParams& p [[buffer(9)]],
+                             uint tgpig [[threadgroup_position_in_grid]],
+                             uint tiisg [[thread_index_in_simdgroup]],
+                             uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint gr = tgpig * GEMV_BATCH_NSG + sgitg;  // one row per simdgroup
+    const uint proj = gemv_multi_proj(gr, p);
+    if (proj >= p.n_proj) {
+        return;
+    }
+    const uint N = p.proj_n[proj];
+    const uint row = gr - p.proj_start[proj];
+    if (row >= N) {
+        return;
+    }
+
+    device const block_iq4_xs* W = proj == 0u ? W0 : (proj == 1u ? W1 : (proj == 2u ? W2 : W3));
+    device void* y = proj == 0u ? Y0 : (proj == 1u ? Y1 : (proj == 2u ? Y2 : Y3));
+
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool y_f16 = (p.flags & 2u) != 0;
+    const uint K = p.K;
+    const uint nb = K / QK_K;
+
+    const uint ib_sub = tiisg >> 2;
+    const uint il = (tiisg & 3u) * 4u;
+
+    float4 sum_a = 0.0f;
+    float4 sum_b = 0.0f;
+    device const block_iq4_xs* w_row = W + size_t(row) * nb;
+
+    for (uint ib = 0; ib < nb; ++ib) {
+        device const block_iq4_xs* b = w_row + ib;
+        const uint2 hdr = *reinterpret_cast<device const uint2*>(b);
+        const float d = float(as_type<half2>(hdr.x).x);
+        const uint scales_h = hdr.x >> 16;
+        const uint scales_l = hdr.y;
+        const uint low4 = (scales_l >> (4u * ib_sub)) & 0x0Fu;
+        const uint high2 = (scales_h >> (2u * ib_sub)) & 0x03u;
+        const int ls = int(low4 | (high2 << 4)) - 32;
+        const float dl = d * float(ls);
+
+        const uchar4 q = *reinterpret_cast<device const uchar4*>(b->qs + 16u * ib_sub + il);
+        const float4 w_lo = dl * float4(kvalues_iq4nl_f[q.x & 0x0Fu], kvalues_iq4nl_f[q.y & 0x0Fu], kvalues_iq4nl_f[q.z & 0x0Fu], kvalues_iq4nl_f[q.w & 0x0Fu]);
+        const float4 w_hi = dl * float4(kvalues_iq4nl_f[q.x >> 4],    kvalues_iq4nl_f[q.y >> 4],    kvalues_iq4nl_f[q.z >> 4],    kvalues_iq4nl_f[q.w >> 4]);
+
+        const uint base_x = ib * QK_K + ib_sub * 32u + il;
+        GEMV_BATCH_ACC_8(1u, sum_a, sum_b,
+            dot(w_lo, load_act4_f32(x, base_x +  0u, x_f16)) +
+            dot(w_hi, load_act4_f32(x, base_x + 16u, x_f16)));
+    }
+
+    GEMV_BATCH_STORE_8(y, 1u, N, row, sum_a, sum_b, y_f16);
 }

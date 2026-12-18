@@ -73,6 +73,15 @@ struct DeinterleaveParams {
     std::uint32_t flags;
 };
 
+// Must match GemvMultiParams in shaders/15_gemv_batch.metal.
+struct GemvMultiParams {
+    std::uint32_t K;
+    std::uint32_t flags;
+    std::uint32_t n_proj;
+    std::uint32_t proj_n[4];
+    std::uint32_t proj_start[4];
+};
+
 struct TopKParams {
     std::uint32_t vocab_size;
     std::uint32_t k;
@@ -161,6 +170,7 @@ struct DenseKernels::Impl {
     id<MTLComputePipelineState> gemv_pso[9] = {};
     id<MTLComputePipelineState> gemv_batch_pso[9] = {};
     id<MTLComputePipelineState> gemm_pso[9] = {};
+    id<MTLComputePipelineState> gemv_multi_pso[9] = {};
 
     Impl(id<MTLDevice> d, ShaderRuntime& rt)
         : device(d)
@@ -188,6 +198,11 @@ struct DenseKernels::Impl {
     id<MTLComputePipelineState> gemm(QuantType t) {
         auto& slot = gemm_pso[static_cast<unsigned>(t)];
         if (slot == nil) slot = pso(gemm_kernel_name(t).c_str());
+        return slot;
+    }
+    id<MTLComputePipelineState> gemv_multi(QuantType t) {
+        auto& slot = gemv_multi_pso[static_cast<unsigned>(t)];
+        if (slot == nil) slot = pso(("gemv_multi_" + std::string(quant_suffix(t))).c_str());
         return slot;
     }
 };
@@ -474,6 +489,84 @@ void DenseKernels::encode_linear(void* command_buffer,
         encode_gemm(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
                     M, N, K, x_is_f16, y_is_f16);
     }
+}
+
+void DenseKernels::encode_linear_multi(void* command_buffer,
+                                      const void* x_buf,
+                                      std::size_t x_offset,
+                                      std::uint32_t M,
+                                      std::uint32_t K,
+                                      const LinearProjectionSpec* projections,
+                                      std::uint32_t n_projections,
+                                      bool x_is_f16,
+                                      bool y_is_f16) {
+    if (n_projections == 0 || K == 0) {
+        return;
+    }
+    // Only the M == 1 decode path has a fused kernel; everything else keeps
+    // the exact single-projection dispatch sequence.
+    const bool fuseable_type =
+        projections[0].wtype == QuantType::Q8_0 || projections[0].wtype == QuantType::IQ4_XS;
+    bool same_type = fuseable_type;
+    for (std::uint32_t p = 1; p < n_projections; ++p) {
+        if (projections[p].wtype != projections[0].wtype) same_type = false;
+    }
+    if (M != 1u || n_projections == 1u || n_projections > 4u || !same_type) {
+        for (std::uint32_t p = 0; p < n_projections; ++p) {
+            const auto& pr = projections[p];
+            encode_linear(command_buffer, pr.wtype, pr.w_buf, pr.w_offset, x_buf, x_offset,
+                          pr.y_buf, pr.y_offset, M, pr.N, K, x_is_f16, y_is_f16);
+        }
+        return;
+    }
+
+    const QuantType wtype = projections[0].wtype;
+    const std::uint32_t rows_per_block = (wtype == QuantType::Q8_0) ? 4u : 1u;
+
+    GemvMultiParams params{};
+    params.K = K;
+    params.flags = (x_is_f16 ? 1u : 0u) | (y_is_f16 ? 2u : 0u);
+    params.n_proj = n_projections;
+    std::uint32_t blocks_before = 0;
+    for (std::uint32_t p = 0; p < 4u; ++p) {
+        if (p < n_projections) {
+            const auto& pr = projections[p];
+            params.proj_n[p] = pr.N;
+            params.proj_start[p] = blocks_before;
+            blocks_before += ceil_div(pr.N, rows_per_block);
+        } else {
+            params.proj_n[p] = 0;
+            params.proj_start[p] = blocks_before;
+        }
+    }
+    if (blocks_before == 0) {
+        return;
+    }
+
+    id<MTLComputePipelineState> pso = impl_->gemv_multi(wtype);
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:pso];
+
+    id<MTLBuffer> w_dummy = (__bridge id<MTLBuffer>)const_cast<void*>(projections[0].w_buf);
+    id<MTLBuffer> y_dummy = (__bridge id<MTLBuffer>)projections[0].y_buf;
+    for (std::uint32_t p = 0; p < 4u; ++p) {
+        if (p < n_projections) {
+            id<MTLBuffer> w = (__bridge id<MTLBuffer>)const_cast<void*>(projections[p].w_buf);
+            id<MTLBuffer> y = (__bridge id<MTLBuffer>)projections[p].y_buf;
+            [enc setBuffer:w offset:projections[p].w_offset atIndex:p];
+            [enc setBuffer:y offset:projections[p].y_offset atIndex:5u + p];
+        } else {
+            [enc setBuffer:w_dummy offset:projections[0].w_offset atIndex:p];
+            [enc setBuffer:y_dummy offset:projections[0].y_offset atIndex:5u + p];
+        }
+    }
+    id<MTLBuffer> x = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
+    [enc setBuffer:x offset:x_offset atIndex:4u];
+    [enc setBytes:&params length:sizeof(params) atIndex:9u];
+
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(blocks_before, 4u), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 void DenseKernels::encode_rmsnorm(void* command_buffer,

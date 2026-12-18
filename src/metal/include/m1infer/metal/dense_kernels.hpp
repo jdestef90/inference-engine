@@ -110,6 +110,32 @@ public:
                            bool x_is_f16 = true,
                            bool y_is_f16 = true);
 
+    // One projection of a same-input multi-GEMV batch.
+    struct LinearProjectionSpec {
+        QuantType wtype;
+        const void* w_buf;
+        std::size_t w_offset;
+        void* y_buf;
+        std::size_t y_offset;
+        std::uint32_t N;
+    };
+
+    // Same-input multi-projection GEMV: for each projection p,
+    // Y_p = W_p * x with W_p [N_p, K] and the same x [K]. Fuses the
+    // dispatches into one launch so they share the x reads and the
+    // dispatch/tail overhead. Only the M == 1 decode path is fused; other
+    // shapes (or mixed weight types) fall back to sequential encode_linear.
+    // Every projection must use the same wtype in `projections`.
+    void encode_linear_multi(void* command_buffer,
+                             const void* x_buf,
+                             std::size_t x_offset,
+                             std::uint32_t M,
+                             std::uint32_t K,
+                             const LinearProjectionSpec* projections,
+                             std::uint32_t n_projections,
+                             bool x_is_f16 = true,
+                             bool y_is_f16 = true);
+
     // Tiled prefill GEMM: C = A * W^T, where A is [M, K] row-major,
     // W is [N, K] row-major in `wtype`, C is [M, N] row-major.
     void encode_gemm(void* command_buffer,
