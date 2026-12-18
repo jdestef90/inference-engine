@@ -1,13 +1,14 @@
-// Tiled prefill GEMM kernels (C = A * W^T) using 64x32x32 bank-conflict-free tiles,
+// Tiled prefill GEMM kernels (C = A * W^T) using 64x64x32 bank-conflict-free tiles,
 // vectorized block dequantization, and simdgroup_matrix multiply-accumulate with FP32 accumulation.
-// Threadgroup: 128 threads = 4 simdgroups (2x2 grid of 32x16 output tiles, 4x2 simdgroup_float8x8).
+// Threadgroup: 256 threads = 8 simdgroups (2x4 grid of 32x16 output tiles, 4x2 simdgroup_float8x8).
+// The wider N tile halves redundant A-tile staging per output versus the old 64x32 tile.
 
 #define GEMM_BM 64
-#define GEMM_BN 32
+#define GEMM_BN 64
 #define GEMM_BK 32
 
 #define GEMM_SA_STRIDE_F 36
-#define GEMM_SB_STRIDE_F 33
+#define GEMM_SB_STRIDE_F 68
 #define GEMM_SMEM_FLOATS (GEMM_BM * GEMM_SA_STRIDE_F + GEMM_BK * GEMM_SB_STRIDE_F)
 
 inline void gemm_load_a_tile_float(device const void* A,
@@ -16,30 +17,26 @@ inline void gemm_load_a_tile_float(device const void* A,
                                    bool a_f16,
                                    uint tid,
                                    threadgroup float* sa) {
-    const uint m_local = tid >> 1;          // 0..63
-    const uint k_local = (tid & 1u) * 16u;  // 0 or 16
+    const uint m_local = tid >> 2;          // 0..63
+    const uint k_local = (tid & 3u) * 8u;   // 0, 8, 16, 24
     const uint gm = m0 + m_local;
     threadgroup float4* dst = reinterpret_cast<threadgroup float4*>(sa + m_local * GEMM_SA_STRIDE_F + k_local);
 
     if (gm >= M) {
         dst[0] = float4(0.0f);
         dst[1] = float4(0.0f);
-        dst[2] = float4(0.0f);
-        dst[3] = float4(0.0f);
         return;
     }
 
     if (!a_f16) {
         device const float* a_ptr = reinterpret_cast<device const float*>(A);
         const size_t base = size_t(gm) * K + k0 + k_local;
-        if (k0 + k_local + 16u <= K && (base & 3u) == 0u) {
+        if (k0 + k_local + 8u <= K && (base & 3u) == 0u) {
             device const float4* src = reinterpret_cast<device const float4*>(a_ptr + base);
             dst[0] = src[0];
             dst[1] = src[1];
-            dst[2] = src[2];
-            dst[3] = src[3];
         } else {
-            for (uint i = 0; i < 16u; ++i) {
+            for (uint i = 0; i < 8u; ++i) {
                 const uint gk = k0 + k_local + i;
                 sa[m_local * GEMM_SA_STRIDE_F + k_local + i] = (gk < K) ? a_ptr[size_t(gm) * K + gk] : 0.0f;
             }
@@ -47,14 +44,12 @@ inline void gemm_load_a_tile_float(device const void* A,
     } else {
         device const half* a_ptr = reinterpret_cast<device const half*>(A);
         const size_t base = size_t(gm) * K + k0 + k_local;
-        if (k0 + k_local + 16u <= K && (base & 3u) == 0u) {
+        if (k0 + k_local + 8u <= K && (base & 3u) == 0u) {
             device const half4* src = reinterpret_cast<device const half4*>(a_ptr + base);
             dst[0] = float4(src[0]);
             dst[1] = float4(src[1]);
-            dst[2] = float4(src[2]);
-            dst[3] = float4(src[3]);
         } else {
-            for (uint i = 0; i < 16u; ++i) {
+            for (uint i = 0; i < 8u; ++i) {
                 const uint gk = k0 + k_local + i;
                 sa[m_local * GEMM_SA_STRIDE_F + k_local + i] = (gk < K) ? float(a_ptr[size_t(gm) * K + gk]) : 0.0f;
             }
@@ -66,8 +61,8 @@ inline void gemm_compute_float(uint sgitg,
                                threadgroup float* sa,
                                threadgroup float* sb,
                                thread simdgroup_float8x8 acc[4][2]) {
-    const uint sg_m = (sgitg >> 1) * 32u;  // 0 or 32
-    const uint sg_n = (sgitg & 1u) * 16u;  // 0 or 16
+    const uint sg_m = (sgitg >> 2) * 32u;  // 0 or 32
+    const uint sg_n = (sgitg & 3u) * 16u;  // 0, 16, 32, 48
 
     for (uint kk = 0; kk < GEMM_BK; kk += 8u) {
         simdgroup_float8x8 ma[4];
@@ -90,16 +85,16 @@ inline void gemm_epilogue(device void* C,
                           uint sgitg,
                           threadgroup float* sc,
                           thread simdgroup_float8x8 acc[4][2]) {
-    const uint sg_m = (sgitg >> 1) * 32u;
-    const uint sg_n = (sgitg & 1u) * 16u;
+    const uint sg_m = (sgitg >> 2) * 32u;
+    const uint sg_n = (sgitg & 3u) * 16u;
     for (uint i = 0; i < 4u; ++i) {
         simdgroup_store(acc[i][0], sc + (sg_m + i * 8u) * GEMM_BN + (sg_n + 0u), GEMM_BN);
         simdgroup_store(acc[i][1], sc + (sg_m + i * 8u) * GEMM_BN + (sg_n + 8u), GEMM_BN);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint m_local = tid >> 1;          // 0..63
-    const uint n_local = (tid & 1u) * 16u;  // 0 or 16
+    const uint m_local = tid >> 2;          // 0..63
+    const uint n_local = (tid & 3u) * 16u;  // 0, 16, 32, 48
     const uint gm = m0 + m_local;
     if (gm >= M) return;
 
