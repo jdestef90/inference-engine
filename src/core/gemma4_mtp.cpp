@@ -125,9 +125,9 @@ std::uint32_t Gemma4MtpAdaptiveK::next_after_round(std::uint32_t accepted,
     }
     if (offered == 0) return current_;
     if (accepted == offered) {
-        current_ = std::min(kGemma4MtpMaxDraftSteps, current_ + 1);
+        current_ = std::min(kGemma4MtpTunedDraftCap, current_ + 1);
     } else {
-        current_ = std::clamp(accepted + 1, 1u, kGemma4MtpMaxDraftSteps);
+        current_ = std::clamp(accepted + 1, 1u, kGemma4MtpTunedDraftCap);
     }
     return current_;
 }
@@ -538,7 +538,8 @@ Gemma4MtpRoundResult Gemma4MtpSpeculator::step(ActivePrefixState& state,
 
     const std::uint32_t k = emit_limit <= 1
         ? 0
-        : std::min({adaptive_.current(), kGemma4MtpMaxDraftSteps, emit_limit - 1});
+        : std::min({fixed_k_ > 0 ? fixed_k_ : adaptive_.current(),
+                    kGemma4MtpMaxDraftSteps, emit_limit - 1});
 
     std::vector<std::int32_t> drafts;
     if (k > 0) {
