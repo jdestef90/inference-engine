@@ -901,7 +901,7 @@ TEST_SUITE("DenseKernels") {
         }
     }
 
-    TEST_CASE("Small-batch GEMV is bit-identical per row to M=1 GEMV for decode formats") {
+    TEST_CASE("Small-M linear is bit-identical per row to M=1 for decode formats") {
         // MTP greedy verification is only exact if a batched row reproduces
         // decode_step bit-for-bit. These are the formats Gemma-4-12b uses.
         TestEnv env;
@@ -932,17 +932,17 @@ TEST_SUITE("DenseKernels") {
                 std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
 
                 void* cmd = env.kernels.new_command_buffer();
-                env.kernels.encode_gemv_batch(cmd, qt, w_buf.native_buffer(), 0,
-                                              x_buf.native_buffer(), 0,
-                                              y_batch.native_buffer(), 0,
-                                              M, s.N, s.K, true, s.y_f16);
+                env.kernels.encode_linear(cmd, qt, w_buf.native_buffer(), 0,
+                                          x_buf.native_buffer(), 0,
+                                          y_batch.native_buffer(), 0,
+                                          M, s.N, s.K, true, s.y_f16);
                 for (std::uint32_t r = 0; r < M; ++r) {
-                    env.kernels.encode_gemv_batch(cmd, qt, w_buf.native_buffer(), 0,
-                                                  x_buf.native_buffer(),
-                                                  static_cast<std::size_t>(r) * s.K * sizeof(std::uint16_t),
-                                                  y_rows.native_buffer(),
-                                                  static_cast<std::size_t>(r) * s.N * y_elem,
-                                                  1, s.N, s.K, true, s.y_f16);
+                    env.kernels.encode_linear(cmd, qt, w_buf.native_buffer(), 0,
+                                              x_buf.native_buffer(),
+                                              static_cast<std::size_t>(r) * s.K * sizeof(std::uint16_t),
+                                              y_rows.native_buffer(),
+                                              static_cast<std::size_t>(r) * s.N * y_elem,
+                                              1, s.N, s.K, true, s.y_f16);
                 }
                 env.kernels.commit_and_wait(cmd);
 
