@@ -10,6 +10,24 @@
 
 namespace m1infer::core {
 
+// Async write-behind copies a whole branch (KV pages + checkpoint) into an
+// owned payload. Estimate that copy before allocating it so an oversized
+// payload is never materialised just to be rejected by the store's RAM cap.
+inline std::uint64_t estimated_async_payload_bytes(
+    std::size_t n_kv_layers, std::size_t n_pages, std::uint64_t page_bytes_per_layer,
+    const PrefixCheckpointData* checkpoint, std::size_t token_count) {
+    std::uint64_t total =
+        static_cast<std::uint64_t>(token_count) * sizeof(std::int32_t);
+    total += 2ULL * static_cast<std::uint64_t>(n_kv_layers) *
+             static_cast<std::uint64_t>(n_pages) * page_bytes_per_layer;
+    if (checkpoint != nullptr) {
+        for (const auto& blob : checkpoint->layer_blobs) {
+            total += blob.size();
+        }
+    }
+    return total;
+}
+
 // Grows a PrefixPool's KV page buffers in-place without destroying any live
 // cached branches or checkpoints in `cache`. Returns false if MemoryLedger
 // headroom or buffer allocation cannot satisfy `new_max_pool_pages`.

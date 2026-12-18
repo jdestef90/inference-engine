@@ -282,9 +282,20 @@ struct PrefixStore::Impl {
     std::condition_variable async_cv;
     std::condition_variable async_idle_cv;
     std::deque<OwnedPrefixPayload> async_queue;
+    std::uint64_t async_queue_bytes = 0;
+    std::uint64_t async_busy_bytes = 0;
     bool stopping = false;
     bool async_busy = false;
     std::thread async_thread;
+
+    // Owned bytes of one write-behind payload (KV page copies + checkpoint).
+    static std::uint64_t payload_bytes(const OwnedPrefixPayload& p) {
+        std::uint64_t total = static_cast<std::uint64_t>(p.tokens.size()) * sizeof(std::int32_t);
+        for (const auto& b : p.k_pages) total += b.size();
+        for (const auto& b : p.v_pages) total += b.size();
+        for (const auto& b : p.checkpoint.layer_blobs) total += b.size();
+        return total;
+    }
 
     explicit Impl(PrefixStoreConfig c) : cfg(std::move(c)) {
         if (cfg.store_dir.empty()) {
@@ -831,6 +842,9 @@ struct PrefixStore::Impl {
                 }
                 job = std::move(async_queue.front());
                 async_queue.pop_front();
+                const std::uint64_t job_bytes = Impl::payload_bytes(job);
+                async_queue_bytes -= job_bytes;
+                async_busy_bytes = job_bytes;
                 async_busy = true;
             }
 
@@ -863,6 +877,7 @@ struct PrefixStore::Impl {
             {
                 std::lock_guard<std::mutex> lk(async_mu);
                 async_busy = false;
+                async_busy_bytes = 0;
                 if (async_queue.empty()) {
                     async_idle_cv.notify_all();
                 }
@@ -979,12 +994,43 @@ bool PrefixStore::enqueue_async_write(OwnedPrefixPayload payload) {
     if (payload.tokens.size() < impl_->cfg.min_async_write_tokens) {
         return false;
     }
+    const std::uint64_t bytes = Impl::payload_bytes(payload);
+    const std::uint64_t cap = impl_->cfg.max_async_queue_bytes;
+    std::uint64_t dropped = 0;
+    bool rejected = false;
     {
         std::lock_guard<std::mutex> lk(impl_->async_mu);
         if (impl_->stopping) {
             return false;
         }
-        impl_->async_queue.push_back(std::move(payload));
+        // Never allocate more than the cap: drop the oldest queued payloads
+        // (the newest checkpoint is the most useful for warm reuse) until the
+        // new payload fits alongside the in-flight write. A payload that can
+        // never fit is rejected without disturbing the queue.
+        if (bytes > cap) {
+            rejected = true;
+        } else {
+            while (!impl_->async_queue.empty() &&
+                   impl_->async_queue_bytes + impl_->async_busy_bytes + bytes > cap) {
+                impl_->async_queue_bytes -= Impl::payload_bytes(impl_->async_queue.front());
+                impl_->async_queue.pop_front();
+                ++dropped;
+            }
+            if (impl_->async_queue_bytes + impl_->async_busy_bytes + bytes > cap) {
+                rejected = true;
+            } else {
+                impl_->async_queue.push_back(std::move(payload));
+                impl_->async_queue_bytes += bytes;
+            }
+        }
+    }
+    if (dropped > 0 || rejected) {
+        std::lock_guard<std::mutex> mlk(impl_->mu);
+        impl_->stats.async_dropped += dropped;
+        if (rejected) impl_->stats.async_rejected += 1;
+    }
+    if (rejected) {
+        return false;
     }
     {
         std::lock_guard<std::mutex> mlk(impl_->mu);
@@ -992,6 +1038,13 @@ bool PrefixStore::enqueue_async_write(OwnedPrefixPayload payload) {
     }
     impl_->async_cv.notify_one();
     return true;
+}
+
+bool PrefixStore::async_write_fits(std::uint64_t bytes) const {
+    std::lock_guard<std::mutex> lk(impl_->async_mu);
+    return !impl_->stopping &&
+           impl_->async_queue_bytes + impl_->async_busy_bytes + bytes <=
+               impl_->cfg.max_async_queue_bytes;
 }
 
 void PrefixStore::drain_async_writes() {

@@ -39,7 +39,34 @@
 #include <unistd.h>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
 namespace {
+
+#if defined(__APPLE__)
+// macOS libmalloc parks freed large blocks in a process-wide cache. On the
+// current release malloc_zone_pressure_relief() reclaims 0 bytes from it
+// (measured after a 4-model rotation: ~200 MiB retained, all MALLOC_LARGE /
+// MALLOC_SMALL "empty" regions), so POST /unload cannot honour the < 50 MiB
+// footprint contract by relieving pressure alone. MallocLargeCache is read
+// once at process start, so re-exec ourselves before any work when `serve`
+// needs the post-unload guarantee.
+void maybe_reexec_without_large_cache(char** argv) {
+    if (std::getenv("MallocLargeCache") != nullptr ||
+        std::getenv("M1INFER_NO_REEXEC") != nullptr) {
+        return;
+    }
+    char path[4096];
+    std::uint32_t size = sizeof(path);
+    if (_NSGetExecutablePath(path, &size) != 0) return;
+    if (setenv("MallocLargeCache", "0", 1) != 0) return;
+    if (execv(path, argv) != 0) {
+        unsetenv("MallocLargeCache");
+    }
+}
+#endif
 
 struct GlobalOptions {
     double max_memory_gib = m1infer::core::MemoryLedger::kDefaultCeilingGiB;
@@ -2134,6 +2161,9 @@ int main(int argc, char** argv) {
     }
 
     if (subcommand == "serve") {
+#if defined(__APPLE__)
+        maybe_reexec_without_large_cache(argv);
+#endif
         return run_serve(opts, sub_args);
     }
     if (subcommand == "pack") {

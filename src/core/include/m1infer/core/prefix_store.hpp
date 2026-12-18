@@ -39,6 +39,12 @@ struct PrefixStoreConfig {
     std::uint32_t min_sync_flush_tokens = 512;
     std::uint32_t min_async_write_tokens = 2048;
     std::size_t async_write_chunk_bytes = 1024ULL * 1024ULL; // 1 MiB
+    // Hard RAM cap for queued + in-flight async write-behind payloads. Each
+    // payload owns a full copy of a branch's KV pages and checkpoint, so an
+    // unbounded queue can duplicate many GiB of Prefix State while the writer
+    // is throttled (or paused for expert streaming). Oldest queued payloads
+    // are dropped first; a single payload larger than this is never copied.
+    std::uint64_t max_async_queue_bytes = 256ULL * 1024ULL * 1024ULL;
     std::uint32_t io_threads = 6;
     bool use_nocache_io = true;
 };
@@ -64,6 +70,8 @@ struct PrefixStoreStats {
     std::uint64_t async_enqueued = 0;
     std::uint64_t async_completed = 0;
     std::uint64_t async_pauses = 0;
+    std::uint64_t async_dropped = 0;
+    std::uint64_t async_rejected = 0;
     std::uint64_t restores = 0;
     std::uint64_t corruptions_detected = 0;
     std::uint64_t disk_evictions = 0;
@@ -117,8 +125,15 @@ public:
         bool is_branch_tip = true);
 
     // Enqueues an owned payload for throttled async write-behind.
-    // Skips (returns false) when tokens.size() < min_async_write_tokens.
+    // Skips (returns false) when tokens.size() < min_async_write_tokens, or
+    // when the payload would exceed max_async_queue_bytes (oldest queued
+    // payloads are dropped to make room when possible).
     bool enqueue_async_write(OwnedPrefixPayload payload);
+
+    // Cheap pre-copy check: true when a payload of `bytes` could be enqueued
+    // without dropping the in-flight write. Callers use this before building
+    // an OwnedPrefixPayload so an oversized copy is never allocated.
+    bool async_write_fits(std::uint64_t bytes) const;
     void drain_async_writes();
 
     // Expert-streaming busy signal: async write-behind pauses cleanly while active.
