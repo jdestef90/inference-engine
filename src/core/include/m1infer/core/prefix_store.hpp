@@ -148,13 +148,16 @@ public:
     };
 
     // Restores KV Pages and optional Prefix Checkpoint from `segment_id` into
-    // `dst_physical_page_ids` inside `dst_kv_pool`. On xxHash64 mismatch or
-    // missing extent, deletes the corrupt segment, updates the manifest, and
-    // returns {ok = false, corrupted = true}.
+    // `dst_physical_page_ids` inside `dst_kv_pool`. Pages [0, skip_pages) are
+    // assumed already resident and correct in the destination pool, so their
+    // KV payload is not re-read from disk (it is still hashed for integrity).
+    // On xxHash64 mismatch or missing extent, deletes the corrupt segment,
+    // updates the manifest, and returns {ok = false, corrupted = true}.
     RestoreResult restore_segment(
         std::uint64_t segment_id,
         std::span<const std::uint32_t> dst_physical_page_ids,
-        const KvPoolView& dst_kv_pool);
+        const KvPoolView& dst_kv_pool,
+        std::uint32_t skip_pages = 0);
 
     PrefixStoreStats stats() const;
 

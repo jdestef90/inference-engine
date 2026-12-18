@@ -721,9 +721,11 @@ bool Gemma4PrefixPool::try_restore_from_prefix_store(std::span<const std::int32_
     for (const auto& m : matches) {
         if (ram_match.cache_n >= m.token_count) break;
         prefix_store_->pin_segment(m.segment_id);
-        PrefixLookupResult empty_match;
-        auto plan = cache_->begin_branch_write(tokens.subspan(0, m.token_count), empty_match);
-        auto rr = prefix_store_->restore_segment(m.segment_id, plan.page_table, view);
+        // Reuse resident pages; restore only the missing tail from NVMe.
+        auto plan = cache_->begin_branch_write(tokens.subspan(0, m.token_count), ram_match);
+        const std::uint32_t skip_pages =
+            ram_match.cache_n / cache_->config().page_tokens;
+        auto rr = prefix_store_->restore_segment(m.segment_id, plan.page_table, view, skip_pages);
         prefix_store_->unpin_segment(m.segment_id);
         if (!rr.ok) {
             cache_->abort_branch_write(plan.pin_handle, {}, plan, branch_id, std::nullopt);
