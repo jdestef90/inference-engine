@@ -51,6 +51,23 @@ void encode_linear(metal::DenseKernels& kernels, void* cmd_buf, const TensorSlic
                           y_buf, y_offset, M, N, K, x_is_f16, y_is_f16);
 }
 
+// Fuse several projections that read the same x into one dispatch (M == 1
+// decode only; the kernel falls back to sequential dispatches otherwise).
+void encode_linear_multi(metal::DenseKernels& kernels, void* cmd_buf,
+                         const TensorSlice* w, const std::size_t* y_offsets,
+                         std::uint32_t n, void* y_buf, const void* x_buf,
+                         std::size_t x_offset, std::uint32_t M, bool x_is_f16 = true,
+                         bool y_is_f16 = true) {
+    metal::DenseKernels::LinearProjectionSpec specs[4]{};
+    for (std::uint32_t i = 0; i < n; ++i) {
+        specs[i] = {w[i].qtype, w[i].mtl_buffer, w[i].offset, y_buf, y_offsets[i],
+                    static_cast<std::uint32_t>(w[i].ne[1])};
+    }
+    kernels.encode_linear_multi(cmd_buf, x_buf, x_offset, M,
+                                static_cast<std::uint32_t>(w[0].ne[0]), specs, n, x_is_f16,
+                                y_is_f16);
+}
+
 metal::ShaderLibraryOptions make_shader_options(const Gemma4MoeRunnerOptions& opts) {
     metal::ShaderLibraryOptions slo;
     slo.shader_dir = opts.shader_dir;
@@ -326,11 +343,16 @@ void Gemma4MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
 
     // 2. Q/K/V projections (V = pre-norm K on global layers without attn_v).
     const std::uint32_t kv_count = M * n_kv * d_head;
-    encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_q_, M);
-    encode_linear(kernels_, cmd_buf, lw.attn_k, sb, off_norm_, sb, off_k_, M);
     if (lw.has_attn_v) {
-        encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M);
+        const TensorSlice ws[3] = {lw.attn_q, lw.attn_k, lw.attn_v};
+        const std::size_t ys[3] = {off_q_, off_k_, off_v_};
+        encode_linear_multi(kernels_, cmd_buf, ws, ys, 3, sb, sb, off_norm_, M);
     } else {
+        const TensorSlice ws[2] = {lw.attn_q, lw.attn_k};
+        const std::size_t ys[2] = {off_q_, off_k_};
+        encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, M);
+    }
+    if (!lw.has_attn_v) {
         kernels_.encode_residual_add(cmd_buf, sb, off_zero_, sb, off_k_, sb, off_v_, kv_count,
                                      1.0f, true);
     }
@@ -387,8 +409,11 @@ void Gemma4MoeRunner::run_dense_branch(void* cmd_buf, const LayerView& lw, std::
     kernels_.encode_rmsnorm(cmd_buf, sb, off_hidden_, lw.ffn_norm.mtl_buffer, lw.ffn_norm.offset,
                             sb, off_norm_, tokens, cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true,
                             false, true, true);
-    encode_linear(kernels_, cmd_buf, lw.ffn_gate, sb, off_norm_, sb, off_ffn_gate_, tokens);
-    encode_linear(kernels_, cmd_buf, lw.ffn_up, sb, off_norm_, sb, off_ffn_up_, tokens);
+    {
+        const TensorSlice ws[2] = {lw.ffn_gate, lw.ffn_up};
+        const std::size_t ys[2] = {off_ffn_gate_, off_ffn_up_};
+        encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, tokens);
+    }
     kernels_.encode_geglu(cmd_buf, sb, off_ffn_gate_, sb, off_ffn_up_, sb, off_ffn_gate_,
                           tokens * cfg_.d_ff, true);
     encode_linear(kernels_, cmd_buf, lw.ffn_down, sb, off_ffn_gate_, sb, off_shared_out_, tokens);

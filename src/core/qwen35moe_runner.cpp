@@ -47,6 +47,23 @@ void encode_linear(metal::DenseKernels& kernels, void* cmd_buf, const TensorSlic
                           y_offset, M, N, K, x_is_f16, y_is_f16);
 }
 
+// Fuse several projections that read the same x into one dispatch (M == 1
+// decode only; the kernel falls back to sequential dispatches otherwise).
+void encode_linear_multi(metal::DenseKernels& kernels, void* cmd_buf,
+                         const TensorSlice* w, const std::size_t* y_offsets,
+                         std::uint32_t n, void* y_buf, const void* x_buf,
+                         std::size_t x_offset, std::uint32_t M, bool x_is_f16 = true,
+                         bool y_is_f16 = true) {
+    metal::DenseKernels::LinearProjectionSpec specs[4]{};
+    for (std::uint32_t i = 0; i < n; ++i) {
+        specs[i] = {w[i].qtype, w[i].mtl_buffer, w[i].offset, y_buf, y_offsets[i],
+                    static_cast<std::uint32_t>(w[i].ne[1])};
+    }
+    kernels.encode_linear_multi(cmd_buf, x_buf, x_offset, M,
+                                static_cast<std::uint32_t>(w[0].ne[0]), specs, n, x_is_f16,
+                                y_is_f16);
+}
+
 metal::ShaderLibraryOptions make_shader_options(const Qwen35MoeRunnerOptions& opts) {
     metal::ShaderLibraryOptions slo;
     slo.shader_dir = opts.shader_dir;
@@ -312,8 +329,11 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                             true);
 
     if (!lw.is_full_attention) {
-        encode_linear(kernels_, cmd_buf, lw.attn_qkv, sb, off_norm_, sb, off_qkv_, M);
-        encode_linear(kernels_, cmd_buf, lw.attn_gate, sb, off_norm_, sb, off_gate_, M);
+        {
+            const TensorSlice ws[2] = {lw.attn_qkv, lw.attn_gate};
+            const std::size_t ys[2] = {off_qkv_, off_gate_};
+            encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, M);
+        }
         encode_linear(kernels_, cmd_buf, lw.ssm_alpha, sb, off_norm_, sb, off_alpha_, M);
         encode_linear(kernels_, cmd_buf, lw.ssm_beta, sb, off_norm_, sb, off_beta_, M);
         const std::size_t ssm_idx = state.layer_state_index[lw.layer_idx];
@@ -393,8 +413,11 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
 
 void Qwen35MoeRunner::run_shared_expert(void* cmd_buf, const LayerView& lw, std::uint32_t tokens) {
     void* sb = scratch_.native_buffer();
-    encode_linear(kernels_, cmd_buf, lw.shexp_gate, sb, off_norm_, sb, off_ffn_gate_, tokens);
-    encode_linear(kernels_, cmd_buf, lw.shexp_up, sb, off_norm_, sb, off_ffn_up_, tokens);
+    {
+        const TensorSlice ws[2] = {lw.shexp_gate, lw.shexp_up};
+        const std::size_t ys[2] = {off_ffn_gate_, off_ffn_up_};
+        encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, tokens);
+    }
     kernels_.encode_swiglu(cmd_buf, sb, off_ffn_gate_, sb, off_ffn_up_, sb, off_ffn_gate_,
                            tokens * cfg_.shared_ff, true);
     encode_linear(kernels_, cmd_buf, lw.shexp_down, sb, off_ffn_gate_, sb, off_shared_out_,
