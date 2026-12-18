@@ -20,13 +20,53 @@ class TestCosineAndLogprobAlignment(unittest.TestCase):
     def test_cosine_opposite(self):
         self.assertAlmostEqual(bs.cosine([1.0, 2.0], [-1.0, -2.0]), -1.0, places=12)
 
-    def test_logprob_alignment_recovers_logits(self):
-        true_logits = [2.0, 0.5, -1.0, 3.0]
-        lse = bs.logsumexp(true_logits)
-        logprobs = [v - lse for v in true_logits]
-        aligned = bs.logprobs_to_logits(logprobs, true_logits)
-        self.assertAlmostEqual(bs.cosine(true_logits, aligned), 1.0, places=9)
-        self.assertEqual(bs.argmax(aligned), 3)
+    @staticmethod
+    def _oracle_logprobs(logits):
+        lse = bs.logsumexp(logits)
+        return [v - lse for v in logits]
+
+    @staticmethod
+    def _old_shifted_cosine(m1_logits, oracle_logprobs):
+        """The pre-#50 form: oracle shifted onto the m1 logit scale by LSE(m1),
+        then compared against the raw m1 logits. Kept here only to pin that it
+        is not shift-invariant."""
+        shift = bs.logsumexp(m1_logits)
+        return bs.cosine(m1_logits, [lp + shift for lp in oracle_logprobs])
+
+    def test_normalized_comparison_is_shift_invariant(self):
+        # Mirrors the measured Q8 case: the oracle distribution is slightly
+        # flatter than m1's, and the score must not depend on the arbitrary
+        # additive constant of m1's logits.
+        true_logits = [2.0, 0.5, -1.0, 3.0, 0.25, -2.0]
+        oracle = self._oracle_logprobs([v * 0.8 for v in true_logits])
+        reference = bs.cosine(bs.normalize_logits(true_logits), oracle)
+        old_scores = []
+        for c in (0.0, 1.0, 5.0, 20.0):
+            m1 = [v + c for v in true_logits]
+            self.assertAlmostEqual(bs.cosine(bs.normalize_logits(m1), oracle),
+                                   reference, places=12)
+            old_scores.append(self._old_shifted_cosine(m1, oracle))
+        # The old, non-invariant form visibly depends on the constant
+        # (measured here: 0.958 .. 0.9998 for the same m1 distribution).
+        self.assertGreater(max(old_scores) - min(old_scores), 0.01)
+
+    def test_perfect_m1_scores_above_gate(self):
+        # A perfect m1 (exact logits up to the arbitrary constant) must clear
+        # the F16 release gate under the normalized comparison.
+        true_logits = [2.0, 0.5, -1.0, 3.0, 0.25, -2.0]
+        oracle = self._oracle_logprobs(true_logits)
+        for c in (-12.0, 0.0, 7.5):
+            m1 = [v + c for v in true_logits]
+            self.assertGreaterEqual(bs.cosine(bs.normalize_logits(m1), oracle),
+                                    0.9999)
+
+    def test_normalize_logits_is_log_softmax(self):
+        logits = [2.0, 0.5, -1.0, 3.0]
+        norm = bs.normalize_logits(logits)
+        self.assertAlmostEqual(bs.logsumexp(norm), 0.0, places=12)
+        # Identical argmax and pairwise log-ratio structure.
+        self.assertEqual(bs.argmax(norm), bs.argmax(logits))
+        self.assertAlmostEqual(norm[0] - norm[3], logits[0] - logits[3], places=12)
 
     def test_argmax_first(self):
         self.assertEqual(bs.argmax([1.0, 5.0, 5.0]), 1)
