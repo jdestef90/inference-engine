@@ -756,10 +756,14 @@ TEST_SUITE("DenseKernels") {
         };
 
         // F32 and F16 across M = 2..8 and aligned/edge N, K
+        // Every M in 2..8, plus aligned and ragged N/K.
         const Shape f_shapes[] = {
             {2, 1, 1},
             {3, 7, 13},
+            {4, 33, 129},
             {5, 65, 257},
+            {6, 17, 64},
+            {7, 5, 31},
             {8, 128, 512},
         };
         for (const auto& s : f_shapes) {
@@ -843,9 +847,14 @@ TEST_SUITE("DenseKernels") {
             QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K,
             QuantType::IQ4_XS, QuantType::IQ4_NL, QuantType::IQ3_S
         };
+        // Every M in 2..8; K stays a multiple of QK_K for the K-quants.
         const Shape q_shapes[] = {
             {2, 1, 256},
+            {3, 33, 512},
+            {4, 7, 256},
             {5, 17, 512},
+            {6, 65, 256},
+            {7, 3, 512},
             {8, 129, 512},
         };
         for (QuantType qt : qtypes) {
