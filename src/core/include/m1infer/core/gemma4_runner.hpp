@@ -193,10 +193,6 @@ public:
         return reinterpret_cast<const std::uint16_t*>(
             static_cast<const std::uint8_t*>(scratch_.contents()) + off_verify_h_);
     }
-    const float* verify_h_f32_ptr() const {
-        return reinterpret_cast<const float*>(
-            static_cast<const std::uint8_t*>(scratch_.contents()) + off_verify_h_);
-    }
     void* verify_topk_buffer() const { return scratch_.native_buffer(); }
     std::size_t verify_topk_offset() const { return off_verify_topk_; }
     const metal::TopKCandidate* verify_topk_ptr() const {

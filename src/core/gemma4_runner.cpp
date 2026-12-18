@@ -20,15 +20,6 @@ namespace m1infer::core {
 
 namespace {
 
-// Dense Gemma4 residual-stream precision (#50). The accumulating residual
-// stream (hidden + norm buffers) is kept in F32, matching llama.cpp, instead
-// of being rounded to F16 twice per layer: that rounding error grew with depth
-// and dominated the m1-vs-llama.cpp divergence. The paged-attention interface
-// is F16-only, so Q/K/V and the attention output stay F16, and the FFN branch
-// stays F16 as well (F32 there measured no better final parity and perturbed
-// the synthetic PrefixStore-restore test).
-constexpr bool kResidualF16 = false;
-
 constexpr std::size_t align256(std::size_t v) {
     return (v + 255u) & ~std::size_t(255u);
 }
@@ -231,7 +222,6 @@ Gemma4PrefillRunner::Gemma4PrefillRunner(const Gemma4Config& cfg,
     , rope_freqs_(rope_freqs) {
     const std::size_t M = max_chunk_tokens_;
     const std::size_t f16 = sizeof(std::uint16_t);
-    const std::size_t act = kResidualF16 ? f16 : sizeof(float);
 
     const std::size_t q_cols = static_cast<std::size_t>(cfg_.n_q_heads) *
                                std::max(cfg_.key_length, cfg_.key_length_swa);
@@ -244,11 +234,11 @@ Gemma4PrefillRunner::Gemma4PrefillRunner(const Gemma4Config& cfg,
 
     std::size_t cur = 0;
     off_hidden_ = cur;
-    cur = align256(cur + M * cfg_.d_model * act);
+    cur = align256(cur + M * cfg_.d_model * f16);
     off_norm_ = cur;
-    cur = align256(cur + M * cfg_.d_model * act);
+    cur = align256(cur + M * cfg_.d_model * f16);
     off_zero_ = cur;
-    cur = align256(cur + M * zero_cols * sizeof(float)); // all-zero: valid as F16 or F32
+    cur = align256(cur + M * zero_cols * f16);
     off_q_ = cur;
     cur = align256(cur + M * q_cols * f16);
     off_k_ = cur;
@@ -275,7 +265,7 @@ Gemma4PrefillRunner::Gemma4PrefillRunner(const Gemma4Config& cfg,
     off_verify_logits_ = cur;
     cur = align256(cur + kVerifyMaxRows * cfg_.vocab_size * sizeof(float));
     off_verify_h_ = cur;
-    cur = align256(cur + kVerifyMaxRows * cfg_.d_model * act);
+    cur = align256(cur + kVerifyMaxRows * cfg_.d_model * sizeof(std::uint16_t));
     off_verify_topk_ = cur;
     cur = align256(cur + kVerifyMaxRows * sizeof(metal::TopKCandidate));
     off_token_ids_ = cur;
@@ -288,7 +278,7 @@ Gemma4PrefillRunner::Gemma4PrefillRunner(const Gemma4Config& cfg,
     // The zero region must stay all-zero: it is the additive identity for
     // in-place scaling (residual_add with a = zero, b = scale * x).
     std::memset(static_cast<std::uint8_t*>(scratch_.contents()) + off_zero_, 0,
-                M * zero_cols * sizeof(float));
+                M * zero_cols * f16);
 }
 
 Gemma4PrefillRunner::~Gemma4PrefillRunner() {
@@ -322,25 +312,22 @@ PrefillStageResult Gemma4PrefillRunner::run_layer_stage(
 
     auto rms = [&](const void* x, std::size_t xoff, const TensorSlice& w,
                    void* out, std::size_t ooff, std::uint32_t rows, std::uint32_t dim,
-                   bool has_weight, bool io_f16) {
+                   bool has_weight) {
         kernels_.encode_rmsnorm(cmd_buf, x, xoff,
                                 w.mtl_buffer, w.offset,
                                 out, ooff, rows, dim, cfg_.rms_norm_eps,
-                                0.0f, io_f16, false, io_f16, has_weight);
+                                0.0f, true, false, true, has_weight);
     };
 
     // 1. Pre-attention RMSNorm.
-    rms(x_buf, x_off, lw.attn_norm, sb, off_norm_, M, cfg_.d_model, true, kResidualF16);
+    rms(x_buf, x_off, lw.attn_norm, sb, off_norm_, M, cfg_.d_model, true);
 
     // 2. Q/K/V projections.
-    encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_q_, M,
-                  kResidualF16, true);
-    encode_linear(kernels_, cmd_buf, lw.attn_k, sb, off_norm_, sb, off_k_, M,
-                  kResidualF16, true);
+    encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_q_, M);
+    encode_linear(kernels_, cmd_buf, lw.attn_k, sb, off_norm_, sb, off_k_, M);
     const std::uint32_t kv_count = M * n_kv * d_head;
     if (lw.attn_v.mtl_buffer != nullptr) {
-        encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M,
-                      kResidualF16, true);
+        encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M);
     } else {
         // Gemma4 global layers: V = K (before norm/RoPE).
         kernels_.encode_residual_add(cmd_buf, sb, off_zero_, sb, off_k_,
@@ -348,9 +335,9 @@ PrefillStageResult Gemma4PrefillRunner::run_layer_stage(
     }
 
     // 3. Per-head Q/K RMSNorm; V RMSNorm without weights.
-    rms(sb, off_q_, lw.attn_q_norm, sb, off_q_, M * cfg_.n_q_heads, d_head, true, true);
-    rms(sb, off_k_, lw.attn_k_norm, sb, off_k_, M * n_kv, d_head, true, true);
-    rms(sb, off_v_, lw.attn_v, sb, off_v_, M * n_kv, d_head, false, true);
+    rms(sb, off_q_, lw.attn_q_norm, sb, off_q_, M * cfg_.n_q_heads, d_head, true);
+    rms(sb, off_k_, lw.attn_k_norm, sb, off_k_, M * n_kv, d_head, true);
+    rms(sb, off_v_, lw.attn_v, sb, off_v_, M * n_kv, d_head, false);
 
     // 4. RoPE: SWA full rotation (base 1e4); global proportional rotation
     // (first rope_rot_dim dims, frequencies over rope_dim, base 1e6).
@@ -386,33 +373,29 @@ PrefillStageResult Gemma4PrefillRunner::run_layer_stage(
                                activation_chunk.start_pos, M, kv_len);
 
     // 6. Output projection + post-attention sandwich RMSNorm + residual.
-    encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M,
-                  true, kResidualF16);
-    rms(sb, off_norm_, lw.post_attention_norm, sb, off_norm_, M, cfg_.d_model, true, kResidualF16);
+    encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M);
+    rms(sb, off_norm_, lw.post_attention_norm, sb, off_norm_, M, cfg_.d_model, true);
     kernels_.encode_residual_add(cmd_buf, x_buf, x_off, sb, off_norm_,
-                                 x_buf, x_off, M * cfg_.d_model, 1.0f, kResidualF16);
+                                 x_buf, x_off, M * cfg_.d_model, 1.0f, true);
 
     // 7. GeGLU dense MLP.
-    rms(x_buf, x_off, lw.ffn_norm, sb, off_norm_, M, cfg_.d_model, true, kResidualF16);
-    encode_linear(kernels_, cmd_buf, lw.ffn_gate, sb, off_norm_, sb, off_ffn_gate_, M,
-                  kResidualF16, true);
-    encode_linear(kernels_, cmd_buf, lw.ffn_up, sb, off_norm_, sb, off_ffn_up_, M,
-                  kResidualF16, true);
+    rms(x_buf, x_off, lw.ffn_norm, sb, off_norm_, M, cfg_.d_model, true);
+    encode_linear(kernels_, cmd_buf, lw.ffn_gate, sb, off_norm_, sb, off_ffn_gate_, M);
+    encode_linear(kernels_, cmd_buf, lw.ffn_up, sb, off_norm_, sb, off_ffn_up_, M);
     kernels_.encode_geglu(cmd_buf, sb, off_ffn_gate_, sb, off_ffn_up_,
                           sb, off_ffn_gate_, M * cfg_.d_ff, true);
-    encode_linear(kernels_, cmd_buf, lw.ffn_down, sb, off_ffn_gate_, sb, off_norm_, M,
-                  true, kResidualF16);
+    encode_linear(kernels_, cmd_buf, lw.ffn_down, sb, off_ffn_gate_, sb, off_norm_, M);
 
     // 8. Post-FFN sandwich RMSNorm + residual.
-    rms(sb, off_norm_, lw.ffn_post_norm, sb, off_norm_, M, cfg_.d_model, true, kResidualF16);
+    rms(sb, off_norm_, lw.ffn_post_norm, sb, off_norm_, M, cfg_.d_model, true);
     kernels_.encode_residual_add(cmd_buf, x_buf, x_off, sb, off_norm_,
-                                 x_buf, x_off, M * cfg_.d_model, 1.0f, kResidualF16);
+                                 x_buf, x_off, M * cfg_.d_model, 1.0f, true);
 
     // 9. Per-layer output scale.
     if (lw.has_layer_output_scale) {
         kernels_.encode_residual_add(cmd_buf, sb, off_zero_, x_buf, x_off,
                                      x_buf, x_off, M * cfg_.d_model,
-                                     lw.layer_output_scale, kResidualF16);
+                                     lw.layer_output_scale, true);
     }
 
     PrefillStageResult result;
@@ -923,24 +906,23 @@ void Gemma4Runner::scale_embeddings(void* enc, std::uint32_t n_tokens) {
         enc, prefill_runner_->zero_buffer(), prefill_runner_->zero_offset(),
         prefill_runner_->hidden_buffer(), prefill_runner_->hidden_offset(),
         prefill_runner_->hidden_buffer(), prefill_runner_->hidden_offset(),
-        n_tokens * cfg_.d_model, std::sqrt(static_cast<float>(cfg_.d_model)), kResidualF16);
+        n_tokens * cfg_.d_model, std::sqrt(static_cast<float>(cfg_.d_model)), true);
 }
 
 void Gemma4Runner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
     last_h_in_verify_ = false;
     void* sb = prefill_runner_->hidden_buffer();
-    const std::size_t act = kResidualF16 ? sizeof(std::uint16_t) : sizeof(float);
     const std::size_t row_off = prefill_runner_->hidden_offset() +
-        static_cast<std::size_t>(token_row_idx) * cfg_.d_model * act;
+        static_cast<std::size_t>(token_row_idx) * cfg_.d_model * sizeof(std::uint16_t);
     kernels_.encode_rmsnorm(cmd_buf, sb, row_off,
                             output_norm_.mtl_buffer, output_norm_.offset,
                             sb, prefill_runner_->norm_offset(),
                             1, cfg_.d_model, cfg_.rms_norm_eps,
-                            0.0f, kResidualF16, false, kResidualF16);
+                            0.0f, true, false, true);
     encode_linear(kernels_, cmd_buf, output_weight_,
                   sb, prefill_runner_->norm_offset(),
                   sb, prefill_runner_->logits_offset(),
-                  1, kResidualF16, false);
+                  1, true, false);
     if (cfg_.final_logit_softcapping > 0.0f) {
         // The GEMV just wrote the logits; an in-place elementwise pass must
         // not run until those writes are visible.
@@ -976,7 +958,7 @@ PrefillStats Gemma4Runner::prefill(std::span<const std::int32_t> tokens,
                                      prefill_runner_->token_ids_offset(),
                                      prefill_runner_->hidden_buffer(),
                                      prefill_runner_->hidden_offset(),
-                                     chunk_n, cfg_.d_model, kResidualF16);
+                                     chunk_n, cfg_.d_model, true);
         scale_embeddings(enc, chunk_n);
         ActivationChunk act{prefill_runner_->hidden_buffer(),
                             prefill_runner_->hidden_offset(),
@@ -1003,7 +985,7 @@ PrefillStats Gemma4Runner::prefill(std::span<const std::int32_t> tokens,
             if (dump_hidden) {
                 dump_scratch(stage_tag(chunk_n, start_pos + offset, l),
                              prefill_runner_->hidden_offset(), chunk_n * cfg_.d_model,
-                             kResidualF16);
+                             true);
             }
         }
         kernels_.end_compute_encoder(enc);
@@ -1041,7 +1023,7 @@ std::span<const metal::TopKCandidate> Gemma4Runner::decode_step(
                                  prefill_runner_->token_ids_offset(),
                                  prefill_runner_->hidden_buffer(),
                                  prefill_runner_->hidden_offset(),
-                                 1u, cfg_.d_model, kResidualF16);
+                                 1u, cfg_.d_model, true);
     scale_embeddings(enc, 1u);
     ActivationChunk act{prefill_runner_->hidden_buffer(),
                         prefill_runner_->hidden_offset(), 1u, pos, cfg_.d_model};
@@ -1096,7 +1078,7 @@ Gemma4VerifyResult Gemma4Runner::verify_batch(std::span<const std::int32_t> toke
                                  prefill_runner_->token_ids_offset(),
                                  prefill_runner_->hidden_buffer(),
                                  prefill_runner_->hidden_offset(),
-                                 m, cfg_.d_model, kResidualF16);
+                                 m, cfg_.d_model, true);
     scale_embeddings(enc, m);
     ActivationChunk act{prefill_runner_->hidden_buffer(),
                         prefill_runner_->hidden_offset(), m, start_pos, cfg_.d_model};
@@ -1110,13 +1092,13 @@ Gemma4VerifyResult Gemma4Runner::verify_batch(std::span<const std::int32_t> toke
                             prefill_runner_->verify_h_buffer(),
                             prefill_runner_->verify_h_offset(),
                             m, cfg_.d_model, cfg_.rms_norm_eps,
-                            0.0f, kResidualF16, false, kResidualF16);
+                            0.0f, true, false, true);
     encode_linear(kernels_, enc, output_weight_,
                   prefill_runner_->verify_h_buffer(),
                   prefill_runner_->verify_h_offset(),
                   prefill_runner_->verify_logits_buffer(),
                   prefill_runner_->verify_logits_offset(),
-                  m, kResidualF16, false);
+                  m, true, false);
     if (cfg_.final_logit_softcapping > 0.0f) {
         kernels_.encode_barrier(enc);
         kernels_.encode_softcap(enc, prefill_runner_->verify_logits_buffer(),
@@ -1159,38 +1141,21 @@ std::vector<std::uint16_t> Gemma4Runner::last_h_nextn_f16() const {
     if (last_h_in_verify_) {
         // Rows are known only to the last verify_batch caller; the most
         // recent row is the last one written.
+        const auto* h_ptr = prefill_runner_->verify_h_ptr();
+        // Row count is tracked by the caller-visible result; use the final
+        // row of the most recent (<=5-row) pass via stored row count below.
         const std::uint32_t rows = last_verify_rows_;
         if (rows == 0) return {};
         const std::uint32_t last = rows - 1;
-        if constexpr (kResidualF16) {
-            const auto* h_ptr = prefill_runner_->verify_h_ptr();
-            return std::vector<std::uint16_t>(
-                h_ptr + static_cast<std::size_t>(last) * cfg_.d_model,
-                h_ptr + static_cast<std::size_t>(last + 1) * cfg_.d_model);
-        }
-        const auto* h_ptr = prefill_runner_->verify_h_f32_ptr() +
-                            static_cast<std::size_t>(last) * cfg_.d_model;
-        std::vector<std::uint16_t> out(cfg_.d_model);
-        for (std::uint32_t i = 0; i < cfg_.d_model; ++i) {
-            const _Float16 h = static_cast<_Float16>(h_ptr[i]);
-            std::memcpy(&out[i], &h, sizeof(h));
-        }
-        return out;
+        return std::vector<std::uint16_t>(
+            h_ptr + static_cast<std::size_t>(last) * cfg_.d_model,
+            h_ptr + static_cast<std::size_t>(last + 1) * cfg_.d_model);
     }
     const auto* base = static_cast<const std::uint8_t*>(
         prefill_runner_->token_ids_ptr()) -
         prefill_runner_->token_ids_offset() + prefill_runner_->norm_offset();
-    if constexpr (kResidualF16) {
-        const auto* row = reinterpret_cast<const std::uint16_t*>(base);
-        return std::vector<std::uint16_t>(row, row + cfg_.d_model);
-    }
-    const auto* row = reinterpret_cast<const float*>(base);
-    std::vector<std::uint16_t> out(cfg_.d_model);
-    for (std::uint32_t i = 0; i < cfg_.d_model; ++i) {
-        const _Float16 h = static_cast<_Float16>(row[i]);
-        std::memcpy(&out[i], &h, sizeof(h));
-    }
-    return out;
+    const auto* row = reinterpret_cast<const std::uint16_t*>(base);
+    return std::vector<std::uint16_t>(row, row + cfg_.d_model);
 }
 
 std::vector<float> Gemma4Runner::eval_logits_f32(std::span<const std::int32_t> tokens,
