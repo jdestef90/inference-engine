@@ -390,11 +390,6 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
     if (M == 0 || N == 0 || K == 0) {
         return;
     }
-    if (M == 1u) {
-        encode_gemv(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
-                    N, K, x_is_f16, y_is_f16);
-        return;
-    }
     if (M > 8u) {
         encode_gemm(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
                     M, N, K, x_is_f16, y_is_f16);
@@ -439,12 +434,12 @@ void DenseKernels::encode_linear(void* command_buffer,
                                  std::uint32_t K,
                                  bool x_is_f16,
                                  bool y_is_f16) {
-    if (M == 1u) {
-        encode_gemv(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
-                    N, K, x_is_f16, y_is_f16);
-    } else if (M <= 8u) {
-        encode_gemv_batch(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
-                          M, N, K, x_is_f16, y_is_f16);
+    if (M <= 8u) {
+        // M=1 shares the batch kernel with MTP verification: a row is computed
+        // by the same code for any M, so a verified row is bit-identical to the
+        // same row decoded one token at a time.
+        encode_gemv_batch(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset,
+                          y_buf, y_offset, M, N, K, x_is_f16, y_is_f16);
     } else {
         encode_gemm(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
                     M, N, K, x_is_f16, y_is_f16);

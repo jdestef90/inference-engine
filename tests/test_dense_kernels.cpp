@@ -901,6 +901,71 @@ TEST_SUITE("DenseKernels") {
         }
     }
 
+    TEST_CASE("Small-batch GEMV is bit-identical per row to M=1 GEMV for decode formats") {
+        // MTP greedy verification is only exact if a batched row reproduces
+        // decode_step bit-for-bit. These are the formats Gemma-4-12b uses.
+        TestEnv env;
+        const QuantType qtypes[] = {QuantType::Q8_0, QuantType::Q4_K,
+                                    QuantType::Q5_K, QuantType::Q6_K};
+        struct Shape { std::uint32_t N; std::uint32_t K; bool y_f16; };
+        const Shape shapes[] = {
+            {37, 512, true},
+            {128, 3840, true},  // Gemma layer projection width
+            {256, 3840, false}, // LM head writes F32 logits
+        };
+        constexpr std::uint32_t M = 5;
+        for (QuantType qt : qtypes) {
+            for (const auto& s : shapes) {
+                INFO("QuantType=" << static_cast<int>(qt) << " N=" << s.N
+                                  << " K=" << s.K << " y_f16=" << s.y_f16);
+                const auto qdata = make_random_quant(qt, s.N, s.K, 7100 + static_cast<int>(qt));
+                const auto x_f32 = make_random_f32(static_cast<std::size_t>(M) * s.K, 7200, 0.5f);
+                std::vector<std::uint16_t> x_f16(x_f32.size());
+                for (std::size_t i = 0; i < x_f32.size(); ++i) x_f16[i] = f32_to_f16(x_f32[i]);
+
+                const std::size_t y_elem = s.y_f16 ? sizeof(std::uint16_t) : sizeof(float);
+                ZeroCopyBuffer w_buf(qdata.bytes.size());
+                ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+                ZeroCopyBuffer y_batch(static_cast<std::size_t>(M) * s.N * y_elem);
+                ZeroCopyBuffer y_rows(static_cast<std::size_t>(M) * s.N * y_elem);
+                std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+                std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+
+                void* cmd = env.kernels.new_command_buffer();
+                env.kernels.encode_gemv_batch(cmd, qt, w_buf.native_buffer(), 0,
+                                              x_buf.native_buffer(), 0,
+                                              y_batch.native_buffer(), 0,
+                                              M, s.N, s.K, true, s.y_f16);
+                for (std::uint32_t r = 0; r < M; ++r) {
+                    env.kernels.encode_gemv_batch(cmd, qt, w_buf.native_buffer(), 0,
+                                                  x_buf.native_buffer(),
+                                                  static_cast<std::size_t>(r) * s.K * sizeof(std::uint16_t),
+                                                  y_rows.native_buffer(),
+                                                  static_cast<std::size_t>(r) * s.N * y_elem,
+                                                  1, s.N, s.K, true, s.y_f16);
+                }
+                env.kernels.commit_and_wait(cmd);
+
+                std::size_t mismatches = 0;
+                float max_diff = 0.0f;
+                for (std::size_t i = 0; i < static_cast<std::size_t>(M) * s.N; ++i) {
+                    float a, b;
+                    if (s.y_f16) {
+                        a = f16_to_f32(static_cast<const std::uint16_t*>(y_batch.contents())[i]);
+                        b = f16_to_f32(static_cast<const std::uint16_t*>(y_rows.contents())[i]);
+                    } else {
+                        a = static_cast<const float*>(y_batch.contents())[i];
+                        b = static_cast<const float*>(y_rows.contents())[i];
+                    }
+                    if (a != b) ++mismatches;
+                    max_diff = std::max(max_diff, std::abs(a - b));
+                }
+                INFO("mismatches=" << mismatches << " max_diff=" << max_diff);
+                CHECK(mismatches == 0);
+            }
+        }
+    }
+
     TEST_CASE("Small-batch GEMV M=5 vs M=1 latency ratio avoids GEMM cliff") {
         TestEnv env;
         const std::uint32_t N = 15360;
