@@ -13,6 +13,10 @@ namespace m1infer::core {
 
 struct Qwen4ExpMetalState;
 
+// True when `cp` carries the hidden state of its tip token, so a 100% prefix
+// hit can run the LM head without re-evaluating anything.
+bool checkpoint_has_hidden_streams(const PrefixCheckpointData& cp);
+
 // How a Qwen4 Prefix State pool is sized and checkpointed.
 struct Qwen4ExpPrefixPoolConfig {
     std::uint32_t page_tokens = kDefaultKvPageTokens;
@@ -49,6 +53,12 @@ public:
     std::uint32_t max_pool_pages() const { return max_pool_pages_; }
     std::uint64_t page_bytes() const { return pages_.page_bytes(); }
     std::uint64_t reserved_ledger_bytes() const { return reserved_bytes_; }
+
+    // Grows the KV Page pool (and the Prefix Cache's physical page budget) to
+    // hold at least `required_pages`, preserving live pages and reserving the
+    // extra bytes in the Memory Ledger. Throws std::bad_alloc when the ledger
+    // cannot satisfy the growth; the pool is unchanged in that case.
+    void ensure_capacity(std::uint32_t required_pages);
 
     // Snapshots the non-trimmable layer state at `token_pos`: SSM conv/state on
     // recurrent layers and the PLE conv history on PLE layers. Restores

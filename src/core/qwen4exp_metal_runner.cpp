@@ -185,6 +185,7 @@ void Qwen4ExpMetalState::reset() {
         ix.n_blocks = 0;
         ix.selected = 0;
     }
+    last_streams.clear();
 }
 
 Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
@@ -567,6 +568,14 @@ Qwen4ExpMetalState Qwen4ExpMetalRunner::create_state(std::uint32_t max_seq_len,
             kv.layer_idx = l;
             kv.k_pages = metal::ZeroCopyBuffer(pool_bytes);
             kv.v_pages = metal::ZeroCopyBuffer(pool_bytes);
+            if (kv_type == metal::KvQuantType::F16 && cfg_.indexer_head_count > 0 &&
+                cfg_.indexer_key_length > 0) {
+                const std::uint64_t idx_row_bytes =
+                    static_cast<std::uint64_t>(cfg_.indexer_key_length) * sizeof(std::uint16_t);
+                kv.indexer_k_pages = metal::ZeroCopyBuffer(
+                    static_cast<std::size_t>(prefix.max_pages) * prefix.page_tokens *
+                    idx_row_bytes);
+            }
             prefix.attn_kv.push_back(std::move(kv));
         } else {
             prefix.layer_is_full_attention[l] = false;
@@ -588,19 +597,15 @@ Qwen4ExpMetalState Qwen4ExpMetalRunner::create_state(std::uint32_t max_seq_len,
     }
 
     // The Sparse Attention Indexer keeps one F16 shared K head per KV position
-    // per full-attention layer. The sparse gather kernel only supports F16 KV,
-    // so a Q8_0 state keeps the dense path (and no indexer cache).
+    // per full-attention layer, allocated from that layer's KV Pages. The
+    // sparse gather kernel only supports F16 KV, so a Q8_0 state keeps the
+    // dense path (and no indexer K pages).
     st.indexer.resize(n_trunk_);
     if (kv_type == metal::KvQuantType::F16 && cfg_.indexer_head_count > 0 &&
         cfg_.indexer_key_length > 0) {
-        const std::uint32_t capacity = std::max<std::uint32_t>(1, max_seq_len);
-        const std::size_t row_bytes =
-            static_cast<std::size_t>(cfg_.indexer_key_length) * sizeof(std::uint16_t);
         for (std::uint32_t l = 0; l < n_trunk_; ++l) {
             if (!cfg_.is_full_attention(l)) continue;
-            auto& ix = st.indexer[l];
-            ix.capacity_tokens = capacity;
-            ix.k_cache = metal::ZeroCopyBuffer(static_cast<std::size_t>(capacity) * row_bytes);
+            st.indexer[l].capacity_tokens = prefix.max_pages * prefix.page_tokens;
         }
     }
     return st;
@@ -631,6 +636,7 @@ void Qwen4ExpMetalRunner::bind_prefix_state(Qwen4ExpMetalState& state) {
         kv.v_pages.release();
         kv.k_pages_mtl = prefix_pool_->kv_pages().k_mtl(l);
         kv.v_pages_mtl = prefix_pool_->kv_pages().v_mtl(l);
+        kv.indexer_k_pages_mtl = prefix_pool_->kv_pages().indexer_k_mtl(l);
     }
 }
 
@@ -649,14 +655,6 @@ Qwen4ExpWarmResult Qwen4ExpMetalRunner::prefill_warm(
     const Qwen4ExpWarmOptions& opts) {
     Qwen4ExpWarmResult result;
     if (tokens.empty()) return result;
-    const std::uint64_t capacity = std::max<std::uint64_t>(
-        state.prefix.max_seq_len(),
-        static_cast<std::uint64_t>(prefix_pool_->max_pool_pages()) *
-            prefix_pool_->kv_pages().page_tokens);
-    if (tokens.size() > capacity) {
-        throw std::invalid_argument(
-            "Qwen4ExpMetalRunner::prefill_warm: sequence exceeds capacity");
-    }
 
     auto& cache = prefix_pool_->cache();
     double restore_ms = 0.0;
@@ -664,14 +662,63 @@ Qwen4ExpWarmResult Qwen4ExpMetalRunner::prefill_warm(
         prefix_pool_->try_restore_from_prefix_store(tokens, opts.branch_id, &restore_ms);
     result.prefix_restore_ms = restore_ms;
 
-    // Never reuse the final token, so the LM head always has a hidden state to
-    // read (the 100% hit case is handled by #90).
+    const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+
+    // A 100% hit can resume exactly at the tip when the tip checkpoint carries
+    // the last token's hidden state: the LM head reads it directly. Otherwise
+    // fall back to re-evaluating the final token so a hidden state exists.
     auto match = cache.lookup(tokens);
-    if (match.cache_n == tokens.size() && tokens.size() > 0) {
+    const bool full_hit =
+        match.cache_n == total && total > 0 && match.checkpoint != nullptr &&
+        checkpoint_has_hidden_streams(*match.checkpoint);
+    if (match.cache_n == total && total > 0 && !full_hit) {
         match = cache.lookup(tokens.first(tokens.size() - 1));
     }
     const std::uint32_t cache_n = match.cache_n;
     result.cache_n = cache_n;
+
+    if (full_hit) {
+        if (opts.should_abort && opts.should_abort()) {
+            result.aborted = true;
+            result.prompt_n = 0;
+            return result;
+        }
+        state.reset();
+        bind_prefix_state(state);
+        upload_page_table(state, match.page_table);
+        prefix_pool_->restore_checkpoint(state, *match.checkpoint);
+        state.tokens.assign(tokens.begin(), tokens.end());
+        state.prefix.current_seq_len = cache_n;
+        // Put the restored tip hidden state back where the LM head reads it.
+        const std::size_t H = static_cast<std::size_t>(cfg_.hyper_connection_count) *
+                              cfg_.d_model;
+        if (state.last_streams.size() != H) {
+            throw std::runtime_error(
+                "Qwen4ExpMetalRunner::prefill_warm: tip hidden state size mismatch");
+        }
+        auto* dst = static_cast<std::uint16_t*>(streams_.contents());
+        for (std::size_t i = 0; i < H; ++i) dst[i] = f32_to_f16_bits(state.last_streams[i]);
+        run_output_head(0, result.logits);
+        result.prompt_n = 0;
+        return result;
+    }
+
+    // A long prompt may need more KV Pages than the pool started with: grow it
+    // (within the Memory Ledger) instead of rejecting the warm turn.
+    if (prefix_pool_->kv_pages().page_tokens > 0) {
+        const std::uint32_t needed_pages =
+            (total + prefix_pool_->kv_pages().page_tokens - 1u) /
+            prefix_pool_->kv_pages().page_tokens;
+        // Existing branches keep their pages; the new plan shares some and
+        // allocates the rest, so reserve both.
+        prefix_pool_->ensure_capacity(cache.stats().active_physical_pages +
+                                      needed_pages);
+    }
+    if (tokens.size() > static_cast<std::uint64_t>(prefix_pool_->max_pool_pages()) *
+                             prefix_pool_->kv_pages().page_tokens) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::prefill_warm: sequence exceeds capacity");
+    }
 
     auto plan = cache.begin_branch_write(tokens, match);
     if (plan.page_table.size() > prefix_pool_->max_pool_pages()) {
@@ -695,7 +742,6 @@ Qwen4ExpWarmResult Qwen4ExpMetalRunner::prefill_warm(
     state.prefix.current_seq_len = cache_n;
 
     std::vector<PrefixCheckpointData> captured;
-    const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
     const std::uint32_t periodic = cache.config().periodic_checkpoint_interval;
     std::uint32_t pos = cache_n;
 
@@ -1111,14 +1157,14 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
             layer < state.indexer.size() ? &state.indexer[layer] : nullptr;
         const Qwen4ExpIndexerWeights& iw = layers_[layer].indexer;
         const bool indexer_ready =
-            ix != nullptr && ix->k_cache.valid() && kv_type_ == metal::KvQuantType::F16 &&
-            iw.q_proj.valid() && iw.k_proj.valid();
+            ix != nullptr && kv.indexer_k_buf() != nullptr &&
+            kv_type_ == metal::KvQuantType::F16 && iw.q_proj.valid() && iw.k_proj.valid();
 
         Qwen4ExpIndexerCache cache;
         Qwen4ExpIndexerResult result;
         Qwen4ExpIndexerContext ctx;
         if (indexer_ready) {
-            cache.k_cache = ix->k_cache.native_buffer();
+            cache.k_cache = kv.indexer_k_buf();
             cache.capacity_tokens = ix->capacity_tokens;
             ctx.kernel = &sparse_indexer_;
             ctx.weights = &iw;
@@ -1287,6 +1333,16 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32(
 
     std::vector<float> logits;
     run_output_head(last_chunk - 1u, logits);
+
+    // Keep the tip token's streams so a Prefix Checkpoint can carry them and a
+    // 100% hit can run the LM head without re-evaluating.
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::size_t H = static_cast<std::size_t>(hc) * d;
+    const auto* row = static_cast<const std::uint16_t*>(streams_.contents()) +
+                      static_cast<std::size_t>(last_chunk - 1u) * H;
+    state.last_streams.resize(H);
+    for (std::size_t i = 0; i < H; ++i) state.last_streams[i] = f16_bits_to_f32(row[i]);
     return logits;
 }
 

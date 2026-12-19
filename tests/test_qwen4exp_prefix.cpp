@@ -113,6 +113,29 @@ TEST_CASE("Qwen4Exp SSM/PLE Prefix Checkpoint restores exactly") {
     CHECK_THROWS_AS(pool.restore_checkpoint(restored, bad), std::runtime_error);
 }
 
+TEST_CASE("A 100% prefix hit resumes at the tip and evaluates no suffix tokens") {
+    Fixture f("m1infer_q4_prefix_full_hit");
+    const auto& runner = *f.runner;
+    Qwen4ExpPrefixPool pool(runner.config(), pool_config());
+    const auto tokens = make_tokens(300, 4);
+
+    auto first_state = runner.create_forward_state(512);
+    const auto first = runner.prefill_warm(tokens, pool, first_state, {.branch_id = 1});
+    REQUIRE(first.cache_n == 0);
+    REQUIRE(first.prompt_n == tokens.size());
+    REQUIRE(!first.logits.empty());
+
+    // Repeating the exact prompt is a 100% hit: the tip checkpoint carries the
+    // hidden state, so the LM head runs without evaluating a single token.
+    auto second_state = runner.create_forward_state(512);
+    const auto second = runner.prefill_warm(tokens, pool, second_state, {.branch_id = 2});
+    CHECK(second.cache_n == tokens.size());
+    CHECK(second.prompt_n == 0);
+    CHECK(second.checkpoints_captured == 0);
+    REQUIRE(second.logits.size() == first.logits.size());
+    CHECK(max_abs_diff(second.logits, first.logits) < 1e-4);
+}
+
 TEST_CASE("Branched Warm Prefix Turn reuses the LCP, shares KV Pages, and matches a cold run") {
     Fixture f("m1infer_q4_prefix_branch");
     const auto& runner = *f.runner;
@@ -152,6 +175,34 @@ TEST_CASE("Branched Warm Prefix Turn reuses the LCP, shares KV Pages, and matche
     REQUIRE(!branch_match.page_table.empty());
     CHECK(branch_match.page_table[0] == full_match.page_table[0]);
     CHECK(pool.cache().stats().cow_copies >= 1);
+}
+
+TEST_CASE("Warm-prefix reuse grows the KV pool past its initial page cap") {
+    Fixture f("m1infer_q4_prefix_grow");
+    const auto& runner = *f.runner;
+    Qwen4ExpPrefixPoolConfig cfg;
+    cfg.page_tokens = 8;
+    cfg.max_pool_pages = 8; // 64 tokens: far below the prompt
+    Qwen4ExpPrefixPool pool(runner.config(), cfg);
+    const auto tokens = make_tokens(200, 6);
+
+    auto state = runner.create_forward_state(256);
+    const auto first = runner.prefill_warm(tokens, pool, state, {.branch_id = 1});
+    CHECK(first.cache_n == 0);
+    CHECK(first.prompt_n == tokens.size());
+    CHECK(pool.max_pool_pages() >= (tokens.size() + 7) / 8);
+
+    auto again = runner.create_forward_state(256);
+    const auto hit = runner.prefill_warm(tokens, pool, again, {.branch_id = 2});
+    CHECK(hit.cache_n == tokens.size());
+    CHECK(hit.prompt_n == 0);
+
+    // The shipped 64-page default is an initial size, not a hard cap: it grows
+    // on demand so a prompt longer than 64 pages still gets a warm turn.
+    Qwen4ExpPrefixPool capped(runner.config(), Qwen4ExpPrefixPoolConfig{});
+    REQUIRE(capped.max_pool_pages() == 64);
+    capped.ensure_capacity(65);
+    CHECK(capped.max_pool_pages() >= 65);
 }
 
 TEST_CASE("Prefix Store spill and restore survives an engine restart") {
