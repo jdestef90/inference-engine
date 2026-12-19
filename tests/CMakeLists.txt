@@ -53,6 +53,12 @@ m1infer_add_test(test_gemma4_tokenizer
   SOURCES test_gemma4_tokenizer.cpp
   LIBS m1infer::core)
 
+# qwen4 (gpt2 byte-BPE + tokenizer.ggml.pre=qwen4) shares the qwen35 tokenizer
+# implementation; this covers the qwen4-specific pre-tokenizer rules.
+m1infer_add_test(test_qwen4_tokenizer
+  SOURCES test_qwen4_tokenizer.cpp
+  LIBS m1infer::core)
+
 m1infer_add_test(test_sampler
   SOURCES test_sampler.cpp
   LIBS m1infer::core)
@@ -64,6 +70,12 @@ m1infer_add_test(test_qwen35_runner
 m1infer_add_test(test_qwen4exp_runner
   SOURCES test_qwen4exp_runner.cpp
   LIBS m1infer::core)
+
+# qwen4exp server dispatch: family traits selection, ForwardState generation,
+# and reasoning-budget close-tag injection through the unified engine.
+m1infer_add_test(test_qwen4exp_server
+  SOURCES test_qwen4exp_server.cpp
+  LIBS m1infer::server)
 
 # qwen4exp full-attention layer parity against a CPU reference: .mm because it
 # drives Metal directly (PagedAttention + DenseKernels).
@@ -101,6 +113,11 @@ target_link_libraries(verify_live_qwen4exp PRIVATE m1infer_flags m1infer::core)
 # On-demand live Gemma-4-12b MTP verification binary (not registered with ctest).
 add_executable(verify_live_gemma4_mtp verify_live_gemma4_mtp.cpp)
 target_link_libraries(verify_live_gemma4_mtp PRIVATE m1infer_flags m1infer::core)
+
+# On-demand live qwen4 tokenizer verification against llama.cpp on the real
+# Qwen4 GGUF (not registered with ctest: it needs the real model on disk).
+add_executable(verify_live_qwen4_tokenizer verify_live_qwen4_tokenizer.cpp)
+target_link_libraries(verify_live_qwen4_tokenizer PRIVATE m1infer_flags m1infer::core)
 
 # On-demand live qwen4exp PLE-table verification binary (not registered with ctest).
 add_executable(verify_live_qwen4exp_ple verify_live_qwen4exp_ple.cpp)

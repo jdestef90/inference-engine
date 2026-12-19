@@ -10,6 +10,7 @@
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35_tokenizer.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
+#include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/core/sampler.hpp>
 #include <m1infer/weights/gguf.hpp>
@@ -226,6 +227,24 @@ struct Gemma4Traits {
         }
         return true;
     }
+};
+
+// qwen4exp family facts shared by the engine and the HTTP layer. The native
+// format is ChatML-style with ` thinking` reasoning and XML tool calls, the same
+// shape the Qwen streaming parser understands.
+struct Qwen4ExpTraits {
+    using Tokenizer = core::Qwen35Tokenizer;
+
+    // No system/tools prefix checkpoint yet: this engine has no PrefixPool.
+    static constexpr const char* kEndTurnToken = "<|im_end|>";
+    // Qwen4's chat template writes `' + reasoning + '' + content`, so the
+    // injected close has no trailing newline.
+    static constexpr std::string_view kReasoningCloseTag = "</think>";
+    static constexpr const char* kUnsupportedMsg =
+        "m1infer serve: unsupported architecture (qwen4exp runner only)";
+
+    static bool supports_arch(std::string_view arch) { return arch == "qwen4exp"; }
+    static std::string context_key(std::string_view) { return "qwen4exp.context_length"; }
 };
 
 template <typename Traits>
@@ -886,6 +905,308 @@ private:
 using Qwen35Engine = FamilyEngine<Qwen35Traits>;
 using Gemma4Engine = FamilyEngine<Gemma4Traits>;
 
+// qwen4exp engine over the CPU tracer runner (#70). Unlike the other families
+// it owns one ForwardState per turn instead of a paged PrefixPool, so it
+// implements the GenerationEngine seam directly while keeping the family
+// facts (end-turn token, reasoning close tag, context key) in Qwen4ExpTraits.
+class Qwen4ExpEngine final : public GenerationEngine {
+public:
+    explicit Qwen4ExpEngine(RealEngineConfig cfg)
+        : cfg_(std::move(cfg)), ledger_(cfg_.max_memory_gib) {}
+
+    ~Qwen4ExpEngine() override { unload(); }
+
+    std::uint32_t max_context_tokens(const ModelEntry& entry) override {
+        ensure_metadata(entry);
+        return core::compute_effective_max_context_tokens(
+            meta_context_, ledger_.ceiling_bytes(), meta_kv_bytes_per_page_,
+            core::kDefaultKvPageTokens);
+    }
+
+    std::uint32_t prompt_token_count(const ModelEntry& entry,
+                                     std::string_view rendered_prompt) override {
+        ensure_metadata(entry);
+        if (!meta_tokenizer_) return static_cast<std::uint32_t>(rendered_prompt.size() / 4 + 1);
+        return static_cast<std::uint32_t>(
+            meta_tokenizer_->encode(rendered_prompt, /*parse_special=*/true).size());
+    }
+
+    std::string chat_template(const ModelEntry& entry) override {
+        ensure_metadata(entry);
+        return meta_chat_template_;
+    }
+
+    std::vector<std::int32_t> tokenize_prompt(const ModelEntry& entry,
+                                              std::string_view rendered_prompt) override {
+        ensure_metadata(entry);
+        if (!meta_tokenizer_) return {};
+        return meta_tokenizer_->encode(rendered_prompt, /*parse_special=*/true);
+    }
+
+    void load_model(const ModelEntry& entry, const std::function<void()>& on_keepalive) override {
+        double swap_ms = 0.0;
+        ensure_loaded(entry, on_keepalive, swap_ms);
+    }
+
+    GenerationResult generate(const ModelEntry& entry, std::string_view rendered_prompt,
+                              const ResolvedSampling& sampling, std::uint32_t max_tokens,
+                              std::uint64_t seed, const GenerationCallbacks& callbacks) override {
+        GenerationResult result;
+        double swap_ms = 0.0;
+        ensure_loaded(entry, callbacks.on_keepalive, swap_ms);
+        result.swapped = swap_ms > 0.0;
+        result.timings.swap_ms = swap_ms;
+        ensure_metadata(entry);
+
+        auto ids = !callbacks.pretokenized_prompt.empty()
+                       ? std::vector<std::int32_t>(callbacks.pretokenized_prompt.begin(),
+                                                  callbacks.pretokenized_prompt.end())
+                       : meta_tokenizer_->encode(rendered_prompt, /*parse_special=*/true);
+        if (ids.empty()) {
+            ids.push_back(meta_tokenizer_->bos_token_id() >= 0
+                              ? meta_tokenizer_->bos_token_id()
+                              : 0);
+        }
+        result.prompt_tokens = static_cast<std::uint32_t>(ids.size());
+        const std::uint32_t effective_max = max_context_tokens(entry);
+        const std::uint32_t room = effective_max > ids.size()
+                                      ? effective_max - static_cast<std::uint32_t>(ids.size())
+                                      : 0;
+        const std::uint32_t gen_cap = std::min(max_tokens, room);
+
+        core::SamplingParams params;
+        params.temperature = sampling.temperature;
+        params.top_p = sampling.top_p;
+        params.top_k = sampling.top_k;
+        params.min_p = sampling.min_p;
+        if (meta_cfg_.eos_token_id >= 0) {
+            params.stop_tokens.push_back(meta_cfg_.eos_token_id);
+        }
+        if (const std::int32_t end_turn =
+                meta_tokenizer_->token_to_id(Qwen4ExpTraits::kEndTurnToken);
+            end_turn >= 0) {
+            params.stop_tokens.push_back(end_turn);
+        }
+
+        const std::uint32_t seq_cap =
+            static_cast<std::uint32_t>(ids.size()) + gen_cap + 16u;
+        auto state = runner_->create_forward_state(seq_cap);
+        const auto t_prefill0 = std::chrono::steady_clock::now();
+        const auto logits = runner_->eval_logits_f32(ids, state, 0);
+        const auto t_prefill1 = std::chrono::steady_clock::now();
+        result.timings.prompt_ms =
+            std::chrono::duration<double, std::milli>(t_prefill1 - t_prefill0).count();
+        result.timings.prompt_n = static_cast<std::int64_t>(ids.size());
+
+        std::mt19937_64 rng(seed);
+        std::vector<std::int32_t> recent = ids;
+        std::vector<std::int32_t> generated;
+        auto emit_token = [&](std::int32_t token_id) {
+            generated.push_back(token_id);
+            recent.push_back(token_id);
+            if (callbacks.on_token) {
+                const std::int32_t one[1] = {token_id};
+                callbacks.on_token(meta_tokenizer_->decode(
+                    std::span<const std::int32_t>(one, 1), /*skip_special_tokens=*/false));
+            }
+        };
+
+        if (gen_cap > 0) {
+            auto first = sample_from_full_logits(logits, params, recent, rng);
+            if (first.token_id >= 0 && !first.is_stop) {
+                emit_token(first.token_id);
+            } else {
+                result.timings.predicted_n = 0;
+                return result;
+            }
+        }
+
+        std::uint32_t pos = static_cast<std::uint32_t>(ids.size());
+        bool hit_length = gen_cap > 0 && generated.size() >= gen_cap;
+        bool stop_hit = false;
+
+        auto run_step = [&](std::int32_t tok, std::uint32_t step_pos) {
+            const std::int32_t one[1] = {tok};
+            return runner_->eval_logits_f32(
+                std::span<const std::int32_t>(one, 1), state, step_pos);
+        };
+        auto maybe_inject_close = [&](bool force_pending) {
+            if (hit_length || stop_hit || generated.empty() || generated.size() >= gen_cap) {
+                return;
+            }
+            const bool should_inject =
+                force_pending ||
+                (callbacks.should_inject_reasoning_close &&
+                 callbacks.should_inject_reasoning_close());
+            if (!should_inject) return;
+            const auto close_ids = meta_tokenizer_->encode(
+                Qwen4ExpTraits::kReasoningCloseTag, /*parse_special=*/true);
+            auto cands = run_step(generated.back(), pos++);
+            for (std::int32_t cid : close_ids) {
+                recent.push_back(cid);
+                cands = run_step(cid, pos++);
+            }
+            auto next_res = sample_from_full_logits(cands, params, recent, rng);
+            if (next_res.token_id < 0 || next_res.is_stop) {
+                stop_hit = true;
+                return;
+            }
+            emit_token(next_res.token_id);
+            if (generated.size() >= gen_cap) hit_length = true;
+        };
+
+        const auto t_decode0 = std::chrono::steady_clock::now();
+        if (!hit_length && !generated.empty() && callbacks.should_inject_reasoning_close &&
+            callbacks.should_inject_reasoning_close()) {
+            maybe_inject_close(/*force_pending=*/true);
+        }
+        while (!hit_length && !stop_hit && generated.size() < gen_cap) {
+            if (callbacks.should_abort && callbacks.should_abort()) {
+                result.stop = StopKind::Aborted;
+                break;
+            }
+            const auto cands = run_step(generated.back(), pos++);
+            auto res = sample_from_full_logits(cands, params, recent, rng);
+            if (res.token_id < 0 || res.is_stop) break;
+            emit_token(res.token_id);
+            if (generated.size() >= gen_cap) {
+                hit_length = true;
+                break;
+            }
+            maybe_inject_close(/*force_pending=*/false);
+        }
+        if (hit_length && generated.size() >= gen_cap) {
+            result.stop = StopKind::Length;
+        }
+        result.timings.predicted_n = static_cast<std::int64_t>(generated.size());
+        result.timings.predicted_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_decode0)
+                .count();
+        return result;
+    }
+
+    EngineStatus status() const override {
+        EngineStatus st;
+        st.loaded = runner_ != nullptr;
+        st.model_id = loaded_id_;
+        if (st.loaded) st.residency_mode = "Expert-Streamed";
+        st.ledger_ceiling_bytes = ledger_.ceiling_bytes();
+        st.ledger_reserved_bytes = ledger_.reserved_bytes();
+        st.ledger_weights_bytes =
+            ledger_.usage(core::LedgerCategory::Weights).reserved_bytes;
+        st.ledger_caches_bytes = ledger_.usage(core::LedgerCategory::Caches).reserved_bytes;
+        st.ledger_scratch_bytes = ledger_.usage(core::LedgerCategory::Scratch).reserved_bytes;
+        st.ledger_prefix_state_bytes =
+            ledger_.usage(core::LedgerCategory::PrefixState).reserved_bytes;
+        st.prefill_chunk_tokens = prefill_chunk_tokens();
+        return st;
+    }
+
+    std::string architecture(const ModelEntry& entry) override {
+        ensure_metadata(entry);
+        return meta_arch_;
+    }
+
+    std::size_t flush_prefix_state_on_shutdown() override { return 0; }
+    std::size_t shed_cold_prefix_state() override { return 0; }
+    bool trim_expert_cache(std::size_t) override { return false; }
+
+    void set_prefill_chunk_tokens(std::uint32_t tokens) override {
+        desired_chunk_tokens_ = tokens;
+    }
+    std::uint32_t prefill_chunk_tokens() const override { return desired_chunk_tokens_; }
+
+    void unload() override {
+        runner_.reset();
+        loaded_id_.clear();
+        loaded_path_.clear();
+        std::lock_guard<std::mutex> lock(meta_mutex_);
+        meta_loaded_ = false;
+        meta_path_.clear();
+        meta_arch_.clear();
+        meta_context_ = 1048576;
+        meta_kv_bytes_per_page_ = 0;
+        meta_chat_template_.clear();
+        meta_tokenizer_.reset();
+    }
+
+private:
+    void ensure_metadata(const ModelEntry& entry) {
+        const auto canonical = entry.canonical_path();
+        std::lock_guard<std::mutex> lock(meta_mutex_);
+        if (meta_loaded_ && meta_path_ == canonical) return;
+        const auto pack = weights::WeightPack::open(entry.path);
+        meta_arch_ = pack.architecture();
+        if (!Qwen4ExpTraits::supports_arch(meta_arch_)) {
+            throw std::runtime_error(Qwen4ExpTraits::kUnsupportedMsg);
+        }
+        const std::string ctx_key = Qwen4ExpTraits::context_key(meta_arch_);
+        meta_context_ = pack.has_kv(ctx_key) ? pack.get_u32(ctx_key) : 1048576u;
+        meta_cfg_ = core::Qwen4ExpConfig::from_weight_pack(pack);
+        try {
+            meta_kv_bytes_per_page_ = meta_cfg_.kv_bytes_per_page();
+        } catch (const std::exception&) {
+            // Tiny synthetic configs may have a head width the paged KV
+            // layout does not accept; context is then bounded by the model
+            // metadata only.
+            meta_kv_bytes_per_page_ = 0;
+        }
+        meta_chat_template_ = pack.get_string_or("tokenizer.chat_template", "");
+        meta_tokenizer_.emplace(Qwen4ExpTraits::Tokenizer::from_weight_pack(pack));
+        meta_path_ = canonical;
+        meta_loaded_ = true;
+    }
+
+    void ensure_loaded(const ModelEntry& entry, const std::function<void()>& on_keepalive,
+                       double& swap_ms_out) {
+        const auto canonical = entry.canonical_path();
+        if (runner_ && loaded_path_ == canonical) {
+            loaded_id_ = entry.id; // same-weight alias: 0 ms
+            swap_ms_out = 0.0;
+            return;
+        }
+        if (runner_) {
+            if (on_keepalive) on_keepalive();
+            unload();
+            if (on_keepalive) on_keepalive();
+        }
+        ensure_metadata(entry);
+        if (on_keepalive) on_keepalive();
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            const auto gguf = weights::GgufFile::open(entry.path);
+            runner_ = std::make_unique<core::Qwen4ExpRunner>(gguf);
+        } catch (const std::exception& e) {
+            throw std::runtime_error("m1infer serve: failed to load qwen4exp model '" +
+                                     entry.path.string() + "': " + e.what());
+        }
+        loaded_path_ = canonical;
+        loaded_id_ = entry.id;
+        swap_ms_out = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    }
+
+    RealEngineConfig cfg_;
+    core::MemoryLedger ledger_;
+
+    mutable std::mutex meta_mutex_;
+    bool meta_loaded_ = false;
+    std::filesystem::path meta_path_;
+    std::string meta_arch_;
+    std::uint32_t meta_context_ = 1048576;
+    std::uint64_t meta_kv_bytes_per_page_ = 0;
+    core::Qwen4ExpConfig meta_cfg_{};
+    std::string meta_chat_template_;
+    std::optional<core::Qwen35Tokenizer> meta_tokenizer_;
+
+    std::unique_ptr<core::Qwen4ExpRunner> runner_;
+    std::filesystem::path loaded_path_;
+    std::string loaded_id_;
+    std::uint32_t desired_chunk_tokens_ = 2048;
+};
+
 class UnifiedEngine final : public GenerationEngine {
 public:
     explicit UnifiedEngine(RealEngineConfig cfg) : cfg_(std::move(cfg)) {}
@@ -911,16 +1232,17 @@ public:
     }
     EngineStatus status() const override {
         if (gemma_ && gemma_->status().loaded) return gemma_->status();
+        if (qwen4_ && qwen4_->status().loaded) return qwen4_->status();
         if (qwen_ && qwen_->status().loaded) return qwen_->status();
         return engine().status();
     }
     void load_model(const ModelEntry& entry, const std::function<void()>& on_keepalive) override {
         GenerationEngine* picked = pick(entry);
-        if (picked == gemma_.get()) {
-            if (qwen_) qwen_->unload();
-        } else if (gemma_) {
-            gemma_->unload();
-        }
+        // Zero-overlap: every other family's resident weights are released
+        // before the incoming family loads.
+        if (picked != qwen_.get() && qwen_) qwen_->unload();
+        if (picked != gemma_.get() && gemma_) gemma_->unload();
+        if (picked != qwen4_.get() && qwen4_) qwen4_->unload();
         if (desired_chunk_tokens_ != 2048) picked->set_prefill_chunk_tokens(desired_chunk_tokens_);
         picked->load_model(entry, on_keepalive);
     }
@@ -928,34 +1250,41 @@ public:
         std::uint64_t n = 0;
         if (qwen_) n += qwen_->resident_model_bytes();
         if (gemma_) n += gemma_->resident_model_bytes();
+        if (qwen4_) n += qwen4_->resident_model_bytes();
         return n;
     }
     std::size_t shed_cold_prefix_state() override {
         std::size_t n = 0;
         if (qwen_) n += qwen_->shed_cold_prefix_state();
         if (gemma_) n += gemma_->shed_cold_prefix_state();
+        if (qwen4_) n += qwen4_->shed_cold_prefix_state();
         return n;
     }
     bool trim_expert_cache(std::size_t bytes) override {
         bool trimmed = false;
         if (qwen_) trimmed = qwen_->trim_expert_cache(bytes) || trimmed;
         if (gemma_) trimmed = gemma_->trim_expert_cache(bytes) || trimmed;
+        if (qwen4_) trimmed = qwen4_->trim_expert_cache(bytes) || trimmed;
         return trimmed;
     }
     void set_expert_cache_trim_callback(std::function<bool(std::size_t)> callback) override {
         trim_callback_ = callback;
         if (qwen_) qwen_->set_expert_cache_trim_callback(callback);
         if (gemma_) gemma_->set_expert_cache_trim_callback(callback);
+        if (qwen4_) qwen4_->set_expert_cache_trim_callback(callback);
     }
     void set_prefill_chunk_tokens(std::uint32_t tokens) override {
         desired_chunk_tokens_ = tokens;
         if (qwen_) qwen_->set_prefill_chunk_tokens(tokens);
         if (gemma_) gemma_->set_prefill_chunk_tokens(tokens);
+        if (qwen4_) qwen4_->set_prefill_chunk_tokens(tokens);
     }
     std::uint32_t prefill_chunk_tokens() const override {
         if (gemma_ && gemma_->status().loaded) return gemma_->prefill_chunk_tokens();
+        if (qwen4_ && qwen4_->status().loaded) return qwen4_->prefill_chunk_tokens();
         if (qwen_ && qwen_->status().loaded) return qwen_->prefill_chunk_tokens();
         if (gemma_) return gemma_->prefill_chunk_tokens();
+        if (qwen4_) return qwen4_->prefill_chunk_tokens();
         if (qwen_) return qwen_->prefill_chunk_tokens();
         return desired_chunk_tokens_;
     }
@@ -966,11 +1295,13 @@ public:
         std::size_t n = 0;
         if (qwen_) n += qwen_->flush_prefix_state_on_shutdown();
         if (gemma_) n += gemma_->flush_prefix_state_on_shutdown();
+        if (qwen4_) n += qwen4_->flush_prefix_state_on_shutdown();
         return n;
     }
     void unload() override {
         if (qwen_) qwen_->unload();
         if (gemma_) gemma_->unload();
+        if (qwen4_) qwen4_->unload();
     }
 
 private:
@@ -1003,7 +1334,8 @@ private:
         return *qwen_;
     }
     GenerationEngine* pick(const ModelEntry& entry) {
-        if (peek_architecture(entry) == "gemma4") {
+        const std::string arch = peek_architecture(entry);
+        if (arch == "gemma4") {
             if (!gemma_) {
                 gemma_ = std::make_unique<Gemma4Engine>(cfg_);
                 if (trim_callback_) gemma_->set_expert_cache_trim_callback(trim_callback_);
@@ -1013,12 +1345,23 @@ private:
             }
             return gemma_.get();
         }
+        if (arch == "qwen4exp") {
+            if (!qwen4_) {
+                qwen4_ = std::make_unique<Qwen4ExpEngine>(cfg_);
+                if (trim_callback_) qwen4_->set_expert_cache_trim_callback(trim_callback_);
+                if (desired_chunk_tokens_ != 2048) {
+                    qwen4_->set_prefill_chunk_tokens(desired_chunk_tokens_);
+                }
+            }
+            return qwen4_.get();
+        }
         return &engine();
     }
 
     RealEngineConfig cfg_;
     mutable std::unique_ptr<GenerationEngine> qwen_;
     mutable std::unique_ptr<GenerationEngine> gemma_;
+    mutable std::unique_ptr<GenerationEngine> qwen4_;
     mutable std::mutex arch_mutex_;
     mutable std::map<std::string, std::string> arch_cache_;
     std::uint32_t desired_chunk_tokens_ = 2048;

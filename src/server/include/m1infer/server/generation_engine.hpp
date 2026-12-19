@@ -213,9 +213,9 @@ struct RealEngineConfig {
     double prefix_store_gib = 16.0;
 };
 
-// Real Metal engine dispatching on GGUF architecture: qwen35 and gemma4
-// RAM-Resident runners (throws std::runtime_error for unsupported
-// architectures such as qwen35moe) and on GGUF load failures.
+// Real engine dispatching on GGUF architecture through per-family traits:
+// qwen35/qwen35moe and gemma4 (dense + MoE) plus qwen4exp. Throws
+// std::runtime_error for unsupported architectures and on GGUF load failures.
 std::unique_ptr<GenerationEngine> make_unified_engine(RealEngineConfig cfg);
 
 } // namespace m1infer::server
