@@ -72,6 +72,13 @@ public:
     std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
     metal::KvQuantType kv_type() const { return kv_type_; }
 
+    // Routes PLE table row reads through `cache` (the bounded, ledger-accounted
+    // NVMe stream). When null (the default) rows are read directly from the
+    // model file, which stays byte-identical to the uncached path. The cache
+    // must outlive the runner and describe the same table geometry.
+    void attach_ple_cache(PleTableCache* cache) { ple_cache_ = cache; }
+    PleTableCache* ple_cache() const { return ple_cache_; }
+
     Qwen4ExpMetalState create_state(std::uint32_t max_seq_len,
                                     metal::KvQuantType kv_type = metal::KvQuantType::F16) const;
 
@@ -113,7 +120,9 @@ private:
                  std::size_t x_ffn_offset, std::size_t slot_table_offset);
     void run_output_head(std::uint32_t token_row, std::vector<float>& logits);
 
-    // Host-side PLE helpers (the table is read from storage, never pinned).
+    // Host-side PLE helpers. Rows come through the attached PleTableCache when
+    // present, otherwise straight from the model file; the table is never
+    // pinned dense.
     void gather_ple_rows(std::span<const std::uint64_t> rows, std::uint32_t row_elems,
                          std::vector<float>& out) const;
     void run_ple_sublayer(std::uint32_t layer, std::vector<float>& streams,
@@ -168,6 +177,8 @@ private:
     std::size_t off_token_ids_ = 0;
     std::size_t off_ple_emb_ = 0;
     std::size_t off_ple_rows_ = 0;
+
+    PleTableCache* ple_cache_ = nullptr;
 
     // F16 stream buffer [M, hc * d_model], persistent across layers.
     metal::ZeroCopyBuffer streams_;
