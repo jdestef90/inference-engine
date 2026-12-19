@@ -137,6 +137,11 @@ target_link_libraries(verify_live_qwen4exp_ple_cache PRIVATE m1infer_flags m1inf
 add_executable(verify_live_qwen4exp_forward verify_live_qwen4exp_forward.cpp)
 target_link_libraries(verify_live_qwen4exp_forward PRIVATE m1infer_flags m1infer::core)
 
+# On-demand live zero-swap rotation / synchronous-unload verification through
+# the real serve engine (not registered with ctest: it needs the model files).
+add_executable(verify_live_qwen4exp_rotation verify_live_qwen4exp_rotation.cpp)
+target_link_libraries(verify_live_qwen4exp_rotation PRIVATE m1infer_flags m1infer::server)
+
 m1infer_add_test(test_paged_attention
   SOURCES test_paged_attention.mm
   LIBS m1infer::metal)

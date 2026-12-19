@@ -125,6 +125,14 @@ Qwen4ExpConfig config_from_kv(const Source& src, const std::string& arch,
     if (cfg.nextn_predict_layers > cfg.n_layers) {
         throw std::runtime_error("Qwen4ExpConfig: nextn_predict_layers exceeds block_count");
     }
+    // The n-gram hash indexes layer_multipliers[j] for j < ngram_size on every
+    // PLE layer; a short array would read past its end during token hashing.
+    if (!cfg.ple_layers.empty() &&
+        (cfg.ple_ngram_size == 0 ||
+         cfg.ple_layer_multipliers.size() < cfg.ple_ngram_size)) {
+        throw std::runtime_error(
+            "Qwen4ExpConfig: ple.layer_multipliers must cover ple.ngram_size");
+    }
     if (cfg.n_q_heads % cfg.n_kv_heads != 0) {
         throw std::runtime_error("Qwen4ExpConfig: head_count must be a multiple of head_count_kv");
     }
@@ -160,8 +168,10 @@ bool Qwen4ExpConfig::is_full_attention(std::uint32_t layer_idx) const {
 }
 
 std::uint32_t Qwen4ExpConfig::full_attention_count() const {
+    // Trunk layers only: the embedded nextn MTP block has no executable
+    // attention and must not reserve KV page bytes.
     std::uint32_t count = 0;
-    for (std::uint32_t l = 0; l < n_layers; ++l) {
+    for (std::uint32_t l = 0; l < trunk_layer_count(); ++l) {
         if (is_full_attention(l)) {
             ++count;
         }

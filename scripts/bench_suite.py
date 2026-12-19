@@ -3,7 +3,7 @@
 
 Zero-dependency stdlib Python 3. Gates m1infer against
 ``docs/benchmarks/m1-16gb-baseline.json`` and the quantitative release gates
-in ``docs/ARCHITECTURE.md`` across the four v1 models:
+in ``docs/ARCHITECTURE.md`` across the v1 models plus ``qwen4exp``:
 
   parity        greedy temp=0 top-1 + 32-token exact match and logit cosine
                 >= 0.999 (>= 0.9999 with the F16 KV toggle) vs a llama-server
@@ -16,15 +16,17 @@ in ``docs/ARCHITECTURE.md`` across the four v1 models:
                 >= 2x Model-Swap return TTFT, < 5 s MoE cold loads,
                 >= 1.0x dense Cold Prefill vs baseline, decode floors
                 (Qwen3.5-4B >= 16.0, Gemma-4-12b+MTP >= 9.6,
-                Gemma-4-26B-A4B >= 8.5, Qwen3.6-35B-A3B >= 10.5 tok/s;
-                MoE also >= 90% Expert Cache hits).
+                Gemma-4-26B-A4B >= 8.5, Qwen3.6-35B-A3B >= 10.5,
+                Qwen4-35B-A3B >= 7.8 tok/s; MoE also >= 90% Expert Cache
+                hits).
   pingpong      Multi-Session Ping-Pong on Qwen3.5-4B / Qwen3.6-35B-A3B:
                 ~64K main + ~16K subagent + ~2K stray, then return to main:
                 > 90% prefix reuse (cache_n), < 2 s return TTFT,
                 0.00 MiB vm.swapusage delta.
-  memory        full 4-model Model-Swap rotation at the 13.5 GiB ceiling:
-                0.00 MiB swap delta, < 50 MiB phys_footprint within 2 s of
-                synchronous POST /unload.
+  memory        full Model-Swap rotation (all discovered models, Qwen4
+                included) at the 13.5 GiB ceiling: 0.00 MiB swap delta,
+                < 50 MiB phys_footprint within 2 s of synchronous POST
+                /unload.
 
 Honest SKIP policy (explicit, never silent): a hard gate that cannot run
 (missing model file, missing/unusable oracle, bench mode not wired for the
@@ -94,6 +96,16 @@ MODEL_SPECS = {
         "kind": "moe",            # gemma4 (is_moe) Expert-Streamed
         "moe": True,
         "decode_gate_tps": 8.5,
+    },
+    "Qwen4-35B-A3B": {
+        # Split GGUF: the first shard is the entry point (the second is opened
+        # through it). ~11 GiB of the file is the NVMe-streamed PLE table.
+        "candidates": ["Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf"],
+        "draft_candidates": [],
+        "kind": "moe",            # qwen4exp Expert-Streamed
+        "moe": True,
+        # 0.95x of the measured 8.2 tg t/s baseline floor.
+        "decode_gate_tps": 7.8,
     },
 }
 HYBRID_SSM_MODELS = ["Qwen3.5-4B", "Qwen3.6-35B-A3B"]
@@ -1102,7 +1114,7 @@ def gate_memory(cfg):
                                   f"model file not found under {cfg.models_dir}"))
     if len(present) < len(cfg.models):
         results.append(GateResult("memory/rotation", "SKIP",
-                                  f"full 4-model rotation needs all models; present={sorted(present)}"))
+                                  f"full model rotation needs all models; present={sorted(present)}"))
         return results
     cfg_path = os.path.join(cfg.tmpdir, "bench-models.json")
     write_models_json(cfg_path, {n: i["path"] for n, i in present.items()})
