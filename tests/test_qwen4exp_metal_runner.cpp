@@ -12,6 +12,7 @@
 
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/ple_table_cache.hpp>
 #include <m1infer/core/qwen4exp_metal_runner.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/metal/paged_attention.hpp>
@@ -589,4 +590,182 @@ TEST_CASE("qwen4exp Metal Prefix State is accounted in the Memory Ledger") {
         runner.prefix_pool().release();
         CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == 0);
     }
+}
+
+// The indexer runs inside the Metal forward: below top-k the layer must stay
+// exactly on the dense path, and above it only top-k blocks may be gathered,
+// with the per-layer compression ratio deciding the block count.
+TEST_CASE("qwen4exp Metal trunk drives the Sparse Attention Indexer in the forward") {
+    auto file = write_model("m1infer_qwen4exp_metal_indexer", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    Qwen4ExpRunner oracle(pack);
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.skip_dense_tensor = [](std::string_view name) {
+        return name == "per_layer_token_embd.weight";
+    };
+    lopts.expert_cache_capacity_bytes_override = 1u << 20;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen4ExpMetalRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 8;
+    Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+    // The fixture's only full-attention layer (layer 1, compress ratio 4).
+    constexpr std::uint32_t kFullAttentionLayer = 1;
+    const std::uint32_t cr = runner.config().compress_ratio(kFullAttentionLayer);
+    const std::uint32_t top_k = runner.config().indexer_top_k;
+    REQUIRE(cr == 4);
+    REQUIRE(top_k == 8);
+
+    // Short prompt: kv_len <= top-k, so the dense path runs unchanged and the
+    // indexer K cache is still appended (a later long turn needs the history).
+    {
+        auto state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+        auto oracle_state = oracle.create_forward_state(256);
+        const std::vector<std::int32_t> prompt = {1, 2, 3, 4, 5};
+        const auto want = oracle.eval_logits_f32(prompt, oracle_state, 0);
+        const auto got = runner.eval_logits_f32(prompt, state, 0);
+
+        REQUIRE(got.size() == want.size());
+        CHECK(argmax(got) == argmax(want));
+        CHECK(cosine(got, want) >= 0.999);
+
+        const auto& ix = state.indexer[kFullAttentionLayer];
+        CHECK_FALSE(ix.used_sparse);
+        CHECK(ix.selected == 0);
+        CHECK(ix.n_blocks == (5 + cr - 1) / cr);
+    }
+
+    // Long prompt: kv_len > top-k * compress_ratio, so selection engages and
+    // attention gathers at most top-k blocks instead of the full KV length.
+    {
+        auto state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+        std::vector<std::int32_t> prompt(40);
+        for (std::uint32_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = static_cast<std::int32_t>(i % kVocab);
+        }
+        const auto got = runner.eval_logits_f32(prompt, state, 0);
+        CHECK(spread(got) > 1e-4f);
+
+        const auto& ix = state.indexer[kFullAttentionLayer];
+        CHECK(ix.used_sparse);
+        CHECK(ix.n_blocks == (40 + cr - 1) / cr);
+        CHECK(ix.n_blocks > top_k);
+        CHECK(ix.selected == top_k);
+    }
+}
+TEST_CASE("qwen4exp Metal PLE gathers go through the attached cache with real stats and trim") {
+    auto file = write_model("m1infer_qwen4exp_metal_ple_cache", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.skip_dense_tensor = [](std::string_view name) {
+        return name == "per_layer_token_embd.weight";
+    };
+    lopts.expert_cache_capacity_bytes_override = 1u << 20;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen4ExpMetalRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 8;
+    Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+    const auto caches_before = ledger.usage(LedgerCategory::Caches).reserved_bytes;
+
+    const std::vector<std::int32_t> prompt = {1, 2, 3, 4, 5};
+    auto uncached_state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+    const auto uncached = runner.eval_logits_f32(prompt, uncached_state, 0);
+
+    const auto bound = Qwen4ExpWeights::bind(pack);
+    const auto* table = bound.find("per_layer_token_embd.weight");
+    REQUIRE(table != nullptr);
+    REQUIRE(table->n_dims >= 2);
+    REQUIRE(table->dims[1] > 0);
+    PleTableLayout layout;
+    layout.path = pack.shard_path(table->shard);
+    layout.file_offset = table->file_offset;
+    layout.table_rows = table->dims[1];
+    layout.row_bytes = table->byte_size / table->dims[1];
+    layout.rows_per_block = 8;
+
+    const std::uint64_t capacity = layout.slot_bytes() * layout.block_count();
+    std::vector<std::uint8_t> backing(static_cast<std::size_t>(capacity), 0);
+    PleTableCache cache(layout, backing.data(), capacity, ledger);
+
+    runner.attach_ple_cache(&cache);
+    auto cached_state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+    const auto cached = runner.eval_logits_f32(prompt, cached_state, 0);
+
+    // Same rows, same dequantizer: the gather source does not change values.
+    REQUIRE(cached.size() == uncached.size());
+    for (std::size_t i = 0; i < cached.size(); ++i) CHECK(cached[i] == uncached[i]);
+
+    const auto first = cache.stats();
+    CHECK(first.misses > 0);
+    CHECK(first.resident_bytes > 0);
+    CHECK(ledger.usage(LedgerCategory::Caches).reserved_bytes ==
+          caches_before + first.resident_bytes);
+    CHECK(ledger.reserved_bytes() <= ledger.ceiling_bytes());
+
+    // A repeat forward over the same rows is served from the cache.
+    auto repeat_state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+    (void)runner.eval_logits_f32(prompt, repeat_state, 0);
+    const auto second = cache.stats();
+    CHECK(second.hits > first.hits);
+    CHECK(second.resident_bytes == first.resident_bytes);
+
+    // Trim releases the resident PLE blocks and their ledger reservations.
+    const std::uint64_t released = cache.trim(second.resident_bytes);
+    CHECK(released == second.resident_bytes);
+    CHECK(cache.stats().resident_bytes == 0);
+    CHECK(ledger.usage(LedgerCategory::Caches).reserved_bytes == caches_before);
+
+    runner.attach_ple_cache(nullptr);
+}
+
+TEST_CASE("qwen4exp Metal rejects a PLE cache that does not match the table geometry") {
+    auto file = write_model("m1infer_qwen4exp_metal_ple_bad_layout", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.skip_dense_tensor = [](std::string_view name) {
+        return name == "per_layer_token_embd.weight";
+    };
+    lopts.expert_cache_capacity_bytes_override = 1u << 20;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen4ExpMetalRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 8;
+    Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+    const auto bound = Qwen4ExpWeights::bind(pack);
+    const auto* table = bound.find("per_layer_token_embd.weight");
+    REQUIRE(table != nullptr);
+    REQUIRE(table->n_dims >= 2);
+    REQUIRE(table->dims[1] > 1);
+    PleTableLayout layout;
+    layout.path = pack.shard_path(table->shard);
+    layout.file_offset = table->file_offset;
+    // One row short of the real table: the runner must refuse it rather than
+    // index past the tensor's row count.
+    layout.table_rows = table->dims[1] - 1;
+    layout.row_bytes = table->byte_size / table->dims[1];
+    layout.rows_per_block = 8;
+
+    const std::uint64_t capacity = layout.slot_bytes() * layout.block_count();
+    std::vector<std::uint8_t> backing(static_cast<std::size_t>(capacity), 0);
+    PleTableCache cache(layout, backing.data(), capacity, ledger);
+    runner.attach_ple_cache(&cache);
+
+    const std::vector<std::int32_t> prompt = {1, 2, 3};
+    auto state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+    CHECK_THROWS_AS(runner.eval_logits_f32(prompt, state, 0), std::runtime_error);
+    CHECK(cache.stats().misses == 0); // refused before any lookup
+
+    runner.attach_ple_cache(nullptr);
 }

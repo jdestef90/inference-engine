@@ -1,5 +1,6 @@
 #include <m1infer/core/qwen4exp_metal_runner.hpp>
 
+#include <m1infer/core/ple_table_cache.hpp>
 #include <m1infer/core/quant_utils.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
@@ -33,6 +34,18 @@ float f16_bits_to_f32(std::uint16_t bits) {
     __fp16 h;
     std::memcpy(&h, &bits, sizeof(h));
     return static_cast<float>(h);
+}
+
+// Round-to-nearest-even F32 -> BF16, matching the Metal converter.
+std::uint16_t f32_to_bf16_bits(float v) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    if ((bits & 0x7f800000u) == 0x7f800000u) {
+        return static_cast<std::uint16_t>(bits >> 16); // inf / nan: preserve the high payload
+    }
+    const std::uint32_t lsb = (bits >> 16) & 1u;
+    bits += 0x7fffu + lsb;
+    return static_cast<std::uint16_t>(bits >> 16);
 }
 
 metal::ShaderLibraryOptions make_shader_options(const Qwen4ExpMetalRunnerOptions& opts) {
@@ -164,6 +177,11 @@ void Qwen4ExpMetalState::reset() {
     prefix.reset();
     tokens.clear();
     for (auto& c : ple_conv) std::fill(c.begin(), c.end(), 0.0f);
+    for (auto& ix : indexer) {
+        ix.used_sparse = false;
+        ix.n_blocks = 0;
+        ix.selected = 0;
+    }
 }
 
 Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
@@ -178,6 +196,7 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     , gdn_(device_.handle(), shader_runtime_)
     , moe_kernels_(device_.handle(), shader_runtime_)
     , hyper_connection_(device_.handle(), shader_runtime_)
+    , sparse_indexer_(device_.handle(), shader_runtime_)
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , kv_type_(opts.kv_type) {
@@ -295,6 +314,36 @@ void Qwen4ExpMetalRunner::load_weights() {
             av.attn_output = require_tensor(*pool_, p + "attn_output.weight");
             av.attn_q_norm = require_tensor(*pool_, p + "attn_q_norm.weight");
             av.attn_k_norm = require_tensor(*pool_, p + "attn_k_norm.weight");
+
+            // The indexer projections are consumed as raw BF16 words by the
+            // Metal kernels regardless of how the model stores them, so
+            // convert once at load into a private buffer.
+            auto load_bf16 = [this](const std::string& name,
+                                    std::uint32_t rows) -> Qwen4ExpBf16Matrix {
+                const auto vals = weights_.read_f32(name);
+                if (vals.size() != static_cast<std::size_t>(rows) * cfg_.d_model) {
+                    throw std::runtime_error(
+                        "Qwen4ExpMetalRunner: tensor '" + name + "' has " +
+                        std::to_string(vals.size()) + " values, expected " +
+                        std::to_string(static_cast<std::size_t>(rows) * cfg_.d_model));
+                }
+                metal::ZeroCopyBuffer buf(vals.size() * sizeof(std::uint16_t));
+                auto* dst = static_cast<std::uint16_t*>(buf.contents());
+                for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16_bits(vals[i]);
+                indexer_weight_buffers_.push_back(std::move(buf));
+                Qwen4ExpBf16Matrix m;
+                m.mtl_buffer = indexer_weight_buffers_.back().native_buffer();
+                m.offset = 0;
+                m.rows = rows;
+                m.cols = cfg_.d_model;
+                return m;
+            };
+            const std::uint32_t idx_heads = cfg_.indexer_head_count;
+            const std::uint32_t idx_dim = cfg_.indexer_key_length;
+            lv.indexer.q_proj = load_bf16(p + "indexer.q_proj.weight", idx_heads * idx_dim);
+            lv.indexer.k_proj = load_bf16(p + "indexer.k_proj.weight", idx_dim);
+            lv.indexer.q_norm = require_tensor(*pool_, p + "indexer.q_norm.weight");
+            lv.indexer.k_norm = require_tensor(*pool_, p + "indexer.k_norm.weight");
         } else {
             lv.ssm.attn_qkv_gate = require_tensor(*pool_, p + "attn_qkv_gate.weight");
             lv.ssm.ssm_beta_alpha = require_tensor(*pool_, p + "ssm_beta_alpha.weight");
@@ -439,6 +488,23 @@ Qwen4ExpMetalState Qwen4ExpMetalRunner::create_state(std::uint32_t max_seq_len,
             st.ple_conv[l].assign(static_cast<std::size_t>(hist) * cfg_.hyper_connection_count *
                                      cfg_.d_model,
                                  0.0f);
+        }
+    }
+
+    // The Sparse Attention Indexer keeps one F16 shared K head per KV position
+    // per full-attention layer. The sparse gather kernel only supports F16 KV,
+    // so a Q8_0 state keeps the dense path (and no indexer cache).
+    st.indexer.resize(n_trunk_);
+    if (kv_type == metal::KvQuantType::F16 && cfg_.indexer_head_count > 0 &&
+        cfg_.indexer_key_length > 0) {
+        const std::uint32_t capacity = std::max<std::uint32_t>(1, max_seq_len);
+        const std::size_t row_bytes =
+            static_cast<std::size_t>(cfg_.indexer_key_length) * sizeof(std::uint16_t);
+        for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+            if (!cfg_.is_full_attention(l)) continue;
+            auto& ix = st.indexer[l];
+            ix.capacity_tokens = capacity;
+            ix.k_cache = metal::ZeroCopyBuffer(static_cast<std::size_t>(capacity) * row_bytes);
         }
     }
     return st;
@@ -693,13 +759,55 @@ void Qwen4ExpMetalRunner::abort_decode(Qwen4ExpMetalState& state) {
 void Qwen4ExpMetalRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
                                           std::uint32_t row_elems,
                                           std::vector<float>& out) const {
-    // Read rows directly from storage: the PLE table is never pinned dense.
     const std::string name = "per_layer_token_embd.weight";
+    const Qwen4ExpTensorRef* t = weights_.find(name);
+    if (t == nullptr) {
+        throw std::runtime_error("Qwen4ExpMetalRunner: tensor not bound: " + name);
+    }
     out.resize(rows.size() * row_elems);
+    if (ple_cache_ == nullptr) {
+        // No cache attached: read the rows straight from the shard.
+        for (std::size_t r = 0; r < rows.size(); ++r) {
+            const auto vals = weights_.read_rows(name, rows[r], 1);
+            std::copy(vals.begin(), vals.end(),
+                      out.begin() + static_cast<std::ptrdiff_t>(r * row_elems));
+        }
+        return;
+    }
+
+    // The cache is the source of truth for the table geometry; refuse a cache
+    // that describes a different table rather than indexing past its rows.
+    const PleTableLayout& layout = ple_cache_->layout();
+    const std::uint64_t total_rows = t->dims[1];
+    const std::uint64_t row_bytes = t->byte_size / total_rows;
+    if (layout.table_rows != total_rows || layout.row_bytes != row_bytes ||
+        layout.rows_per_block == 0) {
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner: the attached PLE cache does not match the "
+            "per_layer_token_embd.weight geometry");
+    }
+
+    PleFetch fetch = ple_cache_->fetch(rows);
+    fetch.wait();
+    const auto& placements = fetch.placements();
     for (std::size_t r = 0; r < rows.size(); ++r) {
-        const auto vals = weights_.read_rows(name, rows[r], 1);
-        std::copy(vals.begin(), vals.end(),
-                  out.begin() + static_cast<std::ptrdiff_t>(r * row_elems));
+        const std::uint64_t row = rows[r];
+        const PleBlockPlacement* placement = nullptr;
+        for (const auto& p : placements) {
+            if (row >= p.first_row && row < p.first_row + layout.rows_per_block) {
+                placement = &p;
+                break;
+            }
+        }
+        if (placement == nullptr) {
+            throw std::runtime_error(
+                "Qwen4ExpMetalRunner: PLE cache fetch did not place the requested row");
+        }
+        const auto* src =
+            static_cast<const std::uint8_t*>(ple_cache_->row_pointer(*placement, row));
+        dequantize_to_f32(t->type, src,
+                          out.data() + static_cast<std::ptrdiff_t>(r * row_elems),
+                          row_elems);
     }
 }
 
@@ -888,11 +996,41 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
         pages.k_pages = kv.k_buf();
         pages.v_pages = kv.v_buf();
         pages.page_table = state.prefix.page_table_buf.native_buffer();
+
+        Qwen4ExpMetalState::IndexerLayerState* ix =
+            layer < state.indexer.size() ? &state.indexer[layer] : nullptr;
+        const Qwen4ExpIndexerWeights& iw = layers_[layer].indexer;
+        const bool indexer_ready =
+            ix != nullptr && ix->k_cache.valid() && kv_type_ == metal::KvQuantType::F16 &&
+            iw.q_proj.valid() && iw.k_proj.valid();
+
+        Qwen4ExpIndexerCache cache;
+        Qwen4ExpIndexerResult result;
+        Qwen4ExpIndexerContext ctx;
+        if (indexer_ready) {
+            cache.k_cache = ix->k_cache.native_buffer();
+            cache.capacity_tokens = ix->capacity_tokens;
+            ctx.kernel = &sparse_indexer_;
+            ctx.weights = &iw;
+            ctx.cache = &cache;
+            ctx.result = &result;
+        }
+
         void* cmd = kernels_.new_command_buffer();
         void* enc = kernels_.begin_compute_encoder(cmd);
-        attn_layer_->run(enc, chunk, attn_views_[layer], pages);
+        if (indexer_ready) {
+            attn_layer_->run(enc, chunk, attn_views_[layer], pages, ctx);
+        } else {
+            attn_layer_->run(enc, chunk, attn_views_[layer], pages);
+        }
         kernels_.end_compute_encoder(enc);
         kernels_.commit_and_wait(cmd);
+
+        if (indexer_ready) {
+            ix->used_sparse = result.used_sparse;
+            ix->n_blocks = result.n_blocks;
+            ix->selected = result.selected;
+        }
     }
 
     // HC update (attention).
@@ -959,7 +1097,12 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
                 const auto rows = ple_rows_for(cfg_, seq, start_pos + t);
                 std::vector<std::uint64_t> rows64(ple_heads);
                 for (std::uint32_t h = 0; h < ple_heads; ++h) {
-                    rows64[h] = std::min<std::uint64_t>(rows[h], table_rows - 1);
+                    if (rows[h] >= table_rows) {
+                        throw std::out_of_range(
+                            "Qwen4ExpMetalRunner: PLE row " + std::to_string(rows[h]) +
+                            " is past the table's " + std::to_string(table_rows) + " rows");
+                    }
+                    rows64[h] = rows[h];
                 }
                 gather_ple_rows(rows64, cfg_.ple_embd_per_layer, ple_emb[t]);
             }
