@@ -53,9 +53,10 @@ struct Qwen4ExpBf16Matrix {
     bool valid() const { return mtl_buffer != nullptr && rows > 0 && cols > 0; }
 };
 
-// Sparse Attention Indexer weights for one full-attention layer. The
-// projections map the pre-attention normalized hidden state to
-// `indexer_head_count * indexer_key_length` indexer Q/K values; the per-head
+// Sparse Attention Indexer weights for one full-attention layer. The Q
+// projection maps the pre-attention normalized hidden state to
+// `indexer_head_count * indexer_key_length` values (one per query head); the K
+// projection maps it to a single shared `indexer_key_length` K head (MQA). The
 // norms are F32 [indexer_key_length].
 struct Qwen4ExpIndexerWeights {
     Qwen4ExpBf16Matrix q_proj;
@@ -64,9 +65,9 @@ struct Qwen4ExpIndexerWeights {
     TensorSlice k_norm;
 };
 
-// Indexer K cache: F16 [capacity_tokens, indexer_head_count * indexer_key_length],
-// indexed by absolute KV position. Prefix State owns the storage (ticket #71);
-// this layer only appends to it.
+// Indexer K cache: F16 [capacity_tokens, indexer_key_length] (one shared K
+// head), indexed by absolute KV position. Prefix State owns the storage
+// (ticket #71); this layer only appends to it.
 struct Qwen4ExpIndexerCache {
     void* k_cache = nullptr;
     std::uint32_t capacity_tokens = 0;

@@ -15,6 +15,8 @@
 #include <m1infer/metal/zero_copy_buffer.hpp>
 #include M1INFER_EMBEDDED_SHADER_HEADER
 
+#include "bf16_test_util.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -69,24 +71,8 @@ std::vector<std::uint16_t> to_f16(const std::vector<float>& src) {
     return dst;
 }
 
-// Independent round-to-nearest-even BF16 reference.
-std::uint16_t cpu_f32_to_bf16(float v) {
-    std::uint32_t bits;
-    std::memcpy(&bits, &v, sizeof(bits));
-    if ((bits & 0x7f800000u) == 0x7f800000u) {
-        return static_cast<std::uint16_t>(bits >> 16);
-    }
-    const std::uint32_t lsb = (bits >> 16) & 1u;
-    bits += 0x7fffu + lsb;
-    return static_cast<std::uint16_t>(bits >> 16);
-}
-
-float cpu_bf16_to_f32(std::uint16_t b) {
-    const std::uint32_t bits = static_cast<std::uint32_t>(b) << 16;
-    float v;
-    std::memcpy(&v, &bits, sizeof(v));
-    return v;
-}
+using m1infer::test::bf16_to_f32;
+using m1infer::test::f32_to_bf16;
 
 double cosine_similarity(const std::vector<float>& a, const std::vector<float>& b) {
     double dot = 0.0, na = 0.0, nb = 0.0;
@@ -186,7 +172,7 @@ GpuBf16Matrix make_bf16_matrix(const std::vector<float>& vals,
     GpuBf16Matrix m;
     m.buf = ZeroCopyBuffer(vals.size() * sizeof(std::uint16_t));
     auto* dst = static_cast<std::uint16_t*>(m.buf.contents());
-    for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = cpu_f32_to_bf16(vals[i]);
+    for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16(vals[i]);
     m.view.mtl_buffer = m.buf.native_buffer();
     m.view.offset = 0;
     m.view.rows = rows;
@@ -244,7 +230,8 @@ HostWeights make_host_weights(const Qwen4ExpConfig& cfg, std::uint32_t seed) {
     const std::size_t idx_dim =
         static_cast<std::size_t>(cfg.indexer_head_count) * cfg.indexer_key_length;
     w.idx_q = proj_weight(idx_dim * cfg.d_model, cfg.d_model, false);
-    w.idx_k = proj_weight(idx_dim * cfg.d_model, cfg.d_model, false);
+    // One shared K head of `indexer_key_length`, not one per query head.
+    w.idx_k = proj_weight(cfg.indexer_key_length * cfg.d_model, cfg.d_model, false);
     w.idx_q_norm = f32_norm_weight(cfg.indexer_key_length);
     w.idx_k_norm = f32_norm_weight(cfg.indexer_key_length);
     return w;
@@ -270,7 +257,8 @@ struct LayerPack {
     Qwen4ExpIndexerCache indexer_cache;
     LayerWeightsView lw;
 
-    std::uint32_t idx_dim = 0;
+    std::uint32_t idx_dim = 0;   // Q: heads * key_length
+    std::uint32_t idx_k_dim = 0; // K: one shared head (key_length)
     std::uint32_t capacity = 0;
 };
 
@@ -300,8 +288,9 @@ LayerPack make_layer_pack(MetalEnv& env, const Qwen4ExpConfig& cfg, std::uint32_
     pack.lw.attn_k_norm = pack.k_norm.slice;
 
     pack.idx_dim = cfg.indexer_head_count * cfg.indexer_key_length;
+    pack.idx_k_dim = cfg.indexer_key_length;
     pack.idx_q = make_bf16_matrix(hw.idx_q, pack.idx_dim, cfg.d_model);
-    pack.idx_k = make_bf16_matrix(hw.idx_k, pack.idx_dim, cfg.d_model);
+    pack.idx_k = make_bf16_matrix(hw.idx_k, pack.idx_k_dim, cfg.d_model);
     pack.idx_q_norm = make_gpu_tensor(hw.idx_q_norm, {cfg.indexer_key_length}, false);
     pack.idx_k_norm = make_gpu_tensor(hw.idx_k_norm, {cfg.indexer_key_length}, false);
 
@@ -312,7 +301,7 @@ LayerPack make_layer_pack(MetalEnv& env, const Qwen4ExpConfig& cfg, std::uint32_
 
     pack.capacity = total_tokens;
     pack.idx_k_cache =
-        ZeroCopyBuffer(static_cast<std::size_t>(total_tokens) * pack.idx_dim * sizeof(std::uint16_t));
+        ZeroCopyBuffer(static_cast<std::size_t>(total_tokens) * pack.idx_k_dim * sizeof(std::uint16_t));
     std::memset(pack.idx_k_cache.contents(), 0, pack.idx_k_cache.size());
     pack.indexer_cache.k_cache = pack.idx_k_cache.native_buffer();
     pack.indexer_cache.capacity_tokens = total_tokens;
@@ -437,16 +426,17 @@ TEST_CASE("indexer scores average compressed KV blocks and mask the future") {
 
     constexpr std::uint32_t H = 4;
     constexpr std::uint32_t D = 128;
-    constexpr std::uint32_t hd = H * D;
+    constexpr std::uint32_t qd = H * D;
     constexpr std::uint32_t kv_len = 23;
     constexpr std::uint32_t q_start = 17;
     constexpr std::uint32_t M = 6;
 
     std::mt19937 rng(11);
     std::normal_distribution<float> dist(0.0f, 0.5f);
-    std::vector<float> q(static_cast<std::size_t>(M) * hd);
+    std::vector<float> q(static_cast<std::size_t>(M) * qd);
     for (auto& v : q) v = dist(rng);
-    std::vector<float> k(static_cast<std::size_t>(kv_len) * hd);
+    // K is a single shared head: [kv_len, D].
+    std::vector<float> k(static_cast<std::size_t>(kv_len) * D);
     for (auto& v : k) v = round_f16(dist(rng));
 
     ZeroCopyBuffer q_buf(q.size() * sizeof(float));
@@ -479,13 +469,17 @@ TEST_CASE("indexer scores average compressed KV blocks and mask the future") {
                     const std::uint32_t end =
                         std::min((b + 1) * cr, std::min(kv_len, q_pos + 1));
                     double acc = 0.0;
-                    for (std::uint32_t i = 0; i < hd; ++i) {
-                        double ksum = 0.0;
-                        for (std::uint32_t pos = begin; pos < end; ++pos) {
-                            ksum += static_cast<double>(
-                                f16_bits_to_f32(k16[static_cast<std::size_t>(pos) * hd + i]));
+                    for (std::uint32_t h = 0; h < H; ++h) {
+                        for (std::uint32_t d = 0; d < D; ++d) {
+                            double ksum = 0.0;
+                            for (std::uint32_t pos = begin; pos < end; ++pos) {
+                                ksum += static_cast<double>(f16_bits_to_f32(
+                                    k16[static_cast<std::size_t>(pos) * D + d]));
+                            }
+                            acc += static_cast<double>(
+                                       q[(static_cast<std::size_t>(m) * H + h) * D + d]) *
+                                   ksum;
                         }
-                        acc += static_cast<double>(q[static_cast<std::size_t>(m) * hd + i]) * ksum;
                     }
                     want = static_cast<float>(acc / static_cast<double>(end - begin) /
                                               std::sqrt(static_cast<double>(D)));
@@ -581,6 +575,7 @@ TEST_CASE("indexer BF16 Q/K projections and per-head norms match a CPU reference
     constexpr std::uint32_t H = 4;
     constexpr std::uint32_t D = 128;
     constexpr std::uint32_t idx_dim = H * D;
+    constexpr std::uint32_t idx_k_dim = D; // one shared K head (MQA)
     constexpr float eps = 1e-6f;
 
     std::mt19937 rng(5);
@@ -593,11 +588,11 @@ TEST_CASE("indexer BF16 Q/K projections and per-head norms match a CPU reference
     std::memcpy(x_buf.contents(), x16.data(), x16.size() * sizeof(std::uint16_t));
 
     std::vector<float> wq(static_cast<std::size_t>(idx_dim) * d_model);
-    std::vector<float> wk(wq.size());
+    std::vector<float> wk(static_cast<std::size_t>(idx_k_dim) * d_model);
     for (auto& v : wq) v = dist(rng);
     for (auto& v : wk) v = dist(rng);
     auto qm = make_bf16_matrix(wq, idx_dim, d_model);
-    auto km = make_bf16_matrix(wk, idx_dim, d_model);
+    auto km = make_bf16_matrix(wk, idx_k_dim, d_model);
 
     std::vector<float> qn(D), kn(D);
     for (auto& v : qn) v = 0.5f + std::abs(dist(rng));
@@ -607,7 +602,7 @@ TEST_CASE("indexer BF16 Q/K projections and per-head norms match a CPU reference
 
     ZeroCopyBuffer x_bf16(static_cast<std::size_t>(M) * d_model * sizeof(std::uint16_t));
     ZeroCopyBuffer q_f32(static_cast<std::size_t>(M) * idx_dim * sizeof(float));
-    ZeroCopyBuffer k_f32(static_cast<std::size_t>(M) * idx_dim * sizeof(float));
+    ZeroCopyBuffer k_f32(static_cast<std::size_t>(M) * idx_k_dim * sizeof(float));
 
     id<MTLCommandBuffer> cb = env.command_buffer();
     indexer.encode_f16_to_bf16((__bridge void*)cb, x_buf.native_buffer(), 0,
@@ -617,27 +612,28 @@ TEST_CASE("indexer BF16 Q/K projections and per-head norms match a CPU reference
                                  M, idx_dim, d_model);
     indexer.encode_matmul_bf16_nt((__bridge void*)cb, x_bf16.native_buffer(), 0,
                                  km.buf.native_buffer(), 0, k_f32.native_buffer(), 0,
-                                 M, idx_dim, d_model);
+                                 M, idx_k_dim, d_model);
     kernels.encode_rmsnorm((__bridge void*)cb, q_f32.native_buffer(), 0,
                            qn_t.buf.native_buffer(), 0, q_f32.native_buffer(), 0,
                            M * H, D, eps, 0.0f, false, false, false);
+    // One K head: normalize M rows, not M * heads.
     kernels.encode_rmsnorm((__bridge void*)cb, k_f32.native_buffer(), 0,
                            kn_t.buf.native_buffer(), 0, k_f32.native_buffer(), 0,
-                           M * H, D, eps, 0.0f, false, false, false);
+                           M, D, eps, 0.0f, false, false, false);
     finish(cb);
 
     auto cpu_project = [&](const std::vector<float>& w, const std::vector<float>& norm,
-                           const float* gpu) {
+                           const float* gpu, std::uint32_t n_heads) {
         for (std::uint32_t m = 0; m < M; ++m) {
-            for (std::uint32_t h = 0; h < H; ++h) {
+            for (std::uint32_t h = 0; h < n_heads; ++h) {
                 std::vector<double> row(D);
                 double mean_sq = 0.0;
                 for (std::uint32_t d = 0; d < D; ++d) {
                     const std::uint32_t n = h * D + d;
                     double acc = 0.0;
                     for (std::uint32_t k = 0; k < d_model; ++k) {
-                        const float xv = cpu_bf16_to_f32(cpu_f32_to_bf16(f16_bits_to_f32(x16[static_cast<std::size_t>(m) * d_model + k])));
-                        const float wv = cpu_bf16_to_f32(cpu_f32_to_bf16(w[static_cast<std::size_t>(n) * d_model + k]));
+                        const float xv = bf16_to_f32(f32_to_bf16(f16_bits_to_f32(x16[static_cast<std::size_t>(m) * d_model + k])));
+                        const float wv = bf16_to_f32(f32_to_bf16(w[static_cast<std::size_t>(n) * d_model + k]));
                         acc += static_cast<double>(xv) * wv;
                     }
                     row[d] = acc;
@@ -646,14 +642,59 @@ TEST_CASE("indexer BF16 Q/K projections and per-head norms match a CPU reference
                 const double inv = 1.0 / std::sqrt(mean_sq / D + eps);
                 for (std::uint32_t d = 0; d < D; ++d) {
                     const double want = row[d] * inv * norm[d];
-                    const double got = gpu[(static_cast<std::size_t>(m) * H + h) * D + d];
+                    const double got =
+                        gpu[(static_cast<std::size_t>(m) * n_heads + h) * D + d];
                     CHECK(std::abs(got - want) <= 2e-3 + 2e-3 * std::abs(want));
                 }
             }
         }
     };
-    cpu_project(wq, qn, static_cast<const float*>(q_f32.contents()));
-    cpu_project(wk, kn, static_cast<const float*>(k_f32.contents()));
+    cpu_project(wq, qn, static_cast<const float*>(q_f32.contents()), H);
+    cpu_project(wk, kn, static_cast<const float*>(k_f32.contents()), 1);
+}
+
+TEST_CASE("indexer uses one shared K head at the real 4x128 q / 1x128 k geometry") {
+    MetalEnv env;
+    const Qwen4ExpConfig cfg = make_test_config(/*top_k=*/4);
+    LayerPack pack = make_layer_pack(env, cfg, 0, /*total_tokens=*/16);
+
+    // Real model shapes: q_proj [4*128, d_model], k_proj [128, d_model], and the
+    // K cache is [capacity, 128] (not [capacity, 4*128]).
+    CHECK(pack.idx_q.view.rows == cfg.indexer_head_count * cfg.indexer_key_length);
+    CHECK(pack.idx_k.view.rows == cfg.indexer_key_length);
+    CHECK(pack.idx_k_dim == cfg.indexer_key_length);
+
+    DenseKernels kernels((__bridge void*)env.device, *env.runtime);
+    PagedAttention paged_attn((__bridge void*)env.device, *env.runtime);
+    SparseIndexer indexer((__bridge void*)env.device, *env.runtime);
+    Qwen4ExpAttentionOptions opts;
+    opts.max_chunk_tokens = 16;
+    opts.page_tokens = 8;
+    opts.kv_type = KvQuantType::F16;
+    Qwen4ExpFullAttentionLayer layer(cfg, kernels, paged_attn, opts);
+    KvFixture kv = make_kv(layer, 2);
+    ZeroCopyBuffer hidden(static_cast<std::size_t>(16) * cfg.d_model * sizeof(std::uint16_t));
+    ActivationChunk chunk{hidden.native_buffer(), 0, 1, 0, cfg.d_model};
+
+    // A K projection sized like a multi-head K cache is rejected.
+    std::vector<float> wrong_vals(static_cast<std::size_t>(cfg.indexer_head_count) *
+                                      cfg.indexer_key_length * cfg.d_model,
+                                  0.1f);
+    auto wrong = make_bf16_matrix(wrong_vals, cfg.indexer_head_count * cfg.indexer_key_length,
+                                  cfg.d_model);
+    Qwen4ExpIndexerWeights bad_weights = pack.indexer_weights;
+    bad_weights.k_proj = wrong.view;
+    Qwen4ExpIndexerResult result;
+    Qwen4ExpIndexerContext bad_ctx;
+    bad_ctx.kernel = &indexer;
+    bad_ctx.weights = &bad_weights;
+    bad_ctx.cache = &pack.indexer_cache;
+    bad_ctx.result = &result;
+
+    id<MTLCommandBuffer> cb = env.command_buffer();
+    void* enc = kernels.begin_compute_encoder((__bridge void*)cb);
+    CHECK_THROWS_AS(layer.run(enc, chunk, pack.lw, kv.kv, bad_ctx), std::invalid_argument);
+    kernels.end_compute_encoder(enc);
 }
 
 // ---------------------------------------------------------------------------

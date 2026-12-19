@@ -1,4 +1,5 @@
 #include <m1infer/core/expert_streamed.hpp>
+#include <m1infer/core/ple_table_cache.hpp>
 #include <m1infer/core/qwen4exp_prefix.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 
@@ -688,6 +689,44 @@ const Qwen4ExpExpertLayout& Qwen4ExpWeights::expert_layout(std::uint32_t layer) 
     return expert_layouts_[layer];
 }
 
+std::uint64_t q8_0_row_bytes(std::uint32_t n_elements) {
+    const std::uint64_t blocks =
+        (static_cast<std::uint64_t>(n_elements) + kQ8BlockElements - 1) / kQ8BlockElements;
+    return blocks * (sizeof(__fp16) + kQ8BlockElements);
+}
+
+void q8_0_quantize_row(const float* src, std::uint8_t* dst, std::uint32_t n_elements) {
+    for (std::uint32_t b = 0; b < n_elements; b += kQ8BlockElements) {
+        const std::uint32_t count = std::min(kQ8BlockElements, n_elements - b);
+        float amax = 0.0f;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            amax = std::max(amax, std::abs(src[b + i]));
+        }
+        const float d = amax / 127.0f;
+        const __fp16 dh = static_cast<__fp16>(d);
+        std::memcpy(dst, &dh, sizeof(dh));
+        auto* q = reinterpret_cast<std::int8_t*>(dst + sizeof(dh));
+        const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+        for (std::uint32_t i = 0; i < kQ8BlockElements; ++i) {
+            const float v = i < count ? std::round(src[b + i] * inv) : 0.0f;
+            q[i] = static_cast<std::int8_t>(std::clamp(v, -127.0f, 127.0f));
+        }
+        dst += sizeof(dh) + kQ8BlockElements;
+    }
+}
+
+void q8_0_dequantize_row(const std::uint8_t* src, float* dst, std::uint32_t n_elements) {
+    for (std::uint32_t b = 0; b < n_elements; b += kQ8BlockElements) {
+        const std::uint32_t count = std::min(kQ8BlockElements, n_elements - b);
+        __fp16 dh;
+        std::memcpy(&dh, src, sizeof(dh));
+        const float d = static_cast<float>(dh);
+        const auto* q = reinterpret_cast<const std::int8_t*>(src + sizeof(dh));
+        for (std::uint32_t i = 0; i < count; ++i) dst[b + i] = static_cast<float>(q[i]) * d;
+        src += sizeof(dh) + kQ8BlockElements;
+    }
+}
+
 std::vector<std::uint8_t> Qwen4ExpWeights::read_raw(std::string_view name) const {
     const Qwen4ExpTensorRef* t = find(name);
     if (t == nullptr) {
@@ -821,6 +860,19 @@ float silu(float x) { return x / (1.0f + std::exp(-x)); }
 float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 float softplus(float x) { return std::log1p(std::exp(x)); }
 
+// Shifts an oldest-first [rows, width] convolution history left by one row and
+// appends `newest` at the end.
+void shift_conv_history(std::vector<float>& hist, std::uint32_t rows,
+                        std::uint32_t width, const float* newest) {
+    if (rows == 0) return;
+    if (rows > 1) {
+        std::memmove(hist.data(), hist.data() + width,
+                     static_cast<std::size_t>(rows - 1) * width * sizeof(float));
+    }
+    std::memcpy(hist.data() + static_cast<std::size_t>(rows - 1) * width, newest,
+                width * sizeof(float));
+}
+
 struct HcMix {
     std::vector<float> streams; // mixed [d] stream fed to the sublayer
     std::vector<float> coeff;   // [hc] scatter weights (already 2*sigmoid)
@@ -948,15 +1000,7 @@ std::vector<float> gated_delta_net(const Qwen4ExpWeights& w, std::uint32_t layer
         }
         conv_out[c] = silu(acc);
     }
-    for (std::uint32_t k = 0; k + 1 < hist; ++k) {
-        std::memcpy(&conv_hist[static_cast<std::size_t>(k) * qkv_dim],
-                    &conv_hist[static_cast<std::size_t>(k + 1) * qkv_dim],
-                    qkv_dim * sizeof(float));
-    }
-    if (hist > 0) {
-        std::memcpy(&conv_hist[static_cast<std::size_t>(hist - 1) * qkv_dim],
-                    qkv_gate.data(), qkv_dim * sizeof(float));
-    }
+    shift_conv_history(conv_hist, hist, qkv_dim, qkv_gate.data());
 
     std::vector<float> out(inner);
     for (std::uint32_t hv = 0; hv < nvh; ++hv) {
@@ -1164,24 +1208,68 @@ void rope_neox_partial(float* x, std::uint32_t n_heads, std::uint32_t head_dim,
 struct KvAccess {
     float* k = nullptr;
     float* v = nullptr;
+    // When set, KV lives in a Q8_0 Prefix State pool instead of the contiguous
+    // F32 cache: reads dequantize a row, writes quantize one.
+    std::uint8_t* k_q8 = nullptr;
+    std::uint8_t* v_q8 = nullptr;
     const std::uint32_t* page_table = nullptr;
     std::uint32_t page_tokens = 0;
     std::uint32_t kv_dim = 0;
 
-    float* k_at(std::uint32_t pos) const {
+    std::size_t q8_offset(std::uint32_t pos) const {
+        const std::uint32_t pid = page_table[pos / page_tokens];
+        const std::uint64_t row_bytes = q8_0_row_bytes(kv_dim);
+        return (static_cast<std::size_t>(pid) * page_tokens + pos % page_tokens) * row_bytes;
+    }
+
+    const float* k_at(std::uint32_t pos) const {
+        if (k_q8 != nullptr) {
+            if (k_scratch.size() != kv_dim) k_scratch.resize(kv_dim);
+            q8_0_dequantize_row(k_q8 + q8_offset(pos), k_scratch.data(), kv_dim);
+            return k_scratch.data();
+        }
         if (page_table != nullptr) {
             const std::uint32_t pid = page_table[pos / page_tokens];
             return k + (static_cast<std::size_t>(pid) * page_tokens + pos % page_tokens) * kv_dim;
         }
         return k + static_cast<std::size_t>(pos) * kv_dim;
     }
-    float* v_at(std::uint32_t pos) const {
+    const float* v_at(std::uint32_t pos) const {
+        if (v_q8 != nullptr) {
+            if (v_scratch.size() != kv_dim) v_scratch.resize(kv_dim);
+            q8_0_dequantize_row(v_q8 + q8_offset(pos), v_scratch.data(), kv_dim);
+            return v_scratch.data();
+        }
         if (page_table != nullptr) {
             const std::uint32_t pid = page_table[pos / page_tokens];
             return v + (static_cast<std::size_t>(pid) * page_tokens + pos % page_tokens) * kv_dim;
         }
         return v + static_cast<std::size_t>(pos) * kv_dim;
     }
+    float* raw_at(float* base, std::uint32_t pos) const {
+        if (page_table != nullptr) {
+            const std::uint32_t pid = page_table[pos / page_tokens];
+            return base + (static_cast<std::size_t>(pid) * page_tokens + pos % page_tokens) * kv_dim;
+        }
+        return base + static_cast<std::size_t>(pos) * kv_dim;
+    }
+    void store_k(std::uint32_t pos, const float* src) const {
+        if (k_q8 != nullptr) {
+            q8_0_quantize_row(src, k_q8 + q8_offset(pos), kv_dim);
+            return;
+        }
+        std::copy(src, src + kv_dim, raw_at(k, pos));
+    }
+    void store_v(std::uint32_t pos, const float* src) const {
+        if (v_q8 != nullptr) {
+            q8_0_quantize_row(src, v_q8 + q8_offset(pos), kv_dim);
+            return;
+        }
+        std::copy(src, src + kv_dim, raw_at(v, pos));
+    }
+
+    mutable std::vector<float> k_scratch;
+    mutable std::vector<float> v_scratch;
 };
 
 // One full-attention token: Q(+gate)/K/V, per-head QK RMSNorm, partial NeoX
@@ -1236,8 +1324,8 @@ std::vector<float> full_attention_step(const Qwen4ExpWeights& w, std::uint32_t l
         for (auto& val : store_k) val = static_cast<float>(static_cast<__fp16>(val));
         for (auto& val : store_v) val = static_cast<float>(static_cast<__fp16>(val));
     }
-    std::copy(store_k.begin(), store_k.end(), kv.k_at(pos));
-    std::copy(store_v.begin(), store_v.end(), kv.v_at(pos));
+    kv.store_k(pos, store_k.data());
+    kv.store_v(pos, store_v.data());
 
     const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
     std::vector<float> attn(q_dim, 0.0f);
@@ -1357,15 +1445,7 @@ void ple_sublayer(const Qwen4ExpWeights& w, std::uint32_t layer,
         }
         conv_out[i] = silu(acc);
     }
-    for (std::uint32_t r = 0; r + 1 < hist; ++r) {
-        std::memcpy(&conv_hist[static_cast<std::size_t>(r) * hc_dim],
-                    &conv_hist[static_cast<std::size_t>(r + 1) * hc_dim],
-                    hc_dim * sizeof(float));
-    }
-    if (hist > 0) {
-        std::memcpy(&conv_hist[static_cast<std::size_t>(hist - 1) * hc_dim],
-                    normalized.data(), hc_dim * sizeof(float));
-    }
+    shift_conv_history(conv_hist, hist, hc_dim, normalized.data());
 
     for (std::uint32_t i = 0; i < hc_dim; ++i) streams[i] += gated[i] + conv_out[i];
 }
@@ -1424,6 +1504,58 @@ Qwen4ExpRunner::ForwardState Qwen4ExpRunner::create_forward_state(
 const std::vector<std::uint8_t>& Qwen4ExpRunner::token_embd_raw() const {
     if (token_embd_raw_.empty()) token_embd_raw_ = weights_.read_raw("token_embd.weight");
     return token_embd_raw_;
+}
+
+void Qwen4ExpRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
+                                     std::uint32_t row_elems,
+                                     std::vector<float>& out) const {
+    const std::string name = "per_layer_token_embd.weight";
+    const Qwen4ExpTensorRef* t = weights_.find(name);
+    if (t == nullptr) {
+        throw std::runtime_error("Qwen4ExpRunner: tensor not bound: " + name);
+    }
+    out.resize(rows.size() * row_elems);
+    if (ple_cache_ == nullptr) {
+        for (std::size_t r = 0; r < rows.size(); ++r) {
+            const auto vals = weights_.read_rows(name, rows[r], 1);
+            std::copy(vals.begin(), vals.end(),
+                      out.begin() + static_cast<std::ptrdiff_t>(r * row_elems));
+        }
+        return;
+    }
+
+    const PleTableLayout& layout = ple_cache_->layout();
+    const std::uint64_t total_rows = t->dims[1];
+    const std::uint64_t row_bytes = t->byte_size / total_rows;
+    if (layout.table_rows != total_rows || layout.row_bytes != row_bytes ||
+        layout.rows_per_block == 0) {
+        throw std::runtime_error(
+            "Qwen4ExpRunner: the attached PLE cache does not match the "
+            "per_layer_token_embd.weight geometry");
+    }
+
+    PleFetch fetch = ple_cache_->fetch(rows);
+    fetch.wait();
+    const auto& placements = fetch.placements();
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        const std::uint64_t row = rows[r];
+        const PleBlockPlacement* placement = nullptr;
+        for (const auto& p : placements) {
+            if (row >= p.first_row && row < p.first_row + layout.rows_per_block) {
+                placement = &p;
+                break;
+            }
+        }
+        if (placement == nullptr) {
+            throw std::runtime_error(
+                "Qwen4ExpRunner: PLE cache fetch did not place the requested row");
+        }
+        const auto* src =
+            static_cast<const std::uint8_t*>(ple_cache_->row_pointer(*placement, row));
+        dequantize_to_f32(t->type, src,
+                          out.data() + static_cast<std::ptrdiff_t>(r * row_elems),
+                          row_elems);
+    }
 }
 
 const std::vector<std::uint8_t>& Qwen4ExpRunner::output_raw() const {
@@ -1489,13 +1621,11 @@ std::vector<float> Qwen4ExpRunner::eval_logits_f32(std::span<const std::int32_t>
     if (table_rows > 0 && ple_heads > 0) {
         for (std::uint32_t t = 0; t < T; ++t) {
             const auto rows = ple_rows_for(cfg, seq, start_pos + t);
-            ple_emb[t].resize(static_cast<std::size_t>(ple_heads) * ple_embd);
+            std::vector<std::uint64_t> rows64(ple_heads);
             for (std::uint32_t h = 0; h < ple_heads; ++h) {
-                const std::uint64_t row = std::min<std::uint64_t>(rows[h], table_rows - 1);
-                const auto vals = weights_.read_rows("per_layer_token_embd.weight", row, 1);
-                std::copy(vals.begin(), vals.end(),
-                          ple_emb[t].begin() + static_cast<std::size_t>(h) * ple_embd);
+                rows64[h] = std::min<std::uint64_t>(rows[h], table_rows - 1);
             }
+            gather_ple_rows(rows64, ple_embd, ple_emb[t]);
         }
     }
 
@@ -1516,8 +1646,8 @@ std::vector<float> Qwen4ExpRunner::eval_logits_f32(std::span<const std::int32_t>
                 KvAccess kv;
                 kv.kv_dim = cfg.n_kv_heads * cfg.d_head;
                 if (state.kv_pages != nullptr) {
-                    kv.k = state.kv_pages->k[l].data();
-                    kv.v = state.kv_pages->v[l].data();
+                    kv.k_q8 = state.kv_pages->k[l].data();
+                    kv.v_q8 = state.kv_pages->v[l].data();
                     kv.page_table = state.page_table.data();
                     kv.page_tokens = state.kv_pages->page_tokens;
                 } else {
@@ -1657,7 +1787,9 @@ Qwen4ExpWarmResult Qwen4ExpRunner::prefill_warm(
             return result;
         }
 
-        std::uint32_t next_stop = std::min(total, pos + kQwen4WarmChunkTokens);
+        const std::uint32_t chunk = opts.chunk_tokens > 0 ? opts.chunk_tokens
+                                                          : kQwen4WarmChunkTokens;
+        std::uint32_t next_stop = std::min(total, pos + chunk);
         if (opts.system_prefix_len > pos && opts.system_prefix_len < next_stop) {
             next_stop = opts.system_prefix_len;
         }

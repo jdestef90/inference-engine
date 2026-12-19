@@ -17,6 +17,7 @@
 namespace m1infer::core {
 
 class Qwen4ExpPrefixPool;
+class PleTableCache;
 
 // Where a bound qwen4exp tensor belongs. The embedded nextn MTP head is
 // recognized and kept bound, but the trunk forward never executes it:
@@ -195,19 +196,28 @@ private:
 void dequantize_to_f32(weights::GgmlType type, const std::uint8_t* src, float* dst,
                        std::uint64_t n_elements);
 
+// Q8_0 KV row layout used by the Prefix State pool (ADR-0002): blocks of 32
+// values, each an F16 scale followed by 32 int8 quants (34 bytes). A trailing
+// partial block is padded to 32.
+inline constexpr std::uint32_t kQ8BlockElements = 32;
+std::uint64_t q8_0_row_bytes(std::uint32_t n_elements);
+void q8_0_quantize_row(const float* src, std::uint8_t* dst, std::uint32_t n_elements);
+void q8_0_dequantize_row(const std::uint8_t* src, float* dst, std::uint32_t n_elements);
+
 // KV Page backing shared by every branch of a Prefix State tree. One K and one
-// V buffer per layer (empty on SSM layers); physical page `p` occupies
-// [p*page_tokens*kv_dim, (p+1)*page_tokens*kv_dim). A branch addresses it
+// V buffer per layer (empty on SSM layers), stored as Q8_0 rows; physical page
+// `p` occupies page_bytes() at `p * page_bytes()`. A branch addresses it
 // through ForwardState::page_table, so sibling branches share pages
 // copy-on-write instead of copying KV.
 struct Qwen4ExpKvPagePool {
     std::uint32_t page_tokens = 0;
     std::uint32_t kv_dim = 0;
-    std::vector<std::vector<float>> k; // per layer
-    std::vector<std::vector<float>> v; // per layer
+    std::vector<std::vector<std::uint8_t>> k; // per layer
+    std::vector<std::vector<std::uint8_t>> v; // per layer
 
+    std::uint64_t row_bytes() const { return q8_0_row_bytes(kv_dim); }
     std::uint64_t page_bytes() const {
-        return static_cast<std::uint64_t>(page_tokens) * kv_dim * sizeof(float);
+        return static_cast<std::uint64_t>(page_tokens) * row_bytes();
     }
 };
 
@@ -215,6 +225,8 @@ struct Qwen4ExpKvPagePool {
 struct Qwen4ExpWarmOptions {
     std::uint64_t branch_id = 1;
     std::uint32_t system_prefix_len = 0;
+    // Tokens evaluated per chunk (the coordinator's prefill chunk size).
+    std::uint32_t chunk_tokens = 64;
     bool capture_turn_tip = true;
     std::function<bool()> should_abort;
 };
@@ -240,6 +252,13 @@ public:
 
     const Qwen4ExpConfig& config() const { return weights_.config(); }
     const Qwen4ExpWeights& weights() const { return weights_; }
+
+    // Routes PLE table row reads through `cache` (the bounded, ledger-accounted
+    // NVMe stream). When null (the default) rows are read directly from the
+    // model file, which stays byte-identical to the uncached path. The cache
+    // must outlive the runner and describe the same table geometry.
+    void attach_ple_cache(PleTableCache* cache) { ple_cache_ = cache; }
+    PleTableCache* ple_cache() const { return ple_cache_; }
 
     // Replicates one d_model hidden state into every residual stream.
     std::vector<float> initial_streams(std::span<const float> hidden) const;
@@ -320,6 +339,14 @@ private:
 
     const std::vector<std::uint8_t>& token_embd_raw() const;
     const std::vector<std::uint8_t>& output_raw() const;
+
+    // Gathers `rows.size()` PLE table rows into `out` (row-major). Reads go
+    // through the attached PleTableCache when present, otherwise straight from
+    // the model file.
+    void gather_ple_rows(std::span<const std::uint64_t> rows, std::uint32_t row_elems,
+                         std::vector<float>& out) const;
+
+    PleTableCache* ple_cache_ = nullptr;
 };
 
 // Independent, deliberately naive CPU reference for one SSM layer, derived

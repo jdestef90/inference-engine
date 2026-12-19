@@ -6,6 +6,8 @@
 #include <m1infer/server/model_registry.hpp>
 #include <m1infer/weights/gguf.hpp>
 
+#include <unistd.h>
+
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -417,15 +419,54 @@ TEST_CASE("qwen4exp engine owns the bounded PLE cache and unload releases it") {
     REQUIRE(loaded.loaded);
     CHECK(loaded.has_ple_cache);
     CHECK(loaded.ple_cache.capacity_bytes > 0);
-    // Nothing has been admitted yet, so residency (and its ledger share) is 0.
-    CHECK(loaded.ple_cache.resident_bytes == 0);
+    // The gather ran through the cache, so blocks were admitted and the ledger
+    // accounts exactly that residency.
+    CHECK(loaded.ple_cache.resident_bytes > 0);
+    CHECK(loaded.ple_cache.hits + loaded.ple_cache.misses > 0);
     CHECK(loaded.ledger_caches_bytes == loaded.ple_cache.resident_bytes);
-    CHECK(loaded.ledger_reserved_bytes == loaded.ledger_caches_bytes);
+    CHECK(loaded.ledger_reserved_bytes ==
+          loaded.ledger_caches_bytes + loaded.ledger_prefix_state_bytes);
+    CHECK(loaded.ledger_prefix_state_bytes > 0);
 
     engine->unload();
     CHECK_FALSE(engine->status().loaded);
     CHECK_FALSE(engine->status().has_ple_cache);
     CHECK(engine->resident_model_bytes() == 0);
+}
+
+TEST_CASE("qwen4exp engine owns a Prefix State pool and releases it on unload") {
+    auto file = write_model("m1infer_qwen4exp_srv_prefix");
+    const auto entry = make_entry(file.path);
+    const auto store_dir = std::filesystem::temp_directory_path() /
+                           ("m1infer_qwen4exp_srv_prefix_store_" +
+                            std::to_string(::getpid()));
+
+    m1infer::server::RealEngineConfig cfg;
+    cfg.no_shader_cache = true;
+    cfg.prefix_store_dir = store_dir;
+    auto engine = m1infer::server::make_unified_engine(cfg);
+    m1infer::server::ResolvedSampling greedy;
+    greedy.temperature = 0.0f;
+    m1infer::server::GenerationCallbacks cbs;
+    (void)engine->generate(entry, "hello", greedy, /*max_tokens=*/1, /*seed=*/0, cbs);
+
+    const auto loaded = engine->status();
+    REQUIRE(loaded.loaded);
+    // The pool reserves Prefix State and the warm prefill populated it.
+    CHECK(loaded.ledger_prefix_state_bytes > 0);
+    CHECK(engine->resident_model_bytes() >= loaded.ledger_prefix_state_bytes);
+
+    // Both hooks operate on the qwen4exp pool (a short prompt has nothing
+    // store-eligible, so flush can legitimately be 0, but shed clears it).
+    (void)engine->flush_prefix_state_on_shutdown();
+    (void)engine->shed_cold_prefix_state();
+
+    engine->unload();
+    CHECK_FALSE(engine->status().loaded);
+    CHECK(engine->status().ledger_prefix_state_bytes == 0);
+    CHECK(engine->resident_model_bytes() == 0);
+    std::error_code ec;
+    std::filesystem::remove_all(store_dir, ec);
 }
 
 TEST_CASE("qwen4exp prefill honors the chunk step-down and aborts between chunks") {
