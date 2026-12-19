@@ -1,6 +1,7 @@
 #include <m1infer/core/qwen4exp_attention.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -12,6 +13,10 @@ namespace {
 constexpr std::size_t align256(std::size_t v) {
     return (v + 255u) & ~std::size_t(255u);
 }
+
+// Queries are scored and selected in tiles so the score matrix stays bounded
+// by tile * n_blocks instead of chunk * n_blocks.
+constexpr std::uint32_t kIndexerQueryTile = 8;
 
 std::string tensor_shape(const TensorSlice& t) {
     return "[" + std::to_string(t.ne[0]) + ", " + std::to_string(t.ne[1]) + "]";
@@ -108,6 +113,8 @@ Qwen4ExpFullAttentionLayer::Qwen4ExpFullAttentionLayer(const Qwen4ExpConfig& cfg
     constexpr std::size_t f16 = sizeof(std::uint16_t);
     const std::size_t q_dim = static_cast<std::size_t>(cfg_.n_q_heads) * cfg_.d_head;
     const std::size_t kv_dim = static_cast<std::size_t>(cfg_.n_kv_heads) * cfg_.d_head;
+    const std::size_t idx_dim =
+        static_cast<std::size_t>(cfg_.indexer_head_count) * cfg_.indexer_key_length;
 
     std::size_t cur = 0;
     off_norm_ = cur;
@@ -126,6 +133,12 @@ Qwen4ExpFullAttentionLayer::Qwen4ExpFullAttentionLayer(const Qwen4ExpConfig& cfg
     cur = align256(cur + M * q_dim * f16);
     off_proj_ = cur;
     cur = align256(cur + M * cfg_.d_model * f16);
+    off_idx_bf16_ = cur;
+    cur = align256(cur + M * cfg_.d_model * f16);
+    off_idx_q_ = cur;
+    cur = align256(cur + M * idx_dim * sizeof(float));
+    off_idx_k_ = cur;
+    cur = align256(cur + M * idx_dim * sizeof(float));
     scratch_ = metal::ZeroCopyBuffer(cur);
 }
 
@@ -136,6 +149,24 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run(
     const ActivationChunk& chunk,
     const LayerWeightsView& weights,
     const Qwen4ExpKvPages& kv) {
+    return run_impl(cmd_buf, chunk, weights, kv, nullptr);
+}
+
+std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run(
+    void* cmd_buf,
+    const ActivationChunk& chunk,
+    const LayerWeightsView& weights,
+    const Qwen4ExpKvPages& kv,
+    const Qwen4ExpIndexerContext& indexer) {
+    return run_impl(cmd_buf, chunk, weights, kv, &indexer);
+}
+
+std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
+    void* cmd_buf,
+    const ActivationChunk& chunk,
+    const LayerWeightsView& weights,
+    const Qwen4ExpKvPages& kv,
+    const Qwen4ExpIndexerContext* indexer) {
     if (qwen4exp_layer_kind(cfg_, weights.layer_idx) != Qwen4ExpLayerKind::FullAttention) {
         throw std::runtime_error(
             "Qwen4ExpFullAttentionLayer: layer " + std::to_string(weights.layer_idx) +
@@ -170,6 +201,43 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run(
     require_tensor_2d(weights.attn_output, q_dim, cfg_.d_model, "attn_output.weight");
     require_tensor_1d(weights.attn_q_norm, cfg_.d_head, "attn_q_norm.weight");
     require_tensor_1d(weights.attn_k_norm, cfg_.d_head, "attn_k_norm.weight");
+
+    const bool have_indexer = indexer != nullptr && indexer->kernel != nullptr &&
+                              indexer->weights != nullptr && indexer->cache != nullptr;
+    const std::uint32_t H = cfg_.indexer_head_count;
+    const std::uint32_t D = cfg_.indexer_key_length;
+    const std::uint32_t idx_dim = H * D;
+    const std::uint32_t cr = std::max<std::uint32_t>(1u, cfg_.compress_ratio(weights.layer_idx));
+    const std::uint32_t kv_len = chunk.start_pos + M;
+    const std::uint32_t n_blocks = (kv_len + cr - 1u) / cr;
+    const std::uint32_t top_k = cfg_.indexer_top_k;
+
+    if (have_indexer) {
+        if (H == 0 || D == 0 || cfg_.indexer_top_k == 0) {
+            throw std::invalid_argument(
+                "Qwen4ExpFullAttentionLayer: indexer head count, key length and top-k must be > 0");
+        }
+        if (!indexer->weights->q_proj.valid() || !indexer->weights->k_proj.valid() ||
+            indexer->weights->q_proj.rows != idx_dim ||
+            indexer->weights->k_proj.rows != idx_dim ||
+            indexer->weights->q_proj.cols != cfg_.d_model ||
+            indexer->weights->k_proj.cols != cfg_.d_model) {
+            throw std::invalid_argument(
+                "Qwen4ExpFullAttentionLayer: indexer projections must be [heads*key_len, d_model] BF16");
+        }
+        require_tensor_1d(indexer->weights->q_norm, D, "indexer.q_norm.weight");
+        require_tensor_1d(indexer->weights->k_norm, D, "indexer.k_norm.weight");
+        if (indexer->cache->k_cache == nullptr ||
+            chunk.start_pos + M > indexer->cache->capacity_tokens) {
+            throw std::invalid_argument(
+                "Qwen4ExpFullAttentionLayer: indexer K cache cannot hold KV positions up to " +
+                std::to_string(chunk.start_pos + M));
+        }
+        if (attn_cfg_.kv_type != metal::KvQuantType::F16) {
+            throw std::invalid_argument(
+                "Qwen4ExpFullAttentionLayer: the sparse indexer path requires F16 KV");
+        }
+    }
 
     void* sb = scratch_.native_buffer();
     void* x_buf = chunk.mtl_buffer;
@@ -230,21 +298,105 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run(
                          chunk.start_pos, cfg_.rope_freq_base, 1.0f,
                          /*is_neox=*/true, /*io_is_f16=*/true);
 
-    // 6. KV append + dense PagedAttention (causal).
+    // 6. KV append.
     paged_attn_.append_kv_offset(cmd_buf, attn_cfg_,
-                                 sb, off_k_,
-                                 sb, off_v_,
-                                 kv.k_pages, kv.v_pages, kv.page_table,
-                                 chunk.start_pos, M);
+                                sb, off_k_,
+                                sb, off_v_,
+                                kv.k_pages, kv.v_pages, kv.page_table,
+                                chunk.start_pos, M);
 
-    const std::uint32_t kv_len = chunk.start_pos + M;
-    paged_attn_.forward_offset(cmd_buf, attn_cfg_,
-                              sb, off_q_,
-                              kv.k_pages, kv.v_pages, kv.page_table,
-                              sb, off_attn_out_,
-                              chunk.start_pos, M, kv_len);
+    // 7. Indexer K projection + cache append (every chunk: a later chunk that
+    // crosses the top-k threshold still needs the full history), then selection
+    // and sparse attention when the KV length exceeds the selection size.
+    bool used_sparse = false;
+    if (have_indexer) {
+        metal::SparseIndexer& ix = *indexer->kernel;
+        const Qwen4ExpIndexerWeights& iw = *indexer->weights;
 
-    // 7. Sigmoid gate, output projection, residual.
+        ix.encode_f16_to_bf16(cmd_buf, sb, off_norm_, sb, off_idx_bf16_, M * cfg_.d_model);
+        ix.encode_matmul_bf16_nt(cmd_buf, sb, off_idx_bf16_,
+                                iw.k_proj.mtl_buffer, iw.k_proj.offset,
+                                sb, off_idx_k_, M, idx_dim, cfg_.d_model);
+        kernels_.encode_rmsnorm(cmd_buf,
+                                sb, off_idx_k_,
+                                iw.k_norm.mtl_buffer, iw.k_norm.offset,
+                                sb, off_idx_k_,
+                                M * H, D, cfg_.rms_norm_eps,
+                                /*weight_offset=*/0.0f,
+                                /*x_is_f16=*/false, /*weight_is_f16=*/false,
+                                /*out_is_f16=*/false);
+        ix.encode_f32_to_f16(cmd_buf, sb, off_idx_k_,
+                            indexer->cache->k_cache,
+                            static_cast<std::size_t>(chunk.start_pos) * idx_dim * sizeof(std::uint16_t),
+                            M * idx_dim);
+
+        if (kv_len > top_k) {
+            const std::size_t scores_bytes =
+                static_cast<std::size_t>(kIndexerQueryTile) * n_blocks * sizeof(float);
+            const std::size_t selection_bytes =
+                static_cast<std::size_t>(M) * top_k * sizeof(std::uint32_t);
+            if (!idx_scores_.valid() || idx_scores_.size() < scores_bytes) {
+                idx_scores_ = metal::ZeroCopyBuffer(scores_bytes);
+            }
+            if (!idx_selection_.valid() || idx_selection_.size() < selection_bytes) {
+                idx_selection_ = metal::ZeroCopyBuffer(selection_bytes);
+            }
+
+            ix.encode_matmul_bf16_nt(cmd_buf, sb, off_idx_bf16_,
+                                    iw.q_proj.mtl_buffer, iw.q_proj.offset,
+                                    sb, off_idx_q_, M, idx_dim, cfg_.d_model);
+            kernels_.encode_rmsnorm(cmd_buf,
+                                    sb, off_idx_q_,
+                                    iw.q_norm.mtl_buffer, iw.q_norm.offset,
+                                    sb, off_idx_q_,
+                                    M * H, D, cfg_.rms_norm_eps,
+                                    /*weight_offset=*/0.0f,
+                                    /*x_is_f16=*/false, /*weight_is_f16=*/false,
+                                    /*out_is_f16=*/false);
+
+            const float indexer_scale = 1.0f / std::sqrt(static_cast<float>(D));
+            for (std::uint32_t t0 = 0; t0 < M; t0 += kIndexerQueryTile) {
+                const std::uint32_t tn = std::min(kIndexerQueryTile, M - t0);
+                ix.encode_scores(cmd_buf,
+                                 sb, off_idx_q_ + static_cast<std::size_t>(t0) * idx_dim * sizeof(float),
+                                 indexer->cache->k_cache, 0,
+                                 idx_scores_.native_buffer(), 0,
+                                 tn, kv_len, n_blocks, cr, H, D,
+                                 chunk.start_pos + t0, indexer_scale);
+                ix.encode_topk(cmd_buf,
+                               idx_scores_.native_buffer(), 0,
+                               idx_selection_.native_buffer(),
+                               static_cast<std::size_t>(t0) * top_k * sizeof(std::uint32_t),
+                               tn, n_blocks, top_k);
+            }
+
+            const float attn_scale = attn_cfg_.attn_scale != 0.0f
+                                         ? attn_cfg_.attn_scale
+                                         : 1.0f / std::sqrt(static_cast<float>(cfg_.d_head));
+            ix.encode_gather_attention(cmd_buf,
+                                       sb, off_q_,
+                                       kv.k_pages, kv.v_pages, kv.page_table,
+                                       idx_selection_.native_buffer(), 0,
+                                       sb, off_attn_out_,
+                                       chunk.start_pos, M, kv_len,
+                                       std::min(top_k, n_blocks), cr, top_k,
+                                       cfg_.n_q_heads, cfg_.n_kv_heads, cfg_.d_head,
+                                       attn_cfg_.page_tokens, attn_scale);
+            used_sparse = true;
+        }
+    }
+
+    // 8. Dense PagedAttention is the fallback (and the only path without an
+    // indexer): short KV lengths pay no indexer cost in attention.
+    if (!used_sparse) {
+        paged_attn_.forward_offset(cmd_buf, attn_cfg_,
+                                  sb, off_q_,
+                                  kv.k_pages, kv.v_pages, kv.page_table,
+                                  sb, off_attn_out_,
+                                  chunk.start_pos, M, kv_len);
+    }
+
+    // 9. Sigmoid gate, output projection, residual.
     kernels_.encode_sigmoid_mul(cmd_buf,
                                 sb, off_attn_out_,
                                 sb, off_gate_,
@@ -261,6 +413,17 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run(
                                  x_buf, x_off,
                                  M * cfg_.d_model, 1.0f,
                                  /*io_is_f16=*/true);
+
+    if (indexer != nullptr && indexer->result != nullptr) {
+        Qwen4ExpIndexerResult& res = *indexer->result;
+        res.used_sparse = used_sparse;
+        res.n_blocks = have_indexer ? n_blocks : 0;
+        res.selected = used_sparse ? std::min(top_k, n_blocks) : 0;
+        res.stride = top_k;
+        res.indices = (used_sparse && idx_selection_.valid())
+                          ? static_cast<const std::uint32_t*>(idx_selection_.contents())
+                          : nullptr;
+    }
 
     std::vector<std::uint32_t> written_pages;
     const std::uint32_t p0 = chunk.start_pos / attn_cfg_.page_tokens;

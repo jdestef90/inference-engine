@@ -73,6 +73,14 @@ m1infer_add_test(test_qwen4exp_attention
 set_source_files_properties(test_qwen4exp_attention.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
+# qwen4exp Sparse Attention Indexer: compressed-block scoring, exact top-k,
+# dense fallback and sparse-vs-dense attention parity. Synthetic only.
+m1infer_add_test(test_qwen4exp_sparse_indexer
+  SOURCES test_qwen4exp_sparse_indexer.mm
+  LIBS m1infer::core)
+set_source_files_properties(test_qwen4exp_sparse_indexer.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
 m1infer_add_test(test_gemma4_runner
   SOURCES test_gemma4_runner.cpp
   LIBS m1infer::core)
