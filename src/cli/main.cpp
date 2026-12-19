@@ -232,6 +232,24 @@ bool verify_bit_parity(const std::filesystem::path& gguf_path,
         }
     }
 
+    for (const auto& ple : wp.ple_extents()) {
+        const auto* st = src.find_tensor(ple.name);
+        if (!st || st->byte_size != ple.payload_size || st->type != ple.type) {
+            close_src();
+            ::close(dst_fd);
+            return false;
+        }
+        std::vector<std::uint8_t> packed(static_cast<std::size_t>(ple.aligned_size));
+        wp.read_ple(ple.name, packed.data(), packed.size());
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(ple.payload_size));
+        if (!read_all(src_fds[st->shard], raw.data(), raw.size(), st->file_offset) ||
+            std::memcmp(packed.data(), raw.data(), raw.size()) != 0) {
+            close_src();
+            ::close(dst_fd);
+            return false;
+        }
+    }
+
     for (const auto& ext : wp.expert_extents()) {
         std::vector<std::uint8_t> packed(static_cast<std::size_t>(ext.aligned_size));
         wp.read_expert(ext.layer, ext.expert_id, packed.data(), packed.size());
@@ -463,8 +481,10 @@ int run_pack(const GlobalOptions&, const std::vector<std::string>& sub_args) {
                   << " experts=" << res.expert_count
                   << " dense_tensors=" << res.dense_tensor_count
                   << " expert_extents=" << res.expert_extent_count
+                  << " ple_extents=" << res.ple_extent_count
                   << " dense_bytes=" << res.dense_region_size
                   << " expert_bytes=" << res.expert_region_size
+                  << " ple_bytes=" << res.ple_region_size
                   << " total_bytes=" << res.total_file_size
                   << " xxhash64=0x" << std::hex << std::setw(16) << std::setfill('0')
                   << res.checksum << std::dec << "\n";
