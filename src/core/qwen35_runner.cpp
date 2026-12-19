@@ -78,7 +78,7 @@ metal::ShaderLibraryOptions make_shader_options(const Qwen35RunnerOptions& opts)
 std::uint64_t ActivePrefixState::allocated_bytes() const {
     std::uint64_t total = page_table_buf.size();
     for (const auto& kv : attn_kv) {
-        total += kv.k_pages.size() + kv.v_pages.size();
+        total += kv.k_pages.size() + kv.v_pages.size() + kv.indexer_k_pages.size();
     }
     for (const auto& ssm : ssm_states) {
         total += ssm.conv_bytes() + ssm.ssm_bytes();

@@ -1000,11 +1000,23 @@ public:
         const std::uint32_t chunk =
             desired_chunk_tokens_ > 0 ? desired_chunk_tokens_ : 2048u;
         std::vector<float> logits;
-        const bool use_prefix_pool =
-            prefix_pool_ != nullptr &&
-            ids.size() <=
-                static_cast<std::size_t>(prefix_pool_->max_pool_pages()) *
-                    prefix_pool_->kv_pages().page_tokens;
+        // The Prefix State pool grows on demand, so a long prompt is not
+        // excluded by the initial page count; if the Memory Ledger cannot
+        // satisfy the growth the turn falls back to the contiguous cache.
+        bool use_prefix_pool = prefix_pool_ != nullptr;
+        if (use_prefix_pool) {
+            const std::uint32_t page_tokens = prefix_pool_->kv_pages().page_tokens;
+            const std::uint32_t needed_pages = page_tokens == 0
+                ? 0
+                : static_cast<std::uint32_t>(
+                      (ids.size() + page_tokens - 1) / page_tokens);
+            try {
+                prefix_pool_->ensure_capacity(
+                    prefix_pool_->cache().stats().active_physical_pages + needed_pages);
+            } catch (const std::exception&) {
+                use_prefix_pool = false;
+            }
+        }
         if (use_prefix_pool) {
             // Prefill through the Prefix State pool: KV Pages and the SSM/PLE
             // checkpoint land in the shared cache, so flush/shed in this engine

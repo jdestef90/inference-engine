@@ -1602,6 +1602,7 @@ void Qwen4ExpRunner::ForwardState::reset() {
         std::fill(s.state.begin(), s.state.end(), 0.0f);
     }
     for (auto& c : ple_conv) std::fill(c.begin(), c.end(), 0.0f);
+    last_streams.clear();
 }
 
 Qwen4ExpRunner::ForwardState Qwen4ExpRunner::create_forward_state(
@@ -1808,10 +1809,18 @@ std::vector<float> Qwen4ExpRunner::eval_logits_f32(std::span<const std::int32_t>
 
     state.tokens = std::move(seq);
     state.n_tokens += T;
+    state.last_streams = res.back();
+    return logits_from_streams(state.last_streams);
+}
+
+std::vector<float> Qwen4ExpRunner::logits_from_streams(std::span<const float> streams) const {
+    const auto& cfg = config();
+    const std::uint32_t hc = cfg.hyper_connection_count;
+    const std::uint32_t d = cfg.d_model;
 
     // Final Hyper-Connection mixer is the output norm; then the LM head.
     const auto head = hc_mix_impl(weights_, "output_hc_norm.weight", "output_hc_down.weight",
-                                 "output_hc_up.weight", res.back(), hc, d,
+                                 "output_hc_up.weight", streams, hc, d,
                                  cfg.hyper_connection_low_rank, cfg.rms_norm_eps);
 
     const auto& raw = output_raw();
@@ -1868,14 +1877,47 @@ Qwen4ExpWarmResult Qwen4ExpRunner::prefill_warm(
         pool.try_restore_from_prefix_store(tokens, opts.branch_id, &restore_ms);
     result.prefix_restore_ms = restore_ms;
 
-    // Never reuse the final token, so the LM head always has a hidden state to
-    // read, even on a 100% prefix hit.
+    const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+
+    // A 100% hit can resume exactly at the tip when the tip checkpoint carries
+    // the last token's hidden state: the LM head reads it directly. Otherwise
+    // fall back to re-evaluating the final token so a hidden state exists.
     auto match = cache.lookup(tokens);
-    if (match.cache_n == tokens.size() && tokens.size() > 0) {
+    const bool full_hit =
+        match.cache_n == total && total > 0 && match.checkpoint != nullptr &&
+        checkpoint_has_hidden_streams(*match.checkpoint);
+    if (match.cache_n == total && total > 0 && !full_hit) {
         match = cache.lookup(tokens.first(tokens.size() - 1));
     }
     const std::uint32_t cache_n = match.cache_n;
     result.cache_n = cache_n;
+
+    if (full_hit) {
+        if (opts.should_abort && opts.should_abort()) {
+            result.aborted = true;
+            result.prompt_n = 0;
+            return result;
+        }
+        state.reset();
+        state.kv_pages = &pool.kv_pages();
+        state.page_table = match.page_table;
+        pool.restore_checkpoint(state, *match.checkpoint);
+        state.n_tokens = cache_n;
+        state.tokens.assign(tokens.begin(), tokens.end());
+        result.prompt_n = 0;
+        result.logits = logits_from_streams(state.last_streams);
+        return result;
+    }
+
+    // A long prompt may need more KV Pages than the pool started with: grow it
+    // (within the Memory Ledger) instead of rejecting the warm turn.
+    if (pool.kv_pages().page_tokens > 0) {
+        const std::uint32_t needed_pages =
+            (total + pool.kv_pages().page_tokens - 1u) / pool.kv_pages().page_tokens;
+        // Existing branches keep their pages; the new plan shares some and
+        // allocates the rest, so reserve both.
+        pool.ensure_capacity(cache.stats().active_physical_pages + needed_pages);
+    }
 
     auto plan = cache.begin_branch_write(tokens, match);
     if (plan.page_table.size() > pool.max_pool_pages()) {
@@ -1899,7 +1941,6 @@ Qwen4ExpWarmResult Qwen4ExpRunner::prefill_warm(
     state.tokens.assign(tokens.begin(), tokens.begin() + cache_n);
 
     std::vector<PrefixCheckpointData> captured;
-    const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
     const std::uint32_t periodic = cache.config().periodic_checkpoint_interval;
     std::uint32_t pos = cache_n;
 

@@ -45,11 +45,11 @@ struct Qwen4ExpMetalRunnerOptions {
 // window reads. It survives between calls, so a second call over a populated
 // state is a Warm Prefix Turn.
 struct Qwen4ExpMetalState {
-    // Per full-attention layer Sparse Attention Indexer state: the F16 K cache
-    // (one shared head, indexed by absolute KV position) plus the last chunk's
-    // observable selection outcome. Non-attention layers keep empty entries.
+    // Per full-attention layer Sparse Attention Indexer state: the K cache
+    // itself is part of the layer's KV Pages (ActivePrefixState::AttentionLayerKv)
+    // plus the last chunk's observable selection outcome. Non-attention layers
+    // keep empty entries.
     struct IndexerLayerState {
-        metal::ZeroCopyBuffer k_cache;
         std::uint32_t capacity_tokens = 0;
         bool used_sparse = false;
         std::uint32_t n_blocks = 0;
@@ -60,6 +60,10 @@ struct Qwen4ExpMetalState {
     std::vector<std::vector<float>> ple_conv; // per trunk layer, empty when no PLE
     std::vector<std::int32_t> tokens;
     std::vector<IndexerLayerState> indexer; // per trunk layer
+    // Hyper-Connection streams of the last evaluated token (F32 copy of the
+    // last `streams_` row). A Prefix Checkpoint carries them so a 100% hit can
+    // run the LM head without re-evaluating the tip token.
+    std::vector<float> last_streams; // [hc*d]
 
     void reset();
 };

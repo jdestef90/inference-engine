@@ -292,7 +292,7 @@ TEST_CASE("qwen4exp Metal Warm Prefix Turn reuses the LCP, shares KV Pages, and 
     ropts.no_shader_cache = true;
     ropts.max_chunk_tokens = 8;
     ropts.kv_type = m1infer::metal::KvQuantType::Q8_0;
-    ropts.prefix_pool_pages = 32;
+    ropts.prefix_pool_pages = 1; // grows on demand for the 640-token prompt
     Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
 
     const std::uint64_t kv_reserved = runner.prefix_pool().reserved_ledger_bytes();
@@ -309,6 +309,10 @@ TEST_CASE("qwen4exp Metal Warm Prefix Turn reuses the LCP, shares KV Pages, and 
     CHECK(cold.cache_n == 0);
     CHECK(cold.prompt_n == full.size());
     REQUIRE(runner.prefix_pool().cache().lookup(full).cache_n == full.size());
+    // The pool started with one page and grew to hold the whole prompt.
+    CHECK(runner.prefix_pool().max_pool_pages() >=
+          (full.size() + runner.prefix_pool().kv_pages().page_tokens - 1) /
+              runner.prefix_pool().kv_pages().page_tokens);
     // The committed SSM/PLE checkpoint is accounted in the same ledger.
     CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) > kv_reserved);
 
@@ -343,6 +347,18 @@ TEST_CASE("qwen4exp Metal Warm Prefix Turn reuses the LCP, shares KV Pages, and 
     REQUIRE(!branch_match.page_table.empty());
     CHECK(branch_match.page_table[0] == full_match.page_table[0]);
     CHECK(runner.prefix_pool().cache().stats().cow_copies >= 1);
+
+    // Repeating the branch is a 100% hit: the tip checkpoint's hidden state
+    // feeds the LM head without evaluating any token.
+    auto repeat_state = runner.create_state(1024, m1infer::metal::KvQuantType::Q8_0);
+    Qwen4ExpWarmOptions repeat_opts;
+    repeat_opts.branch_id = 3;
+    const auto repeat = runner.prefill_warm(branch, repeat_state, repeat_opts);
+    CHECK(repeat.cache_n == branch.size());
+    CHECK(repeat.prompt_n == 0);
+    REQUIRE(repeat.logits.size() == res.logits.size());
+    CHECK(argmax(repeat.logits) == argmax(res.logits));
+    CHECK(cosine(repeat.logits, res.logits) >= 0.999);
 }
 
 TEST_CASE("qwen4exp Metal SSM/PLE Prefix Checkpoint restores exactly") {
@@ -578,9 +594,17 @@ TEST_CASE("qwen4exp Metal Prefix State is accounted in the Memory Ledger") {
         ropts.prefix_pool_pages = 16;
         Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
 
-        kv_reserved = runner.prefix_pool().reserved_ledger_bytes();
+        const auto& pp = runner.prefix_pool();
+        kv_reserved = pp.reserved_ledger_bytes();
         CHECK(kv_reserved > 0);
         CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == kv_reserved);
+        // Indexer K is allocated from, and accounted with, the KV Pages.
+        CHECK(pp.kv_pages().indexer_page_bytes() > 0);
+        const std::uint64_t expected = page_align(
+            static_cast<std::uint64_t>(runner.config().full_attention_count()) *
+            (2ULL * pp.page_bytes() + pp.kv_pages().indexer_page_bytes()) *
+            pp.max_pool_pages());
+        CHECK(kv_reserved == expected);
 
         auto state = runner.create_state(512, m1infer::metal::KvQuantType::Q8_0);
         (void)runner.prefill_warm(token_seq(300, 3), state, {.branch_id = 1});
@@ -637,6 +661,13 @@ TEST_CASE("qwen4exp Metal trunk drives the Sparse Attention Indexer in the forwa
         CHECK_FALSE(ix.used_sparse);
         CHECK(ix.selected == 0);
         CHECK(ix.n_blocks == (5 + cr - 1) / cr);
+
+        // The indexer K cache is part of the layer's KV Pages and accounted.
+        const auto& kv = state.prefix.attn_kv[
+            state.prefix.layer_state_index[kFullAttentionLayer]];
+        REQUIRE(kv.indexer_k_pages.size() > 0);
+        CHECK(state.prefix.allocated_bytes() >=
+              kv.k_pages.size() + kv.v_pages.size() + kv.indexer_k_pages.size());
     }
 
     // Long prompt: kv_len > top-k * compress_ratio, so selection engages and
