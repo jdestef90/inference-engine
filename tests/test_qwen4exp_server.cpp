@@ -1,0 +1,447 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include <m1infer/core/qwen4exp_runner.hpp>
+#include <m1infer/server/generation_engine.hpp>
+#include <m1infer/server/model_registry.hpp>
+#include <m1infer/weights/gguf.hpp>
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using namespace m1infer::weights;
+
+constexpr std::uint32_t kD = 8;
+constexpr std::uint32_t kHc = 4;
+constexpr std::uint32_t kLowRank = 4;
+constexpr std::uint32_t kHeads = 2;
+constexpr std::uint32_t kVHeads = 4;
+constexpr std::uint32_t kHeadDim = 8;
+constexpr std::uint32_t kInner = kVHeads * kHeadDim;               // 32
+constexpr std::uint32_t kQkv = (2 * kHeads + kVHeads) * kHeadDim;   // 64
+constexpr std::uint32_t kExperts = 4;
+constexpr std::uint32_t kExpertFF = 32;
+constexpr std::uint32_t kSharedFF = 8;
+constexpr std::uint32_t kLayers = 2;
+constexpr std::uint32_t kPleHeads = 4;
+constexpr std::uint32_t kPleEmbd = 8;
+constexpr std::uint32_t kPleDim = kPleHeads * kPleEmbd; // 32
+constexpr std::uint32_t kVocab = 256;
+
+class GgufBuilder {
+public:
+    void write_u32(std::uint32_t v) { append(&v, sizeof(v)); }
+    void write_i32(std::int32_t v) { append(&v, sizeof(v)); }
+    void write_u64(std::uint64_t v) { append(&v, sizeof(v)); }
+    void write_f32(float v) { append(&v, sizeof(v)); }
+    void write_u8(std::uint8_t v) { append(&v, sizeof(v)); }
+    void write_str(std::string_view s) {
+        write_u64(s.size());
+        append(s.data(), s.size());
+    }
+    void write_header(std::uint64_t tensor_count, std::uint64_t kv_count) {
+        append("GGUF", 4);
+        write_u32(3);
+        write_u64(tensor_count);
+        write_u64(kv_count);
+    }
+    void write_kv_string(std::string_view key, std::string_view val) {
+        ++kv_count;
+        write_str(key);
+        write_u32(static_cast<std::uint32_t>(GgufKvType::String));
+        write_str(val);
+    }
+    void write_kv_u32(std::string_view key, std::uint32_t val) {
+        ++kv_count;
+        write_str(key);
+        write_u32(static_cast<std::uint32_t>(GgufKvType::Uint32));
+        write_u32(val);
+    }
+    void write_kv_f32(std::string_view key, float val) {
+        ++kv_count;
+        write_str(key);
+        write_u32(static_cast<std::uint32_t>(GgufKvType::Float32));
+        write_f32(val);
+    }
+    void write_kv_i32_array(std::string_view key, const std::vector<std::int32_t>& vals) {
+        ++kv_count;
+        write_str(key);
+        write_u32(static_cast<std::uint32_t>(GgufKvType::Array));
+        write_u32(static_cast<std::uint32_t>(GgufKvType::Int32));
+        write_u64(vals.size());
+        for (const auto v : vals) write_i32(v);
+    }
+    void write_kv_u64_array(std::string_view key, const std::vector<std::uint64_t>& vals) {
+        ++kv_count;
+        write_str(key);
+        write_u32(static_cast<std::uint32_t>(GgufKvType::Array));
+        write_u32(static_cast<std::uint32_t>(GgufKvType::Uint64));
+        write_u64(vals.size());
+        for (const auto v : vals) write_u64(v);
+    }
+    void write_kv_bool_array(std::string_view key, const std::vector<std::uint8_t>& vals) {
+        ++kv_count;
+        write_str(key);
+        write_u32(static_cast<std::uint32_t>(GgufKvType::Array));
+        write_u32(static_cast<std::uint32_t>(GgufKvType::Bool));
+        write_u64(vals.size());
+        for (const auto v : vals) write_u8(v);
+    }
+    void write_kv_string_array(std::string_view key, const std::vector<std::string>& vals) {
+        ++kv_count;
+        write_str(key);
+        write_u32(static_cast<std::uint32_t>(GgufKvType::Array));
+        write_u32(static_cast<std::uint32_t>(GgufKvType::String));
+        write_u64(vals.size());
+        for (const auto& v : vals) write_str(v);
+    }
+    void write_tensor_info(std::string_view name, const std::vector<std::uint64_t>& dims,
+                           GgmlType type, std::uint64_t offset) {
+        write_str(name);
+        write_u32(static_cast<std::uint32_t>(dims.size()));
+        for (const auto d : dims) write_u64(d);
+        write_u32(static_cast<std::uint32_t>(type));
+        write_u64(offset);
+    }
+    void pad_to(std::size_t alignment) {
+        while (buf.size() % alignment != 0) buf.push_back(0);
+    }
+    std::vector<std::uint8_t> buf;
+    std::uint64_t kv_count = 0;
+
+private:
+    void append(const void* p, std::size_t n) {
+        const auto* b = static_cast<const std::uint8_t*>(p);
+        buf.insert(buf.end(), b, b + n);
+    }
+};
+
+struct TempFile {
+    std::filesystem::path path;
+    TempFile() = default;
+    TempFile(const TempFile&) = delete;
+    TempFile& operator=(const TempFile&) = delete;
+    TempFile(TempFile&& other) noexcept : path(std::move(other.path)) {
+        other.path.clear();
+    }
+    TempFile& operator=(TempFile&& other) noexcept {
+        if (this != &other) {
+            path = std::move(other.path);
+            other.path.clear();
+        }
+        return *this;
+    }
+    ~TempFile() {
+        if (path.empty()) return;
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
+struct SynTensor {
+    std::string name;
+    std::vector<std::uint64_t> dims;
+    GgmlType type = GgmlType::F32;
+    std::vector<std::uint8_t> data;
+};
+
+float synth_value(std::uint64_t idx, float scale) {
+    std::uint32_t h = static_cast<std::uint32_t>(idx * 2654435761u + 0x9e3779b9u);
+    h ^= h >> 13;
+    h *= 0x85ebca6bu;
+    h ^= h >> 16;
+    return (static_cast<float>(h % 2001u) / 1000.0f - 1.0f) * scale;
+}
+
+SynTensor make_tensor(std::string name, std::vector<std::uint64_t> dims, float scale = 0.2f) {
+    SynTensor t;
+    t.name = std::move(name);
+    t.dims = std::move(dims);
+    std::uint64_t elems = 1;
+    for (auto d : t.dims) elems *= d;
+    t.data.resize(elems * sizeof(float));
+    auto* p = reinterpret_cast<float*>(t.data.data());
+    for (std::uint64_t i = 0; i < elems; ++i) p[i] = synth_value(i, scale);
+    return t;
+}
+
+// gpt2 byte alphabet for the tokenizer metadata (all 256 bytes as tokens).
+std::string gpt2_byte_to_utf8(std::uint8_t b) {
+    std::uint32_t cp = b;
+    if (!((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255))) {
+        std::uint32_t offset = 0;
+        for (int i = 0; i < b; ++i) {
+            if (!((i >= 33 && i <= 126) || (i >= 161 && i <= 172) || (i >= 174 && i <= 255))) {
+                ++offset;
+            }
+        }
+        cp = 256 + offset;
+    }
+    std::string out;
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    return out;
+}
+
+std::vector<std::string> byte_tokens() {
+    std::vector<std::string> tokens;
+    for (int b = 0; b < 256; ++b) tokens.push_back(gpt2_byte_to_utf8(static_cast<std::uint8_t>(b)));
+    return tokens;
+}
+
+// Layer 0 is SSM + PLE, layer 1 is full attention.
+std::vector<SynTensor> make_forward_model() {
+    std::vector<SynTensor> ts;
+    auto add = [&](std::string name, std::vector<std::uint64_t> dims) {
+        ts.push_back(make_tensor(std::move(name), std::move(dims), 0.15f));
+    };
+    const std::uint32_t H = kHc * kD;
+    add("token_embd.weight", {kD, kVocab});
+    add("output.weight", {kD, kVocab});
+    add("output_hc_norm.weight", {H});
+    add("output_hc_down.weight", {H, kLowRank});
+    add("output_hc_up.weight", {kLowRank, H});
+    add("per_layer_token_embd.weight", {kPleEmbd, 80});
+
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        for (const char* tag : {"attn", "ffn"}) {
+            const std::string h = p + "hc_" + tag + "_";
+            add(h + "norm.weight", {H});
+            add(h + "down_inject.weight", {H, kLowRank + kHc});
+            add(h + "up.weight", {kLowRank, H});
+        }
+        add(p + "ffn_gate_inp.weight", {kD, kExperts});
+        add(p + "ffn_gate_inp_shexp.weight", {kD});
+        add(p + "ffn_gate_exps.weight", {kD, kExpertFF, kExperts});
+        add(p + "ffn_up_exps.weight", {kD, kExpertFF, kExperts});
+        add(p + "ffn_down_exps.weight", {kExpertFF, kD, kExperts});
+        add(p + "ffn_gate_shexp.weight", {kD, kSharedFF});
+        add(p + "ffn_up_shexp.weight", {kD, kSharedFF});
+        add(p + "ffn_down_shexp.weight", {kSharedFF, kD});
+
+        if (l == 0) {
+            add(p + "attn_qkv_gate.weight", {kD, kQkv + kInner});
+            add(p + "ssm_a", {kVHeads});
+            add(p + "ssm_beta_alpha.weight", {kD, 2 * kVHeads});
+            add(p + "ssm_conv1d.weight", {4, kQkv});
+            add(p + "ssm_dt.bias", {kVHeads});
+            add(p + "ssm_norm.weight", {kHeadDim});
+            add(p + "ssm_out.weight", {kInner, kD});
+            add(p + "ple_key.weight", {kPleDim, H});
+            add(p + "ple_value.weight", {kPleDim, kD});
+            add(p + "ple_conv1d.weight", {4, H});
+            add(p + "ple_norm_query.weight", {H});
+            add(p + "ple_norm_key.weight", {H});
+            add(p + "ple_norm_conv.weight", {H});
+        } else {
+            add(p + "attn_q.weight", {kD, 2 * 4 * kHeadDim});
+            add(p + "attn_k.weight", {kD, 2 * kHeadDim});
+            add(p + "attn_v.weight", {kD, 2 * kHeadDim});
+            add(p + "attn_output.weight", {4 * kHeadDim, kD});
+            add(p + "attn_q_norm.weight", {kHeadDim});
+            add(p + "attn_k_norm.weight", {kHeadDim});
+            add(p + "indexer.q_proj.weight", {kD, 2 * 8});
+            add(p + "indexer.k_proj.weight", {kD, 8});
+            add(p + "indexer.q_norm.weight", {8});
+            add(p + "indexer.k_norm.weight", {8});
+        }
+    }
+    return ts;
+}
+
+void write_forward_metadata(GgufBuilder& b) {
+    b.write_kv_string("general.architecture", "qwen4exp");
+    b.write_kv_u32("qwen4exp.block_count", kLayers);
+    b.write_kv_u32("qwen4exp.embedding_length", kD);
+    b.write_kv_u32("qwen4exp.attention.head_count", 4);
+    b.write_kv_u32("qwen4exp.attention.head_count_kv", 2);
+    b.write_kv_u32("qwen4exp.attention.key_length", kHeadDim);
+    b.write_kv_u32("qwen4exp.full_attention_interval", 4);
+    b.write_kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    b.write_kv_f32("qwen4exp.rope.freq_base", 10000000.0f);
+    b.write_kv_u32("qwen4exp.rope.dimension_count", 8);
+    b.write_kv_i32_array("qwen4exp.rope.dimension_sections", {2, 2, 2, 2});
+    b.write_kv_u32("qwen4exp.context_length", 1024);
+    b.write_kv_u32("qwen4exp.ssm.conv_kernel", 4);
+    b.write_kv_u32("qwen4exp.ssm.state_size", kHeadDim);
+    b.write_kv_u32("qwen4exp.ssm.group_count", kHeads);
+    b.write_kv_u32("qwen4exp.ssm.time_step_rank", kVHeads);
+    b.write_kv_u32("qwen4exp.ssm.inner_size", kInner);
+    b.write_kv_u32("qwen4exp.expert_count", kExperts);
+    b.write_kv_u32("qwen4exp.expert_used_count", 2);
+    b.write_kv_u32("qwen4exp.expert_feed_forward_length", kExpertFF);
+    b.write_kv_u32("qwen4exp.expert_shared_feed_forward_length", kSharedFF);
+    b.write_kv_u32("qwen4exp.hyper_connection.count", kHc);
+    b.write_kv_u32("qwen4exp.hyper_connection.low_rank", kLowRank);
+    b.write_kv_u32("qwen4exp.attention.indexer.head_count", 2);
+    b.write_kv_u32("qwen4exp.attention.indexer.key_length", 8);
+    b.write_kv_u32("qwen4exp.attention.indexer.top_k", 8);
+    b.write_kv_u32("qwen4exp.ple.ngram_size", 3);
+    b.write_kv_u32("qwen4exp.ple.heads_per_ngram", 2);
+    b.write_kv_u32("qwen4exp.ple.conv_kernel", 4);
+    b.write_kv_u32("qwen4exp.embedding_length_per_layer_input", kPleEmbd);
+    b.write_kv_u32("qwen4exp.ple.eos_token_id", 100);
+    b.write_kv_u32("qwen4exp.ple.image_token_id", 101);
+    b.write_kv_u32("qwen4exp.nextn_predict_layers", 0);
+    b.write_kv_u32("tokenizer.ggml.eos_token_id", 2);
+    b.write_kv_i32_array("qwen4exp.ple.layers", {0});
+    b.write_kv_u64_array("qwen4exp.ple.head_offsets", {0, 16, 32, 48});
+    b.write_kv_u64_array("qwen4exp.ple.head_vocab_sizes", {16, 16, 16, 16});
+    b.write_kv_u64_array("qwen4exp.ple.layer_multipliers", {3, 5, 7});
+    b.write_kv_bool_array("qwen4exp.attention.recurrent_layers", {1, 0});
+    b.write_kv_i32_array("qwen4exp.attention.compress_ratios", {0, 4});
+
+    // Tokenizer metadata: the shared byte-BPE vocabulary with the qwen4
+    // pre-tokenizer, so dispatch exercises the real tokenizer path.
+    b.write_kv_string("tokenizer.ggml.model", "gpt2");
+    b.write_kv_string("tokenizer.ggml.pre", "qwen4");
+    b.write_kv_string_array("tokenizer.ggml.tokens", byte_tokens());
+    b.write_kv_string_array("tokenizer.ggml.merges", {});
+    b.write_kv_string("tokenizer.chat_template",
+                      "<|im_start|>user\n{{ m.content }}<|im_end|>\n"
+                      "<|im_start|>assistant\n");
+}
+
+TempFile write_model(const std::string& stem) {
+    const auto tensors = make_forward_model();
+    GgufBuilder meta;
+    write_forward_metadata(meta);
+
+    GgufBuilder b;
+    b.write_header(tensors.size(), meta.kv_count);
+    b.buf.insert(b.buf.end(), meta.buf.begin(), meta.buf.end());
+
+    std::vector<std::uint64_t> offsets;
+    std::uint64_t cursor = 0;
+    for (const auto& t : tensors) {
+        offsets.push_back(cursor);
+        cursor += t.data.size();
+        cursor = (cursor + 31u) & ~std::uint64_t(31u);
+    }
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        b.write_tensor_info(tensors[i].name, tensors[i].dims, tensors[i].type, offsets[i]);
+    }
+    b.pad_to(32);
+    const std::uint64_t data_start = b.buf.size();
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        while (b.buf.size() - data_start < offsets[i]) b.buf.push_back(0);
+        b.buf.insert(b.buf.end(), tensors[i].data.begin(), tensors[i].data.end());
+    }
+
+    TempFile out;
+    out.path = std::filesystem::temp_directory_path() / (stem + ".gguf");
+    std::ofstream file(out.path, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(b.buf.data()),
+               static_cast<std::streamsize>(b.buf.size()));
+    return out;
+}
+
+m1infer::server::ModelEntry make_entry(const std::filesystem::path& path) {
+    m1infer::server::ModelEntry entry;
+    entry.id = "qwen4exp-test";
+    entry.path = path;
+    return entry;
+}
+
+} // namespace
+
+TEST_CASE("server dispatches qwen4exp through the family traits boundary") {
+    auto file = write_model("m1infer_qwen4exp_srv_dispatch");
+    const auto entry = make_entry(file.path);
+
+    m1infer::server::RealEngineConfig cfg;
+    cfg.no_shader_cache = true;
+    auto engine = m1infer::server::make_unified_engine(cfg);
+
+    CHECK(engine->architecture(entry) == "qwen4exp");
+    CHECK(engine->chat_template(entry).find("<|im_start|>") != std::string::npos);
+    CHECK(engine->max_context_tokens(entry) > 0);
+    CHECK(engine->tokenize_prompt(entry, "hello") ==
+          std::vector<std::int32_t>{104, 101, 108, 108, 111});
+    CHECK(engine->prompt_token_count(entry, "hello") == 5);
+    // Unloaded until the first turn / preload (ADR-0006).
+    CHECK_FALSE(engine->status().loaded);
+}
+
+TEST_CASE("qwen4exp engine generates tokens through the ForwardState path") {
+    auto file = write_model("m1infer_qwen4exp_srv_generate");
+    const auto entry = make_entry(file.path);
+
+    m1infer::server::RealEngineConfig cfg;
+    cfg.no_shader_cache = true;
+    auto engine = m1infer::server::make_unified_engine(cfg);
+
+    m1infer::server::ResolvedSampling greedy;
+    greedy.temperature = 0.0f;
+    std::vector<std::string> pieces;
+    m1infer::server::GenerationCallbacks cbs;
+    cbs.on_token = [&](std::string_view p) { pieces.emplace_back(p); };
+
+    const auto r = engine->generate(entry, "hello", greedy, /*max_tokens=*/3, /*seed=*/0, cbs);
+    CHECK(r.prompt_tokens == 5);
+    CHECK(r.timings.predicted_n == 3);
+    CHECK(pieces.size() == 3);
+    for (const auto& p : pieces) CHECK(!p.empty());
+    CHECK(engine->status().loaded);
+    CHECK(engine->status().residency_mode == "Expert-Streamed");
+    engine->unload();
+    CHECK_FALSE(engine->status().loaded);
+}
+
+TEST_CASE("qwen4exp reasoning-budget cut injects the close tag into the decode state") {
+    auto file = write_model("m1infer_qwen4exp_srv_budget");
+    const auto entry = make_entry(file.path);
+
+    m1infer::server::RealEngineConfig cfg;
+    cfg.no_shader_cache = true;
+    auto engine = m1infer::server::make_unified_engine(cfg);
+    m1infer::server::ResolvedSampling greedy;
+    greedy.temperature = 0.0f;
+
+    constexpr int kBudget = 1;
+    constexpr std::uint32_t kTotal = 3;
+    std::vector<std::string> run1;
+    int seen = 0;
+    bool pending = false;
+    m1infer::server::GenerationCallbacks cbs1;
+    cbs1.on_token = [&](std::string_view p) {
+        run1.emplace_back(p);
+        if (++seen == kBudget) pending = true;
+    };
+    cbs1.should_inject_reasoning_close = [&]() {
+        if (!pending) return false;
+        pending = false;
+        return true;
+    };
+    const auto r1 = engine->generate(entry, "hello", greedy, kTotal, 0, cbs1);
+    REQUIRE(r1.timings.predicted_n == static_cast<std::int64_t>(kTotal));
+    REQUIRE(run1.size() == kTotal);
+
+    // Reference: prompt + first budget tokens + the family close tag, then
+    // generate the remaining tokens with no injection.
+    std::string ref_prompt = "hello";
+    for (int i = 0; i < kBudget; ++i) ref_prompt += run1[static_cast<std::size_t>(i)];
+    ref_prompt += "</think>";
+    std::vector<std::string> run2;
+    m1infer::server::GenerationCallbacks cbs2;
+    cbs2.on_token = [&](std::string_view p) { run2.emplace_back(p); };
+    const auto r2 = engine->generate(entry, ref_prompt, greedy, kTotal - kBudget, 0, cbs2);
+    REQUIRE(r2.timings.predicted_n == static_cast<std::int64_t>(kTotal - kBudget));
+    REQUIRE(run2.size() == kTotal - kBudget);
+    for (std::uint32_t i = 0; i < kTotal - kBudget; ++i) {
+        CHECK(run1[static_cast<std::size_t>(kBudget) + i] == run2[i]);
+    }
+}

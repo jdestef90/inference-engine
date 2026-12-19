@@ -1585,6 +1585,50 @@ TEST_CASE("HTTP chat/completions: reasoning_budget > 0 signals decode-loop close
         CHECK(res->body.find(R"("reasoning_content":"short")") != std::string::npos);
         CHECK(res->body.find(R"("content":"answer")") != std::string::npos);
     }
+
+    SUBCASE("qwen4exp: budget cut signals injection then parses native tool calls") {
+        fake->arch_str = "qwen4exp";
+        fake->inject_close_calls = 0;
+        fake->pieces = {"<think>", "reason one ", "reason two ", "leaked"};
+        fake->post_inject_pieces = {
+            tool_block("lookup", "<parameter=q>hi</parameter>\n")};
+
+        auto res = cli.Post(
+            "/v1/chat/completions",
+            R"({"model":"fake-model","reasoning_budget":2,"stream":true,"messages":[{"role":"user","content":"hi"}]})",
+            "application/json");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(fake->inject_close_calls.load() == 1);
+        CHECK(res->body.find("reason one ") != std::string::npos);
+        CHECK(res->body.find("leaked") == std::string::npos);
+        CHECK(res->body.find(R"("name":"lookup")") != std::string::npos);
+        CHECK(res->body.find(R"("finish_reason":"tool_calls")") != std::string::npos);
+    }
+}
+
+TEST_CASE("HTTP chat/completions: qwen4exp native reasoning and tool calls use the Qwen parser") {
+    auto engine = std::make_unique<FakeEngine>();
+    FakeEngine* fake = engine.get();
+    fake->arch_str = "qwen4exp";
+    // Qwen4 native format: ` thinking` reasoning, then content, then XML tool
+    // calls. The Gemma parser would not understand this shape.
+    fake->pieces = {"<think>", "step ", "one", "</think>", "Answer. ",
+                    tool_block("read_file", "<parameter=path>/tmp/a.txt</parameter>\n")};
+    TestServer ts(std::move(engine));
+    auto cli = ts.client();
+
+    auto res = cli.Post("/v1/chat/completions",
+                        R"({"model":"fake-model","stream":true,"messages":[{"role":"user","content":"read it"}]})",
+                        "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->body.find(R"("reasoning_content":"step ")") != std::string::npos);
+    CHECK(res->body.find(R"("reasoning_content":"one")") != std::string::npos);
+    CHECK(res->body.find(R"("content":"Answer. ")") != std::string::npos);
+    CHECK(res->body.find(R"("name":"read_file")") != std::string::npos);
+    CHECK(res->body.find(R"("/tmp/a.txt)") != std::string::npos);
+    CHECK(res->body.find(R"("finish_reason":"tool_calls")") != std::string::npos);
 }
 
 } // namespace
