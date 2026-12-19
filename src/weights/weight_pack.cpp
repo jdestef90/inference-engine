@@ -95,6 +95,39 @@ struct ScopedFd {
     ScopedFd& operator=(const ScopedFd&) = delete;
 };
 
+// Owns one read-only fd per (possibly split) GGUF shard.
+class ShardFdSet {
+public:
+    explicit ShardFdSet(const GgufFile& src) {
+        fds_.reserve(src.shard_count());
+        for (std::uint32_t s = 0; s < src.shard_count(); ++s) {
+            const int fd = ::open(src.shard_path(s).c_str(), O_RDONLY);
+            if (fd < 0) {
+                close_all();
+                throw WeightPackError("failed to open GGUF shard: " +
+                                      src.shard_path(s).string());
+            }
+            fds_.push_back(fd);
+        }
+    }
+    ~ShardFdSet() { close_all(); }
+    ShardFdSet(const ShardFdSet&) = delete;
+    ShardFdSet& operator=(const ShardFdSet&) = delete;
+
+    int fd(std::uint32_t shard) const { return fds_.at(shard); }
+
+private:
+    void close_all() {
+        for (const int fd : fds_) {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+        fds_.clear();
+    }
+    std::vector<int> fds_;
+};
+
 void pread_exact(int fd, void* dst, std::size_t n_bytes, std::uint64_t offset) {
     auto* out = static_cast<std::uint8_t*>(dst);
     std::size_t done = 0;
@@ -301,10 +334,7 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
                                const std::filesystem::path& output_m1pack,
                                const PackOptions& options) {
     const GgufFile src = GgufFile::open(input_gguf);
-    ScopedFd src_fd(::open(input_gguf.c_str(), O_RDONLY));
-    if (src_fd.fd < 0) {
-        throw WeightPackError("failed to open input GGUF: " + input_gguf.string());
-    }
+    const ShardFdSet src_fds(src);
 
     const ClassifiedTensors classified = classify_gguf_tensors(src);
     const auto& dense_src = classified.dense_src;
@@ -432,7 +462,7 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
         write_zeros(out_fd.fd, kWeightPackPageSize - sizeof(hdr), scratch);
 
         // 2. Verbatim GGUF KV blob + padding to dense_table_offset.
-        copy_file_range(src_fd.fd, src.kv_blob_offset(), out_fd.fd, kv_blob_size, scratch);
+        copy_file_range(src_fds.fd(0), src.kv_blob_offset(), out_fd.fd, kv_blob_size, scratch);
         write_zeros(out_fd.fd, dense_table_offset - (kv_blob_offset + kv_blob_size), scratch);
 
         // 3. Dense tensor table + expert extent table + padding to dense_region_offset.
@@ -453,8 +483,8 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
                 write_zeros(out_fd.fd, entry.region_offset - written_dense, scratch);
                 written_dense = entry.region_offset;
             }
-            copy_file_range(src_fd.fd, dense_src[i]->file_offset, out_fd.fd,
-                            entry.byte_size, scratch);
+            copy_file_range(src_fds.fd(dense_src[i]->shard), dense_src[i]->file_offset,
+                            out_fd.fd, entry.byte_size, scratch);
             written_dense += entry.byte_size;
         }
         if (dense_region_size > written_dense) {
@@ -471,17 +501,20 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
                 const std::uint64_t g_src =
                     (is_fused ? group.gate_up->file_offset : group.gate->file_offset) +
                     static_cast<std::uint64_t>(e) * ext.gate_size;
-                copy_file_range(src_fd.fd, g_src, out_fd.fd, ext.gate_size, scratch);
+                copy_file_range(src_fds.fd(is_fused ? group.gate_up->shard : group.gate->shard),
+                                g_src, out_fd.fd, ext.gate_size, scratch);
 
                 if (!is_fused) {
                     const std::uint64_t u_src =
                         group.up->file_offset + static_cast<std::uint64_t>(e) * ext.up_size;
-                    copy_file_range(src_fd.fd, u_src, out_fd.fd, ext.up_size, scratch);
+                    copy_file_range(src_fds.fd(group.up->shard), u_src, out_fd.fd,
+                                    ext.up_size, scratch);
                 }
 
                 const std::uint64_t d_src =
                     group.down->file_offset + static_cast<std::uint64_t>(e) * ext.down_size;
-                copy_file_range(src_fd.fd, d_src, out_fd.fd, ext.down_size, scratch);
+                copy_file_range(src_fds.fd(group.down->shard), d_src, out_fd.fd,
+                                ext.down_size, scratch);
 
                 if (ext.aligned_size > ext.payload_size) {
                     write_zeros(out_fd.fd, ext.aligned_size - ext.payload_size, scratch);
@@ -526,6 +559,11 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
 
     if (std::memcmp(magic, "GGUF", 4) == 0) {
         const GgufFile src = GgufFile::open(path);
+        if (src.shard_count() > 1) {
+            throw WeightPackError(
+                "split GGUF must be repacked with `m1infer pack` before direct use: " +
+                path.string());
+        }
         const ClassifiedTensors classified = classify_gguf_tensors(src);
 
         WeightPack wp;

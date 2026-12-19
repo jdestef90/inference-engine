@@ -173,13 +173,24 @@ bool verify_bit_parity(const std::filesystem::path& gguf_path,
     const GgufFile src = GgufFile::open(gguf_path);
     const WeightPack wp = WeightPack::open(m1pack_path);
 
-    const int src_fd = ::open(gguf_path.c_str(), O_RDONLY);
+    std::vector<int> src_fds;
+    src_fds.reserve(src.shard_count());
+    for (std::uint32_t s = 0; s < src.shard_count(); ++s) {
+        const int fd = ::open(src.shard_path(s).c_str(), O_RDONLY);
+        if (fd < 0) {
+            for (const int f : src_fds) ::close(f);
+            return false;
+        }
+        src_fds.push_back(fd);
+    }
     const int dst_fd = ::open(m1pack_path.c_str(), O_RDONLY);
-    if (src_fd < 0 || dst_fd < 0) {
-        if (src_fd >= 0) ::close(src_fd);
-        if (dst_fd >= 0) ::close(dst_fd);
+    if (dst_fd < 0) {
+        for (const int f : src_fds) ::close(f);
         return false;
     }
+    auto close_src = [&src_fds]() {
+        for (const int f : src_fds) ::close(f);
+    };
 
     auto read_all = [](int fd, void* dst, std::size_t n, std::uint64_t off) -> bool {
         auto* p = static_cast<std::uint8_t*>(dst);
@@ -201,7 +212,7 @@ bool verify_bit_parity(const std::filesystem::path& gguf_path,
     for (const auto& dt : wp.dense_tensors()) {
         const auto* st = src.find_tensor(dt.name);
         if (!st || st->byte_size != dt.byte_size || st->type != dt.type) {
-            ::close(src_fd);
+            close_src();
             ::close(dst_fd);
             return false;
         }
@@ -209,10 +220,10 @@ bool verify_bit_parity(const std::filesystem::path& gguf_path,
         std::uint64_t off = 0;
         while (rem > 0) {
             const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(rem, kChunk));
-            if (!read_all(src_fd, buf_a.data(), take, st->file_offset + off) ||
+            if (!read_all(src_fds[st->shard], buf_a.data(), take, st->file_offset + off) ||
                 !read_all(dst_fd, buf_b.data(), take, dt.file_offset + off) ||
                 std::memcmp(buf_a.data(), buf_b.data(), take) != 0) {
-                ::close(src_fd);
+                close_src();
                 ::close(dst_fd);
                 return false;
             }
@@ -230,15 +241,15 @@ bool verify_bit_parity(const std::filesystem::path& gguf_path,
             prefix + (ext.is_fused_gate_up ? "ffn_gate_up_exps.weight" : "ffn_gate_exps.weight"));
         const auto* d_t = src.find_tensor(prefix + "ffn_down_exps.weight");
         if (!g_t || !d_t) {
-            ::close(src_fd);
+            close_src();
             ::close(dst_fd);
             return false;
         }
         std::vector<std::uint8_t> raw_g(ext.gate_size);
-        if (!read_all(src_fd, raw_g.data(), ext.gate_size,
+        if (!read_all(src_fds[g_t->shard], raw_g.data(), ext.gate_size,
                       g_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.gate_size) ||
             std::memcmp(packed.data() + ext.gate_offset, raw_g.data(), ext.gate_size) != 0) {
-            ::close(src_fd);
+            close_src();
             ::close(dst_fd);
             return false;
         }
@@ -246,25 +257,25 @@ bool verify_bit_parity(const std::filesystem::path& gguf_path,
             const auto* u_t = src.find_tensor(prefix + "ffn_up_exps.weight");
             std::vector<std::uint8_t> raw_u(ext.up_size);
             if (!u_t ||
-                !read_all(src_fd, raw_u.data(), ext.up_size,
+                !read_all(src_fds[u_t->shard], raw_u.data(), ext.up_size,
                           u_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.up_size) ||
                 std::memcmp(packed.data() + ext.up_offset, raw_u.data(), ext.up_size) != 0) {
-                ::close(src_fd);
+                close_src();
                 ::close(dst_fd);
                 return false;
             }
         }
         std::vector<std::uint8_t> raw_d(ext.down_size);
-        if (!read_all(src_fd, raw_d.data(), ext.down_size,
+        if (!read_all(src_fds[d_t->shard], raw_d.data(), ext.down_size,
                       d_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.down_size) ||
             std::memcmp(packed.data() + ext.down_offset, raw_d.data(), ext.down_size) != 0) {
-            ::close(src_fd);
+            close_src();
             ::close(dst_fd);
             return false;
         }
     }
 
-    ::close(src_fd);
+    close_src();
     ::close(dst_fd);
     return true;
 }
