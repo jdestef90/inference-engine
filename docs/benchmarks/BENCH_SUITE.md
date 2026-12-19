@@ -65,6 +65,15 @@ machine, not as a correctness regression.
 | `pingpong` | Multi-Session Ping-Pong on Qwen3.5-4B / Qwen3.6-35B-A3B via `m1infer serve`: ~64K main + ~16K subagent + ~2K stray, return to main branched: > 90% reuse (`cache_n/(prompt_n+cache_n)`), < 2 s return TTFT, 0.00 MiB `vm.swapusage` delta. Token counts are overridable (`--pingpong-*-tokens`); reduced runs are smoke runs and are labeled with the counts used. |
 | `memory` | Full Model-Swap rotation (every discovered model, Qwen4-35B-A3B included) through one `serve` instance with a generated `models.json` at the 13.5 GiB ceiling (`GET /status` ledger check): 0.00 MiB swap delta over the rotation and < 50 MiB `phys_footprint` (`footprint -p <serve pid>`) within 2 s of synchronous `POST /unload`. For Qwen4 the unload check also requires `ple_cache` resident bytes (and the PLE cache's Memory Ledger share) to reach 0 before the response. |
 
+### Qwen4 Expert-Streamed gate
+
+`qwen4exp` benchmarks the Metal Expert-Streamed runner by default;
+`m1infer bench --cpu-oracle` selects the CPU tracer (the reference/parity
+oracle) explicitly. The measured #88 gate numbers - parity against the tracer,
+decode tok/s and the zero-swap rotation including Qwen4 - are recorded in
+[`qwen4exp-gate.md`](qwen4exp-gate.md). On the current M1 the parity cosine and
+the `7.8 tok/s` decode floor both fail; the rotation swap gate passes.
+
 ## SKIP / exit-code policy (explicit)
 
 A hard gate that cannot run — missing model file, missing/unusable oracle, or
