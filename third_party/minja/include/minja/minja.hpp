@@ -2880,6 +2880,36 @@ inline std::shared_ptr<Context> Context::builtins() {
       }
       return result;
   }));
+  // Jinja2's `sort` filter (attribute= is required by the Qwen4 chat template,
+  // which orders tool results by their position in the tool-call list).
+  globals.set("sort", Value::callable([=](const std::shared_ptr<Context> &, ArgumentsValue & args) {
+      args.expectArgs("sort", {1, 4}, {0, 3});
+      auto & items = args.args[0];
+      if (items.is_null()) return Value::array();
+      if (!items.is_array()) throw std::runtime_error("object is not iterable: " + items.dump());
+      bool reverse = false;
+      bool case_sensitive = false;
+      Value attribute;
+      if (args.args.size() > 1) reverse = args.args[1].to_bool();
+      if (args.args.size() > 2) case_sensitive = args.args[2].to_bool();
+      if (args.args.size() > 3) attribute = args.args[3];
+      if (args.has_named("reverse")) reverse = args.get_named("reverse").to_bool();
+      if (args.has_named("case_sensitive")) case_sensitive = args.get_named("case_sensitive").to_bool();
+      if (args.has_named("attribute")) attribute = args.get_named("attribute");
+      (void) case_sensitive; // comparisons are Value's native ones
+      std::vector<Value> sorted;
+      for (size_t i = 0, n = items.size(); i < n; i++) sorted.push_back(items.at(i));
+      auto key_of = [&](Value value) -> Value {
+        return attribute.is_null() ? value : value.get(attribute);
+      };
+      std::stable_sort(sorted.begin(), sorted.end(), [&](const Value & a, const Value & b) {
+        return key_of(a) < key_of(b);
+      });
+      if (reverse) std::reverse(sorted.begin(), sorted.end());
+      auto result = Value::array();
+      for (auto & value : sorted) result.push_back(value);
+      return result;
+  }));
   auto make_filter = [](const Value & filter, Value & extra_args) -> Value {
     return simple_function("", { "value" }, [=](const std::shared_ptr<Context> & context, Value & args) {
       auto & value = args.at("value");
