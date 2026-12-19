@@ -83,6 +83,12 @@ distinct expert slots) and by the serve prefix path, which is ~4x slower than
 `bench` on the same prompt. Decode tuning is #89's scope; this ticket records
 the honest numbers.
 
+> **Update (#89):** decode profiling and one-knob-at-a-time tuning raised
+> `bench` decode from `1.38` to `2.48 tok/s` (`1.80x`) with bitwise-identical
+> logits, so the `7.8 tok/s` gate still **FAILS**. The profile, accepted and
+> rejected knobs and the before/after numbers are in
+> [`qwen4exp-decode-profile.md`](qwen4exp-decode-profile.md).
+
 ## Zero-swap rotation
 
 `verify_live_qwen4exp_rotation` rotates every model through one `serve`

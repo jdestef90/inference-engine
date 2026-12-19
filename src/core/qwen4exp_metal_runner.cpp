@@ -2,6 +2,7 @@
 
 #include <m1infer/core/ple_table_cache.hpp>
 #include <m1infer/core/quant_utils.hpp>
+#include <m1infer/core/stage_profiler.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -91,6 +93,21 @@ void encode_linear(metal::DenseKernels& kernels, void* cmd, const TensorSlice& w
 
 float silu(float x) { return x / (1.0f + std::exp(-x)); }
 float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+// Attributes a command buffer's own GPU execution time to `stage` when the
+// StageProfiler is enabled; otherwise just waits, exactly as before.
+void commit_wait_profiled(metal::DenseKernels& kernels, void* cmd, StageProfiler& prof,
+                          std::string_view stage) {
+    if (!prof.enabled()) {
+        kernels.commit_and_wait(cmd);
+        return;
+    }
+    prof.lap_gpu(stage, kernels.commit_and_wait_gpu_ms(cmd));
+}
+
+std::string stage_name(std::uint32_t n_tokens, std::string_view suffix) {
+    return std::string(n_tokens == 1 ? "decode." : "prefill.") + std::string(suffix);
+}
 
 std::vector<float> matvec(const std::vector<float>& w, std::uint32_t rows_out,
                           std::uint32_t cols_in, std::span<const float> x) {
@@ -240,6 +257,17 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
 
     load_weights();
     plan_scratch();
+
+    if (StageProfiler::instance().enabled()) {
+        std::fprintf(stderr,
+                     "[stage] qwen4exp config: trunk_layers=%u d_model=%u hc=%u experts=%u "
+                     "top_k=%u expert_ff=%u shared_ff=%u full_attention=%u ple_layers=%zu "
+                     "ple_ngram=%u ple_heads_per_ngram=%u ple_embd=%u\n",
+                     n_trunk_, cfg_.d_model, cfg_.hyper_connection_count, cfg_.n_experts,
+                     cfg_.top_k_experts, cfg_.expert_ff, cfg_.shared_ff,
+                     cfg_.full_attention_count(), cfg_.ple_layers.size(), cfg_.ple_ngram_size,
+                     cfg_.ple_heads_per_ngram, cfg_.ple_embd_per_layer);
+    }
 }
 
 Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
@@ -280,6 +308,7 @@ void Qwen4ExpMetalRunner::load_weights() {
 
     layers_.resize(n_trunk_);
     attn_views_.resize(n_trunk_);
+    ple_layer_weights_.resize(n_trunk_);
     for (std::uint32_t l = 0; l < n_trunk_; ++l) {
         LayerView& lv = layers_[l];
         lv.is_full_attention = cfg_.is_full_attention(l);
@@ -306,6 +335,18 @@ void Qwen4ExpMetalRunner::load_weights() {
         lv.ssm.shexp_up = lv.shexp_up;
         lv.ssm.shexp_down = lv.shexp_down;
         lv.ssm.expert_layout = weights_.expert_layout(l);
+
+        if (lv.has_ple) {
+            // These are consumed by host math on every token; reading them
+            // from the shard each time dominated decode. Read once.
+            PleLayerWeights& pw = ple_layer_weights_[l];
+            pw.key = weights_.read_f32(p + "ple_key.weight");
+            pw.value = weights_.read_f32(p + "ple_value.weight");
+            pw.norm_key = weights_.read_f32(p + "ple_norm_key.weight");
+            pw.norm_query = weights_.read_f32(p + "ple_norm_query.weight");
+            pw.norm_conv = weights_.read_f32(p + "ple_norm_conv.weight");
+            pw.conv = weights_.read_f32(p + "ple_conv1d.weight");
+        }
 
         LayerWeightsView& av = attn_views_[l];
         av.layer_idx = l;
@@ -988,14 +1029,14 @@ void Qwen4ExpMetalRunner::run_ple_sublayer(std::uint32_t layer,
     const std::uint32_t ngram = cfg_.ple_ngram_size;
     const std::uint32_t conv_kern = cfg_.ple_conv_kernel;
     const float eps = cfg_.rms_norm_eps;
-    const std::string p = layer_prefix(layer);
 
-    const auto key_w = weights_.read_f32(p + "ple_key.weight");
-    const auto value_w = weights_.read_f32(p + "ple_value.weight");
-    const auto norm_key = weights_.read_f32(p + "ple_norm_key.weight");
-    const auto norm_query = weights_.read_f32(p + "ple_norm_query.weight");
-    const auto norm_conv = weights_.read_f32(p + "ple_norm_conv.weight");
-    const auto conv_w = weights_.read_f32(p + "ple_conv1d.weight");
+    const PleLayerWeights& pw = ple_layer_weights_[layer];
+    const auto& key_w = pw.key;
+    const auto& value_w = pw.value;
+    const auto& norm_key = pw.norm_key;
+    const auto& norm_query = pw.norm_query;
+    const auto& norm_conv = pw.norm_conv;
+    const auto& conv_w = pw.conv;
 
     const std::uint32_t hc_dim = hc * d;
     const std::uint32_t ple_dim = static_cast<std::uint32_t>(emb.size());
@@ -1059,94 +1100,68 @@ void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tok
     ssm_layer_->run(layers_[layer].ssm, ssm_state, streams_.native_buffer(), n_tokens, res);
 }
 
-void Qwen4ExpMetalRunner::run_moe(std::uint32_t layer, std::uint32_t n_tokens,
-                                  std::size_t x_ffn_offset, std::size_t slot_table_offset) {
+void Qwen4ExpMetalRunner::run_moe_router(std::uint32_t layer, std::uint32_t n_tokens,
+                                         std::size_t x_ffn_offset, void* enc) {
+    const LayerView& lv = layers_[layer];
+    void* sb = scratch_.native_buffer();
+    StageProfiler& prof = StageProfiler::instance();
+    if (prof.enabled()) prof.start();
+    encode_linear(kernels_, enc, lv.router, sb, x_ffn_offset, sb, off_router_, n_tokens,
+                  /*y_is_f16=*/false);
+    encode_linear(kernels_, enc, lv.shexp_gate_inp, sb, x_ffn_offset, sb, off_shexp_scalar_,
+                  n_tokens, /*y_is_f16=*/false);
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.router_encode"));
+}
+
+void Qwen4ExpMetalRunner::run_moe_experts(std::uint32_t layer, std::uint32_t n_tokens,
+                                          std::size_t x_ffn_offset,
+                                          std::size_t slot_table_offset, void* enc) {
     const LayerView& lv = layers_[layer];
     const std::uint32_t d = cfg_.d_model;
     const std::uint32_t top_k = cfg_.top_k_experts;
     void* sb = scratch_.native_buffer();
+    StageProfiler& prof = StageProfiler::instance();
 
-    {
-        void* cmd = kernels_.new_command_buffer();
-        encode_linear(kernels_, cmd, lv.router, sb, x_ffn_offset, sb, off_router_, n_tokens,
-                      /*y_is_f16=*/false);
-        encode_linear(kernels_, cmd, lv.shexp_gate_inp, sb, x_ffn_offset, sb, off_shexp_scalar_,
-                      n_tokens, /*y_is_f16=*/false);
-        kernels_.commit_and_wait(cmd);
-    }
+    encode_linear(kernels_, enc, lv.shexp_gate, sb, x_ffn_offset, sb, off_shexp_gate_, n_tokens);
+    encode_linear(kernels_, enc, lv.shexp_up, sb, x_ffn_offset, sb, off_shexp_up_, n_tokens);
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.shexp_gate_up_encode"));
+    kernels_.encode_barrier(enc);
 
-    // CPU final routing stage (ADR-0004).
-    const auto* router_logits = reinterpret_cast<const float*>(
-        static_cast<const std::uint8_t*>(scratch_.contents()) + off_router_);
-    auto* ids = reinterpret_cast<std::uint32_t*>(
-        static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_ids_);
-    auto* ws = reinterpret_cast<float*>(
-        static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_weights_);
-    for (std::uint32_t t = 0; t < n_tokens; ++t) {
-        const auto topk = compute_router_topk(
-            std::span<const float>(router_logits + static_cast<std::size_t>(t) * cfg_.n_experts,
-                                   cfg_.n_experts),
-            top_k, /*renormalize=*/true);
-        for (std::uint32_t k = 0; k < top_k; ++k) {
-            ids[static_cast<std::size_t>(t) * top_k + k] = topk.ids[k];
-            ws[static_cast<std::size_t>(t) * top_k + k] = topk.weights[k];
-        }
-    }
+    kernels_.encode_swiglu(enc, sb, off_shexp_gate_, sb, off_shexp_up_, sb, off_shexp_gate_,
+                           n_tokens * cfg_.shared_ff, /*io_is_f16=*/true);
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.shexp_swiglu_encode"));
+    kernels_.encode_barrier(enc);
 
-    // Resolve the routed experts now; the NVMe loads overlap with the shared
-    // expert below and are waited on only before the MoE dispatch.
-    prepare_experts(
-        layer,
-        std::span<const std::uint32_t>(ids, static_cast<std::size_t>(n_tokens) * top_k),
-        n_tokens >= kModeBMaxTokens);
+    encode_linear(kernels_, enc, lv.shexp_down, sb, off_shexp_gate_, sb, off_shared_out_,
+                  n_tokens);
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.shexp_down_encode"));
+    kernels_.encode_barrier(enc);
 
-    {
-        void* cmd = kernels_.new_command_buffer();
-        encode_linear(kernels_, cmd, lv.shexp_gate, sb, x_ffn_offset, sb, off_shexp_gate_,
-                      n_tokens);
-        encode_linear(kernels_, cmd, lv.shexp_up, sb, x_ffn_offset, sb, off_shexp_up_, n_tokens);
-        kernels_.commit_and_wait(cmd);
-    }
-    {
-        void* cmd = kernels_.new_command_buffer();
-        kernels_.encode_swiglu(cmd, sb, off_shexp_gate_, sb, off_shexp_up_, sb, off_shexp_gate_,
-                               n_tokens * cfg_.shared_ff, /*io_is_f16=*/true);
-        kernels_.commit_and_wait(cmd);
-    }
-    {
-        void* cmd = kernels_.new_command_buffer();
-        encode_linear(kernels_, cmd, lv.shexp_down, sb, off_shexp_gate_, sb, off_shared_out_,
-                      n_tokens);
-        kernels_.commit_and_wait(cmd);
-    }
-    {
-        void* cmd = kernels_.new_command_buffer();
-        kernels_.encode_row_sigmoid_scale_mul(cmd, sb, off_shared_out_, sb, off_shexp_scalar_,
-                                              sb, off_shared_out_, n_tokens, d,
-                                              /*io_is_f16=*/true);
-        kernels_.commit_and_wait(cmd);
-    }
-    {
-        void* cmd = kernels_.new_command_buffer();
-        wait_experts();
-        moe_kernels_.encode_moe_forward(
-            cmd, to_metal_quant(lv.ssm.expert_layout.gate_type),
-            to_metal_quant(lv.ssm.expert_layout.down_type), metal::MoEActivation::SwiGLU,
-            pool_->expert_cache_buffer().native_buffer(), 0,
-            pool_->staging_ring_buffer().native_buffer(), 0,
-            scratch_.native_buffer(), slot_table_offset, pool_->slot_stride_bytes(),
-            lv.ssm.expert_layout.gate_offset, lv.ssm.expert_layout.up_offset,
-            lv.ssm.expert_layout.down_offset, nullptr, 0, sb, x_ffn_offset, sb, off_topk_ids_,
-            sb, off_topk_weights_, sb, off_moe_out_, sb, off_moe_scratch_, n_tokens,
-            cfg_.n_experts, top_k, d, cfg_.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true);
-        kernels_.commit_and_wait(cmd);
-    }
-    {
-        void* cmd = kernels_.new_command_buffer();
-        kernels_.encode_residual_add(cmd, sb, off_moe_out_, sb, off_shared_out_, sb, off_moe_out_,
-                                     n_tokens * d, 1.0f, /*io_is_f16=*/true);
-        kernels_.commit_and_wait(cmd);
-    }
+    kernels_.encode_row_sigmoid_scale_mul(enc, sb, off_shared_out_, sb, off_shexp_scalar_,
+                                          sb, off_shared_out_, n_tokens, d,
+                                          /*io_is_f16=*/true);
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.shexp_scale_encode"));
+    kernels_.encode_barrier(enc);
+
+    if (prof.enabled()) prof.start();
+    wait_experts();
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.io_wait"));
+    moe_kernels_.encode_moe_forward(
+        enc, to_metal_quant(lv.ssm.expert_layout.gate_type),
+        to_metal_quant(lv.ssm.expert_layout.down_type), metal::MoEActivation::SwiGLU,
+        pool_->expert_cache_buffer().native_buffer(), 0,
+        pool_->staging_ring_buffer().native_buffer(), 0,
+        scratch_.native_buffer(), slot_table_offset, pool_->slot_stride_bytes(),
+        lv.ssm.expert_layout.gate_offset, lv.ssm.expert_layout.up_offset,
+        lv.ssm.expert_layout.down_offset, nullptr, 0, sb, x_ffn_offset, sb, off_topk_ids_,
+        sb, off_topk_weights_, sb, off_moe_out_, sb, off_moe_scratch_, n_tokens,
+        cfg_.n_experts, top_k, d, cfg_.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true);
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.experts_encode"));
+    kernels_.encode_barrier(enc);
+
+    kernels_.encode_residual_add(enc, sb, off_moe_out_, sb, off_shared_out_, sb, off_moe_out_,
+                                 n_tokens * d, 1.0f, /*io_is_f16=*/true);
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.residual_encode"));
 }
 
 void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
@@ -1159,6 +1174,8 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     const std::size_t H = static_cast<std::size_t>(hc) * d;
     constexpr std::size_t f16 = sizeof(std::uint16_t);
     void* sb = scratch_.native_buffer();
+    StageProfiler& prof = StageProfiler::instance();
+    const std::string mode = n_tokens == 1 ? "decode." : "prefill.";
 
     metal::HyperConnectionConfig hcfg;
     hcfg.n_streams = hc;
@@ -1166,16 +1183,20 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     hcfg.low_rank = cfg_.hyper_connection_low_rank;
     hcfg.norm_eps = cfg_.rms_norm_eps;
 
-    // HC mix -> sublayer input.
-    {
-        void* cmd = kernels_.new_command_buffer();
-        for (std::uint32_t t = 0; t < n_tokens; ++t) {
-            hyper_connection_.mix(cmd, hcfg, lv.hc_attn, streams_.native_buffer(),
-                                   sb, static_cast<std::size_t>(t) * H * f16,
-                                   off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
-        }
-        kernels_.commit_and_wait(cmd);
+    // First command buffer: HC mix -> attention -> HC update -> HC mix ->
+    // router. The CPU router top-k reads the router logits, so that is the one
+    // hard boundary; everything else is a barrier inside one encoder.
+    void* cmd = kernels_.new_command_buffer();
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    if (prof.enabled()) prof.start();
+
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        hyper_connection_.mix(enc, hcfg, lv.hc_attn, streams_.native_buffer(),
+                              sb, static_cast<std::size_t>(t) * H * f16,
+                              off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
     }
+    if (prof.enabled()) prof.lap(mode + "attn.hc_mix_encode");
+    kernels_.encode_barrier(enc);
 
     // Full-attention sublayer: writes the projection into the input buffer.
     {
@@ -1206,15 +1227,12 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
             ctx.result = &result;
         }
 
-        void* cmd = kernels_.new_command_buffer();
-        void* enc = kernels_.begin_compute_encoder(cmd);
         if (indexer_ready) {
             attn_layer_->run(enc, chunk, attn_views_[layer], pages, ctx);
         } else {
             attn_layer_->run(enc, chunk, attn_views_[layer], pages);
         }
-        kernels_.end_compute_encoder(enc);
-        kernels_.commit_and_wait(cmd);
+        if (prof.enabled()) prof.lap(mode + "attn.core_encode");
 
         if (indexer_ready) {
             ix->used_sparse = result.used_sparse;
@@ -1222,39 +1240,79 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
             ix->selected = result.selected;
         }
     }
+    kernels_.encode_barrier(enc);
 
-    // HC update (attention).
-    {
-        void* cmd = kernels_.new_command_buffer();
-        for (std::uint32_t t = 0; t < n_tokens; ++t) {
-            hyper_connection_.update(cmd, hcfg, lv.hc_attn, streams_.native_buffer(),
-                                     sb, static_cast<std::size_t>(t) * H * f16,
-                                     off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
-        }
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        hyper_connection_.update(enc, hcfg, lv.hc_attn, streams_.native_buffer(),
+                                 sb, static_cast<std::size_t>(t) * H * f16,
+                                 off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
+    }
+    if (prof.enabled()) prof.lap(mode + "attn.hc_update_encode");
+    kernels_.encode_barrier(enc);
+
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        hyper_connection_.mix(enc, hcfg, lv.hc_ffn, streams_.native_buffer(),
+                              sb, static_cast<std::size_t>(t) * H * f16,
+                              off_x_ffn_ + static_cast<std::size_t>(t) * d * f16);
+    }
+    if (prof.enabled()) prof.lap(mode + "ffn.hc_mix_encode");
+    kernels_.encode_barrier(enc);
+
+    run_moe_router(layer, n_tokens, off_x_ffn_, enc);
+    kernels_.end_compute_encoder(enc);
+    if (prof.enabled()) {
+        prof.lap_gpu(mode + "attn.layer1_gpu", kernels_.commit_and_wait_gpu_ms(cmd));
+    } else {
         kernels_.commit_and_wait(cmd);
     }
 
-    // HC mix (FFN) -> MoE input.
-    {
-        void* cmd = kernels_.new_command_buffer();
-        for (std::uint32_t t = 0; t < n_tokens; ++t) {
-            hyper_connection_.mix(cmd, hcfg, lv.hc_ffn, streams_.native_buffer(),
-                                   sb, static_cast<std::size_t>(t) * H * f16,
-                                   off_x_ffn_ + static_cast<std::size_t>(t) * d * f16);
+    // CPU final routing stage (ADR-0004).
+    if (prof.enabled()) prof.start();
+    const auto* router_logits = reinterpret_cast<const float*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_router_);
+    auto* ids = reinterpret_cast<std::uint32_t*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_ids_);
+    auto* ws = reinterpret_cast<float*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_weights_);
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        const auto topk = compute_router_topk(
+            std::span<const float>(router_logits + static_cast<std::size_t>(t) * cfg_.n_experts,
+                                   cfg_.n_experts),
+            cfg_.top_k_experts, /*renormalize=*/true);
+        for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+            ids[static_cast<std::size_t>(t) * cfg_.top_k_experts + k] = topk.ids[k];
+            ws[static_cast<std::size_t>(t) * cfg_.top_k_experts + k] = topk.weights[k];
         }
-        kernels_.commit_and_wait(cmd);
     }
+    if (prof.enabled()) prof.lap(mode + "moe.router_topk");
 
-    run_moe(layer, n_tokens, off_x_ffn_, lv.slot_table_offset);
+    // Resolve the routed experts now; the NVMe loads overlap with the second
+    // command buffer's encode and are waited on only before the MoE dispatch.
+    if (prof.enabled()) prof.start();
+    prepare_experts(
+        layer,
+        std::span<const std::uint32_t>(ids,
+                                       static_cast<std::size_t>(n_tokens) * cfg_.top_k_experts),
+        n_tokens >= kModeBMaxTokens);
+    if (prof.enabled()) prof.lap(mode + "moe.expert_prepare");
 
-    // HC update (FFN).
-    {
-        void* cmd = kernels_.new_command_buffer();
-        for (std::uint32_t t = 0; t < n_tokens; ++t) {
-            hyper_connection_.update(cmd, hcfg, lv.hc_ffn, streams_.native_buffer(),
-                                     sb, static_cast<std::size_t>(t) * H * f16,
-                                     off_moe_out_ + static_cast<std::size_t>(t) * d * f16);
-        }
+    // Second command buffer: shared expert + routed MoE -> HC update (FFN).
+    cmd = kernels_.new_command_buffer();
+    enc = kernels_.begin_compute_encoder(cmd);
+
+    run_moe_experts(layer, n_tokens, off_x_ffn_, lv.slot_table_offset, enc);
+    kernels_.encode_barrier(enc);
+
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        hyper_connection_.update(enc, hcfg, lv.hc_ffn, streams_.native_buffer(),
+                                 sb, static_cast<std::size_t>(t) * H * f16,
+                                 off_moe_out_ + static_cast<std::size_t>(t) * d * f16);
+    }
+    if (prof.enabled()) prof.lap(mode + "ffn.hc_update_encode");
+    kernels_.end_compute_encoder(enc);
+    if (prof.enabled()) {
+        prof.lap_gpu(mode + "attn.layer2_gpu", kernels_.commit_and_wait_gpu_ms(cmd));
+    } else {
         kernels_.commit_and_wait(cmd);
     }
 }
@@ -1266,6 +1324,7 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
     const std::uint32_t d = cfg_.d_model;
     const std::uint32_t T = static_cast<std::uint32_t>(chunk.size());
     const std::size_t H = static_cast<std::size_t>(hc) * d;
+    StageProfiler& prof = StageProfiler::instance();
 
     auto* host = static_cast<std::uint8_t*>(scratch_.contents());
     auto* ids = reinterpret_cast<std::uint32_t*>(host + off_token_ids_);
@@ -1280,6 +1339,7 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
     const std::uint32_t ple_dim = ple_heads * cfg_.ple_embd_per_layer;
     std::vector<std::vector<float>> ple_emb(T);
     if (ple_dim > 0) {
+        if (prof.enabled()) prof.start();
         const auto* table = weights_.find("per_layer_token_embd.weight");
         const std::uint64_t table_rows = table ? table->dims[1] : 0;
         if (table_rows > 0) {
@@ -1297,9 +1357,11 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
                 gather_ple_rows(rows64, cfg_.ple_embd_per_layer, ple_emb[t]);
             }
         }
+        if (prof.enabled()) prof.lap(stage_name(T, "ple_gather"));
     }
 
     // Token embedding replicated into every Hyper-Connection stream (F16).
+    if (prof.enabled()) prof.start();
     for (std::uint32_t t = 0; t < T; ++t) {
         ids[t] = static_cast<std::uint32_t>(seq[start_pos + t]);
         const auto emb = weights_.read_rows("token_embd.weight",
@@ -1311,6 +1373,7 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
             }
         }
     }
+    if (prof.enabled()) prof.lap(stage_name(T, "embed"));
 
     for (std::uint32_t l = 0; l < n_trunk_; ++l) {
         if (layers_[l].has_ple) {
@@ -1319,7 +1382,9 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
                 std::vector<float> streams(static_cast<std::size_t>(H));
                 const std::uint16_t* src = stream_bits + static_cast<std::size_t>(t) * H;
                 for (std::size_t i = 0; i < H; ++i) streams[i] = f16_bits_to_f32(src[i]);
+                if (prof.enabled()) prof.start();
                 run_ple_sublayer(l, streams, ple_emb[t], state.ple_conv[l]);
+                if (prof.enabled()) prof.lap(stage_name(T, "ple_host"));
                 for (std::size_t i = 0; i < H; ++i) {
                     stream_bits[static_cast<std::size_t>(t) * H + i] =
                         f32_to_f16_bits(streams[i]);
@@ -1387,6 +1452,7 @@ void Qwen4ExpMetalRunner::run_output_head(std::uint32_t token_row,
     const std::size_t H = static_cast<std::size_t>(hc) * d;
     constexpr std::size_t f16 = sizeof(std::uint16_t);
     void* sb = scratch_.native_buffer();
+    StageProfiler& prof = StageProfiler::instance();
 
     metal::HyperConnectionConfig hcfg;
     hcfg.n_streams = hc;
@@ -1398,13 +1464,13 @@ void Qwen4ExpMetalRunner::run_output_head(std::uint32_t token_row,
         void* cmd = kernels_.new_command_buffer();
         hyper_connection_.mix(cmd, hcfg, output_hc_, streams_.native_buffer(), sb,
                               static_cast<std::size_t>(token_row) * H * f16, off_head_);
-        kernels_.commit_and_wait(cmd);
+        commit_wait_profiled(kernels_, cmd, prof, "output_head.hc_mix");
     }
     {
         void* cmd = kernels_.new_command_buffer();
         encode_linear(kernels_, cmd, output_weight_, sb, off_head_, sb, off_logits_, 1,
                       /*y_is_f16=*/false);
-        kernels_.commit_and_wait(cmd);
+        commit_wait_profiled(kernels_, cmd, prof, "output_head.lm_head");
     }
     const auto* ptr = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);

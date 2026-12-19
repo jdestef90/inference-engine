@@ -194,8 +194,10 @@ private:
                                   std::uint32_t start_pos, Qwen4ExpMetalState& state);
     void run_ssm_layer(std::uint32_t layer, std::uint32_t n_tokens,
                        Qwen4ExpMetalState& state);
-    void run_moe(std::uint32_t layer, std::uint32_t n_tokens,
-                 std::size_t x_ffn_offset, std::size_t slot_table_offset);
+    void run_moe_router(std::uint32_t layer, std::uint32_t n_tokens,
+                        std::size_t x_ffn_offset, void* enc);
+    void run_moe_experts(std::uint32_t layer, std::uint32_t n_tokens,
+                         std::size_t x_ffn_offset, std::size_t slot_table_offset, void* enc);
     void run_output_head(std::uint32_t token_row, std::vector<float>& logits);
 
     // Host-side PLE helpers. Rows come through the attached PleTableCache when
@@ -233,6 +235,17 @@ private:
 
     std::vector<LayerView> layers_;
     std::vector<LayerWeightsView> attn_views_;
+    // Host-side PLE projection weights, read once at load instead of on every
+    // token. Indexed by trunk layer; empty when the layer has no PLE.
+    struct PleLayerWeights {
+        std::vector<float> key;
+        std::vector<float> value;
+        std::vector<float> norm_key;
+        std::vector<float> norm_query;
+        std::vector<float> norm_conv;
+        std::vector<float> conv;
+    };
+    std::vector<PleLayerWeights> ple_layer_weights_;
     // Hyper-Connection weights are addressed as bare buffer handles by the Metal
     // kernels, so each gets its own small buffer instead of a dense-pool slice.
     std::vector<metal::ZeroCopyBuffer> hc_buffers_;

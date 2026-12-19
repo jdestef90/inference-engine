@@ -1,0 +1,149 @@
+# Qwen4-35B-A3B (`qwen4exp`) decode profile and tuning
+
+**Ticket:** [#89 qwen4exp decode profiling and tuning](https://github.com/jdestef90/inference-engine/issues/89) (parent spec [#76](https://github.com/jdestef90/inference-engine/issues/76))
+**Date:** 2026-12-19
+**Machine:** Apple M1 (16 GiB), macOS, Release build (`-DCMAKE_BUILD_TYPE=Release`, `-j8`)
+**Model:** `/Users/justin/models/gguf/Qwen4-35B-A3B-UD-IQ4_NL/UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf`
+**Runner:** Metal Expert-Streamed (`Qwen4ExpMetalRunner`), Q8_0 KV, 128 MiB PLE cache
+
+Geometry measured from the real model: 40 trunk layers, `d_model=2048`,
+`hc=4`, 256 experts / top-8, `expert_ff=512`, `shared_ff=512`,
+10 full-attention layers, 1 PLE layer (`ngram=3`, `heads_per_ngram=8`,
+`ple_embd=128`).
+
+## How the profile was taken
+
+`m1infer bench` drives one cold prefill then autoregressive steps through
+`eval_logits_f32`. The Metal runner and `Qwen4ExpSsmLayer` now record stages
+through the existing `StageProfiler` (`M1INFER_STAGE_PROFILE=1`); GPU stages use
+each command buffer's own `GPUStartTime`/`GPUEndTime`, host stages use wall
+time. With the profiler off the code is inert.
+
+```bash
+M1INFER_STAGE_PROFILE=1 build/src/cli/m1infer bench \
+  --model .../Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf \
+  --prompt-tokens 8 --max-tokens 8 --temperature 0
+```
+
+Stage names are `{prefill,decode}.{ssm,attn,ffn,moe,ple_host,ple_gather,embed}.*`.
+Per-stage numbers below are averaged over the run (7 decode steps, 1 prefill
+chunk of 8 tokens).
+
+## Baseline profile (before tuning)
+
+8-token prompt, 8 generated tokens, Q8_0 KV: **prefill 1.34 tok/s, decode
+1.44 tok/s** (32 generated tokens: prefill 1.31, decode **1.38** tok/s).
+
+Decode, per call (7 steps):
+
+| stage | avg ms | note |
+|---|---:|---|
+| `decode.ple_host` | **70.3** | host PLE projection for the one PLE layer, per token |
+| `decode.ssm.hc_mix_attn` | 2.10 | ×210 (30 SSM layers) |
+| `decode.ssm.hc_mix_ffn` | 2.08 | ×210 |
+| `decode.ssm.hc_update_attn` | 1.62 | ×210 |
+| `decode.ssm.hc_update_ffn` | 1.59 | ×210 |
+| `decode.ffn.hc_mix` | 2.12 | ×70 (10 attn layers) |
+| `decode.attn.hc_mix` | 2.10 | ×70 |
+| `decode.ffn.hc_update` | 1.59 | ×70 |
+| `decode.attn.hc_update` | 1.63 | ×70 |
+| `decode.ssm.moe` | 0.94 | ×210 |
+| `decode.ssm.qkv_proj` | 0.78 | ×210 |
+| `decode.ssm.gdn` | 0.42 | ×210 |
+| `decode.ssm.io_wait` | 0.22 | ×210 |
+| `decode.moe.experts` | 0.92 | ×70 |
+| `decode.attn.core` | 0.78 | ×70 |
+| `decode.output_head.lm_head` | 10.0 | ×8 |
+
+The profile showed the runner is **command-buffer round-trip bound**, not
+math bound: a decode token issued roughly 500 `commit_and_wait` calls
+(~13 per SSM layer, ~12 per attention layer), and each single-kernel command
+buffer cost ~1.5-2 ms of GPU-timestamp time on M1. The hyper-connection (HC)
+stages alone were ~295 ms/token, the host PLE projection ~70 ms/token, and the
+actual expert/matmul work a few tens of ms.
+
+## Knobs, one at a time
+
+Measurements are decode tok/s on the same 8-prompt/8-generated workload unless
+noted. Every accepted knob was checked for parity (see below).
+
+| # | Knob | Measurement | Decision |
+|---|---|---|---|
+| 1 | Hoist per-token PLE projection weights (were re-read from the shard on every token) | `ple_host` 70.3 → 42-48 ms/token | **accepted** |
+| 2 | Batch each SSM layer into 2 command buffers (one encoder + `encode_barrier`) instead of ~13 commits | decode 1.44 → **2.19** tok/s | **accepted** |
+| 3 | Batch each attention layer into 2 command buffers instead of ~12 commits | decode 2.19 → **2.35** tok/s | **accepted** |
+| 4 | F16 KV (`--kv-f16`) instead of Q8_0 | 32 tokens: 2.48 vs 2.48 tok/s | **rejected** (no gain, doubles KV memory) |
+| 5 | Split the MoE buffer to overlap expert I/O with the shared expert again | `io_wait` is 1.16 ms/layer after batching, but an extra commit/wait costs ~1-2 ms | **rejected** (would cancel out) |
+| 6 | Parallelise the host PLE matvec across threads | not implemented; `ple_host` is still 42 ms/token and single-threaded | **open** (headroom, parity-safe by row split) |
+
+The one hard command-buffer boundary kept per layer is the CPU router top-k,
+which reads router logits produced by the GPU (ADR-0004). Everything else is a
+barrier inside one compute encoder, the same pattern `gemma4moe_runner` already
+uses for its LM head.
+
+### Why batching helps
+
+Each `commit_and_wait` on M1 costs ~1.5-2 ms of GPU-timestamp time even for a
+tiny kernel. With one encoder per layer the GPU executes ~20 dispatches back to
+back: an SSM layer's attention half is now 5.25 ms total (was ~10 × 2 ms), its
+MoE half 1.94 ms; an attention layer is 4.88 ms + 1.90 ms. The number of waits
+per decode token fell from roughly 500 to ~82.
+
+## Final profile (after tuning)
+
+8/8 run: prefill 1.49 tok/s, decode **2.24-2.35 tok/s**. 32 generated tokens:
+prefill 1.51 tok/s, decode **2.48 tok/s** (Q8_0; F16 identical).
+
+| stage | avg ms | note |
+|---|---:|---|
+| `decode.ssm.attn_gpu` | 5.25 | per SSM layer, whole phase 1 |
+| `decode.ssm.moe_gpu` | 1.94 | per SSM layer, phase 2 |
+| `decode.ssm.io_wait` | 1.16 | expert NVMe stall, no longer overlapped |
+| `decode.attn.layer1_gpu` | 4.88 | per attention layer (HC+attn+HC+HC+router) |
+| `decode.attn.layer2_gpu` | 1.90 | per attention layer (shared expert+MoE+HC) |
+| `decode.ple_host` | 42.3 | host PLE projection, per token |
+| `decode.ple_gather` | 2.96 | PLE table rows through the cache |
+| `decode.moe.io_wait` | 0.99 | per attention layer |
+
+### Before / after summary
+
+| Workload | Before | After | Change |
+|---|---:|---:|---:|
+| bench, 8 prompt / 32 generated, Q8_0 | 1.38 tok/s | **2.48 tok/s** | **1.80×** |
+| bench, 8 prompt / 8 generated, Q8_0 | 1.44 tok/s | 2.35 tok/s | 1.63× |
+| `verify_live_qwen4exp_forward`, 8-token step run | 1.05 tok/s | 1.53 tok/s | 1.46× |
+| prefill, 8 prompt / 32 generated | 1.31 tok/s | 1.51 tok/s | 1.15× |
+
+## Gate status
+
+| Gate | Required | Measured | Result |
+|---|---:|---:|---|
+| Qwen4 decode | `>= 7.8 tok/s` | **2.48 tok/s** | **FAIL** |
+
+The gate is `0.95x` of the 8.2 tok/s `bmoe` baseline and remains out of reach
+on this host. The tuning is real (1.8×, bitwise-identical logits) but the
+remaining cost is spread across genuine GPU work per layer (HC + GDN +
+attention + MoE), the single-threaded host PLE projection, and the ~82 remaining
+command-buffer waits. Closing the rest would need kernel-level work (fusing the
+HC stages into the surrounding kernels, a GPU PLE projection) rather than the
+one-knob-at-a-time tuning this ticket scoped. No number here is extrapolated or
+rounded up to the gate.
+
+## Parity
+
+- `ctest` qwen4exp suites all pass, including `test_qwen4exp_metal_runner`
+  (synthetic logit cosine gate) and `test_qwen4exp_ssm`.
+- Real model, 8 tokens fed one at a time, F16 KV: the Metal logits after this
+  change are **bitwise identical** to the pre-change Metal logits
+  (`cmp` of the two logits files), with identical greedy top-1 at every step.
+  The pre-existing metal-vs-CPU-oracle residual documented in
+  `qwen4exp-gate.md` is unchanged by this work; it is not introduced here.
+
+## Other families
+
+The full `ctest` suite (39 tests) passes: qwen35, qwen35moe, gemma4,
+gemma4moe, server and shared seams. The changes are confined to
+`qwen4exp` runner/SSM code paths; no other family's code was modified.
+Real-model gates for the other families were not re-run in this session
+(they need their own 30+ GiB models and long runs), so their decode numbers are
+guarded by their tests, not re-measured here.
