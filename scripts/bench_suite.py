@@ -108,7 +108,16 @@ HYBRID_SSM_MODELS = ["Qwen3.5-4B", "Qwen3.6-35B-A3B"]
 # both qwen35 and gemma4 (gemma4 emits <turn|> early on short-QA prompts,
 # which would truncate the 32-token exact-match comparison).
 DEFAULT_COLD_PROMPT = "Count from one to one hundred, separating each number with a comma: 1, 2, 3,"
-BRANCH_SUFFIX = " And then briefly continue."
+# Branch suffix for the Warm Prefix parity gate. It continues the counting
+# pattern of DEFAULT_COLD_PROMPT so the next-token distribution is decisive:
+# the oracle's top-1/top-2 margin at the branch tip is several nats, which
+# makes a 32-token greedy-chain comparison meaningful. The previous
+# open-ended suffix (" And then briefly continue.") ended mid-sentence and
+# left the distribution nearly flat (oracle top-1/top-2 margin 0.14 nats on
+# Qwen3.6-35B-A3B, 0.08 on Gemma-4-26B-A4B), so the greedy chains diverged on
+# the first coin-flip token and the check said nothing about the branch.
+# See notes/t56.md.
+BRANCH_SUFFIX = " 4, 5, 6,"
 COSINE_GATE_Q8 = 0.999
 COSINE_GATE_F16 = 0.9999
 TTFT_IMPROVEMENT_GATE = 2.0
@@ -376,6 +385,20 @@ def oracle_token_ids(completion_obj):
     return [int(p["id"]) for p in probs if isinstance(p, dict) and "id" in p]
 
 
+def top1_margin(top_logprobs):
+    """Gap between the best and second-best candidate logprob (nats).
+
+    A small margin means the greedy token is a coin flip between numerically
+    close implementations, so a diverging 32-token chain is not evidence of a
+    real difference. Returns None when there is nothing to compare."""
+    if not top_logprobs or len(top_logprobs) < 2:
+        return None
+    try:
+        return float(top_logprobs[0]["logprob"]) - float(top_logprobs[1]["logprob"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def oracle_full_logprob_vector(completion_obj, vocab_size):
     """First completion_probabilities entry's top_logprobs -> dense vector
     indexed by token id (logprob scale; compare via normalize_logits)."""
@@ -584,7 +607,7 @@ class BenchRunner:
         if dump_logits:
             cmd += ["--dump-logits", dump_logits]
         if warm_prefix:
-            cmd += ["--warm-prefix"]
+            cmd += ["--warm-prefix", "--branch-suffix", BRANCH_SUFFIX]
         cmd += list(extra)
         rc, out, wall = run_cmd(cmd, timeout=self.timeout)
         parsed = parse_bench_output(out)
@@ -944,21 +967,30 @@ def _parity_warm(cfg, name, info):
     self_ok = (cos is not None and cos >= COSINE_GATE_Q8 and tm is not None
                and tm[0] == tm[1] and cache_n)
     detail = f"bench --warm-prefix: cosine={cos} token_match={tm} cache_n={cache_n}"
-    # Chain to oracle: branched prompt cold (m1 bench) vs oracle cold.
+    # Chain to oracle: the warm-branch continuation vs the oracle cold run on
+    # the same branched prompt. The warm run is the thing this gate is about;
+    # an earlier version launched a second, cold m1 run here, so its verdict
+    # was attributed to the branch although no branch state was involved.
     oracle_note = "oracle chain not run"
     chain_ok = None
     if cfg.oracle_bin is not None:
         try:
-            m1b = cfg.bench.bench(info["path"], prompt=branched_prompt, max_tokens=32)
             with OracleServer(cfg.oracle_bin, info["path"], moe=info["moe"], kv_q8=True,
                               ctx=cfg.args.oracle_ctx,
                               load_timeout=cfg.args.oracle_load_timeout) as oracle:
-                ot = oracle_token_ids(oracle.completion(branched_prompt, 32, n_probs=5))
-            mtok = m1b.get("generated_token_ids") or []
+                o_obj = oracle.completion(branched_prompt, 32, n_probs=5)
+            ot = oracle_token_ids(o_obj)
+            o_probs = o_obj.get("completion_probabilities") or []
+            margin = top1_margin(o_probs[0].get("top_logprobs") if o_probs else None)
+            if margin is not None:
+                measured["oracle_branch_tip_top1_margin"] = round(margin, 4)
+            mtok = warm.get("generated_token_ids") or []
             match, n_cmp = _token_match(mtok, ot)
             chain_ok = (match == n_cmp == 32)
             measured["oracle_branched_token_match"] = f"{match}/{n_cmp}"
             oracle_note = f"oracle branched cold tokens={match}/{n_cmp}"
+            if margin is not None:
+                oracle_note += f" branch_tip_margin={margin:.3f}nats"
         except Exception as e:  # noqa: BLE001
             oracle_note = f"oracle chain unavailable: {e}"
             chain_ok = None

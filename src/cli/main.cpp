@@ -511,6 +511,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     std::uint32_t prompt_tokens_synth = 0;
     bool kv_f16 = false;
     bool warm_prefix = false;
+    std::string branch_suffix = " And then briefly continue.";
     bool prefix_store_flush = false;
     bool prefix_store_restore = false;
     bool verify_parity = false;
@@ -558,6 +559,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             kv_f16 = true;
         } else if (a == "--warm-prefix") {
             warm_prefix = true;
+        } else if (a == "--branch-suffix") {
+            branch_suffix = need_val("--branch-suffix");
         } else if (a == "--prefix-store-dir") {
             ps_dir = need_val("--prefix-store-dir");
         } else if (a == "--prefix-store-gib") {
@@ -743,7 +746,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     flushed = prefix_pool.flush_to_prefix_store();
                     prefix_pool.cache().clear(); // turn2 must restore from PrefixStore
                 }
-                auto suffix = tokenizer.encode(" And then briefly continue.", true);
+                auto suffix = tokenizer.encode(branch_suffix, true);
                 if (!suffix.empty() && suffix.front() == tokenizer.bos_token_id()) {
                     suffix.erase(suffix.begin());
                 }
@@ -1065,7 +1068,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         flushed = prefix_pool.flush_to_prefix_store();
                         prefix_pool.cache().clear(); // turn2 must restore from PrefixStore
                     }
-                    auto suffix = tokenizer.encode(" And then briefly continue.", true);
+                    auto suffix = tokenizer.encode(branch_suffix, true);
                     if (!suffix.empty() && suffix.front() == tokenizer.bos_token_id()) {
                         suffix.erase(suffix.begin());
                     }
@@ -1372,7 +1375,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 decode_ms = std::chrono::duration<double, std::milli>(dt1 - dt0).count();
 
                 // Branched/linear second turn vs Cold Prefill self-parity.
-                auto suffix = gtokenizer.encode(" And then briefly continue.", true);
+                auto suffix = gtokenizer.encode(branch_suffix, true);
                 if (!suffix.empty() &&
                     suffix.front() == gtokenizer.bos_token_id()) {
                     suffix.erase(suffix.begin());

@@ -31,6 +31,19 @@ need no models or GPU.
 | `pingpong` | Multi-Session Ping-Pong on Qwen3.5-4B / Qwen3.6-35B-A3B via `m1infer serve`: ~64K main + ~16K subagent + ~2K stray, return to main branched: > 90% reuse (`cache_n/(prompt_n+cache_n)`), < 2 s return TTFT, 0.00 MiB serve-process swap growth (host `vm.swapusage` reported as a diagnostic). Token counts are overridable (`--pingpong-*-tokens`); reduced runs are smoke runs and are labeled with the counts used. |
 | `memory` | Full 4-model Model-Swap rotation through one `serve` instance with a generated `models.json` at the 13.5 GiB ceiling (`GET /status` ledger check): 0.00 MiB serve-process swap growth over the rotation (`vmmap -summary <pid>` SWAPPED column; host-wide `vm.swapusage` is reported but not attributed) and < 50 MiB `phys_footprint` (`footprint -p <serve pid>`) within 2 s of synchronous `POST /unload`. |
 
+### Branched Warm Prefix parity chain
+
+The `parity` gate's warm-branch part is two checks on `bench --warm-prefix`:
+the internal warm-vs-cold self-parity (same prompt, branched turn, cosine and
+exact 32-token match) and the oracle cold chain, which compares the **warm**
+turn's 32 greedy tokens against `llama-server` on the same branched prompt.
+The branch suffix (`BRANCH_SUFFIX`) continues the counting prompt so the
+continuation is decisive; an open-ended suffix leaves the branch-tip
+distribution flat (top-1/top-2 margin < 0.2 nats) and the exact chain then
+measures a coin flip rather than the branch state. The gate reports the
+oracle's branch-tip top-1 margin alongside the token match, so a near-tie is
+visible in the result JSON instead of being read as a branch failure.
+
 ## Expert Cache hit-rate measurement (warm)
 
 The MoE `expert_cache_hit_rate` gate (`>= 0.90`, unchanged) is measured over a
