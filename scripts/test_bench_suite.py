@@ -229,6 +229,20 @@ class TestOracleParsing(unittest.TestCase):
         self.assertAlmostEqual(vec[2], -0.1)
         self.assertAlmostEqual(vec[0], -2.0)
 
+    def test_top1_margin(self):
+        # Decisive vs coin-flip branch tips (the t56 near-tie evidence).
+        decisive = [{"id": 220, "logprob": -0.035}, {"id": 2423, "logprob": -4.041}]
+        self.assertAlmostEqual(bs.top1_margin(decisive), 4.006, places=6)
+        coin_flip = [{"id": 808, "logprob": -1.3804}, {"id": 1854, "logprob": -1.4648}]
+        self.assertAlmostEqual(bs.top1_margin(coin_flip), 0.0844, places=4)
+        self.assertLess(bs.top1_margin(coin_flip), 0.5)
+
+    def test_top1_margin_missing(self):
+        self.assertIsNone(bs.top1_margin(None))
+        self.assertIsNone(bs.top1_margin([]))
+        self.assertIsNone(bs.top1_margin([{"id": 1, "logprob": -0.1}]))
+        self.assertIsNone(bs.top1_margin([{"id": 1}, {"id": 2}]))
+
 
 class TestModelDiscovery(unittest.TestCase):
     def test_discover_present_and_missing(self):
