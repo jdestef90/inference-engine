@@ -483,6 +483,7 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     pipeline_warm_cb_ = !mode_a;
     pending_warm_cmd_ = nullptr;
+    pending_warm_enc_ = nullptr;
     StageProfiler& prof = StageProfiler::instance();
     prof.start();
     struct PipelineGuard {
@@ -494,6 +495,10 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
             if (self.pending_warm_cmd_ != nullptr) {
                 void* cmd = self.pending_warm_cmd_;
                 self.pending_warm_cmd_ = nullptr;
+                if (self.pending_warm_enc_ != nullptr) {
+                    self.kernels_.end_compute_encoder(self.pending_warm_enc_);
+                    self.pending_warm_enc_ = nullptr;
+                }
                 self.kernels_.commit_and_wait(cmd);
             }
         }
@@ -525,6 +530,10 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     if (flush_tail && pending_warm_cmd_ != nullptr) {
         void* cmd = pending_warm_cmd_;
         pending_warm_cmd_ = nullptr;
+        if (pending_warm_enc_ != nullptr) {
+            kernels_.end_compute_encoder(pending_warm_enc_);
+            pending_warm_enc_ = nullptr;
+        }
         prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(cmd));
         prof.dump("hidden", stage_tag(chunk_n, start_pos, cfg_.n_layers - 1u),
                   static_cast<const std::uint8_t*>(scratch_.contents()) + off_hidden_,
@@ -656,32 +665,47 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(cfg_.d_model));
     {
         const auto& lw = layers_[l];
-        // Start the deferred MoE command buffer early so it runs while this
-        // layer's attention phase is being encoded, but keep the attention
-        // phase in its own command buffer: Metal only guarantees ordering
-        // between command buffers by commit order, not between separate
-        // compute encoders inside one command buffer.
-        if (cmd_buf != nullptr) {
-            kernels_.commit_async(cmd_buf);
+        // The deferred MoE encoder and this layer's attention share one
+        // encoder when pipelining decode: an explicit in-encoder memory
+        // barrier orders every aliased RAW/WAR/WAW between them. A barrier
+        // encoded in a *separate* encoder does not order these dispatches.
+        auto encode_attn_phase = [&](void* enc) {
+            run_attn_phase(enc, lw, state, act);
+            run_dense_branch(enc, lw, chunk_n);
+            // Router input: rmsnorm(attn_out) * gate_inp_scale (weight_offset 0);
+            // moe_in: pre_ffw_norm_2(attn_out) (hidden still holds attn_out).
+            kernels_.encode_rmsnorm(enc, sb, off_hidden_, lw.router_scale.mtl_buffer,
+                                    lw.router_scale.offset, sb, off_norm_, chunk_n, cfg_.d_model,
+                                    cfg_.rms_norm_eps, 0.0f, true, false, true, true);
+            encode_linear(kernels_, enc, lw.router, sb, off_norm_, sb, off_router_logits_,
+                          chunk_n, true, false);
+            kernels_.encode_residual_add(enc, sb, off_zero_, sb, off_router_logits_, sb,
+                                         off_router_logits_, chunk_n * cfg_.n_experts,
+                                         inv_sqrt_d, false);
+            kernels_.encode_rmsnorm(enc, sb, off_hidden_, lw.pre_ffw_norm_2.mtl_buffer,
+                                    lw.pre_ffw_norm_2.offset, sb, off_moe_in_, chunk_n,
+                                    cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false, true,
+                                    true);
+        };
+        void* cmd = nullptr;
+        bool joined = false;
+        if (cmd_buf != nullptr && pending_warm_enc_ != nullptr) {
+            void* enc = pending_warm_enc_;
+            pending_warm_enc_ = nullptr;
+            kernels_.encode_barrier(enc);
+            encode_attn_phase(enc);
+            kernels_.end_compute_encoder(enc);
+            cmd = cmd_buf;
+            joined = true;
+        } else {
+            if (cmd_buf != nullptr) {
+                kernels_.commit_async(cmd_buf);
+            }
+            cmd = kernels_.new_command_buffer();
+            void* enc = kernels_.begin_compute_encoder(cmd);
+            encode_attn_phase(enc);
+            kernels_.end_compute_encoder(enc);
         }
-        void* cmd = kernels_.new_command_buffer();
-        void* enc = kernels_.begin_compute_encoder(cmd);
-        run_attn_phase(enc, lw, state, act);
-        run_dense_branch(enc, lw, chunk_n);
-        // Router input: rmsnorm(attn_out) * gate_inp_scale (weight_offset 0);
-        // moe_in: pre_ffw_norm_2(attn_out) (hidden still holds attn_out).
-        kernels_.encode_rmsnorm(enc, sb, off_hidden_, lw.router_scale.mtl_buffer,
-                                lw.router_scale.offset, sb, off_norm_, chunk_n, cfg_.d_model,
-                                cfg_.rms_norm_eps, 0.0f, true, false, true, true);
-        encode_linear(kernels_, enc, lw.router, sb, off_norm_, sb, off_router_logits_, chunk_n,
-                      true, false);
-        kernels_.encode_residual_add(enc, sb, off_zero_, sb, off_router_logits_, sb,
-                                     off_router_logits_, chunk_n * cfg_.n_experts, inv_sqrt_d,
-                                     false);
-        kernels_.encode_rmsnorm(enc, sb, off_hidden_, lw.pre_ffw_norm_2.mtl_buffer,
-                                lw.pre_ffw_norm_2.offset, sb, off_moe_in_, chunk_n, cfg_.d_model,
-                                cfg_.rms_norm_eps, 0.0f, true, false, true, true);
-        kernels_.end_compute_encoder(enc);
         ModeAPrefetch next_prefetch;
         double attn_gpu_ms = 0.0;
         if (mode_a) {
@@ -698,14 +722,18 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
             }
             attn_gpu_ms = kernels_.wait_completed_gpu_ms(cmd);
         } else {
-            if (cmd_buf != nullptr) {
-                prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
-                             kernels_.wait_completed_gpu_ms(cmd_buf));
-                if (l > 0) {
-                    dump_hidden(stage_tag(chunk_n, act.start_pos, l - 1));
+            if (joined) {
+                attn_gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
+            } else {
+                if (cmd_buf != nullptr) {
+                    prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
+                                 kernels_.wait_completed_gpu_ms(cmd_buf));
+                    if (l > 0) {
+                        dump_hidden(stage_tag(chunk_n, act.start_pos, l - 1));
+                    }
                 }
+                attn_gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
             }
-            attn_gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
         }
         prof.lap_gpu("moe.L" + std::to_string(l) + ".attn", attn_gpu_ms);
 
@@ -869,10 +897,13 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
                 encode_moe(enc1, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
                            off_topk_weights_, off_moe_out_, 0);
                 finish_ffn(enc1, lw, true, false);
-                kernels_.end_compute_encoder(enc1);
                 if (pipeline_warm_cb_) {
+                    // Leave the encoder open: the next layer appends its
+                    // attention after a same-encoder barrier.
                     pending_warm_cmd_ = cmd1;
+                    pending_warm_enc_ = enc1;
                 } else {
+                    kernels_.end_compute_encoder(enc1);
                     prof.lap_gpu("moe.L" + std::to_string(l) + ".warm",
                                  kernels_.commit_and_wait_gpu_ms(cmd1));
                     dump_hidden(layer_tag);
@@ -1026,8 +1057,13 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
 
     StageProfiler& prof = StageProfiler::instance();
     if (pending_warm_cmd_ != nullptr) {
-        prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(pending_warm_cmd_));
+        void* tail = pending_warm_cmd_;
         pending_warm_cmd_ = nullptr;
+        if (pending_warm_enc_ != nullptr) {
+            kernels_.end_compute_encoder(pending_warm_enc_);
+            pending_warm_enc_ = nullptr;
+        }
+        prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
         prof.dump("hidden", stage_tag(1u, pos, cfg_.n_layers - 1u),
                   static_cast<const std::uint8_t*>(scratch_.contents()) + off_hidden_,
                   cfg_.d_model, /*src_is_f16=*/true);
