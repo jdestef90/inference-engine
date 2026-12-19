@@ -172,7 +172,7 @@ TEST_SUITE("Router top-k") {
         CHECK(r.ids[1] == 2);
         CHECK(r.weights[0] == doctest::Approx(4.0 / 7.0).epsilon(1e-5));
         CHECK(r.weights[1] == doctest::Approx(3.0 / 7.0).epsilon(1e-5));
-        // Default (qwen35moe): raw softmax probabilities, no renormalization.
+        // Default (renormalize=false): raw softmax probabilities.
         const auto raw = compute_router_topk(std::span<const float>(logits), 2);
         REQUIRE(raw.ids.size() == 2);
         CHECK(raw.weights[0] == doctest::Approx(0.4).epsilon(1e-5));
