@@ -349,7 +349,33 @@ void Qwen4ExpMetalRunner::load_weights() {
             lv.indexer.k_norm = require_tensor(*pool_, p + "indexer.k_norm.weight");
         } else {
             lv.ssm.attn_qkv_gate = require_tensor(*pool_, p + "attn_qkv_gate.weight");
+            {
+                // GatedDeltaNet consumes qkv and gate as two contiguous
+                // [tokens, ...] buffers, so address each row range separately.
+                const auto* qkv_tv = pool_->find_tensor(p + "attn_qkv_gate.weight");
+                const std::uint64_t row_bytes =
+                    qkv_tv->descriptor.byte_size / qkv_tv->descriptor.dims[1];
+                const std::uint32_t qkv_dim = (2 * cfg_.ssm_group_count +
+                                               cfg_.ssm_time_step_rank) * cfg_.ssm_state_size;
+                const std::uint32_t inner = cfg_.ssm_time_step_rank * cfg_.ssm_state_size;
+                lv.ssm.attn_qkv_gate.ne[1] = qkv_dim;
+                lv.ssm.attn_gate = lv.ssm.attn_qkv_gate;
+                lv.ssm.attn_gate.offset += static_cast<std::size_t>(qkv_dim) * row_bytes;
+                lv.ssm.attn_gate.ne[1] = inner;
+            }
             lv.ssm.ssm_beta_alpha = require_tensor(*pool_, p + "ssm_beta_alpha.weight");
+            {
+                // GatedDeltaNet consumes beta and alpha as two contiguous
+                // [tokens, n_v_heads] buffers, so address the alpha rows separately.
+                const auto* ba_tv = pool_->find_tensor(p + "ssm_beta_alpha.weight");
+                const std::uint64_t row_bytes =
+                    ba_tv->descriptor.byte_size / ba_tv->descriptor.dims[1];
+                lv.ssm.ssm_beta_alpha.ne[1] = cfg_.ssm_time_step_rank;
+                lv.ssm.ssm_alpha = lv.ssm.ssm_beta_alpha;
+                lv.ssm.ssm_alpha.offset +=
+                    static_cast<std::size_t>(cfg_.ssm_time_step_rank) * row_bytes;
+                lv.ssm.ssm_alpha.ne[1] = cfg_.ssm_time_step_rank;
+            }
             lv.ssm.ssm_conv1d = require_tensor(*pool_, p + "ssm_conv1d.weight");
             lv.ssm.ssm_a = require_tensor(*pool_, p + "ssm_a");
             lv.ssm.ssm_dt_bias = require_tensor(*pool_, p + "ssm_dt.bias");
@@ -1091,6 +1117,10 @@ void Qwen4ExpMetalRunner::run_moe(std::uint32_t layer, std::uint32_t n_tokens,
         void* cmd = kernels_.new_command_buffer();
         encode_linear(kernels_, cmd, lv.shexp_down, sb, off_shexp_gate_, sb, off_shared_out_,
                       n_tokens);
+        kernels_.commit_and_wait(cmd);
+    }
+    {
+        void* cmd = kernels_.new_command_buffer();
         kernels_.encode_row_sigmoid_scale_mul(cmd, sb, off_shared_out_, sb, off_shexp_scalar_,
                                               sb, off_shared_out_, n_tokens, d,
                                               /*io_is_f16=*/true);
@@ -1109,6 +1139,10 @@ void Qwen4ExpMetalRunner::run_moe(std::uint32_t layer, std::uint32_t n_tokens,
             lv.ssm.expert_layout.down_offset, nullptr, 0, sb, x_ffn_offset, sb, off_topk_ids_,
             sb, off_topk_weights_, sb, off_moe_out_, sb, off_moe_scratch_, n_tokens,
             cfg_.n_experts, top_k, d, cfg_.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true);
+        kernels_.commit_and_wait(cmd);
+    }
+    {
+        void* cmd = kernels_.new_command_buffer();
         kernels_.encode_residual_add(cmd, sb, off_moe_out_, sb, off_shared_out_, sb, off_moe_out_,
                                      n_tokens * d, 1.0f, /*io_is_f16=*/true);
         kernels_.commit_and_wait(cmd);

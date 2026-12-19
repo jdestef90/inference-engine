@@ -31,7 +31,14 @@ struct Qwen4ExpSsmLayerWeights {
 
     // GatedDeltaNet projections.
     TensorSlice attn_qkv_gate;  // [d_model, qkv_dim + inner]
+    // The gate rows of attn_qkv_gate, addressed as their own [d_model, inner]
+    // matrix so the projection can land in a contiguous [n_tokens, inner]
+    // buffer instead of interleaving gate with qkv per token row.
+    TensorSlice attn_gate;
     TensorSlice ssm_beta_alpha; // [d_model, 2 * n_v_heads] (beta first, then alpha)
+    // The alpha rows of ssm_beta_alpha, addressed as their own [d_model, n_v]
+    // matrix so beta and alpha each land in a contiguous [n_tokens, n_v] buffer.
+    TensorSlice ssm_alpha;
     TensorSlice ssm_conv1d;     // [qkv_dim, conv_kernel] F32
     TensorSlice ssm_a;         // [n_v_heads] F32
     TensorSlice ssm_dt_bias;    // [n_v_heads] F32

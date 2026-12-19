@@ -376,7 +376,15 @@ struct LayerGpu {
         lw.hc_ffn.up_weight = up(p + "hc_ffn_up.weight").mtl_buffer;
 
         lw.attn_qkv_gate = up_lin(p + "attn_qkv_gate.weight");
+        lw.attn_qkv_gate.ne[1] = kQkv;
+        lw.attn_gate = lw.attn_qkv_gate;
+        lw.attn_gate.offset += static_cast<std::size_t>(kQkv) * kD * sizeof(std::uint16_t);
+        lw.attn_gate.ne[1] = kInner;
         lw.ssm_beta_alpha = up_lin(p + "ssm_beta_alpha.weight");
+        lw.ssm_beta_alpha.ne[1] = kNV;
+        lw.ssm_alpha = lw.ssm_beta_alpha;
+        lw.ssm_alpha.offset += static_cast<std::size_t>(kNV) * kD * sizeof(std::uint16_t);
+        lw.ssm_alpha.ne[1] = kNV;
         lw.ssm_conv1d = up(p + "ssm_conv1d.weight");
         lw.ssm_a = up(p + "ssm_a");
         lw.ssm_dt_bias = up(p + "ssm_dt.bias");
@@ -555,4 +563,195 @@ TEST_CASE("qwen4exp Metal SSM layer chunk path is causal and matches the oracle'
     // Token 0 of a 3-token chunk sees no future tokens, so it must equal the
     // single-token oracle even though the prefill GDN scan handles the chunk.
     check_streams(got, want, kStreamElems);
+}
+
+// The prefill WY scan and the single-token recurrence are two algorithms for
+// the same GatedDeltaNet recurrence: they must agree token for token. This is
+// weight-free and uses the real head geometry (16 K heads, 32 V heads,
+// d_head 128), where the WY path's d_head/8 state blocks are all live.
+TEST_CASE("GatedDeltaNet chunked prefill matches token-by-token evaluation") {
+    MetalEnv env;
+    m1infer::metal::GatedDeltaNetConfig cfg; // real geometry: 16/32 heads, d_head 128
+    cfg.ssm_a_is_log = false;
+    cfg.gate_activation = m1infer::metal::GdnGateActivation::Sigmoid;
+
+    const std::uint32_t T = 8;
+    const std::uint32_t qkv_dim = cfg.qkv_dim();
+    const std::uint32_t inner = cfg.inner_size();
+    const std::uint32_t nv = cfg.n_v_heads;
+    const std::uint32_t dh = cfg.d_head;
+    const std::uint32_t K = cfg.conv_kernel;
+
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+    ZeroCopyBuffer qkv(static_cast<std::size_t>(T) * qkv_dim * 2);
+    ZeroCopyBuffer alpha(static_cast<std::size_t>(T) * nv * 2);
+    ZeroCopyBuffer beta(static_cast<std::size_t>(T) * nv * 2);
+    ZeroCopyBuffer gate(static_cast<std::size_t>(T) * inner * 2);
+    auto fill_f16 = [&](ZeroCopyBuffer& b, std::size_t n) {
+        auto* p = static_cast<std::uint16_t*>(b.contents());
+        for (std::size_t i = 0; i < n; ++i) p[i] = f32_to_f16(dist(rng));
+    };
+    fill_f16(qkv, static_cast<std::size_t>(T) * qkv_dim);
+    fill_f16(alpha, static_cast<std::size_t>(T) * nv);
+    fill_f16(beta, static_cast<std::size_t>(T) * nv);
+    fill_f16(gate, static_cast<std::size_t>(T) * inner);
+
+    ZeroCopyBuffer conv_w(static_cast<std::size_t>(qkv_dim) * K * 4);
+    ZeroCopyBuffer ssm_a(static_cast<std::size_t>(nv) * 4);
+    ZeroCopyBuffer dt_bias(static_cast<std::size_t>(nv) * 4);
+    ZeroCopyBuffer norm_w(static_cast<std::size_t>(dh) * 4);
+    auto* cw = static_cast<float*>(conv_w.contents());
+    for (std::size_t i = 0; i < static_cast<std::size_t>(qkv_dim) * K; ++i) cw[i] = dist(rng);
+    auto* sa = static_cast<float*>(ssm_a.contents());
+    for (std::uint32_t i = 0; i < nv; ++i) sa[i] = -dist(rng) * 2.0f;
+    auto* db = static_cast<float*>(dt_bias.contents());
+    for (std::uint32_t i = 0; i < nv; ++i) db[i] = dist(rng);
+    auto* nw = static_cast<float*>(norm_w.contents());
+    for (std::uint32_t i = 0; i < dh; ++i) nw[i] = 0.5f + dist(rng);
+
+    ZeroCopyBuffer out_chunk(static_cast<std::size_t>(T) * inner * 2);
+    ZeroCopyBuffer out_seq(static_cast<std::size_t>(T) * inner * 2);
+
+    GatedDeltaNetState s_chunk(cfg);
+    GatedDeltaNetState s_seq(cfg);
+
+    {
+        void* cmd = env.dense.new_command_buffer();
+        env.gdn.forward(cmd, cfg, qkv.native_buffer(), alpha.native_buffer(),
+                        beta.native_buffer(), gate.native_buffer(), conv_w.native_buffer(),
+                        ssm_a.native_buffer(), dt_bias.native_buffer(), norm_w.native_buffer(),
+                        s_chunk, out_chunk.native_buffer(), T);
+        env.dense.commit_and_wait(cmd);
+    }
+    for (std::uint32_t t = 0; t < T; ++t) {
+        void* cmd = env.dense.new_command_buffer();
+        env.gdn.forward_offset(
+            cmd, cfg,
+            qkv.native_buffer(), static_cast<std::size_t>(t) * qkv_dim * 2,
+            alpha.native_buffer(), static_cast<std::size_t>(t) * nv * 2,
+            beta.native_buffer(), static_cast<std::size_t>(t) * nv * 2,
+            gate.native_buffer(), static_cast<std::size_t>(t) * inner * 2,
+            conv_w.native_buffer(), 0, ssm_a.native_buffer(), 0, dt_bias.native_buffer(), 0,
+            norm_w.native_buffer(), 0, s_seq, out_seq.native_buffer(),
+            static_cast<std::size_t>(t) * inner * 2, 1);
+        env.dense.commit_and_wait(cmd);
+    }
+
+    const auto chunk = read_f16(out_chunk, static_cast<std::size_t>(T) * inner);
+    const auto seq = read_f16(out_seq, static_cast<std::size_t>(T) * inner);
+    double dot = 0, na = 0, nb = 0, max_abs = 0;
+    for (std::size_t i = 0; i < chunk.size(); ++i) {
+        dot += static_cast<double>(chunk[i]) * seq[i];
+        na += static_cast<double>(chunk[i]) * chunk[i];
+        nb += static_cast<double>(seq[i]) * seq[i];
+        max_abs = std::max(max_abs, static_cast<double>(std::abs(chunk[i] - seq[i])));
+    }
+    INFO("max_abs_diff ", max_abs);
+    CHECK(dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12) >= 0.9999);
+}
+
+// The SSM projection writes qkv and gate as one interleaved [tokens, qkv+inner]
+// row. GatedDeltaNet reads them as two contiguous buffers, so a multi-token
+// chunk must still equal evaluating the same tokens one at a time (which is
+// the only shape where the interleaved and split layouts coincide).
+TEST_CASE("qwen4exp Metal SSM layer chunk matches token-by-token over a sequence") {
+    MetalEnv env;
+    auto file = write_model("m1infer_qwen4exp_ssm_seq", make_model());
+    const auto gguf = GgufFile::open(file.path);
+    const Qwen4ExpRunner runner(gguf);
+    const auto& cfg = runner.config();
+    LayerGpu gpu(runner.weights(), 0);
+    Qwen4ExpSsmLayer metal_layer(cfg, env.dense, env.gdn, env.moe, env.hc,
+                                 {.max_chunk_tokens = 8});
+
+    const std::uint32_t T = 3;
+    std::vector<std::vector<float>> in(T);
+    for (std::uint32_t t = 0; t < T; ++t) in[t] = random_streams(1000 + t);
+
+    ZeroCopyBuffer chunk(static_cast<std::size_t>(T) * kStreamElems * 2);
+    {
+        auto* p = static_cast<std::uint16_t*>(chunk.contents());
+        for (std::uint32_t t = 0; t < T; ++t) {
+            for (std::uint32_t i = 0; i < kStreamElems; ++i) {
+                p[static_cast<std::size_t>(t) * kStreamElems + i] = f32_to_f16(in[t][i]);
+            }
+        }
+    }
+    GatedDeltaNetState s_chunk(cfg.ssm_config());
+    metal_layer.run(gpu.lw, s_chunk, chunk.native_buffer(), T, gpu.residency);
+    const auto chunk_out = read_f16(chunk, static_cast<std::size_t>(T) * kStreamElems);
+
+    GatedDeltaNetState s_seq(cfg.ssm_config());
+    std::vector<std::vector<float>> seq_out(T);
+    for (std::uint32_t t = 0; t < T; ++t) {
+        ZeroCopyBuffer one(static_cast<std::size_t>(kStreamElems) * 2);
+        auto* p = static_cast<std::uint16_t*>(one.contents());
+        for (std::uint32_t i = 0; i < kStreamElems; ++i) p[i] = f32_to_f16(in[t][i]);
+        metal_layer.run(gpu.lw, s_seq, one.native_buffer(), 1, gpu.residency);
+        seq_out[t] = read_f16(one, kStreamElems);
+    }
+
+    for (std::uint32_t t = 0; t < T; ++t) {
+        INFO("token ", t);
+        check_streams(std::vector<float>(chunk_out.begin() + static_cast<std::ptrdiff_t>(t) * kStreamElems,
+                                         chunk_out.begin() + static_cast<std::ptrdiff_t>(t + 1) * kStreamElems),
+                      seq_out[t]);
+    }
+}
+
+// The batched dense linear (M > 1) selects a different kernel from the
+// single-token GEMV. At the real trunk dimensions every row must still match
+// the GEMV result for that row.
+TEST_CASE("dense linear batched matches per-row at real dimensions") {
+    MetalEnv env;
+    constexpr std::uint32_t K = 2048;
+    constexpr std::uint32_t N = 8192;
+    constexpr std::uint32_t M = 8;
+
+    std::mt19937 rng(77);
+    std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+    ZeroCopyBuffer w(static_cast<std::size_t>(N) * K * 2);
+    ZeroCopyBuffer x(static_cast<std::size_t>(M) * K * 2);
+    ZeroCopyBuffer y_batch(static_cast<std::size_t>(M) * N * 2);
+    ZeroCopyBuffer y_seq(static_cast<std::size_t>(M) * N * 2);
+    auto fill = [&](ZeroCopyBuffer& b, std::size_t n) {
+        auto* p = static_cast<std::uint16_t*>(b.contents());
+        for (std::size_t i = 0; i < n; ++i) p[i] = f32_to_f16(dist(rng));
+    };
+    fill(w, static_cast<std::size_t>(N) * K);
+    fill(x, static_cast<std::size_t>(M) * K);
+
+    TensorSlice ws;
+    ws.mtl_buffer = w.native_buffer();
+    ws.offset = 0;
+    ws.qtype = QuantType::F16;
+    ws.ne[0] = K;
+    ws.ne[1] = N;
+
+    {
+        void* cmd = env.dense.new_command_buffer();
+        env.dense.encode_linear(cmd, ws.qtype, ws.mtl_buffer, ws.offset, x.native_buffer(), 0,
+                                y_batch.native_buffer(), 0, M, N, K, true, true);
+        env.dense.commit_and_wait(cmd);
+    }
+    for (std::uint32_t t = 0; t < M; ++t) {
+        void* cmd = env.dense.new_command_buffer();
+        env.dense.encode_linear(cmd, ws.qtype, ws.mtl_buffer, ws.offset, x.native_buffer(),
+                                static_cast<std::size_t>(t) * K * 2, y_seq.native_buffer(),
+                                static_cast<std::size_t>(t) * N * 2, 1, N, K, true, true);
+        env.dense.commit_and_wait(cmd);
+    }
+    const auto batch = read_f16(y_batch, static_cast<std::size_t>(M) * N);
+    const auto seq = read_f16(y_seq, static_cast<std::size_t>(M) * N);
+    double dot = 0, na = 0, nb = 0, max_abs = 0;
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+        dot += static_cast<double>(batch[i]) * seq[i];
+        na += static_cast<double>(batch[i]) * batch[i];
+        nb += static_cast<double>(seq[i]) * seq[i];
+        max_abs = std::max(max_abs, static_cast<double>(std::abs(batch[i] - seq[i])));
+    }
+    INFO("max_abs_diff ", max_abs);
+    CHECK(dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12) >= 0.9999);
 }

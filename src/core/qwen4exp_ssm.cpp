@@ -213,17 +213,21 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
         cmd = s.kernels->new_command_buffer();
         encode_linear(*s.kernels, cmd, weights.attn_qkv_gate, sb, s.off_x_attn, sb,
                       s.off_qkv_gate, M);
+        encode_linear(*s.kernels, cmd, weights.attn_gate, sb, s.off_x_attn, sb,
+                      s.off_qkv_gate + static_cast<std::size_t>(M) * s.qkv_dim * f16, M);
         encode_linear(*s.kernels, cmd, weights.ssm_beta_alpha, sb, s.off_x_attn, sb,
                       s.off_beta_alpha, M);
+        encode_linear(*s.kernels, cmd, weights.ssm_alpha, sb, s.off_x_attn, sb,
+                      s.off_beta_alpha + static_cast<std::size_t>(M) * s.n_v_heads * f16, M);
         flush(cmd);
 
         cmd = s.kernels->new_command_buffer();
         s.gdn->forward_offset(
             cmd, s.gdn_cfg,
             sb, s.off_qkv_gate,
-            sb, s.off_beta_alpha + static_cast<std::size_t>(s.n_v_heads) * f16, // alpha
+            sb, s.off_beta_alpha + static_cast<std::size_t>(M) * s.n_v_heads * f16, // alpha
             sb, s.off_beta_alpha,                                              // beta
-            sb, s.off_qkv_gate + static_cast<std::size_t>(s.qkv_dim) * f16,    // gate
+            sb, s.off_qkv_gate + static_cast<std::size_t>(M) * s.qkv_dim * f16,    // gate
             weights.ssm_conv1d.mtl_buffer, weights.ssm_conv1d.offset,
             weights.ssm_a.mtl_buffer, weights.ssm_a.offset,
             weights.ssm_dt_bias.mtl_buffer, weights.ssm_dt_bias.offset,
