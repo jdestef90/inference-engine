@@ -2,6 +2,7 @@
 
 #include <m1infer/core/expert_streamed.hpp>
 #include <m1infer/core/quant_utils.hpp>
+#include <m1infer/core/stage_profiler.hpp>
 
 #include <algorithm>
 #include <stdexcept>
@@ -193,78 +194,85 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     void* sb = s.gpu();
     auto* streams = static_cast<std::uint8_t*>(streams_f16);
 
-    // Separate encoders inside one command buffer are not ordered by Metal,
-    // so each dependency boundary is a committed command buffer.
-    auto flush = [&](void*& cmd) {
-        s.kernels->commit_and_wait(cmd);
-        cmd = nullptr;
+    // Two command buffers per layer (the CPU router top-k reads GPU output, so
+    // that is the one hard boundary). Inside each, every dependency boundary is
+    // an encode_barrier() in one shared compute encoder instead of a committed
+    // command buffer: on M1 each commit/wait round trip cost ~1-2 ms, and a
+    // decode step used to pay for ~13 of them per layer.
+    StageProfiler& prof = StageProfiler::instance();
+    const std::string mode = M == 1 ? "decode." : "prefill.";
+
+    void* cmd = s.kernels->new_command_buffer();
+    void* enc = s.kernels->begin_compute_encoder(cmd);
+    auto barrier = [&](const char* stage) {
+        if (prof.enabled()) prof.lap(mode + "ssm." + stage + "_encode");
+        s.kernels->encode_barrier(enc);
     };
+    if (prof.enabled()) prof.start();
 
     // ----- Phase 1: HC(attn) -> GDN -> HC update -> HC(ffn) -> router -----
-    {
-        void* cmd = s.kernels->new_command_buffer();
-        for (std::uint32_t t = 0; t < M; ++t) {
-            const std::size_t tok = static_cast<std::size_t>(t);
-            s.hc->mix(cmd, s.hc_cfg, weights.hc_attn, streams, sb,
-                      tok * H * f16, s.off_x_attn + tok * s.d * f16);
-        }
-        flush(cmd);
+    for (std::uint32_t t = 0; t < M; ++t) {
+        const std::size_t tok = static_cast<std::size_t>(t);
+        s.hc->mix(enc, s.hc_cfg, weights.hc_attn, streams, sb,
+                  tok * H * f16, s.off_x_attn + tok * s.d * f16);
+    }
+    barrier("hc_mix_attn");
 
-        cmd = s.kernels->new_command_buffer();
-        encode_linear(*s.kernels, cmd, weights.attn_qkv_gate, sb, s.off_x_attn, sb,
-                      s.off_qkv_gate, M);
-        encode_linear(*s.kernels, cmd, weights.attn_gate, sb, s.off_x_attn, sb,
-                      s.off_qkv_gate + static_cast<std::size_t>(M) * s.qkv_dim * f16, M);
-        encode_linear(*s.kernels, cmd, weights.ssm_beta_alpha, sb, s.off_x_attn, sb,
-                      s.off_beta_alpha, M);
-        encode_linear(*s.kernels, cmd, weights.ssm_alpha, sb, s.off_x_attn, sb,
-                      s.off_beta_alpha + static_cast<std::size_t>(M) * s.n_v_heads * f16, M);
-        flush(cmd);
+    encode_linear(*s.kernels, enc, weights.attn_qkv_gate, sb, s.off_x_attn, sb,
+                  s.off_qkv_gate, M);
+    encode_linear(*s.kernels, enc, weights.attn_gate, sb, s.off_x_attn, sb,
+                  s.off_qkv_gate + static_cast<std::size_t>(M) * s.qkv_dim * f16, M);
+    encode_linear(*s.kernels, enc, weights.ssm_beta_alpha, sb, s.off_x_attn, sb,
+                  s.off_beta_alpha, M);
+    encode_linear(*s.kernels, enc, weights.ssm_alpha, sb, s.off_x_attn, sb,
+                  s.off_beta_alpha + static_cast<std::size_t>(M) * s.n_v_heads * f16, M);
+    barrier("qkv_proj");
 
-        cmd = s.kernels->new_command_buffer();
-        s.gdn->forward_offset(
-            cmd, s.gdn_cfg,
-            sb, s.off_qkv_gate,
-            sb, s.off_beta_alpha + static_cast<std::size_t>(M) * s.n_v_heads * f16, // alpha
-            sb, s.off_beta_alpha,                                              // beta
-            sb, s.off_qkv_gate + static_cast<std::size_t>(M) * s.qkv_dim * f16,    // gate
-            weights.ssm_conv1d.mtl_buffer, weights.ssm_conv1d.offset,
-            weights.ssm_a.mtl_buffer, weights.ssm_a.offset,
-            weights.ssm_dt_bias.mtl_buffer, weights.ssm_dt_bias.offset,
-            weights.ssm_norm.mtl_buffer, weights.ssm_norm.offset,
-            ssm_state, sb, s.off_gdn_out, M,
-            s.wy_scratch.native_buffer(), 0, s.wy_scratch.size());
-        flush(cmd);
+    s.gdn->forward_offset(
+        enc, s.gdn_cfg,
+        sb, s.off_qkv_gate,
+        sb, s.off_beta_alpha + static_cast<std::size_t>(M) * s.n_v_heads * f16, // alpha
+        sb, s.off_beta_alpha,                                              // beta
+        sb, s.off_qkv_gate + static_cast<std::size_t>(M) * s.qkv_dim * f16,    // gate
+        weights.ssm_conv1d.mtl_buffer, weights.ssm_conv1d.offset,
+        weights.ssm_a.mtl_buffer, weights.ssm_a.offset,
+        weights.ssm_dt_bias.mtl_buffer, weights.ssm_dt_bias.offset,
+        weights.ssm_norm.mtl_buffer, weights.ssm_norm.offset,
+        ssm_state, sb, s.off_gdn_out, M,
+        s.wy_scratch.native_buffer(), 0, s.wy_scratch.size());
+    barrier("gdn");
 
-        cmd = s.kernels->new_command_buffer();
-        encode_linear(*s.kernels, cmd, weights.ssm_out, sb, s.off_gdn_out, sb, s.off_attn_proj, M);
-        flush(cmd);
+    encode_linear(*s.kernels, enc, weights.ssm_out, sb, s.off_gdn_out, sb, s.off_attn_proj, M);
+    barrier("out_proj");
 
-        cmd = s.kernels->new_command_buffer();
-        for (std::uint32_t t = 0; t < M; ++t) {
-            const std::size_t tok = static_cast<std::size_t>(t);
-            s.hc->update(cmd, s.hc_cfg, weights.hc_attn, streams, sb,
-                         tok * H * f16, s.off_attn_proj + tok * s.d * f16);
-        }
-        flush(cmd);
+    for (std::uint32_t t = 0; t < M; ++t) {
+        const std::size_t tok = static_cast<std::size_t>(t);
+        s.hc->update(enc, s.hc_cfg, weights.hc_attn, streams, sb,
+                     tok * H * f16, s.off_attn_proj + tok * s.d * f16);
+    }
+    barrier("hc_update_attn");
 
-        cmd = s.kernels->new_command_buffer();
-        for (std::uint32_t t = 0; t < M; ++t) {
-            const std::size_t tok = static_cast<std::size_t>(t);
-            s.hc->mix(cmd, s.hc_cfg, weights.hc_ffn, streams, sb,
-                      tok * H * f16, s.off_x_ffn + tok * s.d * f16);
-        }
-        flush(cmd);
+    for (std::uint32_t t = 0; t < M; ++t) {
+        const std::size_t tok = static_cast<std::size_t>(t);
+        s.hc->mix(enc, s.hc_cfg, weights.hc_ffn, streams, sb,
+                  tok * H * f16, s.off_x_ffn + tok * s.d * f16);
+    }
+    barrier("hc_mix_ffn");
 
-        cmd = s.kernels->new_command_buffer();
-        encode_linear(*s.kernels, cmd, weights.router, sb, s.off_x_ffn, sb, s.off_router, M,
-                      /*y_is_f16=*/false);
-        encode_linear(*s.kernels, cmd, weights.shexp_gate_inp, sb, s.off_x_ffn, sb,
-                      s.off_shexp_scalar, M, /*y_is_f16=*/false);
-        flush(cmd);
+    encode_linear(*s.kernels, enc, weights.router, sb, s.off_x_ffn, sb, s.off_router, M,
+                  /*y_is_f16=*/false);
+    encode_linear(*s.kernels, enc, weights.shexp_gate_inp, sb, s.off_x_ffn, sb,
+                  s.off_shexp_scalar, M, /*y_is_f16=*/false);
+    if (prof.enabled()) prof.lap(mode + "ssm.router_encode");
+    s.kernels->end_compute_encoder(enc);
+    if (prof.enabled()) {
+        prof.lap_gpu(mode + "ssm.attn_gpu", s.kernels->commit_and_wait_gpu_ms(cmd));
+    } else {
+        s.kernels->commit_and_wait(cmd);
     }
 
     // CPU final routing stage (ADR-0004): the GPU produced the logits.
+    if (prof.enabled()) prof.start();
     auto* host = s.host();
     const auto* router_logits = reinterpret_cast<const float*>(host + s.off_router);
     auto* ids = reinterpret_cast<std::uint32_t*>(host + s.off_topk_ids);
@@ -279,11 +287,13 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
             ws[static_cast<std::size_t>(t) * s.top_k + k] = topk.weights[k];
         }
     }
+    if (prof.enabled()) prof.lap(mode + "ssm.router_topk");
 
     // Resolve this layer's routed experts while the shared expert runs: the
     // runner fills the slot table and starts NVMe loads now, and we wait only
     // just before the MoE dispatch below.
     if (residency.prepare_experts) {
+        if (prof.enabled()) prof.start();
         std::vector<std::uint32_t> routed;
         routed.reserve(static_cast<std::size_t>(M) * s.top_k);
         for (std::uint32_t t = 0; t < M; ++t) {
@@ -292,59 +302,62 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
             }
         }
         residency.prepare_experts(std::span<const std::uint32_t>(routed));
+        if (prof.enabled()) prof.lap(mode + "ssm.expert_prepare");
     }
 
     // ----- Phase 2: shared expert + routed MoE -> HC update(ffn) -----
-    {
-        void* cmd = s.kernels->new_command_buffer();
-        encode_linear(*s.kernels, cmd, weights.shexp_gate, sb, s.off_x_ffn, sb,
-                      s.off_shexp_gate, M);
-        encode_linear(*s.kernels, cmd, weights.shexp_up, sb, s.off_x_ffn, sb, s.off_shexp_up, M);
-        flush(cmd);
+    cmd = s.kernels->new_command_buffer();
+    enc = s.kernels->begin_compute_encoder(cmd);
 
-        cmd = s.kernels->new_command_buffer();
-        s.kernels->encode_swiglu(cmd, sb, s.off_shexp_gate, sb, s.off_shexp_up, sb,
-                                s.off_shexp_gate, M * s.shared_ff, /*io_is_f16=*/true);
-        flush(cmd);
+    encode_linear(*s.kernels, enc, weights.shexp_gate, sb, s.off_x_ffn, sb,
+                  s.off_shexp_gate, M);
+    encode_linear(*s.kernels, enc, weights.shexp_up, sb, s.off_x_ffn, sb, s.off_shexp_up, M);
+    barrier("shexp_gate_up");
 
-        cmd = s.kernels->new_command_buffer();
-        encode_linear(*s.kernels, cmd, weights.shexp_down, sb, s.off_shexp_gate, sb,
-                      s.off_shared_out, M);
-        flush(cmd);
+    s.kernels->encode_swiglu(enc, sb, s.off_shexp_gate, sb, s.off_shexp_up, sb,
+                            s.off_shexp_gate, M * s.shared_ff, /*io_is_f16=*/true);
+    barrier("shexp_swiglu");
 
-        cmd = s.kernels->new_command_buffer();
-        s.kernels->encode_row_sigmoid_scale_mul(cmd, sb, s.off_shared_out, sb, s.off_shexp_scalar,
-                                               sb, s.off_shared_out, M, s.d, /*io_is_f16=*/true);
-        flush(cmd);
+    encode_linear(*s.kernels, enc, weights.shexp_down, sb, s.off_shexp_gate, sb,
+                  s.off_shared_out, M);
+    barrier("shexp_down");
 
-        cmd = s.kernels->new_command_buffer();
-        if (residency.wait_experts) {
-            residency.wait_experts();
-        }
-        s.moe->encode_moe_forward(
-            cmd, to_metal_quant(weights.expert_layout.gate_type),
-            to_metal_quant(weights.expert_layout.down_type), metal::MoEActivation::SwiGLU,
-            residency.expert_cache, residency.expert_cache_offset, residency.staging_ring,
-            residency.staging_ring_offset, residency.slot_table, residency.slot_table_offset,
-            residency.slot_stride_bytes, weights.expert_layout.gate_offset,
-            weights.expert_layout.up_offset, weights.expert_layout.down_offset,
-            residency.down_scale, residency.down_scale_offset, sb, s.off_x_ffn, sb,
-            s.off_topk_ids, sb, s.off_topk_weights, sb, s.off_moe_out, sb, s.off_moe_scratch, M,
-            s.n_experts, s.top_k, s.d, s.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true);
-        flush(cmd);
+    s.kernels->encode_row_sigmoid_scale_mul(enc, sb, s.off_shared_out, sb, s.off_shexp_scalar,
+                                           sb, s.off_shared_out, M, s.d, /*io_is_f16=*/true);
+    barrier("shexp_scale");
 
-        cmd = s.kernels->new_command_buffer();
-        s.kernels->encode_residual_add(cmd, sb, s.off_moe_out, sb, s.off_shared_out, sb,
-                                      s.off_moe_out, M * s.d, 1.0f, /*io_is_f16=*/true);
-        flush(cmd);
+    if (residency.wait_experts) {
+        if (prof.enabled()) prof.start();
+        residency.wait_experts();
+        if (prof.enabled()) prof.lap(mode + "ssm.io_wait");
+    }
+    s.moe->encode_moe_forward(
+        enc, to_metal_quant(weights.expert_layout.gate_type),
+        to_metal_quant(weights.expert_layout.down_type), metal::MoEActivation::SwiGLU,
+        residency.expert_cache, residency.expert_cache_offset, residency.staging_ring,
+        residency.staging_ring_offset, residency.slot_table, residency.slot_table_offset,
+        residency.slot_stride_bytes, weights.expert_layout.gate_offset,
+        weights.expert_layout.up_offset, weights.expert_layout.down_offset,
+        residency.down_scale, residency.down_scale_offset, sb, s.off_x_ffn, sb,
+        s.off_topk_ids, sb, s.off_topk_weights, sb, s.off_moe_out, sb, s.off_moe_scratch, M,
+        s.n_experts, s.top_k, s.d, s.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true);
+    barrier("moe");
 
-        cmd = s.kernels->new_command_buffer();
-        for (std::uint32_t t = 0; t < M; ++t) {
-            const std::size_t tok = static_cast<std::size_t>(t);
-            s.hc->update(cmd, s.hc_cfg, weights.hc_ffn, streams, sb,
-                         tok * H * f16, s.off_moe_out + tok * s.d * f16);
-        }
-        flush(cmd);
+    s.kernels->encode_residual_add(enc, sb, s.off_moe_out, sb, s.off_shared_out, sb,
+                                  s.off_moe_out, M * s.d, 1.0f, /*io_is_f16=*/true);
+    barrier("residual");
+
+    for (std::uint32_t t = 0; t < M; ++t) {
+        const std::size_t tok = static_cast<std::size_t>(t);
+        s.hc->update(enc, s.hc_cfg, weights.hc_ffn, streams, sb,
+                     tok * H * f16, s.off_moe_out + tok * s.d * f16);
+    }
+    if (prof.enabled()) prof.lap(mode + "ssm.hc_update_ffn_encode");
+    s.kernels->end_compute_encoder(enc);
+    if (prof.enabled()) {
+        prof.lap_gpu(mode + "ssm.moe_gpu", s.kernels->commit_and_wait_gpu_ms(cmd));
+    } else {
+        s.kernels->commit_and_wait(cmd);
     }
 }
 
