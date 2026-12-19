@@ -665,9 +665,9 @@ constexpr std::uint32_t kFwdPleHeads = 4; // (ngram 3 - 1) * heads_per_ngram 2
 constexpr std::uint32_t kFwdPleEmbd = 8;
 constexpr std::uint32_t kFwdPleDim = kFwdPleHeads * kFwdPleEmbd; // 32
 
-void write_forward_metadata(GgufBuilder& b) {
+void write_forward_metadata(GgufBuilder& b, bool with_nextn = false) {
     b.write_kv_string("general.architecture", "qwen4exp");
-    b.write_kv_u32("qwen4exp.block_count", 2);
+    b.write_kv_u32("qwen4exp.block_count", with_nextn ? 3 : 2);
     b.write_kv_u32("qwen4exp.embedding_length", kSynD);
     b.write_kv_u32("qwen4exp.attention.head_count", 4);
     b.write_kv_u32("qwen4exp.attention.head_count_kv", 2);
@@ -698,14 +698,18 @@ void write_forward_metadata(GgufBuilder& b) {
     b.write_kv_u32("qwen4exp.embedding_length_per_layer_input", kFwdPleEmbd);
     b.write_kv_u32("qwen4exp.ple.eos_token_id", 100);
     b.write_kv_u32("qwen4exp.ple.image_token_id", 101);
-    b.write_kv_u32("qwen4exp.nextn_predict_layers", 0);
+    b.write_kv_u32("qwen4exp.nextn_predict_layers", with_nextn ? 1 : 0);
     b.write_kv_u32("tokenizer.ggml.eos_token_id", 99);
     b.write_kv_i32_array("qwen4exp.ple.layers", {0});
     b.write_kv_u64_array("qwen4exp.ple.head_offsets", {0, 16, 32, 48});
     b.write_kv_u64_array("qwen4exp.ple.head_vocab_sizes", {16, 16, 16, 16});
     b.write_kv_u64_array("qwen4exp.ple.layer_multipliers", {3, 5, 7});
-    b.write_kv_bool_array("qwen4exp.attention.recurrent_layers", {1, 0});
-    b.write_kv_i32_array("qwen4exp.attention.compress_ratios", {0, 4});
+    b.write_kv_bool_array("qwen4exp.attention.recurrent_layers",
+                          with_nextn ? std::vector<std::uint8_t>{1, 0, 0}
+                                     : std::vector<std::uint8_t>{1, 0});
+    b.write_kv_i32_array("qwen4exp.attention.compress_ratios",
+                         with_nextn ? std::vector<std::int32_t>{0, 4, 0}
+                                    : std::vector<std::int32_t>{0, 4});
 }
 
 struct SingleModelFile {
@@ -753,8 +757,10 @@ SingleModelFile write_single_model(const std::string& stem,
 }
 
 // Layer 0 is an SSM+PLE layer, layer 1 is full attention: the forward covers
-// both halves of the hybrid stack.
-std::vector<SynTensor> make_forward_model() {
+// both halves of the hybrid stack. With `with_nextn`, layer 2 is an embedded
+// nextn MTP block (its head tensors, plus optional body tensors).
+std::vector<SynTensor> make_forward_model(bool with_nextn = false,
+                                         bool include_nextn_body = true) {
     std::vector<SynTensor> ts;
     auto add = [&](std::string name, std::vector<std::uint64_t> dims, GgmlType type = GgmlType::F32) {
         ts.push_back(make_tensor(std::move(name), std::move(dims), type, 0.15f));
@@ -811,6 +817,23 @@ std::vector<SynTensor> make_forward_model() {
             add(p + "indexer.k_norm.weight", {8});
         }
     }
+
+    if (with_nextn) {
+        const std::string p = "blk." + std::to_string(kSynLayers) + ".";
+        add(p + "nextn.eh_proj.weight", {kSynD, kSynD});
+        add(p + "nextn.enorm.weight", {kSynD});
+        add(p + "nextn.hnorm.weight", {kSynD});
+        add(p + "nextn.hc_head_down.weight", {H, kSynLowRank + kSynHc});
+        add(p + "nextn.hc_head_norm.weight", {H});
+        add(p + "nextn.hc_head_up.weight", {kSynLowRank, H});
+        if (include_nextn_body) {
+            add(p + "hc_attn_norm.weight", {H});
+            add(p + "ffn_gate_inp.weight", {kSynD, kSynExperts});
+            add(p + "ffn_gate_exps.weight", {kSynD, kSynExpertFF, kSynExperts});
+            add(p + "ffn_up_exps.weight", {kSynD, kSynExpertFF, kSynExperts});
+            add(p + "ffn_down_exps.weight", {kSynExpertFF, kSynD, kSynExperts});
+        }
+    }
     return ts;
 }
 
@@ -818,7 +841,7 @@ std::vector<SynTensor> make_forward_model() {
 
 TEST_CASE("Qwen4ExpRunner full forward produces finite full-vocabulary logits") {
     const auto tensors = make_forward_model();
-    auto files = write_single_model("m1infer_qwen4exp_fwd_basic", tensors, write_forward_metadata);
+    auto files = write_single_model("m1infer_qwen4exp_fwd_basic", tensors, [](GgufBuilder& b) { write_forward_metadata(b); });
     const auto gguf = GgufFile::open(files.path);
     const m1infer::core::Qwen4ExpRunner runner(gguf);
     REQUIRE(runner.config().n_layers == 2);
@@ -840,7 +863,7 @@ TEST_CASE("Qwen4ExpRunner full forward produces finite full-vocabulary logits") 
 
 TEST_CASE("Cold Prefill and Warm Prefix Turn produce the same logits") {
     const auto tensors = make_forward_model();
-    auto files = write_single_model("m1infer_qwen4exp_fwd_warm", tensors, write_forward_metadata);
+    auto files = write_single_model("m1infer_qwen4exp_fwd_warm", tensors, [](GgufBuilder& b) { write_forward_metadata(b); });
     const auto gguf = GgufFile::open(files.path);
     const m1infer::core::Qwen4ExpRunner runner(gguf);
 
@@ -865,7 +888,7 @@ TEST_CASE("full attention and PLE both change the forward output") {
     const auto base_tensors = make_forward_model();
     const std::vector<std::int32_t> tokens = {1, 2, 3, 4};
     auto run = [&](const std::vector<SynTensor>& tensors, const std::string& stem) {
-        auto files = write_single_model(stem, tensors, write_forward_metadata);
+        auto files = write_single_model(stem, tensors, [](GgufBuilder& b) { write_forward_metadata(b); });
         const auto gguf = GgufFile::open(files.path);
         const m1infer::core::Qwen4ExpRunner runner(gguf);
         auto state = runner.create_forward_state(8);
@@ -896,7 +919,7 @@ TEST_CASE("full attention and PLE both change the forward output") {
 
 TEST_CASE("full forward rejects a mismatched start position and overflowing state") {
     const auto tensors = make_forward_model();
-    auto files = write_single_model("m1infer_qwen4exp_fwd_errors", tensors, write_forward_metadata);
+    auto files = write_single_model("m1infer_qwen4exp_fwd_errors", tensors, [](GgufBuilder& b) { write_forward_metadata(b); });
     const auto gguf = GgufFile::open(files.path);
     const m1infer::core::Qwen4ExpRunner runner(gguf);
 
@@ -924,4 +947,110 @@ TEST_CASE("read_rows matches read_f32 for a dense tensor") {
         }
     }
     CHECK_THROWS_AS(w.read_rows("blk.0.attn_qkv_gate.weight", 96, 1), std::out_of_range);
+}
+
+// ---------------------------------------------------------------------------
+// Embedded nextn MTP head: classified and bound, never executed
+// ---------------------------------------------------------------------------
+
+TEST_CASE("nextn MTP tensors are classified separately from trunk tensors") {
+    auto tensors = make_forward_model(/*with_nextn=*/true, /*include_nextn_body=*/true);
+    auto files = write_single_model("m1infer_qwen4exp_fwd_nextn_class", tensors,
+                                    [](GgufBuilder& b) { write_forward_metadata(b, true); });
+    const auto gguf = GgufFile::open(files.path);
+    const auto w = Qwen4ExpWeights::bind(gguf);
+    const auto& cfg = w.config();
+
+    CHECK(cfg.n_layers == 3);
+    CHECK(cfg.trunk_layer_count() == 2);
+    CHECK_FALSE(cfg.is_nextn_layer(1));
+    CHECK(cfg.is_nextn_layer(2));
+
+    CHECK(cfg.tensor_role("blk.1.attn_q.weight") == m1infer::core::Qwen4ExpTensorRole::Trunk);
+    CHECK(cfg.tensor_role("token_embd.weight") == m1infer::core::Qwen4ExpTensorRole::Trunk);
+    CHECK(cfg.tensor_role("blk.2.ffn_gate_exps.weight") ==
+          m1infer::core::Qwen4ExpTensorRole::Nextn);
+    CHECK(cfg.tensor_role("blk.2.nextn.eh_proj.weight") ==
+          m1infer::core::Qwen4ExpTensorRole::Nextn);
+    CHECK(cfg.tensor_role("per_layer_token_embd.weight") ==
+          m1infer::core::Qwen4ExpTensorRole::PleTable);
+
+    // The nextn tensors are bound (kept for a later speculative-decode ticket)
+    // and every one of them is classified as Nextn.
+    const auto nextn = w.nextn_tensors();
+    CHECK(nextn.size() == 11); // 6 head tensors + 5 body tensors
+    for (const auto* t : nextn) {
+        REQUIRE(t != nullptr);
+        CHECK(t->role == m1infer::core::Qwen4ExpTensorRole::Nextn);
+        CHECK(w.find(t->name) == t);
+    }
+
+    // The nextn block is skipped by the runtime: no expert layout and no
+    // forward state, while trunk dense/expert loading still works.
+    CHECK_THROWS_AS(w.expert_layout(2), std::runtime_error);
+    const auto hc = w.read_f32("blk.0.hc_attn_norm.weight");
+    CHECK(hc.size() == kSynHc * kSynD);
+    const auto e = w.read_expert(1, 0);
+    CHECK(e.gate.size() == kSynD * kSynExpertFF);
+
+    const m1infer::core::Qwen4ExpRunner runner(gguf);
+    const auto state = runner.create_forward_state(4);
+    CHECK(state.k_cache[2].empty());
+    CHECK(state.ssm[2].conv.empty());
+}
+
+TEST_CASE("nextn block body tensors are skipped, not required") {
+    // The head is loaded deliberately; the rest of the MTP block is skipped,
+    // so a model that only carries the head still binds.
+    auto tensors = make_forward_model(/*with_nextn=*/true, /*include_nextn_body=*/false);
+    auto files = write_single_model("m1infer_qwen4exp_fwd_nextn_head_only", tensors,
+                                    [](GgufBuilder& b) { write_forward_metadata(b, true); });
+    const auto gguf = GgufFile::open(files.path);
+    const auto w = Qwen4ExpWeights::bind(gguf);
+    CHECK(w.nextn_tensors().size() == 6);
+}
+
+TEST_CASE("a declared nextn head must be complete") {
+    auto tensors = make_forward_model(/*with_nextn=*/true, /*include_nextn_body=*/false);
+    tensors.erase(std::remove_if(tensors.begin(), tensors.end(),
+                                [](const SynTensor& t) {
+                                    return t.name == "blk.2.nextn.hnorm.weight";
+                                }),
+                  tensors.end());
+    auto files = write_single_model("m1infer_qwen4exp_fwd_nextn_missing", tensors,
+                                    [](GgufBuilder& b) { write_forward_metadata(b, true); });
+    const auto gguf = GgufFile::open(files.path);
+    try {
+        (void)Qwen4ExpWeights::bind(gguf);
+        FAIL("bind should have thrown");
+    } catch (const std::runtime_error& e) {
+        const std::string msg = e.what();
+        CHECK(msg.find("missing required tensors") != std::string::npos);
+        CHECK(msg.find("blk.2.nextn.hnorm.weight") != std::string::npos);
+    }
+}
+
+TEST_CASE("the nextn MTP head does not change the trunk parity gate") {
+    const std::vector<std::int32_t> tokens = {1, 2, 3, 4};
+    auto run = [&](const std::vector<SynTensor>& tensors, const std::string& stem,
+                   bool with_nextn) {
+        auto files = write_single_model(stem, tensors, [with_nextn](GgufBuilder& b) {
+            write_forward_metadata(b, with_nextn);
+        });
+        const auto gguf = GgufFile::open(files.path);
+        const m1infer::core::Qwen4ExpRunner runner(gguf);
+        auto state = runner.create_forward_state(8);
+        return runner.eval_logits_f32(tokens, state, 0);
+    };
+
+    const auto base = run(make_forward_model(), "m1infer_qwen4exp_fwd_nextn_base", false);
+    auto with_head = make_forward_model(/*with_nextn=*/true, /*include_nextn_body=*/true);
+    // Make the skipped head unmistakably different from the trunk weights.
+    for (auto& t : with_head) {
+        if (t.name.starts_with("blk.2.")) std::fill(t.data.begin(), t.data.end(), 0x7f);
+    }
+    const auto mtp = run(with_head, "m1infer_qwen4exp_fwd_nextn_head", true);
+
+    REQUIRE(base.size() == mtp.size());
+    for (std::size_t i = 0; i < base.size(); ++i) CHECK(base[i] == mtp[i]);
 }
