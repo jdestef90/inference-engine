@@ -170,6 +170,10 @@ private:
     ModeAPrefetch cur_prefetch_;
     bool pipeline_warm_cb_ = false;
     void* pending_warm_cmd_ = nullptr;
+    // When set, pending_warm_cmd_'s compute encoder is still open: the next
+    // layer continues it (after a same-encoder memory barrier) instead of
+    // starting a new command buffer.
+    void* pending_warm_enc_ = nullptr;
 
     std::uint32_t max_chunk_tokens_ = kDefaultPrefillChunkTokens;
     std::uint32_t allocated_max_chunk_tokens_ = kDefaultPrefillChunkTokens;

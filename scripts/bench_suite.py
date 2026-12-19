@@ -23,10 +23,15 @@ in ``docs/ARCHITECTURE.md`` across the four v1 models:
   pingpong      Multi-Session Ping-Pong on Qwen3.5-4B / Qwen3.6-35B-A3B:
                 ~64K main + ~16K subagent + ~2K stray, then return to main:
                 > 90% prefix reuse (cache_n), < 2 s return TTFT,
-                0.00 MiB vm.swapusage delta.
+                0.00 MiB serve-process swap growth (host vm.swapusage is
+                reported alongside as a diagnostic).
   memory        full 4-model Model-Swap rotation at the 13.5 GiB ceiling:
-                0.00 MiB swap delta, < 50 MiB phys_footprint within 2 s of
-                synchronous POST /unload.
+                0.00 MiB serve-process swap growth, < 50 MiB phys_footprint
+                within 2 s of synchronous POST /unload.
+
+Per-process swap is the SWAPPED column of `vmmap -summary <pid>` on the
+serve process; host-wide `vm.swapusage` is noisy from unrelated processes
+and is no longer what the gates attribute.
 
 Honest SKIP policy (explicit, never silent): a hard gate that cannot run
 (missing model file, missing/unusable oracle, bench mode not wired for the
@@ -103,7 +108,16 @@ HYBRID_SSM_MODELS = ["Qwen3.5-4B", "Qwen3.6-35B-A3B"]
 # both qwen35 and gemma4 (gemma4 emits <turn|> early on short-QA prompts,
 # which would truncate the 32-token exact-match comparison).
 DEFAULT_COLD_PROMPT = "Count from one to one hundred, separating each number with a comma: 1, 2, 3,"
-BRANCH_SUFFIX = " And then briefly continue."
+# Branch suffix for the Warm Prefix parity gate. It continues the counting
+# pattern of DEFAULT_COLD_PROMPT so the next-token distribution is decisive:
+# the oracle's top-1/top-2 margin at the branch tip is several nats, which
+# makes a 32-token greedy-chain comparison meaningful. The previous
+# open-ended suffix (" And then briefly continue.") ended mid-sentence and
+# left the distribution nearly flat (oracle top-1/top-2 margin 0.14 nats on
+# Qwen3.6-35B-A3B, 0.08 on Gemma-4-26B-A4B), so the greedy chains diverged on
+# the first coin-flip token and the check said nothing about the branch.
+# See notes/t56.md.
+BRANCH_SUFFIX = " 4, 5, 6,"
 COSINE_GATE_Q8 = 0.999
 COSINE_GATE_F16 = 0.9999
 TTFT_IMPROVEMENT_GATE = 2.0
@@ -315,6 +329,35 @@ def swap_delta_mib(before, after):
     return round(after - before, 2)
 
 
+def parse_vmmap_swapped_mib(text):
+    """SWAPPED column of `vmmap -summary`'s TOTAL row, in MiB.
+
+    The TOTAL row is: VIRTUAL RESIDENT DIRTY SWAPPED VOLATILE NONVOL EMPTY
+    REGION_COUNT, with size suffixes K/M/G. This is the only per-process swap
+    figure macOS exposes, so it is what the memory gates attribute.
+    """
+    if not text:
+        return None
+    m = re.search(r"^TOTAL\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)", text, re.MULTILINE)
+    if not m:
+        return None
+    raw = m.group(4)
+    try:
+        if raw[-1].isalpha():
+            val, unit = float(raw[:-1]), raw[-1]
+        else:
+            val, unit = float(raw), "B"
+    except ValueError:
+        return None
+    if unit == "K":
+        return val / 1024.0
+    if unit == "G":
+        return val * 1024.0
+    if unit == "B":
+        return val / (1024.0 * 1024.0)
+    return val  # M
+
+
 def parse_footprint_mib(text):
     if not text:
         return None
@@ -340,6 +383,20 @@ def ttft_improvement(baseline_ms, measured_ms):
 def oracle_token_ids(completion_obj):
     probs = completion_obj.get("completion_probabilities") or []
     return [int(p["id"]) for p in probs if isinstance(p, dict) and "id" in p]
+
+
+def top1_margin(top_logprobs):
+    """Gap between the best and second-best candidate logprob (nats).
+
+    A small margin means the greedy token is a coin flip between numerically
+    close implementations, so a diverging 32-token chain is not evidence of a
+    real difference. Returns None when there is nothing to compare."""
+    if not top_logprobs or len(top_logprobs) < 2:
+        return None
+    try:
+        return float(top_logprobs[0]["logprob"]) - float(top_logprobs[1]["logprob"])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def oracle_full_logprob_vector(completion_obj, vocab_size):
@@ -489,6 +546,16 @@ def get_footprint_mib(pid):
         return None
 
 
+def get_process_swap_mib(pid):
+    """Swap attributable to one process (macOS `vmmap -summary`)."""
+    try:
+        out = subprocess.check_output(["vmmap", "-summary", str(pid)], text=True,
+                                      stderr=subprocess.STDOUT, timeout=60)
+        return parse_vmmap_swapped_mib(out)
+    except Exception:
+        return None
+
+
 def free_port():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -540,7 +607,7 @@ class BenchRunner:
         if dump_logits:
             cmd += ["--dump-logits", dump_logits]
         if warm_prefix:
-            cmd += ["--warm-prefix"]
+            cmd += ["--warm-prefix", "--branch-suffix", BRANCH_SUFFIX]
         cmd += list(extra)
         rc, out, wall = run_cmd(cmd, timeout=self.timeout)
         parsed = parse_bench_output(out)
@@ -900,21 +967,30 @@ def _parity_warm(cfg, name, info):
     self_ok = (cos is not None and cos >= COSINE_GATE_Q8 and tm is not None
                and tm[0] == tm[1] and cache_n)
     detail = f"bench --warm-prefix: cosine={cos} token_match={tm} cache_n={cache_n}"
-    # Chain to oracle: branched prompt cold (m1 bench) vs oracle cold.
+    # Chain to oracle: the warm-branch continuation vs the oracle cold run on
+    # the same branched prompt. The warm run is the thing this gate is about;
+    # an earlier version launched a second, cold m1 run here, so its verdict
+    # was attributed to the branch although no branch state was involved.
     oracle_note = "oracle chain not run"
     chain_ok = None
     if cfg.oracle_bin is not None:
         try:
-            m1b = cfg.bench.bench(info["path"], prompt=branched_prompt, max_tokens=32)
             with OracleServer(cfg.oracle_bin, info["path"], moe=info["moe"], kv_q8=True,
                               ctx=cfg.args.oracle_ctx,
                               load_timeout=cfg.args.oracle_load_timeout) as oracle:
-                ot = oracle_token_ids(oracle.completion(branched_prompt, 32, n_probs=5))
-            mtok = m1b.get("generated_token_ids") or []
+                o_obj = oracle.completion(branched_prompt, 32, n_probs=5)
+            ot = oracle_token_ids(o_obj)
+            o_probs = o_obj.get("completion_probabilities") or []
+            margin = top1_margin(o_probs[0].get("top_logprobs") if o_probs else None)
+            if margin is not None:
+                measured["oracle_branch_tip_top1_margin"] = round(margin, 4)
+            mtok = warm.get("generated_token_ids") or []
             match, n_cmp = _token_match(mtok, ot)
             chain_ok = (match == n_cmp == 32)
             measured["oracle_branched_token_match"] = f"{match}/{n_cmp}"
             oracle_note = f"oracle branched cold tokens={match}/{n_cmp}"
+            if margin is not None:
+                oracle_note += f" branch_tip_margin={margin:.3f}nats"
         except Exception as e:  # noqa: BLE001
             oracle_note = f"oracle chain unavailable: {e}"
             chain_ok = None
@@ -1094,6 +1170,7 @@ def _pingpong_model(cfg, name, info):
         with ServeServer(cfg.m1infer, model=info["path"],
                          max_memory_gib=cfg.args.max_memory_gib) as serve:
             mid = _serve_model_id(info["path"])
+            proc_swap_before = get_process_swap_mib(serve.pid)
             def turn(sys_text, q):
                 return serve.chat(mid, [{"role": "system", "content": sys_text},
                                         {"role": "user", "content": q}],
@@ -1102,11 +1179,16 @@ def _pingpong_model(cfg, name, info):
             r_sub = turn(sub_sys, "Summarize seg_0100 in one sentence.")
             r_stray = turn(stray_sys, "Reply ok.")
             r_ret = turn(main_sys, "Now summarize seg_0500 in one sentence.")
+            proc_swap_after = get_process_swap_mib(serve.pid)
     except Exception as e:  # noqa: BLE001
         return GateResult(label, "SKIP", f"serve ping-pong unavailable: {e}",
                           {"main_tokens": main_tokens, "sub_tokens": sub_tokens})
     swap_after = get_swap_used_mib()
     delta = swap_delta_mib(swap_before, swap_after)
+    # Host-wide vm.swapusage moves with unrelated processes, so the gate
+    # attributes swap to the serve process itself (vmmap -summary). Strict
+    # zero growth, same as before; the host delta is reported alongside.
+    proc_delta = swap_delta_mib(proc_swap_before, proc_swap_after)
     t_ret = r_ret.get("timings") or {}
     total_prompt = (t_ret.get("prompt_n") or 0) + (t_ret.get("cache_n") or 0)
     reuse = ((t_ret.get("cache_n") or 0) / total_prompt) if total_prompt else None
@@ -1117,16 +1199,20 @@ def _pingpong_model(cfg, name, info):
                 "return_prompt_n": t_ret.get("prompt_n"), "reuse": reuse,
                 "return_ttft_ms": ttft, "swap_before_mib": swap_before,
                 "swap_after_mib": swap_after, "swap_delta_mib": delta,
+                "process_swap_before_mib": proc_swap_before,
+                "process_swap_after_mib": proc_swap_after,
+                "process_swap_delta_mib": proc_delta,
                 "turn_ttfts_ms": [r.get("ttft_ms") for r in (r_main, r_sub, r_stray, r_ret)],
                 "errors": errs}
     if any(errs):
         return GateResult(label, "FAIL", f"ping-pong turn errors: {errs}", measured)
     ok = (reuse is not None and reuse > PINGPONG_REUSE_GATE
           and ttft is not None and ttft < PINGPONG_TTFT_GATE_MS
-          and delta == 0.0)
+          and proc_delta == 0.0)
     return GateResult(label, "PASS" if ok else "FAIL",
                       f"reuse={reuse} (gate >{PINGPONG_REUSE_GATE}) return_TTFT={ttft}ms "
-                      f"(gate <{PINGPONG_TTFT_GATE_MS}ms) swap_delta={delta}MiB "
+                      f"(gate <{PINGPONG_TTFT_GATE_MS}ms) process_swap_delta={proc_delta}MiB "
+                      f"(host_swap_delta={delta}MiB) "
                       f"(main={main_tokens} sub={sub_tokens} stray={stray_tokens} tokens)",
                       measured)
 
@@ -1154,6 +1240,7 @@ def gate_memory(cfg):
             st = serve.status()
             ceiling = ((st.get("memory_ledger") or {}).get("ceiling_bytes") or 0) / (1024 ** 3)
             unload_detail["ledger_ceiling_gib"] = ceiling
+            proc_swap_before = get_process_swap_mib(serve.pid)
             q = "Reply with one word: ok."
             first = None
             for name in MODEL_SPECS:
@@ -1198,25 +1285,33 @@ def gate_memory(cfg):
                 time.sleep(0.25)
             unload_detail["min_phys_footprint_mib_within_2s"] = best_fp
             unload_detail["status_after_unload"] = serve.status()
+            proc_swap_after = get_process_swap_mib(serve.pid)
     except Exception as e:  # noqa: BLE001
         results.append(GateResult("memory/rotation", "SKIP", f"serve rotation unavailable: {e}",
                                   {"rotation": rotation}))
         return results
     swap_after = get_swap_used_mib()
     delta = swap_delta_mib(swap_before, swap_after)
+    # Gate on the serve process's own swap (vmmap -summary), not host-wide
+    # vm.swapusage, which moves with unrelated processes. Still strict zero.
+    proc_delta = swap_delta_mib(proc_swap_before, proc_swap_after)
     measured = {"rotation": rotation, "swap_before_mib": swap_before,
                 "swap_after_mib": swap_after, "swap_delta_mib": delta,
+                "process_swap_before_mib": proc_swap_before,
+                "process_swap_after_mib": proc_swap_after,
+                "process_swap_delta_mib": proc_delta,
                 "unload": unload_detail, "swap_return": swap_return}
     rot_ok = all(r["error"] is None and r["active_model"] == r["model"] for r in rotation)
     ceil_ok = abs((unload_detail.get("ledger_ceiling_gib") or -1) - cfg.args.max_memory_gib) < 0.01
     fp = unload_detail.get("min_phys_footprint_mib_within_2s")
     fp_ok = fp is not None and fp < UNLOAD_FOOTPRINT_GATE_MIB
     unload_ok = bool(unload_detail.get("unload_resp", {}).get("unloaded"))
-    ok = rot_ok and ceil_ok and fp_ok and unload_ok and delta == 0.0
+    ok = rot_ok and ceil_ok and fp_ok and unload_ok and proc_delta == 0.0
     results.append(GateResult(
         "memory/rotation", "PASS" if ok else "FAIL",
         f"rotation_ok={rot_ok} ceiling_gib={unload_detail.get('ledger_ceiling_gib')} "
-        f"(want {cfg.args.max_memory_gib}) swap_delta={delta}MiB unload={unload_detail.get('unload_resp')} "
+        f"(want {cfg.args.max_memory_gib}) process_swap_delta={proc_delta}MiB "
+        f"(host_swap_delta={delta}MiB) unload={unload_detail.get('unload_resp')} "
         f"footprint_within_2s={fp}MiB (gate <{UNLOAD_FOOTPRINT_GATE_MIB}MiB)",
         measured))
     # Model-Swap return TTFT improvement (>=2x vs baseline swap_back)
