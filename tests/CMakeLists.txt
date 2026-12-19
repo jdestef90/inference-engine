@@ -65,6 +65,14 @@ m1infer_add_test(test_qwen4exp_runner
   SOURCES test_qwen4exp_runner.cpp
   LIBS m1infer::core)
 
+# qwen4exp full-attention layer parity against a CPU reference: .mm because it
+# drives Metal directly (PagedAttention + DenseKernels).
+m1infer_add_test(test_qwen4exp_attention
+  SOURCES test_qwen4exp_attention.mm
+  LIBS m1infer::core)
+set_source_files_properties(test_qwen4exp_attention.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
 m1infer_add_test(test_gemma4_runner
   SOURCES test_gemma4_runner.cpp
   LIBS m1infer::core)
