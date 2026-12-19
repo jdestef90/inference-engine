@@ -16,6 +16,7 @@ struct gdn_Params {
     float q_scale;
     uint ssm_a_is_log;
     uint n_chunks;
+    uint gate_activation;
 };
 
 inline float gdn_silu(float x) {
@@ -24,6 +25,11 @@ inline float gdn_silu(float x) {
 
 inline float gdn_softplus(float x) {
     return (x > 20.0f) ? x : log(1.0f + exp(x));
+}
+
+// Output-gate activation: 0 = SiLU (Qwen3.5), 1 = sigmoid (Qwen4 reference).
+inline float gdn_gate_act(float x, uint mode) {
+    return (mode == 1u) ? (1.0f / (1.0f + exp(-x))) : gdn_silu(x);
 }
 
 kernel void gdn_conv1d_silu(
@@ -194,7 +200,7 @@ kernel void gdn_chunk_scan(
             const float rms_inv = rsqrt(o_ss / float(p.d_head) + p.norm_eps);
             const ulong out_idx = (ulong(t) * p.n_v_heads + vh) * p.d_head + tid;
             const float g_val = float(gate_in[out_idx]);
-            out[out_idx] = half((o_val * rms_inv * ssm_norm_weight[tid]) * gdn_silu(g_val));
+            out[out_idx] = half((o_val * rms_inv * ssm_norm_weight[tid]) * gdn_gate_act(g_val, p.gate_activation));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -729,6 +735,6 @@ kernel void gdn_rmsnorm_gate(
     for (uint e = 0; e < n_elems; ++e) {
         const uint dd = lane + e * 32u;
         const float g_val = float(gate_in[base + dd]);
-        out[base + dd] = half((o_reg[e] * rms_inv * ssm_norm_weight[dd]) * gdn_silu(g_val));
+        out[base + dd] = half((o_reg[e] * rms_inv * ssm_norm_weight[dd]) * gdn_gate_act(g_val, p.gate_activation));
     }
 }
