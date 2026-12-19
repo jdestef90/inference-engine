@@ -44,6 +44,10 @@ _Avoid_: Sidecar pack, repacked GGUF, cache file
 A bounded unified-memory cache holding frequently routed individual MoE experts across layers with scan-resistant eviction for decode and Warm Prefix Turns.
 _Avoid_: Weight cache, LRU expert pool
 
+**Per-Layer Embedding (PLE)**:
+The qwen4exp n-gram embedding sublayer: a large lookup table indexed by hashed token n-grams per head, whose gathered rows are convolved and gated into the residual stream on the layers listed in `ple.layers`.
+_Avoid_: N-gram cache, hash embedding table (when referring to the whole sublayer)
+
 **Prefill Staging Ring**:
 A bounded, double-buffered unified-memory ring used during large prefills to stream uncached MoE experts from storage without evicting hot entries from the Expert Cache.
 _Avoid_: Scratch buffer, streaming buffer, rolling tray

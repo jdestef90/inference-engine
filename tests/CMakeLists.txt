@@ -102,6 +102,10 @@ target_link_libraries(verify_live_qwen4exp PRIVATE m1infer_flags m1infer::core)
 add_executable(verify_live_gemma4_mtp verify_live_gemma4_mtp.cpp)
 target_link_libraries(verify_live_gemma4_mtp PRIVATE m1infer_flags m1infer::core)
 
+# On-demand live qwen4exp PLE-table verification binary (not registered with ctest).
+add_executable(verify_live_qwen4exp_ple verify_live_qwen4exp_ple.cpp)
+target_link_libraries(verify_live_qwen4exp_ple PRIVATE m1infer_flags m1infer::core)
+
 m1infer_add_test(test_paged_attention
   SOURCES test_paged_attention.mm
   LIBS m1infer::metal)
@@ -112,6 +116,12 @@ m1infer_add_test(test_gated_delta_net
   SOURCES test_gated_delta_net.mm
   LIBS m1infer::metal)
 set_source_files_properties(test_gated_delta_net.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+m1infer_add_test(test_ple
+  SOURCES test_ple.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_ple.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 m1infer_add_test(test_hyper_connection

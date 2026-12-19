@@ -2,7 +2,9 @@
 #include <doctest/doctest.h>
 
 #include <m1infer/core/qwen4exp_runner.hpp>
+#include <m1infer/core/qwen4exp_ple.hpp>
 #include <m1infer/weights/gguf.hpp>
+#include <m1infer/weights/weight_pack.hpp>
 
 #include <algorithm>
 #include <array>
@@ -121,9 +123,10 @@ struct TempFile {
 // Writes a compact but complete qwen4exp metadata set.
 GgufBuilder make_qwen4exp(std::vector<std::uint8_t> recurrent = {1, 1, 1, 0, 1},
                           std::vector<std::uint64_t> head_offsets = {0, 100, 250},
-                          std::vector<std::uint64_t> head_vocab = {100, 150, 50}) {
+                          std::vector<std::uint64_t> head_vocab = {100, 150, 50},
+                          std::uint64_t ple_rows = 0) {
     GgufBuilder b;
-    b.write_header(1, 40);
+    b.write_header(ple_rows > 0 ? 2 : 1, 40);
     b.write_kv_string("general.architecture", "qwen4exp");
     b.write_kv_u32("qwen4exp.block_count", 5);
     b.write_kv_u32("qwen4exp.embedding_length", 8);
@@ -166,8 +169,15 @@ GgufBuilder make_qwen4exp(std::vector<std::uint8_t> recurrent = {1, 1, 1, 0, 1},
     b.write_kv_i32_array("qwen4exp.attention.compress_ratios", {0, 0, 0, 4, 0});
 
     b.write_tensor_info("token_embd.weight", {8, 12}, GgmlType::F32, 0);
+    if (ple_rows > 0) {
+        b.write_tensor_info("per_layer_token_embd.weight", {8, ple_rows}, GgmlType::F32,
+                            8 * 12 * 4);
+    }
     b.pad_to(32);
     b.append_zero_bytes(8 * 12 * 4);
+    if (ple_rows > 0) {
+        b.append_zero_bytes(8 * ple_rows * 4);
+    }
     return b;
 }
 
@@ -228,6 +238,45 @@ TEST_CASE("Qwen4ExpConfig rejects inconsistent per-layer metadata") {
         const auto gguf = GgufFile::open(tmp.path);
         CHECK_THROWS_AS(m1infer::core::Qwen4ExpConfig::from_gguf(gguf), std::runtime_error);
     }
+}
+
+TEST_CASE("PLE table rows come from the tensor shape, not the head vocabulary sum") {
+    GgufBuilder b = make_qwen4exp({1, 1, 1, 0, 1}, {0, 100, 250}, {100, 150, 50}, 400);
+    TempFile tmp("m1infer_qwen4exp_ple_rows.gguf", b.buf);
+    const auto gguf = GgufFile::open(tmp.path);
+    const auto cfg = m1infer::core::Qwen4ExpConfig::from_gguf(gguf);
+
+    CHECK(cfg.ple_table_rows() == 300); // head vocabulary sum (padded table is larger)
+    CHECK(m1infer::core::ple_table_rows(cfg, gguf) == 400);
+
+    // The Weight Pack exposes the PLE table as its own region, and the loader
+    // still resolves the row count from the extent's tensor shape.
+    const auto pack_path = tmp.path.parent_path() / "m1infer_qwen4exp_ple_rows.m1pack";
+    (void)pack_gguf_to_m1pack(tmp.path, pack_path);
+    {
+        const auto pack = WeightPack::open(pack_path);
+        CHECK(pack.find_dense_tensor("per_layer_token_embd.weight") == nullptr);
+        REQUIRE(pack.find_ple("per_layer_token_embd.weight") != nullptr);
+        CHECK(m1infer::core::ple_table_rows(cfg, pack) == 400);
+    }
+    std::filesystem::remove(pack_path);
+
+    const auto pc = m1infer::core::ple_config(cfg, 400);
+    CHECK(pc.n_heads == 3);
+    CHECK(pc.heads_per_ngram == 2);
+    CHECK(pc.ngram_size == 3);
+    CHECK(pc.embd_per_head == 8);
+    CHECK(pc.n_streams == 4);
+    CHECK(pc.conv_kernel == 4);
+    CHECK(pc.eos_token_id == 100);
+    CHECK(pc.table_rows == 400);
+    CHECK(pc.n_embd() == 24);
+    CHECK(pc.hc_dim() == 96);
+    CHECK(pc.conv_history() == 9);
+
+    // A table smaller than a head range is rejected.
+    CHECK_THROWS_AS(m1infer::core::ple_config(cfg, 299), std::runtime_error);
+    CHECK_THROWS_AS(m1infer::core::ple_config(cfg, 0), std::runtime_error);
 }
 
 // ---------------------------------------------------------------------------
