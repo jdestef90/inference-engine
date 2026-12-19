@@ -86,10 +86,11 @@ struct si_ScoreParams {
     float scale;
 };
 
-// scores[m, b] = (1 / np) * sum_{h,d} q[m,h,d] * sum_{pos in block} k[pos,h,d],
+// scores[m, b] = (1 / np) * sum_{h,d} q[m,h,d] * sum_{pos in block} k[pos,d],
 // where the block is [b*r, min((b+1)*r, kv_len, q_pos+1)) and np is its length.
-// Blocks starting after the query are masked to -INFINITY. One threadgroup per
-// (block, query).
+// The K side is a single shared head of width d_head (MQA): every query head
+// reads the same K vector, while Q has n_heads * d_head values. Blocks starting
+// after the query are masked to -INFINITY. One threadgroup per (block, query).
 kernel void si_scores(device const float* q [[buffer(0)]],
                       device const half* k_cache [[buffer(1)]],
                       device float* scores [[buffer(2)]],
@@ -111,16 +112,16 @@ kernel void si_scores(device const float* q [[buffer(0)]],
     }
     const uint block_end = min((b + 1u) * p.compress_ratio, min(p.kv_len, q_pos + 1u));
     const uint np = block_end - block_start;
-    const uint hd = p.n_heads * p.d_head;
+    const uint qd = p.n_heads * p.d_head;
 
     float local = 0.0f;
-    for (uint i = tid; i < hd; i += tg_size) {
+    for (uint i = tid; i < qd; i += tg_size) {
         const uint h = i / p.d_head;
         const uint d = i - h * p.d_head;
         const float qv = q[(ulong(m) * p.n_heads + h) * p.d_head + d];
         float ksum = 0.0f;
         for (uint pos = block_start; pos < block_end; ++pos) {
-            ksum += float(k_cache[ulong(pos) * hd + i]);
+            ksum += float(k_cache[ulong(pos) * p.d_head + d]);
         }
         local += qv * ksum;
     }

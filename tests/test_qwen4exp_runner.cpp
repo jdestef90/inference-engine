@@ -1,6 +1,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/ple_table_cache.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/core/qwen4exp_ple.hpp>
 #include <m1infer/weights/gguf.hpp>
@@ -944,6 +946,55 @@ TEST_CASE("full attention and PLE both change the forward output") {
     }
     CHECK(attn_differs);
     CHECK(ple_differs);
+}
+
+TEST_CASE("PLE row reads go through the attached cache with real stats and trim") {
+    const auto tensors = make_forward_model();
+    auto files = write_single_model("m1infer_qwen4exp_ple_gather", tensors,
+                                    [](GgufBuilder& b) { write_forward_metadata(b); });
+    const auto gguf = GgufFile::open(files.path);
+    m1infer::core::Qwen4ExpRunner runner(gguf);
+
+    const std::vector<std::int32_t> tokens = {1, 2, 3, 4};
+    auto cold_state = runner.create_forward_state(8);
+    const auto uncached = runner.eval_logits_f32(tokens, cold_state, 0);
+
+    const auto* table = gguf.find_tensor("per_layer_token_embd.weight");
+    REQUIRE(table != nullptr);
+    m1infer::core::PleTableLayout layout;
+    layout.path = gguf.shard_path(table->shard);
+    layout.file_offset = table->file_offset;
+    layout.table_rows = table->dims[1];
+    layout.row_bytes = table->byte_size / table->dims[1];
+    layout.rows_per_block = 8;
+
+    const std::uint64_t capacity = layout.slot_bytes() * layout.block_count();
+    std::vector<std::uint8_t> backing(static_cast<std::size_t>(capacity), 0);
+    m1infer::core::MemoryLedger ledger(1.0);
+    m1infer::core::PleTableCache cache(layout, backing.data(), capacity, ledger);
+
+    runner.attach_ple_cache(&cache);
+    auto cached_state = runner.create_forward_state(8);
+    const auto cached = runner.eval_logits_f32(tokens, cached_state, 0);
+
+    // Same bytes, same dequantizer: the gather source does not change values.
+    REQUIRE(cached.size() == uncached.size());
+    for (std::size_t i = 0; i < cached.size(); ++i) CHECK(cached[i] == uncached[i]);
+
+    const auto stats = cache.stats();
+    CHECK(stats.misses > 0);
+    CHECK(stats.resident_bytes > 0);
+    CHECK(ledger.usage(m1infer::core::LedgerCategory::Caches).reserved_bytes ==
+          stats.resident_bytes);
+    CHECK(ledger.reserved_bytes() <= ledger.ceiling_bytes());
+
+    // Trim actually releases resident blocks and their ledger reservations.
+    const std::uint64_t released = cache.trim(stats.resident_bytes);
+    CHECK(released == stats.resident_bytes);
+    CHECK(cache.stats().resident_bytes == 0);
+    CHECK(ledger.usage(m1infer::core::LedgerCategory::Caches).reserved_bytes == 0);
+
+    runner.attach_ple_cache(nullptr);
 }
 
 TEST_CASE("full forward rejects a mismatched start position and overflowing state") {

@@ -33,8 +33,8 @@ void validate(const HyperConnectionConfig& cfg, const HyperConnectionWeights& we
     if (cfg.low_rank == 0) {
         throw std::invalid_argument("HyperConnection: low_rank must be > 0");
     }
-    if (weights.norm_weight == nullptr || weights.down_weight == nullptr ||
-        weights.up_weight == nullptr || weights.width == nullptr || weights.depth == nullptr) {
+    if (weights.norm_weight == nullptr || weights.down_inject_weight == nullptr ||
+        weights.up_weight == nullptr) {
         throw std::invalid_argument("HyperConnection: weight buffers cannot be null");
     }
 }
@@ -47,24 +47,34 @@ HcParams make_params(const HyperConnectionConfig& cfg) {
 
 struct HyperConnection::Impl {
     id<MTLDevice> device = nil;
-    id<MTLComputePipelineState> mix_norm_f16 = nil;
-    id<MTLComputePipelineState> mix_norm_f32 = nil;
+    id<MTLComputePipelineState> norm_streams = nil;
     id<MTLComputePipelineState> down = nil;
-    id<MTLComputePipelineState> up_update = nil;
+    id<MTLComputePipelineState> silu_scale = nil;
+    id<MTLComputePipelineState> up = nil;
+    id<MTLComputePipelineState> mix = nil;
+    id<MTLComputePipelineState> update = nil;
 
-    // xn [d_model] floats followed by r [low_rank] floats.
+    // xn [n_streams * d_model] F32, gate [n_streams * d_model] F32,
+    // lo_inject [low_rank + n_streams] F32.
     ZeroCopyBuffer scratch{16};
     std::size_t scratch_bytes = 16;
-    std::size_t r_offset = 0;
+    std::size_t gate_offset = 0;
+    std::size_t lo_offset = 0;
 
-    void ensure_scratch(std::size_t d_model, std::size_t low_rank) {
-        const std::size_t r_off = align_up(d_model * sizeof(float), 16);
-        const std::size_t needed = r_off + low_rank * sizeof(float);
+    void ensure_scratch(std::uint32_t n_streams, std::uint32_t d_model,
+                       std::uint32_t low_rank) {
+        const std::size_t xn_bytes = static_cast<std::size_t>(n_streams) * d_model * sizeof(float);
+        const std::size_t gate_off = align_up(xn_bytes, 16);
+        const std::size_t lo_off =
+            align_up(gate_off + xn_bytes, 16);
+        const std::size_t needed =
+            lo_off + (static_cast<std::size_t>(low_rank) + n_streams) * sizeof(float);
         if (needed > scratch_bytes) {
             scratch = ZeroCopyBuffer(needed);
             scratch_bytes = scratch.size();
         }
-        r_offset = r_off;
+        gate_offset = gate_off;
+        lo_offset = lo_off;
     }
 };
 
@@ -74,10 +84,12 @@ HyperConnection::HyperConnection(void* device, ShaderRuntime& runtime)
         throw std::invalid_argument("HyperConnection: device cannot be null");
     }
     impl_->device = (__bridge id<MTLDevice>)device;
-    impl_->mix_norm_f16 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_mix_norm_f16");
-    impl_->mix_norm_f32 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_mix_norm_f32");
+    impl_->norm_streams = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_norm_streams");
     impl_->down = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_down");
-    impl_->up_update = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_up_update");
+    impl_->silu_scale = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_silu_scale");
+    impl_->up = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_up");
+    impl_->mix = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_mix");
+    impl_->update = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_update");
 }
 
 HyperConnection::~HyperConnection() = default;
@@ -88,18 +100,78 @@ void HyperConnection::mix(void* cmd_buf,
                           const void* streams_f16,
                           void* sublayer_input_f16) {
     validate(cfg, weights);
+    impl_->ensure_scratch(cfg.n_streams, cfg.d_model, cfg.low_rank);
     const HcParams params = make_params(cfg);
+    const NSUInteger stream_elems = cfg.stream_elems();
+    ZeroCopyBuffer& scratch = impl_->scratch;
 
-    detail::ScopedComputeEncoder se(cmd_buf);
-    id<MTLComputeCommandEncoder> enc = se.enc;
-    [enc setComputePipelineState:impl_->mix_norm_f16];
-    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(streams_f16) offset:0 atIndex:0];
-    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:0 atIndex:1];
-    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.width) offset:0 atIndex:2];
-    [enc setBuffer:(__bridge id<MTLBuffer>)sublayer_input_f16 offset:0 atIndex:3];
-    [enc setBytes:&params length:sizeof(params) atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    // 1. xn = grouped RMSNorm(streams) * norm
+    {
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->norm_streams];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(streams_f16) offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(cfg.n_streams, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    // 2. lo_inject = down * xn
+    {
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->down];
+        [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.down_inject_weight) offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:impl_->lo_offset atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:3];
+        const NSUInteger tg = 64;
+        const NSUInteger rows = cfg.low_rank + cfg.n_streams;
+        [enc dispatchThreadgroups:MTLSizeMake((rows + tg - 1) / tg, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+
+    // 3. lo = silu(lo_inject / n_streams)
+    {
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->silu_scale];
+        [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:impl_->lo_offset atIndex:0];
+        [enc setBytes:&params length:sizeof(params) atIndex:1];
+        const NSUInteger tg = 256;
+        [enc dispatchThreadgroups:MTLSizeMake((cfg.low_rank + tg - 1) / tg, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+
+    // 4. gate = up * lo
+    {
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->up];
+        [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:impl_->lo_offset atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.up_weight) offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:impl_->gate_offset atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:3];
+        const NSUInteger tg = 256;
+        [enc dispatchThreadgroups:MTLSizeMake((stream_elems + tg - 1) / tg, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+
+    // 5. mixed = mean_s xn * sigmoid(gate)
+    {
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->mix];
+        [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:impl_->gate_offset atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)sublayer_input_f16 offset:0 atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:3];
+        const NSUInteger tg = 256;
+        [enc dispatchThreadgroups:MTLSizeMake((cfg.d_model + tg - 1) / tg, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
 }
 
 void HyperConnection::update(void* cmd_buf,
@@ -108,53 +180,50 @@ void HyperConnection::update(void* cmd_buf,
                              void* streams_f16,
                              const void* sublayer_out_f16) {
     validate(cfg, weights);
-    impl_->ensure_scratch(cfg.d_model, cfg.low_rank);
+    impl_->ensure_scratch(cfg.n_streams, cfg.d_model, cfg.low_rank);
     const HcParams params = make_params(cfg);
+    const NSUInteger stream_elems = cfg.stream_elems();
+    ZeroCopyBuffer& scratch = impl_->scratch;
 
-    // 1. norm(mix(streams)) -> xn (FP32 scratch)
+    // 1. xn = grouped RMSNorm(streams) * norm
     {
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
-        [enc setComputePipelineState:impl_->mix_norm_f32];
+        [enc setComputePipelineState:impl_->norm_streams];
         [enc setBuffer:(__bridge id<MTLBuffer>)streams_f16 offset:0 atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:0 atIndex:1];
-        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.width) offset:0 atIndex:2];
-        [enc setBuffer:(__bridge id<MTLBuffer>)impl_->scratch.native_buffer() offset:0 atIndex:3];
-        [enc setBytes:&params length:sizeof(params) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(cfg.n_streams, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    // 2. r = down * xn
+    // 2. lo_inject = down * xn (only the inject rows are consumed here)
     {
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
         [enc setComputePipelineState:impl_->down];
-        [enc setBuffer:(__bridge id<MTLBuffer>)impl_->scratch.native_buffer() offset:0 atIndex:0];
-        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.down_weight) offset:0 atIndex:1];
-        [enc setBuffer:(__bridge id<MTLBuffer>)impl_->scratch.native_buffer() offset:impl_->r_offset atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.down_inject_weight) offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:impl_->lo_offset atIndex:2];
         [enc setBytes:&params length:sizeof(params) atIndex:3];
         const NSUInteger tg = 64;
-        const NSUInteger groups = (cfg.low_rank + tg - 1) / tg;
-        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+        const NSUInteger rows = cfg.low_rank + cfg.n_streams;
+        [enc dispatchThreadgroups:MTLSizeMake((rows + tg - 1) / tg, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     }
 
-    // 3. streams += depth * sublayer_out + up * r (in place)
+    // 3. streams[s][d] += sublayer_out[d] * (2 * sigmoid(inject[s]))
     {
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
-        [enc setComputePipelineState:impl_->up_update];
+        [enc setComputePipelineState:impl_->update];
         [enc setBuffer:(__bridge id<MTLBuffer>)streams_f16 offset:0 atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(sublayer_out_f16) offset:0 atIndex:1];
-        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.up_weight) offset:0 atIndex:2];
-        [enc setBuffer:(__bridge id<MTLBuffer>)impl_->scratch.native_buffer() offset:impl_->r_offset atIndex:3];
-        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.depth) offset:0 atIndex:4];
-        [enc setBytes:&params length:sizeof(params) atIndex:5];
+        [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:impl_->lo_offset atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:3];
         const NSUInteger tg = 256;
-        const NSUInteger total = cfg.stream_elems();
-        const NSUInteger groups = (total + tg - 1) / tg;
-        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+        [enc dispatchThreadgroups:MTLSizeMake((stream_elems + tg - 1) / tg, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     }
 }

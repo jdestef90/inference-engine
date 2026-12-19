@@ -12,6 +12,8 @@
 #include <m1infer/metal/zero_copy_buffer.hpp>
 #include M1INFER_EMBEDDED_SHADER_HEADER
 
+#include "bf16_test_util.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -25,24 +27,8 @@ namespace {
 
 using namespace m1infer::metal;
 
-// Independent round-to-nearest-even reference (bit manipulation, host side).
-std::uint16_t cpu_f32_to_bf16(float v) {
-    std::uint32_t bits;
-    std::memcpy(&bits, &v, sizeof(bits));
-    if ((bits & 0x7f800000u) == 0x7f800000u) {
-        return static_cast<std::uint16_t>(bits >> 16); // inf / nan
-    }
-    const std::uint32_t lsb = (bits >> 16) & 1u;
-    bits += 0x7fffu + lsb;
-    return static_cast<std::uint16_t>(bits >> 16);
-}
-
-float cpu_bf16_to_f32(std::uint16_t b) {
-    const std::uint32_t bits = static_cast<std::uint32_t>(b) << 16;
-    float v;
-    std::memcpy(&v, &bits, sizeof(v));
-    return v;
-}
+using m1infer::test::bf16_to_f32;
+using m1infer::test::f32_to_bf16;
 
 struct MetalEnv {
     id<MTLDevice> device = nil;
@@ -109,11 +95,11 @@ TEST_CASE("BF16 conversion round-trips and matches round-to-nearest-even referen
             CHECK(std::isnan(got_f32[i]));
             continue;
         }
-        CHECK(got_bf16[i] == cpu_f32_to_bf16(v));
-        CHECK(got_f32[i] == cpu_bf16_to_f32(cpu_f32_to_bf16(v)));
+        CHECK(got_bf16[i] == f32_to_bf16(v));
+        CHECK(got_f32[i] == bf16_to_f32(f32_to_bf16(v)));
 
         if (std::isfinite(v)) {
-            const float expected_rt = cpu_bf16_to_f32(cpu_f32_to_bf16(v));
+            const float expected_rt = bf16_to_f32(f32_to_bf16(v));
             // RNE is within half an ulp: relative error <= 2^-8 for normals.
             const float scale = std::max(std::abs(v), std::numeric_limits<float>::min());
             if (std::abs(v) > 1e-38f) {
@@ -125,7 +111,7 @@ TEST_CASE("BF16 conversion round-trips and matches round-to-nearest-even referen
 
     // Exact BF16 values must survive unchanged.
     for (float v : exact) {
-        CHECK(cpu_bf16_to_f32(cpu_f32_to_bf16(v)) == v);
+        CHECK(bf16_to_f32(f32_to_bf16(v)) == v);
     }
 }
 
@@ -164,8 +150,8 @@ TEST_CASE("BF16 matmul matches an FP32 reference with offsets") {
 
         auto* a_dst = reinterpret_cast<std::uint16_t*>(static_cast<std::uint8_t*>(a_buf.contents()) + a_off);
         auto* b_dst = reinterpret_cast<std::uint16_t*>(static_cast<std::uint8_t*>(b_buf.contents()) + b_off);
-        for (std::size_t i = 0; i < a_elems; ++i) a_dst[i] = cpu_f32_to_bf16(a_f32[i]);
-        for (std::size_t i = 0; i < b_elems; ++i) b_dst[i] = cpu_f32_to_bf16(b_f32[i]);
+        for (std::size_t i = 0; i < a_elems; ++i) a_dst[i] = f32_to_bf16(a_f32[i]);
+        for (std::size_t i = 0; i < b_elems; ++i) b_dst[i] = f32_to_bf16(b_f32[i]);
         std::memset(static_cast<std::uint8_t*>(c_buf.contents()) + c_off, 0, c_elems * sizeof(float));
 
         id<MTLCommandBuffer> cb = [env.queue commandBuffer];
@@ -187,8 +173,8 @@ TEST_CASE("BF16 matmul matches an FP32 reference with offsets") {
             for (std::uint32_t n = 0; n < shape.N; ++n) {
                 double ref = 0.0;
                 for (std::uint32_t k = 0; k < shape.K; ++k) {
-                    const float a = cpu_bf16_to_f32(a_dst[static_cast<std::size_t>(m) * shape.K + k]);
-                    const float b = cpu_bf16_to_f32(b_dst[static_cast<std::size_t>(k) * shape.N + n]);
+                    const float a = bf16_to_f32(a_dst[static_cast<std::size_t>(m) * shape.K + k]);
+                    const float b = bf16_to_f32(b_dst[static_cast<std::size_t>(k) * shape.N + n]);
                     ref += static_cast<double>(a) * static_cast<double>(b);
                 }
                 const double got = c_got[static_cast<std::size_t>(m) * shape.N + n];

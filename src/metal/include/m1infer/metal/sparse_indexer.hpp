@@ -50,7 +50,8 @@ public:
                               std::uint32_t N,
                               std::uint32_t K);
 
-    // scores[M, n_blocks] F32 from q[M, H, D] F32 and k_cache[kv_len, H, D] F16.
+    // scores[M, n_blocks] F32 from q[M, H, D] F32 and k_cache[kv_len, D] F16
+    // (one shared K head: every query head reads the same K vector).
     // Each block b covers [`b * compress_ratio`, min((b+1) * compress_ratio,
     // kv_len, q_pos + 1)) and is averaged over its positions; blocks starting
     // after the query are -INFINITY. `n_blocks` is the scores row stride and

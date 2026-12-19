@@ -12,6 +12,14 @@ namespace {
 
 constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
 
+// Record tags inside a framed Prefix Checkpoint payload. The numeric values are
+// part of the on-disk Prefix Store format; do not renumber them.
+enum class CheckpointRecordKind : std::uint32_t {
+    SsmConv = 0,
+    SsmState = 1,
+    PleConv = 2,
+};
+
 } // namespace
 
 Qwen4ExpPrefixPool::Qwen4ExpPrefixPool(const Qwen4ExpConfig& cfg,
@@ -45,12 +53,10 @@ Qwen4ExpPrefixPool::Qwen4ExpPrefixPool(const Qwen4ExpConfig& cfg,
     try {
         for (std::uint32_t l = 0; l < n_trunk_; ++l) {
             if (!cfg_.is_full_attention(l)) continue;
-            pages_.k[l].assign(static_cast<std::size_t>(max_pool_pages_) * pages_.page_tokens *
-                                   kv_dim,
-                               0.0f);
-            pages_.v[l].assign(static_cast<std::size_t>(max_pool_pages_) * pages_.page_tokens *
-                                   kv_dim,
-                               0.0f);
+            pages_.k[l].assign(
+                static_cast<std::size_t>(max_pool_pages_) * pages_.page_bytes(), 0);
+            pages_.v[l].assign(
+                static_cast<std::size_t>(max_pool_pages_) * pages_.page_bytes(), 0);
         }
     } catch (...) {
         for (auto& b : pages_.k) b.clear();
@@ -114,18 +120,16 @@ Qwen4ExpPrefixPool::Qwen4ExpPrefixPool(const Qwen4ExpConfig& cfg,
             throw std::out_of_range(
                 "Qwen4ExpPrefixPool: physical page ID exceeds pool capacity");
         }
-        const std::size_t copy_elems =
-            static_cast<std::size_t>(valid_tokens) * pages_.kv_dim;
-        const std::size_t src_off = static_cast<std::size_t>(src_pid) * pages_.page_tokens *
-                                   pages_.kv_dim;
-        const std::size_t dst_off = static_cast<std::size_t>(dst_pid) * pages_.page_tokens *
-                                   pages_.kv_dim;
+        const std::size_t copy_bytes =
+            static_cast<std::size_t>(valid_tokens) * pages_.row_bytes();
+        const std::size_t src_off = static_cast<std::size_t>(src_pid) * pages_.page_bytes();
+        const std::size_t dst_off = static_cast<std::size_t>(dst_pid) * pages_.page_bytes();
         for (std::uint32_t l = 0; l < n_trunk_; ++l) {
             if (pages_.k[l].empty()) continue;
             std::memcpy(pages_.k[l].data() + dst_off, pages_.k[l].data() + src_off,
-                        copy_elems * sizeof(float));
+                        copy_bytes);
             std::memcpy(pages_.v[l].data() + dst_off, pages_.v[l].data() + src_off,
-                        copy_elems * sizeof(float));
+                        copy_bytes);
         }
     };
 
@@ -158,9 +162,10 @@ PrefixCheckpointData Qwen4ExpPrefixPool::capture_checkpoint(
     // of (layer_idx, kind, byte_count, bytes) records. Blob 0 carries it and
     // the remaining opaque blobs stay empty.
     std::vector<std::uint8_t> payload;
-    auto append_record = [&](std::uint32_t layer, std::uint32_t kind_tag,
+    auto append_record = [&](std::uint32_t layer, CheckpointRecordKind kind,
                              const std::vector<float>& src) {
         if (src.empty()) return;
+        const auto kind_tag = static_cast<std::uint32_t>(kind);
         const std::uint64_t bytes = src.size() * sizeof(float);
         const std::size_t off = payload.size();
         payload.resize(off + 8 + 8 + bytes);
@@ -171,9 +176,11 @@ PrefixCheckpointData Qwen4ExpPrefixPool::capture_checkpoint(
     };
     for (std::uint32_t l = 0; l < n_trunk_; ++l) {
         if (l >= state.ssm.size()) continue;
-        append_record(l, 0, state.ssm[l].conv);
-        append_record(l, 1, state.ssm[l].state);
-        if (l < state.ple_conv.size()) append_record(l, 2, state.ple_conv[l]);
+        append_record(l, CheckpointRecordKind::SsmConv, state.ssm[l].conv);
+        append_record(l, CheckpointRecordKind::SsmState, state.ssm[l].state);
+        if (l < state.ple_conv.size()) {
+            append_record(l, CheckpointRecordKind::PleConv, state.ple_conv[l]);
+        }
     }
 
     PrefixCheckpointData cp;
@@ -220,13 +227,20 @@ void Qwen4ExpPrefixPool::restore_checkpoint(Qwen4ExpRunner::ForwardState& state,
                 "Qwen4ExpPrefixPool::restore_checkpoint: invalid checkpoint record");
         }
         std::vector<float>* dst = nullptr;
-        if (kind_tag == 0) {
-            dst = &state.ssm[layer].conv;
-        } else if (kind_tag == 1) {
-            dst = &state.ssm[layer].state;
-        } else if (kind_tag == 2 && layer < state.ple_conv.size()) {
-            dst = &state.ple_conv[layer];
-        } else {
+        switch (static_cast<CheckpointRecordKind>(kind_tag)) {
+            case CheckpointRecordKind::SsmConv:
+                dst = &state.ssm[layer].conv;
+                break;
+            case CheckpointRecordKind::SsmState:
+                dst = &state.ssm[layer].state;
+                break;
+            case CheckpointRecordKind::PleConv:
+                if (layer < state.ple_conv.size()) dst = &state.ple_conv[layer];
+                break;
+            default:
+                break;
+        }
+        if (dst == nullptr) {
             throw std::runtime_error(
                 "Qwen4ExpPrefixPool::restore_checkpoint: unknown record kind");
         }
@@ -250,7 +264,7 @@ PrefixStoreScope Qwen4ExpPrefixPool::prefix_store_scope() const {
     PrefixStoreScope scope;
     scope.model_file_fingerprint = model_file_fingerprint_;
     scope.cache_format_version = kPrefixStoreFormatVersion;
-    scope.kv_quant = PrefixKvQuant::F32;
+    scope.kv_quant = PrefixKvQuant::Q8_0;
     scope.page_tokens = pages_.page_tokens;
     std::uint32_t n_attn = 0;
     for (std::uint32_t l = 0; l < n_trunk_; ++l) {
@@ -267,8 +281,8 @@ KvPoolView Qwen4ExpPrefixPool::kv_pool_view() const {
     view.page_bytes_per_layer = pages_.page_bytes();
     for (std::uint32_t l = 0; l < n_trunk_; ++l) {
         if (pages_.k[l].empty()) continue;
-        view.k_pools.push_back(const_cast<float*>(pages_.k[l].data()));
-        view.v_pools.push_back(const_cast<float*>(pages_.v[l].data()));
+        view.k_pools.push_back(const_cast<std::uint8_t*>(pages_.k[l].data()));
+        view.v_pools.push_back(const_cast<std::uint8_t*>(pages_.v[l].data()));
     }
     return view;
 }

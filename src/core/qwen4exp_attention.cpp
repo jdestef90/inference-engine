@@ -115,6 +115,7 @@ Qwen4ExpFullAttentionLayer::Qwen4ExpFullAttentionLayer(const Qwen4ExpConfig& cfg
     const std::size_t kv_dim = static_cast<std::size_t>(cfg_.n_kv_heads) * cfg_.d_head;
     const std::size_t idx_dim =
         static_cast<std::size_t>(cfg_.indexer_head_count) * cfg_.indexer_key_length;
+    const std::size_t idx_k_dim = cfg_.indexer_key_length;
 
     std::size_t cur = 0;
     off_norm_ = cur;
@@ -138,7 +139,7 @@ Qwen4ExpFullAttentionLayer::Qwen4ExpFullAttentionLayer(const Qwen4ExpConfig& cfg
     off_idx_q_ = cur;
     cur = align256(cur + M * idx_dim * sizeof(float));
     off_idx_k_ = cur;
-    cur = align256(cur + M * idx_dim * sizeof(float));
+    cur = align256(cur + M * idx_k_dim * sizeof(float));
     scratch_ = metal::ZeroCopyBuffer(cur);
 }
 
@@ -207,6 +208,7 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
     const std::uint32_t H = cfg_.indexer_head_count;
     const std::uint32_t D = cfg_.indexer_key_length;
     const std::uint32_t idx_dim = H * D;
+    const std::uint32_t idx_k_dim = D; // one shared K head (MQA)
     const std::uint32_t cr = std::max<std::uint32_t>(1u, cfg_.compress_ratio(weights.layer_idx));
     const std::uint32_t kv_len = chunk.start_pos + M;
     const std::uint32_t n_blocks = (kv_len + cr - 1u) / cr;
@@ -219,11 +221,13 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
         }
         if (!indexer->weights->q_proj.valid() || !indexer->weights->k_proj.valid() ||
             indexer->weights->q_proj.rows != idx_dim ||
-            indexer->weights->k_proj.rows != idx_dim ||
+            indexer->weights->k_proj.rows != idx_k_dim ||
             indexer->weights->q_proj.cols != cfg_.d_model ||
             indexer->weights->k_proj.cols != cfg_.d_model) {
             throw std::invalid_argument(
-                "Qwen4ExpFullAttentionLayer: indexer projections must be [heads*key_len, d_model] BF16");
+                "Qwen4ExpFullAttentionLayer: indexer q_proj must be "
+                "[heads*key_len, d_model] and k_proj [key_len, d_model] BF16 "
+                "(one shared K head)");
         }
         require_tensor_1d(indexer->weights->q_norm, D, "indexer.q_norm.weight");
         require_tensor_1d(indexer->weights->k_norm, D, "indexer.k_norm.weight");
@@ -316,19 +320,20 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
         ix.encode_f16_to_bf16(cmd_buf, sb, off_norm_, sb, off_idx_bf16_, M * cfg_.d_model);
         ix.encode_matmul_bf16_nt(cmd_buf, sb, off_idx_bf16_,
                                 iw.k_proj.mtl_buffer, iw.k_proj.offset,
-                                sb, off_idx_k_, M, idx_dim, cfg_.d_model);
+                                sb, off_idx_k_, M, idx_k_dim, cfg_.d_model);
         kernels_.encode_rmsnorm(cmd_buf,
                                 sb, off_idx_k_,
                                 iw.k_norm.mtl_buffer, iw.k_norm.offset,
                                 sb, off_idx_k_,
-                                M * H, D, cfg_.rms_norm_eps,
+                                M, D, cfg_.rms_norm_eps,
                                 /*weight_offset=*/0.0f,
                                 /*x_is_f16=*/false, /*weight_is_f16=*/false,
                                 /*out_is_f16=*/false);
         ix.encode_f32_to_f16(cmd_buf, sb, off_idx_k_,
                             indexer->cache->k_cache,
-                            static_cast<std::size_t>(chunk.start_pos) * idx_dim * sizeof(std::uint16_t),
-                            M * idx_dim);
+                            static_cast<std::size_t>(chunk.start_pos) * idx_k_dim *
+                                sizeof(std::uint16_t),
+                            M * idx_k_dim);
 
         if (kv_len > top_k) {
             const std::size_t scores_bytes =

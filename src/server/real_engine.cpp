@@ -10,6 +10,7 @@
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35_tokenizer.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
+#include <m1infer/core/qwen4exp_prefix.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/core/sampler.hpp>
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -905,10 +907,10 @@ private:
 using Qwen35Engine = FamilyEngine<Qwen35Traits>;
 using Gemma4Engine = FamilyEngine<Gemma4Traits>;
 
-// qwen4exp engine over the CPU tracer runner (#70). Unlike the other families
-// it owns one ForwardState per turn instead of a paged PrefixPool, so it
-// implements the GenerationEngine seam directly while keeping the family
-// facts (end-turn token, reasoning close tag, context key) in Qwen4ExpTraits.
+// qwen4exp engine over the CPU tracer runner (#70). It owns a bounded PLE
+// stream and a Qwen4ExpPrefixPool (KV Pages + SSM/PLE checkpoints), so the
+// GenerationEngine seam is implemented directly while the family facts
+// (end-turn token, reasoning close tag, context key) stay in Qwen4ExpTraits.
 class Qwen4ExpEngine final : public GenerationEngine {
 public:
     explicit Qwen4ExpEngine(RealEngineConfig cfg)
@@ -998,16 +1000,40 @@ public:
         const std::uint32_t chunk =
             desired_chunk_tokens_ > 0 ? desired_chunk_tokens_ : 2048u;
         std::vector<float> logits;
-        for (std::size_t off = 0; off < ids.size(); off += chunk) {
-            if (callbacks.should_abort && callbacks.should_abort()) {
+        const bool use_prefix_pool =
+            prefix_pool_ != nullptr &&
+            ids.size() <=
+                static_cast<std::size_t>(prefix_pool_->max_pool_pages()) *
+                    prefix_pool_->kv_pages().page_tokens;
+        if (use_prefix_pool) {
+            // Prefill through the Prefix State pool: KV Pages and the SSM/PLE
+            // checkpoint land in the shared cache, so flush/shed in this engine
+            // operate on real qwen4exp state. Decode continues on the
+            // contiguous cache (materialized below) because extending a
+            // committed branch's page table is not part of the pool contract.
+            core::Qwen4ExpWarmOptions wopts;
+            wopts.branch_id = next_branch_++;
+            wopts.chunk_tokens = chunk;
+            wopts.should_abort = callbacks.should_abort;
+            core::Qwen4ExpWarmResult warm;
+            logits = runner_->eval_logits_f32_warm(ids, *prefix_pool_, state, wopts, &warm);
+            if (warm.aborted) {
                 result.stop = StopKind::Aborted;
                 return result;
             }
-            if (off > 0 && callbacks.on_keepalive) callbacks.on_keepalive();
-            const std::size_t n = std::min<std::size_t>(chunk, ids.size() - off);
-            logits = runner_->eval_logits_f32(
-                std::span<const std::int32_t>(ids.data() + off, n), state,
-                static_cast<std::uint32_t>(off));
+            materialize_contiguous_kv(state, static_cast<std::uint32_t>(ids.size()));
+        } else {
+            for (std::size_t off = 0; off < ids.size(); off += chunk) {
+                if (callbacks.should_abort && callbacks.should_abort()) {
+                    result.stop = StopKind::Aborted;
+                    return result;
+                }
+                if (off > 0 && callbacks.on_keepalive) callbacks.on_keepalive();
+                const std::size_t n = std::min<std::size_t>(chunk, ids.size() - off);
+                logits = runner_->eval_logits_f32(
+                    std::span<const std::int32_t>(ids.data() + off, n), state,
+                    static_cast<std::uint32_t>(off));
+            }
         }
         const auto t_prefill1 = std::chrono::steady_clock::now();
         result.timings.prompt_ms =
@@ -1118,6 +1144,12 @@ public:
         st.prefill_chunk_tokens = prefill_chunk_tokens();
         st.has_ple_cache = ple_cache_ != nullptr;
         if (ple_cache_) st.ple_cache = ple_cache_->stats();
+        if (prefix_store_) {
+            const auto ps = prefix_store_->stats();
+            st.prefix_store_bytes = ps.total_disk_bytes;
+            st.prefix_store_segments = ps.segment_count;
+            st.prefix_store_sync_flushes = ps.sync_flushes;
+        }
         return st;
     }
 
@@ -1133,8 +1165,16 @@ public:
         return meta_arch_;
     }
 
-    std::size_t flush_prefix_state_on_shutdown() override { return 0; }
-    std::size_t shed_cold_prefix_state() override { return 0; }
+    std::size_t flush_prefix_state_on_shutdown() override {
+        if (!prefix_pool_) return 0;
+        return prefix_pool_->flush_to_prefix_store();
+    }
+    std::size_t shed_cold_prefix_state() override {
+        if (!prefix_pool_) return 0;
+        const std::size_t flushed = prefix_pool_->flush_to_prefix_store();
+        prefix_pool_->cache().clear(); // cold Prefix State shed after flushing
+        return flushed;
+    }
     bool trim_expert_cache(std::size_t bytes) override {
         const bool trimmed = ple_cache_ && ple_cache_->trim(bytes) > 0;
         return GenerationEngine::trim_expert_cache(bytes) || trimmed;
@@ -1146,6 +1186,12 @@ public:
     std::uint32_t prefill_chunk_tokens() const override { return desired_chunk_tokens_; }
 
     void unload() override {
+        if (prefix_pool_) {
+            (void)prefix_pool_->flush_to_prefix_store();
+            prefix_pool_->release();
+            prefix_pool_.reset();
+        }
+        prefix_store_.reset();
         runner_.reset();
         // Releases every PLE cache slot's ledger reservation; resident bytes
         // are 0 only after this (the coordinator checks it before returning).
@@ -1211,6 +1257,8 @@ private:
             const auto gguf = weights::GgufFile::open(entry.path);
             runner_ = std::make_unique<core::Qwen4ExpRunner>(gguf);
             open_ple_cache(entry.path);
+            if (ple_cache_) runner_->attach_ple_cache(ple_cache_.get());
+            create_prefix_pool(entry.path);
         } catch (const std::exception& e) {
             unload();
             throw std::runtime_error("m1infer serve: failed to load qwen4exp model '" +
@@ -1236,10 +1284,10 @@ private:
     std::string meta_chat_template_;
     std::optional<core::Qwen35Tokenizer> meta_tokenizer_;
 
-    // Bounded NVMe PLE stream owned by this engine. The CPU tracer still reads
-    // PLE rows from the GGUF directly, but the cache is the accounted resident
-    // region the memory-pressure ladder trims and /status reports, and unload
-    // releases it (its ledger reservation) before returning.
+    // Bounded NVMe PLE stream owned by this engine. It is attached to the
+    // runner as the gather source, is the accounted resident region the
+    // memory-pressure ladder trims and /status reports, and unload releases it
+    // (its ledger reservation) before returning.
     void open_ple_cache(const std::filesystem::path& path) {
         ple_cache_.reset();
         ple_backing_.clear();
@@ -1280,10 +1328,65 @@ private:
             layout, ple_backing_.data(), capacity, ledger_);
     }
 
+    // Prefix State for qwen4exp: KV Pages on full-attention layers plus
+    // SSM/PLE checkpoints. The pool reserves its share of the Memory Ledger, so
+    // status, shedding and shutdown flush all see real qwen4exp state.
+    void create_prefix_pool(const std::filesystem::path& model_path) {
+        prefix_pool_.reset();
+        prefix_store_.reset();
+        if (!runner_) return;
+        core::Qwen4ExpPrefixPoolConfig pcfg;
+        pcfg.page_tokens = core::kDefaultKvPageTokens;
+        pcfg.max_pool_pages = 64;
+        prefix_pool_ = std::make_unique<core::Qwen4ExpPrefixPool>(
+            runner_->config(), pcfg, &ledger_);
+        if (!cfg_.prefix_store_dir.empty()) {
+            core::PrefixStoreConfig ps_cfg;
+            ps_cfg.store_dir = cfg_.prefix_store_dir;
+            ps_cfg.max_bytes = static_cast<std::uint64_t>(
+                cfg_.prefix_store_gib * 1024.0 * 1024.0 * 1024.0);
+            prefix_store_ = std::make_unique<core::PrefixStore>(ps_cfg);
+            prefix_pool_->attach_prefix_store(
+                prefix_store_.get(),
+                core::PrefixStore::compute_model_fingerprint(model_path));
+        }
+    }
+
+    // Copies the KV Pages a warm prefill wrote into the contiguous per-layer
+    // cache so the decode loop (which appends past the committed prefix) stays
+    // on the plain ForwardState path.
+    void materialize_contiguous_kv(core::Qwen4ExpRunner::ForwardState& state,
+                                   std::uint32_t n_tokens) const {
+        core::Qwen4ExpKvPagePool* pool = state.kv_pages;
+        if (pool == nullptr) return;
+        const auto& cfg = runner_->config();
+        const std::uint32_t kv_dim = cfg.n_kv_heads * cfg.d_head;
+        const std::uint32_t page_tokens = pool->page_tokens;
+        const std::uint64_t row_bytes = pool->row_bytes();
+        for (std::uint32_t l = 0; l < cfg.trunk_layer_count(); ++l) {
+            if (!cfg.is_full_attention(l)) continue;
+            for (std::uint32_t pos = 0; pos < n_tokens; ++pos) {
+                const std::uint32_t pid = state.page_table[pos / page_tokens];
+                const std::size_t src =
+                    (static_cast<std::size_t>(pid) * page_tokens + pos % page_tokens) * row_bytes;
+                const std::size_t dst = static_cast<std::size_t>(pos) * kv_dim;
+                core::q8_0_dequantize_row(pool->k[l].data() + src,
+                                          state.k_cache[l].data() + dst, kv_dim);
+                core::q8_0_dequantize_row(pool->v[l].data() + src,
+                                          state.v_cache[l].data() + dst, kv_dim);
+            }
+        }
+        state.kv_pages = nullptr;
+        state.page_table.clear();
+    }
+
     static constexpr std::uint64_t kPleSlotTargetBytes = 144ULL * 1024;
     static constexpr std::uint64_t kPleCacheBytes = 128ULL * 1024 * 1024;
 
     std::unique_ptr<core::Qwen4ExpRunner> runner_;
+    std::unique_ptr<core::Qwen4ExpPrefixPool> prefix_pool_;
+    std::unique_ptr<core::PrefixStore> prefix_store_;
+    std::uint64_t next_branch_ = 1;
     std::vector<std::uint8_t> ple_backing_;
     std::unique_ptr<core::PleTableCache> ple_cache_;
     std::filesystem::path loaded_path_;
