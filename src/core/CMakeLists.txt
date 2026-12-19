@@ -22,6 +22,7 @@ target_sources(m1infer_core
     qwen35moe_runner.cpp
     qwen35_runner.cpp
     qwen4exp_runner.cpp
+    qwen4exp_attention.cpp
     qwen4exp_ple.cpp)
 
 target_include_directories(m1infer_core
