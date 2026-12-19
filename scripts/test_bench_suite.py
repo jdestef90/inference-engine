@@ -174,6 +174,30 @@ class TestSystemMemoryParsing(unittest.TestCase):
         self.assertAlmostEqual(bs.parse_footprint_mib("Footprint: 1.5 GB"), 1536.0)
         self.assertIsNone(bs.parse_footprint_mib("nothing"))
 
+    def test_parse_process_swap_from_vmmap_total(self):
+        # Real `vmmap -summary` shape: the TOTAL row is
+        # VIRTUAL RESIDENT DIRTY SWAPPED VOLATILE NONVOL EMPTY REGION_COUNT.
+        text = (
+            "                                VIRTUAL RESIDENT    DIRTY  SWAPPED VOLATILE"
+            "  NONVOL    EMPTY   REGION\n"
+            "REGION TYPE                        SIZE     SIZE     SIZE     SIZE     SIZE"
+            "     SIZE     SIZE    COUNT\n"
+            "===========                     ======= ======== ======== ======== ========"
+            " ======== ======== ========\n"
+            "TOTAL                            815.6M    46.4M    1537K     512K       0K"
+            "      16K       0K      293\n"
+        )
+        self.assertAlmostEqual(bs.parse_vmmap_swapped_mib(text), 0.5)
+
+    def test_parse_process_swap_units(self):
+        for raw, want in (("0K", 0.0), ("1M", 1.0), ("2G", 2048.0), ("1024K", 1.0)):
+            text = f"TOTAL  1G  1M  0K  {raw}  0K  0K  0K  1\n"
+            self.assertAlmostEqual(bs.parse_vmmap_swapped_mib(text), want)
+
+    def test_parse_process_swap_missing(self):
+        self.assertIsNone(bs.parse_vmmap_swapped_mib(""))
+        self.assertIsNone(bs.parse_vmmap_swapped_mib("no totals here"))
+
 
 class TestGateLogic(unittest.TestCase):
     def test_ttft_improvement_ratio(self):
