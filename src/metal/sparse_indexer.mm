@@ -1,0 +1,289 @@
+#import <Metal/Metal.h>
+
+#include <m1infer/metal/sparse_indexer.hpp>
+#include <m1infer/metal/shader_runtime.hpp>
+#include "scoped_encoder.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace m1infer::metal {
+
+namespace {
+
+struct si_CvtParams {
+    std::uint32_t count;
+};
+
+struct si_MatmulParams {
+    std::uint32_t M;
+    std::uint32_t N;
+    std::uint32_t K;
+};
+
+struct si_ScoreParams {
+    std::uint32_t n_q_tokens;
+    std::uint32_t kv_len;
+    std::uint32_t n_blocks;
+    std::uint32_t compress_ratio;
+    std::uint32_t n_heads;
+    std::uint32_t d_head;
+    std::uint32_t q_start_pos;
+    float scale;
+};
+
+struct si_TopKParams {
+    std::uint32_t n_q_tokens;
+    std::uint32_t n_blocks;
+    std::uint32_t top_k;
+    std::uint32_t k_eff;
+};
+
+struct si_GatherParams {
+    std::uint32_t n_q_heads;
+    std::uint32_t n_kv_heads;
+    std::uint32_t d_head;
+    std::uint32_t page_tokens;
+    std::uint32_t q_start_pos;
+    std::uint32_t n_q_tokens;
+    std::uint32_t kv_len;
+    std::uint32_t sel_count;
+    std::uint32_t compress_ratio;
+    std::uint32_t top_k;
+    float attn_scale;
+};
+
+constexpr NSUInteger kThreads = 256;
+constexpr NSUInteger kScoreThreads = 128;
+
+NSUInteger group_count(NSUInteger total, NSUInteger tg) {
+    return (total + tg - 1) / tg;
+}
+
+} // namespace
+
+struct SparseIndexer::Impl {
+    id<MTLDevice> device = nil;
+    id<MTLComputePipelineState> cvt_f16_to_bf16 = nil;
+    id<MTLComputePipelineState> cvt_f32_to_f16 = nil;
+    id<MTLComputePipelineState> matmul_bf16_nt = nil;
+    id<MTLComputePipelineState> scores = nil;
+    id<MTLComputePipelineState> topk = nil;
+    id<MTLComputePipelineState> gather = nil;
+};
+
+SparseIndexer::SparseIndexer(void* device, ShaderRuntime& runtime)
+    : impl_(std::make_unique<Impl>()) {
+    if (device == nullptr) {
+        throw std::invalid_argument("SparseIndexer: device cannot be null");
+    }
+    impl_->device = (__bridge id<MTLDevice>)device;
+    impl_->cvt_f16_to_bf16 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_cvt_f16_to_bf16");
+    impl_->cvt_f32_to_f16 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_cvt_f32_to_f16");
+    impl_->matmul_bf16_nt = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_matmul_bf16_nt");
+    impl_->scores = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_scores");
+    impl_->topk = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_topk");
+    impl_->gather = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_gather_attention");
+}
+
+SparseIndexer::~SparseIndexer() = default;
+
+void SparseIndexer::encode_f16_to_bf16(void* cmd_buf,
+                                      const void* src_f16,
+                                      std::size_t src_offset,
+                                      void* dst_bf16,
+                                      std::size_t dst_offset,
+                                      std::uint32_t count) {
+    if (src_f16 == nullptr || dst_bf16 == nullptr) {
+        throw std::invalid_argument("SparseIndexer::encode_f16_to_bf16: buffers cannot be null");
+    }
+    if (count == 0) {
+        return;
+    }
+    const si_CvtParams params{count};
+    detail::ScopedComputeEncoder se(cmd_buf);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:impl_->cvt_f16_to_bf16];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(src_f16) offset:src_offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)dst_bf16 offset:dst_offset atIndex:1];
+    [enc setBytes:&params length:sizeof(params) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(group_count(count, kThreads), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(kThreads, 1, 1)];
+}
+
+void SparseIndexer::encode_f32_to_f16(void* cmd_buf,
+                                     const void* src_f32,
+                                     std::size_t src_offset,
+                                     void* dst_f16,
+                                     std::size_t dst_offset,
+                                     std::uint32_t count) {
+    if (src_f32 == nullptr || dst_f16 == nullptr) {
+        throw std::invalid_argument("SparseIndexer::encode_f32_to_f16: buffers cannot be null");
+    }
+    if (count == 0) {
+        return;
+    }
+    const si_CvtParams params{count};
+    detail::ScopedComputeEncoder se(cmd_buf);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:impl_->cvt_f32_to_f16];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(src_f32) offset:src_offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)dst_f16 offset:dst_offset atIndex:1];
+    [enc setBytes:&params length:sizeof(params) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(group_count(count, kThreads), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(kThreads, 1, 1)];
+}
+
+void SparseIndexer::encode_matmul_bf16_nt(void* cmd_buf,
+                                         const void* a_bf16,
+                                         std::size_t a_offset,
+                                         const void* w_bf16,
+                                         std::size_t w_offset,
+                                         void* c_f32,
+                                         std::size_t c_offset,
+                                         std::uint32_t M,
+                                         std::uint32_t N,
+                                         std::uint32_t K) {
+    if (a_bf16 == nullptr || w_bf16 == nullptr || c_f32 == nullptr) {
+        throw std::invalid_argument("SparseIndexer::encode_matmul_bf16_nt: buffers cannot be null");
+    }
+    if (M == 0 || N == 0 || K == 0) {
+        throw std::invalid_argument("SparseIndexer::encode_matmul_bf16_nt: M, N and K must be > 0");
+    }
+    const si_MatmulParams params{M, N, K};
+    detail::ScopedComputeEncoder se(cmd_buf);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:impl_->matmul_bf16_nt];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(a_bf16) offset:a_offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(w_bf16) offset:w_offset atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)c_f32 offset:c_offset atIndex:2];
+    [enc setBytes:&params length:sizeof(params) atIndex:3];
+    const NSUInteger total = static_cast<NSUInteger>(M) * N;
+    [enc dispatchThreadgroups:MTLSizeMake(group_count(total, kThreads), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(kThreads, 1, 1)];
+}
+
+void SparseIndexer::encode_scores(void* cmd_buf,
+                                  const void* q_f32,
+                                  std::size_t q_offset,
+                                  const void* k_cache_f16,
+                                  std::size_t k_offset,
+                                  void* scores_f32,
+                                  std::size_t scores_offset,
+                                  std::uint32_t n_q_tokens,
+                                  std::uint32_t kv_len,
+                                  std::uint32_t n_blocks,
+                                  std::uint32_t compress_ratio,
+                                  std::uint32_t n_heads,
+                                  std::uint32_t d_head,
+                                  std::uint32_t q_start_pos,
+                                  float scale) {
+    if (q_f32 == nullptr || k_cache_f16 == nullptr || scores_f32 == nullptr) {
+        throw std::invalid_argument("SparseIndexer::encode_scores: buffers cannot be null");
+    }
+    if (n_q_tokens == 0 || kv_len == 0 || n_blocks == 0 || compress_ratio == 0 ||
+        n_heads == 0 || d_head == 0) {
+        throw std::invalid_argument("SparseIndexer::encode_scores: dimensions must be > 0");
+    }
+    if (n_blocks != (kv_len + compress_ratio - 1) / compress_ratio) {
+        throw std::invalid_argument(
+            "SparseIndexer::encode_scores: n_blocks must be ceil(kv_len / compress_ratio)");
+    }
+    const si_ScoreParams params{n_q_tokens, kv_len, n_blocks, compress_ratio,
+                                n_heads, d_head, q_start_pos, scale};
+    detail::ScopedComputeEncoder se(cmd_buf);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:impl_->scores];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(q_f32) offset:q_offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(k_cache_f16) offset:k_offset atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)scores_f32 offset:scores_offset atIndex:2];
+    [enc setBytes:&params length:sizeof(params) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(n_blocks, n_q_tokens, 1)
+        threadsPerThreadgroup:MTLSizeMake(kScoreThreads, 1, 1)];
+}
+
+void SparseIndexer::encode_topk(void* cmd_buf,
+                                const void* scores_f32,
+                                std::size_t scores_offset,
+                                void* selection_u32,
+                                std::size_t selection_offset,
+                                std::uint32_t n_q_tokens,
+                                std::uint32_t n_blocks,
+                                std::uint32_t top_k) {
+    if (scores_f32 == nullptr || selection_u32 == nullptr) {
+        throw std::invalid_argument("SparseIndexer::encode_topk: buffers cannot be null");
+    }
+    if (n_q_tokens == 0 || n_blocks == 0 || top_k == 0) {
+        throw std::invalid_argument("SparseIndexer::encode_topk: dimensions must be > 0");
+    }
+    const std::uint32_t k_eff = std::min(top_k, n_blocks);
+    const si_TopKParams params{n_q_tokens, n_blocks, top_k, k_eff};
+    detail::ScopedComputeEncoder se(cmd_buf);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:impl_->topk];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(scores_f32) offset:scores_offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)selection_u32 offset:selection_offset atIndex:1];
+    [enc setBytes:&params length:sizeof(params) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(n_q_tokens, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void SparseIndexer::encode_gather_attention(void* cmd_buf,
+                                            const void* q_f16,
+                                            std::size_t q_offset,
+                                            const void* k_pages,
+                                            const void* v_pages,
+                                            const void* page_table,
+                                            const void* selection_u32,
+                                            std::size_t selection_offset,
+                                            void* out_f16,
+                                            std::size_t out_offset,
+                                            std::uint32_t q_start_pos,
+                                            std::uint32_t n_q_tokens,
+                                            std::uint32_t kv_len,
+                                            std::uint32_t sel_count,
+                                            std::uint32_t compress_ratio,
+                                            std::uint32_t top_k,
+                                            std::uint32_t n_q_heads,
+                                            std::uint32_t n_kv_heads,
+                                            std::uint32_t d_head,
+                                            std::uint32_t page_tokens,
+                                            float attn_scale) {
+    if (q_f16 == nullptr || k_pages == nullptr || v_pages == nullptr ||
+        page_table == nullptr || selection_u32 == nullptr || out_f16 == nullptr) {
+        throw std::invalid_argument("SparseIndexer::encode_gather_attention: buffers cannot be null");
+    }
+    if (n_q_tokens == 0 || kv_len == 0 || sel_count == 0 || compress_ratio == 0 ||
+        top_k == 0 || n_q_heads == 0 || n_kv_heads == 0 || d_head == 0 || page_tokens == 0) {
+        throw std::invalid_argument("SparseIndexer::encode_gather_attention: dimensions must be > 0");
+    }
+    if (d_head % 32 != 0 || d_head > 512) {
+        throw std::invalid_argument(
+            "SparseIndexer::encode_gather_attention: d_head must be a multiple of 32 <= 512");
+    }
+    if (n_q_heads % n_kv_heads != 0) {
+        throw std::invalid_argument(
+            "SparseIndexer::encode_gather_attention: n_q_heads must be a multiple of n_kv_heads");
+    }
+    const si_GatherParams params{n_q_heads, n_kv_heads, d_head, page_tokens, q_start_pos,
+                                 n_q_tokens, kv_len, sel_count, compress_ratio, top_k,
+                                 attn_scale};
+    detail::ScopedComputeEncoder se(cmd_buf);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:impl_->gather];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(q_f16) offset:q_offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(k_pages) offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(v_pages) offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(page_table) offset:0 atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(selection_u32) offset:selection_offset atIndex:4];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:5];
+    [enc setBytes:&params length:sizeof(params) atIndex:6];
+
+    const NSUInteger sg_per_tg = (n_q_tokens >= 4) ? 4 : n_q_tokens;
+    const NSUInteger n_q_tiles = (n_q_tokens + sg_per_tg - 1) / sg_per_tg;
+    [enc dispatchThreadgroups:MTLSizeMake(n_q_tiles, n_q_heads, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, sg_per_tg, 1)];
+}
+
+} // namespace m1infer::metal

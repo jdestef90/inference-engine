@@ -4,6 +4,7 @@
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/metal/dense_kernels.hpp>
 #include <m1infer/metal/paged_attention.hpp>
+#include <m1infer/metal/sparse_indexer.hpp>
 #include <m1infer/metal/zero_copy_buffer.hpp>
 
 #include <cstddef>
@@ -40,7 +41,60 @@ struct Qwen4ExpKvPages {
     void* page_table = nullptr;
 };
 
-// Executes the dense full-attention half of one qwen4exp layer:
+// A BF16 weight matrix in the GGUF linear layout: `rows` output rows of
+// `cols` contiguous inputs, stored as raw BF16 16-bit words. BF16 is converted
+// explicitly at kernel boundaries; it is never punned as F16.
+struct Qwen4ExpBf16Matrix {
+    const void* mtl_buffer = nullptr;
+    std::size_t offset = 0;
+    std::uint32_t rows = 0; // output dim (N)
+    std::uint32_t cols = 0; // input dim (K)
+
+    bool valid() const { return mtl_buffer != nullptr && rows > 0 && cols > 0; }
+};
+
+// Sparse Attention Indexer weights for one full-attention layer. The
+// projections map the pre-attention normalized hidden state to
+// `indexer_head_count * indexer_key_length` indexer Q/K values; the per-head
+// norms are F32 [indexer_key_length].
+struct Qwen4ExpIndexerWeights {
+    Qwen4ExpBf16Matrix q_proj;
+    Qwen4ExpBf16Matrix k_proj;
+    TensorSlice q_norm;
+    TensorSlice k_norm;
+};
+
+// Indexer K cache: F16 [capacity_tokens, indexer_head_count * indexer_key_length],
+// indexed by absolute KV position. Prefix State owns the storage (ticket #71);
+// this layer only appends to it.
+struct Qwen4ExpIndexerCache {
+    void* k_cache = nullptr;
+    std::uint32_t capacity_tokens = 0;
+};
+
+// Observable outcome of a sparse full-attention run. `indices` points at
+// host-visible selection storage owned by the layer and is valid only after
+// the command buffer completes; it is [chunk.n_tokens, stride] (stride =
+// indexer_top_k), with `selected` valid block ids per query.
+struct Qwen4ExpIndexerResult {
+    bool used_sparse = false;
+    std::uint32_t n_blocks = 0;
+    std::uint32_t selected = 0;
+    std::uint32_t stride = 0;
+    const std::uint32_t* indices = nullptr;
+};
+
+// Optional Sparse Attention Indexer binding for one layer run. When it is null
+// (or its cache/weights are unset) the layer runs dense PagedAttention exactly
+// as before.
+struct Qwen4ExpIndexerContext {
+    metal::SparseIndexer* kernel = nullptr;
+    const Qwen4ExpIndexerWeights* weights = nullptr;
+    const Qwen4ExpIndexerCache* cache = nullptr;
+    Qwen4ExpIndexerResult* result = nullptr;
+};
+
+// Executes the full-attention half of one qwen4exp layer:
 //
 //   pre-attention RMSNorm
 //     -> Q(+gate) / K / V projections
@@ -52,8 +106,9 @@ struct Qwen4ExpKvPages {
 //     -> output projection
 //     -> residual add (in place on the hidden state)
 //
-// The Sparse Attention Indexer is deliberately not applied here: this is the
-// dense path, and the indexer is layered on top later.
+// With an indexer context bound, the attention step is replaced by
+// compressed-block top-k selection + sparse gather attention (see the
+// overload below); without one the layer is exactly the dense path.
 class Qwen4ExpFullAttentionLayer {
 public:
     Qwen4ExpFullAttentionLayer(const Qwen4ExpConfig& cfg,
@@ -79,7 +134,25 @@ public:
                                   const LayerWeightsView& weights,
                                   const Qwen4ExpKvPages& kv);
 
+    // Same as run(), but when `indexer` is supplied the layer computes the
+    // Sparse Attention Indexer selection over compressed KV blocks (honoring
+    // this layer's `compress_ratio`) and runs sparse gather attention instead
+    // of the dense forward. It falls back to the dense path unchanged when the
+    // KV length is at or below the indexer's top-k. Only F16 KV is supported
+    // on the sparse path; Q8_0 KV throws std::invalid_argument.
+    std::vector<std::uint32_t> run(void* cmd_buf,
+                                  const ActivationChunk& chunk,
+                                  const LayerWeightsView& weights,
+                                  const Qwen4ExpKvPages& kv,
+                                  const Qwen4ExpIndexerContext& indexer);
+
 private:
+    std::vector<std::uint32_t> run_impl(void* cmd_buf,
+                                       const ActivationChunk& chunk,
+                                       const LayerWeightsView& weights,
+                                       const Qwen4ExpKvPages& kv,
+                                       const Qwen4ExpIndexerContext* indexer);
+
     Qwen4ExpConfig cfg_;
     metal::DenseKernels& kernels_;
     metal::PagedAttention& paged_attn_;
@@ -95,6 +168,14 @@ private:
     std::size_t off_v_ = 0;
     std::size_t off_attn_out_ = 0;
     std::size_t off_proj_ = 0;
+
+    // Indexer scratch: BF16 copy of the normalized input, indexer Q/K in F32,
+    // and per-run score/selection storage (sized on first use).
+    std::size_t off_idx_bf16_ = 0;
+    std::size_t off_idx_q_ = 0;
+    std::size_t off_idx_k_ = 0;
+    metal::ZeroCopyBuffer idx_scores_;
+    metal::ZeroCopyBuffer idx_selection_;
 };
 
 } // namespace m1infer::core
