@@ -4,6 +4,7 @@
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/qwen4exp_attention.hpp>
+#include <m1infer/core/qwen4exp_prefix.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/core/qwen4exp_ssm.hpp>
 #include <m1infer/metal/dense_kernels.hpp>
@@ -28,14 +29,20 @@ struct Qwen4ExpMetalRunnerOptions {
     // Tokens per trunk call; activation scratch is sized for this once.
     std::uint32_t max_chunk_tokens = 32;
     metal::KvQuantType kv_type = metal::KvQuantType::F16;
+    // In-memory Prefix State capacity owned by the runner (KV Pages).
+    std::uint32_t prefix_pool_pages = 64;
+    std::uint64_t prefix_max_ram_bytes = 0;
+    std::uint32_t prefix_periodic_checkpoint_interval = 4096;
+    std::uint32_t prefix_abort_checkpoint_min_new_tokens = 1024;
 };
 
-// Mutable per-request state of the Metal Qwen4 trunk. `prefix` owns the KV
-// Pages of full-attention layers and the strict FP32 GatedDeltaNet state of
-// SSM layers; `ple_conv` is the per-PLE-layer dilated conv history and
-// `tokens` the ingested sequence the PLE n-gram window reads. It survives
-// between calls, so a second call over a populated state is a Warm Prefix
-// Turn.
+// Mutable per-request state of the Metal Qwen4 trunk. `prefix` addresses the
+// KV Pages of full-attention layers (its own buffers for a standalone run, or
+// the runner's Prefix State pool after a Warm Prefix Turn) and owns the strict
+// FP32 GatedDeltaNet state of SSM layers; `ple_conv` is the per-PLE-layer
+// dilated conv history and `tokens` the ingested sequence the PLE n-gram
+// window reads. It survives between calls, so a second call over a populated
+// state is a Warm Prefix Turn.
 struct Qwen4ExpMetalState {
     ActivePrefixState prefix;
     std::vector<std::vector<float>> ple_conv; // per trunk layer, empty when no PLE
@@ -82,7 +89,42 @@ public:
     std::vector<float> eval_logits_f32(std::span<const std::int32_t> tokens,
                                        Qwen4ExpMetalState& state, std::uint32_t start_pos = 0);
 
+    // Prefix State owned by this runner: KV Pages on full-attention layers,
+    // SSM/PLE Prefix Checkpoints on recurrent layers, branched Warm Prefix
+    // Turns, Prefix Store spill/restore, and abort-boundary checkpoints.
+    Qwen4ExpPrefixPool& prefix_pool() { return *prefix_pool_; }
+    const Qwen4ExpPrefixPool& prefix_pool() const { return *prefix_pool_; }
+
+    // Branched Warm Prefix Turn over `state`: reuses the longest common prefix
+    // from the owned pool, restores its SSM/PLE checkpoint, shares KV Pages
+    // copy-on-write, and evaluates only the suffix. On abort the completed KV
+    // Pages and an AbortBoundary checkpoint are committed.
+    Qwen4ExpWarmResult prefill_warm(std::span<const std::int32_t> tokens,
+                                    Qwen4ExpMetalState& state,
+                                    const Qwen4ExpWarmOptions& opts = {});
+    std::vector<float> eval_logits_f32_warm(std::span<const std::int32_t> tokens,
+                                            Qwen4ExpMetalState& state,
+                                            const Qwen4ExpWarmOptions& opts = {},
+                                            Qwen4ExpWarmResult* out_result = nullptr);
+
+    // Decode continuation of a Warm Prefix Turn. `begin_decode` pins the
+    // committed branch; each `decode_step` addresses the same page table and
+    // allocates a new KV Page through the Prefix Cache when decode crosses a
+    // page boundary; `finish_decode` commits the decoded tokens and a Prefix
+    // Checkpoint, `abort_decode` preserves completed pages.
+    void begin_decode(Qwen4ExpMetalState& state, std::uint64_t branch_id);
+    std::vector<float> decode_step(std::int32_t token, Qwen4ExpMetalState& state);
+    void finish_decode(Qwen4ExpMetalState& state,
+                       CheckpointKind kind = CheckpointKind::TurnTip);
+    void abort_decode(Qwen4ExpMetalState& state);
+
 private:
+    // Points `state`'s full-attention KV buffers at the owned pool's Metal
+    // pages and uploads `page_table` for PagedAttention.
+    void bind_prefix_state(Qwen4ExpMetalState& state);
+    void upload_page_table(Qwen4ExpMetalState& state,
+                           std::span<const std::uint32_t> page_table);
+
     struct LayerView {
         bool is_full_attention = false;
         bool has_ple = false;
@@ -134,6 +176,14 @@ private:
 
     std::unique_ptr<Qwen4ExpSsmLayer> ssm_layer_;
     std::unique_ptr<Qwen4ExpFullAttentionLayer> attn_layer_;
+    std::unique_ptr<Qwen4ExpPrefixPool> prefix_pool_;
+
+    // One active decode continuation at a time, kept pinned in the Prefix Cache.
+    bool decode_active_ = false;
+    std::uint64_t decode_branch_id_ = 0;
+    std::uint32_t decode_start_pos_ = 0;
+    PrefixCache::BranchWritePlan decode_plan_;
+    Qwen4ExpMetalState* decode_state_ = nullptr;
 
     std::vector<LayerView> layers_;
     std::vector<LayerWeightsView> attn_views_;

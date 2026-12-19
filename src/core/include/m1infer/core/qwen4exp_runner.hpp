@@ -2,6 +2,7 @@
 
 #include <m1infer/metal/gated_delta_net.hpp>
 #include <m1infer/metal/paged_attention.hpp>
+#include <m1infer/metal/zero_copy_buffer.hpp>
 #include <m1infer/weights/gguf.hpp>
 #include <m1infer/weights/weight_pack.hpp>
 
@@ -220,12 +221,52 @@ void q8_0_dequantize_row(const std::uint8_t* src, float* dst, std::uint32_t n_el
 struct Qwen4ExpKvPagePool {
     std::uint32_t page_tokens = 0;
     std::uint32_t kv_dim = 0;
+    // Host-backed pages, used by the CPU runner. Empty on Metal-backed pools.
     std::vector<std::vector<std::uint8_t>> k; // per layer
     std::vector<std::vector<std::uint8_t>> v; // per layer
+    // Metal-backed pages (PagedAttention layout), used when the Expert-Streamed
+    // runner owns the prefix pool. The Prefix Cache treats a page as opaque
+    // bytes either way, so CoW and Prefix Store spill/restore are layout-blind.
+    std::vector<metal::ZeroCopyBuffer> k_metal; // per layer
+    std::vector<metal::ZeroCopyBuffer> v_metal; // per layer
 
     std::uint64_t row_bytes() const { return q8_0_row_bytes(kv_dim); }
     std::uint64_t page_bytes() const {
         return static_cast<std::uint64_t>(page_tokens) * row_bytes();
+    }
+
+    bool metal_backed(std::uint32_t layer) const {
+        return layer < k_metal.size() && k_metal[layer].valid();
+    }
+    std::uint8_t* k_data(std::uint32_t layer) {
+        if (metal_backed(layer)) {
+            return static_cast<std::uint8_t*>(k_metal[layer].contents());
+        }
+        return layer < k.size() ? k[layer].data() : nullptr;
+    }
+    std::uint8_t* v_data(std::uint32_t layer) {
+        if (metal_backed(layer)) {
+            return static_cast<std::uint8_t*>(v_metal[layer].contents());
+        }
+        return layer < v.size() ? v[layer].data() : nullptr;
+    }
+    const std::uint8_t* k_data(std::uint32_t layer) const {
+        if (metal_backed(layer)) {
+            return static_cast<const std::uint8_t*>(k_metal[layer].contents());
+        }
+        return layer < k.size() ? k[layer].data() : nullptr;
+    }
+    const std::uint8_t* v_data(std::uint32_t layer) const {
+        if (metal_backed(layer)) {
+            return static_cast<const std::uint8_t*>(v_metal[layer].contents());
+        }
+        return layer < v.size() ? v[layer].data() : nullptr;
+    }
+    void* k_mtl(std::uint32_t layer) {
+        return metal_backed(layer) ? k_metal[layer].native_buffer() : nullptr;
+    }
+    void* v_mtl(std::uint32_t layer) {
+        return metal_backed(layer) ? v_metal[layer].native_buffer() : nullptr;
     }
 };
 

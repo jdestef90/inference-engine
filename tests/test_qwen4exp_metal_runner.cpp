@@ -21,8 +21,10 @@
 #include "qwen4exp_test_model.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -214,6 +216,14 @@ float spread(const std::vector<float>& v) {
     return *hi - *lo;
 }
 
+std::vector<std::int32_t> token_seq(std::uint32_t count, std::int32_t salt = 0) {
+    std::vector<std::int32_t> t(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        t[i] = static_cast<std::int32_t>((i * 7u + static_cast<std::uint32_t>(salt) + 3u) % 12u);
+    }
+    return t;
+}
+
 } // namespace
 
 TEST_CASE("qwen4exp Metal trunk and LM head match the CPU oracle on a synthetic model") {
@@ -263,4 +273,320 @@ TEST_CASE("qwen4exp Metal trunk and LM head match the CPU oracle on a synthetic 
     CHECK(spread(got_warm) > 1e-4f);
     CHECK(argmax(got_warm) == argmax(want_warm));
     CHECK(cosine(got_warm, want_warm) >= 0.999);
+}
+
+TEST_CASE("qwen4exp Metal Warm Prefix Turn reuses the LCP, shares KV Pages, and restores checkpoints") {
+    auto file = write_model("m1infer_qwen4exp_metal_prefix_warm", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.skip_dense_tensor = [](std::string_view name) {
+        return name == "per_layer_token_embd.weight";
+    };
+    lopts.expert_cache_capacity_bytes_override = 1u << 20;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen4ExpMetalRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 8;
+    ropts.kv_type = m1infer::metal::KvQuantType::Q8_0;
+    ropts.prefix_pool_pages = 32;
+    Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+    const std::uint64_t kv_reserved = runner.prefix_pool().reserved_ledger_bytes();
+    CHECK(kv_reserved > 0);
+    CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == kv_reserved);
+
+    constexpr std::uint32_t kPrefix = 500;
+    const auto full = token_seq(640, 1);
+    auto state = runner.create_state(1024, m1infer::metal::KvQuantType::Q8_0);
+    Qwen4ExpWarmOptions cold_opts;
+    cold_opts.branch_id = 1;
+    cold_opts.system_prefix_len = kPrefix;
+    const auto cold = runner.prefill_warm(full, state, cold_opts);
+    CHECK(cold.cache_n == 0);
+    CHECK(cold.prompt_n == full.size());
+    REQUIRE(runner.prefix_pool().cache().lookup(full).cache_n == full.size());
+    // The committed SSM/PLE checkpoint is accounted in the same ledger.
+    CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) > kv_reserved);
+
+    // Branch diverges at token 500, inside a shared partial tail page.
+    auto branch = std::vector<std::int32_t>(full.begin(), full.begin() + kPrefix);
+    const auto extra = token_seq(40, 9);
+    branch.insert(branch.end(), extra.begin(), extra.end());
+
+    auto branch_state = runner.create_state(1024, m1infer::metal::KvQuantType::Q8_0);
+    Qwen4ExpWarmOptions branch_opts;
+    branch_opts.branch_id = 2;
+    const auto res = runner.prefill_warm(branch, branch_state, branch_opts);
+    CHECK(res.cache_n == kPrefix);
+    CHECK(res.prompt_n == branch.size() - kPrefix);
+
+    // Cold reference for the same branch: the restored checkpoint must be exact.
+    auto cold_state = runner.create_state(1024, m1infer::metal::KvQuantType::Q8_0);
+    (void)runner.eval_logits_f32(
+        std::span<const std::int32_t>(branch.data(), kPrefix), cold_state, 0);
+    const auto want = runner.eval_logits_f32(
+        std::span<const std::int32_t>(branch.data() + kPrefix, branch.size() - kPrefix),
+        cold_state, kPrefix);
+    REQUIRE(res.logits.size() == want.size());
+    CHECK(argmax(res.logits) == argmax(want));
+    CHECK(cosine(res.logits, want) >= 0.999);
+
+    // The first, fully shared page is the same physical page in both branches,
+    // while diverging in a shared tail page forced a copy-on-write.
+    const auto full_match = runner.prefix_pool().cache().lookup(full);
+    const auto branch_match = runner.prefix_pool().cache().lookup(branch);
+    REQUIRE(!full_match.page_table.empty());
+    REQUIRE(!branch_match.page_table.empty());
+    CHECK(branch_match.page_table[0] == full_match.page_table[0]);
+    CHECK(runner.prefix_pool().cache().stats().cow_copies >= 1);
+}
+
+TEST_CASE("qwen4exp Metal SSM/PLE Prefix Checkpoint restores exactly") {
+    auto file = write_model("m1infer_qwen4exp_metal_prefix_cp", make_model());
+    const auto pack = WeightPack::open(file.path);
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.skip_dense_tensor = [](std::string_view name) {
+        return name == "per_layer_token_embd.weight";
+    };
+    lopts.expert_cache_capacity_bytes_override = 1u << 20;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen4ExpMetalRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 8;
+    ropts.kv_type = m1infer::metal::KvQuantType::Q8_0;
+    Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+    const auto tokens = token_seq(20, 1);
+    auto state = runner.create_state(128, m1infer::metal::KvQuantType::Q8_0);
+    (void)runner.eval_logits_f32(tokens, state, 0);
+
+    const auto cp = runner.prefix_pool().capture_checkpoint(
+        state, CheckpointKind::TurnTip, 20, 1);
+    CHECK(cp.token_pos == 20);
+    CHECK(cp.effective_bytes() > 0);
+
+    auto restored = runner.create_state(128, m1infer::metal::KvQuantType::Q8_0);
+    runner.prefix_pool().restore_checkpoint(restored, cp);
+    REQUIRE(restored.prefix.ssm_states.size() == state.prefix.ssm_states.size());
+    for (std::size_t i = 0; i < state.prefix.ssm_states.size(); ++i) {
+        const auto& want = state.prefix.ssm_states[i];
+        const auto& got = restored.prefix.ssm_states[i];
+        REQUIRE(got.conv_bytes() == want.conv_bytes());
+        REQUIRE(got.ssm_bytes() == want.ssm_bytes());
+        CHECK(std::memcmp(got.conv_ptr(), want.conv_ptr(), want.conv_bytes()) == 0);
+        CHECK(std::memcmp(got.ssm_ptr(), want.ssm_ptr(), want.ssm_bytes()) == 0);
+    }
+    CHECK(restored.ple_conv == state.ple_conv);
+
+    // A checkpoint captured from a different layout is rejected.
+    auto bad = cp;
+    bad.layer_blobs[0].push_back(0);
+    CHECK_THROWS_AS(runner.prefix_pool().restore_checkpoint(restored, bad),
+                    std::runtime_error);
+}
+
+TEST_CASE("qwen4exp Metal Prefix Store spill and restore survives an engine restart") {
+    auto file = write_model("m1infer_qwen4exp_metal_prefix_restart", make_model());
+    const auto pack = WeightPack::open(file.path);
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.skip_dense_tensor = [](std::string_view name) {
+        return name == "per_layer_token_embd.weight";
+    };
+    lopts.expert_cache_capacity_bytes_override = 1u << 20;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("m1infer_qwen4exp_metal_restart_" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    constexpr std::uint64_t kFingerprint = 0x1234567890ABCDEFULL;
+    const auto tokens = token_seq(600, 2);
+
+    Qwen4ExpMetalRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 8;
+    ropts.kv_type = m1infer::metal::KvQuantType::Q8_0;
+
+    {
+        PrefixStore store(PrefixStoreConfig{.store_dir = dir});
+        Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+        runner.prefix_pool().attach_prefix_store(&store, kFingerprint);
+        auto state = runner.create_state(1024, m1infer::metal::KvQuantType::Q8_0);
+        (void)runner.prefill_warm(tokens, state, {.branch_id = 1});
+        CHECK(runner.prefix_pool().flush_to_prefix_store() >= 1);
+        CHECK(store.stats().segment_count >= 1);
+    }
+
+    // Fresh runner over the same weights with a new Prefix Store instance and
+    // no in-memory branches: the persisted Prefix State is all that remains.
+    {
+        PrefixStore store(PrefixStoreConfig{.store_dir = dir});
+        Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+        runner.prefix_pool().attach_prefix_store(&store, kFingerprint);
+        CHECK(runner.prefix_pool().cache().lookup(tokens).cache_n == 0);
+
+        double restore_ms = 0.0;
+        CHECK(runner.prefix_pool().try_restore_from_prefix_store(
+            tokens, /*branch_id=*/7, &restore_ms));
+        CHECK(store.stats().restores >= 1);
+
+        auto extended = tokens;
+        const auto suffix = token_seq(16, 5);
+        extended.insert(extended.end(), suffix.begin(), suffix.end());
+
+        auto state = runner.create_state(1024, m1infer::metal::KvQuantType::Q8_0);
+        const auto warm = runner.prefill_warm(extended, state, {.branch_id = 7});
+        CHECK(warm.cache_n == tokens.size());
+        CHECK(warm.prompt_n == suffix.size());
+
+        // Cold reference segmented at the same prefix boundary.
+        auto cold_state = runner.create_state(1024, m1infer::metal::KvQuantType::Q8_0);
+        (void)runner.eval_logits_f32(tokens, cold_state, 0);
+        const auto cold = runner.eval_logits_f32(suffix, cold_state,
+                                                static_cast<std::uint32_t>(tokens.size()));
+        CHECK(cosine(warm.logits, cold) >= 0.999);
+        CHECK(argmax(warm.logits) == argmax(cold));
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("qwen4exp Metal aborting mid-prefill preserves pages and an abort checkpoint") {
+    auto file = write_model("m1infer_qwen4exp_metal_prefix_abort", make_model());
+    const auto pack = WeightPack::open(file.path);
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.skip_dense_tensor = [](std::string_view name) {
+        return name == "per_layer_token_embd.weight";
+    };
+    lopts.expert_cache_capacity_bytes_override = 1u << 20;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen4ExpMetalRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 8;
+    ropts.kv_type = m1infer::metal::KvQuantType::Q8_0;
+    ropts.prefix_pool_pages = 32;
+    ropts.prefix_periodic_checkpoint_interval = 256;
+    ropts.prefix_abort_checkpoint_min_new_tokens = 64;
+    Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+    const auto long_tokens = token_seq(1024, 7);
+    auto state = runner.create_state(2048, m1infer::metal::KvQuantType::Q8_0);
+    int calls = 0;
+    Qwen4ExpWarmOptions wopts;
+    wopts.branch_id = 1;
+    wopts.chunk_tokens = 64;
+    wopts.should_abort = [&]() { return ++calls > 9; }; // abort after 9 * 64 = 576
+    const auto res = runner.prefill_warm(long_tokens, state, wopts);
+    CHECK(res.aborted);
+    CHECK(res.prompt_n == 576);
+
+    const auto done = runner.prefix_pool().cache().lookup(long_tokens);
+    CHECK(done.cache_n == 576);
+    CHECK(done.page_table.size() == 3);
+    REQUIRE(done.checkpoint != nullptr);
+    CHECK(done.checkpoint->kind == CheckpointKind::AbortBoundary);
+    CHECK(done.checkpoint->token_pos == 576);
+
+    auto retry = long_tokens;
+    const auto more = token_seq(32, 11);
+    retry.insert(retry.end(), more.begin(), more.end());
+    auto retry_state = runner.create_state(2048, m1infer::metal::KvQuantType::Q8_0);
+    const auto res2 = runner.prefill_warm(retry, retry_state, {.branch_id = 2});
+    CHECK(res2.cache_n == 576);
+    CHECK(res2.prompt_n == retry.size() - 576);
+}
+
+TEST_CASE("qwen4exp Metal decode addresses the committed page table and extends it") {
+    auto file = write_model("m1infer_qwen4exp_metal_prefix_decode", make_model());
+    const auto pack = WeightPack::open(file.path);
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.skip_dense_tensor = [](std::string_view name) {
+        return name == "per_layer_token_embd.weight";
+    };
+    lopts.expert_cache_capacity_bytes_override = 1u << 20;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen4ExpMetalRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 4;
+    ropts.kv_type = m1infer::metal::KvQuantType::Q8_0;
+    ropts.prefix_pool_pages = 32;
+    Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+    // 252 tokens fill a page except for four slots, so decoding crosses a
+    // page boundary and must allocate a new KV Page.
+    const auto prefix = token_seq(252, 4);
+    auto state = runner.create_state(512, m1infer::metal::KvQuantType::Q8_0);
+    (void)runner.prefill_warm(prefix, state, {.branch_id = 1});
+
+    runner.begin_decode(state, /*branch_id=*/2);
+    std::vector<float> logits;
+    const auto suffix = token_seq(8, 6);
+    for (const std::int32_t token : suffix) {
+        logits = runner.decode_step(token, state);
+    }
+    runner.finish_decode(state);
+
+    auto full = prefix;
+    full.insert(full.end(), suffix.begin(), suffix.end());
+    const auto committed = runner.prefix_pool().cache().lookup(full);
+    CHECK(committed.cache_n == full.size());
+    CHECK(committed.page_table.size() == 2);
+
+    // Cold reference with the same segmentation: chunks of four for the
+    // prefix, then one token at a time for the decoded suffix.
+    auto cold_state = runner.create_state(512, m1infer::metal::KvQuantType::Q8_0);
+    (void)runner.eval_logits_f32(prefix, cold_state, 0);
+    std::vector<float> want;
+    for (std::size_t i = 0; i < suffix.size(); ++i) {
+        const std::int32_t one[1] = {suffix[i]};
+        want = runner.eval_logits_f32(
+            std::span<const std::int32_t>(one, 1), cold_state,
+            static_cast<std::uint32_t>(prefix.size() + i));
+    }
+    CHECK(argmax(logits) == argmax(want));
+    CHECK(cosine(logits, want) >= 0.999);
+}
+
+TEST_CASE("qwen4exp Metal Prefix State is accounted in the Memory Ledger") {
+    auto file = write_model("m1infer_qwen4exp_metal_prefix_ledger", make_model());
+    const auto pack = WeightPack::open(file.path);
+    ExpertStreamedLoadOptions lopts;
+    lopts.skip_dense_tensor = [](std::string_view name) {
+        return name == "per_layer_token_embd.weight";
+    };
+    lopts.expert_cache_capacity_bytes_override = 1u << 20;
+
+    std::uint64_t kv_reserved = 0;
+    {
+        MemoryLedger ledger(13.5);
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        Qwen4ExpMetalRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 8;
+        ropts.kv_type = m1infer::metal::KvQuantType::Q8_0;
+        ropts.prefix_pool_pages = 16;
+        Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+        kv_reserved = runner.prefix_pool().reserved_ledger_bytes();
+        CHECK(kv_reserved > 0);
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == kv_reserved);
+
+        auto state = runner.create_state(512, m1infer::metal::KvQuantType::Q8_0);
+        (void)runner.prefill_warm(token_seq(300, 3), state, {.branch_id = 1});
+        // Committed Prefix Checkpoints share the same ledger category.
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) > kv_reserved);
+
+        runner.prefix_pool().release();
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == 0);
+    }
 }

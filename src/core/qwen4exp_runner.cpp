@@ -1784,8 +1784,8 @@ std::vector<float> Qwen4ExpRunner::eval_logits_f32(std::span<const std::int32_t>
                 KvAccess kv;
                 kv.kv_dim = cfg.n_kv_heads * cfg.d_head;
                 if (state.kv_pages != nullptr) {
-                    kv.k_q8 = state.kv_pages->k[l].data();
-                    kv.v_q8 = state.kv_pages->v[l].data();
+                    kv.k_q8 = state.kv_pages->k_data(l);
+                    kv.v_q8 = state.kv_pages->v_data(l);
                     kv.page_table = state.page_table.data();
                     kv.page_tokens = state.kv_pages->page_tokens;
                 } else {
