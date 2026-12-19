@@ -23,6 +23,39 @@ Python suite) is **not** registered with CTest — Tier-1 `ctest` stays the
 fast doctest suite. Run the harness-logic tests standalone (above); they
 need no models or GPU.
 
+## Tier-1 kernel perf assertions (`perf` label, #79)
+
+The kernel microbenchmark doctests in `tests/test_dense_kernels.cpp` and
+`tests/test_zero_copy_buffer.mm` separate correctness from hardware
+thresholds:
+
+- **Correctness** (kernel math vs a CPU/Accelerate reference, footprint
+  reclamation invariants) runs in every default `ctest` invocation.
+- **Performance thresholds** are tagged `[perf]` in doctest and excluded from
+  the default entry (`--test-case-exclude=*[perf]*`): the GEMV decode bandwidth
+  floor (>= 50 GB/s), the small-batch M=5 vs M=1 latency ratio (< 3.5x and
+  below the GEMM ratio) and the zero-copy 0.00 MiB system-swap growth
+  invariant.
+
+Run them explicitly:
+
+```bash
+cmake -S . -B build-perf -DCMAKE_BUILD_TYPE=Release -DM1INFER_PERF_TESTS=ON
+cmake --build build-perf -j8
+ctest --test-dir build-perf -L perf --output-on-failure
+```
+
+`-DM1INFER_PERF_TESTS=ON` registers an extra `<name>_perf` CTest entry (label
+`perf`) for each binary that owns `[perf]` cases; the default entries still
+exclude them. A single case can also be run directly, e.g.
+`./build-perf/tests/test_dense_kernels --test-case="*latency ratio*"`.
+
+Assumed machine state: Release build, AC power, idle machine (no other
+`ctest -j`, benchmark or GPU-heavy process), no thermal throttling. The
+bandwidth case takes the best of three windows, but these are still hardware
+measurements: treat a `perf` failure as a signal to re-measure on a quiet
+machine, not as a correctness regression.
+
 ## Gates
 
 | Gate | Checks |
