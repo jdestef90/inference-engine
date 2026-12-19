@@ -12,6 +12,7 @@
 #include <m1infer/metal/moe_kernels.hpp>
 #include <m1infer/metal/paged_attention.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
+#include <m1infer/metal/sparse_indexer.hpp>
 #include <m1infer/metal/zero_copy_buffer.hpp>
 
 #include <cstdint>
@@ -37,9 +38,21 @@ struct Qwen4ExpMetalRunnerOptions {
 // between calls, so a second call over a populated state is a Warm Prefix
 // Turn.
 struct Qwen4ExpMetalState {
+    // Per full-attention layer Sparse Attention Indexer state: the F16 K cache
+    // (one shared head, indexed by absolute KV position) plus the last chunk's
+    // observable selection outcome. Non-attention layers keep empty entries.
+    struct IndexerLayerState {
+        metal::ZeroCopyBuffer k_cache;
+        std::uint32_t capacity_tokens = 0;
+        bool used_sparse = false;
+        std::uint32_t n_blocks = 0;
+        std::uint32_t selected = 0;
+    };
+
     ActivePrefixState prefix;
     std::vector<std::vector<float>> ple_conv; // per trunk layer, empty when no PLE
     std::vector<std::int32_t> tokens;
+    std::vector<IndexerLayerState> indexer; // per trunk layer
 
     void reset();
 };
@@ -89,6 +102,8 @@ private:
         metal::HyperConnectionWeights hc_attn;
         metal::HyperConnectionWeights hc_ffn;
         Qwen4ExpSsmLayerWeights ssm;
+        // Sparse Attention Indexer binding, used by full-attention layers.
+        Qwen4ExpIndexerWeights indexer;
         // Router + shared expert, used by full-attention layers (SSM layers
         // dispatch them inside Qwen4ExpSsmLayer).
         TensorSlice router;
@@ -131,6 +146,7 @@ private:
     metal::GatedDeltaNet gdn_;
     metal::MoEKernels moe_kernels_;
     metal::HyperConnection hyper_connection_;
+    metal::SparseIndexer sparse_indexer_;
 
     std::unique_ptr<Qwen4ExpSsmLayer> ssm_layer_;
     std::unique_ptr<Qwen4ExpFullAttentionLayer> attn_layer_;
@@ -140,6 +156,8 @@ private:
     // Hyper-Connection weights are addressed as bare buffer handles by the Metal
     // kernels, so each gets its own small buffer instead of a dense-pool slice.
     std::vector<metal::ZeroCopyBuffer> hc_buffers_;
+    // BF16 copies of indexer projections whose GGUF storage is F32/F16.
+    std::vector<metal::ZeroCopyBuffer> indexer_weight_buffers_;
     metal::HyperConnectionWeights output_hc_;
     TensorSlice output_weight_;
 
