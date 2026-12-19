@@ -234,6 +234,7 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     , moe_kernels_(device_.handle(), shader_runtime_)
     , hyper_connection_(device_.handle(), shader_runtime_)
     , sparse_indexer_(device_.handle(), shader_runtime_)
+    , ple_(device_.handle(), shader_runtime_)
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , kv_type_(opts.kv_type) {
@@ -362,6 +363,10 @@ void Qwen4ExpMetalRunner::load_weights() {
             pw.norm_query = weights_.read_f32(p + "ple_norm_query.weight");
             pw.norm_conv = weights_.read_f32(p + "ple_norm_conv.weight");
             pw.conv = weights_.read_f32(p + "ple_conv1d.weight");
+            pw.key_gpu = metal::ZeroCopyBuffer(pw.key.size() * sizeof(float));
+            std::memcpy(pw.key_gpu.contents(), pw.key.data(), pw.key.size() * sizeof(float));
+            pw.value_gpu = metal::ZeroCopyBuffer(pw.value.size() * sizeof(float));
+            std::memcpy(pw.value_gpu.contents(), pw.value.data(), pw.value.size() * sizeof(float));
         }
 
         LayerWeightsView& av = attn_views_[l];
@@ -599,6 +604,8 @@ void Qwen4ExpMetalRunner::plan_scratch() {
     if (ple_dim > 0) {
         off_ple_emb_ = take(static_cast<std::size_t>(M) * ple_dim * f32);
         off_ple_rows_ = take(static_cast<std::size_t>(M) * ple_heads * sizeof(std::uint32_t));
+        off_ple_key_ = take(static_cast<std::size_t>(cfg_.hyper_connection_count) * d * f32);
+        off_ple_value_ = take(static_cast<std::size_t>(d) * f32);
     }
     // Each layer addresses its own row of the slot-indirection table.
     for (std::uint32_t l = 0; l < n_trunk_; ++l) {
@@ -1033,7 +1040,8 @@ void Qwen4ExpMetalRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
 void Qwen4ExpMetalRunner::run_ple_sublayer(std::uint32_t layer,
                                           std::vector<float>& streams,
                                           const std::vector<float>& emb,
-                                          std::vector<float>& conv_hist) {
+                                          std::vector<float>& conv_hist,
+                                          bool use_gpu_matvec) {
     const std::uint32_t hc = cfg_.hyper_connection_count;
     const std::uint32_t d = cfg_.d_model;
     const std::uint32_t ngram = cfg_.ple_ngram_size;
@@ -1041,8 +1049,6 @@ void Qwen4ExpMetalRunner::run_ple_sublayer(std::uint32_t layer,
     const float eps = cfg_.rms_norm_eps;
 
     const PleLayerWeights& pw = ple_layer_weights_[layer];
-    const auto& key_w = pw.key;
-    const auto& value_w = pw.value;
     const auto& norm_key = pw.norm_key;
     const auto& norm_query = pw.norm_query;
     const auto& norm_conv = pw.norm_conv;
@@ -1050,10 +1056,35 @@ void Qwen4ExpMetalRunner::run_ple_sublayer(std::uint32_t layer,
 
     const std::uint32_t hc_dim = hc * d;
     const std::uint32_t ple_dim = static_cast<std::uint32_t>(emb.size());
-    const auto key =
-        grouped_rms_norm(matvec(key_w, hc_dim, ple_dim, emb), norm_key, hc, d, eps);
+    // The two projections are the expensive part of this sublayer. A single
+    // decode token runs them on the GPU (one command buffer, small read-back);
+    // a prefill chunk keeps them on the host because one commit/wait per token
+    // costs more than the parallel host projection.
+    std::vector<float> key_raw;
+    std::vector<float> value;
+    if (use_gpu_matvec) {
+        auto* host = static_cast<std::uint8_t*>(scratch_.contents());
+        auto* emb_dev = reinterpret_cast<float*>(host + off_ple_emb_);
+        auto* key_dev = reinterpret_cast<float*>(host + off_ple_key_);
+        auto* value_dev = reinterpret_cast<float*>(host + off_ple_value_);
+        std::copy(emb.begin(), emb.end(), emb_dev);
+        void* cmd = kernels_.new_command_buffer();
+        ple_.encode_matvec(cmd, metal::PleWeightType::F32, pw.key_gpu.native_buffer(), 0,
+                           scratch_.native_buffer(), off_ple_emb_,
+                           scratch_.native_buffer(), off_ple_key_, ple_dim, hc_dim, 1);
+        ple_.encode_matvec(cmd, metal::PleWeightType::F32, pw.value_gpu.native_buffer(), 0,
+                           scratch_.native_buffer(), off_ple_emb_,
+                           scratch_.native_buffer(), off_ple_value_, ple_dim, d, 1);
+        kernels_.commit_and_wait(cmd);
+        key_raw.assign(key_dev, key_dev + hc_dim);
+        value.assign(value_dev, value_dev + d);
+    } else {
+        key_raw = matvec(pw.key, hc_dim, ple_dim, emb);
+        value = matvec(pw.value, d, ple_dim, emb);
+    }
+
+    const auto key = grouped_rms_norm(key_raw, norm_key, hc, d, eps);
     const auto query = grouped_rms_norm(streams, norm_query, hc, d, eps);
-    const auto value = matvec(value_w, d, ple_dim, emb);
 
     std::vector<float> gate(hc);
     for (std::uint32_t s = 0; s < hc; ++s) {
@@ -1392,7 +1423,7 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
                 const std::uint16_t* src = stream_bits + static_cast<std::size_t>(t) * H;
                 for (std::size_t i = 0; i < H; ++i) streams[i] = f16_bits_to_f32(src[i]);
                 if (prof.enabled()) prof.start();
-                run_ple_sublayer(l, streams, ple_emb[t], state.ple_conv[l]);
+                run_ple_sublayer(l, streams, ple_emb[t], state.ple_conv[l], T == 1);
                 if (prof.enabled()) prof.lap(stage_name(T, "ple_host"));
                 for (std::size_t i = 0; i < H; ++i) {
                     stream_bits[static_cast<std::size_t>(t) * H + i] =

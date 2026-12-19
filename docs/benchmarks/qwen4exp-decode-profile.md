@@ -75,8 +75,9 @@ noted. Every accepted knob was checked for parity (see below).
 | 4 | F16 KV (`--kv-f16`) instead of Q8_0 | 32 tokens: 2.48 vs 2.48 tok/s | **rejected** (no gain, doubles KV memory) |
 | 5 | Split the MoE buffer to overlap expert I/O with the shared expert again | `io_wait` is 1.16 ms/layer after batching, but an extra commit/wait costs ~1-2 ms | **rejected** (would cancel out) |
 | 6 | Parallelise the host PLE matvec across threads (row split, same per-row double accumulation) | `ple_host` 42-46 → **15.6 ms/token**; A/B decode median **2.50 → 2.62** tok/s | **accepted** |
-| 7 | Parallelise the HC `hc_down` dot product across a threadgroup (256 threads/row) | SSM `attn_gpu` 5.07 → 8.58 ms/layer, decode 2.40 → 1.70 tok/s | **rejected** (more threads per tiny row costs more than the serial walk) |
-| 8 | Same `hc_down` split with one SIMD group per row (32 threads) | decode 2.45/2.43 vs base 2.32/2.44 tok/s | **rejected** (neutral, no measurable gain) |
+| 7 | Run the two PLE projections on the GPU (`metal::Ple::encode_matvec`, F32) for single-token decode; prefill keeps the host row-split | decode `ple_host` 15.6 → **6.5-12.5 ms/token**; A/B median 2.56 vs 2.59 tok/s (within run noise) | **accepted** (profile win, decode delta below noise) |
+| 8 | Parallelise the HC `hc_down` dot product across a threadgroup (256 threads/row) | SSM `attn_gpu` 5.07 → 8.58 ms/layer, decode 2.40 → 1.70 tok/s | **rejected** (more threads per tiny row costs more than the serial walk) |
+| 9 | Same `hc_down` split with one SIMD group per row (32 threads) | decode 2.45/2.43 vs base 2.32/2.44 tok/s | **rejected** (neutral, no measurable gain) |
 
 The one hard command-buffer boundary kept per layer is the CPU router top-k,
 which reads router logits produced by the GPU (ADR-0004). Everything else is a
@@ -103,7 +104,7 @@ prefill 1.51 tok/s, decode **2.48 tok/s** (Q8_0; F16 identical).
 | `decode.ssm.io_wait` | 1.16 | expert NVMe stall, no longer overlapped |
 | `decode.attn.layer1_gpu` | 4.88 | per attention layer (HC+attn+HC+HC+router) |
 | `decode.attn.layer2_gpu` | 1.90 | per attention layer (shared expert+MoE+HC) |
-| `decode.ple_host` | 15.6 | host PLE projection, per token (3x after the row-split) |
+| `decode.ple_host` | 6.5-12.5 | PLE projection on decode (GPU matvec; the host row-split runs on prefill) |
 | `decode.ple_gather` | 2.96 | PLE table rows through the cache |
 | `decode.moe.io_wait` | 0.99 | per attention layer |
 

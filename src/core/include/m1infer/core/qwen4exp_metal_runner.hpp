@@ -12,6 +12,7 @@
 #include <m1infer/metal/hyper_connection.hpp>
 #include <m1infer/metal/moe_kernels.hpp>
 #include <m1infer/metal/paged_attention.hpp>
+#include <m1infer/metal/ple.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
 #include <m1infer/metal/sparse_indexer.hpp>
 #include <m1infer/metal/zero_copy_buffer.hpp>
@@ -215,7 +216,8 @@ private:
     void gather_ple_rows(std::span<const std::uint64_t> rows, std::uint32_t row_elems,
                          std::vector<float>& out) const;
     void run_ple_sublayer(std::uint32_t layer, std::vector<float>& streams,
-                          const std::vector<float>& ple_emb, std::vector<float>& conv_hist);
+                          const std::vector<float>& ple_emb, std::vector<float>& conv_hist,
+                          bool use_gpu_matvec);
 
     Qwen4ExpConfig cfg_;
     Qwen4ExpWeights weights_;
@@ -230,6 +232,7 @@ private:
     metal::MoEKernels moe_kernels_;
     metal::HyperConnection hyper_connection_;
     metal::SparseIndexer sparse_indexer_;
+    metal::Ple ple_;
 
     std::unique_ptr<Qwen4ExpSsmLayer> ssm_layer_;
     std::unique_ptr<Qwen4ExpFullAttentionLayer> attn_layer_;
@@ -253,6 +256,9 @@ private:
         std::vector<float> norm_query;
         std::vector<float> norm_conv;
         std::vector<float> conv;
+        // Device copies of the two projection matrices for the Metal matvec.
+        metal::ZeroCopyBuffer key_gpu;
+        metal::ZeroCopyBuffer value_gpu;
     };
     std::vector<PleLayerWeights> ple_layer_weights_;
     // Hyper-Connection weights are addressed as bare buffer handles by the Metal
@@ -288,6 +294,8 @@ private:
     std::size_t off_token_ids_ = 0;
     std::size_t off_ple_emb_ = 0;
     std::size_t off_ple_rows_ = 0;
+    std::size_t off_ple_key_ = 0;
+    std::size_t off_ple_value_ = 0;
 
     PleTableCache* ple_cache_ = nullptr;
 
