@@ -1,4 +1,5 @@
 #include <m1infer/core/expert_streamed.hpp>
+#include <m1infer/core/qwen4exp_prefix.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 
 #include <fcntl.h>
@@ -1101,12 +1102,37 @@ void rope_neox_partial(float* x, std::uint32_t n_heads, std::uint32_t head_dim,
     }
 }
 
+// Addresses a full-attention layer's K/V either contiguously by position (the
+// default Cold Prefill state) or through a Prefix State page table (a shared
+// branch). `k_at(pos)`/`v_at(pos)` return the kv_dim-wide row for a position.
+struct KvAccess {
+    float* k = nullptr;
+    float* v = nullptr;
+    const std::uint32_t* page_table = nullptr;
+    std::uint32_t page_tokens = 0;
+    std::uint32_t kv_dim = 0;
+
+    float* k_at(std::uint32_t pos) const {
+        if (page_table != nullptr) {
+            const std::uint32_t pid = page_table[pos / page_tokens];
+            return k + (static_cast<std::size_t>(pid) * page_tokens + pos % page_tokens) * kv_dim;
+        }
+        return k + static_cast<std::size_t>(pos) * kv_dim;
+    }
+    float* v_at(std::uint32_t pos) const {
+        if (page_table != nullptr) {
+            const std::uint32_t pid = page_table[pos / page_tokens];
+            return v + (static_cast<std::size_t>(pid) * page_tokens + pos % page_tokens) * kv_dim;
+        }
+        return v + static_cast<std::size_t>(pos) * kv_dim;
+    }
+};
+
 // One full-attention token: Q(+gate)/K/V, per-head QK RMSNorm, partial NeoX
 // RoPE, KV append, causal GQA attention, sigmoid gate, output projection.
 std::vector<float> full_attention_step(const Qwen4ExpWeights& w, std::uint32_t layer,
                                        std::span<const float> x, std::uint32_t pos,
-                                       std::vector<float>& k_cache,
-                                       std::vector<float>& v_cache, bool kv_f16) {
+                                       KvAccess kv, bool kv_f16) {
     const auto& cfg = w.config();
     const std::string p = layer_prefix(layer);
     const std::uint32_t d = cfg.d_model;
@@ -1154,10 +1180,8 @@ std::vector<float> full_attention_step(const Qwen4ExpWeights& w, std::uint32_t l
         for (auto& val : store_k) val = static_cast<float>(static_cast<__fp16>(val));
         for (auto& val : store_v) val = static_cast<float>(static_cast<__fp16>(val));
     }
-    std::copy(store_k.begin(), store_k.end(),
-              k_cache.begin() + static_cast<std::size_t>(pos) * kv_dim);
-    std::copy(store_v.begin(), store_v.end(),
-              v_cache.begin() + static_cast<std::size_t>(pos) * kv_dim);
+    std::copy(store_k.begin(), store_k.end(), kv.k_at(pos));
+    std::copy(store_v.begin(), store_v.end(), kv.v_at(pos));
 
     const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
     std::vector<float> attn(q_dim, 0.0f);
@@ -1167,7 +1191,7 @@ std::vector<float> full_attention_step(const Qwen4ExpWeights& w, std::uint32_t l
         const float* qh = &q[h * dh];
         float max_score = -INFINITY;
         for (std::uint32_t j = 0; j <= pos; ++j) {
-            const float* kj = &k_cache[static_cast<std::size_t>(j) * kv_dim + kh * dh];
+            const float* kj = kv.k_at(j) + kh * dh;
             double acc = 0.0;
             for (std::uint32_t i = 0; i < dh; ++i) acc += static_cast<double>(qh[i]) * kj[i];
             scores[j] = static_cast<float>(acc) * scale;
@@ -1181,7 +1205,7 @@ std::vector<float> full_attention_step(const Qwen4ExpWeights& w, std::uint32_t l
         const float inv_sum = static_cast<float>(1.0 / sum);
         for (std::uint32_t j = 0; j <= pos; ++j) {
             const float pj = scores[j] * inv_sum;
-            const float* vj = &v_cache[static_cast<std::size_t>(j) * kv_dim + kh * dh];
+            const float* vj = kv.v_at(j) + kh * dh;
             for (std::uint32_t i = 0; i < dh; ++i) attn[h * dh + i] += pj * vj[i];
         }
     }
@@ -1295,6 +1319,8 @@ void ple_sublayer(const Qwen4ExpWeights& w, std::uint32_t layer,
 void Qwen4ExpRunner::ForwardState::reset() {
     n_tokens = 0;
     tokens.clear();
+    kv_pages = nullptr;
+    page_table.clear();
     for (auto& k : k_cache) std::fill(k.begin(), k.end(), 0.0f);
     for (auto& v : v_cache) std::fill(v.begin(), v.end(), 0.0f);
     for (auto& s : ssm) {
@@ -1431,8 +1457,18 @@ std::vector<float> Qwen4ExpRunner::eval_logits_f32(std::span<const std::int32_t>
                               cfg.hyper_connection_low_rank, cfg.rms_norm_eps);
             std::vector<float> block;
             if (full) {
-                block = full_attention_step(weights_, l, am.streams, pos, state.k_cache[l],
-                                            state.v_cache[l], state.kv_f16);
+                KvAccess kv;
+                kv.kv_dim = cfg.n_kv_heads * cfg.d_head;
+                if (state.kv_pages != nullptr) {
+                    kv.k = state.kv_pages->k[l].data();
+                    kv.v = state.kv_pages->v[l].data();
+                    kv.page_table = state.page_table.data();
+                    kv.page_tokens = state.kv_pages->page_tokens;
+                } else {
+                    kv.k = state.k_cache[l].data();
+                    kv.v = state.v_cache[l].data();
+                }
+                block = full_attention_step(weights_, l, am.streams, pos, kv, state.kv_f16);
             } else {
                 block = gated_delta_net(weights_, l, am.streams, state.ssm[l].conv,
                                         state.ssm[l].state);
@@ -1487,6 +1523,125 @@ std::vector<float> Qwen4ExpRunner::eval_logits_f32_warm(std::span<const std::int
     }
     return eval_logits_f32(tokens, state, state.n_tokens);
 }
+
+namespace {
+constexpr std::uint32_t kQwen4WarmChunkTokens = 64;
+} // namespace
+
+Qwen4ExpWarmResult Qwen4ExpRunner::prefill_warm(
+    std::span<const std::int32_t> tokens, Qwen4ExpPrefixPool& pool, ForwardState& state,
+    const Qwen4ExpWarmOptions& opts) const {
+    Qwen4ExpWarmResult result;
+    if (tokens.empty()) return result;
+    if (tokens.size() > state.max_tokens) {
+        throw std::runtime_error(
+            "Qwen4ExpRunner::prefill_warm: sequence exceeds ForwardState capacity");
+    }
+
+    auto& cache = pool.cache();
+    double restore_ms = 0.0;
+    result.restored_from_prefix_store =
+        pool.try_restore_from_prefix_store(tokens, opts.branch_id, &restore_ms);
+    result.prefix_restore_ms = restore_ms;
+
+    // Never reuse the final token, so the LM head always has a hidden state to
+    // read, even on a 100% prefix hit.
+    auto match = cache.lookup(tokens);
+    if (match.cache_n == tokens.size() && tokens.size() > 0) {
+        match = cache.lookup(tokens.first(tokens.size() - 1));
+    }
+    const std::uint32_t cache_n = match.cache_n;
+    result.cache_n = cache_n;
+
+    auto plan = cache.begin_branch_write(tokens, match);
+    if (plan.page_table.size() > pool.max_pool_pages()) {
+        cache.abort_branch_write(plan.pin_handle, {}, plan, opts.branch_id, std::nullopt);
+        throw std::runtime_error(
+            "Qwen4ExpRunner::prefill_warm: page table exceeds the KV page pool");
+    }
+
+    state.reset();
+    state.kv_pages = &pool.kv_pages();
+    state.page_table = plan.page_table;
+    if (match.checkpoint != nullptr) {
+        if (match.checkpoint->token_pos != cache_n) {
+            cache.abort_branch_write(plan.pin_handle, {}, plan, opts.branch_id, std::nullopt);
+            throw std::runtime_error(
+                "Qwen4ExpRunner::prefill_warm: checkpoint does not match cache_n");
+        }
+        pool.restore_checkpoint(state, *match.checkpoint);
+    }
+    state.n_tokens = cache_n;
+    state.tokens.assign(tokens.begin(), tokens.begin() + cache_n);
+
+    std::vector<PrefixCheckpointData> captured;
+    const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+    const std::uint32_t periodic = cache.config().periodic_checkpoint_interval;
+    std::uint32_t pos = cache_n;
+
+    while (pos < total) {
+        if (opts.should_abort && opts.should_abort()) {
+            const std::uint32_t last_cp_pos =
+                captured.empty() ? cache_n : captured.back().token_pos;
+            std::vector<PrefixCheckpointData> commit_cps = captured;
+            if (pos - last_cp_pos >= cache.config().abort_checkpoint_min_new_tokens) {
+                commit_cps.push_back(pool.capture_checkpoint(
+                    state, CheckpointKind::AbortBoundary, pos, opts.branch_id));
+            }
+            result.checkpoints_captured = static_cast<std::uint32_t>(commit_cps.size());
+            result.prompt_n = pos - cache_n;
+            result.aborted = true;
+            if (pos > cache_n) {
+                cache.commit_branch_write(plan.pin_handle, tokens.first(pos), plan,
+                                          opts.branch_id, std::move(commit_cps));
+            } else {
+                cache.abort_branch_write(plan.pin_handle, tokens.first(pos), plan,
+                                         opts.branch_id, std::nullopt);
+            }
+            return result;
+        }
+
+        std::uint32_t next_stop = std::min(total, pos + kQwen4WarmChunkTokens);
+        if (opts.system_prefix_len > pos && opts.system_prefix_len < next_stop) {
+            next_stop = opts.system_prefix_len;
+        }
+        if (periodic > 0) {
+            const std::uint32_t next_periodic = ((pos / periodic) + 1u) * periodic;
+            if (next_periodic > pos && next_periodic < next_stop) next_stop = next_periodic;
+        }
+
+        result.logits = eval_logits_f32(tokens.subspan(pos, next_stop - pos), state, pos);
+        pos = next_stop;
+
+        if (opts.system_prefix_len > 0 && pos == opts.system_prefix_len && pos > cache_n) {
+            captured.push_back(pool.capture_checkpoint(
+                state, CheckpointKind::SystemBoundary, pos, opts.branch_id));
+        } else if (periodic > 0 && (pos % periodic) == 0 && pos < total) {
+            captured.push_back(pool.capture_checkpoint(
+                state, CheckpointKind::Periodic, pos, opts.branch_id));
+        }
+    }
+
+    if (opts.capture_turn_tip && total > cache_n) {
+        captured.push_back(
+            pool.capture_checkpoint(state, CheckpointKind::TurnTip, total, opts.branch_id));
+    }
+    result.prompt_n = total - cache_n;
+    result.checkpoints_captured = static_cast<std::uint32_t>(captured.size());
+    cache.commit_branch_write(plan.pin_handle, tokens, plan, opts.branch_id,
+                              std::move(captured));
+    return result;
+}
+
+std::vector<float> Qwen4ExpRunner::eval_logits_f32_warm(
+    std::span<const std::int32_t> tokens, Qwen4ExpPrefixPool& pool, ForwardState& state,
+    const Qwen4ExpWarmOptions& opts, Qwen4ExpWarmResult* out_result) const {
+    Qwen4ExpWarmResult res = prefill_warm(tokens, pool, state, opts);
+    if (out_result != nullptr) *out_result = res;
+    if (res.aborted) return {};
+    return std::move(res.logits);
+}
+
 
 // ---------------------------------------------------------------------------
 // Independent naive CPU reference (same weights, separate code path)
