@@ -1316,7 +1316,10 @@ Qwen4ExpRunner::ForwardState Qwen4ExpRunner::create_forward_state(
     const std::uint32_t kv_dim = cfg.n_kv_heads * cfg.d_head;
     const std::uint32_t qkv_dim = (2 * cfg.ssm_group_count + cfg.ssm_time_step_rank) *
                                   cfg.ssm_state_size;
-    for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+    // The last `nextn_predict_layers` blocks are the MTP head, not the trunk:
+    // the forward never runs them, so they get no KV or recurrent state.
+    const std::uint32_t n_trunk = cfg.n_layers - cfg.nextn_predict_layers;
+    for (std::uint32_t l = 0; l < n_trunk; ++l) {
         if (cfg.is_full_attention(l)) {
             st.k_cache[l].assign(static_cast<std::size_t>(max_tokens) * kv_dim, 0.0f);
             st.v_cache[l].assign(static_cast<std::size_t>(max_tokens) * kv_dim, 0.0f);
