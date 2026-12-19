@@ -288,6 +288,26 @@ TEST_CASE("chat template: minja renders tools and multi-turn tool_calls/tool mes
     CHECK(fb.find("<|im_start|>assistant") != std::string::npos);
 }
 
+TEST_CASE("chat template: sort(attribute=...) orders items (Qwen4 template shape)") {
+    // The Qwen4 GGUF template buffers tool messages and emits them with
+    // `order.pending | sort(attribute='position')`; minja's builtins must
+    // provide Jinja's sort filter for that render to succeed.
+    const std::string tmpl = R"(
+{%- set order = namespace(pending=[]) -%}
+{%- for message in messages -%}
+{%- set order.pending = order.pending + [{'position': message.position, 'message': message}] -%}
+{%- endfor -%}
+{%- for item in order.pending | sort(attribute='position') -%}[{{ item.message.content }}]{%- endfor -%}
+)";
+    const std::string messages = R"([
+      {"role":"user","content":"second","position":1},
+      {"role":"user","content":"first","position":0}
+    ])";
+    const std::string out = render_chat_template(tmpl, messages, "", false, "{}");
+    CHECK(out.find("[first][second]") != std::string::npos);
+    CHECK(out.find("[second][first]") == std::string::npos);
+}
+
 TEST_CASE("request validation: harmless SDK fields are ignored") {
     auto r = parse_chat_request(R"({
       "model": "m", "store": true, "user": "u1", "metadata": {"k":"v"},
