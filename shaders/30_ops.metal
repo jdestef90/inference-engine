@@ -51,6 +51,7 @@ kernel void rope_f32(device const void* x [[buffer(0)]],
                      device void* out [[buffer(1)]],
                      device const uint* positions [[buffer(2)]],
                      constant RopeParams& p [[buffer(3)]],
+                     device const float* freq_factors [[buffer(4)]],
                      uint gid [[thread_position_in_grid]]) {
     const uint half_head = p.head_dim >> 1;
     const uint total_pairs = p.num_tokens * p.num_heads * half_head;
@@ -81,7 +82,12 @@ kernel void rope_f32(device const void* x [[buffer(0)]],
     const uint pos_i = has_pos ? positions[tok] : (p.pos_offset + tok);
     const float pos = float(pos_i) * p.freq_scale;
     const float denom = (p.freq_dim != 0u) ? float(p.freq_dim) : float(p.rot_dim);
-    const float theta = pos * pow(p.freq_base, -2.0f * float(pair_in_head) / denom);
+    // Proportional RoPE (Gemma global layers): the GGUF rope_freqs factors
+    // scale each pair's frequency; a huge factor effectively disables the
+    // rotation for that pair (matching ggml's theta/freq_factor).
+    const float freq_factor = (p.flags & 8u) ? freq_factors[pair_in_head] : 1.0f;
+    const float theta =
+        pos * pow(p.freq_base, -2.0f * float(pair_in_head) / denom) / freq_factor;
     const float c = cos(theta);
     const float s = sin(theta);
 

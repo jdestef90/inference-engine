@@ -152,7 +152,7 @@ m1infer (CLI: serve | pack | bench)
   - Cold RAM pages evict via reference-counted, branch-aware LRU (unshared leaves → older side branches → shared trunks).
 - **NVMe Prefix Store**:
   - Default directory: `~/Library/Caches/m1infer/prefix-store/` (overridable via `--prefix-store-dir`; disk quota `--prefix-store-gib`, default `16`, LRU-evicted).
-  - Format: Uncompressed, 16 KiB-aligned per-segment binary extents + atomic manifest with `xxHash64` checksums, keyed by `(model_file_fingerprint, cache_format_version, kv_quant, token_hash_chain)`.
+  - Format: Uncompressed, 16 KiB-aligned per-segment binary extents + atomic manifest with `xxHash64` checksums, keyed by `(model_file_fingerprint, cache_format_version, kv_quant, token_hash_chain)`. A cold restore validates the segment header and every slice's payload `xxHash64`; a warm restore that skips already-resident prefix pages does not re-read or re-hash those pages (the payload hash covers the whole slice), so it validates the header and slice descriptors but trusts the resident prefix and the tail it reads.
   - Write policy: Synchronous flush on swap, unload, graceful shutdown, and RAM eviction (including evicted active branch tips and their tip **Prefix Checkpoints**) for prefixes `≥ 512` tokens; throttled async write-behind for `≥ 2,048`-token prefills (automatically paused whenever NVMe expert streaming is active).
 
 ---
@@ -171,7 +171,7 @@ m1infer (CLI: serve | pack | bench)
 1. **Idle startup**: `m1infer serve` boots unloaded (`~50 MiB` RSS, optional `--preload <model>`).
 2. **Same-weight aliases**: Switch in `0 ms` without unloading.
 3. **Cross-model Model-Swap Turn (5-step zero-overlap)**: drain/cancel active request → flush eligible **Prefix State** (`≥ 512` tokens) to **Prefix Store** → release `100%` of outgoing Metal/`vm_allocate` buffers and verify GPU idle + `0 MiB` model ledger → load incoming model/pools → restore matching prefix from **Prefix Store**.
-4. **Multimodal coexistence**: Configurable `idle_evict_sec` (default `600`, `0` = disabled) + synchronous `POST /unload` (drains active turn, or aborts immediately with `force=true`, flushes **Prefix State**, releases 100% of model RAM, responds `200` only after resident model bytes reach `0`).
+4. **Multimodal coexistence**: Configurable `idle_evict_sec` (default `600`, `0` = disabled) + synchronous `POST /unload` (drains active turn, or aborts immediately with `force=true`, flushes **Prefix State**, releases 100% of model RAM, responds `200` only after resident model bytes reach `0`). To meet the `< 50 MiB` post-unload footprint contract, `m1infer serve` re-execs itself once at startup with `MallocLargeCache=0` (libmalloc reads that variable only at process start); setting `MallocLargeCache` in the launching environment or `M1INFER_NO_REEXEC` disables the re-exec. The unload gate therefore depends on the environment of the process that launched `m1infer`, not on a runtime toggle.
 5. **Context & memory-pressure backpressure**: Effective max context is `min(model_arch_max, ledger_prefix_capacity)`. Oversized prompts fail fast with `400 context_length_exceeded` (reporting `prompt_tokens` and `max_context_tokens`); generation hitting the cap ends with `finish_reason: "length"`. Under macOS memory pressure: shed cold **Prefix State** → trim **Expert Cache** in `256 MiB` steps → step prefill chunks down (`2,048 → 1,024 → 512`) → return retryable `503 Service Unavailable`.
 
 ---

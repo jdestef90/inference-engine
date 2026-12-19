@@ -39,7 +39,37 @@
 #include <unistd.h>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
 namespace {
+
+#if defined(__APPLE__)
+// macOS libmalloc parks freed large blocks in a process-wide cache. On the
+// current release malloc_zone_pressure_relief() reclaims 0 bytes from it
+// (measured after a 4-model rotation: ~200 MiB retained, all MALLOC_LARGE /
+// MALLOC_SMALL "empty" regions), so POST /unload cannot honour the < 50 MiB
+// footprint contract by relieving pressure alone. MallocLargeCache is read
+// once at process start, so re-exec ourselves before any work when `serve`
+// needs the post-unload guarantee. Setting `MallocLargeCache` in the parent
+// environment (or `M1INFER_NO_REEXEC`) opts out of the re-exec; because the
+// knob is read at process start, the unload gate depends on the environment
+// that launched `m1infer`, not on a runtime toggle.
+void maybe_reexec_without_large_cache(char** argv) {
+    if (std::getenv("MallocLargeCache") != nullptr ||
+        std::getenv("M1INFER_NO_REEXEC") != nullptr) {
+        return;
+    }
+    char path[4096];
+    std::uint32_t size = sizeof(path);
+    if (_NSGetExecutablePath(path, &size) != 0) return;
+    if (setenv("MallocLargeCache", "0", 1) != 0) return;
+    if (execv(path, argv) != 0) {
+        unsetenv("MallocLargeCache");
+    }
+}
+#endif
 
 struct GlobalOptions {
     double max_memory_gib = m1infer::core::MemoryLedger::kDefaultCeilingGiB;
@@ -481,6 +511,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     std::uint32_t prompt_tokens_synth = 0;
     bool kv_f16 = false;
     bool warm_prefix = false;
+    std::string branch_suffix = " And then briefly continue.";
     bool prefix_store_flush = false;
     bool prefix_store_restore = false;
     bool verify_parity = false;
@@ -528,6 +559,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             kv_f16 = true;
         } else if (a == "--warm-prefix") {
             warm_prefix = true;
+        } else if (a == "--branch-suffix") {
+            branch_suffix = need_val("--branch-suffix");
         } else if (a == "--prefix-store-dir") {
             ps_dir = need_val("--prefix-store-dir");
         } else if (a == "--prefix-store-gib") {
@@ -713,7 +746,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     flushed = prefix_pool.flush_to_prefix_store();
                     prefix_pool.cache().clear(); // turn2 must restore from PrefixStore
                 }
-                auto suffix = tokenizer.encode(" And then briefly continue.", true);
+                auto suffix = tokenizer.encode(branch_suffix, true);
                 if (!suffix.empty() && suffix.front() == tokenizer.bos_token_id()) {
                     suffix.erase(suffix.begin());
                 }
@@ -1035,7 +1068,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         flushed = prefix_pool.flush_to_prefix_store();
                         prefix_pool.cache().clear(); // turn2 must restore from PrefixStore
                     }
-                    auto suffix = tokenizer.encode(" And then briefly continue.", true);
+                    auto suffix = tokenizer.encode(branch_suffix, true);
                     if (!suffix.empty() && suffix.front() == tokenizer.bos_token_id()) {
                         suffix.erase(suffix.begin());
                     }
@@ -1342,7 +1375,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 decode_ms = std::chrono::duration<double, std::milli>(dt1 - dt0).count();
 
                 // Branched/linear second turn vs Cold Prefill self-parity.
-                auto suffix = gtokenizer.encode(" And then briefly continue.", true);
+                auto suffix = gtokenizer.encode(branch_suffix, true);
                 if (!suffix.empty() &&
                     suffix.front() == gtokenizer.bos_token_id()) {
                     suffix.erase(suffix.begin());
@@ -2134,6 +2167,9 @@ int main(int argc, char** argv) {
     }
 
     if (subcommand == "serve") {
+#if defined(__APPLE__)
+        maybe_reexec_without_large_cache(argv);
+#endif
         return run_serve(opts, sub_args);
     }
     if (subcommand == "pack") {

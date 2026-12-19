@@ -1,6 +1,7 @@
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/prefix_pool_utils.hpp>
 #include <m1infer/core/quant_utils.hpp>
+#include <m1infer/core/stage_profiler.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -210,13 +211,15 @@ Gemma4PrefillRunner::Gemma4PrefillRunner(const Gemma4Config& cfg,
                                          metal::PagedAttention& paged_attn,
                                          std::uint32_t max_chunk_tokens,
                                          MemoryLedger* ledger,
-                                         const void* device)
+                                         const void* device,
+                                         TensorSlice rope_freqs)
     : cfg_(cfg)
     , kernels_(kernels)
     , paged_attn_(paged_attn)
     , ledger_(ledger)
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, max_chunk_tokens))
-    , max_chunk_tokens_(allocated_max_chunk_tokens_) {
+    , max_chunk_tokens_(allocated_max_chunk_tokens_)
+    , rope_freqs_(rope_freqs) {
     const std::size_t M = max_chunk_tokens_;
     const std::size_t f16 = sizeof(std::uint16_t);
 
@@ -340,14 +343,19 @@ PrefillStageResult Gemma4PrefillRunner::run_layer_stage(
     // (first rope_rot_dim dims, frequencies over rope_dim, base 1e6).
     const std::uint32_t rot_dim = cfg_.rope_rot_dim(layer);
     const std::uint32_t freq_dim = cfg_.rope_freq_dim(layer);
+    const bool global_layer = !cfg_.is_swa(layer);
+    const void* freq_buf = (global_layer && rope_freqs_.mtl_buffer != nullptr)
+                               ? rope_freqs_.mtl_buffer
+                               : nullptr;
+    const std::size_t freq_off = freq_buf != nullptr ? rope_freqs_.offset : 0;
     kernels_.encode_rope(cmd_buf, sb, off_q_, sb, off_q_, nullptr, 0,
                          M, cfg_.n_q_heads, d_head, rot_dim,
                          activation_chunk.start_pos, cfg_.rope_base(layer), 1.0f,
-                         true, true, freq_dim);
+                         true, true, freq_dim, freq_buf, freq_off);
     kernels_.encode_rope(cmd_buf, sb, off_k_, sb, off_k_, nullptr, 0,
                          M, n_kv, d_head, rot_dim,
                          activation_chunk.start_pos, cfg_.rope_base(layer), 1.0f,
-                         true, true, freq_dim);
+                         true, true, freq_dim, freq_buf, freq_off);
 
     // 5. Paged FlashAttention (scale 1.0, SWA-1024 on sliding layers).
     const auto attn_cfg = cfg_.padded_attn_config(layer, active_prefix_state.kv_type);
@@ -507,8 +515,9 @@ Gemma4PrefixPool::~Gemma4PrefixPool() { release(); }
 bool Gemma4PrefixPool::grow(std::uint32_t new_max_pool_pages) {
     if (!cache_) return false;
     return grow_kv_pool_buffers(
-        k_pools_, v_pools_, page_bytes_per_layer_, max_pool_pages_,
-        ledger_, reserved_bytes_, reserved_chunks_, *cache_, new_max_pool_pages);
+        KvPoolGrowState{k_pools_, v_pools_, page_bytes_per_layer_, max_pool_pages_,
+                        ledger_, reserved_bytes_, reserved_chunks_, *cache_},
+        new_max_pool_pages);
 }
 
 void Gemma4PrefixPool::release() {
@@ -712,9 +721,11 @@ bool Gemma4PrefixPool::try_restore_from_prefix_store(std::span<const std::int32_
     for (const auto& m : matches) {
         if (ram_match.cache_n >= m.token_count) break;
         prefix_store_->pin_segment(m.segment_id);
-        PrefixLookupResult empty_match;
-        auto plan = cache_->begin_branch_write(tokens.subspan(0, m.token_count), empty_match);
-        auto rr = prefix_store_->restore_segment(m.segment_id, plan.page_table, view);
+        // Reuse resident pages; restore only the missing tail from NVMe.
+        auto plan = cache_->begin_branch_write(tokens.subspan(0, m.token_count), ram_match);
+        const std::uint32_t skip_pages =
+            ram_match.cache_n / cache_->config().page_tokens;
+        auto rr = prefix_store_->restore_segment(m.segment_id, plan.page_table, view, skip_pages);
         prefix_store_->unpin_segment(m.segment_id);
         if (!rr.ok) {
             cache_->abort_branch_write(plan.pin_handle, {}, plan, branch_id, std::nullopt);
@@ -746,6 +757,12 @@ void Gemma4PrefixPool::maybe_enqueue_async_write_behind(
     if (prefix_store_ == nullptr ||
         newly_evaluated_tokens < prefix_store_->config().min_async_write_tokens ||
         tokens.size() < prefix_store_->config().min_async_write_tokens) {
+        return;
+    }
+    const std::uint64_t payload_bytes = estimated_async_payload_bytes(
+        k_pools_.size(), page_table.size(), page_bytes_per_layer_, checkpoint,
+        tokens.size());
+    if (!prefix_store_->async_write_fits(payload_bytes)) {
         return;
     }
     OwnedPrefixPayload payload;
@@ -802,6 +819,9 @@ Gemma4Runner::Gemma4Runner(const weights::GgufFile& gguf,
     } else {
         output_weight_ = token_embd_;
     }
+    if (has_tensor(pool, "rope_freqs.weight")) {
+        rope_freqs_ = require_tensor(pool, "rope_freqs.weight");
+    }
 
     layers_.resize(cfg_.n_layers);
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
@@ -842,7 +862,8 @@ Gemma4Runner::Gemma4Runner(const weights::GgufFile& gguf,
     }
 
     prefill_runner_ = std::make_unique<Gemma4PrefillRunner>(
-        cfg_, kernels_, paged_attn_, opts.max_chunk_tokens, ledger, device_.handle());
+        cfg_, kernels_, paged_attn_, opts.max_chunk_tokens, ledger, device_.handle(),
+        rope_freqs_);
 
     allocated_chunk_tokens_ = opts.max_chunk_tokens;
 }
@@ -911,6 +932,9 @@ void Gemma4Runner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
                   sb, prefill_runner_->logits_offset(),
                   1, true, false);
     if (cfg_.final_logit_softcapping > 0.0f) {
+        // The GEMV just wrote the logits; an in-place elementwise pass must
+        // not run until those writes are visible.
+        kernels_.encode_barrier(cmd_buf);
         kernels_.encode_softcap(cmd_buf,
                                 sb, prefill_runner_->logits_offset(),
                                 cfg_.vocab_size, cfg_.final_logit_softcapping, false);
@@ -947,9 +971,30 @@ PrefillStats Gemma4Runner::prefill(std::span<const std::int32_t> tokens,
         ActivationChunk act{prefill_runner_->hidden_buffer(),
                             prefill_runner_->hidden_offset(),
                             chunk_n, start_pos + offset, cfg_.d_model};
+        // Opt-in per-layer hidden dumps (#49): split the chunk command buffer
+        // at layer boundaries only while diagnosing, and blit the aliased
+        // scratch out to a host-visible buffer before reading it. Off by
+        // default; results are unchanged.
+        const bool dump_hidden = StageProfiler::instance().wants_dump("hidden");
+        auto dump_scratch = [&](const std::string& tag, std::size_t offset,
+                                std::size_t elements, bool src_is_f16) {
+            kernels_.end_compute_encoder(enc);
+            const std::size_t bytes = elements * (src_is_f16 ? 2u : 4u);
+            const auto host = kernels_.readback(cmd, prefill_runner_->hidden_buffer(),
+                                               offset, bytes);
+            StageProfiler::instance().dump("hidden", tag, host.data(), elements,
+                                           src_is_f16);
+            cmd = kernels_.new_command_buffer();
+            enc = kernels_.begin_compute_encoder(cmd);
+        };
         for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
             act = prefill_runner_->run_layer_stage(enc, act, layers_[l], state)
                       .updated_activations;
+            if (dump_hidden) {
+                dump_scratch(stage_tag(chunk_n, start_pos + offset, l),
+                             prefill_runner_->hidden_offset(), chunk_n * cfg_.d_model,
+                             true);
+            }
         }
         kernels_.end_compute_encoder(enc);
         kernels_.commit_and_wait(cmd);
@@ -1063,6 +1108,7 @@ Gemma4VerifyResult Gemma4Runner::verify_batch(std::span<const std::int32_t> toke
                   prefill_runner_->verify_logits_offset(),
                   m, true, false);
     if (cfg_.final_logit_softcapping > 0.0f) {
+        kernels_.encode_barrier(enc);
         kernels_.encode_softcap(enc, prefill_runner_->verify_logits_buffer(),
                                 prefill_runner_->verify_logits_offset(),
                                 m * cfg_.vocab_size, cfg_.final_logit_softcapping, false);
@@ -1130,7 +1176,11 @@ std::vector<float> Gemma4Runner::eval_logits_f32(std::span<const std::int32_t> t
     const std::uint32_t last_row =
         (rem == 0 ? prefill_runner_->max_chunk_tokens() : rem) - 1u;
     void* cmd = kernels_.new_command_buffer();
-    run_lm_head(cmd, last_row);
+    // One encoder for the whole LM head so the barrier before softcapping
+    // orders it against the projection that wrote the logits.
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    run_lm_head(enc, last_row);
+    kernels_.end_compute_encoder(enc);
     kernels_.commit_and_wait(cmd);
     const auto* logits_ptr = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(prefill_runner_->token_ids_ptr()) -
@@ -1297,7 +1347,11 @@ std::vector<float> Gemma4Runner::eval_logits_f32_warm(std::span<const std::int32
     }
 
     void* cmd = kernels_.new_command_buffer();
-    run_lm_head(cmd, last_row);
+    // One encoder for the whole LM head so the barrier before softcapping
+    // orders it against the projection that wrote the logits.
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    run_lm_head(enc, last_row);
+    kernels_.end_compute_encoder(enc);
     kernels_.commit_and_wait(cmd);
     const auto* logits_ptr = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(prefill_runner_->token_ids_ptr()) -

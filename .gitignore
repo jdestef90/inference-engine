@@ -49,3 +49,9 @@ xcuserdata/
 # Generated shader headers (created by CMake at build time)
 src/metal/shaders/m1infer_metal_shaders.cpp
 src/metal/shaders/m1infer_metal_shaders.hpp
+# Stage diagnostic dumps (M1INFER_STAGE_DUMP_DIR default)
+stage-dumps/
+
+# Python bytecode
+__pycache__/
+*.pyc

@@ -80,6 +80,16 @@ struct Qwen35Config {
         c.kv_type = kv_type;
         return c;
     }
+
+    std::uint64_t kv_bytes_per_page() const {
+        std::uint32_t n_attn = 0;
+        for (std::uint32_t l = 0; l < n_layers; ++l) {
+            if (is_full_attention(l)) ++n_attn;
+        }
+        const std::uint64_t page_bytes =
+            metal::PagedAttention::kv_page_bytes(attn_config(metal::KvQuantType::Q8_0));
+        return static_cast<std::uint64_t>(n_attn) * 2ULL * page_bytes;
+    }
 };
 
 struct PrefillStats {
@@ -148,6 +158,8 @@ private:
 
     metal::ScratchHeap scratch_;
     std::uint64_t scratch_reserved_ = 0;
+    metal::ZeroCopyBuffer wy_scratch_;
+    std::uint64_t wy_scratch_reserved_ = 0;
     // Layer-aliased offsets inside scratch_
     std::size_t off_hidden_ = 0;
     std::size_t off_norm_ = 0;

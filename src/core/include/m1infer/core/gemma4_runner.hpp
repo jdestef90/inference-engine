@@ -130,6 +130,11 @@ struct Gemma4Config {
         return c;
     }
 
+    std::uint64_t kv_bytes_per_page() const {
+        return static_cast<std::uint64_t>(n_layers) * 2ULL *
+               uniform_page_stride_bytes(metal::KvQuantType::Q8_0);
+    }
+
     std::uint32_t n_swa_layers() const {
         std::uint32_t n = 0;
         for (std::uint32_t l = 0; l < n_layers; ++l) {
@@ -152,7 +157,8 @@ public:
                         metal::PagedAttention& paged_attn,
                         std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens,
                         MemoryLedger* ledger = nullptr,
-                        const void* device = nullptr);
+                        const void* device = nullptr,
+                        TensorSlice rope_freqs = {});
     ~Gemma4PrefillRunner() override;
 
     PrefillStageResult run_layer_stage(void* cmd_buf,
@@ -209,6 +215,8 @@ private:
     MemoryLedger* ledger_ = nullptr;
     std::uint32_t allocated_max_chunk_tokens_;
     std::uint32_t max_chunk_tokens_;
+    // Global-layer proportional RoPE factors (unused for SWA layers).
+    TensorSlice rope_freqs_;
 
     metal::ScratchHeap scratch_;
     std::uint64_t scratch_reserved_ = 0;
@@ -418,6 +426,9 @@ private:
     TensorSlice token_embd_;
     TensorSlice output_norm_;
     TensorSlice output_weight_;
+    // Gemma global-layer proportional RoPE factors (rope_freqs.weight), if
+    // present in the GGUF; SWA layers never use them.
+    TensorSlice rope_freqs_;
 
     std::unique_ptr<Gemma4PrefillRunner> prefill_runner_;
 

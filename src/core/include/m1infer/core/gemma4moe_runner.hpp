@@ -128,7 +128,8 @@ private:
     };
 
     friend class Gemma4MoePrefillRunner;
-    PrefillStageResult run_layer_stage_impl(const ActivationChunk& activation_chunk,
+    PrefillStageResult run_layer_stage_impl(void* cmd_buf,
+                                            const ActivationChunk& activation_chunk,
                                             const LayerWeightsView& layer_weights,
                                             ActivePrefixState& active_prefix_state);
 
@@ -146,7 +147,8 @@ private:
     void run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
                         const ActivationChunk& act);
     void run_dense_branch(void* cmd_buf, const LayerView& lw, std::uint32_t tokens);
-    void run_chunk(std::uint32_t chunk_tokens, std::uint32_t start_pos, ActivePrefixState& state);
+    void run_chunk(std::uint32_t chunk_tokens, std::uint32_t start_pos, ActivePrefixState& state,
+                   bool flush_tail = true);
     struct ExpertLoadItem {
         std::uint32_t expert_id = 0;
         std::uint32_t pool_id = 0; // 0 = Expert Cache, 1 = Prefill Staging Ring
@@ -171,8 +173,16 @@ private:
     TensorSlice token_embd_;
     TensorSlice output_norm_;
     TensorSlice output_weight_;
+    // Global-layer proportional RoPE factors (rope_freqs.weight), if present.
+    TensorSlice rope_freqs_;
     std::unique_ptr<Gemma4MoePrefillRunner> prefill_runner_;
     ModeAPrefetch cur_prefetch_;
+    bool pipeline_warm_cb_ = false;
+    void* pending_warm_cmd_ = nullptr;
+    // When set, pending_warm_cmd_'s compute encoder is still open: the next
+    // layer continues it (after a same-encoder memory barrier) instead of
+    // starting a new command buffer.
+    void* pending_warm_enc_ = nullptr;
 
     std::uint32_t max_chunk_tokens_ = kDefaultPrefillChunkTokens;
     std::uint32_t allocated_max_chunk_tokens_ = kDefaultPrefillChunkTokens;

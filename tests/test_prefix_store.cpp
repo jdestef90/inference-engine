@@ -229,6 +229,35 @@ TEST_CASE("Slice 2: 16 KiB extent alignment, atomic manifest persistence, and ex
             }
         }
         CHECK(store.stats().restores == 1);
+
+        // Tail-only restore: pages [0, skip_pages) are trusted resident state
+        // and must not be read or overwritten; only the missing tail is restored.
+        SyntheticKvStorage dst_kv2(2, 8, 4096);
+        for (std::uint32_t l = 0; l < 2; ++l) {
+            std::memset(dst_kv2.k_bufs[l].data() + 2 * 4096, 0xAA, 4096);
+            std::memset(dst_kv2.v_bufs[l].data() + 2 * 4096, 0xBB, 4096);
+        }
+        const auto res2 = store.restore_segment(match->segment_id, dst_pids, dst_kv2.view(),
+                                               /*skip_pages=*/1);
+        REQUIRE(res2.ok);
+        CHECK(res2.tokens == tokens);
+        REQUIRE(res2.checkpoint.has_value());
+        for (std::uint32_t l = 0; l < 2; ++l) {
+            // Resident page (logical 0 -> pid 2) untouched.
+            const auto* rk = dst_kv2.k_bufs[l].data() + 2 * 4096;
+            const auto* rv = dst_kv2.v_bufs[l].data() + 2 * 4096;
+            CHECK(static_cast<unsigned char>(rk[0]) == 0xAAu);
+            CHECK(static_cast<unsigned char>(rv[0]) == 0xBBu);
+            // Tail pages restored bit-for-bit.
+            for (std::size_t i = 1; i < src_pids.size(); ++i) {
+                const auto* sp_k = src_kv.k_bufs[l].data() + static_cast<std::size_t>(src_pids[i]) * 4096;
+                const auto* dp_k = dst_kv2.k_bufs[l].data() + static_cast<std::size_t>(dst_pids[i]) * 4096;
+                CHECK(std::memcmp(sp_k, dp_k, 4096) == 0);
+                const auto* sp_v = src_kv.v_bufs[l].data() + static_cast<std::size_t>(src_pids[i]) * 4096;
+                const auto* dp_v = dst_kv2.v_bufs[l].data() + static_cast<std::size_t>(dst_pids[i]) * 4096;
+                CHECK(std::memcmp(sp_v, dp_v, 4096) == 0);
+            }
+        }
     }
 }
 
@@ -534,4 +563,54 @@ TEST_CASE("Slice 4: Throttled async write-behind (>= 2,048 tokens) and expert-st
         job2.v_pages.resize(1, std::vector<std::uint8_t>(8 * 64ULL * 1024ULL, 0x44));
         CHECK(store.enqueue_async_write(std::move(job2)));
     }
+}
+
+TEST_CASE("Slice 4b: async write-behind queue is RAM-bounded") {
+    TempDir dir("m1infer_ps_async_cap");
+    PrefixStoreConfig cfg;
+    cfg.store_dir = dir.path;
+    cfg.async_write_chunk_bytes = 64ULL * 1024ULL;
+    cfg.max_async_queue_bytes = 1ULL * 1024ULL * 1024ULL; // 1 MiB
+    PrefixStore store(cfg);
+
+    PrefixStoreScope scope;
+    scope.model_file_fingerprint = 0xAAAABBBBCCCCDDDDULL;
+    scope.kv_quant = PrefixKvQuant::Q8_0;
+    scope.page_tokens = 256;
+    scope.num_kv_layers = 1;
+    scope.num_opaque_layers = 0;
+    scope.kv_page_bytes_per_layer = 32ULL * 1024ULL;
+
+    // ~520 KiB per payload: two do not fit in the 1 MiB cap.
+    auto make_job = [&](std::int32_t base) {
+        OwnedPrefixPayload job;
+        job.scope = scope;
+        job.tokens = make_tokens(2048, base);
+        job.k_pages.resize(1, std::vector<std::uint8_t>(8 * 32ULL * 1024ULL, 0x55));
+        job.v_pages.resize(1, std::vector<std::uint8_t>(8 * 32ULL * 1024ULL, 0x66));
+        return job;
+    };
+
+    // Pause the writer so both payloads stay queued.
+    store.set_expert_streaming_busy(true);
+    const auto tokens_a = make_tokens(2048, 10);
+    const auto tokens_b = make_tokens(2048, 5000);
+    CHECK(store.async_write_fits(600ULL * 1024ULL));
+    CHECK(store.enqueue_async_write(make_job(10)));
+    CHECK(store.enqueue_async_write(make_job(5000)));
+    // The oldest payload was dropped to make room for the newest.
+    CHECK(store.stats().async_dropped == 1);
+
+    // An oversized payload is refused before any copy is made.
+    CHECK_FALSE(store.async_write_fits(4ULL * 1024ULL * 1024ULL));
+    OwnedPrefixPayload huge = make_job(9000);
+    huge.k_pages[0].resize(4ULL * 1024ULL * 1024ULL, 0x77);
+    CHECK_FALSE(store.enqueue_async_write(std::move(huge)));
+    CHECK(store.stats().async_rejected >= 1);
+
+    store.set_expert_streaming_busy(false);
+    store.drain_async_writes();
+    CHECK(store.stats().async_completed == 1);
+    CHECK_FALSE(store.find_best_match(scope, tokens_a).has_value());
+    REQUIRE(store.find_best_match(scope, tokens_b).has_value());
 }

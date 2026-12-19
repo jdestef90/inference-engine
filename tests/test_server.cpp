@@ -288,6 +288,24 @@ TEST_CASE("chat template: minja renders tools and multi-turn tool_calls/tool mes
     CHECK(fb.find("<|im_start|>assistant") != std::string::npos);
 }
 
+TEST_CASE("chat template: repeated and interleaved renders stay consistent") {
+    // The parsed template is cached per template source; interleaving two
+    // sources must never let one template's parse leak into the other, and
+    // repeated renders of the same source must be stable.
+    const std::string tmpl_a = "{% for m in messages %}A[{{ m.role }}]{{ m.content }}\n{% endfor %}";
+    const std::string tmpl_b = "{% for m in messages %}B<{{ m.role }}>{{ m.content }}{% endfor %}";
+    const std::string messages = R"([{"role":"system","content":"s"},{"role":"user","content":"u"}])";
+    const std::string a0 = render_chat_template(tmpl_a, messages, "", true, "{}");
+    const std::string b0 = render_chat_template(tmpl_b, messages, "", true, "{}");
+    CHECK(a0.find("A[system]s") != std::string::npos);
+    CHECK(b0.find("B<system>s") != std::string::npos);
+    CHECK(a0 != b0);
+    for (int i = 0; i < 5; ++i) {
+        CHECK(render_chat_template(tmpl_a, messages, "", true, "{}") == a0);
+        CHECK(render_chat_template(tmpl_b, messages, "", true, "{}") == b0);
+    }
+}
+
 TEST_CASE("request validation: harmless SDK fields are ignored") {
     auto r = parse_chat_request(R"({
       "model": "m", "store": true, "user": "u1", "metadata": {"k":"v"},

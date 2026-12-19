@@ -1,6 +1,7 @@
 #include <m1infer/core/prefix_pool_utils.hpp>
 #include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
+#include <m1infer/core/stage_profiler.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -244,6 +245,11 @@ Qwen35PrefillRunner::Qwen35PrefillRunner(const Qwen35Config& cfg,
 
 Qwen35PrefillRunner::~Qwen35PrefillRunner() {
     scratch_.release();
+    wy_scratch_.release();
+    if (ledger_ != nullptr && wy_scratch_reserved_ > 0) {
+        ledger_->release(wy_scratch_reserved_, LedgerCategory::Scratch);
+        wy_scratch_reserved_ = 0;
+    }
     if (ledger_ != nullptr && scratch_reserved_ > 0) {
         ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
         scratch_reserved_ = 0;
@@ -288,6 +294,31 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
 
         const std::size_t ssm_idx = active_prefix_state.layer_state_index[lw.layer_idx];
         auto& ssm_state = active_prefix_state.ssm_states[ssm_idx];
+        // Ensure WY scratch exists for multi-token SSM prefill chunks.
+        // Sized for chunk M and this model's SSM shape; allocated once and
+        // tracked in MemoryLedger (Scratch) like other activation scratch.
+        if (M > 1) {
+            const auto ssm = cfg_.ssm_config();
+            const std::uint32_t n_chunks = (M + 63u) / 64u;
+            auto align_up = [](std::size_t v) { return (v + 255u) & ~std::size_t(255u); };
+            const std::size_t qk_bytes = align_up(static_cast<std::size_t>(M) * ssm.n_k_heads * ssm.d_head * sizeof(float));
+            const std::size_t uw_bytes = align_up(static_cast<std::size_t>(M) * ssm.n_v_heads * ssm.d_head * sizeof(float));
+            const std::size_t a_bytes = align_up(static_cast<std::size_t>(n_chunks) * ssm.n_v_heads * 64u * 64u * sizeof(float));
+            const std::size_t gamma_bytes = align_up(static_cast<std::size_t>(M) * ssm.n_v_heads * sizeof(float));
+            const std::size_t gamma_tot_bytes = align_up(static_cast<std::size_t>(n_chunks) * ssm.n_v_heads * sizeof(float));
+            const std::size_t wy_bytes = qk_bytes * 2 + uw_bytes * 2 + a_bytes + gamma_bytes + gamma_tot_bytes;
+            if (!wy_scratch_.valid() || wy_scratch_.size() < wy_bytes) {
+                wy_scratch_.release();
+                if (ledger_ != nullptr && wy_scratch_reserved_ > 0) {
+                    ledger_->release(wy_scratch_reserved_, LedgerCategory::Scratch);
+                    wy_scratch_reserved_ = 0;
+                }
+                wy_scratch_ = metal::ZeroCopyBuffer(wy_bytes);
+                if (ledger_ != nullptr) {
+                    wy_scratch_reserved_ = ledger_->reserve(page_align(wy_scratch_.size()), LedgerCategory::Scratch);
+                }
+            }
+        }
         gdn_.forward_offset(cmd_buf, cfg_.ssm_config(),
                             sb, off_qkv_,
                             sb, off_alpha_,
@@ -299,7 +330,8 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
                             lw.ssm_norm.mtl_buffer, lw.ssm_norm.offset,
                             ssm_state,
                             sb, off_attn_out_,
-                            M);
+                            M,
+                            wy_scratch_.native_buffer(), 0, wy_scratch_.size());
 
         encode_linear(kernels_, cmd_buf, lw.ssm_out, sb, off_attn_out_, sb, off_norm_, M);
     } else {
@@ -553,6 +585,8 @@ PrefillStats Qwen35Runner::prefill(std::span<const std::int32_t> tokens,
     const auto t0 = std::chrono::steady_clock::now();
     std::uint32_t offset = 0;
     const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+    StageProfiler& prof = StageProfiler::instance();
+    prof.start();
 
     while (offset < total) {
         const std::uint32_t chunk_n = std::min(prefill_runner_->max_chunk_tokens(), total - offset);
@@ -578,8 +612,29 @@ PrefillStats Qwen35Runner::prefill(std::span<const std::int32_t> tokens,
             start_pos + offset,
             cfg_.d_model,
         };
+        if (prof.enabled()) {
+            // Attribute GPU completion time per stage: end the encoder and
+            // wait before each lap so the next stage starts clean.
+            kernels_.end_compute_encoder(enc);
+            kernels_.commit_and_wait(cmd);
+            prof.lap("prefill.embed");
+            cmd = kernels_.new_command_buffer();
+            enc = kernels_.begin_compute_encoder(cmd);
+        }
         for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
             act = prefill_runner_->run_layer_stage(enc, act, layers_[l], state).updated_activations;
+            if (prof.diagnosing()) {
+                kernels_.end_compute_encoder(enc);
+                const double gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
+                prof.lap_gpu("prefill.L" + std::to_string(l) +
+                                 (layers_[l].is_full_attention ? ".attn" : ".gdn"),
+                             gpu_ms);
+                prof.dump("hidden", stage_tag(chunk_n, start_pos + offset, l),
+                          static_cast<const std::uint8_t*>(act.mtl_buffer) + act.offset,
+                          chunk_n * cfg_.d_model, /*src_is_f16=*/true);
+                cmd = kernels_.new_command_buffer();
+                enc = kernels_.begin_compute_encoder(cmd);
+            }
         }
         kernels_.end_compute_encoder(enc);
         kernels_.commit_and_wait(cmd);
@@ -606,6 +661,9 @@ std::span<const metal::TopKCandidate> Qwen35Runner::decode_step(std::int32_t tok
     auto* ids = static_cast<std::uint32_t*>(prefill_runner_->token_ids_ptr());
     ids[0] = static_cast<std::uint32_t>(token_id);
 
+    StageProfiler& prof = StageProfiler::instance();
+    prof.start();
+
     void* cmd = pending_decode_cmd_[slot];
     if (cmd == nullptr) {
         cmd = kernels_.new_command_buffer();
@@ -630,6 +688,18 @@ std::span<const metal::TopKCandidate> Qwen35Runner::decode_step(std::int32_t tok
     };
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         act = prefill_runner_->run_layer_stage(enc, act, layers_[l], state).updated_activations;
+        if (prof.diagnosing()) {
+            kernels_.end_compute_encoder(enc);
+            const double gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
+            prof.lap_gpu("decode.L" + std::to_string(l) +
+                             (layers_[l].is_full_attention ? ".attn" : ".gdn"),
+                         gpu_ms);
+            prof.dump("hidden", stage_tag(1u, pos, l),
+                      static_cast<const std::uint8_t*>(act.mtl_buffer) + act.offset,
+                      cfg_.d_model, /*src_is_f16=*/true);
+            cmd = kernels_.new_command_buffer();
+            enc = kernels_.begin_compute_encoder(cmd);
+        }
     }
 
     run_lm_head(enc, 0u);
@@ -646,6 +716,7 @@ std::span<const metal::TopKCandidate> Qwen35Runner::decode_step(std::int32_t tok
         pending_decode_cmd_[next_slot] = kernels_.new_command_buffer();
     }
     kernels_.wait_completed(cmd);
+    prof.lap("decode.lm_head");
     state.current_seq_len = pos + 1u;
 
     const auto* ptr = prefill_runner_->topk_out_ptr(slot);
@@ -673,6 +744,9 @@ std::vector<float> Qwen35Runner::eval_logits_f32(std::span<const std::int32_t> t
             prefill_runner_->token_ids_ptr()) -
         prefill_runner_->token_ids_offset() +
         prefill_runner_->logits_offset());
+    StageProfiler::instance().dump(
+        "logits", "cold_pos" + std::to_string(start_pos + total - 1u),
+        logits_ptr, cfg_.vocab_size, /*src_is_f16=*/false);
     return std::vector<float>(logits_ptr, logits_ptr + cfg_.vocab_size);
 }
 
@@ -784,8 +858,9 @@ Qwen35PrefixPool::~Qwen35PrefixPool() {
 bool Qwen35PrefixPool::grow(std::uint32_t new_max_pool_pages) {
     if (!cache_) return false;
     return grow_kv_pool_buffers(
-        k_pools_, v_pools_, page_bytes_per_layer_, max_pool_pages_,
-        ledger_, reserved_bytes_, reserved_chunks_, *cache_, new_max_pool_pages);
+        KvPoolGrowState{k_pools_, v_pools_, page_bytes_per_layer_, max_pool_pages_,
+                        ledger_, reserved_bytes_, reserved_chunks_, *cache_},
+        new_max_pool_pages);
 }
 
 void Qwen35PrefixPool::release() {
@@ -960,9 +1035,12 @@ bool Qwen35PrefixPool::try_restore_from_prefix_store(std::span<const std::int32_
             break;
         }
         prefix_store_->pin_segment(m.segment_id);
-        PrefixLookupResult empty_match;
-        auto plan = cache_->begin_branch_write(tokens.subspan(0, m.token_count), empty_match);
-        auto rr = prefix_store_->restore_segment(m.segment_id, plan.page_table, view);
+        // Reuse the pages already resident for this prefix so the restore only
+        // reads the missing tail from NVMe instead of the whole segment.
+        auto plan = cache_->begin_branch_write(tokens.subspan(0, m.token_count), ram_match);
+        const std::uint32_t skip_pages =
+            ram_match.cache_n / cache_->config().page_tokens;
+        auto rr = prefix_store_->restore_segment(m.segment_id, plan.page_table, view, skip_pages);
         prefix_store_->unpin_segment(m.segment_id);
 
         if (!rr.ok) {
@@ -1000,6 +1078,12 @@ void Qwen35PrefixPool::maybe_enqueue_async_write_behind(
         return;
     }
     if (cache_->has_opaque_state() && checkpoint == nullptr) {
+        return;
+    }
+    const std::uint64_t payload_bytes = estimated_async_payload_bytes(
+        k_pools_.size(), page_table.size(), page_bytes_per_layer_, checkpoint,
+        tokens.size());
+    if (!prefix_store_->async_write_fits(payload_bytes)) {
         return;
     }
 
@@ -1254,6 +1338,9 @@ std::vector<float> Qwen35Runner::eval_logits_f32_warm(std::span<const std::int32
             prefill_runner_->token_ids_ptr()) -
         prefill_runner_->token_ids_offset() +
         prefill_runner_->logits_offset());
+    StageProfiler::instance().dump(
+        "logits", "warm_pos" + std::to_string(tokens.size() - 1u),
+        logits_ptr, cfg_.vocab_size, /*src_is_f16=*/false);
     return std::vector<float>(logits_ptr, logits_ptr + cfg_.vocab_size);
 }
 

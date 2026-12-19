@@ -16,6 +16,7 @@ target_sources(m1infer_core
     gemma4moe_runner.cpp
     gemma4_mtp.cpp
     sampler.cpp
+    stage_profiler.cpp
     expert_streamed.cpp
     expert_streamed_loader.cpp
     qwen35moe_runner.cpp
