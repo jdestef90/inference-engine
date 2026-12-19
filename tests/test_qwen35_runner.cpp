@@ -8,6 +8,7 @@
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/core/sampler.hpp>
 #include <m1infer/weights/gguf.hpp>
+#include <m1infer/weights/weight_pack.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -277,6 +278,38 @@ TEST_CASE("Qwen35Runner chunked prefill vs decode parity and greedy determinism"
         return gen;
     };
     CHECK(run_decode() == run_decode());
+}
+
+TEST_CASE("Weight Pack and source GGUF produce the same Qwen3.5 runner logits") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_pack.gguf"};
+    write_synthetic_qwen35_gguf(tmp.path);
+    TempFile pack_tmp{tmp.path.parent_path() / "m1infer_synth_qwen35_pack.m1pack"};
+    (void)m1infer::weights::pack_gguf_to_m1pack(tmp.path, pack_tmp.path);
+
+    const auto gguf = GgufFile::open(tmp.path);
+    const auto pack = m1infer::weights::WeightPack::open(pack_tmp.path);
+    CHECK(pack.architecture() == gguf.architecture());
+
+    MemoryLedger ledger(13.5);
+    auto pool_gguf = RamResidentModelPool::load(gguf, ledger);
+    auto pool_pack = RamResidentModelPool::load(pack, ledger);
+
+    Qwen35RunnerOptions opts;
+    opts.max_chunk_tokens = 4;
+    Qwen35Runner runner_gguf(gguf, pool_gguf, opts);
+    Qwen35Runner runner_pack(pack, pool_pack, opts);
+
+    const std::vector<std::int32_t> prompt = {1, 5, 17, 42, 99, 7};
+    auto st_gguf = runner_gguf.create_prefix_state(512, KvQuantType::F16);
+    auto st_pack = runner_pack.create_prefix_state(512, KvQuantType::F16);
+    const auto logits_gguf = runner_gguf.eval_logits_f32(prompt, st_gguf);
+    const auto logits_pack = runner_pack.eval_logits_f32(prompt, st_pack);
+    REQUIRE(logits_pack.size() == logits_gguf.size());
+    CHECK(cosine_similarity(logits_pack, logits_gguf) >= 0.9999);
+    auto argmax = [](const std::vector<float>& v) {
+        return std::distance(v.begin(), std::max_element(v.begin(), v.end()));
+    };
+    CHECK(argmax(logits_pack) == argmax(logits_gguf));
 }
 
 TEST_CASE("Slice 4: Qwen35Runner linear and branched Warm Prefix Turns match Cold Prefill logits with 0 ledger leaks") {

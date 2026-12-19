@@ -483,9 +483,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             }
             const auto t_load0 = std::chrono::steady_clock::now();
             m1infer::core::MemoryLedger ledger(globals.max_memory_gib);
-            const auto gguf = m1infer::weights::GgufFile::open(model_path);
-            const auto tokenizer = m1infer::core::Qwen35Tokenizer::from_gguf(gguf);
-            m1infer::core::Qwen4ExpRunner runner(gguf);
+            const auto tokenizer = m1infer::core::Qwen35Tokenizer::from_weight_pack(bench_pack);
+            m1infer::core::Qwen4ExpRunner runner(bench_pack);
             const double load_ms = std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - t_load0)
                                        .count();
@@ -1248,16 +1247,15 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             }
         }
         m1infer::core::MemoryLedger ledger(globals.max_memory_gib);
-        const auto gguf = m1infer::weights::GgufFile::open(model_path);
 
-        if (gguf.architecture() == "gemma4") {
-            auto gpool = m1infer::core::RamResidentModelPool::load(gguf, ledger);
-            const auto gtokenizer = m1infer::core::Gemma4Tokenizer::from_gguf(gguf);
+        if (bench_pack.architecture() == "gemma4") {
+            auto gpool = m1infer::core::RamResidentModelPool::load(bench_pack, ledger);
+            const auto gtokenizer = m1infer::core::Gemma4Tokenizer::from_weight_pack(bench_pack);
             m1infer::core::Gemma4RunnerOptions gropts;
             gropts.shader_dir = globals.shader_dir;
             gropts.no_shader_cache = globals.no_shader_cache;
             gropts.max_chunk_tokens = chunk_size;
-            m1infer::core::Gemma4Runner grunner(gguf, gpool, gropts);
+            m1infer::core::Gemma4Runner grunner(bench_pack, gpool, gropts);
 
             std::vector<std::int32_t> prompt_ids;
             if (prompt_tokens_synth > 0) {
@@ -1468,14 +1466,14 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             return ok ? 0 : 1;
         }
 
-        auto pool = m1infer::core::RamResidentModelPool::load(gguf, ledger);
-        const auto tokenizer = m1infer::core::Qwen35Tokenizer::from_gguf(gguf);
+        auto pool = m1infer::core::RamResidentModelPool::load(bench_pack, ledger);
+        const auto tokenizer = m1infer::core::Qwen35Tokenizer::from_weight_pack(bench_pack);
 
         m1infer::core::Qwen35RunnerOptions runner_opts;
         runner_opts.shader_dir = globals.shader_dir;
         runner_opts.no_shader_cache = globals.no_shader_cache;
         runner_opts.max_chunk_tokens = chunk_size;
-        m1infer::core::Qwen35Runner runner(gguf, pool, runner_opts);
+        m1infer::core::Qwen35Runner runner(bench_pack, pool, runner_opts);
 
         std::vector<std::int32_t> prompt_ids;
         if (prompt_tokens_synth > 0) {
