@@ -984,6 +984,53 @@ TEST_SUITE("DenseKernels") {
         }
     }
 
+    TEST_CASE("Small-batch GEMV M sweep diagnostic (M=1..8)") {
+        // Print-only: shows how cost grows with M so the marginal cost per
+        // extra token (MAC + x loads) can be compared with the first token
+        // (weight streaming). No gate here.
+        TestEnv env;
+        const std::uint32_t N = 15360;
+        const std::uint32_t K = 4096;
+        const int iters = 10;
+        const auto qdata = make_random_quant(QuantType::Q4_K, N, K, 4242);
+        ZeroCopyBuffer w_buf(qdata.bytes.size());
+        ZeroCopyBuffer x_buf(static_cast<std::size_t>(8) * K * sizeof(std::uint16_t));
+        ZeroCopyBuffer y_buf(static_cast<std::size_t>(8) * N * sizeof(std::uint16_t));
+        std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+        std::memset(x_buf.contents(), 0, x_buf.size());
+        std::memset(y_buf.contents(), 0, y_buf.size());
+        double prev_ms = 0.0;
+        for (std::uint32_t m = 1; m <= 8; ++m) {
+            void* cmd = env.kernels.new_command_buffer();
+            for (int i = 0; i < iters; ++i) {
+                env.kernels.encode_linear(cmd, QuantType::Q4_K,
+                                          w_buf.native_buffer(), 0,
+                                          x_buf.native_buffer(), 0,
+                                          y_buf.native_buffer(), 0,
+                                          m, N, K, true, true);
+            }
+            env.kernels.commit_and_wait(cmd);
+            const auto t = std::chrono::steady_clock::now();
+            {
+                void* cmd2 = env.kernels.new_command_buffer();
+                for (int i = 0; i < iters; ++i) {
+                    env.kernels.encode_linear(cmd2, QuantType::Q4_K,
+                                              w_buf.native_buffer(), 0,
+                                              x_buf.native_buffer(), 0,
+                                              y_buf.native_buffer(), 0,
+                                              m, N, K, true, true);
+                }
+                env.kernels.commit_and_wait(cmd2);
+            }
+            const double ms = std::chrono::duration<double>(
+                                  std::chrono::steady_clock::now() - t).count() * 1e3 / iters;
+            std::cout << "[GEMV M SWEEP] M=" << m << " " << ms << " ms"
+                      << " marginal=" << (m == 1 ? ms : ms - prev_ms) << " ms\n";
+            prev_ms = ms;
+        }
+        CHECK(prev_ms > 0.0);
+    }
+
     TEST_CASE("Small-batch GEMV M=5 vs M=1 latency ratio avoids GEMM cliff") {
         TestEnv env;
         const std::uint32_t N = 15360;
