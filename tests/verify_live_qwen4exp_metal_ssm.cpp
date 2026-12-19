@@ -119,7 +119,26 @@ struct LayerGpu {
         lw.hc_ffn.up_weight = up(p + "hc_ffn_up.weight").mtl_buffer;
 
         lw.attn_qkv_gate = up_lin(p + "attn_qkv_gate.weight");
+        {
+            const auto& cfg = w.config();
+            const std::uint32_t qkv_dim =
+                (2 * cfg.ssm_group_count + cfg.ssm_time_step_rank) * cfg.ssm_state_size;
+            lw.attn_qkv_gate.ne[1] = qkv_dim;
+            lw.attn_gate = lw.attn_qkv_gate;
+            lw.attn_gate.offset +=
+                static_cast<std::size_t>(qkv_dim) * cfg.d_model * sizeof(std::uint16_t);
+            lw.attn_gate.ne[1] =
+                static_cast<std::uint64_t>(cfg.ssm_time_step_rank) * cfg.ssm_state_size;
+        }
         lw.ssm_beta_alpha = up_lin(p + "ssm_beta_alpha.weight");
+        {
+            const auto& cfg = w.config();
+            lw.ssm_beta_alpha.ne[1] = cfg.ssm_time_step_rank;
+            lw.ssm_alpha = lw.ssm_beta_alpha;
+            lw.ssm_alpha.offset +=
+                static_cast<std::size_t>(cfg.ssm_time_step_rank) * cfg.d_model * sizeof(std::uint16_t);
+            lw.ssm_alpha.ne[1] = cfg.ssm_time_step_rank;
+        }
         lw.ssm_conv1d = up(p + "ssm_conv1d.weight");
         lw.ssm_a = up(p + "ssm_a");
         lw.ssm_dt_bias = up(p + "ssm_dt.bias");
