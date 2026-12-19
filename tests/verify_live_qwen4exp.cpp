@@ -54,13 +54,16 @@ int main(int argc, char** argv) {
             std::cout << "PLE table shard=" << ple->shard << " dims=[" << ple->dims[0] << ","
                       << ple->dims[1] << "] type=" << type_name(ple->type) << "\n";
         }
-        for (std::uint32_t l : {0u, 3u, 39u, 40u}) {
+        for (std::uint32_t l : {0u, 3u, 39u}) {
             const auto& lay = w.expert_layout(l);
             std::cout << "layer " << l << " expert layout gate=" << type_name(lay.gate_type)
                       << " up=" << type_name(lay.up_type) << " down=" << type_name(lay.down_type)
                       << " gate_bytes=" << lay.gate_expert_bytes
                       << " down_bytes=" << lay.down_expert_bytes << "\n";
         }
+        // The embedded nextn MTP block is bound and classified, never run.
+        std::cout << "trunk_layers=" << cfg.trunk_layer_count()
+                  << " nextn_tensors=" << w.nextn_tensors().size() << "\n";
 
         const m1infer::core::Qwen4ExpRunner runner(gguf);
         std::vector<float> hidden(cfg.d_model);

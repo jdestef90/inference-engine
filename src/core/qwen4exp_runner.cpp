@@ -187,6 +187,35 @@ std::uint64_t Qwen4ExpConfig::ple_table_rows() const {
     return rows;
 }
 
+std::uint32_t Qwen4ExpConfig::trunk_layer_count() const {
+    return n_layers - nextn_predict_layers;
+}
+
+bool Qwen4ExpConfig::is_nextn_layer(std::uint32_t layer_idx) const {
+    return layer_idx >= trunk_layer_count() && layer_idx < n_layers;
+}
+
+Qwen4ExpTensorRole Qwen4ExpConfig::tensor_role(std::string_view name) const {
+    if (name == "per_layer_token_embd.weight") {
+        return Qwen4ExpTensorRole::PleTable;
+    }
+    constexpr std::string_view kPrefix = "blk.";
+    if (name.starts_with(kPrefix)) {
+        std::uint64_t layer = 0;
+        std::size_t i = kPrefix.size();
+        const std::size_t first_digit = i;
+        while (i < name.size() && name[i] >= '0' && name[i] <= '9') {
+            layer = layer * 10 + static_cast<std::uint64_t>(name[i] - '0');
+            ++i;
+        }
+        if (i > first_digit && i < name.size() && name[i] == '.' &&
+            layer < n_layers && is_nextn_layer(static_cast<std::uint32_t>(layer))) {
+            return Qwen4ExpTensorRole::Nextn;
+        }
+    }
+    return Qwen4ExpTensorRole::Trunk;
+}
+
 metal::GatedDeltaNetConfig Qwen4ExpConfig::ssm_config() const {
     metal::GatedDeltaNetConfig c;
     c.n_k_heads = ssm_group_count;
@@ -290,8 +319,10 @@ std::string layer_prefix(std::uint32_t layer) {
     return "blk." + std::to_string(layer) + ".";
 }
 
-// Every tensor a qwen4exp layer needs, in checking order. The nextn head and
-// the PLE tensors are listed only when the metadata says they are present.
+// Every tensor a qwen4exp trunk layer needs, in checking order. The PLE
+// tensors are listed only when the metadata says they are present. Embedded
+// nextn MTP blocks are handled separately: only their head tensors are
+// required, because their block body is never executed.
 std::vector<std::string> required_tensor_names(const Qwen4ExpConfig& cfg) {
     std::vector<std::string> names;
     names.push_back("token_embd.weight");
@@ -301,7 +332,7 @@ std::vector<std::string> required_tensor_names(const Qwen4ExpConfig& cfg) {
     names.push_back("output_hc_up.weight");
 
     bool any_ple = false;
-    for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+    for (std::uint32_t l = 0; l < cfg.trunk_layer_count(); ++l) {
         const std::string p = layer_prefix(l);
         for (const char* suffix :
              {"hc_attn_norm.weight", "hc_attn_down_inject.weight", "hc_attn_up.weight",
@@ -334,9 +365,11 @@ std::vector<std::string> required_tensor_names(const Qwen4ExpConfig& cfg) {
             }
         }
     }
-    const std::uint32_t nextn_start =
-        cfg.nextn_predict_layers > 0 ? cfg.n_layers - cfg.nextn_predict_layers : cfg.n_layers;
+    const std::uint32_t nextn_start = cfg.trunk_layer_count();
     for (std::uint32_t l = nextn_start; l < cfg.n_layers; ++l) {
+        // The MTP head is loaded deliberately so a later speculative-decode
+        // ticket does not have to re-parse the model. The rest of the block
+        // (attention, experts) is skipped.
         const std::string p = layer_prefix(l);
         for (const char* suffix :
              {"nextn.eh_proj.weight", "nextn.enorm.weight", "nextn.hnorm.weight",
@@ -559,6 +592,7 @@ Qwen4ExpWeights Qwen4ExpWeights::bind(const weights::GgufFile& gguf) {
         ref.n_dims = desc.n_dims;
         ref.dims = desc.dims;
         ref.type = desc.type;
+        ref.role = cfg.tensor_role(ref.name);
         out.index_.emplace(ref.name, out.tensors_.size());
         out.tensors_.push_back(std::move(ref));
     }
@@ -575,8 +609,8 @@ Qwen4ExpWeights Qwen4ExpWeights::bind(const weights::GgufFile& gguf) {
         throw std::runtime_error("Qwen4ExpRunner: missing required tensors: " + missing);
     }
 
-    out.expert_layouts_.resize(cfg.n_layers);
-    for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+    out.expert_layouts_.resize(cfg.trunk_layer_count());
+    for (std::uint32_t l = 0; l < cfg.trunk_layer_count(); ++l) {
         const std::string p = layer_prefix(l);
         const Qwen4ExpTensorRef* gate = out.find(p + "ffn_gate_up_exps.weight");
         const bool fused = gate != nullptr;
@@ -623,7 +657,19 @@ const Qwen4ExpTensorRef* Qwen4ExpWeights::find(std::string_view name) const {
     return it == index_.end() ? nullptr : &tensors_[it->second];
 }
 
+std::vector<const Qwen4ExpTensorRef*> Qwen4ExpWeights::nextn_tensors() const {
+    std::vector<const Qwen4ExpTensorRef*> out;
+    for (const auto& t : tensors_) {
+        if (t.role == Qwen4ExpTensorRole::Nextn) out.push_back(&t);
+    }
+    return out;
+}
+
 const Qwen4ExpExpertLayout& Qwen4ExpWeights::expert_layout(std::uint32_t layer) const {
+    if (config_.is_nextn_layer(layer)) {
+        throw std::runtime_error("Qwen4ExpWeights: layer " + std::to_string(layer) +
+                                 " is the nextn MTP block and is not executed");
+    }
     if (layer >= expert_layouts_.size()) {
         throw std::out_of_range("Qwen4ExpWeights: no expert layout for layer " +
                                 std::to_string(layer));
@@ -1318,7 +1364,7 @@ Qwen4ExpRunner::ForwardState Qwen4ExpRunner::create_forward_state(
                                   cfg.ssm_state_size;
     // The last `nextn_predict_layers` blocks are the MTP head, not the trunk:
     // the forward never runs them, so they get no KV or recurrent state.
-    const std::uint32_t n_trunk = cfg.n_layers - cfg.nextn_predict_layers;
+    const std::uint32_t n_trunk = cfg.trunk_layer_count();
     for (std::uint32_t l = 0; l < n_trunk; ++l) {
         if (cfg.is_full_attention(l)) {
             st.k_cache[l].assign(static_cast<std::size_t>(max_tokens) * kv_dim, 0.0f);
@@ -1379,7 +1425,7 @@ std::vector<float> Qwen4ExpRunner::eval_logits_f32(std::span<const std::int32_t>
             "Qwen4ExpRunner::eval_logits_f32: tokens exceed the state capacity");
     }
 
-    const std::uint32_t n_trunk = cfg.n_layers - cfg.nextn_predict_layers;
+    const std::uint32_t n_trunk = cfg.trunk_layer_count();
 
     // Whole sequence up to the end of this chunk, for the PLE n-gram window.
     std::vector<std::int32_t> seq = state.tokens;

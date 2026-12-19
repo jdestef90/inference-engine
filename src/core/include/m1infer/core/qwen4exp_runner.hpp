@@ -15,6 +15,15 @@
 
 namespace m1infer::core {
 
+// Where a bound qwen4exp tensor belongs. The embedded nextn MTP head is
+// recognized and kept bound, but the trunk forward never executes it:
+// speculative decoding through that head is deferred.
+enum class Qwen4ExpTensorRole : std::uint8_t {
+    Trunk,    // dense/attention/SSM/MoE/HC/PLE-projection tensor of an executable layer
+    Nextn,    // tensor of an embedded nextn MTP block (head or body)
+    PleTable, // the streamed per-layer n-gram embedding table
+};
+
 // Architecture metadata for `qwen4exp` (Qwen4-35B-A3B): a 41-layer hybrid
 // (30 GatedDeltaNet SSM + 11 full-attention layers), 256-expert MoE with a
 // shared expert, 4-stream Hyper-Connections, a BF16 Sparse Attention Indexer
@@ -87,6 +96,13 @@ struct Qwen4ExpConfig {
     bool has_ple(std::uint32_t layer_idx) const;
     std::uint64_t ple_table_rows() const;
 
+    // Executable trunk layers: block_count minus the embedded nextn MTP blocks.
+    std::uint32_t trunk_layer_count() const;
+    // True for the embedded nextn MTP block(s), which are bound but never run.
+    bool is_nextn_layer(std::uint32_t layer_idx) const;
+    // Classifies one GGUF tensor name as trunk, nextn, or the PLE table.
+    Qwen4ExpTensorRole tensor_role(std::string_view name) const;
+
     metal::GatedDeltaNetConfig ssm_config() const;
     metal::PagedAttentionConfig attn_config(metal::KvQuantType kv_type) const;
     std::uint64_t kv_bytes_per_page() const;
@@ -103,6 +119,7 @@ struct Qwen4ExpTensorRef {
     std::uint32_t n_dims = 0;
     std::array<std::uint64_t, 4> dims = {1, 1, 1, 1};
     weights::GgmlType type = weights::GgmlType::F32;
+    Qwen4ExpTensorRole role = Qwen4ExpTensorRole::Trunk;
 
     std::uint64_t element_count() const;
 };
@@ -145,6 +162,10 @@ public:
 
     const Qwen4ExpTensorRef* find(std::string_view name) const;
     const std::vector<Qwen4ExpTensorRef>& tensors() const { return tensors_; }
+    // Bound tensors of the embedded nextn MTP head and its block body. They
+    // are classified and kept for a later speculative-decode ticket, but no
+    // runtime path loads or executes them.
+    std::vector<const Qwen4ExpTensorRef*> nextn_tensors() const;
     const Qwen4ExpExpertLayout& expert_layout(std::uint32_t layer) const;
 
     // Raw bytes of one tensor, read from its owning shard.
