@@ -443,6 +443,100 @@ void dequantize_to_f32(weights::GgmlType type, const std::uint8_t* src, float* d
             }
             return;
         }
+        case weights::GgmlType::IQ4_NL: {
+            struct Block {
+                std::uint16_t d;
+                std::uint8_t qs[16];
+            };
+            const auto* blocks = reinterpret_cast<const Block*>(src);
+            for (std::uint64_t b = 0; b < n_elements / 32; ++b) {
+                const float d = f16_to_f32(blocks[b].d);
+                for (int j = 0; j < 16; ++j) {
+                    const std::uint8_t q = blocks[b].qs[j];
+                    dst[b * 32 + j] = d * kIQ4NLValues[q & 0x0F];
+                    dst[b * 32 + 16 + j] = d * kIQ4NLValues[q >> 4];
+                }
+            }
+            return;
+        }
+        case weights::GgmlType::Q5_K: {
+            struct Block {
+                std::uint16_t d;
+                std::uint16_t dmin;
+                std::uint8_t scales[12];
+                std::uint8_t qh[32];
+                std::uint8_t qs[128];
+            };
+            const auto* blocks = reinterpret_cast<const Block*>(src);
+            for (std::uint64_t b = 0; b < n_elements / 256; ++b) {
+                const auto& blk = blocks[b];
+                const float d = f16_to_f32(blk.d);
+                const float dmin = f16_to_f32(blk.dmin);
+                const std::uint8_t* ql = blk.qs;
+                const std::uint8_t* qh = blk.qh;
+                int is = 0;
+                std::uint8_t u1 = 1, u2 = 2;
+                for (int j = 0; j < 256; j += 64) {
+                    std::uint8_t sc, m;
+                    get_scale_min_k4(is + 0, blk.scales, sc, m);
+                    const float d1 = d * sc, m1 = dmin * m;
+                    get_scale_min_k4(is + 1, blk.scales, sc, m);
+                    const float d2 = d * sc, m2 = dmin * m;
+                    for (int l = 0; l < 32; ++l) {
+                        dst[b * 256 + j + l] =
+                            d1 * ((ql[l] & 0x0F) + ((qh[l] & u1) ? 16 : 0)) - m1;
+                    }
+                    for (int l = 0; l < 32; ++l) {
+                        dst[b * 256 + j + 32 + l] =
+                            d2 * ((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m2;
+                    }
+                    ql += 32;
+                    is += 2;
+                    u1 <<= 2;
+                    u2 <<= 2;
+                }
+            }
+            return;
+        }
+        case weights::GgmlType::Q6_K: {
+            struct Block {
+                std::uint8_t ql[128];
+                std::uint8_t qh[64];
+                std::int8_t scales[16];
+                std::uint16_t d;
+            };
+            const auto* blocks = reinterpret_cast<const Block*>(src);
+            for (std::uint64_t b = 0; b < n_elements / 256; ++b) {
+                const auto& blk = blocks[b];
+                const float d = f16_to_f32(blk.d);
+                const std::uint8_t* ql = blk.ql;
+                const std::uint8_t* qh = blk.qh;
+                const std::int8_t* sc = blk.scales;
+                float* y = dst + b * 256;
+                for (int n = 0; n < 256; n += 128) {
+                    for (int l = 0; l < 32; ++l) {
+                        const int is = l / 16;
+                        const std::int8_t q1 = static_cast<std::int8_t>(
+                            (ql[l + 0] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                        const std::int8_t q2 = static_cast<std::int8_t>(
+                            (ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                        const std::int8_t q3 = static_cast<std::int8_t>(
+                            (ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                        const std::int8_t q4 = static_cast<std::int8_t>(
+                            (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                        y[l + 0] = d * sc[is + 0] * q1;
+                        y[l + 32] = d * sc[is + 2] * q2;
+                        y[l + 64] = d * sc[is + 4] * q3;
+                        y[l + 96] = d * sc[is + 6] * q4;
+                    }
+                    y += 128;
+                    ql += 64;
+                    qh += 32;
+                    sc += 8;
+                }
+            }
+            return;
+        }
         default:
             throw std::runtime_error(std::string("Qwen4ExpWeights: unsupported quant type ") +
                                      std::string(weights::to_string(type)));
@@ -561,6 +655,36 @@ std::vector<float> Qwen4ExpWeights::read_f32(std::string_view name) const {
     return out;
 }
 
+std::vector<float> Qwen4ExpWeights::read_rows(std::string_view name, std::uint64_t row0,
+                                              std::uint64_t n_rows) const {
+    const Qwen4ExpTensorRef* t = find(name);
+    if (t == nullptr) {
+        throw std::runtime_error("Qwen4ExpWeights: tensor not bound: " + std::string(name));
+    }
+    if (t->n_dims != 2) {
+        throw std::runtime_error("Qwen4ExpWeights: read_rows needs a 2-D tensor: " +
+                                 std::string(name));
+    }
+    const std::uint64_t row_elems = t->dims[0];
+    const std::uint64_t total_rows = t->dims[1];
+    if (n_rows == 0 || row0 + n_rows > total_rows) {
+        throw std::out_of_range("Qwen4ExpWeights: row range out of bounds for " +
+                                std::string(name));
+    }
+    const std::uint64_t row_bytes = t->byte_size / total_rows;
+    std::vector<std::uint8_t> raw(static_cast<std::size_t>(row_bytes * n_rows));
+    {
+        ScopedFd fd(gguf_.shard_path(t->shard));
+        pread_exact(fd.fd, raw.data(), raw.size(), t->file_offset + row0 * row_bytes);
+    }
+    std::vector<float> out(static_cast<std::size_t>(row_elems * n_rows));
+    for (std::uint64_t r = 0; r < n_rows; ++r) {
+        dequantize_to_f32(t->type, raw.data() + r * row_bytes, out.data() + r * row_elems,
+                          row_elems);
+    }
+    return out;
+}
+
 Qwen4ExpExpertWeights Qwen4ExpWeights::read_expert(std::uint32_t layer,
                                                    std::uint32_t expert_id) const {
     const auto& lay = expert_layout(layer);
@@ -636,88 +760,114 @@ float dot(const float* a, const float* b, std::uint32_t n) {
     return static_cast<float>(acc);
 }
 
-std::vector<float> rms_norm(std::span<const float> x, const float* w, float eps) {
-    double ss = 0.0;
-    for (float v : x) ss += static_cast<double>(v) * v;
-    const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(x.size()) + eps));
-    std::vector<float> y(x.size());
-    for (std::size_t i = 0; i < x.size(); ++i) y[i] = x[i] * inv * w[i];
-    return y;
-}
-
-std::vector<float> softmax(std::span<const float> x) {
-    float m = x[0];
-    for (float v : x) m = std::max(m, v);
-    std::vector<float> p(x.size());
-    double sum = 0.0;
-    for (std::size_t i = 0; i < x.size(); ++i) {
-        p[i] = std::exp(x[i] - m);
-        sum += p[i];
-    }
-    for (float& v : p) v = static_cast<float>(v / sum);
-    return p;
-}
-
 float silu(float x) { return x / (1.0f + std::exp(-x)); }
 float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 float softplus(float x) { return std::log1p(std::exp(x)); }
 
 struct HcMix {
-    std::vector<float> streams;
-    std::vector<float> coeff;
+    std::vector<float> streams; // mixed [d] stream fed to the sublayer
+    std::vector<float> coeff;   // [hc] scatter weights (already 2*sigmoid)
 };
+
+// Hyper-Connection mix, matching the reference graph:
+//   xn    = grouped RMSNorm(streams) * norm            ([hc*d])
+//   lo    = silu(first low_rank rows of down*xn / hc)
+//   gate  = up * lo                                   ([hc*d])
+//   mixed = mean over streams of xn * sigmoid(gate)    ([d])
+//   inject= the last hc rows of down*xn / hc           ([hc])
+// When the down tensor has no inject rows (the final head mixer), down_out is
+// low_rank and there is no inject output.
+HcMix hc_mix_impl(const Qwen4ExpWeights& w, const std::string& norm_name,
+                  const std::string& down_name, const std::string& up_name,
+                  std::span<const float> x, std::uint32_t hc, std::uint32_t d,
+                  std::uint32_t low_rank, float eps) {
+    const auto norm = w.read_f32(norm_name);
+    const auto down = w.read_f32(down_name);
+    const auto up = w.read_f32(up_name);
+    const auto down_t = w.find(down_name);
+    const auto up_t = w.find(up_name);
+    if (down_t == nullptr || up_t == nullptr) {
+        throw std::runtime_error("Qwen4ExpRunner: HC tensors not bound: " + norm_name);
+    }
+    const std::uint32_t h = hc * d;
+    const std::uint32_t down_out = static_cast<std::uint32_t>(down_t->dims[1]);
+    const bool has_inject = down_out > low_rank;
+
+    // Grouped RMSNorm: one RMS per stream, gamma broadcast over the streams.
+    std::vector<float> xn(h);
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        double ss = 0.0;
+        for (std::uint32_t i = 0; i < d; ++i) {
+            const float v = x[s * d + i];
+            ss += static_cast<double>(v) * v;
+        }
+        const float inv = static_cast<float>(1.0 / std::sqrt(ss / d + eps));
+        for (std::uint32_t i = 0; i < d; ++i) {
+            xn[s * d + i] = x[s * d + i] * inv * norm[s * d + i];
+        }
+    }
+
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    const auto lo_inject = matvec(down, down_out, h, xn);
+    std::vector<float> lo(low_rank);
+    for (std::uint32_t i = 0; i < low_rank; ++i) lo[i] = silu(lo_inject[i] * inv_hc);
+    const auto gate = matvec(up, h, low_rank, lo);
+
+    HcMix out;
+    out.streams.assign(d, 0.0f);
+    std::vector<float> gated(h);
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        for (std::uint32_t i = 0; i < d; ++i) {
+            gated[s * d + i] = xn[s * d + i] * sigmoid(gate[s * d + i]);
+            out.streams[i] += gated[s * d + i] * inv_hc;
+        }
+    }
+    out.coeff.resize(hc);
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        const float inj = has_inject ? lo_inject[low_rank + s] * inv_hc : 0.0f;
+        out.coeff[s] = 2.0f * sigmoid(inj);
+    }
+    return out;
+}
 
 HcMix hc_mix(const Qwen4ExpWeights& w, std::uint32_t layer, const char* tag,
              std::span<const float> x, std::uint32_t hc, std::uint32_t d,
              std::uint32_t low_rank, float eps) {
     const std::string p = layer_prefix(layer) + "hc_" + tag + "_";
-    const auto norm = w.read_f32(p + "norm.weight");
-    const auto down = w.read_f32(p + "down_inject.weight");
-    const auto up = w.read_f32(p + "up.weight");
-    const auto down_t = w.find(p + "down_inject.weight");
-    const auto up_t = w.find(p + "up.weight");
-    if (down_t == nullptr || up_t == nullptr) {
-        throw std::runtime_error("Qwen4ExpRunner: HC tensors not bound for layer " +
-                                 std::to_string(layer));
-    }
-    const std::uint32_t h = hc * d;
-    const std::uint32_t down_out = static_cast<std::uint32_t>(down_t->dims[1]);
-
-    const auto n = rms_norm(x, norm.data(), eps);
-    const auto injected = matvec(down, down_out, h, n);
-    std::vector<float> proj(low_rank);
-    std::copy_n(injected.begin(), low_rank, proj.begin());
-    const auto inj = matvec(up, h, low_rank, proj);
-
-    std::vector<float> mix_logits(hc);
-    for (std::uint32_t s = 0; s < hc; ++s) mix_logits[s] = injected[low_rank + s];
-
-    HcMix out;
-    out.coeff = softmax(mix_logits);
-    out.streams.resize(h);
-    for (std::uint32_t s = 0; s < hc; ++s) {
-        for (std::uint32_t i = 0; i < d; ++i) {
-            float v = inj[s * d + i];
-            for (std::uint32_t t = 0; t < hc; ++t) {
-                v += out.coeff[t] * x[t * d + i];
-            }
-            out.streams[s * d + i] = v;
-        }
-    }
-    return out;
+    return hc_mix_impl(w, p + "norm.weight", p + "down_inject.weight", p + "up.weight",
+                       x, hc, d, low_rank, eps);
 }
 
+void hc_combine(std::span<const float> coeff, std::span<const float> block_out,
+                std::uint32_t hc, std::uint32_t d, std::vector<float>& streams) {
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        for (std::uint32_t i = 0; i < d; ++i) {
+            streams[s * d + i] += block_out[i] * coeff[s];
+        }
+    }
+}
+
+// One GatedDeltaNet token. `conv_hist` is [(kernel-1), qkv_dim] oldest first and
+// `ssm_state` is [n_v_heads, d_head, d_head]; both are updated in place, so the
+// same call is correct for a prefill chunk and for a resumed prefix.
 std::vector<float> gated_delta_net(const Qwen4ExpWeights& w, std::uint32_t layer,
-                                   std::span<const float> x) {
+                                   std::span<const float> x, std::vector<float>& conv_hist,
+                                   std::vector<float>& ssm_state) {
     const auto& cfg = w.config();
     const std::string p = layer_prefix(layer);
     const std::uint32_t nkh = cfg.ssm_group_count;
     const std::uint32_t nvh = cfg.ssm_time_step_rank;
     const std::uint32_t dh = cfg.ssm_state_size;
     const std::uint32_t kernel = cfg.ssm_conv_kernel;
+    const std::uint32_t hist = kernel - 1;
     const std::uint32_t qkv_dim = (2 * nkh + nvh) * dh;
     const std::uint32_t inner = nvh * dh;
     const std::uint32_t d = cfg.d_model;
+
+    if (conv_hist.size() != static_cast<std::size_t>(hist) * qkv_dim ||
+        ssm_state.size() != static_cast<std::size_t>(nvh) * dh * dh) {
+        throw std::invalid_argument("Qwen4ExpRunner: GatedDeltaNet state has the wrong size");
+    }
 
     const auto qkv_gate_w = w.read_f32(p + "attn_qkv_gate.weight");
     const auto beta_alpha_w = w.read_f32(p + "ssm_beta_alpha.weight");
@@ -730,55 +880,75 @@ std::vector<float> gated_delta_net(const Qwen4ExpWeights& w, std::uint32_t layer
     const auto qkv_gate = matvec(qkv_gate_w, qkv_dim + inner, d, x);
     const auto beta_alpha = matvec(beta_alpha_w, 2 * nvh, d, x);
 
-    // Causal conv1d with a zero history for this tracer, then SiLU.
+    // Causal conv1d over [history; current] with the newest tap last, then SiLU.
     std::vector<float> conv_out(qkv_dim);
     for (std::uint32_t c = 0; c < qkv_dim; ++c) {
-        // Row c of [kernel, qkv_dim] holds the taps oldest..newest.
-        const float v = conv_w[static_cast<std::size_t>(c) * kernel + (kernel - 1)] * qkv_gate[c];
-        conv_out[c] = silu(v);
+        float acc = 0.0f;
+        for (std::uint32_t k = 0; k < kernel; ++k) {
+            const float val = (k < hist) ? conv_hist[static_cast<std::size_t>(k) * qkv_dim + c]
+                                        : qkv_gate[c];
+            acc += val * conv_w[static_cast<std::size_t>(c) * kernel + k];
+        }
+        conv_out[c] = silu(acc);
+    }
+    for (std::uint32_t k = 0; k + 1 < hist; ++k) {
+        std::memcpy(&conv_hist[static_cast<std::size_t>(k) * qkv_dim],
+                    &conv_hist[static_cast<std::size_t>(k + 1) * qkv_dim],
+                    qkv_dim * sizeof(float));
+    }
+    if (hist > 0) {
+        std::memcpy(&conv_hist[static_cast<std::size_t>(hist - 1) * qkv_dim],
+                    qkv_gate.data(), qkv_dim * sizeof(float));
     }
 
-    const float q_scale = 1.0f / std::sqrt(static_cast<float>(dh));
     std::vector<float> out(inner);
-    const std::uint32_t heads_per_k = nvh / nkh;
-    std::vector<float> qn(dh), kn(dh);
     for (std::uint32_t hv = 0; hv < nvh; ++hv) {
-        const std::uint32_t hk = hv / heads_per_k;
+        const std::uint32_t hk = hv % nkh;
         const float* q_raw = conv_out.data() + hk * dh;
         const float* k_raw = conv_out.data() + nkh * dh + hk * dh;
-        const float* v = conv_out.data() + 2 * nkh * dh + hv * dh;
+        const float* v_vec = conv_out.data() + 2 * nkh * dh + hv * dh;
 
         float qq = 0.0f, kk = 0.0f;
         for (std::uint32_t i = 0; i < dh; ++i) {
             qq += q_raw[i] * q_raw[i];
             kk += k_raw[i] * k_raw[i];
         }
-        const float q_inv = q_scale / std::sqrt(qq + 1e-12f);
+        const float q_inv = 1.0f / std::sqrt(qq + 1e-12f);
         const float k_inv = 1.0f / std::sqrt(kk + 1e-12f);
+        std::vector<float> qn(dh), kn(dh);
         for (std::uint32_t i = 0; i < dh; ++i) {
             qn[i] = q_raw[i] * q_inv;
             kn[i] = k_raw[i] * k_inv;
         }
 
         const float beta = sigmoid(beta_alpha[hv]);
-        const float alpha = beta_alpha[nvh + hv];
-        const float dt = softplus(alpha + dt_bias[hv]);
-        // Decay is explicit; from a zero state it does not change this token.
-        const float decay = std::exp(dt * ssm_a[hv]);
-        (void)decay;
+        const float dt = softplus(beta_alpha[nvh + hv] + dt_bias[hv]);
+        const float g = dt * ssm_a[hv]; // ssm_a is already negative
 
-        // One-token delta rule from a zero state: state = beta * k (x) v.
-        float vq = 0.0f;
-        for (std::uint32_t j = 0; j < dh; ++j) vq += v[j] * qn[j];
-        std::vector<float> head_out(dh);
-        for (std::uint32_t i = 0; i < dh; ++i) head_out[i] = beta * kn[i] * vq;
-
-        double ss = 0.0;
-        for (std::uint32_t i = 0; i < dh; ++i) ss += static_cast<double>(head_out[i]) * head_out[i];
-        const float inv = static_cast<float>(1.0 / std::sqrt(ss / dh + cfg.rms_norm_eps));
-        for (std::uint32_t i = 0; i < dh; ++i) {
-            const float g = qkv_gate[qkv_dim + hv * dh + i];
-            out[hv * dh + i] = head_out[i] * inv * norm_w[i] * silu(g);
+        float* S = &ssm_state[static_cast<std::size_t>(hv) * dh * dh];
+        for (std::uint32_t j = 0; j < dh; ++j) {
+            float sk = 0.0f;
+            for (std::uint32_t i = 0; i < dh; ++i) {
+                S[i * dh + j] *= std::exp(g);
+                sk += S[i * dh + j] * kn[i];
+            }
+            const float delta = beta * (v_vec[j] - sk);
+            for (std::uint32_t i = 0; i < dh; ++i) {
+                S[i * dh + j] += kn[i] * delta;
+            }
+        }
+        const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+        float ss = 0.0f;
+        std::vector<float> o(dh, 0.0f);
+        for (std::uint32_t j = 0; j < dh; ++j) {
+            for (std::uint32_t i = 0; i < dh; ++i) o[j] += S[i * dh + j] * qn[i];
+            o[j] *= scale;
+            ss += o[j] * o[j];
+        }
+        const float inv = 1.0f / std::sqrt(ss / dh + cfg.rms_norm_eps);
+        for (std::uint32_t j = 0; j < dh; ++j) {
+            const float z = qkv_gate[qkv_dim + hv * dh + j];
+            out[hv * dh + j] = o[j] * inv * norm_w[j] * sigmoid(z);
         }
     }
     return matvec(out_w, d, inner, out);
@@ -855,38 +1025,464 @@ std::vector<float> Qwen4ExpRunner::eval_ssm_layer(std::uint32_t layer,
     const auto attn_hc =
         hc_mix(weights_, layer, "attn", streams, hc, d, cfg.hyper_connection_low_rank,
                cfg.rms_norm_eps);
-    std::vector<float> attn_in(d, 0.0f);
-    for (std::uint32_t s = 0; s < hc; ++s) {
-        for (std::uint32_t i = 0; i < d; ++i) attn_in[i] += attn_hc.streams[s * d + i];
-    }
-    for (float& v : attn_in) v /= static_cast<float>(hc);
-    const auto attn_out = gated_delta_net(weights_, layer, attn_in);
+    std::vector<float> conv_hist(static_cast<std::size_t>(cfg.ssm_conv_kernel - 1) *
+                                     ((2 * cfg.ssm_group_count + cfg.ssm_time_step_rank) *
+                                      cfg.ssm_state_size),
+                                 0.0f);
+    std::vector<float> ssm_state(static_cast<std::size_t>(cfg.ssm_time_step_rank) *
+                                     cfg.ssm_state_size * cfg.ssm_state_size,
+                                 0.0f);
+    const auto attn_out =
+        gated_delta_net(weights_, layer, attn_hc.streams, conv_hist, ssm_state);
 
-    std::vector<float> after_attn(streams.size());
-    for (std::uint32_t s = 0; s < hc; ++s) {
-        for (std::uint32_t i = 0; i < d; ++i) {
-            after_attn[s * d + i] =
-                attn_hc.streams[s * d + i] + attn_hc.coeff[s] * attn_out[i];
-        }
-    }
+    std::vector<float> after_attn(streams.begin(), streams.end());
+    hc_combine(attn_hc.coeff, attn_out, hc, d, after_attn);
 
     const auto ffn_hc =
         hc_mix(weights_, layer, "ffn", after_attn, hc, d, cfg.hyper_connection_low_rank,
                cfg.rms_norm_eps);
-    std::vector<float> ffn_in(d, 0.0f);
-    for (std::uint32_t s = 0; s < hc; ++s) {
-        for (std::uint32_t i = 0; i < d; ++i) ffn_in[i] += ffn_hc.streams[s * d + i];
-    }
-    for (float& v : ffn_in) v /= static_cast<float>(hc);
-    const auto ffn_out = moe_forward(weights_, layer, ffn_in);
+    const auto ffn_out = moe_forward(weights_, layer, ffn_hc.streams);
 
-    std::vector<float> out(streams.size());
+    std::vector<float> out = after_attn;
+    hc_combine(ffn_hc.coeff, ffn_out, hc, d, out);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Full forward: 40-layer trunk (30 GatedDeltaNet + 10 full attention) and the
+// Hyper-Connection LM head.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Grouped RMSNorm: one RMS over the `d` values of each of `hc` streams, then
+// the [hc*d] gamma.
+std::vector<float> grouped_rms_norm(std::span<const float> x, const std::vector<float>& w,
+                                   std::uint32_t hc, std::uint32_t d, float eps) {
+    std::vector<float> y(x.size());
     for (std::uint32_t s = 0; s < hc; ++s) {
+        double ss = 0.0;
         for (std::uint32_t i = 0; i < d; ++i) {
-            out[s * d + i] = ffn_hc.streams[s * d + i] + ffn_hc.coeff[s] * ffn_out[i];
+            const float v = x[s * d + i];
+            ss += static_cast<double>(v) * v;
+        }
+        const float inv = static_cast<float>(1.0 / std::sqrt(ss / d + eps));
+        for (std::uint32_t i = 0; i < d; ++i) {
+            y[s * d + i] = x[s * d + i] * inv * w[s * d + i];
         }
     }
-    return out;
+    return y;
+}
+
+void rms_norm_head(float* x, const float* w, std::uint32_t n, float eps) {
+    double ss = 0.0;
+    for (std::uint32_t i = 0; i < n; ++i) ss += static_cast<double>(x[i]) * x[i];
+    const float inv = static_cast<float>(1.0 / std::sqrt(ss / n + eps));
+    for (std::uint32_t i = 0; i < n; ++i) x[i] = x[i] * inv * w[i];
+}
+
+// Partial NeoX RoPE over the first `rot_dim` values of each head.
+void rope_neox_partial(float* x, std::uint32_t n_heads, std::uint32_t head_dim,
+                       std::uint32_t rot_dim, std::uint32_t pos, float base) {
+    const std::uint32_t half = rot_dim / 2;
+    for (std::uint32_t h = 0; h < n_heads; ++h) {
+        float* head = x + static_cast<std::size_t>(h) * head_dim;
+        for (std::uint32_t i = 0; i < half; ++i) {
+            const float theta = std::pow(base, -2.0f * static_cast<float>(i) /
+                                                   static_cast<float>(rot_dim));
+            const float angle = static_cast<float>(pos) * theta;
+            const float c = std::cos(angle);
+            const float s = std::sin(angle);
+            const float a = head[i];
+            const float b = head[i + half];
+            head[i] = a * c - b * s;
+            head[i + half] = b * c + a * s;
+        }
+    }
+}
+
+// One full-attention token: Q(+gate)/K/V, per-head QK RMSNorm, partial NeoX
+// RoPE, KV append, causal GQA attention, sigmoid gate, output projection.
+std::vector<float> full_attention_step(const Qwen4ExpWeights& w, std::uint32_t layer,
+                                       std::span<const float> x, std::uint32_t pos,
+                                       std::vector<float>& k_cache,
+                                       std::vector<float>& v_cache, bool kv_f16) {
+    const auto& cfg = w.config();
+    const std::string p = layer_prefix(layer);
+    const std::uint32_t d = cfg.d_model;
+    const std::uint32_t nq = cfg.n_q_heads;
+    const std::uint32_t nkv = cfg.n_kv_heads;
+    const std::uint32_t dh = cfg.d_head;
+    const std::uint32_t q_dim = nq * dh;
+    const std::uint32_t kv_dim = nkv * dh;
+    const std::uint32_t group = nq / nkv;
+    const float eps = cfg.rms_norm_eps;
+
+    const auto q_w = w.read_f32(p + "attn_q.weight");
+    const auto k_w = w.read_f32(p + "attn_k.weight");
+    const auto v_w = w.read_f32(p + "attn_v.weight");
+    const auto o_w = w.read_f32(p + "attn_output.weight");
+    const auto qn_w = w.read_f32(p + "attn_q_norm.weight");
+    const auto kn_w = w.read_f32(p + "attn_k_norm.weight");
+
+    // The Hyper-Connection mixer already normalized the input; there is no
+    // separate pre-attention norm tensor on this architecture.
+    const std::span<const float> xn = x;
+    const auto qg = matvec(q_w, 2 * q_dim, d, xn);
+    auto k = matvec(k_w, kv_dim, d, xn);
+    const auto v = matvec(v_w, kv_dim, d, xn);
+
+    std::vector<float> q(q_dim), gate(q_dim);
+    for (std::uint32_t h = 0; h < nq; ++h) {
+        for (std::uint32_t i = 0; i < dh; ++i) {
+            q[h * dh + i] = qg[h * 2 * dh + i];
+            gate[h * dh + i] = qg[h * 2 * dh + dh + i];
+        }
+        rms_norm_head(&q[h * dh], qn_w.data(), dh, eps);
+    }
+    for (std::uint32_t h = 0; h < nkv; ++h) {
+        rms_norm_head(&k[h * dh], kn_w.data(), dh, eps);
+    }
+
+    rope_neox_partial(q.data(), nq, dh, cfg.rope_rot_dim, pos, cfg.rope_freq_base);
+    rope_neox_partial(k.data(), nkv, dh, cfg.rope_rot_dim, pos, cfg.rope_freq_base);
+
+    auto store_k = k;
+    auto store_v = v;
+    if (kv_f16) {
+        // Round through F16 exactly as an F16 KV cache would.
+        for (auto& val : store_k) val = static_cast<float>(static_cast<__fp16>(val));
+        for (auto& val : store_v) val = static_cast<float>(static_cast<__fp16>(val));
+    }
+    std::copy(store_k.begin(), store_k.end(),
+              k_cache.begin() + static_cast<std::size_t>(pos) * kv_dim);
+    std::copy(store_v.begin(), store_v.end(),
+              v_cache.begin() + static_cast<std::size_t>(pos) * kv_dim);
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+    std::vector<float> attn(q_dim, 0.0f);
+    std::vector<float> scores(static_cast<std::size_t>(pos) + 1);
+    for (std::uint32_t h = 0; h < nq; ++h) {
+        const std::uint32_t kh = h / group;
+        const float* qh = &q[h * dh];
+        float max_score = -INFINITY;
+        for (std::uint32_t j = 0; j <= pos; ++j) {
+            const float* kj = &k_cache[static_cast<std::size_t>(j) * kv_dim + kh * dh];
+            double acc = 0.0;
+            for (std::uint32_t i = 0; i < dh; ++i) acc += static_cast<double>(qh[i]) * kj[i];
+            scores[j] = static_cast<float>(acc) * scale;
+            max_score = std::max(max_score, scores[j]);
+        }
+        double sum = 0.0;
+        for (std::uint32_t j = 0; j <= pos; ++j) {
+            scores[j] = std::exp(scores[j] - max_score);
+            sum += scores[j];
+        }
+        const float inv_sum = static_cast<float>(1.0 / sum);
+        for (std::uint32_t j = 0; j <= pos; ++j) {
+            const float pj = scores[j] * inv_sum;
+            const float* vj = &v_cache[static_cast<std::size_t>(j) * kv_dim + kh * dh];
+            for (std::uint32_t i = 0; i < dh; ++i) attn[h * dh + i] += pj * vj[i];
+        }
+    }
+    for (std::uint32_t i = 0; i < q_dim; ++i) attn[i] *= sigmoid(gate[i]);
+    return matvec(o_w, d, q_dim, attn);
+}
+
+// Row indices the PLE gather reads for token `t` of the full sequence.
+std::vector<std::uint32_t> ple_rows_for(const Qwen4ExpConfig& cfg,
+                                        const std::vector<std::int32_t>& seq,
+                                        std::uint32_t t) {
+    const std::uint32_t n_gram = cfg.ple_ngram_size;
+    const std::uint32_t per_gram = cfg.ple_heads_per_ngram;
+    const std::int32_t eos = static_cast<std::int32_t>(cfg.ple_eos_token_id);
+    std::vector<std::int32_t> ctx(n_gram);
+    ctx[0] = seq[t];
+    bool cut = false;
+    for (std::uint32_t s = 1; s < n_gram; ++s) {
+        const std::int32_t prev = (t >= s) ? seq[t - s] : -1;
+        if (cut || prev < 0 || prev == eos) {
+            cut = true;
+            ctx[s] = eos;
+        } else {
+            ctx[s] = prev;
+        }
+    }
+    std::vector<std::uint32_t> rows;
+    rows.reserve((n_gram - 1) * per_gram);
+    for (std::uint32_t n = 2; n <= n_gram; ++n) {
+        std::uint64_t mixed = static_cast<std::uint64_t>(ctx[0]) * cfg.ple_layer_multipliers[0];
+        for (std::uint32_t j = 1; j < n; ++j) {
+            mixed ^= static_cast<std::uint64_t>(ctx[j]) * cfg.ple_layer_multipliers[j];
+        }
+        const std::uint32_t base = (n - 2) * per_gram;
+        for (std::uint32_t g = 0; g < per_gram; ++g) {
+            const std::uint32_t h = base + g;
+            rows.push_back(static_cast<std::uint32_t>(
+                mixed % cfg.ple_head_vocab_sizes[h] + cfg.ple_head_offsets[h]));
+        }
+    }
+    return rows;
+}
+
+// One PLE sublayer on one token: key/query gate, value broadcast, gated norm,
+// dilated depthwise causal conv, and the residual into every HC stream.
+void ple_sublayer(const Qwen4ExpWeights& w, std::uint32_t layer,
+                  std::vector<float>& streams, std::span<const float> emb,
+                  std::vector<float>& conv_hist, std::uint32_t hc, std::uint32_t d,
+                  std::uint32_t n_heads, std::uint32_t embd, std::uint32_t ngram,
+                  std::uint32_t conv_kern, float eps) {
+    const std::string p = layer_prefix(layer);
+    const auto key_w = w.read_f32(p + "ple_key.weight");
+    const auto value_w = w.read_f32(p + "ple_value.weight");
+    const auto norm_key = w.read_f32(p + "ple_norm_key.weight");
+    const auto norm_query = w.read_f32(p + "ple_norm_query.weight");
+    const auto norm_conv = w.read_f32(p + "ple_norm_conv.weight");
+    const auto conv_w = w.read_f32(p + "ple_conv1d.weight");
+    (void) n_heads;
+    (void) embd;
+
+    const std::uint32_t hc_dim = hc * d;
+    // E is the flattened per-head gather: n_heads * embd_per_head values.
+    const std::uint32_t ple_dim = static_cast<std::uint32_t>(emb.size());
+    const auto key = grouped_rms_norm(matvec(key_w, hc_dim, ple_dim, emb), norm_key, hc, d, eps);
+    const auto query = grouped_rms_norm(streams, norm_query, hc, d, eps);
+    const auto value = matvec(value_w, d, ple_dim, emb);
+
+    std::vector<float> gate(hc);
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        double acc = 0.0;
+        for (std::uint32_t i = 0; i < d; ++i) {
+            acc += static_cast<double>(key[s * d + i]) * query[s * d + i];
+        }
+        const float sc = static_cast<float>(acc) / std::sqrt(static_cast<float>(d));
+        const float mag = std::sqrt(std::max(std::abs(sc), 1e-6f));
+        gate[s] = sigmoid((sc < 0.0f ? -1.0f : 1.0f) * mag);
+    }
+    std::vector<float> gated(hc_dim);
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        for (std::uint32_t i = 0; i < d; ++i) gated[s * d + i] = value[i] * gate[s];
+    }
+    const auto normalized = grouped_rms_norm(gated, norm_conv, hc, d, eps);
+
+    const std::uint32_t hist = (conv_kern - 1) * ngram;
+    std::vector<float> conv_out(hc_dim);
+    for (std::uint32_t i = 0; i < hc_dim; ++i) {
+        float acc = 0.0f;
+        for (std::uint32_t k = 0; k < conv_kern; ++k) {
+            const std::uint32_t idx = k * ngram;
+            const float val = (idx < hist) ? conv_hist[static_cast<std::size_t>(idx) * hc_dim + i]
+                                           : normalized[i];
+            acc += val * conv_w[static_cast<std::size_t>(i) * conv_kern + k];
+        }
+        conv_out[i] = silu(acc);
+    }
+    for (std::uint32_t r = 0; r + 1 < hist; ++r) {
+        std::memcpy(&conv_hist[static_cast<std::size_t>(r) * hc_dim],
+                    &conv_hist[static_cast<std::size_t>(r + 1) * hc_dim],
+                    hc_dim * sizeof(float));
+    }
+    if (hist > 0) {
+        std::memcpy(&conv_hist[static_cast<std::size_t>(hist - 1) * hc_dim],
+                    normalized.data(), hc_dim * sizeof(float));
+    }
+
+    for (std::uint32_t i = 0; i < hc_dim; ++i) streams[i] += gated[i] + conv_out[i];
+}
+
+} // namespace
+
+void Qwen4ExpRunner::ForwardState::reset() {
+    n_tokens = 0;
+    tokens.clear();
+    for (auto& k : k_cache) std::fill(k.begin(), k.end(), 0.0f);
+    for (auto& v : v_cache) std::fill(v.begin(), v.end(), 0.0f);
+    for (auto& s : ssm) {
+        std::fill(s.conv.begin(), s.conv.end(), 0.0f);
+        std::fill(s.state.begin(), s.state.end(), 0.0f);
+    }
+    for (auto& c : ple_conv) std::fill(c.begin(), c.end(), 0.0f);
+}
+
+Qwen4ExpRunner::ForwardState Qwen4ExpRunner::create_forward_state(
+    std::uint32_t max_tokens) const {
+    const auto& cfg = config();
+    ForwardState st;
+    st.max_tokens = max_tokens;
+    st.k_cache.resize(cfg.n_layers);
+    st.v_cache.resize(cfg.n_layers);
+    st.ssm.resize(cfg.n_layers);
+    st.ple_conv.resize(cfg.n_layers);
+    const std::uint32_t kv_dim = cfg.n_kv_heads * cfg.d_head;
+    const std::uint32_t qkv_dim = (2 * cfg.ssm_group_count + cfg.ssm_time_step_rank) *
+                                  cfg.ssm_state_size;
+    for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+        if (cfg.is_full_attention(l)) {
+            st.k_cache[l].assign(static_cast<std::size_t>(max_tokens) * kv_dim, 0.0f);
+            st.v_cache[l].assign(static_cast<std::size_t>(max_tokens) * kv_dim, 0.0f);
+        } else {
+            st.ssm[l].conv.assign(static_cast<std::size_t>(cfg.ssm_conv_kernel - 1) * qkv_dim, 0.0f);
+            st.ssm[l].state.assign(static_cast<std::size_t>(cfg.ssm_time_step_rank) *
+                                       cfg.ssm_state_size * cfg.ssm_state_size,
+                                   0.0f);
+        }
+        if (cfg.has_ple(l)) {
+            const std::uint32_t hist = (cfg.ple_conv_kernel - 1) * cfg.ple_ngram_size;
+            st.ple_conv[l].assign(static_cast<std::size_t>(hist) *
+                                     cfg.hyper_connection_count * cfg.d_model,
+                                 0.0f);
+        }
+    }
+    return st;
+}
+
+const std::vector<std::uint8_t>& Qwen4ExpRunner::token_embd_raw() const {
+    if (token_embd_raw_.empty()) token_embd_raw_ = weights_.read_raw("token_embd.weight");
+    return token_embd_raw_;
+}
+
+const std::vector<std::uint8_t>& Qwen4ExpRunner::output_raw() const {
+    if (output_raw_.empty()) {
+        const auto* t = weights_.find("output.weight");
+        if (t == nullptr) throw std::runtime_error("Qwen4ExpRunner: output.weight is not bound");
+        output_n_vocab_ = static_cast<std::uint32_t>(t->dims[1]);
+        output_n_embd_ = static_cast<std::uint32_t>(t->dims[0]);
+        output_raw_ = weights_.read_raw("output.weight");
+    }
+    return output_raw_;
+}
+
+std::vector<float> Qwen4ExpRunner::eval_logits_f32(std::span<const std::int32_t> tokens,
+                                                   ForwardState& state,
+                                                   std::uint32_t start_pos) const {
+    const auto& cfg = config();
+    const std::uint32_t hc = cfg.hyper_connection_count;
+    const std::uint32_t d = cfg.d_model;
+    const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());
+    if (T == 0) {
+        throw std::invalid_argument("Qwen4ExpRunner::eval_logits_f32: empty tokens");
+    }
+    if (state.max_tokens == 0) {
+        throw std::invalid_argument(
+            "Qwen4ExpRunner::eval_logits_f32: state was not created by create_forward_state");
+    }
+    if (start_pos != state.n_tokens) {
+        throw std::invalid_argument(
+            "Qwen4ExpRunner::eval_logits_f32: start_pos " + std::to_string(start_pos) +
+            " does not match the state's " + std::to_string(state.n_tokens) + " tokens");
+    }
+    if (start_pos + T > state.max_tokens) {
+        throw std::invalid_argument(
+            "Qwen4ExpRunner::eval_logits_f32: tokens exceed the state capacity");
+    }
+
+    const std::uint32_t n_trunk = cfg.n_layers - cfg.nextn_predict_layers;
+
+    // Whole sequence up to the end of this chunk, for the PLE n-gram window.
+    std::vector<std::int32_t> seq = state.tokens;
+    seq.insert(seq.end(), tokens.begin(), tokens.end());
+
+    // Per-token HC residual streams, initialized from the token embedding.
+    std::vector<std::vector<float>> res(
+        T, std::vector<float>(static_cast<std::size_t>(hc) * d, 0.0f));
+    for (std::uint32_t t = 0; t < T; ++t) {
+        const auto emb = weights_.read_rows("token_embd.weight",
+                                            static_cast<std::uint64_t>(tokens[t]), 1);
+        for (std::uint32_t s = 0; s < hc; ++s) {
+            std::copy(emb.begin(), emb.end(), res[t].begin() + static_cast<std::size_t>(s) * d);
+        }
+    }
+
+    // PLE gather is per token, shared by the one PLE layer.
+    const auto table_rows = [&]() -> std::uint64_t {
+        const auto* t = weights_.find("per_layer_token_embd.weight");
+        return t ? t->dims[1] : 0;
+    }();
+    const std::uint32_t ple_heads = (cfg.ple_ngram_size - 1) * cfg.ple_heads_per_ngram;
+    const std::uint32_t ple_embd = cfg.ple_embd_per_layer;
+    std::vector<std::vector<float>> ple_emb(T);
+    if (table_rows > 0 && ple_heads > 0) {
+        for (std::uint32_t t = 0; t < T; ++t) {
+            const auto rows = ple_rows_for(cfg, seq, start_pos + t);
+            ple_emb[t].resize(static_cast<std::size_t>(ple_heads) * ple_embd);
+            for (std::uint32_t h = 0; h < ple_heads; ++h) {
+                const std::uint64_t row = std::min<std::uint64_t>(rows[h], table_rows - 1);
+                const auto vals = weights_.read_rows("per_layer_token_embd.weight", row, 1);
+                std::copy(vals.begin(), vals.end(),
+                          ple_emb[t].begin() + static_cast<std::size_t>(h) * ple_embd);
+            }
+        }
+    }
+
+    for (std::uint32_t l = 0; l < n_trunk; ++l) {
+        const bool full = cfg.is_full_attention(l);
+        const bool has_ple = cfg.has_ple(l);
+        for (std::uint32_t t = 0; t < T; ++t) {
+            const std::uint32_t pos = start_pos + t;
+            if (has_ple) {
+                ple_sublayer(weights_, l, res[t], ple_emb[t], state.ple_conv[l], hc, d,
+                             ple_heads, ple_embd, cfg.ple_ngram_size, cfg.ple_conv_kernel,
+                             cfg.rms_norm_eps);
+            }
+            HcMix am = hc_mix(weights_, l, "attn", res[t], hc, d,
+                              cfg.hyper_connection_low_rank, cfg.rms_norm_eps);
+            std::vector<float> block;
+            if (full) {
+                block = full_attention_step(weights_, l, am.streams, pos, state.k_cache[l],
+                                            state.v_cache[l], state.kv_f16);
+            } else {
+                block = gated_delta_net(weights_, l, am.streams, state.ssm[l].conv,
+                                        state.ssm[l].state);
+            }
+            hc_combine(am.coeff, block, hc, d, res[t]);
+
+            HcMix fm = hc_mix(weights_, l, "ffn", res[t], hc, d,
+                              cfg.hyper_connection_low_rank, cfg.rms_norm_eps);
+            const auto ffn_out = moe_forward(weights_, l, fm.streams);
+            hc_combine(fm.coeff, ffn_out, hc, d, res[t]);
+        }
+    }
+
+    state.tokens = std::move(seq);
+    state.n_tokens += T;
+
+    // Final Hyper-Connection mixer is the output norm; then the LM head.
+    const auto head = hc_mix_impl(weights_, "output_hc_norm.weight", "output_hc_down.weight",
+                                 "output_hc_up.weight", res.back(), hc, d,
+                                 cfg.hyper_connection_low_rank, cfg.rms_norm_eps);
+
+    const auto& raw = output_raw();
+    if (output_n_vocab_ != cfg.vocab_size) {
+        throw std::runtime_error("Qwen4ExpRunner: output.weight does not match the vocabulary");
+    }
+    const auto* out_t = weights_.find("output.weight");
+    const std::uint64_t row_bytes = out_t->byte_size / output_n_vocab_;
+    std::vector<float> logits(output_n_vocab_);
+    constexpr std::uint32_t kChunk = 2048;
+    std::vector<float> deq(static_cast<std::size_t>(kChunk) * output_n_embd_);
+    for (std::uint32_t r0 = 0; r0 < output_n_vocab_; r0 += kChunk) {
+        const std::uint32_t rn = std::min(kChunk, output_n_vocab_ - r0);
+        dequantize_to_f32(out_t->type, raw.data() + r0 * row_bytes, deq.data(),
+                          static_cast<std::uint64_t>(rn) * output_n_embd_);
+        for (std::uint32_t r = 0; r < rn; ++r) {
+            double acc = 0.0;
+            const float* row = deq.data() + static_cast<std::size_t>(r) * output_n_embd_;
+            for (std::uint32_t i = 0; i < output_n_embd_; ++i) {
+                acc += static_cast<double>(row[i]) * head.streams[i];
+            }
+            logits[r0 + r] = static_cast<float>(acc);
+        }
+    }
+    return logits;
+}
+
+std::vector<float> Qwen4ExpRunner::eval_logits_f32_warm(std::span<const std::int32_t> tokens,
+                                                        ForwardState& state) const {
+    if (state.n_tokens == 0) {
+        throw std::invalid_argument(
+            "Qwen4ExpRunner::eval_logits_f32_warm: the state holds no prefix to reuse");
+    }
+    return eval_logits_f32(tokens, state, state.n_tokens);
 }
 
 // ---------------------------------------------------------------------------
@@ -908,35 +1504,13 @@ std::vector<float> ref_matvec(const std::vector<float>& W, std::uint32_t out_row
     return y;
 }
 
-std::vector<float> ref_rmsnorm(std::span<const float> x, const std::vector<float>& weight,
-                              float eps) {
-    float ss = 0.0f;
-    for (float v : x) ss += v * v;
-    const float inv = 1.0f / std::sqrt(ss / static_cast<float>(x.size()) + eps);
-    std::vector<float> y(x.size());
-    for (std::size_t i = 0; i < x.size(); ++i) y[i] = weight[i] * x[i] * inv;
-    return y;
-}
-
-std::vector<float> ref_softmax(std::span<const float> x) {
-    float m = *std::max_element(x.begin(), x.end());
-    std::vector<float> e(x.size());
-    float sum = 0.0f;
-    for (std::size_t i = 0; i < x.size(); ++i) {
-        e[i] = std::exp(x[i] - m);
-        sum += e[i];
-    }
-    for (float& v : e) v /= sum;
-    return e;
-}
-
 float ref_silu(float x) { return x * (1.0f / (1.0f + std::exp(-x))); }
 float ref_sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 float ref_softplus(float x) { return std::log(1.0f + std::exp(x)); }
 
 struct RefHc {
-    std::vector<float> streams;
-    std::vector<float> coeff;
+    std::vector<float> streams; // mixed [d]
+    std::vector<float> coeff;   // [hc]
 };
 
 RefHc ref_hc(const Qwen4ExpWeights& w, std::uint32_t layer, const std::string& tag,
@@ -950,22 +1524,30 @@ RefHc ref_hc(const Qwen4ExpWeights& w, std::uint32_t layer, const std::string& t
     const std::uint32_t down_out = static_cast<std::uint32_t>(down_t->dims[1]);
     const std::uint32_t h = hc * d;
 
-    const auto n = ref_rmsnorm(x, norm, eps);
-    const auto low = ref_matvec(down_w, down_out, h, n);
-    std::vector<float> lowrank(low.begin(), low.begin() + low_rank);
-    const auto injected = ref_matvec(up_w, h, low_rank, lowrank);
+    std::vector<float> xn(h);
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        float ss = 0.0f;
+        for (std::uint32_t i = 0; i < d; ++i) ss += x[s * d + i] * x[s * d + i];
+        const float inv = 1.0f / std::sqrt(ss / static_cast<float>(d) + eps);
+        for (std::uint32_t i = 0; i < d; ++i) xn[s * d + i] = x[s * d + i] * inv * norm[s * d + i];
+    }
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    const auto li = ref_matvec(down_w, down_out, h, xn);
+    std::vector<float> lo(low_rank);
+    for (std::uint32_t i = 0; i < low_rank; ++i) lo[i] = ref_silu(li[i] * inv_hc);
+    const auto gate = ref_matvec(up_w, h, low_rank, lo);
 
-    std::vector<float> logits(hc);
-    for (std::uint32_t s = 0; s < hc; ++s) logits[s] = low[low_rank + s];
     RefHc out;
-    out.coeff = ref_softmax(logits);
-    out.streams.assign(h, 0.0f);
+    out.streams.assign(d, 0.0f);
     for (std::uint32_t s = 0; s < hc; ++s) {
         for (std::uint32_t i = 0; i < d; ++i) {
-            float mixed = 0.0f;
-            for (std::uint32_t t = 0; t < hc; ++t) mixed += out.coeff[t] * x[t * d + i];
-            out.streams[s * d + i] = mixed + injected[s * d + i];
+            out.streams[i] += xn[s * d + i] * ref_sigmoid(gate[s * d + i]) * inv_hc;
         }
+    }
+    out.coeff.resize(hc);
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        const float inj = (down_out > low_rank) ? li[low_rank + s] * inv_hc : 0.0f;
+        out.coeff[s] = 2.0f * ref_sigmoid(inj);
     }
     return out;
 }
@@ -994,11 +1576,11 @@ std::vector<float> ref_gdn(const Qwen4ExpWeights& w, std::uint32_t layer,
     for (std::uint32_t c = 0; c < qkv_dim; ++c) {
         cv[c] = ref_silu(conv[static_cast<std::size_t>(c) * kernel + kernel - 1] * qkv_gate[c]);
     }
-    const float q_scale = 1.0f / std::sqrt(static_cast<float>(dh));
+    const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
     std::vector<float> o(inner);
-    const std::uint32_t repeat = nvh / nkh;
+    std::vector<float> S(static_cast<std::size_t>(dh) * dh);
     for (std::uint32_t hv = 0; hv < nvh; ++hv) {
-        const std::uint32_t hk = hv / repeat;
+        const std::uint32_t hk = hv % nkh;
         float qq = 0.0f, kk = 0.0f;
         for (std::uint32_t i = 0; i < dh; ++i) {
             const float q = cv[hk * dh + i];
@@ -1006,27 +1588,37 @@ std::vector<float> ref_gdn(const Qwen4ExpWeights& w, std::uint32_t layer,
             qq += q * q;
             kk += k * k;
         }
-        const float qs = q_scale / std::sqrt(qq + 1e-12f);
+        const float qs = 1.0f / std::sqrt(qq + 1e-12f);
         const float ks = 1.0f / std::sqrt(kk + 1e-12f);
+        std::vector<float> qn(dh), kn(dh);
+        for (std::uint32_t i = 0; i < dh; ++i) {
+            qn[i] = cv[hk * dh + i] * qs;
+            kn[i] = cv[nkh * dh + hk * dh + i] * ks;
+        }
         const float beta = ref_sigmoid(ba[hv]);
         const float dt = ref_softplus(ba[nvh + hv] + dtb[hv]);
-        (void)std::exp(dt * a[hv]); // zero state: decay does not change this token
+        (void) std::exp(dt * a[hv]); // zero state: decay does not change this token
 
-        // Zero state: delta = v, state = beta * k (x) v, out = state^T q.
-        float vq = 0.0f;
+        // One delta-rule step from the zero state, output over the value dim.
+        std::fill(S.begin(), S.end(), 0.0f);
+        std::vector<float> delta(dh);
         for (std::uint32_t j = 0; j < dh; ++j) {
-            vq += cv[2 * nkh * dh + hv * dh + j] * (cv[hk * dh + j] * qs);
-        }
-        std::vector<float> head(dh);
-        for (std::uint32_t i = 0; i < dh; ++i) {
-            head[i] = beta * (cv[nkh * dh + hk * dh + i] * ks) * vq;
+            float sk = 0.0f;
+            for (std::uint32_t i = 0; i < dh; ++i) sk += S[i * dh + j] * kn[i];
+            delta[j] = beta * (cv[2 * nkh * dh + hv * dh + j] - sk);
+            for (std::uint32_t i = 0; i < dh; ++i) S[i * dh + j] += kn[i] * delta[j];
         }
         float ss = 0.0f;
-        for (std::uint32_t i = 0; i < dh; ++i) ss += head[i] * head[i];
+        std::vector<float> head(dh, 0.0f);
+        for (std::uint32_t j = 0; j < dh; ++j) {
+            for (std::uint32_t i = 0; i < dh; ++i) head[j] += S[i * dh + j] * qn[i];
+            head[j] *= scale;
+            ss += head[j] * head[j];
+        }
         const float inv = 1.0f / std::sqrt(ss / dh + cfg.rms_norm_eps);
         for (std::uint32_t i = 0; i < dh; ++i) {
-            const float g = qkv_gate[qkv_dim + hv * dh + i];
-            o[hv * dh + i] = head[i] * inv * nw[i] * ref_silu(g);
+            const float z = qkv_gate[qkv_dim + hv * dh + i];
+            o[hv * dh + i] = head[i] * inv * nw[i] * ref_sigmoid(z);
         }
     }
     return ref_matvec(ow, d, inner, o);
@@ -1080,33 +1672,17 @@ std::vector<float> reference_ssm_layer(const Qwen4ExpWeights& w, std::uint32_t l
 
     const auto ahc = ref_hc(w, layer, "attn", streams, hc, d,
                             cfg.hyper_connection_low_rank, cfg.rms_norm_eps);
-    std::vector<float> ain(d);
-    for (std::uint32_t i = 0; i < d; ++i) {
-        float acc = 0.0f;
-        for (std::uint32_t s = 0; s < hc; ++s) acc += ahc.streams[s * d + i];
-        ain[i] = acc / static_cast<float>(hc);
-    }
-    const auto aout = ref_gdn(w, layer, ain);
-    std::vector<float> mid(streams.size());
+    const auto aout = ref_gdn(w, layer, ahc.streams);
+    std::vector<float> mid(streams.begin(), streams.end());
     for (std::uint32_t s = 0; s < hc; ++s) {
-        for (std::uint32_t i = 0; i < d; ++i) {
-            mid[s * d + i] = ahc.streams[s * d + i] + ahc.coeff[s] * aout[i];
-        }
+        for (std::uint32_t i = 0; i < d; ++i) mid[s * d + i] += aout[i] * ahc.coeff[s];
     }
     const auto fhc = ref_hc(w, layer, "ffn", mid, hc, d,
                             cfg.hyper_connection_low_rank, cfg.rms_norm_eps);
-    std::vector<float> fin(d);
-    for (std::uint32_t i = 0; i < d; ++i) {
-        float acc = 0.0f;
-        for (std::uint32_t s = 0; s < hc; ++s) acc += fhc.streams[s * d + i];
-        fin[i] = acc / static_cast<float>(hc);
-    }
-    const auto fout = ref_moe(w, layer, fin);
-    std::vector<float> out(streams.size());
+    const auto fout = ref_moe(w, layer, fhc.streams);
+    std::vector<float> out = mid;
     for (std::uint32_t s = 0; s < hc; ++s) {
-        for (std::uint32_t i = 0; i < d; ++i) {
-            out[s * d + i] = fhc.streams[s * d + i] + fhc.coeff[s] * fout[i];
-        }
+        for (std::uint32_t i = 0; i < d; ++i) out[s * d + i] += fout[i] * fhc.coeff[s];
     }
     return out;
 }

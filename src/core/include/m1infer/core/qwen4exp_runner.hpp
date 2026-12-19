@@ -151,6 +151,11 @@ public:
     std::vector<std::uint8_t> read_raw(std::string_view name) const;
     // Dequantized FP32 values of one dense tensor.
     std::vector<float> read_f32(std::string_view name) const;
+    // Dequantized FP32 values of `n_rows` consecutive rows starting at `row0`.
+    // A row is one index along the tensor's second dimension, so the huge token
+    // embedding and PLE tables are read a few rows at a time instead of whole.
+    std::vector<float> read_rows(std::string_view name, std::uint64_t row0,
+                                 std::uint64_t n_rows) const;
     // One routed expert's gate/up/down slices, dequantized to FP32.
     Qwen4ExpExpertWeights read_expert(std::uint32_t layer, std::uint32_t expert_id) const;
 
@@ -182,8 +187,59 @@ public:
 
     std::vector<float> eval_ssm_layer(std::uint32_t layer, std::span<const float> streams) const;
 
+    // Full-sequence evaluation state: KV for every full-attention layer, the
+    // recurrent conv/SSM state of every SSM layer, the PLE conv history and the
+    // tokens already ingested (the PLE n-gram window reads them). It survives
+    // between calls, so a second call on the same state is a Warm Prefix Turn.
+    struct ForwardState {
+        std::uint32_t max_tokens = 0;
+        std::uint32_t n_tokens = 0;
+        // Round K/V through F16 on append, as an F16 KV cache does. Off keeps
+        // the exact F32 values.
+        bool kv_f16 = false;
+        std::vector<std::int32_t> tokens;
+        // One entry per layer; only full-attention layers use k/v and only SSM
+        // layers use conv/ssm. Each is laid out for that layer's own shape.
+        std::vector<std::vector<float>> k_cache;
+        std::vector<std::vector<float>> v_cache;
+        struct SsmState {
+            std::vector<float> conv;  // [(conv_kernel-1) * qkv_dim]
+            std::vector<float> state; // [n_v_heads, d_head, d_head]
+        };
+        std::vector<SsmState> ssm;
+        std::vector<std::vector<float>> ple_conv; // [(conv_kernel-1)*ngram, hc*d]
+        void reset();
+    };
+
+    ForwardState create_forward_state(std::uint32_t max_tokens) const;
+
+    // Runs the trunk (every layer except the embedded nextn block) over
+    // `tokens`, starting at `start_pos`, and returns full-vocabulary FP32 logits
+    // for the last token. `state` must already hold exactly `start_pos` tokens:
+    // an empty state is a Cold Prefill, a populated one continues it (a Warm
+    // Prefix Turn reuses the KV Pages and SSM state). Throws
+    // std::invalid_argument when the state and start_pos disagree.
+    std::vector<float> eval_logits_f32(std::span<const std::int32_t> tokens,
+                                       ForwardState& state,
+                                       std::uint32_t start_pos = 0) const;
+
+    // Warm Prefix Turn variant: same as eval_logits_f32 with start_pos taken
+    // from the state, and requires a non-empty prefix.
+    std::vector<float> eval_logits_f32_warm(std::span<const std::int32_t> tokens,
+                                            ForwardState& state) const;
+
 private:
     Qwen4ExpWeights weights_;
+
+    // Large gathered tables kept as raw quant bytes across calls: the token
+    // embedding and the LM head are read once instead of per token.
+    mutable std::vector<std::uint8_t> token_embd_raw_;
+    mutable std::vector<std::uint8_t> output_raw_;
+    mutable std::uint32_t output_n_vocab_ = 0;
+    mutable std::uint32_t output_n_embd_ = 0;
+
+    const std::vector<std::uint8_t>& token_embd_raw() const;
+    const std::vector<std::uint8_t>& output_raw() const;
 };
 
 // Independent, deliberately naive CPU reference for one SSM layer, derived

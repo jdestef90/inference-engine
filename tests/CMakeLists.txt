@@ -111,6 +111,9 @@ target_link_libraries(verify_live_qwen4exp_ple PRIVATE m1infer_flags m1infer::co
 add_executable(verify_live_qwen4exp_ple_cache verify_live_qwen4exp_ple_cache.cpp)
 target_link_libraries(verify_live_qwen4exp_ple_cache PRIVATE m1infer_flags m1infer::core)
 
+add_executable(verify_live_qwen4exp_forward verify_live_qwen4exp_forward.cpp)
+target_link_libraries(verify_live_qwen4exp_forward PRIVATE m1infer_flags m1infer::core)
+
 m1infer_add_test(test_paged_attention
   SOURCES test_paged_attention.mm
   LIBS m1infer::metal)
