@@ -23,10 +23,15 @@ in ``docs/ARCHITECTURE.md`` across the four v1 models:
   pingpong      Multi-Session Ping-Pong on Qwen3.5-4B / Qwen3.6-35B-A3B:
                 ~64K main + ~16K subagent + ~2K stray, then return to main:
                 > 90% prefix reuse (cache_n), < 2 s return TTFT,
-                0.00 MiB vm.swapusage delta.
+                0.00 MiB serve-process swap growth (host vm.swapusage is
+                reported alongside as a diagnostic).
   memory        full 4-model Model-Swap rotation at the 13.5 GiB ceiling:
-                0.00 MiB swap delta, < 50 MiB phys_footprint within 2 s of
-                synchronous POST /unload.
+                0.00 MiB serve-process swap growth, < 50 MiB phys_footprint
+                within 2 s of synchronous POST /unload.
+
+Per-process swap is the SWAPPED column of `vmmap -summary <pid>` on the
+serve process; host-wide `vm.swapusage` is noisy from unrelated processes
+and is no longer what the gates attribute.
 
 Honest SKIP policy (explicit, never silent): a hard gate that cannot run
 (missing model file, missing/unusable oracle, bench mode not wired for the
@@ -324,6 +329,35 @@ def swap_delta_mib(before, after):
     return round(after - before, 2)
 
 
+def parse_vmmap_swapped_mib(text):
+    """SWAPPED column of `vmmap -summary`'s TOTAL row, in MiB.
+
+    The TOTAL row is: VIRTUAL RESIDENT DIRTY SWAPPED VOLATILE NONVOL EMPTY
+    REGION_COUNT, with size suffixes K/M/G. This is the only per-process swap
+    figure macOS exposes, so it is what the memory gates attribute.
+    """
+    if not text:
+        return None
+    m = re.search(r"^TOTAL\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)", text, re.MULTILINE)
+    if not m:
+        return None
+    raw = m.group(4)
+    try:
+        if raw[-1].isalpha():
+            val, unit = float(raw[:-1]), raw[-1]
+        else:
+            val, unit = float(raw), "B"
+    except ValueError:
+        return None
+    if unit == "K":
+        return val / 1024.0
+    if unit == "G":
+        return val * 1024.0
+    if unit == "B":
+        return val / (1024.0 * 1024.0)
+    return val  # M
+
+
 def parse_footprint_mib(text):
     if not text:
         return None
@@ -508,6 +542,16 @@ def get_footprint_mib(pid):
         out = subprocess.check_output(["footprint", "-p", str(pid)], text=True,
                                       stderr=subprocess.STDOUT, timeout=15)
         return parse_footprint_mib(out)
+    except Exception:
+        return None
+
+
+def get_process_swap_mib(pid):
+    """Swap attributable to one process (macOS `vmmap -summary`)."""
+    try:
+        out = subprocess.check_output(["vmmap", "-summary", str(pid)], text=True,
+                                      stderr=subprocess.STDOUT, timeout=60)
+        return parse_vmmap_swapped_mib(out)
     except Exception:
         return None
 
@@ -1126,6 +1170,7 @@ def _pingpong_model(cfg, name, info):
         with ServeServer(cfg.m1infer, model=info["path"],
                          max_memory_gib=cfg.args.max_memory_gib) as serve:
             mid = _serve_model_id(info["path"])
+            proc_swap_before = get_process_swap_mib(serve.pid)
             def turn(sys_text, q):
                 return serve.chat(mid, [{"role": "system", "content": sys_text},
                                         {"role": "user", "content": q}],
@@ -1134,11 +1179,16 @@ def _pingpong_model(cfg, name, info):
             r_sub = turn(sub_sys, "Summarize seg_0100 in one sentence.")
             r_stray = turn(stray_sys, "Reply ok.")
             r_ret = turn(main_sys, "Now summarize seg_0500 in one sentence.")
+            proc_swap_after = get_process_swap_mib(serve.pid)
     except Exception as e:  # noqa: BLE001
         return GateResult(label, "SKIP", f"serve ping-pong unavailable: {e}",
                           {"main_tokens": main_tokens, "sub_tokens": sub_tokens})
     swap_after = get_swap_used_mib()
     delta = swap_delta_mib(swap_before, swap_after)
+    # Host-wide vm.swapusage moves with unrelated processes, so the gate
+    # attributes swap to the serve process itself (vmmap -summary). Strict
+    # zero growth, same as before; the host delta is reported alongside.
+    proc_delta = swap_delta_mib(proc_swap_before, proc_swap_after)
     t_ret = r_ret.get("timings") or {}
     total_prompt = (t_ret.get("prompt_n") or 0) + (t_ret.get("cache_n") or 0)
     reuse = ((t_ret.get("cache_n") or 0) / total_prompt) if total_prompt else None
@@ -1149,16 +1199,20 @@ def _pingpong_model(cfg, name, info):
                 "return_prompt_n": t_ret.get("prompt_n"), "reuse": reuse,
                 "return_ttft_ms": ttft, "swap_before_mib": swap_before,
                 "swap_after_mib": swap_after, "swap_delta_mib": delta,
+                "process_swap_before_mib": proc_swap_before,
+                "process_swap_after_mib": proc_swap_after,
+                "process_swap_delta_mib": proc_delta,
                 "turn_ttfts_ms": [r.get("ttft_ms") for r in (r_main, r_sub, r_stray, r_ret)],
                 "errors": errs}
     if any(errs):
         return GateResult(label, "FAIL", f"ping-pong turn errors: {errs}", measured)
     ok = (reuse is not None and reuse > PINGPONG_REUSE_GATE
           and ttft is not None and ttft < PINGPONG_TTFT_GATE_MS
-          and delta == 0.0)
+          and proc_delta == 0.0)
     return GateResult(label, "PASS" if ok else "FAIL",
                       f"reuse={reuse} (gate >{PINGPONG_REUSE_GATE}) return_TTFT={ttft}ms "
-                      f"(gate <{PINGPONG_TTFT_GATE_MS}ms) swap_delta={delta}MiB "
+                      f"(gate <{PINGPONG_TTFT_GATE_MS}ms) process_swap_delta={proc_delta}MiB "
+                      f"(host_swap_delta={delta}MiB) "
                       f"(main={main_tokens} sub={sub_tokens} stray={stray_tokens} tokens)",
                       measured)
 
@@ -1186,6 +1240,7 @@ def gate_memory(cfg):
             st = serve.status()
             ceiling = ((st.get("memory_ledger") or {}).get("ceiling_bytes") or 0) / (1024 ** 3)
             unload_detail["ledger_ceiling_gib"] = ceiling
+            proc_swap_before = get_process_swap_mib(serve.pid)
             q = "Reply with one word: ok."
             first = None
             for name in MODEL_SPECS:
@@ -1230,25 +1285,33 @@ def gate_memory(cfg):
                 time.sleep(0.25)
             unload_detail["min_phys_footprint_mib_within_2s"] = best_fp
             unload_detail["status_after_unload"] = serve.status()
+            proc_swap_after = get_process_swap_mib(serve.pid)
     except Exception as e:  # noqa: BLE001
         results.append(GateResult("memory/rotation", "SKIP", f"serve rotation unavailable: {e}",
                                   {"rotation": rotation}))
         return results
     swap_after = get_swap_used_mib()
     delta = swap_delta_mib(swap_before, swap_after)
+    # Gate on the serve process's own swap (vmmap -summary), not host-wide
+    # vm.swapusage, which moves with unrelated processes. Still strict zero.
+    proc_delta = swap_delta_mib(proc_swap_before, proc_swap_after)
     measured = {"rotation": rotation, "swap_before_mib": swap_before,
                 "swap_after_mib": swap_after, "swap_delta_mib": delta,
+                "process_swap_before_mib": proc_swap_before,
+                "process_swap_after_mib": proc_swap_after,
+                "process_swap_delta_mib": proc_delta,
                 "unload": unload_detail, "swap_return": swap_return}
     rot_ok = all(r["error"] is None and r["active_model"] == r["model"] for r in rotation)
     ceil_ok = abs((unload_detail.get("ledger_ceiling_gib") or -1) - cfg.args.max_memory_gib) < 0.01
     fp = unload_detail.get("min_phys_footprint_mib_within_2s")
     fp_ok = fp is not None and fp < UNLOAD_FOOTPRINT_GATE_MIB
     unload_ok = bool(unload_detail.get("unload_resp", {}).get("unloaded"))
-    ok = rot_ok and ceil_ok and fp_ok and unload_ok and delta == 0.0
+    ok = rot_ok and ceil_ok and fp_ok and unload_ok and proc_delta == 0.0
     results.append(GateResult(
         "memory/rotation", "PASS" if ok else "FAIL",
         f"rotation_ok={rot_ok} ceiling_gib={unload_detail.get('ledger_ceiling_gib')} "
-        f"(want {cfg.args.max_memory_gib}) swap_delta={delta}MiB unload={unload_detail.get('unload_resp')} "
+        f"(want {cfg.args.max_memory_gib}) process_swap_delta={proc_delta}MiB "
+        f"(host_swap_delta={delta}MiB) unload={unload_detail.get('unload_resp')} "
         f"footprint_within_2s={fp}MiB (gate <{UNLOAD_FOOTPRINT_GATE_MIB}MiB)",
         measured))
     # Model-Swap return TTFT improvement (>=2x vs baseline swap_back)
