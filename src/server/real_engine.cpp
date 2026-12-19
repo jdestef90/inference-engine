@@ -992,7 +992,23 @@ public:
             static_cast<std::uint32_t>(ids.size()) + gen_cap + 16u;
         auto state = runner_->create_forward_state(seq_cap);
         const auto t_prefill0 = std::chrono::steady_clock::now();
-        const auto logits = runner_->eval_logits_f32(ids, state, 0);
+        // Prefill in the coordinator's current chunk size so a memory-pressure
+        // step-down (2048 -> 1024 -> 512) actually shrinks the working set and
+        // an abort is observed between chunks, not only between decode tokens.
+        const std::uint32_t chunk =
+            desired_chunk_tokens_ > 0 ? desired_chunk_tokens_ : 2048u;
+        std::vector<float> logits;
+        for (std::size_t off = 0; off < ids.size(); off += chunk) {
+            if (callbacks.should_abort && callbacks.should_abort()) {
+                result.stop = StopKind::Aborted;
+                return result;
+            }
+            if (off > 0 && callbacks.on_keepalive) callbacks.on_keepalive();
+            const std::size_t n = std::min<std::size_t>(chunk, ids.size() - off);
+            logits = runner_->eval_logits_f32(
+                std::span<const std::int32_t>(ids.data() + off, n), state,
+                static_cast<std::uint32_t>(off));
+        }
         const auto t_prefill1 = std::chrono::steady_clock::now();
         result.timings.prompt_ms =
             std::chrono::duration<double, std::milli>(t_prefill1 - t_prefill0).count();
@@ -1100,7 +1116,16 @@ public:
         st.ledger_prefix_state_bytes =
             ledger_.usage(core::LedgerCategory::PrefixState).reserved_bytes;
         st.prefill_chunk_tokens = prefill_chunk_tokens();
+        st.has_ple_cache = ple_cache_ != nullptr;
+        if (ple_cache_) st.ple_cache = ple_cache_->stats();
         return st;
+    }
+
+    // Every byte this engine holds is accounted to the Memory Ledger, so the
+    // coordinator's synchronous-unload check sees the PLE cache too (it is 0
+    // only once the cache has been released).
+    std::uint64_t resident_model_bytes() const override {
+        return ledger_.reserved_bytes();
     }
 
     std::string architecture(const ModelEntry& entry) override {
@@ -1110,7 +1135,10 @@ public:
 
     std::size_t flush_prefix_state_on_shutdown() override { return 0; }
     std::size_t shed_cold_prefix_state() override { return 0; }
-    bool trim_expert_cache(std::size_t) override { return false; }
+    bool trim_expert_cache(std::size_t bytes) override {
+        const bool trimmed = ple_cache_ && ple_cache_->trim(bytes) > 0;
+        return GenerationEngine::trim_expert_cache(bytes) || trimmed;
+    }
 
     void set_prefill_chunk_tokens(std::uint32_t tokens) override {
         desired_chunk_tokens_ = tokens;
@@ -1119,6 +1147,11 @@ public:
 
     void unload() override {
         runner_.reset();
+        // Releases every PLE cache slot's ledger reservation; resident bytes
+        // are 0 only after this (the coordinator checks it before returning).
+        ple_cache_.reset();
+        ple_backing_.clear();
+        ple_backing_.shrink_to_fit();
         loaded_id_.clear();
         loaded_path_.clear();
         std::lock_guard<std::mutex> lock(meta_mutex_);
@@ -1177,7 +1210,9 @@ private:
         try {
             const auto gguf = weights::GgufFile::open(entry.path);
             runner_ = std::make_unique<core::Qwen4ExpRunner>(gguf);
+            open_ple_cache(entry.path);
         } catch (const std::exception& e) {
+            unload();
             throw std::runtime_error("m1infer serve: failed to load qwen4exp model '" +
                                      entry.path.string() + "': " + e.what());
         }
@@ -1201,7 +1236,56 @@ private:
     std::string meta_chat_template_;
     std::optional<core::Qwen35Tokenizer> meta_tokenizer_;
 
+    // Bounded NVMe PLE stream owned by this engine. The CPU tracer still reads
+    // PLE rows from the GGUF directly, but the cache is the accounted resident
+    // region the memory-pressure ladder trims and /status reports, and unload
+    // releases it (its ledger reservation) before returning.
+    void open_ple_cache(const std::filesystem::path& path) {
+        ple_cache_.reset();
+        ple_backing_.clear();
+        const auto pack = weights::WeightPack::open(path);
+
+        core::PleTableLayout layout;
+        layout.table_rows = 0;
+        if (const auto* ple = pack.find_ple("per_layer_token_embd.weight")) {
+            if (ple->n_dims >= 2 && ple->dims[1] > 0 && ple->payload_size > 0) {
+                layout.path = pack.shard_path(ple->shard);
+                layout.file_offset = ple->file_offset;
+                layout.table_rows = ple->dims[1];
+                layout.row_bytes = ple->payload_size / ple->dims[1];
+            }
+        } else if (const auto* dense = pack.find_dense_tensor("per_layer_token_embd.weight")) {
+            if (dense->n_dims >= 2 && dense->dims[1] > 0 && dense->byte_size > 0) {
+                layout.path = pack.shard_path(dense->shard);
+                layout.file_offset = dense->file_offset;
+                layout.table_rows = dense->dims[1];
+                layout.row_bytes = dense->byte_size / dense->dims[1];
+            }
+        }
+        if (layout.table_rows == 0 || layout.row_bytes == 0 || layout.path.empty()) {
+            return; // no PLE table in this model: /status renders ple_cache: null
+        }
+        // One slot is a fixed row block (~144 KiB on the real IQ4_NL table), so
+        // a miss is one pread.
+        layout.rows_per_block = std::max<std::uint64_t>(
+            1, kPleSlotTargetBytes / layout.row_bytes);
+        const std::uint64_t slot_bytes = layout.slot_bytes();
+        std::uint64_t capacity = kPleCacheBytes;
+        if (layout.block_count() < capacity / slot_bytes) {
+            capacity = layout.block_count() * slot_bytes;
+        }
+        capacity = std::max(capacity, slot_bytes);
+        ple_backing_.assign(static_cast<std::size_t>(capacity), 0);
+        ple_cache_ = std::make_unique<core::PleTableCache>(
+            layout, ple_backing_.data(), capacity, ledger_);
+    }
+
+    static constexpr std::uint64_t kPleSlotTargetBytes = 144ULL * 1024;
+    static constexpr std::uint64_t kPleCacheBytes = 128ULL * 1024 * 1024;
+
     std::unique_ptr<core::Qwen4ExpRunner> runner_;
+    std::vector<std::uint8_t> ple_backing_;
+    std::unique_ptr<core::PleTableCache> ple_cache_;
     std::filesystem::path loaded_path_;
     std::string loaded_id_;
     std::uint32_t desired_chunk_tokens_ = 2048;

@@ -132,7 +132,8 @@ struct TempFile {
 GgufBuilder make_qwen4exp(std::vector<std::uint8_t> recurrent = {1, 1, 1, 0, 1},
                           std::vector<std::uint64_t> head_offsets = {0, 100, 250},
                           std::vector<std::uint64_t> head_vocab = {100, 150, 50},
-                          std::uint64_t ple_rows = 0) {
+                          std::uint64_t ple_rows = 0,
+                          std::vector<std::uint64_t> layer_multipliers = {3, 5, 7}) {
     GgufBuilder b;
     b.write_header(ple_rows > 0 ? 2 : 1, 40);
     b.write_kv_string("general.architecture", "qwen4exp");
@@ -172,7 +173,7 @@ GgufBuilder make_qwen4exp(std::vector<std::uint8_t> recurrent = {1, 1, 1, 0, 1},
     b.write_kv_i32_array("qwen4exp.ple.layers", {1});
     b.write_kv_u64_array("qwen4exp.ple.head_offsets", head_offsets);
     b.write_kv_u64_array("qwen4exp.ple.head_vocab_sizes", head_vocab);
-    b.write_kv_u64_array("qwen4exp.ple.layer_multipliers", {3, 5});
+    b.write_kv_u64_array("qwen4exp.ple.layer_multipliers", layer_multipliers);
     b.write_kv_bool_array("qwen4exp.attention.recurrent_layers", recurrent);
     b.write_kv_i32_array("qwen4exp.attention.compress_ratios", {0, 0, 0, 4, 0});
 
@@ -246,6 +247,34 @@ TEST_CASE("Qwen4ExpConfig rejects inconsistent per-layer metadata") {
         const auto gguf = GgufFile::open(tmp.path);
         CHECK_THROWS_AS(m1infer::core::Qwen4ExpConfig::from_gguf(gguf), std::runtime_error);
     }
+
+    // The n-gram hash indexes layer_multipliers[j] for j < ngram_size; a short
+    // array would read past its end at inference time.
+    SUBCASE("PLE layer multipliers do not cover the n-gram order") {
+        GgufBuilder b = make_qwen4exp({1, 1, 1, 0, 1}, {0, 100, 250}, {100, 150, 50}, 0, {3});
+        TempFile tmp("m1infer_qwen4exp_bad_multipliers.gguf", b.buf);
+        const auto gguf = GgufFile::open(tmp.path);
+        CHECK_THROWS_AS(m1infer::core::Qwen4ExpConfig::from_gguf(gguf), std::runtime_error);
+    }
+}
+
+TEST_CASE("full attention count and KV page bytes exclude the nextn MTP layer") {
+    // Layer 3 and the MTP layer 4 are both marked full attention; only the
+    // trunk layer is executable, so only it may reserve KV.
+    GgufBuilder b = make_qwen4exp({1, 1, 1, 0, 0});
+    TempFile tmp("m1infer_qwen4exp_mtp_attn.gguf", b.buf);
+    const auto gguf = GgufFile::open(tmp.path);
+    const auto cfg = m1infer::core::Qwen4ExpConfig::from_gguf(gguf);
+
+    CHECK(cfg.n_layers == 5);
+    CHECK(cfg.trunk_layer_count() == 4);
+    CHECK(cfg.is_full_attention(3));
+    CHECK(cfg.is_full_attention(4)); // mask still reports it
+    CHECK(cfg.full_attention_count() == 1); // but it is not counted/reserved
+
+    const std::uint64_t page_bytes = m1infer::metal::PagedAttention::kv_page_bytes(
+        cfg.attn_config(m1infer::metal::KvQuantType::Q8_0));
+    CHECK(cfg.kv_bytes_per_page() == 2 * page_bytes);
 }
 
 TEST_CASE("PLE table rows come from the tensor shape, not the head vocabulary sum") {

@@ -401,6 +401,95 @@ TEST_CASE("qwen4exp engine generates tokens through the ForwardState path") {
     CHECK_FALSE(engine->status().loaded);
 }
 
+TEST_CASE("qwen4exp engine owns the bounded PLE cache and unload releases it") {
+    auto file = write_model("m1infer_qwen4exp_srv_ple_cache");
+    const auto entry = make_entry(file.path);
+
+    m1infer::server::RealEngineConfig cfg;
+    cfg.no_shader_cache = true;
+    auto engine = m1infer::server::make_unified_engine(cfg);
+    m1infer::server::ResolvedSampling greedy;
+    greedy.temperature = 0.0f;
+    m1infer::server::GenerationCallbacks cbs;
+    (void)engine->generate(entry, "hello", greedy, /*max_tokens=*/1, /*seed=*/0, cbs);
+
+    const auto loaded = engine->status();
+    REQUIRE(loaded.loaded);
+    CHECK(loaded.has_ple_cache);
+    CHECK(loaded.ple_cache.capacity_bytes > 0);
+    // Nothing has been admitted yet, so residency (and its ledger share) is 0.
+    CHECK(loaded.ple_cache.resident_bytes == 0);
+    CHECK(loaded.ledger_caches_bytes == loaded.ple_cache.resident_bytes);
+    CHECK(loaded.ledger_reserved_bytes == loaded.ledger_caches_bytes);
+
+    engine->unload();
+    CHECK_FALSE(engine->status().loaded);
+    CHECK_FALSE(engine->status().has_ple_cache);
+    CHECK(engine->resident_model_bytes() == 0);
+}
+
+TEST_CASE("qwen4exp prefill honors the chunk step-down and aborts between chunks") {
+    auto file = write_model("m1infer_qwen4exp_srv_chunks");
+    const auto entry = make_entry(file.path);
+
+    m1infer::server::RealEngineConfig cfg;
+    cfg.no_shader_cache = true;
+    auto engine = m1infer::server::make_unified_engine(cfg);
+    m1infer::server::ResolvedSampling greedy;
+    greedy.temperature = 0.0f;
+
+    std::vector<std::string> one_chunk;
+    m1infer::server::GenerationCallbacks cbs1;
+    cbs1.on_token = [&](std::string_view p) { one_chunk.emplace_back(p); };
+    (void)engine->generate(entry, "hello", greedy, /*max_tokens=*/3, /*seed=*/0, cbs1);
+
+    // 1-token chunks: the same greedy output as one 2048-token chunk.
+    engine->set_prefill_chunk_tokens(1);
+    CHECK(engine->prefill_chunk_tokens() == 1);
+    std::vector<std::string> stepped;
+    m1infer::server::GenerationCallbacks cbs2;
+    cbs2.on_token = [&](std::string_view p) { stepped.emplace_back(p); };
+    (void)engine->generate(entry, "hello", greedy, /*max_tokens=*/3, /*seed=*/0, cbs2);
+    CHECK(stepped == one_chunk);
+
+    // Abort is observed during prefill, before any token is produced.
+    m1infer::server::GenerationCallbacks cbs3;
+    cbs3.should_abort = [] { return true; };
+    const auto aborted =
+        engine->generate(entry, "hello", greedy, /*max_tokens=*/3, /*seed=*/0, cbs3);
+    CHECK(aborted.stop == m1infer::server::StopKind::Aborted);
+    CHECK(aborted.timings.predicted_n == 0);
+
+    engine->set_prefill_chunk_tokens(2048);
+}
+
+TEST_CASE("qwen4exp follows the memory-pressure ladder to 503") {
+    auto file = write_model("m1infer_qwen4exp_srv_pressure");
+    const auto entry = make_entry(file.path);
+
+    m1infer::server::RealEngineConfig cfg;
+    cfg.no_shader_cache = true;
+    auto engine = m1infer::server::make_unified_engine(cfg);
+    m1infer::core::ModelCoordinator coord(engine.get());
+    coord.preload(entry);
+    CHECK(engine->prefill_chunk_tokens() == 2048);
+
+    // Rung 1 sheds cold Prefix State, rung 2 trims the PLE cache, rungs 3-4
+    // step the prefill chunk down, and only rung 5 rejects new turns.
+    coord.handle_memory_pressure(m1infer::core::MemoryPressureLevel::Critical);
+    CHECK(engine->prefill_chunk_tokens() == 512);
+    CHECK(coord.pressure_rung() == 5);
+    CHECK_FALSE(coord.accepting_turns());
+    CHECK(coord.reject_reason() ==
+          m1infer::core::ModelCoordinator::RejectReason::MemoryPressure);
+
+    // Relief restores the default chunk and accepts turns again.
+    coord.handle_memory_pressure(m1infer::core::MemoryPressureLevel::Normal);
+    CHECK(engine->prefill_chunk_tokens() == 2048);
+    CHECK(coord.accepting_turns());
+    CHECK(coord.pressure_rung() == 0);
+}
+
 TEST_CASE("qwen4exp reasoning-budget cut injects the close tag into the decode state") {
     auto file = write_model("m1infer_qwen4exp_srv_budget");
     const auto entry = make_entry(file.path);

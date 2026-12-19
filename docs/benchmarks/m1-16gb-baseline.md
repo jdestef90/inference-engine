@@ -137,6 +137,6 @@ To clear the **≥2× real-world TTFT improvement**, **≥1× decode tok/s**, an
 2. **Model-switch / cold-load latency (Ticket #6 & #8):**
    - Eliminate `llama-swap` child-process respawns + `bmoe` hardware re-probing (**34.4–40.2s** → target **≤15–20s** cold load, and **<3s** for SSD-warmed/pre-mapped weights).
 3. **Cold prefill throughput (Ticket #6 & #8):**
-   - `Qwen3.5-4B` baseline is **161.6–205.0 pp t/s**; `Gemma-4-12b` is **49.5–62.2 pp t/s**; `Qwen3.6-35B-A3B` is **132.4–160.9 pp t/s**; `Gemma-4-26B-A4B` is **37.4–78.7 pp t/s**. Any raw prefill gain on dense models requires ANE+GPU heterogeneous execution (per Ticket #3), while MoE prefill has headroom from larger physical batching and eliminating `MUL_MAT_ID` / KV-to-F16 barriers (per Ticket #4).
+   - `Qwen3.5-4B` baseline is **161.6–205.0 pp t/s**; `Gemma-4-12b` is **49.5–62.2 pp t/s**; `Qwen3.6-35B-A3B` is **132.4–160.9 pp t/s**; `Qwen4-35B-A3B` is **106.4–125.0 pp t/s**; `Gemma-4-26B-A4B` is **37.4–78.7 pp t/s**. Any raw prefill gain on dense models requires ANE+GPU heterogeneous execution (per Ticket #3), while MoE prefill has headroom from larger physical batching and eliminating `MUL_MAT_ID` / KV-to-F16 barriers (per Ticket #4).
 4. **16 GB Residency & Zero Swap:**
    - Must stay strictly within `0.0 MiB` swap delta and avoid `Gemma-4-12b`-style 13.28 GiB wired saturation when coexisting with the external multimodal engine.
