@@ -353,6 +353,10 @@ public:
                  const RamResidentModelPool& pool,
                  const Gemma4RunnerOptions& opts = {},
                  MemoryLedger* ledger = nullptr);
+    Gemma4Runner(const weights::WeightPack& pack,
+                 const RamResidentModelPool& pool,
+                 const Gemma4RunnerOptions& opts = {},
+                 MemoryLedger* ledger = nullptr);
     ~Gemma4Runner();
 
     Gemma4Runner(const Gemma4Runner&) = delete;
@@ -413,6 +417,10 @@ public:
                                             WarmPrefillResult* out_result = nullptr);
 
 private:
+    Gemma4Runner(const Gemma4Config& cfg,
+                 const RamResidentModelPool& pool,
+                 const Gemma4RunnerOptions& opts,
+                 MemoryLedger* ledger);
     void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
     void scale_embeddings(void* enc, std::uint32_t n_tokens);
 

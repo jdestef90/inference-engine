@@ -795,7 +795,19 @@ Gemma4Runner::Gemma4Runner(const weights::GgufFile& gguf,
                            const RamResidentModelPool& pool,
                            const Gemma4RunnerOptions& opts,
                            MemoryLedger* ledger)
-    : cfg_(Gemma4Config::from_gguf(gguf))
+    : Gemma4Runner(Gemma4Config::from_gguf(gguf), pool, opts, ledger) {}
+
+Gemma4Runner::Gemma4Runner(const weights::WeightPack& pack,
+                           const RamResidentModelPool& pool,
+                           const Gemma4RunnerOptions& opts,
+                           MemoryLedger* ledger)
+    : Gemma4Runner(Gemma4Config::from_weight_pack(pack), pool, opts, ledger) {}
+
+Gemma4Runner::Gemma4Runner(const Gemma4Config& cfg,
+                           const RamResidentModelPool& pool,
+                           const Gemma4RunnerOptions& opts,
+                           MemoryLedger* ledger)
+    : cfg_(cfg)
     , shader_runtime_(device_.handle(), make_shader_options(opts))
     , kernels_(device_.handle(), shader_runtime_)
     , paged_attn_(device_.handle(), shader_runtime_) {

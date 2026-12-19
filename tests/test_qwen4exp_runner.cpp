@@ -579,6 +579,16 @@ TEST_CASE("Qwen4ExpWeights binds tensors from both shards of a split GGUF") {
     const auto hc = w.read_f32("blk.0.hc_attn_norm.weight");
     CHECK(hc.size() == kSynHc * kSynD);
     for (float v : hc) CHECK(std::isfinite(v));
+
+    // The Weight Pack reader preserves per-tensor shard ownership, so the
+    // same dense and expert reads work through it on a split source.
+    const auto wp = Qwen4ExpWeights::bind(WeightPack::open(files.first));
+    CHECK(wp.read_f32("blk.0.hc_attn_norm.weight") == hc);
+    const auto eg = w.read_expert(1, 0);
+    const auto ep = wp.read_expert(1, 0);
+    CHECK(ep.gate == eg.gate);
+    CHECK(ep.up == eg.up);
+    CHECK(ep.down == eg.down);
 }
 
 TEST_CASE("Qwen4ExpWeights names every missing required tensor") {
@@ -890,6 +900,89 @@ TEST_CASE("Qwen4ExpRunner full forward produces finite full-vocabulary logits") 
     auto state2 = runner.create_forward_state(8);
     const auto again = runner.eval_logits_f32(tokens, state2, 0);
     for (std::size_t i = 0; i < logits.size(); ++i) CHECK(logits[i] == again[i]);
+}
+
+TEST_CASE("Weight Pack and source GGUF dispatch to the same qwen4exp runner with comparable logits") {
+    const auto tensors = make_forward_model();
+    auto files = write_single_model("m1infer_qwen4exp_pack_parity", tensors,
+                                    [](GgufBuilder& b) { write_forward_metadata(b); });
+    const auto pack_path =
+        std::filesystem::temp_directory_path() / "m1infer_qwen4exp_pack_parity.m1pack";
+    (void)pack_gguf_to_m1pack(files.path, pack_path);
+
+    const auto gguf = GgufFile::open(files.path);
+    const auto pack = WeightPack::open(pack_path);
+    const auto raw_pack = WeightPack::open(files.path);
+
+    // Both input forms report the same architecture, so bench dispatches to
+    // the same family branch.
+    CHECK(pack.architecture() == gguf.architecture());
+    CHECK(raw_pack.architecture() == gguf.architecture());
+
+    const auto cfg_g = m1infer::core::Qwen4ExpConfig::from_gguf(gguf);
+    const auto cfg_p = m1infer::core::Qwen4ExpConfig::from_weight_pack(pack);
+    const auto cfg_r = m1infer::core::Qwen4ExpConfig::from_weight_pack(raw_pack);
+    CHECK(cfg_p.n_layers == cfg_g.n_layers);
+    CHECK(cfg_p.d_model == cfg_g.d_model);
+    CHECK(cfg_p.n_experts == cfg_g.n_experts);
+    CHECK(cfg_p.vocab_size == cfg_g.vocab_size);
+    CHECK(cfg_p.recurrent_layers == cfg_g.recurrent_layers);
+    CHECK(cfg_r.n_layers == cfg_g.n_layers);
+    CHECK(cfg_r.d_model == cfg_g.d_model);
+    CHECK(cfg_r.n_experts == cfg_g.n_experts);
+    CHECK(cfg_r.recurrent_layers == cfg_g.recurrent_layers);
+
+    const auto wg = m1infer::core::Qwen4ExpWeights::bind(gguf);
+    const auto wp = m1infer::core::Qwen4ExpWeights::bind(pack);
+    const auto wr = m1infer::core::Qwen4ExpWeights::bind(raw_pack);
+    CHECK(wp.read_f32("blk.0.hc_attn_norm.weight") ==
+          wg.read_f32("blk.0.hc_attn_norm.weight"));
+    CHECK(wp.read_rows("per_layer_token_embd.weight", 3, 2) ==
+          wg.read_rows("per_layer_token_embd.weight", 3, 2));
+    CHECK(wr.read_f32("blk.0.hc_attn_norm.weight") ==
+          wg.read_f32("blk.0.hc_attn_norm.weight"));
+    CHECK(wr.read_rows("per_layer_token_embd.weight", 3, 2) ==
+          wg.read_rows("per_layer_token_embd.weight", 3, 2));
+    for (std::uint32_t l = 0; l < cfg_g.trunk_layer_count(); ++l) {
+        const auto eg = wg.read_expert(l, 1);
+        const auto ep = wp.read_expert(l, 1);
+        const auto er = wr.read_expert(l, 1);
+        CHECK(ep.gate == eg.gate);
+        CHECK(ep.up == eg.up);
+        CHECK(ep.down == eg.down);
+        CHECK(er.gate == eg.gate);
+        CHECK(er.up == eg.up);
+        CHECK(er.down == eg.down);
+    }
+
+    m1infer::core::Qwen4ExpRunner rg(gguf);
+    m1infer::core::Qwen4ExpRunner rp(pack);
+    m1infer::core::Qwen4ExpRunner rr(raw_pack);
+    auto sg = rg.create_forward_state(8);
+    auto sp = rp.create_forward_state(8);
+    auto sr = rr.create_forward_state(8);
+    const std::vector<std::int32_t> tokens = {1, 2, 3};
+    const auto lg = rg.eval_logits_f32(tokens, sg, 0);
+
+    auto check_logits = [&lg](const std::vector<float>& other) {
+        REQUIRE(other.size() == lg.size());
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        std::size_t argmax_g = 0, argmax_o = 0;
+        for (std::size_t i = 0; i < lg.size(); ++i) {
+            dot += static_cast<double>(lg[i]) * other[i];
+            na += static_cast<double>(lg[i]) * lg[i];
+            nb += static_cast<double>(other[i]) * other[i];
+            if (lg[i] > lg[argmax_g]) argmax_g = i;
+            if (other[i] > other[argmax_o]) argmax_o = i;
+        }
+        const double cosine = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+        CHECK(cosine >= 0.9999);
+        CHECK(argmax_o == argmax_g);
+    };
+    check_logits(rp.eval_logits_f32(tokens, sp, 0));
+    check_logits(rr.eval_logits_f32(tokens, sr, 0));
+
+    std::filesystem::remove(pack_path);
 }
 
 TEST_CASE("Cold Prefill and Warm Prefix Turn produce the same logits") {

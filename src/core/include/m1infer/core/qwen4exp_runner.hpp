@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -159,9 +160,15 @@ struct Qwen4ExpExpertWeights {
 // failures are diagnosable in one pass.
 class Qwen4ExpWeights {
 public:
+    // Binds from a GGUF file (the original reader path).
     static Qwen4ExpWeights bind(const weights::GgufFile& gguf);
+    // Binds from a Weight Pack reader, which transparently covers .m1pack and
+    // raw (split) GGUF. Dense tensors and PLE extents are read directly from
+    // their descriptors; routed experts go through WeightPack::read_expert.
+    static Qwen4ExpWeights bind(const weights::WeightPack& pack);
 
     const weights::GgufFile& gguf() const { return gguf_; }
+    const weights::WeightPack* pack() const { return pack_ ? &*pack_ : nullptr; }
     const Qwen4ExpConfig& config() const { return config_; }
 
     const Qwen4ExpTensorRef* find(std::string_view name) const;
@@ -186,6 +193,7 @@ public:
 
 private:
     weights::GgufFile gguf_;
+    std::optional<weights::WeightPack> pack_;
     Qwen4ExpConfig config_;
     std::vector<Qwen4ExpTensorRef> tensors_;
     std::unordered_map<std::string, std::size_t> index_;
@@ -249,6 +257,7 @@ struct Qwen4ExpWarmResult {
 class Qwen4ExpRunner {
 public:
     explicit Qwen4ExpRunner(const weights::GgufFile& gguf);
+    explicit Qwen4ExpRunner(const weights::WeightPack& pack);
 
     const Qwen4ExpConfig& config() const { return weights_.config(); }
     const Qwen4ExpWeights& weights() const { return weights_; }

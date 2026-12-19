@@ -55,15 +55,13 @@ public:
     explicit ShardFdSet(const weights::GgufFile& gguf) {
         fds_.reserve(gguf.shard_count());
         for (std::uint32_t s = 0; s < gguf.shard_count(); ++s) {
-            const int fd = ::open(gguf.shard_path(s).c_str(), O_RDONLY);
-            if (fd < 0) {
-                throw std::runtime_error("failed to open GGUF shard for weight loading: " +
-                                         gguf.shard_path(s).string());
-            }
-            fds_.push_back(fd);
-            if (::fcntl(fd, F_NOCACHE, 1) != 0) {
-                throw std::runtime_error("fcntl(F_NOCACHE) failed on GGUF shard");
-            }
+            open_shard(gguf.shard_path(s));
+        }
+    }
+    explicit ShardFdSet(const weights::WeightPack& pack) {
+        fds_.reserve(pack.shard_count());
+        for (std::uint32_t s = 0; s < pack.shard_count(); ++s) {
+            open_shard(pack.shard_path(s));
         }
     }
     ~ShardFdSet() {
@@ -77,6 +75,18 @@ public:
     int fd(std::uint32_t shard) const { return fds_.at(shard); }
 
 private:
+    void open_shard(const std::filesystem::path& path) {
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            throw std::runtime_error("failed to open GGUF shard for weight loading: " +
+                                     path.string());
+        }
+        fds_.push_back(fd);
+        if (::fcntl(fd, F_NOCACHE, 1) != 0) {
+            throw std::runtime_error("fcntl(F_NOCACHE) failed on GGUF shard");
+        }
+    }
+
     std::vector<int> fds_;
 };
 
@@ -176,6 +186,80 @@ RamResidentModelPool RamResidentModelPool::load(const weights::GgufFile& gguf,
             }
             LoadedTensorView view;
             view.descriptor = desc;
+            view.buffer_offset = buf_off;
+            view.data = dst;
+            pool.tensor_index_.emplace(desc.name, pool.tensors_.size());
+            pool.tensors_.push_back(std::move(view));
+        }
+
+        pool.is_loaded_ = true;
+        return pool;
+    } catch (...) {
+        if (reserved_scratch) {
+            ledger.release(budget.scratch_bytes, LedgerCategory::Scratch);
+        }
+        if (reserved_weights) {
+            ledger.release(budget.weights_bytes, LedgerCategory::Weights);
+        }
+        throw;
+    }
+}
+
+RamResidentModelPool RamResidentModelPool::load(const weights::WeightPack& pack,
+                                                MemoryLedger& ledger,
+                                                std::uint64_t scratch_bytes) {
+    std::uint64_t pool_cursor = 0;
+    std::vector<std::uint64_t> offsets;
+    offsets.reserve(pack.dense_tensors().size());
+    for (const auto& t : pack.dense_tensors()) {
+        pool_cursor = align_up(pool_cursor, kTensorPoolAlignment);
+        offsets.push_back(pool_cursor);
+        pool_cursor += t.byte_size;
+    }
+
+    const RamResidentBudget budget =
+        compute_ram_resident_budget(ledger, pool_cursor, scratch_bytes);
+
+    bool reserved_weights = false;
+    bool reserved_scratch = false;
+    try {
+        if (budget.weights_bytes > 0) {
+            ledger.reserve(budget.weights_bytes, LedgerCategory::Weights);
+            reserved_weights = true;
+        }
+        if (budget.scratch_bytes > 0) {
+            ledger.reserve(budget.scratch_bytes, LedgerCategory::Scratch);
+            reserved_scratch = true;
+        }
+
+        RamResidentModelPool pool;
+        pool.ledger_ = &ledger;
+        pool.budget_ = budget;
+        pool.buffer_ = metal::ZeroCopyBuffer(static_cast<std::size_t>(budget.weights_bytes));
+
+        const ShardFdSet shards(pack);
+
+        auto* base = static_cast<std::uint8_t*>(pool.buffer_.contents());
+        const auto& active = pack.dense_tensors();
+        pool.tensors_.reserve(active.size());
+        pool.tensor_index_.reserve(active.size());
+
+        for (std::size_t i = 0; i < active.size(); ++i) {
+            const auto& desc = active[i];
+            const std::uint64_t buf_off = offsets[i];
+            void* dst = base + buf_off;
+            if (desc.byte_size > 0) {
+                pread_exact(shards.fd(desc.shard), dst, desc.byte_size, desc.file_offset);
+            }
+            LoadedTensorView view;
+            view.descriptor.name = desc.name;
+            view.descriptor.n_dims = desc.n_dims;
+            view.descriptor.dims = desc.dims;
+            view.descriptor.type = desc.type;
+            view.descriptor.offset = desc.region_offset;
+            view.descriptor.file_offset = desc.file_offset;
+            view.descriptor.byte_size = desc.byte_size;
+            view.descriptor.shard = desc.shard;
             view.buffer_offset = buf_off;
             view.data = dst;
             pool.tensor_index_.emplace(desc.name, pool.tensors_.size());
