@@ -703,7 +703,7 @@ void write_forward_metadata(GgufBuilder& b) {
     b.write_kv_i32_array("qwen4exp.ple.layers", {0});
     b.write_kv_u64_array("qwen4exp.ple.head_offsets", {0, 16, 32, 48});
     b.write_kv_u64_array("qwen4exp.ple.head_vocab_sizes", {16, 16, 16, 16});
-    b.write_kv_u64_array("qwen4exp.ple.layer_multipliers", {3, 5});
+    b.write_kv_u64_array("qwen4exp.ple.layer_multipliers", {3, 5, 7});
     b.write_kv_bool_array("qwen4exp.attention.recurrent_layers", {1, 0});
     b.write_kv_i32_array("qwen4exp.attention.compress_ratios", {0, 4});
 }
