@@ -68,7 +68,6 @@ TEST_CASE("ZeroCopyBuffer reclaims phys_footprint immediately on release") {
     const std::size_t size = 256ULL * 1024 * 1024;
     
     std::uint64_t baseline_footprint = phys_footprint_bytes();
-    std::uint64_t baseline_swap = swap_used_bytes();
     std::uint64_t allocated_footprint = 0;
     
     {
@@ -78,26 +77,36 @@ TEST_CASE("ZeroCopyBuffer reclaims phys_footprint immediately on release") {
         std::memset(buffer.contents(), 0xAB, size);
         
         allocated_footprint = phys_footprint_bytes();
-        std::uint64_t allocated_swap = swap_used_bytes();
         
         // The footprint must have grown by at least the buffer size.
         CHECK(allocated_footprint >= baseline_footprint + size);
-        
-        // Swap should not grow (zero-copy, no swap pressure).
-        CHECK(allocated_swap <= baseline_swap);
     }
     
     // After release, phys_footprint must drop immediately back near baseline
     // (rather than deferring OS reclamation).
     std::uint64_t released_footprint = phys_footprint_bytes();
-    std::uint64_t released_swap = swap_used_bytes();
     
     CHECK(released_footprint < allocated_footprint);
     CHECK(allocated_footprint - released_footprint >= size - kDeltaTolerance);
     CHECK(released_footprint <= baseline_footprint + baseline_tolerance(size));
+}
+
+// [perf]: the 0.00 MiB swap-growth invariant is measured system-wide, so any
+// other process swapping on a shared machine can fail it. It is only
+// registered under -DM1INFER_PERF_TESTS=ON (ctest label `perf`).
+TEST_CASE("ZeroCopyBuffer allocation keeps system swap flat [perf]") {
+    const std::size_t size = 256ULL * 1024 * 1024;
+    const std::uint64_t baseline_swap = swap_used_bytes();
     
-    // Swap must not have grown at all (0.00 MiB growth invariant).
-    CHECK(released_swap <= baseline_swap);
+    {
+        m1infer::metal::ZeroCopyBuffer buffer(size);
+        std::memset(buffer.contents(), 0xAB, size);
+        // Swap must not grow while the pool is resident.
+        CHECK(swap_used_bytes() <= baseline_swap);
+    }
+    
+    // ...nor after it is released.
+    CHECK(swap_used_bytes() <= baseline_swap);
 }
 
 TEST_CASE("ZeroCopyBuffer supports multiple concurrent allocations") {
