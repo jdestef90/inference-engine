@@ -264,3 +264,108 @@ TEST_CASE("qwen4exp Metal trunk and LM head match the CPU oracle on a synthetic 
     CHECK(argmax(got_warm) == argmax(want_warm));
     CHECK(cosine(got_warm, want_warm) >= 0.999);
 }
+
+TEST_CASE("streamed experts are cache-accounted and evicted under a tiny Expert Cache") {
+    // A cache far smaller than the model's expert set forces the runner to
+    // stream through the Prefill Staging Ring / Expert Cache instead of
+    // pinning every expert dense. Decode admits misses, so the bounded cache
+    // must evict and later hit, and logits must still match the oracle.
+    auto file = write_model("m1infer_qwen4exp_metal_stream", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.skip_dense_tensor = [](std::string_view name) {
+        return name == "per_layer_token_embd.weight";
+    };
+    lopts.expert_cache_capacity_bytes_override = 320u * 1024u; // a few slots
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen4ExpMetalRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 1; // every chunk is a decode step (Mode B)
+    Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+    auto state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+
+    Qwen4ExpRunner oracle(pack);
+    auto oracle_state = oracle.create_forward_state(256);
+
+    const std::vector<std::int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    const auto want = oracle.eval_logits_f32(prompt, oracle_state, 0);
+    const auto got = runner.eval_logits_f32(prompt, state, 0);
+
+    REQUIRE(got.size() == want.size());
+    CHECK(spread(got) > 1e-4f);
+    CHECK(argmax(got) == argmax(want));
+    CHECK(cosine(got, want) >= 0.999);
+
+    auto& cache = pool.expert_cache();
+    // Not every expert is pinned: the cache is smaller than the expert set.
+    CHECK(cache.capacity_slots() < kLayers * kExperts);
+    CHECK(cache.resident_count() <= cache.capacity_slots());
+    CHECK(cache.stats().misses > 0);
+    CHECK(cache.stats().evictions > 0);
+    CHECK(cache.stats().hits > 0);
+    CHECK(ledger.reserved_bytes() <= ledger.ceiling_bytes());
+
+    // A warm continuation keeps hitting the bounded cache.
+    const std::uint64_t hits_before = cache.stats().hits;
+    const std::vector<std::int32_t> more = {11, 0, 1, 2};
+    const auto want_more =
+        oracle.eval_logits_f32(more, oracle_state, static_cast<std::uint32_t>(prompt.size()));
+    const auto got_more =
+        runner.eval_logits_f32(more, state, static_cast<std::uint32_t>(prompt.size()));
+    CHECK(argmax(got_more) == argmax(want_more));
+    CHECK(cosine(got_more, want_more) >= 0.999);
+    CHECK(cache.stats().hits > hits_before);
+    CHECK(cache.stats().hit_rate() > 0.0);
+}
+
+TEST_CASE("prefill streams through the staging ring without evicting the warm Expert Cache") {
+    auto file = write_model("m1infer_qwen4exp_metal_prefill_stream", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.skip_dense_tensor = [](std::string_view name) {
+        return name == "per_layer_token_embd.weight";
+    };
+    lopts.expert_cache_capacity_bytes_override = 320u * 1024u;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen4ExpMetalRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 256; // one chunk is a prefill wave (Mode A)
+    Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+    // Warm the Expert Cache with a decode step first.
+    {
+        auto warm_state = runner.create_state(512, m1infer::metal::KvQuantType::F16);
+        const std::vector<std::int32_t> one = {1};
+        (void)runner.eval_logits_f32(one, warm_state, 0);
+    }
+    auto& cache = pool.expert_cache();
+    REQUIRE(cache.resident_count() > 0);
+    const std::uint64_t evictions_before = cache.stats().evictions;
+    const std::uint32_t resident_before = cache.resident_count();
+
+    Qwen4ExpRunner oracle(pack);
+    auto oracle_state = oracle.create_forward_state(512);
+    auto state = runner.create_state(512, m1infer::metal::KvQuantType::F16);
+    std::vector<std::int32_t> prompt(256);
+    for (std::size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<std::int32_t>(i % 12);
+    }
+    const auto want = oracle.eval_logits_f32(prompt, oracle_state, 0);
+    const auto got = runner.eval_logits_f32(prompt, state, 0);
+
+    REQUIRE(got.size() == want.size());
+    CHECK(argmax(got) == argmax(want));
+    // 256 tokens of F16 activations accumulate drift the CPU F32 oracle does
+    // not have (same 0.995 with a fully-resident cache); greedy top-1 stays
+    // exact, so a looser cosine still catches any streaming placement error.
+    CHECK(cosine(got, want) >= 0.99);
+    CHECK(cache.stats().evictions == evictions_before);
+    CHECK(cache.resident_count() == resident_before);
+    CHECK(ledger.reserved_bytes() <= ledger.ceiling_bytes());
+}
