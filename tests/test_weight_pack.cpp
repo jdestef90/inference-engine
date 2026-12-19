@@ -5,6 +5,7 @@
 #include <m1infer/weights/weight_pack.hpp>
 #include <m1infer/weights/xxhash64.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -482,67 +483,70 @@ TEST_CASE("WeightPack::open transparently falls back to raw .gguf files") {
     }
 }
 
+struct ShardTensorSpec {
+    std::string name;
+    std::vector<std::uint64_t> dims;
+    GgmlType type;
+    std::uint8_t seed;
+    std::uint64_t offset = 0;
+    std::uint64_t byte_size = 0;
+};
+
+void write_split_shard(const std::filesystem::path& path,
+                       std::uint32_t split_no,
+                       std::vector<ShardTensorSpec> specs,
+                       std::uint32_t total_tensors,
+                       bool with_arch,
+                       std::string_view arch = "qwen35moe") {
+    std::uint64_t rel = 0;
+    for (auto& s : specs) {
+        std::array<std::uint64_t, 4> d = {1, 1, 1, 1};
+        for (std::size_t i = 0; i < s.dims.size(); ++i) d[i] = s.dims[i];
+        s.byte_size = compute_tensor_bytes(d, static_cast<std::uint32_t>(s.dims.size()), s.type);
+        s.offset = rel;
+        rel = ((rel + s.byte_size + 31) / 32) * 32;
+    }
+
+    GgufBuilder b;
+    b.write_header(3, specs.size(), with_arch ? 7 : 3);
+    if (with_arch) {
+        b.write_kv_string("general.architecture", arch);
+        b.write_kv_u32(std::string(arch) + ".block_count", 1);
+        b.write_kv_u32(std::string(arch) + ".expert_count", 4);
+        b.write_kv_str_array("tokenizer.ggml.tokens", {"a"});
+    }
+    b.write_kv_u32("split.no", split_no);
+    b.write_kv_u32("split.count", 2);
+    b.write_kv_u32("split.tensors.count", total_tensors);
+    for (const auto& s : specs) {
+        b.write_tensor_info(s.name, s.dims, s.type, s.offset);
+    }
+    b.pad_to(32);
+    const std::uint64_t data_start = b.buf.size();
+    for (const auto& s : specs) {
+        b.pad_to(32);
+        REQUIRE(b.buf.size() - data_start == s.offset);
+        b.append_pattern(static_cast<std::size_t>(s.byte_size), s.seed);
+    }
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(b.buf.data()),
+              static_cast<std::streamsize>(b.buf.size()));
+}
+
 TEST_CASE("pack_gguf_to_m1pack reads split-GGUF tensors from their owning shard") {
     TempDir tmp("split_pack");
     const auto shard0_path = tmp.path / "split-00001-of-00002.gguf";
     const auto shard1_path = tmp.path / "split-00002-of-00002.gguf";
     const auto m1pack_path = tmp.path / "split.m1pack";
 
-    struct Spec {
-        std::string name;
-        std::vector<std::uint64_t> dims;
-        GgmlType type;
-        std::uint8_t seed;
-        std::uint64_t offset = 0;
-        std::uint64_t byte_size = 0;
-    };
-
-    auto write_shard = [](const std::filesystem::path& path, std::uint32_t split_no,
-                          std::vector<Spec> specs, std::uint32_t total_tensors,
-                          bool with_arch) {
-        std::uint64_t rel = 0;
-        for (auto& s : specs) {
-            std::array<std::uint64_t, 4> d = {1, 1, 1, 1};
-            for (std::size_t i = 0; i < s.dims.size(); ++i) d[i] = s.dims[i];
-            s.byte_size = compute_tensor_bytes(d, static_cast<std::uint32_t>(s.dims.size()), s.type);
-            s.offset = rel;
-            rel = ((rel + s.byte_size + 31) / 32) * 32;
-        }
-
-        GgufBuilder b;
-        b.write_header(3, specs.size(), with_arch ? 7 : 3);
-        if (with_arch) {
-            b.write_kv_string("general.architecture", "qwen35moe");
-            b.write_kv_u32("qwen35moe.block_count", 1);
-            b.write_kv_u32("qwen35moe.expert_count", 4);
-            b.write_kv_str_array("tokenizer.ggml.tokens", {"a"});
-        }
-        b.write_kv_u32("split.no", split_no);
-        b.write_kv_u32("split.count", 2);
-        b.write_kv_u32("split.tensors.count", total_tensors);
-        for (const auto& s : specs) {
-            b.write_tensor_info(s.name, s.dims, s.type, s.offset);
-        }
-        b.pad_to(32);
-        const std::uint64_t data_start = b.buf.size();
-        for (const auto& s : specs) {
-            b.pad_to(32);
-            REQUIRE(b.buf.size() - data_start == s.offset);
-            b.append_pattern(static_cast<std::size_t>(s.byte_size), s.seed);
-        }
-        std::ofstream out(path, std::ios::binary);
-        out.write(reinterpret_cast<const char*>(b.buf.data()),
-                  static_cast<std::streamsize>(b.buf.size()));
-    };
-
-    write_shard(shard0_path, 0,
+    write_split_shard(shard0_path, 0,
                 {{"token_embd.weight", {256, 4}, GgmlType::IQ4_XS, 1},
                  {"blk.0.ffn_gate_inp.weight", {256}, GgmlType::F32, 2},
                  {"blk.0.ffn_gate_exps.weight", {256, 32, 4}, GgmlType::IQ4_XS, 3},
                  {"blk.0.ffn_up_exps.weight", {256, 32, 4}, GgmlType::IQ4_XS, 4},
                  {"blk.0.ffn_down_exps.weight", {256, 32, 4}, GgmlType::IQ4_XS, 5}},
                 6, true);
-    write_shard(shard1_path, 1,
+    write_split_shard(shard1_path, 1,
                 {{"output_norm.weight", {256}, GgmlType::F32, 9}},
                 6, false);
 
@@ -564,6 +568,118 @@ TEST_CASE("pack_gguf_to_m1pack reads split-GGUF tensors from their owning shard"
                           static_cast<std::size_t>(out_norm->byte_size)) ==
           read_file_slice(shard1_path, src_out_norm->file_offset,
                           static_cast<std::size_t>(src_out_norm->byte_size)));
+}
+
+TEST_CASE("pack_gguf_to_m1pack streams the PLE table into its own 16 KiB-aligned region") {
+    TempDir tmp("ple_region");
+    const auto shard0_path = tmp.path / "ple-00001-of-00002.gguf";
+    const auto shard1_path = tmp.path / "ple-00002-of-00002.gguf";
+    const auto m1pack_path = tmp.path / "ple.m1pack";
+
+    write_split_shard(shard0_path, 0,
+                      {{"token_embd.weight", {256, 4}, GgmlType::IQ4_XS, 1},
+                       {"blk.0.ffn_gate_exps.weight", {256, 32, 4}, GgmlType::IQ4_XS, 2},
+                       {"blk.0.ffn_up_exps.weight", {256, 32, 4}, GgmlType::IQ4_XS, 3},
+                       {"blk.0.ffn_down_exps.weight", {256, 32, 4}, GgmlType::IQ4_XS, 4}},
+                      6, true, "qwen4exp");
+    write_split_shard(shard1_path, 1,
+                      {{"output_norm.weight", {256}, GgmlType::F32, 9},
+                       {"per_layer_token_embd.weight", {32, 300}, GgmlType::IQ4_NL, 10}},
+                      6, false);
+
+    const PackResult res = pack_gguf_to_m1pack(shard0_path, m1pack_path,
+                                              {.verify_after_write = true});
+    CHECK(res.ple_extent_count == 1);
+    CHECK(res.ple_region_size % kWeightPackPageSize == 0);
+
+    const WeightPack wp = WeightPack::open(m1pack_path);
+    CHECK(wp.is_m1pack() == true);
+    CHECK(wp.ple_region_offset() % kWeightPackPageSize == 0);
+    CHECK(wp.ple_region_size() % kWeightPackPageSize == 0);
+    CHECK(wp.ple_region_offset() >= wp.expert_region_offset() + wp.expert_region_size());
+
+    // The PLE table is no longer part of the pinned dense region.
+    CHECK(wp.find_dense_tensor("per_layer_token_embd.weight") == nullptr);
+    CHECK(wp.dense_tensors().size() == 2); // token_embd (shard 0) + output_norm (shard 1)
+
+    const auto* ext = wp.find_ple("per_layer_token_embd.weight");
+    REQUIRE(ext != nullptr);
+    CHECK(ext->file_offset == wp.ple_region_offset());
+    CHECK(ext->file_offset % kWeightPackPageSize == 0);
+    CHECK(ext->aligned_size % kWeightPackPageSize == 0);
+    CHECK(ext->aligned_size ==
+          ((ext->payload_size + kWeightPackPageSize - 1) / kWeightPackPageSize) *
+              kWeightPackPageSize);
+    CHECK(ext->type == GgmlType::IQ4_NL);
+    CHECK(ext->dims[0] == 32);
+    CHECK(ext->dims[1] == 300);
+
+    const GgufFile src = GgufFile::open(shard0_path);
+    const auto* src_t = src.find_tensor("per_layer_token_embd.weight");
+    REQUIRE(src_t != nullptr);
+    CHECK(src_t->shard == 1);
+    CHECK(ext->payload_size == src_t->byte_size);
+
+    std::vector<std::uint8_t> packed(static_cast<std::size_t>(ext->aligned_size));
+    wp.read_ple(ext->name, packed.data(), packed.size());
+    const auto expected = read_file_slice(shard1_path, src_t->file_offset,
+                                          static_cast<std::size_t>(src_t->byte_size));
+    CHECK(std::vector<std::uint8_t>(packed.begin(), packed.begin() + expected.size()) == expected);
+    CHECK(std::all_of(packed.begin() + static_cast<std::ptrdiff_t>(expected.size()),
+                      packed.end(), [](std::uint8_t v) { return v == 0; }));
+}
+
+TEST_CASE("WeightPack::open falls back to a raw split GGUF with shard-aware tensors") {
+    TempDir tmp("raw_split_fallback");
+    const auto shard0_path = tmp.path / "raw-00001-of-00002.gguf";
+    const auto shard1_path = tmp.path / "raw-00002-of-00002.gguf";
+
+    write_split_shard(shard0_path, 0,
+                      {{"token_embd.weight", {256, 4}, GgmlType::IQ4_XS, 1}},
+                      6, true, "qwen4exp");
+    write_split_shard(shard1_path, 1,
+                      {{"output_norm.weight", {256}, GgmlType::F32, 9},
+                       {"per_layer_token_embd.weight", {32, 300}, GgmlType::IQ4_NL, 10},
+                       {"blk.0.ffn_gate_exps.weight", {256, 32, 4}, GgmlType::IQ4_XS, 2},
+                       {"blk.0.ffn_up_exps.weight", {256, 32, 4}, GgmlType::IQ4_XS, 3},
+                       {"blk.0.ffn_down_exps.weight", {256, 32, 4}, GgmlType::IQ4_XS, 4}},
+                      6, false);
+
+    const WeightPack wp = WeightPack::open(shard0_path);
+    CHECK(wp.is_m1pack() == false);
+    CHECK(wp.shard_count() == 2);
+    CHECK(wp.shard_path(1) == shard1_path);
+
+    const GgufFile src = GgufFile::open(shard0_path);
+    const auto* out_norm = wp.find_dense_tensor("output_norm.weight");
+    REQUIRE(out_norm != nullptr);
+    CHECK(out_norm->shard == 1);
+
+    // The PLE table is exposed through the PLE extent even without a pack.
+    const auto* ple = wp.find_ple("per_layer_token_embd.weight");
+    REQUIRE(ple != nullptr);
+    CHECK(ple->shard == 1);
+    const auto* src_ple = src.find_tensor("per_layer_token_embd.weight");
+    REQUIRE(src_ple != nullptr);
+    CHECK(ple->file_offset == src_ple->file_offset);
+    CHECK(ple->payload_size == src_ple->byte_size);
+    std::vector<std::uint8_t> ple_buf(static_cast<std::size_t>(ple->payload_size));
+    wp.read_ple(ple->name, ple_buf.data(), ple_buf.size());
+    CHECK(ple_buf == read_file_slice(shard1_path, src_ple->file_offset,
+                                    static_cast<std::size_t>(src_ple->byte_size)));
+
+    // Expert slices also come from their owning shard in raw fallback mode.
+    const auto* gate_t = src.find_tensor("blk.0.ffn_gate_exps.weight");
+    REQUIRE(gate_t != nullptr);
+    CHECK(gate_t->shard == 1);
+    const auto* ext = wp.find_expert(0, 0);
+    REQUIRE(ext != nullptr);
+    std::vector<std::uint8_t> expert_buf(static_cast<std::size_t>(ext->payload_size));
+    wp.read_expert(0, 0, expert_buf.data(), expert_buf.size());
+    CHECK(std::vector<std::uint8_t>(expert_buf.begin() + ext->gate_offset,
+                                   expert_buf.begin() + ext->gate_offset + ext->gate_size) ==
+          read_file_slice(shard1_path, gate_t->file_offset,
+                          static_cast<std::size_t>(ext->gate_size)));
 }
 
 } // namespace

@@ -15,6 +15,11 @@ std::uint64_t ple_table_rows(const Qwen4ExpConfig& cfg, const weights::GgufFile&
 }
 
 std::uint64_t ple_table_rows(const Qwen4ExpConfig& cfg, const weights::WeightPack& pack) {
+    if (const auto* table = pack.find_ple("per_layer_token_embd.weight")) {
+        if (table->n_dims >= 2) {
+            return table->dims[1];
+        }
+    }
     if (const auto* table = pack.find_dense_tensor("per_layer_token_embd.weight")) {
         if (table->n_dims >= 2) {
             return table->dims[1];

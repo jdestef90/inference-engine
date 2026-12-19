@@ -103,6 +103,7 @@ m1infer (CLI: serve | pack | bench)
 2. **Verbatim GGUF KV metadata blob**: Preserves all GGUF metadata keys verbatim so tokenizers and `minja` chat templates behave identically without an external sidecar.
 3. **Contiguous pinned dense region (16 KiB-aligned)**: All embeddings, norms, attention, SSM, router, and shared-expert tensors packed sequentially for single-shot `F_NOCACHE` cold loading.
 4. **Expert extent table & 16 KiB-aligned payload**: Indexed by `(layer, expert_id)`, packing `gate`, `up`, and `down` projection blocks side by side on 16 KiB boundaries with zero re-quantization (exact bit-for-bit parity with raw GGUF), collapsing 2–3 random unaligned `pread()`s per expert miss into **1 aligned `pread()`**.
+5. **PLE extent table & 16 KiB-aligned streamed region**: The `qwen4exp` per-layer n-gram embedding table is kept out of the pinned dense region and packed as its own 16 KiB-aligned extent (lossless, zero re-quantization), so a PLE cache miss is also **1 aligned `pread()`**. The header exposes the region offset/size and each extent's tensor shape, type, aligned size and payload size; raw split-GGUF execution remains the automatic fallback.
 
 ---
 

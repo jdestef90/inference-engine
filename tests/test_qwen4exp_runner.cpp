@@ -4,6 +4,7 @@
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/core/qwen4exp_ple.hpp>
 #include <m1infer/weights/gguf.hpp>
+#include <m1infer/weights/weight_pack.hpp>
 
 #include <algorithm>
 #include <array>
@@ -247,6 +248,18 @@ TEST_CASE("PLE table rows come from the tensor shape, not the head vocabulary su
 
     CHECK(cfg.ple_table_rows() == 300); // head vocabulary sum (padded table is larger)
     CHECK(m1infer::core::ple_table_rows(cfg, gguf) == 400);
+
+    // The Weight Pack exposes the PLE table as its own region, and the loader
+    // still resolves the row count from the extent's tensor shape.
+    const auto pack_path = tmp.path.parent_path() / "m1infer_qwen4exp_ple_rows.m1pack";
+    (void)pack_gguf_to_m1pack(tmp.path, pack_path);
+    {
+        const auto pack = WeightPack::open(pack_path);
+        CHECK(pack.find_dense_tensor("per_layer_token_embd.weight") == nullptr);
+        REQUIRE(pack.find_ple("per_layer_token_embd.weight") != nullptr);
+        CHECK(m1infer::core::ple_table_rows(cfg, pack) == 400);
+    }
+    std::filesystem::remove(pack_path);
 
     const auto pc = m1infer::core::ple_config(cfg, 400);
     CHECK(pc.n_heads == 3);
