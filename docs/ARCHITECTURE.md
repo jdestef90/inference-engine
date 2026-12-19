@@ -33,7 +33,7 @@ Current local serving on the target M1 (`llama-server` + `bmoe-server-0.55.1` + 
 3. As a user configuring model personas, I want same-weight aliases in `models.json` (e.g., `Gemma-4-26B-A4B` / `Gemma-4-26B-A4B-Code`) to switch in `0 ms` without unloading weights or **Prefix State**.
 4. As an operator running an external multimodal engine on the same 16 GiB host, I want `m1infer serve` to start unloaded (`~50 MiB`), auto-evict idle models after `600s` (configurable), and expose synchronous `POST /unload` (with optional `force=true`) that returns `200` only after resident model memory reaches `0`.
 5. As a user with large MoE GGUF models, I want `m1infer pack` to losslessly convert an **Expert-Streamed** MoE into a self-contained 16 KiB-aligned **Weight Pack** (`.m1pack`) for single-`pread()` expert misses, while still allowing raw `.gguf` execution as an automatic fallback.
-6. As an agent client using reasoning and tool-calling models (`qwen35`/`qwen35moe`, `gemma4`), I want `minja` chat-template rendering, native streaming `delta.reasoning_content` / `delta.tool_calls` parsing, `reasoning_budget` enforcement, and SSE `: keep-alive` heartbeats during swaps and long prefills.
+6. As an agent client using reasoning and tool-calling models (`qwen35`/`qwen35moe`, `qwen4exp`, `gemma4`), I want `minja` chat-template rendering, native streaming `delta.reasoning_content` / `delta.tool_calls` parsing, `reasoning_budget` enforcement, and SSE `: keep-alive` heartbeats during swaps and long prefills.
 7. As a user cancelling a long **Cold Prefill** mid-flight, I want `m1infer` to abort cleanly at the next `2,048`-token chunk boundary while committing completed **KV Pages** and an abort-boundary **Prefix Checkpoint** so retrying with a minor edit is nearly instant.
 8. As a host operator, I want the **Memory Ledger** to enforce a `13.5 GiB` default ceiling (up to `14.0 GiB` via `--max-memory-gib`), react to live macOS memory pressure by shedding caches and stepping down chunks rather than paging to swap, and fail fast with `400 context_length_exceeded` rather than silently truncating prompts.
 9. As a developer verifying engine correctness and speed, I want fast offline C++ `ctest` unit/kernel tests plus an on-demand Python parity and benchmark suite (`--dump-logits`, `F16` KV toggle) gated against [`docs/benchmarks/m1-16gb-baseline.json`](benchmarks/m1-16gb-baseline.json).
@@ -46,7 +46,7 @@ Current local serving on the target M1 (`llama-server` + `bmoe-server-0.55.1` + 
 |---|---|
 | [`ADR-0001`](adr/0001-direct-metal-gpu-first-substrate.md) | Single-binary C++20/Obj-C++ Direct Metal GPU-first substrate; adapted GEMM math + 3 custom kernels + v2 ANE seam |
 | [`ADR-0002`](adr/0002-checkpointed-paged-prefix-cache.md) | 256-token `Q8_0` **KV Page** radix tree, hybrid **Prefix Checkpoints**, multi-branch active-tip retention & active-context-first spill, uncompressed 16 KiB NVMe **Prefix Store** |
-| [`ADR-0003`](adr/0003-v1-model-surface-and-weight-pack.md) | Locked `qwen35`/`qwen35moe` + `gemma4` surface (4 models + `gemma4-assistant`), 7 quant formats, lossless `.m1pack` **Weight Pack**, scan-resistant **Expert Cache** + **Prefill Staging Ring** |
+| [`ADR-0003`](adr/0003-v1-model-surface-and-weight-pack.md) | Model surface: `qwen35`/`qwen35moe` + `gemma4` (4 models + `gemma4-assistant`) plus `qwen4exp` on `feat/qwen4exp`, 7 quant formats (+`BF16` indexer), lossless `.m1pack` **Weight Pack**, scan-resistant **Expert Cache** + **Prefill Staging Ring** |
 | [`ADR-0004`](adr/0004-direct-metal-pipeline-and-streaming.md) | `2,048`-token prefill chunks, 3 zero-copy Metal regions, 3 custom kernels, two-mode `F_NOCACHE` NVMe streaming via `MTLSharedEvent`, **Prefill Runner** seam, GPU top-k/CPU sampling, GPU-chained MTP |
 | [`ADR-0005`](adr/0005-cmake-build-shader-packaging-and-vendored-deps.md) | `m1infer` CLI (`serve`/`pack`/`bench`), static libs (`core`/`weights`/`metal`/`server`), embedded `.metal` + `MTLBinaryArchive`, 4 vendored deps, two-tier verification |
 | [`ADR-0006`](adr/0006-memory-ledger-and-model-coordinator.md) | `13.5 GiB` **Memory Ledger** (`14.0 GiB` max), fixed load-time **Residency Mode** partitions, zero-overlap **Model-Swap Turns**, `600s` idle-evict, `POST /unload`, pressure backpressure |
@@ -82,7 +82,7 @@ m1infer (CLI: serve | pack | bench)
 
 ---
 
-## 5. Locked v1 Model Surface & Binary Weight Formats
+## 5. Model Surface & Binary Weight Formats
 
 ### Target Models & Residency Modes
 
@@ -92,9 +92,10 @@ m1infer (CLI: serve | pack | bench)
 | **`Gemma-4-12b`** | `gemma4` | `8.01 GiB` (+ `444 MiB` `mtp-gemma-4-12b-it.gguf`) | 48L: 5:1 SWA-1024 (`8KV`, `d=256`) + global (`1KV`, `d=512`), GeGLU dense + 4L `Q8_0` MTP | **RAM-Resident** (direct `.gguf`) |
 | **`Gemma-4-26B-A4B`** | `gemma4` | `12.68 GiB` (`2.40 GiB` dense + `10.26 GiB` experts) | 30L: 5:1 SWA-1024 + global (`2KV`), 128/8 MoE | **Expert-Streamed** (`.m1pack` / `.gguf` fallback) |
 | **`Qwen3.6-35B-A3B`** | `qwen35moe` | `18.35 GiB` (`~1.60 GiB` dense + `15.94 GiB` `IQ4_XS` experts) | 40 activeL (30 SSM + 10 full attn), 256/8 MoE + shared expert *(skip `blk.40`)* | **Expert-Streamed** (`.m1pack` / `.gguf` fallback) |
+| **`Qwen4-35B-A3B`** *(post-v1, `feat/qwen4exp`)* | `qwen4exp` | `30.83 GiB` (2 shards; `~11.0 GiB` PLE table) | 41L (30 SSM + 11 full attn), 256/8 MoE + shared expert, 4-stream Hyper-Connections, `BF16` Sparse Attention Indexer, MTP `nextn` head | **Expert-Streamed** (split `.gguf` / `.m1pack`) |
 
-- **Quantization matrix (7 formats + `F32`/`F16`, zero `BF16`)**: `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`.
-- **Tokenizers**: Native C++ `qwen35` byte-BPE and `gemma4` tokenizers driven directly from GGUF / `.m1pack` metadata.
+- **Quantization matrix (7 formats + `F32`/`F16`, plus `BF16` for `qwen4exp`'s Sparse Attention Indexer)**: `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`.
+- **Tokenizers**: Native C++ `qwen35` byte-BPE and `gemma4` tokenizers driven directly from GGUF / `.m1pack` metadata (`qwen4exp` uses the GGUF `gpt2`/`qwen4` byte-BPE metadata through the same path).
 
 ### `.m1pack` v1 Binary Weight Pack Contract (`m1infer pack`)
 
@@ -193,7 +194,7 @@ m1infer (CLI: serve | pack | bench)
 
 ### Two-Tier Verification Architecture
 
-- **Tier 1 (`ctest`)**: Offline C++ unit and synthetic Metal kernel tests (`doctest`) covering GGUF/`.m1pack` parsing, `qwen35`/`gemma4` tokenizers, `minja` + streaming parsers, Paged Radix Tree / **Prefix Store** extents, **Memory Ledger** accounting, and synthetic Metal kernel math—requiring zero large model weights.
+- **Tier 1 (`ctest`)**: Offline C++ unit and synthetic Metal kernel tests (`doctest`) covering GGUF/`.m1pack` parsing, `qwen35`/`qwen4exp`/`gemma4` tokenizers, `minja` + streaming parsers, Paged Radix Tree / **Prefix Store** extents, **Memory Ledger** accounting, and synthetic Metal kernel math—requiring zero large model weights.
 - **Tier 2 (`scripts/`, stdlib Python 3)**: On-demand parity and M1 benchmark harness extending [`scripts/benchmark_baseline.py`](../scripts/benchmark_baseline.py) against [`docs/benchmarks/m1-16gb-baseline.json`](benchmarks/m1-16gb-baseline.json), using `m1infer bench --dump-logits`, the `F16` KV toggle, and `POST /unload` + `GET /status` (wired to CMake targets such as `bench`).
 
 ### Quantitative v1 Release Gates
@@ -215,6 +216,7 @@ m1infer (CLI: serve | pack | bench)
 4. **M4 — `gemma4` Family + GPU-Chained External MTP (`Gemma-4-12b`)**: SWA-1024 + global attention, GeGLU, `gemma4` tokenizer & streaming parser, and GPU-chained `K=4` `gemma4-assistant` MTP drafting with in-place tail **KV Page** rollback.
 5. **M5 — Lossless `Weight Pack` & `Expert-Streamed` MoEs (`Qwen3.6-35B-A3B`, `Gemma-4-26B-A4B`)**: `m1infer pack` + raw `.gguf` fallback, fused MoE top-k gather-GEMM, 4-thread `F_NOCACHE` `pread` + `MTLSharedEvent` overlap (**Prefill Staging Ring** + cached-first wave splitting), scan-resistant SLRU/TinyLFU **Expert Cache**, and live macOS memory-pressure trim-down.
 6. **M6 — Full M1 16 GB Parity & Benchmark Gate**: Updated Tier-2 Python suite against [`docs/benchmarks/m1-16gb-baseline.json`](benchmarks/m1-16gb-baseline.json) validating all 4 models, rotation swaps, and zero swap growth.
+7. **M7 (post-v1, `feat/qwen4exp`) — `qwen4exp` (`Qwen4-35B-A3B`)**: split-GGUF loading, hybrid SSM + full attention with 4-stream Hyper-Connections, `BF16` Sparse Attention Indexer, NVMe-streamed N-gram PLE table, 256-expert MoE, and `nextn` MTP head, gated against the `Qwen4-35B-A3B` baseline rows in [`docs/benchmarks/m1-16gb-baseline.md`](benchmarks/m1-16gb-baseline.md).
 
 ---
 
@@ -222,7 +224,7 @@ m1infer (CLI: serve | pack | bench)
 
 - Multimodal / vision inference (served by external engine; v1 provides clean unload/idle-evict coexistence only).
 - Non-Apple-Silicon backends (CUDA, Vulkan, ROCm, x86 CPU), embeddings, audio/image generation, distributed serving, and multi-tenant continuous batching.
-- Universal model-zoo support beyond `qwen35`/`qwen35moe` and `gemma4`.
+- Universal model-zoo support beyond the supported families (`qwen35`/`qwen35moe`, `gemma4`, and `qwen4exp` on `feat/qwen4exp`).
 - ANE / CoreML cold-prefill backend (deferred to v2 behind the **Prefill Runner** seam).
-- `qwen4exp` (`Qwen4-35B-A3B`) architecture (Hyper-Connections, `BF16` Sparse Attention Indexer, NVMe N-gram PLE table, split-GGUF) and `Qwen3.6-35B-A3B` embedded `blk.40` SSM MTP rollback.
+- `Qwen3.6-35B-A3B` embedded `blk.40` SSM MTP rollback (the `qwen4exp` architecture that was formerly listed here is now covered on `feat/qwen4exp`).
 - GBNF grammar-constrained decoding (`response_format: json_schema` / forced `tool_choice` grammars; v1 supports `tool_choice: "auto" | "none"` and returns `400` on unsupported constrained grammars).
