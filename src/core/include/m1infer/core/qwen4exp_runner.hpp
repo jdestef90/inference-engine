@@ -351,7 +351,7 @@ public:
     struct ForwardState {
         std::uint32_t max_tokens = 0;
         std::uint32_t n_tokens = 0;
-        // Round K/V through F16 on append, as an F16 KV cache does. Off keeps
+        // Round K/V through F16 on append, as F16 KV Pages do. Off keeps
         // the exact F32 values.
         bool kv_f16 = false;
         std::vector<std::int32_t> tokens;

@@ -1,5 +1,7 @@
 #include <m1infer/core/qwen4exp_metal_runner.hpp>
 
+#include "qwen4exp_internal.hpp"
+
 #include <m1infer/core/ple_table_cache.hpp>
 #include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/stage_profiler.hpp>
@@ -23,10 +25,6 @@
 namespace m1infer::core {
 
 namespace {
-
-constexpr std::size_t align256(std::size_t v) {
-    return (v + 255u) & ~std::size_t(255u);
-}
 
 std::uint16_t f32_to_f16_bits(float v) {
     const __fp16 h = static_cast<__fp16>(v);
@@ -78,17 +76,6 @@ TensorSlice require_tensor(const ExpertStreamedModelPool& pool, std::string_view
     s.qtype = to_metal_quant(tv->descriptor.type, "Qwen4ExpMetalRunner");
     for (int i = 0; i < 4; ++i) s.ne[i] = tv->descriptor.dims[i];
     return s;
-}
-
-void encode_linear(metal::DenseKernels& kernels, void* cmd, const TensorSlice& w,
-                   const void* x_buf, std::size_t x_offset, void* y_buf, std::size_t y_offset,
-                   std::uint32_t M, bool y_is_f16 = true) {
-    if (w.mtl_buffer == nullptr) {
-        throw std::runtime_error("Qwen4ExpMetalRunner: missing required tensor");
-    }
-    kernels.encode_linear(cmd, w.qtype, w.mtl_buffer, w.offset, x_buf, x_offset, y_buf,
-                          y_offset, M, static_cast<std::uint32_t>(w.ne[1]),
-                          static_cast<std::uint32_t>(w.ne[0]), /*x_is_f16=*/true, y_is_f16);
 }
 
 float silu(float x) { return x / (1.0f + std::exp(-x)); }
@@ -248,6 +235,9 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     pcfg.max_ram_bytes = opts.prefix_max_ram_bytes;
     pcfg.periodic_checkpoint_interval = opts.prefix_periodic_checkpoint_interval;
     pcfg.abort_checkpoint_min_new_tokens = opts.prefix_abort_checkpoint_min_new_tokens;
+    // The sparse indexer K cache is only read when the KV Pages are F16; the
+    // served path is Q8_0, so do not reserve bytes that are never read.
+    pcfg.indexer_k_pages = (kv_type_ == metal::KvQuantType::F16);
     pcfg.metal_backed = true;
     prefix_pool_ = std::make_unique<Qwen4ExpPrefixPool>(cfg_, pcfg, ledger_);
 
@@ -288,9 +278,6 @@ Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
 }
 
 void Qwen4ExpMetalRunner::load_weights() {
-    const std::uint32_t hc = cfg_.hyper_connection_count;
-    const std::uint32_t d = cfg_.d_model;
-
     output_weight_ = require_tensor(*pool_, "output.weight");
 
     // Hyper-Connection weights live in their own buffers: the Metal kernels
@@ -424,8 +411,6 @@ void Qwen4ExpMetalRunner::load_weights() {
             lv.ssm.ssm_out = require_tensor(*pool_, p + "ssm_out.weight");
         }
     }
-    (void)hc;
-    (void)d;
 }
 
 void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
@@ -549,7 +534,6 @@ ExpertStreamer::Batch Qwen4ExpMetalRunner::submit_expert_loads(
 void Qwen4ExpMetalRunner::plan_scratch() {
     const std::uint32_t M = allocated_max_chunk_tokens_;
     const std::uint32_t d = cfg_.d_model;
-    const std::uint32_t hc = cfg_.hyper_connection_count;
     const std::uint32_t n_experts = cfg_.n_experts;
     const std::uint32_t top_k = cfg_.top_k_experts;
     const std::uint32_t expert_ff = cfg_.expert_ff;
@@ -598,9 +582,6 @@ void Qwen4ExpMetalRunner::plan_scratch() {
     if (ledger_ != nullptr) {
         scratch_reserved_ = ledger_->reserve(page_align(scratch_.size()), LedgerCategory::Scratch);
     }
-
-    const std::uint32_t hc_dim = hc * d;
-    (void)hc_dim;
 }
 
 Qwen4ExpMetalState Qwen4ExpMetalRunner::create_state(std::uint32_t max_seq_len,
@@ -1377,7 +1358,6 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
 
     for (std::uint32_t l = 0; l < n_trunk_; ++l) {
         if (layers_[l].has_ple) {
-            const std::uint32_t hist = (cfg_.ple_conv_kernel - 1) * cfg_.ple_ngram_size;
             for (std::uint32_t t = 0; t < T; ++t) {
                 std::vector<float> streams(static_cast<std::size_t>(H));
                 const std::uint16_t* src = stream_bits + static_cast<std::size_t>(t) * H;
@@ -1390,7 +1370,6 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
                         f32_to_f16_bits(streams[i]);
                 }
             }
-            (void)hist;
         }
         if (layers_[l].is_full_attention) {
             run_full_attention_layer(l, T, start_pos, state);

@@ -308,6 +308,21 @@ TEST_CASE("chat template: sort(attribute=...) orders items (Qwen4 template shape
     CHECK(out.find("[second][first]") == std::string::npos);
 }
 
+TEST_CASE("chat template: sort honors case_sensitive (Jinja default is insensitive)") {
+    // Jinja's sort filter defaults to case_sensitive=false; the flag must
+    // actually change string ordering rather than being accepted and dropped.
+    const std::string tmpl = R"(
+{%- set items = ['b', 'A', 'a', 'B'] -%}
+default={{ items | sort | join(',') }}
+sensitive={{ items | sort(case_sensitive=true) | join(',') }}
+)";
+    const std::string out = render_chat_template(tmpl, "[]", "", false, "{}");
+    // Case-insensitive and stable: A,a then b,B.
+    CHECK(out.find("default=A,a,b,B") != std::string::npos);
+    // Case-sensitive compares raw strings: uppercase before lowercase.
+    CHECK(out.find("sensitive=A,B,a,b") != std::string::npos);
+}
+
 TEST_CASE("request validation: harmless SDK fields are ignored") {
     auto r = parse_chat_request(R"({
       "model": "m", "store": true, "user": "u1", "metadata": {"k":"v"},
@@ -903,6 +918,7 @@ TEST_CASE("http: health, models, status, and envelope 404s") {
     CHECK(status->body.find("\"memory_ledger\"") != std::string::npos);
     CHECK(status->body.find("\"prefix_store\"") != std::string::npos);
     CHECK(status->body.find("\"ple_cache\"") != std::string::npos);
+    CHECK(status->body.find("\"sparse_indexer\"") != std::string::npos);
     CHECK(status->body.find("\"queue_depth\"") != std::string::npos);
 }
 
@@ -924,6 +940,27 @@ TEST_CASE("status surface: PLE cache hits, misses and resident bytes") {
     // Families without a PLE table keep the key but report null.
     const ServerStatusPayload none;
     CHECK(server_status_json(none).find("\"ple_cache\":null") != std::string::npos);
+}
+
+TEST_CASE("status surface: sparse indexer availability and reason") {
+    ServerStatusPayload payload;
+    payload.engine.has_sparse_indexer = true;
+    payload.engine.sparse_indexer_enabled = false;
+    payload.engine.sparse_indexer_reason =
+        "Q8_0 KV Pages: sparse gather attention requires F16";
+    const std::string body = server_status_json(payload);
+    CHECK(body.find("\"sparse_indexer\":{") != std::string::npos);
+    CHECK(body.find("\"enabled\":false") != std::string::npos);
+    CHECK(body.find("\"reason\":\"Q8_0 KV Pages") != std::string::npos);
+
+    payload.engine.sparse_indexer_enabled = true;
+    const std::string enabled = server_status_json(payload);
+    CHECK(enabled.find("\"enabled\":true") != std::string::npos);
+    CHECK(enabled.find("\"reason\":null") != std::string::npos);
+
+    // Families without an indexer keep the key but report null.
+    const ServerStatusPayload none;
+    CHECK(server_status_json(none).find("\"sparse_indexer\":null") != std::string::npos);
 }
 
 TEST_CASE("http: api key enforcement when configured") {

@@ -114,7 +114,7 @@ m1infer (CLI: serve | pack | bench)
 ### Command-Buffer Cadence & Zero-Copy Memory Regions
 
 - **Prefill**: Adaptive `2,048`-token chunks (stepping `2,048 → 1,024 → 512` under macOS memory pressure).
-- **Decode**: 1 double-buffered `MTLCommandBuffer` per decode token.
+- **Decode**: 1 double-buffered `MTLCommandBuffer` per decode token for the RAM-resident families. The `qwen4exp` Expert-Streamed runner batches each layer into one or two command buffers (the CPU router top-k boundary remains per layer), about `82` waits per token instead of `~500`; see [`qwen4exp-decode-profile.md`](benchmarks/qwen4exp-decode-profile.md).
 - **Three `MTLResourceStorageModeShared` regions** (all tracked by **Memory Ledger**):
   1. **Pinned & Expert Pool**: 16 KiB page-aligned `newBufferWithBytesNoCopy:` regions for direct NVMe-to-GPU `pread()`.
   2. **Paged KV Pool**: 256-token `Q8_0` **KV Pages** (`K=Q8_0, V=Q8_0`; opt-in `F16` diagnostic toggle).
@@ -128,6 +128,7 @@ m1infer (CLI: serve | pack | bench)
   1. **Inline `Q8_0` 256-token Paged-KV FlashAttention** (global & SWA-1024; zero `F16` materialization barrier; opt-in `F16` parity path).
   2. **Fused MoE Top-k Gather-GEMM** (reads directly from **Expert Cache** and **Prefill Staging Ring**, replacing `MUL_MAT_ID`'s 3-kernel + full-barrier sequence).
   3. **Fused Chunkwise `GatedDeltaNet` Hybrid-SSM Scan** (processes prefill chunks on GPU and emits exact `FP32` snapshots at **Prefix Checkpoint** boundaries).
+- **Sparse Attention Indexer (`qwen4exp`)**: block scoring and exact top-k selection over one shared `F16` K head, then `si_gather_attention` over the selected KV blocks. The gather kernel reads the main KV Pages as `F16`, so the indexer only runs with `F16` KV Pages. The served path uses `Q8_0` KV Pages, so it runs dense attention there; `GET /status` reports `sparse_indexer.enabled = false` with the reason, and a `Q8_0` gather kernel is the prerequisite for enabling it.
 - **Math precision**: `F16` inter-layer activations; `FP32` RMSNorm, RoPE, softmax, GEMM accumulators, and strict `FP32` `GatedDeltaNet` SSM state.
 
 ### Two-Mode NVMe Expert Streaming & `Expert Cache`

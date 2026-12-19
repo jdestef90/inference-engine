@@ -692,6 +692,13 @@ std::string server_status_json(const ServerStatusPayload& status) {
                     {"capacity_bytes", st.ple_cache.capacity_bytes},
                     {"hit_rate", st.ple_cache.hit_rate()}}
              : json(nullptr)},
+        {"sparse_indexer",
+         st.has_sparse_indexer
+             ? json{{"enabled", st.sparse_indexer_enabled},
+                    {"reason", st.sparse_indexer_enabled
+                                   ? json(nullptr)
+                                   : json(st.sparse_indexer_reason)}}
+             : json(nullptr)},
         {"queue_depth", status.queue_depth},
         {"active_requests", status.active_requests},
         {"coordinator_state", std::string(status.coordinator_state)},

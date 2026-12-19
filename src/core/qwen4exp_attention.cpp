@@ -1,5 +1,7 @@
 #include <m1infer/core/qwen4exp_attention.hpp>
 
+#include "qwen4exp_internal.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -9,10 +11,6 @@
 namespace m1infer::core {
 
 namespace {
-
-constexpr std::size_t align256(std::size_t v) {
-    return (v + 255u) & ~std::size_t(255u);
-}
 
 // Queries are scored and selected in tiles so the score matrix stays bounded
 // by tile * n_blocks instead of chunk * n_blocks.
@@ -48,24 +46,6 @@ void require_tensor_1d(const TensorSlice& t, std::uint64_t ne0, std::string_view
                                  "' has length " + std::to_string(t.ne[0]) + ", expected " +
                                  std::to_string(ne0));
     }
-}
-
-// Quantized linear over F16 activations: y = W * x with W stored [N, K].
-void encode_linear(metal::DenseKernels& kernels,
-                   void* cmd_buf,
-                   const TensorSlice& w,
-                   const void* x_buf,
-                   std::size_t x_offset,
-                   void* y_buf,
-                   std::size_t y_offset,
-                   std::uint32_t M) {
-    kernels.encode_linear(cmd_buf, w.qtype, w.mtl_buffer, w.offset,
-                          x_buf, x_offset,
-                          y_buf, y_offset,
-                          M,
-                          static_cast<std::uint32_t>(w.ne[1]),
-                          static_cast<std::uint32_t>(w.ne[0]),
-                          /*x_is_f16=*/true, /*y_is_f16=*/true);
 }
 
 } // namespace

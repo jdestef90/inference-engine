@@ -2896,15 +2896,26 @@ inline std::shared_ptr<Context> Context::builtins() {
       if (args.has_named("reverse")) reverse = args.get_named("reverse").to_bool();
       if (args.has_named("case_sensitive")) case_sensitive = args.get_named("case_sensitive").to_bool();
       if (args.has_named("attribute")) attribute = args.get_named("attribute");
-      (void) case_sensitive; // comparisons are Value's native ones
       std::vector<Value> sorted;
       for (size_t i = 0, n = items.size(); i < n; i++) sorted.push_back(items.at(i));
       auto key_of = [&](Value value) -> Value {
         return attribute.is_null() ? value : value.get(attribute);
       };
-      std::stable_sort(sorted.begin(), sorted.end(), [&](const Value & a, const Value & b) {
-        return key_of(a) < key_of(b);
-      });
+      auto key_less = [&](const Value & a, const Value & b) {
+        const Value ka = key_of(a);
+        const Value kb = key_of(b);
+        // Jinja's `case_sensitive` (default false) only applies to strings.
+        if (!case_sensitive && ka.is_string() && kb.is_string()) {
+          auto lower = [](std::string s) {
+            std::transform(s.begin(), s.end(), s.begin(),
+                           [](unsigned char c) { return std::tolower(c); });
+            return s;
+          };
+          return lower(ka.get<std::string>()) < lower(kb.get<std::string>());
+        }
+        return ka < kb;
+      };
+      std::stable_sort(sorted.begin(), sorted.end(), key_less);
       if (reverse) std::reverse(sorted.begin(), sorted.end());
       auto result = Value::array();
       for (auto & value : sorted) result.push_back(value);
