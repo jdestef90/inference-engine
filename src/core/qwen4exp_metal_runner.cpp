@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -99,14 +100,42 @@ std::string stage_name(std::uint32_t n_tokens, std::string_view suffix) {
 std::vector<float> matvec(const std::vector<float>& w, std::uint32_t rows_out,
                           std::uint32_t cols_in, std::span<const float> x) {
     std::vector<float> y(rows_out, 0.0f);
-    for (std::uint32_t o = 0; o < rows_out; ++o) {
-        double acc = 0.0;
-        const float* row = w.data() + static_cast<std::size_t>(o) * cols_in;
-        for (std::uint32_t i = 0; i < cols_in; ++i) {
-            acc += static_cast<double>(row[i]) * static_cast<double>(x[i]);
+    // Each output row is an independent dot product with the same left-to-right
+    // double accumulation as the serial code, so the row split is bitwise
+    // identical while using every core on the host PLE projection.
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::uint32_t n_threads = std::min<std::uint32_t>(std::max(hw, 1u), rows_out);
+    if (n_threads <= 1 || rows_out < 64) {
+        for (std::uint32_t o = 0; o < rows_out; ++o) {
+            double acc = 0.0;
+            const float* row = w.data() + static_cast<std::size_t>(o) * cols_in;
+            for (std::uint32_t i = 0; i < cols_in; ++i) {
+                acc += static_cast<double>(row[i]) * static_cast<double>(x[i]);
+            }
+            y[o] = static_cast<float>(acc);
         }
-        y[o] = static_cast<float>(acc);
+        return y;
     }
+
+    const std::uint32_t chunk = (rows_out + n_threads - 1) / n_threads;
+    std::vector<std::thread> workers;
+    workers.reserve(n_threads);
+    for (std::uint32_t t = 0; t < n_threads; ++t) {
+        const std::uint32_t begin = t * chunk;
+        const std::uint32_t end = std::min(rows_out, begin + chunk);
+        if (begin >= end) break;
+        workers.emplace_back([&w, &x, &y, begin, end, cols_in]() {
+            for (std::uint32_t o = begin; o < end; ++o) {
+                double acc = 0.0;
+                const float* row = w.data() + static_cast<std::size_t>(o) * cols_in;
+                for (std::uint32_t i = 0; i < cols_in; ++i) {
+                    acc += static_cast<double>(row[i]) * static_cast<double>(x[i]);
+                }
+                y[o] = static_cast<float>(acc);
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
     return y;
 }
 
