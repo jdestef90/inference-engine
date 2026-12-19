@@ -360,9 +360,10 @@ TEST_CASE("Gemma4 MTP pinned budget is 8.45 GiB and admits main plus draft weigh
 
 TEST_CASE("Gemma4 MTP adaptive draft length stays within K<=4 and reacts to acceptance") {
     m1infer::core::Gemma4MtpAdaptiveK k;
-    CHECK(k.current() == 4);
-    // Full acceptance keeps (or grows to) the cap, never above it.
-    CHECK(k.next_after_round(/*accepted=*/4, /*offered=*/4) == 4);
+    CHECK(k.current() == m1infer::core::kGemma4MtpTunedDraftCap);
+    // Full acceptance keeps (or grows to) the tuned cap, never above it.
+    CHECK(k.next_after_round(/*accepted=*/4, /*offered=*/4) ==
+          m1infer::core::kGemma4MtpTunedDraftCap);
     // Rejection after 1 accepted draft shrinks next round to 2.
     CHECK(k.next_after_round(1, 4) == 2);
     // Immediate rejection shrinks to 1 but never 0.
@@ -370,15 +371,15 @@ TEST_CASE("Gemma4 MTP adaptive draft length stays within K<=4 and reacts to acce
     // Recovery grows by one per fully-accepted round.
     CHECK(k.next_after_round(1, 1) == 2);
     CHECK(k.next_after_round(2, 2) == 3);
-    CHECK(k.next_after_round(3, 3) == 4);
-    CHECK(k.next_after_round(4, 4) == 4);
+    CHECK(k.next_after_round(3, 3) == m1infer::core::kGemma4MtpTunedDraftCap);
+    CHECK(k.next_after_round(4, 4) == m1infer::core::kGemma4MtpTunedDraftCap);
     for (std::uint32_t accepted = 0; accepted <= 4; ++accepted) {
         const std::uint32_t nxt = k.next_after_round(accepted, 4);
         CHECK(nxt >= 1);
         CHECK(nxt <= m1infer::core::kGemma4MtpMaxDraftSteps);
     }
     k.reset();
-    CHECK(k.current() == 4);
+    CHECK(k.current() == m1infer::core::kGemma4MtpTunedDraftCap);
     CHECK_THROWS_AS(k.next_after_round(5, 4), std::invalid_argument);
 }
 

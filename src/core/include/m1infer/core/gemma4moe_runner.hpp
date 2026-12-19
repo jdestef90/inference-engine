@@ -28,6 +28,26 @@ struct Gemma4MoeRunnerOptions {
     std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
 };
 
+class Gemma4MoeRunner;
+
+// Concrete Metal PrefillRunner seam for Expert-Streamed Gemma-4-26B-A4B
+// (GLOSSARY: Prefill Runner, ADR-0004).
+class Gemma4MoePrefillRunner final : public PrefillRunner {
+public:
+    explicit Gemma4MoePrefillRunner(Gemma4MoeRunner& owner) : owner_(owner) {}
+
+    PrefillStageResult run_layer_stage(void* cmd_buf,
+                                       const ActivationChunk& activation_chunk,
+                                       const LayerWeightsView& layer_weights,
+                                       ActivePrefixState& active_prefix_state) override;
+
+    std::uint32_t max_chunk_tokens() const override;
+    void set_max_chunk_tokens(std::uint32_t chunk_tokens) override;
+
+private:
+    Gemma4MoeRunner& owner_;
+};
+
 // End-to-end Expert-Streamed Gemma-4-26B-A4B (gemma4 MoE) runner: pinned
 // dense layers (attention + shared GeGLU branch + router + norms) plus
 // two-mode NVMe expert streaming through the Expert Cache and Prefill
@@ -50,6 +70,13 @@ public:
     std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
     void set_max_chunk_tokens(std::uint32_t chunk_tokens);
     std::uint64_t scratch_reserved_bytes() const { return scratch_reserved_; }
+    void* scratch_heap() const { return scratch_.native_heap(); }
+    void* hidden_buffer() const { return scratch_.native_buffer(); }
+    std::size_t hidden_offset() const { return off_hidden_; }
+    const LayerWeightsView& layer_weights_view(std::uint32_t layer) const {
+        return layer_weights_views_.at(layer);
+    }
+    PrefillRunner& prefill_runner() { return *prefill_runner_; }
     const ExpertCache::Stats& expert_cache_stats() const { return pool_->expert_cache().stats(); }
 
     ActivePrefixState create_prefix_state(
@@ -100,11 +127,28 @@ private:
         ExpertLayerLayout expert_layout;
     };
 
+    friend class Gemma4MoePrefillRunner;
+    PrefillStageResult run_layer_stage_impl(void* cmd_buf,
+                                            const ActivationChunk& activation_chunk,
+                                            const LayerWeightsView& layer_weights,
+                                            ActivePrefixState& active_prefix_state);
+
+    struct ModeAPrefetch {
+        bool active = false;
+        std::uint32_t layer = 0;
+        std::uint32_t side = 0;
+        std::uint64_t event_value = 0;
+        ExpertStreamer::Batch batch;
+        std::vector<std::int32_t> ring_slot_of;
+    };
+    ModeAPrefetch maybe_prefetch(std::uint32_t layer, std::uint32_t side);
+
     void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
     void run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
                         const ActivationChunk& act);
     void run_dense_branch(void* cmd_buf, const LayerView& lw, std::uint32_t tokens);
-    void run_chunk(std::uint32_t chunk_tokens, std::uint32_t start_pos, ActivePrefixState& state);
+    void run_chunk(std::uint32_t chunk_tokens, std::uint32_t start_pos, ActivePrefixState& state,
+                   bool flush_tail = true);
     struct ExpertLoadItem {
         std::uint32_t expert_id = 0;
         std::uint32_t pool_id = 0; // 0 = Expert Cache, 1 = Prefill Staging Ring
@@ -125,14 +169,25 @@ private:
     metal::SharedEventSync shared_event_;
 
     std::vector<LayerView> layers_;
+    std::vector<LayerWeightsView> layer_weights_views_;
     TensorSlice token_embd_;
     TensorSlice output_norm_;
     TensorSlice output_weight_;
+    // Global-layer proportional RoPE factors (rope_freqs.weight), if present.
+    TensorSlice rope_freqs_;
+    std::unique_ptr<Gemma4MoePrefillRunner> prefill_runner_;
+    ModeAPrefetch cur_prefetch_;
+    bool pipeline_warm_cb_ = false;
+    void* pending_warm_cmd_ = nullptr;
+    // When set, pending_warm_cmd_'s compute encoder is still open: the next
+    // layer continues it (after a same-encoder memory barrier) instead of
+    // starting a new command buffer.
+    void* pending_warm_enc_ = nullptr;
 
     std::uint32_t max_chunk_tokens_ = kDefaultPrefillChunkTokens;
     std::uint32_t allocated_max_chunk_tokens_ = kDefaultPrefillChunkTokens;
 
-    metal::ZeroCopyBuffer scratch_;
+    metal::ScratchHeap scratch_;
     std::uint64_t scratch_reserved_ = 0;
     std::size_t off_hidden_ = 0, off_norm_ = 0, off_zero_ = 0, off_q_ = 0, off_k_ = 0, off_v_ = 0,
         off_attn_out_ = 0, off_logits_ = 0, off_topk_scratch_ = 0, off_token_ids_ = 0,
@@ -140,9 +195,8 @@ private:
         off_moe_in_ = 0, off_moe_out_ = 0, off_moe_out2_ = 0, off_moe_scratch_ = 0,
         off_topk_ids_ = 0, off_topk_weights_ = 0, off_slot_table_ = 0, off_wave_ids_ = 0,
         off_wave_weights_ = 0;
+    std::size_t off_topk_out_[2] = {0, 0};
 
-    metal::ZeroCopyBuffer topk_out_buf_[2];
-    void* pending_decode_cmd_[2] = {nullptr, nullptr};
     std::uint32_t decode_slot_ = 0;
 };
 

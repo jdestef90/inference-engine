@@ -1,4 +1,5 @@
 #include <m1infer/core/gemma4_mtp.hpp>
+#include <m1infer/core/quant_utils.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -124,9 +125,9 @@ std::uint32_t Gemma4MtpAdaptiveK::next_after_round(std::uint32_t accepted,
     }
     if (offered == 0) return current_;
     if (accepted == offered) {
-        current_ = std::min(kGemma4MtpMaxDraftSteps, current_ + 1);
+        current_ = std::min(kGemma4MtpTunedDraftCap, current_ + 1);
     } else {
-        current_ = std::clamp(accepted + 1, 1u, kGemma4MtpMaxDraftSteps);
+        current_ = std::clamp(accepted + 1, 1u, kGemma4MtpTunedDraftCap);
     }
     return current_;
 }
@@ -207,24 +208,6 @@ constexpr std::size_t align256_bytes(std::size_t v) {
     return (v + 255u) & ~std::size_t(255u);
 }
 
-metal::QuantType to_metal_quant_mtp(weights::GgmlType t) {
-    switch (t) {
-        case weights::GgmlType::F32: return metal::QuantType::F32;
-        case weights::GgmlType::F16: return metal::QuantType::F16;
-        case weights::GgmlType::Q8_0: return metal::QuantType::Q8_0;
-        case weights::GgmlType::Q4_K: return metal::QuantType::Q4_K;
-        case weights::GgmlType::Q5_K: return metal::QuantType::Q5_K;
-        case weights::GgmlType::Q6_K: return metal::QuantType::Q6_K;
-        case weights::GgmlType::IQ4_XS: return metal::QuantType::IQ4_XS;
-        case weights::GgmlType::IQ4_NL: return metal::QuantType::IQ4_NL;
-        case weights::GgmlType::IQ3_S: return metal::QuantType::IQ3_S;
-        default:
-            throw std::runtime_error(
-                std::string("Gemma4AssistantRunner: unsupported tensor quant type: ") +
-                std::string(weights::to_string(t)));
-    }
-}
-
 TensorSlice require_tensor_mtp(const RamResidentModelPool& pool, std::string_view name) {
     const auto* tv = pool.find_tensor(name);
     if (tv == nullptr) {
@@ -234,7 +217,7 @@ TensorSlice require_tensor_mtp(const RamResidentModelPool& pool, std::string_vie
     TensorSlice s;
     s.mtl_buffer = pool.buffer().native_buffer();
     s.offset = tv->buffer_offset;
-    s.qtype = to_metal_quant_mtp(tv->descriptor.type);
+    s.qtype = to_metal_quant(tv->descriptor.type, "Gemma4AssistantRunner");
     for (int i = 0; i < 4; ++i) s.ne[i] = tv->descriptor.dims[i];
     return s;
 }
@@ -276,13 +259,15 @@ Gemma4AssistantRunner::Gemma4AssistantRunner(const weights::GgufFile& draft_gguf
                                              const RamResidentModelPool& draft_pool,
                                              const TensorSlice& target_embedding,
                                              const Gemma4Config& target_cfg,
-                                             const Gemma4AssistantRunnerOptions& opts)
+                                             const Gemma4AssistantRunnerOptions& opts,
+                                             MemoryLedger* ledger)
     : cfg_(Gemma4AssistantConfig::from_gguf(draft_gguf))
     , target_cfg_(target_cfg)
     , target_embedding_(target_embedding)
     , shader_runtime_(device_.handle(), make_draft_shader_options(opts))
     , kernels_(device_.handle(), shader_runtime_)
-    , paged_attn_(device_.handle(), shader_runtime_) {
+    , paged_attn_(device_.handle(), shader_runtime_)
+    , ledger_(ledger) {
     if (cfg_.backbone_dim != target_cfg_.d_model) {
         throw std::runtime_error(
             "Gemma4AssistantRunner: backbone_dim != target d_model");
@@ -307,6 +292,9 @@ Gemma4AssistantRunner::Gemma4AssistantRunner(const weights::GgufFile& draft_gguf
         lm_head_ = require_tensor_mtp(draft_pool, "output.weight");
     }
     output_norm_ = require_tensor_mtp(draft_pool, "output_norm.weight");
+    if (has_tensor_mtp(draft_pool, "rope_freqs.weight")) {
+        rope_freqs_ = require_tensor_mtp(draft_pool, "rope_freqs.weight");
+    }
     pre_proj_ = require_tensor_mtp(draft_pool, "nextn.pre_projection.weight");
     post_proj_ = require_tensor_mtp(draft_pool, "nextn.post_projection.weight");
     if (pre_proj_.ne[0] != 2ULL * cfg_.backbone_dim ||
@@ -377,12 +365,21 @@ Gemma4AssistantRunner::Gemma4AssistantRunner(const weights::GgufFile& draft_gguf
     off_token_ids_ = cur;
     cur = align256_bytes(cur + 64 * sizeof(std::uint32_t));
 
-    scratch_ = metal::ZeroCopyBuffer(cur);
+    scratch_ = metal::ScratchHeap(cur, device_.handle());
+    if (ledger_ != nullptr) {
+        scratch_reserved_ = ledger_->reserve(page_align(scratch_.size()), LedgerCategory::Scratch);
+    }
     std::memset(static_cast<std::uint8_t*>(scratch_.contents()) + off_zero_, 0,
                 zero_cols * f16);
 }
 
-Gemma4AssistantRunner::~Gemma4AssistantRunner() = default;
+Gemma4AssistantRunner::~Gemma4AssistantRunner() {
+    scratch_.release();
+    if (ledger_ != nullptr && scratch_reserved_ > 0) {
+        ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
+        scratch_reserved_ = 0;
+    }
+}
 
 std::vector<std::int32_t> Gemma4AssistantRunner::draft_chain(
     std::int32_t first_token,
@@ -442,7 +439,11 @@ std::vector<std::int32_t> Gemma4AssistantRunner::draft_chain(
             kernels_.encode_rope(enc, sb, off_q_, sb, off_q_, nullptr, 0,
                                  1u, cfg_.n_q_heads, d_head, cfg_.rope_rot_dim(l),
                                  draft_pos, cfg_.rope_base(l), 1.0f, true, true,
-                                 cfg_.rope_freq_dim(l));
+                                 cfg_.rope_freq_dim(l),
+                                 cfg_.is_swa(l) || rope_freqs_.mtl_buffer == nullptr
+                                     ? nullptr
+                                     : rope_freqs_.mtl_buffer,
+                                 rope_freqs_.offset);
             const std::uint32_t source = cfg_.shared_kv_source_layer(l, target_cfg_);
             const auto attn_cfg = target_cfg_.padded_attn_config(source, target_state.kv_type);
             const auto& kv = target_state.attn_kv[target_state.layer_state_index[source]];
@@ -472,6 +473,7 @@ std::vector<std::int32_t> Gemma4AssistantRunner::draft_chain(
         rms(enc, sb, off_hidden_, output_norm_, sb, off_norm_, 1u, cfg_.d_model);
         encode_linear_mtp(kernels_, enc, lm_head_, sb, off_norm_, sb, off_logits_, false);
         if (cfg_.final_logit_softcapping > 0.0f) {
+            kernels_.encode_barrier(enc);
             kernels_.encode_softcap(enc, sb, off_logits_, cfg_.vocab_size,
                                     cfg_.final_logit_softcapping, false);
         }
@@ -536,7 +538,8 @@ Gemma4MtpRoundResult Gemma4MtpSpeculator::step(ActivePrefixState& state,
 
     const std::uint32_t k = emit_limit <= 1
         ? 0
-        : std::min({adaptive_.current(), kGemma4MtpMaxDraftSteps, emit_limit - 1});
+        : std::min({fixed_k_ > 0 ? fixed_k_ : adaptive_.current(),
+                    kGemma4MtpMaxDraftSteps, emit_limit - 1});
 
     std::vector<std::int32_t> drafts;
     if (k > 0) {

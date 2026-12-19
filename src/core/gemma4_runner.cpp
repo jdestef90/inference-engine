@@ -1,4 +1,7 @@
 #include <m1infer/core/gemma4_runner.hpp>
+#include <m1infer/core/prefix_pool_utils.hpp>
+#include <m1infer/core/quant_utils.hpp>
+#include <m1infer/core/stage_profiler.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -21,24 +24,6 @@ constexpr std::size_t align256(std::size_t v) {
     return (v + 255u) & ~std::size_t(255u);
 }
 
-metal::QuantType to_metal_quant(weights::GgmlType t) {
-    switch (t) {
-        case weights::GgmlType::F32: return metal::QuantType::F32;
-        case weights::GgmlType::F16: return metal::QuantType::F16;
-        case weights::GgmlType::Q8_0: return metal::QuantType::Q8_0;
-        case weights::GgmlType::Q4_K: return metal::QuantType::Q4_K;
-        case weights::GgmlType::Q5_K: return metal::QuantType::Q5_K;
-        case weights::GgmlType::Q6_K: return metal::QuantType::Q6_K;
-        case weights::GgmlType::IQ4_XS: return metal::QuantType::IQ4_XS;
-        case weights::GgmlType::IQ4_NL: return metal::QuantType::IQ4_NL;
-        case weights::GgmlType::IQ3_S: return metal::QuantType::IQ3_S;
-        default:
-            throw std::runtime_error(
-                std::string("Gemma4Runner: unsupported tensor quant type: ") +
-                std::string(weights::to_string(t)));
-    }
-}
-
 TensorSlice require_tensor(const RamResidentModelPool& pool, std::string_view name) {
     const auto* tv = pool.find_tensor(name);
     if (tv == nullptr) {
@@ -48,7 +33,7 @@ TensorSlice require_tensor(const RamResidentModelPool& pool, std::string_view na
     TensorSlice s;
     s.mtl_buffer = pool.buffer().native_buffer();
     s.offset = tv->buffer_offset;
-    s.qtype = to_metal_quant(tv->descriptor.type);
+    s.qtype = to_metal_quant(tv->descriptor.type, "Gemma4Runner");
     for (int i = 0; i < 4; ++i) s.ne[i] = tv->descriptor.dims[i];
     return s;
 }
@@ -69,13 +54,8 @@ void encode_linear(metal::DenseKernels& kernels,
                    bool y_is_f16 = true) {
     const std::uint32_t K = static_cast<std::uint32_t>(w.ne[0]);
     const std::uint32_t N = static_cast<std::uint32_t>(w.ne[1]);
-    if (M == 1u) {
-        kernels.encode_gemv(cmd_buf, w.qtype, w.mtl_buffer, w.offset,
-                            x_buf, x_offset, y_buf, y_offset, N, K, x_is_f16, y_is_f16);
-    } else {
-        kernels.encode_gemm(cmd_buf, w.qtype, w.mtl_buffer, w.offset,
-                            x_buf, x_offset, y_buf, y_offset, M, N, K, x_is_f16, y_is_f16);
-    }
+    kernels.encode_linear(cmd_buf, w.qtype, w.mtl_buffer, w.offset,
+                          x_buf, x_offset, y_buf, y_offset, M, N, K, x_is_f16, y_is_f16);
 }
 
 metal::ShaderLibraryOptions make_shader_options(const Gemma4RunnerOptions& opts) {
@@ -229,11 +209,17 @@ Gemma4Config Gemma4Config::from_weight_pack(const weights::WeightPack& pack) {
 Gemma4PrefillRunner::Gemma4PrefillRunner(const Gemma4Config& cfg,
                                          metal::DenseKernels& kernels,
                                          metal::PagedAttention& paged_attn,
-                                         std::uint32_t max_chunk_tokens)
+                                         std::uint32_t max_chunk_tokens,
+                                         MemoryLedger* ledger,
+                                         const void* device,
+                                         TensorSlice rope_freqs)
     : cfg_(cfg)
     , kernels_(kernels)
     , paged_attn_(paged_attn)
-    , max_chunk_tokens_(std::max<std::uint32_t>(1, max_chunk_tokens)) {
+    , ledger_(ledger)
+    , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, max_chunk_tokens))
+    , max_chunk_tokens_(allocated_max_chunk_tokens_)
+    , rope_freqs_(rope_freqs) {
     const std::size_t M = max_chunk_tokens_;
     const std::size_t f16 = sizeof(std::uint16_t);
 
@@ -270,18 +256,41 @@ Gemma4PrefillRunner::Gemma4PrefillRunner(const Gemma4Config& cfg,
     off_topk_scratch_ = cur;
     cur = align256(cur + std::max<std::size_t>(
         metal::DenseKernels::topk_scratch_bytes(cfg_.vocab_size, 256), 256));
+    const std::size_t topk_bytes = 256u * sizeof(metal::TopKCandidate);
+    off_topk_out_[0] = cur;
+    cur = align256(cur + topk_bytes);
+    off_topk_out_[1] = cur;
+    cur = align256(cur + topk_bytes);
+    constexpr std::size_t kVerifyMaxRows = 5; // K_MAX (4) + 1
+    off_verify_logits_ = cur;
+    cur = align256(cur + kVerifyMaxRows * cfg_.vocab_size * sizeof(float));
+    off_verify_h_ = cur;
+    cur = align256(cur + kVerifyMaxRows * cfg_.d_model * sizeof(std::uint16_t));
+    off_verify_topk_ = cur;
+    cur = align256(cur + kVerifyMaxRows * sizeof(metal::TopKCandidate));
     off_token_ids_ = cur;
     cur = align256(cur + M * sizeof(std::uint32_t));
 
-    scratch_ = metal::ZeroCopyBuffer(cur);
+    scratch_ = metal::ScratchHeap(cur, device);
+    if (ledger_ != nullptr) {
+        scratch_reserved_ = ledger_->reserve(page_align(scratch_.size()), LedgerCategory::Scratch);
+    }
     // The zero region must stay all-zero: it is the additive identity for
     // in-place scaling (residual_add with a = zero, b = scale * x).
     std::memset(static_cast<std::uint8_t*>(scratch_.contents()) + off_zero_, 0,
                 M * zero_cols * f16);
 }
 
+Gemma4PrefillRunner::~Gemma4PrefillRunner() {
+    scratch_.release();
+    if (ledger_ != nullptr && scratch_reserved_ > 0) {
+        ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
+        scratch_reserved_ = 0;
+    }
+}
+
 void Gemma4PrefillRunner::set_max_chunk_tokens(std::uint32_t chunk_tokens) {
-    if (chunk_tokens == 0 || chunk_tokens > max_chunk_tokens_) {
+    if (chunk_tokens == 0 || chunk_tokens > allocated_max_chunk_tokens_) {
         throw std::invalid_argument(
             "Gemma4PrefillRunner::set_max_chunk_tokens: must be in [1, allocated_max]");
     }
@@ -334,14 +343,19 @@ PrefillStageResult Gemma4PrefillRunner::run_layer_stage(
     // (first rope_rot_dim dims, frequencies over rope_dim, base 1e6).
     const std::uint32_t rot_dim = cfg_.rope_rot_dim(layer);
     const std::uint32_t freq_dim = cfg_.rope_freq_dim(layer);
+    const bool global_layer = !cfg_.is_swa(layer);
+    const void* freq_buf = (global_layer && rope_freqs_.mtl_buffer != nullptr)
+                               ? rope_freqs_.mtl_buffer
+                               : nullptr;
+    const std::size_t freq_off = freq_buf != nullptr ? rope_freqs_.offset : 0;
     kernels_.encode_rope(cmd_buf, sb, off_q_, sb, off_q_, nullptr, 0,
                          M, cfg_.n_q_heads, d_head, rot_dim,
                          activation_chunk.start_pos, cfg_.rope_base(layer), 1.0f,
-                         true, true, freq_dim);
+                         true, true, freq_dim, freq_buf, freq_off);
     kernels_.encode_rope(cmd_buf, sb, off_k_, sb, off_k_, nullptr, 0,
                          M, n_kv, d_head, rot_dim,
                          activation_chunk.start_pos, cfg_.rope_base(layer), 1.0f,
-                         true, true, freq_dim);
+                         true, true, freq_dim, freq_buf, freq_off);
 
     // 5. Paged FlashAttention (scale 1.0, SWA-1024 on sliding layers).
     const auto attn_cfg = cfg_.padded_attn_config(layer, active_prefix_state.kv_type);
@@ -420,6 +434,7 @@ Gemma4PrefixPool::Gemma4PrefixPool(const Gemma4Config& cfg,
     PrefixCacheConfig cache_cfg;
     cache_cfg.page_tokens = 256;
     cache_cfg.max_physical_pages = max_pool_pages_;
+    cache_cfg.ledger = ledger_;
     cache_cfg.spill_callback = [this](const PrefixSpillRecord& rec) {
         if (prefix_store_ != nullptr &&
             rec.tokens.size() >= prefix_store_->config().min_sync_flush_tokens) {
@@ -445,6 +460,9 @@ Gemma4PrefixPool::Gemma4PrefixPool(const Gemma4Config& cfg,
     const std::uint64_t total_kv_bytes =
         static_cast<std::uint64_t>(cfg_.n_layers) * 2ULL * pool_bytes_per_kv;
     reserved_bytes_ = ledger_->reserve(total_kv_bytes, LedgerCategory::PrefixState);
+    if (reserved_bytes_ > 0) {
+        reserved_chunks_.push_back(reserved_bytes_);
+    }
 
     try {
         k_pools_.reserve(cfg_.n_layers);
@@ -456,8 +474,7 @@ Gemma4PrefixPool::Gemma4PrefixPool(const Gemma4Config& cfg,
     } catch (...) {
         k_pools_.clear();
         v_pools_.clear();
-        ledger_->release(reserved_bytes_, LedgerCategory::PrefixState);
-        reserved_bytes_ = 0;
+        release_kv_pool_ledger(ledger_, reserved_bytes_, reserved_chunks_);
         throw;
     }
 
@@ -495,6 +512,14 @@ Gemma4PrefixPool::Gemma4PrefixPool(const Gemma4Config& cfg,
 
 Gemma4PrefixPool::~Gemma4PrefixPool() { release(); }
 
+bool Gemma4PrefixPool::grow(std::uint32_t new_max_pool_pages) {
+    if (!cache_) return false;
+    return grow_kv_pool_buffers(
+        KvPoolGrowState{k_pools_, v_pools_, page_bytes_per_layer_, max_pool_pages_,
+                        ledger_, reserved_bytes_, reserved_chunks_, *cache_},
+        new_max_pool_pages);
+}
+
 void Gemma4PrefixPool::release() {
     if (prefix_store_ != nullptr && cache_) {
         flush_to_prefix_store();
@@ -503,10 +528,7 @@ void Gemma4PrefixPool::release() {
     if (cache_) cache_->clear();
     k_pools_.clear();
     v_pools_.clear();
-    if (ledger_ != nullptr && reserved_bytes_ > 0) {
-        ledger_->release(reserved_bytes_, LedgerCategory::PrefixState);
-        reserved_bytes_ = 0;
-    }
+    release_kv_pool_ledger(ledger_, reserved_bytes_, reserved_chunks_);
 }
 
 ActivePrefixState Gemma4PrefixPool::create_active_state(std::uint32_t max_seq_len) const {
@@ -699,9 +721,11 @@ bool Gemma4PrefixPool::try_restore_from_prefix_store(std::span<const std::int32_
     for (const auto& m : matches) {
         if (ram_match.cache_n >= m.token_count) break;
         prefix_store_->pin_segment(m.segment_id);
-        PrefixLookupResult empty_match;
-        auto plan = cache_->begin_branch_write(tokens.subspan(0, m.token_count), empty_match);
-        auto rr = prefix_store_->restore_segment(m.segment_id, plan.page_table, view);
+        // Reuse resident pages; restore only the missing tail from NVMe.
+        auto plan = cache_->begin_branch_write(tokens.subspan(0, m.token_count), ram_match);
+        const std::uint32_t skip_pages =
+            ram_match.cache_n / cache_->config().page_tokens;
+        auto rr = prefix_store_->restore_segment(m.segment_id, plan.page_table, view, skip_pages);
         prefix_store_->unpin_segment(m.segment_id);
         if (!rr.ok) {
             cache_->abort_branch_write(plan.pin_handle, {}, plan, branch_id, std::nullopt);
@@ -733,6 +757,12 @@ void Gemma4PrefixPool::maybe_enqueue_async_write_behind(
     if (prefix_store_ == nullptr ||
         newly_evaluated_tokens < prefix_store_->config().min_async_write_tokens ||
         tokens.size() < prefix_store_->config().min_async_write_tokens) {
+        return;
+    }
+    const std::uint64_t payload_bytes = estimated_async_payload_bytes(
+        k_pools_.size(), page_table.size(), page_bytes_per_layer_, checkpoint,
+        tokens.size());
+    if (!prefix_store_->async_write_fits(payload_bytes)) {
         return;
     }
     OwnedPrefixPayload payload;
@@ -771,7 +801,8 @@ void Gemma4PrefixPool::maybe_enqueue_async_write_behind(
 
 Gemma4Runner::Gemma4Runner(const weights::GgufFile& gguf,
                            const RamResidentModelPool& pool,
-                           const Gemma4RunnerOptions& opts)
+                           const Gemma4RunnerOptions& opts,
+                           MemoryLedger* ledger)
     : cfg_(Gemma4Config::from_gguf(gguf))
     , shader_runtime_(device_.handle(), make_shader_options(opts))
     , kernels_(device_.handle(), shader_runtime_)
@@ -787,6 +818,9 @@ Gemma4Runner::Gemma4Runner(const weights::GgufFile& gguf,
         output_weight_ = require_tensor(pool, "output.weight");
     } else {
         output_weight_ = token_embd_;
+    }
+    if (has_tensor(pool, "rope_freqs.weight")) {
+        rope_freqs_ = require_tensor(pool, "rope_freqs.weight");
     }
 
     layers_.resize(cfg_.n_layers);
@@ -828,19 +862,10 @@ Gemma4Runner::Gemma4Runner(const weights::GgufFile& gguf,
     }
 
     prefill_runner_ = std::make_unique<Gemma4PrefillRunner>(
-        cfg_, kernels_, paged_attn_, opts.max_chunk_tokens);
-
-    const std::size_t topk_bytes = 256u * sizeof(metal::TopKCandidate);
-    topk_out_buf_[0] = metal::ZeroCopyBuffer(topk_bytes);
-    topk_out_buf_[1] = metal::ZeroCopyBuffer(topk_bytes);
+        cfg_, kernels_, paged_attn_, opts.max_chunk_tokens, ledger, device_.handle(),
+        rope_freqs_);
 
     allocated_chunk_tokens_ = opts.max_chunk_tokens;
-    constexpr std::size_t kVerifyMaxRows = 5; // K_MAX (4) + 1
-    verify_logits_buf_ =
-        metal::ZeroCopyBuffer(kVerifyMaxRows * cfg_.vocab_size * sizeof(float));
-    verify_h_buf_ =
-        metal::ZeroCopyBuffer(kVerifyMaxRows * cfg_.d_model * sizeof(std::uint16_t));
-    verify_topk_buf_ = metal::ZeroCopyBuffer(kVerifyMaxRows * sizeof(metal::TopKCandidate));
 }
 
 Gemma4Runner::~Gemma4Runner() {
@@ -907,6 +932,9 @@ void Gemma4Runner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
                   sb, prefill_runner_->logits_offset(),
                   1, true, false);
     if (cfg_.final_logit_softcapping > 0.0f) {
+        // The GEMV just wrote the logits; an in-place elementwise pass must
+        // not run until those writes are visible.
+        kernels_.encode_barrier(cmd_buf);
         kernels_.encode_softcap(cmd_buf,
                                 sb, prefill_runner_->logits_offset(),
                                 cfg_.vocab_size, cfg_.final_logit_softcapping, false);
@@ -943,9 +971,30 @@ PrefillStats Gemma4Runner::prefill(std::span<const std::int32_t> tokens,
         ActivationChunk act{prefill_runner_->hidden_buffer(),
                             prefill_runner_->hidden_offset(),
                             chunk_n, start_pos + offset, cfg_.d_model};
+        // Opt-in per-layer hidden dumps (#49): split the chunk command buffer
+        // at layer boundaries only while diagnosing, and blit the aliased
+        // scratch out to a host-visible buffer before reading it. Off by
+        // default; results are unchanged.
+        const bool dump_hidden = StageProfiler::instance().wants_dump("hidden");
+        auto dump_scratch = [&](const std::string& tag, std::size_t offset,
+                                std::size_t elements, bool src_is_f16) {
+            kernels_.end_compute_encoder(enc);
+            const std::size_t bytes = elements * (src_is_f16 ? 2u : 4u);
+            const auto host = kernels_.readback(cmd, prefill_runner_->hidden_buffer(),
+                                               offset, bytes);
+            StageProfiler::instance().dump("hidden", tag, host.data(), elements,
+                                           src_is_f16);
+            cmd = kernels_.new_command_buffer();
+            enc = kernels_.begin_compute_encoder(cmd);
+        };
         for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
             act = prefill_runner_->run_layer_stage(enc, act, layers_[l], state)
                       .updated_activations;
+            if (dump_hidden) {
+                dump_scratch(stage_tag(chunk_n, start_pos + offset, l),
+                             prefill_runner_->hidden_offset(), chunk_n * cfg_.d_model,
+                             true);
+            }
         }
         kernels_.end_compute_encoder(enc);
         kernels_.commit_and_wait(cmd);
@@ -964,11 +1013,17 @@ std::span<const metal::TopKCandidate> Gemma4Runner::decode_step(
         throw std::runtime_error("Gemma4Runner::decode_step: position exceeds capacity");
     }
     const std::uint32_t slot = decode_slot_ & 1u;
-    decode_slot_ ^= 1u;
+    const std::uint32_t next_slot = slot ^ 1u;
+    decode_slot_ = next_slot;
     auto* ids = static_cast<std::uint32_t*>(prefill_runner_->token_ids_ptr());
     ids[0] = static_cast<std::uint32_t>(token_id);
 
-    void* cmd = kernels_.new_command_buffer();
+    void* cmd = pending_decode_cmd_[slot];
+    if (cmd == nullptr) {
+        cmd = kernels_.new_command_buffer();
+    } else {
+        pending_decode_cmd_[slot] = nullptr;
+    }
     void* enc = kernels_.begin_compute_encoder(cmd);
     kernels_.encode_embed_lookup(enc, token_embd_.qtype,
                                  token_embd_.mtl_buffer, token_embd_.offset,
@@ -989,16 +1044,20 @@ std::span<const metal::TopKCandidate> Gemma4Runner::decode_step(
         top_k, 1u, std::min<std::uint32_t>(256u, cfg_.vocab_size));
     kernels_.encode_topk(enc,
                          prefill_runner_->logits_buffer(), prefill_runner_->logits_offset(),
-                         topk_out_buf_[slot].native_buffer(), 0,
+                         prefill_runner_->topk_out_buffer(slot),
+                         prefill_runner_->topk_out_offset(slot),
                          prefill_runner_->topk_scratch_buffer(),
                          prefill_runner_->topk_scratch_offset(),
                          cfg_.vocab_size, k, false);
     kernels_.end_compute_encoder(enc);
     kernels_.commit_async(cmd);
+    if (pending_decode_cmd_[next_slot] == nullptr) {
+        pending_decode_cmd_[next_slot] = kernels_.new_command_buffer();
+    }
     kernels_.wait_completed(cmd);
     state.current_seq_len = pos + 1u;
 
-    const auto* ptr = static_cast<const metal::TopKCandidate*>(topk_out_buf_[slot].contents());
+    const auto* ptr = prefill_runner_->topk_out_ptr(slot);
     return std::span<const metal::TopKCandidate>(ptr, k);
 }
 
@@ -1038,23 +1097,30 @@ Gemma4VerifyResult Gemma4Runner::verify_batch(std::span<const std::int32_t> toke
     void* sb = prefill_runner_->hidden_buffer();
     kernels_.encode_rmsnorm(enc, sb, prefill_runner_->hidden_offset(),
                             output_norm_.mtl_buffer, output_norm_.offset,
-                            verify_h_buf_.native_buffer(), 0,
+                            prefill_runner_->verify_h_buffer(),
+                            prefill_runner_->verify_h_offset(),
                             m, cfg_.d_model, cfg_.rms_norm_eps,
                             0.0f, true, false, true);
     encode_linear(kernels_, enc, output_weight_,
-                  verify_h_buf_.native_buffer(), 0,
-                  verify_logits_buf_.native_buffer(), 0,
+                  prefill_runner_->verify_h_buffer(),
+                  prefill_runner_->verify_h_offset(),
+                  prefill_runner_->verify_logits_buffer(),
+                  prefill_runner_->verify_logits_offset(),
                   m, true, false);
     if (cfg_.final_logit_softcapping > 0.0f) {
-        kernels_.encode_softcap(enc, verify_logits_buf_.native_buffer(), 0,
+        kernels_.encode_barrier(enc);
+        kernels_.encode_softcap(enc, prefill_runner_->verify_logits_buffer(),
+                                prefill_runner_->verify_logits_offset(),
                                 m * cfg_.vocab_size, cfg_.final_logit_softcapping, false);
     }
     for (std::uint32_t r = 0; r < m; ++r) {
         kernels_.encode_topk(enc,
-                             verify_logits_buf_.native_buffer(),
-                             static_cast<std::size_t>(r) * cfg_.vocab_size * sizeof(float),
-                             verify_topk_buf_.native_buffer(),
-                             static_cast<std::size_t>(r) * sizeof(metal::TopKCandidate),
+                             prefill_runner_->verify_logits_buffer(),
+                             prefill_runner_->verify_logits_offset() +
+                                 static_cast<std::size_t>(r) * cfg_.vocab_size * sizeof(float),
+                             prefill_runner_->verify_topk_buffer(),
+                             prefill_runner_->verify_topk_offset() +
+                                 static_cast<std::size_t>(r) * sizeof(metal::TopKCandidate),
                              prefill_runner_->topk_scratch_buffer(),
                              prefill_runner_->topk_scratch_offset(),
                              cfg_.vocab_size, 1u, false);
@@ -1069,8 +1135,8 @@ Gemma4VerifyResult Gemma4Runner::verify_batch(std::span<const std::int32_t> toke
     Gemma4VerifyResult res;
     res.row_argmax.resize(m);
     res.row_h_nextn_f16.resize(m);
-    const auto* cands = static_cast<const metal::TopKCandidate*>(verify_topk_buf_.contents());
-    const auto* h_ptr = static_cast<const std::uint16_t*>(verify_h_buf_.contents());
+    const auto* cands = prefill_runner_->verify_topk_ptr();
+    const auto* h_ptr = prefill_runner_->verify_h_ptr();
     for (std::uint32_t r = 0; r < m; ++r) {
         res.row_argmax[r] = static_cast<std::int32_t>(cands[r].token_id);
         res.row_h_nextn_f16[r].assign(h_ptr + static_cast<std::size_t>(r) * cfg_.d_model,
@@ -1083,7 +1149,7 @@ std::vector<std::uint16_t> Gemma4Runner::last_h_nextn_f16() const {
     if (last_h_in_verify_) {
         // Rows are known only to the last verify_batch caller; the most
         // recent row is the last one written.
-        const auto* h_ptr = static_cast<const std::uint16_t*>(verify_h_buf_.contents());
+        const auto* h_ptr = prefill_runner_->verify_h_ptr();
         // Row count is tracked by the caller-visible result; use the final
         // row of the most recent (<=5-row) pass via stored row count below.
         const std::uint32_t rows = last_verify_rows_;
@@ -1110,7 +1176,11 @@ std::vector<float> Gemma4Runner::eval_logits_f32(std::span<const std::int32_t> t
     const std::uint32_t last_row =
         (rem == 0 ? prefill_runner_->max_chunk_tokens() : rem) - 1u;
     void* cmd = kernels_.new_command_buffer();
-    run_lm_head(cmd, last_row);
+    // One encoder for the whole LM head so the barrier before softcapping
+    // orders it against the projection that wrote the logits.
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    run_lm_head(enc, last_row);
+    kernels_.end_compute_encoder(enc);
     kernels_.commit_and_wait(cmd);
     const auto* logits_ptr = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(prefill_runner_->token_ids_ptr()) -
@@ -1195,10 +1265,29 @@ WarmPrefillResult Gemma4Runner::prefill_warm(std::span<const std::int32_t> token
     if (!captured.empty() && captured.back().token_pos == total) {
         async_cp = captured.back();
     }
+    std::vector<PrefixCheckpointData> extra_store_cps;
+    for (const auto& cp : captured) {
+        if (cp.token_pos > cache_n && cp.token_pos < total &&
+            (cp.kind == CheckpointKind::SystemBoundary || cp.kind == CheckpointKind::Periodic)) {
+            extra_store_cps.push_back(cp);
+        }
+    }
     cache.commit_branch_write(plan.pin_handle, tokens, plan, opts.branch_id, std::move(captured));
     state.current_seq_len = total;
 
     if (total > cache_n) {
+        for (const auto& cp : extra_store_cps) {
+            const std::size_t cp_pages =
+                (static_cast<std::size_t>(cp.token_pos) + 255u) / 256u;
+            pool.maybe_enqueue_async_write_behind(
+                tokens.subspan(0, cp.token_pos),
+                std::span<const std::uint32_t>(
+                    plan.page_table.data(),
+                    std::min(cp_pages, plan.page_table.size())),
+                &cp,
+                /*is_branch_tip=*/false,
+                cp.token_pos - cache_n);
+        }
         pool.maybe_enqueue_async_write_behind(tokens, plan.page_table,
                                               async_cp ? &*async_cp : nullptr,
                                               opts.capture_turn_tip, total - cache_n);
@@ -1221,7 +1310,13 @@ std::vector<float> Gemma4Runner::eval_logits_f32_warm(std::span<const std::int32
 
     std::uint32_t last_row = 0;
     if (res.prompt_n == 0) {
-        const auto m_prev = pool.cache().lookup(tokens.subspan(0, tokens.size() - 1));
+        const auto prev_tokens = tokens.subspan(0, tokens.size() - 1);
+        auto m_prev = pool.cache().lookup(prev_tokens);
+        if (m_prev.cache_n == 0 && !prev_tokens.empty()) {
+            if (pool.try_restore_from_prefix_store(prev_tokens, opts.branch_id)) {
+                m_prev = pool.cache().lookup(prev_tokens);
+            }
+        }
         if (m_prev.checkpoint != nullptr) {
             pool.restore_checkpoint(state, *m_prev.checkpoint);
         }
@@ -1252,7 +1347,11 @@ std::vector<float> Gemma4Runner::eval_logits_f32_warm(std::span<const std::int32
     }
 
     void* cmd = kernels_.new_command_buffer();
-    run_lm_head(cmd, last_row);
+    // One encoder for the whole LM head so the barrier before softcapping
+    // orders it against the projection that wrote the logits.
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    run_lm_head(enc, last_row);
+    kernels_.end_compute_encoder(enc);
     kernels_.commit_and_wait(cmd);
     const auto* logits_ptr = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(prefill_runner_->token_ids_ptr()) -

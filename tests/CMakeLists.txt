@@ -117,7 +117,7 @@ set_source_files_properties(test_gemma4_attention.mm
 
 m1infer_add_test(test_model_coordinator
   SOURCES test_model_coordinator.cpp
-  LIBS m1infer::server)
+  LIBS m1infer::core m1infer::server)
 
 m1infer_add_test(test_expert_streamed
   SOURCES test_expert_streamed.cpp
@@ -130,6 +130,10 @@ m1infer_add_test(test_qwen35moe_runner
 m1infer_add_test(test_gemma4moe_runner
   SOURCES test_gemma4moe_runner.cpp
   LIBS m1infer::core m1infer::server)
+
+m1infer_add_test(test_reasoning_budget
+  SOURCES test_reasoning_budget.cpp
+  LIBS m1infer::server)
 
 m1infer_add_test(test_shared_event_sync
   SOURCES test_shared_event_sync.mm

@@ -301,6 +301,10 @@ Qwen35Tokenizer::Qwen35Tokenizer(std::vector<std::string> tokens,
               [](const SpecialEntry& a, const SpecialEntry& b) {
                   return a.text.size() > b.text.size();
               });
+    for (std::size_t i = 0; i < special_tokens_.size(); ++i) {
+        const auto fb = static_cast<unsigned char>(special_tokens_[i].text[0]);
+        special_by_first_byte_[fb].push_back(i);
+    }
 
     merge_ranks_.reserve(merges.size());
     for (std::uint32_t rank = 0; rank < merges.size(); ++rank) {
@@ -378,9 +382,17 @@ std::vector<std::int32_t> Qwen35Tokenizer::encode(std::string_view text,
     std::size_t pos = 0;
     std::size_t normal_start = 0;
     while (pos < text.size()) {
+        const auto& candidates =
+            special_by_first_byte_[static_cast<unsigned char>(text[pos])];
+        if (candidates.empty()) {
+            ++pos;
+            continue;
+        }
         const SpecialEntry* matched = nullptr;
-        for (const auto& sp : special_tokens_) {
-            if (text.substr(pos).starts_with(sp.text)) {
+        const std::string_view rem = text.substr(pos);
+        for (const std::size_t idx : candidates) {
+            const auto& sp = special_tokens_[idx];
+            if (rem.starts_with(sp.text)) {
                 matched = &sp;
                 break;
             }

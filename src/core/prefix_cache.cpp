@@ -12,6 +12,7 @@ namespace {
 struct StoredCheckpoint {
     std::shared_ptr<PrefixCheckpointData> data;
     std::uint64_t bytes = 0;
+    std::uint64_t ledger_reserved_bytes = 0;
     std::uint64_t last_access_seq = 0;
     bool is_branch_tip = false;
 };
@@ -69,7 +70,27 @@ struct PrefixCache::Impl {
         reset_tree();
     }
 
+    void release_checkpoint_ledger(StoredCheckpoint& cp) {
+        if (cfg.ledger != nullptr && cp.ledger_reserved_bytes > 0) {
+            cfg.ledger->release(cp.ledger_reserved_bytes, LedgerCategory::PrefixState);
+            cp.ledger_reserved_bytes = 0;
+        }
+    }
+
+    void release_all_checkpoint_ledgers(RadixNode* cur) {
+        if (!cur) return;
+        for (auto& cp : cur->checkpoints) {
+            release_checkpoint_ledger(cp);
+        }
+        for (const auto& ch : cur->children) {
+            release_all_checkpoint_ledgers(ch.get());
+        }
+    }
+
     void reset_tree() {
+        if (root) {
+            release_all_checkpoint_ledgers(root.get());
+        }
         root = std::make_unique<RadixNode>();
         root->id = 0;
         next_node_id = 1;
@@ -330,6 +351,7 @@ struct PrefixCache::Impl {
         stats.historical_checkpoints_ram_bytes -= cp.bytes;
         stats.active_historical_checkpoints -= 1;
         stats.historical_spills += 1;
+        release_checkpoint_ledger(cp);
         update_total_ram();
         return true;
     }
@@ -382,7 +404,7 @@ struct PrefixCache::Impl {
             cfg.spill_callback(rec);
         }
 
-        for (const auto& cp : victim->checkpoints) {
+        for (auto& cp : victim->checkpoints) {
             if (cp.is_branch_tip) {
                 stats.tip_checkpoints_ram_bytes -= cp.bytes;
                 stats.active_tip_checkpoints -= 1;
@@ -392,6 +414,7 @@ struct PrefixCache::Impl {
                 stats.active_historical_checkpoints -= 1;
                 stats.historical_spills += 1;
             }
+            release_checkpoint_ledger(cp);
         }
         victim->checkpoints.clear();
 
@@ -466,6 +489,7 @@ struct PrefixCache::Impl {
                     stats.historical_checkpoints_ram_bytes -= it->bytes;
                     stats.active_historical_checkpoints -= 1;
                 }
+                release_checkpoint_ledger(*it);
                 node->checkpoints.erase(it);
                 break;
             }
@@ -474,6 +498,10 @@ struct PrefixCache::Impl {
         StoredCheckpoint stored;
         stored.data = std::make_shared<PrefixCheckpointData>(std::move(cp_data));
         stored.bytes = bytes;
+        if (cfg.ledger != nullptr && bytes > 0) {
+            stored.ledger_reserved_bytes =
+                cfg.ledger->reserve(bytes, LedgerCategory::PrefixState);
+        }
         stored.last_access_seq = ++access_seq;
         stored.is_branch_tip = is_tip;
 
@@ -497,7 +525,11 @@ PrefixCache::PrefixCache(PrefixCacheConfig cfg)
     bytes_per_kv_page_ = impl_->bytes_per_kv_page;
 }
 
-PrefixCache::~PrefixCache() = default;
+PrefixCache::~PrefixCache() {
+    if (impl_ && impl_->root) {
+        impl_->release_all_checkpoint_ledgers(impl_->root.get());
+    }
+}
 
 PrefixLookupResult PrefixCache::lookup(std::span<const std::int32_t> tokens) {
     PrefixLookupResult res;
@@ -654,6 +686,33 @@ PrefixCache::BranchWritePlan PrefixCache::begin_branch_write(
     plan.pin_handle = impl_->next_pin_handle++;
     impl_->active_pins.emplace(plan.pin_handle, std::move(pin));
     return plan;
+}
+
+std::uint32_t PrefixCache::allocate_decode_page(std::uint64_t pin_handle,
+                                                  BranchWritePlan& plan) {
+    auto it = impl_->active_pins.find(pin_handle);
+    if (it == impl_->active_pins.end()) {
+        throw std::invalid_argument("PrefixCache::allocate_decode_page: unknown pin_handle");
+    }
+    if (impl_->bytes_per_kv_page == 0) {
+        return kInvalidKvPageId;
+    }
+    const std::uint32_t pid = impl_->allocate_page();
+    it->second.allocated_pages.push_back(pid);
+    plan.page_table.push_back(pid);
+    return pid;
+}
+
+void PrefixCache::expand_physical_pages(std::uint32_t new_max_physical_pages,
+                                          std::uint64_t new_max_ram_bytes) {
+    if (new_max_physical_pages > impl_->cfg.max_physical_pages) {
+        impl_->cfg.max_physical_pages = new_max_physical_pages;
+        cfg_.max_physical_pages = new_max_physical_pages;
+    }
+    if (new_max_ram_bytes > impl_->cfg.max_ram_bytes) {
+        impl_->cfg.max_ram_bytes = new_max_ram_bytes;
+        cfg_.max_ram_bytes = new_max_ram_bytes;
+    }
 }
 
 void PrefixCache::commit_branch_write(std::uint64_t pin_handle,

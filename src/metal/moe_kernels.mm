@@ -1,5 +1,6 @@
 #include <m1infer/metal/moe_kernels.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
+#include "scoped_encoder.hpp"
 
 #import <Foundation/Foundation.h>
 #include <Metal/Metal.h>
@@ -131,8 +132,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         return;
     }
 
-    id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)command_buffer;
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
     if (enc == nil) {
         throw std::runtime_error("failed to create MTLComputeCommandEncoder");
     }
@@ -247,8 +248,6 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_model, 256u), num_tokens, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-
-    [enc endEncoding];
 }
 
 } // namespace m1infer::metal

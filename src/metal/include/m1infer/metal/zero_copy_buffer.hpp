@@ -53,4 +53,36 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Layer-aliased activation scratch backed by a single MTLStorageModeShared
+// MTLHeap (ADR-0004). Exposes a single MTLBuffer spanning the heap so
+// layer-aliased byte offsets work uniformly across all Metal kernels.
+class ScratchHeap {
+public:
+    ScratchHeap();
+    ~ScratchHeap();
+
+    ScratchHeap(const ScratchHeap&) = delete;
+    ScratchHeap& operator=(const ScratchHeap&) = delete;
+    ScratchHeap(ScratchHeap&& other) noexcept;
+    ScratchHeap& operator=(ScratchHeap&& other) noexcept;
+
+    explicit ScratchHeap(std::size_t bytes, const void* device = nullptr);
+
+    void* contents() const;
+    std::size_t size() const;
+    std::size_t heap_size() const;
+    bool valid() const;
+
+    // Opaque handles (id<MTLBuffer> and id<MTLHeap>).
+    void* native_buffer() const;
+    void* native_heap() const;
+
+    // Explicitly releases the MTLBuffer and MTLHeap. Idempotent.
+    void release();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 } // namespace m1infer::metal

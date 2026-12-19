@@ -3,6 +3,7 @@
 #include <m1infer/weights/gguf.hpp>
 #include <m1infer/weights/weight_pack.hpp>
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -70,6 +71,7 @@ private:
     std::unordered_map<std::string, std::int32_t> vocab_map_;
     std::unordered_map<std::string, std::uint32_t> merge_ranks_;
     std::vector<SpecialEntry> special_tokens_; // Sorted longest-first
+    std::array<std::vector<std::size_t>, 256> special_by_first_byte_;
 
     std::int32_t bos_token_id_ = -1;
     std::int32_t eos_token_id_ = -1;

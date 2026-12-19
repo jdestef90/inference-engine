@@ -1,12 +1,9 @@
 #include <m1infer/server/server.hpp>
 
-#include <m1infer/metal/memory_pressure.hpp>
 #include <m1infer/server/chat_template.hpp>
 #include <m1infer/server/json_support.hpp>
 
 #include <httplib.h>
-
-#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <csignal>
@@ -212,7 +209,6 @@ struct HttpServer::Impl {
     std::thread listen_thread;
     std::thread idle_thread;
     std::atomic<bool> idle_stop{false};
-    void* pressure_source = nullptr; // dispatch source, owned while serving
     std::atomic<int> port{0};
     std::shared_ptr<void> handler_keepalive; // owns HandlerFns while serving
 
@@ -307,16 +303,7 @@ void HttpServer::handle_memory_pressure(MemoryPressureLevel level) {
 }
 
 bool HttpServer::install_memory_pressure_listener() {
-    if (impl_->pressure_source) return true;
-    auto callback = [](int level, void* user_ctx) {
-        auto* self = static_cast<HttpServer*>(user_ctx);
-        const MemoryPressureLevel parsed = level >= 2   ? MemoryPressureLevel::Critical
-                                           : level == 1 ? MemoryPressureLevel::Warn
-                                                      : MemoryPressureLevel::Normal;
-        self->handle_memory_pressure(parsed);
-    };
-    impl_->pressure_source = ::m1infer::metal::install_memory_pressure_listener(callback, this);
-    if (!impl_->pressure_source) {
+    if (!impl_->coordinator->install_memory_pressure_listener()) {
         logger_.warn("memory-pressure listener unavailable; manual handling only");
         return false;
     }
@@ -420,10 +407,20 @@ bool HttpServer::start() {
             return (should_abort && should_abort()) || impl_->coordinator->cancel_requested();
         };
         cbs.on_keepalive = on_keepalive;
+        bool inject_close_pending = false;
         cbs.on_token = [&](std::string_view piece) {
             if (prep.request.is_chat) {
+                const bool was_budget_exhausted = use_gemma4_parser
+                                                      ? gemma_parser.budget_exhausted()
+                                                      : qwen_parser.budget_exhausted();
                 ParsedDelta d = use_gemma4_parser ? gemma_parser.push_token(piece)
                                                   : qwen_parser.push_token(piece);
+                const bool now_budget_exhausted = use_gemma4_parser
+                                                      ? gemma_parser.budget_exhausted()
+                                                      : qwen_parser.budget_exhausted();
+                if (!was_budget_exhausted && now_budget_exhausted) {
+                    inject_close_pending = true;
+                }
                 out.raw_text.append(piece);
                 if (!d.reasoning_content.empty() || !d.content.empty() || !d.tool_calls.empty()) {
                     on_delta(d);
@@ -433,6 +430,12 @@ bool HttpServer::start() {
                 on_raw_token(piece);
             }
         };
+        cbs.should_inject_reasoning_close = [&]() {
+            if (!inject_close_pending) return false;
+            inject_close_pending = false;
+            return true;
+        };
+        cbs.pretokenized_prompt = prep.prompt_tokens;
         // Coordinator turn lease: performs the zero-overlap load/swap protocol
         // before generation and reports swap timings back to the caller.
         auto lease = impl_->coordinator->acquire_turn(*prep.entry, on_keepalive);
@@ -511,7 +514,9 @@ bool HttpServer::start() {
                 prep.prompt_tokens.clear();
             }
             const std::uint32_t prompt_tokens =
-                engine_->prompt_token_count(*prep.entry, prep.rendered_prompt);
+                !prep.prompt_tokens.empty()
+                    ? static_cast<std::uint32_t>(prep.prompt_tokens.size())
+                    : engine_->prompt_token_count(*prep.entry, prep.rendered_prompt);
             const std::uint32_t max_ctx = engine_->max_context_tokens(*prep.entry);
             if (prompt_tokens > max_ctx) {
                 ApiError e;
@@ -750,35 +755,21 @@ bool HttpServer::start() {
             st = engine_->status();
         } catch (const std::exception&) {
         }
-        nlohmann::json body{
-            {"status", "ok"},
-            {"active_model", st.loaded ? nlohmann::json(st.model_id) : nlohmann::json(nullptr)},
-            {"residency_mode", st.loaded ? nlohmann::json(st.residency_mode) : nlohmann::json(nullptr)},
-            {"memory_ledger",
-             {{"ceiling_bytes", st.ledger_ceiling_bytes},
-              {"reserved_bytes", st.ledger_reserved_bytes},
-              {"weights_bytes", st.ledger_weights_bytes},
-              {"caches_bytes", st.ledger_caches_bytes},
-              {"scratch_bytes", st.ledger_scratch_bytes},
-              {"prefix_state_bytes", st.ledger_prefix_state_bytes}}},
-            {"prefix_store",
-             {{"segments", st.prefix_store_segments},
-              {"total_disk_bytes", st.prefix_store_bytes},
-              {"sync_flushes", st.prefix_store_sync_flushes}}},
-            {"queue_depth", impl_->queue.depth()},
-            {"active_requests", impl_->queue.active_count()},
-            {"coordinator_state", std::string(to_string(impl_->coordinator->state()))},
-            {"coordinator_model",
-             impl_->coordinator->loaded() ? nlohmann::json(impl_->coordinator->loaded_model_id())
-                                          : nlohmann::json(nullptr)},
-            {"idle_evict_sec", impl_->coordinator->idle_evict_sec()},
-            {"last_swap_ms", impl_->coordinator->last_swap_ms()},
-            {"memory_pressure",
-             {{"rung", impl_->coordinator->pressure_rung()},
-              {"rejecting_new_turns", impl_->coordinator->rejecting_new_turns()},
-              {"prefill_chunk_tokens", impl_->coordinator->prefill_chunk_tokens()}}},
-        };
-        res.set_content(body.dump(), "application/json");
+        ServerStatusPayload payload;
+        payload.engine = st;
+        payload.queue_depth = impl_->queue.depth();
+        payload.active_requests = impl_->queue.active_count();
+        payload.coordinator_state = to_string(impl_->coordinator->state());
+        payload.coordinator_loaded = impl_->coordinator->loaded();
+        const std::string coord_model =
+            payload.coordinator_loaded ? impl_->coordinator->loaded_model_id() : std::string{};
+        payload.coordinator_model = coord_model;
+        payload.idle_evict_sec = impl_->coordinator->idle_evict_sec();
+        payload.last_swap_ms = impl_->coordinator->last_swap_ms();
+        payload.pressure_rung = impl_->coordinator->pressure_rung();
+        payload.rejecting_new_turns = impl_->coordinator->rejecting_new_turns();
+        payload.prefill_chunk_tokens = impl_->coordinator->prefill_chunk_tokens();
+        res.set_content(server_status_json(payload), "application/json");
     });
     svr.Post("/v1/chat/completions",
              [fns](const httplib::Request& req, httplib::Response& res) { fns->handle_generation(req, res, true); });
@@ -787,24 +778,16 @@ bool HttpServer::start() {
     svr.Post("/unload", [this, fns](const httplib::Request& req, httplib::Response& res) {
         if (!fns->require_auth(req, res)) return;
         bool force = req.has_param("force") && req.get_param_value("force") == "true";
-        if (!req.body.empty()) {
-            try {
-                auto j = nlohmann::json::parse(req.body);
-                if (j.is_object() && j.contains("force") && j["force"].is_boolean()) {
-                    force = j["force"].get<bool>();
-                }
-            } catch (const std::exception&) {
-            }
+        if (const auto parsed_force = parse_unload_force_json(req.body)) {
+            force = *parsed_force;
         }
         // Synchronous unload through the coordinator: drains the active turn
         // by default, cancels it with force=true, rejects new turns with 503
         // while unloading, and answers 200 only after resident bytes reach 0.
         try {
             const UnloadResult result = impl_->coordinator->unload(UnloadOptions{.force = force});
-            nlohmann::json body{{"unloaded", true},
-                                {"resident_bytes", result.resident_bytes},
-                                {"flushed_segments", result.flushed_segments}};
-            res.set_content(body.dump(), "application/json");
+            res.set_content(unload_result_json(result.resident_bytes, result.flushed_segments),
+                            "application/json");
         } catch (const ModelCoordinator::UnavailableError&) {
             fns->send_error(req, res, reject_error(*impl_->coordinator));
         } catch (const std::exception& e) {
@@ -889,10 +872,7 @@ void HttpServer::stop() {
         impl_->idle_thread.get_id() != std::this_thread::get_id()) {
         impl_->idle_thread.join();
     }
-    if (impl_->pressure_source) {
-        ::m1infer::metal::cancel_memory_pressure_listener(impl_->pressure_source);
-        impl_->pressure_source = nullptr;
-    }
+    impl_->coordinator->cancel_memory_pressure_listener();
     try {
         impl_->svr.stop();
     } catch (const std::exception&) {

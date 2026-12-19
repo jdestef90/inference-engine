@@ -22,8 +22,14 @@ namespace m1infer::core {
 // RoPE position, and the draft writes no KV of its own — so rollback is a
 // pure in-place truncation of the target's active KV Page tail.
 
-// Maximum adaptive draft length per round (ADR-0004: K <= 4).
+// Hard maximum draft length per round (ADR-0004: K <= 4).
 inline constexpr std::uint32_t kGemma4MtpMaxDraftSteps = 4;
+
+// Tuned steady-state cap for the adaptive controller. The k-sweep on
+// Gemma-4-12b + gemma4-assistant shows acceptance falls from 0.80 at k=3 to
+// 0.66 at k=4, so the fourth draft row costs a full verify row without
+// paying for itself (k=3 3.84 tok/s, adaptive-to-4 3.69, k=4 3.48).
+inline constexpr std::uint32_t kGemma4MtpTunedDraftCap = 3;
 
 // Pinned-weight budget for the RAM-Resident pair: Gemma-4-12b (~8.0 GiB
 // pinned) + gemma4-assistant (444 MiB) = 8.45 GiB total.
@@ -116,11 +122,11 @@ struct Gemma4AssistantConfig {
 class Gemma4MtpAdaptiveK {
 public:
     std::uint32_t current() const { return current_; }
-    void reset() { current_ = kGemma4MtpMaxDraftSteps; }
+    void reset() { current_ = kGemma4MtpTunedDraftCap; }
     std::uint32_t next_after_round(std::uint32_t accepted, std::uint32_t offered);
 
 private:
-    std::uint32_t current_ = kGemma4MtpMaxDraftSteps;
+    std::uint32_t current_ = kGemma4MtpTunedDraftCap;
 };
 
 // Outcome of an in-place KV tail rollback.
@@ -159,7 +165,8 @@ public:
                           const RamResidentModelPool& draft_pool,
                           const TensorSlice& target_embedding,
                           const Gemma4Config& target_cfg,
-                          const Gemma4AssistantRunnerOptions& opts = {});
+                          const Gemma4AssistantRunnerOptions& opts = {},
+                          MemoryLedger* ledger = nullptr);
     ~Gemma4AssistantRunner();
 
     Gemma4AssistantRunner(const Gemma4AssistantRunner&) = delete;
@@ -211,9 +218,13 @@ private:
     TensorSlice pre_proj_;
     TensorSlice post_proj_;
     TensorSlice output_norm_;
+    // Global-layer proportional RoPE factors (rope_freqs.weight), if present.
+    TensorSlice rope_freqs_;
     TensorSlice lm_head_; // draft token_embd (no separate output.weight)
 
-    metal::ZeroCopyBuffer scratch_;
+    MemoryLedger* ledger_ = nullptr;
+    metal::ScratchHeap scratch_;
+    std::uint64_t scratch_reserved_ = 0;
     std::size_t off_xh_ = 0;
     std::size_t off_hidden_ = 0;
     std::size_t off_norm_ = 0;
@@ -278,6 +289,9 @@ public:
 
     const Gemma4MtpStats& stats() const { return stats_; }
     std::uint32_t current_k() const { return adaptive_.current(); }
+    // Diagnostic override: pin the draft length (0 restores the adaptive
+    // controller). Used by the k-sweep harness; does not change emitted tokens.
+    void set_fixed_k(std::uint32_t k) { fixed_k_ = k; }
     std::uint32_t seq_len() const { return seq_len_; }
     std::int32_t last_token() const { return last_token_; }
 
@@ -290,6 +304,7 @@ private:
     std::int32_t last_token_ = 0;
     std::uint32_t seq_len_ = 0;
     std::vector<std::uint16_t> pending_h_;
+    std::uint32_t fixed_k_ = 0;
     bool started_ = false;
 };
 
