@@ -266,6 +266,71 @@ TEST_CASE("qwen4exp Metal trunk and LM head match the CPU oracle on a synthetic 
     CHECK(cosine(got_warm, want_warm) >= 0.999);
 }
 
+// The indexer runs inside the Metal forward: below top-k the layer must stay
+// exactly on the dense path, and above it only top-k blocks may be gathered,
+// with the per-layer compression ratio deciding the block count.
+TEST_CASE("qwen4exp Metal trunk drives the Sparse Attention Indexer in the forward") {
+    auto file = write_model("m1infer_qwen4exp_metal_indexer", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    Qwen4ExpRunner oracle(pack);
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.skip_dense_tensor = [](std::string_view name) {
+        return name == "per_layer_token_embd.weight";
+    };
+    lopts.expert_cache_capacity_bytes_override = 1u << 20;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen4ExpMetalRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 8;
+    Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+    // The fixture's only full-attention layer (layer 1, compress ratio 4).
+    constexpr std::uint32_t kFullAttentionLayer = 1;
+    const std::uint32_t cr = runner.config().compress_ratio(kFullAttentionLayer);
+    const std::uint32_t top_k = runner.config().indexer_top_k;
+    REQUIRE(cr == 4);
+    REQUIRE(top_k == 8);
+
+    // Short prompt: kv_len <= top-k, so the dense path runs unchanged and the
+    // indexer K cache is still appended (a later long turn needs the history).
+    {
+        auto state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+        auto oracle_state = oracle.create_forward_state(256);
+        const std::vector<std::int32_t> prompt = {1, 2, 3, 4, 5};
+        const auto want = oracle.eval_logits_f32(prompt, oracle_state, 0);
+        const auto got = runner.eval_logits_f32(prompt, state, 0);
+
+        REQUIRE(got.size() == want.size());
+        CHECK(argmax(got) == argmax(want));
+        CHECK(cosine(got, want) >= 0.999);
+
+        const auto& ix = state.indexer[kFullAttentionLayer];
+        CHECK_FALSE(ix.used_sparse);
+        CHECK(ix.selected == 0);
+        CHECK(ix.n_blocks == (5 + cr - 1) / cr);
+    }
+
+    // Long prompt: kv_len > top-k * compress_ratio, so selection engages and
+    // attention gathers at most top-k blocks instead of the full KV length.
+    {
+        auto state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+        std::vector<std::int32_t> prompt(40);
+        for (std::uint32_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = static_cast<std::int32_t>(i % kVocab);
+        }
+        const auto got = runner.eval_logits_f32(prompt, state, 0);
+        CHECK(spread(got) > 1e-4f);
+
+        const auto& ix = state.indexer[kFullAttentionLayer];
+        CHECK(ix.used_sparse);
+        CHECK(ix.n_blocks == (40 + cr - 1) / cr);
+        CHECK(ix.n_blocks > top_k);
+        CHECK(ix.selected == top_k);
+    }
+}
 TEST_CASE("qwen4exp Metal PLE gathers go through the attached cache with real stats and trim") {
     auto file = write_model("m1infer_qwen4exp_metal_ple_cache", make_model());
     const auto pack = WeightPack::open(file.path);
