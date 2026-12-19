@@ -5,7 +5,11 @@
 #include <m1infer/core/qwen4exp_ple.hpp>
 #include <m1infer/weights/gguf.hpp>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -260,4 +264,366 @@ TEST_CASE("PLE table rows come from the tensor shape, not the head vocabulary su
     // A table smaller than a head range is rejected.
     CHECK_THROWS_AS(m1infer::core::ple_config(cfg, 299), std::runtime_error);
     CHECK_THROWS_AS(m1infer::core::ple_config(cfg, 0), std::runtime_error);
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic split-GGUF model for tensor binding and SSM-layer parity
+// ---------------------------------------------------------------------------
+
+namespace {
+
+using m1infer::core::Qwen4ExpRunner;
+using m1infer::core::Qwen4ExpWeights;
+using m1infer::core::reference_ssm_layer;
+
+constexpr std::uint32_t kSynD = 8;
+constexpr std::uint32_t kSynHc = 4;
+constexpr std::uint32_t kSynLowRank = 4;
+constexpr std::uint32_t kSynHeads = 2;
+constexpr std::uint32_t kSynVHeads = 4;
+constexpr std::uint32_t kSynHeadDim = 8;
+constexpr std::uint32_t kSynInner = kSynVHeads * kSynHeadDim; // 32
+constexpr std::uint32_t kSynQkv = (2 * kSynHeads + kSynVHeads) * kSynHeadDim;
+constexpr std::uint32_t kSynExperts = 4;
+constexpr std::uint32_t kSynExpertFF = 32;
+constexpr std::uint32_t kSynSharedFF = 8;
+constexpr std::uint32_t kSynLayers = 2;
+
+struct SynTensor {
+    std::string name;
+    std::vector<std::uint64_t> dims;
+    GgmlType type = GgmlType::F32;
+    std::vector<std::uint8_t> data;
+};
+
+float synth_value(std::uint64_t idx, float scale = 0.2f) {
+    std::uint32_t h = static_cast<std::uint32_t>(idx * 2654435761u + 0x9e3779b9u);
+    h ^= h >> 13;
+    h *= 0x85ebca6bu;
+    h ^= h >> 16;
+    return (static_cast<float>(h % 2001u) / 1000.0f - 1.0f) * scale;
+}
+
+SynTensor make_tensor(std::string name, std::vector<std::uint64_t> dims, GgmlType type,
+                      float scale = 0.2f) {
+    SynTensor t;
+    t.name = std::move(name);
+    t.dims = std::move(dims);
+    t.type = type;
+    std::array<std::uint64_t, 4> d = {1, 1, 1, 1};
+    std::uint64_t elems = 1;
+    for (std::size_t i = 0; i < t.dims.size(); ++i) {
+        d[i] = t.dims[i];
+        elems *= t.dims[i];
+    }
+    const std::uint64_t bytes =
+        m1infer::weights::compute_tensor_bytes(d, static_cast<std::uint32_t>(t.dims.size()), type);
+    t.data.resize(bytes);
+    if (type == GgmlType::F32) {
+        auto* p = reinterpret_cast<float*>(t.data.data());
+        for (std::uint64_t i = 0; i < elems; ++i) p[i] = synth_value(i, scale);
+    } else if (type == GgmlType::F16) {
+        auto* p = reinterpret_cast<std::uint16_t*>(t.data.data());
+        for (std::uint64_t i = 0; i < elems; ++i) {
+            const __fp16 h = static_cast<__fp16>(synth_value(i, scale));
+            std::memcpy(&p[i], &h, sizeof(h));
+        }
+    } else {
+        for (std::uint64_t i = 0; i < bytes; ++i) {
+            t.data[i] = static_cast<std::uint8_t>((i * 37u + 11u) & 0xFFu);
+        }
+    }
+    return t;
+}
+
+// Builds a complete two-layer qwen4exp model. `mixed_expert_types` gives
+// layer 0 IQ4_XS gate/up + Q4_K down and layer 1 Q8_0 gate/up + F16 down.
+// `omit` names tensors to leave out for the missing-tensor test.
+std::vector<SynTensor> make_synth_model(bool mixed_expert_types,
+                                       const std::vector<std::string>& omit = {}) {
+    std::vector<SynTensor> ts;
+    auto add = [&](std::string name, std::vector<std::uint64_t> dims, GgmlType type,
+                   float scale = 0.2f) {
+        if (std::find(omit.begin(), omit.end(), name) != omit.end()) return;
+        ts.push_back(make_tensor(std::move(name), std::move(dims), type, scale));
+    };
+    const auto H = kSynHc * kSynD;
+    add("token_embd.weight", {kSynD, 12}, GgmlType::F32);
+    add("output.weight", {kSynD, 12}, GgmlType::F32);
+    add("output_hc_norm.weight", {H}, GgmlType::F32);
+    add("output_hc_down.weight", {H, kSynLowRank + kSynHc}, GgmlType::F32);
+    add("output_hc_up.weight", {kSynLowRank, H}, GgmlType::F32);
+
+    for (std::uint32_t l = 0; l < kSynLayers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        for (const char* tag : {"attn", "ffn"}) {
+            const std::string h = p + "hc_" + tag + "_";
+            add(h + "norm.weight", {H}, GgmlType::F32);
+            add(h + "down_inject.weight", {H, kSynLowRank + kSynHc}, GgmlType::F32);
+            add(h + "up.weight", {kSynLowRank, H}, GgmlType::F32);
+        }
+        add(p + "ffn_gate_inp.weight", {kSynD, kSynExperts}, GgmlType::F32);
+        add(p + "ffn_gate_inp_shexp.weight", {kSynD}, GgmlType::F32);
+        GgmlType gate_type = GgmlType::F32;
+        GgmlType down_type = GgmlType::F32;
+        if (mixed_expert_types) {
+            gate_type = l == 0 ? GgmlType::IQ4_XS : GgmlType::Q8_0;
+            down_type = l == 0 ? GgmlType::Q4_K : GgmlType::F16;
+        }
+        add(p + "ffn_gate_exps.weight", {kSynD, kSynExpertFF, kSynExperts}, gate_type);
+        add(p + "ffn_up_exps.weight", {kSynD, kSynExpertFF, kSynExperts}, gate_type);
+        add(p + "ffn_down_exps.weight", {kSynExpertFF, kSynD, kSynExperts}, down_type);
+        add(p + "ffn_gate_shexp.weight", {kSynD, kSynSharedFF}, GgmlType::F32);
+        add(p + "ffn_up_shexp.weight", {kSynD, kSynSharedFF}, GgmlType::F32);
+        add(p + "ffn_down_shexp.weight", {kSynSharedFF, kSynD}, GgmlType::F32);
+
+        add(p + "attn_qkv_gate.weight", {kSynD, kSynQkv + kSynInner}, GgmlType::F32);
+        add(p + "ssm_a", {kSynVHeads}, GgmlType::F32);
+        add(p + "ssm_beta_alpha.weight", {kSynD, 2 * kSynVHeads}, GgmlType::F32);
+        add(p + "ssm_conv1d.weight", {4, kSynQkv}, GgmlType::F32);
+        add(p + "ssm_dt.bias", {kSynVHeads}, GgmlType::F32);
+        add(p + "ssm_norm.weight", {kSynHeadDim}, GgmlType::F32);
+        add(p + "ssm_out.weight", {kSynInner, kSynD}, GgmlType::F32);
+    }
+    return ts;
+}
+
+void write_qwen4exp_synth_metadata(GgufBuilder& b, std::uint64_t total_tensors) {
+    b.write_kv_string("general.architecture", "qwen4exp");
+    b.write_kv_u32("qwen4exp.block_count", kSynLayers);
+    b.write_kv_u32("qwen4exp.embedding_length", kSynD);
+    b.write_kv_u32("qwen4exp.attention.head_count", 4);
+    b.write_kv_u32("qwen4exp.attention.head_count_kv", 2);
+    b.write_kv_u32("qwen4exp.attention.key_length", kSynHeadDim);
+    b.write_kv_u32("qwen4exp.full_attention_interval", 4);
+    b.write_kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    b.write_kv_f32("qwen4exp.rope.freq_base", 10000000.0f);
+    b.write_kv_u32("qwen4exp.rope.dimension_count", 8);
+    b.write_kv_i32_array("qwen4exp.rope.dimension_sections", {2, 2, 2, 2});
+    b.write_kv_u32("qwen4exp.context_length", 1024);
+    b.write_kv_u32("qwen4exp.ssm.conv_kernel", 4);
+    b.write_kv_u32("qwen4exp.ssm.state_size", kSynHeadDim);
+    b.write_kv_u32("qwen4exp.ssm.group_count", kSynHeads);
+    b.write_kv_u32("qwen4exp.ssm.time_step_rank", kSynVHeads);
+    b.write_kv_u32("qwen4exp.ssm.inner_size", kSynInner);
+    b.write_kv_u32("qwen4exp.expert_count", kSynExperts);
+    b.write_kv_u32("qwen4exp.expert_used_count", 2);
+    b.write_kv_u32("qwen4exp.expert_feed_forward_length", kSynExpertFF);
+    b.write_kv_u32("qwen4exp.expert_shared_feed_forward_length", kSynSharedFF);
+    b.write_kv_u32("qwen4exp.hyper_connection.count", kSynHc);
+    b.write_kv_u32("qwen4exp.hyper_connection.low_rank", kSynLowRank);
+    b.write_kv_u32("qwen4exp.attention.indexer.head_count", 2);
+    b.write_kv_u32("qwen4exp.attention.indexer.key_length", 8);
+    b.write_kv_u32("qwen4exp.attention.indexer.top_k", 8);
+    b.write_kv_u32("qwen4exp.ple.ngram_size", 3);
+    b.write_kv_u32("qwen4exp.ple.heads_per_ngram", 2);
+    b.write_kv_u32("qwen4exp.ple.conv_kernel", 4);
+    b.write_kv_u32("qwen4exp.embedding_length_per_layer_input", 8);
+    b.write_kv_u32("qwen4exp.ple.eos_token_id", 100);
+    b.write_kv_u32("qwen4exp.ple.image_token_id", 101);
+    b.write_kv_u32("tokenizer.ggml.eos_token_id", 99);
+    b.write_kv_i32_array("qwen4exp.ple.layers", {});
+    b.write_kv_u64_array("qwen4exp.ple.head_offsets", {0});
+    b.write_kv_u64_array("qwen4exp.ple.head_vocab_sizes", {4});
+    b.write_kv_u64_array("qwen4exp.ple.layer_multipliers", {});
+    b.write_kv_bool_array("qwen4exp.attention.recurrent_layers", {1, 1});
+    b.write_kv_i32_array("qwen4exp.attention.compress_ratios", {0, 0});
+    b.write_kv_u32("split.count", 2);
+    b.write_kv_u32("split.no", 0);
+    b.write_kv_u32("split.tensors.count", static_cast<std::uint32_t>(total_tensors));
+}
+
+struct SplitModelFiles {
+    std::filesystem::path first;
+    std::filesystem::path second;
+    ~SplitModelFiles() {
+        std::error_code ec;
+        std::filesystem::remove(first, ec);
+        std::filesystem::remove(second, ec);
+    }
+};
+
+// Writes a two-shard GGUF: tensors alternate shards so every read path has to
+// honor per-tensor shard ownership.
+SplitModelFiles write_split_model(const std::string& stem, const std::vector<SynTensor>& tensors) {
+    SplitModelFiles files;
+    const auto dir = std::filesystem::temp_directory_path();
+    files.first = dir / (stem + "-00001-of-00002.gguf");
+    files.second = dir / (stem + "-00002-of-00002.gguf");
+
+    std::array<std::vector<const SynTensor*>, 2> per_shard;
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        per_shard[i % 2].push_back(&tensors[i]);
+    }
+
+    for (std::uint32_t s = 0; s < 2; ++s) {
+        GgufBuilder b;
+        if (s == 0) {
+            GgufBuilder meta;
+            write_qwen4exp_synth_metadata(meta, tensors.size());
+            // 42 metadata entries are written by the helper above.
+            b.write_header(per_shard[s].size(), 42);
+            b.buf.insert(b.buf.end(), meta.buf.begin(), meta.buf.end());
+        } else {
+            b.write_header(per_shard[s].size(), 0);
+        }
+
+        std::vector<std::uint64_t> offsets;
+        std::uint64_t cursor = 0;
+        for (const auto* t : per_shard[s]) {
+            offsets.push_back(cursor);
+            cursor += t->data.size();
+            cursor = (cursor + 31u) & ~std::uint64_t(31u);
+        }
+        for (std::size_t i = 0; i < per_shard[s].size(); ++i) {
+            const auto* t = per_shard[s][i];
+            b.write_tensor_info(t->name, t->dims, t->type, offsets[i]);
+        }
+        b.pad_to(32);
+        const std::uint64_t data_start = b.buf.size();
+        for (std::size_t i = 0; i < per_shard[s].size(); ++i) {
+            while (b.buf.size() - data_start < offsets[i]) b.buf.push_back(0);
+            b.buf.insert(b.buf.end(), per_shard[s][i]->data.begin(),
+                         per_shard[s][i]->data.end());
+        }
+
+        std::ofstream out(s == 0 ? files.first : files.second,
+                          std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(b.buf.data()),
+                  static_cast<std::streamsize>(b.buf.size()));
+    }
+    return files;
+}
+
+} // namespace
+
+TEST_CASE("Qwen4ExpWeights binds tensors from both shards of a split GGUF") {
+    const auto tensors = make_synth_model(/*mixed_expert_types=*/false);
+    auto files = write_split_model("m1infer_qwen4exp_split_bind", tensors);
+    const auto gguf = GgufFile::open(files.first);
+
+    REQUIRE(gguf.shard_count() == 2);
+    const auto w = Qwen4ExpWeights::bind(gguf);
+
+    // Every tensor is bound, and shard ownership is preserved per tensor.
+    std::size_t shard1 = 0;
+    for (const auto& t : w.tensors()) {
+        CHECK(w.find(t.name) != nullptr);
+        if (t.shard == 1) ++shard1;
+    }
+    CHECK(shard1 > 0);
+
+    // Read a tensor that lives in shard 1 and one from shard 0.
+    const auto* down1 = w.find("blk.1.ffn_down_exps.weight");
+    REQUIRE(down1 != nullptr);
+    const auto down_data = w.read_raw("blk.1.ffn_down_exps.weight");
+    CHECK(down_data.size() == down1->byte_size);
+    const auto hc = w.read_f32("blk.0.hc_attn_norm.weight");
+    CHECK(hc.size() == kSynHc * kSynD);
+    for (float v : hc) CHECK(std::isfinite(v));
+}
+
+TEST_CASE("Qwen4ExpWeights names every missing required tensor") {
+    const auto tensors =
+        make_synth_model(false, {"blk.0.ssm_out.weight", "blk.1.ffn_down_exps.weight"});
+    auto files = write_split_model("m1infer_qwen4exp_split_missing", tensors);
+    const auto gguf = GgufFile::open(files.first);
+
+    try {
+        (void)Qwen4ExpWeights::bind(gguf);
+        FAIL("bind should have thrown");
+    } catch (const std::runtime_error& e) {
+        const std::string msg = e.what();
+        CHECK(msg.find("missing required tensors") != std::string::npos);
+        CHECK(msg.find("blk.0.ssm_out.weight") != std::string::npos);
+        CHECK(msg.find("blk.1.ffn_down_exps.weight") != std::string::npos);
+    }
+}
+
+TEST_CASE("Qwen4ExpExpertLayout resolves per layer without assuming layer 0") {
+    const auto tensors = make_synth_model(/*mixed_expert_types=*/true);
+    auto files = write_split_model("m1infer_qwen4exp_split_layout", tensors);
+    const auto gguf = GgufFile::open(files.first);
+    const auto w = Qwen4ExpWeights::bind(gguf);
+
+    const auto& l0 = w.expert_layout(0);
+    const auto& l1 = w.expert_layout(1);
+    CHECK(l0.gate_type == GgmlType::IQ4_XS);
+    CHECK(l0.up_type == GgmlType::IQ4_XS);
+    CHECK(l0.down_type == GgmlType::Q4_K);
+    CHECK(l1.gate_type == GgmlType::Q8_0);
+    CHECK(l1.up_type == GgmlType::Q8_0);
+    CHECK(l1.down_type == GgmlType::F16);
+
+    CHECK(l0.gate_offset == 0);
+    CHECK(l0.up_offset == l0.gate_expert_bytes);
+    CHECK(l0.down_offset == l0.gate_expert_bytes + l0.up_expert_bytes);
+    CHECK(l0.gate_expert_bytes != l1.gate_expert_bytes);
+    CHECK(l0.down_expert_bytes != l1.down_expert_bytes);
+
+    // Per-layer expert slices dequantize to the expected shapes.
+    const auto e0 = w.read_expert(0, 3);
+    CHECK(e0.gate.size() == kSynD * kSynExpertFF);
+    CHECK(e0.up.size() == kSynD * kSynExpertFF);
+    CHECK(e0.down.size() == kSynD * kSynExpertFF);
+    const auto e1 = w.read_expert(1, 0);
+    CHECK(e1.gate.size() == kSynD * kSynExpertFF);
+    CHECK(e1.down.size() == kSynD * kSynExpertFF);
+}
+
+TEST_CASE("Qwen4ExpRunner SSM layer matches the CPU reference") {
+    const auto tensors = make_synth_model(/*mixed_expert_types=*/false);
+    auto files = write_split_model("m1infer_qwen4exp_split_layer", tensors);
+    const auto gguf = GgufFile::open(files.first);
+    const Qwen4ExpRunner runner(gguf);
+    const auto& cfg = runner.config();
+    REQUIRE(cfg.n_layers == kSynLayers);
+    CHECK_FALSE(cfg.is_full_attention(0));
+
+    std::vector<float> hidden(kSynD);
+    for (std::uint32_t i = 0; i < kSynD; ++i) hidden[i] = synth_value(i + 17, 0.5f);
+    const auto streams = runner.initial_streams(hidden);
+    REQUIRE(streams.size() == kSynHc * kSynD);
+
+    const auto got = runner.eval_ssm_layer(0, streams);
+    const auto want = reference_ssm_layer(runner.weights(), 0, streams);
+    REQUIRE(got.size() == want.size());
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        CHECK(got[i] == doctest::Approx(want[i]).epsilon(1e-4));
+    }
+
+    // Layer 1 uses the same layout here, so it must also agree.
+    const auto got1 = runner.eval_ssm_layer(1, streams);
+    const auto want1 = reference_ssm_layer(runner.weights(), 1, streams);
+    for (std::size_t i = 0; i < got1.size(); ++i) {
+        CHECK(got1[i] == doctest::Approx(want1[i]).epsilon(1e-4));
+    }
+}
+
+TEST_CASE("shared-expert output is folded into the MoE result exactly as the reference") {
+    // The synthetic model has non-zero shared and routed experts; parity on a
+    // layer already exercises the composition. Here we isolate it: zeroing
+    // the routed down projections must leave exactly the shared-expert term.
+    auto tensors = make_synth_model(/*mixed_expert_types=*/false);
+    for (auto& t : tensors) {
+        if (t.name.find("ffn_down_exps.weight") != std::string::npos) {
+            std::fill(t.data.begin(), t.data.end(), 0);
+        }
+    }
+    auto files = write_split_model("m1infer_qwen4exp_split_shared", tensors);
+    const auto gguf = GgufFile::open(files.first);
+    const Qwen4ExpRunner runner(gguf);
+    std::vector<float> hidden(kSynD);
+    for (std::uint32_t i = 0; i < kSynD; ++i) hidden[i] = synth_value(i + 5, 0.5f);
+    const auto streams = runner.initial_streams(hidden);
+
+    const auto got = runner.eval_ssm_layer(0, streams);
+    const auto want = reference_ssm_layer(runner.weights(), 0, streams);
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        CHECK(got[i] == doctest::Approx(want[i]).epsilon(1e-4));
+    }
+    // The shared expert contributes: the result is not just the HC bypass.
+    bool nonzero = false;
+    for (float v : got) nonzero = nonzero || std::abs(v) > 1e-6f;
+    CHECK(nonzero);
 }

@@ -77,6 +77,11 @@ m1infer_add_test(test_gemma4_mtp
 add_executable(verify_live_qwen35 verify_live_qwen35.cpp)
 target_link_libraries(verify_live_qwen35 PRIVATE m1infer_flags m1infer::core)
 
+# On-demand live Qwen4-35B-A3B split-GGUF binding / SSM-layer verification
+# binary (not registered with ctest: it needs the real model on disk).
+add_executable(verify_live_qwen4exp verify_live_qwen4exp.cpp)
+target_link_libraries(verify_live_qwen4exp PRIVATE m1infer_flags m1infer::core)
+
 # On-demand live Gemma-4-12b MTP verification binary (not registered with ctest).
 add_executable(verify_live_gemma4_mtp verify_live_gemma4_mtp.cpp)
 target_link_libraries(verify_live_gemma4_mtp PRIVATE m1infer_flags m1infer::core)
@@ -101,6 +106,18 @@ m1infer_add_test(test_ple
   SOURCES test_ple.mm
   LIBS m1infer::metal)
 set_source_files_properties(test_ple.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+m1infer_add_test(test_hyper_connection
+  SOURCES test_hyper_connection.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_hyper_connection.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+m1infer_add_test(test_bf16_kernels
+  SOURCES test_bf16_kernels.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_bf16_kernels.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 m1infer_add_test(test_weight_pack
