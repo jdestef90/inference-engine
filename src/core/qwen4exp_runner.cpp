@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -667,6 +668,104 @@ Qwen4ExpWeights Qwen4ExpWeights::bind(const weights::GgufFile& gguf) {
     return out;
 }
 
+Qwen4ExpWeights Qwen4ExpWeights::bind(const weights::WeightPack& pack) {
+    Qwen4ExpWeights out;
+    out.pack_ = pack;
+    out.config_ = Qwen4ExpConfig::from_weight_pack(pack);
+    const auto& cfg = out.config_;
+
+    auto add_ref = [&out](std::string name, std::uint32_t shard, std::uint64_t file_offset,
+                         std::uint64_t byte_size, std::uint32_t n_dims,
+                         std::array<std::uint64_t, 4> dims, weights::GgmlType type,
+                         Qwen4ExpTensorRole role) {
+        Qwen4ExpTensorRef ref;
+        ref.name = std::move(name);
+        ref.shard = shard;
+        ref.file_offset = file_offset;
+        ref.byte_size = byte_size;
+        ref.n_dims = n_dims;
+        ref.dims = dims;
+        ref.type = type;
+        ref.role = role;
+        out.index_.emplace(ref.name, out.tensors_.size());
+        out.tensors_.push_back(std::move(ref));
+    };
+
+    for (const auto& d : pack.dense_tensors()) {
+        add_ref(d.name, d.shard, d.file_offset, d.byte_size, d.n_dims, d.dims, d.type,
+                cfg.tensor_role(d.name));
+    }
+    for (const auto& p : pack.ple_extents()) {
+        add_ref(p.name, p.shard, p.file_offset, p.payload_size, p.n_dims, p.dims, p.type,
+                cfg.tensor_role(p.name));
+    }
+
+    // Routed expert tensors live in per-expert extents rather than one
+    // contiguous tensor, so bind synthetic refs for name/shape lookup. The
+    // actual bytes are read through WeightPack::read_expert.
+    const std::uint32_t d = cfg.d_model;
+    const std::uint32_t ff = cfg.expert_ff;
+    const std::uint32_t ne = cfg.n_experts;
+    out.expert_layouts_.resize(cfg.trunk_layer_count());
+    std::uint32_t cur_layer = std::numeric_limits<std::uint32_t>::max();
+    for (const auto& ext : pack.expert_extents()) {
+        if (ext.layer == cur_layer) continue;
+        cur_layer = ext.layer;
+        const std::string p = layer_prefix(cur_layer);
+        const bool fused = ext.is_fused_gate_up;
+        if (fused) {
+            add_ref(p + "ffn_gate_up_exps.weight", 0, ext.file_offset,
+                    ext.gate_size * static_cast<std::uint64_t>(ne), 3, {d, 2 * ff, ne},
+                    ext.gate_type, cfg.tensor_role(p + "ffn_gate_up_exps.weight"));
+            // required_tensor_names() asks for the split names even when the
+            // model stores one fused tensor; alias them to the same ref.
+            const std::size_t idx = out.tensors_.size() - 1;
+            out.index_.emplace(p + "ffn_gate_exps.weight", idx);
+            out.index_.emplace(p + "ffn_up_exps.weight", idx);
+        } else {
+            add_ref(p + "ffn_gate_exps.weight", 0, ext.file_offset,
+                    ext.gate_size * static_cast<std::uint64_t>(ne), 3, {d, ff, ne},
+                    ext.gate_type, cfg.tensor_role(p + "ffn_gate_exps.weight"));
+            add_ref(p + "ffn_up_exps.weight", 0, ext.file_offset,
+                    ext.up_size * static_cast<std::uint64_t>(ne), 3, {d, ff, ne},
+                    ext.up_type, cfg.tensor_role(p + "ffn_up_exps.weight"));
+        }
+        add_ref(p + "ffn_down_exps.weight", 0, ext.file_offset,
+                ext.down_size * static_cast<std::uint64_t>(ne), 3, {ff, d, ne},
+                ext.down_type, cfg.tensor_role(p + "ffn_down_exps.weight"));
+
+        if (cur_layer < cfg.trunk_layer_count()) {
+            Qwen4ExpExpertLayout lay;
+            lay.fused_gate_up = fused;
+            lay.gate_type = ext.gate_type;
+            lay.up_type = ext.up_type;
+            lay.down_type = ext.down_type;
+            lay.gate_offset = 0;
+            lay.gate_expert_bytes = fused ? ext.gate_size / 2 : ext.gate_size;
+            lay.up_expert_bytes =
+                fused ? ext.gate_size - lay.gate_expert_bytes : ext.up_size;
+            lay.up_offset = fused ? lay.gate_expert_bytes : ext.up_offset;
+            lay.down_expert_bytes = ext.down_size;
+            lay.down_offset = ext.down_offset;
+            out.expert_layouts_[cur_layer] = lay;
+        }
+    }
+
+    // Collect every missing tensor before throwing: one pass names them all.
+    std::string missing;
+    for (const auto& name : required_tensor_names(cfg)) {
+        if (out.index_.find(name) == out.index_.end()) {
+            if (!missing.empty()) missing += ", ";
+            missing += "'" + name + "'";
+        }
+    }
+    if (!missing.empty()) {
+        throw std::runtime_error("Qwen4ExpRunner: missing required tensors: " + missing);
+    }
+
+    return out;
+}
+
 const Qwen4ExpTensorRef* Qwen4ExpWeights::find(std::string_view name) const {
     const auto it = index_.find(std::string(name));
     return it == index_.end() ? nullptr : &tensors_[it->second];
@@ -735,9 +834,15 @@ std::vector<std::uint8_t> Qwen4ExpWeights::read_raw(std::string_view name) const
     if (t == nullptr) {
         throw std::runtime_error("Qwen4ExpWeights: tensor not bound: " + std::string(name));
     }
+    if (pack_ && pack_->find_dense_tensor(name) == nullptr &&
+        pack_->find_ple(name) == nullptr) {
+        throw std::runtime_error(
+            "Qwen4ExpWeights: expert tensor must be read through read_expert: " +
+            std::string(name));
+    }
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(t->byte_size));
     if (!bytes.empty()) {
-        ScopedFd fd(gguf_.shard_path(t->shard));
+        ScopedFd fd(pack_ ? pack_->shard_path(t->shard) : gguf_.shard_path(t->shard));
         pread_exact(fd.fd, bytes.data(), t->byte_size, t->file_offset);
     }
     return bytes;
@@ -773,7 +878,7 @@ std::vector<float> Qwen4ExpWeights::read_rows(std::string_view name, std::uint64
     const std::uint64_t row_bytes = t->byte_size / total_rows;
     std::vector<std::uint8_t> raw(static_cast<std::size_t>(row_bytes * n_rows));
     {
-        ScopedFd fd(gguf_.shard_path(t->shard));
+        ScopedFd fd(pack_ ? pack_->shard_path(t->shard) : gguf_.shard_path(t->shard));
         pread_exact(fd.fd, raw.data(), raw.size(), t->file_offset + row0 * row_bytes);
     }
     std::vector<float> out(static_cast<std::size_t>(row_elems * n_rows));
@@ -787,10 +892,37 @@ std::vector<float> Qwen4ExpWeights::read_rows(std::string_view name, std::uint64
 Qwen4ExpExpertWeights Qwen4ExpWeights::read_expert(std::uint32_t layer,
                                                    std::uint32_t expert_id) const {
     const auto& lay = expert_layout(layer);
-    const std::string p = layer_prefix(layer);
     if (expert_id >= config_.n_experts) {
         throw std::out_of_range("Qwen4ExpWeights: expert id out of range");
     }
+    if (pack_) {
+        const weights::ExpertExtent* ext = pack_->find_expert(layer, expert_id);
+        if (ext == nullptr) {
+            throw std::runtime_error("Qwen4ExpWeights: expert extent not found for layer " +
+                                     std::to_string(layer));
+        }
+
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(ext->aligned_size));
+        pack_->read_expert(layer, expert_id, raw.data(), raw.size());
+
+        Qwen4ExpExpertWeights out;
+        out.gate.resize(static_cast<std::size_t>(config_.d_model) * config_.expert_ff);
+        out.up.resize(static_cast<std::size_t>(config_.d_model) * config_.expert_ff);
+        out.down.resize(static_cast<std::size_t>(config_.d_model) * config_.expert_ff);
+
+        dequantize_to_f32(ext->gate_type, raw.data() + ext->gate_offset, out.gate.data(),
+                          out.gate.size());
+        const std::uint8_t* up_src =
+            raw.data() +
+            (ext->is_fused_gate_up ? ext->gate_offset + lay.gate_expert_bytes
+                                   : ext->up_offset);
+        dequantize_to_f32(ext->up_type, up_src, out.up.data(), out.up.size());
+        dequantize_to_f32(ext->down_type, raw.data() + ext->down_offset, out.down.data(),
+                          out.down.size());
+        return out;
+    }
+
+    const std::string p = layer_prefix(layer);
     const Qwen4ExpTensorRef* gate_t =
         find(lay.fused_gate_up ? p + "ffn_gate_up_exps.weight" : p + "ffn_gate_exps.weight");
     const Qwen4ExpTensorRef* up_t =
@@ -1099,6 +1231,9 @@ std::vector<float> moe_forward(const Qwen4ExpWeights& w, std::uint32_t layer,
 
 Qwen4ExpRunner::Qwen4ExpRunner(const weights::GgufFile& gguf)
     : weights_(Qwen4ExpWeights::bind(gguf)) {}
+
+Qwen4ExpRunner::Qwen4ExpRunner(const weights::WeightPack& pack)
+    : weights_(Qwen4ExpWeights::bind(pack)) {}
 
 std::vector<float> Qwen4ExpRunner::initial_streams(std::span<const float> hidden) const {
     const auto& cfg = config();

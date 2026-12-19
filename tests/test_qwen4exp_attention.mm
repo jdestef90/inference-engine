@@ -305,7 +305,9 @@ std::vector<float> reference_layer(const Qwen4ExpConfig& cfg,
                                    const HostWeights& w,
                                    std::uint32_t start_pos,
                                    const std::vector<float>& x_in,
-                                   KvCache& cache) {
+                                   KvCache& cache,
+                                   bool pre_norm = true,
+                                   bool residual = true) {
     const std::uint32_t D = cfg.d_model;
     const std::uint32_t HQ = cfg.n_q_heads;
     const std::uint32_t HKV = cfg.n_kv_heads;
@@ -314,8 +316,10 @@ std::vector<float> reference_layer(const Qwen4ExpConfig& cfg,
     const std::uint32_t kv_dim = HKV * DH;
     const std::uint32_t M = static_cast<std::uint32_t>(x_in.size()) / D;
 
+    // The Expert-Streamed trunk feeds an input the Hyper-Connection mixer has
+    // already normalized, so the sublayer mode skips this RMSNorm entirely.
     std::vector<float> norm = x_in;
-    rmsnorm_rows(norm, w.attn_norm, M, D, cfg.rms_norm_eps);
+    if (pre_norm) rmsnorm_rows(norm, w.attn_norm, M, D, cfg.rms_norm_eps);
 
     const auto q_gate = matmul_f16(norm, M, D, w.wq, 2 * q_dim);
     auto k = matmul_f16(norm, M, D, w.wk, kv_dim);
@@ -357,7 +361,11 @@ std::vector<float> reference_layer(const Qwen4ExpConfig& cfg,
 
     const auto proj = matmul_f16(gated, M, q_dim, w.wo, D);
     std::vector<float> out(x_in.size());
-    for (std::size_t i = 0; i < x_in.size(); ++i) out[i] = round_f16(x_in[i] + proj[i]);
+    for (std::size_t i = 0; i < x_in.size(); ++i) {
+        // The trunk combines the sublayer output through hc_combine, so the
+        // sublayer mode returns the projection alone.
+        out[i] = residual ? round_f16(x_in[i] + proj[i]) : proj[i];
+    }
     return out;
 }
 
@@ -371,7 +379,8 @@ std::vector<std::uint32_t> expected_pages(std::uint32_t start_pos,
     return pages;
 }
 
-void run_parity_case(MetalEnv& env, KvQuantType kv_type, bool exact, float max_abs_tol) {
+void run_parity_case(MetalEnv& env, KvQuantType kv_type, bool exact, float max_abs_tol,
+                     bool pre_norm = true, bool residual = true) {
     const Qwen4ExpConfig cfg = make_test_config();
     const std::uint32_t D = cfg.d_model;
     const std::uint32_t HQ = cfg.n_q_heads;
@@ -393,7 +402,9 @@ void run_parity_case(MetalEnv& env, KvQuantType kv_type, bool exact, float max_a
     LayerWeightsView lw;
     lw.layer_idx = 0;
     lw.is_full_attention = true;
-    lw.attn_norm = t_attn_norm.slice;
+    // The sublayer mode must not require attn_norm: the real Qwen4 layers only
+    // have the Hyper-Connection norm, which runs before this unit.
+    if (pre_norm) lw.attn_norm = t_attn_norm.slice;
     lw.attn_q = t_wq.slice;
     lw.attn_k = t_wk.slice;
     lw.attn_v = t_wv.slice;
@@ -412,6 +423,8 @@ void run_parity_case(MetalEnv& env, KvQuantType kv_type, bool exact, float max_a
     opts.max_chunk_tokens = 16;
     opts.page_tokens = kPageTokens;
     opts.kv_type = kv_type;
+    opts.pre_norm = pre_norm;
+    opts.residual_add = residual;
 
     DenseKernels kernels((__bridge void*)env.device, *env.runtime);
     PagedAttention paged_attn((__bridge void*)env.device, *env.runtime);
@@ -474,7 +487,7 @@ void run_parity_case(MetalEnv& env, KvQuantType kv_type, bool exact, float max_a
 
         CHECK(pages == expected_pages(pos, n, kPageTokens));
 
-        const auto want = reference_layer(cfg, hw, pos, x_in, cache);
+        const auto want = reference_layer(cfg, hw, pos, x_in, cache, pre_norm, residual);
 
         const auto got = from_f16(
             static_cast<const std::uint8_t*>(hidden.contents()) + byte_offset,
@@ -503,6 +516,21 @@ TEST_CASE("qwen4exp full-attention layer matches the CPU reference (F16 KV, 16Q/
 TEST_CASE("qwen4exp full-attention layer Q8_0 KV tracks the F16 reference") {
     MetalEnv env;
     run_parity_case(env, KvQuantType::Q8_0, /*exact=*/false, /*max_abs_tol=*/0.0f);
+}
+
+TEST_CASE("qwen4exp full-attention sublayer matches the CPU oracle (F16 KV, no pre-norm, no residual)") {
+    MetalEnv env;
+    // The Expert-Streamed trunk hands the layer an already Hyper-Connection
+    // normalized stream and combines the sublayer output itself, exactly like
+    // full_attention_step in the CPU tracer.
+    run_parity_case(env, KvQuantType::F16, /*exact=*/true, /*max_abs_tol=*/5e-4f,
+                    /*pre_norm=*/false, /*residual=*/false);
+}
+
+TEST_CASE("qwen4exp full-attention sublayer Q8_0 KV tracks the F16 reference") {
+    MetalEnv env;
+    run_parity_case(env, KvQuantType::Q8_0, /*exact=*/false, /*max_abs_tol=*/0.0f,
+                    /*pre_norm=*/false, /*residual=*/false);
 }
 
 TEST_CASE("qwen4exp layer routing comes from attention.recurrent_layers, never the interval") {

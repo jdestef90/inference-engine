@@ -163,140 +163,10 @@ void print_pack_usage(std::ostream& out) {
 
 Options:
   -o, --output <path>   Output .m1pack path (default: <input_stem>.m1pack)
-  --verify              Verify checksum, alignment, and bit-for-bit tensor parity
+  --verify              Verify checksum, alignment, and bit-for-bit dense,
+                        expert, and PLE tensor parity
   -h, --help            Show this help
 )";
-}
-
-bool verify_bit_parity(const std::filesystem::path& gguf_path,
-                       const std::filesystem::path& m1pack_path) {
-    using namespace m1infer::weights;
-    const GgufFile src = GgufFile::open(gguf_path);
-    const WeightPack wp = WeightPack::open(m1pack_path);
-
-    std::vector<int> src_fds;
-    src_fds.reserve(src.shard_count());
-    for (std::uint32_t s = 0; s < src.shard_count(); ++s) {
-        const int fd = ::open(src.shard_path(s).c_str(), O_RDONLY);
-        if (fd < 0) {
-            for (const int f : src_fds) ::close(f);
-            return false;
-        }
-        src_fds.push_back(fd);
-    }
-    const int dst_fd = ::open(m1pack_path.c_str(), O_RDONLY);
-    if (dst_fd < 0) {
-        for (const int f : src_fds) ::close(f);
-        return false;
-    }
-    auto close_src = [&src_fds]() {
-        for (const int f : src_fds) ::close(f);
-    };
-
-    auto read_all = [](int fd, void* dst, std::size_t n, std::uint64_t off) -> bool {
-        auto* p = static_cast<std::uint8_t*>(dst);
-        std::size_t done = 0;
-        while (done < n) {
-            const ssize_t r = ::pread(fd, p + done, n - done, static_cast<off_t>(off + done));
-            if (r <= 0) return false;
-            done += static_cast<std::size_t>(r);
-        }
-        return true;
-    };
-
-    std::vector<std::uint8_t> buf_a;
-    std::vector<std::uint8_t> buf_b;
-    constexpr std::size_t kChunk = 4ULL * 1024 * 1024;
-    buf_a.resize(kChunk);
-    buf_b.resize(kChunk);
-
-    for (const auto& dt : wp.dense_tensors()) {
-        const auto* st = src.find_tensor(dt.name);
-        if (!st || st->byte_size != dt.byte_size || st->type != dt.type) {
-            close_src();
-            ::close(dst_fd);
-            return false;
-        }
-        std::uint64_t rem = dt.byte_size;
-        std::uint64_t off = 0;
-        while (rem > 0) {
-            const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(rem, kChunk));
-            if (!read_all(src_fds[st->shard], buf_a.data(), take, st->file_offset + off) ||
-                !read_all(dst_fd, buf_b.data(), take, dt.file_offset + off) ||
-                std::memcmp(buf_a.data(), buf_b.data(), take) != 0) {
-                close_src();
-                ::close(dst_fd);
-                return false;
-            }
-            off += take;
-            rem -= take;
-        }
-    }
-
-    for (const auto& ple : wp.ple_extents()) {
-        const auto* st = src.find_tensor(ple.name);
-        if (!st || st->byte_size != ple.payload_size || st->type != ple.type) {
-            close_src();
-            ::close(dst_fd);
-            return false;
-        }
-        std::vector<std::uint8_t> packed(static_cast<std::size_t>(ple.aligned_size));
-        wp.read_ple(ple.name, packed.data(), packed.size());
-        std::vector<std::uint8_t> raw(static_cast<std::size_t>(ple.payload_size));
-        if (!read_all(src_fds[st->shard], raw.data(), raw.size(), st->file_offset) ||
-            std::memcmp(packed.data(), raw.data(), raw.size()) != 0) {
-            close_src();
-            ::close(dst_fd);
-            return false;
-        }
-    }
-
-    for (const auto& ext : wp.expert_extents()) {
-        std::vector<std::uint8_t> packed(static_cast<std::size_t>(ext.aligned_size));
-        wp.read_expert(ext.layer, ext.expert_id, packed.data(), packed.size());
-
-        const std::string prefix = "blk." + std::to_string(ext.layer) + ".";
-        const auto* g_t = src.find_tensor(
-            prefix + (ext.is_fused_gate_up ? "ffn_gate_up_exps.weight" : "ffn_gate_exps.weight"));
-        const auto* d_t = src.find_tensor(prefix + "ffn_down_exps.weight");
-        if (!g_t || !d_t) {
-            close_src();
-            ::close(dst_fd);
-            return false;
-        }
-        std::vector<std::uint8_t> raw_g(ext.gate_size);
-        if (!read_all(src_fds[g_t->shard], raw_g.data(), ext.gate_size,
-                      g_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.gate_size) ||
-            std::memcmp(packed.data() + ext.gate_offset, raw_g.data(), ext.gate_size) != 0) {
-            close_src();
-            ::close(dst_fd);
-            return false;
-        }
-        if (!ext.is_fused_gate_up && ext.up_size > 0) {
-            const auto* u_t = src.find_tensor(prefix + "ffn_up_exps.weight");
-            std::vector<std::uint8_t> raw_u(ext.up_size);
-            if (!u_t ||
-                !read_all(src_fds[u_t->shard], raw_u.data(), ext.up_size,
-                          u_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.up_size) ||
-                std::memcmp(packed.data() + ext.up_offset, raw_u.data(), ext.up_size) != 0) {
-                close_src();
-                ::close(dst_fd);
-                return false;
-            }
-        }
-        std::vector<std::uint8_t> raw_d(ext.down_size);
-        if (!read_all(src_fds[d_t->shard], raw_d.data(), ext.down_size,
-                      d_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.down_size) ||
-            std::memcmp(packed.data() + ext.down_offset, raw_d.data(), ext.down_size) != 0) {
-            close_src();
-            ::close(dst_fd);
-            return false;
-        }
-    }
-
-    close_src();
-    ::close(dst_fd);
-    return true;
 }
 
 void print_serve_usage(std::ostream& out) {
@@ -490,7 +360,7 @@ int run_pack(const GlobalOptions&, const std::vector<std::string>& sub_args) {
                   << " xxhash64=0x" << std::hex << std::setw(16) << std::setfill('0')
                   << res.checksum << std::dec << "\n";
         if (verify) {
-            if (!verify_bit_parity(input_path, output_path)) {
+            if (!m1infer::weights::verify_pack_bit_parity(input_path, output_path)) {
                 std::cerr << "m1infer pack: bit-for-bit parity verification FAILED\n";
                 return 1;
             }
@@ -613,9 +483,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             }
             const auto t_load0 = std::chrono::steady_clock::now();
             m1infer::core::MemoryLedger ledger(globals.max_memory_gib);
-            const auto gguf = m1infer::weights::GgufFile::open(model_path);
-            const auto tokenizer = m1infer::core::Qwen35Tokenizer::from_gguf(gguf);
-            m1infer::core::Qwen4ExpRunner runner(gguf);
+            const auto tokenizer = m1infer::core::Qwen35Tokenizer::from_weight_pack(bench_pack);
+            m1infer::core::Qwen4ExpRunner runner(bench_pack);
             const double load_ms = std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - t_load0)
                                        .count();
@@ -1378,16 +1247,15 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             }
         }
         m1infer::core::MemoryLedger ledger(globals.max_memory_gib);
-        const auto gguf = m1infer::weights::GgufFile::open(model_path);
 
-        if (gguf.architecture() == "gemma4") {
-            auto gpool = m1infer::core::RamResidentModelPool::load(gguf, ledger);
-            const auto gtokenizer = m1infer::core::Gemma4Tokenizer::from_gguf(gguf);
+        if (bench_pack.architecture() == "gemma4") {
+            auto gpool = m1infer::core::RamResidentModelPool::load(bench_pack, ledger);
+            const auto gtokenizer = m1infer::core::Gemma4Tokenizer::from_weight_pack(bench_pack);
             m1infer::core::Gemma4RunnerOptions gropts;
             gropts.shader_dir = globals.shader_dir;
             gropts.no_shader_cache = globals.no_shader_cache;
             gropts.max_chunk_tokens = chunk_size;
-            m1infer::core::Gemma4Runner grunner(gguf, gpool, gropts);
+            m1infer::core::Gemma4Runner grunner(bench_pack, gpool, gropts);
 
             std::vector<std::int32_t> prompt_ids;
             if (prompt_tokens_synth > 0) {
@@ -1598,14 +1466,14 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             return ok ? 0 : 1;
         }
 
-        auto pool = m1infer::core::RamResidentModelPool::load(gguf, ledger);
-        const auto tokenizer = m1infer::core::Qwen35Tokenizer::from_gguf(gguf);
+        auto pool = m1infer::core::RamResidentModelPool::load(bench_pack, ledger);
+        const auto tokenizer = m1infer::core::Qwen35Tokenizer::from_weight_pack(bench_pack);
 
         m1infer::core::Qwen35RunnerOptions runner_opts;
         runner_opts.shader_dir = globals.shader_dir;
         runner_opts.no_shader_cache = globals.no_shader_cache;
         runner_opts.max_chunk_tokens = chunk_size;
-        m1infer::core::Qwen35Runner runner(gguf, pool, runner_opts);
+        m1infer::core::Qwen35Runner runner(bench_pack, pool, runner_opts);
 
         std::vector<std::int32_t> prompt_ids;
         if (prompt_tokens_synth > 0) {

@@ -450,7 +450,19 @@ Qwen35Runner::Qwen35Runner(const weights::GgufFile& gguf,
                            const RamResidentModelPool& pool,
                            const Qwen35RunnerOptions& opts,
                            MemoryLedger* ledger)
-    : cfg_(Qwen35Config::from_gguf(gguf))
+    : Qwen35Runner(Qwen35Config::from_gguf(gguf), pool, opts, ledger) {}
+
+Qwen35Runner::Qwen35Runner(const weights::WeightPack& pack,
+                           const RamResidentModelPool& pool,
+                           const Qwen35RunnerOptions& opts,
+                           MemoryLedger* ledger)
+    : Qwen35Runner(Qwen35Config::from_weight_pack(pack), pool, opts, ledger) {}
+
+Qwen35Runner::Qwen35Runner(const Qwen35Config& cfg,
+                           const RamResidentModelPool& pool,
+                           const Qwen35RunnerOptions& opts,
+                           MemoryLedger* ledger)
+    : cfg_(cfg)
     , shader_runtime_(device_.handle(), make_shader_options(opts))
     , kernels_(device_.handle(), shader_runtime_)
     , paged_attn_(device_.handle(), shader_runtime_)

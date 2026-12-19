@@ -568,7 +568,10 @@ TEST_SUITE("DenseKernels") {
         }
     }
 
-    TEST_CASE("GEMV decode bandwidth microbenchmark on M1 unified memory") {
+    // [perf]: hardware threshold (>= 50 GB/s), only registered under
+    // -DM1INFER_PERF_TESTS=ON because a warm/contended M1 can dip below it.
+    // Measured on a 16 GiB M1: ~53-59 GB/s idle, ~41-46 GB/s under load.
+    TEST_CASE("GEMV decode bandwidth microbenchmark on M1 unified memory [perf]") {
         TestEnv env;
         const std::uint32_t N = 15360;
         const std::uint32_t K = 4096;
@@ -789,7 +792,11 @@ TEST_SUITE("DenseKernels") {
         }
     }
 
-    TEST_CASE("Small-batch GEMV M=5 vs M=1 latency ratio avoids GEMM cliff") {
+    // [perf]: latency-ratio threshold (< 3.5x and < the GEMM ratio), only
+    // registered under -DM1INFER_PERF_TESTS=ON; scheduler noise can flip it.
+    // Measured on a 16 GiB M1: ~2.8-4.1x (the 4.1x run is the flake this gate
+    // exists for), GEMM ratio ~8-9x.
+    TEST_CASE("Small-batch GEMV M=5 vs M=1 latency ratio avoids GEMM cliff [perf]") {
         TestEnv env;
         const std::uint32_t N = 15360;
         const std::uint32_t K = 4096;

@@ -208,7 +208,7 @@ TEST_CASE("pack_gguf_to_m1pack and WeightPack::open preserve qwen35moe metadata,
 
     const WeightPack wp = WeightPack::open(m1pack_path);
     CHECK(wp.is_m1pack() == true);
-    CHECK(wp.format_version() == 1);
+    CHECK(wp.format_version() == 2);
     CHECK(wp.architecture() == "qwen35moe");
     CHECK(wp.layer_count() == 2);
     CHECK(wp.expert_count() == 4);
@@ -594,6 +594,7 @@ TEST_CASE("pack_gguf_to_m1pack streams the PLE table into its own 16 KiB-aligned
 
     const WeightPack wp = WeightPack::open(m1pack_path);
     CHECK(wp.is_m1pack() == true);
+    CHECK(wp.format_version() == 2); // PLE extent table + streamed region are v2
     CHECK(wp.ple_region_offset() % kWeightPackPageSize == 0);
     CHECK(wp.ple_region_size() % kWeightPackPageSize == 0);
     CHECK(wp.ple_region_offset() >= wp.expert_region_offset() + wp.expert_region_size());
@@ -627,6 +628,128 @@ TEST_CASE("pack_gguf_to_m1pack streams the PLE table into its own 16 KiB-aligned
     CHECK(std::vector<std::uint8_t>(packed.begin(), packed.begin() + expected.size()) == expected);
     CHECK(std::all_of(packed.begin() + static_cast<std::ptrdiff_t>(expected.size()),
                       packed.end(), [](std::uint8_t v) { return v == 0; }));
+}
+
+TEST_CASE("verify_pack_bit_parity confirms PLE extents bit-for-bit") {
+    TempDir tmp("verify_ple_parity");
+    const auto shard0_path = tmp.path / "verify-00001-of-00002.gguf";
+    const auto shard1_path = tmp.path / "verify-00002-of-00002.gguf";
+    const auto m1pack_path = tmp.path / "verify.m1pack";
+
+    write_split_shard(shard0_path, 0,
+                      {{"token_embd.weight", {256, 4}, GgmlType::IQ4_XS, 1},
+                       {"blk.0.ffn_gate_exps.weight", {256, 32, 4}, GgmlType::IQ4_XS, 2},
+                       {"blk.0.ffn_up_exps.weight", {256, 32, 4}, GgmlType::IQ4_XS, 3},
+                       {"blk.0.ffn_down_exps.weight", {256, 32, 4}, GgmlType::IQ4_XS, 4}},
+                      6, true, "qwen4exp");
+    write_split_shard(shard1_path, 1,
+                      {{"output_norm.weight", {256}, GgmlType::F32, 9},
+                       {"per_layer_token_embd.weight", {32, 300}, GgmlType::IQ4_NL, 10}},
+                      6, false);
+    (void)pack_gguf_to_m1pack(shard0_path, m1pack_path);
+
+    CHECK(verify_pack_bit_parity(shard0_path, m1pack_path));
+
+    const WeightPack wp = WeightPack::open(m1pack_path);
+    const auto* ext = wp.find_ple("per_layer_token_embd.weight");
+    REQUIRE(ext != nullptr);
+    REQUIRE(ext->aligned_size > ext->payload_size);
+
+    auto patch_byte = [&](std::uint64_t offset, std::uint8_t value) {
+        std::fstream f(m1pack_path, std::ios::in | std::ios::out | std::ios::binary);
+        REQUIRE(f.good());
+        f.seekp(static_cast<std::streamoff>(offset));
+        f.write(reinterpret_cast<const char*>(&value), 1);
+        REQUIRE(f.good());
+    };
+
+    const std::uint8_t original = read_file_slice(m1pack_path, ext->file_offset, 1)[0];
+
+    // One flipped payload byte must fail the PLE extent check.
+    patch_byte(ext->file_offset, static_cast<std::uint8_t>(original ^ 0x5A));
+    CHECK_FALSE(verify_pack_bit_parity(shard0_path, m1pack_path));
+
+    // Restoring it brings the pack back to parity.
+    patch_byte(ext->file_offset, original);
+    CHECK(verify_pack_bit_parity(shard0_path, m1pack_path));
+
+    // The alignment padding inside the extent is part of the PLE region and
+    // must stay zero.
+    patch_byte(ext->file_offset + ext->payload_size, 0xA5);
+    CHECK_FALSE(verify_pack_bit_parity(shard0_path, m1pack_path));
+}
+
+void patch_u32(const std::filesystem::path& path, std::uint64_t offset, std::uint32_t value) {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    REQUIRE(f.good());
+    f.seekp(static_cast<std::streamoff>(offset));
+    f.write(reinterpret_cast<const char*>(&value), sizeof(value));
+    REQUIRE(f.good());
+}
+
+std::string open_error(const std::filesystem::path& path) {
+    try {
+        (void)WeightPack::open(path);
+    } catch (const WeightPackError& e) {
+        return e.what();
+    }
+    return {};
+}
+
+TEST_CASE("WeightPack::open rejects a pre-v2 pack with a repack error naming its version") {
+    TempDir tmp("old_pack_version");
+    const auto shard0_path = tmp.path / "old-00001-of-00002.gguf";
+    const auto shard1_path = tmp.path / "old-00002-of-00002.gguf";
+    const auto m1pack_path = tmp.path / "old.m1pack";
+
+    write_split_shard(shard0_path, 0,
+                      {{"token_embd.weight", {256, 4}, GgmlType::IQ4_XS, 1}}, 2, true);
+    write_split_shard(shard1_path, 1, {{"output_norm.weight", {256}, GgmlType::F32, 9}}, 2,
+                      false);
+    (void)pack_gguf_to_m1pack(shard0_path, m1pack_path);
+
+    // Pretend this pack was written before the PLE extent table existed.
+    patch_u32(m1pack_path, 4, 1);
+
+    const std::string err = open_error(m1pack_path);
+    REQUIRE(!err.empty());
+    CHECK(err.find("format_version 1") != std::string::npos);
+    CHECK(err.find("expected 2") != std::string::npos);
+    CHECK(err.find("m1infer pack") != std::string::npos);
+}
+
+TEST_CASE("WeightPack::open rejects a wrong-version header before parsing its tables") {
+    TempDir tmp("wrong_version_order");
+    const auto shard0_path = tmp.path / "order-00001-of-00002.gguf";
+    const auto shard1_path = tmp.path / "order-00002-of-00002.gguf";
+    const auto m1pack_path = tmp.path / "order.m1pack";
+
+    write_split_shard(shard0_path, 0,
+                      {{"token_embd.weight", {256, 4}, GgmlType::IQ4_XS, 1}}, 2, true);
+    write_split_shard(shard1_path, 1, {{"output_norm.weight", {256}, GgmlType::F32, 9}}, 2,
+                      false);
+    (void)pack_gguf_to_m1pack(shard0_path, m1pack_path);
+
+    // Keep only the 16 KiB header page: any parse past the version check would
+    // report a file-size or index-table error instead.
+    std::filesystem::resize_file(m1pack_path, kWeightPackPageSize);
+
+    patch_u32(m1pack_path, 4, 1); // older pack
+    std::string err = open_error(m1pack_path);
+    REQUIRE(!err.empty());
+    CHECK(err.find("format_version 1") != std::string::npos);
+    CHECK(err.find("file size") == std::string::npos);
+
+    patch_u32(m1pack_path, 4, 0); // never a valid pack version
+    err = open_error(m1pack_path);
+    REQUIRE(!err.empty());
+    CHECK(err.find("format_version 0") != std::string::npos);
+
+    patch_u32(m1pack_path, 4, 3); // newer than this build understands
+    err = open_error(m1pack_path);
+    REQUIRE(!err.empty());
+    CHECK(err.find("format_version 3") != std::string::npos);
+    CHECK(err.find("file size") == std::string::npos);
 }
 
 TEST_CASE("WeightPack::open falls back to a raw split GGUF with shard-aware tensors") {

@@ -293,6 +293,10 @@ public:
                  const RamResidentModelPool& pool,
                  const Qwen35RunnerOptions& opts = {},
                  MemoryLedger* ledger = nullptr);
+    Qwen35Runner(const weights::WeightPack& pack,
+                 const RamResidentModelPool& pool,
+                 const Qwen35RunnerOptions& opts = {},
+                 MemoryLedger* ledger = nullptr);
     ~Qwen35Runner();
 
     Qwen35Runner(const Qwen35Runner&) = delete;
@@ -345,6 +349,10 @@ public:
                                             WarmPrefillResult* out_result = nullptr);
 
 private:
+    Qwen35Runner(const Qwen35Config& cfg,
+                 const RamResidentModelPool& pool,
+                 const Qwen35RunnerOptions& opts,
+                 MemoryLedger* ledger);
     void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
 
     Qwen35Config cfg_;
