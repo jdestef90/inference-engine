@@ -206,7 +206,7 @@ class TestFilterModels(unittest.TestCase):
 
     def test_filter_none_keeps_all(self):
         found = bs.discover_models("/nonexistent-dir-xyz", overrides={})
-        self.assertEqual(len(bs.filter_models(found, None)), 4)
+        self.assertEqual(len(bs.filter_models(found, None)), 5)
 
 
 class TestTextGeneration(unittest.TestCase):

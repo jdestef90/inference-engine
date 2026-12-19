@@ -26,7 +26,8 @@ void* install_memory_pressure_listener(void (*callback)(int level, void* ctx), v
     auto* ctx = new PressureContext{callback, user_ctx};
     dispatch_source_t source = dispatch_source_create(
         DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
-        DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+        DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN |
+            DISPATCH_MEMORYPRESSURE_CRITICAL,
         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
     if (!source) {
         delete ctx;
@@ -39,6 +40,8 @@ void* install_memory_pressure_listener(void (*callback)(int level, void* ctx), v
             level = 2;
         } else if ((data & DISPATCH_MEMORYPRESSURE_WARN) != 0) {
             level = 1;
+        } else if ((data & DISPATCH_MEMORYPRESSURE_NORMAL) != 0) {
+            level = 0;
         }
         callback(level, user_ctx);
     });

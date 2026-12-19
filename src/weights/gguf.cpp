@@ -270,6 +270,9 @@ GgufKvValue read_kv_value(Reader& reader, GgufKvType type) {
         case GgufKvType::Uint32:
             val.data = read_pod_array<std::uint32_t>(reader, len);
             return val;
+        case GgufKvType::Uint64:
+            val.data = read_pod_array<std::uint64_t>(reader, len);
+            return val;
         case GgufKvType::Float32:
             val.data = read_pod_array<float>(reader, len);
             return val;
@@ -336,9 +339,17 @@ bool is_supported_v1_quant(GgmlType type) {
     }
 }
 
-bool is_supported_v1_architecture(std::string_view arch) {
-    return arch == "qwen35" || arch == "qwen35moe" ||
+bool is_supported_architecture(std::string_view arch) {
+    return arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp" ||
            arch == "gemma4" || arch == "gemma4-assistant";
+}
+
+bool is_supported_quant_for(std::string_view arch, GgmlType type) {
+    if (is_supported_v1_quant(type)) {
+        return true;
+    }
+    // qwen4exp's Sparse Attention Indexer and PLE projections are BF16.
+    return arch == "qwen4exp" && type == GgmlType::BF16;
 }
 
 std::pair<std::uint64_t, std::uint64_t> ggml_type_layout(GgmlType type) {
@@ -392,6 +403,51 @@ std::uint64_t compute_tensor_bytes(const std::array<std::uint64_t, 4>& dims,
     }
     return n_blocks * type_size;
 }
+
+namespace {
+
+std::uint32_t kv_to_u32(const GgufKvValue& kv, std::string_view key) {
+    if (const auto* p = std::get_if<std::uint8_t>(&kv.data)) return *p;
+    if (const auto* p = std::get_if<std::int8_t>(&kv.data)) {
+        if (*p >= 0) return static_cast<std::uint32_t>(*p);
+    }
+    if (const auto* p = std::get_if<std::uint16_t>(&kv.data)) return *p;
+    if (const auto* p = std::get_if<std::int16_t>(&kv.data)) {
+        if (*p >= 0) return static_cast<std::uint32_t>(*p);
+    }
+    if (const auto* p = std::get_if<std::uint32_t>(&kv.data)) return *p;
+    if (const auto* p = std::get_if<std::int32_t>(&kv.data)) {
+        if (*p >= 0) return static_cast<std::uint32_t>(*p);
+    }
+    if (const auto* p = std::get_if<std::uint64_t>(&kv.data)) return static_cast<std::uint32_t>(*p);
+    if (const auto* p = std::get_if<std::int64_t>(&kv.data)) {
+        if (*p >= 0) return static_cast<std::uint32_t>(*p);
+    }
+    throw GgufError("GGUF KV key is not an integer: " + std::string(key));
+}
+
+// Derives shard N's path from the first shard's `...-00001-of-00002.gguf`
+// filename, preserving the existing digit width.
+std::filesystem::path split_shard_path(const std::filesystem::path& first,
+                                       std::uint32_t shard_index) {
+    const std::string name = first.filename().string();
+    const std::size_t of = name.rfind("-of-");
+    if (of == std::string::npos) {
+        throw GgufError("split GGUF filename lacks -of- pattern: " + name);
+    }
+    const std::size_t dash = name.rfind('-', of - 1);
+    if (dash == std::string::npos) {
+        throw GgufError("split GGUF filename lacks a shard index: " + name);
+    }
+    const std::string current = name.substr(dash + 1, of - dash - 1);
+    std::string next = std::to_string(std::stoul(current) + shard_index);
+    if (next.size() < current.size()) {
+        next.insert(0, current.size() - next.size(), '0');
+    }
+    return first.parent_path() / (name.substr(0, dash + 1) + next + name.substr(of));
+}
+
+} // namespace
 
 GgufFile GgufFile::open(const std::filesystem::path& path) {
     BufferedFdReader reader(path);
@@ -447,58 +503,118 @@ GgufFile GgufFile::open(const std::filesystem::path& path) {
     }
 
     file.architecture_ = file.get_string("general.architecture");
-    if (!is_supported_v1_architecture(file.architecture_)) {
-        throw GgufError("unsupported v1 model architecture: " + file.architecture_);
+    if (!is_supported_architecture(file.architecture_)) {
+        throw GgufError("unsupported model architecture: " + file.architecture_);
     }
 
-    std::vector<TensorDescriptor> parsed;
-    parsed.reserve(static_cast<std::size_t>(file.tensor_count_));
-    for (std::uint64_t i = 0; i < file.tensor_count_; ++i) {
-        TensorDescriptor desc;
-        desc.name = reader.read_string();
-        desc.n_dims = reader.read_pod<std::uint32_t>();
-        if (desc.n_dims == 0 || desc.n_dims > 4) {
-            throw GgufError("invalid tensor n_dims for: " + desc.name);
-        }
-        for (std::uint32_t d = 0; d < desc.n_dims; ++d) {
-            desc.dims[d] = reader.read_pod<std::uint64_t>();
-        }
-        const std::uint32_t raw_type = reader.read_pod<std::uint32_t>();
-        desc.type = static_cast<GgmlType>(raw_type);
-        desc.offset = reader.read_pod<std::uint64_t>();
-        desc.byte_size = compute_tensor_bytes(desc.dims, desc.n_dims, desc.type);
-        desc.is_skipped = is_skipped_tensor(file.architecture_, desc.name);
-
-        if (!desc.is_skipped && !is_supported_v1_quant(desc.type)) {
-            throw GgufError("unsupported quant type " + std::string(to_string(desc.type)) +
-                            " for tensor: " + desc.name);
-        }
-        parsed.push_back(std::move(desc));
+    std::uint32_t split_count = 1;
+    if (const auto* kv = file.find_kv("split.count")) {
+        split_count = kv_to_u32(*kv, "split.count");
     }
-
-    file.tensor_data_offset_ = align_up(reader.offset(), file.alignment_);
-    if (file.tensor_data_offset_ > file.file_size_) {
-        throw GgufError("GGUF tensor_data_offset exceeds file size");
+    if (split_count > 1) {
+        std::uint32_t split_no = 0;
+        if (const auto* kv = file.find_kv("split.no")) {
+            split_no = kv_to_u32(*kv, "split.no");
+        }
+        if (split_no != 0) {
+            throw GgufError("split GGUF: open the first shard (split.no = 0), got shard " +
+                            std::to_string(split_no));
+        }
     }
+    file.shard_paths_.push_back(path);
 
-    for (auto& desc : parsed) {
-        if (desc.offset > file.file_size_ - file.tensor_data_offset_) {
-            throw GgufError("tensor offset out of bounds: " + desc.name);
-        }
-        desc.file_offset = file.tensor_data_offset_ + desc.offset;
-        if (desc.byte_size > file.file_size_ - desc.file_offset) {
-            throw GgufError("tensor data extends past EOF: " + desc.name);
-        }
-
-        if (desc.is_skipped) {
-            file.skipped_tensors_.push_back(std::move(desc));
-        } else {
-            if (file.tensor_index_.contains(desc.name)) {
-                throw GgufError("duplicate tensor name: " + desc.name);
+    auto parse_shard = [&file](BufferedFdReader& r, std::uint32_t shard,
+                               std::uint64_t tensor_count) {
+        std::vector<TensorDescriptor> parsed;
+        parsed.reserve(static_cast<std::size_t>(tensor_count));
+        for (std::uint64_t i = 0; i < tensor_count; ++i) {
+            TensorDescriptor desc;
+            desc.name = r.read_string();
+            desc.n_dims = r.read_pod<std::uint32_t>();
+            if (desc.n_dims == 0 || desc.n_dims > 4) {
+                throw GgufError("invalid tensor n_dims for: " + desc.name);
             }
-            file.active_tensor_bytes_ += desc.byte_size;
-            file.tensor_index_.emplace(desc.name, file.active_tensors_.size());
-            file.active_tensors_.push_back(std::move(desc));
+            for (std::uint32_t d = 0; d < desc.n_dims; ++d) {
+                desc.dims[d] = r.read_pod<std::uint64_t>();
+            }
+            const std::uint32_t raw_type = r.read_pod<std::uint32_t>();
+            desc.type = static_cast<GgmlType>(raw_type);
+            desc.offset = r.read_pod<std::uint64_t>();
+            desc.shard = shard;
+            desc.byte_size = compute_tensor_bytes(desc.dims, desc.n_dims, desc.type);
+            desc.is_skipped = is_skipped_tensor(file.architecture_, desc.name);
+
+            if (!desc.is_skipped &&
+                !is_supported_quant_for(file.architecture_, desc.type)) {
+                throw GgufError("unsupported quant type " + std::string(to_string(desc.type)) +
+                                " for tensor: " + desc.name);
+            }
+            parsed.push_back(std::move(desc));
+        }
+
+        const std::uint64_t tensor_data_offset = align_up(r.offset(), file.alignment_);
+        if (tensor_data_offset > r.file_size()) {
+            throw GgufError("GGUF tensor_data_offset exceeds file size");
+        }
+        if (shard == 0) {
+            file.tensor_data_offset_ = tensor_data_offset;
+        }
+
+        for (auto& desc : parsed) {
+            if (desc.offset > r.file_size() - tensor_data_offset) {
+                throw GgufError("tensor offset out of bounds: " + desc.name);
+            }
+            desc.file_offset = tensor_data_offset + desc.offset;
+            if (desc.byte_size > r.file_size() - desc.file_offset) {
+                throw GgufError("tensor data extends past EOF: " + desc.name);
+            }
+
+            if (desc.is_skipped) {
+                file.skipped_tensors_.push_back(std::move(desc));
+            } else {
+                if (file.tensor_index_.contains(desc.name)) {
+                    throw GgufError("duplicate tensor name: " + desc.name);
+                }
+                file.active_tensor_bytes_ += desc.byte_size;
+                file.tensor_index_.emplace(desc.name, file.active_tensors_.size());
+                file.active_tensors_.push_back(std::move(desc));
+            }
+        }
+    };
+
+    parse_shard(reader, 0, file.tensor_count_);
+
+    for (std::uint32_t shard = 1; shard < split_count; ++shard) {
+        const std::filesystem::path shard_path = split_shard_path(path, shard);
+        BufferedFdReader shard_reader(shard_path);
+        if (shard_reader.file_size() < 24 ||
+            shard_reader.read_pod<std::uint32_t>() != kMagic) {
+            throw GgufError("invalid split GGUF shard: " + shard_path.string());
+        }
+        if (shard_reader.read_pod<std::uint32_t>() != file.version_) {
+            throw GgufError("split GGUF shard version mismatch: " + shard_path.string());
+        }
+        const std::uint64_t shard_tensors = shard_reader.read_pod<std::uint64_t>();
+        const std::uint64_t shard_kv_count = shard_reader.read_pod<std::uint64_t>();
+        if (shard_tensors > kMaxTensorCount || shard_kv_count > kMaxKvCount) {
+            throw GgufError("split GGUF shard exceeds sanity limits: " + shard_path.string());
+        }
+        for (std::uint64_t i = 0; i < shard_kv_count; ++i) {
+            (void)shard_reader.read_string();
+            const std::uint32_t raw_type = shard_reader.read_pod<std::uint32_t>();
+            if (!is_valid_kv_type(raw_type)) {
+                throw GgufError("unknown GGUF KV type in split shard");
+            }
+            (void)read_kv_value(shard_reader, static_cast<GgufKvType>(raw_type));
+        }
+        file.shard_paths_.push_back(shard_path);
+        parse_shard(shard_reader, shard, shard_tensors);
+    }
+
+    if (const auto* kv = file.find_kv("split.tensors.count")) {
+        const std::uint64_t expected = kv_to_u32(*kv, "split.tensors.count");
+        if (expected != file.active_tensors_.size() + file.skipped_tensors_.size()) {
+            throw GgufError("split GGUF tensor count mismatch");
         }
     }
 
@@ -674,6 +790,18 @@ const std::vector<std::uint32_t>& GgufFile::get_u32_array(std::string_view key) 
     const auto* p = std::get_if<std::vector<std::uint32_t>>(&kv->data);
     if (!p) {
         throw GgufError("GGUF KV key is not uint32 array: " + std::string(key));
+    }
+    return *p;
+}
+
+const std::vector<std::uint64_t>& GgufFile::get_u64_array(std::string_view key) const {
+    const auto* kv = find_kv(key);
+    if (!kv) {
+        throw GgufError("missing GGUF KV key: " + std::string(key));
+    }
+    const auto* p = std::get_if<std::vector<std::uint64_t>>(&kv->data);
+    if (!p) {
+        throw GgufError("GGUF KV key is not uint64 array: " + std::string(key));
     }
     return *p;
 }

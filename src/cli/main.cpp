@@ -14,6 +14,7 @@
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/core/qwen35_tokenizer.hpp>
+#include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/core/sampler.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
@@ -173,13 +174,24 @@ bool verify_bit_parity(const std::filesystem::path& gguf_path,
     const GgufFile src = GgufFile::open(gguf_path);
     const WeightPack wp = WeightPack::open(m1pack_path);
 
-    const int src_fd = ::open(gguf_path.c_str(), O_RDONLY);
+    std::vector<int> src_fds;
+    src_fds.reserve(src.shard_count());
+    for (std::uint32_t s = 0; s < src.shard_count(); ++s) {
+        const int fd = ::open(src.shard_path(s).c_str(), O_RDONLY);
+        if (fd < 0) {
+            for (const int f : src_fds) ::close(f);
+            return false;
+        }
+        src_fds.push_back(fd);
+    }
     const int dst_fd = ::open(m1pack_path.c_str(), O_RDONLY);
-    if (src_fd < 0 || dst_fd < 0) {
-        if (src_fd >= 0) ::close(src_fd);
-        if (dst_fd >= 0) ::close(dst_fd);
+    if (dst_fd < 0) {
+        for (const int f : src_fds) ::close(f);
         return false;
     }
+    auto close_src = [&src_fds]() {
+        for (const int f : src_fds) ::close(f);
+    };
 
     auto read_all = [](int fd, void* dst, std::size_t n, std::uint64_t off) -> bool {
         auto* p = static_cast<std::uint8_t*>(dst);
@@ -201,7 +213,7 @@ bool verify_bit_parity(const std::filesystem::path& gguf_path,
     for (const auto& dt : wp.dense_tensors()) {
         const auto* st = src.find_tensor(dt.name);
         if (!st || st->byte_size != dt.byte_size || st->type != dt.type) {
-            ::close(src_fd);
+            close_src();
             ::close(dst_fd);
             return false;
         }
@@ -209,15 +221,33 @@ bool verify_bit_parity(const std::filesystem::path& gguf_path,
         std::uint64_t off = 0;
         while (rem > 0) {
             const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(rem, kChunk));
-            if (!read_all(src_fd, buf_a.data(), take, st->file_offset + off) ||
+            if (!read_all(src_fds[st->shard], buf_a.data(), take, st->file_offset + off) ||
                 !read_all(dst_fd, buf_b.data(), take, dt.file_offset + off) ||
                 std::memcmp(buf_a.data(), buf_b.data(), take) != 0) {
-                ::close(src_fd);
+                close_src();
                 ::close(dst_fd);
                 return false;
             }
             off += take;
             rem -= take;
+        }
+    }
+
+    for (const auto& ple : wp.ple_extents()) {
+        const auto* st = src.find_tensor(ple.name);
+        if (!st || st->byte_size != ple.payload_size || st->type != ple.type) {
+            close_src();
+            ::close(dst_fd);
+            return false;
+        }
+        std::vector<std::uint8_t> packed(static_cast<std::size_t>(ple.aligned_size));
+        wp.read_ple(ple.name, packed.data(), packed.size());
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(ple.payload_size));
+        if (!read_all(src_fds[st->shard], raw.data(), raw.size(), st->file_offset) ||
+            std::memcmp(packed.data(), raw.data(), raw.size()) != 0) {
+            close_src();
+            ::close(dst_fd);
+            return false;
         }
     }
 
@@ -230,15 +260,15 @@ bool verify_bit_parity(const std::filesystem::path& gguf_path,
             prefix + (ext.is_fused_gate_up ? "ffn_gate_up_exps.weight" : "ffn_gate_exps.weight"));
         const auto* d_t = src.find_tensor(prefix + "ffn_down_exps.weight");
         if (!g_t || !d_t) {
-            ::close(src_fd);
+            close_src();
             ::close(dst_fd);
             return false;
         }
         std::vector<std::uint8_t> raw_g(ext.gate_size);
-        if (!read_all(src_fd, raw_g.data(), ext.gate_size,
+        if (!read_all(src_fds[g_t->shard], raw_g.data(), ext.gate_size,
                       g_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.gate_size) ||
             std::memcmp(packed.data() + ext.gate_offset, raw_g.data(), ext.gate_size) != 0) {
-            ::close(src_fd);
+            close_src();
             ::close(dst_fd);
             return false;
         }
@@ -246,25 +276,25 @@ bool verify_bit_parity(const std::filesystem::path& gguf_path,
             const auto* u_t = src.find_tensor(prefix + "ffn_up_exps.weight");
             std::vector<std::uint8_t> raw_u(ext.up_size);
             if (!u_t ||
-                !read_all(src_fd, raw_u.data(), ext.up_size,
+                !read_all(src_fds[u_t->shard], raw_u.data(), ext.up_size,
                           u_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.up_size) ||
                 std::memcmp(packed.data() + ext.up_offset, raw_u.data(), ext.up_size) != 0) {
-                ::close(src_fd);
+                close_src();
                 ::close(dst_fd);
                 return false;
             }
         }
         std::vector<std::uint8_t> raw_d(ext.down_size);
-        if (!read_all(src_fd, raw_d.data(), ext.down_size,
+        if (!read_all(src_fds[d_t->shard], raw_d.data(), ext.down_size,
                       d_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.down_size) ||
             std::memcmp(packed.data() + ext.down_offset, raw_d.data(), ext.down_size) != 0) {
-            ::close(src_fd);
+            close_src();
             ::close(dst_fd);
             return false;
         }
     }
 
-    ::close(src_fd);
+    close_src();
     ::close(dst_fd);
     return true;
 }
@@ -452,8 +482,10 @@ int run_pack(const GlobalOptions&, const std::vector<std::string>& sub_args) {
                   << " experts=" << res.expert_count
                   << " dense_tensors=" << res.dense_tensor_count
                   << " expert_extents=" << res.expert_extent_count
+                  << " ple_extents=" << res.ple_extent_count
                   << " dense_bytes=" << res.dense_region_size
                   << " expert_bytes=" << res.expert_region_size
+                  << " ple_bytes=" << res.ple_region_size
                   << " total_bytes=" << res.total_file_size
                   << " xxhash64=0x" << std::hex << std::setw(16) << std::setfill('0')
                   << res.checksum << std::dec << "\n";
@@ -568,6 +600,141 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
     try {
         const auto bench_pack = m1infer::weights::WeightPack::open(model_path);
+        if (bench_pack.architecture() == "qwen4exp") {
+            // qwen4exp dispatches to its own CPU tracer runner (#70) instead of
+            // falling through to the dense qwen35 path below. Warm Prefix /
+            // PrefixStore modes need the paged PrefixPool this runner does not
+            // own yet, so they are rejected explicitly rather than run cold.
+            if (warm_prefix || prefix_store_flush || prefix_store_restore ||
+                prefix_store_evict_test || prefix_store_64k_bench) {
+                std::cerr << "m1infer bench: --warm-prefix / --prefix-store-* are not wired "
+                             "for qwen4exp\n";
+                return 2;
+            }
+            const auto t_load0 = std::chrono::steady_clock::now();
+            m1infer::core::MemoryLedger ledger(globals.max_memory_gib);
+            const auto gguf = m1infer::weights::GgufFile::open(model_path);
+            const auto tokenizer = m1infer::core::Qwen35Tokenizer::from_gguf(gguf);
+            m1infer::core::Qwen4ExpRunner runner(gguf);
+            const double load_ms = std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - t_load0)
+                                       .count();
+
+            std::vector<std::int32_t> prompt_ids;
+            if (prompt_tokens_synth > 0) {
+                prompt_ids.resize(prompt_tokens_synth);
+                for (std::uint32_t i = 0; i < prompt_tokens_synth; ++i) {
+                    prompt_ids[i] = static_cast<std::int32_t>(100 + (i % 1000));
+                }
+            } else {
+                prompt_ids = tokenizer.encode(prompt, /*parse_special=*/true);
+            }
+            if (prompt_ids.empty()) {
+                std::cerr << "m1infer bench: prompt tokenized to 0 tokens\n";
+                return 1;
+            }
+            if (runner.config().eos_token_id >= 0) {
+                sampling.stop_tokens.push_back(runner.config().eos_token_id);
+            }
+            if (const std::int32_t im_end = tokenizer.token_to_id("<|im_end|>"); im_end >= 0) {
+                sampling.stop_tokens.push_back(im_end);
+            }
+
+            const std::uint32_t max_seq =
+                static_cast<std::uint32_t>(prompt_ids.size()) + max_tokens + 16u;
+            auto state = runner.create_forward_state(max_seq);
+            state.kv_f16 = kv_f16;
+            std::mt19937_64 rng(seed);
+            std::vector<std::int32_t> generated;
+            std::vector<std::int32_t> recent = prompt_ids;
+            auto sample_logits = [&](const std::vector<float>& logits) {
+                std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
+                for (std::size_t i = 0; i < logits.size(); ++i) {
+                    cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
+                }
+                const std::size_t k = std::min<std::size_t>(256, cands.size());
+                std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k),
+                                  cands.end(), [](const auto& a, const auto& b) {
+                                      return a.logit != b.logit ? (a.logit > b.logit)
+                                                                : (a.token_id < b.token_id);
+                                  });
+                return m1infer::core::Sampler::sample(
+                    std::span<const m1infer::metal::TopKCandidate>(cands.data(), k), sampling,
+                    recent, rng);
+            };
+
+            const auto t_prefill0 = std::chrono::steady_clock::now();
+            const auto logits = runner.eval_logits_f32(prompt_ids, state, 0);
+            const auto t_prefill1 = std::chrono::steady_clock::now();
+            const double prefill_ms =
+                std::chrono::duration<double, std::milli>(t_prefill1 - t_prefill0).count();
+            if (!dump_logits_path.empty()) {
+                std::ofstream lf(dump_logits_path, std::ios::binary);
+                if (!lf) {
+                    std::cerr << "m1infer bench: failed to open --dump-logits '"
+                              << dump_logits_path << "'\n";
+                    return 1;
+                }
+                lf.write(reinterpret_cast<const char*>(logits.data()),
+                         static_cast<std::streamsize>(logits.size() * sizeof(float)));
+            }
+
+            const auto t_decode0 = std::chrono::steady_clock::now();
+            if (max_tokens > 0) {
+                auto res = sample_logits(logits);
+                generated.push_back(res.token_id);
+                recent.push_back(res.token_id);
+            }
+            std::uint32_t pos = static_cast<std::uint32_t>(prompt_ids.size());
+            while (generated.size() < max_tokens) {
+                if (!sampling.stop_tokens.empty() &&
+                    std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
+                              generated.back()) != sampling.stop_tokens.end()) {
+                    break;
+                }
+                const std::int32_t one[1] = {generated.back()};
+                const auto next = runner.eval_logits_f32(
+                    std::span<const std::int32_t>(one, 1), state, pos++);
+                auto res = sample_logits(next);
+                generated.push_back(res.token_id);
+                recent.push_back(res.token_id);
+                if (res.is_stop) break;
+            }
+            const double decode_ms = std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - t_decode0)
+                                         .count();
+            const double prompt_tps =
+                prefill_ms > 0.0 ? static_cast<double>(prompt_ids.size()) * 1000.0 / prefill_ms
+                                : 0.0;
+            const double decode_tps =
+                decode_ms > 0.0 && !generated.empty()
+                    ? static_cast<double>(generated.size()) * 1000.0 / decode_ms
+                    : 0.0;
+            const std::string gen_text = tokenizer.decode(generated, /*skip_special_tokens=*/false);
+            std::cout << std::fixed << std::setprecision(2)
+                      << "model=" << model_path << " kv_type=" << (kv_f16 ? "F16" : "Q8_0")
+                      << " prompt_n=" << prompt_ids.size()
+                      << " predicted_n=" << generated.size()
+                      << " prefill_ms=" << prefill_ms
+                      << " prompt_per_second=" << prompt_tps
+                      << " decode_ms=" << decode_ms
+                      << " predicted_per_second=" << decode_tps
+                      << " load_ms=" << load_ms << "\n";
+            std::cout << "prompt_token_ids=[";
+            for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
+                if (i > 0) std::cout << ",";
+                std::cout << prompt_ids[i];
+            }
+            std::cout << "]\n";
+            std::cout << "generated_token_ids=[";
+            for (std::size_t i = 0; i < generated.size(); ++i) {
+                if (i > 0) std::cout << ",";
+                std::cout << generated[i];
+            }
+            std::cout << "]\n";
+            std::cout << "generated_text=" << gen_text << "\n";
+            return 0;
+        }
         if (bench_pack.architecture() == "qwen35moe") {
             if (prefix_store_evict_test || prefix_store_64k_bench) {
                 // Explicitly unwired sub-modes (finding #8): never run these
@@ -1306,6 +1473,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 static_cast<std::uint32_t>(prompt_ids.size()) + max_tokens + 2048u;
             std::vector<std::int32_t> generated;
             double prefill_ms = 0.0;
+            double decode_ms = 0.0;
             bool ok = true;
 
             if (use_warm) {
@@ -1335,7 +1503,10 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 const auto t1 = std::chrono::steady_clock::now();
                 prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 if (!dump_logits(logits1)) return 1;
+                const auto dt0 = std::chrono::steady_clock::now();
                 generated = gen_from(logits1, prompt_ids, st);
+                const auto dt1 = std::chrono::steady_clock::now();
+                decode_ms = std::chrono::duration<double, std::milli>(dt1 - dt0).count();
 
                 // Branched/linear second turn vs Cold Prefill self-parity.
                 auto suffix = gtokenizer.encode(" And then briefly continue.", true);
@@ -1389,11 +1560,17 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 const auto t1 = std::chrono::steady_clock::now();
                 prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 if (!dump_logits(logits)) return 1;
+                const auto dt0 = std::chrono::steady_clock::now();
                 generated = gen_from(logits, prompt_ids, st);
+                const auto dt1 = std::chrono::steady_clock::now();
+                decode_ms = std::chrono::duration<double, std::milli>(dt1 - dt0).count();
             }
 
             const double prompt_tps = prefill_ms > 0.0
                 ? static_cast<double>(prompt_ids.size()) * 1000.0 / prefill_ms
+                : 0.0;
+            const double decode_tps = (decode_ms > 0.0 && !generated.empty())
+                ? (static_cast<double>(generated.size()) * 1000.0 / decode_ms)
                 : 0.0;
             std::cout << std::fixed << std::setprecision(2)
                       << "model=" << model_path
@@ -1401,7 +1578,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                       << " prompt_n=" << prompt_ids.size()
                       << " predicted_n=" << generated.size()
                       << " prefill_ms=" << prefill_ms
-                      << " prompt_per_second=" << prompt_tps << "\n";
+                      << " prompt_per_second=" << prompt_tps
+                      << " decode_ms=" << decode_ms
+                      << " predicted_per_second=" << decode_tps << "\n";
             std::cout << "prompt_token_ids=[";
             for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
                 if (i > 0) std::cout << ",";

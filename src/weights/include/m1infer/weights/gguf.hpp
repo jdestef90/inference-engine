@@ -67,7 +67,10 @@ enum class GgmlType : std::uint32_t {
 
 std::string_view to_string(GgmlType type);
 bool is_supported_v1_quant(GgmlType type);
-bool is_supported_v1_architecture(std::string_view arch);
+bool is_supported_architecture(std::string_view arch);
+// Architecture-aware quant validation: the base v1 formats plus BF16 for
+// qwen4exp's Sparse Attention Indexer and per-layer embedding projections.
+bool is_supported_quant_for(std::string_view arch, GgmlType type);
 
 // Returns (block_size, type_size_bytes) for known GgmlType values.
 // Throws GgufError for unknown types.
@@ -98,6 +101,7 @@ struct GgufKvValue {
         std::vector<std::string>,
         std::vector<std::int32_t>,
         std::vector<std::uint32_t>,
+        std::vector<std::uint64_t>,
         std::vector<float>,
         std::vector<std::uint8_t>
     > data;
@@ -108,9 +112,10 @@ struct TensorDescriptor {
     std::uint32_t n_dims = 0;
     std::array<std::uint64_t, 4> dims = {1, 1, 1, 1};
     GgmlType type = GgmlType::F32;
-    std::uint64_t offset = 0;       // Relative to tensor_data_offset
-    std::uint64_t file_offset = 0;  // Absolute byte offset in GGUF file
+    std::uint64_t offset = 0;       // Relative to the shard's tensor_data_offset
+    std::uint64_t file_offset = 0;  // Absolute byte offset within shard `shard`
     std::uint64_t byte_size = 0;
+    std::uint32_t shard = 0;        // 0-based split-GGUF shard index
     bool is_skipped = false;
 };
 
@@ -121,11 +126,20 @@ public:
     static constexpr std::uint64_t kDefaultAlignment = 32;
 
     // Opens and parses a GGUF v3 file (header, KV metadata, tensor descriptors).
+    // If the file is the first shard of a split GGUF (`split.count > 1`), the
+    // sibling shards are discovered from the filename and parsed too.
     // Validates architecture, quant types (tolerating skipped blk.40.* in qwen35moe),
     // and tensor file bounds. Throws GgufError on any validation/parse error.
     static GgufFile open(const std::filesystem::path& path);
 
     const std::filesystem::path& path() const { return path_; }
+    std::uint32_t shard_count() const {
+        return static_cast<std::uint32_t>(shard_paths_.size());
+    }
+    const std::filesystem::path& shard_path(std::uint32_t shard) const {
+        return shard_paths_.at(shard);
+    }
+    const std::vector<std::filesystem::path>& shard_paths() const { return shard_paths_; }
     std::uint32_t version() const { return version_; }
     std::uint64_t tensor_count() const { return tensor_count_; }
     std::uint64_t kv_count() const { return kv_count_; }
@@ -164,11 +178,13 @@ public:
     const std::vector<std::string>& get_string_array(std::string_view key) const;
     const std::vector<std::int32_t>& get_i32_array(std::string_view key) const;
     const std::vector<std::uint32_t>& get_u32_array(std::string_view key) const;
+    const std::vector<std::uint64_t>& get_u64_array(std::string_view key) const;
     const std::vector<std::uint8_t>& get_bool_array(std::string_view key) const;
     const std::vector<float>& get_f32_array(std::string_view key) const;
 
 private:
     std::filesystem::path path_;
+    std::vector<std::filesystem::path> shard_paths_;
     std::uint32_t version_ = 0;
     std::uint64_t tensor_count_ = 0;
     std::uint64_t kv_count_ = 0;

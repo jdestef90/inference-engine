@@ -112,7 +112,10 @@ public:
                         const void* ssm_norm_weight_f32, std::size_t ssm_norm_offset,
                         GatedDeltaNetState& state,
                         void* out_f16, std::size_t out_offset,
-                        std::uint32_t n_tokens);
+                        std::uint32_t n_tokens,
+                        void* wy_scratch_buf = nullptr,
+                        std::size_t wy_scratch_offset = 0,
+                        std::size_t wy_scratch_capacity = 0);
 
 private:
     struct Impl;

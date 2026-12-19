@@ -124,3 +124,27 @@ TEST_CASE("ZeroCopyBuffer supports multiple concurrent allocations") {
     CHECK(allocated_footprint - released_footprint >= (3 * size) - kDeltaTolerance);
     CHECK(released_footprint <= baseline_footprint + baseline_tolerance(3 * size));
 }
+
+TEST_CASE("ScratchHeap backs activation scratch with a single MTLHeap and releases cleanly") {
+    const std::size_t size = 1024ULL * 1024; // 1 MiB
+    m1infer::metal::ScratchHeap heap(size);
+    CHECK(heap.valid());
+    CHECK(heap.size() >= size);
+    CHECK(heap.heap_size() >= heap.size());
+    CHECK(heap.native_heap() != nullptr);
+    CHECK(heap.native_buffer() != nullptr);
+    CHECK(heap.contents() != nullptr);
+
+    auto* bytes = static_cast<std::uint8_t*>(heap.contents());
+    bytes[0] = 0x5Au;
+    bytes[size - 1] = 0xA5u;
+    CHECK(bytes[0] == 0x5Au);
+    CHECK(bytes[size - 1] == 0xA5u);
+
+    heap.release();
+    CHECK_FALSE(heap.valid());
+    CHECK(heap.native_heap() == nullptr);
+    CHECK(heap.native_buffer() == nullptr);
+    CHECK(heap.contents() == nullptr);
+    CHECK(heap.size() == 0);
+}

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace m1infer::metal {
 
@@ -67,6 +68,12 @@ public:
     void wait_completed(void* command_buffer);
     void release_command_buffer(void* command_buffer);
 
+    // Same as commit_and_wait()/wait_completed(), but return the command
+    // buffer's own GPU execution time in milliseconds (GPUEndTime -
+    // GPUStartTime) for stage attribution. Returns 0 when the buffer is null.
+    double commit_and_wait_gpu_ms(void* command_buffer);
+    double wait_completed_gpu_ms(void* command_buffer);
+
     // Optional shared compute encoder for batching all layer dispatches
     // without per-op encoder barriers.
     void* begin_compute_encoder(void* command_buffer);
@@ -87,6 +94,22 @@ public:
                      bool x_is_f16 = true,
                      bool y_is_f16 = true);
 
+    // Weight-reusing small-batch GEMV: Y = X * W^T, where W is [N, K] row-major
+    // in `wtype`, X is [M, K] row-major, Y is [M, N] row-major (2 <= M <= 8).
+    void encode_gemv_batch(void* command_buffer,
+                           QuantType wtype,
+                           const void* w_buf,
+                           std::size_t w_offset,
+                           const void* x_buf,
+                           std::size_t x_offset,
+                           void* y_buf,
+                           std::size_t y_offset,
+                           std::uint32_t M,
+                           std::uint32_t N,
+                           std::uint32_t K,
+                           bool x_is_f16 = true,
+                           bool y_is_f16 = true);
+
     // Tiled prefill GEMM: C = A * W^T, where A is [M, K] row-major,
     // W is [N, K] row-major in `wtype`, C is [M, N] row-major.
     void encode_gemm(void* command_buffer,
@@ -102,6 +125,22 @@ public:
                      std::uint32_t K,
                      bool a_is_f16 = true,
                      bool c_is_f16 = true);
+
+    // Unified linear dispatch: M == 1 -> encode_gemv, 2 <= M <= 8 -> encode_gemv_batch,
+    // M > 8 -> encode_gemm.
+    void encode_linear(void* command_buffer,
+                       QuantType wtype,
+                       const void* w_buf,
+                       std::size_t w_offset,
+                       const void* x_buf,
+                       std::size_t x_offset,
+                       void* y_buf,
+                       std::size_t y_offset,
+                       std::uint32_t M,
+                       std::uint32_t N,
+                       std::uint32_t K,
+                       bool x_is_f16 = true,
+                       bool y_is_f16 = true);
 
     // FP32-precision RMSNorm over [rows, dim]:
     // out[r, i] = (x[r, i] * rsqrt(mean(x[r, :]^2) + eps)) * (weight[i] + weight_offset)
@@ -123,6 +162,15 @@ public:
                         bool out_is_f16 = true,
                         bool has_weight = true);
 
+    // Encodes a GPU blit of `bytes` from `src_buffer` at `src_offset` into a
+    // fresh host-visible staging buffer on `command_buffer`, then commits and
+    // waits it and returns the copied bytes. Must be encoded into the SAME
+    // command buffer as the producing work: MTLHeap aliasing is resolved per
+    // command buffer, so a separate blit buffer can map the address to a
+    // different alias and read stale data. Consumes `command_buffer`.
+    std::vector<std::uint8_t> readback(void* command_buffer, const void* src_buffer,
+                                      std::size_t src_offset, std::size_t bytes);
+
     // FP32-precision RoPE over [num_tokens, num_heads, head_dim] (in-place or out-of-place):
     // Supports standard interleaved (is_neox = false) and NeoX split-half (is_neox = true),
     // partial rotary (rot_dim <= head_dim), and per-token positions buffer (or pos_offset + tok_idx
@@ -143,7 +191,9 @@ public:
                      float freq_scale = 1.0f,
                      bool is_neox = true,
                      bool io_is_f16 = true,
-                     std::uint32_t freq_dim = 0);
+                     std::uint32_t freq_dim = 0,
+                     const void* freq_factors_buf = nullptr,
+                     std::size_t freq_factors_offset = 0);
 
     // SwiGLU: out[i] = silu(gate[i]) * up[i] (FP32 internal math).
     void encode_swiglu(void* command_buffer,
@@ -166,6 +216,11 @@ public:
                       std::size_t out_offset,
                       std::uint32_t count,
                       bool io_is_f16 = true);
+
+    // Execution/memory barrier between dependent dispatches in the same
+    // compute encoder (e.g. an in-place elementwise op reading a buffer a
+    // preceding dispatch just wrote).
+    void encode_barrier(void* command_buffer);
 
     // Final-logit softcapping (Gemma): out[i] = cap * tanh(x[i] / cap), in place.
     void encode_softcap(void* command_buffer,

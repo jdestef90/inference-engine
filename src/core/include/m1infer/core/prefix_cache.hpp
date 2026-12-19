@@ -1,5 +1,7 @@
 #pragma once
 
+#include <m1infer/core/memory_ledger.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -86,6 +88,8 @@ struct PrefixCacheConfig {
     // Optional callback invoked when a physical KV page needs CoW copy:
     // (src_page_id, dst_page_id, valid_tokens_in_page).
     std::function<void(std::uint32_t, std::uint32_t, std::uint32_t)> cow_page_copy;
+    // Optional MemoryLedger to track PrefixCheckpoint RAM in LedgerCategory::PrefixState.
+    MemoryLedger* ledger = nullptr;
 };
 
 struct PrefixLookupResult {
@@ -147,6 +151,17 @@ public:
     };
     BranchWritePlan begin_branch_write(std::span<const std::int32_t> tokens,
                                        const PrefixLookupResult& match);
+
+    // Dynamically allocates one physical KV page for an active decode write
+    // pinned by `pin_handle`, appending it to `plan.page_table` and tracking
+    // it under `pin_handle` for commit or abort cleanup.
+    std::uint32_t allocate_decode_page(std::uint64_t pin_handle,
+                                       BranchWritePlan& plan);
+
+    // Expands the physical page capacity (and optionally max_ram_bytes) without
+    // destroying any live cached branches or checkpoints.
+    void expand_physical_pages(std::uint32_t new_max_physical_pages,
+                               std::uint64_t new_max_ram_bytes = 0);
 
     // Commits the written tokens and optional Prefix Checkpoints into the radix
     // tree, unpinning `pin_handle`.

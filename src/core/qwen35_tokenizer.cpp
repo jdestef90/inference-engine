@@ -43,6 +43,14 @@ const Gpt2ByteTable& gpt2_table() {
     return table;
 }
 
+// `tokenizer.ggml.pre` selects the pre-tokenizer variant. Only qwen4 differs
+// from the original qwen35 rules; every other value (including absent) keeps
+// the existing behavior.
+Qwen35Tokenizer::PreTokenizer pre_tokenizer_from_name(std::string_view pre) {
+    if (pre == "qwen4") return Qwen35Tokenizer::PreTokenizer::Qwen4;
+    return Qwen35Tokenizer::PreTokenizer::Qwen35;
+}
+
 // Decodes one UTF-8 codepoint starting at `s[pos]`, advancing `pos`.
 // On invalid UTF-8, consumes 1 byte and returns replacement-like raw byte.
 std::uint32_t next_utf8(std::string_view s, std::size_t& pos) {
@@ -101,6 +109,45 @@ bool is_unicode_number(std::uint32_t cp) {
     return false;
 }
 
+// Unicode combining marks (\p{M}) for the qwen4 pre-tokenizer, which keeps
+// marks inside a letter run. Only the common combining blocks are covered;
+// the qwen35 path never calls this.
+bool is_unicode_mark(std::uint32_t cp) {
+    if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x0483 && cp <= 0x0489) ||
+        (cp >= 0x0591 && cp <= 0x05BD) || cp == 0x05BF ||
+        (cp >= 0x05C1 && cp <= 0x05C2) || (cp >= 0x05C4 && cp <= 0x05C5) ||
+        cp == 0x05C7 || (cp >= 0x0610 && cp <= 0x061A) ||
+        (cp >= 0x064B && cp <= 0x065F) || cp == 0x0670 ||
+        (cp >= 0x06D6 && cp <= 0x06DC) || (cp >= 0x06DF && cp <= 0x06E4) ||
+        (cp >= 0x06E7 && cp <= 0x06E8) || (cp >= 0x06EA && cp <= 0x06ED) ||
+        cp == 0x0711 || (cp >= 0x0730 && cp <= 0x074A) ||
+        (cp >= 0x07A6 && cp <= 0x07B0) || (cp >= 0x07EB && cp <= 0x07F3) ||
+        (cp >= 0x0816 && cp <= 0x082D) || (cp >= 0x0859 && cp <= 0x085B) ||
+        (cp >= 0x08D3 && cp <= 0x0903) || (cp >= 0x093A && cp <= 0x094F) ||
+        (cp >= 0x0951 && cp <= 0x0957) || (cp >= 0x0962 && cp <= 0x0963) ||
+        (cp >= 0x0981 && cp <= 0x0983) || (cp >= 0x09BC && cp <= 0x09CD) ||
+        (cp >= 0x0A01 && cp <= 0x0A03) || (cp >= 0x0A3C && cp <= 0x0A4D) ||
+        (cp >= 0x0B01 && cp <= 0x0B03) || (cp >= 0x0B3C && cp <= 0x0B4D) ||
+        (cp >= 0x0C00 && cp <= 0x0C04) || (cp >= 0x0C3E && cp <= 0x0C56) ||
+        (cp >= 0x0D00 && cp <= 0x0D03) || (cp >= 0x0D3B && cp <= 0x0D4D) ||
+        (cp >= 0x0E31 && cp <= 0x0E4E) || (cp >= 0x0F18 && cp <= 0x0F19) ||
+        (cp >= 0x0F71 && cp <= 0x0F84) || (cp >= 0x102B && cp <= 0x103E) ||
+        (cp >= 0x135D && cp <= 0x135F) || (cp >= 0x1712 && cp <= 0x1714) ||
+        (cp >= 0x17B4 && cp <= 0x17D3) || (cp >= 0x180B && cp <= 0x180D) ||
+        (cp >= 0x1920 && cp <= 0x193B) || (cp >= 0x1A17 && cp <= 0x1A1B) ||
+        (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x1B00 && cp <= 0x1B04) ||
+        (cp >= 0x1B34 && cp <= 0x1B44) || (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+        (cp >= 0x20D0 && cp <= 0x20F0) || (cp >= 0x2CEF && cp <= 0x2CF1) ||
+        (cp >= 0x302A && cp <= 0x302F) || (cp >= 0x3099 && cp <= 0x309A) ||
+        (cp >= 0xA66F && cp <= 0xA672) || (cp >= 0xA674 && cp <= 0xA67D) ||
+        (cp >= 0xA69E && cp <= 0xA69F) || (cp >= 0xA6F0 && cp <= 0xA6F1) ||
+        (cp >= 0xA8E0 && cp <= 0xA8F1) || (cp >= 0xFE00 && cp <= 0xFE0F) ||
+        (cp >= 0xFE20 && cp <= 0xFE2F)) {
+        return true;
+    }
+    return false;
+}
+
 bool is_unicode_letter(std::uint32_t cp) {
     if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
     if (cp < 0x80) return false;
@@ -148,9 +195,16 @@ std::size_t match_contraction(std::string_view s, std::size_t pos) {
     return 0;
 }
 
-// Advances one qwen35 pre-tokenizer piece starting at `pos`.
-std::string_view next_qwen35_piece(std::string_view s, std::size_t& pos) {
+// Advances one qwen35/qwen4 pre-tokenizer piece starting at `pos`.
+// `include_marks` selects the qwen4 variant, where \p{M} belongs to a letter
+// run ([^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+). The qwen35 variant matches the
+// original \p{L}-only behavior exactly.
+std::string_view next_qwen35_piece(std::string_view s, std::size_t& pos,
+                                   bool include_marks) {
     const std::size_t start = pos;
+    auto is_letter = [include_marks](std::uint32_t cp) {
+        return is_unicode_letter(cp) || (include_marks && is_unicode_mark(cp));
+    };
 
     // 1. Contractions
     if (const std::size_t clen = match_contraction(s, pos); clen > 0) {
@@ -161,13 +215,13 @@ std::string_view next_qwen35_piece(std::string_view s, std::size_t& pos) {
     std::size_t p0 = pos;
     const std::uint32_t cp0 = next_utf8(s, p0);
 
-    // 2. [^\r\n\p{L}\p{N}]?\p{L}+
-    if (is_unicode_letter(cp0)) {
+    // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+    if (is_letter(cp0)) {
         pos = p0;
         while (pos < s.size()) {
             std::size_t p_next = pos;
             const std::uint32_t cp_next = next_utf8(s, p_next);
-            if (!is_unicode_letter(cp_next)) break;
+            if (!is_letter(cp_next)) break;
             pos = p_next;
         }
         return s.substr(start, pos - start);
@@ -175,12 +229,12 @@ std::string_view next_qwen35_piece(std::string_view s, std::size_t& pos) {
     if (cp0 != '\r' && cp0 != '\n' && !is_unicode_number(cp0) && p0 < s.size()) {
         std::size_t p1 = p0;
         const std::uint32_t cp1 = next_utf8(s, p1);
-        if (is_unicode_letter(cp1)) {
+        if (is_letter(cp1)) {
             pos = p1;
             while (pos < s.size()) {
                 std::size_t p_next = pos;
                 const std::uint32_t cp_next = next_utf8(s, p_next);
-                if (!is_unicode_letter(cp_next)) break;
+                if (!is_letter(cp_next)) break;
                 pos = p_next;
             }
             return s.substr(start, pos - start);
@@ -194,8 +248,9 @@ std::string_view next_qwen35_piece(std::string_view s, std::size_t& pos) {
     }
 
     // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
-    auto is_punct_or_sym = [](std::uint32_t c) {
-        return !is_unicode_whitespace(c) && !is_unicode_letter(c) && !is_unicode_number(c);
+    auto is_punct_or_sym = [include_marks](std::uint32_t c) {
+        return !is_unicode_whitespace(c) && !is_unicode_letter(c) && !is_unicode_number(c) &&
+               !(include_marks && is_unicode_mark(c));
     };
     std::size_t p_sym = pos;
     bool matched_sym = false;
@@ -270,13 +325,15 @@ Qwen35Tokenizer::Qwen35Tokenizer(std::vector<std::string> tokens,
                                  std::int32_t bos_token_id,
                                  std::int32_t eos_token_id,
                                  std::int32_t pad_token_id,
-                                 bool add_bos_token)
+                                 bool add_bos_token,
+                                 PreTokenizer pre_tokenizer)
     : tokens_(std::move(tokens)),
       token_types_(std::move(token_types)),
       bos_token_id_(bos_token_id),
       eos_token_id_(eos_token_id),
       pad_token_id_(pad_token_id),
-      add_bos_token_(add_bos_token) {
+      add_bos_token_(add_bos_token),
+      pre_tokenizer_(pre_tokenizer) {
     if (!token_types_.empty() && token_types_.size() != tokens_.size()) {
         throw std::invalid_argument("token_types size must match tokens size");
     }
@@ -301,6 +358,10 @@ Qwen35Tokenizer::Qwen35Tokenizer(std::vector<std::string> tokens,
               [](const SpecialEntry& a, const SpecialEntry& b) {
                   return a.text.size() > b.text.size();
               });
+    for (std::size_t i = 0; i < special_tokens_.size(); ++i) {
+        const auto fb = static_cast<unsigned char>(special_tokens_[i].text[0]);
+        special_by_first_byte_[fb].push_back(i);
+    }
 
     merge_ranks_.reserve(merges.size());
     for (std::uint32_t rank = 0; rank < merges.size(); ++rank) {
@@ -332,8 +393,10 @@ Qwen35Tokenizer Qwen35Tokenizer::from_gguf(const weights::GgufFile& gguf) {
                                  ? static_cast<std::int32_t>(gguf.get_u32("tokenizer.ggml.padding_token_id"))
                                  : -1;
     const bool add_bos = gguf.get_bool_or("tokenizer.ggml.add_bos_token", false);
+    const std::string pre = gguf.get_string_or("tokenizer.ggml.pre", "");
 
-    return Qwen35Tokenizer(tokens, std::move(token_types), merges, bos, eos, pad, add_bos);
+    return Qwen35Tokenizer(tokens, std::move(token_types), merges, bos, eos, pad, add_bos,
+                           pre_tokenizer_from_name(pre));
 }
 
 Qwen35Tokenizer Qwen35Tokenizer::from_weight_pack(const weights::WeightPack& pack) {
@@ -357,7 +420,9 @@ Qwen35Tokenizer Qwen35Tokenizer::from_weight_pack(const weights::WeightPack& pac
                                  ? static_cast<std::int32_t>(pack.get_u32("tokenizer.ggml.padding_token_id"))
                                  : -1;
     const bool add_bos = pack.get_bool_or("tokenizer.ggml.add_bos_token", false);
-    return Qwen35Tokenizer(tokens, std::move(token_types), merges, bos, eos, pad, add_bos);
+    const std::string pre = pack.get_string_or("tokenizer.ggml.pre", "");
+    return Qwen35Tokenizer(tokens, std::move(token_types), merges, bos, eos, pad, add_bos,
+                           pre_tokenizer_from_name(pre));
 }
 
 std::vector<std::int32_t> Qwen35Tokenizer::encode(std::string_view text,
@@ -378,9 +443,17 @@ std::vector<std::int32_t> Qwen35Tokenizer::encode(std::string_view text,
     std::size_t pos = 0;
     std::size_t normal_start = 0;
     while (pos < text.size()) {
+        const auto& candidates =
+            special_by_first_byte_[static_cast<unsigned char>(text[pos])];
+        if (candidates.empty()) {
+            ++pos;
+            continue;
+        }
         const SpecialEntry* matched = nullptr;
-        for (const auto& sp : special_tokens_) {
-            if (text.substr(pos).starts_with(sp.text)) {
+        const std::string_view rem = text.substr(pos);
+        for (const std::size_t idx : candidates) {
+            const auto& sp = special_tokens_[idx];
+            if (rem.starts_with(sp.text)) {
                 matched = &sp;
                 break;
             }
@@ -405,8 +478,9 @@ std::vector<std::int32_t> Qwen35Tokenizer::encode(std::string_view text,
 void Qwen35Tokenizer::encode_normal_segment(std::string_view segment,
                                             std::vector<std::int32_t>& out) const {
     std::size_t pos = 0;
+    const bool include_marks = pre_tokenizer_ == PreTokenizer::Qwen4;
     while (pos < segment.size()) {
-        const std::string_view piece = next_qwen35_piece(segment, pos);
+        const std::string_view piece = next_qwen35_piece(segment, pos, include_marks);
         if (!piece.empty()) {
             bpe_encode_piece(piece, out);
         }
@@ -417,7 +491,9 @@ void Qwen35Tokenizer::bpe_encode_piece(std::string_view piece,
                                        std::vector<std::int32_t>& out) const {
     const auto& table = gpt2_table();
 
-    // Fast path: check if the entire GPT-2 encoded piece is already a single vocab token.
+    // Fast path: check if the entire GPT-2 encoded piece is already a single
+    // vocab token (qwen4's ignore_merges; kept for qwen35 too so its behavior
+    // is unchanged).
     std::string whole;
     whole.reserve(piece.size() * 2);
     for (unsigned char b : piece) {

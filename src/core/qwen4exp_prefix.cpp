@@ -1,0 +1,352 @@
+#include <m1infer/core/qwen4exp_prefix.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace m1infer::core {
+
+namespace {
+
+constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+
+// Record tags inside a framed Prefix Checkpoint payload. The numeric values are
+// part of the on-disk Prefix Store format; do not renumber them.
+enum class CheckpointRecordKind : std::uint32_t {
+    SsmConv = 0,
+    SsmState = 1,
+    PleConv = 2,
+};
+
+} // namespace
+
+Qwen4ExpPrefixPool::Qwen4ExpPrefixPool(const Qwen4ExpConfig& cfg,
+                                       Qwen4ExpPrefixPoolConfig pool_cfg,
+                                       MemoryLedger* ledger,
+                                       PrefixSpillCallback spill_cb)
+    : cfg_(cfg)
+    , n_trunk_(cfg.n_layers - cfg.nextn_predict_layers)
+    , max_pool_pages_(std::max<std::uint32_t>(1, pool_cfg.max_pool_pages))
+    , ledger_(ledger)
+    , user_spill_cb_(std::move(spill_cb)) {
+    const std::uint32_t kv_dim = cfg_.n_kv_heads * cfg_.d_head;
+    pages_.page_tokens = pool_cfg.page_tokens == 0 ? kDefaultKvPageTokens : pool_cfg.page_tokens;
+    pages_.kv_dim = kv_dim;
+    pages_.k.resize(cfg_.n_layers);
+    pages_.v.resize(cfg_.n_layers);
+
+    std::uint32_t n_attn = 0;
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        if (cfg_.is_full_attention(l)) ++n_attn;
+    }
+    n_opaque_ = n_trunk_ - n_attn;
+
+    const std::uint64_t page_bytes = pages_.page_bytes();
+    const std::uint64_t total_kv_bytes =
+        static_cast<std::uint64_t>(n_attn) * 2ULL * max_pool_pages_ * page_bytes;
+    if (ledger_ != nullptr && total_kv_bytes > 0) {
+        reserved_bytes_ = ledger_->reserve(total_kv_bytes, LedgerCategory::PrefixState);
+    }
+
+    try {
+        for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+            if (!cfg_.is_full_attention(l)) continue;
+            pages_.k[l].assign(
+                static_cast<std::size_t>(max_pool_pages_) * pages_.page_bytes(), 0);
+            pages_.v[l].assign(
+                static_cast<std::size_t>(max_pool_pages_) * pages_.page_bytes(), 0);
+        }
+    } catch (...) {
+        for (auto& b : pages_.k) b.clear();
+        for (auto& b : pages_.v) b.clear();
+        if (ledger_ != nullptr && reserved_bytes_ > 0) {
+            ledger_->release(reserved_bytes_, LedgerCategory::PrefixState);
+        }
+        reserved_bytes_ = 0;
+        throw;
+    }
+
+    PrefixCacheConfig cache_cfg;
+    cache_cfg.page_tokens = pages_.page_tokens;
+    cache_cfg.max_physical_pages = max_pool_pages_;
+    cache_cfg.ledger = ledger_;
+    cache_cfg.periodic_checkpoint_interval = pool_cfg.periodic_checkpoint_interval;
+    cache_cfg.abort_checkpoint_min_new_tokens = pool_cfg.abort_checkpoint_min_new_tokens;
+    cache_cfg.max_ram_bytes = pool_cfg.max_ram_bytes > 0
+        ? pool_cfg.max_ram_bytes
+        : total_kv_bytes + 512ULL * kMiB;
+
+    cache_cfg.spill_callback = [this](const PrefixSpillRecord& rec) {
+        if (prefix_store_ != nullptr &&
+            rec.tokens.size() >= prefix_store_->config().min_sync_flush_tokens &&
+            (!cache_->has_opaque_state() || rec.has_checkpoint)) {
+            prefix_store_->flush_sync(prefix_store_scope(),
+                                      rec.tokens,
+                                      rec.physical_page_ids,
+                                      kv_pool_view(),
+                                      rec.has_checkpoint ? &rec.checkpoint : nullptr,
+                                      rec.is_branch_tip);
+        }
+        if (user_spill_cb_) user_spill_cb_(rec);
+    };
+
+    const std::uint64_t conv_bytes =
+        static_cast<std::uint64_t>(cfg_.ssm_conv_kernel - 1) *
+        ((2ULL * cfg_.ssm_group_count + cfg_.ssm_time_step_rank) * cfg_.ssm_state_size) *
+        sizeof(float);
+    const std::uint64_t ssm_bytes = static_cast<std::uint64_t>(cfg_.ssm_time_step_rank) *
+                                    cfg_.ssm_state_size * cfg_.ssm_state_size * sizeof(float);
+    const std::uint64_t ple_bytes = static_cast<std::uint64_t>(cfg_.ple_conv_kernel - 1) *
+                                    cfg_.ple_ngram_size * cfg_.hyper_connection_count *
+                                    cfg_.d_model * sizeof(float);
+
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        if (cfg_.is_full_attention(l)) {
+            cache_cfg.layers.push_back(
+                {l, LayerStateKind::PagedGlobalKV, 2ULL * page_bytes, 0, 0});
+        } else {
+            std::uint64_t cp_bytes = conv_bytes + ssm_bytes;
+            if (cfg_.has_ple(l)) cp_bytes += ple_bytes;
+            cache_cfg.layers.push_back(
+                {l, LayerStateKind::OpaqueCheckpointState, 0, 0, cp_bytes});
+        }
+    }
+
+    cache_cfg.cow_page_copy = [this](std::uint32_t src_pid, std::uint32_t dst_pid,
+                                     std::uint32_t valid_tokens) {
+        if (src_pid >= max_pool_pages_ || dst_pid >= max_pool_pages_) {
+            throw std::out_of_range(
+                "Qwen4ExpPrefixPool: physical page ID exceeds pool capacity");
+        }
+        const std::size_t copy_bytes =
+            static_cast<std::size_t>(valid_tokens) * pages_.row_bytes();
+        const std::size_t src_off = static_cast<std::size_t>(src_pid) * pages_.page_bytes();
+        const std::size_t dst_off = static_cast<std::size_t>(dst_pid) * pages_.page_bytes();
+        for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+            if (pages_.k[l].empty()) continue;
+            std::memcpy(pages_.k[l].data() + dst_off, pages_.k[l].data() + src_off,
+                        copy_bytes);
+            std::memcpy(pages_.v[l].data() + dst_off, pages_.v[l].data() + src_off,
+                        copy_bytes);
+        }
+    };
+
+    cache_ = std::make_unique<PrefixCache>(std::move(cache_cfg));
+}
+
+Qwen4ExpPrefixPool::~Qwen4ExpPrefixPool() {
+    release();
+}
+
+void Qwen4ExpPrefixPool::release() {
+    if (prefix_store_ != nullptr && cache_) {
+        flush_to_prefix_store();
+        prefix_store_ = nullptr;
+    }
+    if (cache_) cache_->clear();
+    for (auto& b : pages_.k) b.clear();
+    for (auto& b : pages_.v) b.clear();
+    if (ledger_ != nullptr && reserved_bytes_ > 0) {
+        ledger_->release(reserved_bytes_, LedgerCategory::PrefixState);
+    }
+    reserved_bytes_ = 0;
+}
+
+PrefixCheckpointData Qwen4ExpPrefixPool::capture_checkpoint(
+    const Qwen4ExpRunner::ForwardState& state, CheckpointKind kind,
+    std::uint32_t token_pos, std::uint64_t branch_id) const {
+    // The Prefix Store writes exactly one checkpoint slice per opaque layer, so
+    // the whole non-trimmable payload is framed inside those blobs: a sequence
+    // of (layer_idx, kind, byte_count, bytes) records. Blob 0 carries it and
+    // the remaining opaque blobs stay empty.
+    std::vector<std::uint8_t> payload;
+    auto append_record = [&](std::uint32_t layer, CheckpointRecordKind kind,
+                             const std::vector<float>& src) {
+        if (src.empty()) return;
+        const auto kind_tag = static_cast<std::uint32_t>(kind);
+        const std::uint64_t bytes = src.size() * sizeof(float);
+        const std::size_t off = payload.size();
+        payload.resize(off + 8 + 8 + bytes);
+        std::memcpy(payload.data() + off, &layer, sizeof(layer));
+        std::memcpy(payload.data() + off + 4, &kind_tag, sizeof(kind_tag));
+        std::memcpy(payload.data() + off + 8, &bytes, sizeof(bytes));
+        std::memcpy(payload.data() + off + 16, src.data(), bytes);
+    };
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        if (l >= state.ssm.size()) continue;
+        append_record(l, CheckpointRecordKind::SsmConv, state.ssm[l].conv);
+        append_record(l, CheckpointRecordKind::SsmState, state.ssm[l].state);
+        if (l < state.ple_conv.size()) {
+            append_record(l, CheckpointRecordKind::PleConv, state.ple_conv[l]);
+        }
+    }
+
+    PrefixCheckpointData cp;
+    cp.kind = kind;
+    cp.token_pos = token_pos;
+    cp.branch_id = branch_id;
+    cp.layer_blobs.resize(n_opaque_);
+    if (!payload.empty()) {
+        if (n_opaque_ == 0) {
+            throw std::runtime_error(
+                "Qwen4ExpPrefixPool: cannot checkpoint state without opaque layers");
+        }
+        cp.layer_blobs[0] = std::move(payload);
+    }
+    cp.accounted_bytes = 0;
+    for (const auto& b : cp.layer_blobs) cp.accounted_bytes += b.size();
+    return cp;
+}
+
+void Qwen4ExpPrefixPool::restore_checkpoint(Qwen4ExpRunner::ForwardState& state,
+                                            const PrefixCheckpointData& cp) const {
+    if (cp.layer_blobs.size() != n_opaque_) {
+        throw std::runtime_error(
+            "Qwen4ExpPrefixPool::restore_checkpoint: layer count mismatch");
+    }
+    std::vector<std::uint8_t> payload;
+    for (const auto& b : cp.layer_blobs) payload.insert(payload.end(), b.begin(), b.end());
+
+    std::size_t off = 0;
+    while (off < payload.size()) {
+        if (off + 16 > payload.size()) {
+            throw std::runtime_error(
+                "Qwen4ExpPrefixPool::restore_checkpoint: truncated checkpoint");
+        }
+        std::uint32_t layer = 0;
+        std::uint32_t kind_tag = 0;
+        std::uint64_t bytes = 0;
+        std::memcpy(&layer, payload.data() + off, sizeof(layer));
+        std::memcpy(&kind_tag, payload.data() + off + 4, sizeof(kind_tag));
+        std::memcpy(&bytes, payload.data() + off + 8, sizeof(bytes));
+        off += 16;
+        if (layer >= n_trunk_ || layer >= state.ssm.size() || off + bytes > payload.size()) {
+            throw std::runtime_error(
+                "Qwen4ExpPrefixPool::restore_checkpoint: invalid checkpoint record");
+        }
+        std::vector<float>* dst = nullptr;
+        switch (static_cast<CheckpointRecordKind>(kind_tag)) {
+            case CheckpointRecordKind::SsmConv:
+                dst = &state.ssm[layer].conv;
+                break;
+            case CheckpointRecordKind::SsmState:
+                dst = &state.ssm[layer].state;
+                break;
+            case CheckpointRecordKind::PleConv:
+                if (layer < state.ple_conv.size()) dst = &state.ple_conv[layer];
+                break;
+            default:
+                break;
+        }
+        if (dst == nullptr) {
+            throw std::runtime_error(
+                "Qwen4ExpPrefixPool::restore_checkpoint: unknown record kind");
+        }
+        if (dst->size() * sizeof(float) != bytes) {
+            throw std::runtime_error(
+                "Qwen4ExpPrefixPool::restore_checkpoint: state size mismatch at layer " +
+                std::to_string(layer));
+        }
+        std::memcpy(dst->data(), payload.data() + off, bytes);
+        off += bytes;
+    }
+}
+
+void Qwen4ExpPrefixPool::attach_prefix_store(PrefixStore* store,
+                                             std::uint64_t model_file_fingerprint) {
+    prefix_store_ = store;
+    model_file_fingerprint_ = model_file_fingerprint;
+}
+
+PrefixStoreScope Qwen4ExpPrefixPool::prefix_store_scope() const {
+    PrefixStoreScope scope;
+    scope.model_file_fingerprint = model_file_fingerprint_;
+    scope.cache_format_version = kPrefixStoreFormatVersion;
+    scope.kv_quant = PrefixKvQuant::Q8_0;
+    scope.page_tokens = pages_.page_tokens;
+    std::uint32_t n_attn = 0;
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        if (cfg_.is_full_attention(l)) ++n_attn;
+    }
+    scope.num_kv_layers = n_attn;
+    scope.num_opaque_layers = n_opaque_;
+    scope.kv_page_bytes_per_layer = pages_.page_bytes();
+    return scope;
+}
+
+KvPoolView Qwen4ExpPrefixPool::kv_pool_view() const {
+    KvPoolView view;
+    view.page_bytes_per_layer = pages_.page_bytes();
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        if (pages_.k[l].empty()) continue;
+        view.k_pools.push_back(const_cast<std::uint8_t*>(pages_.k[l].data()));
+        view.v_pools.push_back(const_cast<std::uint8_t*>(pages_.v[l].data()));
+    }
+    return view;
+}
+
+std::size_t Qwen4ExpPrefixPool::flush_to_prefix_store() {
+    if (prefix_store_ == nullptr || !cache_) return 0;
+    prefix_store_->drain_async_writes();
+    const auto scope = prefix_store_scope();
+    const auto view = kv_pool_view();
+    const auto recs =
+        cache_->snapshot_flushable_prefixes(prefix_store_->config().min_sync_flush_tokens);
+    std::size_t flushed = 0;
+    for (const auto& rec : recs) {
+        if (cache_->has_opaque_state() && !rec.has_checkpoint) continue;
+        const auto meta = prefix_store_->flush_sync(
+            scope, rec.tokens, rec.physical_page_ids, view,
+            rec.has_checkpoint ? &rec.checkpoint : nullptr, rec.is_branch_tip);
+        if (meta.has_value()) ++flushed;
+    }
+    return flushed;
+}
+
+bool Qwen4ExpPrefixPool::try_restore_from_prefix_store(
+    std::span<const std::int32_t> tokens, std::uint64_t branch_id,
+    double* out_restore_ms) {
+    if (prefix_store_ == nullptr || !cache_ || tokens.empty()) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto scope = prefix_store_scope();
+    const auto matches = prefix_store_->find_best_matches(scope, tokens);
+    if (matches.empty()) return false;
+
+    const auto ram_match = cache_->lookup(tokens);
+    if (ram_match.cache_n >= matches.front().token_count) return false;
+
+    const auto view = kv_pool_view();
+    for (const auto& m : matches) {
+        if (ram_match.cache_n >= m.token_count) break;
+        prefix_store_->pin_segment(m.segment_id);
+        PrefixLookupResult empty_match;
+        auto plan = cache_->begin_branch_write(tokens.subspan(0, m.token_count), empty_match);
+        auto rr = prefix_store_->restore_segment(m.segment_id, plan.page_table, view);
+        prefix_store_->unpin_segment(m.segment_id);
+
+        if (!rr.ok) {
+            cache_->abort_branch_write(plan.pin_handle, {}, plan, branch_id, std::nullopt);
+            if (rr.corrupted) continue;
+            return false;
+        }
+
+        std::vector<PrefixCheckpointData> cps;
+        if (rr.checkpoint.has_value()) {
+            rr.checkpoint->branch_id = branch_id;
+            cps.push_back(std::move(*rr.checkpoint));
+        }
+        cache_->commit_branch_write(plan.pin_handle, rr.tokens, plan, branch_id,
+                                    std::move(cps));
+        if (out_restore_ms != nullptr) {
+            const auto t1 = std::chrono::steady_clock::now();
+            *out_restore_ms =
+                std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
+        return true;
+    }
+    return false;
+}
+
+} // namespace m1infer::core

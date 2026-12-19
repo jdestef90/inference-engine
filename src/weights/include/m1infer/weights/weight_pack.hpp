@@ -30,6 +30,20 @@ struct DenseTensorDescriptor {
     std::uint64_t region_offset = 0; // Offset relative to dense_region_offset (for .m1pack)
     std::uint64_t file_offset = 0;   // Absolute byte offset in the backing file
     std::uint64_t byte_size = 0;
+    std::uint32_t shard = 0;         // Owning shard for raw split-GGUF fallback (0 for .m1pack)
+};
+
+// One streamed PLE (per-layer n-gram embedding) extent. The PLE table is kept
+// out of the pinned dense region so a miss is a single 16 KiB-aligned pread().
+struct PleExtent {
+    std::string name;
+    std::uint32_t n_dims = 0;
+    std::array<std::uint64_t, 4> dims = {1, 1, 1, 1};
+    GgmlType type = GgmlType::F32;
+    std::uint64_t file_offset = 0;  // 16 KiB-aligned absolute offset in .m1pack; shard-relative in raw .gguf
+    std::uint64_t aligned_size = 0; // 16 KiB-aligned single-pread size in .m1pack
+    std::uint64_t payload_size = 0; // Actual tensor byte size
+    std::uint32_t shard = 0;        // Owning shard for raw split-GGUF fallback
 };
 
 struct ExpertExtent {
@@ -53,6 +67,9 @@ struct ExpertExtent {
     std::uint64_t raw_gate_file_offset = 0;
     std::uint64_t raw_up_file_offset = 0;
     std::uint64_t raw_down_file_offset = 0;
+    std::uint32_t raw_gate_shard = 0;
+    std::uint32_t raw_up_shard = 0;
+    std::uint32_t raw_down_shard = 0;
 };
 
 struct PackOptions {
@@ -68,6 +85,8 @@ struct PackResult {
     std::uint64_t expert_extent_count = 0;
     std::uint64_t dense_region_size = 0;
     std::uint64_t expert_region_size = 0;
+    std::uint64_t ple_extent_count = 0;
+    std::uint64_t ple_region_size = 0;
     std::uint64_t total_file_size = 0;
     std::uint64_t checksum = 0;
 };
@@ -100,12 +119,29 @@ public:
     std::uint64_t dense_region_size() const { return dense_region_size_; }
     std::uint64_t expert_region_offset() const { return expert_region_offset_; }
     std::uint64_t expert_region_size() const { return expert_region_size_; }
+    std::uint64_t ple_region_offset() const { return ple_region_offset_; }
+    std::uint64_t ple_region_size() const { return ple_region_size_; }
+
+    // Shard files backing this pack. A .m1pack is a single self-contained file;
+    // a raw split GGUF keeps one path per shard (index 0 is the opened shard).
+    std::uint32_t shard_count() const { return static_cast<std::uint32_t>(shard_paths_.size()); }
+    const std::filesystem::path& shard_path(std::uint32_t shard) const {
+        return shard_paths_.at(shard);
+    }
 
     const std::vector<DenseTensorDescriptor>& dense_tensors() const { return dense_tensors_; }
     const DenseTensorDescriptor* find_dense_tensor(std::string_view name) const;
 
     const std::vector<ExpertExtent>& expert_extents() const { return expert_extents_; }
     const ExpertExtent* find_expert(std::uint32_t layer, std::uint32_t expert_id) const;
+
+    const std::vector<PleExtent>& ple_extents() const { return ple_extents_; }
+    const PleExtent* find_ple(std::string_view name) const;
+
+    // Reads one PLE extent: 1 aligned pread() on .m1pack, or a pread() from the
+    // owning shard on raw split-GGUF fallback. `dst_bytes` must be >=
+    // extent.aligned_size (.m1pack) or >= extent.payload_size (.gguf).
+    void read_ple(std::string_view name, void* dst, std::size_t dst_bytes) const;
 
     // Reads a single expert's packed payload (gate, up, down at their respective
     // offsets inside dst). Issues 1 aligned pread() on .m1pack, or 2-3 pread()s
@@ -131,6 +167,7 @@ public:
     const std::vector<std::string>& get_string_array(std::string_view key) const;
     const std::vector<std::int32_t>& get_i32_array(std::string_view key) const;
     const std::vector<std::uint32_t>& get_u32_array(std::string_view key) const;
+    const std::vector<std::uint64_t>& get_u64_array(std::string_view key) const;
     const std::vector<std::uint8_t>& get_bool_array(std::string_view key) const;
     const std::vector<float>& get_f32_array(std::string_view key) const;
 
@@ -148,11 +185,17 @@ private:
     std::uint64_t dense_region_size_ = 0;
     std::uint64_t expert_region_offset_ = 0;
     std::uint64_t expert_region_size_ = 0;
+    std::uint64_t ple_region_offset_ = 0;
+    std::uint64_t ple_region_size_ = 0;
+
+    std::vector<std::filesystem::path> shard_paths_;
 
     std::vector<DenseTensorDescriptor> dense_tensors_;
     std::unordered_map<std::string, std::size_t> dense_index_;
     std::vector<ExpertExtent> expert_extents_;
     std::unordered_map<std::uint64_t, std::size_t> expert_index_;
+    std::vector<PleExtent> ple_extents_;
+    std::unordered_map<std::string, std::size_t> ple_index_;
 
     std::uint64_t kv_count_ = 0;
     std::unordered_map<std::string, GgufKvValue> kv_;

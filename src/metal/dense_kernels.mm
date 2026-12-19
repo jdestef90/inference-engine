@@ -6,8 +6,10 @@
 #include <Metal/Metal.h>
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace m1infer::metal {
 
@@ -104,6 +106,8 @@ const char* quant_suffix(QuantType t) {
 
 std::string gemv_kernel_name(QuantType t) { return "gemv_" + std::string(quant_suffix(t)); }
 
+std::string gemv_batch_kernel_name(QuantType t) { return "gemv_batch_" + std::string(quant_suffix(t)); }
+
 std::string gemm_kernel_name(QuantType t) { return "gemm_" + std::string(quant_suffix(t)); }
 
 std::string embed_kernel_name(QuantType t) {
@@ -180,8 +184,46 @@ void* DenseKernels::new_command_buffer() {
 }
 
 void DenseKernels::commit_and_wait(void* command_buffer) {
+    (void)commit_and_wait_gpu_ms(command_buffer);
+}
+
+std::vector<std::uint8_t> DenseKernels::readback(void* command_buffer,
+                                                const void* src_buffer,
+                                                std::size_t src_offset,
+                                                std::size_t bytes) {
+    id<MTLBuffer> src = (__bridge id<MTLBuffer>)const_cast<void*>(src_buffer);
+    if (src == nil || bytes == 0) {
+        return {};
+    }
+    id<MTLCommandBuffer> cmd = (__bridge_transfer id<MTLCommandBuffer>)command_buffer;
+    if (cmd == nil) {
+        throw std::runtime_error("DenseKernels::readback: nil command buffer");
+    }
+    id<MTLBuffer> dst = [impl_->device newBufferWithLength:bytes
+                                                  options:MTLResourceStorageModeShared];
+    if (dst == nil) {
+        throw std::bad_alloc();
+    }
+    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    [blit copyFromBuffer:src
+            sourceOffset:src_offset
+                toBuffer:dst
+       destinationOffset:0
+                    size:bytes];
+    [blit endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (cmd.status == MTLCommandBufferStatusError) {
+        throw std::runtime_error("DenseKernels::readback: Metal blit failed");
+    }
+    std::vector<std::uint8_t> out(bytes);
+    std::memcpy(out.data(), [dst contents], bytes);
+    return out;
+}
+
+double DenseKernels::commit_and_wait_gpu_ms(void* command_buffer) {
     if (command_buffer == nullptr) {
-        return;
+        return 0.0;
     }
     id<MTLCommandBuffer> cmd = (__bridge_transfer id<MTLCommandBuffer>)command_buffer;
     [cmd commit];
@@ -194,6 +236,7 @@ void DenseKernels::commit_and_wait(void* command_buffer) {
         }
         throw std::runtime_error(msg);
     }
+    return (cmd.GPUEndTime - cmd.GPUStartTime) * 1e3;
 }
 
 void DenseKernels::commit_async(void* command_buffer) {
@@ -205,8 +248,12 @@ void DenseKernels::commit_async(void* command_buffer) {
 }
 
 void DenseKernels::wait_completed(void* command_buffer) {
+    (void)wait_completed_gpu_ms(command_buffer);
+}
+
+double DenseKernels::wait_completed_gpu_ms(void* command_buffer) {
     if (command_buffer == nullptr) {
-        return;
+        return 0.0;
     }
     id<MTLCommandBuffer> cmd = (__bridge_transfer id<MTLCommandBuffer>)command_buffer;
     [cmd waitUntilCompleted];
@@ -218,6 +265,7 @@ void DenseKernels::wait_completed(void* command_buffer) {
         }
         throw std::runtime_error(msg);
     }
+    return (cmd.GPUEndTime - cmd.GPUStartTime) * 1e3;
 }
 
 void DenseKernels::release_command_buffer(void* command_buffer) {
@@ -274,11 +322,14 @@ void DenseKernels::encode_gemv(void* command_buffer,
     };
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
-    // 2 simdgroups * 4 rows/simdgroup = 8 rows per threadgroup (64 threads)
-    constexpr std::uint32_t kRowsPerTG = 8;
+    // 4 simdgroups * 4 rows/simdgroup = 16 rows per threadgroup (128 threads),
+    // except Q4_K / IQ4_XS which use 2 simdgroups * 4 rows/simdgroup = 8 rows (64 threads).
+    const bool use_64 = (wtype == QuantType::Q4_K || wtype == QuantType::IQ4_XS);
+    const std::uint32_t kRowsPerTG = use_64 ? 8u : 16u;
     const std::uint32_t num_tgs = ceil_div(N, kRowsPerTG);
+    const std::uint32_t threads_per_tg = use_64 ? 64u : 128u;
     [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(threads_per_tg, 1, 1)];
 }
 
 void DenseKernels::encode_gemm(void* command_buffer,
@@ -317,9 +368,87 @@ void DenseKernels::encode_gemm(void* command_buffer,
     };
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
-    constexpr std::uint32_t kTile = 32;
-    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kTile), ceil_div(M, kTile), 1)
+    constexpr std::uint32_t kTileM = 64;
+    constexpr std::uint32_t kTileN = 32;
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kTileN), ceil_div(M, kTileM), 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void DenseKernels::encode_gemv_batch(void* command_buffer,
+                                     QuantType wtype,
+                                     const void* w_buf,
+                                     std::size_t w_offset,
+                                     const void* x_buf,
+                                     std::size_t x_offset,
+                                     void* y_buf,
+                                     std::size_t y_offset,
+                                     std::uint32_t M,
+                                     std::uint32_t N,
+                                     std::uint32_t K,
+                                     bool x_is_f16,
+                                     bool y_is_f16) {
+    if (M == 0 || N == 0 || K == 0) {
+        return;
+    }
+    if (M == 1u) {
+        encode_gemv(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
+                    N, K, x_is_f16, y_is_f16);
+        return;
+    }
+    if (M > 8u) {
+        encode_gemm(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
+                    M, N, K, x_is_f16, y_is_f16);
+        return;
+    }
+    id<MTLBuffer> w = (__bridge id<MTLBuffer>)const_cast<void*>(w_buf);
+    id<MTLBuffer> x = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
+    id<MTLBuffer> y = (__bridge id<MTLBuffer>)y_buf;
+
+    id<MTLComputePipelineState> pso = impl_->pso(gemv_batch_kernel_name(wtype).c_str());
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:w offset:w_offset atIndex:0];
+    [enc setBuffer:x offset:x_offset atIndex:1];
+    [enc setBuffer:y offset:y_offset atIndex:2];
+
+    GemmParams params{
+        M,
+        N,
+        K,
+        (x_is_f16 ? 1u : 0u) | (y_is_f16 ? 2u : 0u),
+    };
+    [enc setBytes:&params length:sizeof(params) atIndex:3];
+
+    // 4 simdgroups * 1 row/simdgroup = 4 rows per threadgroup (128 threads)
+    constexpr std::uint32_t kRowsPerTG = 4;
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kRowsPerTG), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void DenseKernels::encode_linear(void* command_buffer,
+                                 QuantType wtype,
+                                 const void* w_buf,
+                                 std::size_t w_offset,
+                                 const void* x_buf,
+                                 std::size_t x_offset,
+                                 void* y_buf,
+                                 std::size_t y_offset,
+                                 std::uint32_t M,
+                                 std::uint32_t N,
+                                 std::uint32_t K,
+                                 bool x_is_f16,
+                                 bool y_is_f16) {
+    if (M == 1u) {
+        encode_gemv(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
+                    N, K, x_is_f16, y_is_f16);
+    } else if (M <= 8u) {
+        encode_gemv_batch(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
+                          M, N, K, x_is_f16, y_is_f16);
+    } else {
+        encode_gemm(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
+                    M, N, K, x_is_f16, y_is_f16);
+    }
 }
 
 void DenseKernels::encode_rmsnorm(void* command_buffer,
@@ -382,7 +511,9 @@ void DenseKernels::encode_rope(void* command_buffer,
                                float freq_scale,
                                bool is_neox,
                                bool io_is_f16,
-                               std::uint32_t freq_dim) {
+                               std::uint32_t freq_dim,
+                               const void* freq_factors_buf,
+                               std::size_t freq_factors_offset) {
     const std::uint32_t total_pairs = num_tokens * num_heads * (head_dim / 2u);
     if (total_pairs == 0) {
         return;
@@ -402,6 +533,12 @@ void DenseKernels::encode_rope(void* command_buffer,
     } else {
         [enc setBuffer:x offset:0 atIndex:2]; // dummy non-nil binding; unused when flag bit 2 == 0
     }
+    id<MTLBuffer> freq_factors = (__bridge id<MTLBuffer>)const_cast<void*>(freq_factors_buf);
+    if (freq_factors != nil) {
+        [enc setBuffer:freq_factors offset:freq_factors_offset atIndex:4];
+    } else {
+        [enc setBuffer:x offset:0 atIndex:4]; // dummy non-nil binding; unused when flag bit 3 == 0
+    }
 
     RopeParams params{
         num_tokens,
@@ -412,7 +549,8 @@ void DenseKernels::encode_rope(void* command_buffer,
         freq_base,
         freq_scale,
         freq_dim,
-        (is_neox ? 1u : 0u) | (io_is_f16 ? 2u : 0u) | (pos != nil ? 4u : 0u),
+        (is_neox ? 1u : 0u) | (io_is_f16 ? 2u : 0u) | (pos != nil ? 4u : 0u) |
+            (freq_factors != nil ? 8u : 0u),
     };
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
@@ -482,6 +620,17 @@ void DenseKernels::encode_geglu(void* command_buffer,
                        impl_->pso("geglu_op"),
                        gate_buf, gate_offset, up_buf, up_offset,
                        out_buf, out_offset, count, 1.0f, io_is_f16);
+}
+
+void DenseKernels::encode_barrier(void* command_buffer) {
+    if (command_buffer == nullptr) {
+        return;
+    }
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    if (enc != nil) {
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
 }
 
 void DenseKernels::encode_softcap(void* command_buffer,

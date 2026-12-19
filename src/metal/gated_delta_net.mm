@@ -24,7 +24,14 @@ struct alignas(16) GdnParams {
     float l2_eps;
     float q_scale;
     std::uint32_t ssm_a_is_log;
+    std::uint32_t n_chunks;
 };
+
+constexpr std::uint32_t kGdnChunkSize = 64u;
+
+std::size_t align_up(std::size_t v, std::size_t align) {
+    return (v + align - 1) & ~(align - 1);
+}
 
 void validate_config(const GatedDeltaNetConfig& cfg) {
     if (cfg.n_k_heads == 0 || cfg.n_v_heads == 0 || (cfg.n_v_heads % cfg.n_k_heads) != 0) {
@@ -81,6 +88,9 @@ struct GatedDeltaNet::Impl {
     id<MTLDevice> device = nil;
     id<MTLComputePipelineState> conv1d_pso = nil;
     id<MTLComputePipelineState> scan_pso = nil;
+    id<MTLComputePipelineState> prep_pso = nil;
+    id<MTLComputePipelineState> wy_scan_pso = nil;
+    id<MTLComputePipelineState> rmsnorm_gate_pso = nil;
     ZeroCopyBuffer conv_scratch{16};
     std::size_t conv_scratch_bytes = 16;
 
@@ -100,6 +110,9 @@ GatedDeltaNet::GatedDeltaNet(void* device, ShaderRuntime& runtime)
     impl_->device = (__bridge id<MTLDevice>)device;
     impl_->conv1d_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_conv1d_silu");
     impl_->scan_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_chunk_scan");
+    impl_->prep_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_chunk_prep");
+    impl_->wy_scan_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_chunk_scan_wy");
+    impl_->rmsnorm_gate_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_rmsnorm_gate");
 }
 
 GatedDeltaNet::~GatedDeltaNet() = default;
@@ -135,7 +148,10 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
                                    const void* ssm_norm_weight_f32, std::size_t ssm_norm_offset,
                                    GatedDeltaNetState& state,
                                    void* out_f16, std::size_t out_offset,
-                                   std::uint32_t n_tokens) {
+                                   std::uint32_t n_tokens,
+                                   void* wy_scratch_buf,
+                                   std::size_t wy_scratch_offset,
+                                   std::size_t wy_scratch_capacity) {
     if (n_tokens == 0) {
         return;
     }
@@ -143,6 +159,7 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
 
     const std::uint32_t qkv_dim = cfg.qkv_dim();
     const std::uint32_t inner_size = cfg.inner_size();
+    const std::uint32_t n_chunks = (n_tokens + kGdnChunkSize - 1u) / kGdnChunkSize;
     const float q_scale = (cfg.q_scale == 0.0f)
                               ? (1.0f / std::sqrt(static_cast<float>(cfg.d_head)))
                               : cfg.q_scale;
@@ -162,6 +179,7 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
         cfg.l2_eps,
         q_scale,
         cfg.ssm_a_is_log ? 1u : 0u,
+        n_chunks,
     };
 
     // Pass 1: causal conv1d + SiLU + conv_state update
@@ -181,8 +199,8 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
             threadsPerThreadgroup:MTLSizeMake(threads_per_tg, 1, 1)];
     }
 
-    // Pass 2: fused chunkwise GatedDeltaNet scan + RMSNorm + SiLU(gate)
-    {
+    if (n_tokens == 1u) {
+        // Decode: fast single-token FP32 recurrence + RMSNorm + SiLU(gate)
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
         [enc setComputePipelineState:impl_->scan_pso];
@@ -200,6 +218,93 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
         // One threadgroup per V head, 512 threads (4 threads per d_head=128 column).
         [enc dispatchThreadgroups:MTLSizeMake(cfg.n_v_heads, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        return;
+    }
+
+    // Prefill (n_tokens > 1): chunkwise parallel WY matrix-form scan (CHUNK_SIZE = 64).
+    const std::size_t qk_bytes = align_up(static_cast<std::size_t>(n_tokens) * cfg.n_k_heads * cfg.d_head * sizeof(float), 256);
+    const std::size_t uw_bytes = align_up(static_cast<std::size_t>(n_tokens) * cfg.n_v_heads * cfg.d_head * sizeof(float), 256);
+    const std::size_t a_bytes = align_up(static_cast<std::size_t>(n_chunks) * cfg.n_v_heads * kGdnChunkSize * kGdnChunkSize * sizeof(float), 256);
+    const std::size_t gamma_bytes = align_up(static_cast<std::size_t>(n_tokens) * cfg.n_v_heads * sizeof(float), 256);
+    const std::size_t gamma_tot_bytes = align_up(static_cast<std::size_t>(n_chunks) * cfg.n_v_heads * sizeof(float), 256);
+
+    const std::size_t off_q = 0;
+    const std::size_t off_k = off_q + qk_bytes;
+    const std::size_t off_u = off_k + qk_bytes;
+    const std::size_t off_w = off_u + uw_bytes;
+    const std::size_t off_a = off_w + uw_bytes;
+    const std::size_t off_gamma = off_a + a_bytes;
+    const std::size_t off_gamma_tot = off_gamma + gamma_bytes;
+    const std::size_t wy_bytes = off_gamma_tot + gamma_tot_bytes;
+
+    id<MTLBuffer> wy_buf = nil;
+    std::size_t wy_base = 0;
+    ZeroCopyBuffer wy_owned;
+    if (wy_scratch_buf != nullptr && wy_scratch_capacity >= wy_scratch_offset + wy_bytes) {
+        wy_buf = (__bridge id<MTLBuffer>)wy_scratch_buf;
+        wy_base = wy_scratch_offset;
+    } else {
+        wy_owned = ZeroCopyBuffer(wy_bytes);
+        wy_buf = (__bridge id<MTLBuffer>)wy_owned.native_buffer();
+        wy_base = 0;
+    }
+
+    // Pass 2: intra-chunk WY preparation (100% parallel across n_chunks * n_v_heads)
+    {
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->prep_pso];
+        [enc setBuffer:(__bridge id<MTLBuffer>)impl_->conv_scratch.native_buffer() offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)alpha_f16 offset:alpha_offset atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)beta_f16 offset:beta_offset atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(ssm_a_f32) offset:ssm_a_offset atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(ssm_dt_bias_f32) offset:ssm_dt_bias_offset atIndex:4];
+        [enc setBuffer:wy_buf offset:wy_base + off_q atIndex:5];
+        [enc setBuffer:wy_buf offset:wy_base + off_k atIndex:6];
+        [enc setBuffer:wy_buf offset:wy_base + off_u atIndex:7];
+        [enc setBuffer:wy_buf offset:wy_base + off_w atIndex:8];
+        [enc setBuffer:wy_buf offset:wy_base + off_a atIndex:9];
+        [enc setBuffer:wy_buf offset:wy_base + off_gamma atIndex:10];
+        [enc setBuffer:wy_buf offset:wy_base + off_gamma_tot atIndex:11];
+        [enc setBytes:&params length:sizeof(params) atIndex:12];
+
+        [enc dispatchThreadgroups:MTLSizeMake(n_chunks, cfg.n_v_heads, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    // Pass 3: inter-chunk FP32 state carry + output (n_v_heads * (d_head / 32) TGs)
+    {
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->wy_scan_pso];
+        [enc setBuffer:wy_buf offset:wy_base + off_q atIndex:0];
+        [enc setBuffer:wy_buf offset:wy_base + off_k atIndex:1];
+        [enc setBuffer:wy_buf offset:wy_base + off_u atIndex:2];
+        [enc setBuffer:wy_buf offset:wy_base + off_w atIndex:3];
+        [enc setBuffer:wy_buf offset:wy_base + off_a atIndex:4];
+        [enc setBuffer:wy_buf offset:wy_base + off_gamma atIndex:5];
+        [enc setBuffer:wy_buf offset:wy_base + off_gamma_tot atIndex:6];
+        [enc setBuffer:(__bridge id<MTLBuffer>)state.ssm_buffer() offset:0 atIndex:7];
+        [enc setBytes:&params length:sizeof(params) atIndex:8];
+
+        const NSUInteger n_d_tiles = cfg.d_head / 32u;
+        [enc dispatchThreadgroups:MTLSizeMake(cfg.n_v_heads, n_d_tiles, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    // Pass 4: RMSNorm + SiLU(gate) -> out_f16
+    {
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->rmsnorm_gate_pso];
+        [enc setBuffer:wy_buf offset:wy_base + off_u atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)gate_f16 offset:gate_offset atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(ssm_norm_weight_f32) offset:ssm_norm_offset atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:3];
+        [enc setBytes:&params length:sizeof(params) atIndex:4];
+
+        [enc dispatchThreadgroups:MTLSizeMake(n_tokens, cfg.n_v_heads, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
 }
 

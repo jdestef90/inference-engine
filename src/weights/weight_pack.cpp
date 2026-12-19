@@ -38,6 +38,10 @@ struct M1PackHeader {
     std::uint64_t dense_region_size;
     std::uint64_t expert_region_offset;
     std::uint64_t expert_region_size;
+    std::uint64_t ple_table_offset;
+    std::uint64_t ple_extent_count;
+    std::uint64_t ple_region_offset;
+    std::uint64_t ple_region_size;
     std::uint64_t file_size;
 };
 
@@ -68,12 +72,23 @@ struct M1PackExpertEntry {
     std::uint8_t is_fused_gate_up;
     std::uint8_t reserved[7];
 };
+
+struct M1PackPleEntry {
+    char name[128];
+    std::uint32_t n_dims;
+    std::uint32_t type;
+    std::uint64_t dims[4];
+    std::uint64_t file_offset;   // Absolute, 16 KiB-aligned in .m1pack
+    std::uint64_t aligned_size;  // 16 KiB-aligned single-pread size
+    std::uint64_t payload_size;  // Actual tensor byte size
+};
 #pragma pack(pop)
 
 static_assert(sizeof(M1PackHeader) <= kWeightPackPageSize);
 static_assert(std::is_trivially_copyable_v<M1PackHeader>);
 static_assert(std::is_trivially_copyable_v<M1PackDenseEntry>);
 static_assert(std::is_trivially_copyable_v<M1PackExpertEntry>);
+static_assert(std::is_trivially_copyable_v<M1PackPleEntry>);
 
 std::uint64_t align_up(std::uint64_t v, std::uint64_t alignment) {
     return ((v + alignment - 1) / alignment) * alignment;
@@ -81,6 +96,14 @@ std::uint64_t align_up(std::uint64_t v, std::uint64_t alignment) {
 
 std::uint64_t expert_key(std::uint32_t layer, std::uint32_t expert_id) {
     return (static_cast<std::uint64_t>(layer) << 32) | expert_id;
+}
+
+// The PLE table is the one huge per-layer n-gram embedding. Keeping the name
+// check in one place keeps the streamed region in sync between writer and reader.
+constexpr std::string_view kPleTableName = "per_layer_token_embd.weight";
+
+bool is_ple_table_tensor(std::string_view name) {
+    return name == kPleTableName;
 }
 
 struct ScopedFd {
@@ -93,6 +116,39 @@ struct ScopedFd {
     }
     ScopedFd(const ScopedFd&) = delete;
     ScopedFd& operator=(const ScopedFd&) = delete;
+};
+
+// Owns one read-only fd per (possibly split) GGUF shard.
+class ShardFdSet {
+public:
+    explicit ShardFdSet(const GgufFile& src) {
+        fds_.reserve(src.shard_count());
+        for (std::uint32_t s = 0; s < src.shard_count(); ++s) {
+            const int fd = ::open(src.shard_path(s).c_str(), O_RDONLY);
+            if (fd < 0) {
+                close_all();
+                throw WeightPackError("failed to open GGUF shard: " +
+                                      src.shard_path(s).string());
+            }
+            fds_.push_back(fd);
+        }
+    }
+    ~ShardFdSet() { close_all(); }
+    ShardFdSet(const ShardFdSet&) = delete;
+    ShardFdSet& operator=(const ShardFdSet&) = delete;
+
+    int fd(std::uint32_t shard) const { return fds_.at(shard); }
+
+private:
+    void close_all() {
+        for (const int fd : fds_) {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+        fds_.clear();
+    }
+    std::vector<int> fds_;
 };
 
 void pread_exact(int fd, void* dst, std::size_t n_bytes, std::uint64_t offset) {
@@ -201,6 +257,7 @@ struct LayerExpertTensors {
 
 struct ClassifiedTensors {
     std::vector<const TensorDescriptor*> dense_src;
+    std::vector<const TensorDescriptor*> ple_src;
     std::map<std::uint32_t, LayerExpertTensors> expert_layers;
     std::uint32_t layer_count = 0;
     std::uint32_t expert_count = 0;
@@ -212,6 +269,10 @@ ClassifiedTensors classify_gguf_tensors(const GgufFile& src) {
     bool has_blk_tensor = false;
 
     for (const auto& t : src.tensors()) {
+        if (is_ple_table_tensor(t.name)) {
+            out.ple_src.push_back(&t);
+            continue;
+        }
         const ParsedBlockName parsed = parse_block_name(t.name);
         if (parsed.is_blk) {
             has_blk_tensor = true;
@@ -277,20 +338,27 @@ ClassifiedTensors classify_gguf_tensors(const GgufFile& src) {
 
 std::uint64_t compute_index_checksum(const M1PackHeader& hdr,
                                      const std::vector<M1PackDenseEntry>& dense_entries,
-                                     const std::vector<M1PackExpertEntry>& expert_entries) {
+                                     const std::vector<M1PackExpertEntry>& expert_entries,
+                                     const std::vector<M1PackPleEntry>& ple_entries) {
     M1PackHeader zero_hdr = hdr;
     zero_hdr.checksum = 0;
 
     const std::size_t dense_bytes = dense_entries.size() * sizeof(M1PackDenseEntry);
     const std::size_t expert_bytes = expert_entries.size() * sizeof(M1PackExpertEntry);
-    std::vector<std::uint8_t> buf(sizeof(M1PackHeader) + dense_bytes + expert_bytes);
+    const std::size_t ple_bytes = ple_entries.size() * sizeof(M1PackPleEntry);
+    std::vector<std::uint8_t> buf(sizeof(M1PackHeader) + dense_bytes + expert_bytes + ple_bytes);
     std::memcpy(buf.data(), &zero_hdr, sizeof(M1PackHeader));
+    std::size_t cursor = sizeof(M1PackHeader);
     if (dense_bytes > 0) {
-        std::memcpy(buf.data() + sizeof(M1PackHeader), dense_entries.data(), dense_bytes);
+        std::memcpy(buf.data() + cursor, dense_entries.data(), dense_bytes);
+        cursor += dense_bytes;
     }
     if (expert_bytes > 0) {
-        std::memcpy(buf.data() + sizeof(M1PackHeader) + dense_bytes,
-                    expert_entries.data(), expert_bytes);
+        std::memcpy(buf.data() + cursor, expert_entries.data(), expert_bytes);
+        cursor += expert_bytes;
+    }
+    if (ple_bytes > 0) {
+        std::memcpy(buf.data() + cursor, ple_entries.data(), ple_bytes);
     }
     return xxhash64(buf.data(), buf.size(), 0);
 }
@@ -301,10 +369,7 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
                                const std::filesystem::path& output_m1pack,
                                const PackOptions& options) {
     const GgufFile src = GgufFile::open(input_gguf);
-    ScopedFd src_fd(::open(input_gguf.c_str(), O_RDONLY));
-    if (src_fd.fd < 0) {
-        throw WeightPackError("failed to open input GGUF: " + input_gguf.string());
-    }
+    const ShardFdSet src_fds(src);
 
     const ClassifiedTensors classified = classify_gguf_tensors(src);
     const auto& dense_src = classified.dense_src;
@@ -345,9 +410,12 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
     const std::uint64_t total_experts =
         static_cast<std::uint64_t>(expert_layers.size()) * expert_count;
     const std::uint64_t expert_table_bytes = total_experts * sizeof(M1PackExpertEntry);
+    const std::uint64_t ple_table_offset = expert_table_offset + expert_table_bytes;
+    const std::uint64_t ple_table_bytes =
+        static_cast<std::uint64_t>(classified.ple_src.size()) * sizeof(M1PackPleEntry);
 
     const std::uint64_t dense_region_offset =
-        align_up(expert_table_offset + expert_table_bytes, kWeightPackPageSize);
+        align_up(ple_table_offset + ple_table_bytes, kWeightPackPageSize);
     const std::uint64_t expert_region_offset =
         align_up(dense_region_offset + dense_region_size, kWeightPackPageSize);
 
@@ -388,7 +456,31 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
         }
     }
     const std::uint64_t expert_region_size = expert_cursor - expert_region_offset;
-    const std::uint64_t total_file_size = expert_cursor;
+
+    // PLE extents follow the expert region, each one 16 KiB aligned.
+    const std::uint64_t ple_region_offset = align_up(expert_cursor, kWeightPackPageSize);
+    std::vector<M1PackPleEntry> ple_entries;
+    ple_entries.reserve(classified.ple_src.size());
+    std::uint64_t ple_cursor = ple_region_offset;
+    for (const TensorDescriptor* t : classified.ple_src) {
+        if (t->name.size() >= sizeof(M1PackPleEntry::name)) {
+            throw WeightPackError("tensor name exceeds 127 bytes: " + t->name);
+        }
+        M1PackPleEntry entry{};
+        std::memcpy(entry.name, t->name.data(), t->name.size());
+        entry.n_dims = t->n_dims;
+        entry.type = static_cast<std::uint32_t>(t->type);
+        for (std::uint32_t d = 0; d < 4; ++d) {
+            entry.dims[d] = t->dims[d];
+        }
+        entry.file_offset = ple_cursor;
+        entry.aligned_size = align_up(t->byte_size, kWeightPackPageSize);
+        entry.payload_size = t->byte_size;
+        ple_entries.push_back(entry);
+        ple_cursor += entry.aligned_size;
+    }
+    const std::uint64_t ple_region_size = ple_cursor - ple_region_offset;
+    const std::uint64_t total_file_size = ple_cursor;
 
     M1PackHeader hdr{};
     std::memcpy(hdr.magic, WeightPack::kMagic.data(), 4);
@@ -410,8 +502,12 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
     hdr.dense_region_size = dense_region_size;
     hdr.expert_region_offset = expert_region_offset;
     hdr.expert_region_size = expert_region_size;
+    hdr.ple_table_offset = ple_table_offset;
+    hdr.ple_extent_count = ple_entries.size();
+    hdr.ple_region_offset = ple_region_offset;
+    hdr.ple_region_size = ple_region_size;
     hdr.file_size = total_file_size;
-    hdr.checksum = compute_index_checksum(hdr, dense_entries, expert_entries);
+    hdr.checksum = compute_index_checksum(hdr, dense_entries, expert_entries, ple_entries);
 
     if (output_m1pack.has_parent_path()) {
         std::filesystem::create_directories(output_m1pack.parent_path());
@@ -432,17 +528,21 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
         write_zeros(out_fd.fd, kWeightPackPageSize - sizeof(hdr), scratch);
 
         // 2. Verbatim GGUF KV blob + padding to dense_table_offset.
-        copy_file_range(src_fd.fd, src.kv_blob_offset(), out_fd.fd, kv_blob_size, scratch);
+        copy_file_range(src_fds.fd(0), src.kv_blob_offset(), out_fd.fd, kv_blob_size, scratch);
         write_zeros(out_fd.fd, dense_table_offset - (kv_blob_offset + kv_blob_size), scratch);
 
-        // 3. Dense tensor table + expert extent table + padding to dense_region_offset.
+        // 3. Dense tensor table + expert extent table + PLE extent table +
+        //    padding to dense_region_offset.
         if (dense_table_bytes > 0) {
             write_exact(out_fd.fd, dense_entries.data(), dense_table_bytes);
         }
         if (expert_table_bytes > 0) {
             write_exact(out_fd.fd, expert_entries.data(), expert_table_bytes);
         }
-        write_zeros(out_fd.fd, dense_region_offset - (expert_table_offset + expert_table_bytes),
+        if (ple_table_bytes > 0) {
+            write_exact(out_fd.fd, ple_entries.data(), ple_table_bytes);
+        }
+        write_zeros(out_fd.fd, dense_region_offset - (ple_table_offset + ple_table_bytes),
                     scratch);
 
         // 4. Pinned dense region.
@@ -453,8 +553,8 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
                 write_zeros(out_fd.fd, entry.region_offset - written_dense, scratch);
                 written_dense = entry.region_offset;
             }
-            copy_file_range(src_fd.fd, dense_src[i]->file_offset, out_fd.fd,
-                            entry.byte_size, scratch);
+            copy_file_range(src_fds.fd(dense_src[i]->shard), dense_src[i]->file_offset,
+                            out_fd.fd, entry.byte_size, scratch);
             written_dense += entry.byte_size;
         }
         if (dense_region_size > written_dense) {
@@ -471,21 +571,35 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
                 const std::uint64_t g_src =
                     (is_fused ? group.gate_up->file_offset : group.gate->file_offset) +
                     static_cast<std::uint64_t>(e) * ext.gate_size;
-                copy_file_range(src_fd.fd, g_src, out_fd.fd, ext.gate_size, scratch);
+                copy_file_range(src_fds.fd(is_fused ? group.gate_up->shard : group.gate->shard),
+                                g_src, out_fd.fd, ext.gate_size, scratch);
 
                 if (!is_fused) {
                     const std::uint64_t u_src =
                         group.up->file_offset + static_cast<std::uint64_t>(e) * ext.up_size;
-                    copy_file_range(src_fd.fd, u_src, out_fd.fd, ext.up_size, scratch);
+                    copy_file_range(src_fds.fd(group.up->shard), u_src, out_fd.fd,
+                                    ext.up_size, scratch);
                 }
 
                 const std::uint64_t d_src =
                     group.down->file_offset + static_cast<std::uint64_t>(e) * ext.down_size;
-                copy_file_range(src_fd.fd, d_src, out_fd.fd, ext.down_size, scratch);
+                copy_file_range(src_fds.fd(group.down->shard), d_src, out_fd.fd,
+                                ext.down_size, scratch);
 
                 if (ext.aligned_size > ext.payload_size) {
                     write_zeros(out_fd.fd, ext.aligned_size - ext.payload_size, scratch);
                 }
+            }
+        }
+
+        // 6. PLE extents (16 KiB-aligned streamed region).
+        for (std::size_t i = 0; i < classified.ple_src.size(); ++i) {
+            const auto& entry = ple_entries[i];
+            const TensorDescriptor* t = classified.ple_src[i];
+            copy_file_range(src_fds.fd(t->shard), t->file_offset, out_fd.fd,
+                            entry.payload_size, scratch);
+            if (entry.aligned_size > entry.payload_size) {
+                write_zeros(out_fd.fd, entry.aligned_size - entry.payload_size, scratch);
             }
         }
     }
@@ -505,6 +619,8 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
     result.expert_extent_count = expert_entries.size();
     result.dense_region_size = dense_region_size;
     result.expert_region_size = expert_region_size;
+    result.ple_extent_count = ple_entries.size();
+    result.ple_region_size = ple_region_size;
     result.total_file_size = total_file_size;
     result.checksum = hdr.checksum;
     return result;
@@ -531,6 +647,7 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
         WeightPack wp;
         wp.is_m1pack_ = false;
         wp.path_ = path;
+        wp.shard_paths_ = src.shard_paths();
         wp.architecture_ = src.architecture();
         wp.format_version_ = 0;
         wp.layer_count_ = classified.layer_count;
@@ -549,8 +666,24 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
             d.region_offset = t->offset;
             d.file_offset = t->file_offset;
             d.byte_size = t->byte_size;
+            d.shard = t->shard;
             wp.dense_index_.emplace(d.name, wp.dense_tensors_.size());
             wp.dense_tensors_.push_back(std::move(d));
+        }
+
+        wp.ple_extents_.reserve(classified.ple_src.size());
+        for (const TensorDescriptor* t : classified.ple_src) {
+            PleExtent ext;
+            ext.name = t->name;
+            ext.n_dims = t->n_dims;
+            ext.dims = t->dims;
+            ext.type = t->type;
+            ext.file_offset = t->file_offset;
+            ext.aligned_size = align_up(t->byte_size, kWeightPackPageSize);
+            ext.payload_size = t->byte_size;
+            ext.shard = t->shard;
+            wp.ple_index_.emplace(ext.name, wp.ple_extents_.size());
+            wp.ple_extents_.push_back(std::move(ext));
         }
 
         const std::uint32_t n_exp = classified.expert_count;
@@ -586,6 +719,9 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
                                                          static_cast<std::uint64_t>(e) * u_sz);
                 ext.raw_down_file_offset =
                     group.down->file_offset + static_cast<std::uint64_t>(e) * d_sz;
+                ext.raw_gate_shard = is_fused ? group.gate_up->shard : group.gate->shard;
+                ext.raw_up_shard = is_fused ? 0 : group.up->shard;
+                ext.raw_down_shard = group.down->shard;
                 wp.expert_index_.emplace(expert_key(layer, e), wp.expert_extents_.size());
                 wp.expert_extents_.push_back(ext);
             }
@@ -615,12 +751,15 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
     if (hdr.dense_region_offset % kWeightPackPageSize != 0 ||
         hdr.dense_region_size % kWeightPackPageSize != 0 ||
         hdr.expert_region_offset % kWeightPackPageSize != 0 ||
-        hdr.expert_region_size % kWeightPackPageSize != 0) {
+        hdr.expert_region_size % kWeightPackPageSize != 0 ||
+        hdr.ple_region_offset % kWeightPackPageSize != 0 ||
+        hdr.ple_region_size % kWeightPackPageSize != 0) {
         throw WeightPackError(".m1pack region offsets/sizes are not 16 KiB aligned");
     }
     if (hdr.kv_blob_offset + hdr.kv_blob_size > actual_size ||
         hdr.dense_region_offset + hdr.dense_region_size > actual_size ||
-        hdr.expert_region_offset + hdr.expert_region_size > actual_size) {
+        hdr.expert_region_offset + hdr.expert_region_size > actual_size ||
+        hdr.ple_region_offset + hdr.ple_region_size > actual_size) {
         throw WeightPackError(".m1pack region exceeds file size");
     }
 
@@ -628,8 +767,11 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
         static_cast<std::size_t>(hdr.dense_tensor_count) * sizeof(M1PackDenseEntry);
     const std::size_t expert_table_bytes =
         static_cast<std::size_t>(hdr.expert_extent_count) * sizeof(M1PackExpertEntry);
+    const std::size_t ple_table_bytes =
+        static_cast<std::size_t>(hdr.ple_extent_count) * sizeof(M1PackPleEntry);
     if (hdr.dense_table_offset + dense_table_bytes > actual_size ||
-        hdr.expert_table_offset + expert_table_bytes > actual_size) {
+        hdr.expert_table_offset + expert_table_bytes > actual_size ||
+        hdr.ple_table_offset + ple_table_bytes > actual_size) {
         throw WeightPackError(".m1pack index tables exceed file size");
     }
 
@@ -641,9 +783,13 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
     if (expert_table_bytes > 0) {
         pread_exact(fd.fd, expert_entries.data(), expert_table_bytes, hdr.expert_table_offset);
     }
+    std::vector<M1PackPleEntry> ple_entries(static_cast<std::size_t>(hdr.ple_extent_count));
+    if (ple_table_bytes > 0) {
+        pread_exact(fd.fd, ple_entries.data(), ple_table_bytes, hdr.ple_table_offset);
+    }
 
     const std::uint64_t expected_checksum =
-        compute_index_checksum(hdr, dense_entries, expert_entries);
+        compute_index_checksum(hdr, dense_entries, expert_entries, ple_entries);
     if (expected_checksum != hdr.checksum) {
         throw WeightPackError(".m1pack xxHash64 checksum mismatch");
     }
@@ -662,6 +808,9 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
     wp.dense_region_size_ = hdr.dense_region_size;
     wp.expert_region_offset_ = hdr.expert_region_offset;
     wp.expert_region_size_ = hdr.expert_region_size;
+    wp.ple_region_offset_ = hdr.ple_region_offset;
+    wp.ple_region_size_ = hdr.ple_region_size;
+    wp.shard_paths_.push_back(path);
     wp.kv_count_ = hdr.kv_count;
 
     if (hdr.kv_blob_size > 0) {
@@ -715,6 +864,27 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
         wp.expert_extents_.push_back(ext);
     }
 
+    wp.ple_extents_.reserve(ple_entries.size());
+    for (const auto& e : ple_entries) {
+        if (e.file_offset % kWeightPackPageSize != 0 ||
+            e.aligned_size % kWeightPackPageSize != 0 ||
+            e.file_offset + e.aligned_size > hdr.file_size ||
+            e.payload_size > e.aligned_size) {
+            throw WeightPackError("PLE extent unaligned or out of bounds");
+        }
+        PleExtent ext;
+        ext.name = std::string(e.name, ::strnlen(e.name, sizeof(e.name)));
+        ext.n_dims = e.n_dims;
+        for (std::uint32_t i = 0; i < 4; ++i) ext.dims[i] = e.dims[i];
+        ext.type = static_cast<GgmlType>(e.type);
+        ext.file_offset = e.file_offset;
+        ext.aligned_size = e.aligned_size;
+        ext.payload_size = e.payload_size;
+        ext.shard = 0;
+        wp.ple_index_.emplace(ext.name, wp.ple_extents_.size());
+        wp.ple_extents_.push_back(std::move(ext));
+    }
+
     return wp;
 }
 
@@ -751,11 +921,53 @@ void WeightPack::read_expert(std::uint32_t layer,
             throw WeightPackError("destination buffer smaller than payload_size");
         }
         auto* out = static_cast<std::uint8_t*>(dst);
-        pread_exact(fd.fd, out + ext->gate_offset, ext->gate_size, ext->raw_gate_file_offset);
+        auto read_shard = [&](std::uint32_t shard, void* dst_slice, std::size_t n,
+                              std::uint64_t offset) {
+            ScopedFd slice_fd(::open(shard_path(shard).c_str(), O_RDONLY));
+            if (slice_fd.fd < 0) {
+                throw WeightPackError("failed to open GGUF shard for expert read");
+            }
+            pread_exact(slice_fd.fd, dst_slice, n, offset);
+        };
+        read_shard(ext->raw_gate_shard, out + ext->gate_offset, ext->gate_size,
+                   ext->raw_gate_file_offset);
         if (!ext->is_fused_gate_up && ext->up_size > 0) {
-            pread_exact(fd.fd, out + ext->up_offset, ext->up_size, ext->raw_up_file_offset);
+            read_shard(ext->raw_up_shard, out + ext->up_offset, ext->up_size,
+                       ext->raw_up_file_offset);
         }
-        pread_exact(fd.fd, out + ext->down_offset, ext->down_size, ext->raw_down_file_offset);
+        read_shard(ext->raw_down_shard, out + ext->down_offset, ext->down_size,
+                   ext->raw_down_file_offset);
+    }
+}
+
+const PleExtent* WeightPack::find_ple(std::string_view name) const {
+    const auto it = ple_index_.find(std::string(name));
+    return it == ple_index_.end() ? nullptr : &ple_extents_[it->second];
+}
+
+void WeightPack::read_ple(std::string_view name, void* dst, std::size_t dst_bytes) const {
+    const PleExtent* ext = find_ple(name);
+    if (!ext) {
+        throw WeightPackError("PLE extent not found: " + std::string(name));
+    }
+    if (is_m1pack_) {
+        if (dst_bytes < ext->aligned_size) {
+            throw WeightPackError("destination buffer smaller than aligned_size");
+        }
+        ScopedFd fd(::open(path_.c_str(), O_RDONLY));
+        if (fd.fd < 0) {
+            throw WeightPackError("failed to open weight file for PLE read");
+        }
+        pread_exact(fd.fd, dst, static_cast<std::size_t>(ext->aligned_size), ext->file_offset);
+    } else {
+        if (dst_bytes < ext->payload_size) {
+            throw WeightPackError("destination buffer smaller than payload_size");
+        }
+        ScopedFd fd(::open(shard_path(ext->shard).c_str(), O_RDONLY));
+        if (fd.fd < 0) {
+            throw WeightPackError("failed to open GGUF shard for PLE read");
+        }
+        pread_exact(fd.fd, dst, static_cast<std::size_t>(ext->payload_size), ext->file_offset);
     }
 }
 
@@ -854,6 +1066,14 @@ const std::vector<std::uint32_t>& WeightPack::get_u32_array(std::string_view key
     if (!kv) throw WeightPackError("missing KV key: " + std::string(key));
     const auto* p = std::get_if<std::vector<std::uint32_t>>(&kv->data);
     if (!p) throw WeightPackError("KV key is not uint32 array: " + std::string(key));
+    return *p;
+}
+
+const std::vector<std::uint64_t>& WeightPack::get_u64_array(std::string_view key) const {
+    const auto* kv = find_kv(key);
+    if (!kv) throw WeightPackError("missing KV key: " + std::string(key));
+    const auto* p = std::get_if<std::vector<std::uint64_t>>(&kv->data);
+    if (!p) throw WeightPackError("KV key is not uint64 array: " + std::string(key));
     return *p;
 }
 

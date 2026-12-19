@@ -1,4 +1,6 @@
 #include <m1infer/core/gemma4moe_runner.hpp>
+#include <m1infer/core/quant_utils.hpp>
+#include <m1infer/core/stage_profiler.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -20,24 +22,6 @@ constexpr std::size_t align256(std::size_t v) {
     return (v + 255u) & ~std::size_t(255u);
 }
 
-metal::QuantType to_metal_quant(weights::GgmlType t) {
-    switch (t) {
-        case weights::GgmlType::F32: return metal::QuantType::F32;
-        case weights::GgmlType::F16: return metal::QuantType::F16;
-        case weights::GgmlType::Q8_0: return metal::QuantType::Q8_0;
-        case weights::GgmlType::Q4_K: return metal::QuantType::Q4_K;
-        case weights::GgmlType::Q5_K: return metal::QuantType::Q5_K;
-        case weights::GgmlType::Q6_K: return metal::QuantType::Q6_K;
-        case weights::GgmlType::IQ4_XS: return metal::QuantType::IQ4_XS;
-        case weights::GgmlType::IQ4_NL: return metal::QuantType::IQ4_NL;
-        case weights::GgmlType::IQ3_S: return metal::QuantType::IQ3_S;
-        default:
-            throw std::runtime_error(
-                std::string("Gemma4MoeRunner: unsupported tensor quant type: ") +
-                std::string(weights::to_string(t)));
-    }
-}
-
 TensorSlice require_tensor(const ExpertStreamedModelPool& pool, std::string_view name) {
     const auto* tv = pool.find_tensor(name);
     if (tv == nullptr) {
@@ -47,7 +31,7 @@ TensorSlice require_tensor(const ExpertStreamedModelPool& pool, std::string_view
     TensorSlice s;
     s.mtl_buffer = pool.dense_buffer().native_buffer();
     s.offset = tv->buffer_offset;
-    s.qtype = to_metal_quant(tv->descriptor.type);
+    s.qtype = to_metal_quant(tv->descriptor.type, "Gemma4MoeRunner");
     for (int i = 0; i < 4; ++i) {
         s.ne[i] = tv->descriptor.dims[i];
     }
@@ -63,13 +47,8 @@ void encode_linear(metal::DenseKernels& kernels, void* cmd_buf, const TensorSlic
                    std::uint32_t M, bool x_is_f16 = true, bool y_is_f16 = true) {
     const std::uint32_t K = static_cast<std::uint32_t>(w.ne[0]);
     const std::uint32_t N = static_cast<std::uint32_t>(w.ne[1]);
-    if (M == 1u) {
-        kernels.encode_gemv(cmd_buf, w.qtype, w.mtl_buffer, w.offset, x_buf, x_offset,
-                                    y_buf, y_offset, N, K, x_is_f16, y_is_f16);
-    } else {
-        kernels.encode_gemm(cmd_buf, w.qtype, w.mtl_buffer, w.offset, x_buf, x_offset,
-                                    y_buf, y_offset, M, N, K, x_is_f16, y_is_f16);
-    }
+    kernels.encode_linear(cmd_buf, w.qtype, w.mtl_buffer, w.offset, x_buf, x_offset,
+                          y_buf, y_offset, M, N, K, x_is_f16, y_is_f16);
 }
 
 metal::ShaderLibraryOptions make_shader_options(const Gemma4MoeRunnerOptions& opts) {
@@ -111,6 +90,9 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
     output_weight_ = pool.find_tensor("output.weight") != nullptr
                          ? require_tensor(pool, "output.weight")
                          : token_embd_;
+    if (pool.find_tensor("rope_freqs.weight") != nullptr) {
+        rope_freqs_ = require_tensor(pool, "rope_freqs.weight");
+    }
 
     layers_.resize(cfg_.n_layers);
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
@@ -159,6 +141,29 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
         lw.expert_layout = pool.expert_layout(l);
     }
 
+    layer_weights_views_.resize(cfg_.n_layers);
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        const auto& src = layers_[l];
+        auto& dst = layer_weights_views_[l];
+        dst.layer_idx = l;
+        dst.is_full_attention = true;
+        dst.attn_norm = src.attn_norm;
+        dst.post_attention_norm = src.post_attention_norm;
+        dst.ffn_gate = src.ffn_gate;
+        dst.ffn_up = src.ffn_up;
+        dst.ffn_down = src.ffn_down;
+        dst.ffn_norm = src.ffn_norm;
+        dst.ffn_post_norm = src.post_ffw_norm;
+        dst.layer_output_scale = src.layer_output_scale;
+        dst.has_layer_output_scale = src.has_layer_output_scale;
+        dst.attn_q = src.attn_q;
+        dst.attn_k = src.attn_k;
+        dst.attn_v = src.attn_v;
+        dst.attn_output = src.attn_output;
+        dst.attn_q_norm = src.attn_q_norm;
+        dst.attn_k_norm = src.attn_k_norm;
+    }
+
     // Scratch layout for the allocated chunk ceiling.
     const std::size_t M = allocated_max_chunk_tokens_;
     const std::size_t f16 = 2;
@@ -169,7 +174,8 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
         kv_cols = std::max(kv_cols,
                            static_cast<std::size_t>(cfg_.n_kv_heads(l)) * cfg_.head_dim(l));
     }
-    const std::size_t zero_cols = std::max<std::size_t>(cfg_.d_model, kv_cols);
+    const std::size_t zero_cols = std::max<std::size_t>(
+        {cfg_.d_model, kv_cols, static_cast<std::size_t>(cfg_.n_experts) * 2u});
 
     std::size_t cur = 0;
     off_hidden_ = cur; cur = align256(cur + M * cfg_.d_model * f16);
@@ -200,27 +206,41 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
     off_topk_scratch_ = cur;
     cur = align256(cur + std::max<std::size_t>(
                              metal::DenseKernels::topk_scratch_bytes(cfg_.vocab_size, 256), 256));
+    const std::size_t topk_bytes = 256u * sizeof(metal::TopKCandidate);
+    off_topk_out_[0] = cur;
+    cur = align256(cur + topk_bytes);
+    off_topk_out_[1] = cur;
+    cur = align256(cur + topk_bytes);
     off_token_ids_ = cur; cur = align256(cur + M * sizeof(std::uint32_t));
 
-    scratch_ = metal::ZeroCopyBuffer(cur);
+    scratch_ = metal::ScratchHeap(cur, device_.handle());
     std::memset(static_cast<std::uint8_t*>(scratch_.contents()) + off_zero_, 0,
                 M * zero_cols * f16);
     if (ledger_ != nullptr) {
-        scratch_reserved_ = ledger_->reserve(page_align(cur), LedgerCategory::Scratch);
+        scratch_reserved_ = ledger_->reserve(page_align(scratch_.size()), LedgerCategory::Scratch);
     }
+    prefill_runner_ = std::make_unique<Gemma4MoePrefillRunner>(*this);
+}
 
-    const std::size_t topk_bytes = 256u * sizeof(metal::TopKCandidate);
-    topk_out_buf_[0] = metal::ZeroCopyBuffer(topk_bytes);
-    topk_out_buf_[1] = metal::ZeroCopyBuffer(topk_bytes);
+PrefillStageResult Gemma4MoePrefillRunner::run_layer_stage(
+    void* cmd_buf,
+    const ActivationChunk& activation_chunk,
+    const LayerWeightsView& layer_weights,
+    ActivePrefixState& active_prefix_state) {
+    return owner_.run_layer_stage_impl(cmd_buf, activation_chunk, layer_weights,
+                                       active_prefix_state);
+}
+
+std::uint32_t Gemma4MoePrefillRunner::max_chunk_tokens() const {
+    return owner_.max_chunk_tokens();
+}
+
+void Gemma4MoePrefillRunner::set_max_chunk_tokens(std::uint32_t chunk_tokens) {
+    owner_.set_max_chunk_tokens(chunk_tokens);
 }
 
 Gemma4MoeRunner::~Gemma4MoeRunner() {
-    for (int i = 0; i < 2; ++i) {
-        if (pending_decode_cmd_[i] != nullptr) {
-            kernels_.release_command_buffer(pending_decode_cmd_[i]);
-            pending_decode_cmd_[i] = nullptr;
-        }
-    }
+    scratch_.release();
     if (ledger_ != nullptr && scratch_reserved_ > 0) {
         ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
         scratch_reserved_ = 0;
@@ -275,6 +295,7 @@ void Gemma4MoeRunner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
     encode_linear(kernels_, cmd_buf, output_weight_, scratch_.native_buffer(), off_norm_,
                   scratch_.native_buffer(), off_logits_, 1, true, false);
     if (cfg_.final_logit_softcapping > 0.0f) {
+        kernels_.encode_barrier(cmd_buf);
         kernels_.encode_softcap(cmd_buf, scratch_.native_buffer(), off_logits_, cfg_.vocab_size,
                                 cfg_.final_logit_softcapping, false);
     }
@@ -323,13 +344,21 @@ void Gemma4MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                             cfg_.rms_norm_eps, 0.0f, true, false, true, true);
     rms(sb, off_v_, lw.attn_v, sb, off_v_, M * n_kv, d_head, false);
 
-    // 4. RoPE (per-layer SWA/global dims and bases).
+    // 4. RoPE (per-layer SWA/global dims and bases; global layers apply the
+    //    GGUF proportional-rope frequency factors).
     const std::uint32_t rot_dim = cfg_.rope_rot_dim(layer);
     const std::uint32_t freq_dim = cfg_.rope_freq_dim(layer);
+    const bool global_layer = !cfg_.is_swa(layer);
+    const void* freq_buf = (global_layer && rope_freqs_.mtl_buffer != nullptr)
+                               ? rope_freqs_.mtl_buffer
+                               : nullptr;
+    const std::size_t freq_off = freq_buf != nullptr ? rope_freqs_.offset : 0;
     kernels_.encode_rope(cmd_buf, sb, off_q_, sb, off_q_, nullptr, 0, M, cfg_.n_q_heads, d_head,
-                         rot_dim, act.start_pos, cfg_.rope_base(layer), 1.0f, true, true, freq_dim);
+                         rot_dim, act.start_pos, cfg_.rope_base(layer), 1.0f, true, true, freq_dim,
+                         freq_buf, freq_off);
     kernels_.encode_rope(cmd_buf, sb, off_k_, sb, off_k_, nullptr, 0, M, n_kv, d_head, rot_dim,
-                         act.start_pos, cfg_.rope_base(layer), 1.0f, true, true, freq_dim);
+                         act.start_pos, cfg_.rope_base(layer), 1.0f, true, true, freq_dim,
+                         freq_buf, freq_off);
 
     // 5. Paged FlashAttention (scale 1.0, SWA-1024 on sliding layers).
     const auto attn_cfg = cfg_.padded_attn_config(layer, state.kv_type);
@@ -395,24 +424,114 @@ ExpertStreamer::Batch Gemma4MoeRunner::submit_expert_loads(std::uint32_t layer,
     return pool_->streamer().submit(std::move(jobs));
 }
 
+Gemma4MoeRunner::ModeAPrefetch Gemma4MoeRunner::maybe_prefetch(std::uint32_t layer,
+                                                                 std::uint32_t side) {
+    ModeAPrefetch pf;
+    pf.layer = layer;
+    pf.side = side;
+    pf.ring_slot_of.assign(cfg_.n_experts, -1);
+    ExpertCache& cache = pool_->expert_cache();
+    const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+    std::vector<ExpertLoadItem> items;
+    for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
+        if (!cache.contains(expert_key(layer, e))) {
+            pf.ring_slot_of[e] = static_cast<std::int32_t>(items.size());
+            items.push_back({e, 1u, static_cast<std::uint32_t>(items.size())});
+        }
+    }
+    if (items.size() > slots_per_side) {
+        return pf; // too many misses: caller falls back to per-wave loads
+    }
+    pf.event_value = shared_event_.next_value();
+    pf.batch = submit_expert_loads(layer, items, side);
+    // Finding #2: signal the shared event from the worker on I/O
+    // completion; the GPU wait is encoded later, while this batch may
+    // still be in flight -- never batch.wait() before encoding.
+    pf.batch.set_on_complete([this, ev = pf.event_value]() { shared_event_.signal(ev); });
+    pf.active = true;
+    return pf;
+}
+
 void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
-                                ActivePrefixState& state) {
+                                ActivePrefixState& state, bool flush_tail) {
     void* sb = scratch_.native_buffer();
+    const bool mode_a = chunk_n >= kModeBMaxTokens;
+    pipeline_warm_cb_ = !mode_a;
+    pending_warm_cmd_ = nullptr;
+    StageProfiler& prof = StageProfiler::instance();
+    prof.start();
+    struct PipelineGuard {
+        Gemma4MoeRunner& self;
+        bool active = true;
+        ~PipelineGuard() {
+            if (!active) return;
+            self.pipeline_warm_cb_ = false;
+            if (self.pending_warm_cmd_ != nullptr) {
+                void* cmd = self.pending_warm_cmd_;
+                self.pending_warm_cmd_ = nullptr;
+                self.kernels_.commit_and_wait(cmd);
+            }
+        }
+    } guard{*this};
+
     // Embedding lookup (scaled by sqrt(d_model), Gemma-style) into hidden.
     {
         void* cmd = kernels_.new_command_buffer();
-        kernels_.encode_embed_lookup(cmd, token_embd_.qtype, token_embd_.mtl_buffer,
+        void* enc = kernels_.begin_compute_encoder(cmd);
+        kernels_.encode_embed_lookup(enc, token_embd_.qtype, token_embd_.mtl_buffer,
                                      token_embd_.offset, sb, off_token_ids_, sb, off_hidden_,
                                      chunk_n, cfg_.d_model, true);
-        kernels_.encode_residual_add(cmd, sb, off_zero_, sb, off_hidden_, sb, off_hidden_,
+        kernels_.encode_residual_add(enc, sb, off_zero_, sb, off_hidden_, sb, off_hidden_,
                                      chunk_n * cfg_.d_model,
                                      std::sqrt(static_cast<float>(cfg_.d_model)), true);
+        kernels_.end_compute_encoder(enc);
         kernels_.commit_and_wait(cmd);
     }
     ActivationChunk act{sb, off_hidden_, chunk_n, start_pos, cfg_.d_model};
+    cur_prefetch_ = mode_a ? maybe_prefetch(0, 0) : ModeAPrefetch{};
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        void* pass_cmd = pending_warm_cmd_;
+        pending_warm_cmd_ = nullptr;
+        act = prefill_runner_->run_layer_stage(pass_cmd, act, layer_weights_views_[l], state)
+                  .updated_activations;
+    }
+    cur_prefetch_ = {};
+    pipeline_warm_cb_ = false;
+    if (flush_tail && pending_warm_cmd_ != nullptr) {
+        void* cmd = pending_warm_cmd_;
+        pending_warm_cmd_ = nullptr;
+        prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(cmd));
+        prof.dump("hidden", stage_tag(chunk_n, start_pos, cfg_.n_layers - 1u),
+                  static_cast<const std::uint8_t*>(scratch_.contents()) + off_hidden_,
+                  chunk_n * cfg_.d_model, /*src_is_f16=*/true);
+    }
+    guard.active = false;
+}
+
+PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
+                                                          const ActivationChunk& act,
+                                                          const LayerWeightsView& layer_weights,
+                                                          ActivePrefixState& state) {
+    const std::uint32_t l = layer_weights.layer_idx;
+    const std::uint32_t chunk_n = act.n_tokens;
+    void* sb = scratch_.native_buffer();
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+
+    StageProfiler& prof = StageProfiler::instance();
+    const std::string layer_tag =
+        prof.diagnosing() ? stage_tag(chunk_n, act.start_pos, l) : std::string();
+    auto dump_hidden = [&](const std::string& tag) {
+        prof.dump("hidden", tag,
+                  static_cast<const std::uint8_t*>(scratch_.contents()) + off_hidden_,
+                  chunk_n * cfg_.d_model, /*src_is_f16=*/true);
+    };
+    auto dump_ffn_out = [&](const std::string& tag) {
+        prof.dump("ffn_out", tag,
+                  static_cast<const std::uint8_t*>(scratch_.contents()) + off_moe_out_,
+                  chunk_n * cfg_.d_model, /*src_is_f16=*/true);
+    };
 
     auto* slot_table_ptr =
         reinterpret_cast<metal::MoEExpertSlot*>(static_cast<std::uint8_t*>(scratch_.contents()) +
@@ -425,18 +544,15 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
             slot_table_ptr[e] = {p.pool_id, p.slot_index};
         }
     };
-    // Router logits are computed without the 1/sqrt(d_model) factor (folded
-    // out here on CPU before softmax); top-k weights renormalize to sum 1
-    // (llama.cpp gemma4 norm_w=true).
+    // Router logits are scaled by 1/sqrt(d_model) on GPU before softmax;
+    // top-k weights renormalize to sum 1 (llama.cpp gemma4 norm_w=true).
     auto compute_routes = [&]() {
         std::vector<RouterTopK> routes;
         routes.reserve(chunk_n);
-        auto* logits = reinterpret_cast<float*>(
-            static_cast<std::uint8_t*>(scratch_.contents()) + off_router_logits_);
-        const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(cfg_.d_model));
+        const auto* logits = reinterpret_cast<const float*>(
+            static_cast<const std::uint8_t*>(scratch_.contents()) + off_router_logits_);
         for (std::uint32_t t = 0; t < chunk_n; ++t) {
-            auto* row = logits + static_cast<std::size_t>(t) * cfg_.n_experts;
-            for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) row[e] *= inv_sqrt_d;
+            const auto* row = logits + static_cast<std::size_t>(t) * cfg_.n_experts;
             routes.push_back(compute_router_topk(
                 std::span<const float>(row, cfg_.n_experts), cfg_.top_k_experts,
                 /*renormalize=*/true));
@@ -507,70 +623,65 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         }
     };
 
-    struct Prefetch {
-        bool active = false;
-        std::uint32_t side = 0;
-        std::uint64_t event_value = 0;
-        ExpertStreamer::Batch batch;
-        std::vector<std::int32_t> ring_slot_of; // expert -> ring slot, -1 = cached
-    };
-    auto maybe_prefetch = [&](std::uint32_t layer, std::uint32_t side) {
-        Prefetch pf;
-        pf.side = side;
-        pf.ring_slot_of.assign(cfg_.n_experts, -1);
-        std::vector<ExpertLoadItem> items;
-        for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-            if (!cache.contains(expert_key(layer, e))) {
-                pf.ring_slot_of[e] = static_cast<std::int32_t>(items.size());
-                items.push_back({e, 1u, static_cast<std::uint32_t>(items.size())});
-            }
-        }
-        if (items.size() > slots_per_side) {
-            return pf; // too many misses: caller falls back to per-wave loads
-        }
-        pf.event_value = shared_event_.next_value();
-        pf.batch = submit_expert_loads(layer, items, side);
-        // Finding #2: signal the shared event from the worker on I/O
-        // completion; the GPU wait is encoded later, while this batch may
-        // still be in flight -- never batch.wait() before encoding.
-        pf.batch.set_on_complete(
-            [this, ev = pf.event_value]() { shared_event_.signal(ev); });
-        pf.active = true;
-        return pf;
-    };
-
-    Prefetch cur_prefetch;
-    if (mode_a) {
-        cur_prefetch = maybe_prefetch(0, 0);
+    ModeAPrefetch& cur_prefetch = cur_prefetch_;
+    if (cur_prefetch.active && cur_prefetch.layer != l) {
+        cur_prefetch = {};
     }
 
-    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(cfg_.d_model));
+    {
         const auto& lw = layers_[l];
+        // Start the deferred MoE command buffer early so it runs while this
+        // layer's attention phase is being encoded, but keep the attention
+        // phase in its own command buffer: Metal only guarantees ordering
+        // between command buffers by commit order, not between separate
+        // compute encoders inside one command buffer.
+        if (cmd_buf != nullptr) {
+            kernels_.commit_async(cmd_buf);
+        }
         void* cmd = kernels_.new_command_buffer();
-        run_attn_phase(cmd, lw, state, act);
-        run_dense_branch(cmd, lw, chunk_n);
+        void* enc = kernels_.begin_compute_encoder(cmd);
+        run_attn_phase(enc, lw, state, act);
+        run_dense_branch(enc, lw, chunk_n);
         // Router input: rmsnorm(attn_out) * gate_inp_scale (weight_offset 0);
         // moe_in: pre_ffw_norm_2(attn_out) (hidden still holds attn_out).
-        kernels_.encode_rmsnorm(cmd, sb, off_hidden_, lw.router_scale.mtl_buffer,
+        kernels_.encode_rmsnorm(enc, sb, off_hidden_, lw.router_scale.mtl_buffer,
                                 lw.router_scale.offset, sb, off_norm_, chunk_n, cfg_.d_model,
                                 cfg_.rms_norm_eps, 0.0f, true, false, true, true);
-        encode_linear(kernels_, cmd, lw.router, sb, off_norm_, sb, off_router_logits_, chunk_n,
+        encode_linear(kernels_, enc, lw.router, sb, off_norm_, sb, off_router_logits_, chunk_n,
                       true, false);
-        kernels_.encode_rmsnorm(cmd, sb, off_hidden_, lw.pre_ffw_norm_2.mtl_buffer,
+        kernels_.encode_residual_add(enc, sb, off_zero_, sb, off_router_logits_, sb,
+                                     off_router_logits_, chunk_n * cfg_.n_experts, inv_sqrt_d,
+                                     false);
+        kernels_.encode_rmsnorm(enc, sb, off_hidden_, lw.pre_ffw_norm_2.mtl_buffer,
                                 lw.pre_ffw_norm_2.offset, sb, off_moe_in_, chunk_n, cfg_.d_model,
                                 cfg_.rms_norm_eps, 0.0f, true, false, true, true);
-        Prefetch next_prefetch;
+        kernels_.end_compute_encoder(enc);
+        if (cmd_buf != nullptr) {
+            prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
+                         kernels_.wait_completed_gpu_ms(cmd_buf));
+            if (l > 0) {
+                dump_hidden(stage_tag(chunk_n, act.start_pos, l - 1));
+            }
+        }
+        ModeAPrefetch next_prefetch;
+        double attn_gpu_ms = 0.0;
         if (mode_a) {
             kernels_.commit_async(cmd);
             if (l + 1 < cfg_.n_layers) {
                 next_prefetch = maybe_prefetch(l + 1, cur_prefetch.side ^ 1u);
             }
-            kernels_.wait_completed(cmd);
+            attn_gpu_ms = kernels_.wait_completed_gpu_ms(cmd);
         } else {
-            kernels_.commit_and_wait(cmd);
+            attn_gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
         }
+        prof.lap_gpu("moe.L" + std::to_string(l) + ".attn", attn_gpu_ms);
 
         const auto routes = compute_routes();
+        prof.lap("moe.router");
+        prof.dump("router", layer_tag,
+                  static_cast<const std::uint8_t*>(scratch_.contents()) + off_router_logits_,
+                  chunk_n * cfg_.n_experts, /*src_is_f16=*/false);
 
         if (mode_a) {
             if (cur_prefetch.active) {
@@ -588,9 +699,11 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                 build_slot_table(by_expert);
                 void* cmd2 = kernels_.new_command_buffer();
                 shared_event_.encode_wait(cmd2, cur_prefetch.event_value);
-                encode_moe(cmd2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
+                void* enc2 = kernels_.begin_compute_encoder(cmd2);
+                encode_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
                            off_topk_weights_, off_moe_out_, cur_prefetch.side);
-                finish_ffn(cmd2, lw, true, false);
+                finish_ffn(enc2, lw, true, false);
+                kernels_.end_compute_encoder(enc2);
                 kernels_.commit_async(cmd2);
                 try {
                     cur_prefetch.batch.wait();
@@ -598,7 +711,9 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                     kernels_.wait_completed(cmd2);
                     throw;
                 }
-                kernels_.wait_completed(cmd2);
+                prof.lap_gpu("moe.L" + std::to_string(l) + ".prefetch",
+                             kernels_.wait_completed_gpu_ms(cmd2));
+                dump_hidden(layer_tag);
             } else {
                 // Wave fallback: split tokens so each wave's ring misses fit.
                 std::vector<std::pair<std::uint32_t, std::uint32_t>> waves;
@@ -656,7 +771,8 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                     build_slot_table(by_expert);
                     void* cmd2 = kernels_.new_command_buffer();
                     shared_event_.encode_wait(cmd2, ev);
-                    encode_moe(cmd2, lw, w0, w1 - w0, cfg_.top_k_experts,
+                    void* enc2 = kernels_.begin_compute_encoder(cmd2);
+                    encode_moe(enc2, lw, w0, w1 - w0, cfg_.top_k_experts,
                                off_topk_ids_ + static_cast<std::size_t>(w0) * cfg_.top_k_experts * 4,
                                off_topk_weights_ +
                                    static_cast<std::size_t>(w0) * cfg_.top_k_experts * 4,
@@ -664,8 +780,9 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                                cur_prefetch.side);
                     const bool last_wave = w1 == chunk_n;
                     if (last_wave) {
-                        finish_ffn(cmd2, lw, true, false);
+                        finish_ffn(enc2, lw, true, false);
                     }
+                    kernels_.end_compute_encoder(enc2);
                     kernels_.commit_async(cmd2);
                     try {
                         batch.wait();
@@ -673,7 +790,12 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                         kernels_.wait_completed(cmd2);
                         throw;
                     }
-                    kernels_.wait_completed(cmd2);
+                    prof.lap_gpu("moe.L" + std::to_string(l) +
+                                     (last_wave ? ".wave_final" : ".wave"),
+                                 kernels_.wait_completed_gpu_ms(cmd2));
+                    if (last_wave) {
+                        dump_hidden(layer_tag);
+                    }
                 }
             }
             cur_prefetch = std::move(next_prefetch);
@@ -701,58 +823,80 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                     miss_list.push_back(e);
                 }
             }
-            // Wave 1 (immediate): cached routed experts (shared/dense branch
-            // already ran alongside the attention phase above).
-            void* cmd1 = kernels_.new_command_buffer();
-            const bool decode_wave_split = chunk_n == 1 && !cached_list.empty();
-            if (decode_wave_split) {
-                auto* wave_ids = reinterpret_cast<std::uint32_t*>(
-                    static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
-                auto* wave_ws = reinterpret_cast<float*>(
-                    static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
-                std::uint32_t n_cached_wave = 0;
-                for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
-                    const std::uint32_t e = routes[0].ids[k];
-                    if (by_expert.count(e) != 0) {
-                        wave_ids[n_cached_wave] = e;
-                        wave_ws[n_cached_wave] = routes[0].weights[k];
-                        ++n_cached_wave;
+            if (miss_list.empty()) {
+                // Warm-hit collapse: all routed experts are in Expert Cache;
+                // run routed experts + FFN finish in one command buffer and
+                // one compute encoder with zero split-wave sync.
+                // When pipelined inside run_chunk(), defer commit_and_wait so
+                // layer l+1's attention+router encodes into the same command buffer.
+                build_slot_table(by_expert);
+                void* cmd1 = kernels_.new_command_buffer();
+                void* enc1 = kernels_.begin_compute_encoder(cmd1);
+                encode_moe(enc1, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
+                           off_topk_weights_, off_moe_out_, 0);
+                finish_ffn(enc1, lw, true, false);
+                kernels_.end_compute_encoder(enc1);
+                if (pipeline_warm_cb_) {
+                    pending_warm_cmd_ = cmd1;
+                } else {
+                    prof.lap_gpu("moe.L" + std::to_string(l) + ".warm",
+                                 kernels_.commit_and_wait_gpu_ms(cmd1));
+                    dump_hidden(layer_tag);
+                    dump_ffn_out(layer_tag);
+                }
+            } else {
+                // Wave 1 (immediate): cached routed experts (shared/dense branch
+                // already ran alongside the attention phase above).
+                void* cmd1 = kernels_.new_command_buffer();
+                const bool decode_wave_split = chunk_n == 1 && !cached_list.empty();
+                if (decode_wave_split) {
+                    auto* wave_ids = reinterpret_cast<std::uint32_t*>(
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
+                    auto* wave_ws = reinterpret_cast<float*>(
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
+                    std::uint32_t n_cached_wave = 0;
+                    for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+                        const std::uint32_t e = routes[0].ids[k];
+                        if (by_expert.count(e) != 0) {
+                            wave_ids[n_cached_wave] = e;
+                            wave_ws[n_cached_wave] = routes[0].weights[k];
+                            ++n_cached_wave;
+                        }
+                    }
+                    build_slot_table(by_expert);
+                    void* enc1 = kernels_.begin_compute_encoder(cmd1);
+                    encode_moe(enc1, lw, 0, 1, n_cached_wave, off_wave_ids_, off_wave_weights_,
+                               off_moe_out_, 0);
+                    kernels_.end_compute_encoder(enc1);
+                }
+                kernels_.commit_async(cmd1);
+
+                // Stream misses in parallel with wave 1 above: admit into the
+                // Expert Cache when possible, otherwise the staging ring.
+                std::vector<ExpertLoadItem> items;
+                std::uint32_t next_ring_slot = 0;
+                for (const std::uint32_t e : miss_list) {
+                    if (const auto slot = cache.insert(expert_key(l, e)); slot.has_value()) {
+                        by_expert[e] = {e, 0u, *slot};
+                        items.push_back({e, 0u, *slot});
+                    } else {
+                        by_expert[e] = {e, 1u, next_ring_slot};
+                        items.push_back({e, 1u, next_ring_slot});
+                        ++next_ring_slot;
                     }
                 }
-                build_slot_table(by_expert);
-                encode_moe(cmd1, lw, 0, 1, n_cached_wave, off_wave_ids_, off_wave_weights_,
-                           off_moe_out_, 0);
-            }
-            kernels_.commit_async(cmd1);
+                const std::uint64_t ev = shared_event_.next_value();
+                auto batch = submit_expert_loads(l, items, 0);
+                batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
 
-            // Stream misses in parallel with wave 1 above: admit into the
-            // Expert Cache when possible, otherwise the staging ring.
-            std::vector<ExpertLoadItem> items;
-            std::uint32_t next_ring_slot = 0;
-            for (const std::uint32_t e : miss_list) {
-                if (const auto slot = cache.insert(expert_key(l, e)); slot.has_value()) {
-                    by_expert[e] = {e, 0u, *slot};
-                    items.push_back({e, 0u, *slot});
-                } else {
-                    by_expert[e] = {e, 1u, next_ring_slot};
-                    items.push_back({e, 1u, next_ring_slot});
-                    ++next_ring_slot;
-                }
-            }
-            const std::uint64_t ev = shared_event_.next_value();
-            auto batch = submit_expert_loads(l, items, 0);
-            batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
-
-            void* cmd2 = kernels_.new_command_buffer();
-            shared_event_.encode_wait(cmd2, ev);
-            if (chunk_n == 1) {
-                // Wave-1 reads the wave/slot-table buffers being rewritten
-                // below; it must be complete first (streaming above already
-                // overlapped its GPU execution).
-                kernels_.wait_completed(cmd1);
-                cmd1 = nullptr;
-                const bool has_miss_wave = !miss_list.empty();
-                if (has_miss_wave) {
+                void* cmd2 = kernels_.new_command_buffer();
+                shared_event_.encode_wait(cmd2, ev);
+                if (chunk_n == 1) {
+                    // Wave-1 reads the wave/slot-table buffers being rewritten
+                    // below; it must be complete first (streaming above already
+                    // overlapped its GPU execution).
+                    kernels_.wait_completed(cmd1);
+                    cmd1 = nullptr;
                     auto* wave_ids = reinterpret_cast<std::uint32_t*>(
                         static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
                     auto* wave_ws = reinterpret_cast<float*>(
@@ -767,30 +911,41 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                         }
                     }
                     build_slot_table(by_expert);
-                    encode_moe(cmd2, lw, 0, 1, n_miss_wave, off_wave_ids_, off_wave_weights_,
+                    void* enc2 = kernels_.begin_compute_encoder(cmd2);
+                    encode_moe(enc2, lw, 0, 1, n_miss_wave, off_wave_ids_, off_wave_weights_,
                                off_moe_out2_, 0);
+                    finish_ffn(enc2, lw, decode_wave_split, true);
+                    kernels_.end_compute_encoder(enc2);
+                } else {
+                    build_slot_table(by_expert);
+                    void* enc2 = kernels_.begin_compute_encoder(cmd2);
+                    encode_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
+                               off_topk_weights_, off_moe_out_, 0);
+                    finish_ffn(enc2, lw, true, false);
+                    kernels_.end_compute_encoder(enc2);
                 }
-                finish_ffn(cmd2, lw, decode_wave_split, has_miss_wave);
-            } else {
-                build_slot_table(by_expert);
-                encode_moe(cmd2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
-                           off_topk_weights_, off_moe_out_, 0);
-                finish_ffn(cmd2, lw, true, false);
+                kernels_.commit_async(cmd2);
+                try {
+                    batch.wait();
+                } catch (...) {
+                    if (cmd1 != nullptr) kernels_.wait_completed(cmd1);
+                    kernels_.wait_completed(cmd2);
+                    throw;
+                }
+                if (cmd1 != nullptr) {
+                    kernels_.wait_completed(cmd1);
+                }
+                prof.lap_gpu("moe.L" + std::to_string(l) + ".miss",
+                             kernels_.wait_completed_gpu_ms(cmd2));
+                dump_hidden(layer_tag);
+                dump_ffn_out(layer_tag);
             }
-            kernels_.commit_async(cmd2);
-            try {
-                batch.wait();
-            } catch (...) {
-                if (cmd1 != nullptr) kernels_.wait_completed(cmd1);
-                kernels_.wait_completed(cmd2);
-                throw;
-            }
-            if (cmd1 != nullptr) {
-                kernels_.wait_completed(cmd1);
-            }
-            kernels_.wait_completed(cmd2);
         }
     }
+
+    PrefillStageResult result;
+    result.updated_activations = act;
+    return result;
 }
 
 PrefillStats Gemma4MoeRunner::prefill(std::span<const std::int32_t> tokens,
@@ -831,19 +986,30 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
     auto* ids = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(scratch_.contents()) +
                                                  off_token_ids_);
     ids[0] = static_cast<std::uint32_t>(token_id);
-    run_chunk(1, pos, state);
+    run_chunk(1, pos, state, /*flush_tail=*/false);
 
+    StageProfiler& prof = StageProfiler::instance();
+    if (pending_warm_cmd_ != nullptr) {
+        prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(pending_warm_cmd_));
+        pending_warm_cmd_ = nullptr;
+        prof.dump("hidden", stage_tag(1u, pos, cfg_.n_layers - 1u),
+                  static_cast<const std::uint8_t*>(scratch_.contents()) + off_hidden_,
+                  cfg_.d_model, /*src_is_f16=*/true);
+    }
     void* cmd = kernels_.new_command_buffer();
-    run_lm_head(cmd, 0);
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    run_lm_head(enc, 0);
     const std::uint32_t k =
         std::clamp<std::uint32_t>(top_k, 1u, std::min<std::uint32_t>(256u, cfg_.vocab_size));
-    kernels_.encode_topk(cmd, scratch_.native_buffer(), off_logits_,
-                         topk_out_buf_[slot].native_buffer(), 0, scratch_.native_buffer(),
+    kernels_.encode_topk(enc, scratch_.native_buffer(), off_logits_,
+                         scratch_.native_buffer(), off_topk_out_[slot], scratch_.native_buffer(),
                          off_topk_scratch_, cfg_.vocab_size, k, false);
+    kernels_.end_compute_encoder(enc);
     kernels_.commit_async(cmd);
-    kernels_.wait_completed(cmd);
+    prof.lap_gpu("moe.lm_head", kernels_.wait_completed_gpu_ms(cmd));
     state.current_seq_len = pos + 1u;
-    const auto* ptr = static_cast<const metal::TopKCandidate*>(topk_out_buf_[slot].contents());
+    const auto* ptr = reinterpret_cast<const metal::TopKCandidate*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_out_[slot]);
     return std::span<const metal::TopKCandidate>(ptr, k);
 }
 
@@ -858,10 +1024,15 @@ std::vector<float> Gemma4MoeRunner::eval_logits_f32(std::span<const std::int32_t
     const std::uint32_t rem = total % max_chunk_tokens_;
     const std::uint32_t last_row = (rem == 0 ? max_chunk_tokens_ : rem) - 1u;
     void* cmd = kernels_.new_command_buffer();
-    run_lm_head(cmd, last_row);
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    run_lm_head(enc, last_row);
+    kernels_.end_compute_encoder(enc);
     kernels_.commit_and_wait(cmd);
     const auto* logits_ptr = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);
+    StageProfiler::instance().dump(
+        "logits", "cold_pos" + std::to_string(start_pos + total - 1u),
+        logits_ptr, cfg_.vocab_size, /*src_is_f16=*/false);
     return std::vector<float>(logits_ptr, logits_ptr + cfg_.vocab_size);
 }
 
@@ -944,10 +1115,29 @@ WarmPrefillResult Gemma4MoeRunner::prefill_warm(std::span<const std::int32_t> to
     if (!captured.empty() && captured.back().token_pos == total) {
         async_cp = captured.back();
     }
+    std::vector<PrefixCheckpointData> extra_store_cps;
+    for (const auto& cp : captured) {
+        if (cp.token_pos > cache_n && cp.token_pos < total &&
+            (cp.kind == CheckpointKind::SystemBoundary || cp.kind == CheckpointKind::Periodic)) {
+            extra_store_cps.push_back(cp);
+        }
+    }
     cache.commit_branch_write(plan.pin_handle, tokens, plan, opts.branch_id, std::move(captured));
     state.current_seq_len = total;
 
     if (total > cache_n) {
+        for (const auto& cp : extra_store_cps) {
+            const std::size_t cp_pages =
+                (static_cast<std::size_t>(cp.token_pos) + 255u) / 256u;
+            pool.maybe_enqueue_async_write_behind(
+                tokens.subspan(0, cp.token_pos),
+                std::span<const std::uint32_t>(
+                    plan.page_table.data(),
+                    std::min(cp_pages, plan.page_table.size())),
+                &cp,
+                /*is_branch_tip=*/false,
+                cp.token_pos - cache_n);
+        }
         pool.maybe_enqueue_async_write_behind(tokens, plan.page_table,
                                               async_cp ? &*async_cp : nullptr,
                                               opts.capture_turn_tip, total - cache_n);
@@ -973,7 +1163,13 @@ std::vector<float> Gemma4MoeRunner::eval_logits_f32_warm(std::span<const std::in
 
     std::uint32_t last_row = 0;
     if (res.prompt_n == 0) {
-        const auto m_prev = pool.cache().lookup(tokens.subspan(0, tokens.size() - 1));
+        const auto prev_tokens = tokens.subspan(0, tokens.size() - 1);
+        auto m_prev = pool.cache().lookup(prev_tokens);
+        if (m_prev.cache_n == 0 && !prev_tokens.empty()) {
+            if (pool.try_restore_from_prefix_store(prev_tokens, opts.branch_id)) {
+                m_prev = pool.cache().lookup(prev_tokens);
+            }
+        }
         if (m_prev.checkpoint != nullptr) {
             pool.restore_checkpoint(state, *m_prev.checkpoint);
         }
@@ -1003,10 +1199,15 @@ std::vector<float> Gemma4MoeRunner::eval_logits_f32_warm(std::span<const std::in
     }
 
     void* cmd = kernels_.new_command_buffer();
-    run_lm_head(cmd, last_row);
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    run_lm_head(enc, last_row);
+    kernels_.end_compute_encoder(enc);
     kernels_.commit_and_wait(cmd);
     const auto* logits_ptr = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);
+    StageProfiler::instance().dump(
+        "logits", "warm_pos" + std::to_string(tokens.size() - 1u),
+        logits_ptr, cfg_.vocab_size, /*src_is_f16=*/false);
     return std::vector<float>(logits_ptr, logits_ptr + cfg_.vocab_size);
 }
 

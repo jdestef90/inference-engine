@@ -53,6 +53,12 @@ m1infer_add_test(test_gemma4_tokenizer
   SOURCES test_gemma4_tokenizer.cpp
   LIBS m1infer::core)
 
+# qwen4 (gpt2 byte-BPE + tokenizer.ggml.pre=qwen4) shares the qwen35 tokenizer
+# implementation; this covers the qwen4-specific pre-tokenizer rules.
+m1infer_add_test(test_qwen4_tokenizer
+  SOURCES test_qwen4_tokenizer.cpp
+  LIBS m1infer::core)
+
 m1infer_add_test(test_sampler
   SOURCES test_sampler.cpp
   LIBS m1infer::core)
@@ -60,6 +66,38 @@ m1infer_add_test(test_sampler
 m1infer_add_test(test_qwen35_runner
   SOURCES test_qwen35_runner.cpp
   LIBS m1infer::core)
+
+m1infer_add_test(test_qwen4exp_runner
+  SOURCES test_qwen4exp_runner.cpp
+  LIBS m1infer::core)
+
+# qwen4exp Prefix State lifecycle: KV Pages, SSM/PLE Prefix Checkpoints,
+# branched Warm Prefix Turns, Prefix Store spill/restore, abort boundary.
+m1infer_add_test(test_qwen4exp_prefix
+  SOURCES test_qwen4exp_prefix.cpp
+  LIBS m1infer::core)
+
+# qwen4exp server dispatch: family traits selection, ForwardState generation,
+# and reasoning-budget close-tag injection through the unified engine.
+m1infer_add_test(test_qwen4exp_server
+  SOURCES test_qwen4exp_server.cpp
+  LIBS m1infer::server)
+
+# qwen4exp full-attention layer parity against a CPU reference: .mm because it
+# drives Metal directly (PagedAttention + DenseKernels).
+m1infer_add_test(test_qwen4exp_attention
+  SOURCES test_qwen4exp_attention.mm
+  LIBS m1infer::core)
+set_source_files_properties(test_qwen4exp_attention.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+# qwen4exp Sparse Attention Indexer: compressed-block scoring, exact top-k,
+# dense fallback and sparse-vs-dense attention parity. Synthetic only.
+m1infer_add_test(test_qwen4exp_sparse_indexer
+  SOURCES test_qwen4exp_sparse_indexer.mm
+  LIBS m1infer::core)
+set_source_files_properties(test_qwen4exp_sparse_indexer.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 m1infer_add_test(test_gemma4_runner
   SOURCES test_gemma4_runner.cpp
@@ -73,9 +111,36 @@ m1infer_add_test(test_gemma4_mtp
 add_executable(verify_live_qwen35 verify_live_qwen35.cpp)
 target_link_libraries(verify_live_qwen35 PRIVATE m1infer_flags m1infer::core)
 
+# On-demand live Qwen4-35B-A3B split-GGUF binding / SSM-layer verification
+# binary (not registered with ctest: it needs the real model on disk).
+add_executable(verify_live_qwen4exp verify_live_qwen4exp.cpp)
+target_link_libraries(verify_live_qwen4exp PRIVATE m1infer_flags m1infer::core)
+
 # On-demand live Gemma-4-12b MTP verification binary (not registered with ctest).
 add_executable(verify_live_gemma4_mtp verify_live_gemma4_mtp.cpp)
 target_link_libraries(verify_live_gemma4_mtp PRIVATE m1infer_flags m1infer::core)
+
+# On-demand live qwen4 tokenizer verification against llama.cpp on the real
+# Qwen4 GGUF (not registered with ctest: it needs the real model on disk).
+add_executable(verify_live_qwen4_tokenizer verify_live_qwen4_tokenizer.cpp)
+target_link_libraries(verify_live_qwen4_tokenizer PRIVATE m1infer_flags m1infer::core)
+
+# On-demand live qwen4exp PLE-table verification binary (not registered with ctest).
+add_executable(verify_live_qwen4exp_ple verify_live_qwen4exp_ple.cpp)
+target_link_libraries(verify_live_qwen4exp_ple PRIVATE m1infer_flags m1infer::core)
+
+# On-demand live qwen4exp NVMe PLE stream / bounded-cache / swap verification
+# binary (not registered with ctest: it needs the real 11 GiB table on disk).
+add_executable(verify_live_qwen4exp_ple_cache verify_live_qwen4exp_ple_cache.cpp)
+target_link_libraries(verify_live_qwen4exp_ple_cache PRIVATE m1infer_flags m1infer::core)
+
+add_executable(verify_live_qwen4exp_forward verify_live_qwen4exp_forward.cpp)
+target_link_libraries(verify_live_qwen4exp_forward PRIVATE m1infer_flags m1infer::core)
+
+# On-demand live zero-swap rotation / synchronous-unload verification through
+# the real serve engine (not registered with ctest: it needs the model files).
+add_executable(verify_live_qwen4exp_rotation verify_live_qwen4exp_rotation.cpp)
+target_link_libraries(verify_live_qwen4exp_rotation PRIVATE m1infer_flags m1infer::server)
 
 m1infer_add_test(test_paged_attention
   SOURCES test_paged_attention.mm
@@ -87,6 +152,24 @@ m1infer_add_test(test_gated_delta_net
   SOURCES test_gated_delta_net.mm
   LIBS m1infer::metal)
 set_source_files_properties(test_gated_delta_net.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+m1infer_add_test(test_ple
+  SOURCES test_ple.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_ple.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+m1infer_add_test(test_hyper_connection
+  SOURCES test_hyper_connection.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_hyper_connection.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+m1infer_add_test(test_bf16_kernels
+  SOURCES test_bf16_kernels.mm
+  LIBS m1infer::metal)
+set_source_files_properties(test_bf16_kernels.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 m1infer_add_test(test_weight_pack
@@ -117,10 +200,15 @@ set_source_files_properties(test_gemma4_attention.mm
 
 m1infer_add_test(test_model_coordinator
   SOURCES test_model_coordinator.cpp
-  LIBS m1infer::server)
+  LIBS m1infer::core m1infer::server)
 
 m1infer_add_test(test_expert_streamed
   SOURCES test_expert_streamed.cpp
+  LIBS m1infer::core)
+
+# Bounded NVMe PLE table cache (scan-resistant eviction + Memory Ledger).
+m1infer_add_test(test_ple_cache
+  SOURCES test_ple_cache.cpp
   LIBS m1infer::core)
 
 m1infer_add_test(test_qwen35moe_runner
@@ -130,6 +218,10 @@ m1infer_add_test(test_qwen35moe_runner
 m1infer_add_test(test_gemma4moe_runner
   SOURCES test_gemma4moe_runner.cpp
   LIBS m1infer::core m1infer::server)
+
+m1infer_add_test(test_reasoning_budget
+  SOURCES test_reasoning_budget.cpp
+  LIBS m1infer::server)
 
 m1infer_add_test(test_shared_event_sync
   SOURCES test_shared_event_sync.mm

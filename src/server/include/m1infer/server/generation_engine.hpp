@@ -1,5 +1,7 @@
 #pragma once
 
+#include <m1infer/core/model_coordinator.hpp>
+#include <m1infer/core/ple_table_cache.hpp>
 #include <m1infer/server/model_registry.hpp>
 
 #include <algorithm>
@@ -23,6 +25,13 @@ struct GenerationCallbacks {
     std::function<void()> on_keepalive;          // prefill chunk / swap heartbeat
     std::function<bool()> should_abort;          // client disconnect / shutdown
     std::function<void(std::string_view)> on_token; // raw decoded token piece
+    // Optional: returns true once when reasoning_budget is exhausted and the
+    // engine must inject the family closing tag into the active decode state
+    // before sampling subsequent tokens.
+    std::function<bool()> should_inject_reasoning_close;
+    // Optional: pre-tokenized prompt IDs from the HTTP layer to avoid
+    // re-tokenizing the full prompt inside GenerationEngine::generate.
+    std::span<const std::int32_t> pretokenized_prompt{};
 };
 
 enum class StopKind { Stop, Length, Aborted };
@@ -58,13 +67,17 @@ struct EngineStatus {
     std::uint32_t prefix_store_segments = 0;
     std::uint64_t prefix_store_sync_flushes = 0;
     std::uint32_t prefill_chunk_tokens = 2048;
+    // NVMe PLE stream cache (qwen4exp Expert-Streamed). Absent for families
+    // without a PLE table; /status renders it as null in that case.
+    bool has_ple_cache = false;
+    core::PleCacheStats ple_cache;
 };
 
 // Generation seam between the HTTP layer and a concrete model runner.
 // chat_template() may return "" (HTTP layer falls back to ChatML).
-class GenerationEngine {
+class GenerationEngine : public core::CoordinatedEngine {
 public:
-    virtual ~GenerationEngine() = default;
+    ~GenerationEngine() override = default;
 
     virtual std::uint32_t max_context_tokens(const ModelEntry& entry) = 0;
     virtual std::uint32_t prompt_token_count(const ModelEntry& entry,
@@ -85,27 +98,33 @@ public:
         return "";
     }
     // Flushes eligible >=512-token Prefix State; returns segments flushed.
-    virtual std::size_t flush_prefix_state_on_shutdown() = 0;
-    virtual void unload() = 0;
+    std::size_t flush_prefix_state_on_shutdown() override = 0;
+    void unload() override = 0;
 
     // Loads `entry`'s weights/pools (no-op when already resident). Invoked by
     // the Model Coordinator inside the zero-overlap swap protocol, after the
     // outgoing model was flushed, released, and verified at 0 resident bytes.
     virtual void load_model(const ModelEntry& entry,
                             const std::function<void()>& on_keepalive);
+    void load_model(const core::ModelDescriptor& desc,
+                    const std::function<void()>& on_keepalive) final {
+        ModelEntry entry;
+        static_cast<core::ModelDescriptor&>(entry) = desc;
+        load_model(entry, on_keepalive);
+    }
     // Resident model bytes per the Memory Ledger (0 when unloaded).
-    virtual std::uint64_t resident_model_bytes() const;
+    std::uint64_t resident_model_bytes() const override;
     // Memory-pressure ladder step 1: flush then shed cold in-RAM Prefix State.
     // Returns segments shed/flushed.
-    virtual std::size_t shed_cold_prefix_state();
+    std::size_t shed_cold_prefix_state() override;
     // Memory-pressure ladder step 2: trim the Expert Cache by up to `bytes`.
     // Forwards to the pluggable callback when one is registered; dense
     // RAM-Resident engines have no expert cache and return false.
-    virtual bool trim_expert_cache(std::size_t bytes);
+    bool trim_expert_cache(std::size_t bytes) override;
     virtual void set_expert_cache_trim_callback(std::function<bool(std::size_t)> callback);
     // Memory-pressure ladder step 3: prefill chunk step-down (2048->1024->512).
-    virtual void set_prefill_chunk_tokens(std::uint32_t tokens);
-    virtual std::uint32_t prefill_chunk_tokens() const;
+    void set_prefill_chunk_tokens(std::uint32_t tokens) override;
+    std::uint32_t prefill_chunk_tokens() const override;
     // Tokenizes a rendered prompt for the prefix-affinity queue (token-level
     // affinity, finding #7). Default {} = tokenization unavailable, in which
     // case queue selection falls back explicitly to FIFO.
@@ -194,9 +213,9 @@ struct RealEngineConfig {
     double prefix_store_gib = 16.0;
 };
 
-// Real Metal engine dispatching on GGUF architecture: qwen35 and gemma4
-// RAM-Resident runners (throws std::runtime_error for unsupported
-// architectures such as qwen35moe) and on GGUF load failures.
+// Real engine dispatching on GGUF architecture through per-family traits:
+// qwen35/qwen35moe and gemma4 (dense + MoE) plus qwen4exp. Throws
+// std::runtime_error for unsupported architectures and on GGUF load failures.
 std::unique_ptr<GenerationEngine> make_unified_engine(RealEngineConfig cfg);
 
 } // namespace m1infer::server

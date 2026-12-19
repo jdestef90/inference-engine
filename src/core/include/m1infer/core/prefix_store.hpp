@@ -19,6 +19,7 @@ inline constexpr std::uint32_t kPrefixStoreFormatVersion = 1;
 enum class PrefixKvQuant : std::uint32_t {
     Q8_0 = 1,
     F16 = 2,
+    F32 = 3,
 };
 
 struct PrefixStoreScope {

@@ -103,3 +103,17 @@ TEST_CASE("to_string maps categories to ledger vocabulary") {
     CHECK(to_string(LedgerCategory::Scratch) == "scratch");
     CHECK(to_string(LedgerCategory::PrefixState) == "prefix_state");
 }
+
+TEST_CASE("compute_effective_max_context_tokens clamps to min(model_arch_max, ledger_prefix_capacity)") {
+    // 1.75 GiB cap with 2 MiB per 256-token KV page -> 896 pages -> 229,376 tokens.
+    const std::uint64_t cap_1_75_gib = (175ULL << 30) / 100ULL;
+    const std::uint64_t bytes_per_page = 2ULL * 1024ULL * 1024ULL;
+    CHECK(compute_effective_max_context_tokens(262144, cap_1_75_gib, bytes_per_page, 256) ==
+          229376);
+    // When model_arch_max is smaller than ledger capacity, model_arch_max wins.
+    CHECK(compute_effective_max_context_tokens(131072, cap_1_75_gib, bytes_per_page, 256) ==
+          131072);
+    // When RAM-Resident remaining budget only fits 4 pages -> 1024 tokens.
+    CHECK(compute_effective_max_context_tokens(262144, 4ULL * bytes_per_page + 1024,
+                                               bytes_per_page, 256) == 1024);
+}

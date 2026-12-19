@@ -13,6 +13,10 @@ target_sources(m1infer_metal
     shared_event_sync.mm
     paged_attention.mm
     gated_delta_net.mm
+    ple.mm
+    hyper_connection.mm
+    bf16_kernels.mm
+    sparse_indexer.mm
     memory_pressure.mm
     sha256.cpp)
 
@@ -20,7 +24,7 @@ target_include_directories(m1infer_metal
   PUBLIC include)
 
 # -fobjc-arc strictly on .mm files in this library.
-set_source_files_properties(zero_copy_buffer.mm shader_runtime.mm dense_kernels.mm moe_kernels.mm shared_event_sync.mm paged_attention.mm gated_delta_net.mm memory_pressure.mm
+set_source_files_properties(zero_copy_buffer.mm shader_runtime.mm dense_kernels.mm moe_kernels.mm shared_event_sync.mm paged_attention.mm gated_delta_net.mm ple.mm hyper_connection.mm bf16_kernels.mm sparse_indexer.mm memory_pressure.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 target_link_libraries(m1infer_metal
@@ -39,13 +43,18 @@ m1infer_embed_shaders(m1infer_metal M1INFER_METAL_SHADERS_HEADER
   SOURCES
     "${PROJECT_SOURCE_DIR}/shaders/00_common.metal"
     "${PROJECT_SOURCE_DIR}/shaders/10_gemv.metal"
+    "${PROJECT_SOURCE_DIR}/shaders/15_gemv_batch.metal"
     "${PROJECT_SOURCE_DIR}/shaders/20_gemm.metal"
     "${PROJECT_SOURCE_DIR}/shaders/30_ops.metal"
     "${PROJECT_SOURCE_DIR}/shaders/40_topk.metal"
     "${PROJECT_SOURCE_DIR}/shaders/50_moe_gemm.metal"
+    "${PROJECT_SOURCE_DIR}/shaders/60_ple.metal"
     "${PROJECT_SOURCE_DIR}/shaders/smoke.metal"
     "${PROJECT_SOURCE_DIR}/shaders/flash_attention.metal"
-    "${PROJECT_SOURCE_DIR}/shaders/gated_delta_net.metal")
+    "${PROJECT_SOURCE_DIR}/shaders/gated_delta_net.metal"
+    "${PROJECT_SOURCE_DIR}/shaders/hyper_connection.metal"
+    "${PROJECT_SOURCE_DIR}/shaders/bf16.metal"
+    "${PROJECT_SOURCE_DIR}/shaders/sparse_indexer.metal")
 
 target_compile_definitions(m1infer_metal
   PUBLIC M1INFER_EMBEDDED_SHADER_HEADER="${PROJECT_BINARY_DIR}/src/metal/shaders/m1infer_metal_shaders.hpp")

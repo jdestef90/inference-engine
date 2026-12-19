@@ -3,8 +3,9 @@
 Zero-dependency stdlib Python 3 harness: `scripts/bench_suite.py`, wired to the
 CMake `bench` target. It gates `m1infer` against
 [`m1-16gb-baseline.json`](m1-16gb-baseline.json) and the quantitative release
-gates in [`../ARCHITECTURE.md`](../ARCHITECTURE.md) §10 across all four v1
-models (Qwen3.5-4B, Gemma-4-12b + MTP draft, Qwen3.6-35B-A3B, Gemma-4-26B-A4B).
+gates in [`../ARCHITECTURE.md`](../ARCHITECTURE.md) §10 across the v1 models
+(Qwen3.5-4B, Gemma-4-12b + MTP draft, Qwen3.6-35B-A3B, Gemma-4-26B-A4B) plus
+`qwen4exp` (Qwen4-35B-A3B) on `feat/qwen4exp`.
 
 ```bash
 cmake --build build --target bench            # full suite (hours on a 16 GiB M1)
@@ -13,6 +14,9 @@ python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer \
     --gates parity --model Qwen3.5-4B=/path/to/model.gguf --allow-skip
 python3 scripts/test_bench_suite.py            # harness-logic unit tests (standalone)
 ```
+
+For per-stage GPU timing and stage dumps/diffs while investigating a gate, see
+[`STAGE_DIAGNOSTICS.md`](STAGE_DIAGNOSTICS.md).
 
 Tier split (ADR-0005/ARCHITECTURE.md §10): Tier-2 (`bench` target and this
 Python suite) is **not** registered with CTest — Tier-1 `ctest` stays the
@@ -24,9 +28,9 @@ need no models or GPU.
 | Gate | Checks |
 | --- | --- |
 | `parity` | Greedy `temp=0` top-1 + 32-token exact match, logit cosine ≥ 0.999 (Q8_0 KV) / ≥ 0.9999 (`--kv-f16`), Cold Prefills and branched Warm Prefix Turns. m1infer side: `m1infer bench --dump-logits`. Oracle: `llama-server` (`$LLAMA_SERVER_BIN`, `~/llama-nightly/llama-server`, else `PATH`) `/completions` with `logprobs`/`n_probs=vocab` for the full-vocab first-token vector (LSE-aligned with the m1infer logits before the cosine) and `n_probs=5` for the 32 token ids. MoE oracles run llama-server with `--n-cpu-moe 999`; `bmoe-server` is not driven (no full-vocab logprob dump is exposed here), so an unloadable oracle is a SKIP. |
-| `performance` | ≥ 2× TTFT vs baseline branched Warm Prefix Turns (≥ 10× hybrid-SSM target reported, not the hard gate); < 5 s MoE cold loads (`bench load_ms`); ≥ 1.0× dense Cold Prefill `prompt_per_second` vs baseline; decode floors Qwen3.5-4B ≥ 16.0, Gemma-4-12b+MTP ≥ 9.6 (re-measured via `serve --draft-model` when the draft file exists), Gemma-4-26B-A4B ≥ 8.5, Qwen3.6-35B-A3B ≥ 10.5 tok/s, plus ≥ 90% Expert Cache hits for MoE (`bench expert_cache_hit_rate`). Model-Swap return TTFT ≥ 2× is measured inside the memory rotation. |
+| `performance` | ≥ 2× TTFT vs baseline branched Warm Prefix Turns (≥ 10× hybrid-SSM target reported, not the hard gate); < 5 s MoE cold loads (`bench load_ms`); ≥ 1.0× dense Cold Prefill `prompt_per_second` vs baseline; decode floors Qwen3.5-4B ≥ 16.0, Gemma-4-12b+MTP ≥ 9.6 (re-measured via `serve --draft-model` when the draft file exists), Gemma-4-26B-A4B ≥ 8.5, Qwen3.6-35B-A3B ≥ 10.5, Qwen4-35B-A3B ≥ 7.8 tok/s (0.95× the measured 8.2 baseline floor), plus ≥ 90% Expert Cache hits for MoE (`bench expert_cache_hit_rate`). Model-Swap return TTFT ≥ 2× is measured inside the memory rotation. |
 | `pingpong` | Multi-Session Ping-Pong on Qwen3.5-4B / Qwen3.6-35B-A3B via `m1infer serve`: ~64K main + ~16K subagent + ~2K stray, return to main branched: > 90% reuse (`cache_n/(prompt_n+cache_n)`), < 2 s return TTFT, 0.00 MiB `vm.swapusage` delta. Token counts are overridable (`--pingpong-*-tokens`); reduced runs are smoke runs and are labeled with the counts used. |
-| `memory` | Full 4-model Model-Swap rotation through one `serve` instance with a generated `models.json` at the 13.5 GiB ceiling (`GET /status` ledger check): 0.00 MiB swap delta over the rotation and < 50 MiB `phys_footprint` (`footprint -p <serve pid>`) within 2 s of synchronous `POST /unload`. |
+| `memory` | Full Model-Swap rotation (every discovered model, Qwen4-35B-A3B included) through one `serve` instance with a generated `models.json` at the 13.5 GiB ceiling (`GET /status` ledger check): 0.00 MiB swap delta over the rotation and < 50 MiB `phys_footprint` (`footprint -p <serve pid>`) within 2 s of synchronous `POST /unload`. For Qwen4 the unload check also requires `ple_cache` resident bytes (and the PLE cache's Memory Ledger share) to reach 0 before the response. |
 
 ## SKIP / exit-code policy (explicit)
 

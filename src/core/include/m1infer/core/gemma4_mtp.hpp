@@ -159,7 +159,8 @@ public:
                           const RamResidentModelPool& draft_pool,
                           const TensorSlice& target_embedding,
                           const Gemma4Config& target_cfg,
-                          const Gemma4AssistantRunnerOptions& opts = {});
+                          const Gemma4AssistantRunnerOptions& opts = {},
+                          MemoryLedger* ledger = nullptr);
     ~Gemma4AssistantRunner();
 
     Gemma4AssistantRunner(const Gemma4AssistantRunner&) = delete;
@@ -211,9 +212,13 @@ private:
     TensorSlice pre_proj_;
     TensorSlice post_proj_;
     TensorSlice output_norm_;
+    // Global-layer proportional RoPE factors (rope_freqs.weight), if present.
+    TensorSlice rope_freqs_;
     TensorSlice lm_head_; // draft token_embd (no separate output.weight)
 
-    metal::ZeroCopyBuffer scratch_;
+    MemoryLedger* ledger_ = nullptr;
+    metal::ScratchHeap scratch_;
+    std::uint64_t scratch_reserved_ = 0;
     std::size_t off_xh_ = 0;
     std::size_t off_hidden_ = 0;
     std::size_t off_norm_ = 0;

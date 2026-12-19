@@ -32,6 +32,22 @@ _Avoid_: KV chunk, KV slab, cache block
 A saved snapshot of non-trimmable layer state (recurrent SSM state or sliding-window attention state) anchored at a token boundary so branched turns can resume without re-evaluating from token zero.
 _Avoid_: SSM snapshot, ctx checkpoint, state dump
 
+**Prefix Checkpoint Kind**:
+The reason a Prefix Checkpoint was captured: `SystemBoundary` (end of the system/tool prefix), `TurnTip` (end of a completed turn), `Periodic` (every configured token interval), or `AbortBoundary` (where a cancelled turn stopped, so a retry resumes there).
+_Avoid_: Checkpoint tag, checkpoint type
+
+**Hyper-Connection (HC)**:
+The qwen4exp residual scheme with several parallel streams per layer: a grouped per-stream RMSNorm, a low-rank SiLU branch and sigmoid gate that mix the streams into one sublayer input, and a residual update that injects the sublayer output into every stream scaled by `2*sigmoid(inject[s])`.
+_Avoid_: Multi-stream residual, hyper mixer
+
+**Sparse Attention Indexer**:
+The qwen4exp BF16 Q/K projection on full-attention layers that scores compressed KV blocks and selects the top-k blocks per query, so attention only gathers the selected blocks. Q has one head per query head; K is a single shared head (MQA).
+_Avoid_: Block selector, QSA (when referring to the whole indexer)
+
+**nextn MTP Head**:
+The embedded multi-token-prediction block at the end of the qwen4exp stack (`nextn.*` tensors). It is classified and bound but never executed by the trunk forward; speculative decoding through it is deferred.
+_Avoid_: Draft head, speculative head
+
 **Prefix Store**:
 The bounded, persistent on-disk store of Prefix State retained across model swaps and engine restarts.
 _Avoid_: KV disk cache, swap file
@@ -43,6 +59,10 @@ _Avoid_: Sidecar pack, repacked GGUF, cache file
 **Expert Cache**:
 A bounded unified-memory cache holding frequently routed individual MoE experts across layers with scan-resistant eviction for decode and Warm Prefix Turns.
 _Avoid_: Weight cache, LRU expert pool
+
+**Per-Layer Embedding (PLE)**:
+The qwen4exp n-gram embedding sublayer: a large lookup table indexed by hashed token n-grams per head, whose gathered rows are convolved and gated into the residual stream on the layers listed in `ple.layers`.
+_Avoid_: N-gram cache, hash embedding table (when referring to the whole sublayer)
 
 **Prefill Staging Ring**:
 A bounded, double-buffered unified-memory ring used during large prefills to stream uncached MoE experts from storage without evicting hot entries from the Expert Cache.

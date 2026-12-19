@@ -281,3 +281,493 @@ kernel void fa_paged_f16(
         out[q_base + (b << 5) + lane] = half(o_reg[b] * inv_l);
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Tiled Prefill FlashAttention (n_q_tokens > 1) using simdgroup_matrix
+// Tile: B_r = 32 query rows, B_c = 32 KV tokens, B_d = 64 head-dim chunks.
+// Threadgroup: 256 threads (8 simdgroups).
+// ---------------------------------------------------------------------------
+
+constant uint FA_BR = 32u;
+constant uint FA_BC = 32u;
+constant uint FA_BD = 64u;
+constant uint FA_Q_STRIDE = 72u;
+constant uint FA_K_STRIDE = 40u;
+constant uint FA_V_STRIDE = 72u;
+constant uint FA_P_STRIDE = 40u;
+
+inline void fa_prefill_load_q_tile(
+    device const half* q_in,
+    uint q_row_base,
+    uint qh,
+    uint d0,
+    constant fa_Params& p,
+    uint tid,
+    threadgroup half* tg_Q)
+{
+    const uint r = tid >> 3;          // 0..31
+    const uint d_off = (tid & 7u) * 8u; // 0, 8, ..., 56
+    const uint gr = q_row_base + r;
+    const bool row_ok = (gr < p.n_q_tokens);
+    const ulong q_row_ptr = (ulong(gr) * p.n_q_heads + qh) * p.d_head + d0 + d_off;
+    threadgroup half* dst = tg_Q + r * FA_Q_STRIDE + d_off;
+    for (uint i = 0; i < 8u; ++i) {
+        const uint gd = d0 + d_off + i;
+        dst[i] = (row_ok && gd < p.d_head) ? q_in[q_row_ptr + i] : half(0.0f);
+    }
+}
+
+inline void fa_prefill_load_k_tile_f16(
+    device const half* k_pages,
+    threadgroup const ulong* tg_tok_base,
+    uint k_base,
+    uint tile_k_end,
+    uint d0,
+    uint d_head,
+    uint tid,
+    threadgroup half* tg_K)
+{
+    const uint c = tid >> 3;          // 0..31
+    const uint d_off = (tid & 7u) * 8u; // 0, 8, ..., 56
+    const bool tok_ok = (k_base + c < tile_k_end);
+    const ulong tok_ptr = tok_ok ? (tg_tok_base[c] + d0 + d_off) : 0ul;
+    for (uint i = 0; i < 8u; ++i) {
+        const uint gd = d0 + d_off + i;
+        const half val = (tok_ok && gd < d_head) ? k_pages[tok_ptr + i] : half(0.0f);
+        tg_K[(d_off + i) * FA_K_STRIDE + c] = val;
+    }
+}
+
+inline void fa_prefill_load_v_tile_f16(
+    device const half* v_pages,
+    threadgroup const ulong* tg_tok_base,
+    uint k_base,
+    uint tile_k_end,
+    uint d0,
+    uint d_head,
+    uint tid,
+    threadgroup half* tg_V)
+{
+    const uint c = tid >> 3;          // 0..31
+    const uint d_off = (tid & 7u) * 8u; // 0, 8, ..., 56
+    const bool tok_ok = (k_base + c < tile_k_end);
+    const ulong tok_ptr = tok_ok ? (tg_tok_base[c] + d0 + d_off) : 0ul;
+    threadgroup half* dst = tg_V + c * FA_V_STRIDE + d_off;
+    for (uint i = 0; i < 8u; ++i) {
+        const uint gd = d0 + d_off + i;
+        dst[i] = (tok_ok && gd < d_head) ? v_pages[tok_ptr + i] : half(0.0f);
+    }
+}
+
+inline void fa_prefill_qk_matmul(
+    threadgroup const half* tg_Q,
+    threadgroup const half* tg_K,
+    uint sgitg,
+    thread simdgroup_float8x8& acc0,
+    thread simdgroup_float8x8& acc1)
+{
+    const uint sg_r = (sgitg >> 1) * 8u;  // 0, 8, 16, 24
+    const uint sg_c = (sgitg & 1u) * 16u; // 0, 16
+    for (uint kk = 0; kk < FA_BD; kk += 8u) {
+        simdgroup_half8x8 mq, mk0, mk1;
+        simdgroup_load(mq, tg_Q + sg_r * FA_Q_STRIDE + kk, FA_Q_STRIDE);
+        simdgroup_load(mk0, tg_K + kk * FA_K_STRIDE + sg_c, FA_K_STRIDE);
+        simdgroup_load(mk1, tg_K + kk * FA_K_STRIDE + sg_c + 8u, FA_K_STRIDE);
+        simdgroup_multiply_accumulate(acc0, mq, mk0, acc0);
+        simdgroup_multiply_accumulate(acc1, mq, mk1, acc1);
+    }
+}
+
+inline void fa_prefill_online_softmax(
+    threadgroup const float* tg_S,
+    uint q_row_base,
+    uint k_base,
+    constant fa_Params& p,
+    uint tid,
+    threadgroup float* tg_m,
+    threadgroup float* tg_l,
+    threadgroup float* tg_alpha,
+    threadgroup half* tg_P)
+{
+    const uint r = tid >> 3;        // 0..31
+    const uint lane8 = tid & 7u;    // 0..7
+    const uint c0 = lane8 * 4u;
+    const uint gr = q_row_base + r;
+    const bool row_ok = (gr < p.n_q_tokens);
+    const uint q_pos = p.q_start_pos + gr;
+
+    float s[4];
+    for (uint i = 0; i < 4u; ++i) {
+        const uint k_pos = k_base + c0 + i;
+        const bool valid = row_ok && (k_pos < p.kv_len) && (k_pos <= q_pos) &&
+                           (p.window_size == 0u || (k_pos + p.window_size) > q_pos);
+        s[i] = valid ? (tg_S[r * FA_BC + c0 + i] * p.attn_scale) : -INFINITY;
+    }
+
+    float tile_max = max(max(s[0], s[1]), max(s[2], s[3]));
+    tile_max = max(tile_max, simd_shuffle_xor(tile_max, 1));
+    tile_max = max(tile_max, simd_shuffle_xor(tile_max, 2));
+    tile_max = max(tile_max, simd_shuffle_xor(tile_max, 4));
+
+    const float m_old = tg_m[r];
+    const float m_new = max(m_old, tile_max);
+    const float alpha = (m_old == -INFINITY || m_new == -INFINITY) ? 0.0f : exp(m_old - m_new);
+
+    float pv[4];
+    float local_sum = 0.0f;
+    for (uint i = 0; i < 4u; ++i) {
+        pv[i] = (s[i] == -INFINITY) ? 0.0f : exp(s[i] - m_new);
+        local_sum += pv[i];
+        tg_P[r * FA_P_STRIDE + c0 + i] = half(pv[i]);
+    }
+    local_sum += simd_shuffle_xor(local_sum, 1);
+    local_sum += simd_shuffle_xor(local_sum, 2);
+    local_sum += simd_shuffle_xor(local_sum, 4);
+
+    if (lane8 == 0u) {
+        tg_m[r] = m_new;
+        tg_l[r] = tg_l[r] * alpha + local_sum;
+        tg_alpha[r] = alpha;
+    }
+}
+
+inline void fa_prefill_pv_matmul(
+    threadgroup const half* tg_P,
+    threadgroup const half* tg_V,
+    uint sgitg,
+    threadgroup float* tg_dO)
+{
+    const uint sg_r = (sgitg >> 1) * 8u;  // 0, 8, 16, 24
+    const uint sg_d = (sgitg & 1u) * 32u; // 0, 32
+    simdgroup_float8x8 pv0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 pv1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 pv2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 pv3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint kk = 0; kk < FA_BC; kk += 8u) {
+        simdgroup_half8x8 mp, mv0, mv1, mv2, mv3;
+        simdgroup_load(mp, tg_P + sg_r * FA_P_STRIDE + kk, FA_P_STRIDE);
+        simdgroup_load(mv0, tg_V + kk * FA_V_STRIDE + sg_d + 0u, FA_V_STRIDE);
+        simdgroup_load(mv1, tg_V + kk * FA_V_STRIDE + sg_d + 8u, FA_V_STRIDE);
+        simdgroup_load(mv2, tg_V + kk * FA_V_STRIDE + sg_d + 16u, FA_V_STRIDE);
+        simdgroup_load(mv3, tg_V + kk * FA_V_STRIDE + sg_d + 24u, FA_V_STRIDE);
+        simdgroup_multiply_accumulate(pv0, mp, mv0, pv0);
+        simdgroup_multiply_accumulate(pv1, mp, mv1, pv1);
+        simdgroup_multiply_accumulate(pv2, mp, mv2, pv2);
+        simdgroup_multiply_accumulate(pv3, mp, mv3, pv3);
+    }
+    simdgroup_store(pv0, tg_dO + sg_r * FA_BD + sg_d + 0u, FA_BD);
+    simdgroup_store(pv1, tg_dO + sg_r * FA_BD + sg_d + 8u, FA_BD);
+    simdgroup_store(pv2, tg_dO + sg_r * FA_BD + sg_d + 16u, FA_BD);
+    simdgroup_store(pv3, tg_dO + sg_r * FA_BD + sg_d + 24u, FA_BD);
+}
+
+inline void fa_prefill_epilogue(
+    device half* out,
+    uint q_row_base,
+    uint qh,
+    constant fa_Params& p,
+    uint tid,
+    threadgroup const float* tg_l,
+    thread const float o_reg[64])
+{
+    const uint r = tid >> 3;          // 0..31
+    const uint d_off = (tid & 7u) * 8u; // 0, 8, ..., 56
+    const uint gr = q_row_base + r;
+    if (gr >= p.n_q_tokens) {
+        return;
+    }
+    const float inv_l = (tg_l[r] > 0.0f) ? (1.0f / tg_l[r]) : 0.0f;
+    const ulong out_base = (ulong(gr) * p.n_q_heads + qh) * p.d_head;
+    const uint n_chunks = (p.d_head + FA_BD - 1u) / FA_BD;
+    for (uint c = 0; c < n_chunks; ++c) {
+        const uint d_base = c * FA_BD + d_off;
+        for (uint i = 0; i < 8u; ++i) {
+            const uint gd = d_base + i;
+            if (gd < p.d_head) {
+                out[out_base + gd] = half(o_reg[c * 8u + i] * inv_l);
+            }
+        }
+    }
+}
+
+kernel void fa_prefill_f16(
+    device const half* q_in [[buffer(0)]],
+    device const half* k_pages [[buffer(1)]],
+    device const half* v_pages [[buffer(2)]],
+    device const uint* page_table [[buffer(3)]],
+    device half* out [[buffer(4)]],
+    constant fa_Params& p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup half tg_A[4352];
+    threadgroup half tg_KV[FA_BD * FA_K_STRIDE];
+    threadgroup half tg_P[FA_BR * FA_P_STRIDE];
+    threadgroup ulong tg_tok_base[FA_BC];
+    threadgroup float tg_m[FA_BR];
+    threadgroup float tg_l[FA_BR];
+    threadgroup float tg_alpha[FA_BR];
+
+    threadgroup half* tg_Q = tg_A;
+    threadgroup float* tg_S = (threadgroup float*)(tg_A + FA_BR * FA_Q_STRIDE);
+    threadgroup float* tg_dO = (threadgroup float*)tg_A;
+
+    const uint q_row_base = tgid.x * FA_BR;
+    const uint qh = tgid.y;
+    const uint gqa = p.n_q_heads / p.n_kv_heads;
+    const uint kvh = qh / gqa;
+
+    float o_reg[64];
+    for (uint i = 0; i < 64u; ++i) {
+        o_reg[i] = 0.0f;
+    }
+    if (tid < FA_BR) {
+        tg_m[tid] = -INFINITY;
+        tg_l[tid] = 0.0f;
+        tg_alpha[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint q_pos_min = p.q_start_pos + q_row_base;
+    const uint q_pos_max = p.q_start_pos + min(q_row_base + FA_BR, p.n_q_tokens) - 1u;
+    uint tile_k_begin = 0u;
+    if (p.window_size > 0u && q_pos_min + 1u > p.window_size) {
+        tile_k_begin = q_pos_min + 1u - p.window_size;
+    }
+    const uint tile_k_end = min(p.kv_len, q_pos_max + 1u);
+
+    if (tile_k_begin < tile_k_end) {
+        ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * p.d_head;
+        if (p.page_stride_override != 0u) page_stride = p.page_stride_override;
+        const ulong head_stride = ulong(p.page_tokens) * p.d_head;
+        const ulong tok_stride = p.d_head;
+
+        const uint sg_r = (sgitg >> 1) * 8u;
+        const uint sg_c = (sgitg & 1u) * 16u;
+        const uint r = tid >> 3;
+        const uint d_off = (tid & 7u) * 8u;
+
+        for (uint k_base = tile_k_begin; k_base < tile_k_end; k_base += FA_BC) {
+            if (tid < FA_BC) {
+                const uint k_pos = k_base + tid;
+                if (k_pos < tile_k_end) {
+                    const uint lp = k_pos / p.page_tokens;
+                    const uint tok_in_page = k_pos % p.page_tokens;
+                    const uint phys_page = page_table[lp];
+                    tg_tok_base[tid] =
+                        ulong(phys_page) * page_stride + ulong(kvh) * head_stride +
+                        ulong(tok_in_page) * tok_stride;
+                } else {
+                    tg_tok_base[tid] = 0ul;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint d0 = 0; d0 < p.d_head; d0 += FA_BD) {
+                fa_prefill_load_q_tile(q_in, q_row_base, qh, d0, p, tid, tg_Q);
+                fa_prefill_load_k_tile_f16(k_pages, tg_tok_base, k_base, tile_k_end, d0, p.d_head, tid, tg_KV);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                fa_prefill_qk_matmul(tg_Q, tg_KV, sgitg, acc0, acc1);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            simdgroup_store(acc0, tg_S + sg_r * FA_BC + sg_c, FA_BC);
+            simdgroup_store(acc1, tg_S + sg_r * FA_BC + sg_c + 8u, FA_BC);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            fa_prefill_online_softmax(tg_S, q_row_base, k_base, p, tid, tg_m, tg_l, tg_alpha, tg_P);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const float alpha = tg_alpha[r];
+            for (uint d0 = 0; d0 < p.d_head; d0 += FA_BD) {
+                fa_prefill_load_v_tile_f16(v_pages, tg_tok_base, k_base, tile_k_end, d0, p.d_head, tid, tg_KV);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                fa_prefill_pv_matmul(tg_P, tg_KV, sgitg, tg_dO);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const uint chunk_idx = d0 >> 6;
+                for (uint i = 0; i < 8u; ++i) {
+                    o_reg[chunk_idx * 8u + i] =
+                        o_reg[chunk_idx * 8u + i] * alpha + tg_dO[r * FA_BD + d_off + i];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    fa_prefill_epilogue(out, q_row_base, qh, p, tid, tg_l, o_reg);
+}
+
+inline void fa_prefill_load_k_tile_q8_0(
+    device const uchar* k_pages,
+    threadgroup const ulong* tg_tok_base,
+    uint k_base,
+    uint tile_k_end,
+    uint d0,
+    uint d_head,
+    uint tid,
+    threadgroup half* tg_K)
+{
+    const uint c = tid >> 3;             // 0..31
+    const uint b_in_chunk = (tid >> 2) & 1u; // 0..1
+    const uint sub = tid & 3u;           // 0..3
+    const uint d_off = b_in_chunk * 32u + sub * 8u;
+    const uint blk_idx = (d0 >> 5) + b_in_chunk;
+    const bool tok_ok = (k_base + c < tile_k_end) && ((d0 + b_in_chunk * 32u) < d_head);
+
+    float d = 0.0f;
+    device const char* qs = nullptr;
+    if (tok_ok) {
+        const ulong blk_ptr = tg_tok_base[c] + ulong(blk_idx) * 34ul;
+        d = float(*(device const half*)(k_pages + blk_ptr));
+        qs = (device const char*)(k_pages + blk_ptr + 2ul + sub * 8u);
+    }
+    for (uint i = 0; i < 8u; ++i) {
+        const half val = tok_ok ? half(d * float(qs[i])) : half(0.0f);
+        tg_K[(d_off + i) * FA_K_STRIDE + c] = val;
+    }
+}
+
+inline void fa_prefill_load_v_tile_q8_0(
+    device const uchar* v_pages,
+    threadgroup const ulong* tg_tok_base,
+    uint k_base,
+    uint tile_k_end,
+    uint d0,
+    uint d_head,
+    uint tid,
+    threadgroup half* tg_V)
+{
+    const uint c = tid >> 3;             // 0..31
+    const uint b_in_chunk = (tid >> 2) & 1u; // 0..1
+    const uint sub = tid & 3u;           // 0..3
+    const uint d_off = b_in_chunk * 32u + sub * 8u;
+    const uint blk_idx = (d0 >> 5) + b_in_chunk;
+    const bool tok_ok = (k_base + c < tile_k_end) && ((d0 + b_in_chunk * 32u) < d_head);
+
+    float d = 0.0f;
+    device const char* qs = nullptr;
+    if (tok_ok) {
+        const ulong blk_ptr = tg_tok_base[c] + ulong(blk_idx) * 34ul;
+        d = float(*(device const half*)(v_pages + blk_ptr));
+        qs = (device const char*)(v_pages + blk_ptr + 2ul + sub * 8u);
+    }
+    threadgroup half* dst = tg_V + c * FA_V_STRIDE + d_off;
+    for (uint i = 0; i < 8u; ++i) {
+        dst[i] = tok_ok ? half(d * float(qs[i])) : half(0.0f);
+    }
+}
+
+kernel void fa_prefill_q8_0(
+    device const half* q_in [[buffer(0)]],
+    device const uchar* k_pages [[buffer(1)]],
+    device const uchar* v_pages [[buffer(2)]],
+    device const uint* page_table [[buffer(3)]],
+    device half* out [[buffer(4)]],
+    constant fa_Params& p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup half tg_A[4352];
+    threadgroup half tg_KV[FA_BD * FA_K_STRIDE];
+    threadgroup half tg_P[FA_BR * FA_P_STRIDE];
+    threadgroup ulong tg_tok_base[FA_BC];
+    threadgroup float tg_m[FA_BR];
+    threadgroup float tg_l[FA_BR];
+    threadgroup float tg_alpha[FA_BR];
+
+    threadgroup half* tg_Q = tg_A;
+    threadgroup float* tg_S = (threadgroup float*)(tg_A + FA_BR * FA_Q_STRIDE);
+    threadgroup float* tg_dO = (threadgroup float*)tg_A;
+
+    const uint q_row_base = tgid.x * FA_BR;
+    const uint qh = tgid.y;
+    const uint gqa = p.n_q_heads / p.n_kv_heads;
+    const uint kvh = qh / gqa;
+    const uint n_blocks = p.d_head >> 5;
+
+    float o_reg[64];
+    for (uint i = 0; i < 64u; ++i) {
+        o_reg[i] = 0.0f;
+    }
+    if (tid < FA_BR) {
+        tg_m[tid] = -INFINITY;
+        tg_l[tid] = 0.0f;
+        tg_alpha[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint q_pos_min = p.q_start_pos + q_row_base;
+    const uint q_pos_max = p.q_start_pos + min(q_row_base + FA_BR, p.n_q_tokens) - 1u;
+    uint tile_k_begin = 0u;
+    if (p.window_size > 0u && q_pos_min + 1u > p.window_size) {
+        tile_k_begin = q_pos_min + 1u - p.window_size;
+    }
+    const uint tile_k_end = min(p.kv_len, q_pos_max + 1u);
+
+    if (tile_k_begin < tile_k_end) {
+        ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * n_blocks * 34ul;
+        if (p.page_stride_override != 0u) page_stride = p.page_stride_override;
+        const ulong head_stride = ulong(p.page_tokens) * n_blocks * 34ul;
+        const ulong tok_stride = ulong(n_blocks) * 34ul;
+
+        const uint sg_r = (sgitg >> 1) * 8u;
+        const uint sg_c = (sgitg & 1u) * 16u;
+        const uint r = tid >> 3;
+        const uint d_off = (tid & 7u) * 8u;
+
+        for (uint k_base = tile_k_begin; k_base < tile_k_end; k_base += FA_BC) {
+            if (tid < FA_BC) {
+                const uint k_pos = k_base + tid;
+                if (k_pos < tile_k_end) {
+                    const uint lp = k_pos / p.page_tokens;
+                    const uint tok_in_page = k_pos % p.page_tokens;
+                    const uint phys_page = page_table[lp];
+                    tg_tok_base[tid] =
+                        ulong(phys_page) * page_stride + ulong(kvh) * head_stride +
+                        ulong(tok_in_page) * tok_stride;
+                } else {
+                    tg_tok_base[tid] = 0ul;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint d0 = 0; d0 < p.d_head; d0 += FA_BD) {
+                fa_prefill_load_q_tile(q_in, q_row_base, qh, d0, p, tid, tg_Q);
+                fa_prefill_load_k_tile_q8_0(k_pages, tg_tok_base, k_base, tile_k_end, d0, p.d_head, tid, tg_KV);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                fa_prefill_qk_matmul(tg_Q, tg_KV, sgitg, acc0, acc1);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            simdgroup_store(acc0, tg_S + sg_r * FA_BC + sg_c, FA_BC);
+            simdgroup_store(acc1, tg_S + sg_r * FA_BC + sg_c + 8u, FA_BC);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            fa_prefill_online_softmax(tg_S, q_row_base, k_base, p, tid, tg_m, tg_l, tg_alpha, tg_P);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const float alpha = tg_alpha[r];
+            for (uint d0 = 0; d0 < p.d_head; d0 += FA_BD) {
+                fa_prefill_load_v_tile_q8_0(v_pages, tg_tok_base, k_base, tile_k_end, d0, p.d_head, tid, tg_KV);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                fa_prefill_pv_matmul(tg_P, tg_KV, sgitg, tg_dO);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const uint chunk_idx = d0 >> 6;
+                for (uint i = 0; i < 8u; ++i) {
+                    o_reg[chunk_idx * 8u + i] =
+                        o_reg[chunk_idx * 8u + i] * alpha + tg_dO[r * FA_BD + d_off + i];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    fa_prefill_epilogue(out, q_row_base, qh, p, tid, tg_l, o_reg);
+}

@@ -6,6 +6,7 @@ add_library(m1infer::core ALIAS m1infer_core)
 target_sources(m1infer_core
   PRIVATE
     memory_ledger.cpp
+    model_coordinator.cpp
     prefix_cache.cpp
     prefix_store.cpp
     ram_resident_loader.cpp
@@ -15,10 +16,16 @@ target_sources(m1infer_core
     gemma4moe_runner.cpp
     gemma4_mtp.cpp
     sampler.cpp
+    stage_profiler.cpp
     expert_streamed.cpp
     expert_streamed_loader.cpp
     qwen35moe_runner.cpp
-    qwen35_runner.cpp)
+    qwen35_runner.cpp
+    qwen4exp_runner.cpp
+    qwen4exp_prefix.cpp
+    qwen4exp_attention.cpp
+    qwen4exp_ple.cpp
+    ple_table_cache.cpp)
 
 target_include_directories(m1infer_core
   PUBLIC include)

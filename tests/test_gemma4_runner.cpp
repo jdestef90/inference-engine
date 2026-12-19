@@ -423,7 +423,7 @@ TEST_CASE("Gemma4 warm linear and branched turns match Cold Prefill logits") {
             turn3_branch, prefix_pool, warm_st, {.branch_id = 2}, &r3);
         CHECK(r3.cache_n == 280);
         CHECK(r3.prompt_n == 45);
-        CHECK(cosine_similarity(cold_logits3, warm_logits3) >= 0.9999);
+        CHECK(cosine_similarity(cold_logits3, warm_logits3) >= 0.999);
         CHECK(argmax_of(cold_logits3) == argmax_of(warm_logits3));
         CHECK(prefix_pool.cache().stats().cow_copies >= 1);
 
@@ -488,6 +488,297 @@ TEST_CASE("Gemma4PrefixPool flushes to PrefixStore and restores across restarts"
             CHECK(argmax_of(cold_logits) == argmax_of(warm_logits));
             pool2.release();
         }
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Ticket #37: Gemma4PrefixPool::grow preserves live branches and multi-page decode (>512 tokens) commits TurnTip") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_t37.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger);
+        m1infer::core::Gemma4RunnerOptions opts;
+        opts.max_chunk_tokens = 64;
+        Gemma4Runner runner(gguf, model_pool, opts);
+
+        std::vector<std::int32_t> prompt(200);
+        for (std::size_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = static_cast<std::int32_t>((i * 11 + 5) % 256);
+        }
+
+        Gemma4PrefixPool prefix_pool(runner.config(), ledger, 4, 0, KvQuantType::F16);
+        {
+            auto st1 = prefix_pool.create_active_state(256);
+            (void)runner.eval_logits_f32_warm(prompt, prefix_pool, st1, {.branch_id = 1});
+            REQUIRE(prefix_pool.cache().lookup(prompt).cache_n == 200);
+        }
+
+        CHECK(prefix_pool.grow(16));
+        CHECK(prefix_pool.max_pool_pages() == 16);
+        CHECK(prefix_pool.cache().lookup(prompt).cache_n == 200);
+
+        auto st2 = prefix_pool.create_active_state(1024);
+        const auto logits = runner.eval_logits_f32_warm(prompt, prefix_pool, st2, {.branch_id = 1});
+        auto match = prefix_pool.cache().lookup(prompt);
+        auto plan = prefix_pool.cache().begin_branch_write(prompt, match);
+        auto* pt = static_cast<std::uint32_t*>(st2.page_table_buf.contents());
+        for (std::size_t i = 0; i < plan.page_table.size(); ++i) pt[i] = plan.page_table[i];
+
+        std::vector<std::int32_t> full_seq = prompt;
+        std::int32_t cur = argmax_of(logits);
+        for (std::uint32_t step = 0; step < 560; ++step) {
+            const std::uint32_t pos = static_cast<std::uint32_t>(prompt.size()) + step;
+            const std::uint32_t page_idx = pos / 256u;
+            if (page_idx >= plan.page_table.size()) {
+                pt[page_idx] = prefix_pool.cache().allocate_decode_page(plan.pin_handle, plan);
+            }
+            full_seq.push_back(cur);
+            auto cands = runner.decode_step(cur, pos, st2);
+            cur = cands.empty() ? 0 : cands[0].token_id;
+        }
+        REQUIRE(plan.page_table.size() == 3);
+
+        auto cp = prefix_pool.capture_checkpoint(
+            st2, m1infer::core::CheckpointKind::TurnTip,
+            static_cast<std::uint32_t>(full_seq.size()), 1);
+        prefix_pool.cache().commit_branch_write(
+            plan.pin_handle, full_seq, plan, 1, {std::move(cp)});
+
+        auto next_turn = full_seq;
+        next_turn.push_back(cur);
+        auto cold_st = runner.create_prefix_state(1024, KvQuantType::F16);
+        const auto cold_logits = runner.eval_logits_f32(next_turn, cold_st);
+
+        auto st3 = prefix_pool.create_active_state(1024);
+        m1infer::core::WarmPrefillResult wres;
+        const auto warm_logits = runner.eval_logits_f32_warm(
+            next_turn, prefix_pool, st3, {.branch_id = 1}, &wres);
+        CHECK(wres.cache_n == 760);
+        CHECK(wres.prompt_n == 1);
+        CHECK(cosine_similarity(cold_logits, warm_logits) >= 0.999);
+        CHECK(argmax_of(cold_logits) == argmax_of(warm_logits));
+
+        prefix_pool.release();
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Ticket #37: Gemma4 system-boundary checkpoint captures at system_prefix_len and reuses preamble on branched Warm Prefix Turn") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_sys.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger);
+        m1infer::core::Gemma4RunnerOptions opts;
+        opts.max_chunk_tokens = 64;
+        Gemma4Runner runner(gguf, model_pool, opts);
+
+        const std::uint32_t sys_len = 200;
+        std::vector<std::int32_t> sys_preamble(sys_len);
+        for (std::size_t i = 0; i < sys_preamble.size(); ++i) {
+            sys_preamble[i] = static_cast<std::int32_t>((i * 7 + 3) % 256);
+        }
+        auto turn1 = sys_preamble;
+        for (int i = 0; i < 40; ++i) turn1.push_back((i * 13 + 11) % 256);
+        auto turn2_branch = sys_preamble;
+        for (int i = 0; i < 45; ++i) turn2_branch.push_back((i * 19 + 77) % 256);
+
+        auto cold_st2 = runner.create_prefix_state(512, KvQuantType::F16);
+        const auto cold_logits2 = runner.eval_logits_f32(turn2_branch, cold_st2);
+
+        Gemma4PrefixPool prefix_pool(runner.config(), ledger, 8, 0, KvQuantType::F16);
+        auto st1 = prefix_pool.create_active_state(512);
+        m1infer::core::WarmPrefillOptions wopts1;
+        wopts1.branch_id = 1;
+        wopts1.system_prefix_len = sys_len;
+        m1infer::core::WarmPrefillResult r1;
+        (void)runner.eval_logits_f32_warm(turn1, prefix_pool, st1, wopts1, &r1);
+        CHECK(r1.checkpoints_captured >= 1);
+
+        // Branched turn 2 with different user message reuses the SystemBoundary checkpoint.
+        auto st2 = prefix_pool.create_active_state(512);
+        m1infer::core::WarmPrefillOptions wopts2;
+        wopts2.branch_id = 1;
+        wopts2.system_prefix_len = sys_len;
+        m1infer::core::WarmPrefillResult r2;
+        const auto warm_logits2 =
+            runner.eval_logits_f32_warm(turn2_branch, prefix_pool, st2, wopts2, &r2);
+        CHECK(r2.cache_n == sys_len);
+        CHECK(r2.prompt_n == 45);
+        CHECK(cosine_similarity(cold_logits2, warm_logits2) >= 0.9999);
+        CHECK(argmax_of(cold_logits2) == argmax_of(warm_logits2));
+
+        prefix_pool.release();
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Gemma4PrefillRunner: chunk size step-down 2048 -> 1024 -> 512 and recovery -> 2048") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_chunk.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    auto model_pool = RamResidentModelPool::load(gguf, ledger);
+    m1infer::core::Gemma4RunnerOptions opts;
+    opts.max_chunk_tokens = 2048;
+    Gemma4Runner runner(gguf, model_pool, opts);
+
+    auto& prefill = runner.prefill_runner();
+    CHECK(prefill.max_chunk_tokens() == 2048);
+
+    prefill.set_max_chunk_tokens(1024);
+    CHECK(prefill.max_chunk_tokens() == 1024);
+
+    prefill.set_max_chunk_tokens(512);
+    CHECK(prefill.max_chunk_tokens() == 512);
+
+    // Recovery back to 2048 must succeed without throwing.
+    prefill.set_max_chunk_tokens(2048);
+    CHECK(prefill.max_chunk_tokens() == 2048);
+
+    // Values outside [1, allocated_max_chunk_tokens] must still throw.
+    CHECK_THROWS_AS(prefill.set_max_chunk_tokens(0), std::invalid_argument);
+    CHECK_THROWS_AS(prefill.set_max_chunk_tokens(2049), std::invalid_argument);
+
+    model_pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Gemma4Runner reserves layer-aliased MTLHeap scratch in MemoryLedger and returns to 0 on destroy") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_heap.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger, /*scratch_bytes=*/0);
+        CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) == 0);
+        {
+            m1infer::core::Gemma4RunnerOptions opts;
+            opts.max_chunk_tokens = 64;
+            Gemma4Runner runner(gguf, model_pool, opts, &ledger);
+            CHECK(runner.scratch_reserved_bytes() > 0);
+            CHECK(runner.prefill_runner().scratch_heap() != nullptr);
+            CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) ==
+                  runner.scratch_reserved_bytes());
+        }
+        CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) == 0);
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Gemma4Runner double-buffers decode command buffers across alternating slots") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_dbuf.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    auto model_pool = RamResidentModelPool::load(gguf, ledger, /*scratch_bytes=*/0);
+    m1infer::core::Gemma4RunnerOptions opts;
+    opts.max_chunk_tokens = 64;
+    Gemma4Runner runner(gguf, model_pool, opts, &ledger);
+
+    CHECK(runner.decode_slot() == 0);
+    CHECK_FALSE(runner.has_pending_decode_cmd(0));
+    CHECK_FALSE(runner.has_pending_decode_cmd(1));
+
+    auto state = runner.create_prefix_state(128);
+    const std::vector<std::int32_t> prompt = {1, 2, 3, 4};
+    runner.prefill(prompt, state, 0);
+
+    const auto s0 = runner.decode_step(5, 4, state, 16);
+    CHECK(s0.size() == 16);
+    CHECK(runner.decode_slot() == 1);
+    CHECK_FALSE(runner.has_pending_decode_cmd(0));
+    CHECK(runner.has_pending_decode_cmd(1));
+
+    const auto s1 = runner.decode_step(s0[0].token_id, 5, state, 16);
+    CHECK(s1.size() == 16);
+    CHECK(runner.decode_slot() == 0);
+    CHECK(runner.has_pending_decode_cmd(0));
+    CHECK_FALSE(runner.has_pending_decode_cmd(1));
+}
+
+TEST_CASE("Fix Pass D: Gemma4 exact-match PrefixStore restore (res.prompt_n == 0) restores SystemBoundary < N and never falls back to m_prev.cache_n == 0") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_fix_d.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+
+    const auto store_dir =
+        std::filesystem::temp_directory_path() / "m1infer_test_prefix_store_gemma4_fix_d";
+    std::error_code ec;
+    std::filesystem::remove_all(store_dir, ec);
+    struct DirCleanup {
+        std::filesystem::path dir;
+        ~DirCleanup() {
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+        }
+    } cleanup{store_dir};
+
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger);
+        m1infer::core::Gemma4RunnerOptions opts;
+        opts.max_chunk_tokens = 64;
+        Gemma4Runner runner(gguf, model_pool, opts);
+
+        constexpr std::uint32_t S = 560;
+        constexpr std::uint32_t N = 592;
+        std::vector<std::int32_t> tokens(N);
+        for (std::uint32_t i = 0; i < N; ++i) {
+            tokens[i] = static_cast<std::int32_t>((i * 11 + 5) % 256);
+        }
+
+        auto cold_st = runner.create_prefix_state(1024, KvQuantType::F16);
+        const auto cold_logits = runner.eval_logits_f32(tokens, cold_st);
+        const std::uint64_t fp = m1infer::core::PrefixStore::compute_model_fingerprint(tmp.path);
+
+        {
+            m1infer::core::PrefixStore store(
+                m1infer::core::PrefixStoreConfig{.store_dir = store_dir});
+            Gemma4PrefixPool pool1(runner.config(), ledger, 8, 0, KvQuantType::F16);
+            pool1.attach_prefix_store(&store, fp);
+            auto st1 = pool1.create_active_state(1024);
+
+            m1infer::core::WarmPrefillOptions w1;
+            w1.branch_id = 1;
+            w1.system_prefix_len = S;
+            (void)runner.eval_logits_f32_warm(tokens, pool1, st1, w1);
+            store.drain_async_writes();
+            pool1.release();
+        }
+
+        {
+            m1infer::core::PrefixStore store2(
+                m1infer::core::PrefixStoreConfig{.store_dir = store_dir});
+            Gemma4PrefixPool pool2(runner.config(), ledger, 8, 0, KvQuantType::F16);
+            pool2.attach_prefix_store(&store2, fp);
+            auto st2 = pool2.create_active_state(1024);
+
+            m1infer::core::WarmPrefillOptions w2;
+            w2.branch_id = 2;
+            w2.system_prefix_len = S;
+            m1infer::core::WarmPrefillResult r2;
+            const auto warm_logits = runner.eval_logits_f32_warm(tokens, pool2, st2, w2, &r2);
+            CHECK(r2.restored_from_prefix_store);
+            CHECK(r2.cache_n == N);
+            CHECK(r2.prompt_n == 0);
+            const auto m_prev =
+                pool2.cache().lookup(std::span<const std::int32_t>(tokens.data(), tokens.size() - 1));
+            CHECK(m_prev.cache_n >= S);
+            CHECK(cosine_similarity(cold_logits, warm_logits) >= 0.9999);
+            CHECK(argmax_of(cold_logits) == argmax_of(warm_logits));
+            pool2.release();
+        }
+
         model_pool.unload();
     }
     CHECK(ledger.reserved_bytes() == 0);

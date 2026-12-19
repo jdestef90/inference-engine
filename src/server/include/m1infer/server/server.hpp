@@ -1,7 +1,7 @@
 #pragma once
 
+#include <m1infer/core/model_coordinator.hpp>
 #include <m1infer/server/generation_engine.hpp>
-#include <m1infer/server/model_coordinator.hpp>
 #include <m1infer/server/model_registry.hpp>
 
 #include <atomic>
@@ -18,6 +18,13 @@
 #include <vector>
 
 namespace m1infer::server {
+
+using core::CoordinatorState;
+using core::MemoryPressureLevel;
+using core::ModelCoordinator;
+using core::SwapOutcome;
+using core::UnloadOptions;
+using core::UnloadResult;
 
 inline constexpr std::uint32_t kDefaultQueueMaxDepth = 8;
 

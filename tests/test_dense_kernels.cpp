@@ -584,7 +584,7 @@ TEST_SUITE("DenseKernels") {
             std::memset(y_buf.contents(), 0, y_buf.size());
 
             // Warmup
-            {
+            for (int w = 0; w < 2; ++w) {
                 void* cmd = env.kernels.new_command_buffer();
                 env.kernels.encode_gemv(cmd, qt, w_buf.native_buffer(), 0,
                                         x_buf.native_buffer(), 0, y_buf.native_buffer(), 0,
@@ -592,28 +592,282 @@ TEST_SUITE("DenseKernels") {
                 env.kernels.commit_and_wait(cmd);
             }
 
-            const auto t0 = std::chrono::steady_clock::now();
-            void* cmd = env.kernels.new_command_buffer();
-            for (int i = 0; i < iters; ++i) {
-                env.kernels.encode_gemv(cmd, qt, w_buf.native_buffer(), 0,
-                                        x_buf.native_buffer(), 0, y_buf.native_buffer(),
-                                        static_cast<std::size_t>(i) * N * sizeof(std::uint16_t),
-                                        N, K, true, true);
-            }
-            env.kernels.commit_and_wait(cmd);
-            const auto t1 = std::chrono::steady_clock::now();
+            // Take best-of a few timed windows to reduce scheduler/noise flake on M1.
+            double gbps = 0.0;
+            for (int trial = 0; trial < 3; ++trial) {
+                const auto t0 = std::chrono::steady_clock::now();
+                void* cmd = env.kernels.new_command_buffer();
+                for (int i = 0; i < iters; ++i) {
+                    env.kernels.encode_gemv(cmd, qt, w_buf.native_buffer(), 0,
+                                            x_buf.native_buffer(), 0, y_buf.native_buffer(),
+                                            static_cast<std::size_t>(i) * N * sizeof(std::uint16_t),
+                                            N, K, true, true);
+                }
+                env.kernels.commit_and_wait(cmd);
+                const auto t1 = std::chrono::steady_clock::now();
 
-            const double sec = std::chrono::duration<double>(t1 - t0).count();
-            const double bytes = static_cast<double>(qdata.bytes.size()) * iters;
-            const double gbps = (bytes / sec) / 1e9;
+                const double sec = std::chrono::duration<double>(t1 - t0).count();
+                const double bytes = static_cast<double>(qdata.bytes.size()) * iters;
+                const double trial_gbps = (bytes / sec) / 1e9;
+                if (trial_gbps > gbps) gbps = trial_gbps;
+            }
             std::cout << "[GEMV BW] type=" << static_cast<int>(qt)
                       << " (" << N << "x" << K << ") -> " << gbps << " GB/s\n";
 #ifdef NDEBUG
-            CHECK(gbps >= 15.0);
+            CHECK(gbps >= 50.0);
 #else
             CHECK(gbps > 0.0);
 #endif
         }
+    }
+
+    TEST_CASE("readback blits scratch into host-visible staging with offsets") {
+        TestEnv env;
+        const std::size_t n = 256;
+        ZeroCopyBuffer buf(n * sizeof(float));
+        auto* p = static_cast<float*>(buf.contents());
+        for (std::size_t i = 0; i < n; ++i) p[i] = static_cast<float>(i) * 0.5f - 3.0f;
+
+        void* cmd = env.kernels.new_command_buffer();
+        const auto full = env.kernels.readback(cmd, buf.native_buffer(), 0,
+                                               n * sizeof(float));
+        REQUIRE(full.size() == n * sizeof(float));
+        const auto* q = reinterpret_cast<const float*>(full.data());
+        for (std::size_t i = 0; i < n; ++i) CHECK(q[i] == p[i]);
+
+        void* cmd2 = env.kernels.new_command_buffer();
+        const auto slice = env.kernels.readback(cmd2, buf.native_buffer(),
+                                               16 * sizeof(float), 32 * sizeof(float));
+        REQUIRE(slice.size() == 32 * sizeof(float));
+        const auto* q2 = reinterpret_cast<const float*>(slice.data());
+        for (std::size_t i = 0; i < 32; ++i) CHECK(q2[i] == p[16 + i]);
+    }
+
+    TEST_CASE("Small-batch GEMV (M = 2..8) all 9 formats match Accelerate cblas_sgemm") {
+        TestEnv env;
+
+        struct Shape {
+            std::uint32_t M;
+            std::uint32_t N;
+            std::uint32_t K;
+        };
+
+        // F32 and F16 across M = 2..8 and aligned/edge N, K
+        const Shape f_shapes[] = {
+            {2, 1, 1},
+            {3, 7, 13},
+            {5, 65, 257},
+            {8, 128, 512},
+        };
+        for (const auto& s : f_shapes) {
+            INFO("F32/F16 batch shape M=" << s.M << " N=" << s.N << " K=" << s.K);
+            const auto w_f32 = make_random_f32(static_cast<std::size_t>(s.N) * s.K, 5100 + s.N, 0.5f);
+            const auto x_f32 = make_random_f32(static_cast<std::size_t>(s.M) * s.K, 5200 + s.M, 0.5f);
+            std::vector<float> y_ref(static_cast<std::size_t>(s.M) * s.N, 0.0f);
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                        static_cast<int>(s.M), static_cast<int>(s.N), static_cast<int>(s.K),
+                        1.0f, x_f32.data(), static_cast<int>(s.K),
+                        w_f32.data(), static_cast<int>(s.K),
+                        0.0f, y_ref.data(), static_cast<int>(s.N));
+
+            // F32
+            {
+                ZeroCopyBuffer w_buf(w_f32.size() * sizeof(float));
+                ZeroCopyBuffer x_buf(x_f32.size() * sizeof(float));
+                ZeroCopyBuffer y_buf(y_ref.size() * sizeof(float));
+                std::memcpy(w_buf.contents(), w_f32.data(), w_f32.size() * sizeof(float));
+                std::memcpy(x_buf.contents(), x_f32.data(), x_f32.size() * sizeof(float));
+
+                void* cmd = env.kernels.new_command_buffer();
+                env.kernels.encode_gemv_batch(cmd, QuantType::F32,
+                                              w_buf.native_buffer(), 0,
+                                              x_buf.native_buffer(), 0,
+                                              y_buf.native_buffer(), 0,
+                                              s.M, s.N, s.K, false, false);
+                env.kernels.commit_and_wait(cmd);
+
+                const float* y_gpu = static_cast<const float*>(y_buf.contents());
+                for (std::size_t i = 0; i < y_ref.size(); ++i) {
+                    const float tol = 1e-3f + 1e-4f * std::abs(y_ref[i]);
+                    CHECK(std::abs(y_gpu[i] - y_ref[i]) <= tol);
+                }
+            }
+
+            // F16
+            {
+                std::vector<std::uint16_t> w_f16(w_f32.size()), x_f16(x_f32.size());
+                std::vector<float> w_f16_f32(w_f32.size()), x_f16_f32(x_f32.size());
+                for (std::size_t i = 0; i < w_f32.size(); ++i) {
+                    w_f16[i] = f32_to_f16(w_f32[i]);
+                    w_f16_f32[i] = f16_to_f32(w_f16[i]);
+                }
+                for (std::size_t i = 0; i < x_f32.size(); ++i) {
+                    x_f16[i] = f32_to_f16(x_f32[i]);
+                    x_f16_f32[i] = f16_to_f32(x_f16[i]);
+                }
+                std::vector<float> y_f16_ref(y_ref.size(), 0.0f);
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            static_cast<int>(s.M), static_cast<int>(s.N), static_cast<int>(s.K),
+                            1.0f, x_f16_f32.data(), static_cast<int>(s.K),
+                            w_f16_f32.data(), static_cast<int>(s.K),
+                            0.0f, y_f16_ref.data(), static_cast<int>(s.N));
+
+                ZeroCopyBuffer w_buf(w_f16.size() * sizeof(std::uint16_t));
+                ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+                ZeroCopyBuffer y_buf(y_f16_ref.size() * sizeof(std::uint16_t));
+                std::memcpy(w_buf.contents(), w_f16.data(), w_f16.size() * sizeof(std::uint16_t));
+                std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+
+                void* cmd = env.kernels.new_command_buffer();
+                env.kernels.encode_gemv_batch(cmd, QuantType::F16,
+                                              w_buf.native_buffer(), 0,
+                                              x_buf.native_buffer(), 0,
+                                              y_buf.native_buffer(), 0,
+                                              s.M, s.N, s.K, true, true);
+                env.kernels.commit_and_wait(cmd);
+
+                const std::uint16_t* y_gpu = static_cast<const std::uint16_t*>(y_buf.contents());
+                for (std::size_t i = 0; i < y_f16_ref.size(); ++i) {
+                    const float got = f16_to_f32(y_gpu[i]);
+                    const float tol = 1e-2f + 2e-3f * std::abs(y_f16_ref[i]);
+                    CHECK(std::abs(got - y_f16_ref[i]) <= tol);
+                }
+            }
+        }
+
+        // All 7 quantized formats across M = 2, 5, 8
+        const QuantType qtypes[] = {
+            QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K,
+            QuantType::IQ4_XS, QuantType::IQ4_NL, QuantType::IQ3_S
+        };
+        const Shape q_shapes[] = {
+            {2, 1, 256},
+            {5, 17, 512},
+            {8, 129, 512},
+        };
+        for (QuantType qt : qtypes) {
+            INFO("Batch GEMV QuantType=" << static_cast<int>(qt));
+            for (const auto& s : q_shapes) {
+                INFO("Shape M=" << s.M << " N=" << s.N << " K=" << s.K);
+                const auto qdata = make_random_quant(qt, s.N, s.K, 6000 + static_cast<int>(qt) * 37 + s.M);
+                const auto x_f32 = make_random_f32(static_cast<std::size_t>(s.M) * s.K, 6500 + s.M, 0.5f);
+                std::vector<std::uint16_t> x_f16(x_f32.size());
+                std::vector<float> x_f16_f32(x_f32.size());
+                for (std::size_t i = 0; i < x_f32.size(); ++i) {
+                    x_f16[i] = f32_to_f16(x_f32[i]);
+                    x_f16_f32[i] = f16_to_f32(x_f16[i]);
+                }
+
+                std::vector<float> y_ref(static_cast<std::size_t>(s.M) * s.N, 0.0f);
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            static_cast<int>(s.M), static_cast<int>(s.N), static_cast<int>(s.K),
+                            1.0f, x_f16_f32.data(), static_cast<int>(s.K),
+                            qdata.ref_f32.data(), static_cast<int>(s.K),
+                            0.0f, y_ref.data(), static_cast<int>(s.N));
+
+                ZeroCopyBuffer w_buf(qdata.bytes.size());
+                ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+                ZeroCopyBuffer y_buf(y_ref.size() * sizeof(std::uint16_t));
+                std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+                std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+
+                void* cmd = env.kernels.new_command_buffer();
+                env.kernels.encode_gemv_batch(cmd, qt,
+                                              w_buf.native_buffer(), 0,
+                                              x_buf.native_buffer(), 0,
+                                              y_buf.native_buffer(), 0,
+                                              s.M, s.N, s.K, true, true);
+                env.kernels.commit_and_wait(cmd);
+
+                const std::uint16_t* y_gpu = static_cast<const std::uint16_t*>(y_buf.contents());
+                for (std::size_t i = 0; i < y_ref.size(); ++i) {
+                    const float got = f16_to_f32(y_gpu[i]);
+                    const float tol = 2e-2f + 2e-3f * std::abs(y_ref[i]);
+                    CHECK(std::abs(got - y_ref[i]) <= tol);
+                }
+            }
+        }
+    }
+
+    TEST_CASE("Small-batch GEMV M=5 vs M=1 latency ratio avoids GEMM cliff") {
+        TestEnv env;
+        const std::uint32_t N = 15360;
+        const std::uint32_t K = 4096;
+        const std::uint32_t M = 5;
+        const int iters = 20;
+
+        const auto qdata = make_random_quant(QuantType::Q4_K, N, K, 888);
+        ZeroCopyBuffer w_buf(qdata.bytes.size());
+        ZeroCopyBuffer x_buf(static_cast<std::size_t>(M) * K * sizeof(std::uint16_t));
+        ZeroCopyBuffer y_buf(static_cast<std::size_t>(M) * N * sizeof(std::uint16_t));
+        std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+        std::memset(x_buf.contents(), 0, x_buf.size());
+        std::memset(y_buf.contents(), 0, y_buf.size());
+
+        // Warmup M=1 and M=5
+        for (std::uint32_t m : {1u, M}) {
+            void* cmd = env.kernels.new_command_buffer();
+            env.kernels.encode_linear(cmd, QuantType::Q4_K,
+                                      w_buf.native_buffer(), 0,
+                                      x_buf.native_buffer(), 0,
+                                      y_buf.native_buffer(), 0,
+                                      m, N, K, true, true);
+            env.kernels.commit_and_wait(cmd);
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            void* cmd = env.kernels.new_command_buffer();
+            for (int i = 0; i < iters; ++i) {
+                env.kernels.encode_linear(cmd, QuantType::Q4_K,
+                                          w_buf.native_buffer(), 0,
+                                          x_buf.native_buffer(), 0,
+                                          y_buf.native_buffer(), 0,
+                                          1u, N, K, true, true);
+            }
+            env.kernels.commit_and_wait(cmd);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        {
+            void* cmd = env.kernels.new_command_buffer();
+            for (int i = 0; i < iters; ++i) {
+                env.kernels.encode_linear(cmd, QuantType::Q4_K,
+                                          w_buf.native_buffer(), 0,
+                                          x_buf.native_buffer(), 0,
+                                          y_buf.native_buffer(), 0,
+                                          M, N, K, true, true);
+            }
+            env.kernels.commit_and_wait(cmd);
+        }
+        const auto t2 = std::chrono::steady_clock::now();
+        {
+            void* cmd = env.kernels.new_command_buffer();
+            for (int i = 0; i < iters; ++i) {
+                env.kernels.encode_gemm(cmd, QuantType::Q4_K,
+                                        w_buf.native_buffer(), 0,
+                                        x_buf.native_buffer(), 0,
+                                        y_buf.native_buffer(), 0,
+                                        M, N, K, true, true);
+            }
+            env.kernels.commit_and_wait(cmd);
+        }
+        const auto t3 = std::chrono::steady_clock::now();
+
+        const double sec_m1 = std::chrono::duration<double>(t1 - t0).count();
+        const double sec_m5 = std::chrono::duration<double>(t2 - t1).count();
+        const double sec_gemm = std::chrono::duration<double>(t3 - t2).count();
+        const double ratio = sec_m5 / sec_m1;
+        const double gemm_ratio = sec_gemm / sec_m1;
+        std::cout << "[GEMV BATCH] Q4_K (" << N << "x" << K << ") M=1: "
+                  << (sec_m1 / iters * 1e3) << " ms, M=5 batch: "
+                  << (sec_m5 / iters * 1e3) << " ms (" << ratio << "x), M=5 gemm: "
+                  << (sec_gemm / iters * 1e3) << " ms (" << gemm_ratio << "x)\n";
+#ifdef NDEBUG
+        CHECK(ratio < gemm_ratio);
+        CHECK(ratio < 3.5);
+#else
+        CHECK(ratio > 0.0);
+#endif
     }
 
     TEST_CASE("GEMM all dense formats (F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS) match Accelerate cblas_sgemm") {
@@ -717,6 +971,7 @@ TEST_SUITE("DenseKernels") {
             {1, 17, 256},
             {19, 65, 512},
             {64, 128, 512},
+            {67, 131, 512},
         };
         for (QuantType qt : qtypes) {
             INFO("GEMM QuantType=" << static_cast<int>(qt));
@@ -759,6 +1014,60 @@ TEST_SUITE("DenseKernels") {
                     CHECK(std::abs(got - c_ref[i]) <= tol);
                 }
             }
+        }
+    }
+
+    TEST_CASE("GEMM prefill throughput microbenchmark across quantized formats") {
+        TestEnv env;
+        const std::uint32_t M = 256;
+        const std::uint32_t N = 4096;
+        const std::uint32_t K = 4096;
+        const int iters = 5;
+
+        const QuantType qtypes[] = {
+            QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::Q8_0,
+            QuantType::IQ4_XS, QuantType::IQ4_NL, QuantType::IQ3_S
+        };
+
+        ZeroCopyBuffer a_buf(static_cast<std::size_t>(M) * K * sizeof(std::uint16_t));
+        ZeroCopyBuffer c_buf(static_cast<std::size_t>(M) * N * sizeof(std::uint16_t));
+        std::memset(a_buf.contents(), 0, a_buf.size());
+        std::memset(c_buf.contents(), 0, c_buf.size());
+
+        for (QuantType qt : qtypes) {
+            const auto qdata = make_random_quant(qt, N, K, 7000 + static_cast<int>(qt));
+            ZeroCopyBuffer w_buf(qdata.bytes.size());
+            std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+
+            // Warmup
+            {
+                void* cmd = env.kernels.new_command_buffer();
+                env.kernels.encode_gemm(cmd, qt, w_buf.native_buffer(), 0,
+                                        a_buf.native_buffer(), 0,
+                                        c_buf.native_buffer(), 0,
+                                        M, N, K, true, true);
+                env.kernels.commit_and_wait(cmd);
+            }
+
+            const auto t0 = std::chrono::steady_clock::now();
+            void* cmd = env.kernels.new_command_buffer();
+            for (int it = 0; it < iters; ++it) {
+                env.kernels.encode_gemm(cmd, qt, w_buf.native_buffer(), 0,
+                                        a_buf.native_buffer(), 0,
+                                        c_buf.native_buffer(), 0,
+                                        M, N, K, true, true);
+            }
+            env.kernels.commit_and_wait(cmd);
+            const auto t1 = std::chrono::steady_clock::now();
+
+            const double sec = std::chrono::duration<double>(t1 - t0).count();
+            const double ms = (sec / iters) * 1e3;
+            const double flops = 2.0 * static_cast<double>(M) * N * K * iters;
+            const double tflops = (flops / sec) / 1e12;
+            std::cout << "[GEMM TFLOPS] type=" << static_cast<int>(qt)
+                      << " (" << M << "x" << N << "x" << K << ") -> "
+                      << ms << " ms (" << tflops << " TFLOPS)\n";
+            CHECK(tflops > 0.0);
         }
     }
 

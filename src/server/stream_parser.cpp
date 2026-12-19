@@ -1,8 +1,8 @@
 #include <m1infer/server/stream_parser.hpp>
-
-#include <nlohmann/json.hpp>
+#include <m1infer/server/json_support.hpp>
 
 #include <algorithm>
+#include <utility>
 #include <optional>
 #include <utility>
 
@@ -44,7 +44,6 @@ std::size_t partial_tag_suffix_len(std::string_view s, std::string_view tag) {
 // Parse one complete raw `<tool_call>...</tool_call>` block. Returns nullopt
 // on any malformation (caller falls back to raw content).
 std::optional<ToolCallDelta> parse_tool_call(std::string_view raw, int index) {
-    using ordered_json = nlohmann::ordered_json;
     if (!raw.starts_with(kToolCallOpen) || !raw.ends_with(kToolCallClose)) {
         return std::nullopt;
     }
@@ -78,7 +77,7 @@ std::optional<ToolCallDelta> parse_tool_call(std::string_view raw, int index) {
     }
     body = body.substr(0, fn_close);
 
-    ordered_json args = ordered_json::object();
+    std::vector<std::pair<std::string, std::string>> kvs;
     constexpr std::string_view kParameterOpen = "<parameter=";
     while (true) {
         body = trim(body);
@@ -106,16 +105,7 @@ std::optional<ToolCallDelta> parse_tool_call(std::string_view raw, int index) {
             return std::nullopt;
         }
         const std::string_view value = trim(rest.substr(0, p_close));
-        if (value.empty()) {
-            args[std::string(p_name)] = "";
-        } else {
-            auto parsed = ordered_json::parse(value, nullptr, /*allow_exceptions=*/false);
-            if (!parsed.is_discarded()) {
-                args[std::string(p_name)] = std::move(parsed);
-            } else {
-                args[std::string(p_name)] = std::string(value);
-            }
-        }
+        kvs.emplace_back(std::string(p_name), std::string(value));
         body = rest.substr(p_close + kParameterClose.size());
     }
 
@@ -123,7 +113,7 @@ std::optional<ToolCallDelta> parse_tool_call(std::string_view raw, int index) {
     tc.index = index;
     tc.id = "call_qwen_" + std::to_string(index);
     tc.name = std::string(name);
-    tc.arguments = args.dump();
+    tc.arguments = json_object_from_kv_pairs(kvs);
     return tc;
 }
 
@@ -384,143 +374,7 @@ std::size_t partial_suffix_len(std::string_view s, std::string_view tag) {
     return best;
 }
 
-struct GemmaValueParser {
-    std::string_view s;
-    std::size_t pos = 0;
-    bool ok = true;
-
-    void skip_ws() {
-        while (pos < s.size() && is_space(s[pos])) ++pos;
-    }
-    bool consume(std::string_view tok) {
-        if (s.substr(pos).starts_with(tok)) {
-            pos += tok.size();
-            return true;
-        }
-        return false;
-    }
-    // Parses a `<|"|>...<|"|>` delimited string at pos.
-    bool parse_delimited_string(std::string& out) {
-        constexpr std::string_view delim = "<|\"|>";
-        if (!s.substr(pos).starts_with(delim)) return false;
-        const std::size_t begin = pos + delim.size();
-        const std::size_t end = s.find(delim, begin);
-        if (end == std::string_view::npos) return false;
-        out = std::string(s.substr(begin, end - begin));
-        pos = end + delim.size();
-        return true;
-    }
-    nlohmann::ordered_json parse_value() {
-        using ordered_json = nlohmann::ordered_json;
-        skip_ws();
-        if (pos >= s.size()) {
-            ok = false;
-            return {};
-        }
-        const char c = s[pos];
-        if (c == '<') {
-            std::string str;
-            if (!parse_delimited_string(str)) {
-                ok = false;
-                return {};
-            }
-            return ordered_json(str);
-        }
-        if (c == '{') {
-            ++pos;
-            ordered_json obj = ordered_json::object();
-            skip_ws();
-            if (pos < s.size() && s[pos] == '}') {
-                ++pos;
-                return obj;
-            }
-            while (ok) {
-                skip_ws();
-                std::string key;
-                if (pos < s.size() && s[pos] == '<') {
-                    if (!parse_delimited_string(key)) {
-                        ok = false;
-                        return {};
-                    }
-                } else {
-                    const std::size_t key_begin = pos;
-                    while (pos < s.size() && s[pos] != ':' && s[pos] != ',' && s[pos] != '}') {
-                        ++pos;
-                    }
-                    key = std::string(trim(s.substr(key_begin, pos - key_begin)));
-                    if (key.empty()) {
-                        ok = false;
-                        return {};
-                    }
-                }
-                skip_ws();
-                if (pos >= s.size() || s[pos] != ':') {
-                    ok = false;
-                    return {};
-                }
-                ++pos;
-                obj[key] = parse_value();
-                if (!ok) return {};
-                skip_ws();
-                if (pos < s.size() && s[pos] == ',') {
-                    ++pos;
-                    continue;
-                }
-                if (pos < s.size() && s[pos] == '}') {
-                    ++pos;
-                    break;
-                }
-                ok = false;
-                return {};
-            }
-            return obj;
-        }
-        if (c == '[') {
-            ++pos;
-            ordered_json arr = ordered_json::array();
-            skip_ws();
-            if (pos < s.size() && s[pos] == ']') {
-                ++pos;
-                return arr;
-            }
-            while (ok) {
-                arr.push_back(parse_value());
-                if (!ok) return {};
-                skip_ws();
-                if (pos < s.size() && s[pos] == ',') {
-                    ++pos;
-                    continue;
-                }
-                if (pos < s.size() && s[pos] == ']') {
-                    ++pos;
-                    break;
-                }
-                ok = false;
-                return {};
-            }
-            return arr;
-        }
-        if (consume("null")) return ordered_json(nullptr);
-        if (consume("true")) return ordered_json(true);
-        if (consume("false")) return ordered_json(false);
-        // Bare number token.
-        const std::size_t begin = pos;
-        while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' &&
-               !is_space(s[pos])) {
-            ++pos;
-        }
-        auto parsed =
-            nlohmann::ordered_json::parse(s.substr(begin, pos - begin), nullptr, false);
-        if (parsed.is_discarded() || !parsed.is_number()) {
-            ok = false;
-            return {};
-        }
-        return parsed;
-    }
-};
-
 std::optional<ToolCallDelta> parse_gemma_tool_call(std::string_view raw, int index) {
-    using ordered_json = nlohmann::ordered_json;
     constexpr std::string_view kOpen = "<|tool_call>";
     constexpr std::string_view kClose = "<tool_call|>";
     if (!raw.starts_with(kOpen) || !raw.ends_with(kClose)) {
@@ -545,20 +399,15 @@ std::optional<ToolCallDelta> parse_gemma_tool_call(std::string_view raw, int ind
             return std::nullopt;
         }
     }
-    GemmaValueParser parser{inner.substr(brace), 0, true};
-    ordered_json args = parser.parse_value();
-    if (!parser.ok || !args.is_object()) {
-        return std::nullopt;
-    }
-    parser.skip_ws();
-    if (parser.pos != parser.s.size()) {
+    auto args_json = parse_gemma_tool_args_json(inner.substr(brace));
+    if (!args_json) {
         return std::nullopt;
     }
     ToolCallDelta tc;
     tc.index = index;
     tc.id = "call_gemma4_" + std::to_string(index);
     tc.name = std::string(name);
-    tc.arguments = args.dump();
+    tc.arguments = std::move(*args_json);
     return tc;
 }
 
@@ -638,6 +487,9 @@ ParsedDelta Gemma4StreamParser::force_close_reasoning() {
 
 ParsedDelta Gemma4StreamParser::clean_close_reasoning() {
     ParsedDelta delta;
+    if (incomplete_utf8_tail_len(pending_) > 0) {
+        drop_leading_continuations_ = true;
+    }
     pending_.clear();
     strip_leading_newline_ = false;
     const std::size_t lt = reasoning_text_.rfind('<');
@@ -705,11 +557,24 @@ ParsedDelta Gemma4StreamParser::process(bool /*final*/) {
             }
             std::size_t safe = pending_.size() - incomplete_utf8_tail_len(pending_);
             safe = std::min(safe, pending_.size() - partial_suffix_len(pending_, kChannelClose));
+            const std::size_t lt = std::string_view(pending_).rfind('<');
+            if (lt != std::string_view::npos &&
+                std::string_view(pending_).find('>', lt) == std::string_view::npos) {
+                safe = std::min(safe, lt);
+            }
             emit_reasoning(delta, std::string_view(pending_).substr(0, safe));
             pending_.erase(0, safe);
             break;
         }
         if (mode_ == Mode::Content) {
+            if (drop_leading_continuations_ && !pending_.empty()) {
+                const auto first = static_cast<unsigned char>(pending_.front());
+                if ((first & 0xC0u) == 0x80u) {
+                    pending_.erase(pending_.begin());
+                    continue;
+                }
+                drop_leading_continuations_ = false;
+            }
             if (!opts_.parse_tool_calls) {
                 const std::size_t safe = pending_.size() - incomplete_utf8_tail_len(pending_);
                 emit_content(delta, std::string_view(pending_).substr(0, safe));
