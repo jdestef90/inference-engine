@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -14,6 +15,17 @@
 #include <vector>
 
 namespace m1infer::core {
+
+class Qwen4ExpPrefixPool;
+
+// Where a bound qwen4exp tensor belongs. The embedded nextn MTP head is
+// recognized and kept bound, but the trunk forward never executes it:
+// speculative decoding through that head is deferred.
+enum class Qwen4ExpTensorRole : std::uint8_t {
+    Trunk,    // dense/attention/SSM/MoE/HC/PLE-projection tensor of an executable layer
+    Nextn,    // tensor of an embedded nextn MTP block (head or body)
+    PleTable, // the streamed per-layer n-gram embedding table
+};
 
 // Architecture metadata for `qwen4exp` (Qwen4-35B-A3B): a 41-layer hybrid
 // (30 GatedDeltaNet SSM + 11 full-attention layers), 256-expert MoE with a
@@ -87,6 +99,13 @@ struct Qwen4ExpConfig {
     bool has_ple(std::uint32_t layer_idx) const;
     std::uint64_t ple_table_rows() const;
 
+    // Executable trunk layers: block_count minus the embedded nextn MTP blocks.
+    std::uint32_t trunk_layer_count() const;
+    // True for the embedded nextn MTP block(s), which are bound but never run.
+    bool is_nextn_layer(std::uint32_t layer_idx) const;
+    // Classifies one GGUF tensor name as trunk, nextn, or the PLE table.
+    Qwen4ExpTensorRole tensor_role(std::string_view name) const;
+
     metal::GatedDeltaNetConfig ssm_config() const;
     metal::PagedAttentionConfig attn_config(metal::KvQuantType kv_type) const;
     std::uint64_t kv_bytes_per_page() const;
@@ -103,6 +122,7 @@ struct Qwen4ExpTensorRef {
     std::uint32_t n_dims = 0;
     std::array<std::uint64_t, 4> dims = {1, 1, 1, 1};
     weights::GgmlType type = weights::GgmlType::F32;
+    Qwen4ExpTensorRole role = Qwen4ExpTensorRole::Trunk;
 
     std::uint64_t element_count() const;
 };
@@ -145,6 +165,10 @@ public:
 
     const Qwen4ExpTensorRef* find(std::string_view name) const;
     const std::vector<Qwen4ExpTensorRef>& tensors() const { return tensors_; }
+    // Bound tensors of the embedded nextn MTP head and its block body. They
+    // are classified and kept for a later speculative-decode ticket, but no
+    // runtime path loads or executes them.
+    std::vector<const Qwen4ExpTensorRef*> nextn_tensors() const;
     const Qwen4ExpExpertLayout& expert_layout(std::uint32_t layer) const;
 
     // Raw bytes of one tensor, read from its owning shard.
@@ -170,6 +194,41 @@ private:
 // Dequantizes `n_elements` values of `type` from `src` into `dst`.
 void dequantize_to_f32(weights::GgmlType type, const std::uint8_t* src, float* dst,
                        std::uint64_t n_elements);
+
+// KV Page backing shared by every branch of a Prefix State tree. One K and one
+// V buffer per layer (empty on SSM layers); physical page `p` occupies
+// [p*page_tokens*kv_dim, (p+1)*page_tokens*kv_dim). A branch addresses it
+// through ForwardState::page_table, so sibling branches share pages
+// copy-on-write instead of copying KV.
+struct Qwen4ExpKvPagePool {
+    std::uint32_t page_tokens = 0;
+    std::uint32_t kv_dim = 0;
+    std::vector<std::vector<float>> k; // per layer
+    std::vector<std::vector<float>> v; // per layer
+
+    std::uint64_t page_bytes() const {
+        return static_cast<std::uint64_t>(page_tokens) * kv_dim * sizeof(float);
+    }
+};
+
+// Options for a Warm Prefix Turn through a Prefix State pool.
+struct Qwen4ExpWarmOptions {
+    std::uint64_t branch_id = 1;
+    std::uint32_t system_prefix_len = 0;
+    bool capture_turn_tip = true;
+    std::function<bool()> should_abort;
+};
+
+struct Qwen4ExpWarmResult {
+    std::uint32_t cache_n = 0;   // reused prefix tokens
+    std::uint32_t prompt_n = 0;  // tokens actually evaluated
+    std::uint32_t checkpoints_captured = 0;
+    bool aborted = false;
+    bool restored_from_prefix_store = false;
+    double prefix_restore_ms = 0.0;
+    // Full-vocabulary logits of the last evaluated token (empty on abort).
+    std::vector<float> logits;
+};
 
 // Executes one SSM layer end-to-end on the CPU from bound split-GGUF weights:
 // Hyper-Connections around GatedDeltaNet, then Hyper-Connections around the
@@ -198,6 +257,11 @@ public:
         // the exact F32 values.
         bool kv_f16 = false;
         std::vector<std::int32_t> tokens;
+        // When set, full-attention KV lives in the shared page pool and
+        // `page_table` (logical page -> physical page) addresses it; otherwise
+        // it lives in the contiguous per-layer k_cache/v_cache below.
+        Qwen4ExpKvPagePool* kv_pages = nullptr;
+        std::vector<std::uint32_t> page_table;
         // One entry per layer; only full-attention layers use k/v and only SSM
         // layers use conv/ssm. Each is laid out for that layer's own shape.
         std::vector<std::vector<float>> k_cache;
@@ -227,6 +291,22 @@ public:
     // from the state, and requires a non-empty prefix.
     std::vector<float> eval_logits_f32_warm(std::span<const std::int32_t> tokens,
                                             ForwardState& state) const;
+
+    // Branched Warm Prefix Turn: reuses the longest common prefix from `pool`
+    // (restoring the SSM/PLE checkpoint and sharing KV Pages), evaluates only
+    // the suffix, and commits the result with structural checkpoints. On abort
+    // the completed KV Pages and an abort-boundary checkpoint are preserved.
+    Qwen4ExpWarmResult prefill_warm(std::span<const std::int32_t> tokens,
+                                    Qwen4ExpPrefixPool& pool,
+                                    ForwardState& state,
+                                    const Qwen4ExpWarmOptions& opts = {}) const;
+
+    // prefill_warm + returns its last-token logits (empty when aborted).
+    std::vector<float> eval_logits_f32_warm(std::span<const std::int32_t> tokens,
+                                            Qwen4ExpPrefixPool& pool,
+                                            ForwardState& state,
+                                            const Qwen4ExpWarmOptions& opts = {},
+                                            Qwen4ExpWarmResult* out_result = nullptr) const;
 
 private:
     Qwen4ExpWeights weights_;

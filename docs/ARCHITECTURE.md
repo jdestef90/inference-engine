@@ -140,6 +140,7 @@ m1infer (CLI: serve | pack | bench)
 - **`Prefill Runner` seam (v2 ANE hook)**: Layer-stage execution interface accepting `(activation_chunk, layer_weights_view, active_prefix_state)` and producing `(updated_activations, written_kv_pages, prefix_checkpoints)`, keeping the prefix tree, **Prefix Store**, decode loop, and HTTP server decoupled from the compute backend.
 - **Split sampling**: GPU top-k pre-filter (`≤ 256` candidates, `< 2 KiB` transfer) + CPU final sampling (temperature, top-p, top-k, min-p, penalties, stop tokens), guaranteeing deterministic greedy argmax at `temperature: 0`.
 - **External MTP (`Gemma-4-12b` + `gemma4-assistant`)**: Chain up to `K = 4` (adaptive) draft steps 100% on GPU with zero CPU round-trips, verify `K+1` tokens in one batched `Gemma-4-12b` Metal pass, and roll back rejected tail tokens in place inside the active **KV Page**.
+- **Embedded MTP (`Qwen4-35B-A3B` `nextn` head)**: The `nextn` block is classified at bind time (`Qwen4ExpTensorRole::Nextn`) and its head tensors are loaded deliberately, but it is never executed: the trunk runs `block_count - nextn_predict_layers` layers with no KV or recurrent state for the MTP block. Speculative decoding through this head is deferred to a later milestone.
 
 ---
 
@@ -217,7 +218,7 @@ m1infer (CLI: serve | pack | bench)
 4. **M4 — `gemma4` Family + GPU-Chained External MTP (`Gemma-4-12b`)**: SWA-1024 + global attention, GeGLU, `gemma4` tokenizer & streaming parser, and GPU-chained `K=4` `gemma4-assistant` MTP drafting with in-place tail **KV Page** rollback.
 5. **M5 — Lossless `Weight Pack` & `Expert-Streamed` MoEs (`Qwen3.6-35B-A3B`, `Gemma-4-26B-A4B`)**: `m1infer pack` + raw `.gguf` fallback, fused MoE top-k gather-GEMM, 4-thread `F_NOCACHE` `pread` + `MTLSharedEvent` overlap (**Prefill Staging Ring** + cached-first wave splitting), scan-resistant SLRU/TinyLFU **Expert Cache**, and live macOS memory-pressure trim-down.
 6. **M6 — Full M1 16 GB Parity & Benchmark Gate**: Updated Tier-2 Python suite against [`docs/benchmarks/m1-16gb-baseline.json`](benchmarks/m1-16gb-baseline.json) validating all 4 models, rotation swaps, and zero swap growth.
-7. **M7 (post-v1, `feat/qwen4exp`) — `qwen4exp` (`Qwen4-35B-A3B`)**: split-GGUF loading, hybrid SSM + full attention with 4-stream Hyper-Connections, `BF16` Sparse Attention Indexer, NVMe-streamed N-gram PLE table, 256-expert MoE, and `nextn` MTP head, gated against the `Qwen4-35B-A3B` baseline rows in [`docs/benchmarks/m1-16gb-baseline.md`](benchmarks/m1-16gb-baseline.md).
+7. **M7 (post-v1, `feat/qwen4exp`) — `qwen4exp` (`Qwen4-35B-A3B`)**: split-GGUF loading, hybrid SSM + full attention with 4-stream Hyper-Connections, `BF16` Sparse Attention Indexer, NVMe-streamed N-gram PLE table, 256-expert MoE, and the `nextn` MTP head (classified and loaded, not executed; speculative decode deferred), gated against the `Qwen4-35B-A3B` baseline rows in [`docs/benchmarks/m1-16gb-baseline.md`](benchmarks/m1-16gb-baseline.md).
 
 ---
 
@@ -228,4 +229,5 @@ m1infer (CLI: serve | pack | bench)
 - Universal model-zoo support beyond the supported families (`qwen35`/`qwen35moe`, `gemma4`, and `qwen4exp` on `feat/qwen4exp`).
 - ANE / CoreML cold-prefill backend (deferred to v2 behind the **Prefill Runner** seam).
 - `Qwen3.6-35B-A3B` embedded `blk.40` SSM MTP rollback (the `qwen4exp` architecture that was formerly listed here is now covered on `feat/qwen4exp`).
+- Speculative decoding through `qwen4exp`'s embedded `nextn` MTP head (the head is classified and bound, but only the trunk forward is implemented).
 - GBNF grammar-constrained decoding (`response_format: json_schema` / forced `tool_choice` grammars; v1 supports `tool_choice: "auto" | "none"` and returns `400` on unsupported constrained grammars).
