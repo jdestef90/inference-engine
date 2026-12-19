@@ -1,0 +1,808 @@
+#include <m1infer/core/qwen4exp_metal_runner.hpp>
+
+#include <m1infer/core/quant_utils.hpp>
+
+#ifdef M1INFER_EMBEDDED_SHADER_HEADER
+#include M1INFER_EMBEDDED_SHADER_HEADER
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace m1infer::core {
+
+namespace {
+
+constexpr std::size_t align256(std::size_t v) {
+    return (v + 255u) & ~std::size_t(255u);
+}
+
+std::uint16_t f32_to_f16_bits(float v) {
+    const __fp16 h = static_cast<__fp16>(v);
+    std::uint16_t bits = 0;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+float f16_bits_to_f32(std::uint16_t bits) {
+    __fp16 h;
+    std::memcpy(&h, &bits, sizeof(h));
+    return static_cast<float>(h);
+}
+
+metal::ShaderLibraryOptions make_shader_options(const Qwen4ExpMetalRunnerOptions& opts) {
+    metal::ShaderLibraryOptions slo;
+    slo.shader_dir = opts.shader_dir;
+    slo.no_shader_cache = opts.no_shader_cache;
+#ifdef M1INFER_EMBEDDED_SHADER_HEADER
+    if (slo.shader_dir.empty()) {
+        slo.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
+        slo.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
+    }
+#endif
+    return slo;
+}
+
+TensorSlice require_tensor(const ExpertStreamedModelPool& pool, std::string_view name) {
+    const auto* tv = pool.find_tensor(name);
+    if (tv == nullptr) {
+        throw std::runtime_error("Qwen4ExpMetalRunner: missing required tensor '" +
+                                 std::string(name) + "'");
+    }
+    TensorSlice s;
+    s.mtl_buffer = pool.dense_buffer().native_buffer();
+    s.offset = tv->buffer_offset;
+    s.qtype = to_metal_quant(tv->descriptor.type, "Qwen4ExpMetalRunner");
+    for (int i = 0; i < 4; ++i) s.ne[i] = tv->descriptor.dims[i];
+    return s;
+}
+
+void encode_linear(metal::DenseKernels& kernels, void* cmd, const TensorSlice& w,
+                   const void* x_buf, std::size_t x_offset, void* y_buf, std::size_t y_offset,
+                   std::uint32_t M, bool y_is_f16 = true) {
+    if (w.mtl_buffer == nullptr) {
+        throw std::runtime_error("Qwen4ExpMetalRunner: missing required tensor");
+    }
+    kernels.encode_linear(cmd, w.qtype, w.mtl_buffer, w.offset, x_buf, x_offset, y_buf,
+                          y_offset, M, static_cast<std::uint32_t>(w.ne[1]),
+                          static_cast<std::uint32_t>(w.ne[0]), /*x_is_f16=*/true, y_is_f16);
+}
+
+float silu(float x) { return x / (1.0f + std::exp(-x)); }
+float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+std::vector<float> matvec(const std::vector<float>& w, std::uint32_t rows_out,
+                          std::uint32_t cols_in, std::span<const float> x) {
+    std::vector<float> y(rows_out, 0.0f);
+    for (std::uint32_t o = 0; o < rows_out; ++o) {
+        double acc = 0.0;
+        const float* row = w.data() + static_cast<std::size_t>(o) * cols_in;
+        for (std::uint32_t i = 0; i < cols_in; ++i) {
+            acc += static_cast<double>(row[i]) * static_cast<double>(x[i]);
+        }
+        y[o] = static_cast<float>(acc);
+    }
+    return y;
+}
+
+std::vector<float> grouped_rms_norm(std::span<const float> x, const std::vector<float>& w,
+                                   std::uint32_t hc, std::uint32_t d, float eps) {
+    std::vector<float> y(x.size());
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        double ss = 0.0;
+        for (std::uint32_t i = 0; i < d; ++i) {
+            const float v = x[s * d + i];
+            ss += static_cast<double>(v) * v;
+        }
+        const float inv = static_cast<float>(1.0 / std::sqrt(ss / d + eps));
+        for (std::uint32_t i = 0; i < d; ++i) {
+            y[s * d + i] = x[s * d + i] * inv * w[s * d + i];
+        }
+    }
+    return y;
+}
+
+void shift_conv_history(std::vector<float>& hist, std::uint32_t rows, std::uint32_t width,
+                        const float* newest) {
+    if (rows == 0) return;
+    if (rows > 1) {
+        std::memmove(hist.data(), hist.data() + width,
+                     static_cast<std::size_t>(rows - 1) * width * sizeof(float));
+    }
+    std::memcpy(hist.data() + static_cast<std::size_t>(rows - 1) * width, newest,
+                width * sizeof(float));
+}
+
+std::string layer_prefix(std::uint32_t layer) {
+    return "blk." + std::to_string(layer) + ".";
+}
+
+// Row indices the PLE gather reads for token `t` of the full sequence.
+std::vector<std::uint32_t> ple_rows_for(const Qwen4ExpConfig& cfg,
+                                       const std::vector<std::int32_t>& seq,
+                                       std::uint32_t t) {
+    const std::uint32_t n_gram = cfg.ple_ngram_size;
+    const std::uint32_t per_gram = cfg.ple_heads_per_ngram;
+    const std::int32_t eos = static_cast<std::int32_t>(cfg.ple_eos_token_id);
+    std::vector<std::int32_t> ctx(n_gram);
+    ctx[0] = seq[t];
+    bool cut = false;
+    for (std::uint32_t s = 1; s < n_gram; ++s) {
+        const std::int32_t prev = (t >= s) ? seq[t - s] : -1;
+        if (cut || prev < 0 || prev == eos) {
+            cut = true;
+            ctx[s] = eos;
+        } else {
+            ctx[s] = prev;
+        }
+    }
+    std::vector<std::uint32_t> rows;
+    rows.reserve((n_gram - 1) * per_gram);
+    for (std::uint32_t n = 2; n <= n_gram; ++n) {
+        std::uint64_t mixed = static_cast<std::uint64_t>(ctx[0]) * cfg.ple_layer_multipliers[0];
+        for (std::uint32_t j = 1; j < n; ++j) {
+            mixed ^= static_cast<std::uint64_t>(ctx[j]) * cfg.ple_layer_multipliers[j];
+        }
+        const std::uint32_t base = (n - 2) * per_gram;
+        for (std::uint32_t g = 0; g < per_gram; ++g) {
+            const std::uint32_t h = base + g;
+            rows.push_back(static_cast<std::uint32_t>(
+                mixed % cfg.ple_head_vocab_sizes[h] + cfg.ple_head_offsets[h]));
+        }
+    }
+    return rows;
+}
+
+} // namespace
+
+void Qwen4ExpMetalState::reset() {
+    prefix.reset();
+    tokens.clear();
+    for (auto& c : ple_conv) std::fill(c.begin(), c.end(), 0.0f);
+}
+
+Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
+                                         MemoryLedger* ledger,
+                                         const Qwen4ExpMetalRunnerOptions& opts)
+    : weights_(Qwen4ExpWeights::bind(pool.weight_pack()))
+    , pool_(&pool)
+    , ledger_(ledger)
+    , shader_runtime_(device_.handle(), make_shader_options(opts))
+    , kernels_(device_.handle(), shader_runtime_)
+    , paged_attn_(device_.handle(), shader_runtime_)
+    , gdn_(device_.handle(), shader_runtime_)
+    , moe_kernels_(device_.handle(), shader_runtime_)
+    , hyper_connection_(device_.handle(), shader_runtime_)
+    , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
+    , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
+    , kv_type_(opts.kv_type) {
+    cfg_ = weights_.config();
+    n_trunk_ = cfg_.trunk_layer_count();
+    if (n_trunk_ == 0) {
+        throw std::runtime_error("Qwen4ExpMetalRunner: no executable trunk layers");
+    }
+    if (pool.expert_count() != cfg_.n_experts) {
+        throw std::runtime_error("Qwen4ExpMetalRunner: expert count mismatch with weight pack");
+    }
+
+    ssm_layer_ = std::make_unique<Qwen4ExpSsmLayer>(
+        cfg_, kernels_, gdn_, moe_kernels_, hyper_connection_,
+        Qwen4ExpSsmLayerOptions{allocated_max_chunk_tokens_});
+    Qwen4ExpAttentionOptions aopts;
+    aopts.max_chunk_tokens = allocated_max_chunk_tokens_;
+    aopts.page_tokens = 256;
+    aopts.kv_type = kv_type_;
+    aopts.pre_norm = false;
+    aopts.residual_add = false;
+    attn_layer_ = std::make_unique<Qwen4ExpFullAttentionLayer>(cfg_, kernels_, paged_attn_,
+                                                              aopts);
+
+    streams_ = metal::ZeroCopyBuffer(static_cast<std::size_t>(allocated_max_chunk_tokens_) *
+                                    cfg_.hyper_connection_count * cfg_.d_model *
+                                    sizeof(std::uint16_t));
+
+    load_weights();
+    plan_scratch();
+    ensure_experts_resident();
+}
+
+Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
+    scratch_.release();
+    streams_.release();
+    if (ledger_ != nullptr && scratch_reserved_ > 0) {
+        ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
+        scratch_reserved_ = 0;
+    }
+}
+
+void Qwen4ExpMetalRunner::load_weights() {
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+
+    output_weight_ = require_tensor(*pool_, "output.weight");
+
+    // Hyper-Connection weights live in their own buffers: the Metal kernels
+    // address them as bare handles with no byte offset.
+    auto upload_hc = [this](const std::string& name) -> const void* {
+        const auto vals = weights_.read_f32(name);
+        metal::ZeroCopyBuffer buf(vals.size() * sizeof(float));
+        std::memcpy(buf.contents(), vals.data(), vals.size() * sizeof(float));
+        hc_buffers_.push_back(std::move(buf));
+        return hc_buffers_.back().native_buffer();
+    };
+    output_hc_.norm_weight = upload_hc("output_hc_norm.weight");
+    output_hc_.down_inject_weight = upload_hc("output_hc_down.weight");
+    output_hc_.up_weight = upload_hc("output_hc_up.weight");
+
+    layers_.resize(n_trunk_);
+    attn_views_.resize(n_trunk_);
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        LayerView& lv = layers_[l];
+        lv.is_full_attention = cfg_.is_full_attention(l);
+        lv.has_ple = cfg_.has_ple(l);
+        const std::string p = layer_prefix(l);
+        lv.hc_attn.norm_weight = upload_hc(p + "hc_attn_norm.weight");
+        lv.hc_attn.down_inject_weight = upload_hc(p + "hc_attn_down_inject.weight");
+        lv.hc_attn.up_weight = upload_hc(p + "hc_attn_up.weight");
+        lv.hc_ffn.norm_weight = upload_hc(p + "hc_ffn_norm.weight");
+        lv.hc_ffn.down_inject_weight = upload_hc(p + "hc_ffn_down_inject.weight");
+        lv.hc_ffn.up_weight = upload_hc(p + "hc_ffn_up.weight");
+
+        lv.router = require_tensor(*pool_, p + "ffn_gate_inp.weight");
+        lv.shexp_gate_inp = require_tensor(*pool_, p + "ffn_gate_inp_shexp.weight");
+        lv.shexp_gate = require_tensor(*pool_, p + "ffn_gate_shexp.weight");
+        lv.shexp_up = require_tensor(*pool_, p + "ffn_up_shexp.weight");
+        lv.shexp_down = require_tensor(*pool_, p + "ffn_down_shexp.weight");
+
+        lv.ssm.hc_attn = lv.hc_attn;
+        lv.ssm.hc_ffn = lv.hc_ffn;
+        lv.ssm.router = lv.router;
+        lv.ssm.shexp_gate_inp = lv.shexp_gate_inp;
+        lv.ssm.shexp_gate = lv.shexp_gate;
+        lv.ssm.shexp_up = lv.shexp_up;
+        lv.ssm.shexp_down = lv.shexp_down;
+        lv.ssm.expert_layout = weights_.expert_layout(l);
+
+        LayerWeightsView& av = attn_views_[l];
+        av.layer_idx = l;
+        av.is_full_attention = lv.is_full_attention;
+        if (lv.is_full_attention) {
+            av.attn_q = require_tensor(*pool_, p + "attn_q.weight");
+            av.attn_k = require_tensor(*pool_, p + "attn_k.weight");
+            av.attn_v = require_tensor(*pool_, p + "attn_v.weight");
+            av.attn_output = require_tensor(*pool_, p + "attn_output.weight");
+            av.attn_q_norm = require_tensor(*pool_, p + "attn_q_norm.weight");
+            av.attn_k_norm = require_tensor(*pool_, p + "attn_k_norm.weight");
+        } else {
+            lv.ssm.attn_qkv_gate = require_tensor(*pool_, p + "attn_qkv_gate.weight");
+            lv.ssm.ssm_beta_alpha = require_tensor(*pool_, p + "ssm_beta_alpha.weight");
+            lv.ssm.ssm_conv1d = require_tensor(*pool_, p + "ssm_conv1d.weight");
+            lv.ssm.ssm_a = require_tensor(*pool_, p + "ssm_a");
+            lv.ssm.ssm_dt_bias = require_tensor(*pool_, p + "ssm_dt.bias");
+            lv.ssm.ssm_norm = require_tensor(*pool_, p + "ssm_norm.weight");
+            lv.ssm.ssm_out = require_tensor(*pool_, p + "ssm_out.weight");
+        }
+    }
+    (void)hc;
+    (void)d;
+}
+
+void Qwen4ExpMetalRunner::ensure_experts_resident() {
+    auto& cache = pool_->expert_cache();
+    const std::uint64_t needed = static_cast<std::uint64_t>(n_trunk_) * cfg_.n_experts;
+    if (cache.capacity_slots() < needed) {
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner: the Expert Cache holds " +
+            std::to_string(cache.capacity_slots()) + " experts but all " +
+            std::to_string(needed) +
+            " trunk experts must be resident until expert streaming lands (#83)");
+    }
+    std::vector<metal::MoEExpertSlot> table(static_cast<std::size_t>(n_trunk_) * cfg_.n_experts);
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
+            const auto slot = cache.insert(expert_key(l, e));
+            if (!slot.has_value()) {
+                throw std::runtime_error("Qwen4ExpMetalRunner: Expert Cache refused an expert");
+            }
+            table[static_cast<std::size_t>(l) * cfg_.n_experts + e] = {0u, *slot};
+        }
+    }
+    // plan_scratch must have run first: copy into its slot-table region.
+    std::memcpy(static_cast<std::uint8_t*>(scratch_.contents()) + off_slot_table_, table.data(),
+                table.size() * sizeof(metal::MoEExpertSlot));
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        layers_[l].slot_table_offset =
+            off_slot_table_ + static_cast<std::size_t>(l) * cfg_.n_experts *
+                                   sizeof(metal::MoEExpertSlot);
+    }
+}
+
+void Qwen4ExpMetalRunner::plan_scratch() {
+    const std::uint32_t M = allocated_max_chunk_tokens_;
+    const std::uint32_t d = cfg_.d_model;
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t n_experts = cfg_.n_experts;
+    const std::uint32_t top_k = cfg_.top_k_experts;
+    const std::uint32_t expert_ff = cfg_.expert_ff;
+    const std::uint32_t shared_ff = cfg_.shared_ff;
+    const std::uint32_t ple_heads = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
+    const std::uint32_t ple_dim = ple_heads * cfg_.ple_embd_per_layer;
+    const std::uint32_t vocab = cfg_.vocab_size;
+    constexpr std::size_t f16 = sizeof(std::uint16_t);
+    constexpr std::size_t f32 = sizeof(float);
+
+    std::size_t cur = 0;
+    auto take = [&](std::size_t n) {
+        const std::size_t at = cur;
+        cur = align256(cur + n);
+        return at;
+    };
+    off_x_attn_ = take(static_cast<std::size_t>(M) * d * f16);
+    off_proj_ = take(static_cast<std::size_t>(M) * d * f16);
+    off_x_ffn_ = take(static_cast<std::size_t>(M) * d * f16);
+    off_moe_out_ = take(static_cast<std::size_t>(M) * d * f16);
+    off_shared_out_ = take(static_cast<std::size_t>(M) * d * f16);
+    off_router_ = take(static_cast<std::size_t>(M) * n_experts * f32);
+    off_shexp_scalar_ = take(static_cast<std::size_t>(M) * f32);
+    off_shexp_gate_ = take(static_cast<std::size_t>(M) * shared_ff * f16);
+    off_shexp_up_ = take(static_cast<std::size_t>(M) * shared_ff * f16);
+    off_topk_ids_ = take(static_cast<std::size_t>(M) * top_k * sizeof(std::uint32_t));
+    off_topk_weights_ = take(static_cast<std::size_t>(M) * top_k * f32);
+    off_moe_scratch_ = take(metal::MoEKernels::scratch_bytes(M, n_experts, top_k, d, expert_ff));
+    off_slot_table_ = take(static_cast<std::size_t>(n_trunk_) * n_experts *
+                          sizeof(metal::MoEExpertSlot));
+    off_head_ = take(static_cast<std::size_t>(d) * f16);
+    off_logits_ = take(static_cast<std::size_t>(vocab) * f32);
+    off_token_ids_ = take(static_cast<std::size_t>(M) * sizeof(std::uint32_t));
+    if (ple_dim > 0) {
+        off_ple_emb_ = take(static_cast<std::size_t>(M) * ple_dim * f32);
+        off_ple_rows_ = take(static_cast<std::size_t>(M) * ple_heads * sizeof(std::uint32_t));
+    }
+    // Keep a little room so tiny synthetic geometries never allocate 0 bytes.
+    scratch_ = metal::ScratchHeap(std::max<std::size_t>(cur, 256), device_.handle());
+    if (ledger_ != nullptr) {
+        scratch_reserved_ = ledger_->reserve(page_align(scratch_.size()), LedgerCategory::Scratch);
+    }
+
+    const std::uint32_t hc_dim = hc * d;
+    (void)hc_dim;
+}
+
+Qwen4ExpMetalState Qwen4ExpMetalRunner::create_state(std::uint32_t max_seq_len,
+                                                     metal::KvQuantType kv_type) const {
+    if (kv_type != kv_type_) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::create_state: kv_type must match the runner's");
+    }
+    Qwen4ExpMetalState st;
+    ActivePrefixState& prefix = st.prefix;
+    prefix.n_layers = n_trunk_;
+    prefix.page_tokens = 256;
+    prefix.kv_type = kv_type;
+    prefix.attn_cfg = cfg_.attn_config(kv_type);
+    prefix.attn_cfg.page_tokens = 256;
+    prefix.max_pages = (max_seq_len + prefix.page_tokens - 1u) / prefix.page_tokens;
+    if (prefix.max_pages == 0) prefix.max_pages = 1;
+    prefix.page_table_buf = metal::ZeroCopyBuffer(prefix.max_pages * sizeof(std::uint32_t));
+    auto* pt = static_cast<std::uint32_t*>(prefix.page_table_buf.contents());
+    for (std::uint32_t p = 0; p < prefix.max_pages; ++p) pt[p] = p;
+
+    const std::size_t page_bytes = metal::PagedAttention::kv_page_bytes(prefix.attn_cfg);
+    const std::size_t pool_bytes = static_cast<std::size_t>(prefix.max_pages) * page_bytes;
+    const auto ssm_cfg = cfg_.ssm_config();
+    prefix.layer_state_index.resize(n_trunk_);
+    prefix.layer_is_full_attention.resize(n_trunk_);
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        if (cfg_.is_full_attention(l)) {
+            prefix.layer_is_full_attention[l] = true;
+            prefix.layer_state_index[l] = prefix.attn_kv.size();
+            ActivePrefixState::AttentionLayerKv kv;
+            kv.layer_idx = l;
+            kv.k_pages = metal::ZeroCopyBuffer(pool_bytes);
+            kv.v_pages = metal::ZeroCopyBuffer(pool_bytes);
+            prefix.attn_kv.push_back(std::move(kv));
+        } else {
+            prefix.layer_is_full_attention[l] = false;
+            prefix.layer_state_index[l] = prefix.ssm_states.size();
+            metal::GatedDeltaNetState ssm(ssm_cfg);
+            ssm.zero();
+            prefix.ssm_states.push_back(std::move(ssm));
+        }
+    }
+
+    st.ple_conv.resize(n_trunk_);
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        if (cfg_.has_ple(l)) {
+            const std::uint32_t hist = (cfg_.ple_conv_kernel - 1) * cfg_.ple_ngram_size;
+            st.ple_conv[l].assign(static_cast<std::size_t>(hist) * cfg_.hyper_connection_count *
+                                     cfg_.d_model,
+                                 0.0f);
+        }
+    }
+    return st;
+}
+
+void Qwen4ExpMetalRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
+                                          std::uint32_t row_elems,
+                                          std::vector<float>& out) const {
+    // Read rows directly from storage: the PLE table is never pinned dense.
+    const std::string name = "per_layer_token_embd.weight";
+    out.resize(rows.size() * row_elems);
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        const auto vals = weights_.read_rows(name, rows[r], 1);
+        std::copy(vals.begin(), vals.end(),
+                  out.begin() + static_cast<std::ptrdiff_t>(r * row_elems));
+    }
+}
+
+void Qwen4ExpMetalRunner::run_ple_sublayer(std::uint32_t layer,
+                                          std::vector<float>& streams,
+                                          const std::vector<float>& emb,
+                                          std::vector<float>& conv_hist) {
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::uint32_t ngram = cfg_.ple_ngram_size;
+    const std::uint32_t conv_kern = cfg_.ple_conv_kernel;
+    const float eps = cfg_.rms_norm_eps;
+    const std::string p = layer_prefix(layer);
+
+    const auto key_w = weights_.read_f32(p + "ple_key.weight");
+    const auto value_w = weights_.read_f32(p + "ple_value.weight");
+    const auto norm_key = weights_.read_f32(p + "ple_norm_key.weight");
+    const auto norm_query = weights_.read_f32(p + "ple_norm_query.weight");
+    const auto norm_conv = weights_.read_f32(p + "ple_norm_conv.weight");
+    const auto conv_w = weights_.read_f32(p + "ple_conv1d.weight");
+
+    const std::uint32_t hc_dim = hc * d;
+    const std::uint32_t ple_dim = static_cast<std::uint32_t>(emb.size());
+    const auto key =
+        grouped_rms_norm(matvec(key_w, hc_dim, ple_dim, emb), norm_key, hc, d, eps);
+    const auto query = grouped_rms_norm(streams, norm_query, hc, d, eps);
+    const auto value = matvec(value_w, d, ple_dim, emb);
+
+    std::vector<float> gate(hc);
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        double acc = 0.0;
+        for (std::uint32_t i = 0; i < d; ++i) {
+            acc += static_cast<double>(key[s * d + i]) * query[s * d + i];
+        }
+        const float sc = static_cast<float>(acc) / std::sqrt(static_cast<float>(d));
+        const float mag = std::sqrt(std::max(std::abs(sc), 1e-6f));
+        gate[s] = sigmoid((sc < 0.0f ? -1.0f : 1.0f) * mag);
+    }
+    std::vector<float> gated(hc_dim);
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        for (std::uint32_t i = 0; i < d; ++i) gated[s * d + i] = value[i] * gate[s];
+    }
+    const auto normalized = grouped_rms_norm(gated, norm_conv, hc, d, eps);
+
+    const std::uint32_t hist = (conv_kern - 1) * ngram;
+    std::vector<float> conv_out(hc_dim);
+    for (std::uint32_t i = 0; i < hc_dim; ++i) {
+        float acc = 0.0f;
+        for (std::uint32_t k = 0; k < conv_kern; ++k) {
+            const std::uint32_t idx = k * ngram;
+            const float val = (idx < hist)
+                                  ? conv_hist[static_cast<std::size_t>(idx) * hc_dim + i]
+                                  : normalized[i];
+            acc += val * conv_w[static_cast<std::size_t>(i) * conv_kern + k];
+        }
+        conv_out[i] = silu(acc);
+    }
+    shift_conv_history(conv_hist, hist, hc_dim, normalized.data());
+
+    for (std::uint32_t i = 0; i < hc_dim; ++i) streams[i] += gated[i] + conv_out[i];
+}
+
+void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tokens,
+                                        Qwen4ExpMetalState& state) {
+    Qwen4ExpExpertResidency res;
+    res.expert_cache = pool_->expert_cache_buffer().native_buffer();
+    res.expert_cache_offset = 0;
+    res.staging_ring = nullptr;
+    res.staging_ring_offset = 0;
+    res.slot_table = scratch_.native_buffer();
+    res.slot_table_offset = layers_[layer].slot_table_offset;
+    res.slot_stride_bytes = pool_->slot_stride_bytes();
+
+    auto& ssm_state =
+        state.prefix.ssm_states[state.prefix.layer_state_index[layer]];
+    ssm_layer_->run(layers_[layer].ssm, ssm_state, streams_.native_buffer(), n_tokens, res);
+}
+
+void Qwen4ExpMetalRunner::run_moe(std::uint32_t layer, std::uint32_t n_tokens,
+                                  std::size_t x_ffn_offset, std::size_t slot_table_offset) {
+    const LayerView& lv = layers_[layer];
+    const std::uint32_t d = cfg_.d_model;
+    const std::uint32_t top_k = cfg_.top_k_experts;
+    void* sb = scratch_.native_buffer();
+
+    {
+        void* cmd = kernels_.new_command_buffer();
+        encode_linear(kernels_, cmd, lv.router, sb, x_ffn_offset, sb, off_router_, n_tokens,
+                      /*y_is_f16=*/false);
+        encode_linear(kernels_, cmd, lv.shexp_gate_inp, sb, x_ffn_offset, sb, off_shexp_scalar_,
+                      n_tokens, /*y_is_f16=*/false);
+        kernels_.commit_and_wait(cmd);
+    }
+
+    // CPU final routing stage (ADR-0004).
+    const auto* router_logits = reinterpret_cast<const float*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_router_);
+    auto* ids = reinterpret_cast<std::uint32_t*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_ids_);
+    auto* ws = reinterpret_cast<float*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_weights_);
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        const auto topk = compute_router_topk(
+            std::span<const float>(router_logits + static_cast<std::size_t>(t) * cfg_.n_experts,
+                                   cfg_.n_experts),
+            top_k, /*renormalize=*/true);
+        for (std::uint32_t k = 0; k < top_k; ++k) {
+            ids[static_cast<std::size_t>(t) * top_k + k] = topk.ids[k];
+            ws[static_cast<std::size_t>(t) * top_k + k] = topk.weights[k];
+        }
+    }
+
+    {
+        void* cmd = kernels_.new_command_buffer();
+        encode_linear(kernels_, cmd, lv.shexp_gate, sb, x_ffn_offset, sb, off_shexp_gate_,
+                      n_tokens);
+        encode_linear(kernels_, cmd, lv.shexp_up, sb, x_ffn_offset, sb, off_shexp_up_, n_tokens);
+        kernels_.commit_and_wait(cmd);
+    }
+    {
+        void* cmd = kernels_.new_command_buffer();
+        kernels_.encode_swiglu(cmd, sb, off_shexp_gate_, sb, off_shexp_up_, sb, off_shexp_gate_,
+                               n_tokens * cfg_.shared_ff, /*io_is_f16=*/true);
+        kernels_.commit_and_wait(cmd);
+    }
+    {
+        void* cmd = kernels_.new_command_buffer();
+        encode_linear(kernels_, cmd, lv.shexp_down, sb, off_shexp_gate_, sb, off_shared_out_,
+                      n_tokens);
+        kernels_.encode_row_sigmoid_scale_mul(cmd, sb, off_shared_out_, sb, off_shexp_scalar_,
+                                              sb, off_shared_out_, n_tokens, d,
+                                              /*io_is_f16=*/true);
+        kernels_.commit_and_wait(cmd);
+    }
+    {
+        void* cmd = kernels_.new_command_buffer();
+        moe_kernels_.encode_moe_forward(
+            cmd, to_metal_quant(lv.ssm.expert_layout.gate_type),
+            to_metal_quant(lv.ssm.expert_layout.down_type), metal::MoEActivation::SwiGLU,
+            pool_->expert_cache_buffer().native_buffer(), 0, nullptr, 0,
+            scratch_.native_buffer(), slot_table_offset, pool_->slot_stride_bytes(),
+            lv.ssm.expert_layout.gate_offset, lv.ssm.expert_layout.up_offset,
+            lv.ssm.expert_layout.down_offset, nullptr, 0, sb, x_ffn_offset, sb, off_topk_ids_,
+            sb, off_topk_weights_, sb, off_moe_out_, sb, off_moe_scratch_, n_tokens,
+            cfg_.n_experts, top_k, d, cfg_.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true);
+        kernels_.encode_residual_add(cmd, sb, off_moe_out_, sb, off_shared_out_, sb, off_moe_out_,
+                                     n_tokens * d, 1.0f, /*io_is_f16=*/true);
+        kernels_.commit_and_wait(cmd);
+    }
+}
+
+void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
+                                                   std::uint32_t n_tokens,
+                                                   std::uint32_t start_pos,
+                                                   Qwen4ExpMetalState& state) {
+    const LayerView& lv = layers_[layer];
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::size_t H = static_cast<std::size_t>(hc) * d;
+    constexpr std::size_t f16 = sizeof(std::uint16_t);
+    void* sb = scratch_.native_buffer();
+
+    metal::HyperConnectionConfig hcfg;
+    hcfg.n_streams = hc;
+    hcfg.d_model = d;
+    hcfg.low_rank = cfg_.hyper_connection_low_rank;
+    hcfg.norm_eps = cfg_.rms_norm_eps;
+
+    // HC mix -> sublayer input.
+    {
+        void* cmd = kernels_.new_command_buffer();
+        for (std::uint32_t t = 0; t < n_tokens; ++t) {
+            hyper_connection_.mix(cmd, hcfg, lv.hc_attn, streams_.native_buffer(),
+                                   sb, static_cast<std::size_t>(t) * H * f16,
+                                   off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
+        }
+        kernels_.commit_and_wait(cmd);
+    }
+
+    // Full-attention sublayer: writes the projection into the input buffer.
+    {
+        ActivationChunk chunk{sb, off_x_attn_, n_tokens, start_pos, d};
+        const std::size_t kv_idx = state.prefix.layer_state_index[layer];
+        auto& kv = state.prefix.attn_kv[kv_idx];
+        Qwen4ExpKvPages pages;
+        pages.k_pages = kv.k_buf();
+        pages.v_pages = kv.v_buf();
+        pages.page_table = state.prefix.page_table_buf.native_buffer();
+        void* cmd = kernels_.new_command_buffer();
+        void* enc = kernels_.begin_compute_encoder(cmd);
+        attn_layer_->run(enc, chunk, attn_views_[layer], pages);
+        kernels_.end_compute_encoder(enc);
+        kernels_.commit_and_wait(cmd);
+    }
+
+    // HC update (attention).
+    {
+        void* cmd = kernels_.new_command_buffer();
+        for (std::uint32_t t = 0; t < n_tokens; ++t) {
+            hyper_connection_.update(cmd, hcfg, lv.hc_attn, streams_.native_buffer(),
+                                     sb, static_cast<std::size_t>(t) * H * f16,
+                                     off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
+        }
+        kernels_.commit_and_wait(cmd);
+    }
+
+    // HC mix (FFN) -> MoE input.
+    {
+        void* cmd = kernels_.new_command_buffer();
+        for (std::uint32_t t = 0; t < n_tokens; ++t) {
+            hyper_connection_.mix(cmd, hcfg, lv.hc_ffn, streams_.native_buffer(),
+                                   sb, static_cast<std::size_t>(t) * H * f16,
+                                   off_x_ffn_ + static_cast<std::size_t>(t) * d * f16);
+        }
+        kernels_.commit_and_wait(cmd);
+    }
+
+    run_moe(layer, n_tokens, off_x_ffn_, lv.slot_table_offset);
+
+    // HC update (FFN).
+    {
+        void* cmd = kernels_.new_command_buffer();
+        for (std::uint32_t t = 0; t < n_tokens; ++t) {
+            hyper_connection_.update(cmd, hcfg, lv.hc_ffn, streams_.native_buffer(),
+                                     sb, static_cast<std::size_t>(t) * H * f16,
+                                     off_moe_out_ + static_cast<std::size_t>(t) * d * f16);
+        }
+        kernels_.commit_and_wait(cmd);
+    }
+}
+
+void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
+                                    std::uint32_t start_pos,
+                                    Qwen4ExpMetalState& state) {
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::uint32_t T = static_cast<std::uint32_t>(chunk.size());
+    const std::size_t H = static_cast<std::size_t>(hc) * d;
+
+    auto* host = static_cast<std::uint8_t*>(scratch_.contents());
+    auto* ids = reinterpret_cast<std::uint32_t*>(host + off_token_ids_);
+    auto* stream_bits = static_cast<std::uint16_t*>(streams_.contents());
+
+    // Full sequence up to the end of this chunk, for the PLE n-gram window.
+    std::vector<std::int32_t> seq = state.tokens;
+    seq.insert(seq.end(), chunk.begin(), chunk.end());
+
+    // PLE row gather (once per chunk; the table is read from storage).
+    const std::uint32_t ple_heads = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
+    const std::uint32_t ple_dim = ple_heads * cfg_.ple_embd_per_layer;
+    std::vector<std::vector<float>> ple_emb(T);
+    if (ple_dim > 0) {
+        const auto* table = weights_.find("per_layer_token_embd.weight");
+        const std::uint64_t table_rows = table ? table->dims[1] : 0;
+        if (table_rows > 0) {
+            for (std::uint32_t t = 0; t < T; ++t) {
+                const auto rows = ple_rows_for(cfg_, seq, start_pos + t);
+                std::vector<std::uint64_t> rows64(ple_heads);
+                for (std::uint32_t h = 0; h < ple_heads; ++h) {
+                    rows64[h] = std::min<std::uint64_t>(rows[h], table_rows - 1);
+                }
+                gather_ple_rows(rows64, cfg_.ple_embd_per_layer, ple_emb[t]);
+            }
+        }
+    }
+
+    // Token embedding replicated into every Hyper-Connection stream (F16).
+    for (std::uint32_t t = 0; t < T; ++t) {
+        ids[t] = static_cast<std::uint32_t>(seq[start_pos + t]);
+        const auto emb = weights_.read_rows("token_embd.weight",
+                                            static_cast<std::uint64_t>(seq[start_pos + t]), 1);
+        for (std::uint32_t s = 0; s < hc; ++s) {
+            for (std::uint32_t i = 0; i < d; ++i) {
+                stream_bits[static_cast<std::size_t>(t) * H + s * d + i] =
+                    f32_to_f16_bits(emb[i]);
+            }
+        }
+    }
+
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        if (layers_[l].has_ple) {
+            const std::uint32_t hist = (cfg_.ple_conv_kernel - 1) * cfg_.ple_ngram_size;
+            for (std::uint32_t t = 0; t < T; ++t) {
+                std::vector<float> streams(static_cast<std::size_t>(H));
+                const std::uint16_t* src = stream_bits + static_cast<std::size_t>(t) * H;
+                for (std::size_t i = 0; i < H; ++i) streams[i] = f16_bits_to_f32(src[i]);
+                run_ple_sublayer(l, streams, ple_emb[t], state.ple_conv[l]);
+                for (std::size_t i = 0; i < H; ++i) {
+                    stream_bits[static_cast<std::size_t>(t) * H + i] =
+                        f32_to_f16_bits(streams[i]);
+                }
+            }
+            (void)hist;
+        }
+        if (layers_[l].is_full_attention) {
+            run_full_attention_layer(l, T, start_pos, state);
+        } else {
+            run_ssm_layer(l, T, state);
+        }
+    }
+}
+
+std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32(
+    std::span<const std::int32_t> tokens, Qwen4ExpMetalState& state, std::uint32_t start_pos) {
+    const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());
+    if (T == 0) {
+        throw std::invalid_argument("Qwen4ExpMetalRunner::eval_logits_f32: empty tokens");
+    }
+    if (state.prefix.current_seq_len != start_pos ||
+        state.tokens.size() != static_cast<std::size_t>(start_pos)) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_logits_f32: start_pos " + std::to_string(start_pos) +
+            " does not match the state's " + std::to_string(state.prefix.current_seq_len) +
+            " tokens");
+    }
+    if (start_pos + T > state.prefix.max_seq_len()) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_logits_f32: tokens exceed the state capacity");
+    }
+
+    std::uint32_t offset = 0;
+    std::uint32_t last_chunk = 0;
+    while (offset < T) {
+        const std::uint32_t chunk = std::min(max_chunk_tokens_, T - offset);
+        run_chunk(tokens.subspan(offset, chunk), start_pos + offset, state);
+        state.tokens.insert(state.tokens.end(), tokens.begin() + offset,
+                            tokens.begin() + offset + chunk);
+        offset += chunk;
+        last_chunk = chunk;
+    }
+    state.prefix.current_seq_len = start_pos + T;
+
+    std::vector<float> logits;
+    run_output_head(last_chunk - 1u, logits);
+    return logits;
+}
+
+void Qwen4ExpMetalRunner::run_output_head(std::uint32_t token_row,
+                                          std::vector<float>& logits) {
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::size_t H = static_cast<std::size_t>(hc) * d;
+    constexpr std::size_t f16 = sizeof(std::uint16_t);
+    void* sb = scratch_.native_buffer();
+
+    metal::HyperConnectionConfig hcfg;
+    hcfg.n_streams = hc;
+    hcfg.d_model = d;
+    hcfg.low_rank = cfg_.hyper_connection_low_rank;
+    hcfg.norm_eps = cfg_.rms_norm_eps;
+
+    {
+        void* cmd = kernels_.new_command_buffer();
+        hyper_connection_.mix(cmd, hcfg, output_hc_, streams_.native_buffer(), sb,
+                              static_cast<std::size_t>(token_row) * H * f16, off_head_);
+        kernels_.commit_and_wait(cmd);
+    }
+    {
+        void* cmd = kernels_.new_command_buffer();
+        encode_linear(kernels_, cmd, output_weight_, sb, off_head_, sb, off_logits_, 1,
+                      /*y_is_f16=*/false);
+        kernels_.commit_and_wait(cmd);
+    }
+    const auto* ptr = reinterpret_cast<const float*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);
+    logits.assign(ptr, ptr + cfg_.vocab_size);
+}
+
+} // namespace m1infer::core

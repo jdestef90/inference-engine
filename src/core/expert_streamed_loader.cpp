@@ -154,10 +154,17 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
     }
 
     // Packed dense-pool offsets (32-byte aligned, like the RAM-Resident pool).
+    // Tensors the caller asked to skip (e.g. the streamed PLE table) get a
+    // sentinel offset and consume neither pool bytes nor ledger budget.
+    constexpr std::uint64_t kSkippedTensor = ~std::uint64_t{0};
     std::vector<std::uint64_t> offsets;
     offsets.reserve(pack.dense_tensors().size());
     std::uint64_t cursor = 0;
     for (const auto& t : pack.dense_tensors()) {
+        if (opts.skip_dense_tensor && opts.skip_dense_tensor(t.name)) {
+            offsets.push_back(kSkippedTensor);
+            continue;
+        }
         cursor = align_up_u64(cursor, kTensorPoolAlignment);
         offsets.push_back(cursor);
         cursor += t.byte_size;
@@ -238,6 +245,7 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
         pool.tensor_index_.reserve(pack.dense_tensors().size());
         for (std::size_t i = 0; i < pack.dense_tensors().size(); ++i) {
             const auto& desc = pack.dense_tensors()[i];
+            if (offsets[i] == kSkippedTensor) continue;
             void* dst = base + offsets[i];
             if (desc.byte_size > 0) {
                 pread_exact(scoped.fd, dst, desc.byte_size, desc.file_offset);
