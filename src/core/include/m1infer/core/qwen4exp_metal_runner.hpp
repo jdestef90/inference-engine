@@ -12,6 +12,7 @@
 #include <m1infer/metal/moe_kernels.hpp>
 #include <m1infer/metal/paged_attention.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
+#include <m1infer/metal/sparse_indexer.hpp>
 #include <m1infer/metal/zero_copy_buffer.hpp>
 
 #include <cstdint>
@@ -37,9 +38,21 @@ struct Qwen4ExpMetalRunnerOptions {
 // between calls, so a second call over a populated state is a Warm Prefix
 // Turn.
 struct Qwen4ExpMetalState {
+    // Per full-attention layer Sparse Attention Indexer state: the F16 K cache
+    // (one shared head, indexed by absolute KV position) plus the last chunk's
+    // observable selection outcome. Non-attention layers keep empty entries.
+    struct IndexerLayerState {
+        metal::ZeroCopyBuffer k_cache;
+        std::uint32_t capacity_tokens = 0;
+        bool used_sparse = false;
+        std::uint32_t n_blocks = 0;
+        std::uint32_t selected = 0;
+    };
+
     ActivePrefixState prefix;
     std::vector<std::vector<float>> ple_conv; // per trunk layer, empty when no PLE
     std::vector<std::int32_t> tokens;
+    std::vector<IndexerLayerState> indexer; // per trunk layer
 
     void reset();
 };
@@ -73,6 +86,13 @@ public:
     std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
     metal::KvQuantType kv_type() const { return kv_type_; }
 
+    // Routes PLE table row reads through `cache` (the bounded, ledger-accounted
+    // NVMe stream). When null (the default) rows are read directly from the
+    // model file, which stays byte-identical to the uncached path. The cache
+    // must outlive the runner and describe the same table geometry.
+    void attach_ple_cache(PleTableCache* cache) { ple_cache_ = cache; }
+    PleTableCache* ple_cache() const { return ple_cache_; }
+
     Qwen4ExpMetalState create_state(std::uint32_t max_seq_len,
                                     metal::KvQuantType kv_type = metal::KvQuantType::F16) const;
 
@@ -90,6 +110,8 @@ private:
         metal::HyperConnectionWeights hc_attn;
         metal::HyperConnectionWeights hc_ffn;
         Qwen4ExpSsmLayerWeights ssm;
+        // Sparse Attention Indexer binding, used by full-attention layers.
+        Qwen4ExpIndexerWeights indexer;
         // Router + shared expert, used by full-attention layers (SSM layers
         // dispatch them inside Qwen4ExpSsmLayer).
         TensorSlice router;
@@ -130,7 +152,9 @@ private:
                  std::size_t x_ffn_offset, std::size_t slot_table_offset);
     void run_output_head(std::uint32_t token_row, std::vector<float>& logits);
 
-    // Host-side PLE helpers (the table is read from storage, never pinned).
+    // Host-side PLE helpers. Rows come through the attached PleTableCache when
+    // present, otherwise straight from the model file; the table is never
+    // pinned dense.
     void gather_ple_rows(std::span<const std::uint64_t> rows, std::uint32_t row_elems,
                          std::vector<float>& out) const;
     void run_ple_sublayer(std::uint32_t layer, std::vector<float>& streams,
@@ -148,6 +172,7 @@ private:
     metal::GatedDeltaNet gdn_;
     metal::MoEKernels moe_kernels_;
     metal::HyperConnection hyper_connection_;
+    metal::SparseIndexer sparse_indexer_;
 
     std::unique_ptr<Qwen4ExpSsmLayer> ssm_layer_;
     std::unique_ptr<Qwen4ExpFullAttentionLayer> attn_layer_;
@@ -157,6 +182,8 @@ private:
     // Hyper-Connection weights are addressed as bare buffer handles by the Metal
     // kernels, so each gets its own small buffer instead of a dense-pool slice.
     std::vector<metal::ZeroCopyBuffer> hc_buffers_;
+    // BF16 copies of indexer projections whose GGUF storage is F32/F16.
+    std::vector<metal::ZeroCopyBuffer> indexer_weight_buffers_;
     metal::HyperConnectionWeights output_hc_;
     TensorSlice output_weight_;
 
@@ -185,6 +212,8 @@ private:
     std::size_t off_token_ids_ = 0;
     std::size_t off_ple_emb_ = 0;
     std::size_t off_ple_rows_ = 0;
+
+    PleTableCache* ple_cache_ = nullptr;
 
     // F16 stream buffer [M, hc * d_model], persistent across layers.
     metal::ZeroCopyBuffer streams_;
