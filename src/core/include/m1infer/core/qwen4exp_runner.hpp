@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -14,6 +15,8 @@
 #include <vector>
 
 namespace m1infer::core {
+
+class Qwen4ExpPrefixPool;
 
 // Where a bound qwen4exp tensor belongs. The embedded nextn MTP head is
 // recognized and kept bound, but the trunk forward never executes it:
@@ -192,6 +195,41 @@ private:
 void dequantize_to_f32(weights::GgmlType type, const std::uint8_t* src, float* dst,
                        std::uint64_t n_elements);
 
+// KV Page backing shared by every branch of a Prefix State tree. One K and one
+// V buffer per layer (empty on SSM layers); physical page `p` occupies
+// [p*page_tokens*kv_dim, (p+1)*page_tokens*kv_dim). A branch addresses it
+// through ForwardState::page_table, so sibling branches share pages
+// copy-on-write instead of copying KV.
+struct Qwen4ExpKvPagePool {
+    std::uint32_t page_tokens = 0;
+    std::uint32_t kv_dim = 0;
+    std::vector<std::vector<float>> k; // per layer
+    std::vector<std::vector<float>> v; // per layer
+
+    std::uint64_t page_bytes() const {
+        return static_cast<std::uint64_t>(page_tokens) * kv_dim * sizeof(float);
+    }
+};
+
+// Options for a Warm Prefix Turn through a Prefix State pool.
+struct Qwen4ExpWarmOptions {
+    std::uint64_t branch_id = 1;
+    std::uint32_t system_prefix_len = 0;
+    bool capture_turn_tip = true;
+    std::function<bool()> should_abort;
+};
+
+struct Qwen4ExpWarmResult {
+    std::uint32_t cache_n = 0;   // reused prefix tokens
+    std::uint32_t prompt_n = 0;  // tokens actually evaluated
+    std::uint32_t checkpoints_captured = 0;
+    bool aborted = false;
+    bool restored_from_prefix_store = false;
+    double prefix_restore_ms = 0.0;
+    // Full-vocabulary logits of the last evaluated token (empty on abort).
+    std::vector<float> logits;
+};
+
 // Executes one SSM layer end-to-end on the CPU from bound split-GGUF weights:
 // Hyper-Connections around GatedDeltaNet, then Hyper-Connections around the
 // routed 256-expert MoE plus the shared expert. `streams` holds
@@ -219,6 +257,11 @@ public:
         // the exact F32 values.
         bool kv_f16 = false;
         std::vector<std::int32_t> tokens;
+        // When set, full-attention KV lives in the shared page pool and
+        // `page_table` (logical page -> physical page) addresses it; otherwise
+        // it lives in the contiguous per-layer k_cache/v_cache below.
+        Qwen4ExpKvPagePool* kv_pages = nullptr;
+        std::vector<std::uint32_t> page_table;
         // One entry per layer; only full-attention layers use k/v and only SSM
         // layers use conv/ssm. Each is laid out for that layer's own shape.
         std::vector<std::vector<float>> k_cache;
@@ -248,6 +291,22 @@ public:
     // from the state, and requires a non-empty prefix.
     std::vector<float> eval_logits_f32_warm(std::span<const std::int32_t> tokens,
                                             ForwardState& state) const;
+
+    // Branched Warm Prefix Turn: reuses the longest common prefix from `pool`
+    // (restoring the SSM/PLE checkpoint and sharing KV Pages), evaluates only
+    // the suffix, and commits the result with structural checkpoints. On abort
+    // the completed KV Pages and an abort-boundary checkpoint are preserved.
+    Qwen4ExpWarmResult prefill_warm(std::span<const std::int32_t> tokens,
+                                    Qwen4ExpPrefixPool& pool,
+                                    ForwardState& state,
+                                    const Qwen4ExpWarmOptions& opts = {}) const;
+
+    // prefill_warm + returns its last-token logits (empty when aborted).
+    std::vector<float> eval_logits_f32_warm(std::span<const std::int32_t> tokens,
+                                            Qwen4ExpPrefixPool& pool,
+                                            ForwardState& state,
+                                            const Qwen4ExpWarmOptions& opts = {},
+                                            Qwen4ExpWarmResult* out_result = nullptr) const;
 
 private:
     Qwen4ExpWeights weights_;

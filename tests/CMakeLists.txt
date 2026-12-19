@@ -65,6 +65,12 @@ m1infer_add_test(test_qwen4exp_runner
   SOURCES test_qwen4exp_runner.cpp
   LIBS m1infer::core)
 
+# qwen4exp Prefix State lifecycle: KV Pages, SSM/PLE Prefix Checkpoints,
+# branched Warm Prefix Turns, Prefix Store spill/restore, abort boundary.
+m1infer_add_test(test_qwen4exp_prefix
+  SOURCES test_qwen4exp_prefix.cpp
+  LIBS m1infer::core)
+
 # qwen4exp full-attention layer parity against a CPU reference: .mm because it
 # drives Metal directly (PagedAttention + DenseKernels).
 m1infer_add_test(test_qwen4exp_attention
