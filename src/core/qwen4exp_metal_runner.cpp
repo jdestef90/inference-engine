@@ -1,5 +1,6 @@
 #include <m1infer/core/qwen4exp_metal_runner.hpp>
 
+#include <m1infer/core/ple_table_cache.hpp>
 #include <m1infer/core/quant_utils.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
@@ -495,13 +496,55 @@ Qwen4ExpMetalState Qwen4ExpMetalRunner::create_state(std::uint32_t max_seq_len,
 void Qwen4ExpMetalRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
                                           std::uint32_t row_elems,
                                           std::vector<float>& out) const {
-    // Read rows directly from storage: the PLE table is never pinned dense.
     const std::string name = "per_layer_token_embd.weight";
+    const Qwen4ExpTensorRef* t = weights_.find(name);
+    if (t == nullptr) {
+        throw std::runtime_error("Qwen4ExpMetalRunner: tensor not bound: " + name);
+    }
     out.resize(rows.size() * row_elems);
+    if (ple_cache_ == nullptr) {
+        // No cache attached: read the rows straight from the shard.
+        for (std::size_t r = 0; r < rows.size(); ++r) {
+            const auto vals = weights_.read_rows(name, rows[r], 1);
+            std::copy(vals.begin(), vals.end(),
+                      out.begin() + static_cast<std::ptrdiff_t>(r * row_elems));
+        }
+        return;
+    }
+
+    // The cache is the source of truth for the table geometry; refuse a cache
+    // that describes a different table rather than indexing past its rows.
+    const PleTableLayout& layout = ple_cache_->layout();
+    const std::uint64_t total_rows = t->dims[1];
+    const std::uint64_t row_bytes = t->byte_size / total_rows;
+    if (layout.table_rows != total_rows || layout.row_bytes != row_bytes ||
+        layout.rows_per_block == 0) {
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner: the attached PLE cache does not match the "
+            "per_layer_token_embd.weight geometry");
+    }
+
+    PleFetch fetch = ple_cache_->fetch(rows);
+    fetch.wait();
+    const auto& placements = fetch.placements();
     for (std::size_t r = 0; r < rows.size(); ++r) {
-        const auto vals = weights_.read_rows(name, rows[r], 1);
-        std::copy(vals.begin(), vals.end(),
-                  out.begin() + static_cast<std::ptrdiff_t>(r * row_elems));
+        const std::uint64_t row = rows[r];
+        const PleBlockPlacement* placement = nullptr;
+        for (const auto& p : placements) {
+            if (row >= p.first_row && row < p.first_row + layout.rows_per_block) {
+                placement = &p;
+                break;
+            }
+        }
+        if (placement == nullptr) {
+            throw std::runtime_error(
+                "Qwen4ExpMetalRunner: PLE cache fetch did not place the requested row");
+        }
+        const auto* src =
+            static_cast<const std::uint8_t*>(ple_cache_->row_pointer(*placement, row));
+        dequantize_to_f32(t->type, src,
+                          out.data() + static_cast<std::ptrdiff_t>(r * row_elems),
+                          row_elems);
     }
 }
 
@@ -791,7 +834,12 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
                 const auto rows = ple_rows_for(cfg_, seq, start_pos + t);
                 std::vector<std::uint64_t> rows64(ple_heads);
                 for (std::uint32_t h = 0; h < ple_heads; ++h) {
-                    rows64[h] = std::min<std::uint64_t>(rows[h], table_rows - 1);
+                    if (rows[h] >= table_rows) {
+                        throw std::out_of_range(
+                            "Qwen4ExpMetalRunner: PLE row " + std::to_string(rows[h]) +
+                            " is past the table's " + std::to_string(table_rows) + " rows");
+                    }
+                    rows64[h] = rows[h];
                 }
                 gather_ple_rows(rows64, cfg_.ple_embd_per_layer, ple_emb[t]);
             }
