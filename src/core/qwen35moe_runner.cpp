@@ -567,10 +567,12 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
         const auto* logits = reinterpret_cast<const float*>(
             static_cast<const std::uint8_t*>(scratch_.contents()) + off_router_logits_);
         for (std::uint32_t t = 0; t < chunk_n; ++t) {
+            // llama.cpp's qwen35moe builds its MoE FFN with norm_w=true, i.e.
+            // the selected top-k softmax weights are renormalized to sum to 1.
             routes.push_back(compute_router_topk(
                 std::span<const float>(logits + static_cast<std::size_t>(t) * cfg_.n_experts,
                                        cfg_.n_experts),
-                cfg_.top_k_experts));
+                cfg_.top_k_experts, /*renormalize=*/true));
         }
         auto* ids = reinterpret_cast<std::uint32_t*>(
             static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_ids_);
