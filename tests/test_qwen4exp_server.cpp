@@ -21,17 +21,19 @@ namespace {
 
 using namespace m1infer::weights;
 
-constexpr std::uint32_t kD = 8;
+// Metal-compatible geometry: PagedAttention needs a real d_head (multiple of
+// 32) with a reduced d_model so the Tier-1 server test stays fast.
+constexpr std::uint32_t kD = 64;
 constexpr std::uint32_t kHc = 4;
-constexpr std::uint32_t kLowRank = 4;
-constexpr std::uint32_t kHeads = 2;
+constexpr std::uint32_t kLowRank = 8;
+constexpr std::uint32_t kHeads = 4;
 constexpr std::uint32_t kVHeads = 4;
-constexpr std::uint32_t kHeadDim = 8;
-constexpr std::uint32_t kInner = kVHeads * kHeadDim;               // 32
-constexpr std::uint32_t kQkv = (2 * kHeads + kVHeads) * kHeadDim;   // 64
+constexpr std::uint32_t kHeadDim = 32;
+constexpr std::uint32_t kInner = kVHeads * kHeadDim;               // 128
+constexpr std::uint32_t kQkv = (2 * 2 + kVHeads) * kHeadDim;        // 256
 constexpr std::uint32_t kExperts = 4;
-constexpr std::uint32_t kExpertFF = 32;
-constexpr std::uint32_t kSharedFF = 8;
+constexpr std::uint32_t kExpertFF = 64;
+constexpr std::uint32_t kSharedFF = 64;
 constexpr std::uint32_t kLayers = 2;
 constexpr std::uint32_t kPleHeads = 4;
 constexpr std::uint32_t kPleEmbd = 8;
@@ -249,10 +251,10 @@ std::vector<SynTensor> make_forward_model() {
             add(p + "ple_norm_key.weight", {H});
             add(p + "ple_norm_conv.weight", {H});
         } else {
-            add(p + "attn_q.weight", {kD, 2 * 4 * kHeadDim});
+            add(p + "attn_q.weight", {kD, 2 * kHeads * kHeadDim});
             add(p + "attn_k.weight", {kD, 2 * kHeadDim});
             add(p + "attn_v.weight", {kD, 2 * kHeadDim});
-            add(p + "attn_output.weight", {4 * kHeadDim, kD});
+            add(p + "attn_output.weight", {kHeads * kHeadDim, kD});
             add(p + "attn_q_norm.weight", {kHeadDim});
             add(p + "attn_k_norm.weight", {kHeadDim});
             add(p + "indexer.q_proj.weight", {kD, 2 * 8});
@@ -268,18 +270,18 @@ void write_forward_metadata(GgufBuilder& b) {
     b.write_kv_string("general.architecture", "qwen4exp");
     b.write_kv_u32("qwen4exp.block_count", kLayers);
     b.write_kv_u32("qwen4exp.embedding_length", kD);
-    b.write_kv_u32("qwen4exp.attention.head_count", 4);
+    b.write_kv_u32("qwen4exp.attention.head_count", kHeads);
     b.write_kv_u32("qwen4exp.attention.head_count_kv", 2);
     b.write_kv_u32("qwen4exp.attention.key_length", kHeadDim);
-    b.write_kv_u32("qwen4exp.full_attention_interval", 4);
+    b.write_kv_u32("qwen4exp.full_attention_interval", 2);
     b.write_kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
-    b.write_kv_f32("qwen4exp.rope.freq_base", 10000000.0f);
+    b.write_kv_f32("qwen4exp.rope.freq_base", 10000.0f);
     b.write_kv_u32("qwen4exp.rope.dimension_count", 8);
     b.write_kv_i32_array("qwen4exp.rope.dimension_sections", {2, 2, 2, 2});
     b.write_kv_u32("qwen4exp.context_length", 1024);
     b.write_kv_u32("qwen4exp.ssm.conv_kernel", 4);
     b.write_kv_u32("qwen4exp.ssm.state_size", kHeadDim);
-    b.write_kv_u32("qwen4exp.ssm.group_count", kHeads);
+    b.write_kv_u32("qwen4exp.ssm.group_count", 2);
     b.write_kv_u32("qwen4exp.ssm.time_step_rank", kVHeads);
     b.write_kv_u32("qwen4exp.ssm.inner_size", kInner);
     b.write_kv_u32("qwen4exp.expert_count", kExperts);
@@ -366,6 +368,8 @@ TEST_CASE("server dispatches qwen4exp through the family traits boundary") {
 
     m1infer::server::RealEngineConfig cfg;
     cfg.no_shader_cache = true;
+    // Keep the Expert Cache buffer bounded for the tiny synthetic model.
+    cfg.max_memory_gib = 3.0;
     auto engine = m1infer::server::make_unified_engine(cfg);
 
     CHECK(engine->architecture(entry) == "qwen4exp");
@@ -378,12 +382,14 @@ TEST_CASE("server dispatches qwen4exp through the family traits boundary") {
     CHECK_FALSE(engine->status().loaded);
 }
 
-TEST_CASE("qwen4exp engine generates tokens through the ForwardState path") {
+TEST_CASE("qwen4exp engine generates tokens through the Expert-Streamed runner") {
     auto file = write_model("m1infer_qwen4exp_srv_generate");
     const auto entry = make_entry(file.path);
 
     m1infer::server::RealEngineConfig cfg;
     cfg.no_shader_cache = true;
+    // Keep the Expert Cache buffer bounded for the tiny synthetic model.
+    cfg.max_memory_gib = 3.0;
     auto engine = m1infer::server::make_unified_engine(cfg);
 
     m1infer::server::ResolvedSampling greedy;
@@ -409,6 +415,8 @@ TEST_CASE("qwen4exp engine owns the bounded PLE cache and unload releases it") {
 
     m1infer::server::RealEngineConfig cfg;
     cfg.no_shader_cache = true;
+    // Keep the Expert Cache buffer bounded for the tiny synthetic model.
+    cfg.max_memory_gib = 3.0;
     auto engine = m1infer::server::make_unified_engine(cfg);
     m1infer::server::ResolvedSampling greedy;
     greedy.temperature = 0.0f;
@@ -423,9 +431,13 @@ TEST_CASE("qwen4exp engine owns the bounded PLE cache and unload releases it") {
     // accounts exactly that residency.
     CHECK(loaded.ple_cache.resident_bytes > 0);
     CHECK(loaded.ple_cache.hits + loaded.ple_cache.misses > 0);
-    CHECK(loaded.ledger_caches_bytes == loaded.ple_cache.resident_bytes);
+    // The Caches partition holds the PLE cache and the Expert Cache slots the
+    // routed experts were admitted into.
+    CHECK(loaded.ledger_caches_bytes >= loaded.ple_cache.resident_bytes);
+    CHECK(loaded.ledger_caches_bytes > loaded.ple_cache.resident_bytes);
     CHECK(loaded.ledger_reserved_bytes ==
-          loaded.ledger_caches_bytes + loaded.ledger_prefix_state_bytes);
+          loaded.ledger_weights_bytes + loaded.ledger_caches_bytes +
+              loaded.ledger_scratch_bytes + loaded.ledger_prefix_state_bytes);
     CHECK(loaded.ledger_prefix_state_bytes > 0);
 
     engine->unload();
@@ -443,6 +455,8 @@ TEST_CASE("qwen4exp engine owns a Prefix State pool and releases it on unload") 
 
     m1infer::server::RealEngineConfig cfg;
     cfg.no_shader_cache = true;
+    // Keep the Expert Cache buffer bounded for the tiny synthetic model.
+    cfg.max_memory_gib = 3.0;
     cfg.prefix_store_dir = store_dir;
     auto engine = m1infer::server::make_unified_engine(cfg);
     m1infer::server::ResolvedSampling greedy;
@@ -475,6 +489,8 @@ TEST_CASE("qwen4exp prefill honors the chunk step-down and aborts between chunks
 
     m1infer::server::RealEngineConfig cfg;
     cfg.no_shader_cache = true;
+    // Keep the Expert Cache buffer bounded for the tiny synthetic model.
+    cfg.max_memory_gib = 3.0;
     auto engine = m1infer::server::make_unified_engine(cfg);
     m1infer::server::ResolvedSampling greedy;
     greedy.temperature = 0.0f;
@@ -510,6 +526,8 @@ TEST_CASE("qwen4exp follows the memory-pressure ladder to 503") {
 
     m1infer::server::RealEngineConfig cfg;
     cfg.no_shader_cache = true;
+    // Keep the Expert Cache buffer bounded for the tiny synthetic model.
+    cfg.max_memory_gib = 3.0;
     auto engine = m1infer::server::make_unified_engine(cfg);
     m1infer::core::ModelCoordinator coord(engine.get());
     coord.preload(entry);
@@ -537,6 +555,8 @@ TEST_CASE("qwen4exp reasoning-budget cut injects the close tag into the decode s
 
     m1infer::server::RealEngineConfig cfg;
     cfg.no_shader_cache = true;
+    // Keep the Expert Cache buffer bounded for the tiny synthetic model.
+    cfg.max_memory_gib = 3.0;
     auto engine = m1infer::server::make_unified_engine(cfg);
     m1infer::server::ResolvedSampling greedy;
     greedy.temperature = 0.0f;
