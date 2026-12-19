@@ -97,13 +97,15 @@ m1infer (CLI: serve | pack | bench)
 - **Quantization matrix (7 formats + `F32`/`F16`, plus `BF16` for `qwen4exp`'s Sparse Attention Indexer)**: `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`.
 - **Tokenizers**: Native C++ `qwen35` byte-BPE and `gemma4` tokenizers driven directly from GGUF / `.m1pack` metadata (`qwen4exp` uses the GGUF `gpt2`/`qwen4` byte-BPE metadata through the same path).
 
-### `.m1pack` v1 Binary Weight Pack Contract (`m1infer pack`)
+### `.m1pack` v2 Binary Weight Pack Contract (`m1infer pack`)
 
-1. **Header (16 KiB-aligned)**: Magic `"M1PK"`, `format_version = 1`, `xxHash64` checksum covering header and index tables, model architecture metadata offsets.
+> **Breaking change (v1 → v2):** the header now carries the PLE extent table and PLE streamed region. A pack written with `format_version = 1` is rejected at open time with an error that names the pack's version and tells the user to repack with `m1infer pack`; no v1 header is parsed for v2 fields.
+
+1. **Header (16 KiB-aligned)**: Magic `"M1PK"`, `format_version = 2`, `xxHash64` checksum covering header and index tables, model architecture metadata offsets, and the dense/expert/PLE table and region offsets.
 2. **Verbatim GGUF KV metadata blob**: Preserves all GGUF metadata keys verbatim so tokenizers and `minja` chat templates behave identically without an external sidecar.
 3. **Contiguous pinned dense region (16 KiB-aligned)**: All embeddings, norms, attention, SSM, router, and shared-expert tensors packed sequentially for single-shot `F_NOCACHE` cold loading.
 4. **Expert extent table & 16 KiB-aligned payload**: Indexed by `(layer, expert_id)`, packing `gate`, `up`, and `down` projection blocks side by side on 16 KiB boundaries with zero re-quantization (exact bit-for-bit parity with raw GGUF), collapsing 2–3 random unaligned `pread()`s per expert miss into **1 aligned `pread()`**.
-5. **PLE extent table & 16 KiB-aligned streamed region**: The `qwen4exp` per-layer n-gram embedding table is kept out of the pinned dense region and packed as its own 16 KiB-aligned extent (lossless, zero re-quantization), so a PLE cache miss is also **1 aligned `pread()`**. The header exposes the region offset/size and each extent's tensor shape, type, aligned size and payload size; raw split-GGUF execution remains the automatic fallback.
+5. **PLE extent table & 16 KiB-aligned streamed region**: The `qwen4exp` per-layer n-gram embedding table is kept out of the pinned dense region and packed as its own 16 KiB-aligned extent (lossless, zero re-quantization), so a PLE cache miss is also **1 aligned `pread()`**. The header exposes the region offset/size and each extent's tensor shape, type, aligned size and payload size; raw split-GGUF execution remains the automatic fallback. `m1infer pack --verify` checks that every PLE extent's payload and zero alignment padding match the source GGUF bit-for-bit and that the extents tile the region exactly.
 
 ---
 
