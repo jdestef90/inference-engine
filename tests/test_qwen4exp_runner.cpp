@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -41,24 +42,28 @@ public:
     }
 
     void write_kv_string(std::string_view key, std::string_view val) {
+        ++kv_count;
         write_str(key);
         write_u32(static_cast<std::uint32_t>(GgufKvType::String));
         write_str(val);
     }
 
     void write_kv_u32(std::string_view key, std::uint32_t val) {
+        ++kv_count;
         write_str(key);
         write_u32(static_cast<std::uint32_t>(GgufKvType::Uint32));
         write_u32(val);
     }
 
     void write_kv_f32(std::string_view key, float val) {
+        ++kv_count;
         write_str(key);
         write_u32(static_cast<std::uint32_t>(GgufKvType::Float32));
         write_f32(val);
     }
 
     void write_kv_i32_array(std::string_view key, const std::vector<std::int32_t>& vals) {
+        ++kv_count;
         write_str(key);
         write_u32(static_cast<std::uint32_t>(GgufKvType::Array));
         write_u32(static_cast<std::uint32_t>(GgufKvType::Int32));
@@ -67,6 +72,7 @@ public:
     }
 
     void write_kv_u64_array(std::string_view key, const std::vector<std::uint64_t>& vals) {
+        ++kv_count;
         write_str(key);
         write_u32(static_cast<std::uint32_t>(GgufKvType::Array));
         write_u32(static_cast<std::uint32_t>(GgufKvType::Uint64));
@@ -75,6 +81,7 @@ public:
     }
 
     void write_kv_bool_array(std::string_view key, const std::vector<std::uint8_t>& vals) {
+        ++kv_count;
         write_str(key);
         write_u32(static_cast<std::uint32_t>(GgufKvType::Array));
         write_u32(static_cast<std::uint32_t>(GgufKvType::Bool));
@@ -98,6 +105,7 @@ public:
     void append_zero_bytes(std::size_t n) { buf.resize(buf.size() + n, 0); }
 
     std::vector<std::uint8_t> buf;
+    std::uint64_t kv_count = 0;
 
 private:
     void append(const void* p, std::size_t n) {
@@ -458,7 +466,10 @@ struct SplitModelFiles {
 
 // Writes a two-shard GGUF: tensors alternate shards so every read path has to
 // honor per-tensor shard ownership.
-SplitModelFiles write_split_model(const std::string& stem, const std::vector<SynTensor>& tensors) {
+using MetaWriter = std::function<void(GgufBuilder&)>;
+
+SplitModelFiles write_split_model(const std::string& stem, const std::vector<SynTensor>& tensors,
+                                  const MetaWriter& meta_writer = {}) {
     SplitModelFiles files;
     const auto dir = std::filesystem::temp_directory_path();
     files.first = dir / (stem + "-00001-of-00002.gguf");
@@ -473,9 +484,12 @@ SplitModelFiles write_split_model(const std::string& stem, const std::vector<Syn
         GgufBuilder b;
         if (s == 0) {
             GgufBuilder meta;
-            write_qwen4exp_synth_metadata(meta, tensors.size());
-            // 42 metadata entries are written by the helper above.
-            b.write_header(per_shard[s].size(), 42);
+            if (meta_writer) {
+                meta_writer(meta);
+            } else {
+                write_qwen4exp_synth_metadata(meta, tensors.size());
+            }
+            b.write_header(per_shard[s].size(), meta.kv_count);
             b.buf.insert(b.buf.end(), meta.buf.begin(), meta.buf.end());
         } else {
             b.write_header(per_shard[s].size(), 0);
@@ -639,4 +653,275 @@ TEST_CASE("shared-expert output is folded into the MoE result exactly as the ref
     bool nonzero = false;
     for (float v : got) nonzero = nonzero || std::abs(v) > 1e-6f;
     CHECK(nonzero);
+}
+
+// ---------------------------------------------------------------------------
+// Full forward: Cold Prefill, Warm Prefix Turn, full attention and PLE
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::uint32_t kFwdPleHeads = 4; // (ngram 3 - 1) * heads_per_ngram 2
+constexpr std::uint32_t kFwdPleEmbd = 8;
+constexpr std::uint32_t kFwdPleDim = kFwdPleHeads * kFwdPleEmbd; // 32
+
+void write_forward_metadata(GgufBuilder& b) {
+    b.write_kv_string("general.architecture", "qwen4exp");
+    b.write_kv_u32("qwen4exp.block_count", 2);
+    b.write_kv_u32("qwen4exp.embedding_length", kSynD);
+    b.write_kv_u32("qwen4exp.attention.head_count", 4);
+    b.write_kv_u32("qwen4exp.attention.head_count_kv", 2);
+    b.write_kv_u32("qwen4exp.attention.key_length", kSynHeadDim);
+    b.write_kv_u32("qwen4exp.full_attention_interval", 4);
+    b.write_kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    b.write_kv_f32("qwen4exp.rope.freq_base", 10000000.0f);
+    b.write_kv_u32("qwen4exp.rope.dimension_count", 8);
+    b.write_kv_i32_array("qwen4exp.rope.dimension_sections", {2, 2, 2, 2});
+    b.write_kv_u32("qwen4exp.context_length", 1024);
+    b.write_kv_u32("qwen4exp.ssm.conv_kernel", 4);
+    b.write_kv_u32("qwen4exp.ssm.state_size", kSynHeadDim);
+    b.write_kv_u32("qwen4exp.ssm.group_count", kSynHeads);
+    b.write_kv_u32("qwen4exp.ssm.time_step_rank", kSynVHeads);
+    b.write_kv_u32("qwen4exp.ssm.inner_size", kSynInner);
+    b.write_kv_u32("qwen4exp.expert_count", kSynExperts);
+    b.write_kv_u32("qwen4exp.expert_used_count", 2);
+    b.write_kv_u32("qwen4exp.expert_feed_forward_length", kSynExpertFF);
+    b.write_kv_u32("qwen4exp.expert_shared_feed_forward_length", kSynSharedFF);
+    b.write_kv_u32("qwen4exp.hyper_connection.count", kSynHc);
+    b.write_kv_u32("qwen4exp.hyper_connection.low_rank", kSynLowRank);
+    b.write_kv_u32("qwen4exp.attention.indexer.head_count", 2);
+    b.write_kv_u32("qwen4exp.attention.indexer.key_length", 8);
+    b.write_kv_u32("qwen4exp.attention.indexer.top_k", 8);
+    b.write_kv_u32("qwen4exp.ple.ngram_size", 3);
+    b.write_kv_u32("qwen4exp.ple.heads_per_ngram", 2);
+    b.write_kv_u32("qwen4exp.ple.conv_kernel", 4);
+    b.write_kv_u32("qwen4exp.embedding_length_per_layer_input", kFwdPleEmbd);
+    b.write_kv_u32("qwen4exp.ple.eos_token_id", 100);
+    b.write_kv_u32("qwen4exp.ple.image_token_id", 101);
+    b.write_kv_u32("qwen4exp.nextn_predict_layers", 0);
+    b.write_kv_u32("tokenizer.ggml.eos_token_id", 99);
+    b.write_kv_i32_array("qwen4exp.ple.layers", {0});
+    b.write_kv_u64_array("qwen4exp.ple.head_offsets", {0, 16, 32, 48});
+    b.write_kv_u64_array("qwen4exp.ple.head_vocab_sizes", {16, 16, 16, 16});
+    b.write_kv_u64_array("qwen4exp.ple.layer_multipliers", {3, 5});
+    b.write_kv_bool_array("qwen4exp.attention.recurrent_layers", {1, 0});
+    b.write_kv_i32_array("qwen4exp.attention.compress_ratios", {0, 4});
+}
+
+struct SingleModelFile {
+    std::filesystem::path path;
+    ~SingleModelFile() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
+// One-shard model with a caller-supplied metadata set (the forward tests do
+// not need split-shard coverage, which the existing tests already provide).
+SingleModelFile write_single_model(const std::string& stem,
+                                   const std::vector<SynTensor>& tensors,
+                                   const MetaWriter& meta_writer) {
+    SingleModelFile out;
+    out.path = std::filesystem::temp_directory_path() / (stem + ".gguf");
+    GgufBuilder meta;
+    meta_writer(meta);
+
+    GgufBuilder b;
+    b.write_header(tensors.size(), meta.kv_count);
+    b.buf.insert(b.buf.end(), meta.buf.begin(), meta.buf.end());
+
+    std::vector<std::uint64_t> offsets;
+    std::uint64_t cursor = 0;
+    for (const auto& t : tensors) {
+        offsets.push_back(cursor);
+        cursor += t.data.size();
+        cursor = (cursor + 31u) & ~std::uint64_t(31u);
+    }
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        b.write_tensor_info(tensors[i].name, tensors[i].dims, tensors[i].type, offsets[i]);
+    }
+    b.pad_to(32);
+    const std::uint64_t data_start = b.buf.size();
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        while (b.buf.size() - data_start < offsets[i]) b.buf.push_back(0);
+        b.buf.insert(b.buf.end(), tensors[i].data.begin(), tensors[i].data.end());
+    }
+    std::ofstream file(out.path, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(b.buf.data()),
+               static_cast<std::streamsize>(b.buf.size()));
+    return out;
+}
+
+// Layer 0 is an SSM+PLE layer, layer 1 is full attention: the forward covers
+// both halves of the hybrid stack.
+std::vector<SynTensor> make_forward_model() {
+    std::vector<SynTensor> ts;
+    auto add = [&](std::string name, std::vector<std::uint64_t> dims, GgmlType type = GgmlType::F32) {
+        ts.push_back(make_tensor(std::move(name), std::move(dims), type, 0.15f));
+    };
+    const std::uint32_t H = kSynHc * kSynD;
+    add("token_embd.weight", {kSynD, 12});
+    add("output.weight", {kSynD, 12});
+    add("output_hc_norm.weight", {H});
+    add("output_hc_down.weight", {H, kSynLowRank});
+    add("output_hc_up.weight", {kSynLowRank, H});
+    add("per_layer_token_embd.weight", {kFwdPleEmbd, 80});
+
+    for (std::uint32_t l = 0; l < kSynLayers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        for (const char* tag : {"attn", "ffn"}) {
+            const std::string h = p + "hc_" + tag + "_";
+            add(h + "norm.weight", {H});
+            add(h + "down_inject.weight", {H, kSynLowRank + kSynHc});
+            add(h + "up.weight", {kSynLowRank, H});
+        }
+        add(p + "ffn_gate_inp.weight", {kSynD, kSynExperts});
+        add(p + "ffn_gate_inp_shexp.weight", {kSynD});
+        add(p + "ffn_gate_exps.weight", {kSynD, kSynExpertFF, kSynExperts});
+        add(p + "ffn_up_exps.weight", {kSynD, kSynExpertFF, kSynExperts});
+        add(p + "ffn_down_exps.weight", {kSynExpertFF, kSynD, kSynExperts});
+        add(p + "ffn_gate_shexp.weight", {kSynD, kSynSharedFF});
+        add(p + "ffn_up_shexp.weight", {kSynD, kSynSharedFF});
+        add(p + "ffn_down_shexp.weight", {kSynSharedFF, kSynD});
+
+        if (l == 0) {
+            add(p + "attn_qkv_gate.weight", {kSynD, kSynQkv + kSynInner});
+            add(p + "ssm_a", {kSynVHeads});
+            add(p + "ssm_beta_alpha.weight", {kSynD, 2 * kSynVHeads});
+            add(p + "ssm_conv1d.weight", {4, kSynQkv});
+            add(p + "ssm_dt.bias", {kSynVHeads});
+            add(p + "ssm_norm.weight", {kSynHeadDim});
+            add(p + "ssm_out.weight", {kSynInner, kSynD});
+            add(p + "ple_key.weight", {kFwdPleDim, H});
+            add(p + "ple_value.weight", {kFwdPleDim, kSynD});
+            add(p + "ple_conv1d.weight", {4, H});
+            add(p + "ple_norm_query.weight", {H});
+            add(p + "ple_norm_key.weight", {H});
+            add(p + "ple_norm_conv.weight", {H});
+        } else {
+            add(p + "attn_q.weight", {kSynD, 2 * 4 * kSynHeadDim});
+            add(p + "attn_k.weight", {kSynD, 2 * kSynHeadDim});
+            add(p + "attn_v.weight", {kSynD, 2 * kSynHeadDim});
+            add(p + "attn_output.weight", {4 * kSynHeadDim, kSynD});
+            add(p + "attn_q_norm.weight", {kSynHeadDim});
+            add(p + "attn_k_norm.weight", {kSynHeadDim});
+            add(p + "indexer.q_proj.weight", {kSynD, 2 * 8});
+            add(p + "indexer.k_proj.weight", {kSynD, 8});
+            add(p + "indexer.q_norm.weight", {8});
+            add(p + "indexer.k_norm.weight", {8});
+        }
+    }
+    return ts;
+}
+
+} // namespace
+
+TEST_CASE("Qwen4ExpRunner full forward produces finite full-vocabulary logits") {
+    const auto tensors = make_forward_model();
+    auto files = write_single_model("m1infer_qwen4exp_fwd_basic", tensors, write_forward_metadata);
+    const auto gguf = GgufFile::open(files.path);
+    const m1infer::core::Qwen4ExpRunner runner(gguf);
+    REQUIRE(runner.config().n_layers == 2);
+    CHECK_FALSE(runner.config().is_full_attention(0));
+    CHECK(runner.config().is_full_attention(1));
+
+    auto state = runner.create_forward_state(8);
+    const std::vector<std::int32_t> tokens = {1, 2, 3};
+    const auto logits = runner.eval_logits_f32(tokens, state, 0);
+    REQUIRE(logits.size() == runner.config().vocab_size);
+    for (float v : logits) CHECK(std::isfinite(v));
+    CHECK(state.n_tokens == 3);
+
+    // Deterministic: a fresh state over the same tokens gives the same logits.
+    auto state2 = runner.create_forward_state(8);
+    const auto again = runner.eval_logits_f32(tokens, state2, 0);
+    for (std::size_t i = 0; i < logits.size(); ++i) CHECK(logits[i] == again[i]);
+}
+
+TEST_CASE("Cold Prefill and Warm Prefix Turn produce the same logits") {
+    const auto tensors = make_forward_model();
+    auto files = write_single_model("m1infer_qwen4exp_fwd_warm", tensors, write_forward_metadata);
+    const auto gguf = GgufFile::open(files.path);
+    const m1infer::core::Qwen4ExpRunner runner(gguf);
+
+    const std::vector<std::int32_t> all = {1, 2, 3, 4, 5};
+    auto cold_state = runner.create_forward_state(8);
+    const auto cold = runner.eval_logits_f32(all, cold_state, 0);
+
+    auto warm_state = runner.create_forward_state(8);
+    const std::vector<std::int32_t> prefix = {1, 2};
+    (void)runner.eval_logits_f32(prefix, warm_state, 0);
+    const std::vector<std::int32_t> rest = {3, 4, 5};
+    const auto warm = runner.eval_logits_f32_warm(rest, warm_state);
+
+    REQUIRE(cold.size() == warm.size());
+    for (std::size_t i = 0; i < cold.size(); ++i) {
+        CHECK(cold[i] == doctest::Approx(warm[i]).epsilon(1e-6));
+    }
+    CHECK(warm_state.n_tokens == 5);
+}
+
+TEST_CASE("full attention and PLE both change the forward output") {
+    const auto base_tensors = make_forward_model();
+    const std::vector<std::int32_t> tokens = {1, 2, 3, 4};
+    auto run = [&](const std::vector<SynTensor>& tensors, const std::string& stem) {
+        auto files = write_single_model(stem, tensors, write_forward_metadata);
+        const auto gguf = GgufFile::open(files.path);
+        const m1infer::core::Qwen4ExpRunner runner(gguf);
+        auto state = runner.create_forward_state(8);
+        return runner.eval_logits_f32(tokens, state, 0);
+    };
+    const auto base = run(base_tensors, "m1infer_qwen4exp_fwd_base");
+
+    auto no_attn_v = base_tensors;
+    for (auto& t : no_attn_v) {
+        if (t.name == "blk.1.attn_v.weight") std::fill(t.data.begin(), t.data.end(), 0);
+    }
+    const auto without_attn = run(no_attn_v, "m1infer_qwen4exp_fwd_noattn");
+
+    auto no_ple_value = base_tensors;
+    for (auto& t : no_ple_value) {
+        if (t.name == "blk.0.ple_value.weight") std::fill(t.data.begin(), t.data.end(), 0);
+    }
+    const auto without_ple = run(no_ple_value, "m1infer_qwen4exp_fwd_nople");
+
+    bool attn_differs = false, ple_differs = false;
+    for (std::size_t i = 0; i < base.size(); ++i) {
+        attn_differs = attn_differs || std::abs(base[i] - without_attn[i]) > 1e-6f;
+        ple_differs = ple_differs || std::abs(base[i] - without_ple[i]) > 1e-6f;
+    }
+    CHECK(attn_differs);
+    CHECK(ple_differs);
+}
+
+TEST_CASE("full forward rejects a mismatched start position and overflowing state") {
+    const auto tensors = make_forward_model();
+    auto files = write_single_model("m1infer_qwen4exp_fwd_errors", tensors, write_forward_metadata);
+    const auto gguf = GgufFile::open(files.path);
+    const m1infer::core::Qwen4ExpRunner runner(gguf);
+
+    auto state = runner.create_forward_state(3);
+    const std::vector<std::int32_t> tokens = {1, 2};
+    CHECK_THROWS_AS(runner.eval_logits_f32(tokens, state, 1), std::invalid_argument);
+    CHECK_THROWS_AS(runner.eval_logits_f32_warm(tokens, state), std::invalid_argument);
+    (void)runner.eval_logits_f32(tokens, state, 0);
+    const std::vector<std::int32_t> more = {3, 4};
+    CHECK_THROWS_AS(runner.eval_logits_f32(more, state, 2), std::invalid_argument);
+}
+
+TEST_CASE("read_rows matches read_f32 for a dense tensor") {
+    const auto tensors = make_synth_model(/*mixed_expert_types=*/false);
+    auto files = write_split_model("m1infer_qwen4exp_rows", tensors);
+    const auto gguf = GgufFile::open(files.first);
+    const auto w = Qwen4ExpWeights::bind(gguf);
+
+    const auto full = w.read_f32("blk.0.attn_qkv_gate.weight");
+    const auto rows = w.read_rows("blk.0.attn_qkv_gate.weight", 2, 3);
+    REQUIRE(rows.size() == 3 * kSynD);
+    for (std::size_t r = 0; r < 3; ++r) {
+        for (std::uint32_t i = 0; i < kSynD; ++i) {
+            CHECK(rows[r * kSynD + i] == full[(r + 2) * kSynD + i]);
+        }
+    }
+    CHECK_THROWS_AS(w.read_rows("blk.0.attn_qkv_gate.weight", 96, 1), std::out_of_range);
 }
