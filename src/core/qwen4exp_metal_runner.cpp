@@ -221,6 +221,15 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     attn_layer_ = std::make_unique<Qwen4ExpFullAttentionLayer>(cfg_, kernels_, paged_attn_,
                                                               aopts);
 
+    Qwen4ExpPrefixPoolConfig pcfg;
+    pcfg.page_tokens = aopts.page_tokens;
+    pcfg.max_pool_pages = std::max<std::uint32_t>(1, opts.prefix_pool_pages);
+    pcfg.max_ram_bytes = opts.prefix_max_ram_bytes;
+    pcfg.periodic_checkpoint_interval = opts.prefix_periodic_checkpoint_interval;
+    pcfg.abort_checkpoint_min_new_tokens = opts.prefix_abort_checkpoint_min_new_tokens;
+    pcfg.metal_backed = true;
+    prefix_pool_ = std::make_unique<Qwen4ExpPrefixPool>(cfg_, pcfg, ledger_);
+
     streams_ = metal::ZeroCopyBuffer(static_cast<std::size_t>(allocated_max_chunk_tokens_) *
                                     cfg_.hyper_connection_count * cfg_.d_model *
                                     sizeof(std::uint16_t));
@@ -231,6 +240,14 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
 }
 
 Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
+    if (decode_active_ && prefix_pool_) {
+        try {
+            prefix_pool_->cache().abort_branch_write(
+                decode_plan_.pin_handle, {}, decode_plan_, decode_branch_id_, std::nullopt);
+        } catch (...) {
+        }
+    }
+    prefix_pool_.reset();
     scratch_.release();
     streams_.release();
     if (ledger_ != nullptr && scratch_reserved_ > 0) {
@@ -491,6 +508,252 @@ Qwen4ExpMetalState Qwen4ExpMetalRunner::create_state(std::uint32_t max_seq_len,
         }
     }
     return st;
+}
+
+void Qwen4ExpMetalRunner::bind_prefix_state(Qwen4ExpMetalState& state) {
+    auto& prefix = state.prefix;
+    if (prefix.kv_type != metal::KvQuantType::Q8_0) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::bind_prefix_state: Prefix State requires Q8_0 KV");
+    }
+    if (prefix.page_tokens != prefix_pool_->kv_pages().page_tokens ||
+        metal::PagedAttention::kv_page_bytes(prefix.attn_cfg) !=
+            prefix_pool_->page_bytes()) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::bind_prefix_state: KV page layout does not match the pool");
+    }
+    if (prefix.max_pages < prefix_pool_->max_pool_pages()) {
+        prefix.max_pages = prefix_pool_->max_pool_pages();
+        prefix.page_table_buf =
+            metal::ZeroCopyBuffer(static_cast<std::size_t>(prefix.max_pages) *
+                                  sizeof(std::uint32_t));
+    }
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        if (!cfg_.is_full_attention(l)) continue;
+        auto& kv = prefix.attn_kv[prefix.layer_state_index[l]];
+        kv.k_pages.release();
+        kv.v_pages.release();
+        kv.k_pages_mtl = prefix_pool_->kv_pages().k_mtl(l);
+        kv.v_pages_mtl = prefix_pool_->kv_pages().v_mtl(l);
+    }
+}
+
+void Qwen4ExpMetalRunner::upload_page_table(Qwen4ExpMetalState& state,
+                                            std::span<const std::uint32_t> page_table) {
+    if (page_table.size() > state.prefix.max_pages) {
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner::upload_page_table: page table exceeds the state capacity");
+    }
+    auto* dst = static_cast<std::uint32_t*>(state.prefix.page_table_buf.contents());
+    std::copy(page_table.begin(), page_table.end(), dst);
+}
+
+Qwen4ExpWarmResult Qwen4ExpMetalRunner::prefill_warm(
+    std::span<const std::int32_t> tokens, Qwen4ExpMetalState& state,
+    const Qwen4ExpWarmOptions& opts) {
+    Qwen4ExpWarmResult result;
+    if (tokens.empty()) return result;
+    const std::uint64_t capacity = std::max<std::uint64_t>(
+        state.prefix.max_seq_len(),
+        static_cast<std::uint64_t>(prefix_pool_->max_pool_pages()) *
+            prefix_pool_->kv_pages().page_tokens);
+    if (tokens.size() > capacity) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::prefill_warm: sequence exceeds capacity");
+    }
+
+    auto& cache = prefix_pool_->cache();
+    double restore_ms = 0.0;
+    result.restored_from_prefix_store =
+        prefix_pool_->try_restore_from_prefix_store(tokens, opts.branch_id, &restore_ms);
+    result.prefix_restore_ms = restore_ms;
+
+    // Never reuse the final token, so the LM head always has a hidden state to
+    // read (the 100% hit case is handled by #90).
+    auto match = cache.lookup(tokens);
+    if (match.cache_n == tokens.size() && tokens.size() > 0) {
+        match = cache.lookup(tokens.first(tokens.size() - 1));
+    }
+    const std::uint32_t cache_n = match.cache_n;
+    result.cache_n = cache_n;
+
+    auto plan = cache.begin_branch_write(tokens, match);
+    if (plan.page_table.size() > prefix_pool_->max_pool_pages()) {
+        cache.abort_branch_write(plan.pin_handle, {}, plan, opts.branch_id, std::nullopt);
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner::prefill_warm: page table exceeds the KV page pool");
+    }
+
+    state.reset();
+    bind_prefix_state(state);
+    upload_page_table(state, plan.page_table);
+    if (match.checkpoint != nullptr) {
+        if (match.checkpoint->token_pos != cache_n) {
+            cache.abort_branch_write(plan.pin_handle, {}, plan, opts.branch_id, std::nullopt);
+            throw std::runtime_error(
+                "Qwen4ExpMetalRunner::prefill_warm: checkpoint does not match cache_n");
+        }
+        prefix_pool_->restore_checkpoint(state, *match.checkpoint);
+    }
+    state.tokens.assign(tokens.begin(), tokens.begin() + cache_n);
+    state.prefix.current_seq_len = cache_n;
+
+    std::vector<PrefixCheckpointData> captured;
+    const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+    const std::uint32_t periodic = cache.config().periodic_checkpoint_interval;
+    std::uint32_t pos = cache_n;
+
+    while (pos < total) {
+        if (opts.should_abort && opts.should_abort()) {
+            const std::uint32_t last_cp_pos =
+                captured.empty() ? cache_n : captured.back().token_pos;
+            std::vector<PrefixCheckpointData> commit_cps = captured;
+            if (pos - last_cp_pos >= cache.config().abort_checkpoint_min_new_tokens) {
+                commit_cps.push_back(prefix_pool_->capture_checkpoint(
+                    state, CheckpointKind::AbortBoundary, pos, opts.branch_id));
+            }
+            result.checkpoints_captured = static_cast<std::uint32_t>(commit_cps.size());
+            result.prompt_n = pos - cache_n;
+            result.aborted = true;
+            if (pos > cache_n) {
+                cache.commit_branch_write(plan.pin_handle, tokens.first(pos), plan,
+                                          opts.branch_id, std::move(commit_cps));
+            } else {
+                cache.abort_branch_write(plan.pin_handle, tokens.first(pos), plan,
+                                         opts.branch_id, std::nullopt);
+            }
+            return result;
+        }
+
+        const std::uint32_t chunk =
+            opts.chunk_tokens > 0 ? opts.chunk_tokens : max_chunk_tokens_;
+        std::uint32_t next_stop = std::min(total, pos + chunk);
+        if (opts.system_prefix_len > pos && opts.system_prefix_len < next_stop) {
+            next_stop = opts.system_prefix_len;
+        }
+        if (periodic > 0) {
+            const std::uint32_t next_periodic = ((pos / periodic) + 1u) * periodic;
+            if (next_periodic > pos && next_periodic < next_stop) next_stop = next_periodic;
+        }
+
+        result.logits = eval_logits_f32(tokens.subspan(pos, next_stop - pos), state, pos);
+        pos = next_stop;
+
+        if (opts.system_prefix_len > 0 && pos == opts.system_prefix_len && pos > cache_n) {
+            captured.push_back(prefix_pool_->capture_checkpoint(
+                state, CheckpointKind::SystemBoundary, pos, opts.branch_id));
+        } else if (periodic > 0 && (pos % periodic) == 0 && pos < total) {
+            captured.push_back(prefix_pool_->capture_checkpoint(
+                state, CheckpointKind::Periodic, pos, opts.branch_id));
+        }
+    }
+
+    if (opts.capture_turn_tip && total > cache_n) {
+        captured.push_back(prefix_pool_->capture_checkpoint(
+            state, CheckpointKind::TurnTip, total, opts.branch_id));
+    }
+    result.prompt_n = total - cache_n;
+    result.checkpoints_captured = static_cast<std::uint32_t>(captured.size());
+    cache.commit_branch_write(plan.pin_handle, tokens, plan, opts.branch_id,
+                              std::move(captured));
+    return result;
+}
+
+std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32_warm(
+    std::span<const std::int32_t> tokens, Qwen4ExpMetalState& state,
+    const Qwen4ExpWarmOptions& opts, Qwen4ExpWarmResult* out_result) {
+    Qwen4ExpWarmResult res = prefill_warm(tokens, state, opts);
+    if (out_result != nullptr) *out_result = res;
+    if (res.aborted) return {};
+    return std::move(res.logits);
+}
+
+void Qwen4ExpMetalRunner::begin_decode(Qwen4ExpMetalState& state,
+                                       std::uint64_t branch_id) {
+    if (decode_active_) {
+        throw std::runtime_error("Qwen4ExpMetalRunner::begin_decode: a decode is active");
+    }
+    if (state.tokens.empty()) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::begin_decode: the state holds no prefix");
+    }
+    auto& cache = prefix_pool_->cache();
+    const auto match = cache.lookup(state.tokens);
+    if (match.cache_n != state.tokens.size()) {
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner::begin_decode: the prefix tip is not committed");
+    }
+    auto plan = cache.begin_branch_write(state.tokens, match);
+    if (plan.page_table.size() > prefix_pool_->max_pool_pages()) {
+        cache.abort_branch_write(plan.pin_handle, {}, plan, branch_id, std::nullopt);
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner::begin_decode: page table exceeds the KV page pool");
+    }
+    bind_prefix_state(state);
+    upload_page_table(state, plan.page_table);
+    decode_plan_ = std::move(plan);
+    decode_branch_id_ = branch_id;
+    decode_start_pos_ = state.prefix.current_seq_len;
+    decode_state_ = &state;
+    decode_active_ = true;
+}
+
+std::vector<float> Qwen4ExpMetalRunner::decode_step(std::int32_t token,
+                                                    Qwen4ExpMetalState& state) {
+    if (!decode_active_ || decode_state_ != &state) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::decode_step: no decode is active for this state");
+    }
+    const std::uint32_t pos = state.prefix.current_seq_len;
+    if (pos >= state.prefix.max_seq_len()) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::decode_step: tokens exceed the state capacity");
+    }
+    const std::uint32_t page = pos / state.prefix.page_tokens;
+    if (page >= decode_plan_.page_table.size()) {
+        prefix_pool_->cache().allocate_decode_page(decode_plan_.pin_handle, decode_plan_);
+    }
+    auto* table = static_cast<std::uint32_t*>(state.prefix.page_table_buf.contents());
+    table[page] = decode_plan_.page_table[page];
+
+    const std::int32_t one[1] = {token};
+    return eval_logits_f32(std::span<const std::int32_t>(one, 1), state, pos);
+}
+
+void Qwen4ExpMetalRunner::finish_decode(Qwen4ExpMetalState& state,
+                                        CheckpointKind kind) {
+    if (!decode_active_ || decode_state_ != &state) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::finish_decode: no decode is active for this state");
+    }
+    std::vector<PrefixCheckpointData> cps;
+    if (state.prefix.current_seq_len > decode_start_pos_) {
+        cps.push_back(prefix_pool_->capture_checkpoint(
+            state, kind, state.prefix.current_seq_len, decode_branch_id_));
+    }
+    prefix_pool_->cache().commit_branch_write(
+        decode_plan_.pin_handle, state.tokens, decode_plan_, decode_branch_id_,
+        std::move(cps));
+    decode_active_ = false;
+    decode_state_ = nullptr;
+}
+
+void Qwen4ExpMetalRunner::abort_decode(Qwen4ExpMetalState& state) {
+    if (!decode_active_ || decode_state_ != &state) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::abort_decode: no decode is active for this state");
+    }
+    std::optional<PrefixCheckpointData> cp;
+    if (state.prefix.current_seq_len > decode_start_pos_) {
+        cp = prefix_pool_->capture_checkpoint(
+            state, CheckpointKind::AbortBoundary, state.prefix.current_seq_len,
+            decode_branch_id_);
+    }
+    prefix_pool_->cache().abort_branch_write(
+        decode_plan_.pin_handle, state.tokens, decode_plan_, decode_branch_id_,
+        std::move(cp));
+    decode_active_ = false;
+    decode_state_ = nullptr;
 }
 
 void Qwen4ExpMetalRunner::gather_ple_rows(std::span<const std::uint64_t> rows,

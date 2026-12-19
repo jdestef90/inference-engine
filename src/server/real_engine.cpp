@@ -1370,9 +1370,9 @@ private:
                 const std::size_t src =
                     (static_cast<std::size_t>(pid) * page_tokens + pos % page_tokens) * row_bytes;
                 const std::size_t dst = static_cast<std::size_t>(pos) * kv_dim;
-                core::q8_0_dequantize_row(pool->k[l].data() + src,
+                core::q8_0_dequantize_row(pool->k_data(l) + src,
                                           state.k_cache[l].data() + dst, kv_dim);
-                core::q8_0_dequantize_row(pool->v[l].data() + src,
+                core::q8_0_dequantize_row(pool->v_data(l) + src,
                                           state.v_cache[l].data() + dst, kv_dim);
             }
         }
