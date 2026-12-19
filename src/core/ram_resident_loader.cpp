@@ -48,6 +48,38 @@ struct ScopedFd {
     ScopedFd& operator=(const ScopedFd&) = delete;
 };
 
+// Opens every shard of a (possibly split) GGUF once and keeps the descriptors
+// alive for the duration of a weight load.
+class ShardFdSet {
+public:
+    explicit ShardFdSet(const weights::GgufFile& gguf) {
+        fds_.reserve(gguf.shard_count());
+        for (std::uint32_t s = 0; s < gguf.shard_count(); ++s) {
+            const int fd = ::open(gguf.shard_path(s).c_str(), O_RDONLY);
+            if (fd < 0) {
+                throw std::runtime_error("failed to open GGUF shard for weight loading: " +
+                                         gguf.shard_path(s).string());
+            }
+            fds_.push_back(fd);
+            if (::fcntl(fd, F_NOCACHE, 1) != 0) {
+                throw std::runtime_error("fcntl(F_NOCACHE) failed on GGUF shard");
+            }
+        }
+    }
+    ~ShardFdSet() {
+        for (const int fd : fds_) {
+            ::close(fd);
+        }
+    }
+    ShardFdSet(const ShardFdSet&) = delete;
+    ShardFdSet& operator=(const ShardFdSet&) = delete;
+
+    int fd(std::uint32_t shard) const { return fds_.at(shard); }
+
+private:
+    std::vector<int> fds_;
+};
+
 } // namespace
 
 RamResidentBudget compute_ram_resident_budget(const MemoryLedger& ledger,
@@ -128,16 +160,7 @@ RamResidentModelPool RamResidentModelPool::load(const weights::GgufFile& gguf,
         pool.budget_ = budget;
         pool.buffer_ = metal::ZeroCopyBuffer(static_cast<std::size_t>(budget.weights_bytes));
 
-        const int raw_fd = ::open(gguf.path().c_str(), O_RDONLY);
-        if (raw_fd < 0) {
-            throw std::runtime_error("failed to open GGUF for weight loading: " +
-                                     gguf.path().string());
-        }
-        ScopedFd fd(raw_fd);
-
-        if (::fcntl(fd.fd, F_NOCACHE, 1) != 0) {
-            throw std::runtime_error("fcntl(F_NOCACHE) failed on GGUF file");
-        }
+        const ShardFdSet shards(gguf);
 
         auto* base = static_cast<std::uint8_t*>(pool.buffer_.contents());
         const auto& active = gguf.tensors();
@@ -149,7 +172,7 @@ RamResidentModelPool RamResidentModelPool::load(const weights::GgufFile& gguf,
             const std::uint64_t buf_off = offsets[i];
             void* dst = base + buf_off;
             if (desc.byte_size > 0) {
-                pread_exact(fd.fd, dst, desc.byte_size, desc.file_offset);
+                pread_exact(shards.fd(desc.shard), dst, desc.byte_size, desc.file_offset);
             }
             LoadedTensorView view;
             view.descriptor = desc;

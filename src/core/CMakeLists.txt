@@ -20,7 +20,8 @@ target_sources(m1infer_core
     expert_streamed.cpp
     expert_streamed_loader.cpp
     qwen35moe_runner.cpp
-    qwen35_runner.cpp)
+    qwen35_runner.cpp
+    qwen4exp_runner.cpp)
 
 target_include_directories(m1infer_core
   PUBLIC include)

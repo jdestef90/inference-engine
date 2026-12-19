@@ -68,6 +68,16 @@ public:
         }
     }
 
+    void write_kv_u64_array(std::string_view key, const std::vector<std::uint64_t>& vals) {
+        write_str(key);
+        write_u32(static_cast<std::uint32_t>(GgufKvType::Array));
+        write_u32(static_cast<std::uint32_t>(GgufKvType::Uint64));
+        write_u64(vals.size());
+        for (const auto v : vals) {
+            write_u64(v);
+        }
+    }
+
     void write_tensor_info(std::string_view name,
                            const std::vector<std::uint64_t>& dims,
                            GgmlType type,
@@ -201,7 +211,7 @@ TEST_CASE("GgufFile rejects malformed files, unsupported arch, and unsupported a
     SUBCASE("unsupported architecture") {
         GgufBuilder b;
         b.write_header(3, 0, 1);
-        b.write_kv_string("general.architecture", "qwen4exp");
+        b.write_kv_string("general.architecture", "llama");
         TempFile tmp("m1infer_bad_arch.gguf", b.buf);
         CHECK_THROWS_AS(GgufFile::open(tmp.path), GgufError);
     }
@@ -265,4 +275,73 @@ TEST_CASE("GgufFile supports all 7 v1 quant types + F16/F32 and skips qwen35moe 
     CHECK(gguf.active_tensor_bytes() == expected_active_bytes);
     CHECK(gguf.find_tensor("blk.40.ffn_gate_inp.weight") == nullptr);
     CHECK(gguf.find_tensor("t_iq3_s") != nullptr);
+}
+
+TEST_CASE("GgufFile accepts qwen4exp BF16 indexer tensors and Uint64 metadata arrays") {
+    GgufBuilder b;
+    b.write_header(3, 2, 3);
+    b.write_kv_string("general.architecture", "qwen4exp");
+    b.write_kv_u32("qwen4exp.block_count", 41);
+    b.write_kv_u64_array("qwen4exp.ple.head_offsets",
+                         {0, 10000019, 20000098, 30000201});
+
+    b.write_tensor_info("blk.3.indexer.k_proj.weight", {16}, GgmlType::BF16, 0);
+    b.write_tensor_info("per_layer_token_embd.weight", {32}, GgmlType::IQ4_NL, 32);
+    b.pad_to(32);
+    b.append_zero_bytes(32 + 18);
+
+    TempFile tmp("m1infer_qwen4exp.gguf", b.buf);
+    GgufFile gguf = GgufFile::open(tmp.path);
+
+    CHECK(gguf.architecture() == "qwen4exp");
+    CHECK(gguf.get_u32("qwen4exp.block_count") == 41);
+    CHECK(gguf.get_u64_array("qwen4exp.ple.head_offsets") ==
+          std::vector<std::uint64_t>{0, 10000019, 20000098, 30000201});
+    REQUIRE(gguf.find_tensor("blk.3.indexer.k_proj.weight") != nullptr);
+    CHECK(gguf.find_tensor("blk.3.indexer.k_proj.weight")->type == GgmlType::BF16);
+    CHECK(gguf.shard_count() == 1);
+}
+
+TEST_CASE("GgufFile aggregates split GGUF shards from the first shard") {
+    // Shard 1 of 2: metadata + one F32 tensor.
+    GgufBuilder b0;
+    b0.write_header(3, 1, 5);
+    b0.write_kv_string("general.architecture", "qwen4exp");
+    b0.write_kv_u32("split.no", 0);
+    b0.write_kv_u32("split.count", 2);
+    b0.write_kv_u32("split.tensors.count", 2);
+    b0.write_kv_string("split.kind", "test");
+    b0.write_tensor_info("token_embd.weight", {64}, GgmlType::F32, 0);
+    b0.pad_to(32);
+    const std::uint64_t shard0_data = b0.buf.size();
+    b0.append_zero_bytes(256);
+
+    // Shard 2 of 2: only split metadata + one Q8_0 tensor.
+    GgufBuilder b1;
+    b1.write_header(3, 1, 3);
+    b1.write_kv_u32("split.no", 1);
+    b1.write_kv_u32("split.count", 2);
+    b1.write_kv_u32("split.tensors.count", 2);
+    b1.write_tensor_info("per_layer_token_embd.weight", {32}, GgmlType::Q8_0, 0);
+    b1.pad_to(32);
+    const std::uint64_t shard1_data = b1.buf.size();
+    b1.append_zero_bytes(34);
+
+    TempFile t0("m1infer_split-00001-of-00002.gguf", b0.buf);
+    TempFile t1("m1infer_split-00002-of-00002.gguf", b1.buf);
+
+    GgufFile gguf = GgufFile::open(t0.path);
+    CHECK(gguf.shard_count() == 2);
+    CHECK(gguf.tensors().size() == 2);
+
+    const auto* a = gguf.find_tensor("token_embd.weight");
+    REQUIRE(a != nullptr);
+    CHECK(a->shard == 0);
+    CHECK(a->file_offset == shard0_data);
+
+    const auto* c = gguf.find_tensor("per_layer_token_embd.weight");
+    REQUIRE(c != nullptr);
+    CHECK(c->shard == 1);
+    CHECK(c->file_offset == shard1_data);
+    CHECK(gguf.shard_path(1).filename() == "m1infer_split-00002-of-00002.gguf");
 }

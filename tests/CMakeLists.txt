@@ -61,6 +61,10 @@ m1infer_add_test(test_qwen35_runner
   SOURCES test_qwen35_runner.cpp
   LIBS m1infer::core)
 
+m1infer_add_test(test_qwen4exp_runner
+  SOURCES test_qwen4exp_runner.cpp
+  LIBS m1infer::core)
+
 m1infer_add_test(test_gemma4_runner
   SOURCES test_gemma4_runner.cpp
   LIBS m1infer::core)

@@ -131,6 +131,7 @@ public:
     const std::vector<std::string>& get_string_array(std::string_view key) const;
     const std::vector<std::int32_t>& get_i32_array(std::string_view key) const;
     const std::vector<std::uint32_t>& get_u32_array(std::string_view key) const;
+    const std::vector<std::uint64_t>& get_u64_array(std::string_view key) const;
     const std::vector<std::uint8_t>& get_bool_array(std::string_view key) const;
     const std::vector<float>& get_f32_array(std::string_view key) const;
 
