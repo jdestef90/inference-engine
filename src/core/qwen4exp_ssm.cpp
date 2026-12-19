@@ -276,6 +276,20 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
         }
     }
 
+    // Resolve this layer's routed experts while the shared expert runs: the
+    // runner fills the slot table and starts NVMe loads now, and we wait only
+    // just before the MoE dispatch below.
+    if (residency.prepare_experts) {
+        std::vector<std::uint32_t> routed;
+        routed.reserve(static_cast<std::size_t>(M) * s.top_k);
+        for (std::uint32_t t = 0; t < M; ++t) {
+            for (std::uint32_t k = 0; k < s.top_k; ++k) {
+                routed.push_back(ids[static_cast<std::size_t>(t) * s.top_k + k]);
+            }
+        }
+        residency.prepare_experts(std::span<const std::uint32_t>(routed));
+    }
+
     // ----- Phase 2: shared expert + routed MoE -> HC update(ffn) -----
     {
         void* cmd = s.kernels->new_command_buffer();
@@ -300,6 +314,9 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
         flush(cmd);
 
         cmd = s.kernels->new_command_buffer();
+        if (residency.wait_experts) {
+            residency.wait_experts();
+        }
         s.moe->encode_moe_forward(
             cmd, to_metal_quant(weights.expert_layout.gate_type),
             to_metal_quant(weights.expert_layout.down_type), metal::MoEActivation::SwiGLU,

@@ -10,7 +10,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <span>
 
 namespace m1infer::core {
 
@@ -60,6 +62,17 @@ struct Qwen4ExpExpertResidency {
     // Optional per-expert down-projection scale (null when unweighted).
     const void* down_scale = nullptr;
     std::size_t down_scale_offset = 0;
+
+    // Expert-streaming seam. `prepare_experts` is called once the CPU routing
+    // stage has produced this layer's routed expert ids (with duplicates): the
+    // runner resolves each into the slot table, admitting misses into the
+    // Expert Cache or the Prefill Staging Ring and starting NVMe loads.
+    // `wait_experts` blocks until those loads land and must be called after the
+    // shared-expert work is encoded/committed but before the MoE dispatch, so
+    // the I/O overlaps with shared-expert GPU execution. Either may be empty
+    // when the caller keeps every expert resident.
+    std::function<void(std::span<const std::uint32_t>)> prepare_experts;
+    std::function<void()> wait_experts;
 };
 
 // Executes one qwen4exp SSM layer on Metal, reusing the existing kernels:
