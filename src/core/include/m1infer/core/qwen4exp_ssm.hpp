@@ -1,0 +1,110 @@
+#pragma once
+
+#include <m1infer/core/prefill_runner.hpp>
+#include <m1infer/core/qwen4exp_runner.hpp>
+#include <m1infer/metal/dense_kernels.hpp>
+#include <m1infer/metal/gated_delta_net.hpp>
+#include <m1infer/metal/hyper_connection.hpp>
+#include <m1infer/metal/moe_kernels.hpp>
+#include <m1infer/metal/zero_copy_buffer.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+namespace m1infer::core {
+
+struct Qwen4ExpSsmLayerOptions {
+    // Tokens per run; scratch is sized for this once at construction.
+    std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
+};
+
+// One SSM layer's resident Metal weight views. Every slice points into a
+// Metal buffer; the dense slices keep their GGUF orientation
+// (ne[0] = input width, ne[1] = output rows).
+struct Qwen4ExpSsmLayerWeights {
+    // Hyper-Connection around attention and around the FFN (FP32 weights).
+    metal::HyperConnectionWeights hc_attn;
+    metal::HyperConnectionWeights hc_ffn;
+
+    // GatedDeltaNet projections.
+    TensorSlice attn_qkv_gate;  // [d_model, qkv_dim + inner]
+    TensorSlice ssm_beta_alpha; // [d_model, 2 * n_v_heads] (beta first, then alpha)
+    TensorSlice ssm_conv1d;     // [qkv_dim, conv_kernel] F32
+    TensorSlice ssm_a;         // [n_v_heads] F32
+    TensorSlice ssm_dt_bias;    // [n_v_heads] F32
+    TensorSlice ssm_norm;      // [d_head] F32
+    TensorSlice ssm_out;       // [inner, d_model]
+
+    // 256-expert routed MoE plus the shared expert.
+    TensorSlice router;        // [d_model, n_experts]
+    TensorSlice shexp_gate_inp; // [d_model]
+    TensorSlice shexp_gate;     // [d_model, shared_ff]
+    TensorSlice shexp_up;       // [d_model, shared_ff]
+    TensorSlice shexp_down;     // [shared_ff, d_model]
+    // Resolved from this layer's own tensors: never assume layer 0's types.
+    Qwen4ExpExpertLayout expert_layout;
+};
+
+// Where this layer's routed experts currently live. The runner fills the slot
+// table (one entry per expert) before the layer is encoded; the layer itself
+// only reads it through MoE slot indirection.
+struct Qwen4ExpExpertResidency {
+    const void* expert_cache = nullptr;
+    std::size_t expert_cache_offset = 0;
+    const void* staging_ring = nullptr;
+    std::size_t staging_ring_offset = 0;
+    const void* slot_table = nullptr;
+    std::size_t slot_table_offset = 0;
+    std::size_t slot_stride_bytes = 0;
+    // Optional per-expert down-projection scale (null when unweighted).
+    const void* down_scale = nullptr;
+    std::size_t down_scale_offset = 0;
+};
+
+// Executes one qwen4exp SSM layer on Metal, reusing the existing kernels:
+//
+//   Hyper-Connection mix (attn)
+//     -> GatedDeltaNet projection + recurrence
+//     -> SSM output projection
+//     -> Hyper-Connection update (attn)
+//     -> Hyper-Connection mix (ffn)
+//     -> router (CPU top-k, the documented final stage)
+//     -> shared expert
+//     -> routed MoE gather-GEMM
+//     -> Hyper-Connection update (ffn)
+//
+// The residual streams are F16 [n_tokens, n_streams * d_model] and are updated
+// in place. The CPU tracer remains the oracle: this layer composes the same
+// kernels the Attention layer does and adds no new kernel.
+class Qwen4ExpSsmLayer {
+public:
+    Qwen4ExpSsmLayer(const Qwen4ExpConfig& cfg,
+                     metal::DenseKernels& kernels,
+                     metal::GatedDeltaNet& gdn,
+                     metal::MoEKernels& moe,
+                     metal::HyperConnection& hc,
+                     const Qwen4ExpSsmLayerOptions& opts = {});
+    ~Qwen4ExpSsmLayer();
+
+    Qwen4ExpSsmLayer(const Qwen4ExpSsmLayer&) = delete;
+    Qwen4ExpSsmLayer& operator=(const Qwen4ExpSsmLayer&) = delete;
+
+    std::uint32_t max_chunk_tokens() const;
+
+    // Runs the layer over `n_tokens` tokens in place on `streams_f16`.
+    // `ssm_state` carries the strict FP32 conv/recurrent state across calls,
+    // exactly like GatedDeltaNetState. The routed experts referenced by the
+    // slot table must already be resident in `residency`.
+    void run(const Qwen4ExpSsmLayerWeights& weights,
+             metal::GatedDeltaNetState& ssm_state,
+             void* streams_f16,
+             std::uint32_t n_tokens,
+             const Qwen4ExpExpertResidency& residency);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace m1infer::core

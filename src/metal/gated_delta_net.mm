@@ -25,6 +25,7 @@ struct alignas(16) GdnParams {
     float q_scale;
     std::uint32_t ssm_a_is_log;
     std::uint32_t n_chunks;
+    std::uint32_t gate_activation;
 };
 
 constexpr std::uint32_t kGdnChunkSize = 64u;
@@ -180,6 +181,7 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
         q_scale,
         cfg.ssm_a_is_log ? 1u : 0u,
         n_chunks,
+        static_cast<std::uint32_t>(cfg.gate_activation),
     };
 
     // Pass 1: causal conv1d + SiLU + conv_state update

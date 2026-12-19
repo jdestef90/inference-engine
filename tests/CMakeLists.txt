@@ -91,6 +91,13 @@ m1infer_add_test(test_qwen4exp_attention
 set_source_files_properties(test_qwen4exp_attention.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
+# qwen4exp Metal SSM layer: Hyper-Connections around GatedDeltaNet and around
+# the routed MoE + shared expert, checked against the CPU tracer oracle on a
+# synthetic model with per-layer expert quant layouts.
+m1infer_add_test(test_qwen4exp_ssm
+  SOURCES test_qwen4exp_ssm.cpp
+  LIBS m1infer::core)
+
 # qwen4exp Sparse Attention Indexer: compressed-block scoring, exact top-k,
 # dense fallback and sparse-vs-dense attention parity. Synthetic only.
 m1infer_add_test(test_qwen4exp_sparse_indexer
@@ -136,6 +143,11 @@ target_link_libraries(verify_live_qwen4exp_ple_cache PRIVATE m1infer_flags m1inf
 
 add_executable(verify_live_qwen4exp_forward verify_live_qwen4exp_forward.cpp)
 target_link_libraries(verify_live_qwen4exp_forward PRIVATE m1infer_flags m1infer::core)
+
+# On-demand live Metal SSM-layer parity against the real two-shard Qwen4 GGUF
+# (not registered with ctest: it needs the model on disk and a Metal device).
+add_executable(verify_live_qwen4exp_metal_ssm verify_live_qwen4exp_metal_ssm.cpp)
+target_link_libraries(verify_live_qwen4exp_metal_ssm PRIVATE m1infer_flags m1infer::core)
 
 # On-demand live zero-swap rotation / synchronous-unload verification through
 # the real serve engine (not registered with ctest: it needs the model files).

@@ -236,6 +236,9 @@ metal::GatedDeltaNetConfig Qwen4ExpConfig::ssm_config() const {
     c.conv_kernel = ssm_conv_kernel;
     c.norm_eps = rms_norm_eps;
     c.ssm_a_is_log = false;
+    // The tracer applies sigmoid to the GDN output gate (the reference graph
+    // for this family), not the SiLU used by Qwen3.5.
+    c.gate_activation = metal::GdnGateActivation::Sigmoid;
     return c;
 }
 

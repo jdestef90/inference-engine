@@ -53,11 +53,16 @@ public:
     //   sublayer_input[d] = mean_s xn[s][d] * sigmoid(up * silu(down * xn))[s][d]
     // from `streams_f16` ([n_streams, d_model]) into `sublayer_input_f16`
     // ([d_model]). The streams are not modified.
+    // `streams_offset` / `sublayer_input_offset` are byte offsets into the
+    // respective buffers, so a caller can address one token inside a
+    // [n_tokens, n_streams * d_model] residual buffer without an extra copy.
     void mix(void* cmd_buf,
              const HyperConnectionConfig& cfg,
              const HyperConnectionWeights& weights,
              const void* streams_f16,
-             void* sublayer_input_f16);
+             void* sublayer_input_f16,
+             std::size_t streams_offset = 0,
+             std::size_t sublayer_input_offset = 0);
 
     // Phase 2, after the sublayer: recomputes the normalized input and injects
     // the sublayer output into every stream in place:
@@ -67,7 +72,9 @@ public:
                 const HyperConnectionConfig& cfg,
                 const HyperConnectionWeights& weights,
                 void* streams_f16,
-                const void* sublayer_out_f16);
+                const void* sublayer_out_f16,
+                std::size_t streams_offset = 0,
+                std::size_t sublayer_out_offset = 0);
 
 private:
     struct Impl;
