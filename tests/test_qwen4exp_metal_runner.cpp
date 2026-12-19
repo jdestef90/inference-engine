@@ -1,0 +1,266 @@
+// qwen4exp Metal trunk + Hyper-Connection LM head parity against the CPU
+// tracer oracle on a small synthetic model.
+//
+// The synthetic GGUF has one SSM+PLE layer and one full-attention layer. The
+// Metal runner must return full-vocabulary FP32 logits whose greedy top-1
+// matches the oracle and whose cosine is >= 0.999, both for a Cold Prefill and
+// for a second call over the populated state. The PLE table must never be
+// pinned in the dense pool.
+
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include <m1infer/core/expert_streamed_loader.hpp>
+#include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/qwen4exp_metal_runner.hpp>
+#include <m1infer/core/qwen4exp_runner.hpp>
+#include <m1infer/metal/paged_attention.hpp>
+#include <m1infer/weights/gguf.hpp>
+#include <m1infer/weights/weight_pack.hpp>
+
+#include "qwen4exp_test_model.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace m1infer::core;
+using namespace m1infer::weights;
+
+// Metal-friendly geometry: real d_head (PagedAttention needs a multiple of 32)
+// with a reduced d_model so the Tier-1 test stays fast.
+constexpr std::uint32_t kD = 64;
+constexpr std::uint32_t kHc = 4;
+constexpr std::uint32_t kLowRank = 8;
+constexpr std::uint32_t kHeads = 4;
+constexpr std::uint32_t kVHeads = 4;
+constexpr std::uint32_t kHeadDim = 32;
+constexpr std::uint32_t kInner = kVHeads * kHeadDim;
+constexpr std::uint32_t kQkv = (2 * 2 + kVHeads) * kHeadDim;
+constexpr std::uint32_t kExperts = 4;
+constexpr std::uint32_t kExpertFF = 64;
+constexpr std::uint32_t kSharedFF = 64;
+constexpr std::uint32_t kLayers = 2;
+constexpr std::uint32_t kH = kHc * kD;
+constexpr std::uint32_t kPleHeads = 4;
+constexpr std::uint32_t kPleEmbd = 8;
+constexpr std::uint32_t kPleDim = kPleHeads * kPleEmbd;
+constexpr std::uint32_t kVocab = 12;
+
+void write_metadata(q4test::GgufBuilder& b) {
+    b.write_kv_string("general.architecture", "qwen4exp");
+    b.write_kv_u32("qwen4exp.block_count", kLayers);
+    b.write_kv_u32("qwen4exp.embedding_length", kD);
+    b.write_kv_u32("qwen4exp.attention.head_count", kHeads);
+    b.write_kv_u32("qwen4exp.attention.head_count_kv", 2);
+    b.write_kv_u32("qwen4exp.attention.key_length", kHeadDim);
+    b.write_kv_u32("qwen4exp.full_attention_interval", 2);
+    b.write_kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    b.write_kv_f32("qwen4exp.rope.freq_base", 10000.0f);
+    b.write_kv_u32("qwen4exp.rope.dimension_count", 8);
+    b.write_kv_i32_array("qwen4exp.rope.dimension_sections", {2, 2, 2, 2});
+    b.write_kv_u32("qwen4exp.context_length", 1024);
+    b.write_kv_u32("qwen4exp.ssm.conv_kernel", 4);
+    b.write_kv_u32("qwen4exp.ssm.state_size", kHeadDim);
+    b.write_kv_u32("qwen4exp.ssm.group_count", 2);
+    b.write_kv_u32("qwen4exp.ssm.time_step_rank", kVHeads);
+    b.write_kv_u32("qwen4exp.ssm.inner_size", kInner);
+    b.write_kv_u32("qwen4exp.expert_count", kExperts);
+    b.write_kv_u32("qwen4exp.expert_used_count", 2);
+    b.write_kv_u32("qwen4exp.expert_feed_forward_length", kExpertFF);
+    b.write_kv_u32("qwen4exp.expert_shared_feed_forward_length", kSharedFF);
+    b.write_kv_u32("qwen4exp.hyper_connection.count", kHc);
+    b.write_kv_u32("qwen4exp.hyper_connection.low_rank", kLowRank);
+    b.write_kv_u32("qwen4exp.attention.indexer.head_count", 2);
+    b.write_kv_u32("qwen4exp.attention.indexer.key_length", 8);
+    b.write_kv_u32("qwen4exp.attention.indexer.top_k", 8);
+    b.write_kv_u32("qwen4exp.ple.ngram_size", 3);
+    b.write_kv_u32("qwen4exp.ple.heads_per_ngram", 2);
+    b.write_kv_u32("qwen4exp.ple.conv_kernel", 4);
+    b.write_kv_u32("qwen4exp.embedding_length_per_layer_input", kPleEmbd);
+    b.write_kv_u32("qwen4exp.ple.eos_token_id", 100);
+    b.write_kv_u32("qwen4exp.ple.image_token_id", 101);
+    b.write_kv_u32("qwen4exp.nextn_predict_layers", 0);
+    b.write_kv_u32("tokenizer.ggml.eos_token_id", 9);
+    b.write_kv_i32_array("qwen4exp.ple.layers", {0});
+    b.write_kv_u64_array("qwen4exp.ple.head_offsets", {0, 16, 32, 48});
+    b.write_kv_u64_array("qwen4exp.ple.head_vocab_sizes", {16, 16, 16, 16});
+    b.write_kv_u64_array("qwen4exp.ple.layer_multipliers", {3, 5, 7});
+    b.write_kv_bool_array("qwen4exp.attention.recurrent_layers", {1, 0});
+    b.write_kv_i32_array("qwen4exp.attention.compress_ratios", {0, 4});
+}
+
+std::vector<q4test::SynTensor> make_model() {
+    std::vector<q4test::SynTensor> ts;
+    auto add = [&](std::string name, std::vector<std::uint64_t> dims) {
+        ts.push_back(q4test::make_tensor(std::move(name), std::move(dims), GgmlType::F32, 0.15f));
+    };
+    add("token_embd.weight", {kD, kVocab});
+    add("output.weight", {kD, kVocab});
+    add("output_hc_norm.weight", {kH});
+    add("output_hc_down.weight", {kH, kLowRank});
+    add("output_hc_up.weight", {kLowRank, kH});
+    add("per_layer_token_embd.weight", {kPleEmbd, 80});
+
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        for (const char* tag : {"attn", "ffn"}) {
+            const std::string h = p + "hc_" + tag + "_";
+            add(h + "norm.weight", {kH});
+            add(h + "down_inject.weight", {kH, kLowRank + kHc});
+            add(h + "up.weight", {kLowRank, kH});
+        }
+        add(p + "ffn_gate_inp.weight", {kD, kExperts});
+        add(p + "ffn_gate_inp_shexp.weight", {kD});
+        add(p + "ffn_gate_exps.weight", {kD, kExpertFF, kExperts});
+        add(p + "ffn_up_exps.weight", {kD, kExpertFF, kExperts});
+        add(p + "ffn_down_exps.weight", {kExpertFF, kD, kExperts});
+        add(p + "ffn_gate_shexp.weight", {kD, kSharedFF});
+        add(p + "ffn_up_shexp.weight", {kD, kSharedFF});
+        add(p + "ffn_down_shexp.weight", {kSharedFF, kD});
+
+        if (l == 0) {
+            add(p + "attn_qkv_gate.weight", {kD, kQkv + kInner});
+            add(p + "ssm_a", {kVHeads});
+            add(p + "ssm_beta_alpha.weight", {kD, 2 * kVHeads});
+            add(p + "ssm_conv1d.weight", {4, kQkv});
+            add(p + "ssm_dt.bias", {kVHeads});
+            add(p + "ssm_norm.weight", {kHeadDim});
+            add(p + "ssm_out.weight", {kInner, kD});
+            add(p + "ple_key.weight", {kPleDim, kH});
+            add(p + "ple_value.weight", {kPleDim, kD});
+            add(p + "ple_conv1d.weight", {4, kH});
+            add(p + "ple_norm_query.weight", {kH});
+            add(p + "ple_norm_key.weight", {kH});
+            add(p + "ple_norm_conv.weight", {kH});
+        } else {
+            add(p + "attn_q.weight", {kD, 2 * kHeads * kHeadDim});
+            add(p + "attn_k.weight", {kD, 2 * kHeadDim});
+            add(p + "attn_v.weight", {kD, 2 * kHeadDim});
+            add(p + "attn_output.weight", {kHeads * kHeadDim, kD});
+            add(p + "attn_q_norm.weight", {kHeadDim});
+            add(p + "attn_k_norm.weight", {kHeadDim});
+            add(p + "indexer.q_proj.weight", {kD, 2 * 8});
+            add(p + "indexer.k_proj.weight", {kD, 8});
+            add(p + "indexer.q_norm.weight", {8});
+            add(p + "indexer.k_norm.weight", {8});
+        }
+    }
+    return ts;
+}
+
+struct ModelFile {
+    std::filesystem::path path;
+    ~ModelFile() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
+ModelFile write_model(const std::string& stem, const std::vector<q4test::SynTensor>& tensors) {
+    ModelFile out;
+    out.path = std::filesystem::temp_directory_path() / (stem + ".gguf");
+    q4test::GgufBuilder meta;
+    write_metadata(meta);
+
+    q4test::GgufBuilder b;
+    b.write_header(tensors.size(), meta.kv_count);
+    b.buf.insert(b.buf.end(), meta.buf.begin(), meta.buf.end());
+
+    std::vector<std::uint64_t> offsets;
+    std::uint64_t cursor = 0;
+    for (const auto& t : tensors) {
+        offsets.push_back(cursor);
+        cursor += t.data.size();
+        cursor = (cursor + 31u) & ~std::uint64_t(31u);
+    }
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        b.write_tensor_info(tensors[i].name, tensors[i].dims, tensors[i].type, offsets[i]);
+    }
+    b.pad_to(32);
+    const std::uint64_t data_start = b.buf.size();
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        while (b.buf.size() - data_start < offsets[i]) b.buf.push_back(0);
+        b.buf.insert(b.buf.end(), tensors[i].data.begin(), tensors[i].data.end());
+    }
+    std::ofstream file(out.path, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(b.buf.data()),
+               static_cast<std::streamsize>(b.buf.size()));
+    return out;
+}
+
+double cosine(const std::vector<float>& a, const std::vector<float>& b) {
+    double dot = 0, na = 0, nb = 0;
+    for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+        dot += static_cast<double>(a[i]) * b[i];
+        na += static_cast<double>(a[i]) * a[i];
+        nb += static_cast<double>(b[i]) * b[i];
+    }
+    return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+}
+
+std::size_t argmax(const std::vector<float>& v) {
+    return static_cast<std::size_t>(std::distance(v.begin(), std::max_element(v.begin(), v.end())));
+}
+
+float spread(const std::vector<float>& v) {
+    const auto [lo, hi] = std::minmax_element(v.begin(), v.end());
+    return *hi - *lo;
+}
+
+} // namespace
+
+TEST_CASE("qwen4exp Metal trunk and LM head match the CPU oracle on a synthetic model") {
+    auto file = write_model("m1infer_qwen4exp_metal_trunk", make_model());
+
+    const auto pack = WeightPack::open(file.path);
+    const auto cfg = Qwen4ExpConfig::from_weight_pack(pack);
+    REQUIRE(cfg.n_layers == kLayers);
+
+    // CPU tracer oracle over the same weights.
+    Qwen4ExpRunner oracle(pack);
+    auto oracle_state = oracle.create_forward_state(256);
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    // The PLE table stays on NVMe: the runner reads its rows from storage.
+    lopts.skip_dense_tensor = [](std::string_view name) {
+        return name == "per_layer_token_embd.weight";
+    };
+    lopts.expert_cache_capacity_bytes_override = 1u << 20;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+    CHECK(pool.find_tensor("per_layer_token_embd.weight") == nullptr);
+
+    Qwen4ExpMetalRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 8;
+    Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+    auto state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+
+    const std::vector<std::int32_t> prompt = {1, 2, 3, 4, 5};
+    const auto want_cold = oracle.eval_logits_f32(prompt, oracle_state, 0);
+    const auto got_cold = runner.eval_logits_f32(prompt, state, 0);
+
+    REQUIRE(got_cold.size() == want_cold.size());
+    CHECK(spread(got_cold) > 1e-4f);
+    CHECK(argmax(got_cold) == argmax(want_cold));
+    CHECK(cosine(got_cold, want_cold) >= 0.999);
+
+    // Second call over the populated state (Warm Prefix Turn continuation).
+    const std::vector<std::int32_t> more = {6, 7};
+    const auto want_warm =
+        oracle.eval_logits_f32(more, oracle_state, static_cast<std::uint32_t>(prompt.size()));
+    const auto got_warm =
+        runner.eval_logits_f32(more, state, static_cast<std::uint32_t>(prompt.size()));
+
+    REQUIRE(got_warm.size() == want_warm.size());
+    CHECK(spread(got_warm) > 1e-4f);
+    CHECK(argmax(got_warm) == argmax(want_warm));
+    CHECK(cosine(got_warm, want_warm) >= 0.999);
+}

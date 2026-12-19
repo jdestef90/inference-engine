@@ -123,6 +123,12 @@ m1infer_add_test(test_qwen4exp_ssm
 
 # qwen4exp Sparse Attention Indexer: compressed-block scoring, exact top-k,
 # dense fallback and sparse-vs-dense attention parity. Synthetic only.
+# qwen4exp Metal trunk + LM head parity against the CPU tracer on a synthetic
+# model (Cold Prefill and a second call over populated state).
+m1infer_add_test(test_qwen4exp_metal_runner
+  SOURCES test_qwen4exp_metal_runner.cpp
+  LIBS m1infer::core)
+
 m1infer_add_test(test_qwen4exp_sparse_indexer
   SOURCES test_qwen4exp_sparse_indexer.mm
   LIBS m1infer::core)

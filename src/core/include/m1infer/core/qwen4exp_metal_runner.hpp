@@ -1,0 +1,176 @@
+#pragma once
+
+#include <m1infer/core/expert_streamed_loader.hpp>
+#include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/prefill_runner.hpp>
+#include <m1infer/core/qwen4exp_attention.hpp>
+#include <m1infer/core/qwen4exp_runner.hpp>
+#include <m1infer/core/qwen4exp_ssm.hpp>
+#include <m1infer/metal/dense_kernels.hpp>
+#include <m1infer/metal/gated_delta_net.hpp>
+#include <m1infer/metal/hyper_connection.hpp>
+#include <m1infer/metal/moe_kernels.hpp>
+#include <m1infer/metal/paged_attention.hpp>
+#include <m1infer/metal/shader_runtime.hpp>
+#include <m1infer/metal/zero_copy_buffer.hpp>
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace m1infer::core {
+
+struct Qwen4ExpMetalRunnerOptions {
+    std::string shader_dir;
+    bool no_shader_cache = false;
+    // Tokens per trunk call; activation scratch is sized for this once.
+    std::uint32_t max_chunk_tokens = 32;
+    metal::KvQuantType kv_type = metal::KvQuantType::F16;
+};
+
+// Mutable per-request state of the Metal Qwen4 trunk. `prefix` owns the KV
+// Pages of full-attention layers and the strict FP32 GatedDeltaNet state of
+// SSM layers; `ple_conv` is the per-PLE-layer dilated conv history and
+// `tokens` the ingested sequence the PLE n-gram window reads. It survives
+// between calls, so a second call over a populated state is a Warm Prefix
+// Turn.
+struct Qwen4ExpMetalState {
+    ActivePrefixState prefix;
+    std::vector<std::vector<float>> ple_conv; // per trunk layer, empty when no PLE
+    std::vector<std::int32_t> tokens;
+
+    void reset();
+};
+
+// Metal Expert-Streamed Qwen4-35B-A3B trunk + Hyper-Connection LM head.
+//
+// The runner composes the existing kernels and layer classes rather than
+// adding new ones:
+//   * SSM layers run through Qwen4ExpSsmLayer (Hyper-Connections around
+//     GatedDeltaNet and around the routed/shared-expert MoE);
+//   * full-attention layers run Hyper-Connection mix -> Qwen4ExpFullAttentionLayer
+//     (sublayer contract) -> Hyper-Connection update -> Hyper-Connection mix ->
+//     routed/shared-expert MoE -> Hyper-Connection update;
+//   * the final Hyper-Connection mixer plus `output.weight` form the LM head.
+//
+// Routed experts are resident in the Expert Cache for now (streaming is a
+// later ticket); the PLE table is never pinned dense - its rows are read from
+// storage on demand.
+class Qwen4ExpMetalRunner {
+public:
+    Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool, MemoryLedger* ledger = nullptr,
+                        const Qwen4ExpMetalRunnerOptions& opts = {});
+    ~Qwen4ExpMetalRunner();
+
+    Qwen4ExpMetalRunner(const Qwen4ExpMetalRunner&) = delete;
+    Qwen4ExpMetalRunner& operator=(const Qwen4ExpMetalRunner&) = delete;
+
+    const Qwen4ExpConfig& config() const { return cfg_; }
+    const Qwen4ExpWeights& weights() const { return weights_; }
+    std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
+    metal::KvQuantType kv_type() const { return kv_type_; }
+
+    Qwen4ExpMetalState create_state(std::uint32_t max_seq_len,
+                                    metal::KvQuantType kv_type = metal::KvQuantType::F16) const;
+
+    // Runs the trunk over `tokens` starting at `start_pos` and returns
+    // full-vocabulary FP32 logits for the last token. `state` must already
+    // hold exactly `start_pos` tokens: an empty state is a Cold Prefill, a
+    // populated one continues it.
+    std::vector<float> eval_logits_f32(std::span<const std::int32_t> tokens,
+                                       Qwen4ExpMetalState& state, std::uint32_t start_pos = 0);
+
+private:
+    struct LayerView {
+        bool is_full_attention = false;
+        bool has_ple = false;
+        metal::HyperConnectionWeights hc_attn;
+        metal::HyperConnectionWeights hc_ffn;
+        Qwen4ExpSsmLayerWeights ssm;
+        // Router + shared expert, used by full-attention layers (SSM layers
+        // dispatch them inside Qwen4ExpSsmLayer).
+        TensorSlice router;
+        TensorSlice shexp_gate_inp;
+        TensorSlice shexp_gate;
+        TensorSlice shexp_up;
+        TensorSlice shexp_down;
+        std::size_t slot_table_offset = 0;
+    };
+
+    void plan_scratch();
+    void load_weights();
+    void ensure_experts_resident();
+
+    void run_chunk(std::span<const std::int32_t> chunk, std::uint32_t start_pos,
+                   Qwen4ExpMetalState& state);
+    void run_full_attention_layer(std::uint32_t layer, std::uint32_t n_tokens,
+                                  std::uint32_t start_pos, Qwen4ExpMetalState& state);
+    void run_ssm_layer(std::uint32_t layer, std::uint32_t n_tokens,
+                       Qwen4ExpMetalState& state);
+    void run_moe(std::uint32_t layer, std::uint32_t n_tokens,
+                 std::size_t x_ffn_offset, std::size_t slot_table_offset);
+    void run_output_head(std::uint32_t token_row, std::vector<float>& logits);
+
+    // Host-side PLE helpers (the table is read from storage, never pinned).
+    void gather_ple_rows(std::span<const std::uint64_t> rows, std::uint32_t row_elems,
+                         std::vector<float>& out) const;
+    void run_ple_sublayer(std::uint32_t layer, std::vector<float>& streams,
+                          const std::vector<float>& ple_emb, std::vector<float>& conv_hist);
+
+    Qwen4ExpConfig cfg_;
+    Qwen4ExpWeights weights_;
+    const ExpertStreamedModelPool* pool_ = nullptr;
+    MemoryLedger* ledger_ = nullptr;
+
+    metal::MetalDevice device_;
+    metal::ShaderRuntime shader_runtime_;
+    metal::DenseKernels kernels_;
+    metal::PagedAttention paged_attn_;
+    metal::GatedDeltaNet gdn_;
+    metal::MoEKernels moe_kernels_;
+    metal::HyperConnection hyper_connection_;
+
+    std::unique_ptr<Qwen4ExpSsmLayer> ssm_layer_;
+    std::unique_ptr<Qwen4ExpFullAttentionLayer> attn_layer_;
+
+    std::vector<LayerView> layers_;
+    std::vector<LayerWeightsView> attn_views_;
+    // Hyper-Connection weights are addressed as bare buffer handles by the Metal
+    // kernels, so each gets its own small buffer instead of a dense-pool slice.
+    std::vector<metal::ZeroCopyBuffer> hc_buffers_;
+    metal::HyperConnectionWeights output_hc_;
+    TensorSlice output_weight_;
+
+    std::uint32_t n_trunk_ = 0;
+    std::uint32_t max_chunk_tokens_ = 0;
+    std::uint32_t allocated_max_chunk_tokens_ = 0;
+    metal::KvQuantType kv_type_ = metal::KvQuantType::F16;
+
+    metal::ScratchHeap scratch_;
+    std::uint64_t scratch_reserved_ = 0;
+    std::size_t off_x_attn_ = 0;
+    std::size_t off_proj_ = 0;
+    std::size_t off_x_ffn_ = 0;
+    std::size_t off_moe_out_ = 0;
+    std::size_t off_shared_out_ = 0;
+    std::size_t off_router_ = 0;
+    std::size_t off_shexp_scalar_ = 0;
+    std::size_t off_shexp_gate_ = 0;
+    std::size_t off_shexp_up_ = 0;
+    std::size_t off_topk_ids_ = 0;
+    std::size_t off_topk_weights_ = 0;
+    std::size_t off_moe_scratch_ = 0;
+    std::size_t off_slot_table_ = 0;
+    std::size_t off_head_ = 0;
+    std::size_t off_logits_ = 0;
+    std::size_t off_token_ids_ = 0;
+    std::size_t off_ple_emb_ = 0;
+    std::size_t off_ple_rows_ = 0;
+
+    // F16 stream buffer [M, hc * d_model], persistent across layers.
+    metal::ZeroCopyBuffer streams_;
+};
+
+} // namespace m1infer::core

@@ -6,6 +6,7 @@
 #include <m1infer/weights/weight_pack.hpp>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -42,6 +43,12 @@ struct ExpertStreamedLoadOptions {
     // Test/synthetic override: cap the allocated Expert Cache pool at this
     // many bytes instead of the full budget remainder (0 = full budget).
     std::uint64_t expert_cache_capacity_bytes_override = 0;
+    // Optional filter for dense tensors that must stay out of the pinned
+    // dense pool (e.g. the NVMe-streamed PLE table, which the runner reads
+    // directly from storage). Returning true skips the tensor: it is neither
+    // reserved in the Memory Ledger nor loaded into the dense buffer. Empty
+    // keeps every dense tensor, as before.
+    std::function<bool(std::string_view)> skip_dense_tensor;
 };
 
 // Owns an Expert-Streamed model's pinned dense weights, Expert Cache pool,

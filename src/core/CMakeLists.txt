@@ -25,6 +25,7 @@ target_sources(m1infer_core
     qwen4exp_prefix.cpp
     qwen4exp_attention.cpp
     qwen4exp_ssm.cpp
+    qwen4exp_metal_runner.cpp
     qwen4exp_ple.cpp
     ple_table_cache.cpp)
 
