@@ -173,6 +173,13 @@ target_link_libraries(verify_live_qwen4exp_ple_cache PRIVATE m1infer_flags m1inf
 add_executable(verify_live_qwen4exp_forward verify_live_qwen4exp_forward.cpp)
 target_link_libraries(verify_live_qwen4exp_forward PRIVATE m1infer_flags m1infer::core)
 
+# On-demand live qwen4exp expert-streaming / zero-swap verification through the
+# Expert-Streamed Metal runner (not registered with ctest: needs the real model).
+add_executable(verify_live_qwen4exp_expert_streaming
+  verify_live_qwen4exp_expert_streaming.cpp)
+target_link_libraries(verify_live_qwen4exp_expert_streaming
+  PRIVATE m1infer_flags m1infer::core)
+
 # On-demand live Metal SSM-layer parity against the real two-shard Qwen4 GGUF
 # (not registered with ctest: it needs the model on disk and a Metal device).
 add_executable(verify_live_qwen4exp_metal_ssm verify_live_qwen4exp_metal_ssm.cpp)

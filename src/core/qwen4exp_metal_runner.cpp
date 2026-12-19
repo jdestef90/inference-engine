@@ -14,6 +14,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace m1infer::core {
 
@@ -237,7 +240,6 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
 
     load_weights();
     plan_scratch();
-    ensure_experts_resident();
 }
 
 Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
@@ -359,34 +361,122 @@ void Qwen4ExpMetalRunner::load_weights() {
     (void)d;
 }
 
-void Qwen4ExpMetalRunner::ensure_experts_resident() {
-    auto& cache = pool_->expert_cache();
-    const std::uint64_t needed = static_cast<std::uint64_t>(n_trunk_) * cfg_.n_experts;
-    if (cache.capacity_slots() < needed) {
-        throw std::runtime_error(
-            "Qwen4ExpMetalRunner: the Expert Cache holds " +
-            std::to_string(cache.capacity_slots()) + " experts but all " +
-            std::to_string(needed) +
-            " trunk experts must be resident until expert streaming lands (#83)");
-    }
-    std::vector<metal::MoEExpertSlot> table(static_cast<std::size_t>(n_trunk_) * cfg_.n_experts);
-    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
-        for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-            const auto slot = cache.insert(expert_key(l, e));
-            if (!slot.has_value()) {
-                throw std::runtime_error("Qwen4ExpMetalRunner: Expert Cache refused an expert");
-            }
-            table[static_cast<std::size_t>(l) * cfg_.n_experts + e] = {0u, *slot};
+void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
+                                          std::span<const std::uint32_t> routed,
+                                          bool mode_a) {
+    ExpertCache& cache = pool_->expert_cache();
+    const std::uint32_t n_experts = cfg_.n_experts;
+    const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+    auto* table = reinterpret_cast<metal::MoEExpertSlot*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + layers_[layer].slot_table_offset);
+    for (std::uint32_t e = 0; e < n_experts; ++e) table[e] = {0u, 0u};
+
+    std::vector<std::uint32_t> distinct;
+    {
+        std::unordered_set<std::uint32_t> seen;
+        for (const std::uint32_t e : routed) {
+            if (e < n_experts && seen.insert(e).second) distinct.push_back(e);
         }
     }
-    // plan_scratch must have run first: copy into its slot-table region.
-    std::memcpy(static_cast<std::uint8_t*>(scratch_.contents()) + off_slot_table_, table.data(),
-                table.size() * sizeof(metal::MoEExpertSlot));
-    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
-        layers_[l].slot_table_offset =
-            off_slot_table_ + static_cast<std::size_t>(l) * cfg_.n_experts *
-                                   sizeof(metal::MoEExpertSlot);
+    std::vector<ExpertLoadItem> loads;
+    if (distinct.empty()) {
+        pending_batch_ = submit_expert_loads(layer, loads, 0);
+        pending_stream_ = true;
+        return;
     }
+
+    std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
+    std::vector<std::uint32_t> misses;
+    for (const std::uint32_t e : distinct) {
+        if (const auto slot = cache.lookup(expert_key(layer, e)); slot.has_value()) {
+            by_expert[e] = {e, 0u, *slot};
+        } else {
+            misses.push_back(e);
+        }
+    }
+
+    // Admitting a miss can evict. Only allow that when the cache can hold this
+    // layer's whole distinct set: admissions are MRU/protected, so the victim
+    // is then never a slot this same MoE dispatch still reads.
+    const bool can_admit = distinct.size() <= cache.capacity_slots();
+    std::uint32_t next_ring = 0;
+    for (const std::uint32_t e : misses) {
+        bool placed = false;
+        auto place_in_ring = [&]() {
+            if (next_ring < slots_per_side) {
+                by_expert[e] = {e, 1u, next_ring};
+                loads.push_back({e, 1u, next_ring});
+                ++next_ring;
+                placed = true;
+            }
+        };
+        auto place_in_cache = [&]() {
+            if (!can_admit) return;
+            if (const auto slot = cache.insert(expert_key(layer, e)); slot.has_value()) {
+                by_expert[e] = {e, 0u, *slot};
+                loads.push_back({e, 0u, *slot});
+                placed = true;
+            }
+        };
+        if (mode_a) {
+            // Prefill prefers the ring so a long sweep cannot pollute the
+            // Expert Cache; only overflow is admitted.
+            place_in_ring();
+            if (!placed) place_in_cache();
+        } else {
+            place_in_cache();
+            if (!placed) place_in_ring();
+        }
+        if (!placed) {
+            throw std::runtime_error(
+                "Qwen4ExpMetalRunner: no Expert Cache or staging slot for expert " +
+                std::to_string(e) + " of layer " + std::to_string(layer));
+        }
+    }
+
+    for (const auto& [e, p] : by_expert) {
+        table[e] = {p.pool_id, p.slot_index};
+    }
+    pending_batch_ = submit_expert_loads(layer, loads, 0);
+    pending_stream_ = true;
+}
+
+void Qwen4ExpMetalRunner::wait_experts() {
+    if (!pending_stream_) return;
+    try {
+        pending_batch_.wait();
+    } catch (...) {
+        pending_stream_ = false;
+        throw;
+    }
+    pending_stream_ = false;
+}
+
+ExpertStreamer::Batch Qwen4ExpMetalRunner::submit_expert_loads(
+    std::uint32_t layer, const std::vector<ExpertLoadItem>& items, std::uint32_t ring_side) {
+    std::vector<ExpertStreamer::Job> jobs;
+    const auto& pack = pool_->weight_pack();
+    const std::uint64_t stride = pool_->slot_stride_bytes();
+    const std::uint64_t side_base = static_cast<std::uint64_t>(ring_side) *
+                                   pool_->budget().staging_slots_per_side * stride;
+    auto* cache_base = static_cast<std::uint8_t*>(pool_->expert_cache_buffer().contents());
+    auto* ring_base = static_cast<std::uint8_t*>(pool_->staging_ring_buffer().contents());
+    for (const auto& item : items) {
+        const auto* ext = pack.find_expert(layer, item.expert_id);
+        if (ext == nullptr) {
+            throw std::runtime_error("Qwen4ExpMetalRunner: expert extent not found for layer " +
+                                     std::to_string(layer) + " expert " +
+                                     std::to_string(item.expert_id));
+        }
+        std::uint8_t* dst = item.pool_id == 0
+                                ? cache_base +
+                                      static_cast<std::uint64_t>(item.slot_index) * stride
+                                : ring_base + side_base +
+                                      static_cast<std::uint64_t>(item.slot_index) * stride;
+        auto expert_jobs = expert_stream_jobs(*ext, pack.is_m1pack(), dst);
+        jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
+    }
+    return pool_->streamer().submit(std::move(jobs));
 }
 
 void Qwen4ExpMetalRunner::plan_scratch() {
@@ -429,6 +519,12 @@ void Qwen4ExpMetalRunner::plan_scratch() {
     if (ple_dim > 0) {
         off_ple_emb_ = take(static_cast<std::size_t>(M) * ple_dim * f32);
         off_ple_rows_ = take(static_cast<std::size_t>(M) * ple_heads * sizeof(std::uint32_t));
+    }
+    // Each layer addresses its own row of the slot-indirection table.
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        layers_[l].slot_table_offset =
+            off_slot_table_ +
+            static_cast<std::size_t>(l) * n_experts * sizeof(metal::MoEExpertSlot);
     }
     // Keep a little room so tiny synthetic geometries never allocate 0 bytes.
     scratch_ = metal::ScratchHeap(std::max<std::size_t>(cur, 256), device_.handle());
@@ -921,11 +1017,16 @@ void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tok
     Qwen4ExpExpertResidency res;
     res.expert_cache = pool_->expert_cache_buffer().native_buffer();
     res.expert_cache_offset = 0;
-    res.staging_ring = nullptr;
+    res.staging_ring = pool_->staging_ring_buffer().native_buffer();
     res.staging_ring_offset = 0;
     res.slot_table = scratch_.native_buffer();
     res.slot_table_offset = layers_[layer].slot_table_offset;
     res.slot_stride_bytes = pool_->slot_stride_bytes();
+    const bool mode_a = n_tokens >= kModeBMaxTokens;
+    res.prepare_experts = [this, layer, mode_a](std::span<const std::uint32_t> routed) {
+        prepare_experts(layer, routed, mode_a);
+    };
+    res.wait_experts = [this]() { wait_experts(); };
 
     auto& ssm_state =
         state.prefix.ssm_states[state.prefix.layer_state_index[layer]];
@@ -966,6 +1067,13 @@ void Qwen4ExpMetalRunner::run_moe(std::uint32_t layer, std::uint32_t n_tokens,
         }
     }
 
+    // Resolve the routed experts now; the NVMe loads overlap with the shared
+    // expert below and are waited on only before the MoE dispatch.
+    prepare_experts(
+        layer,
+        std::span<const std::uint32_t>(ids, static_cast<std::size_t>(n_tokens) * top_k),
+        n_tokens >= kModeBMaxTokens);
+
     {
         void* cmd = kernels_.new_command_buffer();
         encode_linear(kernels_, cmd, lv.shexp_gate, sb, x_ffn_offset, sb, off_shexp_gate_,
@@ -990,10 +1098,12 @@ void Qwen4ExpMetalRunner::run_moe(std::uint32_t layer, std::uint32_t n_tokens,
     }
     {
         void* cmd = kernels_.new_command_buffer();
+        wait_experts();
         moe_kernels_.encode_moe_forward(
             cmd, to_metal_quant(lv.ssm.expert_layout.gate_type),
             to_metal_quant(lv.ssm.expert_layout.down_type), metal::MoEActivation::SwiGLU,
-            pool_->expert_cache_buffer().native_buffer(), 0, nullptr, 0,
+            pool_->expert_cache_buffer().native_buffer(), 0,
+            pool_->staging_ring_buffer().native_buffer(), 0,
             scratch_.native_buffer(), slot_table_offset, pool_->slot_stride_bytes(),
             lv.ssm.expert_layout.gate_offset, lv.ssm.expert_layout.up_offset,
             lv.ssm.expert_layout.down_offset, nullptr, 0, sb, x_ffn_offset, sb, off_topk_ids_,

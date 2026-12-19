@@ -79,9 +79,10 @@ struct Qwen4ExpMetalState {
 //     routed/shared-expert MoE -> Hyper-Connection update;
 //   * the final Hyper-Connection mixer plus `output.weight` form the LM head.
 //
-// Routed experts are resident in the Expert Cache for now (streaming is a
-// later ticket); the PLE table is never pinned dense - its rows are read from
-// storage on demand.
+// Routed experts stream from NVMe through the bounded Expert Cache and the
+// double-buffered Prefill Staging Ring (no expert set is pinned dense); the
+// PLE table is never pinned dense either - its rows are read from storage on
+// demand.
 class Qwen4ExpMetalRunner {
 public:
     Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool, MemoryLedger* ledger = nullptr,
@@ -169,7 +170,23 @@ private:
 
     void plan_scratch();
     void load_weights();
-    void ensure_experts_resident();
+
+    // Expert streaming through the Expert Cache / Prefill Staging Ring.
+    struct ExpertLoadItem {
+        std::uint32_t expert_id = 0;
+        std::uint32_t pool_id = 0; // 0 = Expert Cache, 1 = Prefill Staging Ring
+        std::uint32_t slot_index = 0;
+    };
+    // Resolves `routed` (may contain duplicates) for `layer` into the layer's
+    // slot table and starts NVMe loads. In prefill (mode_a) misses go to the
+    // staging ring first so a long sweep cannot evict the hot decode set;
+    // otherwise misses are admitted into the Expert Cache (ring on overflow).
+    void prepare_experts(std::uint32_t layer, std::span<const std::uint32_t> routed,
+                         bool mode_a);
+    void wait_experts();
+    ExpertStreamer::Batch submit_expert_loads(std::uint32_t layer,
+                                              const std::vector<ExpertLoadItem>& items,
+                                              std::uint32_t ring_side);
 
     void run_chunk(std::span<const std::int32_t> chunk, std::uint32_t start_pos,
                    Qwen4ExpMetalState& state);
@@ -254,6 +271,10 @@ private:
 
     // F16 stream buffer [M, hc * d_model], persistent across layers.
     metal::ZeroCopyBuffer streams_;
+
+    // In-flight expert I/O for the current layer (see prepare_experts).
+    ExpertStreamer::Batch pending_batch_;
+    bool pending_stream_ = false;
 };
 
 } // namespace m1infer::core
