@@ -23,6 +23,7 @@ target_sources(m1infer_core
     qwen35_runner.cpp
     qwen4exp_runner.cpp
     qwen4exp_prefix.cpp
+    qwen4exp_internal.hpp
     qwen4exp_attention.cpp
     qwen4exp_ssm.cpp
     qwen4exp_metal_runner.cpp

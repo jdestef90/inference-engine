@@ -63,7 +63,8 @@ Qwen4ExpPrefixPool::Qwen4ExpPrefixPool(const Qwen4ExpConfig& cfg,
     pages_.page_tokens = pool_cfg.page_tokens == 0 ? kDefaultKvPageTokens : pool_cfg.page_tokens;
     pages_.kv_dim = kv_dim;
     pages_.indexer_head_dim =
-        (cfg_.indexer_head_count > 0 && cfg_.indexer_key_length > 0)
+        (pool_cfg.indexer_k_pages && cfg_.indexer_head_count > 0 &&
+         cfg_.indexer_key_length > 0)
             ? cfg_.indexer_key_length
             : 0;
     if (pool_cfg.metal_backed) {

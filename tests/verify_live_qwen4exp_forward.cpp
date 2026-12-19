@@ -16,7 +16,7 @@
 //                    and write one logits vector per step.
 //   Q4EXP_GEN=N      greedy-decode N tokens after the prompt, writing the
 //                    prompt logits and then each generated step's logits.
-//   Q4EXP_KV_F16=1   round K/V through F16 on append (an F16 KV cache).
+//   Q4EXP_KV_F16=1   round K/V through F16 on append (F16 KV Pages).
 //                    The Metal runner uses F16 KV by default; Q4EXP_KV_Q8=1
 //                    selects Q8_0 for it instead.
 //   Q4EXP_COMPARE=<oracle.bin>

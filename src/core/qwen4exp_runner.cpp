@@ -1458,7 +1458,7 @@ std::vector<float> full_attention_step(const Qwen4ExpWeights& w, std::uint32_t l
     auto store_k = k;
     auto store_v = v;
     if (kv_f16) {
-        // Round through F16 exactly as an F16 KV cache would.
+        // Round through F16 exactly as F16 KV Pages would.
         for (auto& val : store_k) val = static_cast<float>(static_cast<__fp16>(val));
         for (auto& val : store_v) val = static_cast<float>(static_cast<__fp16>(val));
     }

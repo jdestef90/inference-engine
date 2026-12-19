@@ -25,6 +25,10 @@ struct Qwen4ExpPrefixPoolConfig {
     std::uint64_t max_ram_bytes = 0;
     std::uint32_t periodic_checkpoint_interval = 4096;
     std::uint32_t abort_checkpoint_min_new_tokens = 1024;
+    // Back the Sparse Attention Indexer K cache with KV Pages. Only useful
+    // with F16 KV Pages: the sparse gather-attention kernel reads the main KV
+    // pages as F16, so a Q8_0 pool would reserve indexer bytes never read.
+    bool indexer_k_pages = true;
     // Back the KV Pages with Metal shared buffers (PagedAttention layout) so
     // the Expert-Streamed runner can address them directly.
     bool metal_backed = false;
@@ -34,7 +38,7 @@ struct Qwen4ExpPrefixPoolConfig {
 // Prefix Checkpoints on the recurrent SSM/PLE layers, and (optionally) a
 // persistent Prefix Store. Sibling branches share KV Pages copy-on-write; the
 // page table is bound into Qwen4ExpRunner::ForwardState, which evaluates into
-// those pages instead of a private contiguous KV cache.
+// those pages instead of a private contiguous KV region.
 class Qwen4ExpPrefixPool {
 public:
     Qwen4ExpPrefixPool(const Qwen4ExpConfig& cfg,
