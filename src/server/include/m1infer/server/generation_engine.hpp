@@ -1,6 +1,7 @@
 #pragma once
 
 #include <m1infer/core/model_coordinator.hpp>
+#include <m1infer/core/ple_table_cache.hpp>
 #include <m1infer/server/model_registry.hpp>
 
 #include <algorithm>
@@ -66,6 +67,10 @@ struct EngineStatus {
     std::uint32_t prefix_store_segments = 0;
     std::uint64_t prefix_store_sync_flushes = 0;
     std::uint32_t prefill_chunk_tokens = 2048;
+    // NVMe PLE stream cache (qwen4exp Expert-Streamed). Absent for families
+    // without a PLE table; /status renders it as null in that case.
+    bool has_ple_cache = false;
+    core::PleCacheStats ple_cache;
 };
 
 // Generation seam between the HTTP layer and a concrete model runner.
