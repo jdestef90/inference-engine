@@ -684,6 +684,14 @@ std::string server_status_json(const ServerStatusPayload& status) {
          {{"segments", st.prefix_store_segments},
           {"total_disk_bytes", st.prefix_store_bytes},
           {"sync_flushes", st.prefix_store_sync_flushes}}},
+        {"ple_cache",
+         st.has_ple_cache
+             ? json{{"hits", st.ple_cache.hits},
+                    {"misses", st.ple_cache.misses},
+                    {"resident_bytes", st.ple_cache.resident_bytes},
+                    {"capacity_bytes", st.ple_cache.capacity_bytes},
+                    {"hit_rate", st.ple_cache.hit_rate()}}
+             : json(nullptr)},
         {"queue_depth", status.queue_depth},
         {"active_requests", status.active_requests},
         {"coordinator_state", std::string(status.coordinator_state)},

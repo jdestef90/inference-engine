@@ -98,6 +98,11 @@ target_link_libraries(verify_live_gemma4_mtp PRIVATE m1infer_flags m1infer::core
 add_executable(verify_live_qwen4exp_ple verify_live_qwen4exp_ple.cpp)
 target_link_libraries(verify_live_qwen4exp_ple PRIVATE m1infer_flags m1infer::core)
 
+# On-demand live qwen4exp NVMe PLE stream / bounded-cache / swap verification
+# binary (not registered with ctest: it needs the real 11 GiB table on disk).
+add_executable(verify_live_qwen4exp_ple_cache verify_live_qwen4exp_ple_cache.cpp)
+target_link_libraries(verify_live_qwen4exp_ple_cache PRIVATE m1infer_flags m1infer::core)
+
 m1infer_add_test(test_paged_attention
   SOURCES test_paged_attention.mm
   LIBS m1infer::metal)
@@ -160,6 +165,11 @@ m1infer_add_test(test_model_coordinator
 
 m1infer_add_test(test_expert_streamed
   SOURCES test_expert_streamed.cpp
+  LIBS m1infer::core)
+
+# Bounded NVMe PLE table cache (scan-resistant eviction + Memory Ledger).
+m1infer_add_test(test_ple_cache
+  SOURCES test_ple_cache.cpp
   LIBS m1infer::core)
 
 m1infer_add_test(test_qwen35moe_runner

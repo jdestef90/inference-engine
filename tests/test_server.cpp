@@ -882,7 +882,28 @@ TEST_CASE("http: health, models, status, and envelope 404s") {
     CHECK(status->body.find(R"("residency_mode":"RAM-Resident")") != std::string::npos);
     CHECK(status->body.find("\"memory_ledger\"") != std::string::npos);
     CHECK(status->body.find("\"prefix_store\"") != std::string::npos);
+    CHECK(status->body.find("\"ple_cache\"") != std::string::npos);
     CHECK(status->body.find("\"queue_depth\"") != std::string::npos);
+}
+
+TEST_CASE("status surface: PLE cache hits, misses and resident bytes") {
+    ServerStatusPayload payload;
+    payload.engine.has_ple_cache = true;
+    payload.engine.ple_cache.hits = 12;
+    payload.engine.ple_cache.misses = 4;
+    payload.engine.ple_cache.resident_bytes = 4096;
+    payload.engine.ple_cache.capacity_bytes = 8192;
+    const std::string body = server_status_json(payload);
+    CHECK(body.find("\"ple_cache\":{") != std::string::npos);
+    CHECK(body.find("\"hits\":12") != std::string::npos);
+    CHECK(body.find("\"misses\":4") != std::string::npos);
+    CHECK(body.find("\"resident_bytes\":4096") != std::string::npos);
+    CHECK(body.find("\"capacity_bytes\":8192") != std::string::npos);
+    CHECK(body.find("\"hit_rate\":0.75") != std::string::npos);
+
+    // Families without a PLE table keep the key but report null.
+    const ServerStatusPayload none;
+    CHECK(server_status_json(none).find("\"ple_cache\":null") != std::string::npos);
 }
 
 TEST_CASE("http: api key enforcement when configured") {
