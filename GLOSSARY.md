@@ -16,6 +16,10 @@ _Avoid_: Cache hit turn, hot turn
 Prompt evaluation immediately following an in-process unload and reload of a different model, restoring persisted prefix state from storage when available.
 _Avoid_: Cold switch, respawn turn
 
+**Quiet Run**:
+A benchmark turn measured on an idle, AC-powered machine with no parallel builds or tests, no other model loaded and settled thermals, repeated N times so the reported number is a median backed by every sample. A run whose load average, swap growth or thermal limits show contention is labelled *contended*, not failed.
+_Avoid_: Fast run, clean run (when only the number was kept)
+
 **Residency Mode**:
 How a model's weights occupy unified memory during execution: either **RAM-Resident** (all weights held in unified memory) or **Expert-Streamed** (dense layers pinned in unified memory while cold MoE experts stream from storage through a bounded expert cache).
 _Avoid_: Offload mode, hybrid loading

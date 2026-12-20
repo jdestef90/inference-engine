@@ -12,6 +12,10 @@ cmake --build build --target bench            # full suite (hours on a 16 GiB M1
 python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer --dry-run
 python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer \
     --gates parity --model Qwen3.5-4B=/path/to/model.gguf --allow-skip
+# Quiet cold-prefill measurement (median of 3, with quiet-check signals):
+python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer \
+    --gates performance --models Qwen3.5-4B --quiet-check \
+    --model Qwen3.5-4B=/path/to/model.gguf
 python3 scripts/test_bench_suite.py            # harness-logic unit tests (standalone)
 ```
 
@@ -22,6 +26,56 @@ Tier split (ADR-0005/ARCHITECTURE.md §10): Tier-2 (`bench` target and this
 Python suite) is **not** registered with CTest — Tier-1 `ctest` stays the
 fast doctest suite. Run the harness-logic tests standalone (above); they
 need no models or GPU.
+
+## Quiet-machine measurement protocol (#94)
+
+The numbers this suite records assume a **quiet machine**:
+
+- Machine idle: no other builds, tests, browsers, indexers or ML jobs.
+- On AC power (not battery), lid open, no low-power mode.
+- No parallel `cmake --build` or test runs while measuring.
+- Thermals settled: let the machine rest a few minutes after a build or a
+  model load before measuring.
+- No other model loaded (unload any `m1infer serve` instance first).
+
+`--quiet-check` records the three signals for every measured run: the
+**1-minute load average**, the **`vm.swapusage` delta** across the run, and the
+**thermal/power state** from `pmset -g therm` (CPU speed/scheduler limits,
+available CPUs, power status; keys the machine does not report are omitted).
+Every cold-prefill turn is run N times (`--repetitions`, default 3) and the
+gate uses the **median**, but **all samples** (and min/max) are written to the
+results JSON under `measured.cold_prefill_samples`, with the raw signals under
+`measured.quiet_samples`.
+
+Contention is detected when the 1-minute load average exceeds
+`--quiet-load-max` (default 2.0), `vm.swapusage` grows by more than
+`--quiet-swap-max-mib` (default 0), or `pmset` reports a CPU speed/scheduler
+limit below 100. A contended run is **labelled `CONTENDED`** in the gate detail
+and in the results JSON (`measured.contended`, top-level `quiet_contended`); it
+is **not failed** and does not silently become a baseline. `--quiet-abort` is
+the explicit hard-abort flag: the first contended sample stops the run and the
+gate FAILs.
+
+### Recorded quiet cold-prefill numbers
+
+**PLACEHOLDER (not yet measured)** -- a real run is required and happens in
+the measurement phase on a quiet machine; this checkout only wires the
+protocol. The measurement phase will run:
+
+```bash
+python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer \
+    --gates performance --quiet-check --out bench-results-quiet.json
+```
+
+and record `measured.cold_prefill_samples` (the median plus every sample)
+from `bench-results-quiet.json`, marking any run labelled `CONTENDED`.
+
+`[perf]` opt-in gating (#79): hardware-threshold doctest cases are tagged
+`[perf]` and excluded from the default CTest entries; they only run when
+configured with `-DM1INFER_PERF_TESTS=ON` (label `perf`). The quiet protocol is
+a Tier-2 (`bench` target) concern and is not registered with CTest, so a
+contended run can never turn `ctest` red. Treat a `[perf]` failure as
+"re-measure on a quiet machine", not a correctness regression.
 
 ## Gates
 
