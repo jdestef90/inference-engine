@@ -1,0 +1,97 @@
+# Prefill GEMM throughput baseline (#115)
+
+Before-table for the prefill GEMM work in #107. It records what the current
+`encode_gemm` kernel achieves per quant format, so every later GEMM change
+(#116 and siblings) is judged against a number instead of an impression.
+This table changes no kernel: it is the baseline.
+
+## Method
+
+- Kernel: `DenseKernels::encode_gemm` (`C = A * W^T`, `A` and `C` half,
+  `W` in the listed format), driven from
+  `tests/test_dense_kernels.cpp`, case
+  `GEMM prefill throughput microbenchmark across all formats [perf]`.
+- Shapes: the prefill-shaped problem from #115, `M=2048, N=K=4096`, and a
+  small-M case `M=8, N=K=4096` (the MTP-verify / decode-batch boundary where
+  the same GEMM kernel still runs and weight bandwidth, not compute,
+  dominates).
+- Formats: every supported `QuantType` - Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL,
+  IQ3_S, Q8_0, F16, F32.
+- Statistics: **median of 3** timed windows per format, each window timed
+  with GPU timestamps (`commit_and_wait_gpu_ms`, i.e. `GPUEndTime -
+  GPUStartTime`) so host encode/scheduling time does not leak in. The report
+  prints min / median / max and the coefficient of variation (sample sd /
+  mean). One warm-up window per format is discarded.
+- TFLOP/s = `2 * M * N * K / seconds`. Effective weight bandwidth (wGB/s) =
+  `weight_bytes / seconds`: the rate at which the kernel streams its weight
+  matrix, relevant at small M where the weight read is the whole cost.
+- Contention: the 1-minute load average is sampled before every trial. A
+  trial taken above the quiet ceiling of `2.0` (the Tier-2 suite's
+  `--quiet-load-max`, #94) is **not** recorded: the row prints
+  `PROVISIONAL` if some trials survived and `INVALID` if none did, instead of
+  reporting a number that measures the host. Rows below the ceiling print
+  `OK`.
+- Iterations per window: 1 at `M=2048`, 32 at `M=8`, so each window is tens of
+  milliseconds rather than a dispatch tail.
+
+## Host
+
+- Apple M1, 16 GiB, macOS 26.6.2 (25G83), AC power.
+- Release build (`-O3 -mcpu=apple-m1`), `-DM1INFER_PERF_TESTS=ON`.
+- Measured 2026-12-20 18:16 local on a shared host: 1-minute load average
+  **1.42-1.46** during the run (below the 2.0 ceiling, so every row is `OK`).
+  Other agent builds were running in parallel, so treat the numbers as
+  **PROVISIONAL** and re-run on a quiet host before using them as a gate.
+
+## Before-table: prefill, M=2048, N=K=4096
+
+| Format | Weight MiB | TFLOP/s min | TFLOP/s median | TFLOP/s max | CV | wGB/s median |
+|---|---:|---:|---:|---:|---:|---:|
+| Q4_K    | 9.000  | 1.277 | **1.278** | 1.292 | 0.68% | 0.175 |
+| Q5_K    | 11.000 | 1.251 | **1.253** | 1.258 | 0.30% | 0.210 |
+| Q6_K    | 13.125 | 1.289 | **1.291** | 1.320 | 1.32% | 0.258 |
+| IQ4_XS  | 8.500  | 1.322 | **1.329** | 1.354 | 1.27% | 0.172 |
+| IQ4_NL  | 9.000  | 1.345 | **1.384** | 1.385 | 1.66% | 0.190 |
+| IQ3_S   | 6.875  | 1.305 | **1.308** | 1.309 | 0.18% | 0.137 |
+| Q8_0    | 17.000 | 1.439 | **1.439** | 1.440 | 0.02% | 0.373 |
+| F16     | 32.000 | 1.085 | **1.087** | 1.103 | 0.93% | 0.531 |
+| F32     | 64.000 | 0.953 | **0.955** | 0.956 | 0.19% | 0.933 |
+
+## Before-table: small-M, M=8, N=K=4096
+
+| Format | Weight MiB | TFLOP/s min | TFLOP/s median | TFLOP/s max | CV | wGB/s median |
+|---|---:|---:|---:|---:|---:|---:|
+| Q4_K    | 9.000  | 0.1604 | **0.1620** | 0.1620 | 0.57% | 5.70 |
+| Q5_K    | 11.000 | 0.1601 | **0.1602** | 0.1604 | 0.09% | 6.88 |
+| Q6_K    | 13.125 | 0.1646 | **0.1647** | 0.1658 | 0.42% | 8.44 |
+| IQ4_XS  | 8.500  | 0.1695 | **0.1695** | 0.1695 | 0.00% | 5.63 |
+| IQ4_NL  | 9.000  | 0.1724 | **0.1729** | 0.1730 | 0.18% | 6.08 |
+| IQ3_S   | 6.875  | 0.1674 | **0.1675** | 0.1678 | 0.13% | 4.50 |
+| Q8_0    | 17.000 | 0.1805 | **0.1807** | 0.1809 | 0.11% | 12.00 |
+| F16     | 32.000 | 0.1400 | **0.1404** | 0.1404 | 0.16% | 17.54 |
+| F32     | 64.000 | 0.1242 | **0.1244** | 0.1250 | 0.32% | 31.11 |
+
+## Reading the baseline
+
+- At `M=2048` every format sits at ~0.95-1.44 TFLOP/s: the kernel is compute
+  bound and the quantized formats are all roughly the same rate, so
+  dequantization is not the limiter at this shape. The #107 target for this
+  microbench is >= 1.8 TFLOP/s, so the gap is ~25-90% per format.
+- At `M=8` the same kernel reaches only 4.5-31 wGB/s, well under the
+  ~50 GB/s GEMV floor in the same file. The 64-row M tile is mostly empty at
+  M=8, so the small-M case is tile-occupancy / dispatch bound, not bandwidth
+  bound. This is the number to move before touching the decode GEMV path.
+- F32 is the slowest at M=2048 (0.955 TFLOP/s) and the fastest at M=8
+  (31.1 wGB/s, because each element is 4 bytes), which is expected.
+
+## Reproduce
+
+```bash
+cmake -S . -B build-perf -DCMAKE_BUILD_TYPE=Release -DM1INFER_PERF_TESTS=ON
+cmake --build build-perf --target test_dense_kernels -j8
+./build-perf/tests/test_dense_kernels \
+  --test-case="GEMM prefill throughput microbenchmark across all formats [perf]"
+```
+
+The default `ctest` entry excludes `[perf]` cases; the run above is the
+explicit opt-in. No kernel or dispatch behavior changed in #115.
