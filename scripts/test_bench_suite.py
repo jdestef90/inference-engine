@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -154,6 +155,29 @@ class TestWorkloadTiers(unittest.TestCase):
                          {"short": 256, "medium": 1024, "long": 4096})
         self.assertEqual(bs.baseline_workload_tiers({}), {})
 
+    def test_workload_source_tracks_the_real_flag(self):
+        self.assertEqual(bs.workload_source(), "default")
+        self.assertEqual(bs.workload_source("long"), "--tier")
+        self.assertEqual(bs.workload_source(None, 64), "--decode-tokens")
+        self.assertEqual(bs.workload_source("long", 64), "--decode-tokens")
+
+    def test_baseline_tier_mismatches(self):
+        good = {"workload_tiers": {"tiers": {"short": 256, "medium": 1024, "long": 4096}}}
+        self.assertEqual(bs.baseline_tier_mismatches(good), [])
+        bad = {"workload_tiers": {"tiers": {"medium": 256, "huge": 8192}}}
+        self.assertEqual(bs.baseline_tier_mismatches(bad),
+                         [("medium", 256, 1024), ("huge", 8192, None)])
+        self.assertEqual(bs.baseline_tier_mismatches({}), [])
+
+    def test_cpp_tier_chain_matches_python_authority(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
+                            "src", "cli", "main.cpp")
+        with open(path) as f:
+            text = f.read()
+        pairs = {m.group(1): int(m.group(2)) for m in re.finditer(
+            r'tier == "(short|medium|long)"\)\s*\{\s*tier_tokens = (\d+);', text)}
+        self.assertEqual(pairs, bs.WORKLOAD_TIERS)
+
     def test_repo_baseline_keeps_legacy_sections_and_adds_tiers(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             os.pardir, "docs", "benchmarks", "m1-16gb-baseline.json")
@@ -166,6 +190,7 @@ class TestWorkloadTiers(unittest.TestCase):
         self.assertEqual(len(data["models"]), 5)
         self.assertEqual(bs.baseline_workload_tiers(data),
                          {"short": 256, "medium": 1024, "long": 4096})
+        self.assertEqual(bs.baseline_tier_mismatches(data), [])
 
 
 class TestSystemMemoryParsing(unittest.TestCase):
@@ -224,6 +249,19 @@ class TestGateLogic(unittest.TestCase):
         with self.assertRaises(ValueError):
             bs.GateResult("a", "MAYBE", "")
 
+    def test_report_never_changes_exit_code(self):
+        r = bs.GateResult("subagent/x", "REPORT", "reported metric, not a gate yet")
+        self.assertEqual(bs.exit_code([r], lenient_skip=False), 0)
+        self.assertEqual(bs.aggregate_status([r]), "REPORT")
+
+    def test_report_mixed_with_pass_aggregates_pass(self):
+        results = [bs.GateResult("a", "PASS", ""), bs.GateResult("b", "REPORT", "")]
+        self.assertEqual(bs.aggregate_status(results), "PASS")
+
+    def test_subagent_gate_is_opt_in_and_report_only(self):
+        self.assertIn("subagent", bs.GATES)
+        self.assertNotIn("subagent", bs.DEFAULT_GATES)
+
 
 class TestOracleParsing(unittest.TestCase):
     def test_completion_tokens(self):
@@ -281,7 +319,7 @@ class TestSubagentHandoff(unittest.TestCase):
         "restored=0 predicted_n=8\n"
         "subagent_handoff main_prefix_n=8192 suffix_n=64 main_before_ttft_ms=45.00 "
         "main_after_ttft_ms=61.50 main_after_cache_n=8192 main_after_prompt_n=64 "
-        "prefix_restore_ms=12.25 restored=1 sub_prompt_n=2048 sub_ttft_ms=700.00 "
+        "prefix_spill_ms=8.50 prefix_restore_ms=12.25 restored=1 sub_prompt_n=2048 sub_ttft_ms=700.00 "
         "sub_predicted_n=8 spill_bytes=1048576 restore_bytes=1048576 store_segments=2 "
         "store_sync_flushes=2 store_restores=1\n"
     )
@@ -295,7 +333,17 @@ class TestSubagentHandoff(unittest.TestCase):
         self.assertEqual(out["handoff_spill_bytes"], 1048576)
         self.assertEqual(out["handoff_restore_bytes"], 1048576)
         self.assertAlmostEqual(out["handoff_main_before_ttft_ms"], 45.00)
+        self.assertAlmostEqual(out["handoff_prefix_spill_ms"], 8.50)
         self.assertAlmostEqual(out["handoff_prefix_restore_ms"], 12.25)
+
+    def test_suffix_slack_matches_cpp_constant(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
+                            "src", "cli", "main.cpp")
+        with open(path) as f:
+            text = f.read()
+        m = re.search(r"kSubagentSuffixSlack\s*=\s*(\d+)u?;", text)
+        self.assertIsNotNone(m)
+        self.assertEqual(int(m.group(1)), bs.SUBAGENT_SUFFIX_SLACK)
 
     def test_handoff_accepts_suffix_only_restore(self):
         parsed = bs.parse_bench_output(self.SAMPLE)
@@ -331,6 +379,8 @@ class TestSubagentHandoff(unittest.TestCase):
         a = bs.assess_subagent_handoff(parsed, 100.0, 100.0)
         self.assertFalse(a["bytes_ok"])
         self.assertFalse(a["ok"])
+
+
 class TestQuietSignalParsing(unittest.TestCase):
     def test_parse_loadavg_braced(self):
         self.assertAlmostEqual(bs.parse_loadavg("{ 1.23 2.34 3.45 }"), 1.23)
@@ -381,6 +431,11 @@ class TestQuietSignalParsing(unittest.TestCase):
         sig = bs.quiet_signals(None, None, None, {})
         self.assertIsNone(sig["load_avg_1m"])
         self.assertIsNone(sig["swap_delta_mib"])
+
+    def test_quiet_abort_implies_quiet_check(self):
+        self.assertFalse(bs.effective_quiet_check(False, False))
+        self.assertTrue(bs.effective_quiet_check(True, False))
+        self.assertTrue(bs.effective_quiet_check(False, True))
 
 
 class TestContentionClassification(unittest.TestCase):
@@ -448,8 +503,9 @@ class TestMedianProtocol(unittest.TestCase):
 
     def test_protocol_reports_every_sample_and_the_median(self):
         values = iter([10, 30, 20])
-        res = bs.measure_with_protocol(lambda: {"tps": next(values)},
-                                       repetitions=3, metric_keys=("tps",))
+        res = bs.measure_with_protocol(
+            lambda: {"tps": next(values)},
+            config=bs.ProtocolConfig(repetitions=3, metric_keys=("tps",)))
         self.assertEqual(res["n"], 3)
         self.assertEqual(res["requested_n"], 3)
         self.assertEqual([s["tps"] for s in res["samples"]], [10, 30, 20])
@@ -459,8 +515,9 @@ class TestMedianProtocol(unittest.TestCase):
         self.assertFalse(res["aborted"])
 
     def test_protocol_repetitions_floor_at_one(self):
-        res = bs.measure_with_protocol(lambda: {"tps": 5}, repetitions=0,
-                                       metric_keys=("tps",))
+        res = bs.measure_with_protocol(
+            lambda: {"tps": 5},
+            config=bs.ProtocolConfig(repetitions=0, metric_keys=("tps",)))
         self.assertEqual(res["n"], 1)
         self.assertEqual(res["metrics"]["tps"]["median"], 5)
 
@@ -470,8 +527,10 @@ class TestMedianProtocol(unittest.TestCase):
                 return run_once(), {"load_avg_1m": 9.0, "swap_before_mib": 0.0,
                                     "swap_after_mib": 0.0, "swap_delta_mib": 0.0}
 
-        res = bs.measure_with_protocol(lambda: {"tps": 10}, repetitions=2,
-                                       sampler=FakeSampler(), metric_keys=("tps",))
+        res = bs.measure_with_protocol(
+            lambda: {"tps": 10},
+            config=bs.ProtocolConfig(repetitions=2, sampler=FakeSampler(),
+                                     metric_keys=("tps",)))
         self.assertTrue(res["contended"])
         self.assertTrue(all(s["contended"] for s in res["quiet_samples"]))
         self.assertFalse(res["aborted"])
@@ -486,7 +545,8 @@ class TestMedianProtocol(unittest.TestCase):
         calls = []
         res = bs.measure_with_protocol(
             lambda: calls.append(1) or {"tps": 1},
-            repetitions=3, sampler=FakeSampler(), hard_abort=True)
+            config=bs.ProtocolConfig(repetitions=3, sampler=FakeSampler(),
+                                     hard_abort=True))
         self.assertTrue(res["aborted"])
         self.assertEqual(res["n"], 1)
         self.assertEqual(len(calls), 1)

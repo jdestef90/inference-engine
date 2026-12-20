@@ -47,6 +47,16 @@ prefix, so a tier never conflates prompt and generated length.
 default “medium (256)”; the settled decision is the medium tier, i.e. 1024
 generated tokens, and `--tier short` unambiguously means 256.
 
+`scripts/bench_suite.py` `WORKLOAD_TIERS` is the single authority for these
+values; the C++ `--tier` chain in `src/cli/main.cpp`, `workload_tiers.tiers` in
+the baseline JSON, this table and `GLOSSARY.md` mirror it. Unit tests parse the
+C++ chain and the baseline JSON and fail if either drifts.
+
+On the CLI, `--tier` only sets the generated-token budget of the plain
+decode/throughput path. Parity (`--dump-logits`/`--verify-parity`),
+prefix-store, evict/64k and sub-agent modes have fixed semantics, so they keep
+their own `--max-tokens` (an explicit `--max-tokens` always wins).
+
 Which tier each gate uses:
 
 | Gate | Generated length |
@@ -71,9 +81,12 @@ The suite prints this table before running (and under `--dry-run`) and records
 the actual `workload_tier`, `generated_tokens` and `decode_wall_s` for each
 decode result. Tier-keyed baselines live under `workload_tiers` in
 [`m1-16gb-baseline.json`](m1-16gb-baseline.json); the existing model/swap
-sections are unchanged. The decode floors were set from 64-token runs, so a
-decode FAIL at the default 1024-token tier is re-measured before it is
-treated as a regression (recorded in `workload_tiers.gate_impact`).
+sections are unchanged. The decode floors were set from 64-token runs, so at
+any other generated length the decode floor comparison is **reported**
+(`REPORT`, labelled “re-baseline required”), not gated, until the measurement
+phase records new values. It is a hard gate again only when run at exactly 64
+generated tokens (`--decode-tokens 64`). This is recorded in
+`workload_tiers.gate_impact` in the baseline JSON.
 
 ## Quiet-machine measurement protocol (#94)
 
@@ -86,14 +99,17 @@ The numbers this suite records assume a **quiet machine**:
   model load before measuring.
 - No other model loaded (unload any `m1infer serve` instance first).
 
-`--quiet-check` records the three signals for every measured run: the
-**1-minute load average**, the **`vm.swapusage` delta** across the run, and the
-**thermal/power state** from `pmset -g therm` (CPU speed/scheduler limits,
-available CPUs, power status; keys the machine does not report are omitted).
-Every cold-prefill turn is run N times (`--repetitions`, default 3) and the
-gate uses the **median**, but **all samples** (and min/max) are written to the
-results JSON under `measured.cold_prefill_samples`, with the raw signals under
-`measured.quiet_samples`.
+`--quiet-check` records the three signals around every repetition of the
+measured cold-prefill turn: the **1-minute load average**, the
+**`vm.swapusage` delta** across the run, and the **thermal/power state** from
+`pmset -g therm` (CPU speed/scheduler limits, available CPUs, power status;
+keys the machine does not report are omitted). The cold-prefill turn is run N
+times (`--repetitions`, default 3) and the gate uses the **median**, but **all
+samples** (and min/max) are written to the results JSON under
+`measured.cold_prefill_samples`, with the raw per-run signals under
+`measured.quiet_samples`. Both are attached to every gate result derived from
+that measurement (MoE cold-load and decode included), not just the dense
+cold-prefill gate.
 
 Contention is detected when the 1-minute load average exceeds
 `--quiet-load-max` (default 2.0), `vm.swapusage` grows by more than
@@ -102,7 +118,7 @@ limit below 100. A contended run is **labelled `CONTENDED`** in the gate detail
 and in the results JSON (`measured.contended`, top-level `quiet_contended`); it
 is **not failed** and does not silently become a baseline. `--quiet-abort` is
 the explicit hard-abort flag: the first contended sample stops the run and the
-gate FAILs.
+gate FAILs. It implies `--quiet-check`, so it is never silently inert.
 
 ### Recorded quiet cold-prefill numbers
 
@@ -133,7 +149,7 @@ contended run can never turn `ctest` red. Treat a `[perf]` failure as
 | `performance` | ≥ 2× TTFT vs baseline branched Warm Prefix Turns (≥ 10× hybrid-SSM target reported, not the hard gate); < 5 s MoE cold loads (`bench load_ms`); ≥ 1.0× dense Cold Prefill `prompt_per_second` vs baseline; decode floors Qwen3.5-4B ≥ 16.0, Gemma-4-12b+MTP ≥ 9.6 (re-measured via `serve --draft-model` when the draft file exists), Gemma-4-26B-A4B ≥ 8.5, Qwen3.6-35B-A3B ≥ 10.5, Qwen4-35B-A3B ≥ 7.8 tok/s (0.95× the measured 8.2 baseline floor), plus ≥ 90% Expert Cache hits for MoE (`bench expert_cache_hit_rate`). Model-Swap return TTFT ≥ 2× is measured inside the memory rotation. |
 | `pingpong` | Multi-Session Ping-Pong on Qwen3.5-4B / Qwen3.6-35B-A3B via `m1infer serve`: ~64K main + ~16K subagent + ~2K stray, return to main branched: > 90% reuse (`cache_n/(prompt_n+cache_n)`), < 2 s return TTFT, 0.00 MiB `vm.swapusage` delta. Token counts are overridable (`--pingpong-*-tokens`); reduced runs are smoke runs and are labeled with the counts used. |
 | `memory` | Full Model-Swap rotation (every discovered model, Qwen4-35B-A3B included) through one `serve` instance with a generated `models.json` at the 13.5 GiB ceiling (`GET /status` ledger check): 0.00 MiB swap delta over the rotation and < 50 MiB `phys_footprint` (`footprint -p <serve pid>`) within 2 s of synchronous `POST /unload`. For Qwen4 the unload check also requires `ple_cache` resident bytes (and the PLE cache's Memory Ledger share) to reach 0 before the response. |
-| `subagent` | Sub-agent handoff (#95) on the qwen35 dense bench path: ~8K main prefix spilled to the Prefix Store, one sub-agent turn on a separate prompt (cold prefill + short decode), main prefix restored, one warm main turn. Asserts the restored turn's evaluated token count is the suffix + new turn (`main_after_prompt_n <= suffix_n + 2`, `main_after_cache_n >= main_prefix_n`), reports main TTFT before/after, `prefix_restore_ms`, spill/restore bytes, and 0.00 MiB `vm.swapusage` delta. qwen4exp / MoE / gemma4 bench paths are explicitly unwired and SKIP with the reason (documented limitation). |
+| `subagent` | **Reported metric, not a gate yet** (opt-in via `--gates subagent`; not in the default set). Sub-agent handoff (#95) on the qwen35 dense bench path: ~8K main prefix spilled to the Prefix Store, one sub-agent turn on a separate prompt (cold prefill + short decode), main prefix restored, one warm main turn. Reports whether the restored turn's evaluated token count is the suffix + new turn (`main_after_prompt_n <= suffix_n + 2`, `main_after_cache_n >= main_prefix_n`), main TTFT before/after, `prefix_spill_ms`/`prefix_restore_ms`, spill/restore bytes, and the `vm.swapusage` delta. It never FAILs; the would-be gate decision is recorded as `would_gate_pass` and it is promoted to a hard gate only after two stable baseline runs. qwen4exp / MoE / gemma4 bench paths are explicitly unwired and reported with the reason (documented limitation). |
 
 ## SKIP / exit-code policy (explicit)
 
@@ -168,13 +184,18 @@ bench path:
 4. Restore the main prefix (`try_restore_from_prefix_store`).
 5. Run one warm main-agent turn.
 
-The restored turn must evaluate only the suffix plus the new turn, never the
-whole prefix: the gate requires `restored=1`,
+The restored turn should evaluate only the suffix plus the new turn, never the
+whole prefix: the reported criteria are `restored=1`,
 `main_after_cache_n >= main_prefix_n`, and
-`main_after_prompt_n <= suffix_n + 2`. It also requires spill and restore bytes
-to be reported and the `vm.swapusage` delta to be 0.00 MiB. Main TTFT before vs
-after is recorded but not gated yet (new scenarios become hard gates only after
-two stable baseline runs).
+`main_after_prompt_n <= suffix_n + 2`. It also reports spill and restore time
+and bytes and the `vm.swapusage` delta. Main TTFT before vs after is recorded
+too.
+
+This scenario is a **reported metric, not a gate yet**: it is opt-in
+(`--gates subagent`), its result status is `REPORT` and it never FAILs the run.
+The would-be decision is recorded as `would_gate_pass`; it is promoted to a
+hard gate only after two stable baseline runs. That is why it is absent from
+the default `--gates` set.
 
 ```bash
 python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer --gates subagent \
@@ -189,7 +210,8 @@ build/src/cli/m1infer bench --model /path/to/Qwen3.5-4B.gguf \
 
 The CLI prints a `subagent_handoff ...` summary line with the main prefix and
 suffix lengths, TTFT before/after, restored `cache_n`/`prompt_n`,
-`prefix_restore_ms`, sub-agent TTFT, spill/restore bytes and store counters.
+`prefix_spill_ms`/`prefix_restore_ms`, sub-agent TTFT, spill/restore bytes and
+store counters.
 
 **Model coverage / limitation:** the scenario is wired for the qwen35 dense
 bench path (Qwen3.5-4B). `qwen4exp` (Qwen4-35B-A3B) rejects

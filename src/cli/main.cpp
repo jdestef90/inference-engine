@@ -50,6 +50,11 @@ struct GlobalOptions {
     double prefix_store_gib = 16.0;
 };
 
+// Slack over the sub-agent handoff suffix when checking that the restored main
+// turn did not re-prefill its whole prefix. Mirrors SUBAGENT_SUFFIX_SLACK in
+// scripts/bench_suite.py; a unit test pins the two values together.
+constexpr std::uint32_t kSubagentSuffixSlack = 2;
+
 void print_usage(std::ostream& out) {
     out << R"(m1infer — M1 local LLM inference engine
 
@@ -615,8 +620,19 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                       << "' (choose short|medium|long)\n";
             return 2;
         }
-        if (!max_tokens_set) {
+        // --tier is the workload budget of the plain decode/throughput path.
+        // Parity, prefix-store, evict/64k and sub-agent modes have fixed
+        // semantics (exact-match budgets, deterministic store tests, prefix
+        // restore checks), so they keep their own --max-tokens.
+        const bool fixed_budget_mode =
+            warm_prefix || subagent_handoff || prefix_store_flush ||
+            prefix_store_restore || prefix_store_evict_test ||
+            prefix_store_64k_bench || verify_parity || !dump_logits_path.empty();
+        if (!max_tokens_set && !fixed_budget_mode) {
             max_tokens = tier_tokens;
+        } else if (!max_tokens_set) {
+            std::cout << "m1infer bench: --tier only sets the plain decode budget; "
+                         "keeping max_tokens=" << max_tokens << " for this mode\n";
         }
     }
 
@@ -636,14 +652,23 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
     try {
         const auto bench_pack = m1infer::weights::WeightPack::open(model_path);
+        // Validate --subagent-handoff once against the resolved architecture
+        // instead of repeating the same guard in every model branch. Only the
+        // qwen35 dense path owns the paged PrefixPool the scenario needs.
+        if (subagent_handoff && bench_pack.architecture() != "qwen35") {
+            std::cerr << "m1infer bench: --subagent-handoff is not wired for "
+                      << bench_pack.architecture()
+                      << " (only the qwen35 dense bench path is wired)\n";
+            return 2;
+        }
         if (bench_pack.architecture() == "qwen4exp") {
             // qwen4exp dispatches to its own CPU tracer runner (#70) instead of
             // falling through to the dense qwen35 path below. Warm Prefix /
             // PrefixStore modes need the paged PrefixPool this runner does not
             // own yet, so they are rejected explicitly rather than run cold.
             if (warm_prefix || prefix_store_flush || prefix_store_restore ||
-                prefix_store_evict_test || prefix_store_64k_bench || subagent_handoff) {
-                std::cerr << "m1infer bench: --warm-prefix / --prefix-store-* / --subagent-handoff "
+                prefix_store_evict_test || prefix_store_64k_bench) {
+                std::cerr << "m1infer bench: --warm-prefix / --prefix-store-* "
                              "are not wired for qwen4exp\n";
                 return 2;
             }
@@ -772,10 +797,6 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             return 0;
         }
         if (bench_pack.architecture() == "qwen35moe") {
-            if (subagent_handoff) {
-                std::cerr << "m1infer bench: --subagent-handoff is not wired for qwen35moe\n";
-                return 2;
-            }
             if (prefix_store_evict_test || prefix_store_64k_bench) {
                 // Explicitly unwired sub-modes (finding #8): never run these
                 // silently cold. --warm-prefix / --prefix-store-flush /
@@ -1097,10 +1118,6 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
         if (bench_pack.architecture() == "gemma4") {
             const auto gemma_cfg = m1infer::core::Gemma4Config::from_weight_pack(bench_pack);
             if (gemma_cfg.is_moe) {
-                if (subagent_handoff) {
-                    std::cerr << "m1infer bench: --subagent-handoff is not wired for gemma4moe\n";
-                    return 2;
-                }
                 if (prefix_store_evict_test || prefix_store_64k_bench) {
                     // Explicitly unwired sub-modes (finding #8): never run
                     // these silently cold. --warm-prefix / flush / restore
@@ -1513,12 +1530,6 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
             const bool use_warm =
                 warm_prefix || prefix_store_flush || prefix_store_restore;
-            if (subagent_handoff) {
-                // The sub-agent handoff scenario is wired for the qwen35 dense
-                // bench path only; refuse rather than run this silently cold.
-                std::cerr << "m1infer bench: --subagent-handoff is not wired for gemma4\n";
-                return 2;
-            }
             const std::uint32_t seq_cap =
                 static_cast<std::uint32_t>(prompt_ids.size()) + max_tokens + 2048u;
             std::vector<std::int32_t> generated;
@@ -2051,6 +2062,61 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             return (parity_ok && ledger.reserved_bytes() == 0) ? 0 : 1;
         }
 
+        // Shared sampler/decode loop for the warm and sub-agent handoff paths:
+        // one first-token sample from the prefill logits, page-table padding so
+        // decode tokens crossing into a new 256-token page cannot alias page 0,
+        // then greedy/sampled decode up to max_tokens.
+        auto sample_decode = [&](m1infer::core::ActivePrefixState& st,
+                                 std::span<const std::int32_t> ctx,
+                                 const std::vector<float>& logits,
+                                 std::uint32_t pool_pages) {
+            std::vector<std::int32_t> gen;
+            std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
+            std::mt19937_64 rng(seed);
+            if (max_tokens > 0) {
+                std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
+                for (std::size_t i = 0; i < logits.size(); ++i) {
+                    cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
+                }
+                const std::size_t k = std::min<std::size_t>(256, cands.size());
+                std::partial_sort(
+                    cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k),
+                    cands.end(), [](const auto& a, const auto& b) {
+                        return a.logit != b.logit ? (a.logit > b.logit)
+                                                  : (a.token_id < b.token_id);
+                    });
+                auto res = m1infer::core::Sampler::sample(
+                    std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
+                    sampling, rec, rng);
+                gen.push_back(res.token_id);
+                rec.push_back(res.token_id);
+            }
+            {
+                auto* pt = static_cast<std::uint32_t*>(st.page_table_buf.contents());
+                const std::uint32_t used_pages =
+                    (static_cast<std::uint32_t>(ctx.size()) + 255u) / 256u;
+                for (std::uint32_t p = used_pages; p < st.max_pages; ++p) {
+                    pt[p] = pool_pages - 1u;
+                }
+            }
+            std::uint32_t dpos = static_cast<std::uint32_t>(ctx.size());
+            while (gen.size() < max_tokens) {
+                if (!sampling.stop_tokens.empty() &&
+                    std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
+                              gen.back()) != sampling.stop_tokens.end()) {
+                    break;
+                }
+                const auto cands = runner.decode_step(gen.back(), dpos++, st);
+                auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng);
+                gen.push_back(res.token_id);
+                rec.push_back(res.token_id);
+                if (res.is_stop) {
+                    break;
+                }
+            }
+            return gen;
+        };
+
         if (warm_prefix || subagent_handoff) {
             if (subagent_handoff) {
                 // Sub-agent handoff scenario (#95), sequential on one model:
@@ -2107,49 +2173,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 auto decode_from = [&](std::span<const std::int32_t> ctx,
                                        const std::vector<float>& logits,
                                        m1infer::core::ActivePrefixState& st) {
-                    std::vector<std::int32_t> gen;
-                    std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
-                    std::mt19937_64 rng(seed);
-                    if (max_tokens > 0) {
-                        std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
-                        for (std::size_t i = 0; i < logits.size(); ++i) {
-                            cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
-                        }
-                        const std::size_t k = std::min<std::size_t>(256, cands.size());
-                        std::partial_sort(
-                            cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k),
-                            cands.end(), [](const auto& a, const auto& b) {
-                                return a.logit != b.logit ? (a.logit > b.logit)
-                                                          : (a.token_id < b.token_id);
-                            });
-                        auto res = m1infer::core::Sampler::sample(
-                            std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
-                            sampling, rec, rng);
-                        gen.push_back(res.token_id);
-                        rec.push_back(res.token_id);
-                    }
-                    auto* pt = static_cast<std::uint32_t*>(st.page_table_buf.contents());
-                    const std::uint32_t used_pages =
-                        (static_cast<std::uint32_t>(ctx.size()) + 255u) / 256u;
-                    for (std::uint32_t p = used_pages; p < st.max_pages; ++p) {
-                        pt[p] = pool_pages - 1u;
-                    }
-                    std::uint32_t dpos = static_cast<std::uint32_t>(ctx.size());
-                    while (gen.size() < max_tokens) {
-                        if (!sampling.stop_tokens.empty() &&
-                            std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
-                                      gen.back()) != sampling.stop_tokens.end()) {
-                            break;
-                        }
-                        const auto cands = runner.decode_step(gen.back(), dpos++, st);
-                        auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng);
-                        gen.push_back(res.token_id);
-                        rec.push_back(res.token_id);
-                        if (res.is_stop) {
-                            break;
-                        }
-                    }
-                    return gen;
+                    return sample_decode(st, ctx, logits, pool_pages);
                 };
 
                 auto run_turn = [&](const char* label, std::span<const std::int32_t> ids,
@@ -2187,9 +2211,14 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 const double before_ttft = run_turn("handoff_main_before", main_before, 2,
                                                     0, warm_st, &before_res);
 
-                // 2. Spill the main prefix to the Prefix Store.
+                // 2. Spill the main prefix to the Prefix Store (timed, so the
+                // report carries spill duration next to restore duration).
                 const auto stats_before = pstore.stats();
+                const auto spill_t0 = std::chrono::steady_clock::now();
                 const std::size_t flushed = prefix_pool.flush_to_prefix_store();
+                const double prefix_spill_ms =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - spill_t0).count();
                 const auto stats_flushed = pstore.stats();
                 const std::uint64_t spill_bytes =
                     stats_flushed.total_disk_bytes > stats_before.total_disk_bytes
@@ -2219,6 +2248,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                           << " main_after_ttft_ms=" << after_ttft
                           << " main_after_cache_n=" << after_res.cache_n
                           << " main_after_prompt_n=" << after_res.prompt_n
+                          << " prefix_spill_ms=" << prefix_spill_ms
                           << " prefix_restore_ms=" << after_res.prefix_restore_ms
                           << " restored=" << (after_res.restored_from_prefix_store ? 1 : 0)
                           << " sub_prompt_n=" << sub_prompt.size()
@@ -2232,7 +2262,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 const bool evaluated_suffix_only =
                     after_res.restored_from_prefix_store &&
                     after_res.cache_n >= main_len &&
-                    after_res.prompt_n <= suffix_len + 2u &&
+                    after_res.prompt_n <= suffix_len + kSubagentSuffixSlack &&
                     after_res.prompt_n < main_len;
                 const bool ok = evaluated_suffix_only && flushed > 0 && spill_bytes > 0 &&
                                 restore_bytes > 0;
@@ -2289,48 +2319,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 const auto dt_first = std::chrono::steady_clock::now();
                 const double ttft_ms = std::chrono::duration<double, std::milli>(dt_first - dt0).count();
 
-                std::vector<std::int32_t> gen;
-                std::vector<std::int32_t> rec(t_ids.begin(), t_ids.end());
-                std::mt19937_64 rng(seed);
-                if (max_tokens > 0) {
-                    std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
-                    for (std::size_t i = 0; i < logits.size(); ++i) {
-                        cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
-                    }
-                    const std::size_t k = std::min<std::size_t>(256, cands.size());
-                    std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(),
-                                      [](const auto& a, const auto& b) {
-                                          return a.logit != b.logit ? (a.logit > b.logit) : (a.token_id < b.token_id);
-                                      });
-                    auto res = m1infer::core::Sampler::sample(
-                        std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
-                        sampling, rec, rng);
-                    gen.push_back(res.token_id);
-                    rec.push_back(res.token_id);
-                }
-                std::uint32_t dpos = static_cast<std::uint32_t>(t_ids.size());
-                // Ensure decode tokens crossing into a new 256-token page do not
-                // alias physical page 0 in the shared pool.
-                {
-                    auto* pt = static_cast<std::uint32_t*>(warm_st.page_table_buf.contents());
-                    const std::uint32_t used_pages =
-                        (static_cast<std::uint32_t>(t_ids.size()) + 255u) / 256u;
-                    for (std::uint32_t p = used_pages; p < warm_st.max_pages; ++p) {
-                        pt[p] = pool_pages - 1u;
-                    }
-                }
-                while (gen.size() < max_tokens) {
-                    if (!sampling.stop_tokens.empty() &&
-                        std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), gen.back()) !=
-                            sampling.stop_tokens.end()) {
-                        break;
-                    }
-                    const auto cands = runner.decode_step(gen.back(), dpos++, warm_st);
-                    auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng);
-                    gen.push_back(res.token_id);
-                    rec.push_back(res.token_id);
-                    if (res.is_stop) break;
-                }
+                const auto gen = sample_decode(warm_st, t_ids, logits, pool_pages);
                 const auto dt1 = std::chrono::steady_clock::now();
                 const double dec_ms = std::chrono::duration<double, std::milli>(dt1 - dt_first).count();
                 const double dec_tps = dec_ms > 0.0 ? (static_cast<double>(gen.size()) * 1000.0 / dec_ms) : 0.0;

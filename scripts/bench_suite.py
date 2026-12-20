@@ -30,10 +30,13 @@ in ``docs/ARCHITECTURE.md`` across the v1 models plus ``qwen4exp``:
   subagent      Sub-agent handoff (#95, qwen35 dense bench path): spill an
                 ~8K main prefix to the Prefix Store, run one sub-agent turn
                 on a separate prompt, restore the main prefix, then one warm
-                main turn. Asserts the restored turn evaluates only the
-                suffix (not a full re-prefill), reports TTFT before/after,
-                spill/restore bytes and the 0.00 MiB swap delta. Other bench
-                paths are explicitly unwired (SKIP with the reason).
+                main turn. Reports whether the restored turn evaluated only
+                the suffix (not a full re-prefill), TTFT before/after,
+                spill/restore time and bytes and the swap delta. This is a
+                REPORTED METRIC, NOT A GATE YET: it is opt-in (--gates
+                subagent), never FAILs the gate, and is promoted to a hard
+                gate only after two stable baseline runs. Other bench paths
+                are explicitly unwired (reported with the reason).
 
 Honest SKIP policy (explicit, never silent): a hard gate that cannot run
 (missing model file, missing/unusable oracle, bench mode not wired for the
@@ -58,12 +61,14 @@ overrides the tier. Prompt length is independent and unchanged (1024 cold /
 ``--dry-run``) before a run so the long tier's price is visible: qwen4exp at
 ~2.5 tok/s spends about 27 minutes generating 4096 tokens.
 
-Quiet-machine protocol (#94): Cold Prefill turns are repeated N times
+Quiet-machine protocol (#94): the Cold Prefill turn is repeated N times
 (``--repetitions``, default 3) and gated on the median while every sample is
 kept. ``--quiet-check`` records the 1-minute load average, the vm.swapusage
-delta and the ``pmset -g therm`` thermal/power state for each run; a contended
-run is labelled (not failed) unless the explicit ``--quiet-abort`` hard-abort
-flag is given.
+delta and the ``pmset -g therm`` thermal/power state around each repetition
+(and the full sample set is attached to every gate result derived from that
+measurement, MoE included); a contended run is labelled (not failed) unless
+the explicit ``--quiet-abort`` hard-abort flag is given (it implies
+``--quiet-check``).
 
 Usage: bench_suite.py --m1infer PATH [--gates parity,performance,...]
        [--models-dir DIR] [--model NAME=PATH ...] [--out results.json]
@@ -150,8 +155,13 @@ UNLOAD_FOOTPRINT_GATE_MIB = 50.0
 UNLOAD_FOOTPRINT_WINDOW_S = 2.0
 # A restored main turn may evaluate the suffix plus the new turn's tokens; a
 # little slack covers BOS/template tokens, but it must never re-prefill the
-# whole main prefix.
+# whole main prefix. Mirrors `kSubagentSuffixSlack` in src/cli/main.cpp; a
+# unit test pins the two values together.
 SUBAGENT_SUFFIX_SLACK = 2
+# Decode floors were recorded from 64-token decode runs. At any other
+# generated length the floor comparison is REPORTED (re-baseline required),
+# not gated, until the measurement phase records new values.
+DECODE_FLOOR_REFERENCE_TOKENS = 64
 # Quiet-machine measurement protocol (#94).
 DEFAULT_REPETITIONS = 3
 QUIET_LOAD_AVG_MAX = 2.0
@@ -166,6 +176,11 @@ COLD_PREFILL_METRIC_KEYS = ("prompt_per_second", "prefill_ms",
 # independent of prompt length (the suite keeps its 1024 cold / 4096 warm
 # prefix). The gating default is the medium tier (1024 generated tokens);
 # short (256) and long (4096) are opt-in.
+#
+# AUTHORITY: this table is the single source of truth. It is mirrored in
+# src/cli/main.cpp (--tier parsing), docs/benchmarks/m1-16gb-baseline.json
+# (workload_tiers.tiers), docs/benchmarks/BENCH_SUITE.md and GLOSSARY.md;
+# tests pin the C++ chain and the baseline JSON back to these values.
 # --------------------------------------------------------------------------
 WORKLOAD_TIERS = {"short": 256, "medium": 1024, "long": 4096}
 DEFAULT_GENERATED_TOKENS = WORKLOAD_TIERS["medium"]
@@ -400,6 +415,21 @@ def resolve_workload_tokens(tier=None, decode_tokens=None):
     return DEFAULT_GENERATED_TOKENS
 
 
+def workload_source(tier=None, decode_tokens=None):
+    """Which flag actually decided the generated-token budget."""
+    if decode_tokens is not None:
+        return "--decode-tokens"
+    if tier:
+        return "--tier"
+    return "default"
+
+
+def effective_quiet_check(quiet_check, quiet_abort):
+    """--quiet-abort is only meaningful with quiet sampling, so it implies
+    --quiet-check rather than being silently inert."""
+    return bool(quiet_check or quiet_abort)
+
+
 def estimate_runtime_s(generated_tokens, tps):
     """Rough decode wall-clock (s) for `generated_tokens` at `tps` tok/s."""
     if not tps or tps <= 0 or generated_tokens is None:
@@ -443,6 +473,24 @@ def baseline_workload_tiers(data):
     if not isinstance(tiers, dict):
         return {}
     return {k: v for k, v in tiers.items() if isinstance(v, int)}
+
+
+def baseline_tier_mismatches(data):
+    """Tier discrepancies between the baseline file and WORKLOAD_TIERS.
+
+    Returns [(tier, recorded, expected)]; expected is None for a tier the
+    harness no longer knows. Used to warn about drift instead of letting the
+    baseline silently disagree with the harness.
+    """
+    recorded = baseline_workload_tiers(data)
+    out = []
+    for tier, tokens in WORKLOAD_TIERS.items():
+        if tier in recorded and recorded[tier] != tokens:
+            out.append((tier, recorded[tier], tokens))
+    for tier, tokens in recorded.items():
+        if tier not in WORKLOAD_TIERS:
+            out.append((tier, tokens, None))
+    return out
 
 
 def assess_subagent_handoff(parsed, swap_before_mib=None, swap_after_mib=None):
@@ -592,38 +640,51 @@ def numeric_stats(values):
             "max": max(vals), "samples": vals}
 
 
-def measure_with_protocol(run_once, repetitions=DEFAULT_REPETITIONS, sampler=None,
-                          hard_abort=False, load_max=QUIET_LOAD_AVG_MAX,
-                          swap_max_mib=QUIET_SWAP_DELTA_MAX_MIB,
-                          metric_keys=()):
-    """Run `run_once` N times, keeping every sample and (when `sampler` is
-    given) the quiet signals around each run.
+class ProtocolConfig:
+    """The tuning knobs of one quiet-protocol measurement, bundled so
+    measure_with_protocol takes one object instead of seven parameters."""
+
+    def __init__(self, repetitions=DEFAULT_REPETITIONS, sampler=None,
+                 hard_abort=False, load_max=QUIET_LOAD_AVG_MAX,
+                 swap_max_mib=QUIET_SWAP_DELTA_MAX_MIB, metric_keys=()):
+        self.repetitions = repetitions
+        self.sampler = sampler
+        self.hard_abort = hard_abort
+        self.load_max = load_max
+        self.swap_max_mib = swap_max_mib
+        self.metric_keys = tuple(metric_keys)
+
+
+def measure_with_protocol(run_once, config=None):
+    """Run `run_once` N times, keeping every sample and (when a sampler is
+    configured) the quiet signals around each run.
 
     A contended sample is labelled, never failed: `contended` is reported and
     the samples still count. `hard_abort` stops after the first contended
     sample and sets `aborted` (the caller decides how to fail the gate).
     """
-    n = max(1, int(repetitions or 1))
+    cfg = config or ProtocolConfig()
+    n = max(1, int(cfg.repetitions or 1))
     samples, quiet_samples, aborted = [], [], False
     for _ in range(n):
-        if sampler is None:
+        if cfg.sampler is None:
             result, signals = run_once(), {}
         else:
-            result, signals = sampler.sample(run_once)
+            result, signals = cfg.sampler.sample(run_once)
         samples.append(result)
         if signals:
-            reasons = contention_reasons(signals, load_max, swap_max_mib)
+            reasons = contention_reasons(signals, cfg.load_max, cfg.swap_max_mib)
             entry = dict(signals)
             entry["contended"] = bool(reasons)
             entry["contention_reasons"] = reasons
             quiet_samples.append(entry)
-            if reasons and hard_abort:
+            if reasons and cfg.hard_abort:
                 aborted = True
                 break
     reasons = sorted({r for s in quiet_samples
                       for r in s.get("contention_reasons", [])})
     metrics = {key: numeric_stats([s.get(key) for s in samples if isinstance(s, dict)])
-               for key in metric_keys or ()}
+               for key in cfg.metric_keys}
     return {"samples": samples, "n": len(samples), "requested_n": n,
             "metrics": metrics, "quiet_samples": quiet_samples,
             "contended": bool(reasons), "contention_reasons": reasons,
@@ -650,7 +711,9 @@ def oracle_full_logprob_vector(completion_obj, vocab_size):
 
 
 class GateResult:
-    STATUSES = ("PASS", "FAIL", "SKIP")
+    # REPORT is a measured-but-not-gated result: it never affects the exit
+    # code (new scenarios are report-only until they have stable baselines).
+    STATUSES = ("PASS", "FAIL", "SKIP", "REPORT")
 
     def __init__(self, name, status, detail="", measured=None):
         if status not in self.STATUSES:
@@ -674,6 +737,8 @@ def aggregate_status(results):
         return "FAIL"
     if "SKIP" in sts:
         return "SKIP"
+    if sts and all(s == "REPORT" for s in sts):
+        return "REPORT"
     return "PASS"
 
 
@@ -1122,13 +1187,18 @@ class Cfg:
             getattr(args, "models", None))
         self.baseline = {}
         self.baseline_swaps = {}
+        self.baseline_tiers = {}
         if args.baseline and os.path.isfile(args.baseline):
             with open(args.baseline) as f:
-                self.baseline = baseline_summary(json.load(f))
-            with open(args.baseline) as f:
-                self.baseline_swaps = baseline_swap_returns(json.load(f))
+                raw_baseline = json.load(f)
+            self.baseline = baseline_summary(raw_baseline)
+            self.baseline_swaps = baseline_swap_returns(raw_baseline)
+            self.baseline_tiers = baseline_workload_tiers(raw_baseline)
+            self.baseline_tier_mismatches = baseline_tier_mismatches(raw_baseline)
+        else:
+            self.baseline_tier_mismatches = []
         self.bench = BenchRunner(args.m1infer, timeout=args.timeout)
-        self.quiet_sampler = QuietSampler() if getattr(args, "quiet_check", False) else None
+        self.quiet_sampler = QuietSampler() if args.quiet_check else None
         self.oracle_bin = find_oracle()
         self.tmpdir = args.tmpdir
         os.makedirs(self.tmpdir, exist_ok=True)
@@ -1278,12 +1348,13 @@ def _perf_model(cfg, name, info):
     cold = measure_with_protocol(
         lambda: cfg.bench.bench(info["path"], prompt_tokens=cfg.args.cold_prompt_tokens,
                                 max_tokens=8),
-        repetitions=getattr(cfg.args, "repetitions", DEFAULT_REPETITIONS),
-        sampler=cfg.quiet_sampler,
-        hard_abort=getattr(cfg.args, "quiet_abort", False),
-        load_max=getattr(cfg.args, "quiet_load_max", QUIET_LOAD_AVG_MAX),
-        swap_max_mib=getattr(cfg.args, "quiet_swap_max_mib", QUIET_SWAP_DELTA_MAX_MIB),
-        metric_keys=COLD_PREFILL_METRIC_KEYS)
+        config=ProtocolConfig(
+            repetitions=getattr(cfg.args, "repetitions", DEFAULT_REPETITIONS),
+            sampler=cfg.quiet_sampler,
+            hard_abort=getattr(cfg.args, "quiet_abort", False),
+            load_max=getattr(cfg.args, "quiet_load_max", QUIET_LOAD_AVG_MAX),
+            swap_max_mib=getattr(cfg.args, "quiet_swap_max_mib", QUIET_SWAP_DELTA_MAX_MIB),
+            metric_keys=COLD_PREFILL_METRIC_KEYS))
     cold_samples = cold["samples"]
     bench = cold_samples[0] if cold_samples else {}
     cold_medians = {k: v.get("median") for k, v in cold["metrics"].items()}
@@ -1331,17 +1402,19 @@ def _perf_model(cfg, name, info):
             f"performance/{name} moe-cold-load", "PASS" if ok else "FAIL",
             f"load={load_s:.2f}s (gate <{MOE_COLD_LOAD_GATE_S}s; baseline={base.get('cold_load_s')})"
             f"{contended_tag}",
-            {"load_s": round(load_s, 3), "baseline_cold_load_s": base.get("cold_load_s"),
-             "contended": cold["contended"]}))
+            dict(quiet_measured,
+                 load_s=round(load_s, 3),
+                 baseline_cold_load_s=base.get("cold_load_s"))))
     # Decode (short-prompt bench rate; Gemma-4-12b+MTP re-measured via serve below)
     tps = bench_decode.get("predicted_per_second")
-    measured = {"decode_tps_bench": tps, "gate_tps": info["decode_gate_tps"],
-                "decode_prompt": "short", "cold_prefill_prompt_tokens": cfg.args.cold_prompt_tokens,
-                "cold_prefill_tps_bench": cold_medians.get("prompt_per_second"),
-                "contended": cold["contended"],
-                "workload_tier": cfg.args.tier or "default",
-                "generated_tokens": cfg.args.decode_tokens,
-                "decode_wall_s": bench_decode.get("_wall_s")}
+    measured = dict(quiet_measured,
+                    decode_tps_bench=tps, gate_tps=info["decode_gate_tps"],
+                    decode_prompt="short",
+                    cold_prefill_prompt_tokens=cfg.args.cold_prompt_tokens,
+                    cold_prefill_tps_bench=cold_medians.get("prompt_per_second"),
+                    workload_tier=cfg.args.tier or "default",
+                    generated_tokens=cfg.args.decode_tokens,
+                    decode_wall_s=bench_decode.get("_wall_s"))
     if info["moe"]:
         measured["expert_cache_hit_rate"] = bench_decode.get("expert_cache_hit_rate")
     if name == "Gemma-4-12b" and info.get("draft_path"):
@@ -1350,9 +1423,16 @@ def _perf_model(cfg, name, info):
         measured["serve_note"] = serve_note
         if serve_tps is not None:
             tps = serve_tps
-    ok = tps is not None and tps >= info["decode_gate_tps"]
-    detail = (f"decode={tps} tok/s (gate >={info['decode_gate_tps']}) "
+    floor_ok = tps is not None and tps >= info["decode_gate_tps"]
+    # The floors were recorded at 64 generated tokens. At any other tier the
+    # comparison is reported, not gated, until the measurement phase records
+    # fresh values (see workload_tiers.gate_impact in the baseline JSON).
+    rebaseline = cfg.args.decode_tokens != DECODE_FLOOR_REFERENCE_TOKENS
+    measured["decode_floor_ok"] = floor_ok
+    measured["decode_floor_rebaseline_required"] = rebaseline
+    detail = (f"decode={tps} tok/s (floor >={info['decode_gate_tps']}) "
               f"gen_tokens={cfg.args.decode_tokens} wall={bench_decode.get('_wall_s')}s")
+    ok = floor_ok
     if info["moe"]:
         hr = bench_decode.get("expert_cache_hit_rate")
         hit_ok = hr is not None and hr >= MOE_EXPERT_HIT_GATE
@@ -1361,7 +1441,13 @@ def _perf_model(cfg, name, info):
         ok = ok and hit_ok
         if hr is None:
             detail += " [no expert-cache stats in bench output]"
-    out.append(GateResult(f"performance/{name} decode", "PASS" if ok else "FAIL",
+    if rebaseline:
+        status = "REPORT"
+        detail = (f"re-baseline required: floor was set at "
+                  f"{DECODE_FLOOR_REFERENCE_TOKENS} generated tokens -- " + detail)
+    else:
+        status = "PASS" if ok else "FAIL"
+    out.append(GateResult(f"performance/{name} decode", status,
                           detail + contended_tag, measured))
     # Dense cold-prefill vs baseline (>=1.0x hard gate, dense only)
     if not info["moe"]:
@@ -1373,10 +1459,9 @@ def _perf_model(cfg, name, info):
             f"performance/{name} dense-cold-prefill", "PASS" if ok else "FAIL",
             f"prefill={meas_tps} tok/s (median of {cold['n']}) vs baseline={base_tps} "
             f"tok/s ratio={ratio}{contended_tag}",
-            {"measured_tps": meas_tps, "baseline_tps": base_tps, "ratio": ratio,
-             "prefill_samples": cold["metrics"].get("prompt_per_second"),
-             "contended": cold["contended"],
-             "contention_reasons": cold["contention_reasons"]}))
+            dict(quiet_measured,
+                 measured_tps=meas_tps, baseline_tps=base_tps, ratio=ratio,
+                 prefill_samples=cold["metrics"].get("prompt_per_second"))))
     # Warm branched TTFT via serve (>=2x hard; >=10x hybrid target reported)
     out.append(_perf_warm_ttft(cfg, name, info, base))
     return out
@@ -1606,14 +1691,23 @@ def gate_memory(cfg):
     return results
 
 
+REPORT_ONLY_NOTE = "reported metric, not a gate yet"
+
+
 def gate_subagent(cfg):
     """Sub-agent handoff scenario (#95): main prefix -> Prefix Store ->
-    one sub-agent turn -> restore main prefix -> warm main turn."""
+    one sub-agent turn -> restore main prefix -> warm main turn.
+
+    REPORT-ONLY: this gate is opt-in and never FAILs. New scenarios record
+    baselines first; they become hard gates only after two stable runs.
+    """
     results = []
     for name, info in cfg.models.items():
         if not info["path"]:
-            results.append(GateResult(f"subagent/{name}", "SKIP",
-                                      f"model file not found under {cfg.models_dir}"))
+            results.append(GateResult(
+                f"subagent/{name}", "REPORT",
+                f"{REPORT_ONLY_NOTE}: not measured (model file not found under "
+                f"{cfg.models_dir})"))
             continue
         results.append(_subagent_model(cfg, name, info))
     return results
@@ -1632,20 +1726,22 @@ def _subagent_model(cfg, name, info):
     try:
         r = cfg.bench.bench(info["path"], warm_prefix=True, max_tokens=8, extra=extra)
     except Exception as e:  # noqa: BLE001
-        return GateResult(label, "SKIP", f"bench unavailable: {e!r}")
+        return GateResult(label, "REPORT", f"{REPORT_ONLY_NOTE}: bench unavailable: {e!r}")
     swap_after = get_swap_used_mib()
     tail = (r.get("_stdout_tail") or "").strip().splitlines()
     if r.get("_rc") == 2:
         # qwen4exp and the MoE bench paths do not own a PrefixPool for warm /
         # prefix-store modes; that is documented, not a silent cold run.
-        return GateResult(label, "SKIP",
-                          "sub-agent handoff not wired for this architecture"
-                          + (f": {tail[-1]}" if tail else ""),
+        return GateResult(label, "REPORT",
+                          f"{REPORT_ONLY_NOTE}: sub-agent handoff not wired for this "
+                          "architecture" + (f": {tail[-1]}" if tail else ""),
                           {"main_tokens": cfg.args.subagent_main_tokens,
                            "sub_tokens": cfg.args.subagent_sub_tokens})
     if r.get("_rc") != 0 or not any(k.startswith("handoff_") for k in r):
-        return GateResult(label, "FAIL",
-                          f"bench rc={r.get('_rc')} tail={(r.get('_stdout_tail') or '')[-300:]}")
+        return GateResult(
+            label, "REPORT",
+            f"{REPORT_ONLY_NOTE}: bench rc={r.get('_rc')} "
+            f"tail={(r.get('_stdout_tail') or '')[-300:]}")
     a = assess_subagent_handoff(r, swap_before, swap_after)
     h = a["handoff"]
     measured = {
@@ -1655,6 +1751,7 @@ def _subagent_model(cfg, name, info):
         "main_after_ttft_ms": h.get("main_after_ttft_ms"),
         "main_after_prompt_n": h.get("main_after_prompt_n"),
         "main_after_cache_n": h.get("main_after_cache_n"),
+        "prefix_spill_ms": h.get("prefix_spill_ms"),
         "prefix_restore_ms": h.get("prefix_restore_ms"),
         "sub_prompt_n": h.get("sub_prompt_n"),
         "sub_ttft_ms": h.get("sub_ttft_ms"),
@@ -1665,19 +1762,25 @@ def _subagent_model(cfg, name, info):
         "swap_delta_mib": a["swap_delta_mib"],
         "evaluated_ok": a["evaluated_ok"], "bytes_ok": a["bytes_ok"],
         "swap_ok": a["swap_ok"],
+        # What the eventual hard gate would decide, recorded but not enforced.
+        "would_gate_pass": a["ok"],
     }
-    detail = (f"main TTFT {h.get('main_before_ttft_ms')}->{h.get('main_after_ttft_ms')} ms; "
+    detail = (f"{REPORT_ONLY_NOTE}: main TTFT "
+              f"{h.get('main_before_ttft_ms')}->{h.get('main_after_ttft_ms')} ms; "
               f"restored turn prompt_n={h.get('main_after_prompt_n')} "
               f"cache_n={h.get('main_after_cache_n')} (prefix={h.get('main_prefix_n')}, "
-              f"suffix={h.get('suffix_n')}); restore_ms={h.get('prefix_restore_ms')}; "
+              f"suffix={h.get('suffix_n')}); spill_ms={h.get('prefix_spill_ms')} "
+              f"restore_ms={h.get('prefix_restore_ms')}; "
               f"spill={h.get('spill_bytes')}B restore={h.get('restore_bytes')}B; "
-              f"swap_delta={a['swap_delta_mib']}MiB")
-    return GateResult(label, "PASS" if a["ok"] else "FAIL", detail, measured)
+              f"swap_delta={a['swap_delta_mib']}MiB; would_gate_pass={a['ok']}")
+    return GateResult(label, "REPORT", detail, measured)
 
 
 GATES = {"parity": gate_parity, "performance": gate_performance,
          "pingpong": gate_pingpong, "memory": gate_memory,
          "subagent": gate_subagent}
+# `subagent` is report-only and opt-in until it has two stable baseline runs.
+DEFAULT_GATES = ("parity", "performance", "pingpong", "memory")
 
 
 def parse_overrides(items):
@@ -1710,8 +1813,9 @@ def main(argv=None):
                                                           os.path.expanduser("~/models/gguf")))
     p.add_argument("--model", dest="model_overrides", action="append", default=[],
                    metavar="NAME=PATH", help="explicit model path override (repeatable)")
-    p.add_argument("--gates", default="parity,performance,pingpong,memory,subagent",
-                   help="comma list: parity,performance,pingpong,memory,subagent")
+    p.add_argument("--gates", default=",".join(DEFAULT_GATES),
+                   help="comma list: parity,performance,pingpong,memory,"
+                        "subagent (subagent is report-only and opt-in)")
     p.add_argument("--models", default=None,
                    help="comma list of canonical model names to run (default: all discovered)")
     p.add_argument("--prompt", default=DEFAULT_COLD_PROMPT)
@@ -1758,6 +1862,9 @@ def main(argv=None):
                    help="print discovery/plan only; executes nothing; exit 0")
     args = p.parse_args(argv)
     args.model_overrides = parse_overrides(args.model_overrides)
+    # --quiet-abort needs quiet sampling to have anything to abort on.
+    args.quiet_check = effective_quiet_check(args.quiet_check, args.quiet_abort)
+    tier_src = workload_source(args.tier, args.decode_tokens)
     try:
         args.decode_tokens = resolve_workload_tokens(args.tier, args.decode_tokens)
     except ValueError as e:
@@ -1776,8 +1883,10 @@ def main(argv=None):
         return 2
     print(f"bench_suite: m1infer={args.m1infer} oracle={cfg.oracle_bin} "
           f"baseline={args.baseline} models_dir={args.models_dir}")
-    tier_src = ("--decode-tokens" if (args.tier and WORKLOAD_TIERS[args.tier] != args.decode_tokens)
-                else ("--tier" if args.tier else "default"))
+    for tier, recorded, expected in cfg.baseline_tier_mismatches:
+        print(f"warning: baseline workload tier {tier}={recorded} disagrees with the "
+              f"harness ({expected}); scripts/bench_suite.py WORKLOAD_TIERS is authoritative",
+              file=sys.stderr)
     print(f"workload tier: {args.tier or 'default'} -> {args.decode_tokens} generated tokens "
           f"({tier_src}; tiers: {WORKLOAD_TIERS})")
     for line in format_tier_cost_table(list(cfg.models)):
@@ -1808,7 +1917,10 @@ def main(argv=None):
     for g in gates:
         sub = [r for r in results if r.name.split("/")[0] == g or r.name.startswith(g)]
         # performance gate also receives the model-swap subresult from memory
-        print(f"  {g}: {aggregate_status(sub) if sub else 'SKIP (no subresults)'}")
+        if sub and all(r.status == "REPORT" for r in sub):
+            print(f"  {g}: REPORT ({REPORT_ONLY_NOTE})")
+        else:
+            print(f"  {g}: {aggregate_status(sub) if sub else 'SKIP (no subresults)'}")
     overall = aggregate_status(results) if results else "SKIP"
     code = exit_code(results, lenient_skip=args.allow_skip)
     contended = [r.name for r in results if (r.measured or {}).get("contended")]
@@ -1823,10 +1935,12 @@ def main(argv=None):
             json.dump({"timestamp_utc": datetime.now(timezone.utc).isoformat(),
                        "m1infer": args.m1infer, "oracle": cfg.oracle_bin,
                        "workload": {"tier": args.tier, "generated_tokens": args.decode_tokens,
-                                    "tiers": WORKLOAD_TIERS},
+                                    "source": tier_src, "tiers": WORKLOAD_TIERS,
+                                    "baseline_tiers": cfg.baseline_tiers},
                        "gates_selected": gates, "allow_skip": args.allow_skip,
                        "repetitions": args.repetitions,
                        "quiet_check": args.quiet_check,
+                       "quiet_abort": args.quiet_abort,
                        "quiet_contended": bool(contended),
                        "overall": overall, "exit_code": code,
                        "results": [r.to_dict() for r in results]}, f, indent=2)
