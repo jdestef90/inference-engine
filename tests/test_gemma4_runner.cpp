@@ -7,6 +7,7 @@
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/core/sampler.hpp>
 #include <m1infer/weights/gguf.hpp>
+#include <m1infer/weights/weight_pack.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -311,6 +312,35 @@ TEST_CASE("Gemma4Runner chunked prefill matches token-by-token and decode is det
         return gen;
     };
     CHECK(run_decode() == run_decode());
+}
+
+TEST_CASE("Weight Pack and source GGUF produce the same Gemma-4 runner logits") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_pack.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path);
+    TempFile pack_tmp{tmp.path.parent_path() / "m1infer_synth_gemma4_pack.m1pack"};
+    (void)m1infer::weights::pack_gguf_to_m1pack(tmp.path, pack_tmp.path);
+
+    const auto gguf = GgufFile::open(tmp.path);
+    const auto pack = m1infer::weights::WeightPack::open(pack_tmp.path);
+    CHECK(pack.architecture() == gguf.architecture());
+
+    MemoryLedger ledger(13.5);
+    auto pool_gguf = RamResidentModelPool::load(gguf, ledger);
+    auto pool_pack = RamResidentModelPool::load(pack, ledger);
+
+    m1infer::core::Gemma4RunnerOptions opts;
+    opts.max_chunk_tokens = 4;
+    Gemma4Runner runner_gguf(gguf, pool_gguf, opts);
+    Gemma4Runner runner_pack(pack, pool_pack, opts);
+
+    const std::vector<std::int32_t> prompt = {1, 5, 17, 42, 99, 7, 200, 3};
+    auto st_gguf = runner_gguf.create_prefix_state(512, KvQuantType::F16);
+    auto st_pack = runner_pack.create_prefix_state(512, KvQuantType::F16);
+    const auto logits_gguf = runner_gguf.eval_logits_f32(prompt, st_gguf);
+    const auto logits_pack = runner_pack.eval_logits_f32(prompt, st_pack);
+    REQUIRE(logits_pack.size() == logits_gguf.size());
+    CHECK(cosine_similarity(logits_pack, logits_gguf) >= 0.9999);
+    CHECK(argmax_of(logits_pack) == argmax_of(logits_gguf));
 }
 
 TEST_CASE("Gemma4PrefixPool SlidingWindowKV checkpoint captures window tail and restores it") {

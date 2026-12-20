@@ -1,12 +1,32 @@
 # CTest binaries (doctest). doctest links into test targets only — never
 # into m1infer (ADR-0005).
 
+# Hardware-threshold microbenchmarks (GEMV bandwidth, small-batch latency
+# ratio, zero-copy swap growth) are tagged [perf] in the doctest sources.
+# The default ctest entry excludes them so a warm or contended machine can
+# never turn the suite red for thermal/scheduler reasons; correctness cases
+# (kernel math vs CPU reference) always run. Set this ON to additionally
+# register a `<name>_perf` entry (label `perf`) that runs only the [perf]
+# cases:  cmake -B build -DM1INFER_PERF_TESTS=ON && ctest --test-dir build -L perf
+option(M1INFER_PERF_TESTS
+  "Register hardware-threshold performance tests (ctest label 'perf')" OFF)
+
 function(m1infer_add_test name)
-  cmake_parse_arguments(ARG "" "" "SOURCES;LIBS" ${ARGN})
+  cmake_parse_arguments(ARG "PERF" "" "SOURCES;LIBS" ${ARGN})
   add_executable(${name} ${ARG_SOURCES})
   target_link_libraries(${name}
     PRIVATE m1infer_flags m1infer::doctest ${ARG_LIBS})
-  add_test(NAME ${name} COMMAND ${name})
+  if(ARG_PERF)
+    # Correctness cases run by default; [perf] cases need an explicit opt-in.
+    # doctest filters are full-name wildcards, hence *[perf]* rather than [perf].
+    add_test(NAME ${name} COMMAND ${name} --test-case-exclude=*[perf]*)
+    if(M1INFER_PERF_TESTS)
+      add_test(NAME ${name}_perf COMMAND ${name} --test-case=*[perf]*)
+      set_tests_properties(${name}_perf PROPERTIES LABELS perf)
+    endif()
+  else()
+    add_test(NAME ${name} COMMAND ${name})
+  endif()
 endfunction()
 
 m1infer_add_test(test_memory_ledger
@@ -22,14 +42,17 @@ set_source_files_properties(test_shader_runtime.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 # ZeroCopyBuffer reclamation invariant test: .mm because it wraps MTLBuffer.
-# Verifies phys_footprint drops immediately on release with 0.00 MiB swap growth.
+# Verifies phys_footprint drops immediately on release; 0.00 MiB swap growth
+# is a [perf] case gated behind M1INFER_PERF_TESTS.
 m1infer_add_test(test_zero_copy_buffer
+  PERF
   SOURCES test_zero_copy_buffer.mm
   LIBS m1infer::metal)
 set_source_files_properties(test_zero_copy_buffer.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 m1infer_add_test(test_dense_kernels
+  PERF
   SOURCES test_dense_kernels.cpp
   LIBS m1infer::metal "-framework Accelerate")
 
@@ -91,8 +114,21 @@ m1infer_add_test(test_qwen4exp_attention
 set_source_files_properties(test_qwen4exp_attention.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
+# qwen4exp Metal SSM layer: Hyper-Connections around GatedDeltaNet and around
+# the routed MoE + shared expert, checked against the CPU tracer oracle on a
+# synthetic model with per-layer expert quant layouts.
+m1infer_add_test(test_qwen4exp_ssm
+  SOURCES test_qwen4exp_ssm.cpp
+  LIBS m1infer::core)
+
 # qwen4exp Sparse Attention Indexer: compressed-block scoring, exact top-k,
 # dense fallback and sparse-vs-dense attention parity. Synthetic only.
+# qwen4exp Metal trunk + LM head parity against the CPU tracer on a synthetic
+# model (Cold Prefill and a second call over populated state).
+m1infer_add_test(test_qwen4exp_metal_runner
+  SOURCES test_qwen4exp_metal_runner.cpp
+  LIBS m1infer::core)
+
 m1infer_add_test(test_qwen4exp_sparse_indexer
   SOURCES test_qwen4exp_sparse_indexer.mm
   LIBS m1infer::core)
@@ -136,6 +172,18 @@ target_link_libraries(verify_live_qwen4exp_ple_cache PRIVATE m1infer_flags m1inf
 
 add_executable(verify_live_qwen4exp_forward verify_live_qwen4exp_forward.cpp)
 target_link_libraries(verify_live_qwen4exp_forward PRIVATE m1infer_flags m1infer::core)
+
+# On-demand live qwen4exp expert-streaming / zero-swap verification through the
+# Expert-Streamed Metal runner (not registered with ctest: needs the real model).
+add_executable(verify_live_qwen4exp_expert_streaming
+  verify_live_qwen4exp_expert_streaming.cpp)
+target_link_libraries(verify_live_qwen4exp_expert_streaming
+  PRIVATE m1infer_flags m1infer::core)
+
+# On-demand live Metal SSM-layer parity against the real two-shard Qwen4 GGUF
+# (not registered with ctest: it needs the model on disk and a Metal device).
+add_executable(verify_live_qwen4exp_metal_ssm verify_live_qwen4exp_metal_ssm.cpp)
+target_link_libraries(verify_live_qwen4exp_metal_ssm PRIVATE m1infer_flags m1infer::core)
 
 # On-demand live zero-swap rotation / synchronous-unload verification through
 # the real serve engine (not registered with ctest: it needs the model files).

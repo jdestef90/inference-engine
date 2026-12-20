@@ -91,18 +91,24 @@ struct PackResult {
     std::uint64_t checksum = 0;
 };
 
-// Losslessly repacks a GGUF v3 file into a 16 KiB-aligned .m1pack v1 Weight Pack.
+// Losslessly repacks a GGUF v3 file into a 16 KiB-aligned .m1pack v2 Weight Pack.
 // Streams tensor data using a bounded I/O buffer (safe for 20+ GiB models on 16 GiB RAM).
 PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
                                const std::filesystem::path& output_m1pack,
                                const PackOptions& options = {});
 
-// Unified Weight Pack reader supporting native .m1pack v1 files and
+// Re-reads a packed .m1pack against its source GGUF and confirms that every
+// dense tensor, expert extent, and PLE extent (payload plus zero alignment
+// padding) is bit-for-bit identical. Returns false on any mismatch.
+bool verify_pack_bit_parity(const std::filesystem::path& input_gguf,
+                            const std::filesystem::path& m1pack);
+
+// Unified Weight Pack reader supporting native .m1pack v2 files and
 // automatic transparent fallback to raw .gguf files.
 class WeightPack {
 public:
     static constexpr std::array<char, 4> kMagic = {'M', '1', 'P', 'K'};
-    static constexpr std::uint32_t kFormatVersion = 1;
+    static constexpr std::uint32_t kFormatVersion = 2;
 
     static WeightPack open(const std::filesystem::path& path);
 

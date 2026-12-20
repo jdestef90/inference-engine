@@ -30,6 +30,14 @@ struct Qwen4ExpAttentionOptions {
     std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
     std::uint32_t page_tokens = 256;
     metal::KvQuantType kv_type = metal::KvQuantType::Q8_0;
+
+    // Standalone-layer contract (both true): normalize the input with
+    // `attn_norm.weight` and add the projected output back onto the hidden
+    // state. The Expert-Streamed trunk feeds an already Hyper-Connection
+    // normalized stream and combines the sublayer output through hc_combine,
+    // so it sets both to false. In sublayer mode `attn_norm` is not required.
+    bool pre_norm = true;
+    bool residual_add = true;
 };
 
 // KV page views for one full-attention layer. Prefix State owns the storage
@@ -97,7 +105,7 @@ struct Qwen4ExpIndexerContext {
 
 // Executes the full-attention half of one qwen4exp layer:
 //
-//   pre-attention RMSNorm
+//   [pre-attention RMSNorm]                       (pre_norm)
 //     -> Q(+gate) / K / V projections
 //     -> deinterleave Q and gate
 //     -> per-head Q RMSNorm, per-head K RMSNorm
@@ -105,7 +113,14 @@ struct Qwen4ExpIndexerContext {
 //     -> KV append + PagedAttention (causal, dense)
 //     -> sigmoid gate
 //     -> output projection
-//     -> residual add (in place on the hidden state)
+//     -> [residual add in place]                  (residual_add)
+//
+// By default both bracketed steps run: the layer owns its pre-attention norm
+// and residual. With `pre_norm = false` the caller supplies an already
+// normalized stream (the Expert-Streamed trunk's Hyper-Connection mixer) and
+// `attn_norm` is not required; with `residual_add = false` the hidden state is
+// overwritten with the projected sublayer output so the trunk can apply
+// hc_combine itself.
 //
 // With an indexer context bound, the attention step is replaced by
 // compressed-block top-k selection + sparse gather attention (see the
@@ -159,6 +174,8 @@ private:
     metal::PagedAttention& paged_attn_;
     metal::PagedAttentionConfig attn_cfg_{};
     std::uint32_t max_chunk_tokens_;
+    bool pre_norm_ = true;
+    bool residual_add_ = true;
 
     metal::ZeroCopyBuffer scratch_;
     std::size_t off_norm_ = 0;

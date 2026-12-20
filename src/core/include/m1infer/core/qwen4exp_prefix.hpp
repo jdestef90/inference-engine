@@ -11,6 +11,12 @@
 
 namespace m1infer::core {
 
+struct Qwen4ExpMetalState;
+
+// True when `cp` carries the hidden state of its tip token, so a 100% prefix
+// hit can run the LM head without re-evaluating anything.
+bool checkpoint_has_hidden_streams(const PrefixCheckpointData& cp);
+
 // How a Qwen4 Prefix State pool is sized and checkpointed.
 struct Qwen4ExpPrefixPoolConfig {
     std::uint32_t page_tokens = kDefaultKvPageTokens;
@@ -19,13 +25,20 @@ struct Qwen4ExpPrefixPoolConfig {
     std::uint64_t max_ram_bytes = 0;
     std::uint32_t periodic_checkpoint_interval = 4096;
     std::uint32_t abort_checkpoint_min_new_tokens = 1024;
+    // Back the Sparse Attention Indexer K cache with KV Pages. Only useful
+    // with F16 KV Pages: the sparse gather-attention kernel reads the main KV
+    // pages as F16, so a Q8_0 pool would reserve indexer bytes never read.
+    bool indexer_k_pages = true;
+    // Back the KV Pages with Metal shared buffers (PagedAttention layout) so
+    // the Expert-Streamed runner can address them directly.
+    bool metal_backed = false;
 };
 
 // Prefix State lifecycle for Qwen4: KV Pages on the full-attention layers,
 // Prefix Checkpoints on the recurrent SSM/PLE layers, and (optionally) a
 // persistent Prefix Store. Sibling branches share KV Pages copy-on-write; the
 // page table is bound into Qwen4ExpRunner::ForwardState, which evaluates into
-// those pages instead of a private contiguous KV cache.
+// those pages instead of a private contiguous KV region.
 class Qwen4ExpPrefixPool {
 public:
     Qwen4ExpPrefixPool(const Qwen4ExpConfig& cfg,
@@ -45,6 +58,12 @@ public:
     std::uint64_t page_bytes() const { return pages_.page_bytes(); }
     std::uint64_t reserved_ledger_bytes() const { return reserved_bytes_; }
 
+    // Grows the KV Page pool (and the Prefix Cache's physical page budget) to
+    // hold at least `required_pages`, preserving live pages and reserving the
+    // extra bytes in the Memory Ledger. Throws std::bad_alloc when the ledger
+    // cannot satisfy the growth; the pool is unchanged in that case.
+    void ensure_capacity(std::uint32_t required_pages);
+
     // Snapshots the non-trimmable layer state at `token_pos`: SSM conv/state on
     // recurrent layers and the PLE conv history on PLE layers. Restores
     // exactly and refuses a mismatched checkpoint.
@@ -54,6 +73,15 @@ public:
                                             std::uint64_t branch_id) const;
     void restore_checkpoint(Qwen4ExpRunner::ForwardState& state,
                             const PrefixCheckpointData& cp) const;
+
+    // Metal Expert-Streamed state: GatedDeltaNet conv/SSM state on recurrent
+    // layers plus the PLE conv history, framed in the same on-disk
+    // Prefix Checkpoint format as the CPU overloads.
+    PrefixCheckpointData capture_checkpoint(const Qwen4ExpMetalState& state,
+                                            CheckpointKind kind,
+                                            std::uint32_t token_pos,
+                                            std::uint64_t branch_id) const;
+    void restore_checkpoint(Qwen4ExpMetalState& state, const PrefixCheckpointData& cp) const;
 
     // Persistent Prefix Store for spill/restore across branches, swaps, and
     // engine restarts.
@@ -80,6 +108,7 @@ private:
     std::uint32_t n_trunk_ = 0;
     std::uint32_t n_opaque_ = 0;
     std::uint32_t max_pool_pages_ = 0;
+    bool metal_backed_ = false;
     Qwen4ExpKvPagePool pages_;
     MemoryLedger* ledger_ = nullptr;
     std::uint64_t reserved_bytes_ = 0;

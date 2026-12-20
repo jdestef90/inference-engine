@@ -154,6 +154,39 @@ a Tier-2 (`bench` target) concern and is not registered with CTest, so a
 contended run can never turn `ctest` red. Treat a `[perf]` failure as
 "re-measure on a quiet machine", not a correctness regression.
 
+## Tier-1 kernel perf assertions (`perf` label, #79)
+
+The kernel microbenchmark doctests in `tests/test_dense_kernels.cpp` and
+`tests/test_zero_copy_buffer.mm` separate correctness from hardware
+thresholds:
+
+- **Correctness** (kernel math vs a CPU/Accelerate reference, footprint
+  reclamation invariants) runs in every default `ctest` invocation.
+- **Performance thresholds** are tagged `[perf]` in doctest and excluded from
+  the default entry (`--test-case-exclude=*[perf]*`): the GEMV decode bandwidth
+  floor (>= 50 GB/s), the small-batch M=5 vs M=1 latency ratio (< 3.5x and
+  below the GEMM ratio) and the zero-copy 0.00 MiB system-swap growth
+  invariant.
+
+Run them explicitly:
+
+```bash
+cmake -S . -B build-perf -DCMAKE_BUILD_TYPE=Release -DM1INFER_PERF_TESTS=ON
+cmake --build build-perf -j8
+ctest --test-dir build-perf -L perf --output-on-failure
+```
+
+`-DM1INFER_PERF_TESTS=ON` registers an extra `<name>_perf` CTest entry (label
+`perf`) for each binary that owns `[perf]` cases; the default entries still
+exclude them. A single case can also be run directly, e.g.
+`./build-perf/tests/test_dense_kernels --test-case="*latency ratio*"`.
+
+Assumed machine state: Release build, AC power, idle machine (no other
+`ctest -j`, benchmark or GPU-heavy process), no thermal throttling. The
+bandwidth case takes the best of three windows, but these are still hardware
+measurements: treat a `perf` failure as a signal to re-measure on a quiet
+machine, not as a correctness regression.
+
 ## Gates
 
 | Gate | Checks |
@@ -163,6 +196,15 @@ contended run can never turn `ctest` red. Treat a `[perf]` failure as
 | `pingpong` | Multi-Session Ping-Pong on Qwen3.5-4B / Qwen3.6-35B-A3B via `m1infer serve`: ~64K main + ~16K subagent + ~2K stray, return to main branched: > 90% reuse (`cache_n/(prompt_n+cache_n)`), < 2 s return TTFT, 0.00 MiB `vm.swapusage` delta. Token counts are overridable (`--pingpong-*-tokens`); reduced runs are smoke runs and are labeled with the counts used. |
 | `memory` | Full Model-Swap rotation (every discovered model, Qwen4-35B-A3B included) through one `serve` instance with a generated `models.json` at the 13.5 GiB ceiling (`GET /status` ledger check): 0.00 MiB swap delta over the rotation and < 50 MiB `phys_footprint` (`footprint -p <serve pid>`) within 2 s of synchronous `POST /unload`. For Qwen4 the unload check also requires `ple_cache` resident bytes (and the PLE cache's Memory Ledger share) to reach 0 before the response. |
 | `subagent` | **Reported metric, not a gate yet** (opt-in via `--gates subagent`; not in the default set). Sub-agent handoff (#95) on the qwen35 dense bench path: ~8K main prefix spilled to the Prefix Store, one sub-agent turn on a separate prompt (cold prefill + short decode), main prefix restored, one warm main turn. Reports whether the restored turn's evaluated token count is the suffix + new turn (`main_after_prompt_n <= suffix_n + 2`, `main_after_cache_n >= main_prefix_n`), main TTFT before/after, `prefix_spill_ms`/`prefix_restore_ms`, spill/restore bytes, and the `vm.swapusage` delta. It never FAILs; the would-be gate decision is recorded as `would_gate_pass` and it is promoted to a hard gate only after two stable baseline runs. qwen4exp / MoE / gemma4 bench paths are explicitly unwired and reported with the reason (documented limitation). |
+
+### Qwen4 Expert-Streamed gate
+
+`qwen4exp` benchmarks the Metal Expert-Streamed runner by default;
+`m1infer bench --cpu-oracle` selects the CPU tracer (the reference/parity
+oracle) explicitly. The measured #88 gate numbers - parity against the tracer,
+decode tok/s and the zero-swap rotation including Qwen4 - are recorded in
+[`qwen4exp-gate.md`](qwen4exp-gate.md). On the current M1 the parity cosine and
+the `7.8 tok/s` decode floor both fail; the rotation swap gate passes.
 
 ## SKIP / exit-code policy (explicit)
 

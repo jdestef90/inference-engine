@@ -626,6 +626,141 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
     return result;
 }
 
+bool verify_pack_bit_parity(const std::filesystem::path& gguf_path,
+                            const std::filesystem::path& m1pack_path) {
+    const GgufFile src = GgufFile::open(gguf_path);
+    const WeightPack wp = WeightPack::open(m1pack_path);
+    if (!wp.is_m1pack()) {
+        return false;
+    }
+
+    std::vector<int> src_fds;
+    src_fds.reserve(src.shard_count());
+    for (std::uint32_t s = 0; s < src.shard_count(); ++s) {
+        const int fd = ::open(src.shard_path(s).c_str(), O_RDONLY);
+        if (fd < 0) {
+            for (const int f : src_fds) ::close(f);
+            return false;
+        }
+        src_fds.push_back(fd);
+    }
+    const int dst_fd = ::open(m1pack_path.c_str(), O_RDONLY);
+    if (dst_fd < 0) {
+        for (const int f : src_fds) ::close(f);
+        return false;
+    }
+    auto close_src = [&src_fds]() {
+        for (const int f : src_fds) ::close(f);
+    };
+    auto fail = [&]() {
+        close_src();
+        ::close(dst_fd);
+        return false;
+    };
+
+    auto read_all = [](int fd, void* dst, std::size_t n, std::uint64_t off) -> bool {
+        auto* p = static_cast<std::uint8_t*>(dst);
+        std::size_t done = 0;
+        while (done < n) {
+            const ssize_t r = ::pread(fd, p + done, n - done, static_cast<off_t>(off + done));
+            if (r <= 0) return false;
+            done += static_cast<std::size_t>(r);
+        }
+        return true;
+    };
+
+    std::vector<std::uint8_t> buf_a;
+    std::vector<std::uint8_t> buf_b;
+    constexpr std::size_t kChunk = 4ULL * 1024 * 1024;
+    buf_a.resize(kChunk);
+    buf_b.resize(kChunk);
+
+    for (const auto& dt : wp.dense_tensors()) {
+        const auto* st = src.find_tensor(dt.name);
+        if (!st || st->byte_size != dt.byte_size || st->type != dt.type) {
+            return fail();
+        }
+        std::uint64_t rem = dt.byte_size;
+        std::uint64_t off = 0;
+        while (rem > 0) {
+            const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(rem, kChunk));
+            if (!read_all(src_fds[st->shard], buf_a.data(), take, st->file_offset + off) ||
+                !read_all(dst_fd, buf_b.data(), take, dt.file_offset + off) ||
+                std::memcmp(buf_a.data(), buf_b.data(), take) != 0) {
+                return fail();
+            }
+            off += take;
+            rem -= take;
+        }
+    }
+
+    // PLE extents must tile the streamed region exactly, and every byte of an
+    // extent (payload plus zero alignment padding) must match the source.
+    std::uint64_t ple_cursor = wp.ple_region_offset();
+    for (const auto& ple : wp.ple_extents()) {
+        const auto* st = src.find_tensor(ple.name);
+        if (!st || st->byte_size != ple.payload_size || st->type != ple.type ||
+            ple.file_offset != ple_cursor ||
+            ple.file_offset + ple.aligned_size >
+                wp.ple_region_offset() + wp.ple_region_size()) {
+            return fail();
+        }
+        ple_cursor += ple.aligned_size;
+
+        std::vector<std::uint8_t> packed(static_cast<std::size_t>(ple.aligned_size));
+        wp.read_ple(ple.name, packed.data(), packed.size());
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(ple.payload_size));
+        if (!read_all(src_fds[st->shard], raw.data(), raw.size(), st->file_offset) ||
+            std::memcmp(packed.data(), raw.data(), raw.size()) != 0 ||
+            !std::all_of(packed.begin() + static_cast<std::ptrdiff_t>(raw.size()),
+                         packed.end(), [](std::uint8_t v) { return v == 0; })) {
+            return fail();
+        }
+    }
+    if (ple_cursor != wp.ple_region_offset() + wp.ple_region_size()) {
+        return fail();
+    }
+
+    for (const auto& ext : wp.expert_extents()) {
+        std::vector<std::uint8_t> packed(static_cast<std::size_t>(ext.aligned_size));
+        wp.read_expert(ext.layer, ext.expert_id, packed.data(), packed.size());
+
+        const std::string prefix = "blk." + std::to_string(ext.layer) + ".";
+        const auto* g_t = src.find_tensor(
+            prefix + (ext.is_fused_gate_up ? "ffn_gate_up_exps.weight" : "ffn_gate_exps.weight"));
+        const auto* d_t = src.find_tensor(prefix + "ffn_down_exps.weight");
+        if (!g_t || !d_t) {
+            return fail();
+        }
+        std::vector<std::uint8_t> raw_g(ext.gate_size);
+        if (!read_all(src_fds[g_t->shard], raw_g.data(), ext.gate_size,
+                      g_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.gate_size) ||
+            std::memcmp(packed.data() + ext.gate_offset, raw_g.data(), ext.gate_size) != 0) {
+            return fail();
+        }
+        if (!ext.is_fused_gate_up && ext.up_size > 0) {
+            const auto* u_t = src.find_tensor(prefix + "ffn_up_exps.weight");
+            std::vector<std::uint8_t> raw_u(ext.up_size);
+            if (!u_t ||
+                !read_all(src_fds[u_t->shard], raw_u.data(), ext.up_size,
+                          u_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.up_size) ||
+                std::memcmp(packed.data() + ext.up_offset, raw_u.data(), ext.up_size) != 0) {
+                return fail();
+            }
+        }
+        std::vector<std::uint8_t> raw_d(ext.down_size);
+        if (!read_all(src_fds[d_t->shard], raw_d.data(), ext.down_size,
+                      d_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.down_size) ||
+            std::memcmp(packed.data() + ext.down_offset, raw_d.data(), ext.down_size) != 0) {
+            return fail();
+        }
+    }
+
+    close_src();
+    ::close(dst_fd);
+    return true;
+}
+
 WeightPack WeightPack::open(const std::filesystem::path& path) {
     ScopedFd fd(::open(path.c_str(), O_RDONLY));
     if (fd.fd < 0) {
@@ -742,8 +877,15 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
     pread_exact(fd.fd, &hdr, sizeof(hdr), 0);
 
     if (hdr.format_version != kFormatVersion) {
-        throw WeightPackError("unsupported .m1pack format_version: " +
-                              std::to_string(hdr.format_version));
+        std::string msg = "unsupported .m1pack format_version " +
+                          std::to_string(hdr.format_version) + " (expected " +
+                          std::to_string(kFormatVersion) + "); ";
+        if (hdr.format_version < kFormatVersion) {
+            msg += "repack the model with 'm1infer pack'";
+        } else {
+            msg += "upgrade m1infer to a build that reads this pack";
+        }
+        throw WeightPackError(msg);
     }
     if (hdr.file_size != actual_size) {
         throw WeightPackError(".m1pack file size mismatch");

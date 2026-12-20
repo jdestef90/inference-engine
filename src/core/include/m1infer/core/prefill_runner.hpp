@@ -78,11 +78,20 @@ struct ActivePrefixState {
         std::uint32_t layer_idx = 0;
         metal::ZeroCopyBuffer k_pages;
         metal::ZeroCopyBuffer v_pages;
+        // Sparse Attention Indexer K (F16, one shared head) is part of the KV
+        // Pages, not caller-owned: it is addressed by the same page table and
+        // counted in allocated_bytes().
+        metal::ZeroCopyBuffer indexer_k_pages;
         void* k_pages_mtl = nullptr;
         void* v_pages_mtl = nullptr;
+        void* indexer_k_pages_mtl = nullptr;
 
         void* k_buf() const { return k_pages_mtl ? k_pages_mtl : k_pages.native_buffer(); }
         void* v_buf() const { return v_pages_mtl ? v_pages_mtl : v_pages.native_buffer(); }
+        void* indexer_k_buf() const {
+            return indexer_k_pages_mtl ? indexer_k_pages_mtl
+                                       : indexer_k_pages.native_buffer();
+        }
     };
 
     std::uint32_t n_layers = 0;
