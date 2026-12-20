@@ -209,6 +209,185 @@ class TestFilterModels(unittest.TestCase):
         self.assertEqual(len(bs.filter_models(found, None)), 5)
 
 
+class TestQuietSignalParsing(unittest.TestCase):
+    def test_parse_loadavg_braced(self):
+        self.assertAlmostEqual(bs.parse_loadavg("{ 1.23 2.34 3.45 }"), 1.23)
+
+    def test_parse_loadavg_plain_and_prefixed(self):
+        self.assertAlmostEqual(bs.parse_loadavg("0.50 0.75 1.00"), 0.5)
+        self.assertAlmostEqual(bs.parse_loadavg("load averages: 2.50 1.00 0.50"), 2.5)
+
+    def test_parse_loadavg_unavailable(self):
+        self.assertIsNone(bs.parse_loadavg(""))
+        self.assertIsNone(bs.parse_loadavg("nonsense"))
+
+    def test_parse_pmset_therm_key_value(self):
+        text = ("CPU_Scheduler_Limit \t= 100\n"
+                "CPU_Available_CPUs \t= 8\n"
+                "CPU_Speed_Limit \t= 80\n")
+        therm = bs.parse_pmset_therm(text)
+        self.assertEqual(therm["cpu_speed_limit"], 80)
+        self.assertEqual(therm["cpu_scheduler_limit"], 100)
+        self.assertEqual(therm["cpu_available_cpus"], 8)
+
+    def test_parse_pmset_therm_colon_form_and_alias(self):
+        therm = bs.parse_pmset_therm("CPU power status: 0\nCurrent CPU_Speed_Limit = 90\n")
+        self.assertEqual(therm["cpu_power_status"], 0)
+        self.assertEqual(therm["cpu_speed_limit"], 90)
+
+    def test_parse_pmset_therm_notes(self):
+        text = ("Note: No thermal warning level has been recorded\n"
+                "Note: No CPU power status has been recorded\n")
+        therm = bs.parse_pmset_therm(text)
+        self.assertEqual(len(therm["notes"]), 2)
+        self.assertNotIn("cpu_speed_limit", therm)
+
+    def test_parse_pmset_therm_unavailable(self):
+        self.assertEqual(bs.parse_pmset_therm(""), {})
+
+    def test_quiet_signals_reports_all_three(self):
+        sig = bs.quiet_signals(0.42, 100.0, 120.5,
+                               {"cpu_speed_limit": 100, "notes": ["n"]})
+        self.assertAlmostEqual(sig["load_avg_1m"], 0.42)
+        self.assertAlmostEqual(sig["swap_before_mib"], 100.0)
+        self.assertAlmostEqual(sig["swap_after_mib"], 120.5)
+        self.assertAlmostEqual(sig["swap_delta_mib"], 20.5)
+        self.assertEqual(sig["cpu_speed_limit"], 100)
+        self.assertEqual(sig["thermal_notes"], ["n"])
+
+    def test_quiet_signals_missing_swap(self):
+        sig = bs.quiet_signals(None, None, None, {})
+        self.assertIsNone(sig["load_avg_1m"])
+        self.assertIsNone(sig["swap_delta_mib"])
+
+
+class TestContentionClassification(unittest.TestCase):
+    def test_quiet_machine_is_not_contended(self):
+        sig = bs.quiet_signals(0.4, 100.0, 100.0, {"cpu_speed_limit": 100,
+                                                  "cpu_scheduler_limit": 100})
+        self.assertEqual(bs.contention_reasons(sig), [])
+
+    def test_high_load_is_contended(self):
+        sig = bs.quiet_signals(4.0, 0.0, 0.0, {})
+        reasons = bs.contention_reasons(sig)
+        self.assertTrue(any("load" in r for r in reasons), reasons)
+
+    def test_swap_growth_is_contended(self):
+        sig = bs.quiet_signals(0.1, 100.0, 155.5, {})
+        reasons = bs.contention_reasons(sig)
+        self.assertTrue(any("swap" in r for r in reasons), reasons)
+
+    def test_swap_shrink_is_not_contended(self):
+        sig = bs.quiet_signals(0.1, 155.5, 100.0, {})
+        self.assertEqual(bs.contention_reasons(sig), [])
+
+    def test_thermal_throttle_is_contended(self):
+        sig = bs.quiet_signals(0.1, 0.0, 0.0, {"cpu_speed_limit": 60})
+        reasons = bs.contention_reasons(sig)
+        self.assertTrue(any("cpu_speed_limit" in r for r in reasons), reasons)
+
+    def test_missing_signals_are_not_contended(self):
+        sig = bs.quiet_signals(None, None, None, {})
+        self.assertEqual(bs.contention_reasons(sig), [])
+
+    def test_thresholds_are_tunable(self):
+        sig = bs.quiet_signals(1.5, 0.0, 0.0, {})
+        self.assertEqual(bs.contention_reasons(sig), [])
+        self.assertTrue(bs.contention_reasons(sig, load_max=1.0))
+
+
+class TestMedianProtocol(unittest.TestCase):
+    def test_median_odd(self):
+        self.assertEqual(bs.median([3, 1, 2]), 2)
+
+    def test_median_even(self):
+        self.assertAlmostEqual(bs.median([4, 1, 3, 2]), 2.5)
+
+    def test_median_skips_non_numeric(self):
+        self.assertEqual(bs.median([2, None, 4, "x"]), 3)
+
+    def test_median_empty(self):
+        self.assertIsNone(bs.median([]))
+
+    def test_numeric_stats(self):
+        st = bs.numeric_stats([10, 20, 30])
+        self.assertEqual(st["n"], 3)
+        self.assertEqual(st["median"], 20)
+        self.assertEqual(st["min"], 10)
+        self.assertEqual(st["max"], 30)
+        self.assertEqual(st["samples"], [10, 20, 30])
+
+    def test_numeric_stats_empty(self):
+        st = bs.numeric_stats([None, "x"])
+        self.assertEqual(st["n"], 0)
+        self.assertIsNone(st["median"])
+        self.assertIsNone(st["min"])
+        self.assertIsNone(st["max"])
+
+    def test_protocol_reports_every_sample_and_the_median(self):
+        values = iter([10, 30, 20])
+        res = bs.measure_with_protocol(lambda: {"tps": next(values)},
+                                       repetitions=3, metric_keys=("tps",))
+        self.assertEqual(res["n"], 3)
+        self.assertEqual(res["requested_n"], 3)
+        self.assertEqual([s["tps"] for s in res["samples"]], [10, 30, 20])
+        self.assertEqual(res["metrics"]["tps"]["median"], 20)
+        self.assertEqual(res["metrics"]["tps"]["samples"], [10, 30, 20])
+        self.assertFalse(res["contended"])
+        self.assertFalse(res["aborted"])
+
+    def test_protocol_repetitions_floor_at_one(self):
+        res = bs.measure_with_protocol(lambda: {"tps": 5}, repetitions=0,
+                                       metric_keys=("tps",))
+        self.assertEqual(res["n"], 1)
+        self.assertEqual(res["metrics"]["tps"]["median"], 5)
+
+    def test_protocol_marks_contended_without_failing(self):
+        class FakeSampler:
+            def sample(self, run_once):
+                return run_once(), {"load_avg_1m": 9.0, "swap_before_mib": 0.0,
+                                    "swap_after_mib": 0.0, "swap_delta_mib": 0.0}
+
+        res = bs.measure_with_protocol(lambda: {"tps": 10}, repetitions=2,
+                                       sampler=FakeSampler(), metric_keys=("tps",))
+        self.assertTrue(res["contended"])
+        self.assertTrue(all(s["contended"] for s in res["quiet_samples"]))
+        self.assertFalse(res["aborted"])
+        self.assertEqual(res["n"], 2)
+        self.assertEqual(res["metrics"]["tps"]["median"], 10)
+
+    def test_protocol_hard_abort_stops_after_first_contended_sample(self):
+        class FakeSampler:
+            def sample(self, run_once):
+                return run_once(), {"load_avg_1m": 9.0}
+
+        calls = []
+        res = bs.measure_with_protocol(
+            lambda: calls.append(1) or {"tps": 1},
+            repetitions=3, sampler=FakeSampler(), hard_abort=True)
+        self.assertTrue(res["aborted"])
+        self.assertEqual(res["n"], 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_quiet_sampler_injects_fake_command_outputs(self):
+        loads = iter([0.2, 0.3])
+        swaps = iter([100.0, 140.0])
+        sampler = bs.QuietSampler(load_fn=lambda: next(loads),
+                                  swap_fn=lambda: next(swaps),
+                                  therm_fn=lambda: {"cpu_speed_limit": 100})
+        result, signals = sampler.sample(lambda: {"ok": True})
+        self.assertEqual(result, {"ok": True})
+        self.assertAlmostEqual(signals["load_avg_1m"], 0.2)
+        self.assertAlmostEqual(signals["swap_delta_mib"], 40.0)
+        self.assertEqual(signals["cpu_speed_limit"], 100)
+        self.assertIn("wall_s", signals)
+
+    def test_contention_does_not_change_exit_code(self):
+        result = bs.GateResult("performance/x dense-cold-prefill", "PASS", "contended",
+                               {"contended": True})
+        self.assertEqual(bs.exit_code([result], lenient_skip=False), 0)
+
+
 class TestTextGeneration(unittest.TestCase):
     def test_deterministic_and_seed_sensitive(self):
         a = bs.make_text(256, seed_offset=100)
