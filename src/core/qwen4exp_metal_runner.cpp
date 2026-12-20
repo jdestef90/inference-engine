@@ -319,9 +319,38 @@ void Qwen4ExpMetalRunner::load_weights() {
         hc_buffers_.push_back(std::move(buf));
         return hc_buffers_.back().native_buffer();
     };
+    // The down/up matrices are Q8_0 in the checkpoint; keep them quantized so
+    // the kernel streams 4x fewer bytes and dequantizes exactly as the host
+    // would. Anything else (norm weights, the Q5_K PLE layer) stays FP32.
+    auto upload_hc_matrix = [this, &upload_hc](const std::string& name, const void*& dst,
+                                   metal::HyperConnectionWeightType& type) {
+        const Qwen4ExpTensorRef* t = weights_.find(name);
+        if (t != nullptr && t->type == weights::GgmlType::Q8_0) {
+            const auto raw = weights_.read_raw(name);
+            metal::ZeroCopyBuffer buf(raw.size());
+            std::memcpy(buf.contents(), raw.data(), raw.size());
+            hc_buffers_.push_back(std::move(buf));
+            dst = hc_buffers_.back().native_buffer();
+            type = metal::HyperConnectionWeightType::Q8_0;
+            return;
+        }
+        dst = upload_hc(name);
+        type = metal::HyperConnectionWeightType::F32;
+    };
+    auto upload_hc_pair = [&](const std::string& down_name, const std::string& up_name,
+                              metal::HyperConnectionWeights& w) {
+        metal::HyperConnectionWeightType down_type;
+        metal::HyperConnectionWeightType up_type;
+        upload_hc_matrix(down_name, w.down_inject_weight, down_type);
+        upload_hc_matrix(up_name, w.up_weight, up_type);
+        if (down_type != up_type) {
+            throw std::runtime_error(
+                "Qwen4ExpMetalRunner: HC down/up weight types differ: " + down_name);
+        }
+        w.weight_type = down_type;
+    };
     output_hc_.norm_weight = upload_hc("output_hc_norm.weight");
-    output_hc_.down_inject_weight = upload_hc("output_hc_down.weight");
-    output_hc_.up_weight = upload_hc("output_hc_up.weight");
+    upload_hc_pair("output_hc_down.weight", "output_hc_up.weight", output_hc_);
 
     layers_.resize(n_trunk_);
     attn_views_.resize(n_trunk_);
@@ -332,11 +361,11 @@ void Qwen4ExpMetalRunner::load_weights() {
         lv.has_ple = cfg_.has_ple(l);
         const std::string p = layer_prefix(l);
         lv.hc_attn.norm_weight = upload_hc(p + "hc_attn_norm.weight");
-        lv.hc_attn.down_inject_weight = upload_hc(p + "hc_attn_down_inject.weight");
-        lv.hc_attn.up_weight = upload_hc(p + "hc_attn_up.weight");
+        upload_hc_pair(p + "hc_attn_down_inject.weight", p + "hc_attn_up.weight",
+                       lv.hc_attn);
         lv.hc_ffn.norm_weight = upload_hc(p + "hc_ffn_norm.weight");
-        lv.hc_ffn.down_inject_weight = upload_hc(p + "hc_ffn_down_inject.weight");
-        lv.hc_ffn.up_weight = upload_hc(p + "hc_ffn_up.weight");
+        upload_hc_pair(p + "hc_ffn_down_inject.weight", p + "hc_ffn_up.weight",
+                       lv.hc_ffn);
 
         lv.router = require_tensor(*pool_, p + "ffn_gate_inp.weight");
         lv.shexp_gate_inp = require_tensor(*pool_, p + "ffn_gate_inp_shexp.weight");
@@ -1284,9 +1313,16 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     kernels_.encode_barrier(enc);
 
     for (std::uint32_t t = 0; t < n_tokens; ++t) {
-        hyper_connection_.update(enc, hcfg, lv.hc_attn, streams_.native_buffer(),
-                                 sb, static_cast<std::size_t>(t) * H * f16,
-                                 off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
+        if (n_tokens == 1) {
+            hyper_connection_.update_from_mix(
+                enc, hcfg, lv.hc_attn, streams_.native_buffer(), sb,
+                static_cast<std::size_t>(t) * H * f16,
+                off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
+        } else {
+            hyper_connection_.update(enc, hcfg, lv.hc_attn, streams_.native_buffer(),
+                                     sb, static_cast<std::size_t>(t) * H * f16,
+                                     off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
+        }
     }
     if (prof.enabled()) prof.lap(mode + "attn.hc_update_encode");
     kernels_.encode_barrier(enc);
@@ -1345,9 +1381,16 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     kernels_.encode_barrier(enc);
 
     for (std::uint32_t t = 0; t < n_tokens; ++t) {
-        hyper_connection_.update(enc, hcfg, lv.hc_ffn, streams_.native_buffer(),
-                                 sb, static_cast<std::size_t>(t) * H * f16,
-                                 off_moe_out_ + static_cast<std::size_t>(t) * d * f16);
+        if (n_tokens == 1) {
+            hyper_connection_.update_from_mix(
+                enc, hcfg, lv.hc_ffn, streams_.native_buffer(), sb,
+                static_cast<std::size_t>(t) * H * f16,
+                off_moe_out_ + static_cast<std::size_t>(t) * d * f16);
+        } else {
+            hyper_connection_.update(enc, hcfg, lv.hc_ffn, streams_.native_buffer(),
+                                     sb, static_cast<std::size_t>(t) * H * f16,
+                                     off_moe_out_ + static_cast<std::size_t>(t) * d * f16);
+        }
     }
     if (prof.enabled()) prof.lap(mode + "ffn.hc_update_encode");
     kernels_.end_compute_encoder(enc);

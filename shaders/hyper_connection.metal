@@ -64,16 +64,60 @@ kernel void hc_down(
     constant hc_Params& p [[buffer(3)]],
     uint tid [[thread_position_in_grid]]) {
     const uint rows = p.low_rank + p.n_streams;
-    if (tid >= rows) {
+    const uint n = p.n_streams * p.d_model;
+    // One SIMD group per row: each lane walks a contiguous slice, so a row has
+    // 32 parallel sequential streams instead of one. The group sum is a tree
+    // (simd_sum), which reorders the additions slightly compared with the
+    // single-thread walk.
+    const uint row = tid >> 5;
+    const uint lane = tid & 31u;
+    if (row >= rows) {
         return;
     }
-    const uint n = p.n_streams * p.d_model;
-    const ulong row = ulong(tid) * n;
+    const uint chunk = n >> 5;
+    const device float* w = down + ulong(row) * n + lane * chunk;
+    const device float* x = xn + lane * chunk;
     float acc = 0.0f;
-    for (uint i = 0; i < n; ++i) {
-        acc += down[row + i] * xn[i];
+    for (uint i = 0; i < chunk; ++i) {
+        acc += w[i] * x[i];
     }
-    lo_inject[tid] = acc;
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        lo_inject[row] = acc;
+    }
+}
+
+// Q8_0 variant of hc_down. Each row is a whole number of 32-value blocks, so
+// the dequantized value d * q is exactly what the host produces.
+kernel void hc_down_q8_0(
+    device const float* xn [[buffer(0)]],
+    device const block_q8_0* down [[buffer(1)]],
+    device float* lo_inject [[buffer(2)]],
+    constant hc_Params& p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]) {
+    const uint rows = p.low_rank + p.n_streams;
+    const uint n = p.n_streams * p.d_model;
+    const uint nb = n / QK8_0;
+    // One SIMD group per row, split over whole 32-value blocks.
+    const uint row_idx = tid >> 5;
+    const uint lane = tid & 31u;
+    if (row_idx >= rows) {
+        return;
+    }
+    const uint per_lane = nb >> 5;
+    device const block_q8_0* row = down + ulong(row_idx) * nb + lane * per_lane;
+    float acc = 0.0f;
+    for (uint b = 0; b < per_lane; ++b) {
+        const float d = float(row[b].d);
+        const uint base = (lane * per_lane + b) * QK8_0;
+        for (uint i = 0; i < QK8_0; ++i) {
+            acc += (d * float(row[b].qs[i])) * xn[base + i];
+        }
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        lo_inject[row_idx] = acc;
+    }
 }
 
 // lo[k] = silu(lo_inject[k] / n_streams), in place over the first low_rank rows.
@@ -102,6 +146,30 @@ kernel void hc_up(
     float acc = 0.0f;
     for (uint k = 0; k < p.low_rank; ++k) {
         acc += up[row + k] * lo[k];
+    }
+    gate[tid] = acc;
+}
+
+// Q8_0 variant of hc_up: same values and accumulation order as the FP32
+// kernel, reading each row as blocks of 32 quantized weights.
+kernel void hc_up_q8_0(
+    device const float* lo [[buffer(0)]],
+    device const block_q8_0* up [[buffer(1)]],
+    device float* gate [[buffer(2)]],
+    constant hc_Params& p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]) {
+    const uint total = p.n_streams * p.d_model;
+    if (tid >= total) {
+        return;
+    }
+    const uint nb = p.low_rank / QK8_0;
+    device const block_q8_0* row = up + ulong(tid) * nb;
+    float acc = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        const float d = float(row[b].d);
+        for (uint i = 0; i < QK8_0; ++i) {
+            acc += (d * float(row[b].qs[i])) * lo[b * QK8_0 + i];
+        }
     }
     gate[tid] = acc;
 }

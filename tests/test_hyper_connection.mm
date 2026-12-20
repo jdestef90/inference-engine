@@ -309,6 +309,110 @@ TEST_CASE("Hyper-Connection mix/update matches the CPU reference around attentio
     }
 }
 
+TEST_CASE("Hyper-Connection Q8_0 weights match the FP32 path on the same values") {
+    MetalEnv env;
+    HyperConnection hc((__bridge void*)env.device, *env.runtime);
+
+    HyperConnectionConfig cfg;
+    cfg.n_streams = 4;
+    cfg.d_model = 2048;
+    cfg.low_rank = 256;
+    cfg.norm_eps = 1e-6f;
+
+    std::mt19937 rng(99);
+    HcFixture f = HcFixture::make_random(cfg, rng);
+
+    // Block-quantize a row-major matrix exactly like the Q8_0 file layout: one
+    // F16 scale per 32 values. `deq` is what the kernel reconstructs.
+    auto quantize = [](const std::vector<float>& src, std::uint32_t rows,
+                       std::uint32_t cols, std::vector<std::uint8_t>& bytes,
+                       std::vector<float>& deq) {
+        const std::size_t nb = cols / 32;
+        bytes.assign(rows * nb * 34, 0);
+        deq.resize(src.size());
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            for (std::size_t b = 0; b < nb; ++b) {
+                const float* s = src.data() + r * cols + b * 32;
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i) amax = std::max(amax, std::abs(s[i]));
+                const float d = amax / 127.0f;
+                const std::uint16_t dh = f32_to_f16_bits(d);
+                const float dq = f16_to_f32(dh);
+                std::uint8_t* blk = bytes.data() + (r * nb + b) * 34;
+                std::memcpy(blk, &dh, 2);
+                auto* qs = reinterpret_cast<std::int8_t*>(blk + 2);
+                for (int i = 0; i < 32; ++i) {
+                    int q = dq == 0.0f ? 0 : static_cast<int>(std::lround(s[i] / dq));
+                    q = std::clamp(q, -127, 127);
+                    qs[i] = static_cast<std::int8_t>(q);
+                    deq[r * cols + b * 32 + i] = dq * static_cast<float>(q);
+                }
+            }
+        }
+    };
+
+    std::vector<std::uint8_t> q_down, q_up;
+    std::vector<float> deq_down, deq_up;
+    quantize(f.host.down_inject, cfg.low_rank + cfg.n_streams, cfg.stream_elems(),
+             q_down, deq_down);
+    quantize(f.host.up, cfg.stream_elems(), cfg.low_rank, q_up, deq_up);
+
+    ZeroCopyBuffer down_f32(deq_down.size() * sizeof(float));
+    ZeroCopyBuffer up_f32(deq_up.size() * sizeof(float));
+    std::memcpy(down_f32.contents(), deq_down.data(), deq_down.size() * sizeof(float));
+    std::memcpy(up_f32.contents(), deq_up.data(), deq_up.size() * sizeof(float));
+    ZeroCopyBuffer down_q8(q_down.size());
+    ZeroCopyBuffer up_q8(q_up.size());
+    std::memcpy(down_q8.contents(), q_down.data(), q_down.size());
+    std::memcpy(up_q8.contents(), q_up.data(), q_up.size());
+
+    HyperConnectionWeights w32 = f.weights;
+    w32.down_inject_weight = down_f32.native_buffer();
+    w32.up_weight = up_f32.native_buffer();
+    HyperConnectionWeights wq8 = f.weights;
+    wq8.down_inject_weight = down_q8.native_buffer();
+    wq8.up_weight = up_q8.native_buffer();
+    wq8.weight_type = HyperConnectionWeightType::Q8_0;
+
+    auto run_mix = [&](const HyperConnectionWeights& w) {
+        std::memset(f.sublayer_input.contents(), 0, f.sublayer_input.size());
+        id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+        hc.mix((__bridge void*)cb, cfg, w, f.streams.native_buffer(),
+               f.sublayer_input.native_buffer());
+        [cb commit];
+        [cb waitUntilCompleted];
+        std::vector<std::uint16_t> out(f.d_model);
+        std::memcpy(out.data(), f.sublayer_input.contents(), out.size() * sizeof(std::uint16_t));
+        return out;
+    };
+    auto run_update = [&](const HyperConnectionWeights& w) {
+        std::memcpy(f.streams.contents(), f.streams_init.data(),
+                    f.streams_init.size() * sizeof(std::uint16_t));
+        id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+        hc.update((__bridge void*)cb, cfg, w, f.streams.native_buffer(),
+                  f.sublayer_out.native_buffer());
+        [cb commit];
+        [cb waitUntilCompleted];
+        std::vector<std::uint16_t> out(f.stream_elems);
+        std::memcpy(out.data(), f.streams.contents(), out.size() * sizeof(std::uint16_t));
+        return out;
+    };
+
+    // Same values in a different instruction schedule: the F16 outputs may
+    // differ by one rounding step, but no more.
+    auto max_abs_diff = [](const std::vector<std::uint16_t>& a,
+                           const std::vector<std::uint16_t>& b) {
+        REQUIRE(a.size() == b.size());
+        float m = 0.0f;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            m = std::max(m, std::abs(f16_to_f32(a[i]) - f16_to_f32(b[i])));
+        }
+        return m;
+    };
+    CHECK(max_abs_diff(run_mix(w32), run_mix(wq8)) < 2.0e-3f);
+    CHECK(max_abs_diff(run_update(w32), run_update(wq8)) < 2.0e-3f);
+}
+
 TEST_CASE("Hyper-Connection rejects invalid shapes and null weights") {
     MetalEnv env;
     HyperConnection hc((__bridge void*)env.device, *env.runtime);
