@@ -276,3 +276,13 @@ m1infer_add_test(test_shared_event_sync
   LIBS m1infer::metal)
 set_source_files_properties(test_shared_event_sync.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+# Dispatch-latency microbench (#121): empty-kernel latency across kernels per
+# command buffer, encoders per command buffer and threadgroup count, plus the
+# waits/encoders-per-token counter unit test. Links core for the StageProfiler.
+m1infer_add_test(test_dispatch_latency
+  PERF
+  SOURCES test_dispatch_latency.mm
+  LIBS m1infer::core)
+set_source_files_properties(test_dispatch_latency.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

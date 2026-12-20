@@ -13,6 +13,41 @@ namespace m1infer::core {
 // Conventional dump tag for a layer stage: chunk<N>_pos<P>_L<L>.
 std::string stage_tag(std::uint32_t chunk_n, std::uint32_t start_pos, std::uint32_t layer);
 
+// Dispatch attribution (ticket #121): command-buffer waits and compute
+// encoders accumulated over decode tokens, so a per-token dispatch budget is
+// visible instead of guessed.
+struct DispatchCounters {
+    std::uint64_t waits = 0;
+    std::uint64_t encoders = 0;
+    std::uint64_t tokens = 0;
+};
+
+struct DispatchRates {
+    bool has_tokens = false;
+    double waits_per_token = 0.0;
+    double encoders_per_token = 0.0;
+};
+
+DispatchRates dispatch_rates(const DispatchCounters& counters);
+
+// Scoped attribution of Metal dispatch work to one token: snapshots the
+// Metal dispatch counters on construction and folds the delta into `counters`
+// plus one token on destruction. The delta is zero unless dispatch counting is
+// enabled (the stage profiler enables it when M1INFER_STAGE_PROFILE is set).
+class DispatchScope {
+public:
+    explicit DispatchScope(DispatchCounters& counters);
+    ~DispatchScope();
+    DispatchScope(const DispatchScope&) = delete;
+    DispatchScope& operator=(const DispatchScope&) = delete;
+
+private:
+    DispatchCounters& counters_;
+    std::uint64_t start_waits_ = 0;
+    std::uint64_t start_encoders_ = 0;
+    bool active_ = false;
+};
+
 // Opt-in diagnostics for parity and throughput work (issue #49).
 //
 // Inert unless M1INFER_STAGE_PROFILE is set: no output, no per-call
@@ -58,6 +93,14 @@ public:
     void dump(std::string_view stage, std::string_view tag, const void* src,
               std::size_t count, bool src_is_f16);
 
+    // Dispatch counters accumulated by token scopes (issue #121).
+    DispatchCounters& dispatch_counters() { return dispatch_; }
+    const DispatchCounters& dispatch_counters() const { return dispatch_; }
+
+    // Opens a scope: waits and encoders until it leaves scope are attributed
+    // to one decode token. Keep the returned object alive for the token.
+    DispatchScope token_scope();
+
 private:
     StageProfiler();
     ~StageProfiler();
@@ -71,6 +114,7 @@ private:
     };
 
     bool enabled_ = false;
+    DispatchCounters dispatch_;
     std::vector<std::string> dump_stages_;
     std::string dump_dir_;
     std::unordered_map<std::string, Entry> entries_;

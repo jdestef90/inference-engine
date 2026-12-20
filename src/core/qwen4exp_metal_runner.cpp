@@ -971,6 +971,9 @@ std::vector<float> Qwen4ExpMetalRunner::decode_step(std::int32_t token,
     auto* table = static_cast<std::uint32_t*>(state.prefix.page_table_buf.contents());
     table[page] = decode_plan_.page_table[page];
 
+    // Attribute this token's command-buffer waits and encoders to the stage
+    // profiler (issue #121); inert unless M1INFER_STAGE_PROFILE is set.
+    [[maybe_unused]] const auto dispatch_scope = StageProfiler::instance().token_scope();
     const std::int32_t one[1] = {token};
     return eval_logits_f32(std::span<const std::int32_t>(one, 1), state, pos);
 }

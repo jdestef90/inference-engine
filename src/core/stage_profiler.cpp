@@ -1,5 +1,7 @@
 #include <m1infer/core/stage_profiler.hpp>
 
+#include <m1infer/metal/dispatch_counters.hpp>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -46,9 +48,44 @@ std::string stage_tag(std::uint32_t chunk_n, std::uint32_t start_pos, std::uint3
            std::to_string(layer);
 }
 
+DispatchRates dispatch_rates(const DispatchCounters& counters) {
+    DispatchRates rates;
+    rates.has_tokens = counters.tokens != 0;
+    if (rates.has_tokens) {
+        const double tokens = static_cast<double>(counters.tokens);
+        rates.waits_per_token = static_cast<double>(counters.waits) / tokens;
+        rates.encoders_per_token = static_cast<double>(counters.encoders) / tokens;
+    }
+    return rates;
+}
+
+DispatchScope::DispatchScope(DispatchCounters& counters)
+    : counters_(counters)
+    , active_(metal::dispatch_counting_enabled()) {
+    if (!active_) {
+        return;
+    }
+    const metal::DispatchCounts start = metal::dispatch_counts();
+    start_waits_ = start.waits;
+    start_encoders_ = start.encoders;
+}
+
+DispatchScope::~DispatchScope() {
+    if (!active_) {
+        return;
+    }
+    const metal::DispatchCounts end = metal::dispatch_counts();
+    counters_.waits += end.waits - start_waits_;
+    counters_.encoders += end.encoders - start_encoders_;
+    ++counters_.tokens;
+}
+
 StageProfiler::StageProfiler() {
     const char* profile = std::getenv("M1INFER_STAGE_PROFILE");
     enabled_ = profile != nullptr && profile[0] != '\0' && std::strcmp(profile, "0") != 0;
+    // Dispatch counting is only paid for when the profile table is requested;
+    // it feeds the waits_per_token / encoders_per_token rows (issue #121).
+    metal::set_dispatch_counting(enabled_);
     dump_stages_ = split_csv(std::getenv("M1INFER_STAGE_DUMP"));
     const char* dir = std::getenv("M1INFER_STAGE_DUMP_DIR");
     dump_dir_ = (dir != nullptr && dir[0] != '\0') ? dir : "stage-dumps";
@@ -139,8 +176,12 @@ void StageProfiler::dump(std::string_view stage, std::string_view tag, const voi
     }
 }
 
+DispatchScope StageProfiler::token_scope() {
+    return DispatchScope(dispatch_);
+}
+
 void StageProfiler::report() {
-    if (reported_ || entries_.empty()) {
+    if (reported_ || (entries_.empty() && dispatch_.tokens == 0)) {
         return;
     }
     reported_ = true;
@@ -160,6 +201,27 @@ void StageProfiler::report() {
                      name.c_str(), ms, pct,
                      static_cast<unsigned long long>(e.count),
                      ms / static_cast<double>(std::max<std::uint64_t>(1, e.count)));
+    }
+
+    // Dispatch attribution (issue #121): waits and encoders per decode token.
+    const DispatchRates rates = dispatch_rates(dispatch_);
+    std::fprintf(stderr, "[stage] dispatch                       waits=%llu  encoders=%llu  tokens=%llu\n",
+                 static_cast<unsigned long long>(dispatch_.waits),
+                 static_cast<unsigned long long>(dispatch_.encoders),
+                 static_cast<unsigned long long>(dispatch_.tokens));
+    if (rates.has_tokens) {
+        std::fprintf(stderr, "[stage] %-34s %10.2f  (waits=%llu / tokens=%llu)\n",
+                     "waits_per_token", rates.waits_per_token,
+                     static_cast<unsigned long long>(dispatch_.waits),
+                     static_cast<unsigned long long>(dispatch_.tokens));
+        std::fprintf(stderr, "[stage] %-34s %10.2f  (encoders=%llu / tokens=%llu)\n",
+                     "encoders_per_token", rates.encoders_per_token,
+                     static_cast<unsigned long long>(dispatch_.encoders),
+                     static_cast<unsigned long long>(dispatch_.tokens));
+    } else {
+        std::fprintf(stderr,
+                     "[stage] waits_per_token / encoders_per_token unavailable "
+                     "(no decode tokens recorded)\n");
     }
 }
 

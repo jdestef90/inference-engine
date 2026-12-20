@@ -18,3 +18,10 @@ kernel void smoke_scale_bias(device const float* in [[buffer(0)]],
     }
     out[tid] = in[tid] * scale + bias;
 }
+
+// Empty dispatch for the dispatch-latency microbench (ticket #121): the full
+// grid launches but no memory is touched, so the measured time is pure
+// dispatch/occupancy cost rather than kernel work.
+kernel void empty_dispatch(uint tid [[thread_position_in_grid]]) {
+    (void)tid;
+}

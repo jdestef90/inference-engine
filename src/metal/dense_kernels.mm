@@ -1,4 +1,5 @@
 #include <m1infer/metal/dense_kernels.hpp>
+#include <m1infer/metal/dispatch_counters.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
 #include "scoped_encoder.hpp"
 
@@ -6,6 +7,7 @@
 #include <Metal/Metal.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -14,6 +16,25 @@
 namespace m1infer::metal {
 
 namespace {
+
+// Dispatch attribution (ticket #121): see dispatch_counters.hpp. Relaxed
+// atomics are enough - the counters are only read after a command buffer
+// completed, which already orders the GPU submission.
+std::atomic<bool> g_dispatch_counting{false};
+std::atomic<std::uint64_t> g_dispatch_waits{0};
+std::atomic<std::uint64_t> g_dispatch_encoders{0};
+
+inline void count_wait() {
+    if (g_dispatch_counting.load(std::memory_order_relaxed)) {
+        g_dispatch_waits.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+inline void count_encoder() {
+    if (g_dispatch_counting.load(std::memory_order_relaxed)) {
+        g_dispatch_encoders.fetch_add(1, std::memory_order_relaxed);
+    }
+}
 
 struct GemvParams {
     std::uint32_t N;
@@ -135,6 +156,24 @@ std::string embed_kernel_name(QuantType t) {
 
 } // namespace
 
+void set_dispatch_counting(bool enabled) {
+    g_dispatch_counting.store(enabled, std::memory_order_relaxed);
+}
+
+bool dispatch_counting_enabled() {
+    return g_dispatch_counting.load(std::memory_order_relaxed);
+}
+
+DispatchCounts dispatch_counts() {
+    return DispatchCounts{g_dispatch_waits.load(std::memory_order_relaxed),
+                          g_dispatch_encoders.load(std::memory_order_relaxed)};
+}
+
+void reset_dispatch_counts() {
+    g_dispatch_waits.store(0, std::memory_order_relaxed);
+    g_dispatch_encoders.store(0, std::memory_order_relaxed);
+}
+
 MetalDevice::MetalDevice() {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (dev == nil) {
@@ -255,6 +294,7 @@ std::vector<std::uint8_t> DenseKernels::readback(void* command_buffer,
        destinationOffset:0
                     size:bytes];
     [blit endEncoding];
+    count_wait();
     [cmd commit];
     [cmd waitUntilCompleted];
     if (cmd.status == MTLCommandBufferStatusError) {
@@ -269,6 +309,7 @@ double DenseKernels::commit_and_wait_gpu_ms(void* command_buffer) {
     if (command_buffer == nullptr) {
         return 0.0;
     }
+    count_wait();
     id<MTLCommandBuffer> cmd = (__bridge_transfer id<MTLCommandBuffer>)command_buffer;
     [cmd commit];
     [cmd waitUntilCompleted];
@@ -299,6 +340,7 @@ double DenseKernels::wait_completed_gpu_ms(void* command_buffer) {
     if (command_buffer == nullptr) {
         return 0.0;
     }
+    count_wait();
     id<MTLCommandBuffer> cmd = (__bridge_transfer id<MTLCommandBuffer>)command_buffer;
     [cmd waitUntilCompleted];
     if (cmd.status == MTLCommandBufferStatusError) {
@@ -322,6 +364,7 @@ void DenseKernels::release_command_buffer(void* command_buffer) {
 void* DenseKernels::begin_compute_encoder(void* command_buffer) {
     id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)command_buffer;
     id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    count_encoder();
     return (__bridge_retained void*)enc;
 }
 
