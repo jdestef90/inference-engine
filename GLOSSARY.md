@@ -91,3 +91,11 @@ CLI, baseline JSON, bench-suite doc and this glossary mirror that authority and
 tests pin them.
 
 _Avoid_: Response length, max tokens (when naming the benchmark tier)
+
+**Spec**:
+An umbrella issue that states a body of work and parents the Tickets that deliver it.
+_Avoid_: Epic, map
+
+**Ticket**:
+A child issue of a Spec describing one unit of implementable work.
+_Avoid_: Sub-task, card
