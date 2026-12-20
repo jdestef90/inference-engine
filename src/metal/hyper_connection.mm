@@ -37,6 +37,10 @@ void validate(const HyperConnectionConfig& cfg, const HyperConnectionWeights& we
         weights.up_weight == nullptr) {
         throw std::invalid_argument("HyperConnection: weight buffers cannot be null");
     }
+    if ((cfg.n_streams * cfg.d_model) % 32u != 0u) {
+        throw std::invalid_argument(
+            "HyperConnection: n_streams * d_model must be a multiple of 32");
+    }
     if (weights.weight_type == HyperConnectionWeightType::Q8_0 &&
         ((cfg.n_streams * cfg.d_model) % (32u * 32u) != 0u || cfg.low_rank % 32u != 0u)) {
         throw std::invalid_argument(

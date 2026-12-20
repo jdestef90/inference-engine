@@ -132,6 +132,73 @@ HC stages into the surrounding kernels, a GPU PLE projection) rather than the
 one-knob-at-a-time tuning this ticket scoped. No number here is extrapolated or
 rounded up to the gate.
 
+## Kernel-level follow-up (2026-12-20)
+
+Branch `fix/qwen4-kernel-hc` off `integration/spec-92` (`ada125b`). Same host,
+model, Q8_0 KV and `m1infer bench --prompt-tokens 8 --max-tokens 32` workload
+as the profile above, one run at a time. Session baseline re-measured before
+any change: **decode 2.70 tok/s, prefill 1.33 tok/s** (`ssm.attn_gpu` 4.84
+ms/layer, matching the brief's stage profile).
+
+A standalone microbenchmark of the HC primitive at the real shape
+(`d_model=2048`, `low_rank=256`, 4 streams, FP32 weights) measured
+**mix 1.404 ms, update 1.015 ms** per call. Two mixes plus two updates per
+layer is `4.84 ms` - HC alone was essentially the whole `ssm.attn_gpu`
+stage. Each change below was A/B'd on the real workload:
+
+| # | Knob | Measurement | Decision |
+|---|---|---|---|
+| 10 | `update()` reuses the norm + inject that the preceding `mix()` already computed (streams are unchanged between them for one token, so the values are identical, not a reorder) | `ssm.attn_gpu` 4.84 -> 3.90 ms/layer, `ssm.moe_gpu` 1.79 -> 0.73; decode **2.70 -> 3.41** tok/s | **accepted** |
+| 11 | Keep the `hc_down`/`hc_up` matrices in their native Q8_0 form and dequantize in-kernel (they were expanded to F32; Q8_0 is 4x fewer bytes and the values are identical) | `ssm.attn_gpu` 3.90 -> 1.81 ms/layer; decode **3.41 -> 4.92** tok/s | **accepted** |
+| 12 | Walk each `hc_down` row with one SIMD group (32 lanes, `simd_sum`) instead of one thread | microbench mix 1.415 -> 0.963 ms, update 1.005 -> 0.490 ms; `ssm.attn_gpu` 1.81 -> 1.435 ms/layer; decode **4.92 -> 5.47** tok/s | **accepted** |
+
+Knob 12 reorders the additions inside one row's dot product. Real-model parity
+was re-checked with the documented method (`verify_live_qwen4exp_forward`,
+F16 KV, 8-token step run against the CPU oracle): **8/8 greedy top-1 matches,
+min cosine 0.999936** (the F16 gate is 0.9999; the residual recorded in
+`qwen4exp-gate.md` was 0.9987). The bench's synthetic prompt is near-tied, so
+its generated ids do flip between runs; the logits do not.
+
+Final stage profile on this workload (8 prompt / 32 generated):
+
+| stage | before | after | note |
+|---|---:|---:|---|
+| `decode.ssm.attn_gpu` | 4.84 | **1.435** | ms per SSM layer, phase 1 |
+| `decode.attn.layer1_gpu` | 4.57 | **1.156** | ms per attention layer |
+| `decode.ssm.moe_gpu` | 1.79 | 0.98 | ms per SSM layer, phase 2 |
+| `decode.attn.layer2_gpu` | 1.79 | 1.00 | ms per attention layer |
+| `decode.ssm.io_wait` + `moe.io_wait` | 929 | 973 | ms over the run; unchanged (expert NVMe stall, still exposed) |
+
+PLE was not touched by this work; its remaining cost is `ple_host` 2.8 ms and
+`ple_gather` 2.7 ms per token in this session.
+
+`ctest` is 39/39, plus a new `test_hyper_connection` case asserting the Q8_0
+path matches the FP32 path fed the same dequantized weights.
+
+The decode gate is still **not met**: 5.47 tok/s against the 7.8 floor. The
+remaining decode time is now spread over the rest of the per-layer GPU work
+(GDN/attention kernels, MoE), expert I/O waits that are still exposed, and the
+remaining HC dispatch sequence (norm -> down -> silu -> up -> mix).
+
+### Workload tiers
+
+`m1infer bench --prompt-tokens 1024 --tier <t>`, one run at a time, quiet host.
+These are the plain CLI bench path (one 1024-token cold prompt), while the tier
+values recorded in `m1-16gb-baseline.json` came from the suite harness with its
+1024 cold / 4096 warm-prefix setup, so the ratios are indicative and the
+absolute values are not directly comparable - the long run here starts at 1024
+context instead of 4096 and is therefore optimistic.
+
+| Tier | Generated | Prefill tok/s | Decode tok/s | Recorded baseline | Ratio |
+|---|---:|---:|---:|---:|---:|
+| short | 256 | 30.73 | **5.10** | 2.93 | 1.74x |
+| medium | 1024 | 30.65 | **5.03** | 2.79 | 1.80x |
+| long | 4096 | 30.69 | **3.85** | 2.35 | 1.64x |
+
+Expert-cache hit rate was 0.90 / 0.97 / 0.99 on the three tiers. Prefill at the
+1024-token prompt is 30.7 tok/s, well above the 4.47 tok/s cold-prefill median
+recorded in `m1-16gb-baseline.json`; the HC changes run in prefill too.
+
 ## Parity
 
 - `ctest` qwen4exp suites all pass, including `test_qwen4exp_metal_runner`
