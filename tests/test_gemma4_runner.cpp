@@ -1,6 +1,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "chunk_invariance.hpp"
+
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_store.hpp>
@@ -125,7 +127,8 @@ TensorSpec make_f16_tensor(std::string name, std::vector<std::uint64_t> dims,
 }
 
 // Synthetic 6-layer gemma4: 5 SWA (kv=2, d=64) + 1 global (kv=1, d=128, no attn_v).
-void write_synthetic_gemma4_gguf(const std::filesystem::path& path) {
+void write_synthetic_gemma4_gguf(const std::filesystem::path& path,
+                                 std::uint32_t sliding_window = 1024) {
     constexpr std::uint32_t d_model = 256;
     constexpr std::uint32_t d_ff = 512;
     constexpr std::uint32_t n_q = 4;
@@ -176,7 +179,7 @@ void write_synthetic_gemma4_gguf(const std::filesystem::path& path) {
     ku("gemma4.attention.value_length", 128);
     ku("gemma4.attention.key_length_swa", 64);
     ku("gemma4.attention.value_length_swa", 64);
-    ku("gemma4.attention.sliding_window", 1024);
+    ku("gemma4.attention.sliding_window", sliding_window);
     append_kv_bool_array(kvs, "gemma4.attention.sliding_window_pattern", {1, 1, 1, 1, 1, 0});
     ++kv_count;
     append_kv_u32_array(kvs, "gemma4.attention.head_count_kv", kv_expected);
@@ -812,4 +815,42 @@ TEST_CASE("Fix Pass D: Gemma4 exact-match PrefixStore restore (res.prompt_n == 0
         model_pool.unload();
     }
     CHECK(ledger.reserved_bytes() == 0);
+}
+
+// #108: a prompt must not change answer because the prefill runner split it
+// differently. Gemma-4 is the dense family where chunked prefill and
+// token-by-token execution diverged (0.9846 on the 12B model); the small-M
+// GEMV/scalar-attention path and the large-M GEMM/tiled-attention path used
+// to pick different arithmetic, so chunk=1 and chunk=2048 disagreed. The
+// short sliding window case also crosses window boundaries inside a chunk.
+TEST_CASE("Gemma4 chunk invariance: chunk=1 and chunk=2048 logits agree") {
+    for (const std::uint32_t sliding_window : {1024u, 8u}) {
+        TempFile tmp{std::filesystem::temp_directory_path() /
+                     ("m1infer_synth_gemma4_chunkinv_" + std::to_string(sliding_window) + ".gguf")};
+        write_synthetic_gemma4_gguf(tmp.path, sliding_window);
+        auto gguf = GgufFile::open(tmp.path);
+        MemoryLedger ledger(13.5);
+        auto pool = RamResidentModelPool::load(gguf, ledger);
+
+        m1infer::core::Gemma4RunnerOptions opts;
+        opts.max_chunk_tokens = 2048;
+        Gemma4Runner runner(gguf, pool, opts);
+
+        // Longer than 8 tokens so the large-M kernels are genuinely exercised.
+        std::vector<std::int32_t> prompt(48);
+        for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = (i * 7 + 3) % 256;
+
+        auto run = [&](std::uint32_t chunk) {
+            runner.prefill_runner().set_max_chunk_tokens(chunk);
+            auto st = runner.create_prefix_state(1024, KvQuantType::F16);
+            return runner.eval_logits_f32(prompt, st);
+        };
+        const auto logits_chunk1 = run(1);
+        const auto logits_chunk2048 = run(2048);
+        m1infer::test::check_logits_chunk_invariant(
+            logits_chunk1, logits_chunk2048,
+            sliding_window == 8u ? "Gemma4 dense (window=8)" : "Gemma4 dense");
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+    }
 }

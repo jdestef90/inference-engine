@@ -485,12 +485,18 @@ void DenseKernels::encode_linear(void* command_buffer,
                                  std::uint32_t N,
                                  std::uint32_t K,
                                  bool x_is_f16,
-                                 bool y_is_f16) {
+                                 bool y_is_f16,
+                                 bool force_gemm) {
     // M=1 shares the batch kernel with MTP verification: a row is computed
     // by the same code for any M, so a verified row is bit-identical to the
     // same row decoded one token at a time. At M=1 the batch kernels with an
     // R=4 mapping recover the dedicated GEMV's row sharing.
-    if (M <= 8u) {
+    //
+    // force_gemm (prefill only) keeps a chunk's arithmetic independent of its
+    // size: the tiled GEMM computes every row in the same K order regardless
+    // of M, so chunk=1 and chunk=2048 produce identical rows. Decode and MTP
+    // verification never set it.
+    if (M <= 8u && !force_gemm) {
         encode_gemv_batch(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset,
                           y_buf, y_offset, M, N, K, x_is_f16, y_is_f16);
     } else {

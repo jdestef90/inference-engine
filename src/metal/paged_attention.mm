@@ -177,7 +177,8 @@ void PagedAttention::forward_offset(void* cmd_buf,
                                     void* out_f16, std::size_t out_offset,
                                     std::uint32_t q_start_pos,
                                     std::uint32_t n_q_tokens,
-                                    std::uint32_t kv_len) {
+                                    std::uint32_t kv_len,
+                                    bool force_tiled) {
     if (n_q_tokens == 0) {
         return;
     }
@@ -197,7 +198,10 @@ void PagedAttention::forward_offset(void* cmd_buf,
     // M=8 0.071 -- while the tiled kernel is flat at ~0.11 ms from M=2 to M=32.
     // So the M<=8 range loses nothing by using the scalar path; the tiled path
     // only wins once it has enough rows to amortize its tile.
-    const bool use_tiled_prefill = (n_q_tokens > 8u);
+    // force_tiled (prefill) keeps per-row results independent of chunk size:
+    // the tiled kernel's per-row reduction follows the global key-tile grid,
+    // so the same row is bit-identical whether it ran alone or in a big chunk.
+    const bool use_tiled_prefill = force_tiled || (n_q_tokens > 8u);
     id<MTLComputePipelineState> pso = nil;
     if (use_tiled_prefill) {
         pso = (cfg.kv_type == KvQuantType::Q8_0) ? impl_->prefill_q8_0 : impl_->prefill_f16;
