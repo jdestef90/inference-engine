@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <random>
@@ -477,6 +478,81 @@ void print_trial_summary(const std::string& label, const TrialSummary& s) {
               << " cv=" << (s.cv * 100.0) << "%"
               << " trials=" << s.kept << "/" << (s.kept + s.rejected)
               << "\n";
+}
+
+// Plain min/median/max/mean/CV over already-validated samples. Unlike
+// summarize_trials() this never drops an outlier: the GEMM microbench
+// validates a trial by host load before it is recorded (#115), so a sample
+// that reaches here is meant to be reported, and median-of-3 is too small a
+// set for a MAD filter to be meaningful.
+struct SampleSummary {
+    double min = 0.0;
+    double median = 0.0;
+    double max = 0.0;
+    double mean = 0.0;
+    double cv = 0.0;
+};
+
+SampleSummary summarize_samples(const std::vector<double>& samples) {
+    SampleSummary s;
+    if (samples.empty()) return s;
+    s.min = *std::min_element(samples.begin(), samples.end());
+    s.max = *std::max_element(samples.begin(), samples.end());
+    s.median = median_of(samples);
+    double sum = 0.0;
+    for (double v : samples) sum += v;
+    s.mean = sum / static_cast<double>(samples.size());
+    double var = 0.0;
+    for (double v : samples) var += (v - s.mean) * (v - s.mean);
+    const double sd = samples.size() > 1
+        ? std::sqrt(var / static_cast<double>(samples.size() - 1))
+        : 0.0;
+    s.cv = s.mean > 0.0 ? sd / s.mean : 0.0;
+    return s;
+}
+
+// 1-minute load average, the same quiet-host signal the Tier-2 suite uses
+// (#94). Returns 0.0 if the platform cannot report it.
+double load_average_1m() {
+    double avg = 0.0;
+    return getloadavg(&avg, 1) == 1 ? avg : 0.0;
+}
+
+const char* quant_type_name(QuantType t) {
+    switch (t) {
+        case QuantType::F32: return "F32";
+        case QuantType::F16: return "F16";
+        case QuantType::Q8_0: return "Q8_0";
+        case QuantType::Q4_K: return "Q4_K";
+        case QuantType::Q5_K: return "Q5_K";
+        case QuantType::Q6_K: return "Q6_K";
+        case QuantType::IQ4_XS: return "IQ4_XS";
+        case QuantType::IQ4_NL: return "IQ4_NL";
+        case QuantType::IQ3_S: return "IQ3_S";
+    }
+    return "?";
+}
+
+// Raw [N, K] weight bytes for every supported format, including the
+// unquantized F16/F32 ones that make_random_quant() does not cover.
+std::vector<std::uint8_t> make_bench_weight(QuantType t, std::uint32_t N,
+                                            std::uint32_t K, std::uint32_t seed) {
+    const std::size_t elems = static_cast<std::size_t>(N) * K;
+    if (t == QuantType::F32) {
+        const auto w = make_random_f32(elems, seed, 0.5f);
+        std::vector<std::uint8_t> bytes(w.size() * sizeof(float));
+        std::memcpy(bytes.data(), w.data(), bytes.size());
+        return bytes;
+    }
+    if (t == QuantType::F16) {
+        const auto w = make_random_f32(elems, seed, 0.5f);
+        std::vector<std::uint16_t> h(w.size());
+        for (std::size_t i = 0; i < w.size(); ++i) h[i] = f32_to_f16(w[i]);
+        std::vector<std::uint8_t> bytes(h.size() * sizeof(std::uint16_t));
+        std::memcpy(bytes.data(), h.data(), bytes.size());
+        return bytes;
+    }
+    return make_random_quant(t, N, K, seed).bytes;
 }
 
 } // namespace
@@ -1266,57 +1342,149 @@ TEST_SUITE("DenseKernels") {
         }
     }
 
-    TEST_CASE("GEMM prefill throughput microbenchmark across quantized formats") {
+    // Hardware-throughput microbenchmark, not a correctness gate: tagged
+    // [perf] so it runs only with -DM1INFER_PERF_TESTS=ON (#79). It reports
+    // TFLOP/s and effective weight bandwidth for every supported format at
+    // the #115 prefill shape and at a small-M shape; median-of-3 with
+    // min/median/max/CV, and a contended host marks the row invalid instead
+    // of reporting a number that measures the load, not the kernel.
+    TEST_CASE("GEMM prefill throughput microbenchmark across all formats [perf]") {
         TestEnv env;
-        const std::uint32_t M = 256;
-        const std::uint32_t N = 4096;
-        const std::uint32_t K = 4096;
-        const int iters = 5;
 
-        const QuantType qtypes[] = {
-            QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::Q8_0,
-            QuantType::IQ4_XS, QuantType::IQ4_NL, QuantType::IQ3_S
+        struct Shape {
+            std::uint32_t M;
+            std::uint32_t N;
+            std::uint32_t K;
+            const char* label;
         };
+        // M=2048, N=K=4096 is the prefill-shaped problem from #115; M=8 is the
+        // small-M boundary where the same GEMM kernel still runs (MTP verify /
+        // decode batch) and weight bandwidth rather than compute dominates.
+        const Shape shapes[] = {
+            {2048, 4096, 4096, "prefill"},
+            {8, 4096, 4096, "small-M"},
+        };
+        const QuantType qtypes[] = {
+            QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K,
+            QuantType::IQ4_XS, QuantType::IQ4_NL, QuantType::IQ3_S,
+            QuantType::Q8_0, QuantType::F16, QuantType::F32,
+        };
+        constexpr int kTrials = 3;             // median-of-3
+        constexpr double kQuietLoadMax = 2.0;  // same 1-min load ceiling as the Tier-2 suite (#94)
 
-        ZeroCopyBuffer a_buf(static_cast<std::size_t>(M) * K * sizeof(std::uint16_t));
-        ZeroCopyBuffer c_buf(static_cast<std::size_t>(M) * N * sizeof(std::uint16_t));
-        std::memset(a_buf.contents(), 0, a_buf.size());
-        std::memset(c_buf.contents(), 0, c_buf.size());
+        for (const Shape& s : shapes) {
+            INFO("Shape M=" << s.M << " N=" << s.N << " K=" << s.K);
+            // Keep each timed window ~10-100 ms: one prefill pass is already
+            // large, while M=8 needs repetition to get past the dispatch tail.
+            const int iters = s.M >= 1024 ? 1 : 32;
 
-        for (QuantType qt : qtypes) {
-            const auto qdata = make_random_quant(qt, N, K, 7000 + static_cast<int>(qt));
-            ZeroCopyBuffer w_buf(qdata.bytes.size());
-            std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+            ZeroCopyBuffer a_buf(static_cast<std::size_t>(s.M) * s.K * sizeof(std::uint16_t));
+            ZeroCopyBuffer c_buf(static_cast<std::size_t>(s.M) * s.N * sizeof(std::uint16_t));
+            std::memset(a_buf.contents(), 0, a_buf.size());
+            std::memset(c_buf.contents(), 0, c_buf.size());
 
-            // Warmup
-            {
+            auto encode_window = [&](QuantType qt, ZeroCopyBuffer& w, int n) {
                 void* cmd = env.kernels.new_command_buffer();
-                env.kernels.encode_gemm(cmd, qt, w_buf.native_buffer(), 0,
-                                        a_buf.native_buffer(), 0,
-                                        c_buf.native_buffer(), 0,
-                                        M, N, K, true, true);
-                env.kernels.commit_and_wait(cmd);
-            }
+                for (int it = 0; it < n; ++it) {
+                    env.kernels.encode_gemm(cmd, qt, w.native_buffer(), 0,
+                                            a_buf.native_buffer(), 0,
+                                            c_buf.native_buffer(), 0,
+                                            s.M, s.N, s.K, true, true);
+                }
+                return cmd;
+            };
 
-            const auto t0 = std::chrono::steady_clock::now();
-            void* cmd = env.kernels.new_command_buffer();
-            for (int it = 0; it < iters; ++it) {
-                env.kernels.encode_gemm(cmd, qt, w_buf.native_buffer(), 0,
-                                        a_buf.native_buffer(), 0,
-                                        c_buf.native_buffer(), 0,
-                                        M, N, K, true, true);
-            }
-            env.kernels.commit_and_wait(cmd);
-            const auto t1 = std::chrono::steady_clock::now();
+            for (QuantType qt : qtypes) {
+                const auto wbytes = make_bench_weight(qt, s.N, s.K,
+                                                     9000 + static_cast<std::uint32_t>(qt));
+                REQUIRE(!wbytes.empty());
+                ZeroCopyBuffer w_buf(wbytes.size());
+                std::memcpy(w_buf.contents(), wbytes.data(), wbytes.size());
 
-            const double sec = std::chrono::duration<double>(t1 - t0).count();
-            const double ms = (sec / iters) * 1e3;
-            const double flops = 2.0 * static_cast<double>(M) * N * K * iters;
-            const double tflops = (flops / sec) / 1e12;
-            std::cout << "[GEMM TFLOPS] type=" << static_cast<int>(qt)
-                      << " (" << M << "x" << N << "x" << K << ") -> "
-                      << ms << " ms (" << tflops << " TFLOPS)\n";
-            CHECK(tflops > 0.0);
+                // Warm up pipeline creation and the GPU clock for this format.
+                env.kernels.commit_and_wait(encode_window(qt, w_buf, iters));
+
+                std::vector<double> tflops_samples;
+                std::vector<double> bw_samples;
+                std::vector<double> load_samples;
+                int contended = 0;
+                for (int t = 0; t < kTrials; ++t) {
+                    const double load = load_average_1m();
+                    // GPU timestamps, so CPU-side scheduling from a busy host
+                    // does not leak into the measurement.
+                    const double gpu_ms = env.kernels.commit_and_wait_gpu_ms(
+                        encode_window(qt, w_buf, iters));
+                    REQUIRE(gpu_ms > 0.0);
+                    load_samples.push_back(load);
+                    if (load > kQuietLoadMax) {
+                        // Host contention only lowers throughput; a contended
+                        // trial is not a measurement of the kernel.
+                        ++contended;
+                        continue;
+                    }
+                    const double sec = gpu_ms * 1e-3;
+                    const double flops = 2.0 * s.M * s.N * s.K * iters;
+                    tflops_samples.push_back((flops / sec) / 1e12);
+                    bw_samples.push_back(
+                        (static_cast<double>(wbytes.size()) * iters / sec) / 1e9);
+                }
+
+                const auto tf = summarize_samples(tflops_samples);
+                const auto bw = summarize_samples(bw_samples);
+                const auto ld = summarize_samples(load_samples);
+                const char* status = (contended == 0)
+                    ? "OK"
+                    : (tflops_samples.empty() ? "INVALID" : "PROVISIONAL");
+                std::cout << "[GEMM] " << s.label
+                          << " M=" << s.M << " N=" << s.N << " K=" << s.K
+                          << " format=" << quant_type_name(qt)
+                          << " weight_MiB=" << (static_cast<double>(wbytes.size()) / (1024.0 * 1024.0))
+                          << " load=" << ld.max
+                          << " trials=" << tflops_samples.size() << "/" << kTrials
+                          << " " << status << "\n"
+                          << "       TFLOP/s  min=" << tf.min << " median=" << tf.median
+                          << " max=" << tf.max << " cv=" << (tf.cv * 100.0) << "%\n"
+                          << "       wGB/s    min=" << bw.min << " median=" << bw.median
+                          << " max=" << bw.max << " cv=" << (bw.cv * 100.0) << "%\n";
+                // No throughput floor here: #115 records the before-table and
+                // later tickets are judged against it. A contended host is
+                // marked invalid rather than failed.
+                CHECK((tflops_samples.empty() || tf.median > 0.0));
+            }
+        }
+    }
+
+    TEST_CASE("GEMM microbench statistics report min/median/max and coefficient of variation") {
+        {
+            const auto s = summarize_samples({});
+            CHECK(s.min == 0.0);
+            CHECK(s.median == 0.0);
+            CHECK(s.max == 0.0);
+            CHECK(s.cv == 0.0);
+        }
+        {
+            // Median-of-3: the middle sample is the median, spread is visible.
+            const auto s = summarize_samples({1.0, 2.0, 3.0});
+            CHECK(s.min == 1.0);
+            CHECK(s.median == 2.0);
+            CHECK(s.max == 3.0);
+            CHECK(s.mean == doctest::Approx(2.0));
+            CHECK(s.cv == doctest::Approx(0.5)); // sample sd 1.0 / mean 2.0
+        }
+        {
+            // Even count: median is the mean of the middle two.
+            const auto s = summarize_samples({4.0, 1.0, 3.0, 2.0});
+            CHECK(s.min == 1.0);
+            CHECK(s.median == doctest::Approx(2.5));
+            CHECK(s.max == 4.0);
+            CHECK(s.mean == doctest::Approx(2.5));
+        }
+        {
+            const auto s = summarize_samples({7.5});
+            CHECK(s.min == 7.5);
+            CHECK(s.median == 7.5);
+            CHECK(s.max == 7.5);
+            CHECK(s.cv == 0.0);
         }
     }
 
