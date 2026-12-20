@@ -515,6 +515,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     bool warm_prefix = false;
     bool prefix_store_flush = false;
     bool prefix_store_restore = false;
+    bool subagent_handoff = false;
+    std::uint32_t subagent_main_tokens = 8192;
+    std::uint32_t subagent_sub_tokens = 2048;
     bool verify_parity = false;
     bool prefix_store_evict_test = false;
     bool prefix_store_64k_bench = false;
@@ -560,6 +563,14 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             kv_f16 = true;
         } else if (a == "--warm-prefix") {
             warm_prefix = true;
+        } else if (a == "--subagent-handoff") {
+            subagent_handoff = true;
+        } else if (a == "--subagent-main-tokens") {
+            subagent_main_tokens =
+                static_cast<std::uint32_t>(std::stoul(need_val("--subagent-main-tokens")));
+        } else if (a == "--subagent-sub-tokens") {
+            subagent_sub_tokens =
+                static_cast<std::uint32_t>(std::stoul(need_val("--subagent-sub-tokens")));
         } else if (a == "--prefix-store-dir") {
             ps_dir = need_val("--prefix-store-dir");
         } else if (a == "--prefix-store-gib") {
@@ -606,9 +617,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             // PrefixStore modes need the paged PrefixPool this runner does not
             // own yet, so they are rejected explicitly rather than run cold.
             if (warm_prefix || prefix_store_flush || prefix_store_restore ||
-                prefix_store_evict_test || prefix_store_64k_bench) {
-                std::cerr << "m1infer bench: --warm-prefix / --prefix-store-* are not wired "
-                             "for qwen4exp\n";
+                prefix_store_evict_test || prefix_store_64k_bench || subagent_handoff) {
+                std::cerr << "m1infer bench: --warm-prefix / --prefix-store-* / --subagent-handoff "
+                             "are not wired for qwen4exp\n";
                 return 2;
             }
             const auto t_load0 = std::chrono::steady_clock::now();
@@ -736,6 +747,10 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             return 0;
         }
         if (bench_pack.architecture() == "qwen35moe") {
+            if (subagent_handoff) {
+                std::cerr << "m1infer bench: --subagent-handoff is not wired for qwen35moe\n";
+                return 2;
+            }
             if (prefix_store_evict_test || prefix_store_64k_bench) {
                 // Explicitly unwired sub-modes (finding #8): never run these
                 // silently cold. --warm-prefix / --prefix-store-flush /
@@ -1057,6 +1072,10 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
         if (bench_pack.architecture() == "gemma4") {
             const auto gemma_cfg = m1infer::core::Gemma4Config::from_weight_pack(bench_pack);
             if (gemma_cfg.is_moe) {
+                if (subagent_handoff) {
+                    std::cerr << "m1infer bench: --subagent-handoff is not wired for gemma4moe\n";
+                    return 2;
+                }
                 if (prefix_store_evict_test || prefix_store_64k_bench) {
                     // Explicitly unwired sub-modes (finding #8): never run
                     // these silently cold. --warm-prefix / flush / restore
@@ -1469,6 +1488,12 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
             const bool use_warm =
                 warm_prefix || prefix_store_flush || prefix_store_restore;
+            if (subagent_handoff) {
+                // The sub-agent handoff scenario is wired for the qwen35 dense
+                // bench path only; refuse rather than run this silently cold.
+                std::cerr << "m1infer bench: --subagent-handoff is not wired for gemma4\n";
+                return 2;
+            }
             const std::uint32_t seq_cap =
                 static_cast<std::uint32_t>(prompt_ids.size()) + max_tokens + 2048u;
             std::vector<std::int32_t> generated;
@@ -1633,6 +1658,11 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
         }
 
         if (prefix_store_flush || prefix_store_restore || prefix_store_evict_test || prefix_store_64k_bench) {
+            if (subagent_handoff) {
+                std::cerr << "m1infer bench: --subagent-handoff cannot be combined with "
+                             "--prefix-store-flush/--prefix-store-restore\n";
+                return 2;
+            }
             m1infer::core::PrefixStoreConfig ps_cfg;
             if (!ps_dir.empty()) {
                 ps_cfg.store_dir = ps_dir;
@@ -1996,7 +2026,206 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             return (parity_ok && ledger.reserved_bytes() == 0) ? 0 : 1;
         }
 
-        if (warm_prefix) {
+        if (warm_prefix || subagent_handoff) {
+            if (subagent_handoff) {
+                // Sub-agent handoff scenario (#95), sequential on one model:
+                // build the main prefix, spill it to the Prefix Store, run one
+                // sub-agent turn on a separate prompt, restore the main prefix,
+                // then run one warm main turn. The restored turn must evaluate
+                // only the suffix plus the new turn, never the whole prefix.
+                const std::uint32_t main_len =
+                    std::max<std::uint32_t>(512, subagent_main_tokens);
+                const std::uint32_t sub_len =
+                    std::max<std::uint32_t>(256, subagent_sub_tokens);
+                const std::uint32_t suffix_len = 64;
+                const std::uint32_t pool_pages =
+                    ((main_len + sub_len + max_tokens * 2u + 4096u) / 256u) * 3u + 16u;
+
+                m1infer::core::Qwen35PrefixPool prefix_pool(
+                    runner.config(), ledger, pool_pages, /*max_ram_bytes=*/0, kv_type);
+                m1infer::core::PrefixStoreConfig ps_cfg;
+                if (!ps_dir.empty()) {
+                    ps_cfg.store_dir = ps_dir;
+                }
+                ps_cfg.max_bytes =
+                    static_cast<std::uint64_t>(ps_gib * 1024.0 * 1024.0 * 1024.0);
+                m1infer::core::PrefixStore pstore(ps_cfg);
+                prefix_pool.attach_prefix_store(
+                    &pstore,
+                    m1infer::core::PrefixStore::compute_model_fingerprint(model_path));
+                const auto scope = prefix_pool.prefix_store_scope();
+
+                std::vector<std::int32_t> main_prefix(main_len);
+                for (std::uint32_t i = 0; i < main_len; ++i) {
+                    main_prefix[i] = static_cast<std::int32_t>(100 + (i % 1000));
+                }
+                auto with_suffix = [&](std::uint32_t base) {
+                    auto ids = main_prefix;
+                    for (std::uint32_t i = 0; i < suffix_len; ++i) {
+                        ids.push_back(static_cast<std::int32_t>(base + i));
+                    }
+                    return ids;
+                };
+                const auto main_seed = with_suffix(2000);
+                const auto main_before = with_suffix(3000);
+                const auto main_after = with_suffix(4000);
+                std::vector<std::int32_t> sub_prompt(sub_len);
+                for (std::uint32_t i = 0; i < sub_len; ++i) {
+                    sub_prompt[i] = static_cast<std::int32_t>(7000 + (i % 1000));
+                }
+
+                auto warm_st =
+                    prefix_pool.create_active_state(main_len + suffix_len + 2048u);
+                auto sub_st =
+                    prefix_pool.create_active_state(sub_len + max_tokens + 2048u);
+
+                auto decode_from = [&](std::span<const std::int32_t> ctx,
+                                       const std::vector<float>& logits,
+                                       m1infer::core::ActivePrefixState& st) {
+                    std::vector<std::int32_t> gen;
+                    std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
+                    std::mt19937_64 rng(seed);
+                    if (max_tokens > 0) {
+                        std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
+                        for (std::size_t i = 0; i < logits.size(); ++i) {
+                            cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
+                        }
+                        const std::size_t k = std::min<std::size_t>(256, cands.size());
+                        std::partial_sort(
+                            cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k),
+                            cands.end(), [](const auto& a, const auto& b) {
+                                return a.logit != b.logit ? (a.logit > b.logit)
+                                                          : (a.token_id < b.token_id);
+                            });
+                        auto res = m1infer::core::Sampler::sample(
+                            std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
+                            sampling, rec, rng);
+                        gen.push_back(res.token_id);
+                        rec.push_back(res.token_id);
+                    }
+                    auto* pt = static_cast<std::uint32_t*>(st.page_table_buf.contents());
+                    const std::uint32_t used_pages =
+                        (static_cast<std::uint32_t>(ctx.size()) + 255u) / 256u;
+                    for (std::uint32_t p = used_pages; p < st.max_pages; ++p) {
+                        pt[p] = pool_pages - 1u;
+                    }
+                    std::uint32_t dpos = static_cast<std::uint32_t>(ctx.size());
+                    while (gen.size() < max_tokens) {
+                        if (!sampling.stop_tokens.empty() &&
+                            std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
+                                      gen.back()) != sampling.stop_tokens.end()) {
+                            break;
+                        }
+                        const auto cands = runner.decode_step(gen.back(), dpos++, st);
+                        auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng);
+                        gen.push_back(res.token_id);
+                        rec.push_back(res.token_id);
+                        if (res.is_stop) {
+                            break;
+                        }
+                    }
+                    return gen;
+                };
+
+                auto run_turn = [&](const char* label, std::span<const std::int32_t> ids,
+                                    std::uint64_t branch_id, std::uint32_t sys_prefix_len,
+                                    m1infer::core::ActivePrefixState& st,
+                                    m1infer::core::WarmPrefillResult* out) {
+                    m1infer::core::WarmPrefillOptions wopts;
+                    wopts.branch_id = branch_id;
+                    wopts.system_prefix_len = sys_prefix_len;
+                    m1infer::core::WarmPrefillResult wres;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const auto logits =
+                        runner.eval_logits_f32_warm(ids, prefix_pool, st, wopts, &wres);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    const double ttft_ms =
+                        std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    const auto gen = decode_from(ids, logits, st);
+                    std::cout << std::fixed << std::setprecision(2)
+                              << "turn=" << label << " cache_n=" << wres.cache_n
+                              << " prompt_n=" << wres.prompt_n
+                              << " prompt_ms=" << wres.prompt_ms
+                              << " ttft_ms=" << ttft_ms
+                              << " restored=" << (wres.restored_from_prefix_store ? 1 : 0)
+                              << " predicted_n=" << gen.size() << "\n";
+                    if (out != nullptr) {
+                        *out = wres;
+                    }
+                    return ttft_ms;
+                };
+
+                // 1. Build the main prefix (cold) and record a normal warm turn.
+                (void)run_turn("handoff_main_seed", main_seed, 1, main_len, warm_st,
+                               nullptr);
+                m1infer::core::WarmPrefillResult before_res;
+                const double before_ttft = run_turn("handoff_main_before", main_before, 2,
+                                                    0, warm_st, &before_res);
+
+                // 2. Spill the main prefix to the Prefix Store.
+                const auto stats_before = pstore.stats();
+                const std::size_t flushed = prefix_pool.flush_to_prefix_store();
+                const auto stats_flushed = pstore.stats();
+                const std::uint64_t spill_bytes =
+                    stats_flushed.total_disk_bytes > stats_before.total_disk_bytes
+                        ? stats_flushed.total_disk_bytes - stats_before.total_disk_bytes
+                        : 0;
+                const auto main_seg = pstore.find_best_match(scope, main_prefix);
+                const std::uint64_t restore_bytes =
+                    main_seg.has_value() ? main_seg->total_file_size : 0;
+                prefix_pool.cache().clear();
+
+                // 3. One sub-agent turn on a separate prompt: cold prefill + short decode.
+                m1infer::core::WarmPrefillResult sub_res;
+                const double sub_ttft = run_turn("handoff_subagent", sub_prompt, 7, 0,
+                                                 sub_st, &sub_res);
+
+                // 4-5. Restore the main prefix and run one warm main turn.
+                m1infer::core::WarmPrefillResult after_res;
+                const double after_ttft = run_turn("handoff_main_after", main_after, 3, 0,
+                                                   warm_st, &after_res);
+
+                const auto stats_after = pstore.stats();
+                std::cout << std::fixed << std::setprecision(2)
+                          << "subagent_handoff main_prefix_n=" << main_len
+                          << " suffix_n=" << suffix_len
+                          << " main_before_ttft_ms=" << before_ttft
+                          << " main_before_cache_n=" << before_res.cache_n
+                          << " main_after_ttft_ms=" << after_ttft
+                          << " main_after_cache_n=" << after_res.cache_n
+                          << " main_after_prompt_n=" << after_res.prompt_n
+                          << " prefix_restore_ms=" << after_res.prefix_restore_ms
+                          << " restored=" << (after_res.restored_from_prefix_store ? 1 : 0)
+                          << " sub_prompt_n=" << sub_prompt.size()
+                          << " sub_ttft_ms=" << sub_ttft
+                          << " spill_bytes=" << spill_bytes
+                          << " restore_bytes=" << restore_bytes
+                          << " store_segments=" << stats_after.segment_count
+                          << " store_sync_flushes=" << stats_after.sync_flushes
+                          << " store_restores=" << stats_after.restores << "\n";
+
+                const bool evaluated_suffix_only =
+                    after_res.restored_from_prefix_store &&
+                    after_res.cache_n >= main_len &&
+                    after_res.prompt_n <= suffix_len + 2u &&
+                    after_res.prompt_n < main_len;
+                const bool ok = evaluated_suffix_only && flushed > 0 && spill_bytes > 0 &&
+                                restore_bytes > 0;
+                if (!ok) {
+                    std::cerr
+                        << "m1infer bench: sub-agent handoff did not restore the main prefix "
+                           "(restored="
+                        << after_res.restored_from_prefix_store
+                        << " cache_n=" << after_res.cache_n
+                        << " prompt_n=" << after_res.prompt_n << " flushed=" << flushed
+                        << " spill_bytes=" << spill_bytes
+                        << " restore_bytes=" << restore_bytes << ")\n";
+                }
+                prefix_pool.release();
+                pool.unload();
+                std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
+                return (ok && ledger.reserved_bytes() == 0) ? 0 : 1;
+            }
             const std::uint32_t sys_len = std::max<std::uint32_t>(512, system_tokens);
             const std::uint32_t pool_pages = ((sys_len + 2048u) / 256u) * 3u;
             m1infer::core::Qwen35PrefixPool prefix_pool(

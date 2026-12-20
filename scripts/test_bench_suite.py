@@ -209,6 +209,64 @@ class TestFilterModels(unittest.TestCase):
         self.assertEqual(len(bs.filter_models(found, None)), 5)
 
 
+class TestSubagentHandoff(unittest.TestCase):
+    SAMPLE = (
+        "turn=handoff_main_seed cache_n=0 prompt_n=8256 prompt_ms=900.00 ttft_ms=905.00 "
+        "restored=0 predicted_n=8\n"
+        "turn=handoff_main_before cache_n=8192 prompt_n=64 prompt_ms=40.00 ttft_ms=45.00 "
+        "restored=0 predicted_n=8\n"
+        "subagent_handoff main_prefix_n=8192 suffix_n=64 main_before_ttft_ms=45.00 "
+        "main_after_ttft_ms=61.50 main_after_cache_n=8192 main_after_prompt_n=64 "
+        "prefix_restore_ms=12.25 restored=1 sub_prompt_n=2048 sub_ttft_ms=700.00 "
+        "sub_predicted_n=8 spill_bytes=1048576 restore_bytes=1048576 store_segments=2 "
+        "store_sync_flushes=2 store_restores=1\n"
+    )
+
+    def test_parse_handoff_line(self):
+        out = bs.parse_bench_output(self.SAMPLE)
+        self.assertEqual(out["handoff_main_prefix_n"], 8192)
+        self.assertEqual(out["handoff_main_after_cache_n"], 8192)
+        self.assertEqual(out["handoff_main_after_prompt_n"], 64)
+        self.assertEqual(out["handoff_restored"], 1)
+        self.assertEqual(out["handoff_spill_bytes"], 1048576)
+        self.assertEqual(out["handoff_restore_bytes"], 1048576)
+        self.assertAlmostEqual(out["handoff_main_before_ttft_ms"], 45.00)
+        self.assertAlmostEqual(out["handoff_prefix_restore_ms"], 12.25)
+
+    def test_handoff_accepts_suffix_only_restore(self):
+        parsed = bs.parse_bench_output(self.SAMPLE)
+        a = bs.assess_subagent_handoff(parsed, swap_before_mib=100.0, swap_after_mib=100.0)
+        self.assertTrue(a["evaluated_ok"])
+        self.assertTrue(a["bytes_ok"])
+        self.assertTrue(a["swap_ok"])
+        self.assertTrue(a["ok"])
+
+    def test_handoff_rejects_full_reprefill(self):
+        parsed = bs.parse_bench_output(self.SAMPLE)
+        parsed["handoff_main_after_prompt_n"] = 8256  # re-evaluated the whole prefix
+        a = bs.assess_subagent_handoff(parsed, 100.0, 100.0)
+        self.assertFalse(a["evaluated_ok"])
+        self.assertFalse(a["ok"])
+
+    def test_handoff_rejects_unrestored_prefix(self):
+        parsed = bs.parse_bench_output(self.SAMPLE)
+        parsed["handoff_restored"] = 0
+        a = bs.assess_subagent_handoff(parsed, 100.0, 100.0)
+        self.assertFalse(a["evaluated_ok"])
+
+    def test_handoff_reports_swap_growth(self):
+        parsed = bs.parse_bench_output(self.SAMPLE)
+        a = bs.assess_subagent_handoff(parsed, swap_before_mib=100.0, swap_after_mib=104.5)
+        self.assertAlmostEqual(a["swap_delta_mib"], 4.5)
+        self.assertFalse(a["swap_ok"])
+        self.assertFalse(a["ok"])
+
+    def test_handoff_requires_spill_and_restore_bytes(self):
+        parsed = bs.parse_bench_output(self.SAMPLE)
+        parsed.pop("handoff_restore_bytes")
+        a = bs.assess_subagent_handoff(parsed, 100.0, 100.0)
+        self.assertFalse(a["bytes_ok"])
+        self.assertFalse(a["ok"])
 class TestQuietSignalParsing(unittest.TestCase):
     def test_parse_loadavg_braced(self):
         self.assertAlmostEqual(bs.parse_loadavg("{ 1.23 2.34 3.45 }"), 1.23)
