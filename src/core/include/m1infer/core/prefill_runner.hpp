@@ -64,6 +64,11 @@ struct ActivationChunk {
     std::uint32_t n_tokens = 0;
     std::uint32_t start_pos = 0;
     std::uint32_t d_model = 0;
+    // Prefill work runs the large-M kernels (tiled GEMM + tiled FlashAttention)
+    // for every chunk size so a prompt's result does not depend on how it was
+    // split. Decode and MTP verification leave this false to keep their
+    // latency path and greedy identity with decode_step.
+    bool prefill_math = false;
 };
 
 struct PrefixCheckpointRef {

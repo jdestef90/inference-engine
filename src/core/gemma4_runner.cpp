@@ -51,11 +51,13 @@ void encode_linear(metal::DenseKernels& kernels,
                    std::size_t y_offset,
                    std::uint32_t M,
                    bool x_is_f16 = true,
-                   bool y_is_f16 = true) {
+                   bool y_is_f16 = true,
+                   bool force_gemm = false) {
     const std::uint32_t K = static_cast<std::uint32_t>(w.ne[0]);
     const std::uint32_t N = static_cast<std::uint32_t>(w.ne[1]);
     kernels.encode_linear(cmd_buf, w.qtype, w.mtl_buffer, w.offset,
-                          x_buf, x_offset, y_buf, y_offset, M, N, K, x_is_f16, y_is_f16);
+                          x_buf, x_offset, y_buf, y_offset, M, N, K, x_is_f16, y_is_f16,
+                          force_gemm);
 }
 
 metal::ShaderLibraryOptions make_shader_options(const Gemma4RunnerOptions& opts) {
@@ -304,6 +306,7 @@ PrefillStageResult Gemma4PrefillRunner::run_layer_stage(
     ActivePrefixState& active_prefix_state) {
     const std::uint32_t M = activation_chunk.n_tokens;
     const std::uint32_t layer = lw.layer_idx;
+    const bool prefill_math = activation_chunk.prefill_math;
     const std::uint32_t d_head = cfg_.head_dim(layer);
     const std::uint32_t n_kv = cfg_.n_kv_heads(layer);
     void* sb = scratch_.native_buffer();
@@ -323,11 +326,11 @@ PrefillStageResult Gemma4PrefillRunner::run_layer_stage(
     rms(x_buf, x_off, lw.attn_norm, sb, off_norm_, M, cfg_.d_model, true);
 
     // 2. Q/K/V projections.
-    encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_q_, M);
-    encode_linear(kernels_, cmd_buf, lw.attn_k, sb, off_norm_, sb, off_k_, M);
+    encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_q_, M, true, true, prefill_math);
+    encode_linear(kernels_, cmd_buf, lw.attn_k, sb, off_norm_, sb, off_k_, M, true, true, prefill_math);
     const std::uint32_t kv_count = M * n_kv * d_head;
     if (lw.attn_v.mtl_buffer != nullptr) {
-        encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M);
+        encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M, true, true, prefill_math);
     } else {
         // Gemma4 global layers: V = K (before norm/RoPE).
         kernels_.encode_residual_add(cmd_buf, sb, off_zero_, sb, off_k_,
@@ -370,21 +373,21 @@ PrefillStageResult Gemma4PrefillRunner::run_layer_stage(
                                kv.k_buf(), kv.v_buf(),
                                active_prefix_state.page_table_buf.native_buffer(),
                                sb, off_attn_out_,
-                               activation_chunk.start_pos, M, kv_len);
+                               activation_chunk.start_pos, M, kv_len, prefill_math);
 
     // 6. Output projection + post-attention sandwich RMSNorm + residual.
-    encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M);
+    encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M, true, true, prefill_math);
     rms(sb, off_norm_, lw.post_attention_norm, sb, off_norm_, M, cfg_.d_model, true);
     kernels_.encode_residual_add(cmd_buf, x_buf, x_off, sb, off_norm_,
                                  x_buf, x_off, M * cfg_.d_model, 1.0f, true);
 
     // 7. GeGLU dense MLP.
     rms(x_buf, x_off, lw.ffn_norm, sb, off_norm_, M, cfg_.d_model, true);
-    encode_linear(kernels_, cmd_buf, lw.ffn_gate, sb, off_norm_, sb, off_ffn_gate_, M);
-    encode_linear(kernels_, cmd_buf, lw.ffn_up, sb, off_norm_, sb, off_ffn_up_, M);
+    encode_linear(kernels_, cmd_buf, lw.ffn_gate, sb, off_norm_, sb, off_ffn_gate_, M, true, true, prefill_math);
+    encode_linear(kernels_, cmd_buf, lw.ffn_up, sb, off_norm_, sb, off_ffn_up_, M, true, true, prefill_math);
     kernels_.encode_geglu(cmd_buf, sb, off_ffn_gate_, sb, off_ffn_up_,
                           sb, off_ffn_gate_, M * cfg_.d_ff, true);
-    encode_linear(kernels_, cmd_buf, lw.ffn_down, sb, off_ffn_gate_, sb, off_norm_, M);
+    encode_linear(kernels_, cmd_buf, lw.ffn_down, sb, off_ffn_gate_, sb, off_norm_, M, true, true, prefill_math);
 
     // 8. Post-FFN sandwich RMSNorm + residual.
     rms(sb, off_norm_, lw.ffn_post_norm, sb, off_norm_, M, cfg_.d_model, true);
@@ -955,7 +958,8 @@ void Gemma4Runner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
 
 PrefillStats Gemma4Runner::prefill(std::span<const std::int32_t> tokens,
                                    ActivePrefixState& state,
-                                   std::uint32_t start_pos) {
+                                   std::uint32_t start_pos,
+                                   bool prefill_math) {
     if (tokens.empty()) return {};
     if (start_pos + tokens.size() > state.max_seq_len()) {
         throw std::runtime_error("Gemma4Runner::prefill: sequence exceeds capacity");
@@ -982,7 +986,8 @@ PrefillStats Gemma4Runner::prefill(std::span<const std::int32_t> tokens,
         scale_embeddings(enc, chunk_n);
         ActivationChunk act{prefill_runner_->hidden_buffer(),
                             prefill_runner_->hidden_offset(),
-                            chunk_n, start_pos + offset, cfg_.d_model};
+                            chunk_n, start_pos + offset, cfg_.d_model,
+                            prefill_math};
         // Opt-in per-layer hidden dumps (#49): split the chunk command buffer
         // at layer boundaries only while diagnosing, and blit the aliased
         // scratch out to a host-visible buffer before reading it. Off by
@@ -1337,7 +1342,11 @@ std::vector<float> Gemma4Runner::eval_logits_f32_warm(std::span<const std::int32
         }
         const std::uint32_t rem_start = m_prev.cache_n;
         const std::uint32_t rem_n = static_cast<std::uint32_t>(tokens.size()) - rem_start;
-        prefill(tokens.subspan(rem_start, rem_n), state, rem_start);
+        // This is a decode-sized continuation over KV written by decode_step,
+        // so use the small-M arithmetic that matches decode rather than the
+        // uniform prefill path.
+        prefill(tokens.subspan(rem_start, rem_n), state, rem_start,
+                /*prefill_math=*/false);
         const std::uint32_t chunk_rem = rem_n % prefill_runner_->max_chunk_tokens();
         last_row = (chunk_rem == 0 ? prefill_runner_->max_chunk_tokens() : chunk_rem) - 1u;
     } else {

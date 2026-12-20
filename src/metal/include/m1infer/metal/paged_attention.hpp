@@ -85,6 +85,9 @@ public:
                  std::uint32_t n_q_tokens,
                  std::uint32_t kv_len);
 
+    // force_tiled runs the tiled prefill kernel for any row count so a
+    // prefill chunk's per-row result does not depend on its size. Decode and
+    // MTP verification keep the scalar kernel (bit-identical to decode_step).
     void forward_offset(void* cmd_buf,
                         const PagedAttentionConfig& cfg,
                         void* q_in_f16, std::size_t q_in_offset,
@@ -94,7 +97,8 @@ public:
                         void* out_f16, std::size_t out_offset,
                         std::uint32_t q_start_pos,
                         std::uint32_t n_q_tokens,
-                        std::uint32_t kv_len);
+                        std::uint32_t kv_len,
+                        bool force_tiled = false);
 
 private:
     struct Impl;

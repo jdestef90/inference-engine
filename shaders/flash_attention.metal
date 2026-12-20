@@ -535,6 +535,10 @@ kernel void fa_prefill_f16(
     uint tile_k_begin = 0u;
     if (p.window_size > 0u && q_pos_min + 1u > p.window_size) {
         tile_k_begin = q_pos_min + 1u - p.window_size;
+        // Align down to the global key-tile grid so a row's tile sequence
+        // (and therefore its reduction order) does not depend on which other
+        // rows share the threadgroup. Extra leading keys are masked per row.
+        tile_k_begin = (tile_k_begin / FA_BC) * FA_BC;
     }
     const uint tile_k_end = min(p.kv_len, q_pos_max + 1u);
 
@@ -706,6 +710,10 @@ kernel void fa_prefill_q8_0(
     uint tile_k_begin = 0u;
     if (p.window_size > 0u && q_pos_min + 1u > p.window_size) {
         tile_k_begin = q_pos_min + 1u - p.window_size;
+        // Align down to the global key-tile grid so a row's tile sequence
+        // (and therefore its reduction order) does not depend on which other
+        // rows share the threadgroup. Extra leading keys are masked per row.
+        tile_k_begin = (tile_k_begin / FA_BC) * FA_BC;
     }
     const uint tile_k_end = min(p.kv_len, q_pos_max + 1u);
 

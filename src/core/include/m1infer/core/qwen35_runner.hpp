@@ -323,7 +323,8 @@ public:
     // Runs adaptive chunked Cold Prefill over `tokens` starting at `start_pos`.
     PrefillStats prefill(std::span<const std::int32_t> tokens,
                          ActivePrefixState& state,
-                         std::uint32_t start_pos = 0);
+                         std::uint32_t start_pos = 0,
+                         bool prefill_math = true);
 
     // Runs a Warm Prefix Turn over `tokens` using `pool`'s Radix Tree and
     // automatic Prefix Checkpoints (SystemBoundary, Periodic 4096, TurnTip, AbortBoundary).

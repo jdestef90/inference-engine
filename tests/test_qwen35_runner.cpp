@@ -1,6 +1,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "chunk_invariance.hpp"
+
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_store.hpp>
 #include <m1infer/core/quant_utils.hpp>
@@ -887,6 +889,59 @@ TEST_CASE("Fix Pass D: exact-match PrefixStore restore (res.prompt_n == 0) resto
 
         model_pool.unload();
     }
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+// #108: the hybrid-SSM family. The logits must not depend on the chunk split,
+// and the Prefix Checkpoint state carried across chunk boundaries (GDN conv
+// and recurrent SSM state) must land in the same place as token-by-token
+// evaluation, not just the final logits.
+TEST_CASE("Qwen35 chunk invariance: chunk=1 and chunk=2048 logits and SSM state agree") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_chunkinv.gguf"};
+    write_synthetic_qwen35_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    auto pool = RamResidentModelPool::load(gguf, ledger);
+
+    Qwen35RunnerOptions opts;
+    opts.max_chunk_tokens = 2048;
+    Qwen35Runner runner(gguf, pool, opts);
+
+    std::vector<std::int32_t> prompt(48);
+    for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = (i * 7 + 3) % 256;
+
+    auto run = [&](std::uint32_t chunk, m1infer::core::ActivePrefixState& st) {
+        runner.prefill_runner().set_max_chunk_tokens(chunk);
+        return runner.eval_logits_f32(prompt, st);
+    };
+    auto st1 = runner.create_prefix_state(1024, KvQuantType::F16);
+    auto st2048 = runner.create_prefix_state(1024, KvQuantType::F16);
+    const auto logits_chunk1 = run(1, st1);
+    const auto logits_chunk2048 = run(2048, st2048);
+    m1infer::test::check_logits_chunk_invariant(logits_chunk1, logits_chunk2048,
+                                                "Qwen35 hybrid");
+
+    REQUIRE(st1.ssm_states.size() == st2048.ssm_states.size());
+    for (std::size_t i = 0; i < st1.ssm_states.size(); ++i) {
+        const auto& a = st1.ssm_states[i];
+        const auto& b = st2048.ssm_states[i];
+        REQUIRE(a.conv_bytes() == b.conv_bytes());
+        REQUIRE(a.ssm_bytes() == b.ssm_bytes());
+        double max_conv = 0.0, max_ssm = 0.0;
+        const float* ca = a.conv_ptr();
+        const float* cb = b.conv_ptr();
+        for (std::size_t j = 0; j < a.conv_bytes() / sizeof(float); ++j)
+            max_conv = std::max(max_conv, std::abs(static_cast<double>(ca[j]) - cb[j]));
+        const float* sa = a.ssm_ptr();
+        const float* sb = b.ssm_ptr();
+        for (std::size_t j = 0; j < a.ssm_bytes() / sizeof(float); ++j)
+            max_ssm = std::max(max_ssm, std::abs(static_cast<double>(sa[j]) - sb[j]));
+        MESSAGE("ssm layer " << i << " conv_max_abs_diff=" << max_conv
+                << " ssm_max_abs_diff=" << max_ssm);
+        CHECK(max_conv <= 1e-3);
+        CHECK(max_ssm <= 1e-3);
+    }
+    pool.unload();
     CHECK(ledger.reserved_bytes() == 0);
 }
 

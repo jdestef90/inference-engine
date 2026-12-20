@@ -50,14 +50,15 @@ void encode_linear(metal::DenseKernels& kernels,
                    std::size_t y_offset,
                    std::uint32_t M,
                    bool x_is_f16 = true,
-                   bool y_is_f16 = true) {
+                   bool y_is_f16 = true,
+                   bool force_gemm = false) {
     const std::uint32_t K = static_cast<std::uint32_t>(w.ne[0]);
     const std::uint32_t N = static_cast<std::uint32_t>(w.ne[1]);
     kernels.encode_linear(cmd_buf, w.qtype,
                           w.mtl_buffer, w.offset,
                           x_buf, x_offset,
                           y_buf, y_offset,
-                          M, N, K, x_is_f16, y_is_f16);
+                          M, N, K, x_is_f16, y_is_f16, force_gemm);
 }
 
 metal::ShaderLibraryOptions make_shader_options(const Qwen35RunnerOptions& opts) {
@@ -269,6 +270,7 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
                                                         const LayerWeightsView& lw,
                                                         ActivePrefixState& active_prefix_state) {
     const std::uint32_t M = activation_chunk.n_tokens;
+    const bool prefill_math = activation_chunk.prefill_math;
     void* sb = scratch_.native_buffer();
     void* x_buf = activation_chunk.mtl_buffer;
     const std::size_t x_off = activation_chunk.offset;
@@ -287,10 +289,10 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
 
     if (!lw.is_full_attention) {
         // GatedDeltaNet SSM layer
-        encode_linear(kernels_, cmd_buf, lw.attn_qkv, sb, off_norm_, sb, off_qkv_, M);
-        encode_linear(kernels_, cmd_buf, lw.attn_gate, sb, off_norm_, sb, off_gate_, M);
-        encode_linear(kernels_, cmd_buf, lw.ssm_alpha, sb, off_norm_, sb, off_alpha_, M);
-        encode_linear(kernels_, cmd_buf, lw.ssm_beta, sb, off_norm_, sb, off_beta_, M);
+        encode_linear(kernels_, cmd_buf, lw.attn_qkv, sb, off_norm_, sb, off_qkv_, M, true, true, prefill_math);
+        encode_linear(kernels_, cmd_buf, lw.attn_gate, sb, off_norm_, sb, off_gate_, M, true, true, prefill_math);
+        encode_linear(kernels_, cmd_buf, lw.ssm_alpha, sb, off_norm_, sb, off_alpha_, M, true, true, prefill_math);
+        encode_linear(kernels_, cmd_buf, lw.ssm_beta, sb, off_norm_, sb, off_beta_, M, true, true, prefill_math);
 
         const std::size_t ssm_idx = active_prefix_state.layer_state_index[lw.layer_idx];
         auto& ssm_state = active_prefix_state.ssm_states[ssm_idx];
@@ -333,12 +335,12 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
                             M,
                             wy_scratch_.native_buffer(), 0, wy_scratch_.size());
 
-        encode_linear(kernels_, cmd_buf, lw.ssm_out, sb, off_attn_out_, sb, off_norm_, M);
+        encode_linear(kernels_, cmd_buf, lw.ssm_out, sb, off_attn_out_, sb, off_norm_, M, true, true, prefill_math);
     } else {
         // Full-attention layer (Q+gate interleaved, QK norm, partial NeoX RoPE, PagedAttention, sigmoid gate)
-        encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_qkv_, M);
-        encode_linear(kernels_, cmd_buf, lw.attn_k, sb, off_norm_, sb, off_k_, M);
-        encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M);
+        encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_qkv_, M, true, true, prefill_math);
+        encode_linear(kernels_, cmd_buf, lw.attn_k, sb, off_norm_, sb, off_k_, M, true, true, prefill_math);
+        encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M, true, true, prefill_math);
 
         kernels_.encode_deinterleave_q_gate(cmd_buf,
                                             sb, off_qkv_,
@@ -392,7 +394,7 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
                                    kv.v_buf(),
                                    active_prefix_state.page_table_buf.native_buffer(),
                                    sb, off_attn_out_,
-                                   activation_chunk.start_pos, M, kv_len);
+                                   activation_chunk.start_pos, M, kv_len, prefill_math);
 
         kernels_.encode_sigmoid_mul(cmd_buf,
                                     sb, off_attn_out_,
@@ -400,7 +402,7 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
                                     sb, off_attn_out_,
                                     M * cfg_.n_q_heads * cfg_.d_head, true);
 
-        encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M);
+        encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M, true, true, prefill_math);
 
         const std::uint32_t p0 = activation_chunk.start_pos / active_prefix_state.page_tokens;
         const std::uint32_t p1 = (kv_len - 1u) / active_prefix_state.page_tokens;
@@ -427,14 +429,14 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
     const std::size_t off_ffn_gate = off_qkv_;
     const std::size_t off_ffn_up = align256(off_ffn_gate + static_cast<std::size_t>(M) * cfg_.d_ff * sizeof(std::uint16_t));
 
-    encode_linear(kernels_, cmd_buf, lw.ffn_gate, sb, off_norm_, sb, off_ffn_gate, M);
-    encode_linear(kernels_, cmd_buf, lw.ffn_up, sb, off_norm_, sb, off_ffn_up, M);
+    encode_linear(kernels_, cmd_buf, lw.ffn_gate, sb, off_norm_, sb, off_ffn_gate, M, true, true, prefill_math);
+    encode_linear(kernels_, cmd_buf, lw.ffn_up, sb, off_norm_, sb, off_ffn_up, M, true, true, prefill_math);
     kernels_.encode_swiglu(cmd_buf,
                            sb, off_ffn_gate,
                            sb, off_ffn_up,
                            sb, off_ffn_gate,
                            M * cfg_.d_ff, true);
-    encode_linear(kernels_, cmd_buf, lw.ffn_down, sb, off_ffn_gate, sb, off_norm_, M);
+    encode_linear(kernels_, cmd_buf, lw.ffn_down, sb, off_ffn_gate, sb, off_norm_, M, true, true, prefill_math);
 
     // 4. Residual add: x = x + ffn_down
     kernels_.encode_residual_add(cmd_buf,
@@ -586,7 +588,8 @@ void Qwen35Runner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
 
 PrefillStats Qwen35Runner::prefill(std::span<const std::int32_t> tokens,
                                    ActivePrefixState& state,
-                                   std::uint32_t start_pos) {
+                                   std::uint32_t start_pos,
+                                   bool prefill_math) {
     if (tokens.empty()) {
         return {};
     }
@@ -623,6 +626,7 @@ PrefillStats Qwen35Runner::prefill(std::span<const std::int32_t> tokens,
             chunk_n,
             start_pos + offset,
             cfg_.d_model,
+            prefill_math,
         };
         if (prof.enabled()) {
             // Attribute GPU completion time per stage: end the encoder and
@@ -1313,7 +1317,10 @@ std::vector<float> Qwen35Runner::eval_logits_f32_warm(std::span<const std::int32
         }
         const std::uint32_t rem_start = m_prev.cache_n;
         const std::uint32_t rem_n = static_cast<std::uint32_t>(tokens.size()) - rem_start;
-        prefill(tokens.subspan(rem_start, rem_n), state, rem_start);
+        // Decode-sized continuation over KV written by decode_step: keep the
+        // small-M arithmetic that matches decode instead of uniform prefill.
+        prefill(tokens.subspan(rem_start, rem_n), state, rem_start,
+                /*prefill_math=*/false);
         const std::uint32_t chunk_rem = rem_n % prefill_runner_->max_chunk_tokens();
         last_row = (chunk_rem == 0 ? prefill_runner_->max_chunk_tokens() : chunk_rem) - 1u;
     } else {

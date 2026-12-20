@@ -378,7 +378,8 @@ public:
 
     PrefillStats prefill(std::span<const std::int32_t> tokens,
                          ActivePrefixState& state,
-                         std::uint32_t start_pos = 0);
+                         std::uint32_t start_pos = 0,
+                         bool prefill_math = true);
 
     WarmPrefillResult prefill_warm(std::span<const std::int32_t> tokens,
                                    Gemma4PrefixPool& pool,

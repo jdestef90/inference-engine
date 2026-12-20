@@ -161,6 +161,9 @@ public:
 
     // Unified linear dispatch: 1 <= M <= 8 -> encode_gemv_batch (M=1 included so
     // decode and MTP verification share one kernel), M > 8 -> encode_gemm.
+    // force_gemm runs the tiled GEMM for any M (including M<=8) so a prefill
+    // chunk's arithmetic does not depend on its size; decode/verify keep the
+    // default small-M GEMV for latency and MTP greedy identity.
     void encode_linear(void* command_buffer,
                        QuantType wtype,
                        const void* w_buf,
@@ -173,7 +176,8 @@ public:
                        std::uint32_t N,
                        std::uint32_t K,
                        bool x_is_f16 = true,
-                       bool y_is_f16 = true);
+                       bool y_is_f16 = true,
+                       bool force_gemm = false);
 
     // FP32-precision RMSNorm over [rows, dim]:
     // out[r, i] = (x[r, i] * rsqrt(mean(x[r, :]^2) + eps)) * (weight[i] + weight_offset)
