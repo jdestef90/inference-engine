@@ -134,18 +134,19 @@ cell is the median of 3 cold-prefill turns (1024-token prompt) in
 | Gemma-4-12b | 46.8 *(CONTENDED)* | 46.6 *(CONTENDED)* | 46.5 *(CONTENDED)* |
 | Qwen3.6-35B-A3B | 124.3 | 124.1 | 123.9 |
 | Gemma-4-26B-A4B | 77.3 *(CONTENDED)* | 77.3 | 77.3 |
-| Qwen4-35B-A3B | timed out | timed out | timed out |
+| Qwen4-35B-A3B | 4.47 *(CONTENDED)* | 4.47 *(CONTENDED)* | 4.47 *(CONTENDED)* |
 
 `CONTENDED` rows had swap growth (Gemma-4-12b) or load above 2.0 on a sample
-(Gemma-4-26B-A4B short); they are marked, not failed, and should be re-measured
-before being treated as a baseline. Qwen4-35B-A3B timed out in the cold-prefill
-bench at every tier (rc=124) and is under investigation - no Qwen4 number in
-the baseline is trustworthy yet.
+(Gemma-4-26B-A4B short, Qwen4-35B-A3B); they are marked, not failed, and should
+be re-measured before being treated as a baseline. Qwen4-35B-A3B no longer
+times out after the qwen4exp Metal runner was merged: its cold prefill is
+4.47 tok/s median with samples 4.45/4.47/4.47. Cold prefill is tier-independent,
+so the same 3-sample batch is recorded under every tier.
 
 Tiered decode medians (single decode run per model/tier) are in
 `workload_tiers.models_decode_tps`; as the tiers get longer the rate drops
-(e.g. Qwen3.5-4B 13.9 -> 11.9 -> 7.6 tok/s), which is exactly why the short-only
-benchmark flattered decode throughput.
+(e.g. Qwen3.5-4B 13.9 -> 11.9 -> 7.6 tok/s, Qwen4-35B-A3B 2.93 -> 2.79 -> 2.35),
+which is exactly why the short-only benchmark flattered decode throughput.
 
 `[perf]` opt-in gating (#79): hardware-threshold doctest cases are tagged
 `[perf]` and excluded from the default CTest entries; they only run when
