@@ -66,6 +66,10 @@ struct Qwen35Config {
         c.d_head = ssm_state_size;
         c.conv_kernel = ssm_conv_kernel;
         c.norm_eps = rms_norm_eps;
+        // llama.cpp L2-normalizes GDN Q/K with f_norm_rms_eps
+        // (src/models/models.h build_gdn_l2_norm, called from qwen35.cpp), so
+        // the kernel's generic 1e-12 default is the wrong epsilon here (#128).
+        c.l2_eps = rms_norm_eps;
         c.ssm_a_is_log = false;
         return c;
     }
