@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Unit tests for bench_suite.py pure logic (stdlib unittest, no models/GPU)."""
+import json
 import math
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -104,6 +106,93 @@ class TestBaselineSummary(unittest.TestCase):
         self.assertEqual(s, {})
 
 
+class TestWorkloadTiers(unittest.TestCase):
+    def test_tier_values(self):
+        self.assertEqual(bs.WORKLOAD_TIERS, {"short": 256, "medium": 1024, "long": 4096})
+
+    def test_gating_default_is_medium(self):
+        self.assertEqual(bs.DEFAULT_GENERATED_TOKENS, 1024)
+        self.assertEqual(bs.DEFAULT_GENERATED_TOKENS, bs.WORKLOAD_TIERS["medium"])
+
+    def test_resolve_default(self):
+        self.assertEqual(bs.resolve_workload_tokens(), bs.DEFAULT_GENERATED_TOKENS)
+
+    def test_resolve_named_tiers(self):
+        self.assertEqual(bs.resolve_workload_tokens("short"), 256)
+        self.assertEqual(bs.resolve_workload_tokens("medium"), 1024)
+        self.assertEqual(bs.resolve_workload_tokens("long"), 4096)
+
+    def test_explicit_decode_tokens_wins_over_tier(self):
+        self.assertEqual(bs.resolve_workload_tokens("long", 64), 64)
+
+    def test_unknown_tier_rejected(self):
+        with self.assertRaises(ValueError):
+            bs.resolve_workload_tokens("huge")
+
+    def test_estimate_runtime(self):
+        self.assertAlmostEqual(bs.estimate_runtime_s(4096, 2.5), 1638.4)
+        self.assertIsNone(bs.estimate_runtime_s(4096, 0))
+        self.assertIsNone(bs.estimate_runtime_s(4096, None))
+
+    def test_qwen4_long_tier_is_about_27_minutes(self):
+        table = bs.tier_cost_table()
+        self.assertAlmostEqual(table["long"]["Qwen4-35B-A3B"] / 60.0, 27.3, places=1)
+
+    def test_cost_table_covers_every_model_and_tier(self):
+        table = bs.tier_cost_table()
+        self.assertEqual(sorted(table), ["long", "medium", "short"])
+        for tier in table:
+            self.assertEqual(sorted(table[tier]), sorted(bs.MODEL_SPECS))
+
+    def test_format_cost_table_mentions_qwen4_and_minutes(self):
+        text = "\n".join(bs.format_tier_cost_table())
+        self.assertIn("Qwen4-35B-A3B", text)
+        self.assertIn("min", text)
+
+    def test_baseline_workload_tiers(self):
+        data = {"workload_tiers": {"tiers": {"short": 256, "medium": 1024, "long": 4096}}}
+        self.assertEqual(bs.baseline_workload_tiers(data),
+                         {"short": 256, "medium": 1024, "long": 4096})
+        self.assertEqual(bs.baseline_workload_tiers({}), {})
+
+    def test_workload_source_tracks_the_real_flag(self):
+        self.assertEqual(bs.workload_source(), "default")
+        self.assertEqual(bs.workload_source("long"), "--tier")
+        self.assertEqual(bs.workload_source(None, 64), "--decode-tokens")
+        self.assertEqual(bs.workload_source("long", 64), "--decode-tokens")
+
+    def test_baseline_tier_mismatches(self):
+        good = {"workload_tiers": {"tiers": {"short": 256, "medium": 1024, "long": 4096}}}
+        self.assertEqual(bs.baseline_tier_mismatches(good), [])
+        bad = {"workload_tiers": {"tiers": {"medium": 256, "huge": 8192}}}
+        self.assertEqual(bs.baseline_tier_mismatches(bad),
+                         [("medium", 256, 1024), ("huge", 8192, None)])
+        self.assertEqual(bs.baseline_tier_mismatches({}), [])
+
+    def test_cpp_tier_chain_matches_python_authority(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
+                            "src", "cli", "main.cpp")
+        with open(path) as f:
+            text = f.read()
+        pairs = {m.group(1): int(m.group(2)) for m in re.finditer(
+            r'tier == "(short|medium|long)"\)\s*\{\s*tier_tokens = (\d+);', text)}
+        self.assertEqual(pairs, bs.WORKLOAD_TIERS)
+
+    def test_repo_baseline_keeps_legacy_sections_and_adds_tiers(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            os.pardir, "docs", "benchmarks", "m1-16gb-baseline.json")
+        with open(path) as f:
+            data = json.load(f)
+        for key in ("timestamp_utc", "initial_unload", "initial_system_memory",
+                    "models", "swaps", "final_unload", "final_system_memory",
+                    "llama_bench", "gguf_inventory"):
+            self.assertIn(key, data)
+        self.assertEqual(len(data["models"]), 5)
+        self.assertEqual(bs.baseline_workload_tiers(data),
+                         {"short": 256, "medium": 1024, "long": 4096})
+        self.assertEqual(bs.baseline_tier_mismatches(data), [])
+
+
 class TestSystemMemoryParsing(unittest.TestCase):
     def test_parse_swap(self):
         raw = "total = 1024.00M  used = 155.56M  free = 868.44M  (encrypted)"
@@ -160,6 +249,19 @@ class TestGateLogic(unittest.TestCase):
         with self.assertRaises(ValueError):
             bs.GateResult("a", "MAYBE", "")
 
+    def test_report_never_changes_exit_code(self):
+        r = bs.GateResult("subagent/x", "REPORT", "reported metric, not a gate yet")
+        self.assertEqual(bs.exit_code([r], lenient_skip=False), 0)
+        self.assertEqual(bs.aggregate_status([r]), "REPORT")
+
+    def test_report_mixed_with_pass_aggregates_pass(self):
+        results = [bs.GateResult("a", "PASS", ""), bs.GateResult("b", "REPORT", "")]
+        self.assertEqual(bs.aggregate_status(results), "PASS")
+
+    def test_subagent_gate_is_opt_in_and_report_only(self):
+        self.assertIn("subagent", bs.GATES)
+        self.assertNotIn("subagent", bs.DEFAULT_GATES)
+
 
 class TestOracleParsing(unittest.TestCase):
     def test_completion_tokens(self):
@@ -207,6 +309,265 @@ class TestFilterModels(unittest.TestCase):
     def test_filter_none_keeps_all(self):
         found = bs.discover_models("/nonexistent-dir-xyz", overrides={})
         self.assertEqual(len(bs.filter_models(found, None)), 5)
+
+
+class TestSubagentHandoff(unittest.TestCase):
+    SAMPLE = (
+        "turn=handoff_main_seed cache_n=0 prompt_n=8256 prompt_ms=900.00 ttft_ms=905.00 "
+        "restored=0 predicted_n=8\n"
+        "turn=handoff_main_before cache_n=8192 prompt_n=64 prompt_ms=40.00 ttft_ms=45.00 "
+        "restored=0 predicted_n=8\n"
+        "subagent_handoff main_prefix_n=8192 suffix_n=64 main_before_ttft_ms=45.00 "
+        "main_after_ttft_ms=61.50 main_after_cache_n=8192 main_after_prompt_n=64 "
+        "prefix_spill_ms=8.50 prefix_restore_ms=12.25 restored=1 sub_prompt_n=2048 sub_ttft_ms=700.00 "
+        "sub_predicted_n=8 spill_bytes=1048576 restore_bytes=1048576 store_segments=2 "
+        "store_sync_flushes=2 store_restores=1\n"
+    )
+
+    def test_parse_handoff_line(self):
+        out = bs.parse_bench_output(self.SAMPLE)
+        self.assertEqual(out["handoff_main_prefix_n"], 8192)
+        self.assertEqual(out["handoff_main_after_cache_n"], 8192)
+        self.assertEqual(out["handoff_main_after_prompt_n"], 64)
+        self.assertEqual(out["handoff_restored"], 1)
+        self.assertEqual(out["handoff_spill_bytes"], 1048576)
+        self.assertEqual(out["handoff_restore_bytes"], 1048576)
+        self.assertAlmostEqual(out["handoff_main_before_ttft_ms"], 45.00)
+        self.assertAlmostEqual(out["handoff_prefix_spill_ms"], 8.50)
+        self.assertAlmostEqual(out["handoff_prefix_restore_ms"], 12.25)
+
+    def test_suffix_slack_matches_cpp_constant(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
+                            "src", "cli", "main.cpp")
+        with open(path) as f:
+            text = f.read()
+        m = re.search(r"kSubagentSuffixSlack\s*=\s*(\d+)u?;", text)
+        self.assertIsNotNone(m)
+        self.assertEqual(int(m.group(1)), bs.SUBAGENT_SUFFIX_SLACK)
+
+    def test_handoff_accepts_suffix_only_restore(self):
+        parsed = bs.parse_bench_output(self.SAMPLE)
+        a = bs.assess_subagent_handoff(parsed, swap_before_mib=100.0, swap_after_mib=100.0)
+        self.assertTrue(a["evaluated_ok"])
+        self.assertTrue(a["bytes_ok"])
+        self.assertTrue(a["swap_ok"])
+        self.assertTrue(a["ok"])
+
+    def test_handoff_rejects_full_reprefill(self):
+        parsed = bs.parse_bench_output(self.SAMPLE)
+        parsed["handoff_main_after_prompt_n"] = 8256  # re-evaluated the whole prefix
+        a = bs.assess_subagent_handoff(parsed, 100.0, 100.0)
+        self.assertFalse(a["evaluated_ok"])
+        self.assertFalse(a["ok"])
+
+    def test_handoff_rejects_unrestored_prefix(self):
+        parsed = bs.parse_bench_output(self.SAMPLE)
+        parsed["handoff_restored"] = 0
+        a = bs.assess_subagent_handoff(parsed, 100.0, 100.0)
+        self.assertFalse(a["evaluated_ok"])
+
+    def test_handoff_reports_swap_growth(self):
+        parsed = bs.parse_bench_output(self.SAMPLE)
+        a = bs.assess_subagent_handoff(parsed, swap_before_mib=100.0, swap_after_mib=104.5)
+        self.assertAlmostEqual(a["swap_delta_mib"], 4.5)
+        self.assertFalse(a["swap_ok"])
+        self.assertFalse(a["ok"])
+
+    def test_handoff_requires_spill_and_restore_bytes(self):
+        parsed = bs.parse_bench_output(self.SAMPLE)
+        parsed.pop("handoff_restore_bytes")
+        a = bs.assess_subagent_handoff(parsed, 100.0, 100.0)
+        self.assertFalse(a["bytes_ok"])
+        self.assertFalse(a["ok"])
+
+
+class TestQuietSignalParsing(unittest.TestCase):
+    def test_parse_loadavg_braced(self):
+        self.assertAlmostEqual(bs.parse_loadavg("{ 1.23 2.34 3.45 }"), 1.23)
+
+    def test_parse_loadavg_plain_and_prefixed(self):
+        self.assertAlmostEqual(bs.parse_loadavg("0.50 0.75 1.00"), 0.5)
+        self.assertAlmostEqual(bs.parse_loadavg("load averages: 2.50 1.00 0.50"), 2.5)
+
+    def test_parse_loadavg_unavailable(self):
+        self.assertIsNone(bs.parse_loadavg(""))
+        self.assertIsNone(bs.parse_loadavg("nonsense"))
+
+    def test_parse_pmset_therm_key_value(self):
+        text = ("CPU_Scheduler_Limit \t= 100\n"
+                "CPU_Available_CPUs \t= 8\n"
+                "CPU_Speed_Limit \t= 80\n")
+        therm = bs.parse_pmset_therm(text)
+        self.assertEqual(therm["cpu_speed_limit"], 80)
+        self.assertEqual(therm["cpu_scheduler_limit"], 100)
+        self.assertEqual(therm["cpu_available_cpus"], 8)
+
+    def test_parse_pmset_therm_colon_form_and_alias(self):
+        therm = bs.parse_pmset_therm("CPU power status: 0\nCurrent CPU_Speed_Limit = 90\n")
+        self.assertEqual(therm["cpu_power_status"], 0)
+        self.assertEqual(therm["cpu_speed_limit"], 90)
+
+    def test_parse_pmset_therm_notes(self):
+        text = ("Note: No thermal warning level has been recorded\n"
+                "Note: No CPU power status has been recorded\n")
+        therm = bs.parse_pmset_therm(text)
+        self.assertEqual(len(therm["notes"]), 2)
+        self.assertNotIn("cpu_speed_limit", therm)
+
+    def test_parse_pmset_therm_unavailable(self):
+        self.assertEqual(bs.parse_pmset_therm(""), {})
+
+    def test_quiet_signals_reports_all_three(self):
+        sig = bs.quiet_signals(0.42, 100.0, 120.5,
+                               {"cpu_speed_limit": 100, "notes": ["n"]})
+        self.assertAlmostEqual(sig["load_avg_1m"], 0.42)
+        self.assertAlmostEqual(sig["swap_before_mib"], 100.0)
+        self.assertAlmostEqual(sig["swap_after_mib"], 120.5)
+        self.assertAlmostEqual(sig["swap_delta_mib"], 20.5)
+        self.assertEqual(sig["cpu_speed_limit"], 100)
+        self.assertEqual(sig["thermal_notes"], ["n"])
+
+    def test_quiet_signals_missing_swap(self):
+        sig = bs.quiet_signals(None, None, None, {})
+        self.assertIsNone(sig["load_avg_1m"])
+        self.assertIsNone(sig["swap_delta_mib"])
+
+    def test_quiet_abort_implies_quiet_check(self):
+        self.assertFalse(bs.effective_quiet_check(False, False))
+        self.assertTrue(bs.effective_quiet_check(True, False))
+        self.assertTrue(bs.effective_quiet_check(False, True))
+
+
+class TestContentionClassification(unittest.TestCase):
+    def test_quiet_machine_is_not_contended(self):
+        sig = bs.quiet_signals(0.4, 100.0, 100.0, {"cpu_speed_limit": 100,
+                                                  "cpu_scheduler_limit": 100})
+        self.assertEqual(bs.contention_reasons(sig), [])
+
+    def test_high_load_is_contended(self):
+        sig = bs.quiet_signals(4.0, 0.0, 0.0, {})
+        reasons = bs.contention_reasons(sig)
+        self.assertTrue(any("load" in r for r in reasons), reasons)
+
+    def test_swap_growth_is_contended(self):
+        sig = bs.quiet_signals(0.1, 100.0, 155.5, {})
+        reasons = bs.contention_reasons(sig)
+        self.assertTrue(any("swap" in r for r in reasons), reasons)
+
+    def test_swap_shrink_is_not_contended(self):
+        sig = bs.quiet_signals(0.1, 155.5, 100.0, {})
+        self.assertEqual(bs.contention_reasons(sig), [])
+
+    def test_thermal_throttle_is_contended(self):
+        sig = bs.quiet_signals(0.1, 0.0, 0.0, {"cpu_speed_limit": 60})
+        reasons = bs.contention_reasons(sig)
+        self.assertTrue(any("cpu_speed_limit" in r for r in reasons), reasons)
+
+    def test_missing_signals_are_not_contended(self):
+        sig = bs.quiet_signals(None, None, None, {})
+        self.assertEqual(bs.contention_reasons(sig), [])
+
+    def test_thresholds_are_tunable(self):
+        sig = bs.quiet_signals(1.5, 0.0, 0.0, {})
+        self.assertEqual(bs.contention_reasons(sig), [])
+        self.assertTrue(bs.contention_reasons(sig, load_max=1.0))
+
+
+class TestMedianProtocol(unittest.TestCase):
+    def test_median_odd(self):
+        self.assertEqual(bs.median([3, 1, 2]), 2)
+
+    def test_median_even(self):
+        self.assertAlmostEqual(bs.median([4, 1, 3, 2]), 2.5)
+
+    def test_median_skips_non_numeric(self):
+        self.assertEqual(bs.median([2, None, 4, "x"]), 3)
+
+    def test_median_empty(self):
+        self.assertIsNone(bs.median([]))
+
+    def test_numeric_stats(self):
+        st = bs.numeric_stats([10, 20, 30])
+        self.assertEqual(st["n"], 3)
+        self.assertEqual(st["median"], 20)
+        self.assertEqual(st["min"], 10)
+        self.assertEqual(st["max"], 30)
+        self.assertEqual(st["samples"], [10, 20, 30])
+
+    def test_numeric_stats_empty(self):
+        st = bs.numeric_stats([None, "x"])
+        self.assertEqual(st["n"], 0)
+        self.assertIsNone(st["median"])
+        self.assertIsNone(st["min"])
+        self.assertIsNone(st["max"])
+
+    def test_protocol_reports_every_sample_and_the_median(self):
+        values = iter([10, 30, 20])
+        res = bs.measure_with_protocol(
+            lambda: {"tps": next(values)},
+            config=bs.ProtocolConfig(repetitions=3, metric_keys=("tps",)))
+        self.assertEqual(res["n"], 3)
+        self.assertEqual(res["requested_n"], 3)
+        self.assertEqual([s["tps"] for s in res["samples"]], [10, 30, 20])
+        self.assertEqual(res["metrics"]["tps"]["median"], 20)
+        self.assertEqual(res["metrics"]["tps"]["samples"], [10, 30, 20])
+        self.assertFalse(res["contended"])
+        self.assertFalse(res["aborted"])
+
+    def test_protocol_repetitions_floor_at_one(self):
+        res = bs.measure_with_protocol(
+            lambda: {"tps": 5},
+            config=bs.ProtocolConfig(repetitions=0, metric_keys=("tps",)))
+        self.assertEqual(res["n"], 1)
+        self.assertEqual(res["metrics"]["tps"]["median"], 5)
+
+    def test_protocol_marks_contended_without_failing(self):
+        class FakeSampler:
+            def sample(self, run_once):
+                return run_once(), {"load_avg_1m": 9.0, "swap_before_mib": 0.0,
+                                    "swap_after_mib": 0.0, "swap_delta_mib": 0.0}
+
+        res = bs.measure_with_protocol(
+            lambda: {"tps": 10},
+            config=bs.ProtocolConfig(repetitions=2, sampler=FakeSampler(),
+                                     metric_keys=("tps",)))
+        self.assertTrue(res["contended"])
+        self.assertTrue(all(s["contended"] for s in res["quiet_samples"]))
+        self.assertFalse(res["aborted"])
+        self.assertEqual(res["n"], 2)
+        self.assertEqual(res["metrics"]["tps"]["median"], 10)
+
+    def test_protocol_hard_abort_stops_after_first_contended_sample(self):
+        class FakeSampler:
+            def sample(self, run_once):
+                return run_once(), {"load_avg_1m": 9.0}
+
+        calls = []
+        res = bs.measure_with_protocol(
+            lambda: calls.append(1) or {"tps": 1},
+            config=bs.ProtocolConfig(repetitions=3, sampler=FakeSampler(),
+                                     hard_abort=True))
+        self.assertTrue(res["aborted"])
+        self.assertEqual(res["n"], 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_quiet_sampler_injects_fake_command_outputs(self):
+        loads = iter([0.2, 0.3])
+        swaps = iter([100.0, 140.0])
+        sampler = bs.QuietSampler(load_fn=lambda: next(loads),
+                                  swap_fn=lambda: next(swaps),
+                                  therm_fn=lambda: {"cpu_speed_limit": 100})
+        result, signals = sampler.sample(lambda: {"ok": True})
+        self.assertEqual(result, {"ok": True})
+        self.assertAlmostEqual(signals["load_avg_1m"], 0.2)
+        self.assertAlmostEqual(signals["swap_delta_mib"], 40.0)
+        self.assertEqual(signals["cpu_speed_limit"], 100)
+        self.assertIn("wall_s", signals)
+
+    def test_contention_does_not_change_exit_code(self):
+        result = bs.GateResult("performance/x dense-cold-prefill", "PASS", "contended",
+                               {"contended": True})
+        self.assertEqual(bs.exit_code([result], lenient_skip=False), 0)
 
 
 class TestTextGeneration(unittest.TestCase):

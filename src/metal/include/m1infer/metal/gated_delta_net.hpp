@@ -10,6 +10,13 @@ namespace m1infer::metal {
 
 class ShaderRuntime;
 
+// Activation applied to the output gate after RMSNorm. Qwen3.5 uses SiLU;
+// Qwen4's tracer (and reference graph) uses sigmoid on the same GDN recurrence.
+enum class GdnGateActivation : std::uint32_t {
+    Silu = 0,
+    Sigmoid = 1,
+};
+
 struct GatedDeltaNetConfig {
     std::uint32_t n_k_heads = 16;
     std::uint32_t n_v_heads = 32;
@@ -19,6 +26,7 @@ struct GatedDeltaNetConfig {
     float l2_eps = 1e-12f;
     float q_scale = 0.0f; // 0.0f = 1.0f / sqrt(d_head)
     bool ssm_a_is_log = true; // true: a_exp = -exp(ssm_a); false: a_exp = ssm_a (GGUF)
+    GdnGateActivation gate_activation = GdnGateActivation::Silu;
 
     std::uint32_t qkv_dim() const {
         return (2 * n_k_heads + n_v_heads) * d_head;

@@ -2,12 +2,14 @@
 
 #include <m1infer/metal/gated_delta_net.hpp>
 #include <m1infer/metal/paged_attention.hpp>
+#include <m1infer/metal/zero_copy_buffer.hpp>
 #include <m1infer/weights/gguf.hpp>
 #include <m1infer/weights/weight_pack.hpp>
 
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -159,9 +161,15 @@ struct Qwen4ExpExpertWeights {
 // failures are diagnosable in one pass.
 class Qwen4ExpWeights {
 public:
+    // Binds from a GGUF file (the original reader path).
     static Qwen4ExpWeights bind(const weights::GgufFile& gguf);
+    // Binds from a Weight Pack reader, which transparently covers .m1pack and
+    // raw (split) GGUF. Dense tensors and PLE extents are read directly from
+    // their descriptors; routed experts go through WeightPack::read_expert.
+    static Qwen4ExpWeights bind(const weights::WeightPack& pack);
 
     const weights::GgufFile& gguf() const { return gguf_; }
+    const weights::WeightPack* pack() const { return pack_ ? &*pack_ : nullptr; }
     const Qwen4ExpConfig& config() const { return config_; }
 
     const Qwen4ExpTensorRef* find(std::string_view name) const;
@@ -186,6 +194,7 @@ public:
 
 private:
     weights::GgufFile gguf_;
+    std::optional<weights::WeightPack> pack_;
     Qwen4ExpConfig config_;
     std::vector<Qwen4ExpTensorRef> tensors_;
     std::unordered_map<std::string, std::size_t> index_;
@@ -212,12 +221,81 @@ void q8_0_dequantize_row(const std::uint8_t* src, float* dst, std::uint32_t n_el
 struct Qwen4ExpKvPagePool {
     std::uint32_t page_tokens = 0;
     std::uint32_t kv_dim = 0;
+    // Host-backed pages, used by the CPU runner. Empty on Metal-backed pools.
     std::vector<std::vector<std::uint8_t>> k; // per layer
     std::vector<std::vector<std::uint8_t>> v; // per layer
+    // Metal-backed pages (PagedAttention layout), used when the Expert-Streamed
+    // runner owns the prefix pool. The Prefix Cache treats a page as opaque
+    // bytes either way, so CoW and Prefix Store spill/restore are layout-blind.
+    std::vector<metal::ZeroCopyBuffer> k_metal; // per layer
+    std::vector<metal::ZeroCopyBuffer> v_metal; // per layer
+    // Sparse Attention Indexer K pages: F16 [page_tokens, indexer_head_dim]
+    // per page, one shared head per full-attention layer. 0 disables them.
+    std::uint32_t indexer_head_dim = 0;
+    std::vector<metal::ZeroCopyBuffer> indexer_k_metal; // per layer
+    std::vector<std::vector<std::uint8_t>> indexer_k;   // per layer (host)
 
     std::uint64_t row_bytes() const { return q8_0_row_bytes(kv_dim); }
     std::uint64_t page_bytes() const {
         return static_cast<std::uint64_t>(page_tokens) * row_bytes();
+    }
+    std::uint64_t indexer_row_bytes() const {
+        return static_cast<std::uint64_t>(indexer_head_dim) * sizeof(std::uint16_t);
+    }
+    std::uint64_t indexer_page_bytes() const {
+        return static_cast<std::uint64_t>(page_tokens) * indexer_row_bytes();
+    }
+
+    std::uint8_t* indexer_k_data(std::uint32_t layer) {
+        if (layer < indexer_k_metal.size() && indexer_k_metal[layer].valid()) {
+            return static_cast<std::uint8_t*>(indexer_k_metal[layer].contents());
+        }
+        return layer < indexer_k.size() ? indexer_k[layer].data() : nullptr;
+    }
+    const std::uint8_t* indexer_k_data(std::uint32_t layer) const {
+        if (layer < indexer_k_metal.size() && indexer_k_metal[layer].valid()) {
+            return static_cast<const std::uint8_t*>(indexer_k_metal[layer].contents());
+        }
+        return layer < indexer_k.size() ? indexer_k[layer].data() : nullptr;
+    }
+    void* indexer_k_mtl(std::uint32_t layer) {
+        return layer < indexer_k_metal.size() && indexer_k_metal[layer].valid()
+                   ? indexer_k_metal[layer].native_buffer()
+                   : nullptr;
+    }
+
+    bool metal_backed(std::uint32_t layer) const {
+        return layer < k_metal.size() && k_metal[layer].valid();
+    }
+    std::uint8_t* k_data(std::uint32_t layer) {
+        if (metal_backed(layer)) {
+            return static_cast<std::uint8_t*>(k_metal[layer].contents());
+        }
+        return layer < k.size() ? k[layer].data() : nullptr;
+    }
+    std::uint8_t* v_data(std::uint32_t layer) {
+        if (metal_backed(layer)) {
+            return static_cast<std::uint8_t*>(v_metal[layer].contents());
+        }
+        return layer < v.size() ? v[layer].data() : nullptr;
+    }
+    const std::uint8_t* k_data(std::uint32_t layer) const {
+        if (metal_backed(layer)) {
+            return static_cast<const std::uint8_t*>(k_metal[layer].contents());
+        }
+        return layer < k.size() ? k[layer].data() : nullptr;
+    }
+    const std::uint8_t* v_data(std::uint32_t layer) const {
+        if (metal_backed(layer)) {
+            return static_cast<const std::uint8_t*>(v_metal[layer].contents());
+        }
+        return layer < v.size() ? v[layer].data() : nullptr;
+    }
+    void* k_mtl(std::uint32_t layer) {
+        return metal_backed(layer) ? k_metal[layer].native_buffer() : nullptr;
+    }
+    void* v_mtl(std::uint32_t layer) {
+        return metal_backed(layer) ? v_metal[layer].native_buffer() : nullptr;
     }
 };
 
@@ -249,6 +327,7 @@ struct Qwen4ExpWarmResult {
 class Qwen4ExpRunner {
 public:
     explicit Qwen4ExpRunner(const weights::GgufFile& gguf);
+    explicit Qwen4ExpRunner(const weights::WeightPack& pack);
 
     const Qwen4ExpConfig& config() const { return weights_.config(); }
     const Qwen4ExpWeights& weights() const { return weights_; }
@@ -272,7 +351,7 @@ public:
     struct ForwardState {
         std::uint32_t max_tokens = 0;
         std::uint32_t n_tokens = 0;
-        // Round K/V through F16 on append, as an F16 KV cache does. Off keeps
+        // Round K/V through F16 on append, as F16 KV Pages do. Off keeps
         // the exact F32 values.
         bool kv_f16 = false;
         std::vector<std::int32_t> tokens;
@@ -291,6 +370,10 @@ public:
         };
         std::vector<SsmState> ssm;
         std::vector<std::vector<float>> ple_conv; // [(conv_kernel-1)*ngram, hc*d]
+        // Hyper-Connection streams of the last evaluated token. A Prefix
+        // Checkpoint carries them so a 100% hit can run the LM head without
+        // re-evaluating the tip token.
+        std::vector<float> last_streams; // [hc*d]
         void reset();
     };
 
@@ -345,6 +428,10 @@ private:
     // the model file.
     void gather_ple_rows(std::span<const std::uint64_t> rows, std::uint32_t row_elems,
                          std::vector<float>& out) const;
+
+    // Final Hyper-Connection mixer plus the LM head over one token's residual
+    // streams.
+    std::vector<float> logits_from_streams(std::span<const float> streams) const;
 
     PleTableCache* ple_cache_ = nullptr;
 };

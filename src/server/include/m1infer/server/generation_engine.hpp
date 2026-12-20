@@ -71,6 +71,12 @@ struct EngineStatus {
     // without a PLE table; /status renders it as null in that case.
     bool has_ple_cache = false;
     core::PleCacheStats ple_cache;
+    // Sparse Attention Indexer availability (qwen4exp full-attention layers).
+    // Families without an indexer leave `has_sparse_indexer` false so /status
+    // renders it as null; when it is present but disabled, `reason` says why.
+    bool has_sparse_indexer = false;
+    bool sparse_indexer_enabled = false;
+    std::string sparse_indexer_reason;
 };
 
 // Generation seam between the HTTP layer and a concrete model runner.

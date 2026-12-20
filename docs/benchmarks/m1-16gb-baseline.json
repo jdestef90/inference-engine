@@ -1,4 +1,569 @@
 {
+  "workload_tiers": {
+    "_note": "Tier-keyed workloads (#93). Prompt length is independent of the generated-token tier (suite stays at 1024 cold / 4096 warm prefix). The authority for these values is WORKLOAD_TIERS in scripts/bench_suite.py; this file mirrors it and a unit test pins the copy. models_decode_tps/models_decode_wall_s and cold_prefill_tps were filled by the measurement phase (2026-12-20); null means no usable sample (see anomalies).",
+    "tiers": {
+      "short": 256,
+      "medium": 1024,
+      "long": 4096
+    },
+    "gating_default_generated_tokens": 1024,
+    "reference_decode_tps": {
+      "Qwen3.5-4B": 16.0,
+      "Gemma-4-12b": 9.6,
+      "Qwen3.6-35B-A3B": 10.5,
+      "Gemma-4-26B-A4B": 8.5,
+      "Qwen4-35B-A3B": 2.5
+    },
+    "estimated_decode_wall_s": {
+      "short": {
+        "Qwen3.5-4B": 16.0,
+        "Gemma-4-12b": 26.7,
+        "Qwen3.6-35B-A3B": 24.4,
+        "Gemma-4-26B-A4B": 30.1,
+        "Qwen4-35B-A3B": 102.4
+      },
+      "medium": {
+        "Qwen3.5-4B": 64.0,
+        "Gemma-4-12b": 106.7,
+        "Qwen3.6-35B-A3B": 97.5,
+        "Gemma-4-26B-A4B": 120.5,
+        "Qwen4-35B-A3B": 409.6
+      },
+      "long": {
+        "Qwen3.5-4B": 256.0,
+        "Gemma-4-12b": 426.7,
+        "Qwen3.6-35B-A3B": 390.1,
+        "Gemma-4-26B-A4B": 481.9,
+        "Qwen4-35B-A3B": 1638.4
+      }
+    },
+    "models_decode_tps": {
+      "Qwen3.5-4B": {
+        "short": 13.94,
+        "medium": 11.92,
+        "long": 7.56
+      },
+      "Gemma-4-12b": {
+        "short": 5.307,
+        "medium": 4.895,
+        "long": 4.608
+      },
+      "Qwen3.6-35B-A3B": {
+        "short": 7.85,
+        "medium": 7.66,
+        "long": 5.19
+      },
+      "Gemma-4-26B-A4B": {
+        "short": 6.81,
+        "medium": 5.06,
+        "long": 4.74
+      },
+      "Qwen4-35B-A3B": {
+        "short": 2.93,
+        "medium": 2.79,
+        "long": 2.35
+      }
+    },
+    "models_decode_wall_s": {
+      "Qwen3.5-4B": {
+        "short": 19.325,
+        "medium": 86.833,
+        "long": 543.063
+      },
+      "Gemma-4-12b": {
+        "short": 62.086,
+        "medium": 248.749,
+        "long": 249.347
+      },
+      "Qwen3.6-35B-A3B": {
+        "short": 35.145,
+        "medium": 136.179,
+        "long": 792.166
+      },
+      "Gemma-4-26B-A4B": {
+        "short": 40.659,
+        "medium": 205.518,
+        "long": 267.888
+      },
+      "Qwen4-35B-A3B": {
+        "short": 97.44,
+        "medium": 375.0,
+        "long": 1750.0
+      }
+    },
+    "gate_impact": {
+      "decode_floor_measured_at_generated_tokens": 64,
+      "decode_floor_now_measured_at_generated_tokens": 1024,
+      "note": "RE-BASELINE REQUIRED: MODEL_SPECS decode_gate_tps floors were set from 64-token decode runs. Longer generations lower tok/s, so at any generated length other than 64 the decode floor comparison is REPORTED (status REPORT), not gated, and is labelled 're-baseline required'. It remains a hard gate only at --decode-tokens 64. The measurement phase records new per-tier values and then the floors can be re-set. Current floors: Qwen3.5-4B 16.0, Gemma-4-12b 9.6, Qwen3.6-35B-A3B 10.5, Gemma-4-26B-A4B 8.5, Qwen4-35B-A3B 7.8.",
+      "parity_unchanged": "parity stays at its fixed 32-token exact-match budget and is NOT tiered.",
+      "pingpong_memory_unchanged": "pingpong and memory use fixed short turns (4-16 tokens) for TTFT/swap checks and are NOT tiered.",
+      "measurement_status": "2026-12-20: Qwen4-35B-A3B was re-measured on the Metal Expert-Streamed runner (merge of fix/qwen4exp-ple-parallel into integration/spec-92, branch invest/qwen4-metal-merge): cold prefill median 4.47 tok/s (3 samples, no timeout; one CONTENDED load sample 2.11), decode short/medium/long 2.93/2.79/2.35 tok/s. Its previous numbers measured the CPU parity tracer, not the product path. The Qwen4 7.8 tok/s floor still FAILs and must be re-set from stable Metal runs; the epic requires two stable baseline runs before promoting a number to a gate, so no decode floor is re-set yet."
+    },
+    "measurement_commands": {
+      "suite_per_tier": "python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer --gates performance --tier {short|medium|long} --models <name>",
+      "cli_per_tier": "build/src/cli/m1infer bench --model <model.gguf> --tier {short|medium|long}",
+      "record_back_into_this_file": "Fill models_decode_tps / models_decode_wall_s from the results JSON (bench-results.json: results[].measured.decode_tps_bench / decode_wall_s) and flip the note to measured."
+    },
+    "measured_utc": "2026-12-20T06:00:00Z",
+    "models_decode_tps_raw_bench": {
+      "Qwen3.5-4B": {
+        "short": 13.94,
+        "medium": 11.92,
+        "long": 7.56
+      },
+      "Gemma-4-12b": {
+        "short": 4.52,
+        "medium": 3.48,
+        "long": 3.49
+      },
+      "Qwen3.6-35B-A3B": {
+        "short": 7.85,
+        "medium": 7.66,
+        "long": 5.19
+      },
+      "Gemma-4-26B-A4B": {
+        "short": 6.81,
+        "medium": 5.06,
+        "long": 4.74
+      },
+      "Qwen4-35B-A3B": {
+        "short": 2.93,
+        "medium": 2.79,
+        "long": 2.35
+      }
+    },
+    "cold_prefill_tps": {
+      "Qwen3.5-4B": {
+        "short": {
+          "median_tps": 133.73,
+          "min_tps": 132.7,
+          "max_tps": 134.31,
+          "n": 3,
+          "samples_tps": [
+            133.73,
+            134.31,
+            132.7
+          ],
+          "contended": false,
+          "contention_reasons": []
+        },
+        "medium": {
+          "median_tps": 133.72,
+          "min_tps": 133.54,
+          "max_tps": 133.92,
+          "n": 3,
+          "samples_tps": [
+            133.72,
+            133.92,
+            133.54
+          ],
+          "contended": false,
+          "contention_reasons": []
+        },
+        "long": {
+          "median_tps": 133.35,
+          "min_tps": 133.16,
+          "max_tps": 134.0,
+          "n": 3,
+          "samples_tps": [
+            133.35,
+            134.0,
+            133.16
+          ],
+          "contended": false,
+          "contention_reasons": []
+        }
+      },
+      "Gemma-4-12b": {
+        "short": {
+          "median_tps": 46.78,
+          "min_tps": 46.7,
+          "max_tps": 47.13,
+          "n": 3,
+          "samples_tps": [
+            46.78,
+            47.13,
+            46.7
+          ],
+          "contended": true,
+          "contention_reasons": [
+            "swap_delta_mib=2.18>0"
+          ]
+        },
+        "medium": {
+          "median_tps": 46.59,
+          "min_tps": 46.34,
+          "max_tps": 46.67,
+          "n": 3,
+          "samples_tps": [
+            46.67,
+            46.59,
+            46.34
+          ],
+          "contended": true,
+          "contention_reasons": [
+            "swap_delta_mib=18.88>0",
+            "swap_delta_mib=36.93>0",
+            "swap_delta_mib=6.44>0"
+          ]
+        },
+        "long": {
+          "median_tps": 46.49,
+          "min_tps": 46.41,
+          "max_tps": 46.79,
+          "n": 3,
+          "samples_tps": [
+            46.79,
+            46.41,
+            46.49
+          ],
+          "contended": true,
+          "contention_reasons": [
+            "swap_delta_mib=24.56>0"
+          ]
+        }
+      },
+      "Qwen3.6-35B-A3B": {
+        "short": {
+          "median_tps": 124.26,
+          "min_tps": 124.2,
+          "max_tps": 124.64,
+          "n": 3,
+          "samples_tps": [
+            124.26,
+            124.2,
+            124.64
+          ],
+          "contended": false,
+          "contention_reasons": []
+        },
+        "medium": {
+          "median_tps": 124.08,
+          "min_tps": 123.04,
+          "max_tps": 124.14,
+          "n": 3,
+          "samples_tps": [
+            124.08,
+            123.04,
+            124.14
+          ],
+          "contended": false,
+          "contention_reasons": []
+        },
+        "long": {
+          "median_tps": 123.94,
+          "min_tps": 122.91,
+          "max_tps": 124.58,
+          "n": 3,
+          "samples_tps": [
+            122.91,
+            123.94,
+            124.58
+          ],
+          "contended": false,
+          "contention_reasons": []
+        }
+      },
+      "Gemma-4-26B-A4B": {
+        "short": {
+          "median_tps": 77.32,
+          "min_tps": 77.02,
+          "max_tps": 77.5,
+          "n": 3,
+          "samples_tps": [
+            77.02,
+            77.5,
+            77.32
+          ],
+          "contended": true,
+          "contention_reasons": [
+            "load_avg_1m=2.09>2",
+            "load_avg_1m=2.26>2",
+            "load_avg_1m=2.40>2"
+          ]
+        },
+        "medium": {
+          "median_tps": 77.33,
+          "min_tps": 76.86,
+          "max_tps": 77.55,
+          "n": 3,
+          "samples_tps": [
+            76.86,
+            77.33,
+            77.55
+          ],
+          "contended": false,
+          "contention_reasons": []
+        },
+        "long": {
+          "median_tps": 77.3,
+          "min_tps": 76.78,
+          "max_tps": 77.51,
+          "n": 3,
+          "samples_tps": [
+            76.78,
+            77.3,
+            77.51
+          ],
+          "contended": false,
+          "contention_reasons": []
+        }
+      },
+      "Qwen4-35B-A3B": {
+        "short": {
+          "median_tps": 4.47,
+          "min_tps": 4.45,
+          "max_tps": 4.47,
+          "n": 3,
+          "samples_tps": [
+            4.45,
+            4.47,
+            4.47
+          ],
+          "contended": true,
+          "contention_reasons": [
+            "1-minute load average 2.11 > 2.0 on one sample"
+          ]
+        },
+        "medium": {
+          "median_tps": 4.47,
+          "min_tps": 4.45,
+          "max_tps": 4.47,
+          "n": 3,
+          "samples_tps": [
+            4.45,
+            4.47,
+            4.47
+          ],
+          "contended": true,
+          "contention_reasons": [
+            "1-minute load average 2.11 > 2.0 on one sample"
+          ]
+        },
+        "long": {
+          "median_tps": 4.47,
+          "min_tps": 4.45,
+          "max_tps": 4.47,
+          "n": 3,
+          "samples_tps": [
+            4.45,
+            4.47,
+            4.47
+          ],
+          "contended": true,
+          "contention_reasons": [
+            "1-minute load average 2.11 > 2.0 on one sample"
+          ]
+        }
+      }
+    },
+    "anomalies": [
+      "Qwen4-35B-A3B: re-measured on the Metal Expert-Streamed runner (invest/qwen4-metal-merge). The earlier 0.22 tok/s entries measured the CPU parity tracer, which has no PLE or expert cache, and were replaced. Cold prefill is tier-independent, so one 3-sample batch is recorded under every tier; one sample had a 2.11 load average (>2.0) so the row is CONTENDED, but the samples agreed within 0.02 tok/s.",
+      "Gemma-4-12b: at least one run was marked CONTENDED - its numbers are unreliable and should be re-measured on a quiet machine.",
+      "Gemma-4-26B-A4B: at least one run was marked CONTENDED - its numbers are unreliable and should be re-measured on a quiet machine.",
+      "Gemma-4-12b: models_decode_tps records the serve+MTP effective rate; models_decode_tps_raw_bench holds the lower raw bench decode rate."
+    ],
+    "cli_runs": {
+      "short": {
+        "Gemma-4-12b": {
+          "model": "/Users/justin/models/gguf/gemma-4-12b-it-UD-Q5_K_XL.gguf",
+          "kv_type": "Q8_0",
+          "prompt_n": 13,
+          "predicted_n": 256,
+          "prefill_ms": 2482.57,
+          "prompt_per_second": 5.24,
+          "decode_ms": 56957.45,
+          "predicted_per_second": 4.49
+        },
+        "Gemma-4-26B-A4B": {
+          "model": "/Users/justin/models/gguf/gemma-4-26B-A4B-it-UD-IQ4_NL.gguf",
+          "kv_type": "Q8_0",
+          "prompt_n": 13,
+          "predicted_n": 256,
+          "prefill_ms": 2461.34,
+          "prompt_per_second": 4.88,
+          "decode_ms": 37873.74,
+          "predicted_per_second": 6.76,
+          "load_ms": 901.66,
+          "expert_cache_hits": 59064,
+          "expert_cache_misses": 3575,
+          "expert_cache_hit_rate": 0.94
+        },
+        "Qwen3.5-4B": {
+          "model": "/Users/justin/models/gguf/Qwen3.5-4B-UD-Q4_K_XL.gguf",
+          "kv_type": "Q8_0",
+          "prompt_n": 13,
+          "predicted_n": 256,
+          "prefill_ms": 524.91,
+          "prompt_per_second": 22.86,
+          "decode_ms": 18358.65,
+          "predicted_per_second": 13.94
+        },
+        "Qwen3.6-35B-A3B": {
+          "model": "/Users/justin/models/gguf/Qwen3.6-35B-A3B-IQ4_XS/Qwen_Qwen3.6-35B-A3B-IQ4_XS.gguf",
+          "kv_type": "Q8_0",
+          "prompt_n": 13,
+          "predicted_n": 256,
+          "prefill_ms": 2400.91,
+          "prompt_per_second": 5.0,
+          "decode_ms": 32187.75,
+          "predicted_per_second": 7.95,
+          "load_ms": 676.17,
+          "expert_cache_hits": 78570,
+          "expert_cache_misses": 5124,
+          "expert_cache_hit_rate": 0.94
+        },
+        "Qwen4-35B-A3B": {
+          "model": "/Users/justin/models/gguf/Qwen4-35B-A3B-UD-IQ4_NL/UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf",
+          "kv_type": "Q8_0",
+          "runner": "metal",
+          "prompt_n": 13,
+          "predicted_n": 256,
+          "prefill_ms": 7779.31,
+          "prompt_per_second": 1.67,
+          "decode_ms": 87444.06,
+          "predicted_per_second": 2.93,
+          "load_ms": 1236.13,
+          "expert_cache_hits": 79602,
+          "expert_cache_misses": 3109,
+          "expert_cache_hit_rate": 0.9624,
+          "wall_s": 97.44
+        }
+      },
+      "medium": {
+        "Gemma-4-12b": {
+          "model": "/Users/justin/models/gguf/gemma-4-12b-it-UD-Q5_K_XL.gguf",
+          "kv_type": "Q8_0",
+          "prompt_n": 13,
+          "predicted_n": 890,
+          "prefill_ms": 2469.79,
+          "prompt_per_second": 5.26,
+          "decode_ms": 260459.87,
+          "predicted_per_second": 3.42
+        },
+        "Gemma-4-26B-A4B": {
+          "model": "/Users/justin/models/gguf/gemma-4-26B-A4B-it-UD-IQ4_NL.gguf",
+          "kv_type": "Q8_0",
+          "prompt_n": 13,
+          "predicted_n": 752,
+          "prefill_ms": 2460.82,
+          "prompt_per_second": 4.88,
+          "decode_ms": 135289.47,
+          "predicted_per_second": 5.56,
+          "load_ms": 914.8,
+          "expert_cache_hits": 175143,
+          "expert_cache_misses": 6536,
+          "expert_cache_hit_rate": 0.96
+        },
+        "Qwen3.5-4B": {
+          "model": "/Users/justin/models/gguf/Qwen3.5-4B-UD-Q4_K_XL.gguf",
+          "kv_type": "Q8_0",
+          "prompt_n": 13,
+          "predicted_n": 1024,
+          "prefill_ms": 538.1,
+          "prompt_per_second": 22.3,
+          "decode_ms": 85906.96,
+          "predicted_per_second": 11.92
+        },
+        "Qwen3.6-35B-A3B": {
+          "model": "/Users/justin/models/gguf/Qwen3.6-35B-A3B-IQ4_XS/Qwen_Qwen3.6-35B-A3B-IQ4_XS.gguf",
+          "kv_type": "Q8_0",
+          "prompt_n": 13,
+          "predicted_n": 1024,
+          "prefill_ms": 2422.66,
+          "prompt_per_second": 4.95,
+          "decode_ms": 132813.69,
+          "predicted_per_second": 7.71,
+          "load_ms": 677.35,
+          "expert_cache_hits": 324015,
+          "expert_cache_misses": 5439,
+          "expert_cache_hit_rate": 0.98
+        },
+        "Qwen4-35B-A3B": {
+          "model": "/Users/justin/models/gguf/Qwen4-35B-A3B-UD-IQ4_NL/UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf",
+          "kv_type": "Q8_0",
+          "runner": "metal",
+          "prompt_n": 13,
+          "predicted_n": 1024,
+          "prefill_ms": 6470.69,
+          "prompt_per_second": 2.01,
+          "decode_ms": 366803.61,
+          "predicted_per_second": 2.79,
+          "load_ms": 1186.92,
+          "expert_cache_hits": 316696,
+          "expert_cache_misses": 11775,
+          "expert_cache_hit_rate": 0.9642,
+          "wall_s": 375.0
+        }
+      },
+      "long": {
+        "Gemma-4-12b": {
+          "model": "/Users/justin/models/gguf/gemma-4-12b-it-UD-Q5_K_XL.gguf",
+          "kv_type": "Q8_0",
+          "prompt_n": 13,
+          "predicted_n": 890,
+          "prefill_ms": 2854.97,
+          "prompt_per_second": 4.55,
+          "decode_ms": 260642.02,
+          "predicted_per_second": 3.41
+        },
+        "Gemma-4-26B-A4B": {
+          "model": "/Users/justin/models/gguf/gemma-4-26B-A4B-it-UD-IQ4_NL.gguf",
+          "kv_type": "Q8_0",
+          "prompt_n": 13,
+          "predicted_n": 752,
+          "prefill_ms": 2481.5,
+          "prompt_per_second": 4.84,
+          "decode_ms": 135416.06,
+          "predicted_per_second": 5.55,
+          "load_ms": 974.48,
+          "expert_cache_hits": 175143,
+          "expert_cache_misses": 6536,
+          "expert_cache_hit_rate": 0.96
+        },
+        "Qwen3.5-4B": {
+          "model": "/Users/justin/models/gguf/Qwen3.5-4B-UD-Q4_K_XL.gguf",
+          "kv_type": "Q8_0",
+          "prompt_n": 13,
+          "predicted_n": 1058,
+          "prefill_ms": 535.61,
+          "prompt_per_second": 22.4,
+          "decode_ms": 89624.07,
+          "predicted_per_second": 11.8
+        },
+        "Qwen3.6-35B-A3B": {
+          "model": "/Users/justin/models/gguf/Qwen3.6-35B-A3B-IQ4_XS/Qwen_Qwen3.6-35B-A3B-IQ4_XS.gguf",
+          "kv_type": "Q8_0",
+          "prompt_n": 13,
+          "predicted_n": 4096,
+          "prefill_ms": 2407.23,
+          "prompt_per_second": 4.98,
+          "decode_ms": 787838.41,
+          "predicted_per_second": 5.2,
+          "load_ms": 685.45,
+          "expert_cache_hits": 1306935,
+          "expert_cache_misses": 5559,
+          "expert_cache_hit_rate": 1.0
+        },
+        "Qwen4-35B-A3B": {
+          "model": "/Users/justin/models/gguf/Qwen4-35B-A3B-UD-IQ4_NL/UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf",
+          "kv_type": "Q8_0",
+          "runner": "metal",
+          "prompt_n": 13,
+          "predicted_n": 4096,
+          "prefill_ms": 5849.01,
+          "prompt_per_second": 2.22,
+          "decode_ms": 1741770.43,
+          "predicted_per_second": 2.35,
+          "load_ms": 1259.68,
+          "expert_cache_hits": 1258889,
+          "expert_cache_misses": 52622,
+          "expert_cache_hit_rate": 0.9599,
+          "wall_s": 1750.0
+        }
+      }
+    }
+  },
   "timestamp_utc": "2026-12-12T23:58:05.705561+00:00",
   "initial_unload": true,
   "initial_system_memory": {
@@ -5646,6 +6211,37 @@
           "split.tensors.count": 912,
           "split.count": 2
         }
+      }
+    }
+  },
+  "subagent_handoff": {
+    "status": "measured-report-only",
+    "note": "Sub-agent handoff scenario (#95). REPORTED METRIC, NOT A GATE YET: opt-in via --gates subagent, never FAILs, and is promoted to a hard gate only after two stable baseline runs. Measured 2026-12-20: the restored main turn evaluated only the 64-token suffix with 8192 cached prefix tokens (no re-prefill), 0.00 MiB swap delta.",
+    "command": "python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer --gates subagent --models Qwen3.5-4B --allow-skip",
+    "direct_command": "build/src/cli/m1infer bench --model <Qwen3.5-4B.gguf> --warm-prefix --subagent-handoff --subagent-main-tokens 8192 --subagent-sub-tokens 2048 --prefix-store-dir /tmp/subagent-prefix-store --prefix-store-gib 2 --max-tokens 8",
+    "measured_utc": "2026-12-20T08:46:14.253345+00:00",
+    "models": {
+      "Qwen3.5-4B": {
+        "main_prefix_n": 8192,
+        "main_before_ttft_ms": 654.3,
+        "main_after_ttft_ms": 706.04,
+        "main_after_prompt_n": 64,
+        "main_after_cache_n": 8192,
+        "prefix_spill_ms": 327.72,
+        "prefix_restore_ms": 62.42,
+        "spill_bytes": 199802880,
+        "restore_bytes": 195346432,
+        "swap_delta_mib": 0.0,
+        "sub_prompt_n": 2048,
+        "sub_ttft_ms": 15273.26,
+        "evaluated_ok": true,
+        "bytes_ok": true,
+        "swap_ok": true,
+        "would_gate_pass": true
+      },
+      "Qwen4-35B-A3B": {
+        "status": "documented-limitation",
+        "note": "qwen4exp's bench runner does not own a paged PrefixPool, so --warm-prefix / --prefix-store-* / --subagent-handoff exit 2; serve keeps its Prefix State path."
       }
     }
   }

@@ -417,6 +417,129 @@ std::vector<std::uint32_t> cpu_topk(const std::vector<float>& scores, std::uint3
 } // namespace
 
 // ---------------------------------------------------------------------------
+// Sparse gather attention
+// ---------------------------------------------------------------------------
+
+TEST_CASE("sparse gather attention reads only the selected blocks") {
+    MetalEnv env;
+    SparseIndexer indexer((__bridge void*)env.device, *env.runtime);
+
+    constexpr std::uint32_t P = 8;     // page tokens
+    constexpr std::uint32_t HKV = 1;   // shared KV head
+    constexpr std::uint32_t HQ = 2;    // query heads (GQA 2:1)
+    constexpr std::uint32_t DH = 32;   // one 32-wide block per position
+    constexpr std::uint32_t kv_len = 20;
+    constexpr std::uint32_t cr = 2;
+    constexpr std::uint32_t top_k = 4;
+    constexpr std::uint32_t M = 3;
+    constexpr std::uint32_t q_start = 8;
+    const std::uint32_t n_blocks = (kv_len + cr - 1) / cr;
+    const std::uint32_t n_pages = (kv_len + P - 1) / P;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
+    REQUIRE(top_k < n_blocks);
+
+    std::mt19937 rng(17);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+
+    std::vector<float> q(static_cast<std::size_t>(M) * HQ * DH);
+    for (auto& x : q) x = round_f16(dist(rng));
+    const std::size_t page_elems = static_cast<std::size_t>(HKV) * P * DH;
+    std::vector<float> k(page_elems * n_pages), v(page_elems * n_pages);
+    for (auto& x : k) x = round_f16(dist(rng));
+    for (auto& x : v) x = round_f16(dist(rng));
+
+    // Shuffled physical page mapping.
+    std::vector<std::uint32_t> pt(n_pages);
+    for (std::uint32_t p = 0; p < n_pages; ++p) pt[p] = (p + 1) % n_pages;
+
+    // A proper subset of the causal blocks per query.
+    std::vector<std::uint32_t> sel = {
+        0, 1, 3, 4,
+        1, 2, 5, 6,
+        0, 3, 4, 7,
+    };
+
+    auto to_buf = [](const std::vector<float>& src) {
+        ZeroCopyBuffer buf(src.size() * sizeof(std::uint16_t));
+        const auto h = to_f16(src);
+        std::memcpy(buf.contents(), h.data(), h.size() * sizeof(std::uint16_t));
+        return buf;
+    };
+    ZeroCopyBuffer q_buf = to_buf(q);
+    ZeroCopyBuffer k_buf = to_buf(k);
+    ZeroCopyBuffer v_buf = to_buf(v);
+    ZeroCopyBuffer pt_buf(n_pages * sizeof(std::uint32_t));
+    std::memcpy(pt_buf.contents(), pt.data(), pt.size() * sizeof(std::uint32_t));
+    ZeroCopyBuffer sel_buf(sel.size() * sizeof(std::uint32_t));
+    std::memcpy(sel_buf.contents(), sel.data(), sel.size() * sizeof(std::uint32_t));
+    ZeroCopyBuffer out_buf(static_cast<std::size_t>(M) * HQ * DH * sizeof(std::uint16_t));
+    std::memset(out_buf.contents(), 0, out_buf.size());
+
+    id<MTLCommandBuffer> cb = env.command_buffer();
+    indexer.encode_gather_attention((__bridge void*)cb,
+                                    q_buf.native_buffer(), 0,
+                                    k_buf.native_buffer(), v_buf.native_buffer(),
+                                    pt_buf.native_buffer(),
+                                    sel_buf.native_buffer(), 0,
+                                    out_buf.native_buffer(), 0,
+                                    q_start, M, kv_len, top_k, cr, top_k,
+                                    HQ, HKV, DH, P, scale);
+    finish(cb);
+
+    auto kv_at = [&](const std::vector<float>& buf, std::uint32_t pos,
+                     std::uint32_t d) {
+        const std::uint32_t phys = pt[pos / P];
+        return static_cast<double>(buf[(static_cast<std::size_t>(phys) * HKV * P +
+                                        pos % P) *
+                                           DH +
+                                       d]);
+    };
+
+    const auto* got = static_cast<const std::uint16_t*>(out_buf.contents());
+    for (std::uint32_t m = 0; m < M; ++m) {
+        const std::uint32_t q_pos = q_start + m;
+        for (std::uint32_t h = 0; h < HQ; ++h) {
+            std::vector<std::uint32_t> positions;
+            for (std::uint32_t s = 0; s < top_k; ++s) {
+                const std::uint32_t b = sel[static_cast<std::size_t>(m) * top_k + s];
+                const std::uint32_t begin = b * cr;
+                const std::uint32_t end = std::min(begin + cr, std::min(kv_len, q_pos + 1));
+                for (std::uint32_t pos = begin; pos < end; ++pos) positions.push_back(pos);
+            }
+            REQUIRE_FALSE(positions.empty());
+            std::vector<double> scores(positions.size());
+            double max_score = -std::numeric_limits<double>::infinity();
+            for (std::size_t i = 0; i < positions.size(); ++i) {
+                double acc = 0.0;
+                for (std::uint32_t d = 0; d < DH; ++d) {
+                    acc += static_cast<double>(
+                               q[(static_cast<std::size_t>(m) * HQ + h) * DH + d]) *
+                           kv_at(k, positions[i], d);
+                }
+                scores[i] = acc * scale;
+                max_score = std::max(max_score, scores[i]);
+            }
+            double denom = 0.0;
+            for (auto& s : scores) {
+                s = std::exp(s - max_score);
+                denom += s;
+            }
+            for (std::uint32_t d = 0; d < DH; ++d) {
+                double acc = 0.0;
+                for (std::size_t i = 0; i < positions.size(); ++i) {
+                    acc += scores[i] / denom * kv_at(v, positions[i], d);
+                }
+                const float want = round_f16(static_cast<float>(acc));
+                const float g =
+                    f16_bits_to_f32(got[(static_cast<std::size_t>(m) * HQ + h) * DH + d]);
+                CHECK(std::abs(g - want) <= 2e-3f + 2e-3f * std::abs(want));
+            }
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
 // Indexer score / compression kernel
 // ---------------------------------------------------------------------------
 

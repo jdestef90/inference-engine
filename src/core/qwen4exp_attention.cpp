@@ -1,5 +1,7 @@
 #include <m1infer/core/qwen4exp_attention.hpp>
 
+#include "qwen4exp_internal.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -9,10 +11,6 @@
 namespace m1infer::core {
 
 namespace {
-
-constexpr std::size_t align256(std::size_t v) {
-    return (v + 255u) & ~std::size_t(255u);
-}
 
 // Queries are scored and selected in tiles so the score matrix stays bounded
 // by tile * n_blocks instead of chunk * n_blocks.
@@ -50,24 +48,6 @@ void require_tensor_1d(const TensorSlice& t, std::uint64_t ne0, std::string_view
     }
 }
 
-// Quantized linear over F16 activations: y = W * x with W stored [N, K].
-void encode_linear(metal::DenseKernels& kernels,
-                   void* cmd_buf,
-                   const TensorSlice& w,
-                   void* x_buf,
-                   std::size_t x_offset,
-                   void* y_buf,
-                   std::size_t y_offset,
-                   std::uint32_t M) {
-    kernels.encode_linear(cmd_buf, w.qtype, w.mtl_buffer, w.offset,
-                          x_buf, x_offset,
-                          y_buf, y_offset,
-                          M,
-                          static_cast<std::uint32_t>(w.ne[1]),
-                          static_cast<std::uint32_t>(w.ne[0]),
-                          /*x_is_f16=*/true, /*y_is_f16=*/true);
-}
-
 } // namespace
 
 Qwen4ExpLayerKind qwen4exp_layer_kind(const Qwen4ExpConfig& cfg, std::uint32_t layer_idx) {
@@ -87,7 +67,9 @@ Qwen4ExpFullAttentionLayer::Qwen4ExpFullAttentionLayer(const Qwen4ExpConfig& cfg
     : cfg_(cfg)
     , kernels_(kernels)
     , paged_attn_(paged_attn)
-    , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens)) {
+    , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
+    , pre_norm_(opts.pre_norm)
+    , residual_add_(opts.residual_add) {
     if (opts.page_tokens == 0) {
         throw std::invalid_argument(
             "Qwen4ExpFullAttentionLayer: page_tokens must be > 0");
@@ -195,7 +177,7 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
     const std::uint32_t q_dim = cfg_.n_q_heads * cfg_.d_head;
     const std::uint32_t kv_dim = cfg_.n_kv_heads * cfg_.d_head;
 
-    require_tensor_1d(weights.attn_norm, cfg_.d_model, "attn_norm.weight");
+    if (pre_norm_) require_tensor_1d(weights.attn_norm, cfg_.d_model, "attn_norm.weight");
     require_tensor_2d(weights.attn_q, cfg_.d_model, 2u * q_dim, "attn_q.weight");
     require_tensor_2d(weights.attn_k, cfg_.d_model, kv_dim, "attn_k.weight");
     require_tensor_2d(weights.attn_v, cfg_.d_model, kv_dim, "attn_v.weight");
@@ -247,20 +229,27 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
     void* x_buf = chunk.mtl_buffer;
     const std::size_t x_off = chunk.offset;
 
-    // 1. Pre-attention RMSNorm.
-    kernels_.encode_rmsnorm(cmd_buf,
-                            x_buf, x_off,
-                            weights.attn_norm.mtl_buffer, weights.attn_norm.offset,
-                            sb, off_norm_,
-                            M, cfg_.d_model, cfg_.rms_norm_eps,
-                            /*weight_offset=*/0.0f,
-                            /*x_is_f16=*/true, /*weight_is_f16=*/false,
-                            /*out_is_f16=*/true);
+    // 1. Pre-attention RMSNorm (standalone contract only: the trunk input is
+    //    already normalized by the Hyper-Connection mixer).
+    const void* norm_buf = x_buf;
+    std::size_t norm_off = x_off;
+    if (pre_norm_) {
+        kernels_.encode_rmsnorm(cmd_buf,
+                                x_buf, x_off,
+                                weights.attn_norm.mtl_buffer, weights.attn_norm.offset,
+                                sb, off_norm_,
+                                M, cfg_.d_model, cfg_.rms_norm_eps,
+                                /*weight_offset=*/0.0f,
+                                /*x_is_f16=*/true, /*weight_is_f16=*/false,
+                                /*out_is_f16=*/true);
+        norm_buf = sb;
+        norm_off = off_norm_;
+    }
 
     // 2. Q(+gate) / K / V projections.
-    encode_linear(kernels_, cmd_buf, weights.attn_q, sb, off_norm_, sb, off_q_gate_, M);
-    encode_linear(kernels_, cmd_buf, weights.attn_k, sb, off_norm_, sb, off_k_, M);
-    encode_linear(kernels_, cmd_buf, weights.attn_v, sb, off_norm_, sb, off_v_, M);
+    encode_linear(kernels_, cmd_buf, weights.attn_q, norm_buf, norm_off, sb, off_q_gate_, M);
+    encode_linear(kernels_, cmd_buf, weights.attn_k, norm_buf, norm_off, sb, off_k_, M);
+    encode_linear(kernels_, cmd_buf, weights.attn_v, norm_buf, norm_off, sb, off_v_, M);
 
     // 3. Split the interleaved per-head [q, gate] rows.
     kernels_.encode_deinterleave_q_gate(cmd_buf,
@@ -317,7 +306,8 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
         metal::SparseIndexer& ix = *indexer->kernel;
         const Qwen4ExpIndexerWeights& iw = *indexer->weights;
 
-        ix.encode_f16_to_bf16(cmd_buf, sb, off_norm_, sb, off_idx_bf16_, M * cfg_.d_model);
+        ix.encode_f16_to_bf16(cmd_buf, norm_buf, norm_off, sb, off_idx_bf16_,
+                              M * cfg_.d_model);
         ix.encode_matmul_bf16_nt(cmd_buf, sb, off_idx_bf16_,
                                 iw.k_proj.mtl_buffer, iw.k_proj.offset,
                                 sb, off_idx_k_, M, idx_k_dim, cfg_.d_model);
@@ -412,12 +402,23 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
     encode_linear(kernels_, cmd_buf, weights.attn_output,
                   sb, off_attn_out_, sb, off_proj_, M);
 
-    kernels_.encode_residual_add(cmd_buf,
-                                 x_buf, x_off,
-                                 sb, off_proj_,
-                                 x_buf, x_off,
-                                 M * cfg_.d_model, 1.0f,
-                                 /*io_is_f16=*/true);
+    if (residual_add_) {
+        kernels_.encode_residual_add(cmd_buf,
+                                     x_buf, x_off,
+                                     sb, off_proj_,
+                                     x_buf, x_off,
+                                     M * cfg_.d_model, 1.0f,
+                                     /*io_is_f16=*/true);
+    } else {
+        // Sublayer contract: hand back the projection alone. residual_add_op
+        // with a = b = src and scale 0 is an exact F16 copy.
+        kernels_.encode_residual_add(cmd_buf,
+                                     sb, off_proj_,
+                                     sb, off_proj_,
+                                     x_buf, x_off,
+                                     M * cfg_.d_model, 0.0f,
+                                     /*io_is_f16=*/true);
+    }
 
     if (indexer != nullptr && indexer->result != nullptr) {
         Qwen4ExpIndexerResult& res = *indexer->result;

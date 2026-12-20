@@ -78,7 +78,7 @@ metal::ShaderLibraryOptions make_shader_options(const Qwen35RunnerOptions& opts)
 std::uint64_t ActivePrefixState::allocated_bytes() const {
     std::uint64_t total = page_table_buf.size();
     for (const auto& kv : attn_kv) {
-        total += kv.k_pages.size() + kv.v_pages.size();
+        total += kv.k_pages.size() + kv.v_pages.size() + kv.indexer_k_pages.size();
     }
     for (const auto& ssm : ssm_states) {
         total += ssm.conv_bytes() + ssm.ssm_bytes();
@@ -450,7 +450,19 @@ Qwen35Runner::Qwen35Runner(const weights::GgufFile& gguf,
                            const RamResidentModelPool& pool,
                            const Qwen35RunnerOptions& opts,
                            MemoryLedger* ledger)
-    : cfg_(Qwen35Config::from_gguf(gguf))
+    : Qwen35Runner(Qwen35Config::from_gguf(gguf), pool, opts, ledger) {}
+
+Qwen35Runner::Qwen35Runner(const weights::WeightPack& pack,
+                           const RamResidentModelPool& pool,
+                           const Qwen35RunnerOptions& opts,
+                           MemoryLedger* ledger)
+    : Qwen35Runner(Qwen35Config::from_weight_pack(pack), pool, opts, ledger) {}
+
+Qwen35Runner::Qwen35Runner(const Qwen35Config& cfg,
+                           const RamResidentModelPool& pool,
+                           const Qwen35RunnerOptions& opts,
+                           MemoryLedger* ledger)
+    : cfg_(cfg)
     , shader_runtime_(device_.handle(), make_shader_options(opts))
     , kernels_(device_.handle(), shader_runtime_)
     , paged_attn_(device_.handle(), shader_runtime_)

@@ -2,7 +2,7 @@
 
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/metal/zero_copy_buffer.hpp>
-#include <m1infer/weights/gguf.hpp>
+#include <m1infer/weights/weight_pack.hpp>
 
 #include <cstdint>
 #include <string>
@@ -56,6 +56,13 @@ public:
 
     static RamResidentModelPool load(
         const weights::GgufFile& gguf,
+        MemoryLedger& ledger,
+        std::uint64_t scratch_bytes = kDefaultRamResidentScratchBytes);
+
+    // Weight Pack overload: loads the pinned dense tensors from a .m1pack or
+    // from the transparent raw (split) GGUF fallback.
+    static RamResidentModelPool load(
+        const weights::WeightPack& pack,
         MemoryLedger& ledger,
         std::uint64_t scratch_bytes = kDefaultRamResidentScratchBytes);
 

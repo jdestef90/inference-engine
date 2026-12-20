@@ -98,7 +98,9 @@ void HyperConnection::mix(void* cmd_buf,
                           const HyperConnectionConfig& cfg,
                           const HyperConnectionWeights& weights,
                           const void* streams_f16,
-                          void* sublayer_input_f16) {
+                          void* sublayer_input_f16,
+                          std::size_t streams_offset,
+                          std::size_t sublayer_input_offset) {
     validate(cfg, weights);
     impl_->ensure_scratch(cfg.n_streams, cfg.d_model, cfg.low_rank);
     const HcParams params = make_params(cfg);
@@ -110,7 +112,7 @@ void HyperConnection::mix(void* cmd_buf,
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
         [enc setComputePipelineState:impl_->norm_streams];
-        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(streams_f16) offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(streams_f16) offset:streams_offset atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:0 atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:2];
         [enc setBytes:&params length:sizeof(params) atIndex:3];
@@ -166,7 +168,7 @@ void HyperConnection::mix(void* cmd_buf,
         [enc setComputePipelineState:impl_->mix];
         [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:impl_->gate_offset atIndex:1];
-        [enc setBuffer:(__bridge id<MTLBuffer>)sublayer_input_f16 offset:0 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)sublayer_input_f16 offset:sublayer_input_offset atIndex:2];
         [enc setBytes:&params length:sizeof(params) atIndex:3];
         const NSUInteger tg = 256;
         [enc dispatchThreadgroups:MTLSizeMake((cfg.d_model + tg - 1) / tg, 1, 1)
@@ -178,7 +180,9 @@ void HyperConnection::update(void* cmd_buf,
                              const HyperConnectionConfig& cfg,
                              const HyperConnectionWeights& weights,
                              void* streams_f16,
-                             const void* sublayer_out_f16) {
+                             const void* sublayer_out_f16,
+                             std::size_t streams_offset,
+                             std::size_t sublayer_out_offset) {
     validate(cfg, weights);
     impl_->ensure_scratch(cfg.n_streams, cfg.d_model, cfg.low_rank);
     const HcParams params = make_params(cfg);
@@ -190,7 +194,7 @@ void HyperConnection::update(void* cmd_buf,
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
         [enc setComputePipelineState:impl_->norm_streams];
-        [enc setBuffer:(__bridge id<MTLBuffer>)streams_f16 offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)streams_f16 offset:streams_offset atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:0 atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:2];
         [enc setBytes:&params length:sizeof(params) atIndex:3];
@@ -218,8 +222,8 @@ void HyperConnection::update(void* cmd_buf,
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
         [enc setComputePipelineState:impl_->update];
-        [enc setBuffer:(__bridge id<MTLBuffer>)streams_f16 offset:0 atIndex:0];
-        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(sublayer_out_f16) offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)streams_f16 offset:streams_offset atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(sublayer_out_f16) offset:sublayer_out_offset atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:impl_->lo_offset atIndex:2];
         [enc setBytes:&params length:sizeof(params) atIndex:3];
         const NSUInteger tg = 256;

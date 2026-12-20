@@ -1,0 +1,1519 @@
+#include <m1infer/core/qwen4exp_metal_runner.hpp>
+
+#include "qwen4exp_internal.hpp"
+
+#include <m1infer/core/ple_table_cache.hpp>
+#include <m1infer/core/quant_utils.hpp>
+#include <m1infer/core/stage_profiler.hpp>
+
+#ifdef M1INFER_EMBEDDED_SHADER_HEADER
+#include M1INFER_EMBEDDED_SHADER_HEADER
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace m1infer::core {
+
+namespace {
+
+std::uint16_t f32_to_f16_bits(float v) {
+    const __fp16 h = static_cast<__fp16>(v);
+    std::uint16_t bits = 0;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+float f16_bits_to_f32(std::uint16_t bits) {
+    __fp16 h;
+    std::memcpy(&h, &bits, sizeof(h));
+    return static_cast<float>(h);
+}
+
+// Round-to-nearest-even F32 -> BF16, matching the Metal converter.
+std::uint16_t f32_to_bf16_bits(float v) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    if ((bits & 0x7f800000u) == 0x7f800000u) {
+        return static_cast<std::uint16_t>(bits >> 16); // inf / nan: preserve the high payload
+    }
+    const std::uint32_t lsb = (bits >> 16) & 1u;
+    bits += 0x7fffu + lsb;
+    return static_cast<std::uint16_t>(bits >> 16);
+}
+
+metal::ShaderLibraryOptions make_shader_options(const Qwen4ExpMetalRunnerOptions& opts) {
+    metal::ShaderLibraryOptions slo;
+    slo.shader_dir = opts.shader_dir;
+    slo.no_shader_cache = opts.no_shader_cache;
+#ifdef M1INFER_EMBEDDED_SHADER_HEADER
+    if (slo.shader_dir.empty()) {
+        slo.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
+        slo.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
+    }
+#endif
+    return slo;
+}
+
+TensorSlice require_tensor(const ExpertStreamedModelPool& pool, std::string_view name) {
+    const auto* tv = pool.find_tensor(name);
+    if (tv == nullptr) {
+        throw std::runtime_error("Qwen4ExpMetalRunner: missing required tensor '" +
+                                 std::string(name) + "'");
+    }
+    TensorSlice s;
+    s.mtl_buffer = pool.dense_buffer().native_buffer();
+    s.offset = tv->buffer_offset;
+    s.qtype = to_metal_quant(tv->descriptor.type, "Qwen4ExpMetalRunner");
+    for (int i = 0; i < 4; ++i) s.ne[i] = tv->descriptor.dims[i];
+    return s;
+}
+
+float silu(float x) { return x / (1.0f + std::exp(-x)); }
+float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+// Attributes a command buffer's own GPU execution time to `stage` when the
+// StageProfiler is enabled; otherwise just waits, exactly as before.
+void commit_wait_profiled(metal::DenseKernels& kernels, void* cmd, StageProfiler& prof,
+                          std::string_view stage) {
+    if (!prof.enabled()) {
+        kernels.commit_and_wait(cmd);
+        return;
+    }
+    prof.lap_gpu(stage, kernels.commit_and_wait_gpu_ms(cmd));
+}
+
+std::string stage_name(std::uint32_t n_tokens, std::string_view suffix) {
+    return std::string(n_tokens == 1 ? "decode." : "prefill.") + std::string(suffix);
+}
+
+std::vector<float> matvec(const std::vector<float>& w, std::uint32_t rows_out,
+                          std::uint32_t cols_in, std::span<const float> x) {
+    std::vector<float> y(rows_out, 0.0f);
+    // Each output row is an independent dot product with the same left-to-right
+    // double accumulation as the serial code, so the row split is bitwise
+    // identical while using every core on the host PLE projection.
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::uint32_t n_threads = std::min<std::uint32_t>(std::max(hw, 1u), rows_out);
+    if (n_threads <= 1 || rows_out < 64) {
+        for (std::uint32_t o = 0; o < rows_out; ++o) {
+            double acc = 0.0;
+            const float* row = w.data() + static_cast<std::size_t>(o) * cols_in;
+            for (std::uint32_t i = 0; i < cols_in; ++i) {
+                acc += static_cast<double>(row[i]) * static_cast<double>(x[i]);
+            }
+            y[o] = static_cast<float>(acc);
+        }
+        return y;
+    }
+
+    const std::uint32_t chunk = (rows_out + n_threads - 1) / n_threads;
+    std::vector<std::thread> workers;
+    workers.reserve(n_threads);
+    for (std::uint32_t t = 0; t < n_threads; ++t) {
+        const std::uint32_t begin = t * chunk;
+        const std::uint32_t end = std::min(rows_out, begin + chunk);
+        if (begin >= end) break;
+        workers.emplace_back([&w, &x, &y, begin, end, cols_in]() {
+            for (std::uint32_t o = begin; o < end; ++o) {
+                double acc = 0.0;
+                const float* row = w.data() + static_cast<std::size_t>(o) * cols_in;
+                for (std::uint32_t i = 0; i < cols_in; ++i) {
+                    acc += static_cast<double>(row[i]) * static_cast<double>(x[i]);
+                }
+                y[o] = static_cast<float>(acc);
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    return y;
+}
+
+std::vector<float> grouped_rms_norm(std::span<const float> x, const std::vector<float>& w,
+                                   std::uint32_t hc, std::uint32_t d, float eps) {
+    std::vector<float> y(x.size());
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        double ss = 0.0;
+        for (std::uint32_t i = 0; i < d; ++i) {
+            const float v = x[s * d + i];
+            ss += static_cast<double>(v) * v;
+        }
+        const float inv = static_cast<float>(1.0 / std::sqrt(ss / d + eps));
+        for (std::uint32_t i = 0; i < d; ++i) {
+            y[s * d + i] = x[s * d + i] * inv * w[s * d + i];
+        }
+    }
+    return y;
+}
+
+void shift_conv_history(std::vector<float>& hist, std::uint32_t rows, std::uint32_t width,
+                        const float* newest) {
+    if (rows == 0) return;
+    if (rows > 1) {
+        std::memmove(hist.data(), hist.data() + width,
+                     static_cast<std::size_t>(rows - 1) * width * sizeof(float));
+    }
+    std::memcpy(hist.data() + static_cast<std::size_t>(rows - 1) * width, newest,
+                width * sizeof(float));
+}
+
+std::string layer_prefix(std::uint32_t layer) {
+    return "blk." + std::to_string(layer) + ".";
+}
+
+// Row indices the PLE gather reads for token `t` of the full sequence.
+std::vector<std::uint32_t> ple_rows_for(const Qwen4ExpConfig& cfg,
+                                       const std::vector<std::int32_t>& seq,
+                                       std::uint32_t t) {
+    const std::uint32_t n_gram = cfg.ple_ngram_size;
+    const std::uint32_t per_gram = cfg.ple_heads_per_ngram;
+    const std::int32_t eos = static_cast<std::int32_t>(cfg.ple_eos_token_id);
+    std::vector<std::int32_t> ctx(n_gram);
+    ctx[0] = seq[t];
+    bool cut = false;
+    for (std::uint32_t s = 1; s < n_gram; ++s) {
+        const std::int32_t prev = (t >= s) ? seq[t - s] : -1;
+        if (cut || prev < 0 || prev == eos) {
+            cut = true;
+            ctx[s] = eos;
+        } else {
+            ctx[s] = prev;
+        }
+    }
+    std::vector<std::uint32_t> rows;
+    rows.reserve((n_gram - 1) * per_gram);
+    for (std::uint32_t n = 2; n <= n_gram; ++n) {
+        std::uint64_t mixed = static_cast<std::uint64_t>(ctx[0]) * cfg.ple_layer_multipliers[0];
+        for (std::uint32_t j = 1; j < n; ++j) {
+            mixed ^= static_cast<std::uint64_t>(ctx[j]) * cfg.ple_layer_multipliers[j];
+        }
+        const std::uint32_t base = (n - 2) * per_gram;
+        for (std::uint32_t g = 0; g < per_gram; ++g) {
+            const std::uint32_t h = base + g;
+            rows.push_back(static_cast<std::uint32_t>(
+                mixed % cfg.ple_head_vocab_sizes[h] + cfg.ple_head_offsets[h]));
+        }
+    }
+    return rows;
+}
+
+} // namespace
+
+void Qwen4ExpMetalState::reset() {
+    prefix.reset();
+    tokens.clear();
+    for (auto& c : ple_conv) std::fill(c.begin(), c.end(), 0.0f);
+    for (auto& ix : indexer) {
+        ix.used_sparse = false;
+        ix.n_blocks = 0;
+        ix.selected = 0;
+    }
+    last_streams.clear();
+}
+
+Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
+                                         MemoryLedger* ledger,
+                                         const Qwen4ExpMetalRunnerOptions& opts)
+    : weights_(Qwen4ExpWeights::bind(pool.weight_pack()))
+    , pool_(&pool)
+    , ledger_(ledger)
+    , shader_runtime_(device_.handle(), make_shader_options(opts))
+    , kernels_(device_.handle(), shader_runtime_)
+    , paged_attn_(device_.handle(), shader_runtime_)
+    , gdn_(device_.handle(), shader_runtime_)
+    , moe_kernels_(device_.handle(), shader_runtime_)
+    , hyper_connection_(device_.handle(), shader_runtime_)
+    , sparse_indexer_(device_.handle(), shader_runtime_)
+    , ple_(device_.handle(), shader_runtime_)
+    , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
+    , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
+    , kv_type_(opts.kv_type) {
+    cfg_ = weights_.config();
+    n_trunk_ = cfg_.trunk_layer_count();
+    if (n_trunk_ == 0) {
+        throw std::runtime_error("Qwen4ExpMetalRunner: no executable trunk layers");
+    }
+    if (pool.expert_count() != cfg_.n_experts) {
+        throw std::runtime_error("Qwen4ExpMetalRunner: expert count mismatch with weight pack");
+    }
+
+    ssm_layer_ = std::make_unique<Qwen4ExpSsmLayer>(
+        cfg_, kernels_, gdn_, moe_kernels_, hyper_connection_,
+        Qwen4ExpSsmLayerOptions{allocated_max_chunk_tokens_});
+    Qwen4ExpAttentionOptions aopts;
+    aopts.max_chunk_tokens = allocated_max_chunk_tokens_;
+    aopts.page_tokens = 256;
+    aopts.kv_type = kv_type_;
+    aopts.pre_norm = false;
+    aopts.residual_add = false;
+    attn_layer_ = std::make_unique<Qwen4ExpFullAttentionLayer>(cfg_, kernels_, paged_attn_,
+                                                              aopts);
+
+    Qwen4ExpPrefixPoolConfig pcfg;
+    pcfg.page_tokens = aopts.page_tokens;
+    pcfg.max_pool_pages = std::max<std::uint32_t>(1, opts.prefix_pool_pages);
+    pcfg.max_ram_bytes = opts.prefix_max_ram_bytes;
+    pcfg.periodic_checkpoint_interval = opts.prefix_periodic_checkpoint_interval;
+    pcfg.abort_checkpoint_min_new_tokens = opts.prefix_abort_checkpoint_min_new_tokens;
+    // The sparse indexer K cache is only read when the KV Pages are F16; the
+    // served path is Q8_0, so do not reserve bytes that are never read.
+    pcfg.indexer_k_pages = (kv_type_ == metal::KvQuantType::F16);
+    pcfg.metal_backed = true;
+    prefix_pool_ = std::make_unique<Qwen4ExpPrefixPool>(cfg_, pcfg, ledger_);
+
+    streams_ = metal::ZeroCopyBuffer(static_cast<std::size_t>(allocated_max_chunk_tokens_) *
+                                    cfg_.hyper_connection_count * cfg_.d_model *
+                                    sizeof(std::uint16_t));
+
+    load_weights();
+    plan_scratch();
+
+    if (StageProfiler::instance().enabled()) {
+        std::fprintf(stderr,
+                     "[stage] qwen4exp config: trunk_layers=%u d_model=%u hc=%u experts=%u "
+                     "top_k=%u expert_ff=%u shared_ff=%u full_attention=%u ple_layers=%zu "
+                     "ple_ngram=%u ple_heads_per_ngram=%u ple_embd=%u\n",
+                     n_trunk_, cfg_.d_model, cfg_.hyper_connection_count, cfg_.n_experts,
+                     cfg_.top_k_experts, cfg_.expert_ff, cfg_.shared_ff,
+                     cfg_.full_attention_count(), cfg_.ple_layers.size(), cfg_.ple_ngram_size,
+                     cfg_.ple_heads_per_ngram, cfg_.ple_embd_per_layer);
+    }
+}
+
+Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
+    if (decode_active_ && prefix_pool_) {
+        try {
+            prefix_pool_->cache().abort_branch_write(
+                decode_plan_.pin_handle, {}, decode_plan_, decode_branch_id_, std::nullopt);
+        } catch (...) {
+        }
+    }
+    prefix_pool_.reset();
+    scratch_.release();
+    streams_.release();
+    if (ledger_ != nullptr && scratch_reserved_ > 0) {
+        ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
+        scratch_reserved_ = 0;
+    }
+}
+
+void Qwen4ExpMetalRunner::load_weights() {
+    output_weight_ = require_tensor(*pool_, "output.weight");
+
+    // Hyper-Connection weights live in their own buffers: the Metal kernels
+    // address them as bare handles with no byte offset.
+    auto upload_hc = [this](const std::string& name) -> const void* {
+        const auto vals = weights_.read_f32(name);
+        metal::ZeroCopyBuffer buf(vals.size() * sizeof(float));
+        std::memcpy(buf.contents(), vals.data(), vals.size() * sizeof(float));
+        hc_buffers_.push_back(std::move(buf));
+        return hc_buffers_.back().native_buffer();
+    };
+    output_hc_.norm_weight = upload_hc("output_hc_norm.weight");
+    output_hc_.down_inject_weight = upload_hc("output_hc_down.weight");
+    output_hc_.up_weight = upload_hc("output_hc_up.weight");
+
+    layers_.resize(n_trunk_);
+    attn_views_.resize(n_trunk_);
+    ple_layer_weights_.resize(n_trunk_);
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        LayerView& lv = layers_[l];
+        lv.is_full_attention = cfg_.is_full_attention(l);
+        lv.has_ple = cfg_.has_ple(l);
+        const std::string p = layer_prefix(l);
+        lv.hc_attn.norm_weight = upload_hc(p + "hc_attn_norm.weight");
+        lv.hc_attn.down_inject_weight = upload_hc(p + "hc_attn_down_inject.weight");
+        lv.hc_attn.up_weight = upload_hc(p + "hc_attn_up.weight");
+        lv.hc_ffn.norm_weight = upload_hc(p + "hc_ffn_norm.weight");
+        lv.hc_ffn.down_inject_weight = upload_hc(p + "hc_ffn_down_inject.weight");
+        lv.hc_ffn.up_weight = upload_hc(p + "hc_ffn_up.weight");
+
+        lv.router = require_tensor(*pool_, p + "ffn_gate_inp.weight");
+        lv.shexp_gate_inp = require_tensor(*pool_, p + "ffn_gate_inp_shexp.weight");
+        lv.shexp_gate = require_tensor(*pool_, p + "ffn_gate_shexp.weight");
+        lv.shexp_up = require_tensor(*pool_, p + "ffn_up_shexp.weight");
+        lv.shexp_down = require_tensor(*pool_, p + "ffn_down_shexp.weight");
+
+        lv.ssm.hc_attn = lv.hc_attn;
+        lv.ssm.hc_ffn = lv.hc_ffn;
+        lv.ssm.router = lv.router;
+        lv.ssm.shexp_gate_inp = lv.shexp_gate_inp;
+        lv.ssm.shexp_gate = lv.shexp_gate;
+        lv.ssm.shexp_up = lv.shexp_up;
+        lv.ssm.shexp_down = lv.shexp_down;
+        lv.ssm.expert_layout = weights_.expert_layout(l);
+
+        if (lv.has_ple) {
+            // These are consumed by host math on every token; reading them
+            // from the shard each time dominated decode. Read once.
+            PleLayerWeights& pw = ple_layer_weights_[l];
+            pw.key = weights_.read_f32(p + "ple_key.weight");
+            pw.value = weights_.read_f32(p + "ple_value.weight");
+            pw.norm_key = weights_.read_f32(p + "ple_norm_key.weight");
+            pw.norm_query = weights_.read_f32(p + "ple_norm_query.weight");
+            pw.norm_conv = weights_.read_f32(p + "ple_norm_conv.weight");
+            pw.conv = weights_.read_f32(p + "ple_conv1d.weight");
+            pw.key_gpu = metal::ZeroCopyBuffer(pw.key.size() * sizeof(float));
+            std::memcpy(pw.key_gpu.contents(), pw.key.data(), pw.key.size() * sizeof(float));
+            pw.value_gpu = metal::ZeroCopyBuffer(pw.value.size() * sizeof(float));
+            std::memcpy(pw.value_gpu.contents(), pw.value.data(), pw.value.size() * sizeof(float));
+        }
+
+        LayerWeightsView& av = attn_views_[l];
+        av.layer_idx = l;
+        av.is_full_attention = lv.is_full_attention;
+        if (lv.is_full_attention) {
+            av.attn_q = require_tensor(*pool_, p + "attn_q.weight");
+            av.attn_k = require_tensor(*pool_, p + "attn_k.weight");
+            av.attn_v = require_tensor(*pool_, p + "attn_v.weight");
+            av.attn_output = require_tensor(*pool_, p + "attn_output.weight");
+            av.attn_q_norm = require_tensor(*pool_, p + "attn_q_norm.weight");
+            av.attn_k_norm = require_tensor(*pool_, p + "attn_k_norm.weight");
+
+            // The indexer projections are consumed as raw BF16 words by the
+            // Metal kernels regardless of how the model stores them, so
+            // convert once at load into a private buffer.
+            auto load_bf16 = [this](const std::string& name,
+                                    std::uint32_t rows) -> Qwen4ExpBf16Matrix {
+                const auto vals = weights_.read_f32(name);
+                if (vals.size() != static_cast<std::size_t>(rows) * cfg_.d_model) {
+                    throw std::runtime_error(
+                        "Qwen4ExpMetalRunner: tensor '" + name + "' has " +
+                        std::to_string(vals.size()) + " values, expected " +
+                        std::to_string(static_cast<std::size_t>(rows) * cfg_.d_model));
+                }
+                metal::ZeroCopyBuffer buf(vals.size() * sizeof(std::uint16_t));
+                auto* dst = static_cast<std::uint16_t*>(buf.contents());
+                for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16_bits(vals[i]);
+                indexer_weight_buffers_.push_back(std::move(buf));
+                Qwen4ExpBf16Matrix m;
+                m.mtl_buffer = indexer_weight_buffers_.back().native_buffer();
+                m.offset = 0;
+                m.rows = rows;
+                m.cols = cfg_.d_model;
+                return m;
+            };
+            const std::uint32_t idx_heads = cfg_.indexer_head_count;
+            const std::uint32_t idx_dim = cfg_.indexer_key_length;
+            lv.indexer.q_proj = load_bf16(p + "indexer.q_proj.weight", idx_heads * idx_dim);
+            lv.indexer.k_proj = load_bf16(p + "indexer.k_proj.weight", idx_dim);
+            lv.indexer.q_norm = require_tensor(*pool_, p + "indexer.q_norm.weight");
+            lv.indexer.k_norm = require_tensor(*pool_, p + "indexer.k_norm.weight");
+        } else {
+            lv.ssm.attn_qkv_gate = require_tensor(*pool_, p + "attn_qkv_gate.weight");
+            {
+                // GatedDeltaNet consumes qkv and gate as two contiguous
+                // [tokens, ...] buffers, so address each row range separately.
+                const auto* qkv_tv = pool_->find_tensor(p + "attn_qkv_gate.weight");
+                const std::uint64_t row_bytes =
+                    qkv_tv->descriptor.byte_size / qkv_tv->descriptor.dims[1];
+                const std::uint32_t qkv_dim = (2 * cfg_.ssm_group_count +
+                                               cfg_.ssm_time_step_rank) * cfg_.ssm_state_size;
+                const std::uint32_t inner = cfg_.ssm_time_step_rank * cfg_.ssm_state_size;
+                lv.ssm.attn_qkv_gate.ne[1] = qkv_dim;
+                lv.ssm.attn_gate = lv.ssm.attn_qkv_gate;
+                lv.ssm.attn_gate.offset += static_cast<std::size_t>(qkv_dim) * row_bytes;
+                lv.ssm.attn_gate.ne[1] = inner;
+            }
+            lv.ssm.ssm_beta_alpha = require_tensor(*pool_, p + "ssm_beta_alpha.weight");
+            {
+                // GatedDeltaNet consumes beta and alpha as two contiguous
+                // [tokens, n_v_heads] buffers, so address the alpha rows separately.
+                const auto* ba_tv = pool_->find_tensor(p + "ssm_beta_alpha.weight");
+                const std::uint64_t row_bytes =
+                    ba_tv->descriptor.byte_size / ba_tv->descriptor.dims[1];
+                lv.ssm.ssm_beta_alpha.ne[1] = cfg_.ssm_time_step_rank;
+                lv.ssm.ssm_alpha = lv.ssm.ssm_beta_alpha;
+                lv.ssm.ssm_alpha.offset +=
+                    static_cast<std::size_t>(cfg_.ssm_time_step_rank) * row_bytes;
+                lv.ssm.ssm_alpha.ne[1] = cfg_.ssm_time_step_rank;
+            }
+            lv.ssm.ssm_conv1d = require_tensor(*pool_, p + "ssm_conv1d.weight");
+            lv.ssm.ssm_a = require_tensor(*pool_, p + "ssm_a");
+            lv.ssm.ssm_dt_bias = require_tensor(*pool_, p + "ssm_dt.bias");
+            lv.ssm.ssm_norm = require_tensor(*pool_, p + "ssm_norm.weight");
+            lv.ssm.ssm_out = require_tensor(*pool_, p + "ssm_out.weight");
+        }
+    }
+}
+
+void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
+                                          std::span<const std::uint32_t> routed,
+                                          bool mode_a) {
+    ExpertCache& cache = pool_->expert_cache();
+    const std::uint32_t n_experts = cfg_.n_experts;
+    const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+    auto* table = reinterpret_cast<metal::MoEExpertSlot*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + layers_[layer].slot_table_offset);
+    for (std::uint32_t e = 0; e < n_experts; ++e) table[e] = {0u, 0u};
+
+    std::vector<std::uint32_t> distinct;
+    {
+        std::unordered_set<std::uint32_t> seen;
+        for (const std::uint32_t e : routed) {
+            if (e < n_experts && seen.insert(e).second) distinct.push_back(e);
+        }
+    }
+    std::vector<ExpertLoadItem> loads;
+    if (distinct.empty()) {
+        pending_batch_ = submit_expert_loads(layer, loads, 0);
+        pending_stream_ = true;
+        return;
+    }
+
+    std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
+    std::vector<std::uint32_t> misses;
+    for (const std::uint32_t e : distinct) {
+        if (const auto slot = cache.lookup(expert_key(layer, e)); slot.has_value()) {
+            by_expert[e] = {e, 0u, *slot};
+        } else {
+            misses.push_back(e);
+        }
+    }
+
+    // Admitting a miss can evict. Only allow that when the cache can hold this
+    // layer's whole distinct set: admissions are MRU/protected, so the victim
+    // is then never a slot this same MoE dispatch still reads.
+    const bool can_admit = distinct.size() <= cache.capacity_slots();
+    std::uint32_t next_ring = 0;
+    for (const std::uint32_t e : misses) {
+        bool placed = false;
+        auto place_in_ring = [&]() {
+            if (next_ring < slots_per_side) {
+                by_expert[e] = {e, 1u, next_ring};
+                loads.push_back({e, 1u, next_ring});
+                ++next_ring;
+                placed = true;
+            }
+        };
+        auto place_in_cache = [&]() {
+            if (!can_admit) return;
+            if (const auto slot = cache.insert(expert_key(layer, e)); slot.has_value()) {
+                by_expert[e] = {e, 0u, *slot};
+                loads.push_back({e, 0u, *slot});
+                placed = true;
+            }
+        };
+        if (mode_a) {
+            // Prefill prefers the ring so a long sweep cannot pollute the
+            // Expert Cache; only overflow is admitted.
+            place_in_ring();
+            if (!placed) place_in_cache();
+        } else {
+            place_in_cache();
+            if (!placed) place_in_ring();
+        }
+        if (!placed) {
+            throw std::runtime_error(
+                "Qwen4ExpMetalRunner: no Expert Cache or staging slot for expert " +
+                std::to_string(e) + " of layer " + std::to_string(layer));
+        }
+    }
+
+    for (const auto& [e, p] : by_expert) {
+        table[e] = {p.pool_id, p.slot_index};
+    }
+    pending_batch_ = submit_expert_loads(layer, loads, 0);
+    pending_stream_ = true;
+}
+
+void Qwen4ExpMetalRunner::wait_experts() {
+    if (!pending_stream_) return;
+    try {
+        pending_batch_.wait();
+    } catch (...) {
+        pending_stream_ = false;
+        throw;
+    }
+    pending_stream_ = false;
+}
+
+ExpertStreamer::Batch Qwen4ExpMetalRunner::submit_expert_loads(
+    std::uint32_t layer, const std::vector<ExpertLoadItem>& items, std::uint32_t ring_side) {
+    std::vector<ExpertStreamer::Job> jobs;
+    const auto& pack = pool_->weight_pack();
+    const std::uint64_t stride = pool_->slot_stride_bytes();
+    const std::uint64_t side_base = static_cast<std::uint64_t>(ring_side) *
+                                   pool_->budget().staging_slots_per_side * stride;
+    auto* cache_base = static_cast<std::uint8_t*>(pool_->expert_cache_buffer().contents());
+    auto* ring_base = static_cast<std::uint8_t*>(pool_->staging_ring_buffer().contents());
+    for (const auto& item : items) {
+        const auto* ext = pack.find_expert(layer, item.expert_id);
+        if (ext == nullptr) {
+            throw std::runtime_error("Qwen4ExpMetalRunner: expert extent not found for layer " +
+                                     std::to_string(layer) + " expert " +
+                                     std::to_string(item.expert_id));
+        }
+        std::uint8_t* dst = item.pool_id == 0
+                                ? cache_base +
+                                      static_cast<std::uint64_t>(item.slot_index) * stride
+                                : ring_base + side_base +
+                                      static_cast<std::uint64_t>(item.slot_index) * stride;
+        auto expert_jobs = expert_stream_jobs(*ext, pack.is_m1pack(), dst);
+        jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
+    }
+    return pool_->streamer().submit(std::move(jobs));
+}
+
+void Qwen4ExpMetalRunner::plan_scratch() {
+    const std::uint32_t M = allocated_max_chunk_tokens_;
+    const std::uint32_t d = cfg_.d_model;
+    const std::uint32_t n_experts = cfg_.n_experts;
+    const std::uint32_t top_k = cfg_.top_k_experts;
+    const std::uint32_t expert_ff = cfg_.expert_ff;
+    const std::uint32_t shared_ff = cfg_.shared_ff;
+    const std::uint32_t ple_heads = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
+    const std::uint32_t ple_dim = ple_heads * cfg_.ple_embd_per_layer;
+    const std::uint32_t vocab = cfg_.vocab_size;
+    constexpr std::size_t f16 = sizeof(std::uint16_t);
+    constexpr std::size_t f32 = sizeof(float);
+
+    std::size_t cur = 0;
+    auto take = [&](std::size_t n) {
+        const std::size_t at = cur;
+        cur = align256(cur + n);
+        return at;
+    };
+    off_x_attn_ = take(static_cast<std::size_t>(M) * d * f16);
+    off_proj_ = take(static_cast<std::size_t>(M) * d * f16);
+    off_x_ffn_ = take(static_cast<std::size_t>(M) * d * f16);
+    off_moe_out_ = take(static_cast<std::size_t>(M) * d * f16);
+    off_shared_out_ = take(static_cast<std::size_t>(M) * d * f16);
+    off_router_ = take(static_cast<std::size_t>(M) * n_experts * f32);
+    off_shexp_scalar_ = take(static_cast<std::size_t>(M) * f32);
+    off_shexp_gate_ = take(static_cast<std::size_t>(M) * shared_ff * f16);
+    off_shexp_up_ = take(static_cast<std::size_t>(M) * shared_ff * f16);
+    off_topk_ids_ = take(static_cast<std::size_t>(M) * top_k * sizeof(std::uint32_t));
+    off_topk_weights_ = take(static_cast<std::size_t>(M) * top_k * f32);
+    off_moe_scratch_ = take(metal::MoEKernels::scratch_bytes(M, n_experts, top_k, d, expert_ff));
+    off_slot_table_ = take(static_cast<std::size_t>(n_trunk_) * n_experts *
+                          sizeof(metal::MoEExpertSlot));
+    off_head_ = take(static_cast<std::size_t>(d) * f16);
+    off_logits_ = take(static_cast<std::size_t>(vocab) * f32);
+    off_token_ids_ = take(static_cast<std::size_t>(M) * sizeof(std::uint32_t));
+    if (ple_dim > 0) {
+        off_ple_emb_ = take(static_cast<std::size_t>(M) * ple_dim * f32);
+        off_ple_rows_ = take(static_cast<std::size_t>(M) * ple_heads * sizeof(std::uint32_t));
+        off_ple_key_ = take(static_cast<std::size_t>(cfg_.hyper_connection_count) * d * f32);
+        off_ple_value_ = take(static_cast<std::size_t>(d) * f32);
+    }
+    // Each layer addresses its own row of the slot-indirection table.
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        layers_[l].slot_table_offset =
+            off_slot_table_ +
+            static_cast<std::size_t>(l) * n_experts * sizeof(metal::MoEExpertSlot);
+    }
+    // Keep a little room so tiny synthetic geometries never allocate 0 bytes.
+    scratch_ = metal::ScratchHeap(std::max<std::size_t>(cur, 256), device_.handle());
+    if (ledger_ != nullptr) {
+        scratch_reserved_ = ledger_->reserve(page_align(scratch_.size()), LedgerCategory::Scratch);
+    }
+}
+
+Qwen4ExpMetalState Qwen4ExpMetalRunner::create_state(std::uint32_t max_seq_len,
+                                                     metal::KvQuantType kv_type) const {
+    if (kv_type != kv_type_) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::create_state: kv_type must match the runner's");
+    }
+    Qwen4ExpMetalState st;
+    ActivePrefixState& prefix = st.prefix;
+    prefix.n_layers = n_trunk_;
+    prefix.page_tokens = 256;
+    prefix.kv_type = kv_type;
+    prefix.attn_cfg = cfg_.attn_config(kv_type);
+    prefix.attn_cfg.page_tokens = 256;
+    prefix.max_pages = (max_seq_len + prefix.page_tokens - 1u) / prefix.page_tokens;
+    if (prefix.max_pages == 0) prefix.max_pages = 1;
+    prefix.page_table_buf = metal::ZeroCopyBuffer(prefix.max_pages * sizeof(std::uint32_t));
+    auto* pt = static_cast<std::uint32_t*>(prefix.page_table_buf.contents());
+    for (std::uint32_t p = 0; p < prefix.max_pages; ++p) pt[p] = p;
+
+    const std::size_t page_bytes = metal::PagedAttention::kv_page_bytes(prefix.attn_cfg);
+    const std::size_t pool_bytes = static_cast<std::size_t>(prefix.max_pages) * page_bytes;
+    const auto ssm_cfg = cfg_.ssm_config();
+    prefix.layer_state_index.resize(n_trunk_);
+    prefix.layer_is_full_attention.resize(n_trunk_);
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        if (cfg_.is_full_attention(l)) {
+            prefix.layer_is_full_attention[l] = true;
+            prefix.layer_state_index[l] = prefix.attn_kv.size();
+            ActivePrefixState::AttentionLayerKv kv;
+            kv.layer_idx = l;
+            kv.k_pages = metal::ZeroCopyBuffer(pool_bytes);
+            kv.v_pages = metal::ZeroCopyBuffer(pool_bytes);
+            if (kv_type == metal::KvQuantType::F16 && cfg_.indexer_head_count > 0 &&
+                cfg_.indexer_key_length > 0) {
+                const std::uint64_t idx_row_bytes =
+                    static_cast<std::uint64_t>(cfg_.indexer_key_length) * sizeof(std::uint16_t);
+                kv.indexer_k_pages = metal::ZeroCopyBuffer(
+                    static_cast<std::size_t>(prefix.max_pages) * prefix.page_tokens *
+                    idx_row_bytes);
+            }
+            prefix.attn_kv.push_back(std::move(kv));
+        } else {
+            prefix.layer_is_full_attention[l] = false;
+            prefix.layer_state_index[l] = prefix.ssm_states.size();
+            metal::GatedDeltaNetState ssm(ssm_cfg);
+            ssm.zero();
+            prefix.ssm_states.push_back(std::move(ssm));
+        }
+    }
+
+    st.ple_conv.resize(n_trunk_);
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        if (cfg_.has_ple(l)) {
+            const std::uint32_t hist = (cfg_.ple_conv_kernel - 1) * cfg_.ple_ngram_size;
+            st.ple_conv[l].assign(static_cast<std::size_t>(hist) * cfg_.hyper_connection_count *
+                                     cfg_.d_model,
+                                 0.0f);
+        }
+    }
+
+    // The Sparse Attention Indexer keeps one F16 shared K head per KV position
+    // per full-attention layer, allocated from that layer's KV Pages. The
+    // sparse gather kernel only supports F16 KV, so a Q8_0 state keeps the
+    // dense path (and no indexer K pages).
+    st.indexer.resize(n_trunk_);
+    if (kv_type == metal::KvQuantType::F16 && cfg_.indexer_head_count > 0 &&
+        cfg_.indexer_key_length > 0) {
+        for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+            if (!cfg_.is_full_attention(l)) continue;
+            st.indexer[l].capacity_tokens = prefix.max_pages * prefix.page_tokens;
+        }
+    }
+    return st;
+}
+
+void Qwen4ExpMetalRunner::bind_prefix_state(Qwen4ExpMetalState& state) {
+    auto& prefix = state.prefix;
+    if (prefix.kv_type != metal::KvQuantType::Q8_0) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::bind_prefix_state: Prefix State requires Q8_0 KV");
+    }
+    if (prefix.page_tokens != prefix_pool_->kv_pages().page_tokens ||
+        metal::PagedAttention::kv_page_bytes(prefix.attn_cfg) !=
+            prefix_pool_->page_bytes()) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::bind_prefix_state: KV page layout does not match the pool");
+    }
+    if (prefix.max_pages < prefix_pool_->max_pool_pages()) {
+        prefix.max_pages = prefix_pool_->max_pool_pages();
+        prefix.page_table_buf =
+            metal::ZeroCopyBuffer(static_cast<std::size_t>(prefix.max_pages) *
+                                  sizeof(std::uint32_t));
+    }
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        if (!cfg_.is_full_attention(l)) continue;
+        auto& kv = prefix.attn_kv[prefix.layer_state_index[l]];
+        kv.k_pages.release();
+        kv.v_pages.release();
+        kv.k_pages_mtl = prefix_pool_->kv_pages().k_mtl(l);
+        kv.v_pages_mtl = prefix_pool_->kv_pages().v_mtl(l);
+        kv.indexer_k_pages_mtl = prefix_pool_->kv_pages().indexer_k_mtl(l);
+    }
+}
+
+void Qwen4ExpMetalRunner::upload_page_table(Qwen4ExpMetalState& state,
+                                            std::span<const std::uint32_t> page_table) {
+    if (page_table.size() > state.prefix.max_pages) {
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner::upload_page_table: page table exceeds the state capacity");
+    }
+    auto* dst = static_cast<std::uint32_t*>(state.prefix.page_table_buf.contents());
+    std::copy(page_table.begin(), page_table.end(), dst);
+}
+
+Qwen4ExpWarmResult Qwen4ExpMetalRunner::prefill_warm(
+    std::span<const std::int32_t> tokens, Qwen4ExpMetalState& state,
+    const Qwen4ExpWarmOptions& opts) {
+    Qwen4ExpWarmResult result;
+    if (tokens.empty()) return result;
+
+    auto& cache = prefix_pool_->cache();
+    double restore_ms = 0.0;
+    result.restored_from_prefix_store =
+        prefix_pool_->try_restore_from_prefix_store(tokens, opts.branch_id, &restore_ms);
+    result.prefix_restore_ms = restore_ms;
+
+    const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+
+    // A 100% hit can resume exactly at the tip when the tip checkpoint carries
+    // the last token's hidden state: the LM head reads it directly. Otherwise
+    // fall back to re-evaluating the final token so a hidden state exists.
+    auto match = cache.lookup(tokens);
+    const bool full_hit =
+        match.cache_n == total && total > 0 && match.checkpoint != nullptr &&
+        checkpoint_has_hidden_streams(*match.checkpoint);
+    if (match.cache_n == total && total > 0 && !full_hit) {
+        match = cache.lookup(tokens.first(tokens.size() - 1));
+    }
+    const std::uint32_t cache_n = match.cache_n;
+    result.cache_n = cache_n;
+
+    if (full_hit) {
+        if (opts.should_abort && opts.should_abort()) {
+            result.aborted = true;
+            result.prompt_n = 0;
+            return result;
+        }
+        state.reset();
+        bind_prefix_state(state);
+        upload_page_table(state, match.page_table);
+        prefix_pool_->restore_checkpoint(state, *match.checkpoint);
+        state.tokens.assign(tokens.begin(), tokens.end());
+        state.prefix.current_seq_len = cache_n;
+        // Put the restored tip hidden state back where the LM head reads it.
+        const std::size_t H = static_cast<std::size_t>(cfg_.hyper_connection_count) *
+                              cfg_.d_model;
+        if (state.last_streams.size() != H) {
+            throw std::runtime_error(
+                "Qwen4ExpMetalRunner::prefill_warm: tip hidden state size mismatch");
+        }
+        auto* dst = static_cast<std::uint16_t*>(streams_.contents());
+        for (std::size_t i = 0; i < H; ++i) dst[i] = f32_to_f16_bits(state.last_streams[i]);
+        run_output_head(0, result.logits);
+        result.prompt_n = 0;
+        return result;
+    }
+
+    // A long prompt may need more KV Pages than the pool started with: grow it
+    // (within the Memory Ledger) instead of rejecting the warm turn.
+    if (prefix_pool_->kv_pages().page_tokens > 0) {
+        const std::uint32_t needed_pages =
+            (total + prefix_pool_->kv_pages().page_tokens - 1u) /
+            prefix_pool_->kv_pages().page_tokens;
+        // Existing branches keep their pages; the new plan shares some and
+        // allocates the rest, so reserve both.
+        prefix_pool_->ensure_capacity(cache.stats().active_physical_pages +
+                                      needed_pages);
+    }
+    if (tokens.size() > static_cast<std::uint64_t>(prefix_pool_->max_pool_pages()) *
+                             prefix_pool_->kv_pages().page_tokens) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::prefill_warm: sequence exceeds capacity");
+    }
+
+    auto plan = cache.begin_branch_write(tokens, match);
+    if (plan.page_table.size() > prefix_pool_->max_pool_pages()) {
+        cache.abort_branch_write(plan.pin_handle, {}, plan, opts.branch_id, std::nullopt);
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner::prefill_warm: page table exceeds the KV page pool");
+    }
+
+    state.reset();
+    bind_prefix_state(state);
+    upload_page_table(state, plan.page_table);
+    if (match.checkpoint != nullptr) {
+        if (match.checkpoint->token_pos != cache_n) {
+            cache.abort_branch_write(plan.pin_handle, {}, plan, opts.branch_id, std::nullopt);
+            throw std::runtime_error(
+                "Qwen4ExpMetalRunner::prefill_warm: checkpoint does not match cache_n");
+        }
+        prefix_pool_->restore_checkpoint(state, *match.checkpoint);
+    }
+    state.tokens.assign(tokens.begin(), tokens.begin() + cache_n);
+    state.prefix.current_seq_len = cache_n;
+
+    std::vector<PrefixCheckpointData> captured;
+    const std::uint32_t periodic = cache.config().periodic_checkpoint_interval;
+    std::uint32_t pos = cache_n;
+
+    while (pos < total) {
+        if (opts.should_abort && opts.should_abort()) {
+            const std::uint32_t last_cp_pos =
+                captured.empty() ? cache_n : captured.back().token_pos;
+            std::vector<PrefixCheckpointData> commit_cps = captured;
+            if (pos - last_cp_pos >= cache.config().abort_checkpoint_min_new_tokens) {
+                commit_cps.push_back(prefix_pool_->capture_checkpoint(
+                    state, CheckpointKind::AbortBoundary, pos, opts.branch_id));
+            }
+            result.checkpoints_captured = static_cast<std::uint32_t>(commit_cps.size());
+            result.prompt_n = pos - cache_n;
+            result.aborted = true;
+            if (pos > cache_n) {
+                cache.commit_branch_write(plan.pin_handle, tokens.first(pos), plan,
+                                          opts.branch_id, std::move(commit_cps));
+            } else {
+                cache.abort_branch_write(plan.pin_handle, tokens.first(pos), plan,
+                                         opts.branch_id, std::nullopt);
+            }
+            return result;
+        }
+
+        const std::uint32_t chunk =
+            opts.chunk_tokens > 0 ? opts.chunk_tokens : max_chunk_tokens_;
+        std::uint32_t next_stop = std::min(total, pos + chunk);
+        if (opts.system_prefix_len > pos && opts.system_prefix_len < next_stop) {
+            next_stop = opts.system_prefix_len;
+        }
+        if (periodic > 0) {
+            const std::uint32_t next_periodic = ((pos / periodic) + 1u) * periodic;
+            if (next_periodic > pos && next_periodic < next_stop) next_stop = next_periodic;
+        }
+
+        result.logits = eval_logits_f32(tokens.subspan(pos, next_stop - pos), state, pos);
+        pos = next_stop;
+
+        if (opts.system_prefix_len > 0 && pos == opts.system_prefix_len && pos > cache_n) {
+            captured.push_back(prefix_pool_->capture_checkpoint(
+                state, CheckpointKind::SystemBoundary, pos, opts.branch_id));
+        } else if (periodic > 0 && (pos % periodic) == 0 && pos < total) {
+            captured.push_back(prefix_pool_->capture_checkpoint(
+                state, CheckpointKind::Periodic, pos, opts.branch_id));
+        }
+    }
+
+    if (opts.capture_turn_tip && total > cache_n) {
+        captured.push_back(prefix_pool_->capture_checkpoint(
+            state, CheckpointKind::TurnTip, total, opts.branch_id));
+    }
+    result.prompt_n = total - cache_n;
+    result.checkpoints_captured = static_cast<std::uint32_t>(captured.size());
+    cache.commit_branch_write(plan.pin_handle, tokens, plan, opts.branch_id,
+                              std::move(captured));
+    return result;
+}
+
+std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32_warm(
+    std::span<const std::int32_t> tokens, Qwen4ExpMetalState& state,
+    const Qwen4ExpWarmOptions& opts, Qwen4ExpWarmResult* out_result) {
+    Qwen4ExpWarmResult res = prefill_warm(tokens, state, opts);
+    if (out_result != nullptr) *out_result = res;
+    if (res.aborted) return {};
+    return std::move(res.logits);
+}
+
+void Qwen4ExpMetalRunner::begin_decode(Qwen4ExpMetalState& state,
+                                       std::uint64_t branch_id) {
+    if (decode_active_) {
+        throw std::runtime_error("Qwen4ExpMetalRunner::begin_decode: a decode is active");
+    }
+    if (state.tokens.empty()) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::begin_decode: the state holds no prefix");
+    }
+    auto& cache = prefix_pool_->cache();
+    const auto match = cache.lookup(state.tokens);
+    if (match.cache_n != state.tokens.size()) {
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner::begin_decode: the prefix tip is not committed");
+    }
+    auto plan = cache.begin_branch_write(state.tokens, match);
+    if (plan.page_table.size() > prefix_pool_->max_pool_pages()) {
+        cache.abort_branch_write(plan.pin_handle, {}, plan, branch_id, std::nullopt);
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner::begin_decode: page table exceeds the KV page pool");
+    }
+    bind_prefix_state(state);
+    upload_page_table(state, plan.page_table);
+    decode_plan_ = std::move(plan);
+    decode_branch_id_ = branch_id;
+    decode_start_pos_ = state.prefix.current_seq_len;
+    decode_state_ = &state;
+    decode_active_ = true;
+}
+
+std::vector<float> Qwen4ExpMetalRunner::decode_step(std::int32_t token,
+                                                    Qwen4ExpMetalState& state) {
+    if (!decode_active_ || decode_state_ != &state) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::decode_step: no decode is active for this state");
+    }
+    const std::uint32_t pos = state.prefix.current_seq_len;
+    if (pos >= state.prefix.max_seq_len()) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::decode_step: tokens exceed the state capacity");
+    }
+    const std::uint32_t page = pos / state.prefix.page_tokens;
+    if (page >= decode_plan_.page_table.size()) {
+        prefix_pool_->cache().allocate_decode_page(decode_plan_.pin_handle, decode_plan_);
+    }
+    auto* table = static_cast<std::uint32_t*>(state.prefix.page_table_buf.contents());
+    table[page] = decode_plan_.page_table[page];
+
+    const std::int32_t one[1] = {token};
+    return eval_logits_f32(std::span<const std::int32_t>(one, 1), state, pos);
+}
+
+void Qwen4ExpMetalRunner::finish_decode(Qwen4ExpMetalState& state,
+                                        CheckpointKind kind) {
+    if (!decode_active_ || decode_state_ != &state) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::finish_decode: no decode is active for this state");
+    }
+    std::vector<PrefixCheckpointData> cps;
+    if (state.prefix.current_seq_len > decode_start_pos_) {
+        cps.push_back(prefix_pool_->capture_checkpoint(
+            state, kind, state.prefix.current_seq_len, decode_branch_id_));
+    }
+    prefix_pool_->cache().commit_branch_write(
+        decode_plan_.pin_handle, state.tokens, decode_plan_, decode_branch_id_,
+        std::move(cps));
+    decode_active_ = false;
+    decode_state_ = nullptr;
+}
+
+void Qwen4ExpMetalRunner::abort_decode(Qwen4ExpMetalState& state) {
+    if (!decode_active_ || decode_state_ != &state) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::abort_decode: no decode is active for this state");
+    }
+    std::optional<PrefixCheckpointData> cp;
+    if (state.prefix.current_seq_len > decode_start_pos_) {
+        cp = prefix_pool_->capture_checkpoint(
+            state, CheckpointKind::AbortBoundary, state.prefix.current_seq_len,
+            decode_branch_id_);
+    }
+    prefix_pool_->cache().abort_branch_write(
+        decode_plan_.pin_handle, state.tokens, decode_plan_, decode_branch_id_,
+        std::move(cp));
+    decode_active_ = false;
+    decode_state_ = nullptr;
+}
+
+void Qwen4ExpMetalRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
+                                          std::uint32_t row_elems,
+                                          std::vector<float>& out) const {
+    const std::string name = "per_layer_token_embd.weight";
+    const Qwen4ExpTensorRef* t = weights_.find(name);
+    if (t == nullptr) {
+        throw std::runtime_error("Qwen4ExpMetalRunner: tensor not bound: " + name);
+    }
+    out.resize(rows.size() * row_elems);
+    if (ple_cache_ == nullptr) {
+        // No cache attached: read the rows straight from the shard.
+        for (std::size_t r = 0; r < rows.size(); ++r) {
+            const auto vals = weights_.read_rows(name, rows[r], 1);
+            std::copy(vals.begin(), vals.end(),
+                      out.begin() + static_cast<std::ptrdiff_t>(r * row_elems));
+        }
+        return;
+    }
+
+    // The cache is the source of truth for the table geometry; refuse a cache
+    // that describes a different table rather than indexing past its rows.
+    const PleTableLayout& layout = ple_cache_->layout();
+    const std::uint64_t total_rows = t->dims[1];
+    const std::uint64_t row_bytes = t->byte_size / total_rows;
+    if (layout.table_rows != total_rows || layout.row_bytes != row_bytes ||
+        layout.rows_per_block == 0) {
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner: the attached PLE cache does not match the "
+            "per_layer_token_embd.weight geometry");
+    }
+
+    PleFetch fetch = ple_cache_->fetch(rows);
+    fetch.wait();
+    const auto& placements = fetch.placements();
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        const std::uint64_t row = rows[r];
+        const PleBlockPlacement* placement = nullptr;
+        for (const auto& p : placements) {
+            if (row >= p.first_row && row < p.first_row + layout.rows_per_block) {
+                placement = &p;
+                break;
+            }
+        }
+        if (placement == nullptr) {
+            throw std::runtime_error(
+                "Qwen4ExpMetalRunner: PLE cache fetch did not place the requested row");
+        }
+        const auto* src =
+            static_cast<const std::uint8_t*>(ple_cache_->row_pointer(*placement, row));
+        dequantize_to_f32(t->type, src,
+                          out.data() + static_cast<std::ptrdiff_t>(r * row_elems),
+                          row_elems);
+    }
+}
+
+void Qwen4ExpMetalRunner::run_ple_sublayer(std::uint32_t layer,
+                                          std::vector<float>& streams,
+                                          const std::vector<float>& emb,
+                                          std::vector<float>& conv_hist,
+                                          bool use_gpu_matvec) {
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::uint32_t ngram = cfg_.ple_ngram_size;
+    const std::uint32_t conv_kern = cfg_.ple_conv_kernel;
+    const float eps = cfg_.rms_norm_eps;
+
+    const PleLayerWeights& pw = ple_layer_weights_[layer];
+    const auto& norm_key = pw.norm_key;
+    const auto& norm_query = pw.norm_query;
+    const auto& norm_conv = pw.norm_conv;
+    const auto& conv_w = pw.conv;
+
+    const std::uint32_t hc_dim = hc * d;
+    const std::uint32_t ple_dim = static_cast<std::uint32_t>(emb.size());
+    // The two projections are the expensive part of this sublayer. A single
+    // decode token runs them on the GPU (one command buffer, small read-back);
+    // a prefill chunk keeps them on the host because one commit/wait per token
+    // costs more than the parallel host projection.
+    std::vector<float> key_raw;
+    std::vector<float> value;
+    if (use_gpu_matvec) {
+        auto* host = static_cast<std::uint8_t*>(scratch_.contents());
+        auto* emb_dev = reinterpret_cast<float*>(host + off_ple_emb_);
+        auto* key_dev = reinterpret_cast<float*>(host + off_ple_key_);
+        auto* value_dev = reinterpret_cast<float*>(host + off_ple_value_);
+        std::copy(emb.begin(), emb.end(), emb_dev);
+        void* cmd = kernels_.new_command_buffer();
+        ple_.encode_matvec(cmd, metal::PleWeightType::F32, pw.key_gpu.native_buffer(), 0,
+                           scratch_.native_buffer(), off_ple_emb_,
+                           scratch_.native_buffer(), off_ple_key_, ple_dim, hc_dim, 1);
+        ple_.encode_matvec(cmd, metal::PleWeightType::F32, pw.value_gpu.native_buffer(), 0,
+                           scratch_.native_buffer(), off_ple_emb_,
+                           scratch_.native_buffer(), off_ple_value_, ple_dim, d, 1);
+        kernels_.commit_and_wait(cmd);
+        key_raw.assign(key_dev, key_dev + hc_dim);
+        value.assign(value_dev, value_dev + d);
+    } else {
+        key_raw = matvec(pw.key, hc_dim, ple_dim, emb);
+        value = matvec(pw.value, d, ple_dim, emb);
+    }
+
+    const auto key = grouped_rms_norm(key_raw, norm_key, hc, d, eps);
+    const auto query = grouped_rms_norm(streams, norm_query, hc, d, eps);
+
+    std::vector<float> gate(hc);
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        double acc = 0.0;
+        for (std::uint32_t i = 0; i < d; ++i) {
+            acc += static_cast<double>(key[s * d + i]) * query[s * d + i];
+        }
+        const float sc = static_cast<float>(acc) / std::sqrt(static_cast<float>(d));
+        const float mag = std::sqrt(std::max(std::abs(sc), 1e-6f));
+        gate[s] = sigmoid((sc < 0.0f ? -1.0f : 1.0f) * mag);
+    }
+    std::vector<float> gated(hc_dim);
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        for (std::uint32_t i = 0; i < d; ++i) gated[s * d + i] = value[i] * gate[s];
+    }
+    const auto normalized = grouped_rms_norm(gated, norm_conv, hc, d, eps);
+
+    const std::uint32_t hist = (conv_kern - 1) * ngram;
+    std::vector<float> conv_out(hc_dim);
+    for (std::uint32_t i = 0; i < hc_dim; ++i) {
+        float acc = 0.0f;
+        for (std::uint32_t k = 0; k < conv_kern; ++k) {
+            const std::uint32_t idx = k * ngram;
+            const float val = (idx < hist)
+                                  ? conv_hist[static_cast<std::size_t>(idx) * hc_dim + i]
+                                  : normalized[i];
+            acc += val * conv_w[static_cast<std::size_t>(i) * conv_kern + k];
+        }
+        conv_out[i] = silu(acc);
+    }
+    shift_conv_history(conv_hist, hist, hc_dim, normalized.data());
+
+    for (std::uint32_t i = 0; i < hc_dim; ++i) streams[i] += gated[i] + conv_out[i];
+}
+
+void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tokens,
+                                        Qwen4ExpMetalState& state) {
+    Qwen4ExpExpertResidency res;
+    res.expert_cache = pool_->expert_cache_buffer().native_buffer();
+    res.expert_cache_offset = 0;
+    res.staging_ring = pool_->staging_ring_buffer().native_buffer();
+    res.staging_ring_offset = 0;
+    res.slot_table = scratch_.native_buffer();
+    res.slot_table_offset = layers_[layer].slot_table_offset;
+    res.slot_stride_bytes = pool_->slot_stride_bytes();
+    const bool mode_a = n_tokens >= kModeBMaxTokens;
+    res.prepare_experts = [this, layer, mode_a](std::span<const std::uint32_t> routed) {
+        prepare_experts(layer, routed, mode_a);
+    };
+    res.wait_experts = [this]() { wait_experts(); };
+
+    auto& ssm_state =
+        state.prefix.ssm_states[state.prefix.layer_state_index[layer]];
+    ssm_layer_->run(layers_[layer].ssm, ssm_state, streams_.native_buffer(), n_tokens, res);
+}
+
+void Qwen4ExpMetalRunner::run_moe_router(std::uint32_t layer, std::uint32_t n_tokens,
+                                         std::size_t x_ffn_offset, void* enc) {
+    const LayerView& lv = layers_[layer];
+    void* sb = scratch_.native_buffer();
+    StageProfiler& prof = StageProfiler::instance();
+    if (prof.enabled()) prof.start();
+    encode_linear(kernels_, enc, lv.router, sb, x_ffn_offset, sb, off_router_, n_tokens,
+                  /*y_is_f16=*/false);
+    encode_linear(kernels_, enc, lv.shexp_gate_inp, sb, x_ffn_offset, sb, off_shexp_scalar_,
+                  n_tokens, /*y_is_f16=*/false);
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.router_encode"));
+}
+
+void Qwen4ExpMetalRunner::run_moe_experts(std::uint32_t layer, std::uint32_t n_tokens,
+                                          std::size_t x_ffn_offset,
+                                          std::size_t slot_table_offset, void* enc) {
+    const LayerView& lv = layers_[layer];
+    const std::uint32_t d = cfg_.d_model;
+    const std::uint32_t top_k = cfg_.top_k_experts;
+    void* sb = scratch_.native_buffer();
+    StageProfiler& prof = StageProfiler::instance();
+
+    encode_linear(kernels_, enc, lv.shexp_gate, sb, x_ffn_offset, sb, off_shexp_gate_, n_tokens);
+    encode_linear(kernels_, enc, lv.shexp_up, sb, x_ffn_offset, sb, off_shexp_up_, n_tokens);
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.shexp_gate_up_encode"));
+    kernels_.encode_barrier(enc);
+
+    kernels_.encode_swiglu(enc, sb, off_shexp_gate_, sb, off_shexp_up_, sb, off_shexp_gate_,
+                           n_tokens * cfg_.shared_ff, /*io_is_f16=*/true);
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.shexp_swiglu_encode"));
+    kernels_.encode_barrier(enc);
+
+    encode_linear(kernels_, enc, lv.shexp_down, sb, off_shexp_gate_, sb, off_shared_out_,
+                  n_tokens);
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.shexp_down_encode"));
+    kernels_.encode_barrier(enc);
+
+    kernels_.encode_row_sigmoid_scale_mul(enc, sb, off_shared_out_, sb, off_shexp_scalar_,
+                                          sb, off_shared_out_, n_tokens, d,
+                                          /*io_is_f16=*/true);
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.shexp_scale_encode"));
+    kernels_.encode_barrier(enc);
+
+    if (prof.enabled()) prof.start();
+    wait_experts();
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.io_wait"));
+    moe_kernels_.encode_moe_forward(
+        enc, to_metal_quant(lv.ssm.expert_layout.gate_type),
+        to_metal_quant(lv.ssm.expert_layout.down_type), metal::MoEActivation::SwiGLU,
+        pool_->expert_cache_buffer().native_buffer(), 0,
+        pool_->staging_ring_buffer().native_buffer(), 0,
+        scratch_.native_buffer(), slot_table_offset, pool_->slot_stride_bytes(),
+        lv.ssm.expert_layout.gate_offset, lv.ssm.expert_layout.up_offset,
+        lv.ssm.expert_layout.down_offset, nullptr, 0, sb, x_ffn_offset, sb, off_topk_ids_,
+        sb, off_topk_weights_, sb, off_moe_out_, sb, off_moe_scratch_, n_tokens,
+        cfg_.n_experts, top_k, d, cfg_.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true);
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.experts_encode"));
+    kernels_.encode_barrier(enc);
+
+    kernels_.encode_residual_add(enc, sb, off_moe_out_, sb, off_shared_out_, sb, off_moe_out_,
+                                 n_tokens * d, 1.0f, /*io_is_f16=*/true);
+    if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.residual_encode"));
+}
+
+void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
+                                                   std::uint32_t n_tokens,
+                                                   std::uint32_t start_pos,
+                                                   Qwen4ExpMetalState& state) {
+    const LayerView& lv = layers_[layer];
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::size_t H = static_cast<std::size_t>(hc) * d;
+    constexpr std::size_t f16 = sizeof(std::uint16_t);
+    void* sb = scratch_.native_buffer();
+    StageProfiler& prof = StageProfiler::instance();
+    const std::string mode = n_tokens == 1 ? "decode." : "prefill.";
+
+    metal::HyperConnectionConfig hcfg;
+    hcfg.n_streams = hc;
+    hcfg.d_model = d;
+    hcfg.low_rank = cfg_.hyper_connection_low_rank;
+    hcfg.norm_eps = cfg_.rms_norm_eps;
+
+    // First command buffer: HC mix -> attention -> HC update -> HC mix ->
+    // router. The CPU router top-k reads the router logits, so that is the one
+    // hard boundary; everything else is a barrier inside one encoder.
+    void* cmd = kernels_.new_command_buffer();
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    if (prof.enabled()) prof.start();
+
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        hyper_connection_.mix(enc, hcfg, lv.hc_attn, streams_.native_buffer(),
+                              sb, static_cast<std::size_t>(t) * H * f16,
+                              off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
+    }
+    if (prof.enabled()) prof.lap(mode + "attn.hc_mix_encode");
+    kernels_.encode_barrier(enc);
+
+    // Full-attention sublayer: writes the projection into the input buffer.
+    {
+        ActivationChunk chunk{sb, off_x_attn_, n_tokens, start_pos, d};
+        const std::size_t kv_idx = state.prefix.layer_state_index[layer];
+        auto& kv = state.prefix.attn_kv[kv_idx];
+        Qwen4ExpKvPages pages;
+        pages.k_pages = kv.k_buf();
+        pages.v_pages = kv.v_buf();
+        pages.page_table = state.prefix.page_table_buf.native_buffer();
+
+        Qwen4ExpMetalState::IndexerLayerState* ix =
+            layer < state.indexer.size() ? &state.indexer[layer] : nullptr;
+        const Qwen4ExpIndexerWeights& iw = layers_[layer].indexer;
+        const bool indexer_ready =
+            ix != nullptr && kv.indexer_k_buf() != nullptr &&
+            kv_type_ == metal::KvQuantType::F16 && iw.q_proj.valid() && iw.k_proj.valid();
+
+        Qwen4ExpIndexerCache cache;
+        Qwen4ExpIndexerResult result;
+        Qwen4ExpIndexerContext ctx;
+        if (indexer_ready) {
+            cache.k_cache = kv.indexer_k_buf();
+            cache.capacity_tokens = ix->capacity_tokens;
+            ctx.kernel = &sparse_indexer_;
+            ctx.weights = &iw;
+            ctx.cache = &cache;
+            ctx.result = &result;
+        }
+
+        if (indexer_ready) {
+            attn_layer_->run(enc, chunk, attn_views_[layer], pages, ctx);
+        } else {
+            attn_layer_->run(enc, chunk, attn_views_[layer], pages);
+        }
+        if (prof.enabled()) prof.lap(mode + "attn.core_encode");
+
+        if (indexer_ready) {
+            ix->used_sparse = result.used_sparse;
+            ix->n_blocks = result.n_blocks;
+            ix->selected = result.selected;
+        }
+    }
+    kernels_.encode_barrier(enc);
+
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        hyper_connection_.update(enc, hcfg, lv.hc_attn, streams_.native_buffer(),
+                                 sb, static_cast<std::size_t>(t) * H * f16,
+                                 off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
+    }
+    if (prof.enabled()) prof.lap(mode + "attn.hc_update_encode");
+    kernels_.encode_barrier(enc);
+
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        hyper_connection_.mix(enc, hcfg, lv.hc_ffn, streams_.native_buffer(),
+                              sb, static_cast<std::size_t>(t) * H * f16,
+                              off_x_ffn_ + static_cast<std::size_t>(t) * d * f16);
+    }
+    if (prof.enabled()) prof.lap(mode + "ffn.hc_mix_encode");
+    kernels_.encode_barrier(enc);
+
+    run_moe_router(layer, n_tokens, off_x_ffn_, enc);
+    kernels_.end_compute_encoder(enc);
+    if (prof.enabled()) {
+        prof.lap_gpu(mode + "attn.layer1_gpu", kernels_.commit_and_wait_gpu_ms(cmd));
+    } else {
+        kernels_.commit_and_wait(cmd);
+    }
+
+    // CPU final routing stage (ADR-0004).
+    if (prof.enabled()) prof.start();
+    const auto* router_logits = reinterpret_cast<const float*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_router_);
+    auto* ids = reinterpret_cast<std::uint32_t*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_ids_);
+    auto* ws = reinterpret_cast<float*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_weights_);
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        const auto topk = compute_router_topk(
+            std::span<const float>(router_logits + static_cast<std::size_t>(t) * cfg_.n_experts,
+                                   cfg_.n_experts),
+            cfg_.top_k_experts, /*renormalize=*/true);
+        for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+            ids[static_cast<std::size_t>(t) * cfg_.top_k_experts + k] = topk.ids[k];
+            ws[static_cast<std::size_t>(t) * cfg_.top_k_experts + k] = topk.weights[k];
+        }
+    }
+    if (prof.enabled()) prof.lap(mode + "moe.router_topk");
+
+    // Resolve the routed experts now; the NVMe loads overlap with the second
+    // command buffer's encode and are waited on only before the MoE dispatch.
+    if (prof.enabled()) prof.start();
+    prepare_experts(
+        layer,
+        std::span<const std::uint32_t>(ids,
+                                       static_cast<std::size_t>(n_tokens) * cfg_.top_k_experts),
+        n_tokens >= kModeBMaxTokens);
+    if (prof.enabled()) prof.lap(mode + "moe.expert_prepare");
+
+    // Second command buffer: shared expert + routed MoE -> HC update (FFN).
+    cmd = kernels_.new_command_buffer();
+    enc = kernels_.begin_compute_encoder(cmd);
+
+    run_moe_experts(layer, n_tokens, off_x_ffn_, lv.slot_table_offset, enc);
+    kernels_.encode_barrier(enc);
+
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        hyper_connection_.update(enc, hcfg, lv.hc_ffn, streams_.native_buffer(),
+                                 sb, static_cast<std::size_t>(t) * H * f16,
+                                 off_moe_out_ + static_cast<std::size_t>(t) * d * f16);
+    }
+    if (prof.enabled()) prof.lap(mode + "ffn.hc_update_encode");
+    kernels_.end_compute_encoder(enc);
+    if (prof.enabled()) {
+        prof.lap_gpu(mode + "attn.layer2_gpu", kernels_.commit_and_wait_gpu_ms(cmd));
+    } else {
+        kernels_.commit_and_wait(cmd);
+    }
+}
+
+void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
+                                    std::uint32_t start_pos,
+                                    Qwen4ExpMetalState& state) {
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::uint32_t T = static_cast<std::uint32_t>(chunk.size());
+    const std::size_t H = static_cast<std::size_t>(hc) * d;
+    StageProfiler& prof = StageProfiler::instance();
+
+    auto* host = static_cast<std::uint8_t*>(scratch_.contents());
+    auto* ids = reinterpret_cast<std::uint32_t*>(host + off_token_ids_);
+    auto* stream_bits = static_cast<std::uint16_t*>(streams_.contents());
+
+    // Full sequence up to the end of this chunk, for the PLE n-gram window.
+    std::vector<std::int32_t> seq = state.tokens;
+    seq.insert(seq.end(), chunk.begin(), chunk.end());
+
+    // PLE row gather (once per chunk; the table is read from storage).
+    const std::uint32_t ple_heads = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
+    const std::uint32_t ple_dim = ple_heads * cfg_.ple_embd_per_layer;
+    std::vector<std::vector<float>> ple_emb(T);
+    if (ple_dim > 0) {
+        if (prof.enabled()) prof.start();
+        const auto* table = weights_.find("per_layer_token_embd.weight");
+        const std::uint64_t table_rows = table ? table->dims[1] : 0;
+        if (table_rows > 0) {
+            for (std::uint32_t t = 0; t < T; ++t) {
+                const auto rows = ple_rows_for(cfg_, seq, start_pos + t);
+                std::vector<std::uint64_t> rows64(ple_heads);
+                for (std::uint32_t h = 0; h < ple_heads; ++h) {
+                    if (rows[h] >= table_rows) {
+                        throw std::out_of_range(
+                            "Qwen4ExpMetalRunner: PLE row " + std::to_string(rows[h]) +
+                            " is past the table's " + std::to_string(table_rows) + " rows");
+                    }
+                    rows64[h] = rows[h];
+                }
+                gather_ple_rows(rows64, cfg_.ple_embd_per_layer, ple_emb[t]);
+            }
+        }
+        if (prof.enabled()) prof.lap(stage_name(T, "ple_gather"));
+    }
+
+    // Token embedding replicated into every Hyper-Connection stream (F16).
+    if (prof.enabled()) prof.start();
+    for (std::uint32_t t = 0; t < T; ++t) {
+        ids[t] = static_cast<std::uint32_t>(seq[start_pos + t]);
+        const auto emb = weights_.read_rows("token_embd.weight",
+                                            static_cast<std::uint64_t>(seq[start_pos + t]), 1);
+        for (std::uint32_t s = 0; s < hc; ++s) {
+            for (std::uint32_t i = 0; i < d; ++i) {
+                stream_bits[static_cast<std::size_t>(t) * H + s * d + i] =
+                    f32_to_f16_bits(emb[i]);
+            }
+        }
+    }
+    if (prof.enabled()) prof.lap(stage_name(T, "embed"));
+
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        if (layers_[l].has_ple) {
+            for (std::uint32_t t = 0; t < T; ++t) {
+                std::vector<float> streams(static_cast<std::size_t>(H));
+                const std::uint16_t* src = stream_bits + static_cast<std::size_t>(t) * H;
+                for (std::size_t i = 0; i < H; ++i) streams[i] = f16_bits_to_f32(src[i]);
+                if (prof.enabled()) prof.start();
+                run_ple_sublayer(l, streams, ple_emb[t], state.ple_conv[l], T == 1);
+                if (prof.enabled()) prof.lap(stage_name(T, "ple_host"));
+                for (std::size_t i = 0; i < H; ++i) {
+                    stream_bits[static_cast<std::size_t>(t) * H + i] =
+                        f32_to_f16_bits(streams[i]);
+                }
+            }
+        }
+        if (layers_[l].is_full_attention) {
+            run_full_attention_layer(l, T, start_pos, state);
+        } else {
+            run_ssm_layer(l, T, state);
+        }
+    }
+}
+
+std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32(
+    std::span<const std::int32_t> tokens, Qwen4ExpMetalState& state, std::uint32_t start_pos) {
+    const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());
+    if (T == 0) {
+        throw std::invalid_argument("Qwen4ExpMetalRunner::eval_logits_f32: empty tokens");
+    }
+    if (state.prefix.current_seq_len != start_pos ||
+        state.tokens.size() != static_cast<std::size_t>(start_pos)) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_logits_f32: start_pos " + std::to_string(start_pos) +
+            " does not match the state's " + std::to_string(state.prefix.current_seq_len) +
+            " tokens");
+    }
+    if (start_pos + T > state.prefix.max_seq_len()) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_logits_f32: tokens exceed the state capacity");
+    }
+
+    std::uint32_t offset = 0;
+    std::uint32_t last_chunk = 0;
+    while (offset < T) {
+        const std::uint32_t chunk = std::min(max_chunk_tokens_, T - offset);
+        run_chunk(tokens.subspan(offset, chunk), start_pos + offset, state);
+        state.tokens.insert(state.tokens.end(), tokens.begin() + offset,
+                            tokens.begin() + offset + chunk);
+        offset += chunk;
+        last_chunk = chunk;
+    }
+    state.prefix.current_seq_len = start_pos + T;
+
+    std::vector<float> logits;
+    run_output_head(last_chunk - 1u, logits);
+
+    // Keep the tip token's streams so a Prefix Checkpoint can carry them and a
+    // 100% hit can run the LM head without re-evaluating.
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::size_t H = static_cast<std::size_t>(hc) * d;
+    const auto* row = static_cast<const std::uint16_t*>(streams_.contents()) +
+                      static_cast<std::size_t>(last_chunk - 1u) * H;
+    state.last_streams.resize(H);
+    for (std::size_t i = 0; i < H; ++i) state.last_streams[i] = f16_bits_to_f32(row[i]);
+    return logits;
+}
+
+void Qwen4ExpMetalRunner::run_output_head(std::uint32_t token_row,
+                                          std::vector<float>& logits) {
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::size_t H = static_cast<std::size_t>(hc) * d;
+    constexpr std::size_t f16 = sizeof(std::uint16_t);
+    void* sb = scratch_.native_buffer();
+    StageProfiler& prof = StageProfiler::instance();
+
+    metal::HyperConnectionConfig hcfg;
+    hcfg.n_streams = hc;
+    hcfg.d_model = d;
+    hcfg.low_rank = cfg_.hyper_connection_low_rank;
+    hcfg.norm_eps = cfg_.rms_norm_eps;
+
+    {
+        void* cmd = kernels_.new_command_buffer();
+        hyper_connection_.mix(cmd, hcfg, output_hc_, streams_.native_buffer(), sb,
+                              static_cast<std::size_t>(token_row) * H * f16, off_head_);
+        commit_wait_profiled(kernels_, cmd, prof, "output_head.hc_mix");
+    }
+    {
+        void* cmd = kernels_.new_command_buffer();
+        encode_linear(kernels_, cmd, output_weight_, sb, off_head_, sb, off_logits_, 1,
+                      /*y_is_f16=*/false);
+        commit_wait_profiled(kernels_, cmd, prof, "output_head.lm_head");
+    }
+    const auto* ptr = reinterpret_cast<const float*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);
+    logits.assign(ptr, ptr + cfg_.vocab_size);
+}
+
+} // namespace m1infer::core

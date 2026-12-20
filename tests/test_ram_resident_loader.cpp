@@ -3,6 +3,8 @@
 
 #include <m1infer/core/ram_resident_loader.hpp>
 
+#include <m1infer/weights/weight_pack.hpp>
+
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -137,4 +139,54 @@ TEST_CASE("RamResidentModelPool loads GGUF tensors via F_NOCACHE pread into Zero
         CHECK(ledger.reserved_bytes() == 0);
     }
     CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("RamResidentModelPool loads a Weight Pack with the same tensors as its source GGUF") {
+    GgufBuilder b;
+    b.write_header(3, 2, 1);
+    b.write_kv_string("general.architecture", "qwen35");
+    b.write_tensor_info("t0", {16}, GgmlType::F32, 0);
+    b.write_tensor_info("t1", {32}, GgmlType::Q8_0, 64);
+    b.pad_to(32);
+
+    std::vector<std::uint8_t> t0_data(64);
+    for (std::size_t i = 0; i < t0_data.size(); ++i) t0_data[i] = static_cast<std::uint8_t>(i + 1);
+    std::vector<std::uint8_t> t1_data(34);
+    for (std::size_t i = 0; i < t1_data.size(); ++i) t1_data[i] = static_cast<std::uint8_t>(0xA0 + i);
+    b.append_bytes(t0_data);
+    b.append_bytes(t1_data);
+
+    TempFile tmp("m1infer_ram_pool_pack_test.gguf", b.buf);
+    const auto pack_path =
+        tmp.path.parent_path() / "m1infer_ram_pool_pack_test.m1pack";
+    (void)pack_gguf_to_m1pack(tmp.path, pack_path);
+
+    const auto gguf = GgufFile::open(tmp.path);
+    const auto raw_pack = WeightPack::open(tmp.path);
+    const auto m1pack = WeightPack::open(pack_path);
+
+    MemoryLedger ledger(13.5);
+    const std::uint64_t scratch = 1024ULL * 1024;
+    auto pool_gguf = RamResidentModelPool::load(gguf, ledger, scratch);
+    auto pool_raw = RamResidentModelPool::load(raw_pack, ledger, scratch);
+    auto pool_pack = RamResidentModelPool::load(m1pack, ledger, scratch);
+
+    for (RamResidentModelPool* pool : {&pool_raw, &pool_pack}) {
+        for (const char* name : {"t0", "t1"}) {
+            const auto* expected = pool_gguf.find_tensor(name);
+            const auto* actual = pool->find_tensor(name);
+            REQUIRE(expected != nullptr);
+            REQUIRE(actual != nullptr);
+            CHECK(actual->descriptor.byte_size == expected->descriptor.byte_size);
+            CHECK(actual->descriptor.type == expected->descriptor.type);
+            CHECK(std::memcmp(actual->data, expected->data,
+                              expected->descriptor.byte_size) == 0);
+        }
+    }
+
+    pool_pack.unload();
+    pool_raw.unload();
+    pool_gguf.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+    std::filesystem::remove(pack_path);
 }
