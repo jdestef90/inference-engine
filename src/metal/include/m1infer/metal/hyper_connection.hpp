@@ -28,16 +28,26 @@ struct HyperConnectionConfig {
     std::uint32_t stream_elems() const { return n_streams * d_model; }
 };
 
-// Per-sublayer FP32 Hyper-Connection weights (device buffers):
+// Element type of the `down_inject` / `up` weight buffers. Q8_0 keeps the
+// weights in their native quantized form (32 values per 34-byte block: an F16
+// scale followed by 32 int8 quants) and dequantizes in the kernel. The values
+// are identical to dequantizing on the host, so results are unchanged; only
+// the 4x smaller streamed footprint differs. `norm_weight` is always FP32.
+enum class HyperConnectionWeightType { F32, Q8_0 };
+
+// Per-sublayer Hyper-Connection weights (device buffers):
 //   norm_weight         [n_streams * d_model]        (gamma [d_model, n_streams])
 //   down_inject_weight  [low_rank + n_streams, n_streams * d_model]  row-major
 //   up_weight           [n_streams * d_model, low_rank]             row-major
 // `down_inject` rows [0, low_rank) feed the SiLU gate branch; rows
 // [low_rank, low_rank + n_streams) are the per-stream residual inject.
+// With Q8_0 the two matrices use the same row-major layout in blocks of 32
+// values, so each row starts at a 34-byte block boundary.
 struct HyperConnectionWeights {
     const void* norm_weight = nullptr;
     const void* down_inject_weight = nullptr;
     const void* up_weight = nullptr;
+    HyperConnectionWeightType weight_type = HyperConnectionWeightType::F32;
 };
 
 // Fused M1 Metal Hyper-Connection mixing (half-precision streams).
@@ -75,6 +85,21 @@ public:
                 const void* sublayer_out_f16,
                 std::size_t streams_offset = 0,
                 std::size_t sublayer_out_offset = 0);
+
+    // Same result as update(), but reuses the normalized input and low-rank
+    // inject computed by the immediately preceding mix() on this connection.
+    // Valid only when the streams buffer (and offset) are unchanged since that
+    // mix(): for one token that is exactly the mix -> sublayer -> update
+    // sequence, where the sublayer writes its own output buffer and leaves the
+    // residual streams untouched. Throws if no mix is pending. The arithmetic
+    // is identical to update(): the same values are read, not recomputed.
+    void update_from_mix(void* cmd_buf,
+                         const HyperConnectionConfig& cfg,
+                         const HyperConnectionWeights& weights,
+                         void* streams_f16,
+                         const void* sublayer_out_f16,
+                         std::size_t streams_offset = 0,
+                         std::size_t sublayer_out_offset = 0);
 
 private:
     struct Impl;

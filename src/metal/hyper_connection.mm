@@ -37,6 +37,12 @@ void validate(const HyperConnectionConfig& cfg, const HyperConnectionWeights& we
         weights.up_weight == nullptr) {
         throw std::invalid_argument("HyperConnection: weight buffers cannot be null");
     }
+    if (weights.weight_type == HyperConnectionWeightType::Q8_0 &&
+        ((cfg.n_streams * cfg.d_model) % (32u * 32u) != 0u || cfg.low_rank % 32u != 0u)) {
+        throw std::invalid_argument(
+            "HyperConnection: Q8_0 weights need stream_elems a multiple of 1024 and "
+            "low_rank a multiple of 32");
+    }
 }
 
 HcParams make_params(const HyperConnectionConfig& cfg) {
@@ -49,8 +55,10 @@ struct HyperConnection::Impl {
     id<MTLDevice> device = nil;
     id<MTLComputePipelineState> norm_streams = nil;
     id<MTLComputePipelineState> down = nil;
+    id<MTLComputePipelineState> down_q8_0 = nil;
     id<MTLComputePipelineState> silu_scale = nil;
     id<MTLComputePipelineState> up = nil;
+    id<MTLComputePipelineState> up_q8_0 = nil;
     id<MTLComputePipelineState> mix = nil;
     id<MTLComputePipelineState> update = nil;
 
@@ -60,6 +68,15 @@ struct HyperConnection::Impl {
     std::size_t scratch_bytes = 16;
     std::size_t gate_offset = 0;
     std::size_t lo_offset = 0;
+
+    // Set by mix(), consumed by update_from_mix(): the normalized input and
+    // lo_inject are still in `scratch` and the residual streams have not been
+    // touched since, so update() can skip its norm + down dispatches.
+    bool mix_pending = false;
+    HyperConnectionConfig pending_cfg{};
+    HyperConnectionWeights pending_weights{};
+    const void* pending_streams = nullptr;
+    std::size_t pending_streams_offset = 0;
 
     void ensure_scratch(std::uint32_t n_streams, std::uint32_t d_model,
                        std::uint32_t low_rank) {
@@ -86,8 +103,10 @@ HyperConnection::HyperConnection(void* device, ShaderRuntime& runtime)
     impl_->device = (__bridge id<MTLDevice>)device;
     impl_->norm_streams = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_norm_streams");
     impl_->down = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_down");
+    impl_->down_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_down_q8_0");
     impl_->silu_scale = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_silu_scale");
     impl_->up = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_up");
+    impl_->up_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_up_q8_0");
     impl_->mix = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_mix");
     impl_->update = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_update");
 }
@@ -124,14 +143,17 @@ void HyperConnection::mix(void* cmd_buf,
     {
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
-        [enc setComputePipelineState:impl_->down];
+        const bool q8 = weights.weight_type == HyperConnectionWeightType::Q8_0;
+        [enc setComputePipelineState:q8 ? impl_->down_q8_0 : impl_->down];
         [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.down_inject_weight) offset:0 atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:impl_->lo_offset atIndex:2];
         [enc setBytes:&params length:sizeof(params) atIndex:3];
-        const NSUInteger tg = 64;
+        const NSUInteger tg = 32;
         const NSUInteger rows = cfg.low_rank + cfg.n_streams;
-        [enc dispatchThreadgroups:MTLSizeMake((rows + tg - 1) / tg, 1, 1)
+        // Each row is walked by one SIMD group (32 lanes).
+        const NSUInteger threads = rows * 32u;
+        [enc dispatchThreadgroups:MTLSizeMake((threads + tg - 1) / tg, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     }
 
@@ -151,7 +173,8 @@ void HyperConnection::mix(void* cmd_buf,
     {
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
-        [enc setComputePipelineState:impl_->up];
+        const bool q8 = weights.weight_type == HyperConnectionWeightType::Q8_0;
+        [enc setComputePipelineState:q8 ? impl_->up_q8_0 : impl_->up];
         [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:impl_->lo_offset atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.up_weight) offset:0 atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:impl_->gate_offset atIndex:2];
@@ -174,6 +197,12 @@ void HyperConnection::mix(void* cmd_buf,
         [enc dispatchThreadgroups:MTLSizeMake((cfg.d_model + tg - 1) / tg, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     }
+
+    impl_->mix_pending = true;
+    impl_->pending_cfg = cfg;
+    impl_->pending_weights = weights;
+    impl_->pending_streams = streams_f16;
+    impl_->pending_streams_offset = streams_offset;
 }
 
 void HyperConnection::update(void* cmd_buf,
@@ -185,6 +214,7 @@ void HyperConnection::update(void* cmd_buf,
                              std::size_t sublayer_out_offset) {
     validate(cfg, weights);
     impl_->ensure_scratch(cfg.n_streams, cfg.d_model, cfg.low_rank);
+    impl_->mix_pending = false;
     const HcParams params = make_params(cfg);
     const NSUInteger stream_elems = cfg.stream_elems();
     ZeroCopyBuffer& scratch = impl_->scratch;
@@ -206,18 +236,60 @@ void HyperConnection::update(void* cmd_buf,
     {
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
-        [enc setComputePipelineState:impl_->down];
+        const bool q8 = weights.weight_type == HyperConnectionWeightType::Q8_0;
+        [enc setComputePipelineState:q8 ? impl_->down_q8_0 : impl_->down];
         [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.down_inject_weight) offset:0 atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:impl_->lo_offset atIndex:2];
         [enc setBytes:&params length:sizeof(params) atIndex:3];
-        const NSUInteger tg = 64;
+        const NSUInteger tg = 32;
         const NSUInteger rows = cfg.low_rank + cfg.n_streams;
-        [enc dispatchThreadgroups:MTLSizeMake((rows + tg - 1) / tg, 1, 1)
+        // Each row is walked by one SIMD group (32 lanes).
+        const NSUInteger threads = rows * 32u;
+        [enc dispatchThreadgroups:MTLSizeMake((threads + tg - 1) / tg, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     }
 
     // 3. streams[s][d] += sublayer_out[d] * (2 * sigmoid(inject[s]))
+    {
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->update];
+        [enc setBuffer:(__bridge id<MTLBuffer>)streams_f16 offset:streams_offset atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(sublayer_out_f16) offset:sublayer_out_offset atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:impl_->lo_offset atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:3];
+        const NSUInteger tg = 256;
+        [enc dispatchThreadgroups:MTLSizeMake((stream_elems + tg - 1) / tg, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+}
+
+void HyperConnection::update_from_mix(void* cmd_buf,
+                                      const HyperConnectionConfig& cfg,
+                                      const HyperConnectionWeights& weights,
+                                      void* streams_f16,
+                                      const void* sublayer_out_f16,
+                                      std::size_t streams_offset,
+                                      std::size_t sublayer_out_offset) {
+    validate(cfg, weights);
+    if (!impl_->mix_pending || impl_->pending_streams != streams_f16 ||
+        impl_->pending_streams_offset != streams_offset ||
+        impl_->pending_cfg.n_streams != cfg.n_streams ||
+        impl_->pending_cfg.d_model != cfg.d_model ||
+        impl_->pending_cfg.low_rank != cfg.low_rank ||
+        impl_->pending_weights.down_inject_weight != weights.down_inject_weight) {
+        throw std::logic_error(
+            "HyperConnection: update_from_mix requires an immediately preceding mix "
+            "on the same streams");
+    }
+    impl_->mix_pending = false;
+    const HcParams params = make_params(cfg);
+    const NSUInteger stream_elems = cfg.stream_elems();
+    ZeroCopyBuffer& scratch = impl_->scratch;
+
+    // streams[s][d] += sublayer_out[d] * (2 * sigmoid(lo_inject[R + s] / S)).
+    // lo_inject comes from the preceding mix(); the streams are unchanged since.
     {
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
