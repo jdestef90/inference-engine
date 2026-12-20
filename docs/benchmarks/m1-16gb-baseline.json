@@ -6,7 +6,7 @@
       "medium": 1024,
       "long": 4096
     },
-    "gating_default_generated_tokens": 256,
+    "gating_default_generated_tokens": 1024,
     "reference_decode_tps": {
       "Qwen3.5-4B": 16.0,
       "Gemma-4-12b": 9.6,
@@ -93,8 +93,8 @@
     },
     "gate_impact": {
       "decode_floor_measured_at_generated_tokens": 64,
-      "decode_floor_now_measured_at_generated_tokens": 256,
-      "note": "MODEL_SPECS decode_gate_tps floors were set from 64-token decode runs. Longer generations lower tok/s, so a decode FAIL at the new tier is not automatically a regression: re-measure before tightening or loosening a floor. Current floors: Qwen3.5-4B 16.0, Gemma-4-12b 9.6, Qwen3.6-35B-A3B 10.5, Gemma-4-26B-A4B 8.5, Qwen4-35B-A3B 7.8.",
+      "decode_floor_now_measured_at_generated_tokens": 1024,
+      "note": "MODEL_SPECS decode_gate_tps floors were set from 64-token decode runs. Longer generations lower tok/s, so a decode FAIL at the medium (1024-token) tier is not automatically a regression: re-measure before tightening or loosening a floor. Current floors: Qwen3.5-4B 16.0, Gemma-4-12b 9.6, Qwen3.6-35B-A3B 10.5, Gemma-4-26B-A4B 8.5, Qwen4-35B-A3B 7.8.",
       "parity_unchanged": "parity stays at its fixed 32-token exact-match budget and is NOT tiered.",
       "pingpong_memory_unchanged": "pingpong and memory use fixed short turns (4-16 tokens) for TTFT/swap checks and are NOT tiered."
     },

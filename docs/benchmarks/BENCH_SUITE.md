@@ -39,20 +39,20 @@ prefix, so a tier never conflates prompt and generated length.
 
 | Tier | Generated tokens | Use |
 | --- | --- | --- |
-| `short` | 256 | Gating default |
-| `medium` | 1024 | Opt-in longer run |
+| `short` | 256 | Opt-in shorter run |
+| `medium` | 1024 | Gating default |
 | `long` | 4096 | Opt-in long run |
 
-`--decode-tokens N` overrides `--tier`. The spec text calls the gate default
-“medium (256)”; the named tier table calls 256 `short`. The default is the
-256-token value, and `--tier medium` unambiguously means 1024.
+`--decode-tokens N` overrides `--tier`. The spec text once called the gate
+default “medium (256)”; the settled decision is the medium tier, i.e. 1024
+generated tokens, and `--tier short` unambiguously means 256.
 
 Which tier each gate uses:
 
 | Gate | Generated length |
 | --- | --- |
 | `parity` | Fixed 32 tokens (exact-match budget; not tiered) |
-| `performance` decode | Workload tier (default 256); the cold-prefill run uses a fixed 8-token decode |
+| `performance` decode | Workload tier (default medium = 1024); the cold-prefill run uses a fixed 8-token decode |
 | `performance` warm TTFT | Fixed 16-token turns (TTFT, not decode throughput) |
 | `pingpong` | Fixed 8-token turns |
 | `memory` | Fixed 4–8-token turns |
@@ -72,8 +72,8 @@ the actual `workload_tier`, `generated_tokens` and `decode_wall_s` for each
 decode result. Tier-keyed baselines live under `workload_tiers` in
 [`m1-16gb-baseline.json`](m1-16gb-baseline.json); the existing model/swap
 sections are unchanged. The decode floors were set from 64-token runs, so a
-decode FAIL at 256 tokens is re-measured before it is treated as a regression
-(recorded in `workload_tiers.gate_impact`).
+decode FAIL at the default 1024-token tier is re-measured before it is
+treated as a regression (recorded in `workload_tiers.gate_impact`).
 
 ## Quiet-machine measurement protocol (#94)
 

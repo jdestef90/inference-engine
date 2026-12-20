@@ -109,10 +109,9 @@ class TestWorkloadTiers(unittest.TestCase):
     def test_tier_values(self):
         self.assertEqual(bs.WORKLOAD_TIERS, {"short": 256, "medium": 1024, "long": 4096})
 
-    def test_gating_default_is_256(self):
-        # The spec text calls the gate default "medium (256)"; the tier table
-        # names 256 `short`. The numeric default is the settled value.
-        self.assertEqual(bs.DEFAULT_GENERATED_TOKENS, 256)
+    def test_gating_default_is_medium(self):
+        self.assertEqual(bs.DEFAULT_GENERATED_TOKENS, 1024)
+        self.assertEqual(bs.DEFAULT_GENERATED_TOKENS, bs.WORKLOAD_TIERS["medium"])
 
     def test_resolve_default(self):
         self.assertEqual(bs.resolve_workload_tokens(), bs.DEFAULT_GENERATED_TOKENS)

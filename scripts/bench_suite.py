@@ -45,11 +45,11 @@ and are smoke runs, not the full gate.
 
 Workload Tiers (``--tier``) set the generated-token budget of the decode
 measurements: ``short`` 256, ``medium`` 1024, ``long`` 4096. The gating
-default is 256 generated tokens; ``--decode-tokens N`` overrides the tier.
-Prompt length is independent and unchanged (1024 cold / 4096 warm prefix).
-Per-tier wall-clock cost is printed (and available in ``--dry-run``) before a
-run so the long tier's price is visible: qwen4exp at ~2.5 tok/s spends about
-27 minutes generating 4096 tokens.
+default is the medium tier (1024 generated tokens); ``--decode-tokens N``
+overrides the tier. Prompt length is independent and unchanged (1024 cold /
+4096 warm prefix). Per-tier wall-clock cost is printed (and available in
+``--dry-run``) before a run so the long tier's price is visible: qwen4exp at
+~2.5 tok/s spends about 27 minutes generating 4096 tokens.
 
 Quiet-machine protocol (#94): Cold Prefill turns are repeated N times
 (``--repetitions``, default 3) and gated on the median while every sample is
@@ -153,13 +153,11 @@ COLD_PREFILL_METRIC_KEYS = ("prompt_per_second", "prefill_ms",
 # --------------------------------------------------------------------------
 # Workload tiers: generated-token budgets for decode measurements. These are
 # independent of prompt length (the suite keeps its 1024 cold / 4096 warm
-# prefix). The gating default is 256 generated tokens: the spec text calls it
-# "medium (256)" while the named tier table calls 256 `short`, and 1024/4096
-# are the opt-in long runs. It is kept as one value so the default is trivial
-# to change.
+# prefix). The gating default is the medium tier (1024 generated tokens);
+# short (256) and long (4096) are opt-in.
 # --------------------------------------------------------------------------
 WORKLOAD_TIERS = {"short": 256, "medium": 1024, "long": 4096}
-DEFAULT_GENERATED_TOKENS = 256
+DEFAULT_GENERATED_TOKENS = WORKLOAD_TIERS["medium"]
 
 # Reference decode rates (tok/s) for cost estimates only -- NOT gates. The
 # qwen4exp figure is the planning number quoted in #93 (its PLE table streams

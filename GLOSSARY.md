@@ -81,5 +81,5 @@ The single unified-memory accounting authority that tracks resident allocations 
 _Avoid_: Memory manager, RAM budget, allocator
 
 **Workload Tier**:
-The generated-token budget a benchmark run measures: `short` 256, `medium` 1024, `long` 4096. It is independent of prompt length (the suite keeps its 1024 cold / 4096 warm prefix). Gating runs use the 256-token default; longer tiers are opt-in because decode cost grows linearly, so qwen4exp at ~2.5 tok/s spends about 27 minutes on the long tier.
+The generated-token budget a benchmark run measures: `short` 256, `medium` 1024, `long` 4096. It is independent of prompt length (the suite keeps its 1024 cold / 4096 warm prefix). Gating runs use the medium tier (1024 tokens) by default; short and long are opt-in because decode cost grows linearly, so qwen4exp at ~2.5 tok/s spends about 27 minutes on the long tier.
 _Avoid_: Response length, max tokens (when naming the benchmark tier)

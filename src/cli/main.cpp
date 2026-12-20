@@ -508,9 +508,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     std::string prompt = "Explain why Apple Silicon unified memory helps local LLM inference.";
     std::string prompt_file;
     std::string dump_logits_path;
-    // Workload Tier gate default: 256 generated tokens (short/medium/long =
-    // 256/1024/4096 via --tier). Prompt length is a separate knob.
-    std::uint32_t max_tokens = 256;
+    // Workload Tier gate default: the medium tier (1024 generated tokens);
+    // short/medium/long = 256/1024/4096 via --tier. Prompt length is separate.
+    std::uint32_t max_tokens = 1024;
     bool max_tokens_set = false;
     std::string tier;
     std::uint32_t chunk_size = m1infer::core::kDefaultPrefillChunkTokens;
