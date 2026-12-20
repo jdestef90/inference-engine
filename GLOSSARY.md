@@ -28,6 +28,10 @@ _Avoid_: Offload mode, hybrid loading
 The reusable per-prefix inference state required to resume generation at a token boundary, comprising attention key-value entries and—for hybrid models—recurrent SSM/convolution or sliding-window state.
 _Avoid_: KV cache (when referring to hybrid models), slot state
 
+**Sub-agent Handoff**:
+The sequential workflow where the main agent's Prefix State is spilled to the Prefix Store, a sub-agent turn runs on a separate prompt, and the main prefix is restored so the next main turn is a Warm Prefix Turn rather than a repeated Cold Prefill.
+_Avoid_: Context swap, agent switch
+
 **KV Page**:
 A fixed-length block of attention key-value entries shared across branching prefixes in unified memory and mirrored to persistent storage.
 _Avoid_: KV chunk, KV slab, cache block

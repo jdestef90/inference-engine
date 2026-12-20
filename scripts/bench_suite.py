@@ -27,6 +27,13 @@ in ``docs/ARCHITECTURE.md`` across the v1 models plus ``qwen4exp``:
                 included) at the 13.5 GiB ceiling: 0.00 MiB swap delta,
                 < 50 MiB phys_footprint within 2 s of synchronous POST
                 /unload.
+  subagent      Sub-agent handoff (#95, qwen35 dense bench path): spill an
+                ~8K main prefix to the Prefix Store, run one sub-agent turn
+                on a separate prompt, restore the main prefix, then one warm
+                main turn. Asserts the restored turn evaluates only the
+                suffix (not a full re-prefill), reports TTFT before/after,
+                spill/restore bytes and the 0.00 MiB swap delta. Other bench
+                paths are explicitly unwired (SKIP with the reason).
 
 Honest SKIP policy (explicit, never silent): a hard gate that cannot run
 (missing model file, missing/unusable oracle, bench mode not wired for the
@@ -141,6 +148,10 @@ PINGPONG_TTFT_GATE_MS = 2000.0
 MEMORY_CEILING_GIB = 13.5
 UNLOAD_FOOTPRINT_GATE_MIB = 50.0
 UNLOAD_FOOTPRINT_WINDOW_S = 2.0
+# A restored main turn may evaluate the suffix plus the new turn's tokens; a
+# little slack covers BOS/template tokens, but it must never re-prefill the
+# whole main prefix.
+SUBAGENT_SUFFIX_SLACK = 2
 # Quiet-machine measurement protocol (#94).
 DEFAULT_REPETITIONS = 3
 QUIET_LOAD_AVG_MAX = 2.0
@@ -228,6 +239,21 @@ def parse_bench_output(text):
         m = re.match(r"generated_token_ids=\[(.*)\]\s*$", line.strip())
         if m:
             out["generated_token_ids"] = [int(x) for x in m.group(1).split(",") if x.strip()]
+            continue
+        if line.startswith("subagent_handoff "):
+            # Sub-agent handoff scenario summary (Issue #95). Prefix every field
+            # so it cannot collide with the plain bench summary keys.
+            for tok in line.split()[1:]:
+                if "=" not in tok:
+                    continue
+                k, _, v = tok.partition("=")
+                try:
+                    out["handoff_" + k] = int(v)
+                except ValueError:
+                    try:
+                        out["handoff_" + k] = float(v)
+                    except ValueError:
+                        out["handoff_" + k] = v
             continue
         if "turn3_branched_warm" in line and "cache_n=" in line:
             for tok in line.split():
@@ -419,6 +445,38 @@ def baseline_workload_tiers(data):
     return {k: v for k, v in tiers.items() if isinstance(v, int)}
 
 
+def assess_subagent_handoff(parsed, swap_before_mib=None, swap_after_mib=None):
+    """Judge a parsed ``bench --warm-prefix --subagent-handoff`` run (#95).
+
+    The restored main turn must reuse the spilled prefix: the evaluated token
+    count is the suffix plus the new turn, never a full re-prefill. Spill and
+    restore bytes must be reported, and the swap delta must be 0.00 MiB on a
+    quiet machine. TTFT before vs after is reported, not gated yet (new
+    scenarios become hard gates only after stable baselines).
+    """
+    h = {k[len("handoff_"):]: v
+         for k, v in parsed.items() if k.startswith("handoff_")}
+    prefix_n = h.get("main_prefix_n")
+    suffix_n = h.get("suffix_n")
+    after_prompt = h.get("main_after_prompt_n")
+    after_cache = h.get("main_after_cache_n")
+    restored = h.get("restored")
+    evaluated_ok = (
+        isinstance(prefix_n, int) and isinstance(suffix_n, int)
+        and isinstance(after_prompt, int) and isinstance(after_cache, int)
+        and restored == 1
+        and after_cache >= prefix_n
+        and after_prompt <= suffix_n + SUBAGENT_SUFFIX_SLACK
+        and after_prompt < prefix_n)
+    spill = h.get("spill_bytes")
+    restore = h.get("restore_bytes")
+    bytes_ok = (isinstance(spill, int) and spill > 0
+                and isinstance(restore, int) and restore > 0)
+    delta = swap_delta_mib(swap_before_mib, swap_after_mib)
+    swap_ok = delta == 0.0
+    return {"ok": bool(evaluated_ok and bytes_ok and swap_ok),
+            "evaluated_ok": evaluated_ok, "bytes_ok": bytes_ok,
+            "swap_ok": swap_ok, "swap_delta_mib": delta, "handoff": h}
 # --------------------------------------------------------------------------
 # Quiet-machine measurement protocol (#94)
 # --------------------------------------------------------------------------
@@ -1548,8 +1606,78 @@ def gate_memory(cfg):
     return results
 
 
+def gate_subagent(cfg):
+    """Sub-agent handoff scenario (#95): main prefix -> Prefix Store ->
+    one sub-agent turn -> restore main prefix -> warm main turn."""
+    results = []
+    for name, info in cfg.models.items():
+        if not info["path"]:
+            results.append(GateResult(f"subagent/{name}", "SKIP",
+                                      f"model file not found under {cfg.models_dir}"))
+            continue
+        results.append(_subagent_model(cfg, name, info))
+    return results
+
+
+def _subagent_model(cfg, name, info):
+    label = f"subagent/{name}"
+    store = os.path.join(cfg.tmpdir, f"subagent-prefix-store-{name.replace('/', '_')}")
+    shutil.rmtree(store, ignore_errors=True)
+    swap_before = get_swap_used_mib()
+    extra = ["--subagent-handoff",
+             "--subagent-main-tokens", str(cfg.args.subagent_main_tokens),
+             "--subagent-sub-tokens", str(cfg.args.subagent_sub_tokens),
+             "--prefix-store-dir", store,
+             "--prefix-store-gib", "2"]
+    try:
+        r = cfg.bench.bench(info["path"], warm_prefix=True, max_tokens=8, extra=extra)
+    except Exception as e:  # noqa: BLE001
+        return GateResult(label, "SKIP", f"bench unavailable: {e!r}")
+    swap_after = get_swap_used_mib()
+    tail = (r.get("_stdout_tail") or "").strip().splitlines()
+    if r.get("_rc") == 2:
+        # qwen4exp and the MoE bench paths do not own a PrefixPool for warm /
+        # prefix-store modes; that is documented, not a silent cold run.
+        return GateResult(label, "SKIP",
+                          "sub-agent handoff not wired for this architecture"
+                          + (f": {tail[-1]}" if tail else ""),
+                          {"main_tokens": cfg.args.subagent_main_tokens,
+                           "sub_tokens": cfg.args.subagent_sub_tokens})
+    if r.get("_rc") != 0 or not any(k.startswith("handoff_") for k in r):
+        return GateResult(label, "FAIL",
+                          f"bench rc={r.get('_rc')} tail={(r.get('_stdout_tail') or '')[-300:]}")
+    a = assess_subagent_handoff(r, swap_before, swap_after)
+    h = a["handoff"]
+    measured = {
+        "main_prefix_n": h.get("main_prefix_n"),
+        "suffix_n": h.get("suffix_n"),
+        "main_before_ttft_ms": h.get("main_before_ttft_ms"),
+        "main_after_ttft_ms": h.get("main_after_ttft_ms"),
+        "main_after_prompt_n": h.get("main_after_prompt_n"),
+        "main_after_cache_n": h.get("main_after_cache_n"),
+        "prefix_restore_ms": h.get("prefix_restore_ms"),
+        "sub_prompt_n": h.get("sub_prompt_n"),
+        "sub_ttft_ms": h.get("sub_ttft_ms"),
+        "spill_bytes": h.get("spill_bytes"),
+        "restore_bytes": h.get("restore_bytes"),
+        "store_segments": h.get("store_segments"),
+        "swap_before_mib": swap_before, "swap_after_mib": swap_after,
+        "swap_delta_mib": a["swap_delta_mib"],
+        "evaluated_ok": a["evaluated_ok"], "bytes_ok": a["bytes_ok"],
+        "swap_ok": a["swap_ok"],
+    }
+    detail = (f"main TTFT {h.get('main_before_ttft_ms')}->{h.get('main_after_ttft_ms')} ms; "
+              f"restored turn prompt_n={h.get('main_after_prompt_n')} "
+              f"cache_n={h.get('main_after_cache_n')} (prefix={h.get('main_prefix_n')}, "
+              f"suffix={h.get('suffix_n')}); restore_ms={h.get('prefix_restore_ms')}; "
+              f"spill={h.get('spill_bytes')}B restore={h.get('restore_bytes')}B; "
+              f"swap_delta={a['swap_delta_mib']}MiB")
+    return GateResult(label, "PASS" if a["ok"] else "FAIL", detail, measured)
+
+
 GATES = {"parity": gate_parity, "performance": gate_performance,
-         "pingpong": gate_pingpong, "memory": gate_memory}
+         "pingpong": gate_pingpong, "memory": gate_memory,
+         "subagent": gate_subagent}
 
 
 def parse_overrides(items):
@@ -1582,8 +1710,8 @@ def main(argv=None):
                                                           os.path.expanduser("~/models/gguf")))
     p.add_argument("--model", dest="model_overrides", action="append", default=[],
                    metavar="NAME=PATH", help="explicit model path override (repeatable)")
-    p.add_argument("--gates", default="parity,performance,pingpong,memory",
-                   help="comma list: parity,performance,pingpong,memory")
+    p.add_argument("--gates", default="parity,performance,pingpong,memory,subagent",
+                   help="comma list: parity,performance,pingpong,memory,subagent")
     p.add_argument("--models", default=None,
                    help="comma list of canonical model names to run (default: all discovered)")
     p.add_argument("--prompt", default=DEFAULT_COLD_PROMPT)
@@ -1608,6 +1736,10 @@ def main(argv=None):
                    help="vm.swapusage growth in MiB above which a run is contended "
                         f"(default {QUIET_SWAP_DELTA_MAX_MIB})")
     p.add_argument("--warm-prefix-tokens", type=int, default=4096)
+    p.add_argument("--subagent-main-tokens", type=int, default=8192,
+                   help="sub-agent handoff: main-agent prefix tokens (~8K)")
+    p.add_argument("--subagent-sub-tokens", type=int, default=2048,
+                   help="sub-agent handoff: sub-agent prompt tokens")
     p.add_argument("--pingpong-main-tokens", type=int, default=64000)
     p.add_argument("--pingpong-sub-tokens", type=int, default=16000)
     p.add_argument("--pingpong-stray-tokens", type=int, default=2000)
@@ -1656,6 +1788,7 @@ def main(argv=None):
         print(f"dry-run plan: gates={gates} tier={args.tier or 'default'}"
               f" generated_tokens={args.decode_tokens} pingpong(main={args.pingpong_main_tokens},"
               f"sub={args.pingpong_sub_tokens},stray={args.pingpong_stray_tokens}) "
+              f"subagent(main={args.subagent_main_tokens},sub={args.subagent_sub_tokens}) "
               f"f16_parity={args.f16_parity} allow_skip={args.allow_skip} "
               f"repetitions={args.repetitions} quiet_check={args.quiet_check} "
               f"quiet_abort={args.quiet_abort}")

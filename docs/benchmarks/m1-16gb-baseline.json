@@ -5753,5 +5753,29 @@
         }
       }
     }
+  },
+  "subagent_handoff": {
+    "status": "placeholder",
+    "note": "Sub-agent handoff scenario (#95). Numbers are recorded by the later measurement phase on a quiet machine; see docs/benchmarks/BENCH_SUITE.md.",
+    "command": "python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer --gates subagent --models Qwen3.5-4B --allow-skip",
+    "direct_command": "build/src/cli/m1infer bench --model <Qwen3.5-4B.gguf> --warm-prefix --subagent-handoff --subagent-main-tokens 8192 --subagent-sub-tokens 2048 --prefix-store-dir /tmp/subagent-prefix-store --prefix-store-gib 2 --max-tokens 8",
+    "measured_utc": null,
+    "models": {
+      "Qwen3.5-4B": {
+        "main_prefix_n": 8192,
+        "main_before_ttft_ms": null,
+        "main_after_ttft_ms": null,
+        "main_after_prompt_n": null,
+        "main_after_cache_n": null,
+        "prefix_restore_ms": null,
+        "spill_bytes": null,
+        "restore_bytes": null,
+        "swap_delta_mib": null
+      },
+      "Qwen4-35B-A3B": {
+        "status": "documented-limitation",
+        "note": "qwen4exp's bench runner does not own a paged PrefixPool, so --warm-prefix / --prefix-store-* / --subagent-handoff exit 2; serve keeps its Prefix State path."
+      }
+    }
   }
 }
