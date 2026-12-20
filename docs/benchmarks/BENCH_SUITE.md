@@ -12,6 +12,9 @@ cmake --build build --target bench            # full suite (hours on a 16 GiB M1
 python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer --dry-run
 python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer \
     --gates parity --model Qwen3.5-4B=/path/to/model.gguf --allow-skip
+python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer \
+    --gates performance --tier long --models Qwen3.5-4B   # opt-in long workload
+build/src/cli/m1infer bench --model /path/to/model.gguf --tier long
 python3 scripts/test_bench_suite.py            # harness-logic unit tests (standalone)
 ```
 
@@ -22,6 +25,51 @@ Tier split (ADR-0005/ARCHITECTURE.md §10): Tier-2 (`bench` target and this
 Python suite) is **not** registered with CTest — Tier-1 `ctest` stays the
 fast doctest suite. Run the harness-logic tests standalone (above); they
 need no models or GPU.
+
+## Workload tiers
+
+Generated-token budgets for decode measurements (`--tier` on both
+`scripts/bench_suite.py` and `m1infer bench`). Prompt length is independent
+and unchanged: the suite keeps its 1024-token cold prompt and 4096-token warm
+prefix, so a tier never conflates prompt and generated length.
+
+| Tier | Generated tokens | Use |
+| --- | --- | --- |
+| `short` | 256 | Gating default |
+| `medium` | 1024 | Opt-in longer run |
+| `long` | 4096 | Opt-in long run |
+
+`--decode-tokens N` overrides `--tier`. The spec text calls the gate default
+“medium (256)”; the named tier table calls 256 `short`. The default is the
+256-token value, and `--tier medium` unambiguously means 1024.
+
+Which tier each gate uses:
+
+| Gate | Generated length |
+| --- | --- |
+| `parity` | Fixed 32 tokens (exact-match budget; not tiered) |
+| `performance` decode | Workload tier (default 256); the cold-prefill run uses a fixed 8-token decode |
+| `performance` warm TTFT | Fixed 16-token turns (TTFT, not decode throughput) |
+| `pingpong` | Fixed 8-token turns |
+| `memory` | Fixed 4–8-token turns |
+
+Per-tier wall-clock cost (planning estimates; decode time is linear in
+generated tokens). qwen4exp streams its PLE table from NVMe at ~2.5 tok/s, so
+the long tier is ~27 minutes *per qwen4 decode run*:
+
+| Tier | Qwen3.5-4B @16 | Gemma-4-12b @9.6 | Qwen3.6-35B-A3B @10.5 | Gemma-4-26B-A4B @8.5 | Qwen4-35B-A3B @2.5 |
+| --- | --- | --- | --- | --- | --- |
+| short (256) | 16 s | 27 s | 24 s | 30 s | 1.7 min |
+| medium (1024) | 64 s | 1.8 min | 1.6 min | 2.0 min | 6.8 min |
+| long (4096) | 4.3 min | 7.1 min | 6.5 min | 8.0 min | 27.3 min |
+
+The suite prints this table before running (and under `--dry-run`) and records
+the actual `workload_tier`, `generated_tokens` and `decode_wall_s` for each
+decode result. Tier-keyed baselines live under `workload_tiers` in
+[`m1-16gb-baseline.json`](m1-16gb-baseline.json); the existing model/swap
+sections are unchanged. The decode floors were set from 64-token runs, so a
+decode FAIL at 256 tokens is re-measured before it is treated as a regression
+(recorded in `workload_tiers.gate_impact`).
 
 ## Gates
 

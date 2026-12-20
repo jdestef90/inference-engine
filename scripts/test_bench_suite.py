@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for bench_suite.py pure logic (stdlib unittest, no models/GPU)."""
+import json
 import math
 import os
 import sys
@@ -102,6 +103,70 @@ class TestBaselineSummary(unittest.TestCase):
     def test_summary_missing_model(self):
         s = bs.baseline_summary({"models": {}})
         self.assertEqual(s, {})
+
+
+class TestWorkloadTiers(unittest.TestCase):
+    def test_tier_values(self):
+        self.assertEqual(bs.WORKLOAD_TIERS, {"short": 256, "medium": 1024, "long": 4096})
+
+    def test_gating_default_is_256(self):
+        # The spec text calls the gate default "medium (256)"; the tier table
+        # names 256 `short`. The numeric default is the settled value.
+        self.assertEqual(bs.DEFAULT_GENERATED_TOKENS, 256)
+
+    def test_resolve_default(self):
+        self.assertEqual(bs.resolve_workload_tokens(), bs.DEFAULT_GENERATED_TOKENS)
+
+    def test_resolve_named_tiers(self):
+        self.assertEqual(bs.resolve_workload_tokens("short"), 256)
+        self.assertEqual(bs.resolve_workload_tokens("medium"), 1024)
+        self.assertEqual(bs.resolve_workload_tokens("long"), 4096)
+
+    def test_explicit_decode_tokens_wins_over_tier(self):
+        self.assertEqual(bs.resolve_workload_tokens("long", 64), 64)
+
+    def test_unknown_tier_rejected(self):
+        with self.assertRaises(ValueError):
+            bs.resolve_workload_tokens("huge")
+
+    def test_estimate_runtime(self):
+        self.assertAlmostEqual(bs.estimate_runtime_s(4096, 2.5), 1638.4)
+        self.assertIsNone(bs.estimate_runtime_s(4096, 0))
+        self.assertIsNone(bs.estimate_runtime_s(4096, None))
+
+    def test_qwen4_long_tier_is_about_27_minutes(self):
+        table = bs.tier_cost_table()
+        self.assertAlmostEqual(table["long"]["Qwen4-35B-A3B"] / 60.0, 27.3, places=1)
+
+    def test_cost_table_covers_every_model_and_tier(self):
+        table = bs.tier_cost_table()
+        self.assertEqual(sorted(table), ["long", "medium", "short"])
+        for tier in table:
+            self.assertEqual(sorted(table[tier]), sorted(bs.MODEL_SPECS))
+
+    def test_format_cost_table_mentions_qwen4_and_minutes(self):
+        text = "\n".join(bs.format_tier_cost_table())
+        self.assertIn("Qwen4-35B-A3B", text)
+        self.assertIn("min", text)
+
+    def test_baseline_workload_tiers(self):
+        data = {"workload_tiers": {"tiers": {"short": 256, "medium": 1024, "long": 4096}}}
+        self.assertEqual(bs.baseline_workload_tiers(data),
+                         {"short": 256, "medium": 1024, "long": 4096})
+        self.assertEqual(bs.baseline_workload_tiers({}), {})
+
+    def test_repo_baseline_keeps_legacy_sections_and_adds_tiers(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            os.pardir, "docs", "benchmarks", "m1-16gb-baseline.json")
+        with open(path) as f:
+            data = json.load(f)
+        for key in ("timestamp_utc", "initial_unload", "initial_system_memory",
+                    "models", "swaps", "final_unload", "final_system_memory",
+                    "llama_bench", "gguf_inventory"):
+            self.assertIn(key, data)
+        self.assertEqual(len(data["models"]), 5)
+        self.assertEqual(bs.baseline_workload_tiers(data),
+                         {"short": 256, "medium": 1024, "long": 4096})
 
 
 class TestSystemMemoryParsing(unittest.TestCase):

@@ -43,8 +43,17 @@ cold). Scaled-down ping-pong runs
 (``--pingpong-*`` overrides) are labeled with the token counts actually used
 and are smoke runs, not the full gate.
 
+Workload Tiers (``--tier``) set the generated-token budget of the decode
+measurements: ``short`` 256, ``medium`` 1024, ``long`` 4096. The gating
+default is 256 generated tokens; ``--decode-tokens N`` overrides the tier.
+Prompt length is independent and unchanged (1024 cold / 4096 warm prefix).
+Per-tier wall-clock cost is printed (and available in ``--dry-run``) before a
+run so the long tier's price is visible: qwen4exp at ~2.5 tok/s spends about
+27 minutes generating 4096 tokens.
+
 Usage: bench_suite.py --m1infer PATH [--gates parity,performance,...]
        [--models-dir DIR] [--model NAME=PATH ...] [--out results.json]
+       [--tier short|medium|long] [--decode-tokens N]
        [--allow-skip] [--no-f16-parity] [--dry-run]
 """
 
@@ -125,6 +134,29 @@ PINGPONG_TTFT_GATE_MS = 2000.0
 MEMORY_CEILING_GIB = 13.5
 UNLOAD_FOOTPRINT_GATE_MIB = 50.0
 UNLOAD_FOOTPRINT_WINDOW_S = 2.0
+
+
+# --------------------------------------------------------------------------
+# Workload tiers: generated-token budgets for decode measurements. These are
+# independent of prompt length (the suite keeps its 1024 cold / 4096 warm
+# prefix). The gating default is 256 generated tokens: the spec text calls it
+# "medium (256)" while the named tier table calls 256 `short`, and 1024/4096
+# are the opt-in long runs. It is kept as one value so the default is trivial
+# to change.
+# --------------------------------------------------------------------------
+WORKLOAD_TIERS = {"short": 256, "medium": 1024, "long": 4096}
+DEFAULT_GENERATED_TOKENS = 256
+
+# Reference decode rates (tok/s) for cost estimates only -- NOT gates. The
+# qwen4exp figure is the planning number quoted in #93 (its PLE table streams
+# from NVMe); the others are the current decode gate floors.
+TIER_REFERENCE_TPS = {
+    "Qwen3.5-4B": 16.0,
+    "Gemma-4-12b": 9.6,
+    "Qwen3.6-35B-A3B": 10.5,
+    "Gemma-4-26B-A4B": 8.5,
+    "Qwen4-35B-A3B": 2.5,
+}
 
 
 # --------------------------------------------------------------------------
@@ -317,6 +349,64 @@ def ttft_improvement(baseline_ms, measured_ms):
     return baseline_ms / measured_ms
 
 
+def resolve_workload_tokens(tier=None, decode_tokens=None):
+    """Generated-token budget for a run: explicit --decode-tokens wins, then
+    --tier, then the gating default."""
+    if decode_tokens is not None:
+        return int(decode_tokens)
+    if tier:
+        if tier not in WORKLOAD_TIERS:
+            raise ValueError(f"unknown workload tier {tier!r}; "
+                             f"choose from {sorted(WORKLOAD_TIERS)}")
+        return WORKLOAD_TIERS[tier]
+    return DEFAULT_GENERATED_TOKENS
+
+
+def estimate_runtime_s(generated_tokens, tps):
+    """Rough decode wall-clock (s) for `generated_tokens` at `tps` tok/s."""
+    if not tps or tps <= 0 or generated_tokens is None:
+        return None
+    return float(generated_tokens) / float(tps)
+
+
+def tier_cost_table(models=None, reference_tps=None):
+    """tier -> {model: estimated decode seconds}. Planning estimates only."""
+    tps = reference_tps or TIER_REFERENCE_TPS
+    names = list(models) if models else list(MODEL_SPECS)
+    table = {}
+    for tier, tokens in WORKLOAD_TIERS.items():
+        table[tier] = {n: estimate_runtime_s(tokens, tps.get(n)) for n in names}
+    return table
+
+
+def _fmt_duration(seconds):
+    if seconds is None:
+        return "n/a"
+    if seconds < 90:
+        return f"{seconds:.0f}s"
+    return f"{seconds / 60.0:.1f}min"
+
+
+def format_tier_cost_table(models=None, reference_tps=None):
+    """Human-readable per-tier cost lines (printed before a run/dry-run)."""
+    table = tier_cost_table(models, reference_tps)
+    names = list(models) if models else list(MODEL_SPECS)
+    lines = ["per-tier decode cost (planning estimates, reference tok/s):"]
+    for tier, tokens in WORKLOAD_TIERS.items():
+        default = " [gate default]" if tokens == DEFAULT_GENERATED_TOKENS else ""
+        cells = ", ".join(f"{n}={_fmt_duration(table[tier].get(n))}" for n in names)
+        lines.append(f"  {tier} ({tokens} generated tokens){default}: {cells}")
+    return lines
+
+
+def baseline_workload_tiers(data):
+    """Tier -> generated tokens recorded in the baseline file (or {})."""
+    tiers = ((data or {}).get("workload_tiers") or {}).get("tiers")
+    if not isinstance(tiers, dict):
+        return {}
+    return {k: v for k, v in tiers.items() if isinstance(v, int)}
+
+
 def oracle_token_ids(completion_obj):
     probs = completion_obj.get("completion_probabilities") or []
     return [int(p["id"]) for p in probs if isinstance(p, dict) and "id" in p]
@@ -507,7 +597,8 @@ class BenchRunner:
         self.m1infer = m1infer
         self.timeout = timeout
 
-    def bench(self, model_path, prompt=None, prompt_tokens=0, max_tokens=32,
+    def bench(self, model_path, prompt=None, prompt_tokens=0,
+              max_tokens=DEFAULT_GENERATED_TOKENS,
               kv_f16=False, dump_logits=None, warm_prefix=False, extra=()):
         cmd = [self.m1infer, "bench", "--model", model_path,
                "--temperature", "0", "--max-tokens", str(max_tokens)]
@@ -952,7 +1043,10 @@ def _perf_model(cfg, name, info):
     tps = bench_decode.get("predicted_per_second")
     measured = {"decode_tps_bench": tps, "gate_tps": info["decode_gate_tps"],
                 "decode_prompt": "short", "cold_prefill_prompt_tokens": cfg.args.cold_prompt_tokens,
-                "cold_prefill_tps_bench": bench.get("prompt_per_second")}
+                "cold_prefill_tps_bench": bench.get("prompt_per_second"),
+                "workload_tier": cfg.args.tier or "default",
+                "generated_tokens": cfg.args.decode_tokens,
+                "decode_wall_s": bench_decode.get("_wall_s")}
     if info["moe"]:
         measured["expert_cache_hit_rate"] = bench_decode.get("expert_cache_hit_rate")
     if name == "Gemma-4-12b" and info.get("draft_path"):
@@ -962,7 +1056,8 @@ def _perf_model(cfg, name, info):
         if serve_tps is not None:
             tps = serve_tps
     ok = tps is not None and tps >= info["decode_gate_tps"]
-    detail = f"decode={tps} tok/s (gate >={info['decode_gate_tps']})"
+    detail = (f"decode={tps} tok/s (gate >={info['decode_gate_tps']}) "
+              f"gen_tokens={cfg.args.decode_tokens} wall={bench_decode.get('_wall_s')}s")
     if info["moe"]:
         hr = bench_decode.get("expert_cache_hit_rate")
         hit_ok = hr is not None and hr >= MOE_EXPERT_HIT_GATE
@@ -1252,7 +1347,11 @@ def main(argv=None):
                    help="comma list of canonical model names to run (default: all discovered)")
     p.add_argument("--prompt", default=DEFAULT_COLD_PROMPT)
     p.add_argument("--cold-prompt-tokens", type=int, default=1024)
-    p.add_argument("--decode-tokens", type=int, default=64)
+    p.add_argument("--tier", choices=sorted(WORKLOAD_TIERS), default=None,
+                   help="generated-token workload tier: short=256, medium=1024, long=4096")
+    p.add_argument("--decode-tokens", type=int, default=None,
+                   help="explicit generated-token budget (overrides --tier; "
+                        f"default {DEFAULT_GENERATED_TOKENS})")
     p.add_argument("--warm-prefix-tokens", type=int, default=4096)
     p.add_argument("--pingpong-main-tokens", type=int, default=64000)
     p.add_argument("--pingpong-sub-tokens", type=int, default=16000)
@@ -1272,6 +1371,11 @@ def main(argv=None):
                    help="print discovery/plan only; executes nothing; exit 0")
     args = p.parse_args(argv)
     args.model_overrides = parse_overrides(args.model_overrides)
+    try:
+        args.decode_tokens = resolve_workload_tokens(args.tier, args.decode_tokens)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     args.m1infer = find_m1infer(args.m1infer)
     if args.m1infer is None and not args.dry_run:
         print("error: m1infer binary not found (--m1infer, $M1INFER_BIN, ./build/src/cli/m1infer)",
@@ -1285,10 +1389,17 @@ def main(argv=None):
         return 2
     print(f"bench_suite: m1infer={args.m1infer} oracle={cfg.oracle_bin} "
           f"baseline={args.baseline} models_dir={args.models_dir}")
+    tier_src = ("--decode-tokens" if (args.tier and WORKLOAD_TIERS[args.tier] != args.decode_tokens)
+                else ("--tier" if args.tier else "default"))
+    print(f"workload tier: {args.tier or 'default'} -> {args.decode_tokens} generated tokens "
+          f"({tier_src}; tiers: {WORKLOAD_TIERS})")
+    for line in format_tier_cost_table(list(cfg.models)):
+        print(line)
     for name, info in cfg.models.items():
         print(f"  model {name}: path={info['path']} draft={info['draft_path']} kind={info['kind']}")
     if args.dry_run:
-        print(f"dry-run plan: gates={gates} pingpong(main={args.pingpong_main_tokens},"
+        print(f"dry-run plan: gates={gates} tier={args.tier or 'default'}"
+              f" generated_tokens={args.decode_tokens} pingpong(main={args.pingpong_main_tokens},"
               f"sub={args.pingpong_sub_tokens},stray={args.pingpong_stray_tokens}) "
               f"f16_parity={args.f16_parity} allow_skip={args.allow_skip}")
         print("dry-run: nothing executed")
@@ -1317,6 +1428,8 @@ def main(argv=None):
         with open(out_path, "w") as f:
             json.dump({"timestamp_utc": datetime.now(timezone.utc).isoformat(),
                        "m1infer": args.m1infer, "oracle": cfg.oracle_bin,
+                       "workload": {"tier": args.tier, "generated_tokens": args.decode_tokens,
+                                    "tiers": WORKLOAD_TIERS},
                        "gates_selected": gates, "allow_skip": args.allow_skip,
                        "overall": overall, "exit_code": code,
                        "results": [r.to_dict() for r in results]}, f, indent=2)
