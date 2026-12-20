@@ -31,6 +31,7 @@ need no models or GPU.
 | `performance` | ≥ 2× TTFT vs baseline branched Warm Prefix Turns (≥ 10× hybrid-SSM target reported, not the hard gate); < 5 s MoE cold loads (`bench load_ms`); ≥ 1.0× dense Cold Prefill `prompt_per_second` vs baseline; decode floors Qwen3.5-4B ≥ 16.0, Gemma-4-12b+MTP ≥ 9.6 (re-measured via `serve --draft-model` when the draft file exists), Gemma-4-26B-A4B ≥ 8.5, Qwen3.6-35B-A3B ≥ 10.5, Qwen4-35B-A3B ≥ 7.8 tok/s (0.95× the measured 8.2 baseline floor), plus ≥ 90% Expert Cache hits for MoE (`bench expert_cache_hit_rate`). Model-Swap return TTFT ≥ 2× is measured inside the memory rotation. |
 | `pingpong` | Multi-Session Ping-Pong on Qwen3.5-4B / Qwen3.6-35B-A3B via `m1infer serve`: ~64K main + ~16K subagent + ~2K stray, return to main branched: > 90% reuse (`cache_n/(prompt_n+cache_n)`), < 2 s return TTFT, 0.00 MiB `vm.swapusage` delta. Token counts are overridable (`--pingpong-*-tokens`); reduced runs are smoke runs and are labeled with the counts used. |
 | `memory` | Full Model-Swap rotation (every discovered model, Qwen4-35B-A3B included) through one `serve` instance with a generated `models.json` at the 13.5 GiB ceiling (`GET /status` ledger check): 0.00 MiB swap delta over the rotation and < 50 MiB `phys_footprint` (`footprint -p <serve pid>`) within 2 s of synchronous `POST /unload`. For Qwen4 the unload check also requires `ple_cache` resident bytes (and the PLE cache's Memory Ledger share) to reach 0 before the response. |
+| `subagent` | Sub-agent handoff (#95) on the qwen35 dense bench path: ~8K main prefix spilled to the Prefix Store, one sub-agent turn on a separate prompt (cold prefill + short decode), main prefix restored, one warm main turn. Asserts the restored turn's evaluated token count is the suffix + new turn (`main_after_prompt_n <= suffix_n + 2`, `main_after_cache_n >= main_prefix_n`), reports main TTFT before/after, `prefix_restore_ms`, spill/restore bytes, and 0.00 MiB `vm.swapusage` delta. qwen4exp / MoE / gemma4 bench paths are explicitly unwired and SKIP with the reason (documented limitation). |
 
 ## SKIP / exit-code policy (explicit)
 
@@ -49,6 +50,51 @@ oracle cold run on the same branched prompt. The deterministic
 explicitly unwired for the MoE models: the bench exits 2 with a clear
 message, never a silent cold run. Results are written as JSON
 (`--out`, default `./bench-results.json`).
+
+## Sub-agent Handoff scenario (#95)
+
+The sub-agent workflow benchmark keeps the main agent's long context out of the
+way while a sub-agent runs, then brings it back as a Warm Prefix Turn instead of
+re-prefilling it. It runs sequentially on one model through the qwen35 dense
+bench path:
+
+1. Build a main prefix (~8K tokens, `--subagent-main-tokens`) and record a
+   normal Warm Prefix Turn TTFT.
+2. Spill the main prefix to the Prefix Store (`flush_to_prefix_store`).
+3. Run one sub-agent turn on a separate prompt (`--subagent-sub-tokens`, cold
+   prefill + short decode).
+4. Restore the main prefix (`try_restore_from_prefix_store`).
+5. Run one warm main-agent turn.
+
+The restored turn must evaluate only the suffix plus the new turn, never the
+whole prefix: the gate requires `restored=1`,
+`main_after_cache_n >= main_prefix_n`, and
+`main_after_prompt_n <= suffix_n + 2`. It also requires spill and restore bytes
+to be reported and the `vm.swapusage` delta to be 0.00 MiB. Main TTFT before vs
+after is recorded but not gated yet (new scenarios become hard gates only after
+two stable baseline runs).
+
+```bash
+python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer --gates subagent \
+    --models Qwen3.5-4B --allow-skip
+# direct CLI form:
+build/src/cli/m1infer bench --model /path/to/Qwen3.5-4B.gguf \
+    --warm-prefix --subagent-handoff \
+    --subagent-main-tokens 8192 --subagent-sub-tokens 2048 \
+    --prefix-store-dir /tmp/subagent-prefix-store --prefix-store-gib 2 \
+    --max-tokens 8
+```
+
+The CLI prints a `subagent_handoff ...` summary line with the main prefix and
+suffix lengths, TTFT before/after, restored `cache_n`/`prompt_n`,
+`prefix_restore_ms`, sub-agent TTFT, spill/restore bytes and store counters.
+
+**Model coverage / limitation:** the scenario is wired for the qwen35 dense
+bench path (Qwen3.5-4B). `qwen4exp` (Qwen4-35B-A3B) rejects
+`--warm-prefix`/`--prefix-store-*`/`--subagent-handoff` because its bench runner
+does not own a paged PrefixPool yet (serve keeps its Prefix State path), and the
+qwen35moe / gemma4moe / gemma4 dense bench paths also exit 2 with an explicit
+message. The suite reports those as SKIP, never a silent cold run.
 
 `scripts/benchmark_baseline.py` (the legacy baseline collector) was updated
 from llama-swap's `GET /unload` + `GET /running` to m1infer's synchronous
