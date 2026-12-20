@@ -636,6 +636,10 @@ public:
             st.prefix_store_bytes = ps.total_disk_bytes;
             st.prefix_store_segments = ps.segment_count;
             st.prefix_store_sync_flushes = ps.sync_flushes;
+            st.prefix_store_async_enqueued = ps.async_enqueued;
+            st.prefix_store_async_completed = ps.async_completed;
+            st.prefix_store_async_dropped = ps.async_dropped;
+            st.prefix_store_async_rejected = ps.async_rejected;
         }
         return st;
     }
@@ -683,6 +687,9 @@ public:
             meta_chat_template_.clear();
             meta_tokenizer_.reset();
         }
+        // libmalloc's unpurgeable large cache is disabled for `serve` at
+        // startup (see maybe_reexec_without_large_cache in main.cpp); this
+        // still releases whatever free pages the allocator will give back.
         (void)malloc_zone_pressure_relief(nullptr, 0);
     }
 
@@ -765,6 +772,14 @@ private:
         if (!cfg_.prefix_store_dir.empty()) ps_cfg.store_dir = cfg_.prefix_store_dir;
         ps_cfg.max_bytes =
             static_cast<std::uint64_t>(cfg_.prefix_store_gib * 1024.0 * 1024.0 * 1024.0);
+        // The async write-behind queue owns full copies of KV payloads, so its
+        // RAM cap is derived from the Prefix State budget instead of a fixed
+        // number: 1/16 of that budget, clamped to [64 MiB, 256 MiB]. This keeps
+        // a large-context model from duplicating GiB of Prefix State in the
+        // queue while still allowing useful write-behind on a small model.
+        constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+        ps_cfg.max_async_queue_bytes = std::clamp<std::uint64_t>(
+            prefix_state_ram_cap_bytes() / 16ULL, 64ULL * kMiB, 256ULL * kMiB);
         return ps_cfg;
     }
 
