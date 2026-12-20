@@ -192,10 +192,10 @@ machine, not as a correctness regression.
 
 | Gate | Checks |
 | --- | --- |
-| `parity` | Greedy `temp=0` top-1 + 32-token exact match, logit cosine ≥ 0.999 (Q8_0 KV) / ≥ 0.9999 (`--kv-f16`), Cold Prefills and branched Warm Prefix Turns. m1infer side: `m1infer bench --dump-logits`. Oracle: `llama-server` (`$LLAMA_SERVER_BIN`, `~/llama-nightly/llama-server`, else `PATH`) `/completions` with `logprobs`/`n_probs=vocab` for the full-vocab first-token vector (LSE-aligned with the m1infer logits before the cosine) and `n_probs=5` for the 32 token ids. MoE oracles run llama-server with `--n-cpu-moe 999`; `bmoe-server` is not driven (no full-vocab logprob dump is exposed here), so an unloadable oracle is a SKIP. |
+| `parity` | Greedy `temp=0` top-1 + 32-token exact match, logit cosine ≥ 0.999 (Q8_0 KV) / ≥ 0.9999 (`--kv-f16`), Cold Prefills and branched Warm Prefix Turns. m1infer side: `m1infer bench --dump-logits`. Oracle: `llama-server` (`$LLAMA_SERVER_BIN`, `~/llama-nightly/llama-server`, else `PATH`) `/completions` with `logprobs`/`n_probs=vocab` for the full-vocab first-token vector and `n_probs=5` for the 32 token ids. Both sides are compared as log-probabilities (`cos(logsoftmax(m1infer logits), oracle logprobs)`), so the cosine is invariant to the arbitrary additive constant of raw logits; thresholds are unchanged. MoE oracles run llama-server with `--n-cpu-moe 999`; `bmoe-server` is not driven (no full-vocab logprob dump is exposed here), so an unloadable oracle is a SKIP. |
 | `performance` | ≥ 2× TTFT vs baseline branched Warm Prefix Turns (≥ 10× hybrid-SSM target reported, not the hard gate); < 5 s MoE cold loads (`bench load_ms`); ≥ 1.0× dense Cold Prefill `prompt_per_second` vs baseline; decode floors Qwen3.5-4B ≥ 16.0, Gemma-4-12b+MTP ≥ 9.6 (re-measured via `serve --draft-model` when the draft file exists), Gemma-4-26B-A4B ≥ 8.5, Qwen3.6-35B-A3B ≥ 10.5, Qwen4-35B-A3B ≥ 7.8 tok/s (0.95× the measured 8.2 baseline floor), plus ≥ 90% Expert Cache hits for MoE (`bench expert_cache_hit_rate`). Model-Swap return TTFT ≥ 2× is measured inside the memory rotation. |
-| `pingpong` | Multi-Session Ping-Pong on Qwen3.5-4B / Qwen3.6-35B-A3B via `m1infer serve`: ~64K main + ~16K subagent + ~2K stray, return to main branched: > 90% reuse (`cache_n/(prompt_n+cache_n)`), < 2 s return TTFT, 0.00 MiB `vm.swapusage` delta. Token counts are overridable (`--pingpong-*-tokens`); reduced runs are smoke runs and are labeled with the counts used. |
-| `memory` | Full Model-Swap rotation (every discovered model, Qwen4-35B-A3B included) through one `serve` instance with a generated `models.json` at the 13.5 GiB ceiling (`GET /status` ledger check): 0.00 MiB swap delta over the rotation and < 50 MiB `phys_footprint` (`footprint -p <serve pid>`) within 2 s of synchronous `POST /unload`. For Qwen4 the unload check also requires `ple_cache` resident bytes (and the PLE cache's Memory Ledger share) to reach 0 before the response. |
+| `pingpong` | Multi-Session Ping-Pong on Qwen3.5-4B / Qwen3.6-35B-A3B via `m1infer serve`: ~64K main + ~16K subagent + ~2K stray, return to main branched: > 90% reuse (`cache_n/(prompt_n+cache_n)`), < 2 s return TTFT, 0.00 MiB serve-process swap growth (host `vm.swapusage` reported as a diagnostic). Token counts are overridable (`--pingpong-*-tokens`); reduced runs are smoke runs and are labeled with the counts used. |
+| `memory` | Full Model-Swap rotation (every discovered model, Qwen4-35B-A3B included) through one `serve` instance with a generated `models.json` at the 13.5 GiB ceiling (`GET /status` ledger check): 0.00 MiB serve-process swap growth over the rotation (`vmmap -summary <pid>` SWAPPED column; host-wide `vm.swapusage` is reported but not attributed) and < 50 MiB `phys_footprint` (`footprint -p <serve pid>`) within 2 s of synchronous `POST /unload`. For Qwen4 the unload check also requires `ple_cache` resident bytes (and the PLE cache's Memory Ledger share) to reach 0 before the response. |
 | `subagent` | **Reported metric, not a gate yet** (opt-in via `--gates subagent`; not in the default set). Sub-agent handoff (#95) on the qwen35 dense bench path: ~8K main prefix spilled to the Prefix Store, one sub-agent turn on a separate prompt (cold prefill + short decode), main prefix restored, one warm main turn. Reports whether the restored turn's evaluated token count is the suffix + new turn (`main_after_prompt_n <= suffix_n + 2`, `main_after_cache_n >= main_prefix_n`), main TTFT before/after, `prefix_spill_ms`/`prefix_restore_ms`, spill/restore bytes, and the `vm.swapusage` delta. It never FAILs; the would-be gate decision is recorded as `would_gate_pass` and it is promoted to a hard gate only after two stable baseline runs. qwen4exp / MoE / gemma4 bench paths are explicitly unwired and reported with the reason (documented limitation). |
 
 ### Qwen4 Expert-Streamed gate
@@ -206,6 +206,32 @@ oracle) explicitly. The measured #88 gate numbers - parity against the tracer,
 decode tok/s and the zero-swap rotation including Qwen4 - are recorded in
 [`qwen4exp-gate.md`](qwen4exp-gate.md). On the current M1 the parity cosine and
 the `7.8 tok/s` decode floor both fail; the rotation swap gate passes.
+
+### Branched Warm Prefix parity chain
+
+The `parity` gate's warm-branch part is two checks on `bench --warm-prefix`:
+the internal warm-vs-cold self-parity (same prompt, branched turn, cosine and
+exact 32-token match) and the oracle cold chain, which compares the **warm**
+turn's 32 greedy tokens against `llama-server` on the same branched prompt.
+The branch suffix (`BRANCH_SUFFIX`) continues the counting prompt so the
+continuation is decisive; an open-ended suffix leaves the branch-tip
+distribution flat (top-1/top-2 margin < 0.2 nats) and the exact chain then
+measures a coin flip rather than the branch state. The gate reports the
+oracle's branch-tip top-1 margin alongside the token match, so a near-tie is
+visible in the result JSON instead of being read as a branch failure.
+
+## Expert Cache hit-rate measurement (warm)
+
+The MoE `expert_cache_hit_rate` gate (`>= 0.90`, unchanged) is measured over a
+256-token decode rather than the 64-token default. The hit rate is a warm-cache
+property, and a 64-token run from cold is dominated by compulsory first-touch
+misses: replaying the real routing stream shows that even an **infinite** cache
+scores only ~0.81 (`Qwen3.6-35B-A3B`) and ~0.86 (`Gemma-4-26B-A4B`) over 64
+tokens, so the gate cannot distinguish cache policies at that length. At 256
+tokens (the Mode-B decode boundary) both models are >= 0.94. The threshold and
+the per-model decode floors are unchanged; only the measurement horizon grows.
+Length is controlled by `MOE_WARM_DECODE_TOKENS` in `scripts/bench_suite.py`;
+`--decode-tokens` still applies to dense models and to longer explicit runs.
 
 ## SKIP / exit-code policy (explicit)
 

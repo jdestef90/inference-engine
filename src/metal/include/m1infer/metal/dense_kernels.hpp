@@ -21,6 +21,12 @@ enum class QuantType : std::uint8_t {
     IQ3_S = 8,
 };
 
+// Number of QuantType values. Per-format pipeline tables index by the raw
+// enum value, so size them with this instead of a literal.
+inline constexpr std::uint32_t kQuantTypeCount = 9;
+static_assert(static_cast<std::uint32_t>(QuantType::IQ3_S) + 1u == kQuantTypeCount,
+              "kQuantTypeCount must cover every QuantType");
+
 struct TopKCandidate {
     float logit;
     std::uint32_t token_id;
@@ -95,7 +101,8 @@ public:
                      bool y_is_f16 = true);
 
     // Weight-reusing small-batch GEMV: Y = X * W^T, where W is [N, K] row-major
-    // in `wtype`, X is [M, K] row-major, Y is [M, N] row-major (2 <= M <= 8).
+    // in `wtype`, X is [M, K] row-major, Y is [M, N] row-major (1 <= M <= 8).
+    // M=1 is included so decode and MTP verification run the same per-row code.
     void encode_gemv_batch(void* command_buffer,
                            QuantType wtype,
                            const void* w_buf,
@@ -109,6 +116,32 @@ public:
                            std::uint32_t K,
                            bool x_is_f16 = true,
                            bool y_is_f16 = true);
+
+    // One projection of a same-input multi-GEMV batch.
+    struct LinearProjectionSpec {
+        QuantType wtype;
+        const void* w_buf;
+        std::size_t w_offset;
+        void* y_buf;
+        std::size_t y_offset;
+        std::uint32_t N;
+    };
+
+    // Same-input multi-projection GEMV: for each projection p,
+    // Y_p = W_p * x with W_p [N_p, K] and the same x [K]. Fuses the
+    // dispatches into one launch so they share the x reads and the
+    // dispatch/tail overhead. Only the M == 1 decode path is fused; other
+    // shapes (or mixed weight types) fall back to sequential encode_linear.
+    // Every projection must use the same wtype in `projections`.
+    void encode_linear_multi(void* command_buffer,
+                             const void* x_buf,
+                             std::size_t x_offset,
+                             std::uint32_t M,
+                             std::uint32_t K,
+                             const LinearProjectionSpec* projections,
+                             std::uint32_t n_projections,
+                             bool x_is_f16 = true,
+                             bool y_is_f16 = true);
 
     // Tiled prefill GEMM: C = A * W^T, where A is [M, K] row-major,
     // W is [N, K] row-major in `wtype`, C is [M, N] row-major.
@@ -126,8 +159,8 @@ public:
                      bool a_is_f16 = true,
                      bool c_is_f16 = true);
 
-    // Unified linear dispatch: M == 1 -> encode_gemv, 2 <= M <= 8 -> encode_gemv_batch,
-    // M > 8 -> encode_gemm.
+    // Unified linear dispatch: 1 <= M <= 8 -> encode_gemv_batch (M=1 included so
+    // decode and MTP verification share one kernel), M > 8 -> encode_gemm.
     void encode_linear(void* command_buffer,
                        QuantType wtype,
                        const void* w_buf,

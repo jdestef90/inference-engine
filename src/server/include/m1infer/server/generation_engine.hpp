@@ -66,6 +66,10 @@ struct EngineStatus {
     std::uint64_t prefix_store_bytes = 0;
     std::uint32_t prefix_store_segments = 0;
     std::uint64_t prefix_store_sync_flushes = 0;
+    std::uint64_t prefix_store_async_enqueued = 0;
+    std::uint64_t prefix_store_async_completed = 0;
+    std::uint64_t prefix_store_async_dropped = 0;
+    std::uint64_t prefix_store_async_rejected = 0;
     std::uint32_t prefill_chunk_tokens = 2048;
     // NVMe PLE stream cache (qwen4exp Expert-Streamed). Absent for families
     // without a PLE table; /status renders it as null in that case.

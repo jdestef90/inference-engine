@@ -1,5 +1,6 @@
 #include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
+#include <m1infer/core/stage_profiler.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -44,6 +45,23 @@ void encode_linear(metal::DenseKernels& kernels, void* cmd_buf, const TensorSlic
     const std::uint32_t N = static_cast<std::uint32_t>(w.ne[1]);
     kernels.encode_linear(cmd_buf, w.qtype, w.mtl_buffer, w.offset, x_buf, x_offset, y_buf,
                           y_offset, M, N, K, x_is_f16, y_is_f16);
+}
+
+// Fuse several projections that read the same x into one dispatch (M == 1
+// decode only; the kernel falls back to sequential dispatches otherwise).
+void encode_linear_multi(metal::DenseKernels& kernels, void* cmd_buf,
+                         const TensorSlice* w, const std::size_t* y_offsets,
+                         std::uint32_t n, void* y_buf, const void* x_buf,
+                         std::size_t x_offset, std::uint32_t M, bool x_is_f16 = true,
+                         bool y_is_f16 = true) {
+    metal::DenseKernels::LinearProjectionSpec specs[4]{};
+    for (std::uint32_t i = 0; i < n; ++i) {
+        specs[i] = {w[i].qtype, w[i].mtl_buffer, w[i].offset, y_buf, y_offsets[i],
+                    static_cast<std::uint32_t>(w[i].ne[1])};
+    }
+    kernels.encode_linear_multi(cmd_buf, x_buf, x_offset, M,
+                                static_cast<std::uint32_t>(w[0].ne[0]), specs, n, x_is_f16,
+                                y_is_f16);
 }
 
 metal::ShaderLibraryOptions make_shader_options(const Qwen35MoeRunnerOptions& opts) {
@@ -311,8 +329,11 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                             true);
 
     if (!lw.is_full_attention) {
-        encode_linear(kernels_, cmd_buf, lw.attn_qkv, sb, off_norm_, sb, off_qkv_, M);
-        encode_linear(kernels_, cmd_buf, lw.attn_gate, sb, off_norm_, sb, off_gate_, M);
+        {
+            const TensorSlice ws[2] = {lw.attn_qkv, lw.attn_gate};
+            const std::size_t ys[2] = {off_qkv_, off_gate_};
+            encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, M);
+        }
         encode_linear(kernels_, cmd_buf, lw.ssm_alpha, sb, off_norm_, sb, off_alpha_, M);
         encode_linear(kernels_, cmd_buf, lw.ssm_beta, sb, off_norm_, sb, off_beta_, M);
         const std::size_t ssm_idx = state.layer_state_index[lw.layer_idx];
@@ -392,8 +413,11 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
 
 void Qwen35MoeRunner::run_shared_expert(void* cmd_buf, const LayerView& lw, std::uint32_t tokens) {
     void* sb = scratch_.native_buffer();
-    encode_linear(kernels_, cmd_buf, lw.shexp_gate, sb, off_norm_, sb, off_ffn_gate_, tokens);
-    encode_linear(kernels_, cmd_buf, lw.shexp_up, sb, off_norm_, sb, off_ffn_up_, tokens);
+    {
+        const TensorSlice ws[2] = {lw.shexp_gate, lw.shexp_up};
+        const std::size_t ys[2] = {off_ffn_gate_, off_ffn_up_};
+        encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, tokens);
+    }
     kernels_.encode_swiglu(cmd_buf, sb, off_ffn_gate_, sb, off_ffn_up_, sb, off_ffn_gate_,
                            tokens * cfg_.shared_ff, true);
     encode_linear(kernels_, cmd_buf, lw.shexp_down, sb, off_ffn_gate_, sb, off_shared_out_,
@@ -463,6 +487,9 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     pipeline_warm_cb_ = !mode_a;
     pending_warm_cmd_ = nullptr;
+    pending_warm_enc_ = nullptr;
+    StageProfiler& prof = StageProfiler::instance();
+    prof.start();
     struct PipelineGuard {
         Qwen35MoeRunner& self;
         bool active = true;
@@ -472,6 +499,10 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
             if (self.pending_warm_cmd_ != nullptr) {
                 void* cmd = self.pending_warm_cmd_;
                 self.pending_warm_cmd_ = nullptr;
+                if (self.pending_warm_enc_ != nullptr) {
+                    self.kernels_.end_compute_encoder(self.pending_warm_enc_);
+                    self.pending_warm_enc_ = nullptr;
+                }
                 self.kernels_.commit_and_wait(cmd);
             }
         }
@@ -486,7 +517,7 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         if (!mode_a) {
             pending_warm_cmd_ = cmd;
         } else {
-            kernels_.commit_and_wait(cmd);
+            prof.lap_gpu("moe.embed", kernels_.commit_and_wait_gpu_ms(cmd));
         }
     }
     ActivationChunk act{sb, off_hidden_, chunk_n, start_pos, cfg_.d_model};
@@ -502,7 +533,7 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     if (flush_tail && pending_warm_cmd_ != nullptr) {
         void* cmd = pending_warm_cmd_;
         pending_warm_cmd_ = nullptr;
-        kernels_.commit_and_wait(cmd);
+        prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(cmd));
     }
     guard.active = false;
 }
@@ -515,6 +546,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
     const std::uint32_t chunk_n = act.n_tokens;
     void* sb = scratch_.native_buffer();
     const bool mode_a = chunk_n >= kModeBMaxTokens;
+    StageProfiler& prof = StageProfiler::instance();
     ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
 
@@ -535,10 +567,12 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
         const auto* logits = reinterpret_cast<const float*>(
             static_cast<const std::uint8_t*>(scratch_.contents()) + off_router_logits_);
         for (std::uint32_t t = 0; t < chunk_n; ++t) {
+            // llama.cpp's qwen35moe builds its MoE FFN with norm_w=true, i.e.
+            // the selected top-k softmax weights are renormalized to sum to 1.
             routes.push_back(compute_router_topk(
                 std::span<const float>(logits + static_cast<std::size_t>(t) * cfg_.n_experts,
                                        cfg_.n_experts),
-                cfg_.top_k_experts));
+                cfg_.top_k_experts, /*renormalize=*/true));
         }
         auto* ids = reinterpret_cast<std::uint32_t*>(
             static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_ids_);
@@ -588,33 +622,59 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
     }
     {
         const auto& lw = layers_[l];
-        // Start the deferred command buffer early so it runs while this
-        // layer's attention phase is being encoded, but keep the attention
-        // phase in its own command buffer: Metal only guarantees ordering
-        // between command buffers by commit order, not between separate
-        // compute encoders inside one command buffer.
-        if (cmd_buf != nullptr) {
-            kernels_.commit_async(cmd_buf);
-        }
-        void* cmd = kernels_.new_command_buffer();
-        void* enc = kernels_.begin_compute_encoder(cmd);
-        run_attn_phase(enc, lw, state, act);
-        kernels_.end_compute_encoder(enc);
-        if (cmd_buf != nullptr) {
-            kernels_.wait_completed(cmd_buf);
+        // The deferred MoE encoder and this layer's attention share one
+        // encoder when pipelining decode: an explicit in-encoder memory
+        // barrier orders every aliased RAW/WAR/WAW between them. A barrier
+        // encoded in a *separate* encoder does not order these dispatches.
+        void* cmd = nullptr;
+        bool joined = false;
+        if (cmd_buf != nullptr && pending_warm_enc_ != nullptr) {
+            // Continue the deferred MoE encoder in place: same encoder plus an
+            // explicit memory barrier, so every aliased RAW/WAR/WAW between the
+            // MoE and this attention is ordered by the GPU itself.
+            void* enc = pending_warm_enc_;
+            pending_warm_enc_ = nullptr;
+            kernels_.encode_barrier(enc);
+            run_attn_phase(enc, lw, state, act);
+            kernels_.end_compute_encoder(enc);
+            cmd = cmd_buf;
+            joined = true;
+        } else {
+            if (cmd_buf != nullptr) {
+                kernels_.commit_async(cmd_buf);
+            }
+            cmd = kernels_.new_command_buffer();
+            void* enc = kernels_.begin_compute_encoder(cmd);
+            run_attn_phase(enc, lw, state, act);
+            kernels_.end_compute_encoder(enc);
         }
         ModeAPrefetch next_prefetch;
         if (mode_a) {
+            if (cmd_buf != nullptr) {
+                prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
+                             kernels_.wait_completed_gpu_ms(cmd_buf));
+            }
             kernels_.commit_async(cmd);
             if (l + 1 < cfg_.n_layers) {
                 next_prefetch = maybe_prefetch(l + 1, cur_prefetch.side ^ 1u);
             }
             kernels_.wait_completed(cmd);
         } else {
-            kernels_.commit_and_wait(cmd);
+            if (joined) {
+                prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
+                             kernels_.commit_and_wait_gpu_ms(cmd));
+            } else {
+                if (cmd_buf != nullptr) {
+                    prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
+                                 kernels_.wait_completed_gpu_ms(cmd_buf));
+                }
+                prof.lap_gpu("moe.L" + std::to_string(l) + ".attn",
+                             kernels_.commit_and_wait_gpu_ms(cmd));
+            }
         }
 
         const auto routes = compute_routes();
+        prof.lap("moe.router");
 
         if (mode_a) {
             if (cur_prefetch.active) {
@@ -639,12 +699,14 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
                 residual_adds(enc2, true, false);
                 kernels_.end_compute_encoder(enc2);
                 kernels_.commit_async(cmd2);
+                prof.start();
                 try {
                     cur_prefetch.batch.wait();
                 } catch (...) {
                     kernels_.wait_completed(cmd2);
                     throw;
                 }
+                prof.lap("moe.io_wait");
                 kernels_.wait_completed(cmd2);
             } else {
                 // Wave fallback: split tokens so each wave's ring misses fit.
@@ -768,11 +830,15 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
                 encode_moe(enc1, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
                            off_topk_weights_, off_moe_out_, 0);
                 residual_adds(enc1, true, false);
-                kernels_.end_compute_encoder(enc1);
                 if (pipeline_warm_cb_) {
+                    // Leave the encoder open: the next layer appends its
+                    // attention after a same-encoder barrier.
                     pending_warm_cmd_ = cmd1;
+                    pending_warm_enc_ = enc1;
                 } else {
-                    kernels_.commit_and_wait(cmd1);
+                    kernels_.end_compute_encoder(enc1);
+                    prof.lap_gpu("moe.L" + std::to_string(l) + ".warm",
+                                 kernels_.commit_and_wait_gpu_ms(cmd1));
                 }
             } else {
                 // Wave 1 (immediate): shared expert + cached routed experts.
@@ -825,7 +891,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
                     // Wave-1 reads the wave/slot-table buffers being rewritten
                     // below; it must be complete first (streaming above already
                     // overlapped its GPU execution).
-                    kernels_.wait_completed(cmd1);
+                    prof.lap_gpu("moe.L" + std::to_string(l) + ".wave1",
+                                 kernels_.wait_completed_gpu_ms(cmd1));
                     cmd1 = nullptr;
                     auto* wave_ids = reinterpret_cast<std::uint32_t*>(
                         static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
@@ -855,6 +922,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
                     kernels_.end_compute_encoder(enc2);
                 }
                 kernels_.commit_async(cmd2);
+                prof.start();
                 try {
                     batch.wait();
                 } catch (...) {
@@ -862,10 +930,13 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
                     kernels_.wait_completed(cmd2);
                     throw;
                 }
+                prof.lap("moe.io_wait");
                 if (cmd1 != nullptr) {
-                    kernels_.wait_completed(cmd1);
+                    prof.lap_gpu("moe.L" + std::to_string(l) + ".wave1",
+                                 kernels_.wait_completed_gpu_ms(cmd1));
                 }
-                kernels_.wait_completed(cmd2);
+                prof.lap_gpu("moe.L" + std::to_string(l) + ".miss",
+                             kernels_.wait_completed_gpu_ms(cmd2));
             }
         }
     }
@@ -915,9 +986,15 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
     ids[0] = static_cast<std::uint32_t>(token_id);
     run_chunk(1, pos, state, /*flush_tail=*/false);
 
+    StageProfiler& prof = StageProfiler::instance();
     if (pending_warm_cmd_ != nullptr) {
-        kernels_.commit_and_wait(pending_warm_cmd_);
+        void* tail = pending_warm_cmd_;
         pending_warm_cmd_ = nullptr;
+        if (pending_warm_enc_ != nullptr) {
+            kernels_.end_compute_encoder(pending_warm_enc_);
+            pending_warm_enc_ = nullptr;
+        }
+        prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
     }
     void* cmd = kernels_.new_command_buffer();
     void* enc = kernels_.begin_compute_encoder(cmd);
@@ -929,7 +1006,7 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
                          off_topk_scratch_, cfg_.vocab_size, k, false);
     kernels_.end_compute_encoder(enc);
     kernels_.commit_async(cmd);
-    kernels_.wait_completed(cmd);
+    prof.lap_gpu("moe.lm_head", kernels_.wait_completed_gpu_ms(cmd));
     state.current_seq_len = pos + 1u;
     const auto* ptr = reinterpret_cast<const metal::TopKCandidate*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_out_[slot]);

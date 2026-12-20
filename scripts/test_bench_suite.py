@@ -22,13 +22,53 @@ class TestCosineAndLogprobAlignment(unittest.TestCase):
     def test_cosine_opposite(self):
         self.assertAlmostEqual(bs.cosine([1.0, 2.0], [-1.0, -2.0]), -1.0, places=12)
 
-    def test_logprob_alignment_recovers_logits(self):
-        true_logits = [2.0, 0.5, -1.0, 3.0]
-        lse = bs.logsumexp(true_logits)
-        logprobs = [v - lse for v in true_logits]
-        aligned = bs.logprobs_to_logits(logprobs, true_logits)
-        self.assertAlmostEqual(bs.cosine(true_logits, aligned), 1.0, places=9)
-        self.assertEqual(bs.argmax(aligned), 3)
+    @staticmethod
+    def _oracle_logprobs(logits):
+        lse = bs.logsumexp(logits)
+        return [v - lse for v in logits]
+
+    @staticmethod
+    def _old_shifted_cosine(m1_logits, oracle_logprobs):
+        """The pre-#50 form: oracle shifted onto the m1 logit scale by LSE(m1),
+        then compared against the raw m1 logits. Kept here only to pin that it
+        is not shift-invariant."""
+        shift = bs.logsumexp(m1_logits)
+        return bs.cosine(m1_logits, [lp + shift for lp in oracle_logprobs])
+
+    def test_normalized_comparison_is_shift_invariant(self):
+        # Mirrors the measured Q8 case: the oracle distribution is slightly
+        # flatter than m1's, and the score must not depend on the arbitrary
+        # additive constant of m1's logits.
+        true_logits = [2.0, 0.5, -1.0, 3.0, 0.25, -2.0]
+        oracle = self._oracle_logprobs([v * 0.8 for v in true_logits])
+        reference = bs.cosine(bs.normalize_logits(true_logits), oracle)
+        old_scores = []
+        for c in (0.0, 1.0, 5.0, 20.0):
+            m1 = [v + c for v in true_logits]
+            self.assertAlmostEqual(bs.cosine(bs.normalize_logits(m1), oracle),
+                                   reference, places=12)
+            old_scores.append(self._old_shifted_cosine(m1, oracle))
+        # The old, non-invariant form visibly depends on the constant
+        # (measured here: 0.958 .. 0.9998 for the same m1 distribution).
+        self.assertGreater(max(old_scores) - min(old_scores), 0.01)
+
+    def test_perfect_m1_scores_above_gate(self):
+        # A perfect m1 (exact logits up to the arbitrary constant) must clear
+        # the F16 release gate under the normalized comparison.
+        true_logits = [2.0, 0.5, -1.0, 3.0, 0.25, -2.0]
+        oracle = self._oracle_logprobs(true_logits)
+        for c in (-12.0, 0.0, 7.5):
+            m1 = [v + c for v in true_logits]
+            self.assertGreaterEqual(bs.cosine(bs.normalize_logits(m1), oracle),
+                                    0.9999)
+
+    def test_normalize_logits_is_log_softmax(self):
+        logits = [2.0, 0.5, -1.0, 3.0]
+        norm = bs.normalize_logits(logits)
+        self.assertAlmostEqual(bs.logsumexp(norm), 0.0, places=12)
+        # Identical argmax and pairwise log-ratio structure.
+        self.assertEqual(bs.argmax(norm), bs.argmax(logits))
+        self.assertAlmostEqual(norm[0] - norm[3], logits[0] - logits[3], places=12)
 
     def test_argmax_first(self):
         self.assertEqual(bs.argmax([1.0, 5.0, 5.0]), 1)
@@ -74,6 +114,18 @@ class TestBenchOutputParsing(unittest.TestCase):
 
     def test_parse_empty(self):
         self.assertEqual(bs.parse_bench_output(""), {})
+
+
+class TestMoeWarmDecodeTokens(unittest.TestCase):
+    def test_moe_decode_extends_to_warm_boundary(self):
+        # 64 tokens from cold is compulsory-miss dominated; the hit-rate gate
+        # must see a warm run, so MoE decode is extended to 256.
+        self.assertEqual(bs.MOE_WARM_DECODE_TOKENS, 256)
+        self.assertEqual(bs.moe_decode_tokens(64), 256)
+        self.assertEqual(bs.moe_decode_tokens(1), 256)
+
+    def test_moe_decode_keeps_longer_requested_run(self):
+        self.assertEqual(bs.moe_decode_tokens(512), 512)
 
 
 class TestBaselineSummary(unittest.TestCase):
@@ -211,6 +263,30 @@ class TestSystemMemoryParsing(unittest.TestCase):
         self.assertAlmostEqual(bs.parse_footprint_mib("Footprint: 1.5 GB"), 1536.0)
         self.assertIsNone(bs.parse_footprint_mib("nothing"))
 
+    def test_parse_process_swap_from_vmmap_total(self):
+        # Real `vmmap -summary` shape: the TOTAL row is
+        # VIRTUAL RESIDENT DIRTY SWAPPED VOLATILE NONVOL EMPTY REGION_COUNT.
+        text = (
+            "                                VIRTUAL RESIDENT    DIRTY  SWAPPED VOLATILE"
+            "  NONVOL    EMPTY   REGION\n"
+            "REGION TYPE                        SIZE     SIZE     SIZE     SIZE     SIZE"
+            "     SIZE     SIZE    COUNT\n"
+            "===========                     ======= ======== ======== ======== ========"
+            " ======== ======== ========\n"
+            "TOTAL                            815.6M    46.4M    1537K     512K       0K"
+            "      16K       0K      293\n"
+        )
+        self.assertAlmostEqual(bs.parse_vmmap_swapped_mib(text), 0.5)
+
+    def test_parse_process_swap_units(self):
+        for raw, want in (("0K", 0.0), ("1M", 1.0), ("2G", 2048.0), ("1024K", 1.0)):
+            text = f"TOTAL  1G  1M  0K  {raw}  0K  0K  0K  1\n"
+            self.assertAlmostEqual(bs.parse_vmmap_swapped_mib(text), want)
+
+    def test_parse_process_swap_missing(self):
+        self.assertIsNone(bs.parse_vmmap_swapped_mib(""))
+        self.assertIsNone(bs.parse_vmmap_swapped_mib("no totals here"))
+
 
 class TestGateLogic(unittest.TestCase):
     def test_ttft_improvement_ratio(self):
@@ -278,6 +354,20 @@ class TestOracleParsing(unittest.TestCase):
         self.assertEqual(len(vec), 3)
         self.assertAlmostEqual(vec[2], -0.1)
         self.assertAlmostEqual(vec[0], -2.0)
+
+    def test_top1_margin(self):
+        # Decisive vs coin-flip branch tips (the t56 near-tie evidence).
+        decisive = [{"id": 220, "logprob": -0.035}, {"id": 2423, "logprob": -4.041}]
+        self.assertAlmostEqual(bs.top1_margin(decisive), 4.006, places=6)
+        coin_flip = [{"id": 808, "logprob": -1.3804}, {"id": 1854, "logprob": -1.4648}]
+        self.assertAlmostEqual(bs.top1_margin(coin_flip), 0.0844, places=4)
+        self.assertLess(bs.top1_margin(coin_flip), 0.5)
+
+    def test_top1_margin_missing(self):
+        self.assertIsNone(bs.top1_margin(None))
+        self.assertIsNone(bs.top1_margin([]))
+        self.assertIsNone(bs.top1_margin([{"id": 1, "logprob": -0.1}]))
+        self.assertIsNone(bs.top1_margin([{"id": 1}, {"id": 2}]))
 
 
 class TestModelDiscovery(unittest.TestCase):

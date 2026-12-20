@@ -277,6 +277,21 @@ TEST_CASE("PagedAttention opt-in F16 KV diagnostic path (16Q/4KV d=256 & 16Q/1KV
     }
 }
 
+TEST_CASE("PagedAttention F16/Q8_0 d=512 16Q/2KV prefill and decode (Gemma-4-26B-A4B global layers)") {
+    MetalEnv env;
+    for (KvQuantType qt : {KvQuantType::F16, KvQuantType::Q8_0}) {
+        const float tol = (qt == KvQuantType::Q8_0) ? 1.5e-2f : 2.0e-3f;
+        PagedAttentionConfig cfg;
+        cfg.n_q_heads = 16;
+        cfg.n_kv_heads = 2;
+        cfg.d_head = 512;
+        cfg.page_tokens = 256;
+        cfg.kv_type = qt;
+        run_paged_attention_case(env, cfg, /*kv_len=*/270, /*q_start_pos=*/0, /*n_q_tokens=*/270, {1, 0}, tol, 606);
+        run_paged_attention_case(env, cfg, /*kv_len=*/270, /*q_start_pos=*/269, /*n_q_tokens=*/1, {1, 0}, tol, 607);
+    }
+}
+
 TEST_CASE("PagedAttention small non-tile-multiple prefill and odd d_head=96 (Q8_0 and F16)") {
     MetalEnv env;
     for (KvQuantType qt : {KvQuantType::Q8_0, KvQuantType::F16}) {

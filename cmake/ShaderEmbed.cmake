@@ -46,6 +46,12 @@ function(m1infer_embed_shaders target output_var shader_namespace)
   endforeach()
   list(SORT abs_sources)
 
+  # The embedded shader source is generated at configure time. Without this,
+  # editing a .metal file and rebuilding incrementally keeps the old kernels
+  # (and can silently mismatch a host-side dispatch change). Make any shader
+  # edit force a reconfigure so the embedded copy always matches the tree.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${abs_sources})
+
   # --- Fingerprint input: "<basename>:<raw bytes>\n" per file, sorted by
   #     basename, matching ShaderRuntime::compute_source_fingerprint. We read
   #     each file once, sort the (basename, path) pairs, then concatenate. ----

@@ -184,7 +184,20 @@ void PagedAttention::forward_offset(void* cmd_buf,
     validate_config(cfg);
     detail::ScopedComputeEncoder se(cmd_buf);
     id<MTLComputeCommandEncoder> enc = se.enc;
-    const bool use_tiled_prefill = (n_q_tokens > 1u);
+    // The scalar fa_paged kernel handles one query row per simdgroup and is
+    // independent of how many rows share a threadgroup, so it is bit-identical
+    // per row to a single-token decode. Small M (MTP verification, short
+    // chunks) must take it to keep greedy identity with decode_step; the tiled
+    // prefill kernel (BR=32) has a different reduction order and cannot be made
+    // bit-identical without matching the scalar row reduction exactly, which
+    // would give up the tiling it exists for.
+    //
+    // Measured (16Q/8KV, d=256, Q8_0, kv_len=1024, GPU timestamps): the scalar
+    // kernel is also faster through M=8 -- M=1 0.019 ms, M=2 0.028, M=4 0.038,
+    // M=8 0.071 -- while the tiled kernel is flat at ~0.11 ms from M=2 to M=32.
+    // So the M<=8 range loses nothing by using the scalar path; the tiled path
+    // only wins once it has enough rows to amortize its tile.
+    const bool use_tiled_prefill = (n_q_tokens > 8u);
     id<MTLComputePipelineState> pso = nil;
     if (use_tiled_prefill) {
         pso = (cfg.kv_type == KvQuantType::Q8_0) ? impl_->prefill_q8_0 : impl_->prefill_f16;

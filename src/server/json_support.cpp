@@ -683,7 +683,11 @@ std::string server_status_json(const ServerStatusPayload& status) {
         {"prefix_store",
          {{"segments", st.prefix_store_segments},
           {"total_disk_bytes", st.prefix_store_bytes},
-          {"sync_flushes", st.prefix_store_sync_flushes}}},
+          {"sync_flushes", st.prefix_store_sync_flushes},
+          {"async_enqueued", st.prefix_store_async_enqueued},
+          {"async_completed", st.prefix_store_async_completed},
+          {"async_dropped", st.prefix_store_async_dropped},
+          {"async_rejected", st.prefix_store_async_rejected}}},
         {"ple_cache",
          st.has_ple_cache
              ? json{{"hits", st.ple_cache.hits},
