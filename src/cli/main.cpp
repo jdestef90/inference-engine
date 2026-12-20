@@ -471,6 +471,186 @@ int run_pack(const GlobalOptions&, const std::vector<std::string>& sub_args) {
     }
 }
 
+struct BenchDecodeResult {
+    std::vector<std::int32_t> generated;
+    double decode_ms = 0.0;
+};
+
+template <typename DecodeFn>
+BenchDecodeResult run_decode_loop(
+    const std::vector<float>& first_logits,
+    std::span<const std::int32_t> prompt_ids,
+    std::uint32_t max_tokens,
+    const m1infer::core::SamplingParams& sampling,
+    std::uint64_t seed,
+    DecodeFn&& decode_step_fn) {
+    BenchDecodeResult out;
+    std::vector<std::int32_t> recent(prompt_ids.begin(), prompt_ids.end());
+    std::mt19937_64 rng(seed);
+    const auto dt0 = std::chrono::steady_clock::now();
+    if (max_tokens > 0 && !first_logits.empty()) {
+        std::vector<m1infer::metal::TopKCandidate> cands(first_logits.size());
+        for (std::size_t i = 0; i < first_logits.size(); ++i) {
+            cands[i] = {first_logits[i], static_cast<std::uint32_t>(i)};
+        }
+        const std::size_t k = std::min<std::size_t>(256, cands.size());
+        std::partial_sort(
+            cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(),
+            [](const auto& a, const auto& b) {
+                return a.logit != b.logit ? (a.logit > b.logit) : (a.token_id < b.token_id);
+            });
+        auto res = m1infer::core::Sampler::sample(
+            std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
+            sampling, recent, rng);
+        out.generated.push_back(res.token_id);
+        recent.push_back(res.token_id);
+    }
+    std::uint32_t pos = static_cast<std::uint32_t>(prompt_ids.size());
+    while (out.generated.size() < max_tokens) {
+        if (!sampling.stop_tokens.empty() &&
+            std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), out.generated.back()) !=
+                sampling.stop_tokens.end()) {
+            break;
+        }
+        const auto cands = decode_step_fn(out.generated.back(), pos++);
+        auto res = m1infer::core::Sampler::sample(cands, sampling, recent, rng);
+        out.generated.push_back(res.token_id);
+        recent.push_back(res.token_id);
+        if (res.is_stop) {
+            break;
+        }
+    }
+    const auto dt1 = std::chrono::steady_clock::now();
+    out.decode_ms = std::chrono::duration<double, std::milli>(dt1 - dt0).count();
+    return out;
+}
+
+template <typename DecodeFn>
+BenchDecodeResult run_decode_loop_from_prompt_last(
+    std::span<const std::int32_t> prompt_ids,
+    std::span<const m1infer::metal::TopKCandidate> first_candidates,
+    std::uint32_t max_tokens,
+    const m1infer::core::SamplingParams& sampling,
+    std::uint64_t seed,
+    DecodeFn&& decode_step_fn) {
+    BenchDecodeResult out;
+    std::vector<std::int32_t> recent(prompt_ids.begin(), prompt_ids.end());
+    std::mt19937_64 rng(seed);
+    const auto dt0 = std::chrono::steady_clock::now();
+    if (max_tokens > 0 && !first_candidates.empty()) {
+        auto res = m1infer::core::Sampler::sample(first_candidates, sampling, recent, rng);
+        out.generated.push_back(res.token_id);
+        recent.push_back(res.token_id);
+    }
+    std::uint32_t pos = static_cast<std::uint32_t>(prompt_ids.size());
+    while (out.generated.size() < max_tokens) {
+        if (!sampling.stop_tokens.empty() &&
+            std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), out.generated.back()) !=
+                sampling.stop_tokens.end()) {
+            break;
+        }
+        const auto cands = decode_step_fn(out.generated.back(), pos++);
+        auto res = m1infer::core::Sampler::sample(cands, sampling, recent, rng);
+        out.generated.push_back(res.token_id);
+        recent.push_back(res.token_id);
+        if (res.is_stop) {
+            break;
+        }
+    }
+    const auto dt1 = std::chrono::steady_clock::now();
+    out.decode_ms = std::chrono::duration<double, std::milli>(dt1 - dt0).count();
+    return out;
+}
+
+inline bool dump_logits_f32(const std::string& path, const std::vector<float>& logits) {
+    if (path.empty()) return true;
+    std::ofstream lf(path, std::ios::binary);
+    if (!lf) {
+        std::cerr << "m1infer bench: failed to open --dump-logits '" << path << "'\n";
+        return false;
+    }
+    lf.write(reinterpret_cast<const char*>(logits.data()),
+             static_cast<std::streamsize>(logits.size() * sizeof(float)));
+    return true;
+}
+
+template <typename Tokenizer>
+std::vector<std::int32_t> make_prompt_ids(const Tokenizer& tokenizer, const std::string& prompt,
+                                          std::uint32_t prompt_tokens_synth) {
+    if (prompt_tokens_synth > 0) {
+        std::vector<std::int32_t> ids(prompt_tokens_synth);
+        for (std::uint32_t i = 0; i < prompt_tokens_synth; ++i) {
+            ids[i] = static_cast<std::int32_t>(100 + (i % 1000));
+        }
+        return ids;
+    }
+    return tokenizer.encode(prompt, /*parse_special=*/true);
+}
+
+inline void print_token_ids_line(const char* label, std::span<const std::int32_t> ids) {
+    std::cout << label << "=[";
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        if (i > 0) std::cout << ",";
+        std::cout << ids[i];
+    }
+    std::cout << "]\n";
+}
+
+template <typename Tokenizer>
+void print_generated_text_line(const Tokenizer& tokenizer, std::span<const std::int32_t> ids) {
+    std::cout << "generated_text=" << tokenizer.decode(std::vector<std::int32_t>(ids.begin(), ids.end()), false) << "\n";
+}
+
+inline void print_bench_summary(const std::string& model_path, bool kv_f16, std::size_t prompt_n,
+                                std::size_t predicted_n, double prefill_ms, double prompt_per_second,
+                                double decode_ms, double load_ms = -1.0,
+                                const m1infer::core::ExpertCacheStats* cache = nullptr) {
+    const double predicted_per_second =
+        decode_ms > 0.0 ? (static_cast<double>(predicted_n) * 1000.0 / decode_ms) : 0.0;
+    std::cout << std::fixed << std::setprecision(2)
+              << "model=" << model_path
+              << " kv_type=" << (kv_f16 ? "F16" : "Q8_0")
+              << " prompt_n=" << prompt_n
+              << " predicted_n=" << predicted_n
+              << " prefill_ms=" << prefill_ms
+              << " prompt_per_second=" << prompt_per_second
+              << " decode_ms=" << decode_ms
+              << " predicted_per_second=" << predicted_per_second;
+    if (load_ms >= 0.0) {
+        std::cout << " load_ms=" << load_ms;
+    }
+    if (cache != nullptr) {
+        std::cout << " expert_cache_hits=" << cache->hits
+                  << " expert_cache_misses=" << cache->misses
+                  << " expert_cache_hit_rate=" << cache->hit_rate();
+    }
+    std::cout << "\n";
+}
+
+inline void print_ledger_release(const m1infer::core::MemoryLedger& ledger) {
+    std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
+}
+
+inline double cosine_similarity(std::span<const float> a, std::span<const float> b) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    const std::size_t n = std::min(a.size(), b.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        dot += static_cast<double>(a[i]) * b[i];
+        na += static_cast<double>(a[i]) * a[i];
+        nb += static_cast<double>(b[i]) * b[i];
+    }
+    return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+}
+
+inline std::size_t exact_token_match(std::span<const std::int32_t> a, std::span<const std::int32_t> b) {
+    const std::size_t n = std::min(a.size(), b.size());
+    std::size_t exact = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (a[i] == b[i]) ++exact;
+    }
+    return exact;
+}
+
 int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args) {
     std::string model_path;
     std::string prompt = "Explain why Apple Silicon unified memory helps local LLM inference.";

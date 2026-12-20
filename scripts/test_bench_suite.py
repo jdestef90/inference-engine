@@ -43,6 +43,31 @@ class TestBenchOutputParsing(unittest.TestCase):
         "generated_text= Paris.\n"
     )
 
+    GEMMA4_DENSE_SAMPLE = (
+        "model=/m/gemma4.gguf kv_type=Q8_0 prompt_n=9 predicted_n=8 "
+        "prefill_ms=120.50 prompt_per_second=74.69 decode_ms=500.00 predicted_per_second=16.00\n"
+        "prompt_token_ids=[2,100,101]\n"
+        "generated_token_ids=[200,201]\n"
+        "generated_text= hi\n"
+    )
+
+    GEMMA4_MOE_SAMPLE = (
+        "model=/m/gemma4moe.m1pack kv_type=Q8_0 prompt_n=9 predicted_n=8 "
+        "prefill_ms=300.00 prompt_per_second=30.00 decode_ms=800.00 predicted_per_second=10.00 "
+        "load_ms=1500.00 expert_cache_hits=7 expert_cache_misses=3 expert_cache_hit_rate=0.70\n"
+        "prompt_token_ids=[2,100,101]\n"
+        "generated_token_ids=[200,201]\n"
+        "generated_text= hi\n"
+    )
+
+    QWEN_DENSE_SAMPLE = (
+        "model=/m/qwen.gguf kv_type=Q8_0 prompt_n=5 predicted_n=4 "
+        "prefill_ms=50.00 prompt_per_second=100.00 decode_ms=200.00 predicted_per_second=20.00\n"
+        "prompt_token_ids=[1,2]\n"
+        "generated_token_ids=[3,4]\n"
+        "generated_text= ok\n"
+    )
+
     def test_parse_summary_kv(self):
         out = bs.parse_bench_output(self.SAMPLE)
         self.assertEqual(out["prompt_n"], 5)
@@ -55,6 +80,33 @@ class TestBenchOutputParsing(unittest.TestCase):
         self.assertEqual(out["prompt_token_ids"], [760, 6511, 314])
         self.assertEqual(out["generated_token_ids"], [11, 13, 198])
         self.assertEqual(out["generated_text"], " Paris.")
+
+    def test_parse_gemma4_dense_predicted_per_second_present(self):
+        out = bs.parse_bench_output(self.GEMMA4_DENSE_SAMPLE)
+        self.assertEqual(out["prompt_n"], 9)
+        self.assertEqual(out["predicted_n"], 8)
+        self.assertAlmostEqual(out["prefill_ms"], 120.5)
+        self.assertAlmostEqual(out["prompt_per_second"], 74.69)
+        self.assertAlmostEqual(out["decode_ms"], 500.0)
+        self.assertAlmostEqual(out["predicted_per_second"], 16.0)
+        self.assertEqual(out["prompt_token_ids"], [2, 100, 101])
+        self.assertEqual(out["generated_token_ids"], [200, 201])
+        self.assertEqual(out["generated_text"], " hi")
+
+    def test_parse_dense_and_moe_summary_keys_consistent(self):
+        for sample in (self.GEMMA4_DENSE_SAMPLE, self.GEMMA4_MOE_SAMPLE, self.QWEN_DENSE_SAMPLE):
+            out = bs.parse_bench_output(sample)
+            for key in ("prompt_n", "predicted_n", "prefill_ms", "prompt_per_second",
+                        "decode_ms", "predicted_per_second"):
+                self.assertIn(key, out, key)
+            self.assertIn("prompt_token_ids", out)
+            self.assertIn("generated_token_ids", out)
+            self.assertIn("generated_text", out)
+        moe = bs.parse_bench_output(self.GEMMA4_MOE_SAMPLE)
+        self.assertAlmostEqual(moe["load_ms"], 1500.0)
+        self.assertEqual(moe["expert_cache_hits"], 7)
+        self.assertEqual(moe["expert_cache_misses"], 3)
+        self.assertAlmostEqual(moe["expert_cache_hit_rate"], 0.7)
 
     def test_parse_parity_line(self):
         out = bs.parse_bench_output("parity cosine=0.999500 token_match=31/32 cache_n=4000 restored=0\n")
