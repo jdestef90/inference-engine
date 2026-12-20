@@ -508,7 +508,11 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     std::string prompt = "Explain why Apple Silicon unified memory helps local LLM inference.";
     std::string prompt_file;
     std::string dump_logits_path;
-    std::uint32_t max_tokens = 32;
+    // Workload Tier gate default: the medium tier (1024 generated tokens);
+    // short/medium/long = 256/1024/4096 via --tier. Prompt length is separate.
+    std::uint32_t max_tokens = 1024;
+    bool max_tokens_set = false;
+    std::string tier;
     std::uint32_t chunk_size = m1infer::core::kDefaultPrefillChunkTokens;
     std::uint32_t prompt_tokens_synth = 0;
     bool kv_f16 = false;
@@ -545,6 +549,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             prompt_tokens_synth = static_cast<std::uint32_t>(std::stoul(need_val("--prompt-tokens")));
         } else if (a == "--max-tokens") {
             max_tokens = static_cast<std::uint32_t>(std::stoul(need_val("--max-tokens")));
+            max_tokens_set = true;
+        } else if (a == "--tier") {
+            tier = need_val("--tier");
         } else if (a == "--temperature") {
             sampling.temperature = std::stof(need_val("--temperature"));
         } else if (a == "--top-k") {
@@ -592,6 +599,24 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
         } else {
             std::cerr << "m1infer bench: unknown option '" << a << "'\n";
             return 2;
+        }
+    }
+
+    if (!tier.empty()) {
+        std::uint32_t tier_tokens = 0;
+        if (tier == "short") {
+            tier_tokens = 256;
+        } else if (tier == "medium") {
+            tier_tokens = 1024;
+        } else if (tier == "long") {
+            tier_tokens = 4096;
+        } else {
+            std::cerr << "m1infer bench: unknown --tier '" << tier
+                      << "' (choose short|medium|long)\n";
+            return 2;
+        }
+        if (!max_tokens_set) {
+            max_tokens = tier_tokens;
         }
     }
 
