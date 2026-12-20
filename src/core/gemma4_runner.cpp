@@ -1024,6 +1024,9 @@ std::span<const metal::TopKCandidate> Gemma4Runner::decode_step(
     if (pos >= state.max_seq_len()) {
         throw std::runtime_error("Gemma4Runner::decode_step: position exceeds capacity");
     }
+    // Attribute this token's command-buffer waits and encoders to the stage
+    // profiler (issue #121); inert unless M1INFER_STAGE_PROFILE is set.
+    [[maybe_unused]] const auto dispatch_scope = StageProfiler::instance().token_scope();
     const std::uint32_t slot = decode_slot_ & 1u;
     const std::uint32_t next_slot = slot ^ 1u;
     decode_slot_ = next_slot;

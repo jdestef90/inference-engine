@@ -1048,6 +1048,9 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
     if (pos >= state.max_seq_len()) {
         throw std::runtime_error("Gemma4MoeRunner::decode_step: position exceeds capacity");
     }
+    // Attribute this token's command-buffer waits and encoders to the stage
+    // profiler (issue #121); inert unless M1INFER_STAGE_PROFILE is set.
+    [[maybe_unused]] const auto dispatch_scope = StageProfiler::instance().token_scope();
     const std::uint32_t slot = decode_slot_ & 1u;
     decode_slot_ ^= 1u;
     auto* ids = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(scratch_.contents()) +

@@ -69,3 +69,92 @@ consistent; each dump costs a command-buffer wait, so use them on single
 runs, not benchmarks. To compare two prefill chunk sizes, compare the
 `logits` dump of the same last position: per-chunk hidden dumps have
 different row counts and do not line up.
+
+## Dispatch attribution: waits and encoders per token (#121)
+
+With `M1INFER_STAGE_PROFILE=1` the profile table ends with a dispatch summary:
+
+```
+[stage] dispatch                       waits=164  encoders=4  tokens=2
+[stage] waits_per_token                     82.00  (waits=164 / tokens=2)
+[stage] encoders_per_token                   2.00  (encoders=4 / tokens=2)
+```
+
+- A **wait** is one `commit_and_wait` / `wait_completed` (including the
+  `*_gpu_ms` variants and the blit in `readback`).
+- An **encoder** is one `begin_compute_encoder`.
+- Counts are attributed per **decode token**: each runner opens a token scope
+  in `decode_step`, so prefill waits are not folded into the decode ratio. Only
+  command-buffer boundaries are counted, not individual dispatches inside a
+  shared encoder.
+
+Counting is off unless the profile table is requested (`DenseKernels` pays one
+relaxed flag load per event otherwise), and it changes no result. If no decode
+token was recorded the per-token rows are reported as unavailable.
+
+## Dispatch-latency microbench (#121)
+
+```bash
+cmake -B build -DM1INFER_PERF_TESTS=ON
+cmake --build build --target test_dispatch_latency
+./build/tests/test_dispatch_latency --test-case='*[perf]*'
+```
+
+An empty kernel (`empty_dispatch` in `shaders/smoke.metal`) is encoded with a
+varying number of kernels per command buffer, encoders per command buffer and
+threadgroups per dispatch. Each row is the median of 7 trials (3 warm-up) of:
+
+- `gpu_ms`: the command buffer's own GPU timestamps
+  (`GPUEndTime - GPUStartTime`);
+- `cpu_ms`: the commit → `waitUntilCompleted` round trip.
+
+The case prints a table and does not gate: latency depends on host state. It
+prints the load average, and a loaded host (load > 0.25 × cores) marks the run
+PROVISIONAL; re-run on a quiet host for final numbers.
+
+Measured on a 16 GiB M1 (8 cores) at load average 3.08, so **PROVISIONAL**:
+
+```
+config                  kernels encoders  tgroups      gpu_ms gpu_us/kern      cpu_ms cpu_us/kern
+empty command buffer          0        0        0         n/a         n/a      0.0198         n/a
+kernels/CB                    1        1        1      0.0036        3.62      0.1564      156.42
+kernels/CB                    2        1        1      0.0044        2.21      0.1503       75.15
+kernels/CB                    4        1        1      0.0064        1.60      0.1498       37.45
+kernels/CB                    8        1        1      0.0106        1.33      0.1715       21.43
+kernels/CB                   16        1        1      0.0189        1.18      0.1867       11.67
+kernels/CB                   32        1        1      0.0356        1.11      0.2028        6.34
+kernels/CB                   64        1        1      0.0915        1.43      0.3360        5.25
+kernels/CB                   82        1        1      0.1183        1.44      0.3016        3.68
+kernels/CB                  128        1        1      0.1839        1.44      0.4287        3.35
+encoders/CB                  82        1        1      0.1187        1.45      0.3650        4.45
+encoders/CB                  82        2        1      0.1187        1.45      0.3664        4.47
+encoders/CB                  82        4        1      0.1183        1.44      0.3189        3.89
+encoders/CB                  82        8        1      0.1188        1.45      0.3635        4.43
+encoders/CB                  82       16        1      0.1185        1.45      0.3671        4.48
+encoders/CB                  82       41        1      0.1187        1.45      0.3633        4.43
+encoders/CB                  82       82        1      0.1185        1.44      0.3182        3.88
+threadgroups                  8        1        1      0.0111        1.39      0.2154       26.93
+threadgroups                  8        1       16      0.0114        1.42      0.2169       27.11
+threadgroups                  8        1       64      0.0115        1.44      0.2164       27.05
+threadgroups                  8        1      256      0.0130        1.62      0.2185       27.31
+threadgroups                  8        1     1024      0.0282        3.53      0.2331       29.14
+threadgroups                  8        1     4096      0.0619        7.74      0.2634       32.93
+82 CBs x 1 kernel            82        1        1      0.3547        4.33     17.6140      214.80
+```
+
+What the table shows (provisional, same host):
+
+- An empty command-buffer round trip is ~0.02 ms, and a wait costs
+  ~0.15–0.22 ms of CPU time. 82 un-amortized waits are ~17.6 ms/token in an
+  empty workload.
+- Batching kernels into one command buffer amortizes both: 82 empty kernels in
+  one buffer take ~0.12 ms of GPU time (~1.44 µs each) versus ~0.35 ms
+  (~4.33 µs each) across 82 buffers.
+- Encoders per command buffer make no measurable difference in this range.
+- Per-kernel GPU time is flat to ~64 threadgroups and then grows with the grid
+  (occupancy), so small decode dispatches are dispatch-bound while wide ones
+  are occupancy-bound.
+- The ~1.5–2 ms attributed to each decode wait is therefore not the empty
+  dispatch floor measured here; it includes GPU execution and queueing behind
+  real kernels.
+
