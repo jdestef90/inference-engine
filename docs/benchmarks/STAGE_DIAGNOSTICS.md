@@ -69,3 +69,63 @@ consistent; each dump costs a command-buffer wait, so use them on single
 runs, not benchmarks. To compare two prefill chunk sizes, compare the
 `logits` dump of the same last position: per-chunk hidden dumps have
 different row counts and do not line up.
+
+## Per-layer oracle diff (`layer_diff.py`, #109)
+
+`stage_diff.py` compares two dumps of the *same* stage. To localize a parity
+residual against `llama.cpp`, `layer_diff.py` instead aligns the oracle's
+**per-layer input embeddings** with m1infer's `hidden` dumps and reports both
+the accumulated agreement and the error each layer itself adds:
+
+```bash
+# m1infer side: hidden after every layer, one prompt, one run.
+M1INFER_STAGE_DUMP=hidden M1INFER_STAGE_DUMP_DIR=/tmp/dumps/m1 \
+    build/src/cli/m1infer bench --model M.gguf --prompt "..." --max-tokens 1
+
+# Oracle side: one file per layer input, written by an instrumented
+# llama.cpp build (e.g. from the eval callback: layer L's inpL tensor).
+# Headerless little-endian f32, layer_0.f32 = embedding input to layer 0,
+# layer_L.f32 = input to transformer layer L.
+
+python3 scripts/layer_diff.py --oracle /tmp/dumps/oracle --m1 /tmp/dumps/m1 \
+    --threshold 0.01
+# or machine-readable:
+python3 scripts/layer_diff.py --oracle /tmp/dumps/oracle --m1 /tmp/dumps/m1 --json
+```
+
+Both sides are headerless little-endian f32 (m1infer writes f32 even when the
+source activation is f16) and are compared as flat vectors over their common
+prefix. Oracle files are `layer_<L>.f32` (zero padding allowed); use repeated
+`--oracle-layer L=PATH` for a differently named dump. If the dump directory
+holds several `(chunk, pos)` runs, select one with `--chunk`/`--pos`; with a
+single run they are inferred.
+
+m1infer's `hidden` dump for layer `L` is the activation **after** layer `L`,
+while `layer_L.f32` is the input **to** layer `L`, so the default alignment is
+oracle layer `L+1` for m1 layer `L` (`--oracle-offset 1`). Pass
+`--oracle-offset 0` if the oracle files are layer *outputs* instead. Layer 0 of
+the oracle (the embedding) has no m1 counterpart, so the first aligned m1
+layer reports no incremental columns (there is no previous state to diff).
+
+| column | meaning |
+| --- | --- |
+| `accum_cos` | `cos(m, o)`: accumulated agreement of the state at this layer |
+| `accum_rel` | `||m - o|| / ||o||`: accumulated relative error |
+| `incr_cos` | `cos(m_L - m_{L-1}, o_L - o_{L-1})`: agreement of the layer update |
+| `incr_rel` | `||(m_L - m_{L-1}) - (o_L - o_{L-1})|| / ||o_L - o_{L-1}||`: error the layer itself introduces |
+
+The incremental error is the signal, not the accumulated cosine: a layer that
+merely propagates an upstream error has `incr_rel` near zero, while the layer
+that first computes something different spikes. The report names the first
+layer whose `incr_rel` exceeds `--threshold` (default `0.01`) and the peak
+incremental layer. Exit codes: `0` on a successful comparison, `1` on an
+unreadable or mismatched dump, and `2` with `--fail-on-divergence` when a
+layer crossed the threshold.
+
+This is dev-only on-demand tooling: it needs real model weights and an oracle
+binary, so it belongs to the Python tier, not the offline `ctest` suite. Its
+own unit tests (synthetic dumps, no models) run standalone:
+
+```bash
+python3 scripts/test_layer_diff.py
+```
