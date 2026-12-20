@@ -889,3 +889,19 @@ TEST_CASE("Fix Pass D: exact-match PrefixStore restore (res.prompt_n == 0) resto
     }
     CHECK(ledger.reserved_bytes() == 0);
 }
+
+// #128: llama.cpp normalizes GatedDeltaNet Q/K with build_gdn_l2_norm using
+// f_norm_rms_eps (models.h:14, qwen35.cpp:472), i.e. x / sqrt(sum(x^2) + eps)
+// with eps = attention.layer_norm_rms_epsilon. The Metal GDN kernel computes
+// x * rsqrt(sum(x^2) + l2_eps), so l2_eps must be that same epsilon rather than
+// the kernel's generic 1e-12 default.
+TEST_CASE("Qwen35Config GatedDeltaNet L2 epsilon follows llama.cpp's RMS epsilon") {
+    m1infer::core::Qwen35Config cfg;
+    cfg.rms_norm_eps = 9.999999974752427e-07f; // Qwen3.5/3.6 GGUF value
+    const auto ssm = cfg.ssm_config();
+    CHECK(ssm.l2_eps == cfg.rms_norm_eps);
+    CHECK(ssm.norm_eps == cfg.rms_norm_eps);
+    // Qwen3.5/3.6 leave the kernel's scale default: 1/sqrt(head_v_dim=128).
+    CHECK(ssm.q_scale == 0.0f);
+    CHECK(ssm.d_head == 128u);
+}
