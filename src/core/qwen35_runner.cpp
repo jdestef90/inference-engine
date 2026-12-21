@@ -3,6 +3,7 @@
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/runner_common.hpp>
 #include <m1infer/core/stage_profiler.hpp>
+#include <m1infer/core/warm_turn.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -1081,142 +1082,7 @@ WarmPrefillResult Qwen35Runner::prefill_warm(std::span<const std::int32_t> token
                                              Qwen35PrefixPool& pool,
                                              ActivePrefixState& state,
                                              const WarmPrefillOptions& opts) {
-    if (tokens.empty()) {
-        return {};
-    }
-    if (tokens.size() > state.max_seq_len()) {
-        throw std::runtime_error("Qwen35Runner::prefill_warm: sequence exceeds ActivePrefixState capacity");
-    }
-
-    const auto t0 = std::chrono::steady_clock::now();
-    double restore_ms = 0.0;
-    const bool restored = pool.try_restore_from_prefix_store(tokens, opts.branch_id, &restore_ms);
-
-    auto& cache = pool.cache();
-    const auto match = cache.lookup(tokens);
-    const std::uint32_t cache_n = match.cache_n;
-    auto plan = cache.begin_branch_write(tokens, match);
-
-    if (plan.page_table.size() > state.max_pages) {
-        cache.abort_branch_write(plan.pin_handle, {}, plan, opts.branch_id, std::nullopt);
-        throw std::runtime_error("Qwen35Runner::prefill_warm: page_table exceeds ActivePrefixState max_pages");
-    }
-    auto* pt = static_cast<std::uint32_t*>(state.page_table_buf.contents());
-    for (std::size_t i = 0; i < plan.page_table.size(); ++i) {
-        pt[i] = plan.page_table[i];
-    }
-
-    if (match.checkpoint != nullptr) {
-        pool.restore_checkpoint(state, *match.checkpoint);
-    } else {
-        state.reset();
-    }
-
-    std::vector<PrefixCheckpointData> captured;
-    const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
-    const std::uint32_t periodic = cache.config().periodic_checkpoint_interval;
-    std::uint32_t pos = cache_n;
-
-    while (pos < total) {
-        if (opts.should_abort && opts.should_abort()) {
-            // Preserve any Periodic/SystemBoundary checkpoints captured in
-            // this run, and add an AbortBoundary checkpoint only when at
-            // least abort_checkpoint_min_new_tokens ran since the last
-            // checkpoint (the cache-hit checkpoint at cache_n, or the most
-            // recent captured checkpoint).
-            const std::uint32_t last_cp_pos =
-                captured.empty() ? cache_n : captured.back().token_pos;
-            std::vector<PrefixCheckpointData> commit_cps = captured;
-            if (pos - last_cp_pos >= cache.config().abort_checkpoint_min_new_tokens) {
-                commit_cps.push_back(pool.capture_checkpoint(
-                    state, CheckpointKind::AbortBoundary, pos, opts.branch_id));
-            }
-            const std::uint32_t n_cp = static_cast<std::uint32_t>(commit_cps.size());
-            if (pos > cache_n) {
-                cache.commit_branch_write(
-                    plan.pin_handle,
-                    tokens.subspan(0, pos),
-                    plan,
-                    opts.branch_id,
-                    std::move(commit_cps));
-            } else {
-                cache.abort_branch_write(
-                    plan.pin_handle, tokens.subspan(0, pos), plan, opts.branch_id, std::nullopt);
-            }
-            state.current_seq_len = pos;
-            const auto t1 = std::chrono::steady_clock::now();
-            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            return WarmPrefillResult{cache_n, pos - cache_n, ms, ms, restore_ms, restored, true, n_cp};
-        }
-
-        std::uint32_t next_stop = std::min(total, pos + prefill_runner_->max_chunk_tokens());
-        if (opts.system_prefix_len > pos && opts.system_prefix_len < next_stop) {
-            next_stop = opts.system_prefix_len;
-        }
-        if (periodic > 0) {
-            const std::uint32_t next_periodic = ((pos / periodic) + 1u) * periodic;
-            if (next_periodic > pos && next_periodic < next_stop) {
-                next_stop = next_periodic;
-            }
-        }
-
-        const std::uint32_t chunk_n = next_stop - pos;
-        prefill(tokens.subspan(pos, chunk_n), state, pos);
-        pos = next_stop;
-
-        if (opts.system_prefix_len > 0 && pos == opts.system_prefix_len && pos > cache_n) {
-            captured.push_back(pool.capture_checkpoint(
-                state, CheckpointKind::SystemBoundary, pos, opts.branch_id));
-        } else if (periodic > 0 && (pos % periodic) == 0 && pos < total) {
-            captured.push_back(pool.capture_checkpoint(
-                state, CheckpointKind::Periodic, pos, opts.branch_id));
-        }
-    }
-
-    if (opts.capture_turn_tip && total > cache_n) {
-        captured.push_back(pool.capture_checkpoint(
-            state, CheckpointKind::TurnTip, total, opts.branch_id));
-    }
-
-    const std::uint32_t n_cp = static_cast<std::uint32_t>(captured.size());
-    std::optional<PrefixCheckpointData> async_cp;
-    if (!captured.empty() && captured.back().token_pos == total) {
-        async_cp = captured.back();
-    }
-    std::vector<PrefixCheckpointData> extra_store_cps;
-    for (const auto& cp : captured) {
-        if (cp.token_pos > cache_n && cp.token_pos < total &&
-            (cp.kind == CheckpointKind::SystemBoundary || cp.kind == CheckpointKind::Periodic)) {
-            extra_store_cps.push_back(cp);
-        }
-    }
-    cache.commit_branch_write(plan.pin_handle, tokens, plan, opts.branch_id, std::move(captured));
-    state.current_seq_len = total;
-
-    if (total > cache_n) {
-        for (const auto& cp : extra_store_cps) {
-            const std::size_t cp_pages =
-                (static_cast<std::size_t>(cp.token_pos) + 255u) / 256u;
-            pool.maybe_enqueue_async_write_behind(
-                tokens.subspan(0, cp.token_pos),
-                std::span<const std::uint32_t>(
-                    plan.page_table.data(),
-                    std::min(cp_pages, plan.page_table.size())),
-                &cp,
-                /*is_branch_tip=*/false,
-                cp.token_pos - cache_n);
-        }
-        pool.maybe_enqueue_async_write_behind(
-            tokens,
-            plan.page_table,
-            async_cp ? &*async_cp : nullptr,
-            opts.capture_turn_tip,
-            total - cache_n);
-    }
-
-    const auto t1 = std::chrono::steady_clock::now();
-    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    return WarmPrefillResult{cache_n, total - cache_n, ms, ms, restore_ms, restored, false, n_cp};
+    return run_warm_turn(*this, pool, tokens, state, opts, WarmTurnPolicy{});
 }
 
 std::vector<float> Qwen35Runner::eval_logits_f32_warm(std::span<const std::int32_t> tokens,
@@ -1224,85 +1090,20 @@ std::vector<float> Qwen35Runner::eval_logits_f32_warm(std::span<const std::int32
                                                       ActivePrefixState& state,
                                                       const WarmPrefillOptions& opts,
                                                       WarmPrefillResult* out_result) {
-    if (tokens.empty()) {
-        throw std::invalid_argument("Qwen35Runner::eval_logits_f32_warm: empty tokens");
-    }
-    const WarmPrefillResult res = prefill_warm(tokens, pool, state, opts);
-    if (out_result != nullptr) {
-        *out_result = res;
-    }
-    if (res.aborted) {
-        // The submitted chunk drained at the abort boundary; there is no
-        // valid last-token row to run the LM head over. Callers observe
-        // WarmPrefillResult::aborted and must discard this empty result.
-        return {};
-    }
+    return run_eval_logits_warm(*this, pool, tokens, state, opts, out_result,
+                                WarmTurnPolicy{});
+}
 
-    std::uint32_t last_row = 0;
-    if (res.prompt_n == 0) {
-        // 100% cache hit: evaluate the last token via decode-sized single-row prefill
-        // from the state if needed; otherwise run_lm_head on row 0 after a 1-token eval.
-        const auto prev_tokens = tokens.subspan(0, tokens.size() - 1);
-        auto m_prev = pool.cache().lookup(prev_tokens);
-        if (m_prev.cache_n == 0 && !prev_tokens.empty()) {
-            if (pool.try_restore_from_prefix_store(prev_tokens, opts.branch_id)) {
-                m_prev = pool.cache().lookup(prev_tokens);
-            }
-        }
-        if (m_prev.checkpoint != nullptr) {
-            pool.restore_checkpoint(state, *m_prev.checkpoint);
-        } else {
-            state.reset();
-        }
-        const std::uint32_t rem_start = m_prev.cache_n;
-        const std::uint32_t rem_n = static_cast<std::uint32_t>(tokens.size()) - rem_start;
-        // Decode-sized continuation over KV written by decode_step: keep the
-        // small-M arithmetic that matches decode instead of uniform prefill.
-        prefill(tokens.subspan(rem_start, rem_n), state, rem_start,
-                /*prefill_math=*/false);
-        const std::uint32_t chunk_rem = rem_n % prefill_runner_->max_chunk_tokens();
-        last_row = (chunk_rem == 0 ? prefill_runner_->max_chunk_tokens() : chunk_rem) - 1u;
-    } else {
-        // Note: prefill_warm splits at checkpoint boundaries; the last chunk length
-        // is `total - last_chunk_start`, but `prefill()` was called on `chunk_n`.
-        // Re-compute last_row from the final chunk? Even simpler:
-        // `prefill_warm` leaves the last chunk's rows in `hidden_buffer()`, and
-        // `tokens.size()` was split at `system_prefix_len` / `periodic` / `max_chunk_tokens`.
-        // Let's compute the exact last chunk size!
-        const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
-        const std::uint32_t periodic = pool.cache().config().periodic_checkpoint_interval;
-        std::uint32_t pos = res.cache_n;
-        std::uint32_t last_chunk_n = 1;
-        while (pos < total) {
-            std::uint32_t next_stop = std::min(total, pos + prefill_runner_->max_chunk_tokens());
-            if (opts.system_prefix_len > pos && opts.system_prefix_len < next_stop) {
-                next_stop = opts.system_prefix_len;
-            }
-            if (periodic > 0) {
-                const std::uint32_t next_periodic = ((pos / periodic) + 1u) * periodic;
-                if (next_periodic > pos && next_periodic < next_stop) {
-                    next_stop = next_periodic;
-                }
-            }
-            last_chunk_n = next_stop - pos;
-            pos = next_stop;
-        }
-        last_row = last_chunk_n - 1u;
-    }
-
+void Qwen35Runner::run_lm_head_wait(std::uint32_t token_row_idx) {
     void* cmd = kernels_.new_command_buffer();
-    run_lm_head(cmd, last_row);
+    run_lm_head(cmd, token_row_idx);
     kernels_.commit_and_wait(cmd);
+}
 
-    const auto* logits_ptr = reinterpret_cast<const float*>(
-        static_cast<const std::uint8_t*>(
-            prefill_runner_->token_ids_ptr()) -
-        prefill_runner_->token_ids_offset() +
-        prefill_runner_->logits_offset());
-    StageProfiler::instance().dump(
-        "logits", "warm_pos" + std::to_string(tokens.size() - 1u),
-        logits_ptr, cfg_.vocab_size, /*src_is_f16=*/false);
-    return std::vector<float>(logits_ptr, logits_ptr + cfg_.vocab_size);
+const float* Qwen35Runner::logits_ptr() const {
+    return reinterpret_cast<const float*>(
+        static_cast<const std::uint8_t*>(prefill_runner_->token_ids_ptr()) -
+        prefill_runner_->token_ids_offset() + prefill_runner_->logits_offset());
 }
 
 } // namespace m1infer::core
