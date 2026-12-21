@@ -1,6 +1,7 @@
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/prefix_pool_utils.hpp>
 #include <m1infer/core/quant_utils.hpp>
+#include <m1infer/core/runner_common.hpp>
 #include <m1infer/core/stage_profiler.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
@@ -19,59 +20,6 @@
 namespace m1infer::core {
 
 namespace {
-
-constexpr std::size_t align256(std::size_t v) {
-    return (v + 255u) & ~std::size_t(255u);
-}
-
-TensorSlice require_tensor(const RamResidentModelPool& pool, std::string_view name) {
-    const auto* tv = pool.find_tensor(name);
-    if (tv == nullptr) {
-        throw std::runtime_error("Gemma4Runner: missing required tensor '" +
-                                 std::string(name) + "'");
-    }
-    TensorSlice s;
-    s.mtl_buffer = pool.buffer().native_buffer();
-    s.offset = tv->buffer_offset;
-    s.qtype = to_metal_quant(tv->descriptor.type, "Gemma4Runner");
-    for (int i = 0; i < 4; ++i) s.ne[i] = tv->descriptor.dims[i];
-    return s;
-}
-
-bool has_tensor(const RamResidentModelPool& pool, std::string_view name) {
-    return pool.find_tensor(name) != nullptr;
-}
-
-void encode_linear(metal::DenseKernels& kernels,
-                   void* cmd_buf,
-                   const TensorSlice& w,
-                   const void* x_buf,
-                   std::size_t x_offset,
-                   void* y_buf,
-                   std::size_t y_offset,
-                   std::uint32_t M,
-                   bool x_is_f16 = true,
-                   bool y_is_f16 = true,
-                   bool force_gemm = false) {
-    const std::uint32_t K = static_cast<std::uint32_t>(w.ne[0]);
-    const std::uint32_t N = static_cast<std::uint32_t>(w.ne[1]);
-    kernels.encode_linear(cmd_buf, w.qtype, w.mtl_buffer, w.offset,
-                          x_buf, x_offset, y_buf, y_offset, M, N, K, x_is_f16, y_is_f16,
-                          force_gemm);
-}
-
-metal::ShaderLibraryOptions make_shader_options(const Gemma4RunnerOptions& opts) {
-    metal::ShaderLibraryOptions slo;
-    slo.shader_dir = opts.shader_dir;
-    slo.no_shader_cache = opts.no_shader_cache;
-#ifdef M1INFER_EMBEDDED_SHADER_HEADER
-    if (slo.shader_dir.empty()) {
-        slo.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
-        slo.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
-    }
-#endif
-    return slo;
-}
 
 template <typename Src>
 std::int32_t read_eos(const Src& gguf) {

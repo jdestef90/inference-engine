@@ -52,33 +52,6 @@ std::uint16_t f32_to_bf16_bits(float v) {
     return static_cast<std::uint16_t>(bits >> 16);
 }
 
-metal::ShaderLibraryOptions make_shader_options(const Qwen4ExpMetalRunnerOptions& opts) {
-    metal::ShaderLibraryOptions slo;
-    slo.shader_dir = opts.shader_dir;
-    slo.no_shader_cache = opts.no_shader_cache;
-#ifdef M1INFER_EMBEDDED_SHADER_HEADER
-    if (slo.shader_dir.empty()) {
-        slo.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
-        slo.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
-    }
-#endif
-    return slo;
-}
-
-TensorSlice require_tensor(const ExpertStreamedModelPool& pool, std::string_view name) {
-    const auto* tv = pool.find_tensor(name);
-    if (tv == nullptr) {
-        throw std::runtime_error("Qwen4ExpMetalRunner: missing required tensor '" +
-                                 std::string(name) + "'");
-    }
-    TensorSlice s;
-    s.mtl_buffer = pool.dense_buffer().native_buffer();
-    s.offset = tv->buffer_offset;
-    s.qtype = to_metal_quant(tv->descriptor.type, "Qwen4ExpMetalRunner");
-    for (int i = 0; i < 4; ++i) s.ne[i] = tv->descriptor.dims[i];
-    return s;
-}
-
 // Tokens per PLE kernel batch. The PLE sublayer is one layer, so a chunk is
 // walked in batches that keep its activation scratch small (a few MiB) instead
 // of sizing six [tokens, hc * d] FP32 buffers for the whole chunk.
@@ -1156,9 +1129,9 @@ void Qwen4ExpMetalRunner::run_moe_router(std::uint32_t layer, std::uint32_t n_to
     StageProfiler& prof = StageProfiler::instance();
     if (prof.enabled()) prof.start();
     encode_linear(kernels_, enc, lv.router, sb, x_ffn_offset, sb, off_router_, n_tokens,
-                  /*y_is_f16=*/false);
+                  /*x_is_f16=*/true, /*y_is_f16=*/false);
     encode_linear(kernels_, enc, lv.shexp_gate_inp, sb, x_ffn_offset, sb, off_shexp_scalar_,
-                  n_tokens, /*y_is_f16=*/false);
+                  n_tokens, /*x_is_f16=*/true, /*y_is_f16=*/false);
     if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.router_encode"));
 }
 
@@ -1527,7 +1500,7 @@ void Qwen4ExpMetalRunner::run_output_head(std::uint32_t token_row,
     {
         void* cmd = kernels_.new_command_buffer();
         encode_linear(kernels_, cmd, output_weight_, sb, off_head_, sb, off_logits_, 1,
-                      /*y_is_f16=*/false);
+                      /*x_is_f16=*/true, /*y_is_f16=*/false);
         commit_wait_profiled(kernels_, cmd, prof, "output_head.lm_head");
     }
     const auto* ptr = reinterpret_cast<const float*>(

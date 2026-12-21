@@ -243,9 +243,9 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     barrier("hc_mix_ffn");
 
     encode_linear(*s.kernels, enc, weights.router, sb, s.off_x_ffn, sb, s.off_router, M,
-                  /*y_is_f16=*/false);
+                  /*x_is_f16=*/true, /*y_is_f16=*/false);
     encode_linear(*s.kernels, enc, weights.shexp_gate_inp, sb, s.off_x_ffn, sb,
-                  s.off_shexp_scalar, M, /*y_is_f16=*/false);
+                  s.off_shexp_scalar, M, /*x_is_f16=*/true, /*y_is_f16=*/false);
     if (prof.enabled()) prof.lap(mode + "ssm.router_encode");
     s.kernels->end_compute_encoder(enc);
     if (prof.enabled()) {

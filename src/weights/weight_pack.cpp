@@ -1,3 +1,4 @@
+#include <m1infer/weights/file_io.hpp>
 #include <m1infer/weights/weight_pack.hpp>
 #include <m1infer/weights/xxhash64.hpp>
 
@@ -151,20 +152,9 @@ private:
     std::vector<int> fds_;
 };
 
-void pread_exact(int fd, void* dst, std::size_t n_bytes, std::uint64_t offset) {
-    auto* out = static_cast<std::uint8_t*>(dst);
-    std::size_t done = 0;
-    while (done < n_bytes) {
-        const ssize_t r = ::pread(fd, out + done, n_bytes - done,
-                                  static_cast<off_t>(offset + done));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            throw WeightPackError("pread() failed");
-        }
-        if (r == 0) {
-            throw WeightPackError("unexpected EOF during pread()");
-        }
-        done += static_cast<std::size_t>(r);
+void read_exact(int fd, void* dst, std::size_t n_bytes, std::uint64_t offset) {
+    if (!::m1infer::weights::pread_exact(fd, dst, n_bytes, offset)) {
+        throw WeightPackError("pread() failed or hit unexpected EOF");
     }
 }
 
@@ -202,7 +192,7 @@ void copy_file_range(int src_fd,
     while (remaining > 0) {
         const std::size_t chunk = static_cast<std::size_t>(
             std::min<std::uint64_t>(remaining, scratch.size()));
-        pread_exact(src_fd, scratch.data(), chunk, cur);
+        read_exact(src_fd, scratch.data(), chunk, cur);
         write_exact(dst_fd, scratch.data(), chunk);
         cur += chunk;
         remaining -= chunk;
@@ -773,7 +763,7 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
     const std::uint64_t actual_size = static_cast<std::uint64_t>(st.st_size);
 
     char magic[4] = {};
-    pread_exact(fd.fd, magic, 4, 0);
+    read_exact(fd.fd, magic, 4, 0);
 
     if (std::memcmp(magic, "GGUF", 4) == 0) {
         const GgufFile src = GgufFile::open(path);
@@ -874,7 +864,7 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
     }
 
     M1PackHeader hdr{};
-    pread_exact(fd.fd, &hdr, sizeof(hdr), 0);
+    read_exact(fd.fd, &hdr, sizeof(hdr), 0);
 
     if (hdr.format_version != kFormatVersion) {
         std::string msg = "unsupported .m1pack format_version " +
@@ -919,15 +909,15 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
 
     std::vector<M1PackDenseEntry> dense_entries(static_cast<std::size_t>(hdr.dense_tensor_count));
     if (dense_table_bytes > 0) {
-        pread_exact(fd.fd, dense_entries.data(), dense_table_bytes, hdr.dense_table_offset);
+        read_exact(fd.fd, dense_entries.data(), dense_table_bytes, hdr.dense_table_offset);
     }
     std::vector<M1PackExpertEntry> expert_entries(static_cast<std::size_t>(hdr.expert_extent_count));
     if (expert_table_bytes > 0) {
-        pread_exact(fd.fd, expert_entries.data(), expert_table_bytes, hdr.expert_table_offset);
+        read_exact(fd.fd, expert_entries.data(), expert_table_bytes, hdr.expert_table_offset);
     }
     std::vector<M1PackPleEntry> ple_entries(static_cast<std::size_t>(hdr.ple_extent_count));
     if (ple_table_bytes > 0) {
-        pread_exact(fd.fd, ple_entries.data(), ple_table_bytes, hdr.ple_table_offset);
+        read_exact(fd.fd, ple_entries.data(), ple_table_bytes, hdr.ple_table_offset);
     }
 
     const std::uint64_t expected_checksum =
@@ -957,7 +947,7 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
 
     if (hdr.kv_blob_size > 0) {
         std::vector<std::uint8_t> kv_blob(static_cast<std::size_t>(hdr.kv_blob_size));
-        pread_exact(fd.fd, kv_blob.data(), kv_blob.size(), hdr.kv_blob_offset);
+        read_exact(fd.fd, kv_blob.data(), kv_blob.size(), hdr.kv_blob_offset);
         wp.kv_ = GgufFile::parse_kv_blob(kv_blob.data(), kv_blob.size(), hdr.kv_count);
     }
 
@@ -1057,7 +1047,7 @@ void WeightPack::read_expert(std::uint32_t layer,
         if (dst_bytes < ext->aligned_size) {
             throw WeightPackError("destination buffer smaller than aligned_size");
         }
-        pread_exact(fd.fd, dst, static_cast<std::size_t>(ext->aligned_size), ext->file_offset);
+        read_exact(fd.fd, dst, static_cast<std::size_t>(ext->aligned_size), ext->file_offset);
     } else {
         if (dst_bytes < ext->payload_size) {
             throw WeightPackError("destination buffer smaller than payload_size");
@@ -1069,7 +1059,7 @@ void WeightPack::read_expert(std::uint32_t layer,
             if (slice_fd.fd < 0) {
                 throw WeightPackError("failed to open GGUF shard for expert read");
             }
-            pread_exact(slice_fd.fd, dst_slice, n, offset);
+            read_exact(slice_fd.fd, dst_slice, n, offset);
         };
         read_shard(ext->raw_gate_shard, out + ext->gate_offset, ext->gate_size,
                    ext->raw_gate_file_offset);
@@ -1100,7 +1090,7 @@ void WeightPack::read_ple(std::string_view name, void* dst, std::size_t dst_byte
         if (fd.fd < 0) {
             throw WeightPackError("failed to open weight file for PLE read");
         }
-        pread_exact(fd.fd, dst, static_cast<std::size_t>(ext->aligned_size), ext->file_offset);
+        read_exact(fd.fd, dst, static_cast<std::size_t>(ext->aligned_size), ext->file_offset);
     } else {
         if (dst_bytes < ext->payload_size) {
             throw WeightPackError("destination buffer smaller than payload_size");
@@ -1109,7 +1099,7 @@ void WeightPack::read_ple(std::string_view name, void* dst, std::size_t dst_byte
         if (fd.fd < 0) {
             throw WeightPackError("failed to open GGUF shard for PLE read");
         }
-        pread_exact(fd.fd, dst, static_cast<std::size_t>(ext->payload_size), ext->file_offset);
+        read_exact(fd.fd, dst, static_cast<std::size_t>(ext->payload_size), ext->file_offset);
     }
 }
 

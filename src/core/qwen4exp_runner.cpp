@@ -3,6 +3,7 @@
 #include <m1infer/core/qwen4exp_prefix.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/core/stage_profiler.hpp>
+#include <m1infer/weights/file_io.hpp>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -316,20 +317,7 @@ struct ScopedFd {
 };
 
 void pread_exact(int fd, void* dst, std::uint64_t n_bytes, std::uint64_t file_offset) {
-    auto* out = static_cast<std::uint8_t*>(dst);
-    std::uint64_t done = 0;
-    while (done < n_bytes) {
-        const ssize_t r = ::pread(fd, out + done, static_cast<std::size_t>(n_bytes - done),
-                                 static_cast<off_t>(file_offset + done));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            throw std::runtime_error("Qwen4ExpWeights: pread() failed");
-        }
-        if (r == 0) {
-            throw std::runtime_error("Qwen4ExpWeights: unexpected EOF during pread()");
-        }
-        done += static_cast<std::uint64_t>(r);
-    }
+    weights::pread_exact_or_throw(fd, dst, n_bytes, file_offset, "Qwen4ExpWeights");
 }
 
 std::string layer_prefix(std::uint32_t layer) {

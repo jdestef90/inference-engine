@@ -1,4 +1,5 @@
 #include <m1infer/core/ram_resident_loader.hpp>
+#include <m1infer/weights/file_io.hpp>
 
 #include <cerrno>
 #include <fcntl.h>
@@ -13,27 +14,6 @@ namespace {
 
 std::uint64_t align_up(std::uint64_t v, std::uint64_t alignment) {
     return ((v + alignment - 1) / alignment) * alignment;
-}
-
-void pread_exact(int fd, void* dst, std::uint64_t n_bytes, std::uint64_t file_offset) {
-    auto* out = static_cast<std::uint8_t*>(dst);
-    std::uint64_t done = 0;
-    while (done < n_bytes) {
-        const std::size_t chunk = static_cast<std::size_t>(
-            std::min<std::uint64_t>(n_bytes - done, 256ULL * 1024 * 1024));
-        const ssize_t r = ::pread(fd, out + done, chunk,
-                                  static_cast<off_t>(file_offset + done));
-        if (r < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            throw std::runtime_error("pread() failed while loading GGUF weights");
-        }
-        if (r == 0) {
-            throw std::runtime_error("unexpected EOF during pread() of GGUF weights");
-        }
-        done += static_cast<std::uint64_t>(r);
-    }
 }
 
 struct ScopedFd {
@@ -182,7 +162,7 @@ RamResidentModelPool RamResidentModelPool::load(const weights::GgufFile& gguf,
             const std::uint64_t buf_off = offsets[i];
             void* dst = base + buf_off;
             if (desc.byte_size > 0) {
-                pread_exact(shards.fd(desc.shard), dst, desc.byte_size, desc.file_offset);
+                weights::pread_exact_or_throw(shards.fd(desc.shard), dst, desc.byte_size, desc.file_offset, "GGUF weights");
             }
             LoadedTensorView view;
             view.descriptor = desc;
@@ -249,7 +229,7 @@ RamResidentModelPool RamResidentModelPool::load(const weights::WeightPack& pack,
             const std::uint64_t buf_off = offsets[i];
             void* dst = base + buf_off;
             if (desc.byte_size > 0) {
-                pread_exact(shards.fd(desc.shard), dst, desc.byte_size, desc.file_offset);
+                weights::pread_exact_or_throw(shards.fd(desc.shard), dst, desc.byte_size, desc.file_offset, "GGUF weights");
             }
             LoadedTensorView view;
             view.descriptor.name = desc.name;

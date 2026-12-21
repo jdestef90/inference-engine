@@ -1,5 +1,6 @@
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
+#include <m1infer/weights/file_io.hpp>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -19,26 +20,6 @@ std::uint64_t align_up_u64(std::uint64_t v, std::uint64_t alignment) {
 }
 
 constexpr std::uint64_t kSlotAlign = 256;
-
-void pread_exact(int fd, void* dst, std::uint64_t n_bytes, std::uint64_t file_offset) {
-    auto* out = static_cast<std::uint8_t*>(dst);
-    std::uint64_t done = 0;
-    while (done < n_bytes) {
-        const std::uint64_t chunk = std::min<std::uint64_t>(n_bytes - done, 256ULL * 1024 * 1024);
-        const ssize_t r = ::pread(fd, out + done, static_cast<std::size_t>(chunk),
-                                  static_cast<off_t>(file_offset + done));
-        if (r < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            throw std::runtime_error("ExpertStreamedModelPool: pread() failed");
-        }
-        if (r == 0) {
-            throw std::runtime_error("ExpertStreamedModelPool: unexpected EOF during pread()");
-        }
-        done += static_cast<std::uint64_t>(r);
-    }
-}
 
 struct LedgerHookState {
     MemoryLedger* ledger = nullptr;
@@ -248,7 +229,8 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
             if (offsets[i] == kSkippedTensor) continue;
             void* dst = base + offsets[i];
             if (desc.byte_size > 0) {
-                pread_exact(scoped.fd, dst, desc.byte_size, desc.file_offset);
+                weights::pread_exact_or_throw(scoped.fd, dst, desc.byte_size,
+                                              desc.file_offset, "ExpertStreamedModelPool");
             }
             LoadedDenseTensorView view;
             view.descriptor = desc;
