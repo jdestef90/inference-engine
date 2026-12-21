@@ -198,6 +198,18 @@ machine, not as a correctness regression.
 | `memory` | Full Model-Swap rotation (every discovered model, Qwen4-35B-A3B included) through one `serve` instance with a generated `models.json` at the 13.5 GiB ceiling (`GET /status` ledger check): 0.00 MiB serve-process swap growth over the rotation (`vmmap -summary <pid>` SWAPPED column; host-wide `vm.swapusage` is reported but not attributed) and < 50 MiB `phys_footprint` (`footprint -p <serve pid>`) within 2 s of synchronous `POST /unload`. For Qwen4 the unload check also requires `ple_cache` resident bytes (and the PLE cache's Memory Ledger share) to reach 0 before the response. |
 | `subagent` | **Reported metric, not a gate yet** (opt-in via `--gates subagent`; not in the default set). Sub-agent handoff (#95) on the qwen35 dense bench path: ~8K main prefix spilled to the Prefix Store, one sub-agent turn on a separate prompt (cold prefill + short decode), main prefix restored, one warm main turn. Reports whether the restored turn's evaluated token count is the suffix + new turn (`main_after_prompt_n <= suffix_n + 2`, `main_after_cache_n >= main_prefix_n`), main TTFT before/after, `prefix_spill_ms`/`prefix_restore_ms`, spill/restore bytes, and the `vm.swapusage` delta. It never FAILs; the would-be gate decision is recorded as `would_gate_pass` and it is promoted to a hard gate only after two stable baseline runs. qwen4exp / MoE / gemma4 bench paths are explicitly unwired and reported with the reason (documented limitation). |
 
+### MoE oracle attribution
+
+The MoE parity oracle runs `llama-server` with `--n-cpu-moe 999`, which moves
+only the routed-expert tensors to the CPU backend (routing and the shared
+expert stay on the GPU). That is a different arithmetic path from m1infer's
+GPU gather-GEMM, so a MoE residual is not an engine verdict by itself.
+[`MOE_ORACLE_ATTRIBUTION.md`](MOE_ORACLE_ATTRIBUTION.md) documents the
+CPU-oracle / GPU-oracle / m1-tracer comparison and its classification
+criteria; `scripts/moe_oracle_attribution.py plan|compare` produces and
+classifies the artifacts (its unit tests run standalone:
+`python3 scripts/test_moe_oracle_attribution.py`). No gate threshold changes.
+
 ### Qwen4 Expert-Streamed gate
 
 `qwen4exp` benchmarks the Metal Expert-Streamed runner by default;

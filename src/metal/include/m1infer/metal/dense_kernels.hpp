@@ -145,6 +145,13 @@ public:
 
     // Tiled prefill GEMM: C = A * W^T, where A is [M, K] row-major,
     // W is [N, K] row-major in `wtype`, C is [M, N] row-major.
+    //
+    // half_mma selects the experimental half-operand MMA path for Q8_0
+    // (#116): activations and dequantized weights are staged as half and
+    // multiplied on the half matrix unit with FP32 accumulation in ascending
+    // K order. It is ignored for every other format, and the default (false)
+    // keeps the original kernel. The flag stays until the new path wins on
+    // both throughput and parity.
     void encode_gemm(void* command_buffer,
                      QuantType wtype,
                      const void* w_buf,
@@ -157,7 +164,8 @@ public:
                      std::uint32_t N,
                      std::uint32_t K,
                      bool a_is_f16 = true,
-                     bool c_is_f16 = true);
+                     bool c_is_f16 = true,
+                     bool half_mma = false);
 
     // Unified linear dispatch: 1 <= M <= 8 -> encode_gemv_batch (M=1 included so
     // decode and MTP verification share one kernel), M > 8 -> encode_gemm.

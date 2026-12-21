@@ -71,6 +71,43 @@ This table changes no kernel: it is the baseline.
 | F16     | 32.000 | 0.1400 | **0.1404** | 0.1404 | 0.16% | 17.54 |
 | F32     | 64.000 | 0.1242 | **0.1244** | 0.1250 | 0.32% | 31.11 |
 
+## After-table: Q8_0 half-operand MMA (#116)
+
+The flagged half-MMA path (`encode_gemm(..., half_mma=true)`, kernel
+`gemm_q8_0_half_mma`) stages activations and dequantized Q8_0 weights as half
+and multiplies on the half matrix unit with FP32 accumulation in ascending K
+order. It is measured by the `GEMM Q8_0 half-MMA throughput vs default path
+[perf]` case, which runs the default and flagged kernels back to back in one
+process with the same shapes, statistics and quiet-host check as the
+before-table.
+
+- Tier-1 parity: the flagged path matches the ggml-mirroring reference
+  (`gemm_q8_0_half_ref`: weights dequantized to half, half x half products,
+  FP32 accumulation over K) across `M,N,K` = 1/17/256, 19/65/512,
+  64/128/512, 67/131/512, 128/192/1024, plus an FP32-output case. The existing
+  all-format GEMM parity case still passes unchanged on the default path.
+- Host: Apple M1, 16 GiB, Release build, `-DM1INFER_PERF_TESTS=ON`, measured
+  2026-12-20 18:59 local. 1-minute load average **1.49-1.68** (below the 2.0
+  ceiling, other agent builds running), so the numbers are **PROVISIONAL**.
+  A repeat run at load 1.49 reproduced the same ~10% gap.
+
+| Shape | Path | TFLOP/s min | TFLOP/s median | TFLOP/s max | CV |
+|---|---|---:|---:|---:|---:|
+| M=2048, N=K=4096 | default    | 1.408 | **1.414** | 1.433 | 0.92% |
+| M=2048, N=K=4096 | half-MMA   | 1.257 | **1.269** | 1.269 | 0.56% |
+| M=8, N=K=4096    | default    | 0.1808 | **0.1808** | 0.1809 | 0.01% |
+| M=8, N=K=4096    | half-MMA   | 0.1597 | **0.1600** | 0.1613 | 0.52% |
+
+The before-table Q8_0 prefill entry was 1.439 TFLOP/s (load 1.42-1.46); the
+default measured in this run is 1.414, within host noise.
+
+**Result: the half-MMA path is parity-correct but ~10% slower on M1, so it does
+not win and stays behind the flag.** A staging-only ablation (MMA removed, same
+half staging and barriers) runs at an effective ~108 TFLOP/s, so the K loop is
+>99% matrix-unit time: the loss is in the FP32-accumulating half MMA itself,
+not in the half staging. The default `gemm_q8_0` remains the default until a
+later change wins on both throughput and parity.
+
 ## Reading the baseline
 
 - At `M=2048` every format sits at ~0.95-1.44 TFLOP/s: the kernel is compute
