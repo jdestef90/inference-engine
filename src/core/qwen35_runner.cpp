@@ -1,4 +1,4 @@
-#include <m1infer/core/prefix_pool_utils.hpp>
+#include <m1infer/core/prefix_pool.hpp>
 #include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/runner_common.hpp>
@@ -716,130 +716,106 @@ std::vector<float> Qwen35Runner::eval_logits_f32(std::span<const std::int32_t> t
     return std::vector<float>(logits_ptr, logits_ptr + cfg_.vocab_size);
 }
 
+namespace {
+
+std::uint32_t qwen35_attn_layers(const Qwen35Config& cfg) {
+    std::uint32_t n = 0;
+    for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+        if (cfg.is_full_attention(l)) ++n;
+    }
+    return n;
+}
+
+std::uint64_t qwen35_ssm_checkpoint_bytes(const Qwen35Config& cfg) {
+    const auto ssm_cfg = cfg.ssm_config();
+    return static_cast<std::uint64_t>(ssm_cfg.conv_history_len()) * ssm_cfg.qkv_dim() *
+               sizeof(float) +
+           static_cast<std::uint64_t>(ssm_cfg.n_v_heads) * ssm_cfg.d_head * ssm_cfg.d_head *
+               sizeof(float);
+}
+
+PrefixPoolPolicy qwen35_pool_policy(const Qwen35Config& cfg,
+                                    metal::KvQuantType kv_type) {
+    const auto attn_cfg = cfg.attn_config(kv_type);
+    const std::uint64_t page_bytes = metal::PagedAttention::kv_page_bytes(attn_cfg);
+    const std::uint64_t ssm_cp_bytes = qwen35_ssm_checkpoint_bytes(cfg);
+    PrefixPoolPolicy policy;
+    policy.page_tokens = attn_cfg.page_tokens;
+    std::uint32_t n_attn = 0;
+    for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+        if (cfg.is_full_attention(l)) {
+            ++n_attn;
+            policy.layers.push_back({l, LayerStateKind::PagedGlobalKV, 2ULL * page_bytes, 0, 0});
+        } else {
+            policy.layers.push_back({l, LayerStateKind::OpaqueCheckpointState, 0, 0, ssm_cp_bytes});
+        }
+    }
+    policy.kv_layers = n_attn;
+    policy.opaque_layers = cfg.n_layers - n_attn;
+    policy.store_kv_quant = kv_type == metal::KvQuantType::F16 ? PrefixKvQuant::F16
+                                                              : PrefixKvQuant::Q8_0;
+    return policy;
+}
+
+std::uint64_t qwen35_kv_ledger_bytes(const Qwen35Config& cfg,
+                                    metal::KvQuantType kv_type,
+                                    std::uint32_t max_pool_pages) {
+    const std::uint64_t page_bytes =
+        metal::PagedAttention::kv_page_bytes(cfg.attn_config(kv_type));
+    return static_cast<std::uint64_t>(qwen35_attn_layers(cfg)) * 2ULL *
+           static_cast<std::uint64_t>(std::max<std::uint32_t>(1, max_pool_pages)) * page_bytes;
+}
+
+} // namespace
+
 Qwen35PrefixPool::Qwen35PrefixPool(const Qwen35Config& cfg,
                                    MemoryLedger& ledger,
                                    std::uint32_t max_pool_pages,
                                    std::uint64_t max_ram_bytes,
                                    metal::KvQuantType kv_type,
                                    PrefixSpillCallback spill_cb)
-    : cfg_(cfg)
-    , ledger_(&ledger)
-    , max_pool_pages_(std::max<std::uint32_t>(1, max_pool_pages))
-    , kv_type_(kv_type)
-    , attn_cfg_(cfg.attn_config(kv_type))
-    , page_bytes_per_layer_(metal::PagedAttention::kv_page_bytes(attn_cfg_))
-    , user_spill_cb_(std::move(spill_cb)) {
-    const std::size_t page_bytes = page_bytes_per_layer_;
-    const std::size_t pool_bytes_per_kv = static_cast<std::size_t>(max_pool_pages_) * page_bytes;
-    const auto ssm_cfg = cfg_.ssm_config();
-    const std::size_t ssm_cp_bytes =
-        static_cast<std::size_t>(ssm_cfg.conv_history_len()) * ssm_cfg.qkv_dim() * sizeof(float) +
-        static_cast<std::size_t>(ssm_cfg.n_v_heads) * ssm_cfg.d_head * ssm_cfg.d_head * sizeof(float);
-
-    std::uint32_t n_attn = 0;
-    PrefixCacheConfig cache_cfg;
-    cache_cfg.page_tokens = attn_cfg_.page_tokens;
-    cache_cfg.max_physical_pages = max_pool_pages_;
-    cache_cfg.ledger = ledger_;
-    cache_cfg.spill_callback = [this](const PrefixSpillRecord& rec) {
-        if (prefix_store_ != nullptr &&
-            rec.tokens.size() >= prefix_store_->config().min_sync_flush_tokens &&
-            (!cache_->has_opaque_state() || rec.has_checkpoint)) {
-            prefix_store_->flush_sync(
-                prefix_store_scope(),
-                rec.tokens,
-                rec.physical_page_ids,
-                kv_pool_view(),
-                rec.has_checkpoint ? &rec.checkpoint : nullptr,
-                rec.is_branch_tip);
-        }
-        if (user_spill_cb_) {
-            user_spill_cb_(rec);
-        }
-    };
-
-    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
-        if (cfg_.is_full_attention(l)) {
-            ++n_attn;
-            cache_cfg.layers.push_back({l, LayerStateKind::PagedGlobalKV, 2ULL * page_bytes, 0, 0});
-        } else {
-            cache_cfg.layers.push_back({l, LayerStateKind::OpaqueCheckpointState, 0, 0, ssm_cp_bytes});
-        }
-    }
-
-    const std::uint64_t total_kv_bytes = static_cast<std::uint64_t>(n_attn) * 2ULL * pool_bytes_per_kv;
-    reserved_bytes_ = ledger_->reserve(total_kv_bytes, LedgerCategory::PrefixState);
-    if (reserved_bytes_ > 0) {
-        reserved_chunks_.push_back(reserved_bytes_);
-    }
-
-    try {
-        k_pools_.reserve(n_attn);
-        v_pools_.reserve(n_attn);
-        for (std::uint32_t i = 0; i < n_attn; ++i) {
-            k_pools_.emplace_back(pool_bytes_per_kv);
-            v_pools_.emplace_back(pool_bytes_per_kv);
-        }
-    } catch (...) {
-        k_pools_.clear();
-        v_pools_.clear();
-        release_kv_pool_ledger(ledger_, reserved_bytes_, reserved_chunks_);
-        throw;
-    }
-
-    cache_cfg.max_ram_bytes = max_ram_bytes > 0
-        ? max_ram_bytes
-        : (total_kv_bytes + 512ULL * 1024ULL * 1024ULL);
-
-    const std::size_t row_bytes = (kv_type_ == metal::KvQuantType::Q8_0)
-        ? (static_cast<std::size_t>(attn_cfg_.d_head) / 32u) * 34u
-        : static_cast<std::size_t>(attn_cfg_.d_head) * sizeof(std::uint16_t);
-    const std::size_t head_stride = static_cast<std::size_t>(attn_cfg_.page_tokens) * row_bytes;
-
-    cache_cfg.cow_page_copy = [this, page_bytes, row_bytes, head_stride](
-                                  std::uint32_t src_pid, std::uint32_t dst_pid, std::uint32_t valid_tokens) {
-        if (src_pid >= max_pool_pages_ || dst_pid >= max_pool_pages_) {
-            throw std::out_of_range("Qwen35PrefixPool: physical page ID exceeds pool capacity");
-        }
-        const std::size_t copy_bytes = static_cast<std::size_t>(valid_tokens) * row_bytes;
-        for (std::size_t i = 0; i < k_pools_.size(); ++i) {
-            auto* k_base = static_cast<std::uint8_t*>(k_pools_[i].contents());
-            auto* v_base = static_cast<std::uint8_t*>(v_pools_[i].contents());
-            for (std::uint32_t h = 0; h < attn_cfg_.n_kv_heads; ++h) {
-                const std::size_t src_off = static_cast<std::size_t>(src_pid) * page_bytes + h * head_stride;
-                const std::size_t dst_off = static_cast<std::size_t>(dst_pid) * page_bytes + h * head_stride;
-                std::memcpy(k_base + dst_off, k_base + src_off, copy_bytes);
-                std::memcpy(v_base + dst_off, v_base + src_off, copy_bytes);
-            }
-        }
-    };
-
-    cache_ = std::make_unique<PrefixCache>(std::move(cache_cfg));
+    : PrefixPool(&ledger,
+                 max_pool_pages,
+                 kv_type,
+                 metal::PagedAttention::kv_page_bytes(cfg.attn_config(kv_type)),
+                 qwen35_kv_ledger_bytes(cfg, kv_type, max_pool_pages),
+                 max_ram_bytes,
+                 qwen35_pool_policy(cfg, kv_type),
+                 std::move(spill_cb))
+    , cfg_(cfg)
+    , attn_cfg_(cfg.attn_config(kv_type)) {
+    allocate_contiguous_backing(
+        qwen35_attn_layers(cfg_),
+        static_cast<std::uint64_t>(max_pool_pages_) * page_bytes_per_layer_);
 }
 
 Qwen35PrefixPool::~Qwen35PrefixPool() {
     release();
 }
 
-bool Qwen35PrefixPool::grow(std::uint32_t new_max_pool_pages) {
-    if (!cache_) return false;
-    return grow_kv_pool_buffers(
-        KvPoolGrowState{k_pools_, v_pools_, page_bytes_per_layer_, max_pool_pages_,
-                        ledger_, reserved_bytes_, reserved_chunks_, *cache_},
-        new_max_pool_pages);
-}
-
-void Qwen35PrefixPool::release() {
-    if (prefix_store_ != nullptr && cache_) {
-        flush_to_prefix_store();
-        prefix_store_ = nullptr;
+void Qwen35PrefixPool::copy_kv_page(std::uint32_t src_pid,
+                                    std::uint32_t dst_pid,
+                                    std::uint32_t valid_tokens) {
+    if (src_pid >= max_pool_pages_ || dst_pid >= max_pool_pages_) {
+        throw std::out_of_range("Qwen35PrefixPool: physical page ID exceeds pool capacity");
     }
-    if (cache_) {
-        cache_->clear();
+    const std::size_t row_bytes = (kv_type_ == metal::KvQuantType::Q8_0)
+        ? (static_cast<std::size_t>(attn_cfg_.d_head) / 32u) * 34u
+        : static_cast<std::size_t>(attn_cfg_.d_head) * sizeof(std::uint16_t);
+    const std::size_t head_stride = static_cast<std::size_t>(attn_cfg_.page_tokens) * row_bytes;
+    const std::size_t copy_bytes = static_cast<std::size_t>(valid_tokens) * row_bytes;
+    for (std::size_t i = 0; i < k_pools_.size(); ++i) {
+        auto* k_base = static_cast<std::uint8_t*>(k_pools_[i].contents());
+        auto* v_base = static_cast<std::uint8_t*>(v_pools_[i].contents());
+        for (std::uint32_t h = 0; h < attn_cfg_.n_kv_heads; ++h) {
+            const std::size_t src_off =
+                static_cast<std::size_t>(src_pid) * page_bytes_per_layer_ + h * head_stride;
+            const std::size_t dst_off =
+                static_cast<std::size_t>(dst_pid) * page_bytes_per_layer_ + h * head_stride;
+            std::memcpy(k_base + dst_off, k_base + src_off, copy_bytes);
+            std::memcpy(v_base + dst_off, v_base + src_off, copy_bytes);
+        }
     }
-    k_pools_.clear();
-    v_pools_.clear();
-    release_kv_pool_ledger(ledger_, reserved_bytes_, reserved_chunks_);
 }
 
 ActivePrefixState Qwen35PrefixPool::create_active_state(std::uint32_t max_seq_len) const {
@@ -915,174 +891,6 @@ void Qwen35PrefixPool::restore_checkpoint(ActivePrefixState& state,
         std::memcpy(ssm.conv_ptr(), cp.layer_blobs[i].data(), cb);
         std::memcpy(ssm.ssm_ptr(), cp.layer_blobs[i].data() + cb, sb);
     }
-}
-
-void Qwen35PrefixPool::attach_prefix_store(PrefixStore* store,
-                                             std::uint64_t model_file_fingerprint) {
-    prefix_store_ = store;
-    model_file_fingerprint_ = model_file_fingerprint;
-}
-
-PrefixStoreScope Qwen35PrefixPool::prefix_store_scope() const {
-    PrefixStoreScope scope;
-    scope.model_file_fingerprint = model_file_fingerprint_;
-    scope.cache_format_version = kPrefixStoreFormatVersion;
-    scope.kv_quant = (kv_type_ == metal::KvQuantType::F16)
-        ? PrefixKvQuant::F16
-        : PrefixKvQuant::Q8_0;
-    scope.page_tokens = attn_cfg_.page_tokens;
-    scope.num_kv_layers = static_cast<std::uint32_t>(k_pools_.size());
-    scope.num_opaque_layers = static_cast<std::uint32_t>(cfg_.n_layers - k_pools_.size());
-    scope.kv_page_bytes_per_layer = page_bytes_per_layer_;
-    return scope;
-}
-
-KvPoolView Qwen35PrefixPool::kv_pool_view() const {
-    KvPoolView view;
-    view.page_bytes_per_layer = page_bytes_per_layer_;
-    view.k_pools.reserve(k_pools_.size());
-    view.v_pools.reserve(v_pools_.size());
-    for (std::size_t i = 0; i < k_pools_.size(); ++i) {
-        view.k_pools.push_back(k_pools_[i].contents());
-        view.v_pools.push_back(v_pools_[i].contents());
-    }
-    return view;
-}
-
-std::size_t Qwen35PrefixPool::flush_to_prefix_store() {
-    if (prefix_store_ == nullptr || !cache_) {
-        return 0;
-    }
-    prefix_store_->drain_async_writes();
-    const auto scope = prefix_store_scope();
-    const auto view = kv_pool_view();
-    const auto recs = cache_->snapshot_flushable_prefixes(
-        prefix_store_->config().min_sync_flush_tokens);
-    std::size_t flushed = 0;
-    for (const auto& rec : recs) {
-        if (cache_->has_opaque_state() && !rec.has_checkpoint) {
-            continue;
-        }
-        const auto meta = prefix_store_->flush_sync(
-            scope,
-            rec.tokens,
-            rec.physical_page_ids,
-            view,
-            rec.has_checkpoint ? &rec.checkpoint : nullptr,
-            rec.is_branch_tip);
-        if (meta.has_value()) {
-            ++flushed;
-        }
-    }
-    return flushed;
-}
-
-bool Qwen35PrefixPool::try_restore_from_prefix_store(std::span<const std::int32_t> tokens,
-                                                     std::uint64_t branch_id,
-                                                     double* out_restore_ms) {
-    if (prefix_store_ == nullptr || !cache_ || tokens.empty()) {
-        return false;
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    const auto scope = prefix_store_scope();
-    const auto matches = prefix_store_->find_best_matches(scope, tokens);
-    if (matches.empty()) {
-        return false;
-    }
-
-    const auto ram_match = cache_->lookup(tokens);
-    if (ram_match.cache_n >= matches.front().token_count) {
-        return false;
-    }
-
-    const auto view = kv_pool_view();
-    for (const auto& m : matches) {
-        if (ram_match.cache_n >= m.token_count) {
-            break;
-        }
-        prefix_store_->pin_segment(m.segment_id);
-        // Reuse the pages already resident for this prefix so the restore only
-        // reads the missing tail from NVMe instead of the whole segment.
-        auto plan = cache_->begin_branch_write(tokens.subspan(0, m.token_count), ram_match);
-        const std::uint32_t skip_pages =
-            ram_match.cache_n / cache_->config().page_tokens;
-        auto rr = prefix_store_->restore_segment(m.segment_id, plan.page_table, view, skip_pages);
-        prefix_store_->unpin_segment(m.segment_id);
-
-        if (!rr.ok) {
-            cache_->abort_branch_write(plan.pin_handle, {}, plan, branch_id, std::nullopt);
-            if (rr.corrupted) {
-                continue;
-            }
-            return false;
-        }
-
-        std::vector<PrefixCheckpointData> cps;
-        if (rr.checkpoint.has_value()) {
-            rr.checkpoint->branch_id = branch_id;
-            cps.push_back(std::move(*rr.checkpoint));
-        }
-        cache_->commit_branch_write(plan.pin_handle, rr.tokens, plan, branch_id, std::move(cps));
-        if (out_restore_ms != nullptr) {
-            const auto t1 = std::chrono::steady_clock::now();
-            *out_restore_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        }
-        return true;
-    }
-    return false;
-}
-
-void Qwen35PrefixPool::maybe_enqueue_async_write_behind(
-    std::span<const std::int32_t> tokens,
-    std::span<const std::uint32_t> page_table,
-    const PrefixCheckpointData* checkpoint,
-    bool is_branch_tip,
-    std::uint32_t newly_evaluated_tokens) {
-    if (prefix_store_ == nullptr ||
-        newly_evaluated_tokens < prefix_store_->config().min_async_write_tokens ||
-        tokens.size() < prefix_store_->config().min_async_write_tokens) {
-        return;
-    }
-    if (cache_->has_opaque_state() && checkpoint == nullptr) {
-        return;
-    }
-    const std::uint64_t payload_bytes = estimated_async_payload_bytes(
-        k_pools_.size(), page_table.size(), page_bytes_per_layer_, checkpoint,
-        tokens.size());
-    if (!prefix_store_->async_write_fits(payload_bytes)) {
-        return;
-    }
-
-    OwnedPrefixPayload payload;
-    payload.scope = prefix_store_scope();
-    payload.tokens.assign(tokens.begin(), tokens.end());
-    payload.is_branch_tip = is_branch_tip;
-
-    const std::size_t n_layers = k_pools_.size();
-    const std::size_t n_pages = page_table.size();
-    payload.k_pages.resize(n_layers);
-    payload.v_pages.resize(n_layers);
-    for (std::size_t l = 0; l < n_layers; ++l) {
-        payload.k_pages[l].resize(n_pages * page_bytes_per_layer_);
-        payload.v_pages[l].resize(n_pages * page_bytes_per_layer_);
-        const auto* k_base = static_cast<const std::uint8_t*>(k_pools_[l].contents());
-        const auto* v_base = static_cast<const std::uint8_t*>(v_pools_[l].contents());
-        for (std::size_t p = 0; p < n_pages; ++p) {
-            const std::uint32_t pid = page_table[p];
-            if (pid == kInvalidKvPageId) continue;
-            std::memcpy(payload.k_pages[l].data() + p * page_bytes_per_layer_,
-                        k_base + static_cast<std::size_t>(pid) * page_bytes_per_layer_,
-                        page_bytes_per_layer_);
-            std::memcpy(payload.v_pages[l].data() + p * page_bytes_per_layer_,
-                        v_base + static_cast<std::size_t>(pid) * page_bytes_per_layer_,
-                        page_bytes_per_layer_);
-        }
-    }
-    if (checkpoint != nullptr) {
-        payload.has_checkpoint = true;
-        payload.checkpoint = *checkpoint;
-    }
-    prefix_store_->enqueue_async_write(std::move(payload));
 }
 
 WarmPrefillResult Qwen35Runner::prefill_warm(std::span<const std::int32_t> tokens,

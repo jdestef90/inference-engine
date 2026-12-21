@@ -2,6 +2,7 @@
 
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_cache.hpp>
+#include <m1infer/core/prefix_pool.hpp>
 #include <m1infer/core/prefix_store.hpp>
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/qwen35_runner.hpp> // WarmPrefillOptions / WarmPrefillResult
@@ -262,7 +263,7 @@ struct Gemma4RunnerOptions {
 // layer (the last `sliding_window` tokens at the anchor position, K and V
 // rows in the paged Q8_0/F16 formats) — the non-trimmable state a branched
 // Warm Prefix Turn needs beyond the shared global KV pages.
-class Gemma4PrefixPool {
+class Gemma4PrefixPool : public PrefixPool {
 public:
     Gemma4PrefixPool(const Gemma4Config& cfg,
                      MemoryLedger& ledger,
@@ -275,12 +276,7 @@ public:
     Gemma4PrefixPool(const Gemma4PrefixPool&) = delete;
     Gemma4PrefixPool& operator=(const Gemma4PrefixPool&) = delete;
 
-    PrefixCache& cache() { return *cache_; }
-    const PrefixCache& cache() const { return *cache_; }
     const Gemma4Config& config() const { return cfg_; }
-    std::uint32_t max_pool_pages() const { return max_pool_pages_; }
-    metal::KvQuantType kv_type() const { return kv_type_; }
-    std::uint64_t reserved_ledger_bytes() const { return reserved_bytes_; }
     std::uint32_t uniform_page_stride_bytes() const {
         return static_cast<std::uint32_t>(page_bytes_per_layer_);
     }
@@ -295,22 +291,6 @@ public:
                                             std::uint64_t branch_id) const;
     void restore_checkpoint(ActivePrefixState& state,
                             const PrefixCheckpointData& cp) const;
-
-    void attach_prefix_store(PrefixStore* store, std::uint64_t model_file_fingerprint);
-    PrefixStore* prefix_store() const { return prefix_store_; }
-    PrefixStoreScope prefix_store_scope() const;
-    KvPoolView kv_pool_view() const;
-    std::size_t flush_to_prefix_store();
-    bool try_restore_from_prefix_store(std::span<const std::int32_t> tokens,
-                                       std::uint64_t branch_id,
-                                       double* out_restore_ms = nullptr);
-    void maybe_enqueue_async_write_behind(std::span<const std::int32_t> tokens,
-                                          std::span<const std::uint32_t> page_table,
-                                          const PrefixCheckpointData* checkpoint,
-                                          bool is_branch_tip,
-                                          std::uint32_t newly_evaluated_tokens);
-    bool grow(std::uint32_t new_max_pool_pages);
-    void release();
 
     // In-place tail rollback for speculative decoding (ticket #27): zeroes
     // KV rows [new_len, current_seq_len) across KV Page boundaries inside
@@ -329,21 +309,12 @@ private:
     // states share this pool's buffers; standalone states own theirs).
     std::uint8_t* layer_base(const ActivePrefixState& state, bool is_k, std::uint32_t layer) const;
 
-    Gemma4Config cfg_;
-    MemoryLedger* ledger_ = nullptr;
-    std::uint32_t max_pool_pages_ = 0;
-    metal::KvQuantType kv_type_ = metal::KvQuantType::Q8_0;
-    std::uint64_t page_bytes_per_layer_ = 0;
-    std::uint64_t reserved_bytes_ = 0;
-    std::vector<std::uint64_t> reserved_chunks_;
-    PrefixStore* prefix_store_ = nullptr;
-    std::uint64_t model_file_fingerprint_ = 0;
-    PrefixSpillCallback user_spill_cb_;
+    void copy_kv_page(std::uint32_t src_pid,
+                      std::uint32_t dst_pid,
+                      std::uint32_t valid_tokens) override;
 
+    Gemma4Config cfg_;
     std::vector<metal::PagedAttentionConfig> layer_cfgs_; // padded
-    std::vector<metal::ZeroCopyBuffer> k_pools_;
-    std::vector<metal::ZeroCopyBuffer> v_pools_;
-    std::unique_ptr<PrefixCache> cache_;
 };
 
 // End-to-end RAM-Resident Gemma-4-12b execution engine.
