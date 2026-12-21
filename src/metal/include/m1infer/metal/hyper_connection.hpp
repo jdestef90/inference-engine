@@ -79,9 +79,8 @@ public:
     // accumulation order, so the output is bitwise identical. The fused tail
     // covers n_streams <= 4 and low_rank <= 2048; outside that geometry it
     // falls back to the multi-kernel path transparently. (Fusing the whole
-    // primitive into one
-    // threadgroup was measured 8x slower: one GPU core cannot saturate weight
-    // bandwidth.)
+    // primitive into one threadgroup was measured 8x slower: one GPU core
+    // cannot saturate weight bandwidth.)
     void mix_fused(void* cmd_buf,
                    const HyperConnectionConfig& cfg,
                    const HyperConnectionWeights& weights,
@@ -117,7 +116,8 @@ public:
                       std::size_t sublayer_out_offset = 0);
 
     // Same result as update(), but reuses the normalized input and low-rank
-    // inject computed by the immediately preceding mix() on this connection.
+    // inject computed by the immediately preceding mix()/mix_fused() on this
+    // connection.
     // Valid only when the streams buffer (and offset) are unchanged since that
     // mix(): for one token that is exactly the mix -> sublayer -> update
     // sequence, where the sublayer writes its own output buffer and leaves the
