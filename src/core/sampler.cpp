@@ -134,4 +134,29 @@ SampleResult Sampler::sample(std::span<const metal::TopKCandidate> candidates,
     return make_result(active[keep - 1].token_id);
 }
 
+std::vector<metal::TopKCandidate> top_k_candidates(std::span<const float> logits,
+                                                   std::size_t k) {
+    std::vector<metal::TopKCandidate> cands(logits.size());
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+        cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
+    }
+    const std::size_t keep = std::min(k, cands.size());
+    std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(keep),
+                      cands.end(), [](const auto& a, const auto& b) {
+                          return a.logit != b.logit ? (a.logit > b.logit)
+                                                   : (a.token_id < b.token_id);
+                      });
+    cands.resize(keep);
+    return cands;
+}
+
+SampleResult sample_logits(std::span<const float> logits,
+                           const SamplingParams& params,
+                           std::span<const std::int32_t> recent_tokens,
+                           std::mt19937_64& rng,
+                           std::size_t k) {
+    const auto cands = top_k_candidates(logits, k);
+    return Sampler::sample(cands, params, recent_tokens, rng);
+}
+
 } // namespace m1infer::core

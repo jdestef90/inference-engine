@@ -36,4 +36,22 @@ public:
                                std::mt19937_64& rng);
 };
 
+// Default candidate budget: the CPU final sampler is sized for the GPU top-k
+// list (ARCHITECTURE.md §6).
+inline constexpr std::size_t kDefaultTopK = 256;
+
+// Converts full-vocabulary logits into the top-k candidate list the Sampler
+// consumes, ordered by logit (descending) with token_id as the tie-break.
+// The Sampler only accepts TopKCandidate, so this conversion lives next to it
+// instead of being re-implemented by every caller.
+std::vector<metal::TopKCandidate> top_k_candidates(std::span<const float> logits,
+                                                   std::size_t k = kDefaultTopK);
+
+// Convenience: convert full-vocabulary logits and sample in one step.
+SampleResult sample_logits(std::span<const float> logits,
+                           const SamplingParams& params,
+                           std::span<const std::int32_t> recent_tokens,
+                           std::mt19937_64& rng,
+                           std::size_t k = kDefaultTopK);
+
 } // namespace m1infer::core

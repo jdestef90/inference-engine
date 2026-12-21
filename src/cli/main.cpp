@@ -610,20 +610,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 std::vector<std::int32_t> generated;
                 std::vector<std::int32_t> recent = prompt_ids;
                 auto sample_logits = [&](const std::vector<float>& logits) {
-                    std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
-                    for (std::size_t i = 0; i < logits.size(); ++i) {
-                        cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
-                    }
-                    const std::size_t k = std::min<std::size_t>(256, cands.size());
-                    std::partial_sort(cands.begin(),
-                                      cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(),
-                                      [](const auto& a, const auto& b) {
-                                          return a.logit != b.logit ? (a.logit > b.logit)
-                                                                   : (a.token_id < b.token_id);
-                                      });
-                    return m1infer::core::Sampler::sample(
-                        std::span<const m1infer::metal::TopKCandidate>(cands.data(), k), sampling,
-                        recent, rng);
+                    return m1infer::core::sample_logits(logits, sampling, recent, rng);
                 };
 
                 const auto t_prefill0 = std::chrono::steady_clock::now();
@@ -881,20 +868,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
                     std::mt19937_64 rng2(seed);
                     if (max_tokens > 0 && !logits.empty()) {
-                        std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
-                        for (std::size_t i = 0; i < logits.size(); ++i) {
-                            cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
-                        }
-                        const std::size_t k = std::min<std::size_t>(256, cands.size());
-                        std::partial_sort(cands.begin(),
-                                          cands.begin() + static_cast<std::ptrdiff_t>(k),
-                                          cands.end(), [](const auto& a, const auto& b) {
-                                              return a.logit != b.logit ? (a.logit > b.logit)
-                                                                        : (a.token_id < b.token_id);
-                                          });
-                        auto res = m1infer::core::Sampler::sample(
-                            std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
-                            sampling, rec, rng2);
+                        auto res = m1infer::core::sample_logits(logits, sampling, rec, rng2);
                         gen.push_back(res.token_id);
                         rec.push_back(res.token_id);
                     }
@@ -1035,20 +1009,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                          static_cast<std::streamsize>(first_logits.size() * sizeof(float)));
                 dt0 = std::chrono::steady_clock::now();
                 if (max_tokens > 0) {
-                    std::vector<m1infer::metal::TopKCandidate> cands(first_logits.size());
-                    for (std::size_t i = 0; i < first_logits.size(); ++i) {
-                        cands[i] = {first_logits[i], static_cast<std::uint32_t>(i)};
-                    }
-                    const std::size_t k = std::min<std::size_t>(256, cands.size());
-                    std::partial_sort(
-                        cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(),
-                        [](const auto& a, const auto& b) {
-                            return a.logit != b.logit ? (a.logit > b.logit)
-                                                      : (a.token_id < b.token_id);
-                        });
-                    auto res = m1infer::core::Sampler::sample(
-                        std::span<const m1infer::metal::TopKCandidate>(cands.data(), k), sampling,
-                        recent, rng);
+                    auto res = m1infer::core::sample_logits(first_logits, sampling, recent, rng);
                     generated.push_back(res.token_id);
                     recent.push_back(res.token_id);
                 }
@@ -1203,20 +1164,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
                         std::mt19937_64 rng2(seed);
                         if (max_tokens > 0 && !logits.empty()) {
-                            std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
-                            for (std::size_t i = 0; i < logits.size(); ++i) {
-                                cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
-                            }
-                            const std::size_t k = std::min<std::size_t>(256, cands.size());
-                            std::partial_sort(cands.begin(),
-                                              cands.begin() + static_cast<std::ptrdiff_t>(k),
-                                              cands.end(), [](const auto& a, const auto& b) {
-                                                  return a.logit != b.logit ? (a.logit > b.logit)
-                                                                            : (a.token_id < b.token_id);
-                                              });
-                            auto res = m1infer::core::Sampler::sample(
-                                std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
-                                sampling, rec, rng2);
+                            auto res = m1infer::core::sample_logits(logits, sampling, rec, rng2);
                             gen.push_back(res.token_id);
                             rec.push_back(res.token_id);
                         }
@@ -1357,20 +1305,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                              static_cast<std::streamsize>(first_logits.size() * sizeof(float)));
                     dt0 = std::chrono::steady_clock::now();
                     if (max_tokens > 0) {
-                        std::vector<m1infer::metal::TopKCandidate> cands(first_logits.size());
-                        for (std::size_t i = 0; i < first_logits.size(); ++i) {
-                            cands[i] = {first_logits[i], static_cast<std::uint32_t>(i)};
-                        }
-                        const std::size_t k = std::min<std::size_t>(256, cands.size());
-                        std::partial_sort(
-                            cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(),
-                            [](const auto& a, const auto& b) {
-                                return a.logit != b.logit ? (a.logit > b.logit)
-                                                          : (a.token_id < b.token_id);
-                            });
-                        auto res = m1infer::core::Sampler::sample(
-                            std::span<const m1infer::metal::TopKCandidate>(cands.data(), k), sampling,
-                            recent, rng);
+                        auto res = m1infer::core::sample_logits(first_logits, sampling, recent, rng);
                         generated.push_back(res.token_id);
                         recent.push_back(res.token_id);
                     }
@@ -1486,21 +1421,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
                 std::mt19937_64 rng(seed);
                 if (max_tokens > 0) {
-                    std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
-                    for (std::size_t i = 0; i < logits.size(); ++i) {
-                        cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
-                    }
-                    const std::size_t k = std::min<std::size_t>(256, cands.size());
-                    std::partial_sort(
-                        cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k),
-                        cands.end(),
-                        [](const auto& a, const auto& b) {
-                            return a.logit != b.logit ? (a.logit > b.logit)
-                                                      : (a.token_id < b.token_id);
-                        });
-                    auto res = m1infer::core::Sampler::sample(
-                        std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
-                        sampling, rec, rng);
+                    auto res = m1infer::core::sample_logits(logits, sampling, rec, rng);
                     gen.push_back(res.token_id);
                     rec.push_back(res.token_id);
                 }
@@ -1720,19 +1641,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
                 std::mt19937_64 rng(seed);
                 if (max_tokens > 0) {
-                    std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
-                    for (std::size_t i = 0; i < logits.size(); ++i) {
-                        cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
-                    }
-                    const std::size_t k = std::min<std::size_t>(256, cands.size());
-                    std::partial_sort(
-                        cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(),
-                        [](const auto& a, const auto& b) {
-                            return a.logit != b.logit ? (a.logit > b.logit) : (a.token_id < b.token_id);
-                        });
-                    auto res = m1infer::core::Sampler::sample(
-                        std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
-                        sampling, rec, rng);
+                    auto res = m1infer::core::sample_logits(logits, sampling, rec, rng);
                     gen.push_back(res.token_id);
                     rec.push_back(res.token_id);
                 }
@@ -2079,20 +1988,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
             std::mt19937_64 rng(seed);
             if (max_tokens > 0) {
-                std::vector<m1infer::metal::TopKCandidate> cands(logits.size());
-                for (std::size_t i = 0; i < logits.size(); ++i) {
-                    cands[i] = {logits[i], static_cast<std::uint32_t>(i)};
-                }
-                const std::size_t k = std::min<std::size_t>(256, cands.size());
-                std::partial_sort(
-                    cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k),
-                    cands.end(), [](const auto& a, const auto& b) {
-                        return a.logit != b.logit ? (a.logit > b.logit)
-                                                  : (a.token_id < b.token_id);
-                    });
-                auto res = m1infer::core::Sampler::sample(
-                    std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
-                    sampling, rec, rng);
+                auto res = m1infer::core::sample_logits(logits, sampling, rec, rng);
                 gen.push_back(res.token_id);
                 rec.push_back(res.token_id);
             }
@@ -2424,18 +2320,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
             dt0 = std::chrono::steady_clock::now();
             if (max_tokens > 0) {
-                std::vector<m1infer::metal::TopKCandidate> cands(first_logits.size());
-                for (std::size_t i = 0; i < first_logits.size(); ++i) {
-                    cands[i] = {first_logits[i], static_cast<std::uint32_t>(i)};
-                }
-                const std::size_t k = std::min<std::size_t>(256, cands.size());
-                std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(),
-                                  [](const auto& a, const auto& b) {
-                                      return a.logit != b.logit ? (a.logit > b.logit) : (a.token_id < b.token_id);
-                                  });
-                auto res = m1infer::core::Sampler::sample(
-                    std::span<const m1infer::metal::TopKCandidate>(cands.data(), k),
-                    sampling, recent, rng);
+                auto res = m1infer::core::sample_logits(first_logits, sampling, recent, rng);
                 generated.push_back(res.token_id);
                 recent.push_back(res.token_id);
             }
