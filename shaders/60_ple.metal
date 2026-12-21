@@ -37,6 +37,7 @@ struct PleConvParams {
     uint conv_kernel;
     uint dilation;
     uint history;
+    uint weight_type; // 0 = F32, 1 = F16
 };
 
 struct PleAddParams {
@@ -270,8 +271,10 @@ kernel void ple_gate(device const float* key [[buffer(0)]],
     }
 }
 
-// gated[s, d, t] = value[d, t] * gate[s, t];
-// conv_in[s, d, t] = RMSNorm(gated[s, :, t]) * norm_conv[s, d].
+// gated[t, s, d] = value[d, t] * gate[s, t];
+// conv_in[t, s, d] = RMSNorm(gated[t, s, :]) * norm_conv[s, d].
+// Token-major, so the conv and the residual add consume the same layout as
+// the Hyper-Connection stream buffer.
 kernel void ple_gated_norm(device const float* value [[buffer(0)]],
                            device const float* gate [[buffer(1)]],
                            device const float* norm_conv [[buffer(2)]],
@@ -290,7 +293,7 @@ kernel void ple_gated_norm(device const float* value [[buffer(0)]],
     float ss = 0.0f;
     for (uint d = tid; d < p.n_embd; d += 256u) {
         const float gv = value[size_t(d) * p.n_tokens + t] * g;
-        gated[size_t(base + d) * p.n_tokens + t] = gv;
+        gated[size_t(t) * p.n_streams * p.n_embd + base + d] = gv;
         ss += gv * gv;
     }
     ss = simd_sum(ss);
@@ -311,15 +314,15 @@ kernel void ple_gated_norm(device const float* value [[buffer(0)]],
 
     const float inv = s_inv;
     for (uint d = tid; d < p.n_embd; d += 256u) {
-        conv_in[size_t(base + d) * p.n_tokens + t] =
-            gated[size_t(base + d) * p.n_tokens + t] * inv * norm_conv[base + d];
+        const size_t idx = size_t(t) * p.n_streams * p.n_embd + base + d;
+        conv_in[idx] = gated[idx] * inv * norm_conv[base + d];
     }
 }
 
 // Dilated depthwise causal conv1d + SiLU. Position t - back maps to `history`
 // when it is before the chunk.
 kernel void ple_conv1d(device const float* x [[buffer(0)]],
-                       device const half* w [[buffer(1)]],
+                       device const void* w [[buffer(1)]],
                        device const float* history [[buffer(2)]],
                        device float* y [[buffer(3)]],
                        constant PleConvParams& p [[buffer(4)]],
@@ -344,7 +347,7 @@ kernel void ple_conv1d(device const float* x [[buffer(0)]],
         } else {
             v = x[size_t(pos) * p.hc_dim + c];
         }
-        acc += float(w[k * p.hc_dim + c]) * v;
+        acc += ple_load_weight(w, k * p.hc_dim + c, p.weight_type) * v;
     }
     y[size_t(t) * p.hc_dim + c] = acc / (1.0f + exp(-acc));
 }

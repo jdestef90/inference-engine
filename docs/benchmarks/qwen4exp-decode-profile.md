@@ -25,7 +25,9 @@ M1INFER_STAGE_PROFILE=1 build/src/cli/m1infer bench \
   --prompt-tokens 8 --max-tokens 8 --temperature 0
 ```
 
-Stage names are `{prefill,decode}.{ssm,attn,ffn,moe,ple_host,ple_gather,embed}.*`.
+Stage names are `{prefill,decode}.{ssm,attn,ffn,moe,ple_gpu,ple_prepare,ple_gather,embed}.*`
+(`ple_host` in the historical tables below predates #125, which moved the PLE
+projection/norm/conv onto Metal).
 Per-stage numbers below are averaged over the run (7 decode steps, 1 prefill
 chunk of 8 tokens).
 
@@ -265,3 +267,30 @@ slower** for mix (6.1 ms vs 0.77 ms). The mix tail is fused but the down matvec
 stays its own dispatch. A truly single-dispatch mix would mean folding into the
 attention/GEMM kernels, which this ticket leaves out to keep the change scoped
 to Hyper-Connection.
+
+## PLE on GPU (#125)
+
+The PLE sublayer no longer does any projection, grouped RMSNorm, gating or
+conv on the host. `Qwen4ExpMetalRunner::run_ple_sublayer` now encodes the whole
+sublayer into the existing Metal PLE kernels
+(`ple_matvec` -> `ple_gate` -> `ple_gated_norm` -> `ple_conv1d` +
+`ple_conv_state` -> `ple_residual_add`) in one command buffer per batch, for
+prefill and decode alike. The `ple_host` stage is gone; the profile now records
+`ple_gpu` (command-buffer GPU time) and `ple_prepare` (the unavoidable F16
+stream <-> F32 staging copies) next to the unchanged `ple_gather`.
+
+The kernels are batched over tokens (`kPleBatchTokens = 64`) and the PLE
+scratch is sized for that batch, not the whole prefill chunk, so the extra
+device memory is a few MiB. The conv weight is transposed once at load from
+the GGUF `[channel][kernel]` order to the kernel's `[kernel][channel]` order
+and kept in F32; `ple_conv1d` gained a weight-type field so it can read F32
+(the old path only accepted F16).
+
+**Timing is PROVISIONAL and not re-measured here.** The machine-quiet rule for
+this ticket forbids loading the real Qwen4 model or running `m1infer bench`, so
+no new tok/s number is recorded. The last profile before this change attributed
+`ple_host` 2.8 ms/token (down from 6.5-12.5 and originally 70.3); that CPU time
+is what this change removes, and `ple_gpu` now carries it on the GPU. The
+kernel-level parity tests and the full Qwen4 Metal-vs-CPU oracle suite pass
+(`ctest` 40/40), which is the correctness evidence available without the real
+weights.

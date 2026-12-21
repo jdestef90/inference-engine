@@ -23,7 +23,7 @@ models readable):
 | `moe.L<n>.<attn\|warm\|miss\|wave\|wave_final\|wave1\|prefetch\|moe_deferred>`, `moe.router`, `moe.lm_head`, `moe.tail` | Expert-Streamed Gemma and Qwen MoE runners |
 | `{prefill,decode}.ssm.<stage>_encode`, `ssm.{attn,moe}_gpu`, `ssm.io_wait`, `ssm.router_topk`, `ssm.expert_prepare` | Qwen4 Expert-Streamed SSM layer |
 | `{prefill,decode}.{attn,ffn}.<stage>_encode`, `attn.layer{1,2}_gpu`, `moe.io_wait`, `moe.router_topk` | Qwen4 Expert-Streamed attention layer |
-| `{prefill,decode}.{ple_host,ple_gather,embed}`, `output_head.*` | Qwen4 host-side PLE, embedding and LM head |
+| `{prefill,decode}.{ple_gpu,ple_prepare,ple_gather,embed}`, `output_head.*` | Qwen4 PLE (Metal projection/norm/conv, host staging and table gather), embedding and LM head |
 
 `moe.io_wait` is CPU wall time spent waiting for an expert streaming batch
 (NVMe) to land, i.e. decode time that is not hidden behind GPU work.

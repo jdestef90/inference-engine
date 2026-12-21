@@ -523,13 +523,15 @@ TEST_CASE("PLE gated value broadcast and per-stream norm match the reference") {
             for (std::uint32_t d = 0; d < n_embd; ++d) {
                 const float gv = value[static_cast<std::size_t>(d) * n_tokens + t] *
                                  gate[s * n_tokens + t];
-                const std::size_t idx = static_cast<std::size_t>(s * n_embd + d) * n_tokens + t;
+                // Token-major: [token][stream][channel], so the conv and the
+                // residual add consume the same layout as the stream buffer.
+                const std::size_t idx = static_cast<std::size_t>(t) * hc + s * n_embd + d;
                 CHECK(gated[idx] == doctest::Approx(gv));
                 ss += gv * gv;
             }
             const float inv = 1.0f / std::sqrt(ss / n_embd + cfg.norm_eps);
             for (std::uint32_t d = 0; d < n_embd; ++d) {
-                const std::size_t idx = static_cast<std::size_t>(s * n_embd + d) * n_tokens + t;
+                const std::size_t idx = static_cast<std::size_t>(t) * hc + s * n_embd + d;
                 CHECK(conv_in[idx] ==
                       doctest::Approx(gated[idx] * inv * norm_conv[s * n_embd + d]).epsilon(1e-5));
             }
@@ -537,24 +539,26 @@ TEST_CASE("PLE gated value broadcast and per-stream norm match the reference") {
     }
 }
 
-TEST_CASE("PLE dilated causal conv1d carries history across chunks") {
+TEST_CASE("PLE dilated causal conv1d carries history across chunks for F16 and F32 weights") {
     TestEnv env;
     const PleConfig cfg = make_config(1, 1, 3, 32, 1, 4, 99, 4);
     const std::uint32_t hc = cfg.hc_dim();
     const std::uint32_t total_tokens = 5;
     const auto full = random_f32(static_cast<std::size_t>(hc) * total_tokens, 51);
 
-    std::vector<std::uint16_t> w_f16(static_cast<std::size_t>(cfg.conv_kernel) * hc);
-    std::vector<float> w(w_f16.size());
-    for (std::size_t i = 0; i < w.size(); ++i) {
-        w[i] = 0.1f * static_cast<float>(static_cast<int>(i % 7) - 3);
-        w_f16[i] = f32_to_f16(w[i]);
-        w[i] = f16_to_f32(w_f16[i]);
+    std::vector<float> w_exact(static_cast<std::size_t>(cfg.conv_kernel) * hc);
+    for (std::size_t i = 0; i < w_exact.size(); ++i) {
+        w_exact[i] = 0.1f * static_cast<float>(static_cast<int>(i % 7) - 3);
     }
-    auto w_buf = make_buffer(w_f16);
+    std::vector<std::uint16_t> w_f16(w_exact.size());
+    std::vector<float> w_rounded(w_exact.size());
+    for (std::size_t i = 0; i < w_exact.size(); ++i) {
+        w_f16[i] = f32_to_f16(w_exact[i]);
+        w_rounded[i] = f16_to_f32(w_f16[i]);
+    }
 
-    auto reference = [&](const std::vector<float>& x, std::uint32_t n_tokens,
-                         const std::vector<float>& history) {
+    auto reference = [&](const std::vector<float>& w, const std::vector<float>& x,
+                         std::uint32_t n_tokens, const std::vector<float>& history) {
         std::vector<float> y(static_cast<std::size_t>(hc) * n_tokens);
         for (std::uint32_t t = 0; t < n_tokens; ++t) {
             for (std::uint32_t c = 0; c < hc; ++c) {
@@ -577,49 +581,56 @@ TEST_CASE("PLE dilated causal conv1d carries history across chunks") {
         return y;
     };
 
-    // Single shot over all tokens with an empty history.
-    {
-        PleConvState state(cfg);
-        auto x_buf = make_buffer(full);
-        ZeroCopyBuffer y_buf(static_cast<std::size_t>(hc) * total_tokens * sizeof(float));
-        env.run([&](void* cb) {
-            env.ple.encode_conv1d(cb, x_buf.native_buffer(), 0, w_buf.native_buffer(), 0,
-                                  state, y_buf.native_buffer(), 0, cfg, total_tokens);
-        });
-        const auto got = read_f32(y_buf, static_cast<std::size_t>(hc) * total_tokens);
-        const auto want = reference(full, total_tokens, {});
-        for (std::size_t i = 0; i < got.size(); ++i) {
-            CHECK(got[i] == doctest::Approx(want[i]).epsilon(1e-5));
-        }
-    }
-
-    // Chunked: 2 + 3 tokens with a persistent history.
-    {
-        PleConvState state(cfg);
-        std::vector<float> history(cfg.conv_history() * hc, 0.0f);
-        std::vector<float> all;
-        for (const std::uint32_t chunk : {2u, 3u}) {
-            const std::vector<float> x(full.begin() + static_cast<long>(all.size()),
-                                      full.begin() + static_cast<long>(all.size() + chunk * hc));
-            auto x_buf = make_buffer(x);
-            ZeroCopyBuffer y_buf(static_cast<std::size_t>(hc) * chunk * sizeof(float));
+    auto run_all = [&](PleWeightType type, const ZeroCopyBuffer& w_buf,
+                       const std::vector<float>& w_ref) {
+        // Single shot over all tokens with an empty history.
+        {
+            PleConvState state(cfg);
+            auto x_buf = make_buffer(full);
+            ZeroCopyBuffer y_buf(static_cast<std::size_t>(hc) * total_tokens * sizeof(float));
             env.run([&](void* cb) {
-                env.ple.encode_conv1d(cb, x_buf.native_buffer(), 0, w_buf.native_buffer(), 0,
-                                      state, y_buf.native_buffer(), 0, cfg, chunk);
+                env.ple.encode_conv1d(cb, x_buf.native_buffer(), 0, type, w_buf.native_buffer(), 0,
+                                      state, y_buf.native_buffer(), 0, cfg, total_tokens);
             });
-            const auto want = reference(x, chunk, history);
-            const auto got = read_f32(y_buf, static_cast<std::size_t>(hc) * chunk);
+            const auto got = read_f32(y_buf, static_cast<std::size_t>(hc) * total_tokens);
+            const auto want = reference(w_ref, full, total_tokens, {});
             for (std::size_t i = 0; i < got.size(); ++i) {
                 CHECK(got[i] == doctest::Approx(want[i]).epsilon(1e-5));
             }
-            all.insert(all.end(), x.begin(), x.end());
-            // Advance the independent reference history.
-            std::vector<float> combined = history;
-            combined.insert(combined.end(), x.begin(), x.end());
-            const std::size_t keep = static_cast<std::size_t>(cfg.conv_history()) * hc;
-            history.assign(combined.end() - static_cast<long>(keep), combined.end());
         }
-    }
+
+        // Chunked: 2 + 3 tokens with a persistent history.
+        {
+            PleConvState state(cfg);
+            std::vector<float> history(cfg.conv_history() * hc, 0.0f);
+            std::vector<float> all;
+            for (const std::uint32_t chunk : {2u, 3u}) {
+                const std::vector<float> x(full.begin() + static_cast<long>(all.size()),
+                                          full.begin() + static_cast<long>(all.size() + chunk * hc));
+                auto x_buf = make_buffer(x);
+                ZeroCopyBuffer y_buf(static_cast<std::size_t>(hc) * chunk * sizeof(float));
+                env.run([&](void* cb) {
+                    env.ple.encode_conv1d(cb, x_buf.native_buffer(), 0, type,
+                                          w_buf.native_buffer(), 0, state, y_buf.native_buffer(), 0,
+                                          cfg, chunk);
+                });
+                const auto want = reference(w_ref, x, chunk, history);
+                const auto got = read_f32(y_buf, static_cast<std::size_t>(hc) * chunk);
+                for (std::size_t i = 0; i < got.size(); ++i) {
+                    CHECK(got[i] == doctest::Approx(want[i]).epsilon(1e-5));
+                }
+                all.insert(all.end(), x.begin(), x.end());
+                // Advance the independent reference history.
+                std::vector<float> combined = history;
+                combined.insert(combined.end(), x.begin(), x.end());
+                const std::size_t keep = static_cast<std::size_t>(cfg.conv_history()) * hc;
+                history.assign(combined.end() - static_cast<long>(keep), combined.end());
+            }
+        }
+    };
+
+    run_all(PleWeightType::F16, make_buffer(w_f16), w_rounded);
+    run_all(PleWeightType::F32, make_buffer(w_exact), w_exact);
 }
 
 TEST_CASE("PLE residual add accumulates gated value and conv output") {
@@ -712,8 +723,9 @@ TEST_CASE("PLE full sublayer path matches a CPU reference") {
     env.ple.encode_gated_norm(cb, value_buf.native_buffer(), 0, gate_buf.native_buffer(), 0,
                               norm_conv_buf.native_buffer(), 0, gated_buf.native_buffer(), 0,
                               conv_in_buf.native_buffer(), 0, cfg, n_tokens);
-    env.ple.encode_conv1d(cb, conv_in_buf.native_buffer(), 0, conv_w_buf.native_buffer(), 0,
-                          state, conv_buf.native_buffer(), 0, cfg, n_tokens);
+    env.ple.encode_conv1d(cb, conv_in_buf.native_buffer(), 0, PleWeightType::F16,
+                          conv_w_buf.native_buffer(), 0, state, conv_buf.native_buffer(), 0,
+                          cfg, n_tokens);
     env.ple.encode_residual_add(cb, x_buf.native_buffer(), 0, gated_buf.native_buffer(), 0,
                                 conv_buf.native_buffer(), 0, hc * n_tokens);
     env.ple.commit_and_wait(cb);
@@ -790,12 +802,13 @@ TEST_CASE("PLE full sublayer path matches a CPU reference") {
             for (std::uint32_t d = 0; d < n_embd; ++d) {
                 const float gv = ref_value[static_cast<std::size_t>(d) * n_tokens + t] *
                                  ref_gate[s * n_tokens + t];
-                ref_gated[static_cast<std::size_t>(s * n_embd + d) * n_tokens + t] = gv;
+                const std::size_t idx = static_cast<std::size_t>(t) * hc + s * n_embd + d;
+                ref_gated[idx] = gv;
                 ss += gv * gv;
             }
             const float inv = 1.0f / std::sqrt(ss / n_embd + cfg.norm_eps);
             for (std::uint32_t d = 0; d < n_embd; ++d) {
-                const std::size_t idx = static_cast<std::size_t>(s * n_embd + d) * n_tokens + t;
+                const std::size_t idx = static_cast<std::size_t>(t) * hc + s * n_embd + d;
                 ref_conv_in[idx] = ref_gated[idx] * inv * norm_conv[s * n_embd + d];
             }
         }
@@ -822,6 +835,189 @@ TEST_CASE("PLE full sublayer path matches a CPU reference") {
     const auto got = read_f32(x_buf, static_cast<std::size_t>(hc) * n_tokens);
     for (std::size_t i = 0; i < got.size(); ++i) {
         CHECK(got[i] == doctest::Approx(ref_x[i]).epsilon(1e-5));
+    }
+}
+
+TEST_CASE("PLE batched sublayer matches the host reference across chunk boundaries") {
+    TestEnv env;
+    // Stream width (32) differs from the embedding width (64), the general
+    // case the Qwen4 runner relies on.
+    PleConfig cfg = make_config(2, 2, 3, 32, 2, 4, 99, 16);
+    cfg.stream_dim = 32;
+    const std::uint32_t hc = cfg.n_streams;
+    const std::uint32_t sw = cfg.stream_width();
+    const std::uint32_t hc_dim = cfg.hc_dim();
+    const std::uint32_t ple_dim = cfg.n_embd();
+    const std::uint32_t total_tokens = 5;
+    const float eps = cfg.norm_eps;
+
+    const auto key_w = random_f32(static_cast<std::size_t>(hc_dim) * ple_dim, 81, 0.2f);
+    const auto value_w = random_f32(static_cast<std::size_t>(sw) * ple_dim, 82, 0.2f);
+    const auto norm_key = random_f32(hc_dim, 83, 0.5f);
+    const auto norm_query = random_f32(hc_dim, 84, 0.5f);
+    const auto norm_conv = random_f32(hc_dim, 85, 0.5f);
+    const auto conv_w = random_f32(static_cast<std::size_t>(cfg.conv_kernel) * hc_dim, 86, 0.2f);
+    const auto emb = random_f32(static_cast<std::size_t>(ple_dim) * total_tokens, 87);
+    const auto streams0 = random_f32(static_cast<std::size_t>(hc_dim) * total_tokens, 88);
+
+    auto key_w_buf = make_buffer(key_w);
+    auto value_w_buf = make_buffer(value_w);
+    auto norm_key_buf = make_buffer(norm_key);
+    auto norm_query_buf = make_buffer(norm_query);
+    auto norm_conv_buf = make_buffer(norm_conv);
+    auto conv_w_buf = make_buffer(conv_w);
+
+    // Independent host reference of one chunk, mirroring the runner's math.
+    auto reference = [&](std::uint32_t t0, std::uint32_t b, std::vector<float>& streams,
+                         std::vector<float>& history) {
+        auto matvec = [](const std::vector<float>& w, std::uint32_t rows,
+                         std::uint32_t cols, const std::vector<float>& x) {
+            std::vector<float> y(rows, 0.0f);
+            for (std::uint32_t o = 0; o < rows; ++o) {
+                double acc = 0.0;
+                for (std::uint32_t i = 0; i < cols; ++i) {
+                    acc += static_cast<double>(w[static_cast<std::size_t>(o) * cols + i]) *
+                           static_cast<double>(x[i]);
+                }
+                y[o] = static_cast<float>(acc);
+            }
+            return y;
+        };
+        std::vector<float> conv_rows(static_cast<std::size_t>(b) * hc_dim);
+        // The gate reads the chunk-start streams for every token: the residual
+        // add is a separate, later dispatch over the whole chunk.
+        const std::vector<float> streams_in = streams;
+        auto norm = [](const std::vector<float>& x, const std::vector<float>& w,
+                       std::uint32_t n_streams, std::uint32_t width, float eps) {
+            std::vector<float> y(x.size());
+            for (std::uint32_t s = 0; s < n_streams; ++s) {
+                double ss = 0.0;
+                for (std::uint32_t i = 0; i < width; ++i) {
+                    const float v = x[s * width + i];
+                    ss += static_cast<double>(v) * v;
+                }
+                const float inv = static_cast<float>(1.0 / std::sqrt(ss / width + eps));
+                for (std::uint32_t i = 0; i < width; ++i) {
+                    y[s * width + i] = x[s * width + i] * inv * w[s * width + i];
+                }
+            }
+            return y;
+        };
+        for (std::uint32_t t = 0; t < b; ++t) {
+            const std::vector<float> e(emb.begin() + static_cast<long>((t0 + t) * ple_dim),
+                                       emb.begin() + static_cast<long>((t0 + t + 1) * ple_dim));
+            const std::vector<float> stream_row(
+                streams_in.begin() + static_cast<long>((t0 + t) * hc_dim),
+                streams_in.begin() + static_cast<long>((t0 + t + 1) * hc_dim));
+            const auto key = norm(matvec(key_w, hc_dim, ple_dim, e), norm_key, hc, sw, eps);
+            const auto query = norm(stream_row, norm_query, hc, sw, eps);
+            const auto value = matvec(value_w, sw, ple_dim, e);
+            std::vector<float> gated(hc_dim);
+            for (std::uint32_t s = 0; s < hc; ++s) {
+                double acc = 0.0;
+                for (std::uint32_t i = 0; i < sw; ++i) {
+                    acc += static_cast<double>(key[s * sw + i]) * query[s * sw + i];
+                }
+                const float sc = static_cast<float>(acc) / std::sqrt(static_cast<float>(sw));
+                const float mag = std::sqrt(std::max(std::abs(sc), 1e-6f));
+                const float gate = 1.0f / (1.0f + std::exp(-(sc < 0.0f ? -1.0f : 1.0f) * mag));
+                for (std::uint32_t i = 0; i < sw; ++i) gated[s * sw + i] = value[i] * gate;
+            }
+            const auto normalized = norm(gated, norm_conv, hc, sw, eps);
+            std::copy(normalized.begin(), normalized.end(),
+                      conv_rows.begin() + static_cast<long>(t * hc_dim));
+            for (std::uint32_t c = 0; c < hc_dim; ++c) {
+                float acc = 0.0f;
+                for (std::uint32_t k = 0; k < cfg.conv_kernel; ++k) {
+                    const int back = static_cast<int>((cfg.conv_kernel - 1 - k) * cfg.ngram_size);
+                    const int pos = static_cast<int>(t) - back;
+                    float v = 0.0f;
+                    if (pos < 0) {
+                        const int hi = static_cast<int>(history.size() / hc_dim) + pos;
+                        if (hi >= 0) v = history[static_cast<std::size_t>(hi) * hc_dim + c];
+                    } else {
+                        v = conv_rows[static_cast<std::size_t>(pos) * hc_dim + c];
+                    }
+                    acc += conv_w[k * hc_dim + c] * v;
+                }
+                streams[static_cast<std::size_t>(t0 + t) * hc_dim + c] +=
+                    gated[c] + acc / (1.0f + std::exp(-acc));
+            }
+        }
+        std::vector<float> combined = history;
+        combined.insert(combined.end(), conv_rows.begin(), conv_rows.end());
+        const std::size_t keep = static_cast<std::size_t>(cfg.conv_history()) * hc_dim;
+        history.assign(combined.end() - static_cast<long>(keep), combined.end());
+    };
+
+    std::vector<float> streams_ref = streams0;
+    std::vector<float> history_ref(cfg.conv_history() * hc_dim, 0.0f);
+    PleConvState state(cfg);
+
+    std::uint32_t t0 = 0;
+    for (const std::uint32_t b : {2u, 3u}) {
+        ZeroCopyBuffer emb_buf(static_cast<std::size_t>(ple_dim) * b * sizeof(float));
+        ZeroCopyBuffer hidden_buf(static_cast<std::size_t>(hc_dim) * b * sizeof(float));
+        ZeroCopyBuffer key_buf(static_cast<std::size_t>(hc_dim) * b * sizeof(float));
+        ZeroCopyBuffer value_buf(static_cast<std::size_t>(sw) * b * sizeof(float));
+        ZeroCopyBuffer gate_buf(static_cast<std::size_t>(hc) * b * sizeof(float));
+        ZeroCopyBuffer gated_buf(static_cast<std::size_t>(hc_dim) * b * sizeof(float));
+        ZeroCopyBuffer conv_in_buf(static_cast<std::size_t>(hc_dim) * b * sizeof(float));
+        ZeroCopyBuffer conv_buf(static_cast<std::size_t>(hc_dim) * b * sizeof(float));
+        ZeroCopyBuffer streams_buf(static_cast<std::size_t>(hc_dim) * b * sizeof(float));
+
+        auto* emb_dev = static_cast<float*>(emb_buf.contents());
+        auto* hidden_dev = static_cast<float*>(hidden_buf.contents());
+        auto* streams_dev = static_cast<float*>(streams_buf.contents());
+        for (std::uint32_t t = 0; t < b; ++t) {
+            for (std::uint32_t i = 0; i < ple_dim; ++i) {
+                emb_dev[i * b + t] = emb[static_cast<std::size_t>((t0 + t) * ple_dim + i)];
+            }
+            for (std::uint32_t c = 0; c < hc_dim; ++c) {
+                hidden_dev[c * b + t] =
+                    streams_ref[static_cast<std::size_t>((t0 + t) * hc_dim + c)];
+                streams_dev[static_cast<std::size_t>(t) * hc_dim + c] =
+                    streams_ref[static_cast<std::size_t>((t0 + t) * hc_dim + c)];
+            }
+        }
+
+        void* cb = env.ple.new_command_buffer();
+        env.ple.encode_matvec(cb, PleWeightType::F32, key_w_buf.native_buffer(), 0,
+                              emb_buf.native_buffer(), 0, key_buf.native_buffer(), 0,
+                              ple_dim, hc_dim, b);
+        env.ple.encode_matvec(cb, PleWeightType::F32, value_w_buf.native_buffer(), 0,
+                              emb_buf.native_buffer(), 0, value_buf.native_buffer(), 0,
+                              ple_dim, sw, b);
+        env.ple.encode_gate(cb, key_buf.native_buffer(), 0, hidden_buf.native_buffer(), 0,
+                            norm_key_buf.native_buffer(), 0, norm_query_buf.native_buffer(), 0,
+                            gate_buf.native_buffer(), 0, cfg, b);
+        env.ple.encode_gated_norm(cb, value_buf.native_buffer(), 0, gate_buf.native_buffer(), 0,
+                                  norm_conv_buf.native_buffer(), 0, gated_buf.native_buffer(), 0,
+                                  conv_in_buf.native_buffer(), 0, cfg, b);
+        env.ple.encode_conv1d(cb, conv_in_buf.native_buffer(), 0, PleWeightType::F32,
+                              conv_w_buf.native_buffer(), 0, state, conv_buf.native_buffer(), 0,
+                              cfg, b);
+        env.ple.encode_residual_add(cb, streams_buf.native_buffer(), 0,
+                                    gated_buf.native_buffer(), 0, conv_buf.native_buffer(), 0,
+                                    hc_dim * b);
+        env.ple.commit_and_wait(cb);
+
+        reference(t0, b, streams_ref, history_ref);
+        const auto got = read_f32(streams_buf, static_cast<std::size_t>(hc_dim) * b);
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            CAPTURE(t0);
+            CAPTURE(i);
+            CHECK(got[i] ==
+                  doctest::Approx(streams_ref[static_cast<std::size_t>(t0) * hc_dim + i])
+                      .epsilon(1e-4));
+        }
+        t0 += b;
+    }
+
+    // The device history matches the reference history after both chunks.
+    const float* got_history = state.ptr();
+    for (std::size_t i = 0; i < history_ref.size(); ++i) {
+        CHECK(got_history[i] == doctest::Approx(history_ref[i]).epsilon(1e-5));
     }
 }
 
