@@ -47,6 +47,7 @@ struct alignas(16) PleConvParams {
     std::uint32_t conv_kernel;
     std::uint32_t dilation;
     std::uint32_t history;
+    std::uint32_t weight_type;
 };
 
 struct alignas(16) PleAddParams {
@@ -61,9 +62,6 @@ void validate(const PleConfig& cfg) {
         cfg.n_heads > (cfg.ngram_size - 1) * cfg.heads_per_ngram) {
         throw std::invalid_argument(
             "PLE: n_heads must fit (ngram_size - 1) * heads_per_ngram");
-    }
-    if ((cfg.embd_per_head % 32) != 0) {
-        throw std::invalid_argument("PLE: embd_per_head must be a multiple of 32");
     }
     if (cfg.conv_kernel == 0) {
         throw std::invalid_argument("PLE: conv_kernel must be > 0");
@@ -194,6 +192,11 @@ void Ple::encode_rows(void* cmd_buf,
                       const PleConfig& cfg,
                       std::uint32_t n_tokens) {
     validate(cfg);
+    // The gather kernels index rows by embd_per_head, so the embedding width
+    // must be a whole number of 32-value quant blocks.
+    if ((cfg.embd_per_head % 32) != 0) {
+        throw std::invalid_argument("PLE: embd_per_head must be a multiple of 32");
+    }
     if (n_tokens == 0) {
         return;
     }
@@ -224,6 +227,9 @@ void Ple::encode_gather(void* cmd_buf,
                         const PleConfig& cfg,
                         std::uint32_t n_tokens) {
     validate(cfg);
+    if ((cfg.embd_per_head % 32) != 0) {
+        throw std::invalid_argument("PLE: embd_per_head must be a multiple of 32");
+    }
     if (n_tokens == 0) {
         return;
     }
@@ -283,7 +289,7 @@ void Ple::encode_gate(void* cmd_buf,
     if (n_tokens == 0) {
         return;
     }
-    PleNormParams params{n_tokens, cfg.n_embd(), cfg.n_streams, cfg.norm_eps};
+    PleNormParams params{n_tokens, cfg.stream_width(), cfg.n_streams, cfg.norm_eps};
     detail::ScopedComputeEncoder se(cmd_buf);
     id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:impl_->gate_pso];
@@ -310,7 +316,7 @@ void Ple::encode_gated_norm(void* cmd_buf,
     if (n_tokens == 0) {
         return;
     }
-    PleNormParams params{n_tokens, cfg.n_embd(), cfg.n_streams, cfg.norm_eps};
+    PleNormParams params{n_tokens, cfg.stream_width(), cfg.n_streams, cfg.norm_eps};
     detail::ScopedComputeEncoder se(cmd_buf);
     id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:impl_->gated_norm_pso];
@@ -327,6 +333,7 @@ void Ple::encode_gated_norm(void* cmd_buf,
 
 void Ple::encode_conv1d(void* cmd_buf,
                         const void* in, std::size_t in_offset,
+                        PleWeightType weight_type,
                         const void* w, std::size_t w_offset,
                         PleConvState& state,
                         void* out, std::size_t out_offset,
@@ -341,7 +348,8 @@ void Ple::encode_conv1d(void* cmd_buf,
         throw std::invalid_argument("PLE: conv state is smaller than the conv history");
     }
     PleConvParams params{
-        n_tokens, cfg.hc_dim(), cfg.conv_kernel, cfg.ngram_size, cfg.conv_history(),
+        n_tokens,          cfg.hc_dim(),      cfg.conv_kernel,
+        cfg.ngram_size,    cfg.conv_history(), static_cast<std::uint32_t>(weight_type),
     };
     const std::uint32_t total = cfg.hc_dim() * n_tokens;
     {

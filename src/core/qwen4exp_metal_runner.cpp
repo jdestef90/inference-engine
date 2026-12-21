@@ -3,6 +3,7 @@
 #include "qwen4exp_internal.hpp"
 
 #include <m1infer/core/ple_table_cache.hpp>
+#include <m1infer/core/qwen4exp_ple.hpp>
 #include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/stage_profiler.hpp>
 
@@ -18,7 +19,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -79,8 +79,10 @@ TensorSlice require_tensor(const ExpertStreamedModelPool& pool, std::string_view
     return s;
 }
 
-float silu(float x) { return x / (1.0f + std::exp(-x)); }
-float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+// Tokens per PLE kernel batch. The PLE sublayer is one layer, so a chunk is
+// walked in batches that keep its activation scratch small (a few MiB) instead
+// of sizing six [tokens, hc * d] FP32 buffers for the whole chunk.
+constexpr std::uint32_t kPleBatchTokens = 64;
 
 // Attributes a command buffer's own GPU execution time to `stage` when the
 // StageProfiler is enabled; otherwise just waits, exactly as before.
@@ -95,76 +97,6 @@ void commit_wait_profiled(metal::DenseKernels& kernels, void* cmd, StageProfiler
 
 std::string stage_name(std::uint32_t n_tokens, std::string_view suffix) {
     return std::string(n_tokens == 1 ? "decode." : "prefill.") + std::string(suffix);
-}
-
-std::vector<float> matvec(const std::vector<float>& w, std::uint32_t rows_out,
-                          std::uint32_t cols_in, std::span<const float> x) {
-    std::vector<float> y(rows_out, 0.0f);
-    // Each output row is an independent dot product with the same left-to-right
-    // double accumulation as the serial code, so the row split is bitwise
-    // identical while using every core on the host PLE projection.
-    const unsigned hw = std::thread::hardware_concurrency();
-    const std::uint32_t n_threads = std::min<std::uint32_t>(std::max(hw, 1u), rows_out);
-    if (n_threads <= 1 || rows_out < 64) {
-        for (std::uint32_t o = 0; o < rows_out; ++o) {
-            double acc = 0.0;
-            const float* row = w.data() + static_cast<std::size_t>(o) * cols_in;
-            for (std::uint32_t i = 0; i < cols_in; ++i) {
-                acc += static_cast<double>(row[i]) * static_cast<double>(x[i]);
-            }
-            y[o] = static_cast<float>(acc);
-        }
-        return y;
-    }
-
-    const std::uint32_t chunk = (rows_out + n_threads - 1) / n_threads;
-    std::vector<std::thread> workers;
-    workers.reserve(n_threads);
-    for (std::uint32_t t = 0; t < n_threads; ++t) {
-        const std::uint32_t begin = t * chunk;
-        const std::uint32_t end = std::min(rows_out, begin + chunk);
-        if (begin >= end) break;
-        workers.emplace_back([&w, &x, &y, begin, end, cols_in]() {
-            for (std::uint32_t o = begin; o < end; ++o) {
-                double acc = 0.0;
-                const float* row = w.data() + static_cast<std::size_t>(o) * cols_in;
-                for (std::uint32_t i = 0; i < cols_in; ++i) {
-                    acc += static_cast<double>(row[i]) * static_cast<double>(x[i]);
-                }
-                y[o] = static_cast<float>(acc);
-            }
-        });
-    }
-    for (auto& worker : workers) worker.join();
-    return y;
-}
-
-std::vector<float> grouped_rms_norm(std::span<const float> x, const std::vector<float>& w,
-                                   std::uint32_t hc, std::uint32_t d, float eps) {
-    std::vector<float> y(x.size());
-    for (std::uint32_t s = 0; s < hc; ++s) {
-        double ss = 0.0;
-        for (std::uint32_t i = 0; i < d; ++i) {
-            const float v = x[s * d + i];
-            ss += static_cast<double>(v) * v;
-        }
-        const float inv = static_cast<float>(1.0 / std::sqrt(ss / d + eps));
-        for (std::uint32_t i = 0; i < d; ++i) {
-            y[s * d + i] = x[s * d + i] * inv * w[s * d + i];
-        }
-    }
-    return y;
-}
-
-void shift_conv_history(std::vector<float>& hist, std::uint32_t rows, std::uint32_t width,
-                        const float* newest) {
-    if (rows == 0) return;
-    if (rows > 1) {
-        std::memmove(hist.data(), hist.data() + width,
-                     static_cast<std::size_t>(rows - 1) * width * sizeof(float));
-    }
-    std::memcpy(hist.data() + static_cast<std::size_t>(rows - 1) * width, newest,
-                width * sizeof(float));
 }
 
 std::string layer_prefix(std::uint32_t layer) {
@@ -278,6 +210,12 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     load_weights();
     plan_scratch();
 
+    if (!cfg_.ple_layers.empty()) {
+        metal::PleConfig pc = ple_config(cfg_, cfg_.ple_table_rows());
+        pc.stream_dim = cfg_.d_model;
+        ple_conv_scratch_ = std::make_unique<metal::PleConvState>(pc);
+    }
+
     if (StageProfiler::instance().enabled()) {
         std::fprintf(stderr,
                      "[stage] qwen4exp config: trunk_layers=%u d_model=%u hc=%u experts=%u "
@@ -383,19 +321,40 @@ void Qwen4ExpMetalRunner::load_weights() {
         lv.ssm.expert_layout = weights_.expert_layout(l);
 
         if (lv.has_ple) {
-            // These are consumed by host math on every token; reading them
-            // from the shard each time dominated decode. Read once.
+            // Upload once: the kernels read them from device buffers on every
+            // token instead of the host re-reading the shard.
             PleLayerWeights& pw = ple_layer_weights_[l];
-            pw.key = weights_.read_f32(p + "ple_key.weight");
-            pw.value = weights_.read_f32(p + "ple_value.weight");
-            pw.norm_key = weights_.read_f32(p + "ple_norm_key.weight");
-            pw.norm_query = weights_.read_f32(p + "ple_norm_query.weight");
-            pw.norm_conv = weights_.read_f32(p + "ple_norm_conv.weight");
-            pw.conv = weights_.read_f32(p + "ple_conv1d.weight");
-            pw.key_gpu = metal::ZeroCopyBuffer(pw.key.size() * sizeof(float));
-            std::memcpy(pw.key_gpu.contents(), pw.key.data(), pw.key.size() * sizeof(float));
-            pw.value_gpu = metal::ZeroCopyBuffer(pw.value.size() * sizeof(float));
-            std::memcpy(pw.value_gpu.contents(), pw.value.data(), pw.value.size() * sizeof(float));
+            auto upload = [this, &p](const std::string& name,
+                                     metal::ZeroCopyBuffer& dst) {
+                const auto vals = weights_.read_f32(p + name);
+                dst = metal::ZeroCopyBuffer(vals.size() * sizeof(float));
+                std::memcpy(dst.contents(), vals.data(), vals.size() * sizeof(float));
+            };
+            upload("ple_key.weight", pw.key_gpu);
+            upload("ple_value.weight", pw.value_gpu);
+            upload("ple_norm_key.weight", pw.norm_key_gpu);
+            upload("ple_norm_query.weight", pw.norm_query_gpu);
+            upload("ple_norm_conv.weight", pw.norm_conv_gpu);
+
+            // The GGUF stores the conv as [channel][kernel]; the kernel walks
+            // [kernel][channel], so transpose once here.
+            const auto conv = weights_.read_f32(p + "ple_conv1d.weight");
+            const std::uint32_t kern = cfg_.ple_conv_kernel;
+            const std::uint32_t channels = cfg_.hyper_connection_count * cfg_.d_model;
+            if (conv.size() != static_cast<std::size_t>(kern) * channels) {
+                throw std::runtime_error(
+                    "Qwen4ExpMetalRunner: ple_conv1d.weight has " +
+                    std::to_string(conv.size()) + " values, expected " +
+                    std::to_string(static_cast<std::size_t>(kern) * channels));
+            }
+            pw.conv_gpu = metal::ZeroCopyBuffer(conv.size() * sizeof(float));
+            auto* dst = static_cast<float*>(pw.conv_gpu.contents());
+            for (std::uint32_t c = 0; c < channels; ++c) {
+                for (std::uint32_t k = 0; k < kern; ++k) {
+                    dst[static_cast<std::size_t>(k) * channels + c] =
+                        conv[static_cast<std::size_t>(c) * kern + k];
+                }
+            }
         }
 
         LayerWeightsView& av = attn_views_[l];
@@ -631,10 +590,20 @@ void Qwen4ExpMetalRunner::plan_scratch() {
     off_logits_ = take(static_cast<std::size_t>(vocab) * f32);
     off_token_ids_ = take(static_cast<std::size_t>(M) * sizeof(std::uint32_t));
     if (ple_dim > 0) {
-        off_ple_emb_ = take(static_cast<std::size_t>(M) * ple_dim * f32);
-        off_ple_rows_ = take(static_cast<std::size_t>(M) * ple_heads * sizeof(std::uint32_t));
-        off_ple_key_ = take(static_cast<std::size_t>(cfg_.hyper_connection_count) * d * f32);
-        off_ple_value_ = take(static_cast<std::size_t>(d) * f32);
+        // PLE kernels run in kPleBatchTokens batches, so their scratch is
+        // bounded by the batch and not by the full prefill chunk.
+        const std::uint32_t PB = std::min(M, kPleBatchTokens);
+        const std::uint32_t hc = cfg_.hyper_connection_count;
+        const std::uint32_t H = hc * d;
+        off_ple_emb_ = take(static_cast<std::size_t>(PB) * ple_dim * f32);
+        off_ple_key_ = take(static_cast<std::size_t>(PB) * H * f32);
+        off_ple_hidden_ = take(static_cast<std::size_t>(PB) * H * f32);
+        off_ple_value_ = take(static_cast<std::size_t>(PB) * d * f32);
+        off_ple_gate_ = take(static_cast<std::size_t>(PB) * hc * f32);
+        off_ple_gated_ = take(static_cast<std::size_t>(PB) * H * f32);
+        off_ple_conv_in_ = take(static_cast<std::size_t>(PB) * H * f32);
+        off_ple_conv_out_ = take(static_cast<std::size_t>(PB) * H * f32);
+        off_ple_streams_ = take(static_cast<std::size_t>(PB) * H * f32);
     }
     // Each layer addresses its own row of the slot-indirection table.
     for (std::uint32_t l = 0; l < n_trunk_; ++l) {
@@ -1069,87 +1038,94 @@ void Qwen4ExpMetalRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
     }
 }
 
-void Qwen4ExpMetalRunner::run_ple_sublayer(std::uint32_t layer,
-                                          std::vector<float>& streams,
-                                          const std::vector<float>& emb,
-                                          std::vector<float>& conv_hist,
-                                          bool use_gpu_matvec) {
+void Qwen4ExpMetalRunner::run_ple_sublayer(std::uint32_t layer, std::uint32_t n_tokens,
+                                          const std::vector<std::vector<float>>& emb,
+                                          std::vector<float>& conv_hist) {
+    if (n_tokens == 0 || ple_conv_scratch_ == nullptr || emb.size() < n_tokens) {
+        return;
+    }
     const std::uint32_t hc = cfg_.hyper_connection_count;
     const std::uint32_t d = cfg_.d_model;
-    const std::uint32_t ngram = cfg_.ple_ngram_size;
-    const std::uint32_t conv_kern = cfg_.ple_conv_kernel;
-    const float eps = cfg_.rms_norm_eps;
+    const std::uint32_t H = hc * d;
+
+    metal::PleConfig pcfg = ple_config(cfg_, cfg_.ple_table_rows());
+    pcfg.stream_dim = d;
+    const std::uint32_t ple_dim = pcfg.n_embd();
+    if (ple_dim == 0) {
+        return;
+    }
+
+    auto* host = static_cast<std::uint8_t*>(scratch_.contents());
+    auto* emb_dev = reinterpret_cast<float*>(host + off_ple_emb_);
+    auto* hidden_dev = reinterpret_cast<float*>(host + off_ple_hidden_);
+    auto* streams_dev = reinterpret_cast<float*>(host + off_ple_streams_);
+    auto* stream_bits = static_cast<std::uint16_t*>(streams_.contents());
 
     const PleLayerWeights& pw = ple_layer_weights_[layer];
-    const auto& norm_key = pw.norm_key;
-    const auto& norm_query = pw.norm_query;
-    const auto& norm_conv = pw.norm_conv;
-    const auto& conv_w = pw.conv;
+    void* sb = scratch_.native_buffer();
+    StageProfiler& prof = StageProfiler::instance();
+    const std::string gpu_stage = stage_name(n_tokens, "ple_gpu");
+    const std::string prep_stage = stage_name(n_tokens, "ple_prepare");
 
-    const std::uint32_t hc_dim = hc * d;
-    const std::uint32_t ple_dim = static_cast<std::uint32_t>(emb.size());
-    // The two projections are the expensive part of this sublayer. A single
-    // decode token runs them on the GPU (one command buffer, small read-back);
-    // a prefill chunk keeps them on the host because one commit/wait per token
-    // costs more than the parallel host projection.
-    std::vector<float> key_raw;
-    std::vector<float> value;
-    if (use_gpu_matvec) {
-        auto* host = static_cast<std::uint8_t*>(scratch_.contents());
-        auto* emb_dev = reinterpret_cast<float*>(host + off_ple_emb_);
-        auto* key_dev = reinterpret_cast<float*>(host + off_ple_key_);
-        auto* value_dev = reinterpret_cast<float*>(host + off_ple_value_);
-        std::copy(emb.begin(), emb.end(), emb_dev);
+    // The canonical conv history lives in the request state (and is
+    // checkpointed from there); the kernels advance a device copy per chunk.
+    std::memcpy(ple_conv_scratch_->ptr(), conv_hist.data(),
+                conv_hist.size() * sizeof(float));
+
+    for (std::uint32_t t0 = 0; t0 < n_tokens; t0 += kPleBatchTokens) {
+        const std::uint32_t b = std::min(kPleBatchTokens, n_tokens - t0);
+
+        if (prof.enabled()) prof.start();
+        for (std::uint32_t t = 0; t < b; ++t) {
+            const auto& row = emb[t0 + t];
+            for (std::uint32_t i = 0; i < ple_dim; ++i) {
+                emb_dev[i * b + t] = i < row.size() ? row[i] : 0.0f;
+            }
+            const std::uint16_t* src = stream_bits + static_cast<std::size_t>(t0 + t) * H;
+            for (std::uint32_t c = 0; c < H; ++c) {
+                const float v = f16_bits_to_f32(src[c]);
+                // The gate reduces over the stream width; the conv/residual
+                // stage below consumes [token][stream][channel].
+                hidden_dev[c * b + t] = v;
+                streams_dev[static_cast<std::size_t>(t) * H + c] = v;
+            }
+        }
+        if (prof.enabled()) prof.lap(prep_stage);
+
         void* cmd = kernels_.new_command_buffer();
         ple_.encode_matvec(cmd, metal::PleWeightType::F32, pw.key_gpu.native_buffer(), 0,
-                           scratch_.native_buffer(), off_ple_emb_,
-                           scratch_.native_buffer(), off_ple_key_, ple_dim, hc_dim, 1);
+                           sb, off_ple_emb_, sb, off_ple_key_, ple_dim, H, b);
         ple_.encode_matvec(cmd, metal::PleWeightType::F32, pw.value_gpu.native_buffer(), 0,
-                           scratch_.native_buffer(), off_ple_emb_,
-                           scratch_.native_buffer(), off_ple_value_, ple_dim, d, 1);
-        kernels_.commit_and_wait(cmd);
-        key_raw.assign(key_dev, key_dev + hc_dim);
-        value.assign(value_dev, value_dev + d);
-    } else {
-        key_raw = matvec(pw.key, hc_dim, ple_dim, emb);
-        value = matvec(pw.value, d, ple_dim, emb);
-    }
-
-    const auto key = grouped_rms_norm(key_raw, norm_key, hc, d, eps);
-    const auto query = grouped_rms_norm(streams, norm_query, hc, d, eps);
-
-    std::vector<float> gate(hc);
-    for (std::uint32_t s = 0; s < hc; ++s) {
-        double acc = 0.0;
-        for (std::uint32_t i = 0; i < d; ++i) {
-            acc += static_cast<double>(key[s * d + i]) * query[s * d + i];
+                           sb, off_ple_emb_, sb, off_ple_value_, ple_dim, d, b);
+        ple_.encode_gate(cmd, sb, off_ple_key_, sb, off_ple_hidden_,
+                         pw.norm_key_gpu.native_buffer(), 0,
+                         pw.norm_query_gpu.native_buffer(), 0,
+                         sb, off_ple_gate_, pcfg, b);
+        ple_.encode_gated_norm(cmd, sb, off_ple_value_, sb, off_ple_gate_,
+                               pw.norm_conv_gpu.native_buffer(), 0,
+                               sb, off_ple_gated_, sb, off_ple_conv_in_, pcfg, b);
+        ple_.encode_conv1d(cmd, sb, off_ple_conv_in_, metal::PleWeightType::F32,
+                           pw.conv_gpu.native_buffer(), 0, *ple_conv_scratch_,
+                           sb, off_ple_conv_out_, pcfg, b);
+        ple_.encode_residual_add(cmd, sb, off_ple_streams_, sb, off_ple_gated_,
+                                 sb, off_ple_conv_out_, b * H);
+        if (prof.enabled()) {
+            prof.lap_gpu(gpu_stage, kernels_.commit_and_wait_gpu_ms(cmd));
+        } else {
+            kernels_.commit_and_wait(cmd);
         }
-        const float sc = static_cast<float>(acc) / std::sqrt(static_cast<float>(d));
-        const float mag = std::sqrt(std::max(std::abs(sc), 1e-6f));
-        gate[s] = sigmoid((sc < 0.0f ? -1.0f : 1.0f) * mag);
-    }
-    std::vector<float> gated(hc_dim);
-    for (std::uint32_t s = 0; s < hc; ++s) {
-        for (std::uint32_t i = 0; i < d; ++i) gated[s * d + i] = value[i] * gate[s];
-    }
-    const auto normalized = grouped_rms_norm(gated, norm_conv, hc, d, eps);
 
-    const std::uint32_t hist = (conv_kern - 1) * ngram;
-    std::vector<float> conv_out(hc_dim);
-    for (std::uint32_t i = 0; i < hc_dim; ++i) {
-        float acc = 0.0f;
-        for (std::uint32_t k = 0; k < conv_kern; ++k) {
-            const std::uint32_t idx = k * ngram;
-            const float val = (idx < hist)
-                                  ? conv_hist[static_cast<std::size_t>(idx) * hc_dim + i]
-                                  : normalized[i];
-            acc += val * conv_w[static_cast<std::size_t>(i) * conv_kern + k];
+        if (prof.enabled()) prof.start();
+        for (std::uint32_t t = 0; t < b; ++t) {
+            std::uint16_t* dst = stream_bits + static_cast<std::size_t>(t0 + t) * H;
+            const float* src = streams_dev + static_cast<std::size_t>(t) * H;
+            for (std::uint32_t c = 0; c < H; ++c) dst[c] = f32_to_f16_bits(src[c]);
         }
-        conv_out[i] = silu(acc);
+        if (prof.enabled()) prof.lap(prep_stage);
     }
-    shift_conv_history(conv_hist, hist, hc_dim, normalized.data());
 
-    for (std::uint32_t i = 0; i < hc_dim; ++i) streams[i] += gated[i] + conv_out[i];
+    std::memcpy(conv_hist.data(), ple_conv_scratch_->ptr(),
+                conv_hist.size() * sizeof(float));
 }
 
 void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tokens,
@@ -1464,23 +1440,20 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
 
     for (std::uint32_t l = 0; l < n_trunk_; ++l) {
         if (layers_[l].has_ple) {
-            for (std::uint32_t t = 0; t < T; ++t) {
-                std::vector<float> streams(static_cast<std::size_t>(H));
-                const std::uint16_t* src = stream_bits + static_cast<std::size_t>(t) * H;
-                for (std::size_t i = 0; i < H; ++i) streams[i] = f16_bits_to_f32(src[i]);
-                if (prof.enabled()) prof.start();
-                run_ple_sublayer(l, streams, ple_emb[t], state.ple_conv[l], T == 1);
-                if (prof.enabled()) prof.lap(stage_name(T, "ple_host"));
-                for (std::size_t i = 0; i < H; ++i) {
-                    stream_bits[static_cast<std::size_t>(t) * H + i] =
-                        f32_to_f16_bits(streams[i]);
-                }
-            }
+            run_ple_sublayer(l, T, ple_emb, state.ple_conv[l]);
         }
         if (layers_[l].is_full_attention) {
             run_full_attention_layer(l, T, start_pos, state);
         } else {
             run_ssm_layer(l, T, state);
+        }
+        // Per-layer hidden dump for parity localization: the Hyper-Connection
+        // residual streams after layer `l`, as [tokens, hc*d_model] F16. The
+        // layer's command buffers have completed here, so the read is
+        // consistent. Off unless M1INFER_STAGE_DUMP includes "hidden".
+        if (prof.wants_dump("hidden")) {
+            prof.dump("hidden", stage_tag(T, start_pos, l), streams_.contents(),
+                      static_cast<std::size_t>(T) * H, /*src_is_f16=*/true);
         }
     }
 }

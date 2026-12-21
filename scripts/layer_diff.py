@@ -19,6 +19,9 @@ layer L. m1infer's ``hidden`` dump for layer L is the activation *after* layer
 L, so by default oracle layer L+1 is compared with m1 layer L
 (``--oracle-offset 1``); use ``--oracle-offset 0`` for an oracle dump of layer
 outputs. Files may instead be supplied with repeated ``--oracle-layer L=PATH``.
+An oracle directory of m1infer-style ``hidden__<tag>.f32`` stage dumps is also
+accepted (e.g. from the CPU tracer); those are layer outputs, so the offset
+defaults to 0.
 
 Both sides are compared as flat vectors over their common prefix; dumps are
 row-major [tokens, d_model] but the metrics are element-wise, so no shape
@@ -149,14 +152,43 @@ def discover_m1_dumps(directory, chunk=None, pos=None):
             if cc == c and pp == p}
 
 
-def discover_oracle_layers(directory, explicit=None):
-    """Map layer input index -> oracle dump path."""
+def discover_oracle_layers(directory, explicit=None, chunk=None, pos=None):
+    """Map layer index -> oracle dump path.
+
+    The oracle directory holds either ``layer_<L>.f32`` files (layer *inputs*,
+    align with ``--oracle-offset 1``) or m1infer-style ``hidden__*.f32`` stage
+    dumps (activations *after* each layer, align with ``--oracle-offset 0``).
+    For hidden dumps, ``chunk``/``pos`` select one (chunk, pos) run when the
+    directory holds several.
+    """
     layers = {}
+    hidden = {}
     if os.path.isdir(directory):
         for path in sorted(glob.glob(os.path.join(directory, "*.f32"))):
-            m = _ORACLE_RE.match(os.path.basename(path))
+            name = os.path.basename(path)
+            m = _ORACLE_RE.match(name)
             if m:
                 layers[int(m.group(1))] = path
+                continue
+            if name.startswith("hidden__"):
+                tag = parse_stage_tag(name[len("hidden__"):-len(".f32")])
+                if tag is not None:
+                    hidden[(tag["chunk"], tag["pos"], tag["layer"])] = path
+    if not layers and hidden:
+        pairs = sorted({(c, p) for c, p, _ in hidden})
+        selected = pairs
+        if chunk is not None:
+            selected = [x for x in selected if x[0] == chunk]
+        if pos is not None:
+            selected = [x for x in selected if x[1] == pos]
+        if len(selected) != 1:
+            options = ", ".join("chunk%d_pos%d" % x for x in pairs)
+            raise DumpError(
+                "expected exactly one (chunk, pos) hidden dump in %s, matched %d; "
+                "available: %s; pass --chunk/--pos" % (directory, len(selected), options))
+        c, p = selected[0]
+        layers = {layer: path for (cc, pp, layer), path in sorted(hidden.items())
+                  if cc == c and pp == p}
     for spec in explicit or []:
         if "=" not in spec:
             raise DumpError("--oracle-layer expects L=PATH, got %r" % spec)
@@ -170,8 +202,8 @@ def discover_oracle_layers(directory, explicit=None):
         layers[layer] = path
     if not layers:
         raise DumpError(
-            "no oracle layer dumps in %s (expected layer_<L>.f32 or --oracle-layer L=PATH)"
-            % directory)
+            "no oracle layer dumps in %s (expected layer_<L>.f32, hidden__*.f32 or "
+            "--oracle-layer L=PATH)" % directory)
     return layers
 
 
@@ -337,13 +369,15 @@ def main(argv=None):
         description="Per-layer diff of llama.cpp oracle layer inputs against "
                     "m1infer hidden stage dumps (see M1INFER_STAGE_DUMP).")
     p.add_argument("--oracle", required=True,
-                   help="oracle layer-input dump directory (layer_<L>.f32)")
+                   help="oracle dump directory (layer_<L>.f32 layer inputs, or "
+                        "hidden__*.f32 stage dumps)")
     p.add_argument("--m1", required=True,
                    help="m1infer M1INFER_STAGE_DUMP_DIR containing hidden dumps")
-    p.add_argument("--oracle-offset", type=int, default=1,
-                   help="oracle layer = m1 layer + offset (default 1: layer inputs)")
-    p.add_argument("--chunk", type=int, help="m1 dump chunk size to select")
-    p.add_argument("--pos", type=int, help="m1 dump start position to select")
+    p.add_argument("--oracle-offset", type=int, default=None,
+                   help="oracle layer = m1 layer + offset (default 1 for "
+                        "layer_<L>.f32 inputs, 0 for hidden stage dumps)")
+    p.add_argument("--chunk", type=int, help="dump chunk size to select (both sides)")
+    p.add_argument("--pos", type=int, help="dump start position to select (both sides)")
     p.add_argument("--threshold", type=float, default=0.01,
                    help="incr_rel above which a layer counts as diverging")
     p.add_argument("--oracle-layer", action="append", metavar="L=PATH",
@@ -356,11 +390,19 @@ def main(argv=None):
         p.error("--threshold must be >= 0")
 
     try:
-        oracle_paths = discover_oracle_layers(args.oracle, args.oracle_layer)
+        oracle_paths = discover_oracle_layers(args.oracle, args.oracle_layer,
+                                              args.chunk, args.pos)
         m1_paths = discover_m1_dumps(args.m1, args.chunk, args.pos)
         oracle = {layer: read_f32(path) for layer, path in oracle_paths.items()}
         m1 = {layer: read_f32(path) for layer, path in m1_paths.items()}
-        res = compare_series(m1, oracle, offset=args.oracle_offset,
+        if args.oracle_offset is not None:
+            offset = args.oracle_offset
+        else:
+            # layer_<L>.f32 is a layer *input*, hidden dumps are layer *outputs*.
+            hidden_oracle = any(os.path.basename(path).startswith("hidden__")
+                                for path in oracle_paths.values())
+            offset = 0 if hidden_oracle else 1
+        res = compare_series(m1, oracle, offset=offset,
                              threshold=args.threshold)
     except (OSError, DumpError) as e:
         print("layer_diff: %s" % e, file=sys.stderr)
