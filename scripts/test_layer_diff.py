@@ -3,7 +3,9 @@
 import contextlib
 import io
 import json
+import math
 import os
+import random
 import struct
 import sys
 import tempfile
@@ -17,6 +19,31 @@ def write_f32(path, vals):
     with open(path, "wb") as f:
         f.write(struct.pack("<%df" % len(vals), *vals))
     return path
+
+
+def to_f16(x):
+    """Round a float to the nearest F16 value, as the HC stream store does."""
+    try:
+        return struct.unpack("<e", struct.pack("<e", x))[0]
+    except (OverflowError, struct.error):
+        return math.copysign(float("inf"), x)
+
+
+def residual_trajectory(layers=40, d=32, gain=0.15, seed=7, round_fn=None):
+    """A random-walk residual stream, optionally rounded like an F16 buffer."""
+    rng = random.Random(seed)
+    A = [[rng.gauss(0, 1) / math.sqrt(d) for _ in range(d)] for _ in range(d)]
+    x = [rng.gauss(0, 1) for _ in range(d)]
+    states = []
+    for _ in range(layers):
+        u = [gain * sum(A[i][j] * x[j] for j in range(d)) for i in range(d)]
+        if round_fn is not None:
+            u = [round_fn(v) for v in u]
+            x = [round_fn(x[i] + u[i]) for i in range(d)]
+        else:
+            x = [x[i] + u[i] for i in range(d)]
+        states.append(x)
+    return states
 
 
 class TempDirTest(unittest.TestCase):
@@ -138,6 +165,41 @@ class TestDiscoverOracle(TempDirTest):
         got = ld.discover_oracle_layers(d)
         self.assertEqual(sorted(got), [0, 2, 10])
 
+    def test_hidden_stage_dumps_accepted(self):
+        # The CPU tracer writes the same hidden__<tag>.f32 format as m1infer.
+        d = self.path("oracle")
+        os.makedirs(d)
+        for l in range(3):
+            write_f32(os.path.join(d, "hidden__chunk1_pos0_L%d.f32" % l), [float(l)])
+        got = ld.discover_oracle_layers(d)
+        self.assertEqual(sorted(got), [0, 1, 2])
+
+    def test_hidden_stage_dumps_select_chunk_pos(self):
+        d = self.path("oracle")
+        os.makedirs(d)
+        write_f32(os.path.join(d, "hidden__chunk1_pos0_L0.f32"), [1.0])
+        write_f32(os.path.join(d, "hidden__chunk1_pos0_L1.f32"), [2.0])
+        write_f32(os.path.join(d, "hidden__chunk4_pos8_L0.f32"), [3.0])
+        got = ld.discover_oracle_layers(d, chunk=4, pos=8)
+        self.assertEqual(sorted(got), [0])
+
+    def test_hidden_stage_dumps_ambiguous_raises(self):
+        d = self.path("oracle")
+        os.makedirs(d)
+        write_f32(os.path.join(d, "hidden__chunk1_pos0_L0.f32"), [1.0])
+        write_f32(os.path.join(d, "hidden__chunk4_pos8_L0.f32"), [2.0])
+        with self.assertRaises(ld.DumpError) as cm:
+            ld.discover_oracle_layers(d)
+        self.assertIn("chunk", str(cm.exception))
+
+    def test_layer_files_take_precedence_over_hidden(self):
+        d = self.path("oracle")
+        os.makedirs(d)
+        write_f32(os.path.join(d, "layer_5.f32"), [1.0])
+        write_f32(os.path.join(d, "hidden__chunk1_pos0_L0.f32"), [2.0])
+        got = ld.discover_oracle_layers(d)
+        self.assertEqual(sorted(got), [5])
+
     def test_explicit_layer_overrides(self):
         d = self.path("oracle")
         os.makedirs(d)
@@ -219,6 +281,37 @@ class TestMetrics(unittest.TestCase):
     def test_compare_series_empty_raises(self):
         with self.assertRaises(ld.DumpError):
             ld.compare_series({}, {1: [1.0]}, offset=1)
+
+
+class TestAccumulationSignature(unittest.TestCase):
+    """The curve shape separates accumulation noise from a structural bug."""
+
+    def test_f16_rounding_spreads_error_across_layers(self):
+        f32 = residual_trajectory()
+        f16 = residual_trajectory(round_fn=to_f16)
+        res = ld.compare_series({l: f16[l] for l in range(len(f16))},
+                                {l: f32[l] for l in range(len(f32))},
+                                offset=0, threshold=0.01)
+        rels = sorted(r["incr_rel"] for r in res["rows"]
+                      if r["incr_rel"] is not None)
+        median = rels[len(rels) // 2]
+        self.assertGreater(median, 0.0)
+        # No layer dominates: the rounding error is spread evenly, unlike a
+        # structural mismatch that spikes at the layer that computes wrongly.
+        self.assertLess(rels[-1], 3.0 * median)
+        self.assertIsNone(res["first_diverging"])
+        self.assertLess(res["rows"][-1]["accum_cos"], 1.0)
+
+    def test_one_structural_error_is_named(self):
+        f32 = residual_trajectory()
+        broken = [list(v) for v in f32]
+        for l in range(12, len(broken)):
+            broken[l][0] += 0.5  # a persistent offset first introduced at L12
+        res = ld.compare_series({l: broken[l] for l in range(len(broken))},
+                                {l: f32[l] for l in range(len(f32))},
+                                offset=0, threshold=0.01)
+        self.assertEqual(res["first_diverging"], 12)
+        self.assertEqual(res["peak_incremental"]["layer"], 12)
 
 
 class TestCli(TempDirTest):
