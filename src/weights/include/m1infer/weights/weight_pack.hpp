@@ -94,7 +94,7 @@ bool verify_pack_bit_parity(const std::filesystem::path& input_gguf,
 
 // Unified Weight Pack reader supporting native .m1pack v2 files and
 // automatic transparent fallback to raw .gguf files.
-class WeightPack {
+class WeightPack : public WeightSource {
 public:
     static constexpr std::array<char, 4> kMagic = {'M', '1', 'P', 'K'};
     static constexpr std::uint32_t kFormatVersion = 2;
@@ -102,8 +102,8 @@ public:
     static WeightPack open(const std::filesystem::path& path);
 
     bool is_m1pack() const { return is_m1pack_; }
-    const std::filesystem::path& path() const { return path_; }
-    const std::string& architecture() const { return architecture_; }
+    const std::filesystem::path& path() const override { return path_; }
+    const std::string& architecture() const override { return architecture_; }
     std::uint32_t format_version() const { return format_version_; }
     std::uint32_t layer_count() const { return layer_count_; }
     std::uint32_t expert_count() const { return expert_count_; }
@@ -119,13 +119,13 @@ public:
 
     // Shard files backing this pack. A .m1pack is a single self-contained file;
     // a raw split GGUF keeps one path per shard (index 0 is the opened shard).
-    std::uint32_t shard_count() const { return static_cast<std::uint32_t>(shard_paths_.size()); }
-    const std::filesystem::path& shard_path(std::uint32_t shard) const {
+    std::uint32_t shard_count() const override { return static_cast<std::uint32_t>(shard_paths_.size()); }
+    const std::filesystem::path& shard_path(std::uint32_t shard) const override {
         return shard_paths_.at(shard);
     }
 
-    const std::vector<TensorDescriptor>& dense_tensors() const { return dense_tensors_; }
-    const TensorDescriptor* find_dense_tensor(std::string_view name) const;
+    const std::vector<TensorDescriptor>& dense_tensors() const override { return dense_tensors_; }
+    const TensorDescriptor* find_dense_tensor(std::string_view name) const override;
 
     const std::vector<ExpertExtent>& expert_extents() const { return expert_extents_; }
     const ExpertExtent* find_expert(std::uint32_t layer, std::uint32_t expert_id) const;
@@ -149,22 +149,22 @@ public:
 
     // Verbatim GGUF KV metadata accessors.
     std::uint64_t kv_count() const { return kv_count_; }
-    bool has_kv(std::string_view key) const;
-    const GgufKvValue* find_kv(std::string_view key) const;
-    std::string get_string(std::string_view key) const;
-    std::string get_string_or(std::string_view key, std::string_view fallback) const;
-    std::uint32_t get_u32(std::string_view key) const;
-    std::int32_t get_i32(std::string_view key) const;
-    std::uint64_t get_u64(std::string_view key) const;
-    float get_f32(std::string_view key) const;
-    bool get_bool(std::string_view key) const;
-    bool get_bool_or(std::string_view key, bool fallback) const;
-    const std::vector<std::string>& get_string_array(std::string_view key) const;
-    const std::vector<std::int32_t>& get_i32_array(std::string_view key) const;
-    const std::vector<std::uint32_t>& get_u32_array(std::string_view key) const;
-    const std::vector<std::uint64_t>& get_u64_array(std::string_view key) const;
-    const std::vector<std::uint8_t>& get_bool_array(std::string_view key) const;
-    const std::vector<float>& get_f32_array(std::string_view key) const;
+    bool has_kv(std::string_view key) const override;
+    const GgufKvValue* find_kv(std::string_view key) const override;
+    std::string get_string(std::string_view key) const override;
+    std::string get_string_or(std::string_view key, std::string_view fallback) const override;
+    std::uint32_t get_u32(std::string_view key) const override;
+    std::int32_t get_i32(std::string_view key) const override;
+    std::uint64_t get_u64(std::string_view key) const override;
+    float get_f32(std::string_view key) const override;
+    bool get_bool(std::string_view key) const override;
+    bool get_bool_or(std::string_view key, bool fallback) const override;
+    const std::vector<std::string>& get_string_array(std::string_view key) const override;
+    const std::vector<std::int32_t>& get_i32_array(std::string_view key) const override;
+    const std::vector<std::uint32_t>& get_u32_array(std::string_view key) const override;
+    const std::vector<std::uint64_t>& get_u64_array(std::string_view key) const override;
+    const std::vector<std::uint8_t>& get_bool_array(std::string_view key) const override;
+    const std::vector<float>& get_f32_array(std::string_view key) const override;
 
 private:
     bool is_m1pack_ = false;

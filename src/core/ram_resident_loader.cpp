@@ -28,20 +28,14 @@ struct ScopedFd {
     ScopedFd& operator=(const ScopedFd&) = delete;
 };
 
-// Opens every shard of a (possibly split) GGUF once and keeps the descriptors
-// alive for the duration of a weight load.
+// Opens every shard of a (possibly split) weight source once and keeps the
+// descriptors alive for the duration of a weight load.
 class ShardFdSet {
 public:
-    explicit ShardFdSet(const weights::GgufFile& gguf) {
-        fds_.reserve(gguf.shard_count());
-        for (std::uint32_t s = 0; s < gguf.shard_count(); ++s) {
-            open_shard(gguf.shard_path(s));
-        }
-    }
-    explicit ShardFdSet(const weights::WeightPack& pack) {
-        fds_.reserve(pack.shard_count());
-        for (std::uint32_t s = 0; s < pack.shard_count(); ++s) {
-            open_shard(pack.shard_path(s));
+    explicit ShardFdSet(const weights::WeightSource& source) {
+        fds_.reserve(source.shard_count());
+        for (std::uint32_t s = 0; s < source.shard_count(); ++s) {
+            open_shard(source.shard_path(s));
         }
     }
     ~ShardFdSet() {
@@ -116,15 +110,15 @@ RamResidentModelPool& RamResidentModelPool::operator=(RamResidentModelPool&& oth
     return *this;
 }
 
-RamResidentModelPool RamResidentModelPool::load(const weights::GgufFile& gguf,
+RamResidentModelPool RamResidentModelPool::load(const weights::WeightSource& source,
                                                 MemoryLedger& ledger,
                                                 std::uint64_t scratch_bytes) {
     // Compute packed pool offsets (32-byte aligned per tensor) inside one
     // 16 KiB-aligned ZeroCopyBuffer.
     std::uint64_t pool_cursor = 0;
     std::vector<std::uint64_t> offsets;
-    offsets.reserve(gguf.tensors().size());
-    for (const auto& t : gguf.tensors()) {
+    offsets.reserve(source.dense_tensors().size());
+    for (const auto& t : source.dense_tensors()) {
         pool_cursor = align_up(pool_cursor, kTensorPoolAlignment);
         offsets.push_back(pool_cursor);
         pool_cursor += t.byte_size;
@@ -150,10 +144,10 @@ RamResidentModelPool RamResidentModelPool::load(const weights::GgufFile& gguf,
         pool.budget_ = budget;
         pool.buffer_ = metal::ZeroCopyBuffer(static_cast<std::size_t>(budget.weights_bytes));
 
-        const ShardFdSet shards(gguf);
+        const ShardFdSet shards(source);
 
         auto* base = static_cast<std::uint8_t*>(pool.buffer_.contents());
-        const auto& active = gguf.tensors();
+        const auto& active = source.dense_tensors();
         pool.tensors_.reserve(active.size());
         pool.tensor_index_.reserve(active.size());
 
@@ -166,80 +160,6 @@ RamResidentModelPool RamResidentModelPool::load(const weights::GgufFile& gguf,
             }
             LoadedTensorView view;
             view.descriptor = desc;
-            view.buffer_offset = buf_off;
-            view.data = dst;
-            pool.tensor_index_.emplace(desc.name, pool.tensors_.size());
-            pool.tensors_.push_back(std::move(view));
-        }
-
-        pool.is_loaded_ = true;
-        return pool;
-    } catch (...) {
-        if (reserved_scratch) {
-            ledger.release(budget.scratch_bytes, LedgerCategory::Scratch);
-        }
-        if (reserved_weights) {
-            ledger.release(budget.weights_bytes, LedgerCategory::Weights);
-        }
-        throw;
-    }
-}
-
-RamResidentModelPool RamResidentModelPool::load(const weights::WeightPack& pack,
-                                                MemoryLedger& ledger,
-                                                std::uint64_t scratch_bytes) {
-    std::uint64_t pool_cursor = 0;
-    std::vector<std::uint64_t> offsets;
-    offsets.reserve(pack.dense_tensors().size());
-    for (const auto& t : pack.dense_tensors()) {
-        pool_cursor = align_up(pool_cursor, kTensorPoolAlignment);
-        offsets.push_back(pool_cursor);
-        pool_cursor += t.byte_size;
-    }
-
-    const RamResidentBudget budget =
-        compute_ram_resident_budget(ledger, pool_cursor, scratch_bytes);
-
-    bool reserved_weights = false;
-    bool reserved_scratch = false;
-    try {
-        if (budget.weights_bytes > 0) {
-            ledger.reserve(budget.weights_bytes, LedgerCategory::Weights);
-            reserved_weights = true;
-        }
-        if (budget.scratch_bytes > 0) {
-            ledger.reserve(budget.scratch_bytes, LedgerCategory::Scratch);
-            reserved_scratch = true;
-        }
-
-        RamResidentModelPool pool;
-        pool.ledger_ = &ledger;
-        pool.budget_ = budget;
-        pool.buffer_ = metal::ZeroCopyBuffer(static_cast<std::size_t>(budget.weights_bytes));
-
-        const ShardFdSet shards(pack);
-
-        auto* base = static_cast<std::uint8_t*>(pool.buffer_.contents());
-        const auto& active = pack.dense_tensors();
-        pool.tensors_.reserve(active.size());
-        pool.tensor_index_.reserve(active.size());
-
-        for (std::size_t i = 0; i < active.size(); ++i) {
-            const auto& desc = active[i];
-            const std::uint64_t buf_off = offsets[i];
-            void* dst = base + buf_off;
-            if (desc.byte_size > 0) {
-                weights::pread_exact_or_throw(shards.fd(desc.shard), dst, desc.byte_size, desc.file_offset, "GGUF weights");
-            }
-            LoadedTensorView view;
-            view.descriptor.name = desc.name;
-            view.descriptor.n_dims = desc.n_dims;
-            view.descriptor.dims = desc.dims;
-            view.descriptor.type = desc.type;
-            view.descriptor.region_offset = desc.region_offset;
-            view.descriptor.file_offset = desc.file_offset;
-            view.descriptor.byte_size = desc.byte_size;
-            view.descriptor.shard = desc.shard;
             view.buffer_offset = buf_off;
             view.data = dst;
             pool.tensor_index_.emplace(desc.name, pool.tensors_.size());

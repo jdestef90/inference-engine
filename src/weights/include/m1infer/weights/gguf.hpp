@@ -122,7 +122,42 @@ struct TensorDescriptor {
     bool is_skipped = false;
 };
 
-class GgufFile {
+// The read-only model surface shared by every weight reader. A memory
+// strategy (RAM-Resident or Expert-Streamed) loads through this interface, so
+// it does not care whether the bytes come from a raw GGUF or a Weight Pack.
+// GgufFile and WeightPack are the two adapters.
+class WeightSource {
+public:
+    virtual ~WeightSource() = default;
+
+    virtual const std::filesystem::path& path() const = 0;
+    virtual std::uint32_t shard_count() const = 0;
+    virtual const std::filesystem::path& shard_path(std::uint32_t shard) const = 0;
+    virtual const std::string& architecture() const = 0;
+
+    virtual const std::vector<TensorDescriptor>& dense_tensors() const = 0;
+    virtual const TensorDescriptor* find_dense_tensor(std::string_view name) const = 0;
+
+    // Verbatim GGUF KV metadata accessors.
+    virtual bool has_kv(std::string_view key) const = 0;
+    virtual const GgufKvValue* find_kv(std::string_view key) const = 0;
+    virtual std::string get_string(std::string_view key) const = 0;
+    virtual std::string get_string_or(std::string_view key, std::string_view fallback) const = 0;
+    virtual std::uint32_t get_u32(std::string_view key) const = 0;
+    virtual std::int32_t get_i32(std::string_view key) const = 0;
+    virtual std::uint64_t get_u64(std::string_view key) const = 0;
+    virtual float get_f32(std::string_view key) const = 0;
+    virtual bool get_bool(std::string_view key) const = 0;
+    virtual bool get_bool_or(std::string_view key, bool fallback) const = 0;
+    virtual const std::vector<std::string>& get_string_array(std::string_view key) const = 0;
+    virtual const std::vector<std::int32_t>& get_i32_array(std::string_view key) const = 0;
+    virtual const std::vector<std::uint32_t>& get_u32_array(std::string_view key) const = 0;
+    virtual const std::vector<std::uint64_t>& get_u64_array(std::string_view key) const = 0;
+    virtual const std::vector<std::uint8_t>& get_bool_array(std::string_view key) const = 0;
+    virtual const std::vector<float>& get_f32_array(std::string_view key) const = 0;
+};
+
+class GgufFile : public WeightSource {
 public:
     static constexpr std::uint32_t kMagic = 0x46554747u; // "GGUF" LE
     static constexpr std::uint32_t kSupportedVersion = 3;
@@ -135,11 +170,11 @@ public:
     // and tensor file bounds. Throws GgufError on any validation/parse error.
     static GgufFile open(const std::filesystem::path& path);
 
-    const std::filesystem::path& path() const { return path_; }
-    std::uint32_t shard_count() const {
+    const std::filesystem::path& path() const override { return path_; }
+    std::uint32_t shard_count() const override {
         return static_cast<std::uint32_t>(shard_paths_.size());
     }
-    const std::filesystem::path& shard_path(std::uint32_t shard) const {
+    const std::filesystem::path& shard_path(std::uint32_t shard) const override {
         return shard_paths_.at(shard);
     }
     const std::vector<std::filesystem::path>& shard_paths() const { return shard_paths_; }
@@ -160,30 +195,34 @@ public:
         std::size_t size,
         std::uint64_t kv_count);
 
-    const std::string& architecture() const { return architecture_; }
+    const std::string& architecture() const override { return architecture_; }
     std::uint64_t active_tensor_bytes() const { return active_tensor_bytes_; }
     std::size_t skipped_tensor_count() const { return skipped_tensors_.size(); }
 
     const std::vector<TensorDescriptor>& tensors() const { return active_tensors_; }
+    const std::vector<TensorDescriptor>& dense_tensors() const override { return active_tensors_; }
     const std::vector<TensorDescriptor>& skipped_tensors() const { return skipped_tensors_; }
     const TensorDescriptor* find_tensor(std::string_view name) const;
+    const TensorDescriptor* find_dense_tensor(std::string_view name) const override {
+        return find_tensor(name);
+    }
 
-    bool has_kv(std::string_view key) const;
-    const GgufKvValue* find_kv(std::string_view key) const;
-    std::string get_string(std::string_view key) const;
-    std::string get_string_or(std::string_view key, std::string_view fallback) const;
-    std::uint32_t get_u32(std::string_view key) const;
-    std::int32_t get_i32(std::string_view key) const;
-    std::uint64_t get_u64(std::string_view key) const;
-    float get_f32(std::string_view key) const;
-    bool get_bool(std::string_view key) const;
-    bool get_bool_or(std::string_view key, bool fallback) const;
-    const std::vector<std::string>& get_string_array(std::string_view key) const;
-    const std::vector<std::int32_t>& get_i32_array(std::string_view key) const;
-    const std::vector<std::uint32_t>& get_u32_array(std::string_view key) const;
-    const std::vector<std::uint64_t>& get_u64_array(std::string_view key) const;
-    const std::vector<std::uint8_t>& get_bool_array(std::string_view key) const;
-    const std::vector<float>& get_f32_array(std::string_view key) const;
+    bool has_kv(std::string_view key) const override;
+    const GgufKvValue* find_kv(std::string_view key) const override;
+    std::string get_string(std::string_view key) const override;
+    std::string get_string_or(std::string_view key, std::string_view fallback) const override;
+    std::uint32_t get_u32(std::string_view key) const override;
+    std::int32_t get_i32(std::string_view key) const override;
+    std::uint64_t get_u64(std::string_view key) const override;
+    float get_f32(std::string_view key) const override;
+    bool get_bool(std::string_view key) const override;
+    bool get_bool_or(std::string_view key, bool fallback) const override;
+    const std::vector<std::string>& get_string_array(std::string_view key) const override;
+    const std::vector<std::int32_t>& get_i32_array(std::string_view key) const override;
+    const std::vector<std::uint32_t>& get_u32_array(std::string_view key) const override;
+    const std::vector<std::uint64_t>& get_u64_array(std::string_view key) const override;
+    const std::vector<std::uint8_t>& get_bool_array(std::string_view key) const override;
+    const std::vector<float>& get_f32_array(std::string_view key) const override;
 
 private:
     std::filesystem::path path_;
