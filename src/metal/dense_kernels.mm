@@ -11,6 +11,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace m1infer::metal {
@@ -41,6 +42,30 @@ struct GemvParams {
     std::uint32_t N;
     std::uint32_t K;
     std::uint32_t flags;
+};
+
+// Pipeline cache key for a specialized GEMM: format plus the function
+// constants (K, N, layout flags) baked into it (#118).
+struct GemmPsoKey {
+    std::uint8_t quant;
+    std::uint32_t K;
+    std::uint32_t N;
+    std::uint32_t flags;
+    std::uint32_t bm;
+    bool operator==(const GemmPsoKey& o) const {
+        return quant == o.quant && K == o.K && N == o.N && flags == o.flags && bm == o.bm;
+    }
+};
+
+struct GemmPsoKeyHash {
+    std::size_t operator()(const GemmPsoKey& k) const noexcept {
+        std::size_t h = k.quant;
+        h = h * 1000003u + k.K;
+        h = h * 1000003u + k.N;
+        h = h * 1000003u + k.flags;
+        h = h * 1000003u + k.bm;
+        return h;
+    }
 };
 
 struct GemmParams {
@@ -224,7 +249,7 @@ struct DenseKernels::Impl {
     // std::string name and hashing it on every dispatch.
     id<MTLComputePipelineState> gemv_pso[kQuantTypeCount] = {};
     id<MTLComputePipelineState> gemv_batch_pso[kQuantTypeCount] = {};
-    id<MTLComputePipelineState> gemm_pso[kQuantTypeCount] = {};
+    std::unordered_map<GemmPsoKey, id<MTLComputePipelineState>, GemmPsoKeyHash> gemm_pso;
     // Flagged half-operand MMA Q8_0 GEMM (#116); resolved only when asked for.
     id<MTLComputePipelineState> gemm_q8_half_mma_pso = nil;
     id<MTLComputePipelineState> gemv_multi_pso[kQuantTypeCount] = {};
@@ -252,10 +277,16 @@ struct DenseKernels::Impl {
         if (slot == nil) slot = pso(gemv_batch_kernel_name(t).c_str());
         return slot;
     }
-    id<MTLComputePipelineState> gemm(QuantType t) {
-        auto& slot = gemm_pso[static_cast<unsigned>(t)];
-        if (slot == nil) slot = pso(gemm_kernel_name(t).c_str());
-        return slot;
+    id<MTLComputePipelineState> gemm(QuantType t, std::uint32_t K, std::uint32_t N,
+                                    std::uint32_t flags, std::uint32_t bm) {
+        const GemmPsoKey key{static_cast<std::uint8_t>(t), K, N, flags, bm};
+        auto it = gemm_pso.find(key);
+        if (it != gemm_pso.end()) return it->second;
+        const FunctionConstant constants[] = {{0u, K}, {1u, N}, {2u, flags}, {3u, bm}};
+        auto* pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline(
+            gemm_kernel_name(t), constants);
+        gemm_pso.emplace(key, pso);
+        return pso;
     }
     id<MTLComputePipelineState> gemm_q8_half_mma() {
         if (gemm_q8_half_mma_pso == nil) gemm_q8_half_mma_pso = pso("gemm_q8_0_half_mma");
@@ -458,8 +489,12 @@ void DenseKernels::encode_gemm(void* command_buffer,
     // The flagged path only exists for Q8_0; every other format (and the
     // default) keeps the original kernel.
     const bool half_mma_path = half_mma && wtype == QuantType::Q8_0;
+    const std::uint32_t flags = (a_is_f16 ? 1u : 0u) | (c_is_f16 ? 2u : 0u);
+    // Small-M keeps the 64-row tile (the 128-row tile doubles the wasted rows at
+    // M=8); prefill-sized M uses the wider tile to amortize weight dequant.
+    const std::uint32_t bm = (M <= 64u) ? 64u : 128u;
     id<MTLComputePipelineState> pso =
-        half_mma_path ? impl_->gemm_q8_half_mma() : impl_->gemm(wtype);
+        half_mma_path ? impl_->gemm_q8_half_mma() : impl_->gemm(wtype, K, N, flags, bm);
     detail::ScopedComputeEncoder se(command_buffer);
     id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pso];
@@ -471,14 +506,17 @@ void DenseKernels::encode_gemm(void* command_buffer,
         M,
         N,
         K,
-        (a_is_f16 ? 1u : 0u) | (c_is_f16 ? 2u : 0u),
+        flags,
     };
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
-    constexpr std::uint32_t kTileM = 64;
     constexpr std::uint32_t kTileN = 64;
+    // The half-MMA experiment keeps its original 64-row tile and 256 threads
+    // (#116); the default 128-row tile runs 16 simdgroups (512 threads).
+    const std::uint32_t kTileM = half_mma_path ? 64u : bm;
+    const std::uint32_t threads = half_mma_path ? 256u : 4u * bm;
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kTileN), ceil_div(M, kTileM), 1)
-        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
 }
 
 void DenseKernels::encode_gemv_batch(void* command_buffer,

@@ -367,6 +367,56 @@ void* ShaderRuntime::compute_pipeline(std::string_view name) {
     }
 }
 
+void* ShaderRuntime::compute_pipeline(std::string_view name,
+                                      std::span<const FunctionConstant> constants) {
+    if (impl_->library == nil) {
+        library();
+    }
+    // The constants are part of the cache key: one function can have many
+    // specializations (K, N, layout) in a single process.
+    std::string key(name);
+    for (const auto& c : constants) {
+        key += "|";
+        key += std::to_string(c.index);
+        key += "=";
+        key += std::to_string(c.value);
+    }
+    auto it = impl_->pipelines.find(key);
+    if (it != impl_->pipelines.end()) {
+        return (__bridge void*)it->second;
+    }
+
+    @autoreleasepool {
+        NSString* fn_name = [[NSString alloc] initWithBytes:name.data()
+                                                     length:name.size()
+                                                   encoding:NSUTF8StringEncoding];
+        MTLFunctionConstantValues* values = [[MTLFunctionConstantValues alloc] init];
+        for (const auto& c : constants) {
+            std::uint32_t v = c.value;
+            [values setConstantValue:&v type:MTLDataTypeUInt atIndex:c.index];
+        }
+        NSError* error = nil;
+        id<MTLFunction> fn = [impl_->library newFunctionWithName:fn_name
+                                                 constantValues:values
+                                                          error:&error];
+        if (fn == nil) {
+            throw std::runtime_error(
+                "ShaderRuntime: function not found or bad constants: " + key + ": " +
+                (error ? [[error localizedDescription] UTF8String] : "unknown error"));
+        }
+
+        id<MTLComputePipelineState> pso =
+            [impl_->device newComputePipelineStateWithFunction:fn error:&error];
+        if (pso == nil) {
+            throw std::runtime_error(
+                "ShaderRuntime: pipeline creation failed for " + key + ": " +
+                (error ? [[error localizedDescription] UTF8String] : "unknown error"));
+        }
+        impl_->pipelines.emplace(key, pso);
+        return (__bridge void*)pso;
+    }
+}
+
 std::string ShaderRuntime::fingerprint() const {
     return impl_->fingerprint;
 }

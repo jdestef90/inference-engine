@@ -108,7 +108,96 @@ half staging and barriers) runs at an effective ~108 TFLOP/s, so the K loop is
 not in the half staging. The default `gemm_q8_0` remains the default until a
 later change wins on both throughput and parity.
 
+## After-table: BM=128, pipelined K staging, function constants (#118)
+
+The default `encode_gemm` kernel now uses a 128x64x32 tile (`GEMM_BM = 128`,
+512 threads = 16 simdgroups laid out 4x4, each 32x16), software-pipelined K
+staging, and function constants for K, N, the operand/output layout flags and
+the M tile. The same kernel body also serves a 64-row M tile (256 threads); the
+host selects 64 rows for `M <= 64` so the small-M case keeps its old occupancy.
+The #116 half-MMA kernel is unchanged and still behind its flag.
+
+Memory: one float K stage is `128*36 + 32*68 = 6784` floats = **27,136 B**,
+under the 32 KB M1 threadgroup limit. The epilogue reuses that buffer as a
+128x32 scratch, so a doubled (double-buffered) stage at 54 KB is the thing that
+does not fit; the staging is pipelined through registers instead.
+
+### Method
+
+Same shapes, formats, statistics and quiet-host check as the before-table.
+The M tile is a function constant, so the pipeline cache holds one pipeline per
+(format, K, N, flags, M tile); each distinct shape compiles once per process.
+
+### Host
+
+Apple M1, 16 GiB, macOS 26.6.2, Release build, `-DM1INFER_PERF_TESTS=ON`.
+Measured 2026-12-20 20:46 local on a shared host: 1-minute load average
+**3.37-3.40**, well above the 2.0 quiet ceiling (other agent builds running), so
+every row below is **PROVISIONAL** and must be re-run on a quiet host before it
+is used as a gate. The GPU-timestamp timings are stable within the run (CV
+mostly < 2%), but absolute throughput at this load is not comparable to the
+before-table's load-1.42 run.
+
+### Prefill, M=2048, N=K=4096 (PROVISIONAL, load 3.40)
+
+| Format | TFLOP/s min | TFLOP/s median | TFLOP/s max | CV |
+|---|---:|---:|---:|---:|
+| Q4_K    | 1.102 | **1.107** | 1.134 | 1.57% |
+| Q5_K    | 1.071 | **1.076** | 1.077 | 0.30% |
+| Q6_K    | 1.085 | **1.092** | 1.096 | 0.51% |
+| IQ4_XS  | 1.190 | **1.191** | 1.191 | 0.04% |
+| IQ4_NL  | 1.109 | **1.127** | 1.139 | 1.33% |
+| IQ3_S   | 1.099 | **1.109** | 1.124 | 1.14% |
+| Q8_0    | 1.124 | **1.131** | 1.144 | 0.93% |
+| F16     | 1.035 | **1.092** | 1.117 | 3.90% |
+| F32     | 1.081 | **1.102** | 1.102 | 1.12% |
+
+### Small-M, M=8, N=K=4096 (PROVISIONAL, load 3.37)
+
+| Format | TFLOP/s median | wGB/s median |
+|---|---:|---:|
+| Q4_K    | **0.143** | 5.03 |
+| Q5_K    | **0.144** | 6.17 |
+| Q6_K    | **0.146** | 7.49 |
+| IQ4_XS  | **0.147** | 4.88 |
+| IQ4_NL  | **0.152** | 5.34 |
+| IQ3_S   | **0.149** | 3.99 |
+| Q8_0    | **0.161** | 10.70 |
+| F16     | **0.154** | 19.22 |
+| F32     | **0.146** | 36.60 |
+
+### Same-run A/B: M tile and the #116 path (Q8_0, load 2.1-2.2)
+
+Interleaved in one process so the host state is shared:
+
+| Shape | Path | TFLOP/s median |
+|---|---|---:|
+| M=2048, N=K=4096 | BM=128, pipelined | **1.218** |
+| M=2048, N=K=4096 | BM=64, pipelined | **1.218** |
+| M=2048, N=K=4096 | #116 half-MMA (64 tile) | **1.254** |
+| M=8, N=K=4096    | BM=64 (host policy) | **0.160** |
+| M=8, N=K=4096    | #116 half-MMA (64 tile) | **0.161** |
+
+### Reading the after-table
+
+- **The wider tile is throughput-neutral.** BM=128 and BM=64 measure the same
+  1.218 TFLOP/s in one process: the 128-row tile halves weight dequantization
+  and threadgroup count, but the kernel is matrix-unit bound, so dequantization
+  was never the limiter. The wider tile also doubles the wasted rows at small
+  M, which is why the host keeps the 64-row tile there (small-M is unchanged
+  from the before-table within noise).
+- **The ceiling is the FP32 matrix unit, not staging.** #116's staging-only
+  ablation ran at an effective ~108 TFLOP/s with the MMA removed, while the
+  full kernel sits near 1.2-1.4: >99% of the K loop is matrix-unit time. Adding
+  warps (8 -> 16), widening M (64 -> 128) and pipelining dequantization all land
+  within a few percent of each other, which is the signature of a saturated
+  unit. The half-precision MMA path is slower still (#116), so 1.8 TFLOP/s is
+  not reachable by changing the tile or staging under this arithmetic.
+- Function constants (K, N, layout, M tile) remove the runtime bounds branch
+  and the parameter reloads; they do not move the matrix-unit ceiling.
+
 ## Reading the baseline
+
 
 - At `M=2048` every format sits at ~0.95-1.44 TFLOP/s: the kernel is compute
   bound and the quantized formats are all roughly the same rate, so
