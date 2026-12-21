@@ -695,6 +695,56 @@ kernel void gemv_batch_q6_k(device const block_q6_k* W [[buffer(0)]],
     GEMV_BATCH_STORE_8(y, M, p.N, row, sum_a, sum_b, y_f16);
 }
 
+// One row's IQ4_XS contribution for the 8 low + 8 high elements a lane owns.
+// Verbatim arithmetic from the dedicated M=1 GEMV kernel (10_gemv.metal,
+// iq4xs_block_dot): same per-lane partition, lookup and dot association, so a
+// batched row is bit-identical to a single-row decode for every M.
+inline float iq4xs_batch_block_dot(uint2 hdr, uint2 q64, uint ib_sub,
+                             half4 x_lo0, half4 x_lo1, half4 x_hi0, half4 x_hi1) {
+    const float d = float(as_type<half2>(hdr.x).x);
+    const uint scales_h = hdr.x >> 16;
+    const uint scales_l = hdr.y;
+    const uint low4 = (scales_l >> (4u * ib_sub)) & 0x0Fu;
+    const uint high2 = (scales_h >> (2u * ib_sub)) & 0x03u;
+    const int ls = int(low4 | (high2 << 4)) - 32;
+    const float dl = d * float(ls);
+
+    const uchar4 q0 = as_type<uchar4>(q64.x);
+    const uchar4 q1 = as_type<uchar4>(q64.y);
+    const float4 w_lo0 = float4(kvalues_iq4nl_f[q0.x & 0x0Fu], kvalues_iq4nl_f[q0.y & 0x0Fu], kvalues_iq4nl_f[q0.z & 0x0Fu], kvalues_iq4nl_f[q0.w & 0x0Fu]);
+    const float4 w_lo1 = float4(kvalues_iq4nl_f[q1.x & 0x0Fu], kvalues_iq4nl_f[q1.y & 0x0Fu], kvalues_iq4nl_f[q1.z & 0x0Fu], kvalues_iq4nl_f[q1.w & 0x0Fu]);
+    const float4 w_hi0 = float4(kvalues_iq4nl_f[q0.x >> 4],    kvalues_iq4nl_f[q0.y >> 4],    kvalues_iq4nl_f[q0.z >> 4],    kvalues_iq4nl_f[q0.w >> 4]);
+    const float4 w_hi1 = float4(kvalues_iq4nl_f[q1.x >> 4],    kvalues_iq4nl_f[q1.y >> 4],    kvalues_iq4nl_f[q1.z >> 4],    kvalues_iq4nl_f[q1.w >> 4]);
+    return dl * (dot(w_lo0, float4(x_lo0)) + dot(w_lo1, float4(x_lo1))
+               + dot(w_hi0, float4(x_hi0)) + dot(w_hi1, float4(x_hi1)));
+}
+
+inline void iq4xs_load_x(device const void* x, uint idx, bool x_f16,
+                         thread half4& x_lo0, thread half4& x_lo1,
+                         thread half4& x_hi0, thread half4& x_hi1) {
+    if (x_f16) {
+        device const half* xh = reinterpret_cast<device const half*>(x) + idx;
+        const uint4 vlo = *reinterpret_cast<device const uint4*>(xh + 0u);
+        const uint4 vhi = *reinterpret_cast<device const uint4*>(xh + 16u);
+        x_lo0 = as_type<half4>(vlo.xy);
+        x_lo1 = as_type<half4>(vlo.zw);
+        x_hi0 = as_type<half4>(vhi.xy);
+        x_hi1 = as_type<half4>(vhi.zw);
+    } else {
+        device const float* xf = reinterpret_cast<device const float*>(x) + idx;
+        x_lo0 = half4(*reinterpret_cast<device const float4*>(xf + 0u));
+        x_lo1 = half4(*reinterpret_cast<device const float4*>(xf + 4u));
+        x_hi0 = half4(*reinterpret_cast<device const float4*>(xf + 16u));
+        x_hi1 = half4(*reinterpret_cast<device const float4*>(xf + 20u));
+    }
+}
+
+// Four rows per simdgroup, 16 threads per block, two blocks in flight, two
+// simdgroups per threadgroup: the same partition as the dedicated M=1 IQ4_XS
+// kernel. Sharing each x slice across four rows is what lifts the decode path
+// from ~36 GB/s (one row per simdgroup) toward that kernel's ~62 GB/s (#40).
+// A previous 4-row attempt regressed to ~18 GB/s; this one keeps the dedicated
+// kernel's exact per-lane mapping and scalar M=1 accumulators.
 kernel void gemv_batch_iq4_xs(device const block_iq4_xs* W [[buffer(0)]],
                               device const void* x [[buffer(1)]],
                               device void* y [[buffer(2)]],
@@ -702,8 +752,8 @@ kernel void gemv_batch_iq4_xs(device const block_iq4_xs* W [[buffer(0)]],
                               uint tgpig [[threadgroup_position_in_grid]],
                               uint tiisg [[thread_index_in_simdgroup]],
                               uint sgitg [[simdgroup_index_in_threadgroup]]) {
-    const uint row = tgpig * GEMV_BATCH_NSG + sgitg;
-    if (row >= p.N) {
+    const uint row0 = (tgpig * 2u + sgitg) * 4u;
+    if (row0 >= p.N) {
         return;
     }
 
@@ -713,35 +763,114 @@ kernel void gemv_batch_iq4_xs(device const block_iq4_xs* W [[buffer(0)]],
     const uint K = p.K;
     const uint nb = K / QK_K;
 
-    const uint ib_sub = tiisg >> 2;
-    const uint il = (tiisg & 3u) * 4u;
+    const uint ib_local = tiisg >> 4;
+    const uint t16 = tiisg & 15u;
+    const uint ib_sub = t16 >> 1;
+    const uint il = (t16 & 1u) * 8u;
 
-    float4 sum_a = 0.0f;
-    float4 sum_b = 0.0f;
-    device const block_iq4_xs* w_row = W + size_t(row) * nb;
+    device const block_iq4_xs* w_row0 = W + size_t(row0) * nb;
 
-    for (uint ib = 0; ib < nb; ++ib) {
-        device const block_iq4_xs* b = w_row + ib;
-        const uint2 hdr = *reinterpret_cast<device const uint2*>(b);
-        const float d = float(as_type<half2>(hdr.x).x);
-        const uint scales_h = hdr.x >> 16;
-        const uint scales_l = hdr.y;
-        const uint low4 = (scales_l >> (4u * ib_sub)) & 0x0Fu;
-        const uint high2 = (scales_h >> (2u * ib_sub)) & 0x03u;
-        const int ls = int(low4 | (high2 << 4)) - 32;
-        const float dl = d * float(ls);
-
-        const uchar4 q = *reinterpret_cast<device const uchar4*>(b->qs + 16u * ib_sub + il);
-        const float4 w_lo = dl * float4(kvalues_iq4nl_f[q.x & 0x0Fu], kvalues_iq4nl_f[q.y & 0x0Fu], kvalues_iq4nl_f[q.z & 0x0Fu], kvalues_iq4nl_f[q.w & 0x0Fu]);
-        const float4 w_hi = dl * float4(kvalues_iq4nl_f[q.x >> 4],    kvalues_iq4nl_f[q.y >> 4],    kvalues_iq4nl_f[q.z >> 4],    kvalues_iq4nl_f[q.w >> 4]);
-
-        const uint base_x = ib * QK_K + ib_sub * 32u + il;
-        GEMV_BATCH_ACC_8(M, sum_a, sum_b,
-            dot(w_lo, load_act4_f32(x, size_t(m) * K + base_x +  0u, x_f16)) +
-            dot(w_hi, load_act4_f32(x, size_t(m) * K + base_x + 16u, x_f16)));
+    if (M == 1u) {
+        // Mirrors the dedicated kernel: x loaded once per block, four rows
+        // streamed through the same block dot. The full-row path has no
+        // per-row bounds checks, exactly like the dedicated kernel's
+        // `nr == GEMV_NR` branch.
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#define IQ4XS_ROW_FULL(ACC, R) \
+        { \
+            device const block_iq4_xs* b = w_row0 + size_t(R) * nb + ib; \
+            const uint2 hdr = *reinterpret_cast<device const uint2*>(b); \
+            const uint2 q = *reinterpret_cast<device const uint2*>(b->qs + 16u * ib_sub + il); \
+            (ACC) += iq4xs_batch_block_dot(hdr, q, ib_sub, x_lo0, x_lo1, x_hi0, x_hi1); \
+        }
+#define IQ4XS_ROW_TAIL(ACC, R) \
+        if (row0 + (R) < p.N) { IQ4XS_ROW_FULL(ACC, R) }
+        if (row0 + 4u <= p.N) {
+            for (uint ib = ib_local; ib < nb; ib += 2u) {
+                half4 x_lo0, x_lo1, x_hi0, x_hi1;
+                iq4xs_load_x(x, ib * QK_K + ib_sub * 32u + il, x_f16,
+                             x_lo0, x_lo1, x_hi0, x_hi1);
+                IQ4XS_ROW_FULL(a0, 0u)
+                IQ4XS_ROW_FULL(a1, 1u)
+                IQ4XS_ROW_FULL(a2, 2u)
+                IQ4XS_ROW_FULL(a3, 3u)
+            }
+        } else {
+            for (uint ib = ib_local; ib < nb; ib += 2u) {
+                half4 x_lo0, x_lo1, x_hi0, x_hi1;
+                iq4xs_load_x(x, ib * QK_K + ib_sub * 32u + il, x_f16,
+                             x_lo0, x_lo1, x_hi0, x_hi1);
+                IQ4XS_ROW_TAIL(a0, 0u)
+                IQ4XS_ROW_TAIL(a1, 1u)
+                IQ4XS_ROW_TAIL(a2, 2u)
+                IQ4XS_ROW_TAIL(a3, 3u)
+            }
+        }
+#undef IQ4XS_ROW_TAIL
+#undef IQ4XS_ROW_FULL
+        a0 = simd_sum(a0);
+        a1 = simd_sum(a1);
+        a2 = simd_sum(a2);
+        a3 = simd_sum(a3);
+        if (tiisg == 0u) {
+            if (row0 + 0u < p.N) store_act_f32(y, row0 + 0u, a0, y_f16);
+            if (row0 + 1u < p.N) store_act_f32(y, row0 + 1u, a1, y_f16);
+            if (row0 + 2u < p.N) store_act_f32(y, row0 + 2u, a2, y_f16);
+            if (row0 + 3u < p.N) store_act_f32(y, row0 + 3u, a3, y_f16);
+        }
+        return;
     }
 
-    GEMV_BATCH_STORE_8(y, M, p.N, row, sum_a, sum_b, y_f16);
+    // M > 1: load each row's packed weights once, then reuse them across all M
+    // tokens. Per-row arithmetic and block order are identical to the M=1 path.
+    float acc[4][8] = {};
+    for (uint ib = ib_local; ib < nb; ib += 2u) {
+        uint2 hdr0 = 0, hdr1 = 0, hdr2 = 0, hdr3 = 0;
+        uint2 q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+        if (row0 + 0u < p.N) { device const block_iq4_xs* b = w_row0 + ib; hdr0 = *reinterpret_cast<device const uint2*>(b); q0 = *reinterpret_cast<device const uint2*>(b->qs + 16u * ib_sub + il); }
+        if (row0 + 1u < p.N) { device const block_iq4_xs* b = w_row0 + nb + ib; hdr1 = *reinterpret_cast<device const uint2*>(b); q1 = *reinterpret_cast<device const uint2*>(b->qs + 16u * ib_sub + il); }
+        if (row0 + 2u < p.N) { device const block_iq4_xs* b = w_row0 + 2u * nb + ib; hdr2 = *reinterpret_cast<device const uint2*>(b); q2 = *reinterpret_cast<device const uint2*>(b->qs + 16u * ib_sub + il); }
+        if (row0 + 3u < p.N) { device const block_iq4_xs* b = w_row0 + 3u * nb + ib; hdr3 = *reinterpret_cast<device const uint2*>(b); q3 = *reinterpret_cast<device const uint2*>(b->qs + 16u * ib_sub + il); }
+
+        const uint base_x = ib * QK_K + ib_sub * 32u + il;
+#define IQ4XS_BATCH_TOKEN(MIDX) \
+        if (M > (MIDX)) { \
+            half4 x_lo0, x_lo1, x_hi0, x_hi1; \
+            iq4xs_load_x(x, size_t(MIDX) * K + base_x, x_f16, x_lo0, x_lo1, x_hi0, x_hi1); \
+            acc[0][MIDX] += iq4xs_batch_block_dot(hdr0, q0, ib_sub, x_lo0, x_lo1, x_hi0, x_hi1); \
+            acc[1][MIDX] += iq4xs_batch_block_dot(hdr1, q1, ib_sub, x_lo0, x_lo1, x_hi0, x_hi1); \
+            acc[2][MIDX] += iq4xs_batch_block_dot(hdr2, q2, ib_sub, x_lo0, x_lo1, x_hi0, x_hi1); \
+            acc[3][MIDX] += iq4xs_batch_block_dot(hdr3, q3, ib_sub, x_lo0, x_lo1, x_hi0, x_hi1); \
+        }
+        IQ4XS_BATCH_TOKEN(0)
+        IQ4XS_BATCH_TOKEN(1)
+        IQ4XS_BATCH_TOKEN(2)
+        IQ4XS_BATCH_TOKEN(3)
+        IQ4XS_BATCH_TOKEN(4)
+        IQ4XS_BATCH_TOKEN(5)
+        IQ4XS_BATCH_TOKEN(6)
+        IQ4XS_BATCH_TOKEN(7)
+#undef IQ4XS_BATCH_TOKEN
+    }
+
+#define IQ4XS_BATCH_STORE_ROW(R) \
+    { \
+        float4 sa = float4(acc[R][0], acc[R][1], acc[R][2], acc[R][3]); \
+        float4 sb = float4(acc[R][4], acc[R][5], acc[R][6], acc[R][7]); \
+        sa = simd_sum(sa); \
+        sb = simd_sum(sb); \
+        if (tiisg == 0u && row0 + (R) < p.N) { \
+            for (uint m = 0u; m < M; ++m) { \
+                store_act_f32(y, size_t(m) * p.N + row0 + (R), \
+                              (m < 4u) ? sa[m] : sb[m - 4u], y_f16); \
+            } \
+        } \
+    }
+    IQ4XS_BATCH_STORE_ROW(0)
+    IQ4XS_BATCH_STORE_ROW(1)
+    IQ4XS_BATCH_STORE_ROW(2)
+    IQ4XS_BATCH_STORE_ROW(3)
+#undef IQ4XS_BATCH_STORE_ROW
 }
 
 kernel void gemv_batch_iq4_nl(device const block_iq4_nl* W [[buffer(0)]],
@@ -958,33 +1087,28 @@ kernel void gemv_multi_iq4_xs(device const block_iq4_xs* W0 [[buffer(0)]],
     const uint K = p.K;
     const uint nb = K / QK_K;
 
-    const uint ib_sub = tiisg >> 2;
-    const uint il = (tiisg & 3u) * 4u;
+    // Same per-lane partition and block dot as the single-projection decode
+    // path, so a fused projection is bit-identical to encoding it alone.
+    const uint ib_local = tiisg >> 4;
+    const uint t16 = tiisg & 15u;
+    const uint ib_sub = t16 >> 1;
+    const uint il = (t16 & 1u) * 8u;
 
-    float4 sum_a = 0.0f;
-    float4 sum_b = 0.0f;
+    float a0 = 0.0f;
     device const block_iq4_xs* w_row = W + size_t(row) * nb;
 
-    for (uint ib = 0; ib < nb; ++ib) {
+    for (uint ib = ib_local; ib < nb; ib += 2u) {
+        half4 x_lo0, x_lo1, x_hi0, x_hi1;
+        iq4xs_load_x(x, ib * QK_K + ib_sub * 32u + il, x_f16,
+                     x_lo0, x_lo1, x_hi0, x_hi1);
         device const block_iq4_xs* b = w_row + ib;
         const uint2 hdr = *reinterpret_cast<device const uint2*>(b);
-        const float d = float(as_type<half2>(hdr.x).x);
-        const uint scales_h = hdr.x >> 16;
-        const uint scales_l = hdr.y;
-        const uint low4 = (scales_l >> (4u * ib_sub)) & 0x0Fu;
-        const uint high2 = (scales_h >> (2u * ib_sub)) & 0x03u;
-        const int ls = int(low4 | (high2 << 4)) - 32;
-        const float dl = d * float(ls);
-
-        const uchar4 q = *reinterpret_cast<device const uchar4*>(b->qs + 16u * ib_sub + il);
-        const float4 w_lo = dl * float4(kvalues_iq4nl_f[q.x & 0x0Fu], kvalues_iq4nl_f[q.y & 0x0Fu], kvalues_iq4nl_f[q.z & 0x0Fu], kvalues_iq4nl_f[q.w & 0x0Fu]);
-        const float4 w_hi = dl * float4(kvalues_iq4nl_f[q.x >> 4],    kvalues_iq4nl_f[q.y >> 4],    kvalues_iq4nl_f[q.z >> 4],    kvalues_iq4nl_f[q.w >> 4]);
-
-        const uint base_x = ib * QK_K + ib_sub * 32u + il;
-        GEMV_BATCH_ACC_8(1u, sum_a, sum_b,
-            dot(w_lo, load_act4_f32(x, base_x +  0u, x_f16)) +
-            dot(w_hi, load_act4_f32(x, base_x + 16u, x_f16)));
+        const uint2 q = *reinterpret_cast<device const uint2*>(b->qs + 16u * ib_sub + il);
+        a0 += iq4xs_batch_block_dot(hdr, q, ib_sub, x_lo0, x_lo1, x_hi0, x_hi1);
     }
 
-    GEMV_BATCH_STORE_8(y, 1u, N, row, sum_a, sum_b, y_f16);
+    a0 = simd_sum(a0);
+    if (tiisg == 0u) {
+        store_act_f32(y, row, a0, y_f16);
+    }
 }
