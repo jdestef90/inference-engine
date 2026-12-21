@@ -221,3 +221,82 @@ cmake --build build-perf --target test_dense_kernels -j8
 
 The default `ctest` entry excludes `[perf]` cases; the run above is the
 explicit opt-in. No kernel or dispatch behavior changed in #115.
+
+## MoE gather-GEMM adoption (#119)
+
+The MoE prefill gather-GEMM now runs its dense projections (gate, up and down)
+on the same GEMM path as the dense kernel above: the 128x64x32 tile, float
+threadgroup staging layout, software-pipelined K loop, per-format weight
+staging and simdgroup compute from `shaders/20_gemm.metal`, reused verbatim in
+`shaders/50_moe_gemm.metal`. Only the gather is MoE-specific: A rows come from
+the sorted `(token, k)` pair list and B rows come from an expert slot in the
+Expert Cache or Prefill Staging Ring. Slot resolution, staging and the Expert
+Cache contract are unchanged, and the scratch layout (hence the Memory Ledger
+reservation) is untouched.
+
+### Method
+
+- Kernel path: `MoEKernels::encode_moe_forward` end to end (count/bin,
+  gate+up gather-GEMM, down gather-GEMM, top-k reduction), driven from
+  `tests/test_moe_kernels.cpp`, case `MoE gather-GEMM prefill throughput
+  microbenchmark [perf]`.
+- Shape: 2,048-token chunk, 128 experts, top_k 8, `d_model=2816`,
+  `d_ff_exp=704` (real Gemma-4-26B-A4B expert geometry; Qwen3.6 is similar).
+  Down is IQ4_NL because `704` is not a multiple of `QK_K`. Gate/up is the
+  model's real quant: IQ4_XS (Qwen3.6) and IQ3_S (Gemma-4-26B).
+- TFLOP/s = `6 * pairs * d_model * d_ff / seconds` (gate + up + down), with
+  `pairs = tokens * top_k`. Timed with GPU timestamps
+  (`commit_and_wait_gpu_ms`), median of 3 after two warm-up passes; the
+  1-minute load average is printed with every trial.
+- M tile: the gather-GEMM uses the 64-row tile (256 threads). The #118 kernel
+  body supports 64 and 128 rows, and the dense host already picks 64 for small
+  M. A routed expert usually has well under 128 pairs, so the 128-row tile only
+  adds empty rows of matrix-unit work. A same-shape check with the 128-row tile
+  measured 0.647 / 0.659 TFLOP/s (IQ4_XS / IQ3_S), below the 64-row numbers.
+
+### Host and results (PROVISIONAL)
+
+Apple M1, 16 GiB, Release build, shared host with other agent builds running.
+Before and after were separate processes: load 1.58 for the before run and
+~2.0 for the after runs, so the after numbers were taken under *more*
+contention than the before numbers. Contention only lowers a sample, so the
+gain below is if anything understated.
+
+| Gate/up quant | Down | Before TFLOP/s (median) | After TFLOP/s (median) | Change |
+|---|---|---:|---:|---:|
+| IQ4_XS | IQ4_NL | **0.659** | **0.773** | +17% |
+| IQ3_S  | IQ4_NL | **0.641** | **0.778** | +21% |
+
+A repeat after run measured 0.771 (IQ4_XS) and 0.777 (IQ3_S); the spread is
+under 1%. The old kernel was a 32x32x32 tile with float staging, a sequential
+gate/up loop and two threadgroup barriers per K step; the new one is the #118
+tile and pipeline, so the gain comes from the wider staging and the pipelined K
+loop rather than from the gather. **The numbers are PROVISIONAL under host
+load and are not a gate.**
+
+Reproduce:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DM1INFER_PERF_TESTS=ON
+cmake --build build --target test_moe_kernels -j8
+./build/tests/test_moe_kernels \
+  --test-case="MoE gather-GEMM prefill throughput microbenchmark [perf]"
+```
+
+### PENDING: real-model MoE prefill before/after
+
+Not measured here: the 16 GiB machine was kept quiet of model loads. Run on a
+quiet, AC-powered host once per side (`origin/main` build = before, this
+branch = after), recording `prompt_per_second` and Expert Cache hit rate:
+
+```bash
+# Direct CLI, one model at a time:
+build/src/cli/m1infer bench --model /path/to/Qwen3.6-35B-A3B.gguf
+build/src/cli/m1infer bench --model /path/to/Gemma-4-26B-A4B.gguf
+
+# Quiet-check performance gate (median of 3) through the suite:
+python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer \
+    --gates performance --models Qwen3.6-35B-A3B,Gemma-4-26B-A4B --quiet-check \
+    --model Qwen3.6-35B-A3B=/path/to/Qwen3.6-35B-A3B.gguf \
+    --model Gemma-4-26B-A4B=/path/to/Gemma-4-26B-A4B.gguf
+```
