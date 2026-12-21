@@ -33,7 +33,7 @@ std::string tool_block(const std::string& name, const std::string& params) {
 }
 
 TEST_CASE("stream parser: reasoning and content across arbitrary chunk splits") {
-    Qwen35StreamParser p;
+    StreamParser p(qwen35_stream_grammar());
     const std::string full = "<think>hel<lo wor</think>ld</think>Answer <tool_call>not closed</think> tail";
     // Simpler canonical stream, fed one byte at a time (splits every tag).
     const std::string stream = "<think>thinking here</think>Hello, world!";
@@ -52,7 +52,7 @@ TEST_CASE("stream parser: reasoning and content across arbitrary chunk splits") 
 TEST_CASE("stream parser: starts_in_reasoning without leading tag") {
     StreamParserOptions opts;
     opts.starts_in_reasoning = true;
-    Qwen35StreamParser p(opts);
+    StreamParser p(qwen35_stream_grammar(), opts);
     p.push("deep thought</thi");
     p.push("nk>final");
     p.flush();
@@ -61,7 +61,7 @@ TEST_CASE("stream parser: starts_in_reasoning without leading tag") {
 }
 
 TEST_CASE("stream parser: single and parallel tool calls") {
-    Qwen35StreamParser p;
+    StreamParser p(qwen35_stream_grammar());
     p.push("<think>use tools</think>Calling now.");
     p.push(tool_block("read_file", "<parameter=path>/tmp/a.txt</parameter>\n"));
     p.push("\n");
@@ -83,7 +83,7 @@ TEST_CASE("stream parser: single and parallel tool calls") {
 }
 
 TEST_CASE("stream parser: truncated tool call at flush falls back to raw content") {
-    Qwen35StreamParser p;
+    StreamParser p(qwen35_stream_grammar());
     p.push("text ");
     p.push("<tool_call>\n<function=read");
     auto d = p.flush();
@@ -93,7 +93,7 @@ TEST_CASE("stream parser: truncated tool call at flush falls back to raw content
 }
 
 TEST_CASE("stream parser: malformed tool call XML falls back to raw content") {
-    Qwen35StreamParser p;
+    StreamParser p(qwen35_stream_grammar());
     const std::string bad = "<tool_call><function=broken><parameter=x>1</function></tool_call>";
     p.push(bad);
     p.flush();
@@ -104,7 +104,7 @@ TEST_CASE("stream parser: malformed tool call XML falls back to raw content") {
 TEST_CASE("stream parser: reasoning_budget 0 suppresses thinking") {
     StreamParserOptions opts;
     opts.reasoning_budget = 0;
-    Qwen35StreamParser p(opts);
+    StreamParser p(qwen35_stream_grammar(), opts);
     p.push("<think>secret thoughts</think>visible");
     p.flush();
     CHECK(p.reasoning_text().empty());
@@ -115,7 +115,7 @@ TEST_CASE("stream parser: reasoning_budget >0 truncation mid-word then parallel 
     StreamParserOptions opts;
     opts.reasoning_budget = 2;
     opts.starts_in_reasoning = true;
-    Qwen35StreamParser p(opts);
+    StreamParser p(qwen35_stream_grammar(), opts);
     auto d0 = p.push_token("partial wor");
     auto d1 = p.push_token("d is cut");
     CHECK(d0.reasoning_content == "partial wor");
@@ -137,7 +137,7 @@ TEST_CASE("stream parser: reasoning_budget truncation mid-UTF-8 drops partial se
     StreamParserOptions opts;
     opts.reasoning_budget = 1;
     opts.starts_in_reasoning = true;
-    Qwen35StreamParser p(opts);
+    StreamParser p(qwen35_stream_grammar(), opts);
     const std::string e_acute = "\xC3\xA9"; // é
     auto d0 = p.push_token("caf" + e_acute.substr(0, 1)); // token 1 ends mid-UTF-8, spends budget
     CHECK(d0.reasoning_just_closed);
@@ -155,7 +155,7 @@ TEST_CASE("stream parser: reasoning_budget truncation mid-code-fence/XML fragmen
     StreamParserOptions opts;
     opts.reasoning_budget = 2;
     opts.starts_in_reasoning = true;
-    Qwen35StreamParser p(opts);
+    StreamParser p(qwen35_stream_grammar(), opts);
     p.push_token("plan:\n```xml\n<tool_ca");
     auto d1 = p.push_token("ll> still thinking");
     CHECK(d1.reasoning_just_closed);
@@ -173,7 +173,7 @@ TEST_CASE("stream parser: reasoning_budget truncation mid-code-fence/XML fragmen
 TEST_CASE("stream parser: force_close_reasoning transitions to content") {
     StreamParserOptions opts;
     opts.starts_in_reasoning = true;
-    Qwen35StreamParser p(opts);
+    StreamParser p(qwen35_stream_grammar(), opts);
     p.push("thinking <par");
     auto d = p.force_close_reasoning();
     CHECK(d.reasoning_just_closed);
