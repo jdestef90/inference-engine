@@ -194,7 +194,7 @@ private:
         off_router_logits_ = 0, off_ffn_gate_ = 0, off_ffn_up_ = 0, off_shared_out_ = 0,
         off_moe_in_ = 0, off_moe_out_ = 0, off_moe_out2_ = 0, off_moe_scratch_ = 0,
         off_topk_ids_ = 0, off_topk_weights_ = 0, off_slot_table_ = 0, off_wave_ids_ = 0,
-        off_wave_weights_ = 0;
+        off_wave_weights_ = 0, off_router_candidates_ = 0, off_topk_slots_ = 0, off_miss_flag_ = 0;
     std::size_t off_topk_out_[2] = {0, 0};
 
     std::uint32_t decode_slot_ = 0;

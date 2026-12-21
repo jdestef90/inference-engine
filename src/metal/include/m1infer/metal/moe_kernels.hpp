@@ -16,7 +16,9 @@ enum class MoEActivation : std::uint8_t {
 };
 
 // Slot-indirection entry for a routed expert in either the Expert Cache
-// (pool_id = 0) or the Prefill Staging Ring (pool_id = 1).
+// (pool_id = 0) or the Prefill Staging Ring (pool_id = 1). A pool_id > 1
+// marks a non-resident expert, which the GPU router finalize reports as a
+// miss instead of dispatching an invalid read.
 struct MoEExpertSlot {
     std::uint32_t pool_id;    // 0 = Expert Cache, 1 = Prefill Staging Ring
     std::uint32_t slot_index; // slot index within the selected pool
@@ -41,8 +43,36 @@ public:
                                      std::uint32_t d_model,
                                      std::uint32_t d_ff_exp);
 
+    // GPU router finalize: consumes `candidates` (top-k selected from the
+    // router logits by the top-k shader), writes expert ids and softmax
+    // weights, resolves each routed expert to its slot-table row offset into
+    // `topk_slots`, and writes 1 to `miss_flag` when any routed expert is not
+    // resident (slot table pool_id > 1). All of it runs on the GPU, so a
+    // fully cache-hit layer needs no router-logits readback.
+    void encode_router_finalize(void* command_buffer,
+                                const void* candidates_buf,
+                                std::size_t candidates_offset,
+                                const void* logits_buf,
+                                std::size_t logits_offset,
+                                const void* slot_table_buf,
+                                std::size_t slot_table_offset,
+                                void* topk_ids_buf,
+                                std::size_t topk_ids_offset,
+                                void* topk_weights_buf,
+                                std::size_t topk_weights_offset,
+                                void* topk_slots_buf,
+                                std::size_t topk_slots_offset,
+                                void* miss_flag_buf,
+                                std::size_t miss_flag_offset,
+                                std::uint32_t num_experts,
+                                std::uint32_t top_k,
+                                bool renormalize);
+
     // `wtype` is the gate/up quant; `down_wtype` is the down-projection
     // quant (they differ in e.g. Gemma-4-26B-A4B IQ3_S gate_up + IQ4_NL down).
+    // `topk_slots_buf`, when non-null, holds GPU-resolved slot-table entries
+    // per routed expert (from encode_router_finalize) and is used instead of
+    // indexing `slot_table_buf` by `topk_ids_buf`.
     void encode_moe_forward(void* command_buffer,
                             QuantType wtype,
                             QuantType down_wtype,
@@ -75,7 +105,9 @@ public:
                             std::uint32_t d_model,
                             std::uint32_t d_ff_exp,
                             bool x_is_f16 = true,
-                            bool out_is_f16 = true);
+                            bool out_is_f16 = true,
+                            const void* topk_slots_buf = nullptr,
+                            std::size_t topk_slots_offset = 0);
 
 private:
     struct Impl;

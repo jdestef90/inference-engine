@@ -27,6 +27,14 @@ struct MoEParams {
     std::uint32_t down_wtype;
 };
 
+struct MoERouterParams {
+    std::uint32_t num_experts;
+    std::uint32_t top_k;
+    std::uint32_t renormalize;
+    std::uint32_t pad;
+};
+static_assert(sizeof(MoERouterParams) == 16, "MoERouterParams layout drifted from the shader");
+
 constexpr std::uint32_t ceil_div(std::uint32_t a, std::uint32_t b) {
     return (a + b - 1u) / b;
 }
@@ -95,6 +103,50 @@ std::size_t MoEKernels::scratch_bytes(std::uint32_t num_tokens,
     return compute_prefill_layout(num_tokens, num_experts, top_k, d_model, d_ff_exp).total_bytes;
 }
 
+void MoEKernels::encode_router_finalize(void* command_buffer,
+                                        const void* candidates_buf,
+                                        std::size_t candidates_offset,
+                                        const void* logits_buf,
+                                        std::size_t logits_offset,
+                                        const void* slot_table_buf,
+                                        std::size_t slot_table_offset,
+                                        void* topk_ids_buf,
+                                        std::size_t topk_ids_offset,
+                                        void* topk_weights_buf,
+                                        std::size_t topk_weights_offset,
+                                        void* topk_slots_buf,
+                                        std::size_t topk_slots_offset,
+                                        void* miss_flag_buf,
+                                        std::size_t miss_flag_offset,
+                                        std::uint32_t num_experts,
+                                        std::uint32_t top_k,
+                                        bool renormalize) {
+    if (num_experts == 0 || top_k == 0) {
+        return;
+    }
+    id<MTLComputePipelineState> pso = impl_->pipeline("moe_router_finalize");
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    if (enc == nil) {
+        throw std::runtime_error("failed to create MTLComputeCommandEncoder");
+    }
+    const MoERouterParams params{num_experts, top_k, renormalize ? 1u : 0u, 0u};
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(candidates_buf)
+            offset:candidates_offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(logits_buf)
+            offset:logits_offset atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(slot_table_buf)
+            offset:slot_table_offset atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)topk_ids_buf offset:topk_ids_offset atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)topk_weights_buf offset:topk_weights_offset atIndex:4];
+    [enc setBuffer:(__bridge id<MTLBuffer>)topk_slots_buf offset:topk_slots_offset atIndex:5];
+    [enc setBuffer:(__bridge id<MTLBuffer>)miss_flag_buf offset:miss_flag_offset atIndex:6];
+    [enc setBytes:&params length:sizeof(params) atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
 void MoEKernels::encode_moe_forward(void* command_buffer,
                                       QuantType wtype,
                                       QuantType down_wtype,
@@ -127,7 +179,9 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
                                       std::uint32_t d_model,
                                       std::uint32_t d_ff_exp,
                                       bool x_is_f16,
-                                      bool out_is_f16) {
+                                      bool out_is_f16,
+                                      const void* topk_slots_buf,
+                                      std::size_t topk_slots_offset) {
     if (num_tokens == 0 || num_experts == 0 || top_k == 0 || d_model == 0 || d_ff_exp == 0) {
         return;
     }
@@ -146,7 +200,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         d_ff_exp,
         static_cast<std::uint32_t>(wtype),
         static_cast<std::uint32_t>(activation),
-        (x_is_f16 ? 1u : 0u) | (out_is_f16 ? 2u : 0u) | (down_scale_buf != nullptr ? 4u : 0u),
+        (x_is_f16 ? 1u : 0u) | (out_is_f16 ? 2u : 0u) | (down_scale_buf != nullptr ? 4u : 0u) |
+            (topk_slots_buf != nullptr ? 8u : 0u),
         static_cast<std::uint32_t>(slot_stride_bytes),
         static_cast<std::uint32_t>(gate_offset_in_slot),
         static_cast<std::uint32_t>(up_offset_in_slot),
@@ -167,6 +222,11 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
     id<MTLBuffer> scale_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(
         down_scale_buf != nullptr ? down_scale_buf : topk_weights_buf);
     const NSUInteger scale_off = down_scale_buf != nullptr ? down_scale_offset : topk_weights_offset;
+    // Resolved per-k slots (router finalize) are optional; bind a valid dummy
+    // buffer when the shader will take the slot-table-by-id path instead.
+    id<MTLBuffer> slots_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(
+        topk_slots_buf != nullptr ? topk_slots_buf : topk_ids_buf);
+    const NSUInteger slots_off = topk_slots_buf != nullptr ? topk_slots_offset : topk_ids_offset;
 
     if (num_tokens == 1u) {
         // 1. Gate + Up + Activation
@@ -178,6 +238,7 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         [enc setBuffer:ids_mtl offset:topk_ids_offset atIndex:4];
         [enc setBuffer:scratch_mtl offset:scratch_offset atIndex:5];
         [enc setBytes:&params length:sizeof(params) atIndex:6];
+        [enc setBuffer:slots_mtl offset:slots_off atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_ff_exp, 16u), top_k, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 
@@ -192,6 +253,7 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         [enc setBuffer:w_mtl offset:topk_weights_offset atIndex:6];
         [enc setBuffer:out_mtl offset:out_offset atIndex:7];
         [enc setBytes:&params length:sizeof(params) atIndex:8];
+        [enc setBuffer:slots_mtl offset:slots_off atIndex:9];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_model, 16u), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     } else {

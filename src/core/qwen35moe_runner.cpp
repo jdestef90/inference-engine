@@ -22,6 +22,11 @@ constexpr std::size_t align256(std::size_t v) {
     return (v + 255u) & ~std::size_t(255u);
 }
 
+// Slot-table pool id for a routed expert that is not resident. The GPU
+// router finalize turns it into a miss flag instead of an invalid dispatch.
+constexpr std::uint32_t kMoEInvalidPool = 0xFFFFFFFFu;
+constexpr std::size_t kNoTopkSlots = static_cast<std::size_t>(-1);
+
 TensorSlice require_tensor(const ExpertStreamedModelPool& pool, std::string_view name) {
     const auto* tv = pool.find_tensor(name);
     if (tv == nullptr) {
@@ -199,13 +204,20 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     off_moe_out_ = cur; cur = align256(cur + M * cfg_.d_model * f16);
     off_moe_out2_ = cur; cur = align256(cur + M * cfg_.d_model * f16);
     off_router_logits_ = cur; cur = align256(cur + M * cfg_.n_experts * sizeof(float));
+    off_router_candidates_ = cur;
+    cur = align256(cur + 256u * sizeof(metal::TopKCandidate));
     off_shexp_scalar_ = cur; cur = align256(cur + M * sizeof(float));
     off_topk_ids_ = cur; cur = align256(cur + M * cfg_.top_k_experts * sizeof(std::uint32_t));
     off_topk_weights_ = cur; cur = align256(cur + M * cfg_.top_k_experts * sizeof(float));
+    off_topk_slots_ = cur;
+    cur = align256(cur + M * cfg_.top_k_experts * sizeof(metal::MoEExpertSlot));
+    off_miss_flag_ = cur; cur = align256(cur + 16u);
     off_wave_ids_ = cur; cur = align256(cur + cfg_.top_k_experts * sizeof(std::uint32_t));
     off_wave_weights_ = cur; cur = align256(cur + cfg_.top_k_experts * sizeof(float));
     off_slot_table_ = cur;
-    cur = align256(cur + cfg_.n_experts * sizeof(metal::MoEExpertSlot));
+    // Ping-pong: layer l+1 prepares its table while layer l's deferred MoE
+    // encoder may still be reading the other one.
+    cur = align256(cur + 2u * cfg_.n_experts * sizeof(metal::MoEExpertSlot));
     const std::size_t moe_scratch =
         metal::MoEKernels::scratch_bytes(static_cast<std::uint32_t>(M), cfg_.n_experts,
                                          cfg_.top_k_experts, cfg_.d_model, cfg_.expert_ff);
@@ -318,11 +330,13 @@ void Qwen35MoeRunner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
 }
 
 void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
-                                     const ActivationChunk& act) {
+                                     const ActivationChunk& act, bool gpu_router) {
     const std::uint32_t M = act.n_tokens;
     void* sb = scratch_.native_buffer();
     void* x_buf = act.mtl_buffer;
     const std::size_t x_off = act.offset;
+    const std::size_t slot_off = off_slot_table_ +
+        (static_cast<std::size_t>(lw.layer_idx) & 1u) * cfg_.n_experts * sizeof(metal::MoEExpertSlot);
 
     kernels_.encode_rmsnorm(cmd_buf, x_buf, x_off, lw.attn_norm.mtl_buffer, lw.attn_norm.offset,
                             sb, off_norm_, M, cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false,
@@ -409,6 +423,17 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                   false);
     encode_linear(kernels_, cmd_buf, lw.shexp_gate_inp, sb, off_norm_, sb, off_shexp_scalar_, M,
                   true, false);
+    if (gpu_router) {
+        // Router top-k and expert row-offset resolution stay on the GPU, so a
+        // fully cache-hit layer never reads router logits back to the host.
+        kernels_.encode_barrier(cmd_buf);
+        kernels_.encode_topk(cmd_buf, sb, off_router_logits_, sb, off_router_candidates_, sb,
+                             off_topk_scratch_, cfg_.n_experts, cfg_.top_k_experts, false);
+        moe_kernels_.encode_router_finalize(
+            cmd_buf, sb, off_router_candidates_, sb, off_router_logits_, sb, slot_off, sb,
+            off_topk_ids_, sb, off_topk_weights_, sb, off_topk_slots_, sb, off_miss_flag_,
+            cfg_.n_experts, cfg_.top_k_experts, /*renormalize=*/true);
+    }
 }
 
 void Qwen35MoeRunner::run_shared_expert(void* cmd_buf, const LayerView& lw, std::uint32_t tokens) {
@@ -545,6 +570,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
     const std::uint32_t l = layer_weights.layer_idx;
     const std::uint32_t chunk_n = act.n_tokens;
     void* sb = scratch_.native_buffer();
+    const std::size_t slot_off = off_slot_table_ +
+        (static_cast<std::size_t>(l) & 1u) * cfg_.n_experts * sizeof(metal::MoEExpertSlot);
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     StageProfiler& prof = StageProfiler::instance();
     ExpertCache& cache = pool_->expert_cache();
@@ -552,13 +579,24 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
 
     auto* slot_table_ptr =
         reinterpret_cast<metal::MoEExpertSlot*>(static_cast<std::uint8_t*>(scratch_.contents()) +
-                                                off_slot_table_);
+                                                slot_off);
     auto build_slot_table = [&](const std::unordered_map<std::uint32_t, ExpertPlacement>& by_expert) {
         for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-            slot_table_ptr[e] = {0u, 0u};
+            slot_table_ptr[e] = {kMoEInvalidPool, 0u};
         }
         for (const auto& [e, p] : by_expert) {
             slot_table_ptr[e] = {p.pool_id, p.slot_index};
+        }
+    };
+    // Warm decode: index every resident expert so GPU-resolved routes can read
+    // their row offsets without the host knowing which experts were routed.
+    auto build_slot_table_from_cache = [&]() {
+        for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
+            if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
+                slot_table_ptr[e] = {0u, *slot};
+            } else {
+                slot_table_ptr[e] = {kMoEInvalidPool, 0u};
+            }
         }
     };
     auto compute_routes = [&]() {
@@ -589,18 +627,20 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
     auto encode_moe = [&](void* cmd, const LayerView& lw, std::uint32_t token_begin,
                           std::uint32_t token_count, std::uint32_t topk, std::size_t ids_off,
                           std::size_t weights_off, std::size_t moe_out_off,
-                          std::uint32_t ring_side) {
+                          std::uint32_t ring_side, std::size_t slots_off = kNoTopkSlots) {
         moe_kernels_.encode_moe_forward(
             cmd, to_metal_quant(lw.expert_layout.gate_type),
             to_metal_quant(lw.expert_layout.down_type), metal::MoEActivation::SwiGLU,
             pool_->expert_cache_buffer().native_buffer(), 0,
             pool_->staging_ring_buffer().native_buffer(),
             static_cast<std::size_t>(ring_side) * slots_per_side * pool_->slot_stride_bytes(),
-            sb, off_slot_table_, pool_->slot_stride_bytes(), lw.expert_layout.gate_offset,
+            sb, slot_off, pool_->slot_stride_bytes(), lw.expert_layout.gate_offset,
             lw.expert_layout.up_offset, lw.expert_layout.down_offset, nullptr, 0, sb,
             off_norm_ + static_cast<std::size_t>(token_begin) * cfg_.d_model * sizeof(std::uint16_t),
             sb, ids_off, sb, weights_off, sb, moe_out_off, sb, off_moe_scratch_, token_count,
-            cfg_.n_experts, topk, cfg_.d_model, cfg_.expert_ff, true, true);
+            cfg_.n_experts, topk, cfg_.d_model, cfg_.expert_ff, true, true,
+            slots_off == kNoTopkSlots ? nullptr : sb,
+            slots_off == kNoTopkSlots ? 0 : slots_off);
     };
     auto residual_adds = [&](void* cmd, bool add_moe_out, bool add_moe_out2) {
         const std::uint32_t count = chunk_n * cfg_.d_model;
@@ -620,6 +660,12 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
     if (cur_prefetch.active && cur_prefetch.layer != l) {
         cur_prefetch = {};
     }
+    // Decode (one token) keeps the router on the GPU; the full slot table is
+    // indexed by expert id, so the host does not need the routed ids first.
+    const bool gpu_router = !mode_a && chunk_n == 1;
+    if (gpu_router) {
+        build_slot_table_from_cache();
+    }
     {
         const auto& lw = layers_[l];
         // The deferred MoE encoder and this layer's attention share one
@@ -635,7 +681,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
             void* enc = pending_warm_enc_;
             pending_warm_enc_ = nullptr;
             kernels_.encode_barrier(enc);
-            run_attn_phase(enc, lw, state, act);
+            run_attn_phase(enc, lw, state, act, gpu_router);
             kernels_.end_compute_encoder(enc);
             cmd = cmd_buf;
             joined = true;
@@ -645,7 +691,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
             }
             cmd = kernels_.new_command_buffer();
             void* enc = kernels_.begin_compute_encoder(cmd);
-            run_attn_phase(enc, lw, state, act);
+            run_attn_phase(enc, lw, state, act, gpu_router);
             kernels_.end_compute_encoder(enc);
         }
         ModeAPrefetch next_prefetch;
@@ -673,8 +719,28 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
             }
         }
 
-        const auto routes = compute_routes();
-        prof.lap("moe.router");
+        std::vector<RouterTopK> routes;
+        if (gpu_router) {
+            // The GPU already selected the experts and resolved their row
+            // offsets. Only the k ids/weights come back, to drive the host-side
+            // Expert Cache admission policy (the same lookups as before); the
+            // full router-logits row is never read back or sorted on the CPU.
+            const auto* gid = reinterpret_cast<const std::uint32_t*>(
+                static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_ids_);
+            const auto* gw = reinterpret_cast<const float*>(
+                static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_weights_);
+            routes.resize(chunk_n);
+            for (std::uint32_t t = 0; t < chunk_n; ++t) {
+                routes[t].ids.assign(gid + static_cast<std::size_t>(t) * cfg_.top_k_experts,
+                                     gid + static_cast<std::size_t>(t + 1) * cfg_.top_k_experts);
+                routes[t].weights.assign(gw + static_cast<std::size_t>(t) * cfg_.top_k_experts,
+                                         gw + static_cast<std::size_t>(t + 1) * cfg_.top_k_experts);
+            }
+            prof.lap("moe.router_readback");
+        } else {
+            routes = compute_routes();
+            prof.lap("moe.router");
+        }
 
         if (mode_a) {
             if (cur_prefetch.active) {
@@ -828,7 +894,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
                 void* enc1 = kernels_.begin_compute_encoder(cmd1);
                 run_shared_expert(enc1, lw, chunk_n);
                 encode_moe(enc1, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
-                           off_topk_weights_, off_moe_out_, 0);
+                           off_topk_weights_, off_moe_out_, 0,
+                           gpu_router ? off_topk_slots_ : kNoTopkSlots);
                 residual_adds(enc1, true, false);
                 if (pipeline_warm_cb_) {
                     // Leave the encoder open: the next layer appends its
