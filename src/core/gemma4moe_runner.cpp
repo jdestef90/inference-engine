@@ -49,20 +49,30 @@ bool has_tensor(const ExpertStreamedModelPool& pool, std::string_view name) {
 
 void encode_linear(metal::DenseKernels& kernels, void* cmd_buf, const TensorSlice& w,
                    const void* x_buf, std::size_t x_offset, void* y_buf, std::size_t y_offset,
-                   std::uint32_t M, bool x_is_f16 = true, bool y_is_f16 = true) {
+                   std::uint32_t M, bool x_is_f16 = true, bool y_is_f16 = true,
+                   bool force_gemm = false) {
     const std::uint32_t K = static_cast<std::uint32_t>(w.ne[0]);
     const std::uint32_t N = static_cast<std::uint32_t>(w.ne[1]);
     kernels.encode_linear(cmd_buf, w.qtype, w.mtl_buffer, w.offset, x_buf, x_offset,
-                          y_buf, y_offset, M, N, K, x_is_f16, y_is_f16);
+                          y_buf, y_offset, M, N, K, x_is_f16, y_is_f16, force_gemm);
 }
 
 // Fuse several projections that read the same x into one dispatch (M == 1
 // decode only; the kernel falls back to sequential dispatches otherwise).
+// force_gemm keeps a prefill chunk on the tiled GEMM for every M, so a
+// prompt's arithmetic does not depend on how it was split (#108).
 void encode_linear_multi(metal::DenseKernels& kernels, void* cmd_buf,
                          const TensorSlice* w, const std::size_t* y_offsets,
                          std::uint32_t n, void* y_buf, const void* x_buf,
                          std::size_t x_offset, std::uint32_t M, bool x_is_f16 = true,
-                         bool y_is_f16 = true) {
+                         bool y_is_f16 = true, bool force_gemm = false) {
+    if (force_gemm) {
+        for (std::uint32_t i = 0; i < n; ++i) {
+            encode_linear(kernels, cmd_buf, w[i], x_buf, x_offset, y_buf, y_offsets[i], M,
+                          x_is_f16, y_is_f16, true);
+        }
+        return;
+    }
     metal::DenseKernels::LinearProjectionSpec specs[4]{};
     for (std::uint32_t i = 0; i < n; ++i) {
         specs[i] = {w[i].qtype, w[i].mtl_buffer, w[i].offset, y_buf, y_offsets[i],
@@ -336,6 +346,7 @@ void Gemma4MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                                      const ActivationChunk& act) {
     const std::uint32_t M = act.n_tokens;
     const std::uint32_t layer = lw.layer_idx;
+    const bool prefill_math = act.prefill_math;
     const std::uint32_t d_head = cfg_.head_dim(layer);
     const std::uint32_t n_kv = cfg_.n_kv_heads(layer);
     void* sb = scratch_.native_buffer();
@@ -358,11 +369,13 @@ void Gemma4MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
     if (lw.has_attn_v) {
         const TensorSlice ws[3] = {lw.attn_q, lw.attn_k, lw.attn_v};
         const std::size_t ys[3] = {off_q_, off_k_, off_v_};
-        encode_linear_multi(kernels_, cmd_buf, ws, ys, 3, sb, sb, off_norm_, M);
+        encode_linear_multi(kernels_, cmd_buf, ws, ys, 3, sb, sb, off_norm_, M, true, true,
+                            prefill_math);
     } else {
         const TensorSlice ws[2] = {lw.attn_q, lw.attn_k};
         const std::size_t ys[2] = {off_q_, off_k_};
-        encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, M);
+        encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, M, true, true,
+                            prefill_math);
     }
     if (!lw.has_attn_v) {
         kernels_.encode_residual_add(cmd_buf, sb, off_zero_, sb, off_k_, sb, off_v_, kv_count,
@@ -403,10 +416,11 @@ void Gemma4MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                                  state.page_table_buf.native_buffer(), act.start_pos, M);
     paged_attn_.forward_offset(cmd_buf, attn_cfg, sb, off_q_, kv.k_buf(), kv.v_buf(),
                                state.page_table_buf.native_buffer(), sb, off_attn_out_,
-                               act.start_pos, M, kv_len);
+                               act.start_pos, M, kv_len, prefill_math);
 
     // 6. Output projection + post-attention sandwich RMSNorm + residual.
-    encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M);
+    encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M, true,
+                  true, prefill_math);
     kernels_.encode_rmsnorm(cmd_buf, sb, off_norm_, lw.post_attention_norm.mtl_buffer,
                             lw.post_attention_norm.offset, sb, off_norm_, M, cfg_.d_model,
                             cfg_.rms_norm_eps, 0.0f, true, false, true, true);
@@ -416,7 +430,8 @@ void Gemma4MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
 
 // Dense (shared) GeGLU branch on attn_out (hidden): ffn_norm -> GeGLU ->
 // post_ffw_norm_1, written to off_shared_out_.
-void Gemma4MoeRunner::run_dense_branch(void* cmd_buf, const LayerView& lw, std::uint32_t tokens) {
+void Gemma4MoeRunner::run_dense_branch(void* cmd_buf, const LayerView& lw, std::uint32_t tokens,
+                                       bool prefill_math) {
     void* sb = scratch_.native_buffer();
     kernels_.encode_rmsnorm(cmd_buf, sb, off_hidden_, lw.ffn_norm.mtl_buffer, lw.ffn_norm.offset,
                             sb, off_norm_, tokens, cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true,
@@ -424,11 +439,13 @@ void Gemma4MoeRunner::run_dense_branch(void* cmd_buf, const LayerView& lw, std::
     {
         const TensorSlice ws[2] = {lw.ffn_gate, lw.ffn_up};
         const std::size_t ys[2] = {off_ffn_gate_, off_ffn_up_};
-        encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, tokens);
+        encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, tokens, true, true,
+                            prefill_math);
     }
     kernels_.encode_geglu(cmd_buf, sb, off_ffn_gate_, sb, off_ffn_up_, sb, off_ffn_gate_,
                           tokens * cfg_.d_ff, true);
-    encode_linear(kernels_, cmd_buf, lw.ffn_down, sb, off_ffn_gate_, sb, off_shared_out_, tokens);
+    encode_linear(kernels_, cmd_buf, lw.ffn_down, sb, off_ffn_gate_, sb, off_shared_out_, tokens,
+                  true, true, prefill_math);
     kernels_.encode_rmsnorm(cmd_buf, sb, off_shared_out_, lw.post_ffw_norm_1.mtl_buffer,
                             lw.post_ffw_norm_1.offset, sb, off_shared_out_, tokens, cfg_.d_model,
                             cfg_.rms_norm_eps, 0.0f, true, false, true, true);
@@ -490,7 +507,8 @@ Gemma4MoeRunner::ModeAPrefetch Gemma4MoeRunner::maybe_prefetch(std::uint32_t lay
 }
 
 void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
-                                ActivePrefixState& state, bool flush_tail) {
+                                ActivePrefixState& state, bool flush_tail,
+                                bool prefill_math) {
     void* sb = scratch_.native_buffer();
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     pipeline_warm_cb_ = !mode_a;
@@ -529,7 +547,11 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         kernels_.end_compute_encoder(enc);
         kernels_.commit_and_wait(cmd);
     }
-    ActivationChunk act{sb, off_hidden_, chunk_n, start_pos, cfg_.d_model};
+    // A multi-token prefill chunk keeps the tiled GEMM/tiled attention path for
+    // every M so its arithmetic does not depend on how the prompt was split
+    // (#108). A single token is the decode path and keeps the GEMV kernels.
+    ActivationChunk act{sb, off_hidden_, chunk_n, start_pos, cfg_.d_model,
+                        prefill_math && chunk_n > 1u};
     cur_prefetch_ = mode_a ? maybe_prefetch(0, 0) : ModeAPrefetch{};
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         void* pass_cmd = pending_warm_cmd_;
@@ -704,14 +726,14 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
         // encoded in a *separate* encoder does not order these dispatches.
         auto encode_attn_phase = [&](void* enc) {
             run_attn_phase(enc, lw, state, act);
-            run_dense_branch(enc, lw, chunk_n);
+            run_dense_branch(enc, lw, chunk_n, act.prefill_math);
             // Router input: rmsnorm(attn_out) * gate_inp_scale (weight_offset 0);
             // moe_in: pre_ffw_norm_2(attn_out) (hidden still holds attn_out).
             kernels_.encode_rmsnorm(enc, sb, off_hidden_, lw.router_scale.mtl_buffer,
                                     lw.router_scale.offset, sb, off_norm_, chunk_n, cfg_.d_model,
                                     cfg_.rms_norm_eps, 0.0f, true, false, true, true);
             encode_linear(kernels_, enc, lw.router, sb, off_norm_, sb, off_router_logits_,
-                          chunk_n, true, false);
+                          chunk_n, true, false, act.prefill_math);
             kernels_.encode_residual_add(enc, sb, off_zero_, sb, off_router_logits_, sb,
                                          off_router_logits_, chunk_n * cfg_.n_experts,
                                          inv_sqrt_d, false);
@@ -1099,7 +1121,8 @@ PrefillStats Gemma4MoeRunner::prefill(std::span<const std::int32_t> tokens,
         for (std::uint32_t i = 0; i < chunk_n; ++i) {
             ids[i] = static_cast<std::uint32_t>(tokens[offset + i]);
         }
-        run_chunk(chunk_n, start_pos + offset, state);
+        run_chunk(chunk_n, start_pos + offset, state, /*flush_tail=*/true,
+                  /*prefill_math=*/true);
         offset += chunk_n;
     }
     state.current_seq_len = start_pos + total;
@@ -1122,7 +1145,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
     auto* ids = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(scratch_.contents()) +
                                                  off_token_ids_);
     ids[0] = static_cast<std::uint32_t>(token_id);
-    run_chunk(1, pos, state, /*flush_tail=*/false);
+    run_chunk(1, pos, state, /*flush_tail=*/false, /*prefill_math=*/false);
 
     StageProfiler& prof = StageProfiler::instance();
     if (pending_warm_cmd_ != nullptr) {

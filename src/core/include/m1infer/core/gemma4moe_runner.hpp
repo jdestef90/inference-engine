@@ -146,9 +146,10 @@ private:
     void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
     void run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
                         const ActivationChunk& act);
-    void run_dense_branch(void* cmd_buf, const LayerView& lw, std::uint32_t tokens);
+    void run_dense_branch(void* cmd_buf, const LayerView& lw, std::uint32_t tokens,
+                          bool prefill_math);
     void run_chunk(std::uint32_t chunk_tokens, std::uint32_t start_pos, ActivePrefixState& state,
-                   bool flush_tail = true);
+                   bool flush_tail, bool prefill_math);
     struct ExpertLoadItem {
         std::uint32_t expert_id = 0;
         std::uint32_t pool_id = 0; // 0 = Expert Cache, 1 = Prefill Staging Ring
