@@ -238,14 +238,16 @@ counted by the `DispatchCounts` profiler counter:
 A decode layer runs two mixes and two `update_from_mix`, so its HC dispatch
 count falls from 12 to 8.
 
-Kernel time, median of 3 trials (PROVISIONAL):
+Kernel time, median of 3 trials, repeated runs (PROVISIONAL - one run under a
+heavily loaded host inverted the Q8_0 rows, so treat the small mix deltas as
+noise and only the update delta as signal):
 
 | weights | stage | before ms | after ms | change |
 |---|---|---:|---:|---:|
-| F32 | mix | 0.773 | 0.795 | +2.9% |
-| Q8_0 | mix | 0.104 | 0.100 | -3.8% |
-| F32 | update | 0.456 | 0.053 | **-88.4%** |
-| Q8_0 | update | 0.061 | 0.015 | **-75.0%** |
+| F32 | mix | 0.772 | 0.797 | +3% (slightly slower) |
+| Q8_0 | mix | 0.101 | 0.096-0.100 | -1% to -5% |
+| F32 | update | 0.453 | 0.053 | **-88%** |
+| Q8_0 | update | 0.060 | 0.017 | **-71%** |
 
 The update win is mostly because `hc_update_fused` evaluates only the
 `n_streams` inject rows the residual update consumes, instead of all
