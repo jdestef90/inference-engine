@@ -4,8 +4,8 @@
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
-#include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/metal/dispatch_counters.hpp>
+#include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/weights/gguf.hpp>
 #include <m1infer/weights/weight_pack.hpp>
 
@@ -329,6 +329,65 @@ TEST_CASE("Qwen35MoeRunner synthetic: config, load, Mode A/B parity, warm turn")
     runner.reset();
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Qwen35MoeRunner synthetic: decode miss wave-split agrees with the all-hit decode") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_tiny.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen35Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL; // F16 gate+up+down
+
+    std::vector<std::int32_t> tokens(300);
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(10 + (i * 7) % 200);
+    }
+
+    // Run the same decode twice; report the last token's top-1 and how many
+    // cache misses the second (aligned) pass saw. A 16-slot cache holds every
+    // expert of this model, so pass 2 is the all-hit warm collapse; a 12-slot
+    // cache cannot, so pass 2 keeps taking the wave-split miss path. Both are
+    // the decode GEMV, so a difference is the wave split, not prefill-vs-decode.
+    auto decode_twice = [&](std::uint64_t cache_bytes, std::uint64_t& misses_on_second_pass) {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.expert_cache_capacity_bytes_override = cache_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        Qwen35MoeRunnerOptions ropts;
+        ropts.max_chunk_tokens = 300;
+        ropts.no_shader_cache = true;
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+
+        std::pair<std::uint32_t, float> last{0u, 0.0f};
+        for (int pass = 0; pass < 2; ++pass) {
+            auto state = runner->create_prefix_state(4096);
+            const auto m0 = pool.expert_cache().stats().misses;
+            for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+                const auto cands = runner->decode_step(tokens[i], i, state);
+                if (i + 1 == tokens.size()) {
+                    last = {cands[0].token_id, cands[0].logit};
+                }
+            }
+            if (pass == 1) {
+                misses_on_second_pass = pool.expert_cache().stats().misses - m0;
+            }
+        }
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+        return last;
+    };
+
+    std::uint64_t warm_misses = 0;
+    std::uint64_t split_misses = 0;
+    const auto warm = decode_twice(16ULL * slot_bytes, warm_misses);
+    const auto split = decode_twice(12ULL * slot_bytes, split_misses);
+
+    CHECK(warm_misses == 0);
+    CHECK(split_misses > 0);
+    CHECK(split.first == warm.first);
+    CHECK(split.second == doctest::Approx(warm.second).epsilon(0.02));
 }
 
 // #123: warm decode encodes the whole token into one command buffer, so the

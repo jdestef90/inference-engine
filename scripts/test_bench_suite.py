@@ -354,6 +354,35 @@ class TestOracleParsing(unittest.TestCase):
         self.assertEqual(len(vec), 3)
         self.assertAlmostEqual(vec[2], -0.1)
         self.assertAlmostEqual(vec[0], -2.0)
+        self.assertAlmostEqual(bs.oracle_logprob_coverage(obj, 3), 1.0)
+
+    def test_truncated_logprobs_impute_mass_instead_of_certainty(self):
+        # The oracle returned only two of four ids. The old zero-fill made the
+        # two missing tokens certain (logprob 0), which dominates the norm.
+        obj = {"completion_probabilities": [{"top_logprobs": [
+            {"id": 0, "logprob": -0.2}, {"id": 3, "logprob": -1.8}]}]}
+        vec = bs.oracle_full_logprob_vector(obj, vocab_size=4)
+        self.assertEqual(len(vec), 4)
+        self.assertAlmostEqual(vec[0], -0.2)
+        self.assertAlmostEqual(vec[3], -1.8)
+        # Imputed entries are equal and low, and the whole vector is a
+        # normalized log-distribution (sum of probabilities == 1).
+        self.assertAlmostEqual(vec[1], vec[2])
+        self.assertLess(vec[1], -1.8)
+        self.assertAlmostEqual(sum(math.exp(v) for v in vec), 1.0, places=6)
+        self.assertAlmostEqual(bs.oracle_logprob_coverage(obj, 4), 0.5)
+
+    def test_empty_oracle_logprobs_stay_zero(self):
+        self.assertEqual(bs.oracle_full_logprob_vector({}, 3), [0.0, 0.0, 0.0])
+        self.assertEqual(bs.oracle_logprob_coverage({}, 3), 0.0)
+
+    def test_duplicate_and_out_of_range_ids(self):
+        obj = {"completion_probabilities": [{"top_logprobs": [
+            {"id": 1, "logprob": -0.5}, {"id": 1, "logprob": -0.6},
+            {"id": 99, "logprob": -0.1}, {"id": "bad", "logprob": -0.1}]}]}
+        vec = bs.oracle_full_logprob_vector(obj, vocab_size=2)
+        self.assertAlmostEqual(vec[1], -0.6)  # last duplicate wins
+        self.assertAlmostEqual(bs.oracle_logprob_coverage(obj, 2), 0.5)
 
     def test_top1_margin(self):
         # Decisive vs coin-flip branch tips (the t56 near-tie evidence).
