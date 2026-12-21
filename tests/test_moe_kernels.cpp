@@ -756,6 +756,17 @@ TEST_SUITE("MoEKernels") {
         run_moe_case(env, QuantType::IQ4_XS, MoEActivation::SwiGLU, false, 37, 16, 4, 256, 256, 404);
         run_moe_case(env, QuantType::IQ4_XS, MoEActivation::SwiGLU, false, 2048, 256, 8, 256, 256, 505);
         run_moe_case(env, QuantType::IQ4_XS, MoEActivation::GeGLU, true, 2048, 128, 8, 256, 256, 606);
+        // Multi-QK_K-block prefill (d_model and d_ff both 512 = 2 blocks): the
+        // tile loader's 256-block indexing (k0 >> 8 / ib_sub) is only exercised
+        // across more than one block here. Qwen3.6's real experts are IQ4_XS.
+        const QuantType multi_block[] = {
+            QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K,
+            QuantType::IQ4_XS, QuantType::IQ3_S
+        };
+        for (QuantType qt : multi_block) {
+            run_moe_case(env, qt, MoEActivation::SwiGLU, false, 37, 16, 4, 512, 512,
+                         1500 + static_cast<std::uint32_t>(qt));
+        }
     }
 
     TEST_CASE("Mixed gate/down quants (Gemma-4-26B-A4B IQ3_S gate_up + IQ4_NL down) decode & prefill") {
