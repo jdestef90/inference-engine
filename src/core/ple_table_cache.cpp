@@ -1,6 +1,7 @@
 #include <m1infer/core/ple_table_cache.hpp>
 
 #include <m1infer/core/expert_streamed.hpp>
+#include <m1infer/weights/ple_table.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -37,6 +38,29 @@ std::uint64_t PleTableLayout::block_data_bytes(std::uint64_t block) const {
 
 std::uint64_t PleTableLayout::block_file_offset(std::uint64_t block) const {
     return file_offset + block * rows_per_block * row_bytes;
+}
+
+PleTableLayout PleTableLayout::from_geometry(
+    const weights::PleTableGeometry& geometry, std::uint32_t rows_per_block) {
+    PleTableLayout out;
+    out.path = geometry.path;
+    out.file_offset = geometry.file_offset;
+    out.row_bytes = geometry.row_bytes;
+    out.table_rows = geometry.table_rows;
+    out.rows_per_block = rows_per_block;
+    return out;
+}
+
+std::uint64_t PleTableLayout::capacity_bytes(std::uint64_t max_bytes) const {
+    const std::uint64_t slot = slot_bytes();
+    if (slot == 0) {
+        return 0;
+    }
+    std::uint64_t capacity = max_bytes;
+    if (block_count() < capacity / slot) {
+        capacity = block_count() * slot;
+    }
+    return std::max(capacity, slot);
 }
 
 // ---------------------------------------------------------------------------

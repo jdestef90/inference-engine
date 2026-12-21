@@ -16,6 +16,7 @@
 #include <m1infer/core/ple_table_cache.hpp>
 #include <m1infer/metal/zero_copy_buffer.hpp>
 #include <m1infer/weights/gguf.hpp>
+#include <m1infer/weights/ple_table.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -83,14 +84,14 @@ int main(int argc, char** argv) {
             return fail("PLE table has no rows");
         }
 
-        core::PleTableLayout layout;
-        layout.path = gguf.shard_path(table->shard);
-        layout.file_offset = table->file_offset;
-        layout.table_rows = table->dims[1];
-        layout.row_bytes = table->byte_size / table->dims[1];
+        const auto geometry = weights::ple_table_geometry(gguf);
+        if (!geometry.valid()) {
+            return fail("PLE table has no rows");
+        }
+
         // ~144 KiB slots: one bounded pread per block, a few hundred slots in
         // the 128 MiB cache.
-        layout.rows_per_block = 2048;
+        const auto layout = core::PleTableLayout::from_geometry(geometry, 2048);
 
         const std::uint64_t capacity_bytes = 128 * MiB;
         metal::ZeroCopyBuffer backing(static_cast<std::size_t>(capacity_bytes));

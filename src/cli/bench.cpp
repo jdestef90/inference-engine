@@ -17,6 +17,7 @@
 #include <m1infer/core/sampler.hpp>
 #include <m1infer/metal/paged_attention.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
+#include <m1infer/weights/ple_table.hpp>
 #include <m1infer/weights/weight_pack.hpp>
 
 #include <algorithm>
@@ -322,34 +323,17 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             std::vector<std::uint8_t> ple_backing;
             std::unique_ptr<m1infer::core::PleTableCache> ple_cache;
             {
-                m1infer::core::PleTableLayout layout;
-                if (const auto* ple = bench_pack.find_ple("per_layer_token_embd.weight")) {
-                    if (ple->n_dims >= 2 && ple->dims[1] > 0 && ple->payload_size > 0) {
-                        layout.path = bench_pack.shard_path(ple->shard);
-                        layout.file_offset = ple->file_offset;
-                        layout.table_rows = ple->dims[1];
-                        layout.row_bytes = ple->payload_size / ple->dims[1];
-                    }
-                } else if (const auto* dense =
-                               bench_pack.find_dense_tensor("per_layer_token_embd.weight")) {
-                    if (dense->n_dims >= 2 && dense->dims[1] > 0 && dense->byte_size > 0) {
-                        layout.path = bench_pack.shard_path(dense->shard);
-                        layout.file_offset = dense->file_offset;
-                        layout.table_rows = dense->dims[1];
-                        layout.row_bytes = dense->byte_size / dense->dims[1];
-                    }
-                }
-                if (layout.table_rows > 0 && layout.row_bytes > 0 && !layout.path.empty()) {
+                // The weights module owns the table geometry; the cache only
+                // adds its own slicing policy on top.
+                const auto geometry =
+                    m1infer::weights::ple_table_geometry(bench_pack);
+                if (geometry.valid()) {
                     constexpr std::uint64_t kSlotTarget = 144ULL * 1024;
                     constexpr std::uint64_t kCacheBytes = 128ULL * 1024 * 1024;
-                    layout.rows_per_block =
-                        std::max<std::uint64_t>(1, kSlotTarget / layout.row_bytes);
-                    const std::uint64_t slot_bytes = layout.slot_bytes();
-                    std::uint64_t capacity = kCacheBytes;
-                    if (layout.block_count() < capacity / slot_bytes) {
-                        capacity = layout.block_count() * slot_bytes;
-                    }
-                    capacity = std::max(capacity, slot_bytes);
+                    const auto layout = m1infer::core::PleTableLayout::from_geometry(
+                        geometry, static_cast<std::uint32_t>(std::max<std::uint64_t>(
+                                      1, kSlotTarget / geometry.row_bytes)));
+                    const std::uint64_t capacity = layout.capacity_bytes(kCacheBytes);
                     ple_backing.assign(static_cast<std::size_t>(capacity), 0);
                     ple_cache = std::make_unique<m1infer::core::PleTableCache>(
                         layout, ple_backing.data(), capacity, ledger);

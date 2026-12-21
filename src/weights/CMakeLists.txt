@@ -8,7 +8,8 @@ target_sources(m1infer_weights
     weights.cpp
     gguf.cpp
     xxhash64.cpp
-    weight_pack.cpp)
+    weight_pack.cpp
+    ple_table.cpp)
 
 target_include_directories(m1infer_weights
   PUBLIC include)
