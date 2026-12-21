@@ -146,6 +146,11 @@ public:
     // Tiled prefill GEMM: C = A * W^T, where A is [M, K] row-major,
     // W is [N, K] row-major in `wtype`, C is [M, N] row-major.
     //
+    // The default kernel uses a 128x64x32 tile with software-pipelined K
+    // staging and function-constant specialization of K, N, the layout flags
+    // and the M tile; the host keeps a 64-row M tile for M <= 64 so small-M
+    // occupancy is unchanged (#118).
+    //
     // half_mma selects the experimental half-operand MMA path for Q8_0
     // (#116): activations and dequantized weights are staged as half and
     // multiplied on the half matrix unit with FP32 accumulation in ascending

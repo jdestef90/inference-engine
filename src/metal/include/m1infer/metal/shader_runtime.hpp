@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
@@ -14,6 +15,14 @@ namespace m1infer::metal {
 struct EmbeddedShader {
     std::string_view path;
     std::span<const std::byte> source;
+};
+
+// One 32-bit function constant supplied when specializing a pipeline. The
+// shader declares matching `constant uint fc_x [[function_constant(index)]]`
+// values; the compiler folds branches on them per specialization.
+struct FunctionConstant {
+    std::uint32_t index;
+    std::uint32_t value;
 };
 
 struct ShaderLibraryOptions {
@@ -68,6 +77,13 @@ public:
     // Returns an opaque handle (id<MTLComputePipelineState>).
     // Throws std::runtime_error if the function is missing or pipeline creation fails.
     void* compute_pipeline(std::string_view name);
+
+    // Same, but specialized with function-constant values. Each distinct
+    // (name, constants) pair is cached separately; specialized pipelines are
+    // built directly from the function (the MTLBinaryArchive is keyed by the
+    // unspecialized function name).
+    void* compute_pipeline(std::string_view name,
+                           std::span<const FunctionConstant> constants);
 
     // The SHA-256 fingerprint identifying the current shader sources
     // (build-time fingerprint for embedded sources, computed over the
