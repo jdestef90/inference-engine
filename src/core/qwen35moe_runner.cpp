@@ -621,6 +621,7 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                     self.pending_warm_enc_ = nullptr;
                 }
                 self.kernels_.commit_and_wait(cmd);
+                self.pending_dispatch_scope_.reset();
             }
             self.drain_pending_io();
         }
@@ -656,6 +657,7 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
             pending_warm_enc_ = nullptr;
         }
         prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(cmd));
+        pending_dispatch_scope_.reset();
     }
     guard.active = false;
 }
@@ -783,6 +785,9 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
                              kernels_.commit_and_wait_gpu_ms(cmd));
             }
         }
+        // Any command buffer inherited from the previous layer has completed
+        // by here (joined wait or explicit wait above), so its slots are free.
+        pending_dispatch_scope_.reset();
 
         std::vector<RouterTopK> routes;
         if (gpu_router) {
@@ -927,6 +932,11 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
             }
             cur_prefetch = std::move(next_prefetch);
         } else {
+            // #163: the host admission policy runs ahead of the GPU. Pin every
+            // slot this layer's dispatches resolve or admit so an insert for the
+            // miss wave cannot recycle a slot a still-in-flight dispatch reads.
+            // The pins release when the layer's command buffers are committed.
+            ExpertCache::DispatchScope dispatch_pins(cache);
             // Mode B: cached-first wave splitting.
             std::vector<std::uint32_t> distinct;
             {
@@ -1081,6 +1091,11 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
                                  kernels_.wait_completed_gpu_ms(cmd2));
                 }
             }
+            if (pending_warm_cmd_ != nullptr) {
+                // The deferred command buffer still reads these slots; keep
+                // them pinned until it completes.
+                pending_dispatch_scope_ = std::move(dispatch_pins);
+            }
         }
     }
 
@@ -1143,6 +1158,7 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step_deferred_miss
             pending_warm_enc_ = nullptr;
         }
         prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
+        pending_dispatch_scope_.reset();
     }
 
     // A miss is only possible when some expert is not resident; when it is,
@@ -1220,6 +1236,7 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step_deferred_miss
                 pending_warm_enc_ = nullptr;
             }
             prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
+            pending_dispatch_scope_.reset();
         }
         void* cmd2 = kernels_.new_command_buffer();
         void* enc2 = kernels_.begin_compute_encoder(cmd2);
@@ -1293,6 +1310,7 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
             pending_warm_enc_ = nullptr;
         }
         prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
+        pending_dispatch_scope_.reset();
     }
     drain_pending_io();
     void* cmd = kernels_.new_command_buffer();

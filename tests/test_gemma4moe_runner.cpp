@@ -628,13 +628,13 @@ TEST_CASE("Gemma4MoeRunner decode I/O pipeline is bitwise identical to blocking"
         tokens[i] = static_cast<std::int32_t>(20 + (i * 13) % 200);
     }
 
-    auto run = [&](bool pipeline) {
+    auto run = [&](bool pipeline, std::uint64_t cache_bytes) {
         MemoryLedger ledger(13.5);
         ExpertStreamedLoadOptions lopts;
-        // Every expert fits; the cache is cleared before each token below so
-        // every routed expert is a forced miss without any admission evicting
-        // a slot an in-flight dispatch still reads.
-        lopts.expert_cache_capacity_bytes_override = 16 * slot_bytes;
+        // The cache is cleared before each token below so every routed expert
+        // is a forced miss; a 16-slot cache holds them all, a one-slot cache
+        // makes admission contend with an in-flight dispatch (#163).
+        lopts.expert_cache_capacity_bytes_override = cache_bytes;
         auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
         Gemma4MoeRunnerOptions ropts;
         ropts.max_chunk_tokens = 300;
@@ -665,14 +665,26 @@ TEST_CASE("Gemma4MoeRunner decode I/O pipeline is bitwise identical to blocking"
         return out;
     };
 
-    const auto pipelined = run(/*pipeline=*/true);
-    const auto blocking = run(/*pipeline=*/false);
+    const auto pipelined = run(/*pipeline=*/true, 16 * slot_bytes);
+    const auto blocking = run(/*pipeline=*/false, 16 * slot_bytes);
     REQUIRE(pipelined.size() == blocking.size());
     for (std::size_t t = 0; t < pipelined.size(); ++t) {
         REQUIRE(pipelined[t].size() == blocking[t].size());
         for (std::size_t j = 0; j < pipelined[t].size(); ++j) {
             CHECK(pipelined[t][j].token_id == blocking[t][j].token_id);
             CHECK(pipelined[t][j].logit == blocking[t][j].logit);
+        }
+    }
+
+    // #163: one slot is enough for a dispatch to read while admission runs
+    // ahead. Pins must keep the result equal to the roomy-cache decode.
+    const auto tiny = run(/*pipeline=*/true, 1 * slot_bytes);
+    REQUIRE(tiny.size() == pipelined.size());
+    for (std::size_t t = 0; t < tiny.size(); ++t) {
+        REQUIRE(tiny[t].size() == pipelined[t].size());
+        for (std::size_t j = 0; j < tiny[t].size(); ++j) {
+            CHECK(tiny[t][j].token_id == pipelined[t][j].token_id);
+            CHECK(tiny[t][j].logit == doctest::Approx(pipelined[t][j].logit).epsilon(0.02));
         }
     }
 }

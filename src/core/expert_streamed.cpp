@@ -143,10 +143,52 @@ void ExpertCache::evict_slot(std::uint32_t slot) {
     const std::uint64_t key = e.key;
     remove_from_lru(e);
     index_.erase(key);
+    dispatch_pins_.erase(slot);
     if (release_hook_) {
         release_hook_();
     }
     free_slots_.push_back(slot);
+}
+
+std::optional<std::uint32_t> ExpertCache::pick_victim() const {
+    // Coldest first, but never a slot an in-flight dispatch still reads.
+    for (const std::uint32_t slot : probation_lru_) {
+        if (entries_[slot].pins == 0) {
+            return slot;
+        }
+    }
+    for (const std::uint32_t slot : protected_lru_) {
+        if (entries_[slot].pins == 0) {
+            return slot;
+        }
+    }
+    return std::nullopt;
+}
+
+void ExpertCache::note_dispatch_use(std::uint32_t slot) {
+    if (open_dispatches_ == 0) {
+        return;
+    }
+    ++dispatch_pins_[slot];
+    ++entries_[slot].pins;
+}
+
+void ExpertCache::begin_dispatch() {
+    ++open_dispatches_;
+}
+
+void ExpertCache::end_dispatch() {
+    if (open_dispatches_ == 0) {
+        return;
+    }
+    if (--open_dispatches_ != 0) {
+        return;
+    }
+    for (const auto& [slot, refs] : dispatch_pins_) {
+        Entry& e = entries_[slot];
+        e.pins = e.pins >= refs ? e.pins - refs : 0;
+    }
+    dispatch_pins_.clear();
 }
 
 std::optional<std::uint32_t> ExpertCache::lookup(std::uint64_t key) {
@@ -160,6 +202,7 @@ std::optional<std::uint32_t> ExpertCache::lookup(std::uint64_t key) {
     Entry& e = entries_[it->second];
     e.freq = freq_sketch_[key];
     record_hit(it->second);
+    note_dispatch_use(it->second);
     // record_hit may promote/move; the slot index is stable.
     return it->second;
 }
@@ -182,17 +225,21 @@ std::optional<std::uint32_t> ExpertCache::insert(std::uint64_t key) {
         ++stats_.hits;
         entries_[it->second].freq = freq_sketch_[key];
         record_hit(it->second);
+        note_dispatch_use(it->second);
         return it->second;
     }
 
     if (free_slots_.empty()) {
-        // Evict the coldest probation entry (TinyLFU admission: protected
+        // Evict the coldest unpinned entry (TinyLFU admission: protected
         // entries are only displaced when no probation candidate exists).
-        std::uint32_t victim = 0;
-        if (!probation_lru_.empty()) {
-            victim = probation_lru_.front();
-        } else if (!protected_lru_.empty()) {
-            victim = protected_lru_.front();
+        const auto victim_opt = pick_victim();
+        if (!victim_opt.has_value()) {
+            // Every slot is read by an in-flight dispatch; the caller falls
+            // back to the staging ring rather than recycling a live slot.
+            return std::nullopt;
+        }
+        const std::uint32_t victim = *victim_opt;
+        if (entries_[victim].segment == 1) {
             // Admission control: a low-frequency candidate may not displace a
             // frequently-hit protected expert.
             const auto vic_it = freq_sketch_.find(entries_[victim].key);
@@ -200,8 +247,6 @@ std::optional<std::uint32_t> ExpertCache::insert(std::uint64_t key) {
             if (freq_sketch_[key] < victim_freq) {
                 return std::nullopt;
             }
-        } else {
-            return std::nullopt;
         }
         evict_slot(victim);
         ++stats_.evictions;
@@ -224,6 +269,7 @@ std::optional<std::uint32_t> ExpertCache::insert(std::uint64_t key) {
         // caller falls back to the staging ring for this wave.
         return std::nullopt;
     }
+    note_dispatch_use(slot);
     return slot;
 }
 
@@ -231,13 +277,11 @@ std::uint64_t ExpertCache::trim_bytes(std::uint64_t bytes) {
     ++stats_.trims;
     std::uint64_t evicted = 0;
     while (evicted < bytes && resident_count() > 0) {
-        std::uint32_t victim = 0;
-        if (!probation_lru_.empty()) {
-            victim = probation_lru_.front();
-        } else {
-            victim = protected_lru_.front();
+        const auto victim = pick_victim();
+        if (!victim.has_value()) {
+            break; // everything left is read by an in-flight dispatch
         }
-        evict_slot(victim);
+        evict_slot(*victim);
         ++stats_.evictions;
         evicted += slot_bytes_;
     }
@@ -245,10 +289,12 @@ std::uint64_t ExpertCache::trim_bytes(std::uint64_t bytes) {
 }
 
 void ExpertCache::clear() {
-    while (resident_count() > 0) {
-        const std::uint32_t victim =
-            !probation_lru_.empty() ? probation_lru_.front() : protected_lru_.front();
-        evict_slot(victim);
+    for (;;) {
+        const auto victim = pick_victim();
+        if (!victim.has_value()) {
+            break; // pinned slots stay until their dispatch completes
+        }
+        evict_slot(*victim);
     }
 }
 

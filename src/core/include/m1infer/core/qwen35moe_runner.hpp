@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -239,6 +240,10 @@ private:
     ModeAPrefetch cur_prefetch_;
     bool pipeline_warm_cb_ = false;
     void* pending_warm_cmd_ = nullptr;
+    // #163: pins for the command buffer left open in pending_warm_cmd_. They
+    // stay held until that buffer completes, so admission cannot recycle a slot
+    // the deferred dispatch still reads.
+    std::optional<ExpertCache::DispatchScope> pending_dispatch_scope_;
     // Expert-I/O pipeline (#159): the miss path's load batch is submitted and
     // its completion is awaited on the GPU (MTLSharedEvent) at first use, so
     // the host keeps encoding instead of blocking per layer. The batch is
