@@ -399,6 +399,44 @@ QuantizedData make_random_quant(QuantType t, std::uint32_t N, std::uint32_t K, s
     return out;
 }
 
+// Tier-1 reference for the half-MMA Q8_0 GEMM (#116). It mirrors ggml's
+// rounding instead of doing an FP32 cblas_sgemm over the full-precision
+// dequantized weights:
+//   - Q8_0 weights are dequantized to half: half(float(d) * float(qs)),
+//   - activations are already half,
+//   - each half x half product is exact in FP32, and
+//   - products are accumulated in FP32 walking K in ascending order.
+// An FP32 reference would reject the correct arithmetic: the half rounding of
+// the weight operands is the arithmetic under test, not an error to average
+// away.
+std::vector<float> gemm_q8_0_half_ref(const QuantizedData& qdata,
+                                     const std::vector<std::uint16_t>& a_f16,
+                                     std::uint32_t M, std::uint32_t N, std::uint32_t K) {
+    std::vector<std::uint16_t> w_half(static_cast<std::size_t>(N) * K);
+    const auto* blocks = reinterpret_cast<const RefBlockQ8_0*>(qdata.bytes.data());
+    const std::size_t nb = static_cast<std::size_t>(N) * K / 32;
+    for (std::size_t b = 0; b < nb; ++b) {
+        const float d = f16_to_f32(blocks[b].d);
+        for (int i = 0; i < 32; ++i) {
+            w_half[b * 32 + i] = f32_to_f16(d * static_cast<float>(blocks[b].qs[i]));
+        }
+    }
+
+    std::vector<float> c(static_cast<std::size_t>(M) * N, 0.0f);
+    for (std::uint32_t m = 0; m < M; ++m) {
+        for (std::uint32_t n = 0; n < N; ++n) {
+            float acc = 0.0f;
+            for (std::uint32_t k = 0; k < K; ++k) {
+                const float ha = f16_to_f32(a_f16[static_cast<std::size_t>(m) * K + k]);
+                const float hw = f16_to_f32(w_half[static_cast<std::size_t>(n) * K + k]);
+                acc += ha * hw;
+            }
+            c[static_cast<std::size_t>(m) * N + n] = acc;
+        }
+    }
+    return c;
+}
+
 } // namespace
 
 namespace {
@@ -1342,6 +1380,93 @@ TEST_SUITE("DenseKernels") {
         }
     }
 
+    // Tier-1 parity for the flagged half-MMA Q8_0 path (#116). The reference
+    // mirrors ggml rounding (half operands, FP32 accumulate over K) instead of
+    // cblas_sgemm over full-precision dequantized weights, so it accepts the
+    // half-rounded arithmetic the kernel is supposed to perform.
+    TEST_CASE("GEMM Q8_0 half-MMA flag matches ggml-mirroring reference across aligned and unaligned shapes") {
+        TestEnv env;
+
+        struct GemmShape {
+            std::uint32_t M;
+            std::uint32_t N;
+            std::uint32_t K;
+        };
+        const GemmShape shapes[] = {
+            {1, 17, 256},
+            {19, 65, 512},
+            {64, 128, 512},
+            {67, 131, 512},
+            {128, 192, 1024},
+        };
+
+        for (const auto& s : shapes) {
+            INFO("Shape M=" << s.M << " N=" << s.N << " K=" << s.K);
+            const auto qdata = make_random_quant(QuantType::Q8_0, s.N, s.K,
+                                                 6000 + static_cast<int>(s.M));
+            const auto a_f32 = make_random_f32(static_cast<std::size_t>(s.M) * s.K,
+                                               7000 + s.M, 0.5f);
+            std::vector<std::uint16_t> a_f16(a_f32.size());
+            for (std::size_t i = 0; i < a_f32.size(); ++i) {
+                a_f16[i] = f32_to_f16(a_f32[i]);
+            }
+
+            const auto c_ref = gemm_q8_0_half_ref(qdata, a_f16, s.M, s.N, s.K);
+
+            ZeroCopyBuffer w_buf(qdata.bytes.size());
+            ZeroCopyBuffer a_buf(a_f16.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer c_buf(c_ref.size() * sizeof(std::uint16_t));
+            std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+            std::memcpy(a_buf.contents(), a_f16.data(), a_f16.size() * sizeof(std::uint16_t));
+
+            void* cmd = env.kernels.new_command_buffer();
+            env.kernels.encode_gemm(cmd, QuantType::Q8_0,
+                                    w_buf.native_buffer(), 0,
+                                    a_buf.native_buffer(), 0,
+                                    c_buf.native_buffer(), 0,
+                                    s.M, s.N, s.K, true, true, /*half_mma=*/true);
+            env.kernels.commit_and_wait(cmd);
+
+            const std::uint16_t* c_gpu = static_cast<const std::uint16_t*>(c_buf.contents());
+            for (std::size_t i = 0; i < c_ref.size(); ++i) {
+                const float got = f16_to_f32(c_gpu[i]);
+                const float tol = 1e-2f + 2e-3f * std::abs(c_ref[i]);
+                CHECK(std::abs(got - c_ref[i]) <= tol);
+            }
+        }
+
+        // The flag must not assume a half output: one shape with an FP32
+        // accumulator buffer exercises the shared epilogue's float store.
+        {
+            const std::uint32_t M = 33, N = 71, K = 512;
+            const auto qdata = make_random_quant(QuantType::Q8_0, N, K, 8000);
+            const auto a_f32 = make_random_f32(static_cast<std::size_t>(M) * K, 8001, 0.5f);
+            std::vector<std::uint16_t> a_f16(a_f32.size());
+            for (std::size_t i = 0; i < a_f32.size(); ++i) a_f16[i] = f32_to_f16(a_f32[i]);
+            const auto c_ref = gemm_q8_0_half_ref(qdata, a_f16, M, N, K);
+
+            ZeroCopyBuffer w_buf(qdata.bytes.size());
+            ZeroCopyBuffer a_buf(a_f16.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer c_buf(c_ref.size() * sizeof(float));
+            std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+            std::memcpy(a_buf.contents(), a_f16.data(), a_f16.size() * sizeof(std::uint16_t));
+
+            void* cmd = env.kernels.new_command_buffer();
+            env.kernels.encode_gemm(cmd, QuantType::Q8_0,
+                                    w_buf.native_buffer(), 0,
+                                    a_buf.native_buffer(), 0,
+                                    c_buf.native_buffer(), 0,
+                                    M, N, K, true, false, /*half_mma=*/true);
+            env.kernels.commit_and_wait(cmd);
+
+            const float* c_gpu = static_cast<const float*>(c_buf.contents());
+            for (std::size_t i = 0; i < c_ref.size(); ++i) {
+                const float tol = 1e-2f + 2e-3f * std::abs(c_ref[i]);
+                CHECK(std::abs(c_gpu[i] - c_ref[i]) <= tol);
+            }
+        }
+    }
+
     // Hardware-throughput microbenchmark, not a correctness gate: tagged
     // [perf] so it runs only with -DM1INFER_PERF_TESTS=ON (#79). It reports
     // TFLOP/s and effective weight bandwidth for every supported format at
@@ -1449,6 +1574,90 @@ TEST_SUITE("DenseKernels") {
                 // No throughput floor here: #115 records the before-table and
                 // later tickets are judged against it. A contended host is
                 // marked invalid rather than failed.
+                CHECK((tflops_samples.empty() || tf.median > 0.0));
+            }
+        }
+    }
+
+    // #116 measurement: the flagged half-MMA Q8_0 path against the default
+    // Q8_0 kernel at the same #115 shapes and statistics (median-of-3 GPU
+    // timestamps, quiet-host check, PROVISIONAL/INVALID on contention). The
+    // result is recorded in docs/benchmarks/gemm-throughput.md.
+    TEST_CASE("GEMM Q8_0 half-MMA throughput vs default path [perf]") {
+        TestEnv env;
+
+        struct Shape {
+            std::uint32_t M;
+            std::uint32_t N;
+            std::uint32_t K;
+            const char* label;
+        };
+        const Shape shapes[] = {
+            {2048, 4096, 4096, "prefill"},
+            {8, 4096, 4096, "small-M"},
+        };
+        constexpr int kTrials = 3;
+        constexpr double kQuietLoadMax = 2.0;
+
+        for (const Shape& s : shapes) {
+            INFO("Shape M=" << s.M << " N=" << s.N << " K=" << s.K);
+            const int iters = s.M >= 1024 ? 1 : 32;
+
+            ZeroCopyBuffer a_buf(static_cast<std::size_t>(s.M) * s.K * sizeof(std::uint16_t));
+            ZeroCopyBuffer c_buf(static_cast<std::size_t>(s.M) * s.N * sizeof(std::uint16_t));
+            std::memset(a_buf.contents(), 0, a_buf.size());
+            std::memset(c_buf.contents(), 0, c_buf.size());
+
+            const auto wbytes = make_bench_weight(QuantType::Q8_0, s.N, s.K, 9100);
+            REQUIRE(!wbytes.empty());
+            ZeroCopyBuffer w_buf(wbytes.size());
+            std::memcpy(w_buf.contents(), wbytes.data(), wbytes.size());
+
+            auto encode_window = [&](bool half_mma, int n) {
+                void* cmd = env.kernels.new_command_buffer();
+                for (int it = 0; it < n; ++it) {
+                    env.kernels.encode_gemm(cmd, QuantType::Q8_0, w_buf.native_buffer(), 0,
+                                            a_buf.native_buffer(), 0,
+                                            c_buf.native_buffer(), 0,
+                                            s.M, s.N, s.K, true, true, half_mma);
+                }
+                return cmd;
+            };
+
+            for (const bool half_mma : {false, true}) {
+                env.kernels.commit_and_wait(encode_window(half_mma, iters));
+
+                std::vector<double> tflops_samples;
+                std::vector<double> load_samples;
+                int contended = 0;
+                for (int t = 0; t < kTrials; ++t) {
+                    const double load = load_average_1m();
+                    const double gpu_ms = env.kernels.commit_and_wait_gpu_ms(
+                        encode_window(half_mma, iters));
+                    REQUIRE(gpu_ms > 0.0);
+                    load_samples.push_back(load);
+                    if (load > kQuietLoadMax) {
+                        ++contended;
+                        continue;
+                    }
+                    const double sec = gpu_ms * 1e-3;
+                    const double flops = 2.0 * s.M * s.N * s.K * iters;
+                    tflops_samples.push_back((flops / sec) / 1e12);
+                }
+
+                const auto tf = summarize_samples(tflops_samples);
+                const auto ld = summarize_samples(load_samples);
+                const char* status = (contended == 0)
+                    ? "OK"
+                    : (tflops_samples.empty() ? "INVALID" : "PROVISIONAL");
+                std::cout << "[GEMM Q8_0 half-MMA] " << s.label
+                          << " M=" << s.M << " N=" << s.N << " K=" << s.K
+                          << " path=" << (half_mma ? "half_mma" : "default")
+                          << " load=" << ld.max
+                          << " trials=" << tflops_samples.size() << "/" << kTrials
+                          << " " << status << "\n"
+                          << "       TFLOP/s  min=" << tf.min << " median=" << tf.median
+                          << " max=" << tf.max << " cv=" << (tf.cv * 100.0) << "%\n";
                 CHECK((tflops_samples.empty() || tf.median > 0.0));
             }
         }
