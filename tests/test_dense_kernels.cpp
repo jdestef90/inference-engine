@@ -852,6 +852,80 @@ TEST_SUITE("DenseKernels") {
         }
     }
 
+    // Print-only diagnostic: the microbench above measures the dedicated
+    // `encode_gemv` kernel, but decode (and the LM head) dispatch through
+    // `encode_linear`, i.e. the small-batch kernel at M = 1. Measuring that
+    // path here is what made the #160 gap visible: Q4_K sat at ~34 GB/s while
+    // the dedicated kernel read ~60 GB/s on the same weights. No gate - it is
+    // a report, and the M=5/M=1 ratio case gates the batch behaviour.
+    TEST_CASE("Decode linear M=1 bandwidth diagnostic [perf]") {
+        TestEnv env;
+        const std::uint32_t N = 15360;
+        const std::uint32_t K = 4096;
+        const int iters = 32;
+        const int trials = 5;
+
+        struct Entry {
+            QuantType qt;
+            std::size_t weight_bytes;
+            ZeroCopyBuffer w;
+            ZeroCopyBuffer x;
+            ZeroCopyBuffer y;
+        };
+
+        std::vector<Entry> entries;
+        for (QuantType qt : {QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K,
+                             QuantType::Q8_0, QuantType::IQ4_XS}) {
+            const auto qdata = make_random_quant(qt, N, K, 909 + static_cast<int>(qt));
+            Entry e{qt,
+                    qdata.bytes.size(),
+                    ZeroCopyBuffer(qdata.bytes.size()),
+                    ZeroCopyBuffer(K * sizeof(std::uint16_t)),
+                    ZeroCopyBuffer(static_cast<std::size_t>(iters) * N * sizeof(std::uint16_t))};
+            std::memcpy(e.w.contents(), qdata.bytes.data(), qdata.bytes.size());
+            std::memset(e.x.contents(), 0, e.x.size());
+            std::memset(e.y.contents(), 0, e.y.size());
+            entries.push_back(std::move(e));
+        }
+
+        auto encode_window = [&](Entry& e) {
+            void* cmd = env.kernels.new_command_buffer();
+            for (int i = 0; i < iters; ++i) {
+                env.kernels.encode_linear(cmd, e.qt, e.w.native_buffer(), 0,
+                                          e.x.native_buffer(), 0, e.y.native_buffer(),
+                                          static_cast<std::size_t>(i) * N * sizeof(std::uint16_t),
+                                          1, N, K, true, true);
+            }
+            return cmd;
+        };
+
+        for (int w = 0; w < 2; ++w) {
+            for (auto& e : entries) {
+                env.kernels.commit_and_wait(encode_window(e));
+            }
+        }
+
+        std::vector<std::vector<double>> samples(entries.size());
+        for (int t = 0; t < trials; ++t) {
+            for (std::size_t i = 0; i < entries.size(); ++i) {
+                Entry& e = entries[i];
+                const double gpu_ms = env.kernels.commit_and_wait_gpu_ms(encode_window(e));
+                REQUIRE(gpu_ms > 0.0);
+                const double bytes = static_cast<double>(e.weight_bytes) * iters;
+                samples[i].push_back((bytes / (gpu_ms * 1e-3)) / 1e9);
+            }
+        }
+
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            const TrialSummary s = summarize_trials(samples[i]);
+            print_trial_summary("decode M=1 type=" +
+                                    std::to_string(static_cast<int>(entries[i].qt)) +
+                                    " (" + std::to_string(N) + "x" + std::to_string(K) + ")",
+                                s);
+            CHECK(s.max > 0.0);
+        }
+    }
+
     TEST_CASE("readback blits scratch into host-visible staging with offsets") {
         TestEnv env;
         const std::size_t n = 256;

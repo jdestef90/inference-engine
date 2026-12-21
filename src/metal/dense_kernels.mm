@@ -560,16 +560,16 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
     };
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
-    // 4 simdgroups * 1 row/simdgroup = 4 rows per threadgroup (128 threads).
-    // Formats whose batch kernel has the M=1 R=4 mapping compute 16 rows per
-    // threadgroup at M=1, so the grid is 4x smaller.
-    // Keep in sync with the `if (M == 1u)` R=4 mappings in
-    // shaders/15_gemv_batch.metal (Q8_0, Q5_K, Q6_K). The shader and this
-    // dispatch cannot share a constant across languages.
-    const bool r4_m1 = (M == 1u) &&
-        (wtype == QuantType::Q5_K || wtype == QuantType::Q6_K ||
-         wtype == QuantType::Q8_0);
-    const std::uint32_t kRowsPerTG = r4_m1 ? 16u : 4u;
+    // 4 simdgroups * 4 rows/simdgroup = 16 rows per threadgroup (128 threads)
+    // for formats whose batch kernel maps 4 rows onto each simdgroup: Q4_K
+    // always (4-row blocks also serve M > 1, #160), and Q8_0/Q5_K/Q6_K at
+    // M == 1. The rest compute one row per simdgroup (4 rows per threadgroup).
+    // Keep in sync with the R=4 mappings in shaders/15_gemv_batch.metal; the
+    // shader and this dispatch cannot share a constant across languages.
+    const bool r4 = (wtype == QuantType::Q4_K) ||
+        (M == 1u && (wtype == QuantType::Q5_K || wtype == QuantType::Q6_K ||
+                     wtype == QuantType::Q8_0));
+    const std::uint32_t kRowsPerTG = r4 ? 16u : 4u;
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kRowsPerTG), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
