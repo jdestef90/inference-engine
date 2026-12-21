@@ -4,6 +4,7 @@
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
+#include <m1infer/metal/dispatch_counters.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/weights/gguf.hpp>
 #include <m1infer/weights/weight_pack.hpp>
@@ -326,6 +327,210 @@ TEST_CASE("Qwen35MoeRunner synthetic: config, load, Mode A/B parity, warm turn")
 
     prefix_pool.release();
     runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Qwen35MoeRunner synthetic: decode miss wave-split agrees with the all-hit decode") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_tiny.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen35Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL; // F16 gate+up+down
+
+    std::vector<std::int32_t> tokens(300);
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(10 + (i * 7) % 200);
+    }
+
+    // Run the same decode twice; report the last token's top-1 and how many
+    // cache misses the second (aligned) pass saw. A 16-slot cache holds every
+    // expert of this model, so pass 2 is the all-hit warm collapse; a 12-slot
+    // cache cannot, so pass 2 keeps taking the wave-split miss path. Both are
+    // the decode GEMV, so a difference is the wave split, not prefill-vs-decode.
+    auto decode_twice = [&](std::uint64_t cache_bytes, std::uint64_t& misses_on_second_pass) {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.expert_cache_capacity_bytes_override = cache_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        Qwen35MoeRunnerOptions ropts;
+        ropts.max_chunk_tokens = 300;
+        ropts.no_shader_cache = true;
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+
+        std::pair<std::uint32_t, float> last{0u, 0.0f};
+        for (int pass = 0; pass < 2; ++pass) {
+            auto state = runner->create_prefix_state(4096);
+            const auto m0 = pool.expert_cache().stats().misses;
+            for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+                const auto cands = runner->decode_step(tokens[i], i, state);
+                if (i + 1 == tokens.size()) {
+                    last = {cands[0].token_id, cands[0].logit};
+                }
+            }
+            if (pass == 1) {
+                misses_on_second_pass = pool.expert_cache().stats().misses - m0;
+            }
+        }
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+        return last;
+    };
+
+    std::uint64_t warm_misses = 0;
+    std::uint64_t split_misses = 0;
+    const auto warm = decode_twice(16ULL * slot_bytes, warm_misses);
+    const auto split = decode_twice(12ULL * slot_bytes, split_misses);
+
+    CHECK(warm_misses == 0);
+    CHECK(split_misses > 0);
+    CHECK(split.first == warm.first);
+    CHECK(split.second == doctest::Approx(warm.second).epsilon(0.02));
+}
+
+// #123: warm decode encodes the whole token into one command buffer, so the
+// dispatch counters must show a small constant number of waits per token, not
+// one per layer. All-cache-hit must still wait once before reading the top-k.
+TEST_CASE("Qwen35MoeRunner deferred-miss decode: warm decode waits per token") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_wait.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen35Config::from_weight_pack(pack);
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+    lopts.expert_cache_capacity_bytes_override = 16 * slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen35MoeRunnerOptions ropts;
+    ropts.max_chunk_tokens = 300;
+    ropts.no_shader_cache = true;
+    auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+
+    std::vector<std::int32_t> tokens(64);
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(10 + (i * 11) % 200);
+    }
+    auto state = runner->create_prefix_state(4096);
+    // Warm every expert in first, so the counted token cannot miss.
+    std::uint32_t pos = 0;
+    while (pool.expert_cache().resident_count() < cfg.n_experts * cfg.n_layers &&
+           pos < tokens.size()) {
+        runner->decode_step(tokens[pos], pos, state);
+        ++pos;
+    }
+    REQUIRE(pool.expert_cache().resident_count() == cfg.n_experts * cfg.n_layers);
+
+    const std::uint32_t fallbacks_before = runner->deferred_miss_fallbacks();
+    m1infer::metal::set_dispatch_counting(true);
+    m1infer::metal::reset_dispatch_counts();
+    const auto cands = runner->decode_step(tokens[pos], pos, state);
+    const auto counts = m1infer::metal::dispatch_counts();
+    m1infer::metal::set_dispatch_counting(false);
+
+    CHECK(cands[0].token_id < cfg.vocab_size);
+    // One command buffer for the whole token (plus the lm-head/top-k inside
+    // it): far below the per-layer pipeline's ~n_layers + 2 waits.
+    CHECK(counts.waits >= 1);
+    CHECK(counts.waits <= 8);
+    CHECK(runner->deferred_miss_fallbacks() == fallbacks_before);
+
+    // Before/after on the same warm cache: the classic per-layer pipeline.
+    ropts.deferred_miss_decode = false;
+    {
+        auto classic = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+        auto classic_state = classic->create_prefix_state(4096);
+        m1infer::metal::set_dispatch_counting(true);
+        m1infer::metal::reset_dispatch_counts();
+        classic->decode_step(tokens[pos], 0, classic_state);
+        const auto classic_counts = m1infer::metal::dispatch_counts();
+        m1infer::metal::set_dispatch_counting(false);
+        CHECK(classic_counts.waits > counts.waits);
+        classic.reset();
+    }
+
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+// #123: a forced miss must take the fallback, stream the expert in, and still
+// produce the same token as the classic per-layer path.
+TEST_CASE("Qwen35MoeRunner deferred-miss decode: forced miss falls back and loads") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_miss.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen35Config::from_weight_pack(pack);
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+    // Two slots against 16 experts: nearly every routed expert is a miss.
+    lopts.expert_cache_capacity_bytes_override = 2 * slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen35MoeRunnerOptions ropts;
+    ropts.max_chunk_tokens = 300;
+    ropts.no_shader_cache = true;
+    std::vector<std::int32_t> tokens(16);
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(20 + (i * 13) % 200);
+    }
+
+    // Optimistic path (deferred-miss on).
+    std::vector<std::vector<m1infer::metal::TopKCandidate>> optimistic(16);
+    std::uint32_t fallbacks = 0;
+    std::uint64_t first_token_waits = 0;
+    {
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+        auto state = runner->create_prefix_state(4096);
+        for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+            if (i == 0) {
+                m1infer::metal::set_dispatch_counting(true);
+                m1infer::metal::reset_dispatch_counts();
+            }
+            const auto cands = runner->decode_step(tokens[i], i, state);
+            if (i == 0) {
+                first_token_waits = m1infer::metal::dispatch_counts().waits;
+                m1infer::metal::set_dispatch_counting(false);
+            }
+            REQUIRE(!cands.empty());
+            optimistic[i].assign(cands.begin(), cands.end());
+        }
+        fallbacks = runner->deferred_miss_fallbacks();
+        runner.reset();
+    }
+    CHECK(fallbacks > 0);
+    // The miss path is not the one-wait warm path: it waits per layer/wave.
+    CHECK(first_token_waits > 1);
+    CHECK(pool.expert_cache().stats().inserts > 0);
+
+    // Reference: the classic per-layer path on a clean cache. The miss
+    // fallback replays exactly that path, so every candidate (token and
+    // logit) must be bitwise identical.
+    pool.expert_cache().clear();
+    ropts.deferred_miss_decode = false;
+    {
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+        auto state = runner->create_prefix_state(4096);
+        for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+            const auto cands = runner->decode_step(tokens[i], i, state);
+            REQUIRE(!cands.empty());
+            REQUIRE(cands.size() == optimistic[i].size());
+            bool identical = true;
+            for (std::size_t j = 0; j < cands.size(); ++j) {
+                identical = identical && cands[j].token_id == optimistic[i][j].token_id &&
+                            cands[j].logit == optimistic[i][j].logit;
+            }
+            CHECK(identical);
+        }
+        CHECK(runner->deferred_miss_fallbacks() == 0);
+        runner.reset();
+    }
+
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0);
 }

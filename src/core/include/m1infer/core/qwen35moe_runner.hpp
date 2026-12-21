@@ -26,6 +26,11 @@ struct Qwen35MoeRunnerOptions {
     std::string shader_dir;
     bool no_shader_cache = false;
     std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
+    // Deferred-miss decode (#123): encode a whole decode token into one
+    // command buffer, resolving routed experts on the GPU, and only fall back
+    // to the per-layer miss path when the GPU-written miss flags report that
+    // expert I/O actually happened. Warm decode is then one wait per token.
+    bool deferred_miss_decode = true;
 };
 
 class Qwen35MoeRunner;
@@ -77,6 +82,11 @@ public:
     }
     PrefillRunner& prefill_runner() { return *prefill_runner_; }
     const ExpertCache::Stats& expert_cache_stats() const { return pool_->expert_cache().stats(); }
+    // Number of decode tokens whose optimistic single-command-buffer pass was
+    // discarded because a routed expert was non-resident (#123). Zero on a
+    // fully warm decode; the fallback re-runs the token through the classic
+    // per-layer miss path.
+    std::uint32_t deferred_miss_fallbacks() const { return deferred_miss_fallbacks_; }
 
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
@@ -135,10 +145,38 @@ private:
     };
     ModeAPrefetch maybe_prefetch(std::uint32_t layer, std::uint32_t side);
 
+    // Per-layer router buffers. The classic path shares one set (with a
+    // ping-pong slot table); deferred-miss decode gives every layer its own
+    // so the host can read every layer's ids and miss flag after one wait.
+    struct RouterBuffers {
+        std::size_t slot_table = 0;
+        std::size_t topk_ids = 0;
+        std::size_t topk_weights = 0;
+        std::size_t topk_slots = 0;
+        std::size_t miss_flag = 0;
+    };
+
     void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
     void run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
-                        const ActivationChunk& act, bool gpu_router);
+                        const ActivationChunk& act, bool gpu_router, const RouterBuffers& rb);
     void run_shared_expert(void* cmd_buf, const LayerView& lw, std::uint32_t tokens);
+    void encode_layer_moe(void* cmd, const LayerView& lw, std::uint32_t token_begin,
+                          std::uint32_t token_count, std::uint32_t topk, std::size_t ids_off,
+                          std::size_t weights_off, std::size_t moe_out_off,
+                          std::uint32_t ring_side, std::size_t slot_table_off,
+                          std::size_t slots_off);
+    void encode_residual_adds(void* cmd, std::uint32_t chunk_n, bool add_moe_out,
+                              bool add_moe_out2);
+    void build_slot_table_from_cache(std::uint32_t layer, std::size_t table_off);
+    bool all_experts_resident() const;
+    RouterBuffers classic_router_buffers(std::uint32_t layer) const;
+    RouterBuffers deferred_router_buffers(std::uint32_t layer) const;
+    void snapshot_ssm_state(const ActivePrefixState& state);
+    void restore_ssm_state(ActivePrefixState& state);
+    std::span<const metal::TopKCandidate> decode_step_deferred_miss(std::int32_t token_id,
+                                                                    std::uint32_t pos,
+                                                                    ActivePrefixState& state,
+                                                                    std::uint32_t top_k);
     void run_chunk(std::uint32_t chunk_tokens, std::uint32_t start_pos, ActivePrefixState& state,
                    bool flush_tail = true);
     struct ExpertLoadItem {
@@ -189,7 +227,16 @@ private:
         off_moe_out2_ = 0, off_moe_scratch_ = 0, off_topk_ids_ = 0, off_topk_weights_ = 0,
         off_slot_table_ = 0, off_wave_ids_ = 0, off_wave_weights_ = 0, off_router_candidates_ = 0,
         off_topk_slots_ = 0, off_miss_flag_ = 0;
+    // Deferred-miss decode per-layer buffers (#123).
+    std::size_t off_layer_slot_tables_ = 0, off_layer_topk_ids_ = 0, off_layer_topk_weights_ = 0,
+                off_layer_miss_flags_ = 0;
     std::size_t off_topk_out_[2] = {0, 0};
+
+    bool deferred_miss_decode_ = true;
+    std::uint32_t deferred_miss_fallbacks_ = 0;
+    // Pre-token SSM state for the optimistic pass; only captured when a
+    // routed expert could actually be non-resident.
+    std::vector<std::vector<std::uint8_t>> ssm_snapshot_;
 
     std::uint32_t decode_slot_ = 0;
 };

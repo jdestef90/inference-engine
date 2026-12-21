@@ -5,6 +5,7 @@
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/gemma4moe_runner.hpp>
 #include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/metal/dispatch_counters.hpp>
 #include <m1infer/server/generation_engine.hpp>
 #include <m1infer/server/model_registry.hpp>
 #include <m1infer/weights/gguf.hpp>
@@ -556,6 +557,60 @@ TEST_CASE("serve: Gemma-4-26B-A4B / -Code same-weight aliases switch in 0 ms wit
 
     engine->unload();
     CHECK(engine->status().ledger_reserved_bytes == 0);
+}
+
+// #123: warm decode is one command buffer for the whole token, so dispatch
+// waits stay a small constant instead of one per layer.
+TEST_CASE("Gemma4MoeRunner deferred-miss decode: warm decode waits per token") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_wait.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Gemma4Config::from_weight_pack(pack);
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    const std::uint64_t payload = static_cast<std::uint64_t>(kDModel) * 2 * kExpertFF * 2 +
+                                  static_cast<std::uint64_t>(kExpertFF) * kDModel * 4;
+    // Enough slots for every expert of every layer, so the counted token is
+    // provably all-cache-hit.
+    lopts.expert_cache_capacity_bytes_override =
+        static_cast<std::uint64_t>(cfg.n_experts) * cfg.n_layers *
+        ((payload + 255u) / 256u * 256u);
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Gemma4MoeRunnerOptions ropts;
+    ropts.max_chunk_tokens = 300;
+    ropts.no_shader_cache = true;
+    auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+
+    std::vector<std::int32_t> tokens(64);
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(10 + (i * 11) % 200);
+    }
+    auto state = runner->create_prefix_state(4096, m1infer::metal::KvQuantType::F16);
+    std::uint32_t pos = 0;
+    while (pool.expert_cache().resident_count() < cfg.n_experts * cfg.n_layers &&
+           pos < tokens.size()) {
+        runner->decode_step(tokens[pos], pos, state);
+        ++pos;
+    }
+    REQUIRE(pool.expert_cache().resident_count() == cfg.n_experts * cfg.n_layers);
+
+    const std::uint32_t fallbacks_before = runner->deferred_miss_fallbacks();
+    m1infer::metal::set_dispatch_counting(true);
+    m1infer::metal::reset_dispatch_counts();
+    const auto cands = runner->decode_step(tokens[pos], pos, state);
+    const auto counts = m1infer::metal::dispatch_counts();
+    m1infer::metal::set_dispatch_counting(false);
+
+    CHECK(cands[0].token_id < cfg.vocab_size);
+    CHECK(counts.waits >= 1);
+    CHECK(counts.waits <= 8);
+    CHECK(runner->deferred_miss_fallbacks() == fallbacks_before);
+
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
 }
 
 TEST_CASE("Gemma4MoeRunner exposes PrefillRunner seam and MTLHeap scratch tracked in MemoryLedger") {

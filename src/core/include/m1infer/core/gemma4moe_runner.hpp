@@ -26,6 +26,9 @@ struct Gemma4MoeRunnerOptions {
     std::string shader_dir;
     bool no_shader_cache = false;
     std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
+    // Deferred-miss decode (#123): one command buffer per decode token, with
+    // the miss path replayed only when the GPU-written miss flags say so.
+    bool deferred_miss_decode = true;
 };
 
 class Gemma4MoeRunner;
@@ -78,6 +81,8 @@ public:
     }
     PrefillRunner& prefill_runner() { return *prefill_runner_; }
     const ExpertCache::Stats& expert_cache_stats() const { return pool_->expert_cache().stats(); }
+    // Decode tokens discarded because a routed expert was non-resident (#123).
+    std::uint32_t deferred_miss_fallbacks() const { return deferred_miss_fallbacks_; }
 
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
@@ -143,11 +148,29 @@ private:
     };
     ModeAPrefetch maybe_prefetch(std::uint32_t layer, std::uint32_t side);
 
+    // Per-layer router buffers for the deferred-miss single-command-buffer
+    // pass (#123); the classic path shares one set with a ping-pong table.
+    struct RouterBuffers {
+        std::size_t slot_table = 0;
+        std::size_t topk_ids = 0;
+        std::size_t topk_weights = 0;
+        std::size_t topk_slots = 0;
+        std::size_t miss_flag = 0;
+    };
+
     void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
     void run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
                         const ActivationChunk& act);
     void run_dense_branch(void* cmd_buf, const LayerView& lw, std::uint32_t tokens,
                           bool prefill_math);
+    void build_slot_table_from_cache(std::uint32_t layer, std::size_t table_off);
+    bool all_experts_resident() const;
+    RouterBuffers classic_router_buffers(std::uint32_t layer) const;
+    RouterBuffers deferred_router_buffers(std::uint32_t layer) const;
+    std::span<const metal::TopKCandidate> decode_step_deferred_miss(std::int32_t token_id,
+                                                                    std::uint32_t pos,
+                                                                    ActivePrefixState& state,
+                                                                    std::uint32_t top_k);
     void run_chunk(std::uint32_t chunk_tokens, std::uint32_t start_pos, ActivePrefixState& state,
                    bool flush_tail, bool prefill_math);
     struct ExpertLoadItem {
@@ -196,7 +219,16 @@ private:
         off_moe_in_ = 0, off_moe_out_ = 0, off_moe_out2_ = 0, off_moe_scratch_ = 0,
         off_topk_ids_ = 0, off_topk_weights_ = 0, off_slot_table_ = 0, off_wave_ids_ = 0,
         off_wave_weights_ = 0, off_router_candidates_ = 0, off_topk_slots_ = 0, off_miss_flag_ = 0;
+    // Deferred-miss decode per-layer buffers (#123).
+    std::size_t off_layer_slot_tables_ = 0, off_layer_topk_ids_ = 0, off_layer_topk_weights_ = 0,
+                off_layer_miss_flags_ = 0;
     std::size_t off_topk_out_[2] = {0, 0};
+
+    bool deferred_miss_decode_ = true;
+    // Set while encode_deferred_miss_token() drives one layer of the single
+    // command buffer pass; run_layer_stage_impl then skips its usual pipeline.
+    bool optimistic_layer_ = false;
+    std::uint32_t deferred_miss_fallbacks_ = 0;
 
     std::uint32_t decode_slot_ = 0;
 };

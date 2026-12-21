@@ -788,16 +788,57 @@ def top1_margin(top_logprobs):
 
 def oracle_full_logprob_vector(completion_obj, vocab_size):
     """First completion_probabilities entry's top_logprobs -> dense vector
-    indexed by token id (logprob scale; compare via normalize_logits)."""
-    vec = [0.0] * vocab_size
+    indexed by token id (logprob scale; compare via normalize_logits).
+
+    Token ids the oracle did not return are imputed by spreading the remaining
+    probability mass uniformly over them (the maximum-entropy completion of the
+    distribution), not left at 0.0. 0.0 is a log-probability of 1, so the old
+    fill claimed every omitted token was certain and could dominate the cosine
+    norm whenever a response was truncated. With full coverage the result is
+    unchanged. Use oracle_logprob_coverage to see whether a response was
+    truncated at all."""
+    vec = [None] * vocab_size
+    probs = completion_obj.get("completion_probabilities") or []
+    if not probs or vocab_size <= 0:
+        return [0.0] * max(vocab_size, 0)
+    for e in probs[0].get("top_logprobs") or []:
+        try:
+            tid = int(e["id"])
+            logprob = float(e["logprob"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0 <= tid < vocab_size:
+            vec[tid] = logprob
+    present = [v for v in vec if v is not None]
+    missing = vocab_size - len(present)
+    if missing == 0:
+        return [float(v) for v in vec]
+    if not present:
+        return [0.0] * vocab_size
+    mass = sum(math.exp(v) for v in present)
+    remaining = 1.0 - mass
+    fill = math.log(remaining / missing) if remaining > 0.0 else min(present)
+    return [fill if v is None else float(v) for v in vec]
+
+
+def oracle_logprob_coverage(completion_obj, vocab_size):
+    """Fraction of the vocabulary present in the oracle's first
+    completion_probabilities entry. 1.0 means the vector is exact; less means
+    oracle_full_logprob_vector had to impute the rest."""
+    if vocab_size <= 0:
+        return 0.0
     probs = completion_obj.get("completion_probabilities") or []
     if not probs:
-        return vec
+        return 0.0
+    seen = set()
     for e in probs[0].get("top_logprobs") or []:
-        tid = int(e["id"])
+        try:
+            tid = int(e["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
         if 0 <= tid < vocab_size:
-            vec[tid] = float(e["logprob"])
-    return vec
+            seen.add(tid)
+    return len(seen) / float(vocab_size)
 
 
 class GateResult:
@@ -1372,14 +1413,17 @@ def _parity_cold(cfg, name, info, kv_f16):
     match, n_cmp = _token_match(m1_tokens, oracle_tokens)
     top1 = m1_tokens[:1] == oracle_tokens[:1] and argmax(m1_logits) == oracle_tokens[0]
     o_vec = oracle_full_logprob_vector(full_obj, len(m1_logits))
+    o_coverage = oracle_logprob_coverage(full_obj, len(m1_logits))
     # Shift-invariant: both sides are log-probabilities (the oracle already
     # is; m1infer's raw logits are normalized by log-softmax).
     cos = cosine(normalize_logits(m1_logits), o_vec)
     measured = {"cosine": round(cos, 6), "cosine_gate": gate_cos,
+                "oracle_coverage": round(o_coverage, 6),
                 "token_match": f"{match}/{n_cmp}", "top1": top1,
                 "m1_first_tokens": m1_tokens[:8], "oracle_first_tokens": oracle_tokens[:8]}
     ok = top1 and match == n_cmp == 32 and cos >= gate_cos
     detail = (f"cosine={cos:.6f} (gate >={gate_cos}) tokens={match}/{n_cmp} top1={top1}"
+              f" oracle_coverage={o_coverage:.4f}"
               + ("" if ok else " -- BELOW GATE"))
     return GateResult(label, "PASS" if ok else "FAIL", detail, measured)
 
