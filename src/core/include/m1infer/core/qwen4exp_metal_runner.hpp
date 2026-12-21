@@ -117,6 +117,14 @@ public:
     Qwen4ExpMetalState create_state(std::uint32_t max_seq_len,
                                     metal::KvQuantType kv_type = metal::KvQuantType::F16) const;
 
+    // Lifecycle hook for the shared Warm Prefix Turn (warm_turn.hpp): points
+    // the state's full-attention KV buffers at the owned pool, uploads the
+    // branch page table and seeds the token window at `cache_n`.
+    void bind_warm_branch(Qwen4ExpMetalState& state,
+                          std::span<const std::uint32_t> page_table,
+                          std::span<const std::int32_t> tokens,
+                          std::uint32_t cache_n);
+
     // Runs the trunk over `tokens` starting at `start_pos` and returns
     // full-vocabulary FP32 logits for the last token. `state` must already
     // hold exactly `start_pos` tokens: an empty state is a Cold Prefill, a

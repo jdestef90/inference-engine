@@ -1,4 +1,5 @@
 #include <m1infer/core/prefix_store.hpp>
+#include <m1infer/weights/file_io.hpp>
 #include <m1infer/weights/xxhash64.hpp>
 
 #include <algorithm>
@@ -127,22 +128,7 @@ bool pwrite_exact(int fd, const void* src, std::size_t n_bytes, std::uint64_t of
     return true;
 }
 
-bool pread_exact(int fd, void* dst, std::size_t n_bytes, std::uint64_t offset) {
-    auto* p = static_cast<std::uint8_t*>(dst);
-    std::size_t done = 0;
-    while (done < n_bytes) {
-        const ssize_t r = ::pread(fd, p + done, n_bytes - done, static_cast<off_t>(offset + done));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (r == 0) {
-            return false;
-        }
-        done += static_cast<std::size_t>(r);
-    }
-    return true;
-}
+using weights::pread_exact;
 
 void fsync_dir_best_effort(const std::filesystem::path& dir) {
     const int dfd = ::open(dir.c_str(), O_RDONLY);

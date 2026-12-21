@@ -83,6 +83,10 @@ public:
     }
     std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
     void set_max_chunk_tokens(std::uint32_t chunk_tokens);
+    // Lifecycle hooks used by the shared Warm Prefix Turn (warm_turn.hpp).
+    std::uint32_t vocab_size() const { return cfg_.vocab_size; }
+    void run_lm_head_wait(std::uint32_t token_row_idx);
+    const float* logits_ptr() const;
     std::uint64_t scratch_reserved_bytes() const { return scratch_reserved_; }
     void* scratch_heap() const { return scratch_.native_heap(); }
     void* hidden_buffer() const { return scratch_.native_buffer(); }

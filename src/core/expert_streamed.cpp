@@ -1,4 +1,5 @@
 #include <m1infer/core/expert_streamed.hpp>
+#include <m1infer/weights/file_io.hpp>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -13,25 +14,6 @@
 namespace m1infer::core {
 
 namespace {
-
-void pread_exact(int fd, void* dst, std::size_t n_bytes, std::uint64_t file_offset) {
-    auto* out = static_cast<std::uint8_t*>(dst);
-    std::size_t done = 0;
-    while (done < n_bytes) {
-        const ssize_t r =
-            ::pread(fd, out + done, n_bytes - done, static_cast<off_t>(file_offset + done));
-        if (r < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            throw std::runtime_error("ExpertStreamer: pread() failed");
-        }
-        if (r == 0) {
-            throw std::runtime_error("ExpertStreamer: unexpected EOF during pread()");
-        }
-        done += static_cast<std::size_t>(r);
-    }
-}
 
 int open_nocache_fd(const std::filesystem::path& path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
@@ -453,7 +435,8 @@ void ExpertStreamer::worker_loop(int fd) {
         std::exception_ptr error;
         try {
             if (item.job.bytes > 0) {
-                pread_exact(fd, item.job.dst, item.job.bytes, item.job.file_offset);
+                weights::pread_exact_or_throw(fd, item.job.dst, item.job.bytes,
+                                              item.job.file_offset, "ExpertStreamer");
             }
         } catch (...) {
             error = std::current_exception();

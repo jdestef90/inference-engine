@@ -1,5 +1,6 @@
 #include <m1infer/core/gemma4_mtp.hpp>
 #include <m1infer/core/quant_utils.hpp>
+#include <m1infer/core/runner_common.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -204,28 +205,6 @@ Gemma4KvTailRollback rollback_gemma4_kv_tail(const Gemma4Config& cfg,
 
 namespace {
 
-constexpr std::size_t align256_bytes(std::size_t v) {
-    return (v + 255u) & ~std::size_t(255u);
-}
-
-TensorSlice require_tensor_mtp(const RamResidentModelPool& pool, std::string_view name) {
-    const auto* tv = pool.find_tensor(name);
-    if (tv == nullptr) {
-        throw std::runtime_error("Gemma4AssistantRunner: missing required tensor '" +
-                                 std::string(name) + "'");
-    }
-    TensorSlice s;
-    s.mtl_buffer = pool.buffer().native_buffer();
-    s.offset = tv->buffer_offset;
-    s.qtype = to_metal_quant(tv->descriptor.type, "Gemma4AssistantRunner");
-    for (int i = 0; i < 4; ++i) s.ne[i] = tv->descriptor.dims[i];
-    return s;
-}
-
-bool has_tensor_mtp(const RamResidentModelPool& pool, std::string_view name) {
-    return pool.find_tensor(name) != nullptr;
-}
-
 void encode_linear_mtp(metal::DenseKernels& kernels,
                        void* enc,
                        const TensorSlice& w,
@@ -240,19 +219,6 @@ void encode_linear_mtp(metal::DenseKernels& kernels,
                         x_buf, x_offset, y_buf, y_offset, N, K, true, y_is_f16);
 }
 
-metal::ShaderLibraryOptions make_draft_shader_options(const Gemma4AssistantRunnerOptions& opts) {
-    metal::ShaderLibraryOptions slo;
-    slo.shader_dir = opts.shader_dir;
-    slo.no_shader_cache = opts.no_shader_cache;
-#ifdef M1INFER_EMBEDDED_SHADER_HEADER
-    if (slo.shader_dir.empty()) {
-        slo.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
-        slo.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
-    }
-#endif
-    return slo;
-}
-
 } // namespace
 
 Gemma4AssistantRunner::Gemma4AssistantRunner(const weights::GgufFile& draft_gguf,
@@ -264,7 +230,7 @@ Gemma4AssistantRunner::Gemma4AssistantRunner(const weights::GgufFile& draft_gguf
     : cfg_(Gemma4AssistantConfig::from_gguf(draft_gguf))
     , target_cfg_(target_cfg)
     , target_embedding_(target_embedding)
-    , shader_runtime_(device_.handle(), make_draft_shader_options(opts))
+    , shader_runtime_(device_.handle(), make_shader_options(opts))
     , kernels_(device_.handle(), shader_runtime_)
     , paged_attn_(device_.handle(), shader_runtime_)
     , ledger_(ledger) {
@@ -287,16 +253,16 @@ Gemma4AssistantRunner::Gemma4AssistantRunner(const weights::GgufFile& draft_gguf
             "Gemma4AssistantRunner: target needs both SWA and global layers");
     }
 
-    lm_head_ = require_tensor_mtp(draft_pool, "token_embd.weight");
-    if (has_tensor_mtp(draft_pool, "output.weight")) {
-        lm_head_ = require_tensor_mtp(draft_pool, "output.weight");
+    lm_head_ = require_tensor(draft_pool, "token_embd.weight");
+    if (has_tensor(draft_pool, "output.weight")) {
+        lm_head_ = require_tensor(draft_pool, "output.weight");
     }
-    output_norm_ = require_tensor_mtp(draft_pool, "output_norm.weight");
-    if (has_tensor_mtp(draft_pool, "rope_freqs.weight")) {
-        rope_freqs_ = require_tensor_mtp(draft_pool, "rope_freqs.weight");
+    output_norm_ = require_tensor(draft_pool, "output_norm.weight");
+    if (has_tensor(draft_pool, "rope_freqs.weight")) {
+        rope_freqs_ = require_tensor(draft_pool, "rope_freqs.weight");
     }
-    pre_proj_ = require_tensor_mtp(draft_pool, "nextn.pre_projection.weight");
-    post_proj_ = require_tensor_mtp(draft_pool, "nextn.post_projection.weight");
+    pre_proj_ = require_tensor(draft_pool, "nextn.pre_projection.weight");
+    post_proj_ = require_tensor(draft_pool, "nextn.post_projection.weight");
     if (pre_proj_.ne[0] != 2ULL * cfg_.backbone_dim ||
         pre_proj_.ne[1] != cfg_.d_model ||
         post_proj_.ne[0] != cfg_.d_model ||
@@ -308,17 +274,17 @@ Gemma4AssistantRunner::Gemma4AssistantRunner(const weights::GgufFile& draft_gguf
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         auto& lw = layers_[l];
         const std::string p = "blk." + std::to_string(l) + ".";
-        lw.attn_norm = require_tensor_mtp(draft_pool, p + "attn_norm.weight");
-        lw.post_attention_norm = require_tensor_mtp(draft_pool, p + "post_attention_norm.weight");
-        lw.ffn_norm = require_tensor_mtp(draft_pool, p + "ffn_norm.weight");
-        lw.ffn_post_norm = require_tensor_mtp(draft_pool, p + "post_ffw_norm.weight");
-        lw.attn_q = require_tensor_mtp(draft_pool, p + "attn_q.weight");
-        lw.attn_q_norm = require_tensor_mtp(draft_pool, p + "attn_q_norm.weight");
-        lw.attn_output = require_tensor_mtp(draft_pool, p + "attn_output.weight");
-        lw.ffn_gate = require_tensor_mtp(draft_pool, p + "ffn_gate.weight");
-        lw.ffn_up = require_tensor_mtp(draft_pool, p + "ffn_up.weight");
-        lw.ffn_down = require_tensor_mtp(draft_pool, p + "ffn_down.weight");
-        if (has_tensor_mtp(draft_pool, p + "layer_output_scale.weight")) {
+        lw.attn_norm = require_tensor(draft_pool, p + "attn_norm.weight");
+        lw.post_attention_norm = require_tensor(draft_pool, p + "post_attention_norm.weight");
+        lw.ffn_norm = require_tensor(draft_pool, p + "ffn_norm.weight");
+        lw.ffn_post_norm = require_tensor(draft_pool, p + "post_ffw_norm.weight");
+        lw.attn_q = require_tensor(draft_pool, p + "attn_q.weight");
+        lw.attn_q_norm = require_tensor(draft_pool, p + "attn_q_norm.weight");
+        lw.attn_output = require_tensor(draft_pool, p + "attn_output.weight");
+        lw.ffn_gate = require_tensor(draft_pool, p + "ffn_gate.weight");
+        lw.ffn_up = require_tensor(draft_pool, p + "ffn_up.weight");
+        lw.ffn_down = require_tensor(draft_pool, p + "ffn_down.weight");
+        if (has_tensor(draft_pool, p + "layer_output_scale.weight")) {
             const auto* tv = draft_pool.find_tensor(p + "layer_output_scale.weight");
             const auto* base = static_cast<const std::uint8_t*>(draft_pool.buffer().contents()) +
                                tv->buffer_offset;
@@ -340,30 +306,30 @@ Gemma4AssistantRunner::Gemma4AssistantRunner(const weights::GgufFile& draft_gguf
     const std::size_t zero_cols = std::max<std::size_t>(cfg_.backbone_dim, cfg_.d_model);
     std::size_t cur = 0;
     off_xh_ = cur;
-    cur = align256_bytes(cur + 2 * static_cast<std::size_t>(cfg_.backbone_dim) * f16);
+    cur = align256(cur + 2 * static_cast<std::size_t>(cfg_.backbone_dim) * f16);
     off_hidden_ = cur;
-    cur = align256_bytes(cur + cfg_.d_model * f16);
+    cur = align256(cur + cfg_.d_model * f16);
     off_norm_ = cur;
-    cur = align256_bytes(cur + cfg_.d_model * f16);
+    cur = align256(cur + cfg_.d_model * f16);
     off_zero_ = cur;
-    cur = align256_bytes(cur + zero_cols * f16);
+    cur = align256(cur + zero_cols * f16);
     off_q_ = cur;
-    cur = align256_bytes(cur + q_cols * f16);
+    cur = align256(cur + q_cols * f16);
     off_attn_out_ = cur;
-    cur = align256_bytes(cur + q_cols * f16);
+    cur = align256(cur + q_cols * f16);
     off_ffn_gate_ = cur;
-    cur = align256_bytes(cur + cfg_.d_ff * f16);
+    cur = align256(cur + cfg_.d_ff * f16);
     off_ffn_up_ = cur;
-    cur = align256_bytes(cur + cfg_.d_ff * f16);
+    cur = align256(cur + cfg_.d_ff * f16);
     off_logits_ = cur;
-    cur = align256_bytes(cur + static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float));
+    cur = align256(cur + static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float));
     off_topk_scratch_ = cur;
-    cur = align256_bytes(cur + std::max<std::size_t>(
+    cur = align256(cur + std::max<std::size_t>(
         metal::DenseKernels::topk_scratch_bytes(cfg_.vocab_size, 1), 256));
     off_topk_out_ = cur;
-    cur = align256_bytes(cur + sizeof(metal::TopKCandidate));
+    cur = align256(cur + sizeof(metal::TopKCandidate));
     off_token_ids_ = cur;
-    cur = align256_bytes(cur + 64 * sizeof(std::uint32_t));
+    cur = align256(cur + 64 * sizeof(std::uint32_t));
 
     scratch_ = metal::ScratchHeap(cur, device_.handle());
     if (ledger_ != nullptr) {

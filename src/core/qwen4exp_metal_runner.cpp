@@ -6,6 +6,7 @@
 #include <m1infer/core/qwen4exp_ple.hpp>
 #include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/stage_profiler.hpp>
+#include <m1infer/core/warm_turn.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -50,33 +51,6 @@ std::uint16_t f32_to_bf16_bits(float v) {
     const std::uint32_t lsb = (bits >> 16) & 1u;
     bits += 0x7fffu + lsb;
     return static_cast<std::uint16_t>(bits >> 16);
-}
-
-metal::ShaderLibraryOptions make_shader_options(const Qwen4ExpMetalRunnerOptions& opts) {
-    metal::ShaderLibraryOptions slo;
-    slo.shader_dir = opts.shader_dir;
-    slo.no_shader_cache = opts.no_shader_cache;
-#ifdef M1INFER_EMBEDDED_SHADER_HEADER
-    if (slo.shader_dir.empty()) {
-        slo.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
-        slo.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
-    }
-#endif
-    return slo;
-}
-
-TensorSlice require_tensor(const ExpertStreamedModelPool& pool, std::string_view name) {
-    const auto* tv = pool.find_tensor(name);
-    if (tv == nullptr) {
-        throw std::runtime_error("Qwen4ExpMetalRunner: missing required tensor '" +
-                                 std::string(name) + "'");
-    }
-    TensorSlice s;
-    s.mtl_buffer = pool.dense_buffer().native_buffer();
-    s.offset = tv->buffer_offset;
-    s.qtype = to_metal_quant(tv->descriptor.type, "Qwen4ExpMetalRunner");
-    for (int i = 0; i < 4; ++i) s.ne[i] = tv->descriptor.dims[i];
-    return s;
 }
 
 // Tokens per PLE kernel batch. The PLE sublayer is one layer, so a chunk is
@@ -732,6 +706,67 @@ void Qwen4ExpMetalRunner::upload_page_table(Qwen4ExpMetalState& state,
     std::copy(page_table.begin(), page_table.end(), dst);
 }
 
+void Qwen4ExpMetalRunner::bind_warm_branch(Qwen4ExpMetalState& state,
+                                           std::span<const std::uint32_t> page_table,
+                                           std::span<const std::int32_t> tokens,
+                                           std::uint32_t cache_n) {
+    state.reset();
+    bind_prefix_state(state);
+    upload_page_table(state, page_table);
+    state.tokens.assign(tokens.begin(), tokens.begin() + cache_n);
+    state.prefix.current_seq_len = cache_n;
+}
+
+namespace {
+
+// Family policy of a qwen4exp Warm Prefix Turn for the shared lifecycle
+// (warm_turn.hpp): the Metal trunk evaluates inline over the owned KV pages.
+struct Qwen4MetalTurnOps {
+    Qwen4ExpMetalRunner& r;
+    Qwen4ExpPrefixPool& pool;
+    std::uint32_t chunk;
+
+    void validate(Qwen4ExpMetalState& state, std::span<const std::int32_t> tokens) {
+        if (tokens.size() >
+            static_cast<std::uint64_t>(pool.max_pool_pages()) * state.prefix.page_tokens) {
+            throw std::invalid_argument(
+                "Qwen4ExpMetalRunner::prefill_warm: sequence exceeds capacity");
+        }
+    }
+    std::uint32_t max_chunk_tokens() { return chunk; }
+    bool plan_fits(Qwen4ExpMetalState&, const PrefixCache::BranchWritePlan& plan) {
+        return plan.page_table.size() <= pool.max_pool_pages();
+    }
+    void before_plan(Qwen4ExpPrefixPool& p,
+                     std::span<const std::int32_t> tokens,
+                     PrefixCache& cache) {
+        if (p.kv_pages().page_tokens > 0) {
+            const std::uint32_t needed_pages =
+                (static_cast<std::uint32_t>(tokens.size()) + p.kv_pages().page_tokens - 1u) /
+                p.kv_pages().page_tokens;
+            p.ensure_capacity(cache.stats().active_physical_pages + needed_pages);
+        }
+    }
+    void bind_plan(Qwen4ExpMetalState& state,
+                   const PrefixCache::BranchWritePlan& plan,
+                   std::span<const std::int32_t> tokens,
+                   std::uint32_t cache_n) {
+        r.bind_warm_branch(state, plan.page_table, tokens, cache_n);
+    }
+    void reset(Qwen4ExpMetalState&) {}
+    std::vector<float> evaluate(Qwen4ExpMetalState& state,
+                                std::span<const std::int32_t> tokens,
+                                std::uint32_t pos,
+                                bool) {
+        return r.eval_logits_f32(tokens, state, pos);
+    }
+    void set_position(Qwen4ExpMetalState& state, std::uint32_t pos) {
+        state.prefix.current_seq_len = pos;
+    }
+};
+
+} // namespace
+
 Qwen4ExpWarmResult Qwen4ExpMetalRunner::prefill_warm(
     std::span<const std::int32_t> tokens, Qwen4ExpMetalState& state,
     const Qwen4ExpWarmOptions& opts) {
@@ -785,103 +820,20 @@ Qwen4ExpWarmResult Qwen4ExpMetalRunner::prefill_warm(
         return result;
     }
 
-    // A long prompt may need more KV Pages than the pool started with: grow it
-    // (within the Memory Ledger) instead of rejecting the warm turn.
-    if (prefix_pool_->kv_pages().page_tokens > 0) {
-        const std::uint32_t needed_pages =
-            (total + prefix_pool_->kv_pages().page_tokens - 1u) /
-            prefix_pool_->kv_pages().page_tokens;
-        // Existing branches keep their pages; the new plan shares some and
-        // allocates the rest, so reserve both.
-        prefix_pool_->ensure_capacity(cache.stats().active_physical_pages +
-                                      needed_pages);
-    }
-    if (tokens.size() > static_cast<std::uint64_t>(prefix_pool_->max_pool_pages()) *
-                             prefix_pool_->kv_pages().page_tokens) {
-        throw std::invalid_argument(
-            "Qwen4ExpMetalRunner::prefill_warm: sequence exceeds capacity");
-    }
-
-    auto plan = cache.begin_branch_write(tokens, match);
-    if (plan.page_table.size() > prefix_pool_->max_pool_pages()) {
-        cache.abort_branch_write(plan.pin_handle, {}, plan, opts.branch_id, std::nullopt);
-        throw std::runtime_error(
-            "Qwen4ExpMetalRunner::prefill_warm: page table exceeds the KV page pool");
-    }
-
-    state.reset();
-    bind_prefix_state(state);
-    upload_page_table(state, plan.page_table);
-    if (match.checkpoint != nullptr) {
-        if (match.checkpoint->token_pos != cache_n) {
-            cache.abort_branch_write(plan.pin_handle, {}, plan, opts.branch_id, std::nullopt);
-            throw std::runtime_error(
-                "Qwen4ExpMetalRunner::prefill_warm: checkpoint does not match cache_n");
-        }
-        prefix_pool_->restore_checkpoint(state, *match.checkpoint);
-    }
-    state.tokens.assign(tokens.begin(), tokens.begin() + cache_n);
-    state.prefix.current_seq_len = cache_n;
-
-    std::vector<PrefixCheckpointData> captured;
-    const std::uint32_t periodic = cache.config().periodic_checkpoint_interval;
-    std::uint32_t pos = cache_n;
-
-    while (pos < total) {
-        if (opts.should_abort && opts.should_abort()) {
-            const std::uint32_t last_cp_pos =
-                captured.empty() ? cache_n : captured.back().token_pos;
-            std::vector<PrefixCheckpointData> commit_cps = captured;
-            if (pos - last_cp_pos >= cache.config().abort_checkpoint_min_new_tokens) {
-                commit_cps.push_back(prefix_pool_->capture_checkpoint(
-                    state, CheckpointKind::AbortBoundary, pos, opts.branch_id));
-            }
-            result.checkpoints_captured = static_cast<std::uint32_t>(commit_cps.size());
-            result.prompt_n = pos - cache_n;
-            result.aborted = true;
-            if (pos > cache_n) {
-                cache.commit_branch_write(plan.pin_handle, tokens.first(pos), plan,
-                                          opts.branch_id, std::move(commit_cps));
-            } else {
-                cache.abort_branch_write(plan.pin_handle, tokens.first(pos), plan,
-                                         opts.branch_id, std::nullopt);
-            }
-            return result;
-        }
-
-        const std::uint32_t chunk =
-            opts.chunk_tokens > 0 ? opts.chunk_tokens : max_chunk_tokens_;
-        std::uint32_t next_stop = std::min(total, pos + chunk);
-        if (opts.system_prefix_len > pos && opts.system_prefix_len < next_stop) {
-            next_stop = opts.system_prefix_len;
-        }
-        if (periodic > 0) {
-            const std::uint32_t next_periodic = ((pos / periodic) + 1u) * periodic;
-            if (next_periodic > pos && next_periodic < next_stop) next_stop = next_periodic;
-        }
-
-        result.logits = eval_logits_f32(tokens.subspan(pos, next_stop - pos), state, pos);
-        pos = next_stop;
-
-        if (opts.system_prefix_len > 0 && pos == opts.system_prefix_len && pos > cache_n) {
-            captured.push_back(prefix_pool_->capture_checkpoint(
-                state, CheckpointKind::SystemBoundary, pos, opts.branch_id));
-        } else if (periodic > 0 && (pos % periodic) == 0 && pos < total) {
-            captured.push_back(prefix_pool_->capture_checkpoint(
-                state, CheckpointKind::Periodic, pos, opts.branch_id));
-        }
-    }
-
-    if (opts.capture_turn_tip && total > cache_n) {
-        captured.push_back(prefix_pool_->capture_checkpoint(
-            state, CheckpointKind::TurnTip, total, opts.branch_id));
-    }
-    result.prompt_n = total - cache_n;
-    result.checkpoints_captured = static_cast<std::uint32_t>(captured.size());
-    cache.commit_branch_write(plan.pin_handle, tokens, plan, opts.branch_id,
-                              std::move(captured));
+    const std::uint32_t chunk = opts.chunk_tokens > 0 ? opts.chunk_tokens : max_chunk_tokens_;
+    Qwen4MetalTurnOps ops{*this, *prefix_pool_, chunk};
+    WarmTurnPolicy policy;
+    policy.reset_on_miss = false; // bind_warm_branch resets and binds the KV pages
+    auto out = run_warm_turn_core(state, *prefix_pool_, tokens, opts, ops, policy, &match,
+                                   restore_ms, result.restored_from_prefix_store);
+    result.cache_n = out.cache_n;
+    result.prompt_n = out.prompt_n;
+    result.checkpoints_captured = out.checkpoints_captured;
+    result.aborted = out.aborted;
+    result.logits = std::move(out.logits);
     return result;
 }
+
 
 std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32_warm(
     std::span<const std::int32_t> tokens, Qwen4ExpMetalState& state,
@@ -1156,9 +1108,9 @@ void Qwen4ExpMetalRunner::run_moe_router(std::uint32_t layer, std::uint32_t n_to
     StageProfiler& prof = StageProfiler::instance();
     if (prof.enabled()) prof.start();
     encode_linear(kernels_, enc, lv.router, sb, x_ffn_offset, sb, off_router_, n_tokens,
-                  /*y_is_f16=*/false);
+                  /*x_is_f16=*/true, /*y_is_f16=*/false);
     encode_linear(kernels_, enc, lv.shexp_gate_inp, sb, x_ffn_offset, sb, off_shexp_scalar_,
-                  n_tokens, /*y_is_f16=*/false);
+                  n_tokens, /*x_is_f16=*/true, /*y_is_f16=*/false);
     if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.router_encode"));
 }
 
@@ -1527,7 +1479,7 @@ void Qwen4ExpMetalRunner::run_output_head(std::uint32_t token_row,
     {
         void* cmd = kernels_.new_command_buffer();
         encode_linear(kernels_, cmd, output_weight_, sb, off_head_, sb, off_logits_, 1,
-                      /*y_is_f16=*/false);
+                      /*x_is_f16=*/true, /*y_is_f16=*/false);
         commit_wait_profiled(kernels_, cmd, prof, "output_head.lm_head");
     }
     const auto* ptr = reinterpret_cast<const float*>(

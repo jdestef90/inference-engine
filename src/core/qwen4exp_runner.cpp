@@ -3,6 +3,8 @@
 #include <m1infer/core/qwen4exp_prefix.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/core/stage_profiler.hpp>
+#include <m1infer/core/warm_turn.hpp>
+#include <m1infer/weights/file_io.hpp>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -316,20 +318,7 @@ struct ScopedFd {
 };
 
 void pread_exact(int fd, void* dst, std::uint64_t n_bytes, std::uint64_t file_offset) {
-    auto* out = static_cast<std::uint8_t*>(dst);
-    std::uint64_t done = 0;
-    while (done < n_bytes) {
-        const ssize_t r = ::pread(fd, out + done, static_cast<std::size_t>(n_bytes - done),
-                                 static_cast<off_t>(file_offset + done));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            throw std::runtime_error("Qwen4ExpWeights: pread() failed");
-        }
-        if (r == 0) {
-            throw std::runtime_error("Qwen4ExpWeights: unexpected EOF during pread()");
-        }
-        done += static_cast<std::uint64_t>(r);
-    }
+    weights::pread_exact_or_throw(fd, dst, n_bytes, file_offset, "Qwen4ExpWeights");
 }
 
 std::string layer_prefix(std::uint32_t layer) {
@@ -1875,6 +1864,61 @@ namespace {
 constexpr std::uint32_t kQwen4WarmChunkTokens = 64;
 } // namespace
 
+namespace {
+
+// Family policy of a qwen4exp Warm Prefix Turn for the shared lifecycle
+// (warm_turn.hpp): the CPU reference evaluates inline and owns its KV pages.
+struct Qwen4CpuTurnOps {
+    const Qwen4ExpRunner& r;
+    Qwen4ExpPrefixPool& pool;
+    std::uint32_t chunk;
+
+    void validate(Qwen4ExpRunner::ForwardState& state,
+                  std::span<const std::int32_t> tokens) {
+        if (tokens.size() > state.max_tokens) {
+            throw std::runtime_error(
+                "Qwen4ExpRunner::prefill_warm: sequence exceeds ForwardState capacity");
+        }
+    }
+    std::uint32_t max_chunk_tokens() { return chunk; }
+    bool plan_fits(Qwen4ExpRunner::ForwardState&,
+                   const PrefixCache::BranchWritePlan& plan) {
+        return plan.page_table.size() <= pool.max_pool_pages();
+    }
+    void before_plan(Qwen4ExpPrefixPool& p,
+                     std::span<const std::int32_t> tokens,
+                     PrefixCache& cache) {
+        if (p.kv_pages().page_tokens > 0) {
+            const std::uint32_t needed_pages =
+                (static_cast<std::uint32_t>(tokens.size()) + p.kv_pages().page_tokens - 1u) /
+                p.kv_pages().page_tokens;
+            p.ensure_capacity(cache.stats().active_physical_pages + needed_pages);
+        }
+    }
+    void bind_plan(Qwen4ExpRunner::ForwardState& state,
+                   const PrefixCache::BranchWritePlan& plan,
+                   std::span<const std::int32_t> tokens,
+                   std::uint32_t cache_n) {
+        state.reset();
+        state.kv_pages = &pool.kv_pages();
+        state.page_table = plan.page_table;
+        state.n_tokens = cache_n;
+        state.tokens.assign(tokens.begin(), tokens.begin() + cache_n);
+    }
+    void reset(Qwen4ExpRunner::ForwardState&) {}
+    std::vector<float> evaluate(Qwen4ExpRunner::ForwardState& state,
+                                std::span<const std::int32_t> tokens,
+                                std::uint32_t pos,
+                                bool) {
+        return r.eval_logits_f32(tokens, state, pos);
+    }
+    void set_position(Qwen4ExpRunner::ForwardState& state, std::uint32_t pos) {
+        state.n_tokens = pos;
+    }
+};
+
+} // namespace
+
 Qwen4ExpWarmResult Qwen4ExpRunner::prefill_warm(
     std::span<const std::int32_t> tokens, Qwen4ExpPrefixPool& pool, ForwardState& state,
     const Qwen4ExpWarmOptions& opts) const {
@@ -1923,96 +1967,21 @@ Qwen4ExpWarmResult Qwen4ExpRunner::prefill_warm(
         return result;
     }
 
-    // A long prompt may need more KV Pages than the pool started with: grow it
-    // (within the Memory Ledger) instead of rejecting the warm turn.
-    if (pool.kv_pages().page_tokens > 0) {
-        const std::uint32_t needed_pages =
-            (total + pool.kv_pages().page_tokens - 1u) / pool.kv_pages().page_tokens;
-        // Existing branches keep their pages; the new plan shares some and
-        // allocates the rest, so reserve both.
-        pool.ensure_capacity(cache.stats().active_physical_pages + needed_pages);
-    }
-
-    auto plan = cache.begin_branch_write(tokens, match);
-    if (plan.page_table.size() > pool.max_pool_pages()) {
-        cache.abort_branch_write(plan.pin_handle, {}, plan, opts.branch_id, std::nullopt);
-        throw std::runtime_error(
-            "Qwen4ExpRunner::prefill_warm: page table exceeds the KV page pool");
-    }
-
-    state.reset();
-    state.kv_pages = &pool.kv_pages();
-    state.page_table = plan.page_table;
-    if (match.checkpoint != nullptr) {
-        if (match.checkpoint->token_pos != cache_n) {
-            cache.abort_branch_write(plan.pin_handle, {}, plan, opts.branch_id, std::nullopt);
-            throw std::runtime_error(
-                "Qwen4ExpRunner::prefill_warm: checkpoint does not match cache_n");
-        }
-        pool.restore_checkpoint(state, *match.checkpoint);
-    }
-    state.n_tokens = cache_n;
-    state.tokens.assign(tokens.begin(), tokens.begin() + cache_n);
-
-    std::vector<PrefixCheckpointData> captured;
-    const std::uint32_t periodic = cache.config().periodic_checkpoint_interval;
-    std::uint32_t pos = cache_n;
-
-    while (pos < total) {
-        if (opts.should_abort && opts.should_abort()) {
-            const std::uint32_t last_cp_pos =
-                captured.empty() ? cache_n : captured.back().token_pos;
-            std::vector<PrefixCheckpointData> commit_cps = captured;
-            if (pos - last_cp_pos >= cache.config().abort_checkpoint_min_new_tokens) {
-                commit_cps.push_back(pool.capture_checkpoint(
-                    state, CheckpointKind::AbortBoundary, pos, opts.branch_id));
-            }
-            result.checkpoints_captured = static_cast<std::uint32_t>(commit_cps.size());
-            result.prompt_n = pos - cache_n;
-            result.aborted = true;
-            if (pos > cache_n) {
-                cache.commit_branch_write(plan.pin_handle, tokens.first(pos), plan,
-                                          opts.branch_id, std::move(commit_cps));
-            } else {
-                cache.abort_branch_write(plan.pin_handle, tokens.first(pos), plan,
-                                         opts.branch_id, std::nullopt);
-            }
-            return result;
-        }
-
-        const std::uint32_t chunk = opts.chunk_tokens > 0 ? opts.chunk_tokens
-                                                          : kQwen4WarmChunkTokens;
-        std::uint32_t next_stop = std::min(total, pos + chunk);
-        if (opts.system_prefix_len > pos && opts.system_prefix_len < next_stop) {
-            next_stop = opts.system_prefix_len;
-        }
-        if (periodic > 0) {
-            const std::uint32_t next_periodic = ((pos / periodic) + 1u) * periodic;
-            if (next_periodic > pos && next_periodic < next_stop) next_stop = next_periodic;
-        }
-
-        result.logits = eval_logits_f32(tokens.subspan(pos, next_stop - pos), state, pos);
-        pos = next_stop;
-
-        if (opts.system_prefix_len > 0 && pos == opts.system_prefix_len && pos > cache_n) {
-            captured.push_back(pool.capture_checkpoint(
-                state, CheckpointKind::SystemBoundary, pos, opts.branch_id));
-        } else if (periodic > 0 && (pos % periodic) == 0 && pos < total) {
-            captured.push_back(pool.capture_checkpoint(
-                state, CheckpointKind::Periodic, pos, opts.branch_id));
-        }
-    }
-
-    if (opts.capture_turn_tip && total > cache_n) {
-        captured.push_back(
-            pool.capture_checkpoint(state, CheckpointKind::TurnTip, total, opts.branch_id));
-    }
-    result.prompt_n = total - cache_n;
-    result.checkpoints_captured = static_cast<std::uint32_t>(captured.size());
-    cache.commit_branch_write(plan.pin_handle, tokens, plan, opts.branch_id,
-                              std::move(captured));
+    const std::uint32_t chunk =
+        opts.chunk_tokens > 0 ? opts.chunk_tokens : kQwen4WarmChunkTokens;
+    Qwen4CpuTurnOps ops{*this, pool, chunk};
+    WarmTurnPolicy policy;
+    policy.reset_on_miss = false; // bind_plan resets and binds the KV pages
+    auto out = run_warm_turn_core(state, pool, tokens, opts, ops, policy, &match, restore_ms,
+                                  result.restored_from_prefix_store);
+    result.cache_n = out.cache_n;
+    result.prompt_n = out.prompt_n;
+    result.checkpoints_captured = out.checkpoints_captured;
+    result.aborted = out.aborted;
+    result.logits = std::move(out.logits);
     return result;
 }
+
 
 std::vector<float> Qwen4ExpRunner::eval_logits_f32_warm(
     std::span<const std::int32_t> tokens, Qwen4ExpPrefixPool& pool, ForwardState& state,

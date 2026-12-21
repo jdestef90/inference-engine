@@ -1,6 +1,8 @@
 #include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
+#include <m1infer/core/runner_common.hpp>
 #include <m1infer/core/stage_profiler.hpp>
+#include <m1infer/core/warm_turn.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -18,69 +20,10 @@ namespace m1infer::core {
 
 namespace {
 
-constexpr std::size_t align256(std::size_t v) {
-    return (v + 255u) & ~std::size_t(255u);
-}
-
 // Slot-table pool id for a routed expert that is not resident. The GPU
 // router finalize turns it into a miss flag instead of an invalid dispatch.
 constexpr std::uint32_t kMoEInvalidPool = 0xFFFFFFFFu;
 constexpr std::size_t kNoTopkSlots = static_cast<std::size_t>(-1);
-
-TensorSlice require_tensor(const ExpertStreamedModelPool& pool, std::string_view name) {
-    const auto* tv = pool.find_tensor(name);
-    if (tv == nullptr) {
-        throw std::runtime_error("Qwen35MoeRunner: missing required tensor '" +
-                                 std::string(name) + "'");
-    }
-    TensorSlice s;
-    s.mtl_buffer = pool.dense_buffer().native_buffer();
-    s.offset = tv->buffer_offset;
-    s.qtype = to_metal_quant(tv->descriptor.type, "Qwen35MoeRunner");
-    for (int i = 0; i < 4; ++i) {
-        s.ne[i] = tv->descriptor.dims[i];
-    }
-    return s;
-}
-
-void encode_linear(metal::DenseKernels& kernels, void* cmd_buf, const TensorSlice& w,
-                   const void* x_buf, std::size_t x_offset, void* y_buf, std::size_t y_offset,
-                   std::uint32_t M, bool x_is_f16 = true, bool y_is_f16 = true) {
-    const std::uint32_t K = static_cast<std::uint32_t>(w.ne[0]);
-    const std::uint32_t N = static_cast<std::uint32_t>(w.ne[1]);
-    kernels.encode_linear(cmd_buf, w.qtype, w.mtl_buffer, w.offset, x_buf, x_offset, y_buf,
-                          y_offset, M, N, K, x_is_f16, y_is_f16);
-}
-
-// Fuse several projections that read the same x into one dispatch (M == 1
-// decode only; the kernel falls back to sequential dispatches otherwise).
-void encode_linear_multi(metal::DenseKernels& kernels, void* cmd_buf,
-                         const TensorSlice* w, const std::size_t* y_offsets,
-                         std::uint32_t n, void* y_buf, const void* x_buf,
-                         std::size_t x_offset, std::uint32_t M, bool x_is_f16 = true,
-                         bool y_is_f16 = true) {
-    metal::DenseKernels::LinearProjectionSpec specs[4]{};
-    for (std::uint32_t i = 0; i < n; ++i) {
-        specs[i] = {w[i].qtype, w[i].mtl_buffer, w[i].offset, y_buf, y_offsets[i],
-                    static_cast<std::uint32_t>(w[i].ne[1])};
-    }
-    kernels.encode_linear_multi(cmd_buf, x_buf, x_offset, M,
-                                static_cast<std::uint32_t>(w[0].ne[0]), specs, n, x_is_f16,
-                                y_is_f16);
-}
-
-metal::ShaderLibraryOptions make_shader_options(const Qwen35MoeRunnerOptions& opts) {
-    metal::ShaderLibraryOptions slo;
-    slo.shader_dir = opts.shader_dir;
-    slo.no_shader_cache = opts.no_shader_cache;
-#ifdef M1INFER_EMBEDDED_SHADER_HEADER
-    if (slo.shader_dir.empty()) {
-        slo.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
-        slo.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
-    }
-#endif
-    return slo;
-}
 
 } // namespace
 
@@ -1364,118 +1307,7 @@ WarmPrefillResult Qwen35MoeRunner::prefill_warm(std::span<const std::int32_t> to
                                                 Qwen35PrefixPool& prefix_pool,
                                                 ActivePrefixState& state,
                                                 const WarmPrefillOptions& opts) {
-    if (tokens.empty()) {
-        return {};
-    }
-    if (tokens.size() > state.max_seq_len()) {
-        throw std::runtime_error("Qwen35MoeRunner::prefill_warm: sequence exceeds capacity");
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    double restore_ms = 0.0;
-    const bool restored = prefix_pool.try_restore_from_prefix_store(tokens, opts.branch_id,
-                                                                    &restore_ms);
-    auto& cache = prefix_pool.cache();
-    const auto match = cache.lookup(tokens);
-    const std::uint32_t cache_n = match.cache_n;
-    auto plan = cache.begin_branch_write(tokens, match);
-    if (plan.page_table.size() > state.max_pages) {
-        cache.abort_branch_write(plan.pin_handle, {}, plan, opts.branch_id, std::nullopt);
-        throw std::runtime_error("Qwen35MoeRunner::prefill_warm: page_table exceeds max_pages");
-    }
-    auto* pt = static_cast<std::uint32_t*>(state.page_table_buf.contents());
-    for (std::size_t i = 0; i < plan.page_table.size(); ++i) {
-        pt[i] = plan.page_table[i];
-    }
-    if (match.checkpoint != nullptr) {
-        prefix_pool.restore_checkpoint(state, *match.checkpoint);
-    } else {
-        state.reset();
-    }
-    std::vector<PrefixCheckpointData> captured;
-    const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
-    const std::uint32_t periodic = cache.config().periodic_checkpoint_interval;
-    std::uint32_t pos = cache_n;
-    while (pos < total) {
-        if (opts.should_abort && opts.should_abort()) {
-            const std::uint32_t last_cp_pos = captured.empty() ? cache_n : captured.back().token_pos;
-            std::vector<PrefixCheckpointData> commit_cps = captured;
-            if (pos - last_cp_pos >= cache.config().abort_checkpoint_min_new_tokens) {
-                commit_cps.push_back(prefix_pool.capture_checkpoint(
-                    state, CheckpointKind::AbortBoundary, pos, opts.branch_id));
-            }
-            const std::uint32_t n_cp = static_cast<std::uint32_t>(commit_cps.size());
-            if (pos > cache_n) {
-                cache.commit_branch_write(plan.pin_handle, tokens.subspan(0, pos), plan,
-                                          opts.branch_id, std::move(commit_cps));
-            } else {
-                cache.abort_branch_write(plan.pin_handle, tokens.subspan(0, pos), plan,
-                                         opts.branch_id, std::nullopt);
-            }
-            state.current_seq_len = pos;
-            const auto t1 = std::chrono::steady_clock::now();
-            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            return WarmPrefillResult{cache_n, pos - cache_n, ms, ms, restore_ms, restored, true,
-                                     n_cp};
-        }
-        std::uint32_t next_stop = std::min(total, pos + max_chunk_tokens_);
-        if (opts.system_prefix_len > pos && opts.system_prefix_len < next_stop) {
-            next_stop = opts.system_prefix_len;
-        }
-        if (periodic > 0) {
-            const std::uint32_t next_periodic = ((pos / periodic) + 1u) * periodic;
-            if (next_periodic > pos && next_periodic < next_stop) {
-                next_stop = next_periodic;
-            }
-        }
-        const std::uint32_t chunk_n = next_stop - pos;
-        prefill(tokens.subspan(pos, chunk_n), state, pos);
-        pos = next_stop;
-        if (opts.system_prefix_len > 0 && pos == opts.system_prefix_len && pos > cache_n) {
-            captured.push_back(prefix_pool.capture_checkpoint(state, CheckpointKind::SystemBoundary,
-                                                            pos, opts.branch_id));
-        } else if (periodic > 0 && (pos % periodic) == 0 && pos < total) {
-            captured.push_back(prefix_pool.capture_checkpoint(state, CheckpointKind::Periodic, pos,
-                                                            opts.branch_id));
-        }
-    }
-    if (opts.capture_turn_tip && total > cache_n) {
-        captured.push_back(prefix_pool.capture_checkpoint(state, CheckpointKind::TurnTip, total,
-                                                        opts.branch_id));
-    }
-    const std::uint32_t n_cp = static_cast<std::uint32_t>(captured.size());
-    std::optional<PrefixCheckpointData> async_cp;
-    if (!captured.empty() && captured.back().token_pos == total) {
-        async_cp = captured.back();
-    }
-    std::vector<PrefixCheckpointData> extra_store_cps;
-    for (const auto& cp : captured) {
-        if (cp.token_pos > cache_n && cp.token_pos < total &&
-            (cp.kind == CheckpointKind::SystemBoundary || cp.kind == CheckpointKind::Periodic)) {
-            extra_store_cps.push_back(cp);
-        }
-    }
-    cache.commit_branch_write(plan.pin_handle, tokens, plan, opts.branch_id, std::move(captured));
-    state.current_seq_len = total;
-    if (total > cache_n) {
-        for (const auto& cp : extra_store_cps) {
-            const std::size_t cp_pages =
-                (static_cast<std::size_t>(cp.token_pos) + 255u) / 256u;
-            prefix_pool.maybe_enqueue_async_write_behind(
-                tokens.subspan(0, cp.token_pos),
-                std::span<const std::uint32_t>(
-                    plan.page_table.data(),
-                    std::min(cp_pages, plan.page_table.size())),
-                &cp,
-                /*is_branch_tip=*/false,
-                cp.token_pos - cache_n);
-        }
-        prefix_pool.maybe_enqueue_async_write_behind(tokens, plan.page_table,
-                                                     async_cp ? &*async_cp : nullptr,
-                                                     opts.capture_turn_tip, total - cache_n);
-    }
-    const auto t1 = std::chrono::steady_clock::now();
-    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    return WarmPrefillResult{cache_n, total - cache_n, ms, ms, restore_ms, restored, false, n_cp};
+    return run_warm_turn(*this, prefix_pool, tokens, state, opts, WarmTurnPolicy{});
 }
 
 std::vector<float> Qwen35MoeRunner::eval_logits_f32_warm(std::span<const std::int32_t> tokens,
@@ -1483,65 +1315,21 @@ std::vector<float> Qwen35MoeRunner::eval_logits_f32_warm(std::span<const std::in
                                                          ActivePrefixState& state,
                                                          const WarmPrefillOptions& opts,
                                                          WarmPrefillResult* out_result) {
-    if (tokens.empty()) {
-        throw std::invalid_argument("Qwen35MoeRunner::eval_logits_f32_warm: empty tokens");
-    }
-    const WarmPrefillResult res = prefill_warm(tokens, prefix_pool, state, opts);
-    if (out_result != nullptr) {
-        *out_result = res;
-    }
-    if (res.aborted) {
-        return {};
-    }
-    std::uint32_t last_row = 0;
-    if (res.prompt_n == 0) {
-        const auto prev_tokens = tokens.subspan(0, tokens.size() - 1);
-        auto m_prev = prefix_pool.cache().lookup(prev_tokens);
-        if (m_prev.cache_n == 0 && !prev_tokens.empty()) {
-            if (prefix_pool.try_restore_from_prefix_store(prev_tokens, opts.branch_id)) {
-                m_prev = prefix_pool.cache().lookup(prev_tokens);
-            }
-        }
-        if (m_prev.checkpoint != nullptr) {
-            prefix_pool.restore_checkpoint(state, *m_prev.checkpoint);
-        } else {
-            state.reset();
-        }
-        const std::uint32_t rem_start = m_prev.cache_n;
-        const std::uint32_t rem_n = static_cast<std::uint32_t>(tokens.size()) - rem_start;
-        prefill(tokens.subspan(rem_start, rem_n), state, rem_start);
-        const std::uint32_t chunk_rem = rem_n % max_chunk_tokens_;
-        last_row = (chunk_rem == 0 ? max_chunk_tokens_ : chunk_rem) - 1u;
-    } else {
-        const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
-        const std::uint32_t periodic = prefix_pool.cache().config().periodic_checkpoint_interval;
-        std::uint32_t pos = res.cache_n;
-        std::uint32_t last_chunk_n = 1;
-        while (pos < total) {
-            std::uint32_t next_stop = std::min(total, pos + max_chunk_tokens_);
-            if (opts.system_prefix_len > pos && opts.system_prefix_len < next_stop) {
-                next_stop = opts.system_prefix_len;
-            }
-            if (periodic > 0) {
-                const std::uint32_t next_periodic = ((pos / periodic) + 1u) * periodic;
-                if (next_periodic > pos && next_periodic < next_stop) {
-                    next_stop = next_periodic;
-                }
-            }
-            last_chunk_n = next_stop - pos;
-            pos = next_stop;
-        }
-        last_row = last_chunk_n - 1u;
-    }
+    return run_eval_logits_warm(*this, prefix_pool, tokens, state, opts, out_result,
+                                WarmTurnPolicy{});
+}
+
+void Qwen35MoeRunner::run_lm_head_wait(std::uint32_t token_row_idx) {
     void* cmd = kernels_.new_command_buffer();
     void* enc = kernels_.begin_compute_encoder(cmd);
-    run_lm_head(enc, last_row);
+    run_lm_head(enc, token_row_idx);
     kernels_.end_compute_encoder(enc);
     kernels_.commit_and_wait(cmd);
-    const auto* logits_ptr = reinterpret_cast<const float*>(
+}
+
+const float* Qwen35MoeRunner::logits_ptr() const {
+    return reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);
-    return std::vector<float>(logits_ptr, logits_ptr + cfg_.vocab_size);
 }
 
 } // namespace m1infer::core
-

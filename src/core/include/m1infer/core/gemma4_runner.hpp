@@ -372,6 +372,11 @@ public:
         return pending_decode_cmd_[slot & 1u] != nullptr;
     }
 
+    // Lifecycle hooks used by the shared Warm Prefix Turn (warm_turn.hpp).
+    std::uint32_t vocab_size() const { return cfg_.vocab_size; }
+    void run_lm_head_wait(std::uint32_t token_row_idx);
+    const float* logits_ptr() const;
+
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
         metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) const;
