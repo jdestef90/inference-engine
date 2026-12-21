@@ -1,6 +1,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "chunk_invariance.hpp"
+
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
@@ -311,6 +313,23 @@ TEST_CASE("Qwen35MoeRunner synthetic: config, load, Mode A/B parity, warm turn")
     }
     CHECK(top1_b2 == top1_b);
     CHECK(pool.expert_cache().stats().hits > hits_before);
+
+    // #56/#108: chunk-length invariance on the hybrid MoE prefill path. A
+    // 300-token chunk (Mode A) and single-token chunks (Mode B) must agree,
+    // the same acceptance the dense runners assert. The synthetic fixture is
+    // not sensitive enough to reproduce the real-model gap measured in #56
+    // (Qwen3.6-35B-A3B), which is recorded in docs/benchmarks/BENCH_SUITE.md.
+    {
+        runner->set_max_chunk_tokens(300);
+        auto st_big = runner->create_prefix_state(4096);
+        const auto big = runner->eval_logits_f32(tokens, st_big, 0);
+        runner->set_max_chunk_tokens(1);
+        auto st_small = runner->create_prefix_state(4096);
+        const auto small = runner->eval_logits_f32(tokens, st_small, 0);
+        runner->set_max_chunk_tokens(300);
+        m1infer::test::check_logits_chunk_invariant(small, big,
+                                                    "qwen35moe chunk 1 vs 300");
+    }
 
     // Warm Prefix Turn parity: branched suffix vs cold prefill.
     Qwen35PrefixPool prefix_pool(cfg, ledger, 32);

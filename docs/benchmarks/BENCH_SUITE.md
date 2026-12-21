@@ -223,16 +223,34 @@ the `7.8 tok/s` decode floor both fail; the rotation swap gate passes.
 
 ### Branched Warm Prefix parity chain
 
-The `parity` gate's warm-branch part is two checks on `bench --warm-prefix`:
-the internal warm-vs-cold self-parity (same prompt, branched turn, cosine and
-exact 32-token match) and the oracle cold chain, which compares the **warm**
-turn's 32 greedy tokens against `llama-server` on the same branched prompt.
-The branch suffix (`BRANCH_SUFFIX`) continues the counting prompt so the
+The `parity` gate's warm-branch part is the internal warm-vs-cold self-parity
+from `bench --warm-prefix` (same prompt, branched turn, cosine >= 0.999 and
+exact 32-token match), plus an oracle cold chain reported alongside it. The
+branch suffix (`BRANCH_SUFFIX`) continues the counting prompt so the
 continuation is decisive; an open-ended suffix leaves the branch-tip
 distribution flat (top-1/top-2 margin < 0.2 nats) and the exact chain then
-measures a coin flip rather than the branch state. The gate reports the
-oracle's branch-tip top-1 margin alongside the token match, so a near-tie is
-visible in the result JSON instead of being read as a branch failure.
+measures a coin flip rather than the branch state.
+
+Three details keep the check honest (#56):
+
+- **The cold reference keeps the warm turn's chunk segmentation.** It
+  prefills the shared prefix in one call, then evaluates the suffix from
+  `cache_n`, instead of one single-call prefill. Chunked prefill is not
+  bitwise length-invariant: measured on Qwen3.6-35B-A3B, the same prompt
+  scores cosine 0.9974 between one 31-token chunk and a 23+8 split, and the
+  warm turn was bit-identical to the 23+8 cold run. A single-call reference
+  therefore measured the chunker, not prefix reuse.
+- **The oracle chain is a diagnostic, not the branch verdict.** The oracle
+  cold run carries no branch state, so when warm equals cold exactly a chain
+  mismatch cannot be attributed to the branch. The chain compares the branch
+  continuation (`warm_branch_token_ids`, printed under its own key - the dense
+  paths used to print only turn 1 under `generated_token_ids`) against
+  `llama-server` on the same branched prompt. An oracle response shorter than
+  32 tokens is reported as **inconclusive**, never as a 0/32 mismatch, and the
+  chain is skipped for the Qwen3.5 warm scenario because it builds a synthetic
+  system prefix rather than continuing the CLI prompt. The oracle's
+  branch-tip top-1 margin is recorded so a near-tie stays visible in the
+  result JSON.
 
 ## Expert Cache hit-rate measurement (warm)
 
@@ -260,9 +278,9 @@ executed and do not affect the exit code.
 share the serve PrefixPool/PrefixStore warm APIs) and for `qwen4exp`
 (Qwen4-35B-A3B) through its runner-owned `Qwen4ExpPrefixPool` - the same
 Prefix State path serve uses, with Q8_0 KV Pages (so `--kv-f16` is rejected
-for these modes). Warm Prefix parity uses `bench --warm-prefix` internal
-warm-vs-cold parity chained to an oracle cold run on the same branched
-prompt. The deterministic `--prefix-store-evict-test` /
+for these modes). Warm Prefix parity gates on `bench --warm-prefix` internal
+warm-vs-cold parity, with the oracle cold run on the same branched prompt
+reported as a diagnostic. The deterministic `--prefix-store-evict-test` /
 `--prefix-store-64k-bench` sub-modes remain explicitly unwired for the MoE
 models and for `qwen4exp`: the bench exits 2 with a clear message, never a
 silent cold run. Results are written as JSON (`--out`, default
