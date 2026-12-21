@@ -245,6 +245,23 @@ class TestWorkloadTiers(unittest.TestCase):
         self.assertEqual(bs.baseline_tier_mismatches(data), [])
 
 
+class TestRunCmdOutputDecoding(unittest.TestCase):
+    def test_invalid_utf8_output_is_replaced_not_an_error(self):
+        # A model can emit raw bytes that are not valid UTF-8 (Qwen4 did in the
+        # Tier-2 pass); the harness must not turn that into a fake rc=127.
+        rc, out, _ = bs.run_cmd(
+            [sys.executable, "-c",
+             "import sys; sys.stdout.buffer.write(b'ok \\x80\\xe3\\x84 tail')"])
+        self.assertEqual(rc, 0)
+        self.assertIn("ok", out)
+        self.assertIn("\ufffd", out)
+        self.assertIn("tail", out)
+
+    def test_missing_command_still_reports_an_error(self):
+        rc, _out, _ = bs.run_cmd(["/definitely/not/a/binary-xyz"])
+        self.assertNotEqual(rc, 0)
+
+
 class TestSystemMemoryParsing(unittest.TestCase):
     def test_parse_swap(self):
         raw = "total = 1024.00M  used = 155.56M  free = 868.44M  (encrypted)"
