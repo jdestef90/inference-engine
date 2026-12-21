@@ -1,6 +1,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "chunk_invariance.hpp"
+
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
@@ -99,6 +101,25 @@ TensorSpec make_f32_random(std::string name, std::vector<std::uint64_t> dims, st
     for (std::size_t i = 0; i < n; ++i) p[i] = dist(rng);
     return {std::move(name), std::move(dims), GgmlType::F32, std::move(data), 0};
 }
+// Router rows almost parallel: logit_e = (1 + e*margin) * dot(x, base), so
+// adjacent experts are nearly tied and a tiny numerical difference flips the
+// top-k order (the sensitivity the random fixture lacks, #180).
+TensorSpec make_f32_near_tied_router(std::string name, std::vector<std::uint64_t> dims,
+                                     std::mt19937& rng, float margin) {
+    const std::size_t d = dims[0];
+    const std::size_t n = dims[1];
+    std::uniform_real_distribution<float> dist(-0.05f, 0.05f);
+    std::vector<float> base(d);
+    for (float& v : base) v = dist(rng);
+    std::vector<std::uint8_t> data(d * n * 4);
+    auto* p = reinterpret_cast<float*>(data.data());
+    for (std::size_t e = 0; e < n; ++e) {
+        const float scale = 1.0f + margin * static_cast<float>(e);
+        for (std::size_t i = 0; i < d; ++i) p[e * d + i] = base[i] * scale;
+    }
+    return {std::move(name), std::move(dims), GgmlType::F32, std::move(data), 0};
+}
+
 TensorSpec make_f16_tensor(std::string name, std::vector<std::uint64_t> dims, std::mt19937& rng,
                            float scale) {
     std::size_t n = 1;
@@ -117,11 +138,15 @@ constexpr std::uint32_t kExperts = 8;
 constexpr std::uint32_t kTopK = 2;
 
 void add_layer_common(std::vector<TensorSpec>& tensors, std::mt19937& rng, std::uint32_t l,
-                      bool mixed_expert_types = false) {
+                      bool mixed_expert_types = false, bool near_tied_router = false) {
     const std::string p = "blk." + std::to_string(l) + ".";
     tensors.push_back(make_f32_tensor(p + "attn_norm.weight", {kDModel}, 1.0f));
     tensors.push_back(make_f32_tensor(p + "post_attention_norm.weight", {kDModel}, 1.0f));
-    tensors.push_back(make_f32_random(p + "ffn_gate_inp.weight", {kDModel, kExperts}, rng, 0.05f));
+    tensors.push_back(near_tied_router
+                          ? make_f32_near_tied_router(p + "ffn_gate_inp.weight",
+                                                     {kDModel, kExperts}, rng, 2e-3f)
+                          : make_f32_random(p + "ffn_gate_inp.weight", {kDModel, kExperts}, rng,
+                                            0.05f));
     tensors.push_back(make_f32_random(p + "ffn_gate_inp_shexp.weight", {kDModel}, rng, 0.02f));
     tensors.push_back(make_f16_tensor(p + "ffn_gate_shexp.weight", {kDModel, kSharedFF}, rng, 0.04f));
     tensors.push_back(make_f16_tensor(p + "ffn_up_shexp.weight", {kDModel, kSharedFF}, rng, 0.04f));
@@ -138,7 +163,8 @@ void add_layer_common(std::vector<TensorSpec>& tensors, std::mt19937& rng, std::
 }
 
 void write_synthetic_qwen35moe_gguf(const std::filesystem::path& path,
-                                    bool mixed_expert_types = false) {
+                                    bool mixed_expert_types = false,
+                                    bool near_tied_router = false) {
     constexpr std::uint32_t n_q = 4, n_kv = 2, d_head = 128;
     constexpr std::uint32_t ssm_k = 2, ssm_v = 4, ssm_d = 128;
     constexpr std::uint32_t ssm_inner = ssm_v * ssm_d;
@@ -151,7 +177,7 @@ void write_synthetic_qwen35moe_gguf(const std::filesystem::path& path,
     tensors.push_back(make_f16_tensor("output.weight", {kDModel, vocab}, rng, 0.05f));
 
     // blk.0 SSM
-    add_layer_common(tensors, rng, 0, mixed_expert_types);
+    add_layer_common(tensors, rng, 0, mixed_expert_types, near_tied_router);
     tensors.push_back(make_f16_tensor("blk.0.attn_qkv.weight", {kDModel, ssm_qkv}, rng, 0.04f));
     tensors.push_back(make_f16_tensor("blk.0.attn_gate.weight", {kDModel, ssm_inner}, rng, 0.04f));
     tensors.push_back(make_f32_tensor("blk.0.ssm_a", {ssm_v}, -0.05f));
@@ -163,7 +189,7 @@ void write_synthetic_qwen35moe_gguf(const std::filesystem::path& path,
     tensors.push_back(make_f16_tensor("blk.0.ssm_out.weight", {ssm_inner, kDModel}, rng, 0.04f));
 
     // blk.1 full attention
-    add_layer_common(tensors, rng, 1, mixed_expert_types);
+    add_layer_common(tensors, rng, 1, mixed_expert_types, near_tied_router);
     tensors.push_back(make_f16_tensor("blk.1.attn_q.weight", {kDModel, n_q * d_head * 2}, rng, 0.04f));
     tensors.push_back(make_f16_tensor("blk.1.attn_k.weight", {kDModel, n_kv * d_head}, rng, 0.04f));
     tensors.push_back(make_f16_tensor("blk.1.attn_v.weight", {kDModel, n_kv * d_head}, rng, 0.04f));
@@ -312,6 +338,23 @@ TEST_CASE("Qwen35MoeRunner synthetic: config, load, Mode A/B parity, warm turn")
     CHECK(top1_b2 == top1_b);
     CHECK(pool.expert_cache().stats().hits > hits_before);
 
+    // #56/#108: chunk-length invariance on the hybrid MoE prefill path. A
+    // 300-token chunk (Mode A) and single-token chunks (Mode B) must agree,
+    // the same acceptance the dense runners assert. The synthetic fixture is
+    // not sensitive enough to reproduce the real-model gap measured in #56
+    // (Qwen3.6-35B-A3B), which is recorded in docs/benchmarks/BENCH_SUITE.md.
+    {
+        runner->set_max_chunk_tokens(300);
+        auto st_big = runner->create_prefix_state(4096);
+        const auto big = runner->eval_logits_f32(tokens, st_big, 0);
+        runner->set_max_chunk_tokens(1);
+        auto st_small = runner->create_prefix_state(4096);
+        const auto small = runner->eval_logits_f32(tokens, st_small, 0);
+        runner->set_max_chunk_tokens(300);
+        m1infer::test::check_logits_chunk_invariant(small, big,
+                                                    "qwen35moe chunk 1 vs 300");
+    }
+
     // Warm Prefix Turn parity: branched suffix vs cold prefill.
     Qwen35PrefixPool prefix_pool(cfg, ledger, 32);
     auto branched = tokens;
@@ -326,6 +369,85 @@ TEST_CASE("Qwen35MoeRunner synthetic: config, load, Mode A/B parity, warm turn")
     CHECK(cosine(warm_logits, cold_logits) > 0.999);
 
     prefix_pool.release();
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Qwen35MoeRunner near-tied router: hybrid prefill is chunk-invariant within the SSM-carry bound (#180)") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_router.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path, /*mixed_expert_types=*/false,
+                                  /*near_tied_router=*/true);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen35Config::from_weight_pack(pack);
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+    lopts.expert_cache_capacity_bytes_override = 16 * slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+    REQUIRE(pool.is_loaded());
+
+    Qwen35MoeRunnerOptions ropts;
+    ropts.max_chunk_tokens = 64;
+    ropts.no_shader_cache = true;
+    auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+
+    std::vector<std::int32_t> tokens(64);
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(10 + (i * 7) % 200);
+    }
+
+    runner->set_max_chunk_tokens(64);
+    pool.expert_cache().clear();
+    auto st_big = runner->create_prefix_state(4096);
+    const auto big = runner->eval_logits_f32(tokens, st_big, 0);
+    runner->set_max_chunk_tokens(1);
+    pool.expert_cache().clear();
+    auto st_small = runner->create_prefix_state(4096);
+    const auto small = runner->eval_logits_f32(tokens, st_small, 0);
+
+    double max_diff = 0.0;
+    for (std::size_t i = 0; i < big.size(); ++i) {
+        max_diff = std::max(max_diff, std::abs(static_cast<double>(big[i]) - small[i]));
+    }
+    const double cos = cosine(small, big);
+    INFO("near-tied router: cosine=" << cos << " cosine_distance=" << (1.0 - cos)
+                                     << " max_abs_diff=" << max_diff);
+    // Hybrid-MoE acceptance. The residual is the SSM state carry: chunk=1
+    // takes the single-token GDN recurrence while a multi-token chunk takes
+    // the WY matrix-form scan, so the last token's recurrent state differs at
+    // ~1e-3 (the dense hybrid test pins the same bound). The router amplifies
+    // that; with the MoE and router stages forced onto the prefill math the
+    // observed difference stays inside the documented hybrid-MoE bound, which
+    // a near-tied route flip (~1e-2) would still exceed.
+    CHECK(1.0 - cos <= m1infer::test::kHybridMoeChunkInvarianceCosineTolerance);
+    CHECK(m1infer::test::argmax_of(small) == m1infer::test::argmax_of(big));
+
+    // Name the residual stage directly: the GDN conv window and recurrent SSM
+    // state after the same prompt must agree to the #108 bound even though the
+    // chunk splits differ (chunk=1 recurrence vs 64-token WY chunks).
+    REQUIRE(st_small.ssm_states.size() == st_big.ssm_states.size());
+    for (std::size_t i = 0; i < st_small.ssm_states.size(); ++i) {
+        const auto& a = st_small.ssm_states[i];
+        const auto& b = st_big.ssm_states[i];
+        REQUIRE(a.conv_bytes() == b.conv_bytes());
+        REQUIRE(a.ssm_bytes() == b.ssm_bytes());
+        double max_conv = 0.0, max_ssm = 0.0;
+        for (std::size_t j = 0; j < a.conv_bytes() / sizeof(float); ++j) {
+            max_conv = std::max(max_conv,
+                                std::abs(static_cast<double>(a.conv_ptr()[j]) - b.conv_ptr()[j]));
+        }
+        for (std::size_t j = 0; j < a.ssm_bytes() / sizeof(float); ++j) {
+            max_ssm = std::max(max_ssm,
+                               std::abs(static_cast<double>(a.ssm_ptr()[j]) - b.ssm_ptr()[j]));
+        }
+        MESSAGE("ssm layer " << i << " conv_max_abs_diff=" << max_conv
+                << " ssm_max_abs_diff=" << max_ssm);
+        CHECK(max_conv <= 1e-3);
+        CHECK(max_ssm <= 1e-3);
+    }
+
     runner.reset();
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0);

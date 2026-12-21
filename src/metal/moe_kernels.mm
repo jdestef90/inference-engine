@@ -190,7 +190,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
                                       bool x_is_f16,
                                       bool out_is_f16,
                                       const void* topk_slots_buf,
-                                      std::size_t topk_slots_offset) {
+                                      std::size_t topk_slots_offset,
+                                      bool force_prefill) {
     if (num_tokens == 0 || num_experts == 0 || top_k == 0 || d_model == 0 || d_ff_exp == 0) {
         return;
     }
@@ -237,7 +238,7 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         topk_slots_buf != nullptr ? topk_slots_buf : topk_ids_buf);
     const NSUInteger slots_off = topk_slots_buf != nullptr ? topk_slots_offset : topk_ids_offset;
 
-    if (num_tokens == 1u) {
+    if (num_tokens == 1u && !force_prefill) {
         // 1. Gate + Up + Activation
         [enc setComputePipelineState:impl_->pipeline("moe_gate_up_gemv")];
         [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];

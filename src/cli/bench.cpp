@@ -44,6 +44,24 @@ namespace {
 // scripts/bench_suite.py; a unit test pins the two values together.
 constexpr std::uint32_t kSubagentSuffixSlack = 2;
 
+// Cold reference for warm-prefix parity that keeps the warm turn's chunk
+// segmentation: prefill the shared prefix in one call, then evaluate the
+// uncached suffix from `cache_n`. Chunked prefill is not bitwise
+// length-invariant (measured on Qwen3.6-35B-A3B: the same 31-token prompt is
+// cosine 0.9974 between one 31-token chunk and a 23+8 split), so a single-call
+// cold reference would measure the chunker rather than prefix reuse.
+template <typename Runner, typename State>
+std::vector<float> eval_cold_matched(Runner& runner,
+                                     std::span<const std::int32_t> ids,
+                                     std::uint32_t cache_n,
+                                     State& state) {
+    if (cache_n == 0 || cache_n >= ids.size()) {
+        return runner.eval_logits_f32(ids, state, 0);
+    }
+    (void)runner.prefill(ids.subspan(0, cache_n), state, 0);
+    return runner.eval_logits_f32(ids.subspan(cache_n), state, cache_n);
+}
+
 } // namespace
 
 int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args) {
@@ -692,6 +710,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                                   << "parity cosine=" << cos_sim
                                   << " token_match=" << exact << "/" << n_cmp
                                   << " cache_n=" << wres2.cache_n << "\n";
+                        // The warm-branch continuation, under its own key: the
+                        // oracle chain must compare this, not the first turn's.
+                        print_ids_line("warm_branch_token_ids", warm_gen);
                         bool ok = cos_sim >= 0.999 && n_cmp > 0 && exact == n_cmp;
                         if (prefix_store_restore && !wres2.restored_from_prefix_store) {
                             std::cerr << "m1infer bench: --prefix-store-restore did not "
@@ -844,7 +865,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 const auto warm_gen = gen_from(logits2, turn2, st, true);
 
                 auto cold_st = moe_runner->create_prefix_state(seq_cap, kv_type);
-                const auto cold_logits = moe_runner->eval_logits_f32(turn2, cold_st, 0);
+                const auto cold_logits =
+                    eval_cold_matched(*moe_runner, turn2, wres2.cache_n, cold_st);
                 const auto cold_gen = gen_from(cold_logits, turn2, cold_st, false);
 
                 double dot = 0.0, na = 0.0, nb = 0.0;
@@ -884,6 +906,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                           << " prompt_n=" << prompt_ids.size()
                           << " predicted_n=" << generated.size() << "\n";
                 print_ids_line("generated_token_ids", warm_gen);
+                // The warm-branch continuation, under its own key: the oracle
+                // chain must compare this, not the first turn's.
+                print_ids_line("warm_branch_token_ids", warm_gen);
                 std::cout << "generated_text="
                           << tokenizer.decode(warm_gen, false) << "\n";
                 prefix_pool.release();
@@ -1094,7 +1119,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     const auto warm_gen = gen_from(logits2, turn2, st, true);
 
                     auto cold_st = moe_runner->create_prefix_state(seq_cap, kv_type);
-                    const auto cold_logits = moe_runner->eval_logits_f32(turn2, cold_st, 0);
+                    const auto cold_logits =
+                        eval_cold_matched(*moe_runner, turn2, wres2.cache_n, cold_st);
                     const auto cold_gen = gen_from(cold_logits, turn2, cold_st, false);
 
                     double dot = 0.0, na = 0.0, nb = 0.0;
@@ -1134,6 +1160,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                               << " prompt_n=" << prompt_ids.size()
                               << " predicted_n=" << generated.size() << "\n";
                     print_ids_line("generated_token_ids", warm_gen);
+                    // The warm-branch continuation, under its own key: the
+                    // oracle chain must compare this, not the first turn's.
+                    print_ids_line("warm_branch_token_ids", warm_gen);
                     std::cout << "generated_text="
                               << tokenizer.decode(warm_gen, false) << "\n";
                     prefix_pool.release();
@@ -1319,7 +1348,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 const auto warm_gen2 = gen_from(warm_logits2, turn2, st);
 
                 auto cold_st = grunner.create_prefix_state(seq_cap, kv_type);
-                const auto cold_logits2 = grunner.eval_logits_f32(turn2, cold_st, 0);
+                const auto cold_logits2 =
+                    eval_cold_matched(grunner, turn2, wres2.cache_n, cold_st);
                 const auto cold_gen2 = gen_from(cold_logits2, turn2, cold_st);
 
                 double dot = 0.0, na = 0.0, nb = 0.0;
@@ -1338,6 +1368,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                           << "parity cosine=" << cos_sim << " token_match=" << exact << "/"
                           << n_cmp << " cache_n=" << wres2.cache_n
                           << " restored=" << (wres2.restored_from_prefix_store ? 1 : 0) << "\n";
+                // The warm-branch continuation, under its own key: the oracle
+                // chain must compare this, not the first turn's.
+                print_ids_line("warm_branch_token_ids", warm_gen2);
                 ok = cos_sim >= 0.999 && exact == n_cmp;
 
                 std::size_t flushed = 0;
@@ -1986,7 +2019,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                                      std::uint64_t branch_id,
                                      std::uint32_t s_len,
                                      std::vector<float>* out_logits,
-                                     std::vector<std::int32_t>* out_gen) {
+                                     std::vector<std::int32_t>* out_gen,
+                                     std::uint32_t* out_cache_n = nullptr) {
                 m1infer::core::WarmPrefillOptions wopts;
                 wopts.branch_id = branch_id;
                 wopts.system_prefix_len = s_len;
@@ -2011,17 +2045,22 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                           << " predicted_per_second=" << dec_tps << "\n";
                 if (out_logits) *out_logits = std::move(logits);
                 if (out_gen) *out_gen = std::move(gen);
+                if (out_cache_n) *out_cache_n = wres.cache_n;
             };
 
             std::vector<float> warm_branch_logits;
             std::vector<std::int32_t> warm_branch_gen;
+            std::uint32_t warm_branch_cache_n = 0;
             run_warm_turn("turn1_cold", turn1, 1, sys_len, nullptr, nullptr);
             run_warm_turn("turn2_linear_warm", turn2_linear, 1, 0, nullptr, nullptr);
-            run_warm_turn("turn3_branched_warm", turn3_branch, 2, 0, &warm_branch_logits, &warm_branch_gen);
+            run_warm_turn("turn3_branched_warm", turn3_branch, 2, 0, &warm_branch_logits,
+                          &warm_branch_gen, &warm_branch_cache_n);
 
-            // Cold Prefill parity reference for turn3_branch
+            // Cold Prefill parity reference for turn3_branch, using the same
+            // chunk segmentation as the warm turn (see eval_cold_matched).
             auto cold_st = runner.create_prefix_state(sys_len + 2048u, kv_type);
-            const auto cold_branch_logits = runner.eval_logits_f32(turn3_branch, cold_st, 0);
+            const auto cold_branch_logits =
+                eval_cold_matched(runner, turn3_branch, warm_branch_cache_n, cold_st);
             // Parity reference keeps the greedy argmax first token, then
             // samples the rest through the shared driver.
             BenchDriver cold_driver(sampling, seed, max_tokens);
@@ -2051,9 +2090,14 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 std::min(warm_branch_gen.size(), cold_branch_gen.size());
             const std::size_t exact_matches =
                 exact_token_match(warm_branch_gen, cold_branch_gen);
+            // The branch prompt here is the synthetic system prefix + branch
+            // tokens, not the CLI text prompt, so the harness must not chain
+            // this run to an oracle completion of the text prompt.
             std::cout << std::setprecision(6)
                       << "parity branch_cosine=" << cos_sim
-                      << " token_match=" << exact_matches << "/" << n_cmp << "\n";
+                      << " token_match=" << exact_matches << "/" << n_cmp
+                      << " scenario=synthetic_system_prefix\n";
+            print_ids_line("warm_branch_token_ids", warm_branch_gen);
 
             prefix_pool.release();
             pool.unload();

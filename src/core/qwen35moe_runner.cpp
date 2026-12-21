@@ -253,6 +253,7 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                                      const ActivationChunk& act, bool gpu_router,
                                      const RouterBuffers& rb) {
     const std::uint32_t M = act.n_tokens;
+    const bool prefill_math = act.prefill_math;
     void* sb = scratch_.native_buffer();
     void* x_buf = act.mtl_buffer;
     const std::size_t x_off = act.offset;
@@ -265,10 +266,13 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
         {
             const TensorSlice ws[2] = {lw.attn_qkv, lw.attn_gate};
             const std::size_t ys[2] = {off_qkv_, off_gate_};
-            encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, M);
+            encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, M, true, true,
+                                prefill_math);
         }
-        encode_linear(kernels_, cmd_buf, lw.ssm_alpha, sb, off_norm_, sb, off_alpha_, M);
-        encode_linear(kernels_, cmd_buf, lw.ssm_beta, sb, off_norm_, sb, off_beta_, M);
+        encode_linear(kernels_, cmd_buf, lw.ssm_alpha, sb, off_norm_, sb, off_alpha_, M, true, true,
+                      prefill_math);
+        encode_linear(kernels_, cmd_buf, lw.ssm_beta, sb, off_norm_, sb, off_beta_, M, true, true,
+                      prefill_math);
         const std::size_t ssm_idx = state.layer_state_index[lw.layer_idx];
         auto& ssm_state = state.ssm_states[ssm_idx];
         if (M > 1) {
@@ -299,11 +303,15 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                             lw.ssm_dt_bias.offset, lw.ssm_norm.mtl_buffer, lw.ssm_norm.offset,
                             ssm_state, sb, off_attn_out_, M,
                             wy_scratch_.native_buffer(), 0, wy_scratch_.size());
-        encode_linear(kernels_, cmd_buf, lw.ssm_out, sb, off_attn_out_, sb, off_norm_, M);
+        encode_linear(kernels_, cmd_buf, lw.ssm_out, sb, off_attn_out_, sb, off_norm_, M, true,
+                      true, prefill_math);
     } else {
-        encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_qkv_, M);
-        encode_linear(kernels_, cmd_buf, lw.attn_k, sb, off_norm_, sb, off_k_, M);
-        encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M);
+        encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_qkv_, M, true, true,
+                      prefill_math);
+        encode_linear(kernels_, cmd_buf, lw.attn_k, sb, off_norm_, sb, off_k_, M, true, true,
+                      prefill_math);
+        encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M, true, true,
+                      prefill_math);
         kernels_.encode_deinterleave_q_gate(cmd_buf, sb, off_qkv_, sb, off_q_, sb, off_gate_, M,
                                             cfg_.n_q_heads, cfg_.d_head, true);
         kernels_.encode_rmsnorm(cmd_buf, sb, off_q_, lw.attn_q_norm.mtl_buffer,
@@ -326,10 +334,11 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                                      act.start_pos, M);
         paged_attn_.forward_offset(cmd_buf, state.attn_cfg, sb, off_q_, kv.k_buf(), kv.v_buf(),
                                    state.page_table_buf.native_buffer(), sb, off_attn_out_,
-                                   act.start_pos, M, kv_len);
+                                   act.start_pos, M, kv_len, prefill_math);
         kernels_.encode_sigmoid_mul(cmd_buf, sb, off_attn_out_, sb, off_gate_, sb, off_attn_out_,
                                     M * cfg_.n_q_heads * cfg_.d_head, true);
-        encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M);
+        encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M, true,
+                      true, prefill_math);
     }
 
     // Residual + post-attention norm + router logits.
@@ -339,9 +348,9 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                             lw.post_attention_norm.offset, sb, off_norm_, M, cfg_.d_model,
                             cfg_.rms_norm_eps, 0.0f, true, false, true);
     encode_linear(kernels_, cmd_buf, lw.router, sb, off_norm_, sb, off_router_logits_, M, true,
-                  false);
+                  false, prefill_math);
     encode_linear(kernels_, cmd_buf, lw.shexp_gate_inp, sb, off_norm_, sb, off_shexp_scalar_, M,
-                  true, false);
+                  true, false, prefill_math);
     if (gpu_router) {
         // Router top-k and expert row-offset resolution stay on the GPU, so a
         // fully cache-hit layer never reads router logits back to the host.
@@ -355,17 +364,19 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
     }
 }
 
-void Qwen35MoeRunner::run_shared_expert(void* cmd_buf, const LayerView& lw, std::uint32_t tokens) {
+void Qwen35MoeRunner::run_shared_expert(void* cmd_buf, const LayerView& lw, std::uint32_t tokens,
+                                        bool prefill_math) {
     void* sb = scratch_.native_buffer();
     {
         const TensorSlice ws[2] = {lw.shexp_gate, lw.shexp_up};
         const std::size_t ys[2] = {off_ffn_gate_, off_ffn_up_};
-        encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, tokens);
+        encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, tokens, true, true,
+                            prefill_math);
     }
     kernels_.encode_swiglu(cmd_buf, sb, off_ffn_gate_, sb, off_ffn_up_, sb, off_ffn_gate_,
                            tokens * cfg_.shared_ff, true);
     encode_linear(kernels_, cmd_buf, lw.shexp_down, sb, off_ffn_gate_, sb, off_shared_out_,
-                  tokens);
+                  tokens, true, true, prefill_math);
     kernels_.encode_row_sigmoid_scale_mul(cmd_buf, sb, off_shared_out_, sb, off_shexp_scalar_, sb,
                                           off_shared_out_, tokens, cfg_.d_model, true);
 }
@@ -374,7 +385,8 @@ void Qwen35MoeRunner::encode_layer_moe(void* cmd, const LayerView& lw, std::uint
                                        std::uint32_t token_count, std::uint32_t topk,
                                        std::size_t ids_off, std::size_t weights_off,
                                        std::size_t moe_out_off, std::uint32_t ring_side,
-                                       std::size_t slot_table_off, std::size_t slots_off) {
+                                       std::size_t slot_table_off, std::size_t slots_off,
+                                       bool force_prefill) {
     void* sb = scratch_.native_buffer();
     const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
     moe_kernels_.encode_moe_forward(
@@ -388,7 +400,8 @@ void Qwen35MoeRunner::encode_layer_moe(void* cmd, const LayerView& lw, std::uint
         off_norm_ + static_cast<std::size_t>(token_begin) * cfg_.d_model * sizeof(std::uint16_t),
         sb, ids_off, sb, weights_off, sb, moe_out_off, sb, off_moe_scratch_, token_count,
         cfg_.n_experts, topk, cfg_.d_model, cfg_.expert_ff, true, true,
-        slots_off == kNoTopkSlots ? nullptr : sb, slots_off == kNoTopkSlots ? 0 : slots_off);
+        slots_off == kNoTopkSlots ? nullptr : sb, slots_off == kNoTopkSlots ? 0 : slots_off,
+        force_prefill);
 }
 
 void Qwen35MoeRunner::encode_residual_adds(void* cmd, std::uint32_t chunk_n, bool add_moe_out,
@@ -553,7 +566,7 @@ Qwen35MoeRunner::ModeAPrefetch Qwen35MoeRunner::maybe_prefetch(std::uint32_t lay
 }
 
 void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
-                                ActivePrefixState& state, bool flush_tail) {
+                                ActivePrefixState& state, bool flush_tail, bool prefill_math) {
     void* sb = scratch_.native_buffer();
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     pipeline_warm_cb_ = !mode_a;
@@ -593,7 +606,7 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
             prof.lap_gpu("moe.embed", kernels_.commit_and_wait_gpu_ms(cmd));
         }
     }
-    ActivationChunk act{sb, off_hidden_, chunk_n, start_pos, cfg_.d_model};
+    ActivationChunk act{sb, off_hidden_, chunk_n, start_pos, cfg_.d_model, prefill_math};
     cur_prefetch_ = mode_a ? maybe_prefetch(0, 0) : ModeAPrefetch{};
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         void* pass_cmd = pending_warm_cmd_;
@@ -679,7 +692,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     }
     // Decode (one token) keeps the router on the GPU; the full slot table is
     // indexed by expert id, so the host does not need the routed ids first.
-    const bool gpu_router = !mode_a && chunk_n == 1;
+    const bool gpu_router = !mode_a && chunk_n == 1 && !act.prefill_math;
     if (gpu_router) {
         build_slot_table_from_cache();
     }
@@ -779,10 +792,10 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 void* cmd2 = kernels_.new_command_buffer();
                 shared_event_.encode_wait(cmd2, cur_prefetch.event_value);
                 void* enc2 = kernels_.begin_compute_encoder(cmd2);
-                run_shared_expert(enc2, lw, chunk_n);
+                run_shared_expert(enc2, lw, chunk_n, act.prefill_math);
                 encode_layer_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
                                  off_topk_weights_, off_moe_out_, cur_prefetch.side, slot_off,
-                                 kNoTopkSlots);
+                                 kNoTopkSlots, act.prefill_math);
                 encode_residual_adds(enc2, chunk_n, true, false);
                 kernels_.end_compute_encoder(enc2);
                 kernels_.commit_async(cmd2);
@@ -855,7 +868,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     shared_event_.encode_wait(cmd2, ev);
                     void* enc2 = kernels_.begin_compute_encoder(cmd2);
                     if (first_wave) {
-                        run_shared_expert(enc2, lw, chunk_n);
+                        run_shared_expert(enc2, lw, chunk_n, act.prefill_math);
                         first_wave = false;
                     }
                     encode_layer_moe(
@@ -864,7 +877,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         off_topk_weights_ +
                             static_cast<std::size_t>(w0) * cfg_.top_k_experts * 4,
                         off_moe_out_ + static_cast<std::size_t>(w0) * cfg_.d_model * 2,
-                        cur_prefetch.side, slot_off, kNoTopkSlots);
+                        cur_prefetch.side, slot_off, kNoTopkSlots, act.prefill_math);
                     const bool last_wave = w1 == chunk_n;
                     if (last_wave) {
                         encode_residual_adds(enc2, chunk_n, true, false);
@@ -919,10 +932,10 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 build_slot_table(by_expert);
                 void* cmd1 = kernels_.new_command_buffer();
                 void* enc1 = kernels_.begin_compute_encoder(cmd1);
-                run_shared_expert(enc1, lw, chunk_n);
+                run_shared_expert(enc1, lw, chunk_n, act.prefill_math);
                 encode_layer_moe(enc1, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
                                  off_topk_weights_, off_moe_out_, 0, slot_off,
-                                 gpu_router ? off_topk_slots_ : kNoTopkSlots);
+                                 gpu_router ? off_topk_slots_ : kNoTopkSlots, act.prefill_math);
                 encode_residual_adds(enc1, chunk_n, true, false);
                 if (pipeline_warm_cb_) {
                     // Leave the encoder open: the next layer appends its
@@ -938,8 +951,9 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 // Wave 1 (immediate): shared expert + cached routed experts.
                 void* cmd1 = kernels_.new_command_buffer();
                 void* enc1 = kernels_.begin_compute_encoder(cmd1);
-                run_shared_expert(enc1, lw, chunk_n);
-                const bool decode_wave_split = chunk_n == 1 && !cached_list.empty();
+                run_shared_expert(enc1, lw, chunk_n, act.prefill_math);
+                const bool decode_wave_split =
+                    chunk_n == 1 && !cached_list.empty() && !act.prefill_math;
                 if (decode_wave_split) {
                     auto* wave_ids = reinterpret_cast<std::uint32_t*>(
                         static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
@@ -957,7 +971,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     build_slot_table(by_expert);
                     encode_layer_moe(enc1, lw, 0, 1, n_cached_wave, off_wave_ids_,
                                      off_wave_weights_, off_moe_out_, 0, slot_off,
-                                     kNoTopkSlots);
+                                     kNoTopkSlots, act.prefill_math);
                 }
                 kernels_.end_compute_encoder(enc1);
                 kernels_.commit_async(cmd1);
@@ -987,7 +1001,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 void* cmd2 = kernels_.new_command_buffer();
                 shared_event_.encode_wait(cmd2, ev);
                 void* enc2 = kernels_.begin_compute_encoder(cmd2);
-                if (chunk_n == 1) {
+                if (chunk_n == 1 && !act.prefill_math) {
                     // Wave-1 reads the wave/slot-table buffers being rewritten
                     // below; it must be complete first (streaming above already
                     // overlapped its GPU execution).
@@ -1010,13 +1024,13 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     build_slot_table(by_expert);
                     encode_layer_moe(enc2, lw, 0, 1, n_miss_wave, off_wave_ids_,
                                      off_wave_weights_, off_moe_out2_, 0, slot_off,
-                                     kNoTopkSlots);
+                                     kNoTopkSlots, act.prefill_math);
                     encode_residual_adds(enc2, chunk_n, decode_wave_split, true);
                 } else {
                     build_slot_table(by_expert);
                     encode_layer_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
                                      off_topk_weights_, off_moe_out_, 0, slot_off,
-                                     kNoTopkSlots);
+                                     kNoTopkSlots, act.prefill_math);
                     encode_residual_adds(enc2, chunk_n, true, false);
                 }
                 pending_io_batch_ = std::move(batch);
@@ -1072,7 +1086,8 @@ PrefillStats Qwen35MoeRunner::prefill(std::span<const std::int32_t> tokens,
         for (std::uint32_t i = 0; i < chunk_n; ++i) {
             ids[i] = static_cast<std::uint32_t>(tokens[offset + i]);
         }
-        run_chunk(chunk_n, start_pos + offset, state);
+        run_chunk(chunk_n, start_pos + offset, state, /*flush_tail=*/true,
+                  /*prefill_math=*/true);
         offset += chunk_n;
     }
     state.current_seq_len = start_pos + total;

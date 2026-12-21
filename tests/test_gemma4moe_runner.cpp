@@ -132,6 +132,27 @@ TensorSpec make_f32_random(std::string name, std::vector<std::uint64_t> dims, st
     for (std::size_t i = 0; i < n; ++i) p[i] = dist(rng);
     return {std::move(name), std::move(dims), GgmlType::F32, std::move(data), 0};
 }
+// A router whose expert rows are almost parallel: every expert's logit is
+// (1 + e*margin) * dot(x, base), so adjacent experts sit a hair apart and a
+// tiny numerical difference in x flips the top-k order. This is what makes a
+// chunk-invariance fixture sensitive to the router (#180); fully random rows
+// leave a wide margin and never flip.
+TensorSpec make_f32_near_tied_router(std::string name, std::vector<std::uint64_t> dims,
+                                     std::mt19937& rng, float margin) {
+    const std::size_t d = dims[0];
+    const std::size_t n = dims[1];
+    std::uniform_real_distribution<float> dist(-0.05f, 0.05f);
+    std::vector<float> base(d);
+    for (float& v : base) v = dist(rng);
+    std::vector<std::uint8_t> data(d * n * 4);
+    auto* p = reinterpret_cast<float*>(data.data());
+    for (std::size_t e = 0; e < n; ++e) {
+        const float scale = 1.0f + margin * static_cast<float>(e);
+        for (std::size_t i = 0; i < d; ++i) p[e * d + i] = base[i] * scale;
+    }
+    return {std::move(name), std::move(dims), GgmlType::F32, std::move(data), 0};
+}
+
 TensorSpec make_f32_seq(std::string name, std::vector<std::uint64_t> dims, float base, float step) {
     std::size_t n = 1;
     for (auto d : dims) n *= d;
@@ -161,7 +182,8 @@ constexpr std::uint32_t kVocab = 256;
 // Synthetic 6-layer gemma4 MoE: 5 SWA (kv=2, d=64) + 1 global (kv=1, d=128,
 // no attn_v). Experts are fused ffn_gate_up_exps in F16 with ffn_down_exps in
 // F32 (mixed quant per expert, as in the real IQ3_S/IQ4_NL 26B file).
-void write_synthetic_gemma4moe_gguf(const std::filesystem::path& path) {
+void write_synthetic_gemma4moe_gguf(const std::filesystem::path& path,
+                                    bool near_tied_router = false) {
     constexpr std::uint32_t n_q = 4;
     const std::vector<std::uint32_t> kv_expected = {2, 2, 2, 2, 2, 1};
 
@@ -195,7 +217,11 @@ void write_synthetic_gemma4moe_gguf(const std::filesystem::path& path) {
         tensors.push_back(make_f16_tensor(p + "ffn_up.weight", {kDModel, kDenseFF}, rng, 0.04f));
         tensors.push_back(make_f16_tensor(p + "ffn_down.weight", {kDenseFF, kDModel}, rng, 0.04f));
         // Router: F32 weights, non-trivial per-dim input scale (~32 in the real file).
-        tensors.push_back(make_f32_random(p + "ffn_gate_inp.weight", {kDModel, kExperts}, rng, 0.05f));
+        tensors.push_back(near_tied_router
+                              ? make_f32_near_tied_router(p + "ffn_gate_inp.weight",
+                                                         {kDModel, kExperts}, rng, 2e-4f)
+                              : make_f32_random(p + "ffn_gate_inp.weight",
+                                                {kDModel, kExperts}, rng, 0.05f));
         tensors.push_back(make_f32_seq(p + "ffn_gate_inp.scale", {kDModel}, 28.0f, 0.05f));
         // Experts: fused gate_up F16, down F32, per-expert down scale != 1.
         tensors.push_back(make_f16_tensor(p + "ffn_gate_up_exps.weight",
@@ -509,6 +535,54 @@ TEST_CASE("Gemma4MoeRunner synthetic: Mode A/B parity, warm turn, and .m1pack pa
     }
     CHECK(ledger.reserved_bytes() == 0);
 }
+
+TEST_CASE("Gemma4MoeRunner near-tied router: single-token prefill chunks match a large chunk (#180)") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_router.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path, /*near_tied_router=*/true);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Gemma4Config::from_weight_pack(pack);
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    const std::uint64_t payload = static_cast<std::uint64_t>(kDModel) * 2 * kExpertFF * 2 +
+                                  static_cast<std::uint64_t>(kExpertFF) * kDModel * 4;
+    lopts.expert_cache_capacity_bytes_override = 16 * ((payload + 255u) / 256u * 256u);
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+    REQUIRE(pool.is_loaded());
+
+    Gemma4MoeRunnerOptions ropts;
+    ropts.max_chunk_tokens = 64;
+    ropts.no_shader_cache = true;
+    auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+
+    std::vector<std::int32_t> tokens(64);
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(10 + (i * 7) % 200);
+    }
+
+    runner->set_max_chunk_tokens(64);
+    pool.expert_cache().clear();
+    auto st_big = runner->create_prefix_state(4096, m1infer::metal::KvQuantType::F16);
+    const auto big = runner->eval_logits_f32(tokens, st_big, 0);
+    runner->set_max_chunk_tokens(1);
+    pool.expert_cache().clear();
+    auto st_small = runner->create_prefix_state(4096, m1infer::metal::KvQuantType::F16);
+    const auto small = runner->eval_logits_f32(tokens, st_small, 0);
+
+    float max_diff = 0.0f;
+    for (std::size_t i = 0; i < big.size(); ++i) {
+        max_diff = std::max(max_diff, std::abs(big[i] - small[i]));
+    }
+    INFO("near-tied router: cosine=" << cosine_similarity(small, big)
+                                     << " max_abs_diff=" << max_diff);
+    CHECK(max_diff == 0.0f);
+    CHECK(argmax_of(small) == argmax_of(big));
+
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
 
 TEST_CASE("serve: Gemma-4-26B-A4B / -Code same-weight aliases switch in 0 ms with Prefix State retained") {
     TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_serve.gguf"};
