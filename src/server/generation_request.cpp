@@ -1,0 +1,327 @@
+#include "generation_request.hpp"
+
+#include <m1infer/server/stream_parser.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <exception>
+#include <utility>
+
+namespace m1infer::server {
+namespace {
+
+bool write_str(httplib::DataSink& sink, const std::string& s) {
+    return sink.write(s.data(), s.size());
+}
+
+std::string sse_data(const std::string& payload) { return "data: " + payload + "\n\n"; }
+
+constexpr const char* kKeepAlive = ": keep-alive\n\n";
+
+ApiError queue_full_error() {
+    ApiError e;
+    e.status = 503;
+    e.type = "server_error";
+    e.code = "queue_full";
+    e.message = "request queue is full";
+    e.retry_after = true;
+    return e;
+}
+
+ApiError internal_error(const std::exception& cause) {
+    ApiError e;
+    e.status = 500;
+    e.type = "server_error";
+    e.code = "internal_error";
+    e.message = cause.what();
+    return e;
+}
+
+void write_error(httplib::Response& res, const ApiError& err) {
+    res.status = err.status;
+    if (err.retry_after) res.set_header("Retry-After", "1");
+    res.set_content(err.to_json(), "application/json");
+}
+
+} // namespace
+
+ApiError reject_error(const ModelCoordinator& coordinator) {
+    ApiError e;
+    e.status = 503;
+    e.type = "server_error";
+    e.retry_after = true;
+    if (coordinator.reject_reason() == ModelCoordinator::RejectReason::MemoryPressure) {
+        e.code = "memory_pressure";
+        e.message = "memory pressure: retry later";
+    } else {
+        e.code = "unloading";
+        e.message = "model is unloading; retry shortly";
+    }
+    return e;
+}
+
+GenerationRequestHandler::GenerationRequestHandler(GenerationEngine& engine,
+                                                   ModelCoordinator& coordinator,
+                                                   PrefixAffinityQueue& queue,
+                                                   ServerLogger logger,
+                                                   std::function<bool()> should_stop)
+    : engine_(engine),
+      coordinator_(coordinator),
+      queue_(queue),
+      logger_(std::move(logger)),
+      should_stop_(std::move(should_stop)) {}
+
+void GenerationRequestHandler::handle(const httplib::Request& req, httplib::Response& res,
+                                      PreparedGeneration prep) {
+    const std::string completion_id = make_completion_id(prep.request.is_chat);
+    const std::string model_id = prep.entry->id;
+    const DisconnectProbe disconnect_probe = [fn = req.is_connection_closed]() {
+        return fn && fn();
+    };
+
+    // New turns are rejected (retryable 503) while an unload is in progress
+    // or the memory-pressure ladder is at its final rung.
+    if (!coordinator_.accepting_turns()) {
+        write_error(res, reject_error(coordinator_));
+        return;
+    }
+
+    PrefixAffinityQueue::Ticket ticket;
+    if (!queue_.try_enqueue(prep.prompt_tokens, ticket)) {
+        write_error(res, queue_full_error());
+        return;
+    }
+
+    if (prep.request.stream) {
+        serve_stream(req, res, std::move(prep), ticket, completion_id, model_id, disconnect_probe);
+    } else {
+        serve_json(req, res, prep, ticket, completion_id, model_id, disconnect_probe);
+    }
+}
+
+void GenerationRequestHandler::run_generation(
+    const PreparedGeneration& prep, const std::function<bool()>& should_abort,
+    const std::function<void()>& on_keepalive,
+    const std::function<void(const ParsedDelta&)>& on_delta,
+    const std::function<void(std::string_view)>& on_raw_token, DriverOut& out) {
+    StreamParserOptions popts;
+    popts.reasoning_budget = prep.sampling.reasoning_budget;
+    popts.parse_tool_calls = prep.request.parse_tool_calls;
+    popts.starts_in_reasoning = prep.starts_in_reasoning;
+    bool use_gemma4_parser = false;
+    try {
+        use_gemma4_parser = engine_.architecture(*prep.entry) == "gemma4";
+    } catch (...) {
+        use_gemma4_parser = false;
+    }
+    Qwen35StreamParser qwen_parser(popts);
+    Gemma4StreamParser gemma_parser(popts);
+    GenerationCallbacks cbs;
+    cbs.should_abort = [this, should_abort]() {
+        return (should_abort && should_abort()) || coordinator_.cancel_requested();
+    };
+    cbs.on_keepalive = on_keepalive;
+    bool inject_close_pending = false;
+    cbs.on_token = [&](std::string_view piece) {
+        if (prep.request.is_chat) {
+            const bool was_budget_exhausted = use_gemma4_parser ? gemma_parser.budget_exhausted()
+                                                               : qwen_parser.budget_exhausted();
+            ParsedDelta d = use_gemma4_parser ? gemma_parser.push_token(piece)
+                                             : qwen_parser.push_token(piece);
+            const bool now_budget_exhausted = use_gemma4_parser ? gemma_parser.budget_exhausted()
+                                                               : qwen_parser.budget_exhausted();
+            if (!was_budget_exhausted && now_budget_exhausted) {
+                inject_close_pending = true;
+            }
+            out.raw_text.append(piece);
+            if (!d.reasoning_content.empty() || !d.content.empty() || !d.tool_calls.empty()) {
+                on_delta(d);
+            }
+        } else {
+            out.raw_text.append(piece);
+            on_raw_token(piece);
+        }
+    };
+    cbs.should_inject_reasoning_close = [&]() {
+        if (!inject_close_pending) return false;
+        inject_close_pending = false;
+        return true;
+    };
+    cbs.pretokenized_prompt = prep.prompt_tokens;
+    // Coordinator turn lease: performs the zero-overlap load/swap protocol
+    // before generation and reports swap timings back to the caller.
+    auto lease = coordinator_.acquire_turn(*prep.entry, on_keepalive);
+    out.result = engine_.generate(*prep.entry, prep.rendered_prompt, prep.sampling, prep.max_tokens,
+                                  prep.request.seed, cbs);
+    if (lease.outcome().swapped) {
+        out.result.swapped = true;
+        out.result.timings.swap_ms = lease.outcome().swap_ms;
+    } else if (lease.outcome().alias_same_weight) {
+        out.result.timings.swap_ms = 0.0; // 0 ms same-weight alias switch
+    }
+    if (prep.request.is_chat) {
+        if (out.result.stop != StopKind::Aborted) {
+            // On abort the incomplete assistant tail is discarded: neither
+            // flushed through the parser nor emitted downstream.
+            ParsedDelta tail = use_gemma4_parser ? gemma_parser.flush() : qwen_parser.flush();
+            if (!tail.reasoning_content.empty() || !tail.content.empty() ||
+                !tail.tool_calls.empty()) {
+                on_delta(tail);
+            }
+        }
+        out.reasoning =
+            use_gemma4_parser ? gemma_parser.reasoning_text() : qwen_parser.reasoning_text();
+        out.content = use_gemma4_parser ? gemma_parser.content_text() : qwen_parser.content_text();
+        out.tool_calls =
+            use_gemma4_parser ? gemma_parser.tool_calls() : qwen_parser.tool_calls();
+        out.finish_reason =
+            use_gemma4_parser
+                ? gemma_parser.finish_reason(out.result.stop == StopKind::Length)
+                : qwen_parser.finish_reason(out.result.stop == StopKind::Length);
+    } else {
+        out.content = out.raw_text;
+        out.finish_reason = out.result.stop == StopKind::Length ? "length" : "stop";
+    }
+    if (out.result.timings.prompt_n == 0) {
+        out.result.timings.prompt_n =
+            static_cast<std::int64_t>(out.result.prompt_tokens) - out.result.timings.cache_n;
+    }
+}
+
+void GenerationRequestHandler::serve_json(const httplib::Request& req, httplib::Response& res,
+                                          const PreparedGeneration& prep,
+                                          const PrefixAffinityQueue::Ticket& ticket,
+                                          const std::string& completion_id,
+                                          const std::string& model_id,
+                                          const DisconnectProbe& disconnect_probe) {
+    auto waited = queue_.wait_turn(ticket, [&] {
+        return disconnect_probe() || should_stop_() || !coordinator_.accepting_turns();
+    });
+    if (waited != PrefixAffinityQueue::WaitResult::Chosen) {
+        if (!coordinator_.accepting_turns() && !disconnect_probe()) {
+            write_error(res, reject_error(coordinator_));
+        }
+        return;
+    }
+    DriverOut out;
+    int status = 200;
+    std::string body;
+    try {
+        run_generation(prep, [&] { return disconnect_probe() || should_stop_(); }, [] {},
+                       [](const ParsedDelta&) {}, [](std::string_view) {}, out);
+        const std::string usage =
+            usage_json(out.result.prompt_tokens, out.result.timings.cache_n,
+                       static_cast<std::int64_t>(out.result.timings.predicted_n));
+        const std::string timings = timings_json(out.result.timings);
+        body = prep.request.is_chat
+                   ? chat_completion_json(completion_id, model_id, out.reasoning, out.content,
+                                          out.tool_calls, out.finish_reason, usage, timings)
+                   : completion_json(completion_id, model_id, out.content, out.finish_reason,
+                                     usage, timings);
+    } catch (const ModelCoordinator::UnavailableError&) {
+        status = 503;
+        body = reject_error(coordinator_).to_json();
+    } catch (const std::exception& e) {
+        status = 500;
+        body = internal_error(e).to_json();
+    }
+    queue_.finish(ticket, prep.prompt_tokens);
+    res.status = status;
+    if (status == 503) res.set_header("Retry-After", "1");
+    res.set_content(body, "application/json");
+    logger_.info("request method=" + req.method + " path=" + req.path + " model=" + model_id);
+}
+
+void GenerationRequestHandler::serve_stream(
+    const httplib::Request& req, httplib::Response& res, PreparedGeneration prep,
+    const PrefixAffinityQueue::Ticket& ticket, const std::string& completion_id,
+    const std::string& model_id, const DisconnectProbe& disconnect_probe) {
+    (void)req;
+    res.set_chunked_content_provider(
+        "text/event-stream",
+        [this, prep = std::move(prep), ticket, completion_id, model_id, disconnect_probe](
+            std::size_t, httplib::DataSink& sink) {
+            auto emit_chunk = [&](const std::string& reasoning, const std::string& content,
+                                  const std::vector<ToolCallDelta>& tcs,
+                                  const std::string& finish, const std::string& usage,
+                                  const std::string& timings) {
+                const std::string payload =
+                    stream_chunk_json(completion_id, model_id, prep.request.is_chat, reasoning,
+                                      content, tcs, finish, usage, timings);
+                return write_str(sink, sse_data(payload));
+            };
+            // Leading role chunk.
+            if (prep.request.is_chat) {
+                if (!emit_chunk("", "", {}, "", "", "")) return false;
+            }
+            // Wait for our queue turn, heartbeating meanwhile.
+            while (true) {
+                auto waited = queue_.wait_turn_for(ticket, std::chrono::milliseconds(100), [&] {
+                    return disconnect_probe() || should_stop_() ||
+                           !coordinator_.accepting_turns();
+                });
+                if (waited == PrefixAffinityQueue::WaitResult::Timeout) {
+                    if (!write_str(sink, kKeepAlive)) return false;
+                    continue;
+                }
+                if (waited != PrefixAffinityQueue::WaitResult::Chosen) {
+                    return false;
+                }
+                break;
+            }
+            DriverOut out;
+            bool stream_ok = true;
+            try {
+                run_generation(
+                    prep, [&] { return disconnect_probe() || should_stop_(); },
+                    [&] { stream_ok = write_str(sink, kKeepAlive); },
+                    [&](const ParsedDelta& d) {
+                        if (!stream_ok) return;
+                        stream_ok = emit_chunk(d.reasoning_content, d.content, d.tool_calls, "",
+                                               "", "");
+                    },
+                    [&](std::string_view piece) {
+                        if (!stream_ok) return;
+                        stream_ok = emit_chunk("", std::string(piece), {}, "", "", "");
+                    },
+                    out);
+            } catch (const ModelCoordinator::UnavailableError&) {
+                const ApiError e2 = reject_error(coordinator_);
+                (void)write_str(sink, sse_data(e2.to_json()));
+                (void)write_str(sink, sse_data("[DONE]"));
+                sink.done();
+                queue_.finish(ticket, prep.prompt_tokens);
+                return true;
+            } catch (const std::exception& e) {
+                const ApiError e2 = internal_error(e);
+                (void)write_str(sink, sse_data(e2.to_json()));
+                (void)write_str(sink, sse_data("[DONE]"));
+                sink.done();
+                queue_.finish(ticket, prep.prompt_tokens);
+                return true;
+            }
+            if (out.result.stop == StopKind::Aborted) {
+                // Client disconnected (or shutdown): discard the tail, emit
+                // no finish/[DONE] chunk into the dead stream.
+                sink.done();
+                queue_.finish(ticket, prep.prompt_tokens);
+                return false;
+            }
+            const std::string usage = prep.request.include_usage
+                                          ? usage_json(out.result.prompt_tokens,
+                                                       out.result.timings.cache_n,
+                                                       out.result.timings.predicted_n)
+                                          : "";
+            const std::string timings = timings_json(out.result.timings);
+            stream_ok = emit_chunk("", "", {}, out.finish_reason, usage, timings) && stream_ok;
+            stream_ok = write_str(sink, sse_data("[DONE]")) && stream_ok;
+            sink.done();
+            queue_.finish(ticket, prep.prompt_tokens);
+            logger_.info("request method=stream path=/v1/" +
+                         std::string(prep.request.is_chat ? "chat/completions" : "completions") +
+                         " model=" + model_id);
+            return stream_ok;
+        });
+}
+
+} // namespace m1infer::server
