@@ -85,6 +85,15 @@ struct MoEKernels::Impl {
     id<MTLComputePipelineState> pipeline(const char* name) {
         return (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline(name);
     }
+
+    // Specialized gather-GEMM pipeline: K is a function constant (#118), so the
+    // K loop trip count and its tail predicate fold away. Distinct K values get
+    // distinct pipeline states, cached by ShaderRuntime.
+    id<MTLComputePipelineState> gemm_pipeline(const char* name, std::uint32_t k) {
+        const FunctionConstant constants[] = {{0u, k}};
+        return (__bridge id<MTLComputePipelineState>)
+            runtime.compute_pipeline(name, constants);
+    }
 };
 
 MoEKernels::MoEKernels(void* /*device*/, ShaderRuntime& runtime)
@@ -273,7 +282,7 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         // 2. Indirect Tiled Gather-GEMM (Gate + Up + Activation)
-        [enc setComputePipelineState:impl_->pipeline("moe_gate_up_gemm")];
+        [enc setComputePipelineState:impl_->gemm_pipeline("moe_gate_up_gemm", d_model)];
         [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
         [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
         [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
@@ -284,10 +293,10 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         [enc setBytes:&params length:sizeof(params) atIndex:7];
         [enc dispatchThreadgroupsWithIndirectBuffer:scratch_mtl
                                indirectBufferOffset:scratch_offset + lay.indirect_gate_up_off
-                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         // 3. Indirect Tiled Gather-GEMM (Down)
-        [enc setComputePipelineState:impl_->pipeline("moe_down_gemm")];
+        [enc setComputePipelineState:impl_->gemm_pipeline("moe_down_gemm", d_ff_exp)];
         [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
         [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
         [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
@@ -300,7 +309,7 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         [enc setBytes:&params length:sizeof(params) atIndex:9];
         [enc dispatchThreadgroupsWithIndirectBuffer:scratch_mtl
                                indirectBufferOffset:scratch_offset + lay.indirect_down_off
-                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         // 4. Deterministic FP32 top-k weighted reduction
         [enc setComputePipelineState:impl_->pipeline("moe_reduce_tokens")];

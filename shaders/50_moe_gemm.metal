@@ -125,16 +125,6 @@ inline float moe_apply_act(float g, float u, uint activation) {
     return gelu * u;
 }
 
-inline void moe_unpack_q4k_scale_min(uint j, device const uint8_t* scales, thread uint& sc, thread uint& mn) {
-    if (j < 4u) {
-        sc = scales[j] & 63u;
-        mn = scales[j + 4u] & 63u;
-    } else {
-        sc = (scales[j + 4u] & 0x0Fu) | ((scales[j - 4u] >> 6) << 4);
-        mn = (scales[j + 4u] >> 4) | ((scales[j] >> 6) << 4);
-    }
-}
-
 inline float4 moe_iq4nl_lo4(uchar4 q) {
     return float4(kvalues_iq4nl_f[q.x & 0x0Fu], kvalues_iq4nl_f[q.y & 0x0Fu],
                   kvalues_iq4nl_f[q.z & 0x0Fu], kvalues_iq4nl_f[q.w & 0x0Fu]);
@@ -750,10 +740,25 @@ kernel void moe_down_reduce_gemv(device const uint8_t* expert_cache [[buffer(0)]
 // ============================================================================
 // Prefill (num_tokens > 1): Count/Bin + Indirect Tiled Gather-GEMM + Reduce
 // ============================================================================
+//
+// The gather-GEMM's dense projections run on the #118 GEMM path. This file is
+// compiled after shaders/20_gemm.metal in the same translation unit, so it
+// reuses that kernel's tile shape (the narrow 64-row M tile here), float
+// threadgroup staging layout, software-pipelined K loop, per-format weight
+// staging and simdgroup compute verbatim. Only the gather is MoE-specific:
+// A rows come from sorted
+// (token, k) pairs, and B rows come from an expert's slot in the Expert Cache
+// or Prefill Staging Ring. Streaming, slot resolution and the Expert Cache
+// contract are untouched.
 
-#define MOE_BM 32u
-#define MOE_BN 32u
-#define MOE_BK 32u
+// 64-row M tile: the #118 kernel body supports both 64 and 128 rows, and the
+// dense host already picks 64 for small M. A routed expert usually has far
+// fewer than 128 (token, k) pairs, and a wider tile only adds empty rows of
+// matrix-unit work, so the narrow tile is never worse here.
+#define MOE_GEMM_BM 64u
+#define MOE_GEMM_BN GEMM_BN   // columns of an expert projection
+#define MOE_GEMM_BK GEMM_BK   // reduction elements per K stage
+#define MOE_GEMM_SG (MOE_GEMM_BM / 8u)  // simdgroups in a threadgroup
 
 struct MoETileInfo {
     uint expert_id;
@@ -761,192 +766,193 @@ struct MoETileInfo {
     uint pair_count;
 };
 
-// Loads a 32x32 weight tile W[n0..n0+31, k0..k0+31] into threadgroup float sb[32*32]
-// in [k_local * 32 + n_local] layout (for simdgroup_float8x8 B matrix).
-inline void moe_load_b_tile(device const uint8_t* W,
-                            uint N,
-                            uint K,
-                            uint n0,
-                            uint k0,
-                            uint wtype,
-                            uint tid,
-                            threadgroup float* sb) {
-    const uint n_local = tid >> 2;       // 0..31
-    const uint l = tid & 3u;             // 0..3
-    const uint k_local = l * 8u;         // 0, 8, 16, 24
-    const uint gn = n0 + n_local;
+// Reduction length, specialized by the host through function constant 0 (the
+// same fc_K declaration the dense GEMM uses). Falls back to the runtime value.
+inline uint moe_gemm_k(constant MoEParams& p, uint fallback) {
+    if (is_function_constant_defined(fc_K) && fc_K != 0u) return fc_K;
+    return fallback;
+}
 
-    if (gn >= N) {
-        for (uint i = 0u; i < 8u; ++i) {
-            sb[(k_local + i) * MOE_BN + n_local] = 0.0f;
-        }
+// Gathered activation stage: the dense gemm_stage_a, except row m_local is the
+// token of sorted_pairs[pair_start + m_local] and rows past the tile's pair
+// count stage zeros.
+inline void moe_gemm_stage_a(device const void* x,
+                             uint K,
+                             device const uint* sorted_pairs,
+                             uint pair_start,
+                             uint pair_count,
+                             uint top_k,
+                             uint k0,
+                             bool x_f16,
+                             uint tid,
+                             thread ARegs& r) {
+    const uint m_local = tid >> 2;
+    const uint k_local = (tid & 3u) * 8u;
+    const uint gk = k0 + k_local;
+
+    if (m_local >= pair_count) {
+        r.v0 = float4(0.0f);
+        r.v1 = float4(0.0f);
         return;
     }
+    const uint token = sorted_pairs[pair_start + m_local] / top_k;
 
-    switch (wtype) {
-        case 0u: { // F32
-            device const float* Wf = reinterpret_cast<device const float*>(W);
-            for (uint i = 0u; i < 8u; ++i) {
-                const uint gk = k0 + k_local + i;
-                sb[(k_local + i) * MOE_BN + n_local] = (gk < K) ? Wf[size_t(gn) * K + gk] : 0.0f;
-            }
-            break;
+    if (!x_f16) {
+        device const float* a_ptr = reinterpret_cast<device const float*>(x);
+        const size_t base = size_t(token) * K + gk;
+        if (gk + 8u <= K && (base & 3u) == 0u) {
+            device const float4* src = reinterpret_cast<device const float4*>(a_ptr + base);
+            r.v0 = src[0];
+            r.v1 = src[1];
+        } else {
+            device const float* row = a_ptr + size_t(token) * K + gk;
+            r.v0 = float4((gk + 0u < K) ? row[0] : 0.0f, (gk + 1u < K) ? row[1] : 0.0f,
+                          (gk + 2u < K) ? row[2] : 0.0f, (gk + 3u < K) ? row[3] : 0.0f);
+            r.v1 = float4((gk + 4u < K) ? row[4] : 0.0f, (gk + 5u < K) ? row[5] : 0.0f,
+                          (gk + 6u < K) ? row[6] : 0.0f, (gk + 7u < K) ? row[7] : 0.0f);
         }
-        case 1u: { // F16
-            device const half* Wh = reinterpret_cast<device const half*>(W);
-            for (uint i = 0u; i < 8u; ++i) {
-                const uint gk = k0 + k_local + i;
-                sb[(k_local + i) * MOE_BN + n_local] = (gk < K) ? float(Wh[size_t(gn) * K + gk]) : 0.0f;
-            }
-            break;
-        }
-        case 2u: { // Q8_0
-            device const block_q8_0* Wq = reinterpret_cast<device const block_q8_0*>(W);
-            const uint nb = K / QK8_0;
-            device const block_q8_0* b = Wq + size_t(gn) * nb + (k0 >> 5);
-            const float d = float(b->d);
-            for (uint i = 0u; i < 8u; ++i) {
-                sb[(k_local + i) * MOE_BN + n_local] = d * float(b->qs[k_local + i]);
-            }
-            break;
-        }
-        case 3u: { // Q4_K
-            device const block_q4_k* Wq = reinterpret_cast<device const block_q4_k*>(W);
-            const uint nb = K / QK_K;
-            device const block_q4_k* b = Wq + size_t(gn) * nb + (k0 >> 8);
-            const uint ib_sub = (k0 & 255u) >> 5;
-            const uint il = ib_sub >> 1;
-            const bool hi = (ib_sub & 1u) != 0;
-            uint sc, mn;
-            moe_unpack_q4k_scale_min(ib_sub, b->scales, sc, mn);
-            const float dl = float(b->d) * float(sc);
-            const float dm = float(b->dmin) * float(mn);
-            for (uint i = 0u; i < 8u; ++i) {
-                const uint8_t qbyte = b->qs[il * 32u + k_local + i];
-                const uint q = hi ? (qbyte >> 4) : (qbyte & 0x0Fu);
-                sb[(k_local + i) * MOE_BN + n_local] = dl * float(q) - dm;
-            }
-            break;
-        }
-        case 4u: { // Q5_K
-            device const block_q5_k* Wq = reinterpret_cast<device const block_q5_k*>(W);
-            const uint nb = K / QK_K;
-            device const block_q5_k* b = Wq + size_t(gn) * nb + (k0 >> 8);
-            const uint ib_sub = (k0 & 255u) >> 5;
-            const uint il = ib_sub >> 1;
-            const bool hi = (ib_sub & 1u) != 0;
-            const uint8_t hm = uint8_t(1u << ib_sub);
-            uint sc, mn;
-            moe_unpack_q4k_scale_min(ib_sub, b->scales, sc, mn);
-            const float dl = float(b->d) * float(sc);
-            const float dm = float(b->dmin) * float(mn);
-            for (uint i = 0u; i < 8u; ++i) {
-                const uint8_t qbyte = b->qs[il * 32u + k_local + i];
-                const uint8_t qhbyte = b->qh[k_local + i];
-                const uint q = (hi ? (qbyte >> 4) : (qbyte & 0x0Fu)) + ((qhbyte & hm) ? 16u : 0u);
-                sb[(k_local + i) * MOE_BN + n_local] = dl * float(q) - dm;
-            }
-            break;
-        }
-        case 5u: { // Q6_K
-            device const block_q6_k* Wq = reinterpret_cast<device const block_q6_k*>(W);
-            const uint nb = K / QK_K;
-            device const block_q6_k* b = Wq + size_t(gn) * nb + (k0 >> 8);
-            const uint ib_sub = (k0 & 255u) >> 5;
-            const uint half_idx = ib_sub >> 2;
-            const uint quarter = ib_sub & 3u;
-            const float d = float(b->d);
-            for (uint i = 0u; i < 8u; ++i) {
-                const uint pos = k_local + i;
-                const uint is = half_idx * 8u + quarter * 2u + (pos >> 4);
-                const float sc = d * float(b->scales[is]);
-                const uint ql_off = half_idx * 64u + (quarter & 1u) * 32u + pos;
-                const uint qh_off = half_idx * 32u + pos;
-                const uint8_t ql_byte = b->ql[ql_off];
-                const uint8_t qh_byte = b->qh[qh_off];
-                const uint ql4 = (quarter < 2u) ? (ql_byte & 0x0Fu) : (ql_byte >> 4);
-                const uint qh2 = (qh_byte >> (quarter * 2u)) & 3u;
-                const int q = int(ql4 | (qh2 << 4)) - 32;
-                sb[(k_local + i) * MOE_BN + n_local] = sc * float(q);
-            }
-            break;
-        }
-        case 6u: { // IQ4_XS
-            device const block_iq4_xs* Wq = reinterpret_cast<device const block_iq4_xs*>(W);
-            const uint nb = K / QK_K;
-            device const block_iq4_xs* b = Wq + size_t(gn) * nb + (k0 >> 8);
-            const uint ib_sub = (k0 & 255u) >> 5;
-            const uint low4 = (b->scales_l[ib_sub >> 1] >> (4u * (ib_sub & 1u))) & 0x0Fu;
-            const uint high2 = (b->scales_h >> (2u * ib_sub)) & 0x03u;
-            const int ls = int(low4 | (high2 << 4)) - 32;
-            const float dl = float(b->d) * float(ls);
-            const bool hi_half = (k_local >= 16u);
-            const uint l_off = k_local & 15u;
-            for (uint i = 0u; i < 8u; ++i) {
-                const uint8_t qbyte = b->qs[16u * ib_sub + l_off + i];
-                const uint q = hi_half ? (qbyte >> 4) : (qbyte & 0x0Fu);
-                sb[(k_local + i) * MOE_BN + n_local] = dl * float(kvalues_iq4nl[q]);
-            }
-            break;
-        }
-        case 7u: { // IQ4_NL
-            device const block_iq4_nl* Wq = reinterpret_cast<device const block_iq4_nl*>(W);
-            const uint nb = K / QK8_0;
-            device const block_iq4_nl* b = Wq + size_t(gn) * nb + (k0 >> 5);
-            const float d = float(b->d);
-            const bool hi_half = (k_local >= 16u);
-            const uint l_off = k_local & 15u;
-            for (uint i = 0u; i < 8u; ++i) {
-                const uint8_t qbyte = b->qs[l_off + i];
-                const uint q = hi_half ? (qbyte >> 4) : (qbyte & 0x0Fu);
-                sb[(k_local + i) * MOE_BN + n_local] = d * float(kvalues_iq4nl[q]);
-            }
-            break;
-        }
-        case 8u: { // IQ3_S
-            device const block_iq3_s* Wq = reinterpret_cast<device const block_iq3_s*>(W);
-            const uint nb = K / QK_K;
-            device const block_iq3_s* b = Wq + size_t(gn) * nb + (k0 >> 8);
-            const uint ib_sub = (k0 & 255u) >> 5;
-            const uint8_t s_byte = b->scales[ib_sub >> 1];
-            const uint s4 = (ib_sub & 1u) ? (s_byte >> 4) : (s_byte & 0x0Fu);
-            const float db = float(b->d) * float(1u + 2u * s4);
-            const uint qh_byte = b->qh[ib_sub];
-            const uint qs_off = ib_sub * 8u + 2u * l;
-            const uint idx1 = uint(b->qs[qs_off + 0u]) | ((qh_byte << (8u - 2u * l)) & 256u);
-            const uint idx2 = uint(b->qs[qs_off + 1u]) | ((qh_byte << (7u - 2u * l)) & 256u);
-            const uint32_t g1 = iq3s_grid[idx1];
-            const uint32_t g2 = iq3s_grid[idx2];
-            const uint sign_byte = b->signs[ib_sub * 4u + l];
-            for (uint j = 0u; j < 4u; ++j) {
-                const float m1 = float((g1 >> (8u * j)) & 0xFFu);
-                const float m2 = float((g2 >> (8u * j)) & 0xFFu);
-                const float sg1 = (sign_byte & (1u << j)) ? -1.0f : 1.0f;
-                const float sg2 = (sign_byte & (16u << j)) ? -1.0f : 1.0f;
-                sb[(k_local + j) * MOE_BN + n_local] = db * m1 * sg1;
-                sb[(k_local + 4u + j) * MOE_BN + n_local] = db * m2 * sg2;
-            }
-            break;
+    } else {
+        device const half* a_ptr = reinterpret_cast<device const half*>(x);
+        const size_t base = size_t(token) * K + gk;
+        if (gk + 8u <= K && (base & 3u) == 0u) {
+            device const half4* src = reinterpret_cast<device const half4*>(a_ptr + base);
+            r.v0 = float4(src[0]);
+            r.v1 = float4(src[1]);
+        } else {
+            device const half* row = a_ptr + size_t(token) * K + gk;
+            r.v0 = float4((gk + 0u < K) ? float(row[0]) : 0.0f, (gk + 1u < K) ? float(row[1]) : 0.0f,
+                          (gk + 2u < K) ? float(row[2]) : 0.0f, (gk + 3u < K) ? float(row[3]) : 0.0f);
+            r.v1 = float4((gk + 4u < K) ? float(row[4]) : 0.0f, (gk + 5u < K) ? float(row[5]) : 0.0f,
+                          (gk + 6u < K) ? float(row[6]) : 0.0f, (gk + 7u < K) ? float(row[7]) : 0.0f);
         }
     }
 }
 
-inline void moe_mma_tile(threadgroup float* sa,
-                         threadgroup float* sb,
-                         uint sgitg,
-                         thread simdgroup_float8x8 acc[2][2]) {
-    const uint sg_m = (sgitg >> 1) * 16u;
-    const uint sg_n = (sgitg & 1u) * 16u;
-    for (uint kk = 0u; kk < MOE_BK; kk += 8u) {
-        simdgroup_float8x8 ma0, ma1, mb0, mb1;
-        simdgroup_load(ma0, sa + (sg_m + 0u) * MOE_BK + kk, MOE_BK);
-        simdgroup_load(ma1, sa + (sg_m + 8u) * MOE_BK + kk, MOE_BK);
-        simdgroup_load(mb0, sb + kk * MOE_BN + (sg_n + 0u), MOE_BN);
-        simdgroup_load(mb1, sb + kk * MOE_BN + (sg_n + 8u), MOE_BN);
-        simdgroup_multiply_accumulate(acc[0][0], ma0, mb0, acc[0][0]);
-        simdgroup_multiply_accumulate(acc[0][1], ma0, mb1, acc[0][1]);
-        simdgroup_multiply_accumulate(acc[1][0], ma1, mb0, acc[1][0]);
-        simdgroup_multiply_accumulate(acc[1][1], ma1, mb1, acc[1][1]);
+// Runtime-format dispatch onto the dense GEMM's per-format B stage. The expert
+// weight pointer is just a device pointer into a slot, so the staging code is
+// identical to the dense path.
+inline void moe_gemm_stage_b(uint wtype,
+                             device const void* W,
+                             uint N, uint K,
+                             uint n0, uint k0,
+                             uint tid,
+                             thread BRegs& r) {
+    r.v0 = float4(0.0f);
+    r.v1 = float4(0.0f);
+    switch (wtype) {
+        case 0u: gemm_stage_b_f32(reinterpret_cast<device const float*>(W), N, K, n0, k0, tid, r); break;
+        case 1u: gemm_stage_b_f16(reinterpret_cast<device const half*>(W), N, K, n0, k0, tid, r); break;
+        case 2u: gemm_stage_b_q8_0(reinterpret_cast<device const block_q8_0*>(W), N, K, n0, k0, tid, r); break;
+        case 3u: gemm_stage_b_q4_k(reinterpret_cast<device const block_q4_k*>(W), N, K, n0, k0, tid, r); break;
+        case 4u: gemm_stage_b_q5_k(reinterpret_cast<device const block_q5_k*>(W), N, K, n0, k0, tid, r); break;
+        case 5u: gemm_stage_b_q6_k(reinterpret_cast<device const block_q6_k*>(W), N, K, n0, k0, tid, r); break;
+        case 6u: gemm_stage_b_iq4_xs(reinterpret_cast<device const block_iq4_xs*>(W), N, K, n0, k0, tid, r); break;
+        case 7u: gemm_stage_b_iq4_nl(reinterpret_cast<device const block_iq4_nl*>(W), N, K, n0, k0, tid, r); break;
+        case 8u: gemm_stage_b_iq3_s(reinterpret_cast<device const block_iq3_s*>(W), N, K, n0, k0, tid, r); break;
+    }
+}
+
+// Pipelined K loop, the MoE analogue of GEMM_MAIN_LOOP: while the matrix unit
+// consumes the current stage the next A rows (gathered or linear) and B tile
+// are dequantized into registers, then written after the read barrier.
+// A_STAGE(kk, ar) fills the A registers for K offset kk; STAGE_B(kk) fills br.
+#define MOE_GEMM_LOOP(A_STAGE, STAGE_B, ACC)                                    \
+    ARegs ar;                                                                  \
+    BRegs br;                                                                  \
+    A_STAGE(0u, ar);                                                           \
+    STAGE_B(0u);                                                               \
+    gemm_write_a(sa, tid, ar);                                                  \
+    gemm_write_b(sb, tid, br);                                                  \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                            \
+    const uint nk = (K + MOE_GEMM_BK - 1u) / MOE_GEMM_BK;                       \
+    for (uint ki = 0u; ki < nk; ++ki) {                                         \
+        gemm_compute(tid >> 5, sa, sb, ACC);                                    \
+        const uint kk = ki * MOE_GEMM_BK;                                       \
+        const bool more = (kk + MOE_GEMM_BK) < K;                               \
+        if (more) {                                                            \
+            A_STAGE(kk + MOE_GEMM_BK, ar);                                      \
+            STAGE_B(kk + MOE_GEMM_BK);                                          \
+        }                                                                      \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                        \
+        if (more) {                                                            \
+            gemm_write_a(sa, tid, ar);                                          \
+            gemm_write_b(sb, tid, br);                                          \
+        }                                                                      \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                        \
+    }
+
+// One 8x8 accumulator tile per simdgroup is parked in threadgroup scratch so
+// its lanes can read it back elementwise. All simdgroups run concurrently, so
+// the scratch holds one tile per simdgroup.
+inline void moe_store_acc(thread simdgroup_float8x8& acc, threadgroup float* dst) {
+    simdgroup_store(acc, dst, 8u);
+}
+
+// Gate+Up epilogue: for each 8x8 tile, both projections are parked, then every
+// lane applies the activation and writes the result to h_out.
+inline void moe_gate_up_epilogue(threadgroup float* scratch,
+                                device float* h_out,
+                                uint d_ff_exp, uint n0,
+                                uint pair_start, uint pair_count,
+                                uint activation,
+                                uint tid, uint sgitg,
+                                thread simdgroup_float8x8 acc_g[4][2],
+                                thread simdgroup_float8x8 acc_u[4][2]) {
+    const uint sg_m = (sgitg >> 2) * 32u;
+    const uint sg_n = (sgitg & 3u) * 16u;
+    const uint lane = tid & 31u;
+    threadgroup float* sg_g = scratch + sgitg * 64u;
+    threadgroup float* sg_u = scratch + MOE_GEMM_SG * 64u + sgitg * 64u;
+
+    for (uint i = 0u; i < 4u; ++i) {
+        for (uint j = 0u; j < 2u; ++j) {
+            moe_store_acc(acc_g[i][j], sg_g);
+            moe_store_acc(acc_u[i][j], sg_u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = lane; e < 64u; e += 32u) {
+                const uint gm = sg_m + i * 8u + (e >> 3);
+                const uint gn = n0 + sg_n + j * 8u + (e & 7u);
+                if (gm < pair_count && gn < d_ff_exp) {
+                    h_out[(pair_start + gm) * d_ff_exp + gn] =
+                        moe_apply_act(sg_g[e], sg_u[e], activation);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// Down epilogue: scatter each pair's row back to its original (token, k) row
+// and apply the routing weight and optional per-expert scale.
+inline void moe_down_epilogue(threadgroup float* scratch,
+                              device float* y_out,
+                              uint d_model, uint n0,
+                              uint pair_start, uint pair_count,
+                              device const uint* sorted_pairs,
+                              device const float* topk_weights,
+                              float escale,
+                              uint tid, uint sgitg,
+                              thread simdgroup_float8x8 acc[4][2]) {
+    const uint sg_m = (sgitg >> 2) * 32u;
+    const uint sg_n = (sgitg & 3u) * 16u;
+    const uint lane = tid & 31u;
+    threadgroup float* sg = scratch + sgitg * 64u;
+
+    for (uint i = 0u; i < 4u; ++i) {
+        for (uint j = 0u; j < 2u; ++j) {
+            moe_store_acc(acc[i][j], sg);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = lane; e < 64u; e += 32u) {
+                const uint gm = sg_m + i * 8u + (e >> 3);
+                const uint gn = n0 + sg_n + j * 8u + (e & 7u);
+                if (gm < pair_count && gn < d_model) {
+                    const uint orig = sorted_pairs[pair_start + gm];
+                    y_out[size_t(orig) * d_model + gn] =
+                        topk_weights[orig] * escale * sg[e];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 }
 
@@ -980,19 +986,19 @@ kernel void moe_count_and_bin(device const uint* topk_ids [[buffer(0)]],
             const uint cnt = atomic_load_explicit(&expert_counts[e], memory_order_relaxed);
             expert_offsets[e] = offset;
             atomic_store_explicit(&expert_counts[e], offset, memory_order_relaxed);
-            const uint ntiles = (cnt + 31u) >> 5;
+            const uint ntiles = (cnt + MOE_GEMM_BM - 1u) / MOE_GEMM_BM;
             for (uint t = 0u; t < ntiles; ++t) {
-                const uint start = offset + t * 32u;
-                const uint rem = cnt - t * 32u;
-                tile_info[tile_idx++] = MoETileInfo{e, start, min(32u, rem)};
+                const uint start = offset + t * MOE_GEMM_BM;
+                const uint rem = cnt - t * MOE_GEMM_BM;
+                tile_info[tile_idx++] = MoETileInfo{e, start, min(uint(MOE_GEMM_BM), rem)};
             }
             offset += cnt;
         }
         expert_offsets[p.num_experts] = offset;
-        indirect_gate_up[0] = (p.d_ff_exp + 31u) >> 5;
+        indirect_gate_up[0] = (p.d_ff_exp + MOE_GEMM_BN - 1u) / MOE_GEMM_BN;
         indirect_gate_up[1] = tile_idx;
         indirect_gate_up[2] = 1u;
-        indirect_down[0] = (p.d_model + 31u) >> 5;
+        indirect_down[0] = (p.d_model + MOE_GEMM_BN - 1u) / MOE_GEMM_BN;
         indirect_down[1] = tile_idx;
         indirect_down[2] = 1u;
     }
@@ -1005,8 +1011,18 @@ kernel void moe_count_and_bin(device const uint* topk_ids [[buffer(0)]],
     }
 }
 
+// Gate/Up staging macros. The weight rows come from the routed expert's slot;
+// the activation rows are gathered from x by the sorted pair list.
+#define MOE_STAGE_A_GATHER(kk, rr)                                             \
+    moe_gemm_stage_a(x, K, sorted_pairs, pair_start, pair_count, top_k, kk,     \
+                     x_f16, tid, rr)
+#define MOE_STAGE_B_GATE(kk)                                                   \
+    moe_gemm_stage_b(p.wtype, w_gate, p.d_ff_exp, K, n0, kk, tid, br)
+#define MOE_STAGE_B_UP(kk)                                                     \
+    moe_gemm_stage_b(p.wtype, w_up, p.d_ff_exp, K, n0, kk, tid, br)
+
 // Prefill Stage 1: Indirect Tiled Gather-GEMM (Gate + Up + Activation).
-// Indirect Grid: (ceil_div(d_ff_exp, 32), total_tiles, 1), Threadgroup: (128, 1, 1).
+// Indirect Grid: (ceil_div(d_ff_exp, 64), total_tiles, 1), Threadgroup: (256, 1, 1).
 kernel void moe_gate_up_gemm(device const uint8_t* expert_cache [[buffer(0)]],
                              device const uint8_t* staging_ring [[buffer(1)]],
                              device const MoEExpertSlot* slot_table [[buffer(2)]],
@@ -1019,7 +1035,7 @@ kernel void moe_gate_up_gemm(device const uint8_t* expert_cache [[buffer(0)]],
                              uint tid [[thread_index_in_threadgroup]],
                              uint sgitg [[simdgroup_index_in_threadgroup]]) {
     const MoETileInfo tile = tile_info[tgpig.y];
-    const uint n0 = tgpig.x * MOE_BN;
+    const uint n0 = tgpig.x * MOE_GEMM_BN;
     if (n0 >= p.d_ff_exp) return;
 
     const bool x_f16 = (p.flags & 1u) != 0;
@@ -1028,71 +1044,46 @@ kernel void moe_gate_up_gemm(device const uint8_t* expert_cache [[buffer(0)]],
     device const uint8_t* w_up = moe_slot_ptr(
         expert_cache, staging_ring, slot_table, tile.expert_id, p.slot_stride_bytes, p.up_offset_in_slot);
 
-    threadgroup float sa[MOE_BM * MOE_BK];
-    threadgroup float sb[MOE_BK * MOE_BN];
+    const uint K = moe_gemm_k(p, p.d_model);
+    const uint pair_start = tile.pair_start;
+    const uint pair_count = tile.pair_count;
+    const uint top_k = p.top_k;
 
-    simdgroup_float8x8 acc_g[2][2];
-    simdgroup_float8x8 acc_u[2][2];
-    for (int i = 0; i < 2; ++i) {
+    threadgroup float smem[GEMM_SMEM_FLOATS];
+    threadgroup float* sa = smem;
+    threadgroup float* sb = smem + MOE_GEMM_BM * GEMM_SA_STRIDE_F;
+
+    simdgroup_float8x8 acc_g[4][2];
+    simdgroup_float8x8 acc_u[4][2];
+    for (int i = 0; i < 4; ++i) {
         for (int j = 0; j < 2; ++j) {
             acc_g[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             acc_u[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
     }
 
-    const uint m_local = tid >> 2;
-    const uint k_local = (tid & 3u) * 8u;
-    const uint token_idx = (m_local < tile.pair_count)
-        ? (sorted_pairs[tile.pair_start + m_local] / p.top_k)
-        : 0u;
-
-    for (uint k0 = 0u; k0 < p.d_model; k0 += MOE_BK) {
-        for (uint i = 0u; i < 8u; ++i) {
-            const uint gk = k0 + k_local + i;
-            float val = 0.0f;
-            if (m_local < tile.pair_count && gk < p.d_model) {
-                val = load_act_f32(x, token_idx * p.d_model + gk, x_f16);
-            }
-            sa[m_local * MOE_BK + k_local + i] = val;
-        }
-        moe_load_b_tile(w_gate, p.d_ff_exp, p.d_model, n0, k0, p.wtype, tid, sb);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        moe_mma_tile(sa, sb, sgitg, acc_g);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        moe_load_b_tile(w_up, p.d_ff_exp, p.d_model, n0, k0, p.wtype, tid, sb);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        moe_mma_tile(sa, sb, sgitg, acc_u);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        MOE_GEMM_LOOP(MOE_STAGE_A_GATHER, MOE_STAGE_B_GATE, acc_g)
+    }
+    {
+        MOE_GEMM_LOOP(MOE_STAGE_A_GATHER, MOE_STAGE_B_UP, acc_u)
     }
 
-    const uint sg_m = (sgitg >> 1) * 16u;
-    const uint sg_n = (sgitg & 1u) * 16u;
-    simdgroup_store(acc_g[0][0], sa + (sg_m + 0u) * MOE_BN + (sg_n + 0u), MOE_BN);
-    simdgroup_store(acc_g[0][1], sa + (sg_m + 0u) * MOE_BN + (sg_n + 8u), MOE_BN);
-    simdgroup_store(acc_g[1][0], sa + (sg_m + 8u) * MOE_BN + (sg_n + 0u), MOE_BN);
-    simdgroup_store(acc_g[1][1], sa + (sg_m + 8u) * MOE_BN + (sg_n + 8u), MOE_BN);
-    simdgroup_store(acc_u[0][0], sb + (sg_m + 0u) * MOE_BN + (sg_n + 0u), MOE_BN);
-    simdgroup_store(acc_u[0][1], sb + (sg_m + 0u) * MOE_BN + (sg_n + 8u), MOE_BN);
-    simdgroup_store(acc_u[1][0], sb + (sg_m + 8u) * MOE_BN + (sg_n + 0u), MOE_BN);
-    simdgroup_store(acc_u[1][1], sb + (sg_m + 8u) * MOE_BN + (sg_n + 8u), MOE_BN);
+    // The epilogue runs after both K loops, so the stage buffer is free scratch.
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (m_local < tile.pair_count) {
-        const uint pair_idx = tile.pair_start + m_local;
-        for (uint i = 0u; i < 8u; ++i) {
-            const uint gn = n0 + k_local + i;
-            if (gn < p.d_ff_exp) {
-                const float g = sa[m_local * MOE_BN + k_local + i];
-                const float u = sb[m_local * MOE_BN + k_local + i];
-                h_out[size_t(pair_idx) * p.d_ff_exp + gn] = moe_apply_act(g, u, p.activation);
-            }
-        }
-    }
+    moe_gate_up_epilogue(smem, h_out, p.d_ff_exp, n0, pair_start, pair_count,
+                         p.activation, tid, sgitg, acc_g, acc_u);
 }
 
+// Down staging macros. h_in is contiguous per pair, so the dense A stage is
+// reused directly on the tile's first row.
+#define MOE_STAGE_A_LINEAR(kk, rr)                                             \
+    gemm_stage_a(a_ptr, pair_count, K, 0u, kk, false, tid, rr)
+#define MOE_STAGE_B_DOWN(kk)                                                   \
+    moe_gemm_stage_b(p.down_wtype, w_down, p.d_model, K, n0, kk, tid, br)
+
 // Prefill Stage 2: Indirect Tiled Gather-GEMM (Down projection).
-// Indirect Grid: (ceil_div(d_model, 32), total_tiles, 1), Threadgroup: (128, 1, 1).
+// Indirect Grid: (ceil_div(d_model, 64), total_tiles, 1), Threadgroup: (256, 1, 1).
 kernel void moe_down_gemm(device const uint8_t* expert_cache [[buffer(0)]],
                           device const uint8_t* staging_ring [[buffer(1)]],
                           device const MoEExpertSlot* slot_table [[buffer(2)]],
@@ -1107,7 +1098,7 @@ kernel void moe_down_gemm(device const uint8_t* expert_cache [[buffer(0)]],
                           uint tid [[thread_index_in_threadgroup]],
                           uint sgitg [[simdgroup_index_in_threadgroup]]) {
     const MoETileInfo tile = tile_info[tgpig.y];
-    const uint n0 = tgpig.x * MOE_BN;
+    const uint n0 = tgpig.x * MOE_GEMM_BN;
     if (n0 >= p.d_model) return;
 
     const bool has_scale = (p.flags & 4u) != 0;
@@ -1115,53 +1106,29 @@ kernel void moe_down_gemm(device const uint8_t* expert_cache [[buffer(0)]],
     device const uint8_t* w_down = moe_slot_ptr(
         expert_cache, staging_ring, slot_table, tile.expert_id, p.slot_stride_bytes, p.down_offset_in_slot);
 
-    threadgroup float sa[MOE_BM * MOE_BK];
-    threadgroup float sb[MOE_BK * MOE_BN];
+    const uint K = moe_gemm_k(p, p.d_ff_exp);
+    const uint pair_start = tile.pair_start;
+    const uint pair_count = tile.pair_count;
+    device const float* a_ptr = h_in + size_t(pair_start) * K;
 
-    simdgroup_float8x8 acc[2][2];
-    for (int i = 0; i < 2; ++i) {
+    threadgroup float smem[GEMM_SMEM_FLOATS];
+    threadgroup float* sa = smem;
+    threadgroup float* sb = smem + MOE_GEMM_BM * GEMM_SA_STRIDE_F;
+
+    simdgroup_float8x8 acc[4][2];
+    for (int i = 0; i < 4; ++i) {
         for (int j = 0; j < 2; ++j) {
             acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
     }
 
-    const uint m_local = tid >> 2;
-    const uint k_local = (tid & 3u) * 8u;
-    const uint pair_idx = tile.pair_start + m_local;
-
-    for (uint k0 = 0u; k0 < p.d_ff_exp; k0 += MOE_BK) {
-        for (uint i = 0u; i < 8u; ++i) {
-            const uint gk = k0 + k_local + i;
-            float val = 0.0f;
-            if (m_local < tile.pair_count && gk < p.d_ff_exp) {
-                val = h_in[size_t(pair_idx) * p.d_ff_exp + gk];
-            }
-            sa[m_local * MOE_BK + k_local + i] = val;
-        }
-        moe_load_b_tile(w_down, p.d_model, p.d_ff_exp, n0, k0, p.down_wtype, tid, sb);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        moe_mma_tile(sa, sb, sgitg, acc);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        MOE_GEMM_LOOP(MOE_STAGE_A_LINEAR, MOE_STAGE_B_DOWN, acc)
     }
 
-    const uint sg_m = (sgitg >> 1) * 16u;
-    const uint sg_n = (sgitg & 1u) * 16u;
-    simdgroup_store(acc[0][0], sa + (sg_m + 0u) * MOE_BN + (sg_n + 0u), MOE_BN);
-    simdgroup_store(acc[0][1], sa + (sg_m + 0u) * MOE_BN + (sg_n + 8u), MOE_BN);
-    simdgroup_store(acc[1][0], sa + (sg_m + 8u) * MOE_BN + (sg_n + 0u), MOE_BN);
-    simdgroup_store(acc[1][1], sa + (sg_m + 8u) * MOE_BN + (sg_n + 8u), MOE_BN);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (m_local < tile.pair_count) {
-        const uint orig_pair = sorted_pairs[pair_idx];
-        const float rw = topk_weights[orig_pair] * escale;
-        for (uint i = 0u; i < 8u; ++i) {
-            const uint gn = n0 + k_local + i;
-            if (gn < p.d_model) {
-                y_out[size_t(orig_pair) * p.d_model + gn] = rw * sa[m_local * MOE_BN + k_local + i];
-            }
-        }
-    }
+    moe_down_epilogue(smem, y_out, p.d_model, n0, pair_start, pair_count,
+                      sorted_pairs, topk_weights, escale, tid, sgitg, acc);
 }
 
 // Prefill Stage 3: Deterministic FP32 top-k weighted reduction per token.

@@ -16,8 +16,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -82,6 +85,12 @@ inline float gelu_tanh_f32(float x) {
     constexpr float kCoeff = 0.044715f;
     const float inner = kSqrt2OverPi * (x + kCoeff * x * x * x);
     return 0.5f * x * (1.0f + std::tanh(inner));
+}
+
+// 1-minute load average, the quiet-host signal the Tier-2 suite uses (#94).
+double load_average_1m() {
+    double avg = 0.0;
+    return getloadavg(&avg, 1) == 1 ? avg : 0.0;
 }
 
 #pragma pack(push, 1)
@@ -472,7 +481,8 @@ void run_moe_case_impl(TestEnv& env,
                        bool identical_rows = false,
                        std::vector<float>* out_f32 = nullptr,
                        std::vector<float>* ref_f32 = nullptr,
-                       bool out_f16 = true) {
+                       bool out_f16 = true,
+                       int bench_iters = 0) {
     INFO("wtype=" << static_cast<int>(wtype)
          << " act=" << static_cast<int>(act)
          << " tokens=" << num_tokens
@@ -617,26 +627,29 @@ void run_moe_case_impl(TestEnv& env,
     std::memcpy(ids_buf.contents(), topk_ids.data(), topk_ids.size() * sizeof(std::uint32_t));
     std::memcpy(w_buf.contents(), topk_weights.data(), topk_weights.size() * sizeof(float));
 
-    void* cmd = env.dense.new_command_buffer();
-    void* enc = use_shared_encoder ? env.dense.begin_compute_encoder(cmd) : nullptr;
-    env.moe.encode_moe_forward(
-        use_shared_encoder ? enc : cmd, wtype, down_wtype, act,
-        expert_cache_buf.native_buffer(), 0,
-        staging_ring_buf.native_buffer(), 0,
-        slot_table_buf.native_buffer(), 0,
-        slot_stride, gate_offset, up_offset, down_offset,
-        use_down_scale ? down_scale_buf.native_buffer() : nullptr, 0,
-        x_buf.native_buffer(), 0,
-        ids_buf.native_buffer(), 0,
-        w_buf.native_buffer(), 0,
-        out_buf.native_buffer(), 0,
-        scratch_buf.native_buffer(), 0,
-        num_tokens, num_experts, top_k, d_model, d_ff_exp,
-        true, out_f16);
-    if (use_shared_encoder) {
-        env.dense.end_compute_encoder(enc);
-    }
-    env.dense.commit_and_wait(cmd);
+    auto encode_once = [&]() {
+        void* cmd = env.dense.new_command_buffer();
+        void* enc = use_shared_encoder ? env.dense.begin_compute_encoder(cmd) : nullptr;
+        env.moe.encode_moe_forward(
+            use_shared_encoder ? enc : cmd, wtype, down_wtype, act,
+            expert_cache_buf.native_buffer(), 0,
+            staging_ring_buf.native_buffer(), 0,
+            slot_table_buf.native_buffer(), 0,
+            slot_stride, gate_offset, up_offset, down_offset,
+            use_down_scale ? down_scale_buf.native_buffer() : nullptr, 0,
+            x_buf.native_buffer(), 0,
+            ids_buf.native_buffer(), 0,
+            w_buf.native_buffer(), 0,
+            out_buf.native_buffer(), 0,
+            scratch_buf.native_buffer(), 0,
+            num_tokens, num_experts, top_k, d_model, d_ff_exp,
+            true, out_f16);
+        if (use_shared_encoder) {
+            env.dense.end_compute_encoder(enc);
+        }
+        return cmd;
+    };
+    env.dense.commit_and_wait(encode_once());
 
     const auto read_out = [&](std::size_t i) {
         if (out_f16) {
@@ -657,6 +670,31 @@ void run_moe_case_impl(TestEnv& env,
     }
     if (ref_f32 != nullptr) {
         *ref_f32 = out_ref;
+    }
+
+    if (bench_iters > 0) {
+        // Dense-projection FLOPs: gate + up + down each multiply a pair of
+        // rows by a d_model x d_ff_exp matrix, so 6 * pairs * d_model * d_ff.
+        const double pairs = static_cast<double>(num_tokens) * top_k;
+        const double flops = 6.0 * pairs * d_model * d_ff_exp;
+        for (int w = 0; w < 2; ++w) {
+            env.dense.commit_and_wait(encode_once());
+        }
+        std::vector<double> tflops;
+        for (int t = 0; t < bench_iters; ++t) {
+            const double load = load_average_1m();
+            const double gpu_ms = env.dense.commit_and_wait_gpu_ms(encode_once());
+            REQUIRE(gpu_ms > 0.0);
+            const double v = flops / (gpu_ms * 1e-3) / 1e12;
+            tflops.push_back(v);
+            std::cout << "[MOE GEMM] tokens=" << num_tokens << " experts=" << num_experts
+                      << " top_k=" << top_k << " d_model=" << d_model << " d_ff=" << d_ff_exp
+                      << " wtype=" << static_cast<int>(wtype) << " trial=" << t
+                      << " TFLOP/s=" << v << " load1m=" << load << "\n";
+        }
+        std::sort(tflops.begin(), tflops.end());
+        std::cout << "[MOE GEMM] median=" << tflops[tflops.size() / 2] << " TFLOP/s min="
+                  << tflops.front() << " max=" << tflops.back() << "\n";
     }
 }
 
@@ -924,5 +962,26 @@ TEST_SUITE("MoEKernels") {
                            << " mag=" << mag);
             CHECK(max_rel < 1e-3f);
         }
+    }
+
+    TEST_CASE("MoE gather-GEMM prefill throughput microbenchmark [perf]") {
+        // Real expert geometry, 2048-token chunk, median of 3 GPU-timestamped
+        // trials per model. The host load is printed with every trial; a run
+        // above the 2.0 quiet ceiling is PROVISIONAL, not a gate.
+        TestEnv env;
+        // MOE_BENCH_TOKENS / MOE_BENCH_EXPERTS shrink the shape for a quick
+        // local check; the recorded numbers use the defaults.
+        const auto env_u32 = [](const char* name, std::uint32_t fallback) {
+            const char* v = std::getenv(name);
+            return v ? static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10)) : fallback;
+        };
+        const std::uint32_t tokens = env_u32("MOE_BENCH_TOKENS", 2048);
+        const std::uint32_t experts = env_u32("MOE_BENCH_EXPERTS", 128);
+        // Down is IQ4_NL because d_ff_exp=704 is not a multiple of QK_K; the
+        // gate/up quants are the real Qwen3.6 (IQ4_XS) and Gemma-4-26B (IQ3_S).
+        run_moe_case_impl(env, QuantType::IQ4_XS, QuantType::IQ4_NL, MoEActivation::SwiGLU, false,
+                          tokens, experts, 8, 2816, 704, 6201, false, false, nullptr, nullptr, true, 3);
+        run_moe_case_impl(env, QuantType::IQ3_S, QuantType::IQ4_NL, MoEActivation::GeGLU, true,
+                          tokens, experts, 8, 2816, 704, 6202, false, false, nullptr, nullptr, true, 3);
     }
 }
