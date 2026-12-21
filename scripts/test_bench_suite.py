@@ -112,6 +112,16 @@ class TestBenchOutputParsing(unittest.TestCase):
         self.assertAlmostEqual(out["parity_cosine"], 1.0)
         self.assertEqual(out["parity_token_match"], (32, 32))
 
+    def test_parse_warm_branch_token_ids(self):
+        out = bs.parse_bench_output("warm_branch_token_ids=[1, 2, 3]\n")
+        self.assertEqual(out["warm_branch_token_ids"], [1, 2, 3])
+
+    def test_parse_warm_scenario_marker(self):
+        out = bs.parse_bench_output(
+            "parity branch_cosine=1.000000 token_match=32/32 "
+            "scenario=synthetic_system_prefix\n")
+        self.assertEqual(out["warm_scenario"], "synthetic_system_prefix")
+
     def test_parse_empty(self):
         self.assertEqual(bs.parse_bench_output(""), {})
 
@@ -354,6 +364,39 @@ class TestGateLogic(unittest.TestCase):
     def test_subagent_gate_is_opt_in_and_report_only(self):
         self.assertIn("subagent", bs.GATES)
         self.assertNotIn("subagent", bs.DEFAULT_GATES)
+
+
+class TestWarmOracleChain(unittest.TestCase):
+    def test_empty_oracle_chain_is_inconclusive_not_a_mismatch(self):
+        # The Tier-2 artifact: oracle returned no completion tokens. It must
+        # not read as a 0/32 branch mismatch.
+        verdict, match, n_cmp, note = bs.classify_warm_oracle_chain([], [1] * 32)
+        self.assertEqual((verdict, match, n_cmp), ("inconclusive", 0, 0))
+        self.assertIn("inconclusive", note)
+
+    def test_missing_warm_branch_ids_is_inconclusive(self):
+        # The dense warm paths printed only turn 1's continuation under
+        # generated_token_ids; the harness must not compare that to the oracle.
+        verdict, match, n_cmp, note = bs.classify_warm_oracle_chain(list(range(32)), [])
+        self.assertEqual((verdict, match, n_cmp), ("inconclusive", 0, 0))
+        self.assertIn("no branch continuation ids", note)
+
+    def test_short_oracle_chain_is_inconclusive(self):
+        verdict, _, n_cmp, _ = bs.classify_warm_oracle_chain(list(range(9)), list(range(32)))
+        self.assertEqual((verdict, n_cmp), ("inconclusive", 9))
+
+    def test_full_chain_match(self):
+        ids = list(range(32))
+        verdict, match, n_cmp, note = bs.classify_warm_oracle_chain(ids, ids, margin=7.9)
+        self.assertEqual((verdict, match, n_cmp), ("match", 32, 32))
+        self.assertIn("branch_tip_margin=7.900nats", note)
+
+    def test_full_chain_divergence_is_diagnostic(self):
+        warm = list(range(32))
+        oracle = warm[:9] + [999] + warm[10:]
+        verdict, match, n_cmp, note = bs.classify_warm_oracle_chain(oracle, warm)
+        self.assertEqual((verdict, match, n_cmp), ("diverge", 31, 32))
+        self.assertIn("not a branch verdict", note)
 
 
 class TestOracleParsing(unittest.TestCase):
