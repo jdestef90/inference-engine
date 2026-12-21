@@ -241,53 +241,33 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 if (runner.config().eos_token_id >= 0) {
                     sampling.stop_tokens.push_back(runner.config().eos_token_id);
                 }
-                std::mt19937_64 rng(seed);
-                std::vector<std::int32_t> generated;
-                std::vector<std::int32_t> recent = prompt_ids;
-                auto sample_logits = [&](const std::vector<float>& logits) {
-                    return m1infer::core::sample_logits(logits, sampling, recent, rng);
-                };
-
                 const auto t_prefill0 = std::chrono::steady_clock::now();
                 const auto logits = runner.eval_logits_f32(prompt_ids, state, 0);
                 const auto t_prefill1 = std::chrono::steady_clock::now();
                 const double prefill_ms =
                     std::chrono::duration<double, std::milli>(t_prefill1 - t_prefill0).count();
-                if (!dump_logits_path.empty()) {
-                    std::ofstream lf(dump_logits_path, std::ios::binary);
-                    if (!lf) {
-                        std::cerr << "m1infer bench: failed to open --dump-logits '"
-                                  << dump_logits_path << "'\n";
-                        return 1;
-                    }
-                    lf.write(reinterpret_cast<const char*>(logits.data()),
-                             static_cast<std::streamsize>(logits.size() * sizeof(float)));
-                }
+                if (!write_logits_file(dump_logits_path, logits)) return 1;
 
-                const auto t_decode0 = std::chrono::steady_clock::now();
-                if (max_tokens > 0) {
-                    auto res = sample_logits(logits);
-                    generated.push_back(res.token_id);
-                    recent.push_back(res.token_id);
-                }
-                std::uint32_t pos = position(state);
-                while (generated.size() < max_tokens) {
-                    if (!sampling.stop_tokens.empty() &&
-                        std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
-                                  generated.back()) != sampling.stop_tokens.end()) {
-                        break;
-                    }
-                    const std::int32_t one[1] = {generated.back()};
-                    const auto next = runner.eval_logits_f32(
-                        std::span<const std::int32_t>(one, 1), state, pos++);
-                    auto res = sample_logits(next);
-                    generated.push_back(res.token_id);
-                    recent.push_back(res.token_id);
-                    if (res.is_stop) break;
-                }
-                const double decode_ms = std::chrono::duration<double, std::milli>(
-                                             std::chrono::steady_clock::now() - t_decode0)
-                                             .count();
+                BenchDriver driver(sampling, seed, max_tokens);
+                auto& sampler = driver.sampler();
+                const auto decoded = driver.decode(
+                    prompt_ids,
+                    [&](std::span<const std::int32_t> recent)
+                        -> std::optional<m1infer::core::SampleResult> {
+                        return sampler.from_logits(logits, recent);
+                    },
+                    [&](std::int32_t token, std::uint32_t pos,
+                        std::span<const std::int32_t> recent) {
+                        const std::int32_t one[1] = {token};
+                        return sampler.from_logits(
+                            runner.eval_logits_f32(
+                                std::span<const std::int32_t>(one, 1), state, pos),
+                            recent);
+                    },
+                    [] {});
+                (void)position; // position is implied by the prompt length
+                const auto& generated = decoded.generated;
+                const double decode_ms = decoded.decode_ms;
                 const double prompt_tps = prefill_ms > 0.0
                                               ? static_cast<double>(prompt_ids.size()) * 1000.0 /
                                                     prefill_ms
@@ -308,18 +288,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                           << " decode_ms=" << decode_ms
                           << " predicted_per_second=" << decode_tps
                           << " load_ms=" << load_ms << cache_stats() << "\n";
-                std::cout << "prompt_token_ids=[";
-                for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
-                    if (i > 0) std::cout << ",";
-                    std::cout << prompt_ids[i];
-                }
-                std::cout << "]\n";
-                std::cout << "generated_token_ids=[";
-                for (std::size_t i = 0; i < generated.size(); ++i) {
-                    if (i > 0) std::cout << ",";
-                    std::cout << generated[i];
-                }
-                std::cout << "]\n";
+                print_ids_line("prompt_token_ids", prompt_ids);
+                print_ids_line("generated_token_ids", generated);
                 std::cout << "generated_text=" << gen_text << "\n";
                 return 0;
             };
@@ -499,51 +469,40 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                                     std::span<const std::int32_t> ctx,
                                     m1infer::core::ActivePrefixState& run_state,
                                     bool warm_state) {
-                    std::vector<std::int32_t> gen;
-                    std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
-                    std::mt19937_64 rng2(seed);
-                    if (max_tokens > 0 && !logits.empty()) {
-                        auto res = m1infer::core::sample_logits(logits, sampling, rec, rng2);
-                        gen.push_back(res.token_id);
-                        rec.push_back(res.token_id);
-                    }
-                    if (warm_state) {
-                        auto* pt = static_cast<std::uint32_t*>(run_state.page_table_buf.contents());
-                        const std::uint32_t used_pages =
-                            (static_cast<std::uint32_t>(ctx.size()) + 255u) / 256u;
-                        for (std::uint32_t pi = used_pages; pi < run_state.max_pages; ++pi) {
-                            pt[pi] = pool_pages - 1u;
-                        }
-                    }
-                    std::uint32_t dpos = static_cast<std::uint32_t>(ctx.size());
-                    while (gen.size() < max_tokens) {
-                        if (!sampling.stop_tokens.empty() &&
-                            std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
-                                      gen.back()) != sampling.stop_tokens.end()) {
-                            break;
-                        }
-                        const auto cands = moe_runner->decode_step(gen.back(), dpos++, run_state);
-                        auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng2);
-                        gen.push_back(res.token_id);
-                        rec.push_back(res.token_id);
-                        if (res.is_stop) break;
-                    }
-                    return gen;
+                    BenchDriver driver(sampling, seed, max_tokens);
+                    auto& sampler = driver.sampler();
+                    return driver
+                        .decode(
+                            std::vector<std::int32_t>(ctx.begin(), ctx.end()),
+                            [&](std::span<const std::int32_t> rec)
+                                -> std::optional<m1infer::core::SampleResult> {
+                                if (logits.empty()) return std::nullopt;
+                                return sampler.from_logits(logits, rec);
+                            },
+                            [&](std::int32_t token, std::uint32_t pos,
+                                std::span<const std::int32_t> rec) {
+                                return sampler.from_candidates(
+                                    moe_runner->decode_step(token, pos, run_state), rec);
+                            },
+                            [&] {
+                                if (!warm_state) return;
+                                auto* pt = static_cast<std::uint32_t*>(
+                                    run_state.page_table_buf.contents());
+                                const std::uint32_t used_pages =
+                                    (static_cast<std::uint32_t>(ctx.size()) + 255u) / 256u;
+                                for (std::uint32_t pi = used_pages; pi < run_state.max_pages; ++pi) {
+                                    pt[pi] = pool_pages - 1u;
+                                }
+                            })
+                        .generated;
                 };
 
                 m1infer::core::WarmPrefillResult wres1;
                 const auto logits1 = moe_runner->eval_logits_f32_warm(
                     prompt_ids, prefix_pool, st, {.branch_id = 1}, &wres1);
-                if (!dump_logits_path.empty()) {
-                    std::ofstream lf(dump_logits_path, std::ios::binary);
-                    if (!lf) {
-                        std::cerr << "m1infer bench: failed to open --dump-logits '"
-                                  << dump_logits_path << "'\n";
-                        prefix_pool.release();
-                        return 1;
-                    }
-                    lf.write(reinterpret_cast<const char*>(logits1.data()),
-                             static_cast<std::streamsize>(logits1.size() * sizeof(float)));
+                if (!write_logits_file(dump_logits_path, logits1)) {
+                    prefix_pool.release();
+                    return 1;
                 }
                 auto generated = gen_from(logits1, prompt_ids, st, true);
                 std::cout << std::fixed << std::setprecision(2)
@@ -607,12 +566,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                           << "model=" << model_path << " kv_type=" << (kv_f16 ? "F16" : "Q8_0")
                           << " prompt_n=" << prompt_ids.size()
                           << " predicted_n=" << generated.size() << "\n";
-                std::cout << "generated_token_ids=[";
-                for (std::size_t i = 0; i < warm_gen.size(); ++i) {
-                    if (i > 0) std::cout << ",";
-                    std::cout << warm_gen[i];
-                }
-                std::cout << "]\n";
+                print_ids_line("generated_token_ids", warm_gen);
                 std::cout << "generated_text="
                           << tokenizer.decode(warm_gen, false) << "\n";
                 prefix_pool.release();
@@ -622,65 +576,44 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 return (ok && ledger.reserved_bytes() == 0) ? 0 : 1;
             }
             auto state = moe_runner->create_prefix_state(max_seq, kv_type);
-            std::mt19937_64 rng(seed);
-            std::vector<std::int32_t> generated;
-            std::vector<std::int32_t> recent = prompt_ids;
             m1infer::core::PrefillStats pstats{};
-            std::chrono::steady_clock::time_point dt0;
+            std::vector<float> first_logits;
             if (!dump_logits_path.empty()) {
                 const auto t0 = std::chrono::steady_clock::now();
-                auto first_logits = moe_runner->eval_logits_f32(prompt_ids, state, 0);
+                first_logits = moe_runner->eval_logits_f32(prompt_ids, state, 0);
                 const auto t1 = std::chrono::steady_clock::now();
                 pstats.tokens_processed = static_cast<std::uint32_t>(prompt_ids.size());
                 pstats.elapsed_ms =
                     std::chrono::duration<double, std::milli>(t1 - t0).count();
-                std::ofstream lf(dump_logits_path, std::ios::binary);
-                if (!lf) {
-                    std::cerr << "m1infer bench: failed to open --dump-logits '" << dump_logits_path
-                              << "'\n";
-                    return 1;
-                }
-                lf.write(reinterpret_cast<const char*>(first_logits.data()),
-                         static_cast<std::streamsize>(first_logits.size() * sizeof(float)));
-                dt0 = std::chrono::steady_clock::now();
-                if (max_tokens > 0) {
-                    auto res = m1infer::core::sample_logits(first_logits, sampling, recent, rng);
-                    generated.push_back(res.token_id);
-                    recent.push_back(res.token_id);
-                }
-            } else {
-                if (prompt_ids.size() > 1) {
-                    pstats = moe_runner->prefill(
-                        std::span<const std::int32_t>(prompt_ids.data(), prompt_ids.size() - 1),
-                        state, 0);
-                }
-                dt0 = std::chrono::steady_clock::now();
-                if (max_tokens > 0) {
-                    const auto cands = moe_runner->decode_step(
-                        prompt_ids.back(), static_cast<std::uint32_t>(prompt_ids.size() - 1), state);
-                    auto res = m1infer::core::Sampler::sample(cands, sampling, recent, rng);
-                    generated.push_back(res.token_id);
-                    recent.push_back(res.token_id);
-                }
+                if (!write_logits_file(dump_logits_path, first_logits)) return 1;
+            } else if (prompt_ids.size() > 1) {
+                pstats = moe_runner->prefill(
+                    std::span<const std::int32_t>(prompt_ids.data(), prompt_ids.size() - 1),
+                    state, 0);
             }
-            std::uint32_t pos = static_cast<std::uint32_t>(prompt_ids.size());
-            while (generated.size() < max_tokens) {
-                if (!sampling.stop_tokens.empty() &&
-                    std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
-                              generated.back()) != sampling.stop_tokens.end()) {
-                    break;
-                }
-                const auto cands = moe_runner->decode_step(generated.back(), pos++, state);
-                auto res = m1infer::core::Sampler::sample(cands, sampling, recent, rng);
-                generated.push_back(res.token_id);
-                recent.push_back(res.token_id);
-                if (res.is_stop) {
-                    break;
-                }
-            }
-            const auto dt1 = std::chrono::steady_clock::now();
-            const double decode_ms =
-                std::chrono::duration<double, std::milli>(dt1 - dt0).count();
+            BenchDriver driver(sampling, seed, max_tokens);
+            auto& sampler = driver.sampler();
+            const auto decoded = driver.decode(
+                prompt_ids,
+                [&](std::span<const std::int32_t> recent)
+                    -> std::optional<m1infer::core::SampleResult> {
+                    if (!dump_logits_path.empty()) {
+                        return sampler.from_logits(first_logits, recent);
+                    }
+                    return sampler.from_candidates(
+                        moe_runner->decode_step(
+                            prompt_ids.back(),
+                            static_cast<std::uint32_t>(prompt_ids.size() - 1), state),
+                        recent);
+                },
+                [&](std::int32_t token, std::uint32_t pos,
+                    std::span<const std::int32_t> recent) {
+                    return sampler.from_candidates(
+                        moe_runner->decode_step(token, pos, state), recent);
+                },
+                [] {});
+            const auto& generated = decoded.generated;
+            const double decode_ms = decoded.decode_ms;
             const double decode_tps =
                 decode_ms > 0.0 ? (static_cast<double>(generated.size()) * 1000.0 / decode_ms)
                                 : 0.0;
@@ -699,18 +632,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                       << " expert_cache_hits=" << cache_stats.hits
                       << " expert_cache_misses=" << cache_stats.misses
                       << " expert_cache_hit_rate=" << cache_stats.hit_rate() << "\n";
-            std::cout << "prompt_token_ids=[";
-            for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
-                if (i > 0) std::cout << ",";
-                std::cout << prompt_ids[i];
-            }
-            std::cout << "]\n";
-            std::cout << "generated_token_ids=[";
-            for (std::size_t i = 0; i < generated.size(); ++i) {
-                if (i > 0) std::cout << ",";
-                std::cout << generated[i];
-            }
-            std::cout << "]\n";
+            print_ids_line("prompt_token_ids", prompt_ids);
+            print_ids_line("generated_token_ids", generated);
             std::cout << "generated_text=" << gen_text << "\n";
             moe_runner.reset();
             moe_pool.unload();
@@ -795,51 +718,41 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                                         std::span<const std::int32_t> ctx,
                                         m1infer::core::ActivePrefixState& run_state,
                                         bool warm_state) {
-                        std::vector<std::int32_t> gen;
-                        std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
-                        std::mt19937_64 rng2(seed);
-                        if (max_tokens > 0 && !logits.empty()) {
-                            auto res = m1infer::core::sample_logits(logits, sampling, rec, rng2);
-                            gen.push_back(res.token_id);
-                            rec.push_back(res.token_id);
-                        }
-                        if (warm_state) {
-                            auto* pt = static_cast<std::uint32_t*>(run_state.page_table_buf.contents());
-                            const std::uint32_t used_pages =
-                                (static_cast<std::uint32_t>(ctx.size()) + 255u) / 256u;
-                            for (std::uint32_t pi = used_pages; pi < run_state.max_pages; ++pi) {
-                                pt[pi] = pool_pages - 1u;
-                            }
-                        }
-                        std::uint32_t dpos = static_cast<std::uint32_t>(ctx.size());
-                        while (gen.size() < max_tokens) {
-                            if (!sampling.stop_tokens.empty() &&
-                                std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
-                                          gen.back()) != sampling.stop_tokens.end()) {
-                                break;
-                            }
-                            const auto cands = moe_runner->decode_step(gen.back(), dpos++, run_state);
-                            auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng2);
-                            gen.push_back(res.token_id);
-                            rec.push_back(res.token_id);
-                            if (res.is_stop) break;
-                        }
-                        return gen;
+                        BenchDriver driver(sampling, seed, max_tokens);
+                        auto& sampler = driver.sampler();
+                        return driver
+                            .decode(
+                                std::vector<std::int32_t>(ctx.begin(), ctx.end()),
+                                [&](std::span<const std::int32_t> rec)
+                                    -> std::optional<m1infer::core::SampleResult> {
+                                    if (logits.empty()) return std::nullopt;
+                                    return sampler.from_logits(logits, rec);
+                                },
+                                [&](std::int32_t token, std::uint32_t pos,
+                                    std::span<const std::int32_t> rec) {
+                                    return sampler.from_candidates(
+                                        moe_runner->decode_step(token, pos, run_state), rec);
+                                },
+                                [&] {
+                                    if (!warm_state) return;
+                                    auto* pt = static_cast<std::uint32_t*>(
+                                        run_state.page_table_buf.contents());
+                                    const std::uint32_t used_pages =
+                                        (static_cast<std::uint32_t>(ctx.size()) + 255u) / 256u;
+                                    for (std::uint32_t pi = used_pages;
+                                         pi < run_state.max_pages; ++pi) {
+                                        pt[pi] = pool_pages - 1u;
+                                    }
+                                })
+                            .generated;
                     };
 
                     m1infer::core::WarmPrefillResult wres1;
                     const auto logits1 = moe_runner->eval_logits_f32_warm(
                         prompt_ids, prefix_pool, st, {.branch_id = 1}, &wres1);
-                    if (!dump_logits_path.empty()) {
-                        std::ofstream lf(dump_logits_path, std::ios::binary);
-                        if (!lf) {
-                            std::cerr << "m1infer bench: failed to open --dump-logits '"
-                                      << dump_logits_path << "'\n";
-                            prefix_pool.release();
-                            return 1;
-                        }
-                        lf.write(reinterpret_cast<const char*>(logits1.data()),
-                                 static_cast<std::streamsize>(logits1.size() * sizeof(float)));
+                    if (!write_logits_file(dump_logits_path, logits1)) {
+                        prefix_pool.release();
+                        return 1;
                     }
                     auto generated = gen_from(logits1, prompt_ids, st, true);
                     std::cout << std::fixed << std::setprecision(2)
@@ -903,12 +816,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                               << "model=" << model_path << " kv_type=" << (kv_f16 ? "F16" : "Q8_0")
                               << " prompt_n=" << prompt_ids.size()
                               << " predicted_n=" << generated.size() << "\n";
-                    std::cout << "generated_token_ids=[";
-                    for (std::size_t i = 0; i < warm_gen.size(); ++i) {
-                        if (i > 0) std::cout << ",";
-                        std::cout << warm_gen[i];
-                    }
-                    std::cout << "]\n";
+                    print_ids_line("generated_token_ids", warm_gen);
                     std::cout << "generated_text="
                               << tokenizer.decode(warm_gen, false) << "\n";
                     prefix_pool.release();
@@ -918,65 +826,44 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     return (ok && ledger.reserved_bytes() == 0) ? 0 : 1;
                 }
                 auto state = moe_runner->create_prefix_state(max_seq, kv_type);
-                std::mt19937_64 rng(seed);
-                std::vector<std::int32_t> generated;
-                std::vector<std::int32_t> recent = prompt_ids;
                 m1infer::core::PrefillStats pstats{};
-                std::chrono::steady_clock::time_point dt0;
+                std::vector<float> first_logits;
                 if (!dump_logits_path.empty()) {
                     const auto t0 = std::chrono::steady_clock::now();
-                    auto first_logits = moe_runner->eval_logits_f32(prompt_ids, state, 0);
+                    first_logits = moe_runner->eval_logits_f32(prompt_ids, state, 0);
                     const auto t1 = std::chrono::steady_clock::now();
                     pstats.tokens_processed = static_cast<std::uint32_t>(prompt_ids.size());
                     pstats.elapsed_ms =
                         std::chrono::duration<double, std::milli>(t1 - t0).count();
-                    std::ofstream lf(dump_logits_path, std::ios::binary);
-                    if (!lf) {
-                        std::cerr << "m1infer bench: failed to open --dump-logits '"
-                                  << dump_logits_path << "'\n";
-                        return 1;
-                    }
-                    lf.write(reinterpret_cast<const char*>(first_logits.data()),
-                             static_cast<std::streamsize>(first_logits.size() * sizeof(float)));
-                    dt0 = std::chrono::steady_clock::now();
-                    if (max_tokens > 0) {
-                        auto res = m1infer::core::sample_logits(first_logits, sampling, recent, rng);
-                        generated.push_back(res.token_id);
-                        recent.push_back(res.token_id);
-                    }
-                } else {
-                    if (prompt_ids.size() > 1) {
-                        pstats = moe_runner->prefill(
-                            std::span<const std::int32_t>(prompt_ids.data(), prompt_ids.size() - 1),
-                            state, 0);
-                    }
-                    dt0 = std::chrono::steady_clock::now();
-                    if (max_tokens > 0) {
-                        const auto cands = moe_runner->decode_step(
-                            prompt_ids.back(), static_cast<std::uint32_t>(prompt_ids.size() - 1), state);
-                        auto res = m1infer::core::Sampler::sample(cands, sampling, recent, rng);
-                        generated.push_back(res.token_id);
-                        recent.push_back(res.token_id);
-                    }
+                    if (!write_logits_file(dump_logits_path, first_logits)) return 1;
+                } else if (prompt_ids.size() > 1) {
+                    pstats = moe_runner->prefill(
+                        std::span<const std::int32_t>(prompt_ids.data(), prompt_ids.size() - 1),
+                        state, 0);
                 }
-                std::uint32_t pos = static_cast<std::uint32_t>(prompt_ids.size());
-                while (generated.size() < max_tokens) {
-                    if (!sampling.stop_tokens.empty() &&
-                        std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
-                                  generated.back()) != sampling.stop_tokens.end()) {
-                        break;
-                    }
-                    const auto cands = moe_runner->decode_step(generated.back(), pos++, state);
-                    auto res = m1infer::core::Sampler::sample(cands, sampling, recent, rng);
-                    generated.push_back(res.token_id);
-                    recent.push_back(res.token_id);
-                    if (res.is_stop) {
-                        break;
-                    }
-                }
-                const auto dt1 = std::chrono::steady_clock::now();
-                const double decode_ms =
-                    std::chrono::duration<double, std::milli>(dt1 - dt0).count();
+                BenchDriver driver(sampling, seed, max_tokens);
+                auto& sampler = driver.sampler();
+                const auto decoded = driver.decode(
+                    prompt_ids,
+                    [&](std::span<const std::int32_t> recent)
+                        -> std::optional<m1infer::core::SampleResult> {
+                        if (!dump_logits_path.empty()) {
+                            return sampler.from_logits(first_logits, recent);
+                        }
+                        return sampler.from_candidates(
+                            moe_runner->decode_step(
+                                prompt_ids.back(),
+                                static_cast<std::uint32_t>(prompt_ids.size() - 1), state),
+                            recent);
+                    },
+                    [&](std::int32_t token, std::uint32_t pos,
+                        std::span<const std::int32_t> recent) {
+                        return sampler.from_candidates(
+                            moe_runner->decode_step(token, pos, state), recent);
+                    },
+                    [] {});
+                const auto& generated = decoded.generated;
+                const double decode_ms = decoded.decode_ms;
                 const double decode_tps =
                     decode_ms > 0.0 ? (static_cast<double>(generated.size()) * 1000.0 / decode_ms)
                                     : 0.0;
@@ -995,18 +882,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                           << " expert_cache_hits=" << cache_stats.hits
                           << " expert_cache_misses=" << cache_stats.misses
                           << " expert_cache_hit_rate=" << cache_stats.hit_rate() << "\n";
-                std::cout << "prompt_token_ids=[";
-                for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
-                    if (i > 0) std::cout << ",";
-                    std::cout << prompt_ids[i];
-                }
-                std::cout << "]\n";
-                std::cout << "generated_token_ids=[";
-                for (std::size_t i = 0; i < generated.size(); ++i) {
-                    if (i > 0) std::cout << ",";
-                    std::cout << generated[i];
-                }
-                std::cout << "]\n";
+                print_ids_line("prompt_token_ids", prompt_ids);
+                print_ids_line("generated_token_ids", generated);
                 std::cout << "generated_text=" << gen_text << "\n";
                 moe_runner.reset();
                 moe_pool.unload();
@@ -1052,41 +929,22 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             auto gen_from = [&](const std::vector<float>& logits,
                                 std::span<const std::int32_t> ctx,
                                 m1infer::core::ActivePrefixState& st) {
-                std::vector<std::int32_t> gen;
-                std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
-                std::mt19937_64 rng(seed);
-                if (max_tokens > 0) {
-                    auto res = m1infer::core::sample_logits(logits, sampling, rec, rng);
-                    gen.push_back(res.token_id);
-                    rec.push_back(res.token_id);
-                }
-                std::uint32_t dpos = static_cast<std::uint32_t>(ctx.size());
-                while (gen.size() < max_tokens) {
-                    if (!sampling.stop_tokens.empty() &&
-                        std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
-                                  gen.back()) != sampling.stop_tokens.end()) {
-                        break;
-                    }
-                    const auto cands = grunner.decode_step(gen.back(), dpos++, st);
-                    auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng);
-                    gen.push_back(res.token_id);
-                    rec.push_back(res.token_id);
-                    if (res.is_stop) break;
-                }
-                return gen;
-            };
-
-            auto dump_logits = [&](const std::vector<float>& logits) -> bool {
-                if (dump_logits_path.empty()) return true;
-                std::ofstream lf(dump_logits_path, std::ios::binary);
-                if (!lf) {
-                    std::cerr << "m1infer bench: failed to open --dump-logits '"
-                              << dump_logits_path << "'\n";
-                    return false;
-                }
-                lf.write(reinterpret_cast<const char*>(logits.data()),
-                         static_cast<std::streamsize>(logits.size() * sizeof(float)));
-                return true;
+                BenchDriver driver(sampling, seed, max_tokens);
+                auto& sampler = driver.sampler();
+                return driver
+                    .decode(
+                        std::vector<std::int32_t>(ctx.begin(), ctx.end()),
+                        [&](std::span<const std::int32_t> rec)
+                            -> std::optional<m1infer::core::SampleResult> {
+                            return sampler.from_logits(logits, rec);
+                        },
+                        [&](std::int32_t token, std::uint32_t pos,
+                            std::span<const std::int32_t> rec) {
+                            return sampler.from_candidates(
+                                grunner.decode_step(token, pos, st), rec);
+                        },
+                        [] {})
+                    .generated;
             };
 
             const bool use_warm =
@@ -1124,7 +982,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     prompt_ids, prefix_pool, st, {.branch_id = 1}, &wres1);
                 const auto t1 = std::chrono::steady_clock::now();
                 prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                if (!dump_logits(logits1)) return 1;
+                if (!write_logits_file(dump_logits_path, logits1)) return 1;
                 const auto dt0 = std::chrono::steady_clock::now();
                 generated = gen_from(logits1, prompt_ids, st);
                 const auto dt1 = std::chrono::steady_clock::now();
@@ -1181,7 +1039,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 const auto logits = grunner.eval_logits_f32(prompt_ids, st, 0);
                 const auto t1 = std::chrono::steady_clock::now();
                 prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                if (!dump_logits(logits)) return 1;
+                if (!write_logits_file(dump_logits_path, logits)) return 1;
                 const auto dt0 = std::chrono::steady_clock::now();
                 generated = gen_from(logits, prompt_ids, st);
                 const auto dt1 = std::chrono::steady_clock::now();
@@ -1203,18 +1061,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                       << " prompt_per_second=" << prompt_tps
                       << " decode_ms=" << decode_ms
                       << " predicted_per_second=" << decode_tps << "\n";
-            std::cout << "prompt_token_ids=[";
-            for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
-                if (i > 0) std::cout << ",";
-                std::cout << prompt_ids[i];
-            }
-            std::cout << "]\n";
-            std::cout << "generated_token_ids=[";
-            for (std::size_t i = 0; i < generated.size(); ++i) {
-                if (i > 0) std::cout << ",";
-                std::cout << generated[i];
-            }
-            std::cout << "]\n";
+            print_ids_line("prompt_token_ids", prompt_ids);
+            print_ids_line("generated_token_ids", generated);
             std::cout << "generated_text="
                       << gtokenizer.decode(generated, false) << "\n";
             return ok ? 0 : 1;
@@ -1272,28 +1120,22 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             auto sample_from_logits = [&](const std::vector<float>& logits,
                                           std::span<const std::int32_t> ctx,
                                           m1infer::core::ActivePrefixState& st) {
-                std::vector<std::int32_t> gen;
-                std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
-                std::mt19937_64 rng(seed);
-                if (max_tokens > 0) {
-                    auto res = m1infer::core::sample_logits(logits, sampling, rec, rng);
-                    gen.push_back(res.token_id);
-                    rec.push_back(res.token_id);
-                }
-                std::uint32_t dpos = static_cast<std::uint32_t>(ctx.size());
-                while (gen.size() < max_tokens) {
-                    if (!sampling.stop_tokens.empty() &&
-                        std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), gen.back()) !=
-                            sampling.stop_tokens.end()) {
-                        break;
-                    }
-                    const auto cands = runner.decode_step(gen.back(), dpos++, st);
-                    auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng);
-                    gen.push_back(res.token_id);
-                    rec.push_back(res.token_id);
-                    if (res.is_stop) break;
-                }
-                return gen;
+                BenchDriver driver(sampling, seed, max_tokens);
+                auto& sampler = driver.sampler();
+                return driver
+                    .decode(
+                        std::vector<std::int32_t>(ctx.begin(), ctx.end()),
+                        [&](std::span<const std::int32_t> rec)
+                            -> std::optional<m1infer::core::SampleResult> {
+                            return sampler.from_logits(logits, rec);
+                        },
+                        [&](std::int32_t token, std::uint32_t pos,
+                            std::span<const std::int32_t> rec) {
+                            return sampler.from_candidates(
+                                runner.decode_step(token, pos, st), rec);
+                        },
+                        [] {})
+                    .generated;
             };
 
             auto check_parity = [&](const std::vector<float>& warm_logits,
@@ -1303,18 +1145,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 auto cold_st = runner.create_prefix_state(seq_cap, kv_type);
                 const auto cold_logits = runner.eval_logits_f32(full_tokens, cold_st, 0);
                 const auto cold_gen = sample_from_logits(cold_logits, full_tokens, cold_st);
-                double dot = 0.0, na = 0.0, nb = 0.0;
-                for (std::size_t i = 0; i < warm_logits.size(); ++i) {
-                    dot += static_cast<double>(warm_logits[i]) * cold_logits[i];
-                    na += static_cast<double>(warm_logits[i]) * warm_logits[i];
-                    nb += static_cast<double>(cold_logits[i]) * cold_logits[i];
-                }
-                const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
-                std::size_t exact = 0;
+                const double cos_sim = cosine_similarity(warm_logits, cold_logits);
                 const std::size_t n_cmp = std::min(warm_gen.size(), cold_gen.size());
-                for (std::size_t i = 0; i < n_cmp; ++i) {
-                    if (warm_gen[i] == cold_gen[i]) ++exact;
-                }
+                const std::size_t exact = exact_token_match(warm_gen, cold_gen);
                 std::cout << std::setprecision(6)
                           << "parity cosine=" << cos_sim
                           << " token_match=" << exact << "/" << n_cmp << "\n";
@@ -1619,38 +1452,29 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                                  std::span<const std::int32_t> ctx,
                                  const std::vector<float>& logits,
                                  std::uint32_t pool_pages) {
-            std::vector<std::int32_t> gen;
-            std::vector<std::int32_t> rec(ctx.begin(), ctx.end());
-            std::mt19937_64 rng(seed);
-            if (max_tokens > 0) {
-                auto res = m1infer::core::sample_logits(logits, sampling, rec, rng);
-                gen.push_back(res.token_id);
-                rec.push_back(res.token_id);
-            }
-            {
-                auto* pt = static_cast<std::uint32_t*>(st.page_table_buf.contents());
-                const std::uint32_t used_pages =
-                    (static_cast<std::uint32_t>(ctx.size()) + 255u) / 256u;
-                for (std::uint32_t p = used_pages; p < st.max_pages; ++p) {
-                    pt[p] = pool_pages - 1u;
-                }
-            }
-            std::uint32_t dpos = static_cast<std::uint32_t>(ctx.size());
-            while (gen.size() < max_tokens) {
-                if (!sampling.stop_tokens.empty() &&
-                    std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
-                              gen.back()) != sampling.stop_tokens.end()) {
-                    break;
-                }
-                const auto cands = runner.decode_step(gen.back(), dpos++, st);
-                auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng);
-                gen.push_back(res.token_id);
-                rec.push_back(res.token_id);
-                if (res.is_stop) {
-                    break;
-                }
-            }
-            return gen;
+            BenchDriver driver(sampling, seed, max_tokens);
+            auto& sampler = driver.sampler();
+            return driver
+                .decode(
+                    std::vector<std::int32_t>(ctx.begin(), ctx.end()),
+                    [&](std::span<const std::int32_t> rec)
+                        -> std::optional<m1infer::core::SampleResult> {
+                        return sampler.from_logits(logits, rec);
+                    },
+                    [&](std::int32_t token, std::uint32_t pos,
+                        std::span<const std::int32_t> rec) {
+                        return sampler.from_candidates(
+                            runner.decode_step(token, pos, st), rec);
+                    },
+                    [&] {
+                        auto* pt = static_cast<std::uint32_t*>(st.page_table_buf.contents());
+                        const std::uint32_t used_pages =
+                            (static_cast<std::uint32_t>(ctx.size()) + 255u) / 256u;
+                        for (std::uint32_t p = used_pages; p < st.max_pages; ++p) {
+                            pt[p] = pool_pages - 1u;
+                        }
+                    })
+                .generated;
         };
 
         if (warm_prefix || subagent_handoff) {
@@ -1881,44 +1705,35 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             // Cold Prefill parity reference for turn3_branch
             auto cold_st = runner.create_prefix_state(sys_len + 2048u, kv_type);
             const auto cold_branch_logits = runner.eval_logits_f32(turn3_branch, cold_st, 0);
-            std::vector<std::int32_t> cold_branch_gen;
-            {
-                std::vector<std::int32_t> rec = turn3_branch;
-                std::mt19937_64 rng(seed);
-                if (max_tokens > 0) {
-                    auto best = static_cast<std::int32_t>(std::distance(
-                        cold_branch_logits.begin(),
-                        std::max_element(cold_branch_logits.begin(), cold_branch_logits.end())));
-                    cold_branch_gen.push_back(best);
-                    rec.push_back(best);
-                }
-                std::uint32_t dpos = static_cast<std::uint32_t>(turn3_branch.size());
-                while (cold_branch_gen.size() < max_tokens) {
-                    if (!sampling.stop_tokens.empty() &&
-                        std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), cold_branch_gen.back()) !=
-                            sampling.stop_tokens.end()) {
-                        break;
-                    }
-                    const auto cands = runner.decode_step(cold_branch_gen.back(), dpos++, cold_st);
-                    auto res = m1infer::core::Sampler::sample(cands, sampling, rec, rng);
-                    cold_branch_gen.push_back(res.token_id);
-                    rec.push_back(res.token_id);
-                    if (res.is_stop) break;
-                }
-            }
+            // Parity reference keeps the greedy argmax first token, then
+            // samples the rest through the shared driver.
+            BenchDriver cold_driver(sampling, seed, max_tokens);
+            auto& cold_sampler = cold_driver.sampler();
+            const auto cold_branch_gen = cold_driver
+                .decode(
+                    turn3_branch,
+                    [&](std::span<const std::int32_t>)
+                        -> std::optional<m1infer::core::SampleResult> {
+                        const auto best = static_cast<std::int32_t>(std::distance(
+                            cold_branch_logits.begin(),
+                            std::max_element(cold_branch_logits.begin(),
+                                             cold_branch_logits.end())));
+                        return m1infer::core::SampleResult{best, false};
+                    },
+                    [&](std::int32_t token, std::uint32_t pos,
+                        std::span<const std::int32_t> rec) {
+                        return cold_sampler.from_candidates(
+                            runner.decode_step(token, pos, cold_st), rec);
+                    },
+                    [] {})
+                .generated;
 
-            double dot = 0.0, na = 0.0, nb = 0.0;
-            for (std::size_t i = 0; i < warm_branch_logits.size(); ++i) {
-                dot += static_cast<double>(warm_branch_logits[i]) * cold_branch_logits[i];
-                na += static_cast<double>(warm_branch_logits[i]) * warm_branch_logits[i];
-                nb += static_cast<double>(cold_branch_logits[i]) * cold_branch_logits[i];
-            }
-            const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
-            std::size_t exact_matches = 0;
-            const std::size_t n_cmp = std::min(warm_branch_gen.size(), cold_branch_gen.size());
-            for (std::size_t i = 0; i < n_cmp; ++i) {
-                if (warm_branch_gen[i] == cold_branch_gen[i]) ++exact_matches;
-            }
+            const double cos_sim =
+                cosine_similarity(warm_branch_logits, cold_branch_logits);
+            const std::size_t n_cmp =
+                std::min(warm_branch_gen.size(), cold_branch_gen.size());
+            const std::size_t exact_matches =
+                exact_token_match(warm_branch_gen, cold_branch_gen);
             std::cout << std::setprecision(6)
                       << "parity branch_cosine=" << cos_sim
                       << " token_match=" << exact_matches << "/" << n_cmp << "\n";
@@ -1932,66 +1747,42 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
         auto state = runner.create_prefix_state(max_seq, kv_type);
 
         // Prefill (+ optional full logit dump on last prompt token)
-        std::mt19937_64 rng(seed);
-        std::vector<std::int32_t> generated;
-        std::vector<std::int32_t> recent = prompt_ids;
         m1infer::core::PrefillStats pstats{};
-        std::chrono::steady_clock::time_point dt0;
-
+        std::vector<float> first_logits;
         if (!dump_logits_path.empty()) {
             const auto t0 = std::chrono::steady_clock::now();
-            auto first_logits = runner.eval_logits_f32(prompt_ids, state, 0);
+            first_logits = runner.eval_logits_f32(prompt_ids, state, 0);
             const auto t1 = std::chrono::steady_clock::now();
             pstats.tokens_processed = static_cast<std::uint32_t>(prompt_ids.size());
             pstats.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-
-            std::ofstream lf(dump_logits_path, std::ios::binary);
-            if (!lf) {
-                std::cerr << "m1infer bench: failed to open --dump-logits '" << dump_logits_path << "'\n";
-                return 1;
-            }
-            lf.write(reinterpret_cast<const char*>(first_logits.data()),
-                     static_cast<std::streamsize>(first_logits.size() * sizeof(float)));
-
-            dt0 = std::chrono::steady_clock::now();
-            if (max_tokens > 0) {
-                auto res = m1infer::core::sample_logits(first_logits, sampling, recent, rng);
-                generated.push_back(res.token_id);
-                recent.push_back(res.token_id);
-            }
-        } else {
-            if (prompt_ids.size() > 1) {
-                pstats = runner.prefill(
-                    std::span<const std::int32_t>(prompt_ids.data(), prompt_ids.size() - 1),
-                    state, 0);
-            }
-            dt0 = std::chrono::steady_clock::now();
-            if (max_tokens > 0) {
-                const auto cands = runner.decode_step(
-                    prompt_ids.back(), static_cast<std::uint32_t>(prompt_ids.size() - 1), state);
-                auto res = m1infer::core::Sampler::sample(cands, sampling, recent, rng);
-                generated.push_back(res.token_id);
-                recent.push_back(res.token_id);
-            }
+            if (!write_logits_file(dump_logits_path, first_logits)) return 1;
+        } else if (prompt_ids.size() > 1) {
+            pstats = runner.prefill(
+                std::span<const std::int32_t>(prompt_ids.data(), prompt_ids.size() - 1),
+                state, 0);
         }
 
-        std::uint32_t pos = static_cast<std::uint32_t>(prompt_ids.size());
-        while (generated.size() < max_tokens) {
-            if (!sampling.stop_tokens.empty() &&
-                std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(), generated.back()) !=
-                    sampling.stop_tokens.end()) {
-                break;
-            }
-            const auto cands = runner.decode_step(generated.back(), pos++, state);
-            auto res = m1infer::core::Sampler::sample(cands, sampling, recent, rng);
-            generated.push_back(res.token_id);
-            recent.push_back(res.token_id);
-            if (res.is_stop) {
-                break;
-            }
-        }
-        const auto dt1 = std::chrono::steady_clock::now();
-        const double decode_ms = std::chrono::duration<double, std::milli>(dt1 - dt0).count();
+        BenchDriver driver(sampling, seed, max_tokens);
+        auto& sampler = driver.sampler();
+        const auto decoded = driver.decode(
+            prompt_ids,
+            [&](std::span<const std::int32_t> recent)
+                -> std::optional<m1infer::core::SampleResult> {
+                if (!dump_logits_path.empty()) {
+                    return sampler.from_logits(first_logits, recent);
+                }
+                return sampler.from_candidates(
+                    runner.decode_step(prompt_ids.back(),
+                                       static_cast<std::uint32_t>(prompt_ids.size() - 1), state),
+                    recent);
+            },
+            [&](std::int32_t token, std::uint32_t pos,
+                std::span<const std::int32_t> recent) {
+                return sampler.from_candidates(runner.decode_step(token, pos, state), recent);
+            },
+            [] {});
+        const auto& generated = decoded.generated;
+        const double decode_ms = decoded.decode_ms;
         const double decode_tps = decode_ms > 0.0
             ? (static_cast<double>(generated.size()) * 1000.0 / decode_ms)
             : 0.0;
@@ -2007,18 +1798,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                   << " prompt_per_second=" << pstats.tok_per_sec()
                   << " decode_ms=" << decode_ms
                   << " predicted_per_second=" << decode_tps << "\n";
-        std::cout << "prompt_token_ids=[";
-        for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
-            if (i > 0) std::cout << ",";
-            std::cout << prompt_ids[i];
-        }
-        std::cout << "]\n";
-        std::cout << "generated_token_ids=[";
-        for (std::size_t i = 0; i < generated.size(); ++i) {
-            if (i > 0) std::cout << ",";
-            std::cout << generated[i];
-        }
-        std::cout << "]\n";
+        print_ids_line("prompt_token_ids", prompt_ids);
+        print_ids_line("generated_token_ids", generated);
         std::cout << "generated_text=" << gen_text << "\n";
         return 0;
     } catch (const std::exception& e) {

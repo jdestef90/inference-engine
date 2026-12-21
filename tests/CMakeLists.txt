@@ -87,6 +87,13 @@ m1infer_add_test(test_sampler
   SOURCES test_sampler.cpp
   LIBS m1infer::core)
 
+# Bench driver (#151): the shared sampling/decode loop with a fake family,
+# so the bench path is testable without loading a model.
+m1infer_add_test(test_bench_driver
+  SOURCES test_bench_driver.cpp
+  LIBS m1infer::core)
+target_include_directories(test_bench_driver PRIVATE ${CMAKE_SOURCE_DIR}/src/cli)
+
 m1infer_add_test(test_qwen35_runner
   SOURCES test_qwen35_runner.cpp
   LIBS m1infer::core)

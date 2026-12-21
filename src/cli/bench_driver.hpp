@@ -73,6 +73,9 @@ public:
                        Next&& next, Pad&& pad) {
         BenchDecode out;
         const auto t0 = std::chrono::steady_clock::now();
+        // The decode position continues from the prompt length, captured
+        // before the first token is appended to `recent`.
+        const auto start_pos = static_cast<std::uint32_t>(recent.size());
         if (max_tokens_ > 0) {
             if (auto res = first(recent)) {
                 out.generated.push_back(res->token_id);
@@ -80,7 +83,7 @@ public:
             }
         }
         pad();
-        std::uint32_t pos = static_cast<std::uint32_t>(recent.size());
+        std::uint32_t pos = start_pos;
         while (out.generated.size() < max_tokens_ && !out.generated.empty()) {
             if (has_stop_token(out.generated.back())) {
                 break;
