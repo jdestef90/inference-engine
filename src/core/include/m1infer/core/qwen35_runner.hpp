@@ -2,6 +2,7 @@
 
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_cache.hpp>
+#include <m1infer/core/prefix_pool.hpp>
 #include <m1infer/core/prefix_store.hpp>
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
@@ -207,7 +208,7 @@ struct WarmPrefillResult {
 
 // Shared ZeroCopyBuffer KV Page pool + PrefixCache for Qwen3.5, accounted in
 // MemoryLedger under LedgerCategory::PrefixState.
-class Qwen35PrefixPool {
+class Qwen35PrefixPool : public PrefixPool {
 public:
     Qwen35PrefixPool(const Qwen35Config& cfg,
                      MemoryLedger& ledger,
@@ -219,12 +220,6 @@ public:
 
     Qwen35PrefixPool(const Qwen35PrefixPool&) = delete;
     Qwen35PrefixPool& operator=(const Qwen35PrefixPool&) = delete;
-
-    PrefixCache& cache() { return *cache_; }
-    const PrefixCache& cache() const { return *cache_; }
-    std::uint32_t max_pool_pages() const { return max_pool_pages_; }
-    metal::KvQuantType kv_type() const { return kv_type_; }
-    std::uint64_t reserved_ledger_bytes() const { return reserved_bytes_; }
 
     // Creates a lightweight ActivePrefixState bound to this shared KV pool.
     ActivePrefixState create_active_state(std::uint32_t max_seq_len) const;
@@ -239,53 +234,13 @@ public:
     void restore_checkpoint(ActivePrefixState& state,
                             const PrefixCheckpointData& cp) const;
 
-    // Attaches an NVMe PrefixStore for synchronous spill/flush, async write-behind,
-    // and cross-restart / post-eviction prefix restore.
-    void attach_prefix_store(PrefixStore* store, std::uint64_t model_file_fingerprint);
-    PrefixStore* prefix_store() const { return prefix_store_; }
-    PrefixStoreScope prefix_store_scope() const;
-    KvPoolView kv_pool_view() const;
-
-    // Synchronously flushes all eligible resident prefixes (>= min_sync_flush_tokens)
-    // to the attached PrefixStore (used on swap/unload/shutdown).
-    std::size_t flush_to_prefix_store();
-
-    // Attempts to restore a longer matching prefix from the attached PrefixStore
-    // into the in-memory radix tree.
-    bool try_restore_from_prefix_store(std::span<const std::int32_t> tokens,
-                                       std::uint64_t branch_id,
-                                       double* out_restore_ms = nullptr);
-
-    // Enqueues a throttled async write-behind job if `newly_evaluated_tokens`
-    // meets `PrefixStoreConfig::min_async_write_tokens`.
-    void maybe_enqueue_async_write_behind(std::span<const std::int32_t> tokens,
-                                          std::span<const std::uint32_t> page_table,
-                                          const PrefixCheckpointData* checkpoint,
-                                          bool is_branch_tip,
-                                          std::uint32_t newly_evaluated_tokens);
-
-    // Grows physical KV page pool capacity in-place without destroying live branches.
-    bool grow(std::uint32_t new_max_pool_pages);
-
-    // Releases all ZeroCopyBuffers and MemoryLedger reservations (idempotent).
-    void release();
-
 private:
-    Qwen35Config cfg_;
-    MemoryLedger* ledger_ = nullptr;
-    std::uint32_t max_pool_pages_ = 0;
-    metal::KvQuantType kv_type_ = metal::KvQuantType::Q8_0;
-    metal::PagedAttentionConfig attn_cfg_{};
-    std::uint64_t page_bytes_per_layer_ = 0;
-    std::uint64_t reserved_bytes_ = 0;
-    std::vector<std::uint64_t> reserved_chunks_;
-    PrefixStore* prefix_store_ = nullptr;
-    std::uint64_t model_file_fingerprint_ = 0;
-    PrefixSpillCallback user_spill_cb_;
+    void copy_kv_page(std::uint32_t src_pid,
+                      std::uint32_t dst_pid,
+                      std::uint32_t valid_tokens) override;
 
-    std::vector<metal::ZeroCopyBuffer> k_pools_;
-    std::vector<metal::ZeroCopyBuffer> v_pools_;
-    std::unique_ptr<PrefixCache> cache_;
+    Qwen35Config cfg_;
+    metal::PagedAttentionConfig attn_cfg_{};
 };
 
 // End-to-end RAM-Resident Qwen3.5-4B execution engine owning the Metal

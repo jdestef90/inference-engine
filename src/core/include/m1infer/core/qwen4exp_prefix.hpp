@@ -2,6 +2,7 @@
 
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_cache.hpp>
+#include <m1infer/core/prefix_pool.hpp>
 #include <m1infer/core/prefix_store.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 
@@ -39,7 +40,7 @@ struct Qwen4ExpPrefixPoolConfig {
 // persistent Prefix Store. Sibling branches share KV Pages copy-on-write; the
 // page table is bound into Qwen4ExpRunner::ForwardState, which evaluates into
 // those pages instead of a private contiguous KV region.
-class Qwen4ExpPrefixPool {
+class Qwen4ExpPrefixPool : public PrefixPool {
 public:
     Qwen4ExpPrefixPool(const Qwen4ExpConfig& cfg,
                        Qwen4ExpPrefixPoolConfig pool_cfg,
@@ -50,19 +51,16 @@ public:
     Qwen4ExpPrefixPool(const Qwen4ExpPrefixPool&) = delete;
     Qwen4ExpPrefixPool& operator=(const Qwen4ExpPrefixPool&) = delete;
 
-    PrefixCache& cache() { return *cache_; }
-    const PrefixCache& cache() const { return *cache_; }
     Qwen4ExpKvPagePool& kv_pages() { return pages_; }
     const Qwen4ExpKvPagePool& kv_pages() const { return pages_; }
-    std::uint32_t max_pool_pages() const { return max_pool_pages_; }
     std::uint64_t page_bytes() const { return pages_.page_bytes(); }
-    std::uint64_t reserved_ledger_bytes() const { return reserved_bytes_; }
 
     // Grows the KV Page pool (and the Prefix Cache's physical page budget) to
     // hold at least `required_pages`, preserving live pages and reserving the
     // extra bytes in the Memory Ledger. Throws std::bad_alloc when the ledger
     // cannot satisfy the growth; the pool is unchanged in that case.
-    void ensure_capacity(std::uint32_t required_pages);
+    void ensure_capacity(std::uint32_t required_pages) override;
+    bool grow(std::uint32_t new_max_pool_pages) override;
 
     // Snapshots the non-trimmable layer state at `token_pos`: SSM conv/state on
     // recurrent layers and the PLE conv history on PLE layers. Restores
@@ -83,39 +81,22 @@ public:
                                             std::uint64_t branch_id) const;
     void restore_checkpoint(Qwen4ExpMetalState& state, const PrefixCheckpointData& cp) const;
 
-    // Persistent Prefix Store for spill/restore across branches, swaps, and
-    // engine restarts.
-    void attach_prefix_store(PrefixStore* store, std::uint64_t model_file_fingerprint);
-    PrefixStore* prefix_store() const { return prefix_store_; }
-    PrefixStoreScope prefix_store_scope() const;
-    KvPoolView kv_pool_view() const;
-
-    // Synchronously flushes every eligible resident prefix to the Prefix Store.
-    std::size_t flush_to_prefix_store();
-
-    // Restores a longer matching prefix from the Prefix Store into the radix
-    // tree. Returns true when something was restored.
-    bool try_restore_from_prefix_store(std::span<const std::int32_t> tokens,
-                                       std::uint64_t branch_id,
-                                       double* out_restore_ms = nullptr);
-
-    // Releases the KV pool and Memory Ledger reservation (idempotent), flushing
-    // to the attached Prefix Store first.
-    void release();
-
 private:
+    std::uint32_t kv_layer_count() const override;
+    std::uint8_t* k_page_data(std::uint32_t kv_index) const override;
+    std::uint8_t* v_page_data(std::uint32_t kv_index) const override;
+    std::uint64_t kv_page_bytes_per_layer() const override;
+    void copy_kv_page(std::uint32_t src_pid,
+                      std::uint32_t dst_pid,
+                      std::uint32_t valid_tokens) override;
+    void release_kv_backing() override;
+
     Qwen4ExpConfig cfg_;
     std::uint32_t n_trunk_ = 0;
     std::uint32_t n_opaque_ = 0;
-    std::uint32_t max_pool_pages_ = 0;
     bool metal_backed_ = false;
     Qwen4ExpKvPagePool pages_;
-    MemoryLedger* ledger_ = nullptr;
-    std::uint64_t reserved_bytes_ = 0;
-    PrefixStore* prefix_store_ = nullptr;
-    std::uint64_t model_file_fingerprint_ = 0;
-    PrefixSpillCallback user_spill_cb_;
-    std::unique_ptr<PrefixCache> cache_;
+    std::vector<std::uint32_t> kv_layer_ids_;
 };
 
 } // namespace m1infer::core

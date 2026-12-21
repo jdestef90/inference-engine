@@ -1,5 +1,5 @@
 #include <m1infer/core/gemma4_runner.hpp>
-#include <m1infer/core/prefix_pool_utils.hpp>
+#include <m1infer/core/prefix_pool.hpp>
 #include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/runner_common.hpp>
 #include <m1infer/core/stage_profiler.hpp>
@@ -364,123 +364,89 @@ PrefillStageResult Gemma4PrefillRunner::run_layer_stage(
 // Gemma4PrefixPool
 // ---------------------------------------------------------------------------
 
+namespace {
+
+PrefixPoolPolicy gemma4_pool_policy(const Gemma4Config& cfg,
+                                    metal::KvQuantType kv_type) {
+    const std::uint64_t page_bytes = cfg.uniform_page_stride_bytes(kv_type);
+    PrefixPoolPolicy policy;
+    policy.page_tokens = kDefaultKvPageTokens;
+    for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+        if (cfg.is_swa(l)) {
+            policy.layers.push_back(
+                {l, LayerStateKind::SlidingWindowKV, 2ULL * page_bytes, cfg.sliding_window, 0});
+        } else {
+            policy.layers.push_back(
+                {l, LayerStateKind::PagedGlobalKV, 2ULL * page_bytes, 0, 0});
+        }
+    }
+    policy.kv_layers = cfg.n_layers;
+    policy.opaque_layers = cfg.n_swa_layers();
+    policy.store_kv_quant = kv_type == metal::KvQuantType::F16 ? PrefixKvQuant::F16
+                                                              : PrefixKvQuant::Q8_0;
+    return policy;
+}
+
+std::uint64_t gemma4_kv_ledger_bytes(const Gemma4Config& cfg,
+                                    metal::KvQuantType kv_type,
+                                    std::uint32_t max_pool_pages) {
+    return static_cast<std::uint64_t>(cfg.n_layers) * 2ULL *
+           static_cast<std::uint64_t>(std::max<std::uint32_t>(1, max_pool_pages)) *
+           cfg.uniform_page_stride_bytes(kv_type);
+}
+
+} // namespace
+
 Gemma4PrefixPool::Gemma4PrefixPool(const Gemma4Config& cfg,
                                    MemoryLedger& ledger,
                                    std::uint32_t max_pool_pages,
                                    std::uint64_t max_ram_bytes,
                                    metal::KvQuantType kv_type,
                                    PrefixSpillCallback spill_cb)
-    : cfg_(cfg)
-    , ledger_(&ledger)
-    , max_pool_pages_(std::max<std::uint32_t>(1, max_pool_pages))
-    , kv_type_(kv_type)
-    , page_bytes_per_layer_(cfg.uniform_page_stride_bytes(kv_type))
-    , user_spill_cb_(std::move(spill_cb)) {
-    const std::size_t page_bytes = static_cast<std::size_t>(page_bytes_per_layer_);
-    const std::size_t pool_bytes_per_kv = static_cast<std::size_t>(max_pool_pages_) * page_bytes;
-
+    : PrefixPool(&ledger,
+                 max_pool_pages,
+                 kv_type,
+                 cfg.uniform_page_stride_bytes(kv_type),
+                 gemma4_kv_ledger_bytes(cfg, kv_type, max_pool_pages),
+                 max_ram_bytes,
+                 gemma4_pool_policy(cfg, kv_type),
+                 std::move(spill_cb))
+    , cfg_(cfg) {
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         layer_cfgs_.push_back(cfg_.padded_attn_config(l, kv_type_));
     }
-
-    PrefixCacheConfig cache_cfg;
-    cache_cfg.page_tokens = 256;
-    cache_cfg.max_physical_pages = max_pool_pages_;
-    cache_cfg.ledger = ledger_;
-    cache_cfg.spill_callback = [this](const PrefixSpillRecord& rec) {
-        if (prefix_store_ != nullptr &&
-            rec.tokens.size() >= prefix_store_->config().min_sync_flush_tokens) {
-            prefix_store_->flush_sync(
-                prefix_store_scope(), rec.tokens, rec.physical_page_ids,
-                kv_pool_view(),
-                rec.has_checkpoint ? &rec.checkpoint : nullptr,
-                rec.is_branch_tip);
-        }
-        if (user_spill_cb_) user_spill_cb_(rec);
-    };
-
-    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
-        if (cfg_.is_swa(l)) {
-            cache_cfg.layers.push_back(
-                {l, LayerStateKind::SlidingWindowKV, 2ULL * page_bytes, cfg_.sliding_window, 0});
-        } else {
-            cache_cfg.layers.push_back(
-                {l, LayerStateKind::PagedGlobalKV, 2ULL * page_bytes, 0, 0});
-        }
-    }
-
-    const std::uint64_t total_kv_bytes =
-        static_cast<std::uint64_t>(cfg_.n_layers) * 2ULL * pool_bytes_per_kv;
-    reserved_bytes_ = ledger_->reserve(total_kv_bytes, LedgerCategory::PrefixState);
-    if (reserved_bytes_ > 0) {
-        reserved_chunks_.push_back(reserved_bytes_);
-    }
-
-    try {
-        k_pools_.reserve(cfg_.n_layers);
-        v_pools_.reserve(cfg_.n_layers);
-        for (std::uint32_t i = 0; i < cfg_.n_layers; ++i) {
-            k_pools_.emplace_back(pool_bytes_per_kv);
-            v_pools_.emplace_back(pool_bytes_per_kv);
-        }
-    } catch (...) {
-        k_pools_.clear();
-        v_pools_.clear();
-        release_kv_pool_ledger(ledger_, reserved_bytes_, reserved_chunks_);
-        throw;
-    }
-
-    cache_cfg.max_ram_bytes = max_ram_bytes > 0
-        ? max_ram_bytes
-        : (total_kv_bytes + 512ULL * 1024ULL * 1024ULL);
-
-    cache_cfg.cow_page_copy = [this, page_bytes](std::uint32_t src_pid,
-                                                  std::uint32_t dst_pid,
-                                                  std::uint32_t valid_tokens) {
-        if (src_pid >= max_pool_pages_ || dst_pid >= max_pool_pages_) {
-            throw std::out_of_range("Gemma4PrefixPool: physical page ID exceeds pool capacity");
-        }
-        for (std::size_t i = 0; i < k_pools_.size(); ++i) {
-            const auto& acfg = layer_cfgs_[i];
-            const std::size_t row_bytes = (kv_type_ == metal::KvQuantType::Q8_0)
-                ? (static_cast<std::size_t>(acfg.d_head) / 32u) * 34u
-                : static_cast<std::size_t>(acfg.d_head) * sizeof(std::uint16_t);
-            const std::size_t head_stride =
-                static_cast<std::size_t>(acfg.page_tokens) * row_bytes;
-            const std::size_t copy_bytes = static_cast<std::size_t>(valid_tokens) * row_bytes;
-            auto* k_base = static_cast<std::uint8_t*>(k_pools_[i].contents());
-            auto* v_base = static_cast<std::uint8_t*>(v_pools_[i].contents());
-            for (std::uint32_t h = 0; h < acfg.n_kv_heads; ++h) {
-                const std::size_t src_off = static_cast<std::size_t>(src_pid) * page_bytes + h * head_stride;
-                const std::size_t dst_off = static_cast<std::size_t>(dst_pid) * page_bytes + h * head_stride;
-                std::memcpy(k_base + dst_off, k_base + src_off, copy_bytes);
-                std::memcpy(v_base + dst_off, v_base + src_off, copy_bytes);
-            }
-        }
-    };
-
-    cache_ = std::make_unique<PrefixCache>(std::move(cache_cfg));
+    allocate_contiguous_backing(
+        cfg_.n_layers,
+        static_cast<std::uint64_t>(max_pool_pages_) * page_bytes_per_layer_);
 }
 
 Gemma4PrefixPool::~Gemma4PrefixPool() { release(); }
 
-bool Gemma4PrefixPool::grow(std::uint32_t new_max_pool_pages) {
-    if (!cache_) return false;
-    return grow_kv_pool_buffers(
-        KvPoolGrowState{k_pools_, v_pools_, page_bytes_per_layer_, max_pool_pages_,
-                        ledger_, reserved_bytes_, reserved_chunks_, *cache_},
-        new_max_pool_pages);
-}
-
-void Gemma4PrefixPool::release() {
-    if (prefix_store_ != nullptr && cache_) {
-        flush_to_prefix_store();
-        prefix_store_ = nullptr;
+void Gemma4PrefixPool::copy_kv_page(std::uint32_t src_pid,
+                                    std::uint32_t dst_pid,
+                                    std::uint32_t valid_tokens) {
+    if (src_pid >= max_pool_pages_ || dst_pid >= max_pool_pages_) {
+        throw std::out_of_range("Gemma4PrefixPool: physical page ID exceeds pool capacity");
     }
-    if (cache_) cache_->clear();
-    k_pools_.clear();
-    v_pools_.clear();
-    release_kv_pool_ledger(ledger_, reserved_bytes_, reserved_chunks_);
+    for (std::size_t i = 0; i < k_pools_.size(); ++i) {
+        const auto& acfg = layer_cfgs_[i];
+        const std::size_t row_bytes = (kv_type_ == metal::KvQuantType::Q8_0)
+            ? (static_cast<std::size_t>(acfg.d_head) / 32u) * 34u
+            : static_cast<std::size_t>(acfg.d_head) * sizeof(std::uint16_t);
+        const std::size_t head_stride =
+            static_cast<std::size_t>(acfg.page_tokens) * row_bytes;
+        const std::size_t copy_bytes = static_cast<std::size_t>(valid_tokens) * row_bytes;
+        auto* k_base = static_cast<std::uint8_t*>(k_pools_[i].contents());
+        auto* v_base = static_cast<std::uint8_t*>(v_pools_[i].contents());
+        for (std::uint32_t h = 0; h < acfg.n_kv_heads; ++h) {
+            const std::size_t src_off =
+                static_cast<std::size_t>(src_pid) * page_bytes_per_layer_ + h * head_stride;
+            const std::size_t dst_off =
+                static_cast<std::size_t>(dst_pid) * page_bytes_per_layer_ + h * head_stride;
+            std::memcpy(k_base + dst_off, k_base + src_off, copy_bytes);
+            std::memcpy(v_base + dst_off, v_base + src_off, copy_bytes);
+        }
+    }
 }
 
 ActivePrefixState Gemma4PrefixPool::create_active_state(std::uint32_t max_seq_len) const {
@@ -607,144 +573,6 @@ void Gemma4PrefixPool::restore_checkpoint(ActivePrefixState& state,
             }
         }
     }
-}
-
-void Gemma4PrefixPool::attach_prefix_store(PrefixStore* store,
-                                           std::uint64_t model_file_fingerprint) {
-    prefix_store_ = store;
-    model_file_fingerprint_ = model_file_fingerprint;
-}
-
-PrefixStoreScope Gemma4PrefixPool::prefix_store_scope() const {
-    PrefixStoreScope scope;
-    scope.model_file_fingerprint = model_file_fingerprint_;
-    scope.cache_format_version = kPrefixStoreFormatVersion;
-    scope.kv_quant = (kv_type_ == metal::KvQuantType::F16) ? PrefixKvQuant::F16
-                                                            : PrefixKvQuant::Q8_0;
-    scope.page_tokens = 256;
-    scope.num_kv_layers = static_cast<std::uint32_t>(cfg_.n_layers);
-    scope.num_opaque_layers = cfg_.n_swa_layers();
-    scope.kv_page_bytes_per_layer = page_bytes_per_layer_;
-    return scope;
-}
-
-KvPoolView Gemma4PrefixPool::kv_pool_view() const {
-    KvPoolView view;
-    view.page_bytes_per_layer = page_bytes_per_layer_;
-    view.k_pools.reserve(k_pools_.size());
-    view.v_pools.reserve(v_pools_.size());
-    for (std::size_t i = 0; i < k_pools_.size(); ++i) {
-        view.k_pools.push_back(k_pools_[i].contents());
-        view.v_pools.push_back(v_pools_[i].contents());
-    }
-    return view;
-}
-
-std::size_t Gemma4PrefixPool::flush_to_prefix_store() {
-    if (prefix_store_ == nullptr || !cache_) return 0;
-    prefix_store_->drain_async_writes();
-    const auto scope = prefix_store_scope();
-    const auto view = kv_pool_view();
-    const auto recs = cache_->snapshot_flushable_prefixes(
-        prefix_store_->config().min_sync_flush_tokens);
-    std::size_t flushed = 0;
-    for (const auto& rec : recs) {
-        const auto meta = prefix_store_->flush_sync(
-            scope, rec.tokens, rec.physical_page_ids, view,
-            rec.has_checkpoint ? &rec.checkpoint : nullptr, rec.is_branch_tip);
-        if (meta.has_value()) ++flushed;
-    }
-    return flushed;
-}
-
-bool Gemma4PrefixPool::try_restore_from_prefix_store(std::span<const std::int32_t> tokens,
-                                                     std::uint64_t branch_id,
-                                                     double* out_restore_ms) {
-    if (prefix_store_ == nullptr || !cache_ || tokens.empty()) return false;
-    const auto t0 = std::chrono::steady_clock::now();
-    const auto scope = prefix_store_scope();
-    const auto matches = prefix_store_->find_best_matches(scope, tokens);
-    if (matches.empty()) return false;
-
-    const auto ram_match = cache_->lookup(tokens);
-    if (ram_match.cache_n >= matches.front().token_count) return false;
-
-    const auto view = kv_pool_view();
-    for (const auto& m : matches) {
-        if (ram_match.cache_n >= m.token_count) break;
-        prefix_store_->pin_segment(m.segment_id);
-        // Reuse resident pages; restore only the missing tail from NVMe.
-        auto plan = cache_->begin_branch_write(tokens.subspan(0, m.token_count), ram_match);
-        const std::uint32_t skip_pages =
-            ram_match.cache_n / cache_->config().page_tokens;
-        auto rr = prefix_store_->restore_segment(m.segment_id, plan.page_table, view, skip_pages);
-        prefix_store_->unpin_segment(m.segment_id);
-        if (!rr.ok) {
-            cache_->abort_branch_write(plan.pin_handle, {}, plan, branch_id, std::nullopt);
-            if (rr.corrupted) continue;
-            return false;
-        }
-        std::vector<PrefixCheckpointData> cps;
-        if (rr.checkpoint.has_value()) {
-            rr.checkpoint->branch_id = branch_id;
-            cps.push_back(std::move(*rr.checkpoint));
-        }
-        cache_->commit_branch_write(plan.pin_handle, rr.tokens, plan, branch_id,
-                                     std::move(cps));
-        if (out_restore_ms != nullptr) {
-            const auto t1 = std::chrono::steady_clock::now();
-            *out_restore_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        }
-        return true;
-    }
-    return false;
-}
-
-void Gemma4PrefixPool::maybe_enqueue_async_write_behind(
-    std::span<const std::int32_t> tokens,
-    std::span<const std::uint32_t> page_table,
-    const PrefixCheckpointData* checkpoint,
-    bool is_branch_tip,
-    std::uint32_t newly_evaluated_tokens) {
-    if (prefix_store_ == nullptr ||
-        newly_evaluated_tokens < prefix_store_->config().min_async_write_tokens ||
-        tokens.size() < prefix_store_->config().min_async_write_tokens) {
-        return;
-    }
-    const std::uint64_t payload_bytes = estimated_async_payload_bytes(
-        k_pools_.size(), page_table.size(), page_bytes_per_layer_, checkpoint,
-        tokens.size());
-    if (!prefix_store_->async_write_fits(payload_bytes)) {
-        return;
-    }
-    OwnedPrefixPayload payload;
-    payload.scope = prefix_store_scope();
-    payload.tokens.assign(tokens.begin(), tokens.end());
-    payload.is_branch_tip = is_branch_tip;
-    payload.k_pages.resize(k_pools_.size());
-    payload.v_pages.resize(k_pools_.size());
-    const std::size_t n_pages = page_table.size();
-    for (std::size_t l = 0; l < k_pools_.size(); ++l) {
-        payload.k_pages[l].resize(n_pages * page_bytes_per_layer_);
-        payload.v_pages[l].resize(n_pages * page_bytes_per_layer_);
-        const auto* k_base = static_cast<const std::uint8_t*>(k_pools_[l].contents());
-        const auto* v_base = static_cast<const std::uint8_t*>(v_pools_[l].contents());
-        for (std::size_t p = 0; p < n_pages; ++p) {
-            const std::uint32_t pid = page_table[p];
-            if (pid == kInvalidKvPageId) continue;
-            std::memcpy(payload.k_pages[l].data() + p * page_bytes_per_layer_,
-                        k_base + static_cast<std::size_t>(pid) * page_bytes_per_layer_,
-                        page_bytes_per_layer_);
-            std::memcpy(payload.v_pages[l].data() + p * page_bytes_per_layer_,
-                        v_base + static_cast<std::size_t>(pid) * page_bytes_per_layer_,
-                        page_bytes_per_layer_);
-        }
-    }
-    if (checkpoint != nullptr) {
-        payload.has_checkpoint = true;
-        payload.checkpoint = *checkpoint;
-    }
-    prefix_store_->enqueue_async_write(std::move(payload));
 }
 
 // ---------------------------------------------------------------------------
