@@ -1,4 +1,4 @@
-// Darwin memory-pressure listener (ADR-0006 pressure valve, ADR-0008): a
+// Darwin memory-pressure listener (ADR-0006 pressure valve, ADR-0009): a
 // DISPATCH_SOURCE_TYPE_MEMORYPRESSURE source behind the core port. This is a
 // platform OS facility, not Metal; the file is Objective-C++ because dispatch
 // event handlers are blocks. It is the only place the dispatch bitmask is

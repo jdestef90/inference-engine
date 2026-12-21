@@ -9,7 +9,7 @@ namespace m1infer::core {
 enum class MemoryPressureLevel { Normal, Warn, Critical };
 
 // Port for a live memory-pressure source. The Darwin adapter lives in
-// m1infer::platform (ADR-0008); tests inject a fake to drive the ladder.
+// m1infer::platform (ADR-0009); tests inject a fake to drive the ladder.
 class MemoryPressureListener {
 public:
     using Sink = std::function<void(MemoryPressureLevel)>;
