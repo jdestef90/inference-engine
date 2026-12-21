@@ -259,6 +259,12 @@ m1infer_add_test(test_model_coordinator
   SOURCES test_model_coordinator.cpp
   LIBS m1infer::core m1infer::server)
 
+# Memory-pressure port and Darwin adapter: the one bitmask->level mapping and
+# the dispatch source lifecycle.
+m1infer_add_test(test_memory_pressure
+  SOURCES test_memory_pressure.cpp
+  LIBS m1infer::platform)
+
 m1infer_add_test(test_expert_streamed
   SOURCES test_expert_streamed.cpp
   LIBS m1infer::core)

@@ -29,7 +29,8 @@ option(M1INFER_ENABLE_SANITIZERS
 # Debug/Sanitizer:    -O1 -g -fsanitize=address,undefined
 # Strict warnings:    -Wall -Wextra -Wpedantic (first-party targets only;
 #                     third_party/ is included as SYSTEM)
-# Objective-C++:      .mm + -fobjc-arc strictly inside the metal library
+# Objective-C++:      .mm + -fobjc-arc only in platform bridges
+#                     (metal for Metal, platform for OS facilities; ADR-0008)
 # ---------------------------------------------------------------------------
 add_library(m1infer_flags INTERFACE)
 
@@ -58,6 +59,7 @@ add_subdirectory(third_party)
 add_subdirectory(src/core)
 add_subdirectory(src/weights)
 add_subdirectory(src/metal)
+add_subdirectory(src/platform)
 add_subdirectory(src/server)
 
 # ---------------------------------------------------------------------------

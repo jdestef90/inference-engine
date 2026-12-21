@@ -1,5 +1,6 @@
 #include <m1infer/server/server.hpp>
 
+#include <m1infer/platform/memory_pressure.hpp>
 #include <m1infer/server/chat_template.hpp>
 #include <m1infer/server/json_support.hpp>
 
@@ -245,12 +246,9 @@ HttpServer::HttpServer(ServerConfig cfg, std::unique_ptr<GenerationEngine> engin
 
 ModelCoordinator& HttpServer::coordinator() { return *impl_->coordinator; }
 
-void HttpServer::handle_memory_pressure(MemoryPressureLevel level) {
-    impl_->coordinator->handle_memory_pressure(level);
-}
-
 bool HttpServer::install_memory_pressure_listener() {
-    if (!impl_->coordinator->install_memory_pressure_listener()) {
+    if (!impl_->coordinator->install_memory_pressure_listener(
+            platform::make_darwin_memory_pressure_listener())) {
         logger_.warn("memory-pressure listener unavailable; manual handling only");
         return false;
     }

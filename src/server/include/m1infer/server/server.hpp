@@ -28,7 +28,6 @@ struct ApiError;
 struct PreparedGeneration;
 
 using core::CoordinatorState;
-using core::MemoryPressureLevel;
 using core::ModelCoordinator;
 using core::SwapOutcome;
 using core::UnloadOptions;
@@ -157,11 +156,9 @@ public:
 
     // Zero-Overlap Model Coordinator owning residency/idle/unload/pressure.
     ModelCoordinator& coordinator();
-    // Drives one rung of the memory-pressure ladder (the DISPATCH_SOURCE_TYPE_
-    // MEMORYPRESSURE listener calls this with the live pressure level).
-    void handle_memory_pressure(MemoryPressureLevel level);
-    // Registers the live macOS memory-pressure listener. Returns false when
-    // installation fails (pressure handling then stays manual/test-driven).
+    // Installs the live macOS memory-pressure listener (Darwin adapter from
+    // m1infer::platform) on the coordinator. Returns false when installation
+    // fails (pressure handling then stays manual/test-driven).
     bool install_memory_pressure_listener();
 
 private:

@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -162,6 +163,36 @@ public:
         st.prefill_chunk_tokens = chunk;
         return st;
     }
+};
+
+// Fake at the MemoryPressureListener port: the test keeps the shared state so
+// it can emit levels (and observe start/stop) after the coordinator owns the
+// listener.
+struct FakePressureState {
+    MemoryPressureListener::Sink sink;
+    int starts = 0;
+    int stops = 0;
+    bool available = true;
+};
+
+class FakeMemoryPressureListener final : public MemoryPressureListener {
+public:
+    explicit FakeMemoryPressureListener(std::shared_ptr<FakePressureState> state)
+        : state_(std::move(state)) {}
+
+    bool start(Sink sink) override {
+        ++state_->starts;
+        if (!state_->available) return false;
+        state_->sink = std::move(sink);
+        return true;
+    }
+    void stop() override {
+        state_->sink = {};
+        ++state_->stops;
+    }
+
+private:
+    std::shared_ptr<FakePressureState> state_;
 };
 
 ModelEntry entry_a(std::uint32_t idle = 600) {
@@ -553,13 +584,47 @@ TEST_CASE("coordinator: rung-1 shed and rung-2 expert cache trim synchronize wit
     CHECK(f->trim_steps[0] == 256ULL * 1024 * 1024);
 }
 
-TEST_CASE("core ModelCoordinator: installs and cancels macOS memory-pressure listener") {
+TEST_CASE("coordinator: injected pressure levels drive the ladder through the port") {
     auto fake = std::make_unique<FakeEngine>();
-    m1infer::core::ModelCoordinator coord(fake.get());
-    CHECK(coord.install_memory_pressure_listener());
-    // Idempotent second install returns true.
-    CHECK(coord.install_memory_pressure_listener());
+    FakeEngine* f = fake.get();
+    ModelCoordinator coord(fake.get());
+    coord.preload(entry_a());
+
+    auto state = std::make_shared<FakePressureState>();
+    CHECK(coord.install_memory_pressure_listener(
+        std::make_unique<FakeMemoryPressureListener>(state)));
+    REQUIRE(state->starts == 1);
+
+    // Idempotent: a second install keeps the first listener.
+    auto second = std::make_shared<FakePressureState>();
+    CHECK(coord.install_memory_pressure_listener(
+        std::make_unique<FakeMemoryPressureListener>(second)));
+    CHECK(second->starts == 0);
+
+    REQUIRE(state->sink);
+    state->sink(MemoryPressureLevel::Warn);
+    CHECK(f->shed_calls == 1);
+    state->sink(MemoryPressureLevel::Critical);
+    CHECK(f->chunk == 512);
+    CHECK_FALSE(coord.accepting_turns());
+    state->sink(MemoryPressureLevel::Normal);
+    CHECK(f->chunk == 2048);
+    CHECK(coord.accepting_turns());
+
     coord.cancel_memory_pressure_listener();
+    CHECK(state->stops == 1);
+    CHECK_FALSE(state->sink); // stopped: no further delivery
+}
+
+TEST_CASE("coordinator: install reports failure when the pressure listener is unavailable") {
+    auto fake = std::make_unique<FakeEngine>();
+    ModelCoordinator coord(fake.get());
+    auto state = std::make_shared<FakePressureState>();
+    state->available = false;
+    CHECK_FALSE(coord.install_memory_pressure_listener(
+        std::make_unique<FakeMemoryPressureListener>(state)));
+    CHECK(state->starts == 1);
+    CHECK_FALSE(coord.install_memory_pressure_listener(nullptr));
 }
 
 } // namespace

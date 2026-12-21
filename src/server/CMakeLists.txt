@@ -21,6 +21,7 @@ target_link_libraries(m1infer_server
     m1infer_flags
     m1infer::core
   PRIVATE
+    m1infer::platform
     m1infer::httplib
     m1infer::nlohmann_json
     m1infer::minja)
