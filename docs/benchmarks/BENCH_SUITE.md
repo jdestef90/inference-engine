@@ -165,8 +165,10 @@ thresholds:
   reclamation invariants) runs in every default `ctest` invocation.
 - **Performance thresholds** are tagged `[perf]` in doctest and excluded from
   the default entry (`--test-case-exclude=*[perf]*`): the GEMV decode bandwidth
-  floor (>= 50 GB/s), the small-batch M=5 vs M=1 latency ratio (< 3.5x and
-  below the GEMM ratio) and the zero-copy 0.00 MiB system-swap growth
+  floor (>= 50 GB/s), the small-batch M=5 batch-vs-GEMM cliff guard (M=5 batch
+  GPU time < 0.8x the tiled GEMM at the same shape, for Q4_K/Q5_K/Q6_K/Q8_0/
+  IQ4_XS; the old M=5/M=1 ratio was retired in #164 because M=1 speedups raise
+  it even when M=5 improves) and the zero-copy 0.00 MiB system-swap growth
   invariant.
 
 Run them explicitly:
@@ -180,7 +182,7 @@ ctest --test-dir build-perf -L perf --output-on-failure
 `-DM1INFER_PERF_TESTS=ON` registers an extra `<name>_perf` CTest entry (label
 `perf`) for each binary that owns `[perf]` cases; the default entries still
 exclude them. A single case can also be run directly, e.g.
-`./build-perf/tests/test_dense_kernels --test-case="*latency ratio*"`.
+`./build-perf/tests/test_dense_kernels --test-case="*GEMM cliff*"`.
 
 Assumed machine state: Release build, AC power, idle machine (no other
 `ctest -j`, benchmark or GPU-heavy process), no thermal throttling. The

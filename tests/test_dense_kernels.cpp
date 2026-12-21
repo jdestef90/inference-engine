@@ -857,7 +857,7 @@ TEST_SUITE("DenseKernels") {
     // `encode_linear`, i.e. the small-batch kernel at M = 1. Measuring that
     // path here is what made the #160 gap visible: Q4_K sat at ~34 GB/s while
     // the dedicated kernel read ~60 GB/s on the same weights. No gate - it is
-    // a report, and the M=5/M=1 ratio case gates the batch behaviour.
+    // a report, and the M=5-vs-GEMM cliff case gates the batch behaviour.
     TEST_CASE("Decode linear M=1 bandwidth diagnostic [perf]") {
         TestEnv env;
         const std::uint32_t N = 15360;
@@ -1287,89 +1287,100 @@ TEST_SUITE("DenseKernels") {
         CHECK(prev_ms > 0.0);
     }
 
-    // [perf]: latency-ratio threshold (< 3.5x and < the GEMM ratio), only
-    // registered under -DM1INFER_PERF_TESTS=ON; scheduler noise can flip it.
-    // Measured on a 16 GiB M1: ~2.8-4.1x (the 4.1x run is the flake this gate
-    // exists for), GEMM ratio ~8-9x.
-    TEST_CASE("Small-batch GEMV M=5 vs M=1 latency ratio avoids GEMM cliff [perf]") {
+    // [perf]: the small-batch M=5 GEMV must stay on the batch path instead of
+    // falling off the tiled-GEMM cliff. Only registered under
+    // -DM1INFER_PERF_TESTS=ON.
+    //
+    // History (#54, #160, #164): this gate used to assert
+    // `M=5 latency < 3.5 x M=1 latency`. That ratio was a proxy for "M=5
+    // reuses each streamed weight across five rows", but its denominator is
+    // M=1, so every M=1 win raises it even when M=5 gets faster. #160 took the
+    // decode M=1 Q4_K GEMV from ~34 to ~55 GB/s while M=5 stayed at ~3.2 ms,
+    // moving the ratio to 3.6-4.6x and flaking the 3.5x gate. The ratio can no
+    // longer tell a regression from an improvement.
+    //
+    // What we actually want is that M=5 takes the small-batch kernel, not the
+    // GEMM. So this gate compares M=5 batch against the *GEMM path measured in
+    // the same run* (ratio < 0.8). It never looks at M=1, and it is
+    // host-speed-independent: both sides run back-to-back on the same GPU, so
+    // contention scales them together instead of flipping the verdict.
+    //
+    // Quiet-host medians (GPU timestamps, median of 5, load ~1.7-2.0, M1
+    // 16 GiB, N=15360 K=4096), M=5 batch / M=5 GEMM:
+    //   Q4_K    3.1 ms / 7.0 ms = 0.45   (M=1 0.66 ms; 11.5 GB/s effective)
+    //   Q5_K    3.0 ms / 7.0 ms = 0.44   (M=1 0.92 ms; 14.2 GB/s effective)
+    //   Q6_K    3.8 ms / 6.9 ms = 0.55   (M=1 0.92 ms; 13.8 GB/s effective)
+    //   Q8_0    2.8 ms / 6.2 ms = 0.46   (M=1 1.10 ms; 23.3 GB/s effective)
+    //   IQ4_XS  2.1 ms / 6.8 ms = 0.31   (M=1 0.92 ms; 15.8 GB/s effective)
+    // The worst quiet ratio is Q6_K at 0.55, so 0.8 keeps ~1.4x margin. A 1.5x
+    // regression of the worst format reaches 0.83 and fails; falling back to
+    // GEMM lands at ~1.0 and fails every format. Under a deliberate 4-way
+    // concurrent run of this binary the worst ratio was 0.63, still under 0.8.
+    //
+    // Verified it can fail: temporarily routing the M=5 window through
+    // `encode_gemm` (i.e. `force_gemm=true`) makes every ratio ~1.0 and this
+    // case fails on all five CHECKs (see #164).
+    TEST_CASE("Small-batch GEMV M=5 stays off the GEMM cliff across formats [perf]") {
         TestEnv env;
         const std::uint32_t N = 15360;
         const std::uint32_t K = 4096;
         const std::uint32_t M = 5;
-        const int iters = 20;
-
-        const auto qdata = make_random_quant(QuantType::Q4_K, N, K, 888);
-        ZeroCopyBuffer w_buf(qdata.bytes.size());
-        ZeroCopyBuffer x_buf(static_cast<std::size_t>(M) * K * sizeof(std::uint16_t));
-        ZeroCopyBuffer y_buf(static_cast<std::size_t>(M) * N * sizeof(std::uint16_t));
-        std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
-        std::memset(x_buf.contents(), 0, x_buf.size());
-        std::memset(y_buf.contents(), 0, y_buf.size());
-
-        // Warmup M=1 and M=5
-        for (std::uint32_t m : {1u, M}) {
-            void* cmd = env.kernels.new_command_buffer();
-            env.kernels.encode_linear(cmd, QuantType::Q4_K,
-                                      w_buf.native_buffer(), 0,
-                                      x_buf.native_buffer(), 0,
-                                      y_buf.native_buffer(), 0,
-                                      m, N, K, true, true);
-            env.kernels.commit_and_wait(cmd);
-        }
-
-        const auto t0 = std::chrono::steady_clock::now();
-        {
-            void* cmd = env.kernels.new_command_buffer();
-            for (int i = 0; i < iters; ++i) {
-                env.kernels.encode_linear(cmd, QuantType::Q4_K,
-                                          w_buf.native_buffer(), 0,
-                                          x_buf.native_buffer(), 0,
-                                          y_buf.native_buffer(), 0,
-                                          1u, N, K, true, true);
+        const int iters = 10;
+        const int trials = 5;
+        // M=5 batch must be at least 20% faster than the tiled GEMM at the
+        // same shape. See the margin table above before changing this.
+        constexpr double kMaxM5OverGemm = 0.8;
+        const double load = load_average_1m();
+        std::cout << "[GEMV BATCH] load1m=" << load
+                  << (load > 2.0 ? " CONTENDED (PROVISIONAL)" : "") << "\n";
+        for (QuantType qt : {QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K,
+                             QuantType::Q8_0, QuantType::IQ4_XS}) {
+            const auto qdata = make_random_quant(qt, N, K, 888);
+            ZeroCopyBuffer w_buf(qdata.bytes.size());
+            ZeroCopyBuffer x_buf(static_cast<std::size_t>(M) * K * sizeof(std::uint16_t));
+            ZeroCopyBuffer y_buf(static_cast<std::size_t>(M) * N * sizeof(std::uint16_t));
+            std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+            std::memset(x_buf.contents(), 0, x_buf.size());
+            std::memset(y_buf.contents(), 0, y_buf.size());
+            auto window = [&](std::uint32_t m, bool gemm) {
+                void* cmd = env.kernels.new_command_buffer();
+                for (int i = 0; i < iters; ++i) {
+                    if (gemm) {
+                        env.kernels.encode_gemm(cmd, qt, w_buf.native_buffer(), 0,
+                                                x_buf.native_buffer(), 0, y_buf.native_buffer(), 0,
+                                                m, N, K, true, true);
+                    } else {
+                        env.kernels.encode_linear(cmd, qt, w_buf.native_buffer(), 0,
+                                                  x_buf.native_buffer(), 0, y_buf.native_buffer(), 0,
+                                                  m, N, K, true, true);
+                    }
+                }
+                return cmd;
+            };
+            for (int w = 0; w < 2; ++w) {
+                env.kernels.commit_and_wait(window(1, false));
+                env.kernels.commit_and_wait(window(M, false));
+                env.kernels.commit_and_wait(window(M, true));
             }
-            env.kernels.commit_and_wait(cmd);
-        }
-        const auto t1 = std::chrono::steady_clock::now();
-        {
-            void* cmd = env.kernels.new_command_buffer();
-            for (int i = 0; i < iters; ++i) {
-                env.kernels.encode_linear(cmd, QuantType::Q4_K,
-                                          w_buf.native_buffer(), 0,
-                                          x_buf.native_buffer(), 0,
-                                          y_buf.native_buffer(), 0,
-                                          M, N, K, true, true);
+            std::vector<double> m1, m5, gemm;
+            for (int t = 0; t < trials; ++t) {
+                m1.push_back(env.kernels.commit_and_wait_gpu_ms(window(1, false)) / iters);
+                m5.push_back(env.kernels.commit_and_wait_gpu_ms(window(M, false)) / iters);
+                gemm.push_back(env.kernels.commit_and_wait_gpu_ms(window(M, true)) / iters);
             }
-            env.kernels.commit_and_wait(cmd);
+            const double a = median_of(m1), b = median_of(m5), c = median_of(gemm);
+            const double cliff = b / c;
+            std::cout << "[GEMV BATCH] " << quant_type_name(qt)
+                      << " M=1: " << a << " ms, M=5 batch: " << b
+                      << " ms (" << (b / a) << "x M=1), M=5 GEMM: " << c
+                      << " ms (" << cliff << "x GEMM, "
+                      << (static_cast<double>(qdata.bytes.size()) / (b * 1e-3) / 1e9)
+                      << " GB/s effective)\n";
+            CHECK(a > 0.0);
+            CHECK(b > 0.0);
+            CHECK(c > 0.0);
+            CHECK(cliff < kMaxM5OverGemm);
         }
-        const auto t2 = std::chrono::steady_clock::now();
-        {
-            void* cmd = env.kernels.new_command_buffer();
-            for (int i = 0; i < iters; ++i) {
-                env.kernels.encode_gemm(cmd, QuantType::Q4_K,
-                                        w_buf.native_buffer(), 0,
-                                        x_buf.native_buffer(), 0,
-                                        y_buf.native_buffer(), 0,
-                                        M, N, K, true, true);
-            }
-            env.kernels.commit_and_wait(cmd);
-        }
-        const auto t3 = std::chrono::steady_clock::now();
-
-        const double sec_m1 = std::chrono::duration<double>(t1 - t0).count();
-        const double sec_m5 = std::chrono::duration<double>(t2 - t1).count();
-        const double sec_gemm = std::chrono::duration<double>(t3 - t2).count();
-        const double ratio = sec_m5 / sec_m1;
-        const double gemm_ratio = sec_gemm / sec_m1;
-        std::cout << "[GEMV BATCH] Q4_K (" << N << "x" << K << ") M=1: "
-                  << (sec_m1 / iters * 1e3) << " ms, M=5 batch: "
-                  << (sec_m5 / iters * 1e3) << " ms (" << ratio << "x), M=5 gemm: "
-                  << (sec_gemm / iters * 1e3) << " ms (" << gemm_ratio << "x)\n";
-#ifdef NDEBUG
-        CHECK(ratio < gemm_ratio);
-        CHECK(ratio < 3.5);
-#else
-        CHECK(ratio > 0.0);
-#endif
     }
 
     TEST_CASE("GEMM all dense formats (F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS) match Accelerate cblas_sgemm") {
