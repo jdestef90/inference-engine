@@ -22,17 +22,6 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-struct DenseTensorDescriptor {
-    std::string name;
-    std::uint32_t n_dims = 0;
-    std::array<std::uint64_t, 4> dims = {1, 1, 1, 1};
-    GgmlType type = GgmlType::F32;
-    std::uint64_t region_offset = 0; // Offset relative to dense_region_offset (for .m1pack)
-    std::uint64_t file_offset = 0;   // Absolute byte offset in the backing file
-    std::uint64_t byte_size = 0;
-    std::uint32_t shard = 0;         // Owning shard for raw split-GGUF fallback (0 for .m1pack)
-};
-
 // One streamed PLE (per-layer n-gram embedding) extent. The PLE table is kept
 // out of the pinned dense region so a miss is a single 16 KiB-aligned pread().
 struct PleExtent {
@@ -135,8 +124,8 @@ public:
         return shard_paths_.at(shard);
     }
 
-    const std::vector<DenseTensorDescriptor>& dense_tensors() const { return dense_tensors_; }
-    const DenseTensorDescriptor* find_dense_tensor(std::string_view name) const;
+    const std::vector<TensorDescriptor>& dense_tensors() const { return dense_tensors_; }
+    const TensorDescriptor* find_dense_tensor(std::string_view name) const;
 
     const std::vector<ExpertExtent>& expert_extents() const { return expert_extents_; }
     const ExpertExtent* find_expert(std::uint32_t layer, std::uint32_t expert_id) const;
@@ -196,7 +185,7 @@ private:
 
     std::vector<std::filesystem::path> shard_paths_;
 
-    std::vector<DenseTensorDescriptor> dense_tensors_;
+    std::vector<TensorDescriptor> dense_tensors_;
     std::unordered_map<std::string, std::size_t> dense_index_;
     std::vector<ExpertExtent> expert_extents_;
     std::unordered_map<std::uint64_t, std::size_t> expert_index_;

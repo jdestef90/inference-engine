@@ -236,7 +236,7 @@ RamResidentModelPool RamResidentModelPool::load(const weights::WeightPack& pack,
             view.descriptor.n_dims = desc.n_dims;
             view.descriptor.dims = desc.dims;
             view.descriptor.type = desc.type;
-            view.descriptor.offset = desc.region_offset;
+            view.descriptor.region_offset = desc.region_offset;
             view.descriptor.file_offset = desc.file_offset;
             view.descriptor.byte_size = desc.byte_size;
             view.descriptor.shard = desc.shard;

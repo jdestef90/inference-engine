@@ -12,6 +12,8 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -803,6 +805,13 @@ TEST_CASE("WeightPack::open falls back to a raw split GGUF with shard-aware tens
                                    expert_buf.begin() + ext->gate_offset + ext->gate_size) ==
           read_file_slice(shard1_path, gate_t->file_offset,
                           static_cast<std::size_t>(ext->gate_size)));
+}
+
+TEST_CASE("GgufFile and WeightPack expose one tensor descriptor type") {
+    using GgufTensor = std::decay_t<decltype(std::declval<const GgufFile&>().tensors()[0])>;
+    using PackTensor = std::decay_t<decltype(std::declval<const WeightPack&>().dense_tensors()[0])>;
+    static_assert(std::is_same_v<GgufTensor, PackTensor>);
+    static_assert(std::is_same_v<GgufTensor, TensorDescriptor>);
 }
 
 } // namespace

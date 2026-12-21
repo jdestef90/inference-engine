@@ -783,12 +783,12 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
 
         wp.dense_tensors_.reserve(classified.dense_src.size());
         for (const TensorDescriptor* t : classified.dense_src) {
-            DenseTensorDescriptor d;
+            TensorDescriptor d;
             d.name = t->name;
             d.n_dims = t->n_dims;
             d.dims = t->dims;
             d.type = t->type;
-            d.region_offset = t->offset;
+            d.region_offset = t->region_offset;
             d.file_offset = t->file_offset;
             d.byte_size = t->byte_size;
             d.shard = t->shard;
@@ -953,7 +953,7 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
 
     wp.dense_tensors_.reserve(dense_entries.size());
     for (const auto& e : dense_entries) {
-        DenseTensorDescriptor d;
+        TensorDescriptor d;
         d.name = std::string(e.name, ::strnlen(e.name, sizeof(e.name)));
         d.n_dims = e.n_dims;
         for (std::uint32_t i = 0; i < 4; ++i) d.dims[i] = e.dims[i];
@@ -1020,7 +1020,7 @@ WeightPack WeightPack::open(const std::filesystem::path& path) {
     return wp;
 }
 
-const DenseTensorDescriptor* WeightPack::find_dense_tensor(std::string_view name) const {
+const TensorDescriptor* WeightPack::find_dense_tensor(std::string_view name) const {
     const auto it = dense_index_.find(std::string(name));
     return it == dense_index_.end() ? nullptr : &dense_tensors_[it->second];
 }

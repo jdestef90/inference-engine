@@ -107,15 +107,18 @@ struct GgufKvValue {
     > data;
 };
 
+// One tensor layout, shared by every weight reader: a raw GGUF tensor is
+// offset from the shard's tensor-data region, a Weight Pack dense tensor from
+// its dense region, and both resolve to an absolute file_offset in `shard`.
 struct TensorDescriptor {
     std::string name;
     std::uint32_t n_dims = 0;
     std::array<std::uint64_t, 4> dims = {1, 1, 1, 1};
     GgmlType type = GgmlType::F32;
-    std::uint64_t offset = 0;       // Relative to the shard's tensor_data_offset
-    std::uint64_t file_offset = 0;  // Absolute byte offset within shard `shard`
+    std::uint64_t region_offset = 0; // Relative to the shard's tensor-data/dense region
+    std::uint64_t file_offset = 0;   // Absolute byte offset within shard `shard`
     std::uint64_t byte_size = 0;
-    std::uint32_t shard = 0;        // 0-based split-GGUF shard index
+    std::uint32_t shard = 0;         // 0-based split-GGUF shard index
     bool is_skipped = false;
 };
 
