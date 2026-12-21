@@ -116,41 +116,67 @@ inline float q4k_block_dot_m1(uint4 hdr, uint4 q128, uint sh, bool hi_ir,
     return dd.x * (sc0 * dot_lo + sc1 * dot_hi) - dd.y * (m0 * sum_x_lo + m1 * sum_x_hi);
 }
 
-inline float gemv_batch_q4_k_exact(device const void* x, uint xm, uint base_x,
-                                  bool x_f16, uint4 hdr, uint4 q128, uint sh,
-                                  bool hi_ir) {
-    half4 x_lo0, x_lo1, x_lo2, x_lo3, x_hi0, x_hi1, x_hi2, x_hi3;
+// One token's x slice for a Q4_K block, loaded once and reused across every
+// output row the thread computes. Keeping the loads out of the per-row dot is
+// what lets the 4-row Q4_K kernel reach the dedicated M=1 GEMV's bandwidth:
+// the compiler does not common up identical device loads across the calls.
+struct Q4KX {
+    half4 lo0, lo1, lo2, lo3, hi0, hi1, hi2, hi3;
+    float sum_lo, sum_hi;
+};
+
+inline Q4KX q4k_load_x(device const void* x, uint idx, bool x_f16) {
+    Q4KX v;
     if (x_f16) {
-        device const half* xh = reinterpret_cast<device const half*>(x) + xm + base_x;
+        device const half* xh = reinterpret_cast<device const half*>(x) + idx;
         const uint4 vlo0 = *reinterpret_cast<device const uint4*>(xh + 0u);
         const uint4 vlo1 = *reinterpret_cast<device const uint4*>(xh + 8u);
         const uint4 vhi0 = *reinterpret_cast<device const uint4*>(xh + 32u);
         const uint4 vhi1 = *reinterpret_cast<device const uint4*>(xh + 40u);
-        x_lo0 = as_type<half4>(vlo0.xy);
-        x_lo1 = as_type<half4>(vlo0.zw);
-        x_lo2 = as_type<half4>(vlo1.xy);
-        x_lo3 = as_type<half4>(vlo1.zw);
-        x_hi0 = as_type<half4>(vhi0.xy);
-        x_hi1 = as_type<half4>(vhi0.zw);
-        x_hi2 = as_type<half4>(vhi1.xy);
-        x_hi3 = as_type<half4>(vhi1.zw);
+        v.lo0 = as_type<half4>(vlo0.xy);
+        v.lo1 = as_type<half4>(vlo0.zw);
+        v.lo2 = as_type<half4>(vlo1.xy);
+        v.lo3 = as_type<half4>(vlo1.zw);
+        v.hi0 = as_type<half4>(vhi0.xy);
+        v.hi1 = as_type<half4>(vhi0.zw);
+        v.hi2 = as_type<half4>(vhi1.xy);
+        v.hi3 = as_type<half4>(vhi1.zw);
     } else {
-        device const float* xf = reinterpret_cast<device const float*>(x) + xm + base_x;
-        x_lo0 = half4(*reinterpret_cast<device const float4*>(xf + 0u));
-        x_lo1 = half4(*reinterpret_cast<device const float4*>(xf + 4u));
-        x_lo2 = half4(*reinterpret_cast<device const float4*>(xf + 8u));
-        x_lo3 = half4(*reinterpret_cast<device const float4*>(xf + 12u));
-        x_hi0 = half4(*reinterpret_cast<device const float4*>(xf + 32u));
-        x_hi1 = half4(*reinterpret_cast<device const float4*>(xf + 36u));
-        x_hi2 = half4(*reinterpret_cast<device const float4*>(xf + 40u));
-        x_hi3 = half4(*reinterpret_cast<device const float4*>(xf + 44u));
+        device const float* xf = reinterpret_cast<device const float*>(x) + idx;
+        v.lo0 = half4(*reinterpret_cast<device const float4*>(xf + 0u));
+        v.lo1 = half4(*reinterpret_cast<device const float4*>(xf + 4u));
+        v.lo2 = half4(*reinterpret_cast<device const float4*>(xf + 8u));
+        v.lo3 = half4(*reinterpret_cast<device const float4*>(xf + 12u));
+        v.hi0 = half4(*reinterpret_cast<device const float4*>(xf + 32u));
+        v.hi1 = half4(*reinterpret_cast<device const float4*>(xf + 36u));
+        v.hi2 = half4(*reinterpret_cast<device const float4*>(xf + 40u));
+        v.hi3 = half4(*reinterpret_cast<device const float4*>(xf + 44u));
     }
-    const float4 sx_lo = float4(x_lo0) + float4(x_lo1) + float4(x_lo2) + float4(x_lo3);
-    const float4 sx_hi = float4(x_hi0) + float4(x_hi1) + float4(x_hi2) + float4(x_hi3);
-    const float sum_x_lo = sx_lo.x + sx_lo.y + sx_lo.z + sx_lo.w;
-    const float sum_x_hi = sx_hi.x + sx_hi.y + sx_hi.z + sx_hi.w;
-    return q4k_block_dot_m1(hdr, q128, sh, hi_ir, x_lo0, x_lo1, x_lo2, x_lo3,
-                            x_hi0, x_hi1, x_hi2, x_hi3, sum_x_lo, sum_x_hi);
+    const float4 sx_lo = float4(v.lo0) + float4(v.lo1) + float4(v.lo2) + float4(v.lo3);
+    const float4 sx_hi = float4(v.hi0) + float4(v.hi1) + float4(v.hi2) + float4(v.hi3);
+    v.sum_lo = sx_lo.x + sx_lo.y + sx_lo.z + sx_lo.w;
+    v.sum_hi = sx_hi.x + sx_hi.y + sx_hi.z + sx_hi.w;
+    return v;
+}
+
+// One token's x slice for a Q5_K block, loaded once per block and shared by
+// the four rows the M=1 branch computes.
+struct Q5KX {
+    float4 lo0, lo1, hi0, hi1;
+    float sum_lo, sum_hi;
+};
+
+inline Q5KX q5k_load_x(device const void* x, uint idx, bool x_f16) {
+    Q5KX v;
+    v.lo0 = load_act4_f32(x, idx + 0u, x_f16);
+    v.lo1 = load_act4_f32(x, idx + 4u, x_f16);
+    v.hi0 = load_act4_f32(x, idx + 32u, x_f16);
+    v.hi1 = load_act4_f32(x, idx + 36u, x_f16);
+    const float4 sx_lo = v.lo0 + v.lo1;
+    const float4 sx_hi = v.hi0 + v.hi1;
+    v.sum_lo = sx_lo.x + sx_lo.y + sx_lo.z + sx_lo.w;
+    v.sum_hi = sx_hi.x + sx_hi.y + sx_hi.z + sx_hi.w;
+    return v;
 }
 
 kernel void gemv_batch_f32(device const float* W [[buffer(0)]],
@@ -307,8 +333,14 @@ kernel void gemv_batch_q4_k(device const block_q4_k* W [[buffer(0)]],
                             uint tgpig [[threadgroup_position_in_grid]],
                             uint tiisg [[thread_index_in_simdgroup]],
                             uint sgitg [[simdgroup_index_in_threadgroup]]) {
-    const uint row = tgpig * GEMV_BATCH_NSG + sgitg;
-    if (row >= p.N) {
+    // Four rows per simdgroup: the same per-row arithmetic as before (same
+    // block partition and helper), but each x slice is loaded once for four
+    // output rows and four warps become one. This is what the dedicated M=1
+    // GEMV already did; the batched kernel used to compute a single row per
+    // simdgroup for Q4_K, which left it at ~34 GB/s against the ~60 GB/s
+    // microbench ceiling (#160).
+    const uint row0 = (tgpig * GEMV_BATCH_NSG + sgitg) * 4u;
+    if (row0 >= p.N) {
         return;
     }
 
@@ -327,20 +359,120 @@ kernel void gemv_batch_q4_k(device const block_q4_k* W [[buffer(0)]],
     const uint sh = 16u * (ir & 1u);
     const bool hi_ir = (ir >= 2u);
 
-    float4 sum_a = 0.0f;
-    float4 sum_b = 0.0f;
-    device const block_q4_k* w_row = W + size_t(row) * nb;
+    device const block_q4_k* w_row0 = W + size_t(row0) * nb;
 
-    for (uint ib = ib_local; ib < nb; ib += 4u) {
-        device const block_q4_k* b = w_row + ib;
-        const uint4 hdr = *reinterpret_cast<device const uint4*>(b);
-        const uint4 q128 = *reinterpret_cast<device const uint4*>(b->qs + 32u * ir + il);
-        const uint base_x = ib * QK_K + ir * 64u + il;
-        GEMV_BATCH_ACC_8(M, sum_a, sum_b,
-            gemv_batch_q4_k_exact(x, uint(m) * K, base_x, x_f16, hdr, q128, sh, hi_ir));
+    // 4 rows x up to 8 tokens of accumulators, indexed by literal constants
+    // only (the token macro is unrolled), so they stay in registers.
+    float acc[4][8] = {};
+
+    // One x load per token, shared by all four rows.
+#define Q4K_BATCH_TOKEN(MIDX) \
+    if (M > (MIDX)) { \
+        const Q4KX xv = q4k_load_x(x, uint(MIDX) * K + base_x, x_f16); \
+        const float4 d = float4( \
+            q4k_block_dot_m1(hdr0, q0, sh, hi_ir, xv.lo0, xv.lo1, xv.lo2, xv.lo3, \
+                             xv.hi0, xv.hi1, xv.hi2, xv.hi3, xv.sum_lo, xv.sum_hi), \
+            q4k_block_dot_m1(hdr1, q1, sh, hi_ir, xv.lo0, xv.lo1, xv.lo2, xv.lo3, \
+                             xv.hi0, xv.hi1, xv.hi2, xv.hi3, xv.sum_lo, xv.sum_hi), \
+            q4k_block_dot_m1(hdr2, q2, sh, hi_ir, xv.lo0, xv.lo1, xv.lo2, xv.lo3, \
+                             xv.hi0, xv.hi1, xv.hi2, xv.hi3, xv.sum_lo, xv.sum_hi), \
+            q4k_block_dot_m1(hdr3, q3, sh, hi_ir, xv.lo0, xv.lo1, xv.lo2, xv.lo3, \
+                             xv.hi0, xv.hi1, xv.hi2, xv.hi3, xv.sum_lo, xv.sum_hi)); \
+        acc[0][MIDX] += d.x; \
+        acc[1][MIDX] += d.y; \
+        acc[2][MIDX] += d.z; \
+        acc[3][MIDX] += d.w; \
     }
+#define Q4K_BATCH_TOKENS() \
+    Q4K_BATCH_TOKEN(0) \
+    Q4K_BATCH_TOKEN(1) \
+    Q4K_BATCH_TOKEN(2) \
+    Q4K_BATCH_TOKEN(3) \
+    Q4K_BATCH_TOKEN(4) \
+    Q4K_BATCH_TOKEN(5) \
+    Q4K_BATCH_TOKEN(6) \
+    Q4K_BATCH_TOKEN(7)
 
-    GEMV_BATCH_STORE_8(y, M, p.N, row, sum_a, sum_b, y_f16);
+    if (row0 + 4u <= p.N) {
+        // Full rows: no per-block bounds checks.
+        uint4 hdr0, hdr1, hdr2, hdr3, q0, q1, q2, q3;
+        for (uint ib = ib_local; ib < nb; ib += 4u) {
+            {
+                device const block_q4_k* b = w_row0 + ib;
+                hdr0 = *reinterpret_cast<device const uint4*>(b);
+                q0 = *reinterpret_cast<device const uint4*>(b->qs + 32u * ir + il);
+            }
+            {
+                device const block_q4_k* b = w_row0 + nb + ib;
+                hdr1 = *reinterpret_cast<device const uint4*>(b);
+                q1 = *reinterpret_cast<device const uint4*>(b->qs + 32u * ir + il);
+            }
+            {
+                device const block_q4_k* b = w_row0 + 2u * nb + ib;
+                hdr2 = *reinterpret_cast<device const uint4*>(b);
+                q2 = *reinterpret_cast<device const uint4*>(b->qs + 32u * ir + il);
+            }
+            {
+                device const block_q4_k* b = w_row0 + 3u * nb + ib;
+                hdr3 = *reinterpret_cast<device const uint4*>(b);
+                q3 = *reinterpret_cast<device const uint4*>(b->qs + 32u * ir + il);
+            }
+            const uint base_x = ib * QK_K + ir * 64u + il;
+            Q4K_BATCH_TOKENS()
+        }
+    } else {
+        // Tail threadgroup: rows past N read zeros and are not stored.
+        uint4 hdr0, hdr1, hdr2, hdr3, q0, q1, q2, q3;
+        for (uint ib = ib_local; ib < nb; ib += 4u) {
+            hdr0 = 0; hdr1 = 0; hdr2 = 0; hdr3 = 0;
+            q0 = 0; q1 = 0; q2 = 0; q3 = 0;
+            if (row0 + 0u < p.N) {
+                device const block_q4_k* b = w_row0 + ib;
+                hdr0 = *reinterpret_cast<device const uint4*>(b);
+                q0 = *reinterpret_cast<device const uint4*>(b->qs + 32u * ir + il);
+            }
+            if (row0 + 1u < p.N) {
+                device const block_q4_k* b = w_row0 + nb + ib;
+                hdr1 = *reinterpret_cast<device const uint4*>(b);
+                q1 = *reinterpret_cast<device const uint4*>(b->qs + 32u * ir + il);
+            }
+            if (row0 + 2u < p.N) {
+                device const block_q4_k* b = w_row0 + 2u * nb + ib;
+                hdr2 = *reinterpret_cast<device const uint4*>(b);
+                q2 = *reinterpret_cast<device const uint4*>(b->qs + 32u * ir + il);
+            }
+            if (row0 + 3u < p.N) {
+                device const block_q4_k* b = w_row0 + 3u * nb + ib;
+                hdr3 = *reinterpret_cast<device const uint4*>(b);
+                q3 = *reinterpret_cast<device const uint4*>(b->qs + 32u * ir + il);
+            }
+            const uint base_x = ib * QK_K + ir * 64u + il;
+            Q4K_BATCH_TOKENS()
+        }
+    }
+#undef Q4K_BATCH_TOKENS
+#undef Q4K_BATCH_TOKEN
+
+    // Reduce and store one row at a time. The store is guarded: with four rows
+    // per simdgroup the last threadgroup can have rows past N.
+#define Q4K_BATCH_STORE_ROW(R) \
+    { \
+        float4 sa = float4(acc[R][0], acc[R][1], acc[R][2], acc[R][3]); \
+        float4 sb = float4(acc[R][4], acc[R][5], acc[R][6], acc[R][7]); \
+        sa = simd_sum(sa); \
+        sb = simd_sum(sb); \
+        if (tiisg == 0u && row0 + (R) < p.N) { \
+            for (uint m = 0u; m < M; ++m) { \
+                store_act_f32(y, size_t(m) * p.N + row0 + (R), \
+                              (m < 4u) ? sa[m] : sb[m - 4u], y_f16); \
+            } \
+        } \
+    }
+    Q4K_BATCH_STORE_ROW(0)
+    Q4K_BATCH_STORE_ROW(1)
+    Q4K_BATCH_STORE_ROW(2)
+    Q4K_BATCH_STORE_ROW(3)
+#undef Q4K_BATCH_STORE_ROW
 }
 
 kernel void gemv_batch_q5_k(device const block_q5_k* W [[buffer(0)]],
@@ -378,6 +510,7 @@ kernel void gemv_batch_q5_k(device const block_q5_k* W [[buffer(0)]],
         device const block_q5_k* w0 = W + size_t(row0) * nb;
         for (uint ib = ib_local; ib < nb; ib += 2u) {
             const uint base_x = ib * QK_K + ir * 64u + il;
+            const Q5KX xv = q5k_load_x(x, base_x, x_f16);
 #define Q5K_ROW(ACC, R) \
             if (row0 + (R) < p.N) { \
                 device const block_q5_k* b = w0 + size_t(R) * nb + ib; \
@@ -401,8 +534,10 @@ kernel void gemv_batch_q5_k(device const block_q5_k* W [[buffer(0)]],
                 const float4 q_lo1 = float4((q1 & 0x0Fu) | (((hm1 >> sh0) & 1u) << 4)); \
                 const float4 q_hi0 = float4((q0 >> 4)    | (((hm0 >> sh1) & 1u) << 4)); \
                 const float4 q_hi1 = float4((q1 >> 4)    | (((hm1 >> sh1) & 1u) << 4)); \
-                (ACC) += gemv_batch_q5_k_exact(x, 0u, base_x, x_f16, q_lo0, q_lo1, \
-                                              q_hi0, q_hi1, dd, sc0, sc1, m0, m1); \
+                const float dot_lo = dot(q_lo0, xv.lo0) + dot(q_lo1, xv.lo1); \
+                const float dot_hi = dot(q_hi0, xv.hi0) + dot(q_hi1, xv.hi1); \
+                (ACC) += dd.x * (sc0 * dot_lo + sc1 * dot_hi) \
+                       - dd.y * (m0 * xv.sum_lo + m1 * xv.sum_hi); \
             }
             Q5K_ROW(a0, 0u);
             Q5K_ROW(a1, 1u);

@@ -520,10 +520,17 @@ void Qwen35Runner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
                             /*rows=*/1, cfg_.d_model, cfg_.rms_norm_eps,
                             0.0f, /*x_is_f16=*/true, /*w_is_f16=*/false, /*out_is_f16=*/true);
 
-    encode_linear(kernels_, cmd_buf, output_weight_,
-                  sb, prefill_runner_->norm_offset(),
-                  sb, prefill_runner_->logits_offset(),
-                  /*M=*/1, /*x_is_f16=*/true, /*y_is_f16=*/false);
+    // The LM head is a pure M=1 GEMV whose output is immediately reduced to
+    // top-k, so it uses the dedicated decode GEMV rather than the small-batch
+    // kernel: same per-row block partition and same dot order, but x is
+    // loaded per block instead of once per (block, row).
+    kernels_.encode_gemv(cmd_buf, output_weight_.qtype,
+                         output_weight_.mtl_buffer, output_weight_.offset,
+                         sb, prefill_runner_->norm_offset(),
+                         sb, prefill_runner_->logits_offset(),
+                         static_cast<std::uint32_t>(output_weight_.ne[1]),
+                         static_cast<std::uint32_t>(output_weight_.ne[0]),
+                         /*x_is_f16=*/true, /*y_is_f16=*/false);
 }
 
 PrefillStats Qwen35Runner::prefill(std::span<const std::int32_t> tokens,
