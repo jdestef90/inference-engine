@@ -236,6 +236,10 @@ public:
         // remains the proper CPU sync point and still surfaces I/O errors.
         void set_on_complete(std::function<void()> callback);
         void wait();
+        // True once every job in the batch finished (without blocking). Used
+        // by the decode expert-I/O pipeline to prove a drain never blocked
+        // because the GPU had already consumed the batch's shared event.
+        bool done() const;
         bool valid() const { return state_ != nullptr; }
 
     private:

@@ -35,6 +35,11 @@ struct Gemma4MoeRunnerOptions {
     // Consecutive miss-free decode tokens required before the optimistic pass
     // is attempted. 0 forces it on every token.
     std::uint32_t min_miss_free_tokens = 3;
+    // Decode expert-I/O pipeline (#159): keep the miss command buffer open and
+    // let the GPU wait on the expert-load shared event at first use, deferring
+    // the host's batch wait to the next ring-side reuse. Disabling it restores
+    // the blocking per-layer miss path (used by the bitwise A/B test).
+    bool pipeline_expert_io = true;
 };
 
 class Gemma4MoeRunner;
@@ -95,6 +100,12 @@ public:
     std::uint32_t deferred_miss_fallbacks() const { return deferred_miss_fallbacks_; }
     // Decode tokens that took the optimistic single-command-buffer pass.
     std::uint32_t deferred_miss_passes() const { return deferred_miss_passes_; }
+    // Expert-I/O pipeline bookkeeping (#159): every drain of a submitted load
+    // batch, and how often that drain had to block (the batch's shared event
+    // had not been consumed by the GPU yet). In the pipelined miss path the
+    // GPU is the only waiter, so blocking drains stay at zero.
+    std::uint64_t io_drains() const { return io_drains_; }
+    std::uint64_t io_blocking_drains() const { return io_blocking_drains_; }
 
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
@@ -219,6 +230,16 @@ private:
     // layer continues it (after a same-encoder memory barrier) instead of
     // starting a new command buffer.
     void* pending_warm_enc_ = nullptr;
+    // Expert-I/O pipeline (#159): the miss path's load batch is submitted and
+    // its completion is awaited on the GPU (MTLSharedEvent) at first use, so
+    // the host keeps encoding instead of blocking per layer. The batch is
+    // drained before its staging-ring side is reused or at the token tail.
+    ExpertStreamer::Batch pending_io_batch_;
+    bool pending_io_ = false;
+    std::uint64_t io_drains_ = 0;
+    std::uint64_t io_blocking_drains_ = 0;
+    bool pipeline_expert_io_ = true;
+    void drain_pending_io();
 
     std::uint32_t max_chunk_tokens_ = kDefaultPrefillChunkTokens;
     std::uint32_t allocated_max_chunk_tokens_ = kDefaultPrefillChunkTokens;

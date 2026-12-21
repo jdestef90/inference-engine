@@ -613,6 +613,70 @@ TEST_CASE("Gemma4MoeRunner deferred-miss decode: warm decode waits per token") {
     CHECK(ledger.reserved_bytes() == 0);
 }
 
+TEST_CASE("Gemma4MoeRunner decode I/O pipeline is bitwise identical to blocking") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_pipeeq.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Gemma4Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes =
+        (static_cast<std::uint64_t>(kDModel) * 2 * kExpertFF * 2 +
+         static_cast<std::uint64_t>(kExpertFF) * kDModel * 4 + 255u) /
+        256u * 256u;
+    std::vector<std::int32_t> tokens(16);
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(20 + (i * 13) % 200);
+    }
+
+    auto run = [&](bool pipeline) {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        // Every expert fits; the cache is cleared before each token below so
+        // every routed expert is a forced miss without any admission evicting
+        // a slot an in-flight dispatch still reads.
+        lopts.expert_cache_capacity_bytes_override = 16 * slot_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        Gemma4MoeRunnerOptions ropts;
+        ropts.max_chunk_tokens = 300;
+        ropts.no_shader_cache = true;
+        ropts.deferred_miss_decode = false;
+        ropts.pipeline_expert_io = pipeline;
+        auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+        auto state = runner->create_prefix_state(4096, m1infer::metal::KvQuantType::F16);
+        std::vector<std::vector<m1infer::metal::TopKCandidate>> out;
+        std::uint64_t misses = 0;
+        for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+            pool.expert_cache().clear();
+            const auto m0 = pool.expert_cache().stats().misses;
+            const auto cands = runner->decode_step(tokens[i], i, state);
+            misses += pool.expert_cache().stats().misses - m0;
+            out.emplace_back(cands.begin(), cands.end());
+        }
+        CHECK(misses > 0);
+        CHECK(runner->io_drains() > 0);
+        if (pipeline) {
+            // The GPU is the only waiter: every drain happens after the joined
+            // command buffer consumed the load event.
+            CHECK(runner->io_blocking_drains() == 0);
+        }
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+        return out;
+    };
+
+    const auto pipelined = run(/*pipeline=*/true);
+    const auto blocking = run(/*pipeline=*/false);
+    REQUIRE(pipelined.size() == blocking.size());
+    for (std::size_t t = 0; t < pipelined.size(); ++t) {
+        REQUIRE(pipelined[t].size() == blocking[t].size());
+        for (std::size_t j = 0; j < pipelined[t].size(); ++j) {
+            CHECK(pipelined[t][j].token_id == blocking[t][j].token_id);
+            CHECK(pipelined[t][j].logit == blocking[t][j].logit);
+        }
+    }
+}
+
 TEST_CASE("Gemma4MoeRunner exposes PrefillRunner seam and MTLHeap scratch tracked in MemoryLedger") {
     TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_seam.gguf"};
     write_synthetic_gemma4moe_gguf(tmp.path);

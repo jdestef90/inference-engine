@@ -41,6 +41,7 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens)) {
     deferred_miss_decode_ = opts.deferred_miss_decode;
     min_miss_free_tokens_ = opts.min_miss_free_tokens;
+    pipeline_expert_io_ = opts.pipeline_expert_io;
     if (!cfg_.is_moe) {
         throw std::runtime_error("Gemma4MoeRunner: config is not gemma4 MoE");
     }
@@ -222,6 +223,12 @@ void Gemma4MoePrefillRunner::set_max_chunk_tokens(std::uint32_t chunk_tokens) {
 }
 
 Gemma4MoeRunner::~Gemma4MoeRunner() {
+    // An in-flight expert batch holds a callback into this runner and targets
+    // the staging ring: it must finish before the scratch/event go away.
+    try {
+        drain_pending_io();
+    } catch (...) {
+    }
     scratch_.release();
     if (ledger_ != nullptr && scratch_reserved_ > 0) {
         ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
@@ -472,6 +479,21 @@ ExpertStreamer::Batch Gemma4MoeRunner::submit_expert_loads(std::uint32_t layer,
     return pool_->streamer().submit(std::move(jobs));
 }
 
+void Gemma4MoeRunner::drain_pending_io() {
+    if (!pending_io_) {
+        return;
+    }
+    pending_io_ = false;
+    ++io_drains_;
+    if (!pending_io_batch_.done()) {
+        ++io_blocking_drains_;
+    }
+    StageProfiler& prof = StageProfiler::instance();
+    prof.start();
+    pending_io_batch_.wait();
+    prof.lap("moe.io_wait");
+}
+
 Gemma4MoeRunner::ModeAPrefetch Gemma4MoeRunner::maybe_prefetch(std::uint32_t layer,
                                                                  std::uint32_t side) {
     ModeAPrefetch pf;
@@ -525,6 +547,7 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                 }
                 self.kernels_.commit_and_wait(cmd);
             }
+            self.drain_pending_io();
         }
     } guard{*this};
 
@@ -1048,11 +1071,16 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
                     }
                 }
                 const std::uint64_t ev = shared_event_.next_value();
+                // Reusing the staging-ring side: the previous layer's batch is
+                // already complete (the joined command buffer consumed its
+                // event), so this is where a leftover is reaped for errors.
+                drain_pending_io();
                 auto batch = submit_expert_loads(l, items, 0);
                 batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
 
                 void* cmd2 = kernels_.new_command_buffer();
                 shared_event_.encode_wait(cmd2, ev);
+                void* enc2 = kernels_.begin_compute_encoder(cmd2);
                 if (chunk_n == 1) {
                     // Wave-1 reads the wave/slot-table buffers being rewritten
                     // below; it must be complete first (streaming above already
@@ -1073,34 +1101,35 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
                         }
                     }
                     build_slot_table(by_expert);
-                    void* enc2 = kernels_.begin_compute_encoder(cmd2);
                     encode_moe(enc2, lw, 0, 1, n_miss_wave, off_wave_ids_, off_wave_weights_,
                                off_moe_out2_, 0);
                     finish_ffn(enc2, lw, decode_wave_split, true);
-                    kernels_.end_compute_encoder(enc2);
                 } else {
                     build_slot_table(by_expert);
-                    void* enc2 = kernels_.begin_compute_encoder(cmd2);
                     encode_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
                                off_topk_weights_, off_moe_out_, 0);
                     finish_ffn(enc2, lw, true, false);
+                }
+                pending_io_batch_ = std::move(batch);
+                pending_io_ = true;
+                if (pipeline_warm_cb_ && pipeline_expert_io_) {
+                    // Keep the miss encoder open: the next layer's attention is
+                    // appended after a same-encoder barrier, so the host never
+                    // blocks on the expert loads - the GPU waits on the shared
+                    // event at first use, and one command-buffer wait covers
+                    // the whole layer.
+                    pending_warm_cmd_ = cmd2;
+                    pending_warm_enc_ = enc2;
+                } else {
                     kernels_.end_compute_encoder(enc2);
+                    kernels_.commit_async(cmd2);
+                    drain_pending_io();
+                    if (cmd1 != nullptr) {
+                        kernels_.wait_completed(cmd1);
+                    }
+                    prof.lap_gpu("moe.L" + std::to_string(l) + ".miss",
+                                 kernels_.wait_completed_gpu_ms(cmd2));
                 }
-                kernels_.commit_async(cmd2);
-                prof.start();
-                try {
-                    batch.wait();
-                } catch (...) {
-                    if (cmd1 != nullptr) kernels_.wait_completed(cmd1);
-                    kernels_.wait_completed(cmd2);
-                    throw;
-                }
-                prof.lap("moe.io_wait");
-                if (cmd1 != nullptr) {
-                    kernels_.wait_completed(cmd1);
-                }
-                prof.lap_gpu("moe.L" + std::to_string(l) + ".miss",
-                             kernels_.wait_completed_gpu_ms(cmd2));
                 dump_hidden(layer_tag);
                 dump_ffn_out(layer_tag);
             }
@@ -1166,6 +1195,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step_deferred_miss
         }
         prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
     }
+    drain_pending_io();
 
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         build_slot_table_from_cache(l, deferred_router_buffers(l).slot_table);
@@ -1289,6 +1319,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
                   static_cast<const std::uint8_t*>(scratch_.contents()) + off_hidden_,
                   cfg_.d_model, /*src_is_f16=*/true);
     }
+    drain_pending_io();
     void* cmd = kernels_.new_command_buffer();
     void* enc = kernels_.begin_compute_encoder(cmd);
     run_lm_head(enc, 0);
