@@ -194,6 +194,69 @@ TEST_CASE("Slice 2: Hybrid checkpoint snapping, <= 40% historical soft cap, and 
     CHECK(st2.total_ram_bytes <= 100 * kMb);
 }
 
+TEST_CASE("Hybrid leaf eviction spills every checkpoint it holds (#58)") {
+    constexpr std::uint64_t kMb = 1024ULL * 1024ULL;
+    std::vector<PrefixSpillRecord> spills;
+
+    PrefixCacheConfig cfg;
+    cfg.page_tokens = 256;
+    cfg.max_ram_bytes = 30 * kMb;
+    cfg.layers.push_back({0, LayerStateKind::PagedGlobalKV, 1 * kMb, 0, 0});
+    cfg.layers.push_back({1, LayerStateKind::OpaqueCheckpointState, 0, 0, 15 * kMb});
+    cfg.spill_callback = [&](const PrefixSpillRecord& rec) { spills.push_back(rec); };
+
+    PrefixCache cache(std::move(cfg));
+
+    // One branch carries both a SystemBoundary at 512 and a TurnTip at 1,024
+    // on the same radix node. Evicting the node must preserve both states: the
+    // SystemBoundary is the anchor every later branched turn resumes from.
+    auto tokens = make_tokens(1024, 5000);
+    auto plan = cache.begin_branch_write(tokens, cache.lookup(tokens));
+    std::vector<PrefixCheckpointData> cps;
+    for (auto [kind, pos] : {std::pair{CheckpointKind::SystemBoundary, 512u},
+                            std::pair{CheckpointKind::TurnTip, 1024u}}) {
+        PrefixCheckpointData cp;
+        cp.kind = kind;
+        cp.token_pos = pos;
+        cp.branch_id = 1;
+        cp.accounted_bytes = 15 * kMb;
+        cps.push_back(std::move(cp));
+    }
+    cache.commit_branch_write(plan.pin_handle, tokens, plan, 1, std::move(cps));
+
+    // A second branch forces the first leaf out of RAM.
+    auto other = make_tokens(1024, 9000);
+    auto plan2 = cache.begin_branch_write(other, cache.lookup(other));
+    PrefixCheckpointData tip2;
+    tip2.kind = CheckpointKind::TurnTip;
+    tip2.token_pos = 1024;
+    tip2.branch_id = 2;
+    tip2.accounted_bytes = 15 * kMb;
+    cache.commit_branch_write(plan2.pin_handle, other, plan2, 2, {tip2});
+
+    REQUIRE(!spills.empty());
+    bool saw_system = false;
+    bool saw_turn_tip = false;
+    for (const auto& rec : spills) {
+        if (!rec.has_checkpoint) continue;
+        // Every spilled segment is exactly resumable: never longer than the
+        // checkpoint it carries.
+        CHECK(rec.tokens.size() == rec.checkpoint.token_pos);
+        CHECK(rec.physical_page_ids.size() ==
+              (rec.checkpoint.token_pos + 256u - 1u) / 256u);
+        if (rec.checkpoint.kind == CheckpointKind::SystemBoundary &&
+            rec.checkpoint.token_pos == 512) {
+            saw_system = true;
+        }
+        if (rec.checkpoint.kind == CheckpointKind::TurnTip &&
+            rec.checkpoint.token_pos == 1024) {
+            saw_turn_tip = true;
+        }
+    }
+    CHECK(saw_system);
+    CHECK(saw_turn_tip);
+}
+
 TEST_CASE("Slice 2b: Abort-boundary checkpoint threshold (>= 1,024 new tokens)") {
     constexpr std::uint64_t kMb = 1024ULL * 1024ULL;
     PrefixCacheConfig cfg;
