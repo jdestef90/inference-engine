@@ -115,3 +115,36 @@ TEST_CASE("Sampler top_k, top_p, and min_p filtering") {
         }
     }
 }
+
+TEST_CASE("top_k_candidates orders by logit then token id and truncates") {
+    const std::vector<float> logits = {1.0f, 3.5f, 3.5f, -2.0f, 0.5f};
+    const auto cands = m1infer::core::top_k_candidates(logits, 3);
+    REQUIRE(cands.size() == 3);
+    CHECK(cands[0].token_id == 1); // 3.5, smaller token id wins the tie
+    CHECK(cands[1].token_id == 2); // 3.5
+    CHECK(cands[2].token_id == 0); // 1.0
+    CHECK(cands[0].logit == 3.5f);
+
+    // k larger than the vocabulary keeps every candidate.
+    CHECK(m1infer::core::top_k_candidates(logits, 99).size() == logits.size());
+}
+
+TEST_CASE("sample_logits matches an explicit top-k conversion") {
+    std::vector<float> logits(512);
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+        logits[i] = static_cast<float>((i * 37) % 101) - 50.0f;
+    }
+    SamplingParams params;
+    params.temperature = 0.8f;
+    params.top_k = 16;
+    params.top_p = 0.9f;
+
+    std::mt19937_64 rng_explicit(7);
+    const auto cands = m1infer::core::top_k_candidates(logits);
+    const auto expected = Sampler::sample(cands, params, {}, rng_explicit);
+
+    std::mt19937_64 rng_helper(7);
+    const auto actual = m1infer::core::sample_logits(logits, params, {}, rng_helper);
+    CHECK(actual.token_id == expected.token_id);
+    CHECK(actual.is_stop == expected.is_stop);
+}
