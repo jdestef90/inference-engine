@@ -186,6 +186,14 @@ bool ExpertCache::contains(std::uint64_t key) const {
     return index_.find(key) != index_.end();
 }
 
+std::optional<std::uint32_t> ExpertCache::peek(std::uint64_t key) const {
+    const auto it = index_.find(key);
+    if (it == index_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
 std::optional<std::uint32_t> ExpertCache::insert(std::uint64_t key) {
     touch_freq(key);
     if (const auto it = index_.find(key); it != index_.end()) {

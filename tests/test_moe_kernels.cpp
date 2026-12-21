@@ -646,6 +646,101 @@ void run_moe_case(TestEnv& env,
                       d_model, d_ff_exp, seed);
 }
 
+// Independent CPU reference for the router: full softmax, top-k by
+// probability (ties to the smaller expert id), optional renormalization.
+struct RouterRef {
+    std::vector<std::uint32_t> ids;
+    std::vector<float> weights;
+};
+
+RouterRef router_reference(const std::vector<float>& logits, std::uint32_t top_k,
+                           bool renormalize) {
+    const std::uint32_t n = static_cast<std::uint32_t>(logits.size());
+    float max_logit = logits[0];
+    for (float v : logits) max_logit = std::max(max_logit, v);
+    std::vector<double> probs(n);
+    double sum = 0.0;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        probs[i] = std::exp(static_cast<double>(logits[i] - max_logit));
+        sum += probs[i];
+    }
+    std::vector<std::uint32_t> order(n);
+    for (std::uint32_t i = 0; i < n; ++i) order[i] = i;
+    std::partial_sort(order.begin(), order.begin() + top_k, order.end(),
+                      [&](std::uint32_t a, std::uint32_t b) {
+                          return probs[a] != probs[b] ? probs[a] > probs[b] : a < b;
+                      });
+    RouterRef out;
+    out.ids.assign(order.begin(), order.begin() + top_k);
+    out.weights.resize(top_k);
+    double topk_sum = 0.0;
+    for (std::uint32_t k = 0; k < top_k; ++k) {
+        out.weights[k] = static_cast<float>(probs[out.ids[k]] / sum);
+        topk_sum += out.weights[k];
+    }
+    if (renormalize && topk_sum > 0.0) {
+        for (float& w : out.weights) w = static_cast<float>(w / topk_sum);
+    }
+    return out;
+}
+
+void run_router_finalize_case(TestEnv& env, std::uint32_t num_experts, std::uint32_t top_k,
+                              bool renormalize, std::uint32_t forced_miss_k,
+                              std::uint32_t seed) {
+    INFO("experts=" << num_experts << " top_k=" << top_k
+                    << " renormalize=" << renormalize << " forced_miss_k=" << forced_miss_k);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+    std::vector<float> logits(num_experts);
+    for (float& v : logits) v = dist(rng);
+
+    const auto ref = router_reference(logits, top_k, renormalize);
+    std::vector<MoEExpertSlot> slot_table(num_experts);
+    for (std::uint32_t e = 0; e < num_experts; ++e) {
+        slot_table[e] = {e % 2u, e};
+    }
+    const bool expect_miss = forced_miss_k < top_k;
+    if (expect_miss) {
+        slot_table[ref.ids[forced_miss_k]] = {0xFFFFFFFFu, 0u};
+    }
+
+    ZeroCopyBuffer logits_buf(logits.size() * sizeof(float));
+    ZeroCopyBuffer candidates_buf(256u * sizeof(m1infer::metal::TopKCandidate));
+    ZeroCopyBuffer scratch_buf(
+        std::max<std::size_t>(DenseKernels::topk_scratch_bytes(num_experts, top_k), 256u));
+    ZeroCopyBuffer slot_buf(slot_table.size() * sizeof(MoEExpertSlot));
+    ZeroCopyBuffer ids_buf(top_k * sizeof(std::uint32_t));
+    ZeroCopyBuffer weights_buf(top_k * sizeof(float));
+    ZeroCopyBuffer resolved_buf(top_k * sizeof(MoEExpertSlot));
+    ZeroCopyBuffer miss_buf(sizeof(std::uint32_t));
+
+    std::memcpy(logits_buf.contents(), logits.data(), logits.size() * sizeof(float));
+    std::memcpy(slot_buf.contents(), slot_table.data(), slot_table.size() * sizeof(MoEExpertSlot));
+
+    void* cmd = env.dense.new_command_buffer();
+    env.dense.encode_topk(cmd, logits_buf.native_buffer(), 0, candidates_buf.native_buffer(), 0,
+                          scratch_buf.native_buffer(), 0, num_experts, top_k, false);
+    env.moe.encode_router_finalize(
+        cmd, candidates_buf.native_buffer(), 0, logits_buf.native_buffer(), 0,
+        slot_buf.native_buffer(), 0, ids_buf.native_buffer(), 0, weights_buf.native_buffer(), 0,
+        resolved_buf.native_buffer(), 0, miss_buf.native_buffer(), 0, num_experts, top_k,
+        renormalize);
+    env.dense.commit_and_wait(cmd);
+
+    const auto* ids = static_cast<const std::uint32_t*>(ids_buf.contents());
+    const auto* weights = static_cast<const float*>(weights_buf.contents());
+    const auto* resolved = static_cast<const MoEExpertSlot*>(resolved_buf.contents());
+    const auto miss = *static_cast<const std::uint32_t*>(miss_buf.contents());
+
+    for (std::uint32_t k = 0; k < top_k; ++k) {
+        CHECK(ids[k] == ref.ids[k]);
+        CHECK(weights[k] == doctest::Approx(ref.weights[k]).epsilon(1e-5));
+        CHECK(resolved[k].pool_id == slot_table[ids[k]].pool_id);
+        CHECK(resolved[k].slot_index == slot_table[ids[k]].slot_index);
+    }
+    CHECK(miss == (expect_miss ? 1u : 0u));
+}
+
 } // namespace
 
 TEST_SUITE("MoEKernels") {
@@ -692,6 +787,17 @@ TEST_SUITE("MoEKernels") {
                           1, 16, 4, 256, 256, 1201, /*use_shared_encoder=*/true);
         run_moe_case_impl(env, QuantType::IQ3_S, QuantType::IQ4_NL, MoEActivation::GeGLU, true,
                           37, 16, 4, 256, 256, 1202, /*use_shared_encoder=*/true);
+    }
+
+    TEST_CASE("GPU router finalize: top-k ids/weights match CPU softmax and slots resolve with a miss flag") {
+        TestEnv env;
+        // All-hit: every routed expert is resident.
+        run_router_finalize_case(env, 16, 4, true, 16, 501);
+        run_router_finalize_case(env, 256, 8, true, 256, 502);
+        // Forced miss: the first expert is routed but not resident.
+        run_router_finalize_case(env, 16, 4, true, 0, 503);
+        // Non-renormalized weights still match the full softmax.
+        run_router_finalize_case(env, 16, 4, false, 16, 504);
     }
 
     TEST_CASE("Decode multi-block GEMV (2048x768) and non-multiple-of-4 row tail across quantized formats") {

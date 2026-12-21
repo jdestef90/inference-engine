@@ -20,7 +20,7 @@ models readable):
 | stage | where it is recorded |
 | --- | --- |
 | `prefill.embed`, `prefill.L<n>.<attn\|gdn>`, `decode.L<n>.<attn\|gdn>`, `decode.lm_head` | dense Qwen runner |
-| `moe.L<n>.<attn\|warm\|miss\|wave\|wave_final\|wave1\|prefetch\|moe_deferred>`, `moe.router`, `moe.lm_head`, `moe.tail` | Expert-Streamed Gemma and Qwen MoE runners |
+| `moe.L<n>.<attn\|warm\|miss\|wave\|wave_final\|wave1\|prefetch\|moe_deferred>`, `moe.router`, `moe.router_readback`, `moe.lm_head`, `moe.tail` | Expert-Streamed Gemma and Qwen MoE runners |
 | `{prefill,decode}.ssm.<stage>_encode`, `ssm.{attn,moe}_gpu`, `ssm.io_wait`, `ssm.router_topk`, `ssm.expert_prepare` | Qwen4 Expert-Streamed SSM layer |
 | `{prefill,decode}.{attn,ffn}.<stage>_encode`, `attn.layer{1,2}_gpu`, `moe.io_wait`, `moe.router_topk` | Qwen4 Expert-Streamed attention layer |
 | `{prefill,decode}.{ple_host,ple_gather,embed}`, `output_head.*` | Qwen4 host-side PLE, embedding and LM head |
@@ -34,6 +34,16 @@ Numbers come from the command buffer's own GPU start/end timestamps, so they
 measure GPU execution rather than CPU encode time; `moe.router` is the
 exception (CPU router top-k, measured as wall time). Expert-streaming I/O
 waits are not attributed to a stage.
+
+Decode (single-token) router work (ticket #122): the router top-k runs on the
+GPU with the top-k shader and `moe_router_finalize` resolves each routed
+expert's slot-table row offset on the GPU. The full router-logits row is no
+longer read back; only the `top_k` expert ids and weights are copied so the
+host Expert Cache admission policy keeps its usual lookups, measured as
+`moe.router_readback`. `moe.router` therefore only appears for prefill (Mode A)
+chunks and host fallback paths. The GPU finalize dispatches are part of the
+layer's attention command buffer, so their time is inside `moe.L<n>.attn`
+rather than a separate stage.
 
 ## Stage dumps and diffing
 

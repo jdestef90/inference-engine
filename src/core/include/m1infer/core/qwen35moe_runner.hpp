@@ -137,7 +137,7 @@ private:
 
     void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
     void run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
-                        const ActivationChunk& act);
+                        const ActivationChunk& act, bool gpu_router);
     void run_shared_expert(void* cmd_buf, const LayerView& lw, std::uint32_t tokens);
     void run_chunk(std::uint32_t chunk_tokens, std::uint32_t start_pos, ActivePrefixState& state,
                    bool flush_tail = true);
@@ -187,7 +187,8 @@ private:
         off_topk_scratch_ = 0, off_token_ids_ = 0, off_router_logits_ = 0, off_shexp_scalar_ = 0,
         off_ffn_gate_ = 0, off_ffn_up_ = 0, off_shared_out_ = 0, off_moe_out_ = 0,
         off_moe_out2_ = 0, off_moe_scratch_ = 0, off_topk_ids_ = 0, off_topk_weights_ = 0,
-        off_slot_table_ = 0, off_wave_ids_ = 0, off_wave_weights_ = 0;
+        off_slot_table_ = 0, off_wave_ids_ = 0, off_wave_weights_ = 0, off_router_candidates_ = 0,
+        off_topk_slots_ = 0, off_miss_flag_ = 0;
     std::size_t off_topk_out_[2] = {0, 0};
 
     std::uint32_t decode_slot_ = 0;

@@ -16,13 +16,65 @@ struct MoEParams {
     uint d_ff_exp;
     uint wtype;
     uint activation;         // 0 = SwiGLU, 1 = GeGLU
-    uint flags;              // bit 0: x_is_f16, bit 1: out_is_f16, bit 2: has_down_scale
+    uint flags;              // bit 0: x_is_f16, bit 1: out_is_f16, bit 2: has_down_scale,
+                             // bit 3: has_resolved_topk_slots
     uint slot_stride_bytes;
     uint gate_offset_in_slot;
     uint up_offset_in_slot;
     uint down_offset_in_slot;
     uint down_wtype;
 };
+
+// GPU router finalize: consumes the top-k candidates the top-k shader selected
+// from the router logits, writes expert ids and softmax weights, resolves each
+// routed expert to its slot-table row offset, and reports whether any routed
+// expert is not resident (so the host only intervenes on a miss).
+struct MoERouterParams {
+    uint num_experts;
+    uint top_k;
+    uint renormalize;
+    uint pad;
+};
+
+kernel void moe_router_finalize(device const TopKCandidate* candidates [[buffer(0)]],
+                                device const float* logits [[buffer(1)]],
+                                device const MoEExpertSlot* slot_table [[buffer(2)]],
+                                device uint* topk_ids [[buffer(3)]],
+                                device float* topk_weights [[buffer(4)]],
+                                device MoEExpertSlot* topk_slots [[buffer(5)]],
+                                device uint* miss_flag [[buffer(6)]],
+                                constant MoERouterParams& p [[buffer(7)]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    if (tid != 0u) return;
+
+    float max_logit = candidates[0].logit;
+    float sum = 0.0f;
+    if (p.renormalize != 0u) {
+        // Renormalized top-k weights need only the selected logits: the
+        // global softmax factor cancels in p_i / sum_topk p.
+        for (uint k = 0; k < p.top_k; ++k) {
+            sum += exp(candidates[k].logit - max_logit);
+        }
+    } else {
+        for (uint e = 0; e < p.num_experts; ++e) {
+            max_logit = max(max_logit, logits[e]);
+        }
+        for (uint e = 0; e < p.num_experts; ++e) {
+            sum += exp(logits[e] - max_logit);
+        }
+    }
+
+    uint miss = 0u;
+    for (uint k = 0; k < p.top_k; ++k) {
+        const uint expert_id = candidates[k].token_id;
+        const MoEExpertSlot slot = slot_table[expert_id];
+        topk_ids[k] = expert_id;
+        topk_weights[k] = exp(candidates[k].logit - max_logit) / sum;
+        topk_slots[k] = slot;
+        if (slot.pool_id > 1u) miss = 1u;
+    }
+    miss_flag[0] = miss;
+}
 
 inline float4 moe_load_act4_f32(device const void* buf, uint base_idx, bool is_f16) {
     if (is_f16) {
@@ -42,6 +94,22 @@ inline device const uint8_t* moe_slot_ptr(device const uint8_t* expert_cache,
                                           uint slot_stride_bytes,
                                           uint offset_in_slot) {
     const MoEExpertSlot s = slot_table[expert_id];
+    device const uint8_t* pool = (s.pool_id == 0u) ? expert_cache : staging_ring;
+    return pool + size_t(s.slot_index) * size_t(slot_stride_bytes) + size_t(offset_in_slot);
+}
+
+// Resolve a routed expert's row offset: a GPU-derived slot (router finalize)
+// when available, otherwise the slot table indexed by the expert id.
+inline device const uint8_t* moe_routed_ptr(device const uint8_t* expert_cache,
+                                            device const uint8_t* staging_ring,
+                                            device const MoEExpertSlot* slot_table,
+                                            device const MoEExpertSlot* topk_slots,
+                                            device const uint* topk_ids,
+                                            uint k_idx,
+                                            uint flags,
+                                            uint slot_stride_bytes,
+                                            uint offset_in_slot) {
+    const MoEExpertSlot s = (flags & 8u) != 0u ? topk_slots[k_idx] : slot_table[topk_ids[k_idx]];
     device const uint8_t* pool = (s.pool_id == 0u) ? expert_cache : staging_ring;
     return pool + size_t(s.slot_index) * size_t(slot_stride_bytes) + size_t(offset_in_slot);
 }
@@ -603,6 +671,7 @@ kernel void moe_gate_up_gemv(device const uint8_t* expert_cache [[buffer(0)]],
                              device const uint* topk_ids [[buffer(4)]],
                              device float* h_out [[buffer(5)]],
                              constant MoEParams& p [[buffer(6)]],
+                             device const MoEExpertSlot* topk_slots [[buffer(7)]],
                              uint2 tgpig [[threadgroup_position_in_grid]],
                              uint tiisg [[thread_index_in_simdgroup]],
                              uint sgitg [[simdgroup_index_in_threadgroup]]) {
@@ -610,13 +679,14 @@ kernel void moe_gate_up_gemv(device const uint8_t* expert_cache [[buffer(0)]],
     if (row0 >= p.d_ff_exp) return;
 
     const uint k_idx = tgpig.y;
-    const uint expert_id = topk_ids[k_idx];
     const bool x_f16 = (p.flags & 1u) != 0;
 
-    device const uint8_t* w_gate = moe_slot_ptr(
-        expert_cache, staging_ring, slot_table, expert_id, p.slot_stride_bytes, p.gate_offset_in_slot);
-    device const uint8_t* w_up = moe_slot_ptr(
-        expert_cache, staging_ring, slot_table, expert_id, p.slot_stride_bytes, p.up_offset_in_slot);
+    device const uint8_t* w_gate = moe_routed_ptr(
+        expert_cache, staging_ring, slot_table, topk_slots, topk_ids, k_idx, p.flags,
+        p.slot_stride_bytes, p.gate_offset_in_slot);
+    device const uint8_t* w_up = moe_routed_ptr(
+        expert_cache, staging_ring, slot_table, topk_slots, topk_ids, k_idx, p.flags,
+        p.slot_stride_bytes, p.up_offset_in_slot);
 
     float sum_g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float sum_u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -643,6 +713,7 @@ kernel void moe_down_reduce_gemv(device const uint8_t* expert_cache [[buffer(0)]
                                  device const float* topk_weights [[buffer(6)]],
                                  device void* out [[buffer(7)]],
                                  constant MoEParams& p [[buffer(8)]],
+                                 device const MoEExpertSlot* topk_slots [[buffer(9)]],
                                  uint tgpig [[threadgroup_position_in_grid]],
                                  uint tiisg [[thread_index_in_simdgroup]],
                                  uint sgitg [[simdgroup_index_in_threadgroup]]) {
@@ -656,8 +727,9 @@ kernel void moe_down_reduce_gemv(device const uint8_t* expert_cache [[buffer(0)]
     for (uint k_idx = 0; k_idx < p.top_k; ++k_idx) {
         const uint expert_id = topk_ids[k_idx];
         const float rw = topk_weights[k_idx] * (has_scale ? down_scale[expert_id] : 1.0f);
-        device const uint8_t* w_down = moe_slot_ptr(
-            expert_cache, staging_ring, slot_table, expert_id, p.slot_stride_bytes, p.down_offset_in_slot);
+        device const uint8_t* w_down = moe_routed_ptr(
+            expert_cache, staging_ring, slot_table, topk_slots, topk_ids, k_idx, p.flags,
+            p.slot_stride_bytes, p.down_offset_in_slot);
 
         float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         moe_gemv_4rows(w_down, row0, p.d_model, p.d_ff_exp, p.down_wtype,
