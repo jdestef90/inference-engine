@@ -100,6 +100,7 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
     , shared_event_(device_.handle())
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens)) {
+    deferred_miss_decode_ = opts.deferred_miss_decode;
     if (!cfg_.is_moe) {
         throw std::runtime_error("Gemma4MoeRunner: config is not gemma4 MoE");
     }
@@ -227,6 +228,18 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
     // Ping-pong: layer l+1 prepares its table while layer l's deferred MoE
     // encoder may still be reading the other one.
     cur = align256(cur + 2u * cfg_.n_experts * sizeof(metal::MoEExpertSlot));
+    // Deferred-miss decode (#123): per-layer table, id/weight row and flag.
+    off_layer_slot_tables_ = cur;
+    cur = align256(cur + static_cast<std::size_t>(cfg_.n_layers) * cfg_.n_experts *
+                             sizeof(metal::MoEExpertSlot));
+    off_layer_topk_ids_ = cur;
+    cur = align256(cur + static_cast<std::size_t>(cfg_.n_layers) * cfg_.top_k_experts *
+                             sizeof(std::uint32_t));
+    off_layer_topk_weights_ = cur;
+    cur = align256(cur + static_cast<std::size_t>(cfg_.n_layers) * cfg_.top_k_experts *
+                             sizeof(float));
+    off_layer_miss_flags_ = cur;
+    cur = align256(cur + static_cast<std::size_t>(cfg_.n_layers) * 16u);
     const std::size_t moe_scratch =
         metal::MoEKernels::scratch_bytes(static_cast<std::uint32_t>(M), cfg_.n_experts,
                                          cfg_.top_k_experts, cfg_.d_model, cfg_.expert_ff);
@@ -432,6 +445,57 @@ void Gemma4MoeRunner::run_dense_branch(void* cmd_buf, const LayerView& lw, std::
     kernels_.encode_rmsnorm(cmd_buf, sb, off_shared_out_, lw.post_ffw_norm_1.mtl_buffer,
                             lw.post_ffw_norm_1.offset, sb, off_shared_out_, tokens, cfg_.d_model,
                             cfg_.rms_norm_eps, 0.0f, true, false, true, true);
+}
+
+void Gemma4MoeRunner::build_slot_table_from_cache(std::uint32_t layer, std::size_t table_off) {
+    ExpertCache& cache = pool_->expert_cache();
+    auto* table = reinterpret_cast<metal::MoEExpertSlot*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + table_off);
+    for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
+        if (const auto slot = cache.peek(expert_key(layer, e)); slot.has_value()) {
+            table[e] = {0u, *slot};
+        } else {
+            table[e] = {kMoEInvalidPool, 0u};
+        }
+    }
+}
+
+bool Gemma4MoeRunner::all_experts_resident() const {
+    const ExpertCache& cache = pool_->expert_cache();
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
+            if (!cache.contains(expert_key(l, e))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+Gemma4MoeRunner::RouterBuffers Gemma4MoeRunner::classic_router_buffers(
+    std::uint32_t layer) const {
+    RouterBuffers rb;
+    rb.slot_table = off_slot_table_ + (static_cast<std::size_t>(layer) & 1u) * cfg_.n_experts *
+                                         sizeof(metal::MoEExpertSlot);
+    rb.topk_ids = off_topk_ids_;
+    rb.topk_weights = off_topk_weights_;
+    rb.topk_slots = off_topk_slots_;
+    rb.miss_flag = off_miss_flag_;
+    return rb;
+}
+
+Gemma4MoeRunner::RouterBuffers Gemma4MoeRunner::deferred_router_buffers(
+    std::uint32_t layer) const {
+    RouterBuffers rb;
+    rb.slot_table = off_layer_slot_tables_ + static_cast<std::size_t>(layer) * cfg_.n_experts *
+                                              sizeof(metal::MoEExpertSlot);
+    rb.topk_ids = off_layer_topk_ids_ +
+                  static_cast<std::size_t>(layer) * cfg_.top_k_experts * sizeof(std::uint32_t);
+    rb.topk_weights = off_layer_topk_weights_ +
+                      static_cast<std::size_t>(layer) * cfg_.top_k_experts * sizeof(float);
+    rb.topk_slots = off_topk_slots_;
+    rb.miss_flag = off_layer_miss_flags_ + static_cast<std::size_t>(layer) * 16u;
+    return rb;
 }
 
 ExpertStreamer::Batch Gemma4MoeRunner::submit_expert_loads(std::uint32_t layer,
@@ -692,9 +756,11 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
     // Decode (one token) keeps the router on the GPU; the full slot table is
     // indexed by expert id, so the host does not need the routed ids first.
     const bool gpu_router = !mode_a && chunk_n == 1;
-    if (gpu_router) {
+    if (gpu_router && !optimistic_layer_) {
         build_slot_table_from_cache();
     }
+    const RouterBuffers rb =
+        optimistic_layer_ ? deferred_router_buffers(l) : classic_router_buffers(l);
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(cfg_.d_model));
     {
         const auto& lw = layers_[l];
@@ -723,15 +789,28 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
                 kernels_.encode_topk(enc, sb, off_router_logits_, sb, off_router_candidates_, sb,
                                      off_topk_scratch_, cfg_.n_experts, cfg_.top_k_experts, false);
                 moe_kernels_.encode_router_finalize(
-                    enc, sb, off_router_candidates_, sb, off_router_logits_, sb, slot_off,
-                    sb, off_topk_ids_, sb, off_topk_weights_, sb, off_topk_slots_, sb,
-                    off_miss_flag_, cfg_.n_experts, cfg_.top_k_experts, /*renormalize=*/true);
+                    enc, sb, off_router_candidates_, sb, off_router_logits_, sb, rb.slot_table,
+                    sb, rb.topk_ids, sb, rb.topk_weights, sb, rb.topk_slots, sb, rb.miss_flag,
+                    cfg_.n_experts, cfg_.top_k_experts, /*renormalize=*/true);
             }
             kernels_.encode_rmsnorm(enc, sb, off_hidden_, lw.pre_ffw_norm_2.mtl_buffer,
                                     lw.pre_ffw_norm_2.offset, sb, off_moe_in_, chunk_n,
                                     cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false, true,
                                     true);
         };
+        if (optimistic_layer_) {
+            // Deferred-miss decode (#123): the caller owns one command buffer
+            // for the whole token; each layer is one encoder in it.
+            void* enc = kernels_.begin_compute_encoder(cmd_buf);
+            encode_attn_phase(enc);
+            encode_moe(enc, lw, 0, 1, cfg_.top_k_experts, rb.topk_ids, rb.topk_weights,
+                       off_moe_out_, 0, rb.topk_slots);
+            finish_ffn(enc, lw, true, false);
+            kernels_.end_compute_encoder(enc);
+            PrefillStageResult result;
+            result.updated_activations = act;
+            return result;
+        }
         void* cmd = nullptr;
         bool joined = false;
         if (cmd_buf != nullptr && pending_warm_enc_ != nullptr) {
@@ -1107,6 +1186,112 @@ PrefillStats Gemma4MoeRunner::prefill(std::span<const std::int32_t> tokens,
     return PrefillStats{total, std::chrono::duration<double, std::milli>(t1 - t0).count()};
 }
 
+// Deferred-miss decode (#123): one command buffer for the whole token. The
+// GPU resolves every routed expert from a slot table built with Expert Cache
+// peeks and writes a per-layer miss flag; the flags are checked after the one
+// wait. A miss replays the token through the classic per-layer path, which
+// streams the missing expert in. Gemma has no recurrent state, and attention
+// KV at a position is simply overwritten by the replay, so no snapshot is
+// needed.
+std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step_deferred_miss(
+    std::int32_t token_id, std::uint32_t pos, ActivePrefixState& state, std::uint32_t top_k) {
+    void* sb = scratch_.native_buffer();
+    const std::uint32_t slot = decode_slot_ & 1u;
+    decode_slot_ ^= 1u;
+    auto* ids = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(scratch_.contents()) +
+                                                 off_token_ids_);
+    ids[0] = static_cast<std::uint32_t>(token_id);
+    StageProfiler& prof = StageProfiler::instance();
+
+    if (pending_warm_cmd_ != nullptr) {
+        void* tail = pending_warm_cmd_;
+        pending_warm_cmd_ = nullptr;
+        if (pending_warm_enc_ != nullptr) {
+            kernels_.end_compute_encoder(pending_warm_enc_);
+            pending_warm_enc_ = nullptr;
+        }
+        prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
+    }
+
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        build_slot_table_from_cache(l, deferred_router_buffers(l).slot_table);
+    }
+
+    const std::uint32_t k =
+        std::clamp<std::uint32_t>(top_k, 1u, std::min<std::uint32_t>(256u, cfg_.vocab_size));
+    void* cmd = kernels_.new_command_buffer();
+    {
+        void* enc = kernels_.begin_compute_encoder(cmd);
+        kernels_.encode_embed_lookup(enc, token_embd_.qtype, token_embd_.mtl_buffer,
+                                     token_embd_.offset, sb, off_token_ids_, sb, off_hidden_, 1,
+                                     cfg_.d_model, true);
+        kernels_.encode_residual_add(enc, sb, off_zero_, sb, off_hidden_, sb, off_hidden_,
+                                     cfg_.d_model, std::sqrt(static_cast<float>(cfg_.d_model)),
+                                     true);
+        kernels_.end_compute_encoder(enc);
+    }
+    ActivationChunk act{sb, off_hidden_, 1, pos, cfg_.d_model};
+    optimistic_layer_ = true;
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        act = prefill_runner_->run_layer_stage(cmd, act, layer_weights_views_[l], state)
+                  .updated_activations;
+    }
+    optimistic_layer_ = false;
+    {
+        void* enc = kernels_.begin_compute_encoder(cmd);
+        run_lm_head(enc, 0);
+        kernels_.encode_topk(enc, sb, off_logits_, sb, off_topk_out_[slot], sb, off_topk_scratch_,
+                             cfg_.vocab_size, k, false);
+        kernels_.end_compute_encoder(enc);
+    }
+    kernels_.commit_async(cmd);
+    prof.lap_gpu("moe.deferred", kernels_.wait_completed_gpu_ms(cmd));
+
+    bool any_miss = false;
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        const auto* flag = reinterpret_cast<const std::uint32_t*>(
+            static_cast<const std::uint8_t*>(scratch_.contents()) +
+            deferred_router_buffers(l).miss_flag);
+        any_miss = any_miss || flag[0] != 0u;
+    }
+
+    if (any_miss) {
+        ++deferred_miss_fallbacks_;
+        run_chunk(1, pos, state, /*flush_tail=*/false);
+        if (pending_warm_cmd_ != nullptr) {
+            void* tail = pending_warm_cmd_;
+            pending_warm_cmd_ = nullptr;
+            if (pending_warm_enc_ != nullptr) {
+                kernels_.end_compute_encoder(pending_warm_enc_);
+                pending_warm_enc_ = nullptr;
+            }
+            prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
+        }
+        void* cmd2 = kernels_.new_command_buffer();
+        void* enc2 = kernels_.begin_compute_encoder(cmd2);
+        run_lm_head(enc2, 0);
+        kernels_.encode_topk(enc2, sb, off_logits_, sb, off_topk_out_[slot], sb, off_topk_scratch_,
+                             cfg_.vocab_size, k, false);
+        kernels_.end_compute_encoder(enc2);
+        kernels_.commit_async(cmd2);
+        prof.lap_gpu("moe.lm_head", kernels_.wait_completed_gpu_ms(cmd2));
+    } else {
+        ExpertCache& cache = pool_->expert_cache();
+        for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+            const RouterBuffers rb = deferred_router_buffers(l);
+            const auto* gid = reinterpret_cast<const std::uint32_t*>(
+                static_cast<const std::uint8_t*>(scratch_.contents()) + rb.topk_ids);
+            for (std::uint32_t kk = 0; kk < cfg_.top_k_experts; ++kk) {
+                (void)cache.lookup(expert_key(l, gid[kk]));
+            }
+        }
+    }
+    state.current_seq_len = pos + 1u;
+    const auto* ptr = reinterpret_cast<const metal::TopKCandidate*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_out_[slot]);
+    return std::span<const metal::TopKCandidate>(ptr, k);
+}
+
 std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t token_id,
                                                                   std::uint32_t pos,
                                                                   ActivePrefixState& state,
@@ -1117,6 +1302,9 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
     // Attribute this token's command-buffer waits and encoders to the stage
     // profiler (issue #121); inert unless M1INFER_STAGE_PROFILE is set.
     [[maybe_unused]] const auto dispatch_scope = StageProfiler::instance().token_scope();
+    if (deferred_miss_decode_) {
+        return decode_step_deferred_miss(token_id, pos, state, top_k);
+    }
     const std::uint32_t slot = decode_slot_ & 1u;
     decode_slot_ ^= 1u;
     auto* ids = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(scratch_.contents()) +
