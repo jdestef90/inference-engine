@@ -164,12 +164,13 @@ private:
     void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
     void run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
                         const ActivationChunk& act, bool gpu_router, const RouterBuffers& rb);
-    void run_shared_expert(void* cmd_buf, const LayerView& lw, std::uint32_t tokens);
+    void run_shared_expert(void* cmd_buf, const LayerView& lw, std::uint32_t tokens,
+                           bool prefill_math = false);
     void encode_layer_moe(void* cmd, const LayerView& lw, std::uint32_t token_begin,
                           std::uint32_t token_count, std::uint32_t topk, std::size_t ids_off,
                           std::size_t weights_off, std::size_t moe_out_off,
                           std::uint32_t ring_side, std::size_t slot_table_off,
-                          std::size_t slots_off);
+                          std::size_t slots_off, bool force_prefill = false);
     void encode_residual_adds(void* cmd, std::uint32_t chunk_n, bool add_moe_out,
                               bool add_moe_out2);
     void build_slot_table_from_cache(std::uint32_t layer, std::size_t table_off);
@@ -184,7 +185,7 @@ private:
                                                                     std::uint32_t top_k,
                                                                     bool provably_warm);
     void run_chunk(std::uint32_t chunk_tokens, std::uint32_t start_pos, ActivePrefixState& state,
-                   bool flush_tail = true);
+                   bool flush_tail = true, bool prefill_math = false);
     struct ExpertLoadItem {
         std::uint32_t expert_id = 0;
         std::uint32_t pool_id = 0; // 0 = Expert Cache, 1 = Prefill Staging Ring

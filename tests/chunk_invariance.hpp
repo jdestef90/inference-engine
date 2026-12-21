@@ -17,6 +17,16 @@ namespace m1infer::test {
 // Acceptance from #108: chunk=1 and chunk=2,048 logits agree within 1e-5.
 inline constexpr double kChunkInvarianceCosineTolerance = 1e-5;
 
+// Hybrid-MoE (#180): the GDN state carry is not bit-identical across chunk
+// boundaries -- chunk=1 runs the single-token recurrence while a multi-token
+// chunk runs the WY matrix-form scan, and #108 already accepts ~1e-3 state
+// difference. A near-tied MoE router amplifies that into logits difference, so
+// the hybrid-MoE bound is looser than the dense one. Measured on Qwen3.6-35B-A3B
+// (chunk 1 vs 256, 64-token prompt): cosine 0.9998935, distance 1.1e-4. A
+// router flip at a crafted near-tie costs ~1e-2, an order of magnitude above
+// this bound, so a real routing regression still fails it.
+inline constexpr double kHybridMoeChunkInvarianceCosineTolerance = 2e-4;
+
 inline double cosine_similarity(const std::vector<float>& a,
                                 const std::vector<float>& b) {
     double dot = 0.0, na = 0.0, nb = 0.0;

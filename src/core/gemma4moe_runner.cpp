@@ -527,8 +527,7 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     // A multi-token prefill chunk keeps the tiled GEMM/tiled attention path for
     // every M so its arithmetic does not depend on how the prompt was split
     // (#108). A single token is the decode path and keeps the GEMV kernels.
-    ActivationChunk act{sb, off_hidden_, chunk_n, start_pos, cfg_.d_model,
-                        prefill_math && chunk_n > 1u};
+    ActivationChunk act{sb, off_hidden_, chunk_n, start_pos, cfg_.d_model, prefill_math};
     cur_prefetch_ = mode_a ? maybe_prefetch(0, 0) : ModeAPrefetch{};
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         void* pass_cmd = pending_warm_cmd_;
@@ -642,7 +641,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             sb, ids_off, sb, weights_off, sb, moe_out_off, sb, off_moe_scratch_, token_count,
             cfg_.n_experts, topk, cfg_.d_model, cfg_.expert_ff, true, true,
             slots_off == kNoTopkSlots ? nullptr : sb,
-            slots_off == kNoTopkSlots ? 0 : slots_off);
+            slots_off == kNoTopkSlots ? 0 : slots_off, act.prefill_math);
     };
     // Combine shared + MoE outputs: moe_out = post_ffw_norm(shared + moe),
     // hidden += moe_out, then per-layer output scale.
@@ -687,7 +686,9 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
 
     // Decode (one token) keeps the router on the GPU; the full slot table is
     // indexed by expert id, so the host does not need the routed ids first.
-    const bool gpu_router = !mode_a && chunk_n == 1;
+    // A one-token *prefill* chunk takes the host router instead, so routing is
+    // the same function of the same logits for every chunk size (#180).
+    const bool gpu_router = !mode_a && chunk_n == 1 && !act.prefill_math;
     if (gpu_router && !optimistic_layer_) {
         build_slot_table_from_cache();
     }
@@ -997,7 +998,8 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 // Wave 1 (immediate): cached routed experts (shared/dense branch
                 // already ran alongside the attention phase above).
                 void* cmd1 = kernels_.new_command_buffer();
-                const bool decode_wave_split = chunk_n == 1 && !cached_list.empty();
+                const bool decode_wave_split =
+                    chunk_n == 1 && !cached_list.empty() && !act.prefill_math;
                 if (decode_wave_split) {
                     auto* wave_ids = reinterpret_cast<std::uint32_t*>(
                         static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
@@ -1045,7 +1047,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 void* cmd2 = kernels_.new_command_buffer();
                 shared_event_.encode_wait(cmd2, ev);
                 void* enc2 = kernels_.begin_compute_encoder(cmd2);
-                if (chunk_n == 1) {
+                if (chunk_n == 1 && !act.prefill_math) {
                     // Wave-1 reads the wave/slot-table buffers being rewritten
                     // below; it must be complete first (streaming above already
                     // overlapped its GPU execution).
