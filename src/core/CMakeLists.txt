@@ -8,6 +8,7 @@ target_sources(m1infer_core
     memory_ledger.cpp
     model_coordinator.cpp
     prefix_cache.cpp
+    prefix_pool.cpp
     prefix_store.cpp
     ram_resident_loader.cpp
     qwen35_tokenizer.cpp
