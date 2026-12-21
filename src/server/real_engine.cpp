@@ -373,6 +373,10 @@ public:
     std::string_view unsupported_message() const override { return Traits::kUnsupportedMsg; }
 
     void ensure_metadata(const core::ModelDescriptor& entry) override {
+        {
+            std::lock_guard<std::mutex> lock(meta_mutex_);
+            if (meta_loaded_ && meta_path_ == entry.canonical_path()) return;
+        }
         const auto pack = weights::WeightPack::open(entry.path);
         ensure_metadata_from(entry, pack);
     }
@@ -990,6 +994,10 @@ public:
     }
 
     void ensure_metadata(const core::ModelDescriptor& entry) override {
+        {
+            std::lock_guard<std::mutex> lock(meta_mutex_);
+            if (meta_loaded_ && meta_path_ == entry.canonical_path()) return;
+        }
         const auto pack = weights::WeightPack::open(entry.path);
         ensure_metadata_from(entry, pack);
     }
