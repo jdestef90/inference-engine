@@ -20,7 +20,7 @@ models readable):
 | stage | where it is recorded |
 | --- | --- |
 | `prefill.embed`, `prefill.L<n>.<attn\|gdn>`, `decode.L<n>.<attn\|gdn>`, `decode.lm_head` | dense Qwen runner |
-| `moe.L<n>.<attn\|warm\|miss\|wave\|wave_final\|wave1\|prefetch\|moe_deferred>`, `moe.router`, `moe.router_readback`, `moe.lm_head`, `moe.tail` | Expert-Streamed Gemma and Qwen MoE runners |
+| `moe.L<n>.<attn\|warm\|miss\|wave\|wave_final\|wave1\|prefetch\|moe_deferred>`, `moe.deferred`, `moe.router`, `moe.router_readback`, `moe.lm_head`, `moe.tail` | Expert-Streamed Gemma and Qwen MoE runners |
 | `{prefill,decode}.ssm.<stage>_encode`, `ssm.{attn,moe}_gpu`, `ssm.io_wait`, `ssm.router_topk`, `ssm.expert_prepare` | Qwen4 Expert-Streamed SSM layer |
 | `{prefill,decode}.{attn,ffn}.<stage>_encode`, `attn.layer{1,2}_gpu`, `moe.io_wait`, `moe.router_topk` | Qwen4 Expert-Streamed attention layer |
 | `{prefill,decode}.{ple_gpu,ple_prepare,ple_gather,embed}`, `output_head.*` | Qwen4 PLE (Metal projection/norm/conv, host staging and table gather), embedding and LM head |
@@ -108,6 +108,18 @@ With `M1INFER_STAGE_PROFILE=1` the profile table ends with a dispatch summary:
 Counting is off unless the profile table is requested (`DenseKernels` pays one
 relaxed flag load per event otherwise), and it changes no result. If no decode
 token was recorded the per-token rows are reported as unavailable.
+
+Deferred-miss decode (#123) is why warm decode is close to one wait per
+token. A decode token is encoded into a single command buffer: each layer is
+one compute encoder that runs attention, GPU router top-k/finalize and the
+routed MoE against a slot table built from Expert Cache peeks, so the host
+never round-trips between layers. The GPU writes one miss flag per layer; the
+host reads them after the token's single wait and only replays the token
+through the classic per-layer path (with expert I/O waits) when a flag says a
+routed expert was not resident. The optimistic pass is attributed to
+`moe.deferred`; a replay also records the usual per-layer stages. Warm decode
+is therefore `waits_per_token = 1`; a token that misses pays the optimistic
+pass plus the classic replay.
 
 ## Dispatch-latency microbench (#121)
 
