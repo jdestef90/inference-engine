@@ -49,26 +49,6 @@ struct Qwen35MoeRunnerOptions {
     bool pipeline_expert_io = true;
 };
 
-class Qwen35MoeRunner;
-
-// Concrete Metal PrefillRunner seam for Expert-Streamed Qwen3.6-35B-A3B
-// (GLOSSARY: Prefill Runner, ADR-0004).
-class Qwen35MoePrefillRunner final : public PrefillRunner {
-public:
-    explicit Qwen35MoePrefillRunner(Qwen35MoeRunner& owner) : owner_(owner) {}
-
-    PrefillStageResult run_layer_stage(void* cmd_buf,
-                                       const ActivationChunk& activation_chunk,
-                                       const LayerWeightsView& layer_weights,
-                                       ActivePrefixState& active_prefix_state) override;
-
-    std::uint32_t max_chunk_tokens() const override;
-    void set_max_chunk_tokens(std::uint32_t chunk_tokens) override;
-
-private:
-    Qwen35MoeRunner& owner_;
-};
-
 // End-to-end Expert-Streamed Qwen3.6-35B-A3B (qwen35moe) runner: pinned
 // dense layers plus two-mode NVMe expert streaming through the Expert
 // Cache and Prefill Staging Ring.
@@ -97,10 +77,6 @@ public:
     void* scratch_heap() const { return scratch_.native_heap(); }
     void* hidden_buffer() const { return scratch_.native_buffer(); }
     std::size_t hidden_offset() const { return off_hidden_; }
-    const LayerWeightsView& layer_weights_view(std::uint32_t layer) const {
-        return layer_weights_views_.at(layer);
-    }
-    PrefillRunner& prefill_runner() { return *prefill_runner_; }
     const ExpertCache::Stats& expert_cache_stats() const { return pool_->expert_cache().stats(); }
     // Number of decode tokens whose optimistic single-command-buffer pass was
     // discarded because a routed expert was non-resident (#123). Zero on a
@@ -160,11 +136,9 @@ private:
         ExpertLayerLayout expert_layout;
     };
 
-    friend class Qwen35MoePrefillRunner;
-    PrefillStageResult run_layer_stage_impl(void* cmd_buf,
-                                            const ActivationChunk& activation_chunk,
-                                            const LayerWeightsView& layer_weights,
-                                            ActivePrefixState& active_prefix_state);
+    PrefillStageResult run_layer_stage(void* cmd_buf, const ActivationChunk& activation_chunk,
+                                       std::uint32_t layer_idx,
+                                       ActivePrefixState& active_prefix_state);
 
     struct ModeAPrefetch {
         bool active = false;
@@ -232,11 +206,9 @@ private:
     metal::SharedEventSync shared_event_;
 
     std::vector<LayerView> layers_;
-    std::vector<LayerWeightsView> layer_weights_views_;
     TensorSlice token_embd_;
     TensorSlice output_norm_;
     TensorSlice output_weight_;
-    std::unique_ptr<Qwen35MoePrefillRunner> prefill_runner_;
     ModeAPrefetch cur_prefetch_;
     bool pipeline_warm_cb_ = false;
     void* pending_warm_cmd_ = nullptr;

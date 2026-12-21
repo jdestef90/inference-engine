@@ -689,7 +689,7 @@ TEST_CASE("Gemma4MoeRunner decode I/O pipeline is bitwise identical to blocking"
     }
 }
 
-TEST_CASE("Gemma4MoeRunner exposes PrefillRunner seam and MTLHeap scratch tracked in MemoryLedger") {
+TEST_CASE("Gemma4MoeRunner tracks MTLHeap scratch in MemoryLedger and bounds chunk tokens") {
     TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_seam.gguf"};
     write_synthetic_gemma4moe_gguf(tmp.path);
     auto pack = m1infer::weights::WeightPack::open(tmp.path);
@@ -704,17 +704,10 @@ TEST_CASE("Gemma4MoeRunner exposes PrefillRunner seam and MTLHeap scratch tracke
     CHECK(runner->scratch_heap() != nullptr);
     CHECK(runner->scratch_reserved_bytes() > 0);
 
-    m1infer::core::PrefillRunner& seam = runner->prefill_runner();
-    CHECK(seam.max_chunk_tokens() == 256);
-    seam.set_max_chunk_tokens(128);
+    CHECK(runner->max_chunk_tokens() == 256);
+    runner->set_max_chunk_tokens(128);
     CHECK(runner->max_chunk_tokens() == 128);
-    seam.set_max_chunk_tokens(256);
-
-    auto state = runner->create_prefix_state(512);
-    m1infer::core::ActivationChunk chunk{
-        runner->hidden_buffer(), runner->hidden_offset(), 2, 0, cfg.d_model};
-    const auto res = seam.run_layer_stage(nullptr, chunk, runner->layer_weights_view(0), state);
-    CHECK(res.updated_activations.n_tokens == 2);
+    runner->set_max_chunk_tokens(256);
 
     runner.reset();
     pool.unload();
