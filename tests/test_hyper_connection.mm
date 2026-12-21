@@ -7,18 +7,22 @@
 
 #import <Metal/Metal.h>
 
+#include <m1infer/metal/dispatch_counters.hpp>
 #include <m1infer/metal/hyper_connection.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
 #include <m1infer/metal/zero_copy_buffer.hpp>
 #include M1INFER_EMBEDDED_SHADER_HEADER
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <random>
 #include <vector>
+
+#include <unistd.h>
 
 namespace {
 
@@ -255,6 +259,57 @@ float max_scaled_err(const std::vector<float>& a, const std::vector<float>& b) {
     return err;
 }
 
+// Block-quantize a row-major matrix exactly like the Q8_0 file layout: one
+// F16 scale per 32 values. `deq` is what a dequantizing kernel reconstructs.
+void quantize_q8(const std::vector<float>& src, std::uint32_t rows,
+                 std::uint32_t cols, std::vector<std::uint8_t>& bytes,
+                 std::vector<float>& deq) {
+    const std::size_t nb = cols / 32;
+    bytes.assign(rows * nb * 34, 0);
+    deq.resize(src.size());
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        for (std::size_t b = 0; b < nb; ++b) {
+            const float* s = src.data() + r * cols + b * 32;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::abs(s[i]));
+            const float d = amax / 127.0f;
+            const std::uint16_t dh = f32_to_f16_bits(d);
+            const float dq = f16_to_f32(dh);
+            std::uint8_t* blk = bytes.data() + (r * nb + b) * 34;
+            std::memcpy(blk, &dh, 2);
+            auto* qs = reinterpret_cast<std::int8_t*>(blk + 2);
+            for (int i = 0; i < 32; ++i) {
+                int q = dq == 0.0f ? 0 : static_cast<int>(std::lround(s[i] / dq));
+                q = std::clamp(q, -127, 127);
+                qs[i] = static_cast<std::int8_t>(q);
+                deq[r * cols + b * 32 + i] = dq * static_cast<float>(q);
+            }
+        }
+    }
+}
+
+std::vector<std::uint16_t> read_f16(const ZeroCopyBuffer& buf, std::size_t count) {
+    std::vector<std::uint16_t> out(count);
+    std::memcpy(out.data(), buf.contents(), count * sizeof(std::uint16_t));
+    return out;
+}
+
+void write_f16(ZeroCopyBuffer& buf, const std::vector<std::uint16_t>& values) {
+    std::memcpy(buf.contents(), values.data(), values.size() * sizeof(std::uint16_t));
+}
+
+// Index of the first differing element (or size() when the vectors are equal).
+std::size_t first_mismatch(const std::vector<std::uint16_t>& a,
+                           const std::vector<std::uint16_t>& b) {
+    const std::size_t n = std::min(a.size(), b.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        if (a[i] != b[i]) {
+            return i;
+        }
+    }
+    return a.size() == b.size() ? a.size() : n;
+}
+
 } // namespace
 
 TEST_CASE("Hyper-Connection mix/update matches the CPU reference around attention and FFN") {
@@ -322,40 +377,11 @@ TEST_CASE("Hyper-Connection Q8_0 weights match the FP32 path on the same values"
     std::mt19937 rng(99);
     HcFixture f = HcFixture::make_random(cfg, rng);
 
-    // Block-quantize a row-major matrix exactly like the Q8_0 file layout: one
-    // F16 scale per 32 values. `deq` is what the kernel reconstructs.
-    auto quantize = [](const std::vector<float>& src, std::uint32_t rows,
-                       std::uint32_t cols, std::vector<std::uint8_t>& bytes,
-                       std::vector<float>& deq) {
-        const std::size_t nb = cols / 32;
-        bytes.assign(rows * nb * 34, 0);
-        deq.resize(src.size());
-        for (std::uint32_t r = 0; r < rows; ++r) {
-            for (std::size_t b = 0; b < nb; ++b) {
-                const float* s = src.data() + r * cols + b * 32;
-                float amax = 0.0f;
-                for (int i = 0; i < 32; ++i) amax = std::max(amax, std::abs(s[i]));
-                const float d = amax / 127.0f;
-                const std::uint16_t dh = f32_to_f16_bits(d);
-                const float dq = f16_to_f32(dh);
-                std::uint8_t* blk = bytes.data() + (r * nb + b) * 34;
-                std::memcpy(blk, &dh, 2);
-                auto* qs = reinterpret_cast<std::int8_t*>(blk + 2);
-                for (int i = 0; i < 32; ++i) {
-                    int q = dq == 0.0f ? 0 : static_cast<int>(std::lround(s[i] / dq));
-                    q = std::clamp(q, -127, 127);
-                    qs[i] = static_cast<std::int8_t>(q);
-                    deq[r * cols + b * 32 + i] = dq * static_cast<float>(q);
-                }
-            }
-        }
-    };
-
     std::vector<std::uint8_t> q_down, q_up;
     std::vector<float> deq_down, deq_up;
-    quantize(f.host.down_inject, cfg.low_rank + cfg.n_streams, cfg.stream_elems(),
-             q_down, deq_down);
-    quantize(f.host.up, cfg.stream_elems(), cfg.low_rank, q_up, deq_up);
+    quantize_q8(f.host.down_inject, cfg.low_rank + cfg.n_streams, cfg.stream_elems(),
+                q_down, deq_down);
+    quantize_q8(f.host.up, cfg.stream_elems(), cfg.low_rank, q_up, deq_up);
 
     ZeroCopyBuffer down_f32(deq_down.size() * sizeof(float));
     ZeroCopyBuffer up_f32(deq_up.size() * sizeof(float));
@@ -452,4 +478,233 @@ TEST_CASE("Hyper-Connection rejects invalid shapes and null weights") {
     missing.up_weight = nullptr;
     CHECK_THROWS_AS(hc.update((__bridge void*)cb, cfg, missing, streams.native_buffer(), out.native_buffer()),
                     std::invalid_argument);
+}
+
+// The fused stage runs the whole primitive in one threadgroup, with the phases
+// separated by threadgroup barriers instead of compute dispatches. Every phase
+// keeps the standalone kernels' thread/lane mapping and accumulation order, so
+// the outputs must be bit-identical, not merely close. The dispatch counter
+// asserts the actual reduction (5 -> 1 for mix, 3 -> 1 for update).
+TEST_CASE("Hyper-Connection fused stages are bitwise identical and cut dispatches") {
+    MetalEnv env;
+    HyperConnection hc((__bridge void*)env.device, *env.runtime);
+
+    struct Shape {
+        std::uint32_t d_model;
+        std::uint32_t low_rank;
+    };
+    const Shape shapes[] = {{128, 32}, {2048, 256}};
+
+    set_dispatch_counting(true);
+    for (const Shape& shape : shapes) {
+        HyperConnectionConfig cfg;
+        cfg.n_streams = 4;
+        cfg.d_model = shape.d_model;
+        cfg.low_rank = shape.low_rank;
+        cfg.norm_eps = 1e-6f;
+
+        std::mt19937 rng(4242u + shape.d_model + shape.low_rank);
+        HcFixture f = HcFixture::make_random(cfg, rng);
+
+        // F32 weights, plus the Q8_0 form of the same values when the shape
+        // satisfies the Q8_0 layout constraints (the real model's form).
+        std::vector<HyperConnectionWeights> weight_sets{f.weights};
+        std::vector<ZeroCopyBuffer> q8_buffers;
+        std::vector<std::uint8_t> q_down, q_up;
+        std::vector<float> deq_down, deq_up;
+        if ((cfg.stream_elems() % 1024u) == 0u && (cfg.low_rank % 32u) == 0u) {
+            quantize_q8(f.host.down_inject, cfg.low_rank + cfg.n_streams,
+                        cfg.stream_elems(), q_down, deq_down);
+            quantize_q8(f.host.up, cfg.stream_elems(), cfg.low_rank, q_up, deq_up);
+            q8_buffers.emplace_back(q_down.size());
+            std::memcpy(q8_buffers.back().contents(), q_down.data(), q_down.size());
+            q8_buffers.emplace_back(q_up.size());
+            std::memcpy(q8_buffers.back().contents(), q_up.data(), q_up.size());
+            HyperConnectionWeights wq8 = f.weights;
+            wq8.down_inject_weight = q8_buffers[0].native_buffer();
+            wq8.up_weight = q8_buffers[1].native_buffer();
+            wq8.weight_type = HyperConnectionWeightType::Q8_0;
+            weight_sets.push_back(wq8);
+        }
+
+        for (const HyperConnectionWeights& weights : weight_sets) {
+            const char* kind = weights.weight_type == HyperConnectionWeightType::Q8_0 ? "q8" : "f32";
+            INFO("shape d=" << shape.d_model << " r=" << shape.low_rank << " weights=" << kind);
+
+            auto commit_wait = [&](id<MTLCommandBuffer> cb) {
+                [cb commit];
+                [cb waitUntilCompleted];
+                REQUIRE([cb status] == MTLCommandBufferStatusCompleted);
+            };
+
+            // mix + update_from_mix, the decode sequence.
+            write_f16(f.streams, f.streams_init);
+            reset_dispatch_counts();
+            id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+            hc.mix((__bridge void*)cb, cfg, weights, f.streams.native_buffer(),
+                   f.sublayer_input.native_buffer());
+            const std::uint64_t mix_dispatches = dispatch_counts().dispatches;
+            commit_wait(cb);
+            const auto input_old = read_f16(f.sublayer_input, f.d_model);
+
+            cb = [env.queue commandBuffer];
+            hc.update_from_mix((__bridge void*)cb, cfg, weights, f.streams.native_buffer(),
+                               f.sublayer_out.native_buffer());
+            const std::uint64_t update_from_mix_dispatches = dispatch_counts().dispatches -
+                                                            mix_dispatches;
+            commit_wait(cb);
+            const auto streams_old = read_f16(f.streams, f.stream_elems);
+
+            write_f16(f.streams, f.streams_init);
+            reset_dispatch_counts();
+            cb = [env.queue commandBuffer];
+            hc.mix_fused((__bridge void*)cb, cfg, weights, f.streams.native_buffer(),
+                         f.sublayer_input.native_buffer());
+            const std::uint64_t fused_mix_dispatches = dispatch_counts().dispatches;
+            commit_wait(cb);
+            const auto input_new = read_f16(f.sublayer_input, f.d_model);
+
+            cb = [env.queue commandBuffer];
+            hc.update_from_mix((__bridge void*)cb, cfg, weights, f.streams.native_buffer(),
+                               f.sublayer_out.native_buffer());
+            commit_wait(cb);
+            const auto streams_new = read_f16(f.streams, f.stream_elems);
+
+            CHECK(mix_dispatches == 5u);
+            CHECK(update_from_mix_dispatches == 1u);
+            CHECK(fused_mix_dispatches == 3u);
+            CHECK(first_mismatch(input_old, input_new) == input_old.size());
+            CHECK(first_mismatch(streams_old, streams_new) == streams_old.size());
+
+            // Recomputing update (the prefill path), which redoes the norm and
+            // the inject rows instead of reusing the mix.
+            write_f16(f.streams, f.streams_init);
+            reset_dispatch_counts();
+            cb = [env.queue commandBuffer];
+            hc.update((__bridge void*)cb, cfg, weights, f.streams.native_buffer(),
+                      f.sublayer_out.native_buffer());
+            const std::uint64_t update_dispatches = dispatch_counts().dispatches;
+            commit_wait(cb);
+            const auto update_old = read_f16(f.streams, f.stream_elems);
+
+            write_f16(f.streams, f.streams_init);
+            reset_dispatch_counts();
+            cb = [env.queue commandBuffer];
+            hc.update_fused((__bridge void*)cb, cfg, weights, f.streams.native_buffer(),
+                            f.sublayer_out.native_buffer());
+            const std::uint64_t fused_update_dispatches = dispatch_counts().dispatches;
+            commit_wait(cb);
+            const auto update_new = read_f16(f.streams, f.stream_elems);
+
+            CHECK(update_dispatches == 3u);
+            CHECK(fused_update_dispatches == 1u);
+            CHECK(first_mismatch(update_old, update_new) == update_old.size());
+        }
+    }
+    set_dispatch_counting(false);
+    reset_dispatch_counts();
+}
+
+// Dispatch-count reduction is only worth it if the fused stage is not slower.
+// Timings are indicative: this host runs other builds, so the case prints the
+// load average and never gates.
+TEST_CASE("Hyper-Connection fused stage timing [perf]") {
+    MetalEnv env;
+    HyperConnection hc((__bridge void*)env.device, *env.runtime);
+
+    HyperConnectionConfig cfg;
+    cfg.n_streams = 4;
+    cfg.d_model = 2048;
+    cfg.low_rank = 256;
+    cfg.norm_eps = 1e-6f;
+
+    std::mt19937 rng(77);
+    HcFixture f = HcFixture::make_random(cfg, rng);
+
+    std::vector<std::uint8_t> q_down, q_up;
+    std::vector<float> deq_down, deq_up;
+    quantize_q8(f.host.down_inject, cfg.low_rank + cfg.n_streams, cfg.stream_elems(),
+                q_down, deq_down);
+    quantize_q8(f.host.up, cfg.stream_elems(), cfg.low_rank, q_up, deq_up);
+    ZeroCopyBuffer down_q8(q_down.size());
+    ZeroCopyBuffer up_q8(q_up.size());
+    std::memcpy(down_q8.contents(), q_down.data(), q_down.size());
+    std::memcpy(up_q8.contents(), q_up.data(), q_up.size());
+    HyperConnectionWeights wq8 = f.weights;
+    wq8.down_inject_weight = down_q8.native_buffer();
+    wq8.up_weight = up_q8.native_buffer();
+    wq8.weight_type = HyperConnectionWeightType::Q8_0;
+
+    double loadavg[3] = {0.0, 0.0, 0.0};
+    getloadavg(loadavg, 3);
+    const bool provisional = loadavg[0] > 0.25 * sysconf(_SC_NPROCESSORS_ONLN);
+    std::printf("[HC] host load %.2f %.2f %.2f%s\n", loadavg[0], loadavg[1], loadavg[2],
+                provisional ? "  PROVISIONAL (contended host)" : "");
+
+    constexpr int kIters = 20;
+    auto gpu_ms = [&](id<MTLCommandBuffer> cb) {
+        return ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3 / kIters;
+    };
+    auto time_mix = [&](const HyperConnectionWeights& w, bool fused) {
+        id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        for (int i = 0; i < kIters; ++i) {
+            if (fused) {
+                hc.mix_fused((__bridge void*)enc, cfg, w, f.streams.native_buffer(),
+                             f.sublayer_input.native_buffer());
+            } else {
+                hc.mix((__bridge void*)enc, cfg, w, f.streams.native_buffer(),
+                       f.sublayer_input.native_buffer());
+            }
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        return gpu_ms(cb);
+    };
+    auto time_update = [&](const HyperConnectionWeights& w, bool fused) {
+        id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        for (int i = 0; i < kIters; ++i) {
+            if (fused) {
+                hc.update_fused((__bridge void*)enc, cfg, w, f.streams.native_buffer(),
+                                f.sublayer_out.native_buffer());
+            } else {
+                hc.update((__bridge void*)enc, cfg, w, f.streams.native_buffer(),
+                          f.sublayer_out.native_buffer());
+            }
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        return gpu_ms(cb);
+    };
+
+    std::printf("[HC] %-10s %8s %10s %10s %10s\n", "weights", "stage", "old ms", "fused ms", "change");
+    const HyperConnectionWeights sets[] = {f.weights, wq8};
+    const char* names[] = {"f32", "q8_0"};
+    for (int wi = 0; wi < 2; ++wi) {
+        // Warm-up, then three trials each.
+        time_mix(sets[wi], false);
+        time_mix(sets[wi], true);
+        time_update(sets[wi], false);
+        time_update(sets[wi], true);
+        std::array<double, 3> mix_old{}, mix_new{}, upd_old{}, upd_new{};
+        for (int t = 0; t < 3; ++t) {
+            mix_old[t] = time_mix(sets[wi], false);
+            mix_new[t] = time_mix(sets[wi], true);
+            upd_old[t] = time_update(sets[wi], false);
+            upd_new[t] = time_update(sets[wi], true);
+        }
+        auto median = [](std::array<double, 3> v) {
+            std::sort(v.begin(), v.end());
+            return v[1];
+        };
+        const double mm = median(mix_old), mn = median(mix_new);
+        const double um = median(upd_old), un = median(upd_new);
+        std::printf("[HC] %-10s %8s %10.4f %10.4f %9.1f%%\n", names[wi], "mix", mm, mn,
+                    100.0 * (mn / mm - 1.0));
+        std::printf("[HC] %-10s %8s %10.4f %10.4f %9.1f%%\n", names[wi], "update", um, un,
+                    100.0 * (un / um - 1.0));
+    }
 }

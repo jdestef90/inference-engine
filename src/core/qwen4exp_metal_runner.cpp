@@ -1264,9 +1264,9 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     if (prof.enabled()) prof.start();
 
     for (std::uint32_t t = 0; t < n_tokens; ++t) {
-        hyper_connection_.mix(enc, hcfg, lv.hc_attn, streams_.native_buffer(),
-                              sb, static_cast<std::size_t>(t) * H * f16,
-                              off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
+        hyper_connection_.mix_fused(enc, hcfg, lv.hc_attn, streams_.native_buffer(),
+                                    sb, static_cast<std::size_t>(t) * H * f16,
+                                    off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
     }
     if (prof.enabled()) prof.lap(mode + "attn.hc_mix_encode");
     kernels_.encode_barrier(enc);
@@ -1322,18 +1322,18 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
                 static_cast<std::size_t>(t) * H * f16,
                 off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
         } else {
-            hyper_connection_.update(enc, hcfg, lv.hc_attn, streams_.native_buffer(),
-                                     sb, static_cast<std::size_t>(t) * H * f16,
-                                     off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
+            hyper_connection_.update_fused(enc, hcfg, lv.hc_attn, streams_.native_buffer(),
+                                           sb, static_cast<std::size_t>(t) * H * f16,
+                                           off_x_attn_ + static_cast<std::size_t>(t) * d * f16);
         }
     }
     if (prof.enabled()) prof.lap(mode + "attn.hc_update_encode");
     kernels_.encode_barrier(enc);
 
     for (std::uint32_t t = 0; t < n_tokens; ++t) {
-        hyper_connection_.mix(enc, hcfg, lv.hc_ffn, streams_.native_buffer(),
-                              sb, static_cast<std::size_t>(t) * H * f16,
-                              off_x_ffn_ + static_cast<std::size_t>(t) * d * f16);
+        hyper_connection_.mix_fused(enc, hcfg, lv.hc_ffn, streams_.native_buffer(),
+                                    sb, static_cast<std::size_t>(t) * H * f16,
+                                    off_x_ffn_ + static_cast<std::size_t>(t) * d * f16);
     }
     if (prof.enabled()) prof.lap(mode + "ffn.hc_mix_encode");
     kernels_.encode_barrier(enc);
@@ -1390,9 +1390,9 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
                 static_cast<std::size_t>(t) * H * f16,
                 off_moe_out_ + static_cast<std::size_t>(t) * d * f16);
         } else {
-            hyper_connection_.update(enc, hcfg, lv.hc_ffn, streams_.native_buffer(),
-                                     sb, static_cast<std::size_t>(t) * H * f16,
-                                     off_moe_out_ + static_cast<std::size_t>(t) * d * f16);
+            hyper_connection_.update_fused(enc, hcfg, lv.hc_ffn, streams_.native_buffer(),
+                                           sb, static_cast<std::size_t>(t) * H * f16,
+                                           off_moe_out_ + static_cast<std::size_t>(t) * d * f16);
         }
     }
     if (prof.enabled()) prof.lap(mode + "ffn.hc_update_encode");
@@ -1547,8 +1547,8 @@ void Qwen4ExpMetalRunner::run_output_head(std::uint32_t token_row,
 
     {
         void* cmd = kernels_.new_command_buffer();
-        hyper_connection_.mix(cmd, hcfg, output_hc_, streams_.native_buffer(), sb,
-                              static_cast<std::size_t>(token_row) * H * f16, off_head_);
+        hyper_connection_.mix_fused(cmd, hcfg, output_hc_, streams_.native_buffer(), sb,
+                                    static_cast<std::size_t>(token_row) * H * f16, off_head_);
         commit_wait_profiled(kernels_, cmd, prof, "output_head.hc_mix");
     }
     {
