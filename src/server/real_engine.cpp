@@ -372,10 +372,15 @@ public:
     std::string_view unsupported_message() const override { return Traits::kUnsupportedMsg; }
 
     void ensure_metadata(const core::ModelDescriptor& entry) override {
+        const auto pack = weights::WeightPack::open(entry.path);
+        ensure_metadata_from(entry, pack);
+    }
+
+    void ensure_metadata_from(const core::ModelDescriptor& entry,
+                              const weights::WeightPack& pack) {
         const auto canonical = entry.canonical_path();
         std::lock_guard<std::mutex> lock(meta_mutex_);
         if (meta_loaded_ && meta_path_ == canonical) return;
-        const auto pack = weights::WeightPack::open(entry.path);
         meta_arch_ = pack.architecture();
         const std::string ctx_key = Traits::context_key(meta_arch_);
         meta_context_ = pack.has_kv(ctx_key) ? pack.get_u32(ctx_key) : 262144u;
@@ -681,13 +686,13 @@ private:
             }
             if (on_keepalive) on_keepalive();
         }
-        ensure_metadata(entry);
+        const auto pack = weights::WeightPack::open(entry.path);
+        ensure_metadata_from(entry, pack);
         if (!Traits::supports_arch(meta_arch_)) {
             throw std::runtime_error(Traits::kUnsupportedMsg);
         }
         if (on_keepalive) on_keepalive();
         const auto t0 = std::chrono::steady_clock::now();
-        const auto pack = weights::WeightPack::open(entry.path);
         const auto model_cfg = Config::from_weight_pack(pack);
         const auto ps_cfg = make_prefix_store_config();
 
@@ -715,16 +720,15 @@ private:
             return;
         }
 
-        const auto gguf = weights::GgufFile::open(entry.path);
         pool_ = std::make_unique<core::RamResidentModelPool>(
-            core::RamResidentModelPool::load(gguf, ledger_, /*scratch_bytes=*/0));
+            core::RamResidentModelPool::load(pack, ledger_, /*scratch_bytes=*/0));
         DenseRunnerOptions ropts;
         ropts.shader_dir = cfg_.shader_dir;
         ropts.no_shader_cache = cfg_.no_shader_cache;
         // Always allocate scratch at the 2048 ceiling so a memory-pressure
         // step-down can later be restored; apply the desired chunk after.
         ropts.max_chunk_tokens = core::kDefaultPrefillChunkTokens;
-        runner_ = std::make_unique<DenseRunner>(gguf, *pool_, ropts, &ledger_);
+        runner_ = std::make_unique<DenseRunner>(pack, *pool_, ropts, &ledger_);
         if (desired_chunk_tokens_ != core::kDefaultPrefillChunkTokens) {
             runner_->prefill_runner().set_max_chunk_tokens(desired_chunk_tokens_);
         }
@@ -985,10 +989,15 @@ public:
     }
 
     void ensure_metadata(const core::ModelDescriptor& entry) override {
+        const auto pack = weights::WeightPack::open(entry.path);
+        ensure_metadata_from(entry, pack);
+    }
+
+    void ensure_metadata_from(const core::ModelDescriptor& entry,
+                              const weights::WeightPack& pack) {
         const auto canonical = entry.canonical_path();
         std::lock_guard<std::mutex> lock(meta_mutex_);
         if (meta_loaded_ && meta_path_ == canonical) return;
-        const auto pack = weights::WeightPack::open(entry.path);
         meta_arch_ = pack.architecture();
         if (!Qwen4ExpTraits::supports_arch(meta_arch_)) {
             throw std::runtime_error(Qwen4ExpTraits::kUnsupportedMsg);
@@ -1198,14 +1207,14 @@ private:
             unload();
             if (on_keepalive) on_keepalive();
         }
-        ensure_metadata(entry);
+        const auto pack = weights::WeightPack::open(entry.path);
+        ensure_metadata_from(entry, pack);
         if (!Qwen4ExpTraits::supports_arch(meta_arch_)) {
             throw std::runtime_error(Qwen4ExpTraits::kUnsupportedMsg);
         }
         if (on_keepalive) on_keepalive();
         const auto t0 = std::chrono::steady_clock::now();
         try {
-            const auto pack = weights::WeightPack::open(entry.path);
             const auto model_cfg = core::Qwen4ExpConfig::from_weight_pack(pack);
 
             core::ExpertStreamedLoadOptions lopts;
@@ -1244,7 +1253,7 @@ private:
             ropts.prefix_max_ram_bytes = prefix_cap;
             runner_ = std::make_unique<core::Qwen4ExpMetalRunner>(*moe_pool_, &ledger_, ropts);
 
-            open_ple_cache(entry.path);
+            open_ple_cache(pack);
             if (ple_cache_) runner_->attach_ple_cache(ple_cache_.get());
 
             if (!cfg_.prefix_store_dir.empty()) {
@@ -1345,10 +1354,9 @@ private:
         bool decode_started_ = false;
     };
 
-    void open_ple_cache(const std::filesystem::path& path) {
+    void open_ple_cache(const weights::WeightPack& pack) {
         ple_cache_.reset();
         ple_backing_.clear();
-        const auto pack = weights::WeightPack::open(path);
 
         core::PleTableLayout layout;
         layout.table_rows = 0;
@@ -1732,11 +1740,7 @@ private:
         try {
             arch = weights::WeightPack::open(entry.path).architecture();
         } catch (...) {
-            try {
-                arch = weights::GgufFile::open(entry.path).architecture();
-            } catch (...) {
-                arch.clear();
-            }
+            arch.clear();
         }
         arch_cache_.emplace(canonical, arch);
         return arch;
