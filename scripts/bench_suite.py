@@ -1026,10 +1026,10 @@ def run_cmd(cmd, timeout=1800.0):
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, timeout=timeout)
+                              encoding="utf-8", errors="replace", timeout=timeout)
         return proc.returncode, proc.stdout or "", time.perf_counter() - t0
     except subprocess.TimeoutExpired as e:
-        return 124, (e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")), \
+        return 124, (e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")), \
             time.perf_counter() - t0
     except Exception as e:  # noqa: BLE001
         return 127, repr(e), time.perf_counter() - t0
