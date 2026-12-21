@@ -225,6 +225,8 @@ struct DenseKernels::Impl {
     id<MTLComputePipelineState> gemv_pso[kQuantTypeCount] = {};
     id<MTLComputePipelineState> gemv_batch_pso[kQuantTypeCount] = {};
     id<MTLComputePipelineState> gemm_pso[kQuantTypeCount] = {};
+    // Flagged half-operand MMA Q8_0 GEMM (#116); resolved only when asked for.
+    id<MTLComputePipelineState> gemm_q8_half_mma_pso = nil;
     id<MTLComputePipelineState> gemv_multi_pso[kQuantTypeCount] = {};
 
     Impl(id<MTLDevice> d, ShaderRuntime& rt)
@@ -254,6 +256,10 @@ struct DenseKernels::Impl {
         auto& slot = gemm_pso[static_cast<unsigned>(t)];
         if (slot == nil) slot = pso(gemm_kernel_name(t).c_str());
         return slot;
+    }
+    id<MTLComputePipelineState> gemm_q8_half_mma() {
+        if (gemm_q8_half_mma_pso == nil) gemm_q8_half_mma_pso = pso("gemm_q8_0_half_mma");
+        return gemm_q8_half_mma_pso;
     }
     id<MTLComputePipelineState> gemv_multi(QuantType t) {
         auto& slot = gemv_multi_pso[static_cast<unsigned>(t)];
@@ -440,7 +446,8 @@ void DenseKernels::encode_gemm(void* command_buffer,
                                std::uint32_t N,
                                std::uint32_t K,
                                bool a_is_f16,
-                               bool c_is_f16) {
+                               bool c_is_f16,
+                               bool half_mma) {
     if (M == 0 || N == 0 || K == 0) {
         return;
     }
@@ -448,7 +455,11 @@ void DenseKernels::encode_gemm(void* command_buffer,
     id<MTLBuffer> a = (__bridge id<MTLBuffer>)const_cast<void*>(a_buf);
     id<MTLBuffer> c = (__bridge id<MTLBuffer>)c_buf;
 
-    id<MTLComputePipelineState> pso = impl_->gemm(wtype);
+    // The flagged path only exists for Q8_0; every other format (and the
+    // default) keeps the original kernel.
+    const bool half_mma_path = half_mma && wtype == QuantType::Q8_0;
+    id<MTLComputePipelineState> pso =
+        half_mma_path ? impl_->gemm_q8_half_mma() : impl_->gemm(wtype);
     detail::ScopedComputeEncoder se(command_buffer);
     id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pso];
