@@ -481,7 +481,7 @@ TEST_CASE("Qwen35MoeRunner deferred-miss decode: forced miss falls back and load
     }
 
     // Optimistic path (deferred-miss on).
-    std::vector<std::uint32_t> optimistic(16);
+    std::vector<std::vector<m1infer::metal::TopKCandidate>> optimistic(16);
     std::uint32_t fallbacks = 0;
     std::uint64_t first_token_waits = 0;
     {
@@ -498,7 +498,7 @@ TEST_CASE("Qwen35MoeRunner deferred-miss decode: forced miss falls back and load
                 m1infer::metal::set_dispatch_counting(false);
             }
             REQUIRE(!cands.empty());
-            optimistic[i] = cands[0].token_id;
+            optimistic[i].assign(cands.begin(), cands.end());
         }
         fallbacks = runner->deferred_miss_fallbacks();
         runner.reset();
@@ -508,7 +508,9 @@ TEST_CASE("Qwen35MoeRunner deferred-miss decode: forced miss falls back and load
     CHECK(first_token_waits > 1);
     CHECK(pool.expert_cache().stats().inserts > 0);
 
-    // Reference: the classic per-layer path on a clean cache.
+    // Reference: the classic per-layer path on a clean cache. The miss
+    // fallback replays exactly that path, so every candidate (token and
+    // logit) must be bitwise identical.
     pool.expert_cache().clear();
     ropts.deferred_miss_decode = false;
     {
@@ -517,7 +519,13 @@ TEST_CASE("Qwen35MoeRunner deferred-miss decode: forced miss falls back and load
         for (std::uint32_t i = 0; i < tokens.size(); ++i) {
             const auto cands = runner->decode_step(tokens[i], i, state);
             REQUIRE(!cands.empty());
-            CHECK(cands[0].token_id == optimistic[i]);
+            REQUIRE(cands.size() == optimistic[i].size());
+            bool identical = true;
+            for (std::size_t j = 0; j < cands.size(); ++j) {
+                identical = identical && cands[j].token_id == optimistic[i][j].token_id &&
+                            cands[j].logit == optimistic[i][j].logit;
+            }
+            CHECK(identical);
         }
         CHECK(runner->deferred_miss_fallbacks() == 0);
         runner.reset();
