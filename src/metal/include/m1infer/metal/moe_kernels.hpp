@@ -73,6 +73,9 @@ public:
     // `topk_slots_buf`, when non-null, holds GPU-resolved slot-table entries
     // per routed expert (from encode_router_finalize) and is used instead of
     // indexing `slot_table_buf` by `topk_ids_buf`.
+    // `force_prefill` keeps a one-token prefill chunk on the gather-GEMM path
+    // instead of the decode GEMV, so a prompt's arithmetic does not depend on
+    // how it was split (#180). Decode never sets it.
     void encode_moe_forward(void* command_buffer,
                             QuantType wtype,
                             QuantType down_wtype,
@@ -107,7 +110,8 @@ public:
                             bool x_is_f16 = true,
                             bool out_is_f16 = true,
                             const void* topk_slots_buf = nullptr,
-                            std::size_t topk_slots_offset = 0);
+                            std::size_t topk_slots_offset = 0,
+                            bool force_prefill = false);
 
 private:
     struct Impl;
