@@ -1562,11 +1562,15 @@ TEST_SUITE("DenseKernels") {
                 bool is_neox;
                 bool use_pos_buf;
                 float freq_base;
+                // Gemma global layers: proportional RoPE over the full head
+                // with the GGUF rope_freqs factors dividing each pair's theta.
+                bool use_freq_factors = false;
             };
             const RopeCase rope_cases[] = {
                 {4, 16, 256, 64, true, false, 10000000.0f},  // Qwen3.5 partial M-RoPE style
                 {3, 8, 128, 128, false, true, 10000.0f},     // Standard interleaved + positions_buf
                 {2, 4, 256, 256, true, true, 1000000.0f},    // Gemma4 NeoX full
+                {2, 4, 512, 512, true, false, 1000000.0f, true}, // Gemma4 global proportional
             };
             for (const auto& rc : rope_cases) {
                 const std::size_t total = static_cast<std::size_t>(rc.tokens) * rc.heads * rc.head_dim;
@@ -1584,6 +1588,14 @@ TEST_SUITE("DenseKernels") {
                     positions[t] = rc.use_pos_buf ? (t * 13u + 7u) : (pos_offset + t);
                 }
 
+                // GGUF rope_freqs: 1.0 over the rotated prefix, a huge factor
+                // for the pairs llama.cpp leaves effectively unrotated.
+                std::vector<float> freq_factors(rc.head_dim / 2, 1.0f);
+                if (rc.use_freq_factors) {
+                    for (std::uint32_t i = rc.rot_dim / 4; i < freq_factors.size(); ++i) {
+                        freq_factors[i] = 1e30f;
+                    }
+                }
                 std::vector<float> out_ref = x_f16_f32;
                 const float freq_scale = 1.0f;
                 for (std::uint32_t t = 0; t < rc.tokens; ++t) {
@@ -1591,7 +1603,9 @@ TEST_SUITE("DenseKernels") {
                     for (std::uint32_t h = 0; h < rc.heads; ++h) {
                         const std::size_t base = (static_cast<std::size_t>(t) * rc.heads + h) * rc.head_dim;
                         for (std::uint32_t i = 0; i < rc.rot_dim / 2; ++i) {
-                            const float theta = pos * std::pow(rc.freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(rc.rot_dim));
+                            const float theta =
+                                pos * std::pow(rc.freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(rc.rot_dim)) /
+                                freq_factors[i];
                             const float c = std::cos(theta);
                             const float s = std::sin(theta);
                             const std::uint32_t idx0 = rc.is_neox ? i : (2u * i);
@@ -1607,8 +1621,10 @@ TEST_SUITE("DenseKernels") {
                 ZeroCopyBuffer x_buf(total * sizeof(std::uint16_t));
                 ZeroCopyBuffer out_buf(total * sizeof(std::uint16_t));
                 ZeroCopyBuffer pos_buf(positions.size() * sizeof(std::uint32_t));
+                ZeroCopyBuffer freq_buf(freq_factors.size() * sizeof(float));
                 std::memcpy(x_buf.contents(), x_f16.data(), total * sizeof(std::uint16_t));
                 std::memcpy(pos_buf.contents(), positions.data(), positions.size() * sizeof(std::uint32_t));
+                std::memcpy(freq_buf.contents(), freq_factors.data(), freq_factors.size() * sizeof(float));
 
                 void* cmd = env.kernels.new_command_buffer();
                 env.kernels.encode_rope(cmd, x_buf.native_buffer(), 0,
@@ -1616,7 +1632,9 @@ TEST_SUITE("DenseKernels") {
                                         rc.use_pos_buf ? pos_buf.native_buffer() : nullptr, 0,
                                         rc.tokens, rc.heads, rc.head_dim, rc.rot_dim,
                                         pos_offset, rc.freq_base, freq_scale,
-                                        rc.is_neox, true);
+                                        rc.is_neox, true,
+                                        rc.use_freq_factors ? rc.head_dim : 0,
+                                        rc.use_freq_factors ? freq_buf.native_buffer() : nullptr, 0);
                 env.kernels.commit_and_wait(cmd);
 
                 const std::uint16_t* out_gpu = static_cast<const std::uint16_t*>(out_buf.contents());

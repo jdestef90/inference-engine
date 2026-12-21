@@ -126,14 +126,29 @@ TensorSpec make_f16_tensor(std::string name, std::vector<std::uint64_t> dims,
     return {std::move(name), std::move(dims), GgmlType::F16, std::move(data), 0};
 }
 
-// Synthetic 6-layer gemma4: 5 SWA (kv=2, d=64) + 1 global (kv=1, d=128, no attn_v).
+// Layer geometry of the synthetic 6-layer gemma4 (5 SWA + 1 global, no attn_v
+// on the global layer). The defaults are a tiny model for fast tests; the
+// parity-reproduction case uses Gemma-4-12b's real head geometry.
+struct SynthGemma4Geom {
+    std::uint32_t d_model = 256;
+    std::uint32_t d_ff = 512;
+    std::uint32_t n_q = 4;
+    std::uint32_t d_head_swa = 64;
+    std::uint32_t d_head_global = 128;
+    std::uint32_t kv_swa = 2;
+    std::uint32_t kv_global = 1;
+};
+
+// Synthetic 6-layer gemma4: 5 SWA + 1 global (no attn_v).
 void write_synthetic_gemma4_gguf(const std::filesystem::path& path,
-                                 std::uint32_t sliding_window = 1024) {
-    constexpr std::uint32_t d_model = 256;
-    constexpr std::uint32_t d_ff = 512;
-    constexpr std::uint32_t n_q = 4;
+                                 std::uint32_t sliding_window = 1024,
+                                 const SynthGemma4Geom& geom = {}) {
+    const std::uint32_t d_model = geom.d_model;
+    const std::uint32_t d_ff = geom.d_ff;
+    const std::uint32_t n_q = geom.n_q;
     constexpr std::uint32_t vocab = 256;
-    const std::vector<std::uint32_t> kv_expected = {2, 2, 2, 2, 2, 1};
+    const std::vector<std::uint32_t> kv_expected = {
+        geom.kv_swa, geom.kv_swa, geom.kv_swa, geom.kv_swa, geom.kv_swa, geom.kv_global};
 
     std::mt19937 rng(2026);
     std::vector<TensorSpec> tensors;
@@ -142,7 +157,7 @@ void write_synthetic_gemma4_gguf(const std::filesystem::path& path,
 
     for (std::uint32_t l = 0; l < 6; ++l) {
         const bool swa = l < 5;
-        const std::uint32_t d_head = swa ? 64u : 128u;
+        const std::uint32_t d_head = swa ? geom.d_head_swa : geom.d_head_global;
         const std::uint32_t n_kv = kv_expected[l];
         const std::string p = "blk." + std::to_string(l) + ".";
         tensors.push_back(make_f32_tensor(p + "attn_norm.weight", {d_model}, 1.0f));
@@ -175,10 +190,10 @@ void write_synthetic_gemma4_gguf(const std::filesystem::path& path,
     ku("gemma4.feed_forward_length", d_ff);
     ku("gemma4.attention.head_count", n_q);
     kf("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
-    ku("gemma4.attention.key_length", 128);
-    ku("gemma4.attention.value_length", 128);
-    ku("gemma4.attention.key_length_swa", 64);
-    ku("gemma4.attention.value_length_swa", 64);
+    ku("gemma4.attention.key_length", geom.d_head_global);
+    ku("gemma4.attention.value_length", geom.d_head_global);
+    ku("gemma4.attention.key_length_swa", geom.d_head_swa);
+    ku("gemma4.attention.value_length_swa", geom.d_head_swa);
     ku("gemma4.attention.sliding_window", sliding_window);
     append_kv_bool_array(kvs, "gemma4.attention.sliding_window_pattern", {1, 1, 1, 1, 1, 0});
     ++kv_count;
@@ -186,8 +201,8 @@ void write_synthetic_gemma4_gguf(const std::filesystem::path& path,
     ++kv_count;
     kf("gemma4.rope.freq_base", 1000000.0f);
     kf("gemma4.rope.freq_base_swa", 10000.0f);
-    ku("gemma4.rope.dimension_count", 128);
-    ku("gemma4.rope.dimension_count_swa", 64);
+    ku("gemma4.rope.dimension_count", geom.d_head_global);
+    ku("gemma4.rope.dimension_count_swa", geom.d_head_swa);
     kf("gemma4.final_logit_softcapping", 30.0f);
     ku("gemma4.attention.shared_kv_layers", 0);
     ku("gemma4.embedding_length_per_layer_input", 0);
@@ -853,4 +868,49 @@ TEST_CASE("Gemma4 chunk invariance: chunk=1 and chunk=2048 logits agree") {
         pool.unload();
         CHECK(ledger.reserved_bytes() == 0);
     }
+}
+
+// #110: the real Gemma-4-12b parity run is a cold Q8_0 prefill of a prompt
+// longer than the sliding window, at 16 Q heads / 8 SWA KV / 1 global KV and
+// head dims 256 (SWA) / 512 (global). Chunk invariance must hold there too:
+// the residual against the oracle cannot be blamed on chunking if m1infer
+// agrees with itself between a 1-token and a whole-prompt chunk.
+TEST_CASE("Gemma4 real-geometry chunk invariance: Q8_0 and F16 KV across the SWA window") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_realgeom.gguf"};
+    SynthGemma4Geom geom;
+    geom.d_model = 1024;
+    geom.d_ff = 2048;
+    geom.n_q = 16;
+    geom.d_head_swa = 256;
+    geom.d_head_global = 512;
+    geom.kv_swa = 8;
+    geom.kv_global = 1;
+    write_synthetic_gemma4_gguf(tmp.path, /*sliding_window=*/128, geom);
+
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    auto pool = RamResidentModelPool::load(gguf, ledger);
+    m1infer::core::Gemma4RunnerOptions opts;
+    opts.max_chunk_tokens = 2048;
+    Gemma4Runner runner(gguf, pool, opts);
+
+    // 200 tokens: longer than the 128-token window and more than one KV page.
+    std::vector<std::int32_t> prompt(200);
+    for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = (i * 7 + 3) % 256;
+
+    for (const auto kv_type : {KvQuantType::F16, KvQuantType::Q8_0}) {
+        auto run = [&](std::uint32_t chunk) {
+            runner.prefill_runner().set_max_chunk_tokens(chunk);
+            auto st = runner.create_prefix_state(1024, kv_type);
+            return runner.eval_logits_f32(prompt, st);
+        };
+        const auto logits_chunk1 = run(1);
+        const auto logits_chunk2048 = run(2048);
+        m1infer::test::check_logits_chunk_invariant(
+            logits_chunk1, logits_chunk2048,
+            kv_type == KvQuantType::F16 ? "Gemma4 real geometry F16 KV"
+                                        : "Gemma4 real geometry Q8_0 KV");
+    }
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
 }
