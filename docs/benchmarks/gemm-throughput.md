@@ -300,3 +300,55 @@ python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer \
     --model Qwen3.6-35B-A3B=/path/to/Qwen3.6-35B-A3B.gguf \
     --model Gemma-4-26B-A4B=/path/to/Gemma-4-26B-A4B.gguf
 ```
+
+## Decode GEMV bandwidth on the decode path (#40)
+
+The prefill tables above measure `encode_gemm`. Decode and the LM head
+dispatch through `encode_linear`, i.e. the small-batch GEMV at `M = 1`; the
+dedicated `encode_gemv` kernels are a separate path. The diagnostic case
+`Decode linear M=1 bandwidth diagnostic [perf]` in `tests/test_dense_kernels.cpp`
+measures exactly what decode calls (`N=15360, K=4096`, F16 activations and
+output, 32 launches per timed window, 5 trials, GPU timestamps, median).
+
+Before-table = `origin/main` at e488a74. After = this branch. Both on the same
+16 GiB M1, Release build with `-DM1INFER_PERF_TESTS=ON`. The dedicated-kernel
+column is the `GEMV decode bandwidth microbenchmark` case (`encode_gemv`) on
+the same weights, i.e. the ceiling the decode path is trying to reach.
+
+| Format | Decode before (GB/s) | Decode after (GB/s) | Dedicated kernel (GB/s) |
+|---|---:|---:|---:|
+| Q4_K   | 54.0 | 54.8 | 61.5 |
+| Q5_K   | 46.9 | 47.2 | 44.5 |
+| Q6_K   | 56.5 | 57.0 | 60.8 |
+| Q8_0   | 60.6 | 61.1 | 60.7 |
+| IQ4_XS | **36.3** | **61.5** | 61.1 |
+
+Host: 1-minute load average 1.7-1.9 for the before run and 1.25 for the after
+run (other agent work on a shared host), so the numbers are **PROVISIONAL**;
+a contended run of the same binary dipped to 22-48 GB/s with CV up to 34%.
+
+### What changed
+
+IQ4_XS was the only format whose decode path lagged its dedicated kernel by a
+wide margin. Its batch kernel ran one output row per simdgroup with a 32-thread
+per-block split; the dedicated kernel runs four rows per simdgroup with 16
+threads per block and two blocks in flight, so each x slice is loaded once for
+four rows. `gemv_batch_iq4_xs` now uses that same per-lane partition and block
+dot for every `M`, with scalar accumulators at `M = 1` and the unguarded
+full-row loop the dedicated kernel has. The M=5/M=1 verification path stays
+bit-identical because the per-row arithmetic does not depend on `M` (the
+`Small-M linear is bit-identical per row to M=1` case now checks `M = 2, 5, 8`).
+The fused multi-projection IQ4_XS kernel was moved to the same per-row math so a
+fused projection equals encoding it alone.
+
+Q5_K is unchanged and remains the one format below the 50 GB/s floor: its
+dedicated M=1 kernel is itself only 44.5 GB/s, so the gap is in the Q5_K inner
+loop (16 threads per block, redundant `qh`/scale reads), not in the decode
+dispatch. A branch-on-`hi_ir` scale unpack and a bounds-check-free fast path were
+tried and measured 43.4 and 46.6 GB/s, so both were dropped.
+
+### M = 5 gate
+
+`Small-batch GEMV M=5 stays off the GEMM cliff across formats [perf]`
+(M=5 batch / M=5 GEMM, limit 0.8) at load 1.8: Q4_K 0.45, Q5_K 0.53,
+Q6_K 0.55, Q8_0 0.44, IQ4_XS 0.45. Green.
