@@ -9,7 +9,7 @@ namespace {
 
 using namespace m1infer::server;
 
-std::string join_reasoning(Gemma4StreamParser& p, const std::string& text) {
+std::string join_reasoning(StreamParser& p, const std::string& text) {
     std::string reasoning;
     for (char c : text) {
         auto d = p.push(std::string(1, c));
@@ -23,7 +23,7 @@ std::string join_reasoning(Gemma4StreamParser& p, const std::string& text) {
 } // namespace
 
 TEST_CASE("Gemma4StreamParser thought channel to reasoning_content") {
-    Gemma4StreamParser p;
+    StreamParser p(gemma4_stream_grammar());
     const std::string text = "<|channel>thought\nI think therefore I am\n<channel|>Hello!";
     const std::string reasoning = join_reasoning(p, text);
     CHECK(p.reasoning_text() == "I think therefore I am\n");
@@ -35,7 +35,7 @@ TEST_CASE("Gemma4StreamParser thought channel to reasoning_content") {
 }
 
 TEST_CASE("Gemma4StreamParser plain content passes through") {
-    Gemma4StreamParser p;
+    StreamParser p(gemma4_stream_grammar());
     auto d = p.push("Just an answer");
     auto tail = p.flush();
     CHECK(p.content_text() == "Just an answer");
@@ -43,7 +43,7 @@ TEST_CASE("Gemma4StreamParser plain content passes through") {
 }
 
 TEST_CASE("Gemma4StreamParser tool call to delta.tool_calls") {
-    Gemma4StreamParser p;
+    StreamParser p(gemma4_stream_grammar());
     const std::string text =
         "<|channel>thought\nneed weather\n<channel|>"
         "<|tool_call>call:get_weather{location:<|\"|>Paris<|\"|>,units:<|\"|>celsius<|\"|>}<tool_call|>";
@@ -61,7 +61,7 @@ TEST_CASE("Gemma4StreamParser tool call to delta.tool_calls") {
 }
 
 TEST_CASE("Gemma4StreamParser nested and typed tool arguments") {
-    Gemma4StreamParser p;
+    StreamParser p(gemma4_stream_grammar());
     p.push("<|tool_call>call:search{query:<|\"|>a b<|\"|>,limit:3,ratio:1.5,"
            "flag:true,missing:null,opts:{deep:false},tags:[<|\"|>x<|\"|>,2]}<tool_call|>");
     p.flush();
@@ -76,7 +76,7 @@ TEST_CASE("Gemma4StreamParser nested and typed tool arguments") {
 }
 
 TEST_CASE("Gemma4StreamParser malformed tool call falls back to raw content") {
-    Gemma4StreamParser p;
+    StreamParser p(gemma4_stream_grammar());
     const std::string text = "hi<|tool_call>call:broken{unclosed<tool_call|>";
     p.push(text);
     p.flush();
@@ -85,7 +85,7 @@ TEST_CASE("Gemma4StreamParser malformed tool call falls back to raw content") {
 }
 
 TEST_CASE("Gemma4StreamParser truncated tool call flushes as content") {
-    Gemma4StreamParser p;
+    StreamParser p(gemma4_stream_grammar());
     p.push("<|tool_call>call:never_finishes{x:1}");
     auto tail = p.flush();
     CHECK(p.tool_calls().empty());
@@ -96,7 +96,7 @@ TEST_CASE("Gemma4StreamParser truncated tool call flushes as content") {
 TEST_CASE("Gemma4StreamParser reasoning_budget force-closes mid-thought") {
     StreamParserOptions opts;
     opts.reasoning_budget = 2;
-    Gemma4StreamParser p(opts);
+    StreamParser p(gemma4_stream_grammar(), opts);
     p.push_token("<|channel>thought\n");
     p.push_token("thinking ");
     p.push_token("more thoughts");
@@ -111,7 +111,7 @@ TEST_CASE("Gemma4StreamParser reasoning_budget force-closes mid-thought") {
 TEST_CASE("Gemma4StreamParser reasoning disabled suppresses thought") {
     StreamParserOptions opts;
     opts.reasoning_budget = 0;
-    Gemma4StreamParser p(opts);
+    StreamParser p(gemma4_stream_grammar(), opts);
     p.push("<|channel>thought\nsecret\n<channel|>shown");
     p.flush();
     CHECK(p.reasoning_text().empty());
@@ -121,7 +121,7 @@ TEST_CASE("Gemma4StreamParser reasoning disabled suppresses thought") {
 TEST_CASE("Gemma4StreamParser starts_in_reasoning for continuation prompts") {
     StreamParserOptions opts;
     opts.starts_in_reasoning = true;
-    Gemma4StreamParser p(opts);
+    StreamParser p(gemma4_stream_grammar(), opts);
     p.push("inner thought<channel|>outer");
     p.flush();
     CHECK(p.reasoning_text() == "inner thought");
@@ -132,7 +132,7 @@ TEST_CASE("Gemma4StreamParser reasoning_budget truncation mid-UTF-8 drops partia
     StreamParserOptions opts;
     opts.reasoning_budget = 1;
     opts.starts_in_reasoning = true;
-    Gemma4StreamParser p(opts);
+    StreamParser p(gemma4_stream_grammar(), opts);
     const std::string e_acute = "\xC3\xA9"; // é
     auto d0 = p.push_token("caf" + e_acute.substr(0, 1));
     CHECK(d0.reasoning_just_closed);
@@ -149,7 +149,7 @@ TEST_CASE("Gemma4StreamParser reasoning_budget truncation mid-tag/XML fragment t
     StreamParserOptions opts;
     opts.reasoning_budget = 2;
     opts.starts_in_reasoning = true;
-    Gemma4StreamParser p(opts);
+    StreamParser p(gemma4_stream_grammar(), opts);
     auto d0 = p.push_token("plan:\n```xml\n<tool_ca");
     CHECK(d0.reasoning_content.find("<tool_ca") == std::string::npos);
     auto d1 = p.push_token("ll> still thinking");
