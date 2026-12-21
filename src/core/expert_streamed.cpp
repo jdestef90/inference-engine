@@ -497,6 +497,14 @@ void ExpertStreamer::Batch::wait() {
     }
 }
 
+bool ExpertStreamer::Batch::done() const {
+    if (!state_) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->finished;
+}
+
 std::vector<ExpertStreamer::Job> expert_stream_jobs(const weights::ExpertExtent& ext,
                                                     bool is_m1pack, void* dst) {
     auto* base = static_cast<std::uint8_t*>(dst);

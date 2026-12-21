@@ -608,6 +608,129 @@ TEST_CASE("Qwen35MoeRunner deferred-miss decode: miss-heavy steady state never p
     CHECK(adaptive.counts.dispatches <= classic.counts.dispatches);
 }
 
+TEST_CASE("Qwen35MoeRunner decode I/O pipeline drains without blocking") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_pipe.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen35Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL; // F16 gate+up+down
+    std::vector<std::int32_t> tokens(24);
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(20 + (i * 13) % 200);
+    }
+
+    struct Result {
+        std::uint64_t drains = 0;
+        std::uint64_t blocking = 0;
+        std::uint64_t waits = 0;
+        std::uint64_t encoders = 0;
+    };
+    auto run = [&](bool pipeline) {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        // Half the experts fit: a warm-ish cache that must miss, so the
+        // pipeline has real load batches to overlap.
+        lopts.expert_cache_capacity_bytes_override = 4 * slot_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        Qwen35MoeRunnerOptions ropts;
+        ropts.max_chunk_tokens = 300;
+        ropts.no_shader_cache = true;
+        ropts.deferred_miss_decode = false; // exercise the classic miss path
+        ropts.pipeline_expert_io = pipeline;
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+        auto state = runner->create_prefix_state(4096);
+        m1infer::metal::set_dispatch_counting(true);
+        m1infer::metal::reset_dispatch_counts();
+        for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+            runner->decode_step(tokens[i], i, state);
+        }
+        const auto counts = m1infer::metal::dispatch_counts();
+        m1infer::metal::set_dispatch_counting(false);
+        Result r{runner->io_drains(), runner->io_blocking_drains(), counts.waits,
+                 counts.encoders};
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+        return r;
+    };
+
+    const Result pipelined = run(/*pipeline=*/true);
+    const Result blocking = run(/*pipeline=*/false);
+
+    CHECK(pipelined.drains > 0);
+    // The GPU is the only waiter: every drain happens after the joined command
+    // buffer consumed the load event, so the host never blocks.
+    CHECK(pipelined.blocking == 0);
+    // The blocking path submits and immediately waits, so the host pays a
+    // command-buffer wait that the pipelined path folds into the next layer.
+    CHECK(pipelined.waits < blocking.waits);
+    CHECK(pipelined.encoders <= blocking.encoders);
+}
+
+// #159: the pipeline only changes *when* the host waits, never the math. The
+// Expert Cache is cleared before every token so every routed expert is a
+// forced miss loaded from storage (and no admission can evict a slot that an
+// in-flight dispatch still reads); the pipelined and blocking paths must
+// produce bitwise-identical candidates.
+TEST_CASE("Qwen35MoeRunner decode I/O pipeline is bitwise identical to blocking") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_pipeeq.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen35Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+    std::vector<std::int32_t> tokens(16);
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(20 + (i * 13) % 200);
+    }
+
+    auto run = [&](bool pipeline) {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.expert_cache_capacity_bytes_override = 16 * slot_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        Qwen35MoeRunnerOptions ropts;
+        ropts.max_chunk_tokens = 300;
+        ropts.no_shader_cache = true;
+        ropts.deferred_miss_decode = false;
+        ropts.pipeline_expert_io = pipeline;
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+        auto state = runner->create_prefix_state(4096);
+        std::vector<std::vector<m1infer::metal::TopKCandidate>> out;
+        std::uint64_t misses = 0;
+        for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+            pool.expert_cache().clear();
+            const auto m0 = pool.expert_cache().stats().misses;
+            const auto cands = runner->decode_step(tokens[i], i, state);
+            misses += pool.expert_cache().stats().misses - m0;
+            out.emplace_back(cands.begin(), cands.end());
+        }
+        CHECK(misses > 0);
+        CHECK(runner->io_drains() > 0);
+        if (pipeline) {
+            // The GPU is the only waiter: every drain happens after the joined
+            // command buffer consumed the load event.
+            CHECK(runner->io_blocking_drains() == 0);
+        }
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+        return out;
+    };
+
+    const auto pipelined = run(/*pipeline=*/true);
+    const auto blocking = run(/*pipeline=*/false);
+    REQUIRE(pipelined.size() == blocking.size());
+    for (std::size_t t = 0; t < pipelined.size(); ++t) {
+        REQUIRE(pipelined[t].size() == blocking[t].size());
+        for (std::size_t j = 0; j < pipelined[t].size(); ++j) {
+            CHECK(pipelined[t][j].token_id == blocking[t][j].token_id);
+            CHECK(pipelined[t][j].logit == blocking[t][j].logit);
+        }
+    }
+}
+
 TEST_CASE("Qwen35MoeRunner synthetic: mixed expert quant types across layers dispatch per-layer") {
     TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_mixed.gguf"};
     write_synthetic_qwen35moe_gguf(tmp.path, /*mixed_expert_types=*/true);
