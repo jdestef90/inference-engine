@@ -114,14 +114,8 @@ public:
     // Loads `entry`'s weights/pools (no-op when already resident). Invoked by
     // the Model Coordinator inside the zero-overlap swap protocol, after the
     // outgoing model was flushed, released, and verified at 0 resident bytes.
-    virtual void load_model(const ModelEntry& entry,
-                            const std::function<void()>& on_keepalive);
-    void load_model(const core::ModelDescriptor& desc,
-                    const std::function<void()>& on_keepalive) final {
-        ModelEntry entry;
-        static_cast<core::ModelDescriptor&>(entry) = desc;
-        load_model(entry, on_keepalive);
-    }
+    // The coordinator seam is `core::ModelDescriptor`; there is no sliced
+    // ModelEntry overload.
     // Resident model bytes per the Memory Ledger (0 when unloaded).
     std::uint64_t resident_model_bytes() const override;
     // Memory-pressure ladder step 1: flush then shed cold in-RAM Prefix State.
@@ -144,11 +138,6 @@ public:
 protected:
     std::function<bool(std::size_t)> expert_cache_trim_callback_;
 };
-
-inline void GenerationEngine::load_model(const ModelEntry&,
-                                         const std::function<void()>& on_keepalive) {
-    if (on_keepalive) on_keepalive();
-}
 
 inline std::uint64_t GenerationEngine::resident_model_bytes() const {
     const EngineStatus st = status();

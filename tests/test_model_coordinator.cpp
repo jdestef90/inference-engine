@@ -91,7 +91,8 @@ public:
         return r;
     }
 
-    void load_model(const ModelEntry& entry, const std::function<void()>&) override {
+    void load_model(const m1infer::core::ModelDescriptor& entry,
+                    const std::function<void()>&) override {
         if (fail_load_b && entry.id == "model-b") {
             throw std::runtime_error("unsupported architecture");
         }
@@ -473,11 +474,11 @@ TEST_CASE("coordinator: critical memory pressure runs the whole ladder in one ev
 }
 
 // ---------------------------------------------------------------------------
-// UnifiedEngine live-path delegation (code-review finding #1): the engine the
-// CLI actually builds must forward load/shed/trim/chunk to the picked
-// per-architecture engine. A missing weights file must surface as a throw
-// from load_model -- never as a coordinator "Loaded" claim over empty pools
-// (the old base-class no-op load_model made --preload lie).
+// Unified engine live path (code-review finding #1): the engine the CLI
+// actually builds must route load/shed/trim/chunk to the selected family
+// strategy. A missing weights file must surface as a throw from load_model --
+// never as a coordinator "Loaded" claim over empty pools (the old base-class
+// no-op load_model made --preload lie).
 // ---------------------------------------------------------------------------
 
 TEST_CASE("unified engine: load_model for a missing file throws instead of no-op success") {

@@ -724,7 +724,8 @@ public:
         return "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
                "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
     }
-    void load_model(const ModelEntry& entry, const std::function<void()>& on_keepalive) override {
+    void load_model(const m1infer::core::ModelDescriptor& entry,
+                    const std::function<void()>& on_keepalive) override {
         ++load_calls;
         loaded_flag = true;
         loaded_id_str = entry.id;
