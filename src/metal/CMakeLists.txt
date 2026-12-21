@@ -1,6 +1,6 @@
 # metal — isolated Obj-C++ bridge (ADR-0005): zero-copy vm_allocate-backed
 # MTLBuffers, runtime shader compilation with MTLBinaryArchive caching.
-# .mm + -fobjc-arc apply strictly here.
+# .mm + -fobjc-arc apply to this bridge and the platform bridge (ADR-0008).
 add_library(m1infer_metal STATIC)
 add_library(m1infer::metal ALIAS m1infer_metal)
 
@@ -17,14 +17,13 @@ target_sources(m1infer_metal
     hyper_connection.mm
     bf16_kernels.mm
     sparse_indexer.mm
-    memory_pressure.mm
     sha256.cpp)
 
 target_include_directories(m1infer_metal
   PUBLIC include)
 
 # -fobjc-arc strictly on .mm files in this library.
-set_source_files_properties(zero_copy_buffer.mm shader_runtime.mm dense_kernels.mm moe_kernels.mm shared_event_sync.mm paged_attention.mm gated_delta_net.mm ple.mm hyper_connection.mm bf16_kernels.mm sparse_indexer.mm memory_pressure.mm
+set_source_files_properties(zero_copy_buffer.mm shader_runtime.mm dense_kernels.mm moe_kernels.mm shared_event_sync.mm paged_attention.mm gated_delta_net.mm ple.mm hyper_connection.mm bf16_kernels.mm sparse_indexer.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 target_link_libraries(m1infer_metal

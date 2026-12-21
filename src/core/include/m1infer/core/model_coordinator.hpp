@@ -1,6 +1,7 @@
 #pragma once
 
 #include <m1infer/core/expert_streamed.hpp>
+#include <m1infer/core/memory_pressure.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -19,8 +21,6 @@ inline constexpr std::uint32_t kCoordinatorMidChunkTokens = 1024;
 inline constexpr std::uint32_t kCoordinatorMinChunkTokens = 512;
 
 enum class CoordinatorState { Unloaded, Loaded, Unloading };
-
-enum class MemoryPressureLevel { Normal, Warn, Critical };
 
 struct UnloadOptions {
     bool force = false; // false: drain the active turn; true: cancel it first
@@ -159,9 +159,11 @@ public:
     //   3 chunk 2048->1024 -> 4 chunk 1024->512 -> 5 reject new turns (503).
     void handle_memory_pressure(MemoryPressureLevel level);
 
-    // Registers / cancels the live macOS DISPATCH_SOURCE_TYPE_MEMORYPRESSURE
-    // listener routed directly to handle_memory_pressure().
-    bool install_memory_pressure_listener();
+    // Installs / cancels a live memory-pressure listener routed to
+    // handle_memory_pressure() (Darwin adapter: m1infer::platform).
+    // A second install keeps the first listener; returns false when the
+    // listener is null or its source is unavailable.
+    bool install_memory_pressure_listener(std::unique_ptr<MemoryPressureListener> listener);
     void cancel_memory_pressure_listener();
 
     bool accepting_turns() const;
@@ -206,7 +208,7 @@ private:
     std::atomic<bool> cancel_active_{false};
     std::atomic<bool> turn_active_{false};
     std::atomic<double> last_swap_ms_{0.0};
-    void* pressure_source_ = nullptr;
+    std::unique_ptr<MemoryPressureListener> pressure_listener_;
 };
 
 } // namespace m1infer::core

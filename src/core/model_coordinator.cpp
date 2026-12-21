@@ -1,7 +1,5 @@
 #include <m1infer/core/model_coordinator.hpp>
 
-#include <m1infer/metal/memory_pressure.hpp>
-
 #include <algorithm>
 #include <utility>
 
@@ -282,23 +280,21 @@ void ModelCoordinator::handle_memory_pressure(MemoryPressureLevel level) {
     }
 }
 
-bool ModelCoordinator::install_memory_pressure_listener() {
-    if (pressure_source_) return true;
-    auto callback = +[](int level, void* ctx) {
-        auto* self = static_cast<ModelCoordinator*>(ctx);
-        const MemoryPressureLevel parsed = level >= 2   ? MemoryPressureLevel::Critical
-                                           : level == 1 ? MemoryPressureLevel::Warn
-                                                        : MemoryPressureLevel::Normal;
-        self->handle_memory_pressure(parsed);
-    };
-    pressure_source_ = ::m1infer::metal::install_memory_pressure_listener(callback, this);
-    return pressure_source_ != nullptr;
+bool ModelCoordinator::install_memory_pressure_listener(
+    std::unique_ptr<MemoryPressureListener> listener) {
+    if (pressure_listener_) return true;
+    if (!listener) return false;
+    if (!listener->start([this](MemoryPressureLevel level) { handle_memory_pressure(level); })) {
+        return false;
+    }
+    pressure_listener_ = std::move(listener);
+    return true;
 }
 
 void ModelCoordinator::cancel_memory_pressure_listener() {
-    if (pressure_source_) {
-        ::m1infer::metal::cancel_memory_pressure_listener(pressure_source_);
-        pressure_source_ = nullptr;
+    if (pressure_listener_) {
+        pressure_listener_->stop();
+        pressure_listener_.reset();
     }
 }
 

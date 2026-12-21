@@ -27,6 +27,7 @@
 namespace {
 
 using namespace m1infer::server;
+using m1infer::core::MemoryPressureLevel;
 
 std::string tool_block(const std::string& name, const std::string& params) {
     return "<tool_call>\n<function=" + name + ">\n" + params + "</function>\n</tool_call>";
@@ -1521,18 +1522,18 @@ TEST_CASE("http: memory pressure ladder steps the chunk down then returns retrya
     TestServer ts(std::move(owned));
     auto cli = ts.client();
 
-    ts.server.handle_memory_pressure(MemoryPressureLevel::Warn); // shed
+    ts.server.coordinator().handle_memory_pressure(MemoryPressureLevel::Warn); // shed
     CHECK(fake->shed_calls.load() >= 1);
-    ts.server.handle_memory_pressure(MemoryPressureLevel::Warn); // expert trim
-    ts.server.handle_memory_pressure(MemoryPressureLevel::Warn); // chunk 1024
+    ts.server.coordinator().handle_memory_pressure(MemoryPressureLevel::Warn); // expert trim
+    ts.server.coordinator().handle_memory_pressure(MemoryPressureLevel::Warn); // chunk 1024
     CHECK(fake->chunk_tokens == 1024);
-    ts.server.handle_memory_pressure(MemoryPressureLevel::Warn); // chunk 512
+    ts.server.coordinator().handle_memory_pressure(MemoryPressureLevel::Warn); // chunk 512
     CHECK(fake->chunk_tokens == 512);
     auto ok = cli.Post("/v1/chat/completions", chat_body("still accepted prompt"), "application/json");
     REQUIRE(ok);
     CHECK(ok->status == 200);
 
-    ts.server.handle_memory_pressure(MemoryPressureLevel::Warn); // reject new turns
+    ts.server.coordinator().handle_memory_pressure(MemoryPressureLevel::Warn); // reject new turns
     auto rejected = cli.Post("/v1/chat/completions", chat_body("rejected prompt words"),
                              "application/json");
     REQUIRE(rejected);
@@ -1544,7 +1545,7 @@ TEST_CASE("http: memory pressure ladder steps the chunk down then returns retrya
     REQUIRE(status);
     CHECK(status->body.find(R"("prefill_chunk_tokens":512)") != std::string::npos);
 
-    ts.server.handle_memory_pressure(MemoryPressureLevel::Normal);
+    ts.server.coordinator().handle_memory_pressure(MemoryPressureLevel::Normal);
     CHECK(fake->chunk_tokens == 2048);
     auto after = cli.Post("/v1/chat/completions", chat_body("accepted again prompt"), "application/json");
     REQUIRE(after);
