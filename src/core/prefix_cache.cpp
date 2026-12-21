@@ -1,5 +1,6 @@
 #include <m1infer/core/prefix_cache.hpp>
 
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -389,19 +390,42 @@ struct PrefixCache::Impl {
                                   !victim->checkpoints.empty() ||
                                   (!has_opaque_state && victim->page_id != kInvalidKvPageId);
         if (cfg.spill_callback && should_spill) {
-            PrefixSpillRecord rec;
-            rec.tokens = collect_path_tokens(victim);
-            rec.physical_page_ids = collect_path_pages(victim);
-            if (has_tip) {
-                rec.has_checkpoint = true;
-                rec.checkpoint = *victim->checkpoints[tip_idx].data;
-                rec.is_branch_tip = true;
-            } else if (!victim->checkpoints.empty()) {
-                rec.has_checkpoint = true;
-                rec.checkpoint = *victim->checkpoints.back().data;
-                rec.is_branch_tip = false;
+            // For hybrid models every checkpoint is independently resumable
+            // state, and several can sit on one node (a SystemBoundary and the
+            // TurnTip that follows it). Spill each one as its own segment,
+            // truncated to the token it can actually resume from, so evicting
+            // the node never silently drops an anchor and a later branched
+            // turn does not fall back to an older Periodic checkpoint (#58).
+            if (has_opaque_state && !victim->checkpoints.empty()) {
+                for (const auto& cp : victim->checkpoints) {
+                    PrefixSpillRecord rec;
+                    rec.tokens = collect_path_tokens(victim, cp.data->token_pos);
+                    rec.physical_page_ids = collect_path_pages(victim);
+                    const std::uint32_t needed_pages =
+                        (cp.data->token_pos + cfg.page_tokens - 1u) / cfg.page_tokens;
+                    if (rec.physical_page_ids.size() > needed_pages) {
+                        rec.physical_page_ids.resize(needed_pages);
+                    }
+                    rec.has_checkpoint = true;
+                    rec.checkpoint = *cp.data;
+                    rec.is_branch_tip = cp.is_branch_tip;
+                    cfg.spill_callback(rec);
+                }
+            } else {
+                PrefixSpillRecord rec;
+                rec.tokens = collect_path_tokens(victim);
+                rec.physical_page_ids = collect_path_pages(victim);
+                if (has_tip) {
+                    rec.has_checkpoint = true;
+                    rec.checkpoint = *victim->checkpoints[tip_idx].data;
+                    rec.is_branch_tip = true;
+                } else if (!victim->checkpoints.empty()) {
+                    rec.has_checkpoint = true;
+                    rec.checkpoint = *victim->checkpoints.back().data;
+                    rec.is_branch_tip = false;
+                }
+                cfg.spill_callback(rec);
             }
-            cfg.spill_callback(rec);
         }
 
         for (auto& cp : victim->checkpoints) {
