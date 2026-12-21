@@ -92,34 +92,6 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
         lw.expert_layout = pool.expert_layout(l);
     }
 
-    layer_weights_views_.resize(cfg_.n_layers);
-    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
-        const auto& src = layers_[l];
-        auto& dst = layer_weights_views_[l];
-        dst.layer_idx = l;
-        dst.is_full_attention = src.is_full_attention;
-        dst.attn_norm = src.attn_norm;
-        dst.post_attention_norm = src.post_attention_norm;
-        dst.ffn_gate = src.shexp_gate;
-        dst.ffn_up = src.shexp_up;
-        dst.ffn_down = src.shexp_down;
-        dst.attn_qkv = src.attn_qkv;
-        dst.attn_gate = src.attn_gate;
-        dst.ssm_a = src.ssm_a;
-        dst.ssm_dt_bias = src.ssm_dt_bias;
-        dst.ssm_alpha = src.ssm_alpha;
-        dst.ssm_beta = src.ssm_beta;
-        dst.ssm_conv1d = src.ssm_conv1d;
-        dst.ssm_norm = src.ssm_norm;
-        dst.ssm_out = src.ssm_out;
-        dst.attn_q = src.attn_q;
-        dst.attn_k = src.attn_k;
-        dst.attn_v = src.attn_v;
-        dst.attn_output = src.attn_output;
-        dst.attn_q_norm = src.attn_q_norm;
-        dst.attn_k_norm = src.attn_k_norm;
-    }
-
     // Scratch layout for the allocated chunk ceiling.
     const std::size_t M = allocated_max_chunk_tokens_;
     const auto ssm_cfg = cfg_.ssm_config();
@@ -197,24 +169,6 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     if (ledger_ != nullptr) {
         scratch_reserved_ = ledger_->reserve(page_align(scratch_.size()), LedgerCategory::Scratch);
     }
-    prefill_runner_ = std::make_unique<Qwen35MoePrefillRunner>(*this);
-}
-
-PrefillStageResult Qwen35MoePrefillRunner::run_layer_stage(
-    void* cmd_buf,
-    const ActivationChunk& activation_chunk,
-    const LayerWeightsView& layer_weights,
-    ActivePrefixState& active_prefix_state) {
-    return owner_.run_layer_stage_impl(cmd_buf, activation_chunk, layer_weights,
-                                       active_prefix_state);
-}
-
-std::uint32_t Qwen35MoePrefillRunner::max_chunk_tokens() const {
-    return owner_.max_chunk_tokens();
-}
-
-void Qwen35MoePrefillRunner::set_max_chunk_tokens(std::uint32_t chunk_tokens) {
-    owner_.set_max_chunk_tokens(chunk_tokens);
 }
 
 Qwen35MoeRunner::~Qwen35MoeRunner() {
@@ -644,8 +598,7 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         void* pass_cmd = pending_warm_cmd_;
         pending_warm_cmd_ = nullptr;
-        act = prefill_runner_->run_layer_stage(pass_cmd, act, layer_weights_views_[l], state)
-                  .updated_activations;
+        act = run_layer_stage(pass_cmd, act, l, state).updated_activations;
     }
     cur_prefetch_ = {};
     pipeline_warm_cb_ = false;
@@ -662,11 +615,8 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     guard.active = false;
 }
 
-PrefillStageResult Qwen35MoeRunner::run_layer_stage_impl(void* cmd_buf,
-                                                          const ActivationChunk& act,
-                                                          const LayerWeightsView& layer_weights,
-                                                          ActivePrefixState& state) {
-    const std::uint32_t l = layer_weights.layer_idx;
+PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const ActivationChunk& act,
+                                                    std::uint32_t l, ActivePrefixState& state) {
     const std::uint32_t chunk_n = act.n_tokens;
     const std::size_t slot_off = off_slot_table_ +
         (static_cast<std::size_t>(l) & 1u) * cfg_.n_experts * sizeof(metal::MoEExpertSlot);

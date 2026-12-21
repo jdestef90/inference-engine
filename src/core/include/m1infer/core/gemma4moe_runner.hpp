@@ -43,26 +43,6 @@ struct Gemma4MoeRunnerOptions {
     bool pipeline_expert_io = true;
 };
 
-class Gemma4MoeRunner;
-
-// Concrete Metal PrefillRunner seam for Expert-Streamed Gemma-4-26B-A4B
-// (GLOSSARY: Prefill Runner, ADR-0004).
-class Gemma4MoePrefillRunner final : public PrefillRunner {
-public:
-    explicit Gemma4MoePrefillRunner(Gemma4MoeRunner& owner) : owner_(owner) {}
-
-    PrefillStageResult run_layer_stage(void* cmd_buf,
-                                       const ActivationChunk& activation_chunk,
-                                       const LayerWeightsView& layer_weights,
-                                       ActivePrefixState& active_prefix_state) override;
-
-    std::uint32_t max_chunk_tokens() const override;
-    void set_max_chunk_tokens(std::uint32_t chunk_tokens) override;
-
-private:
-    Gemma4MoeRunner& owner_;
-};
-
 // End-to-end Expert-Streamed Gemma-4-26B-A4B (gemma4 MoE) runner: pinned
 // dense layers (attention + shared GeGLU branch + router + norms) plus
 // two-mode NVMe expert streaming through the Expert Cache and Prefill
@@ -92,10 +72,6 @@ public:
     void* scratch_heap() const { return scratch_.native_heap(); }
     void* hidden_buffer() const { return scratch_.native_buffer(); }
     std::size_t hidden_offset() const { return off_hidden_; }
-    const LayerWeightsView& layer_weights_view(std::uint32_t layer) const {
-        return layer_weights_views_.at(layer);
-    }
-    PrefillRunner& prefill_runner() { return *prefill_runner_; }
     const ExpertCache::Stats& expert_cache_stats() const { return pool_->expert_cache().stats(); }
     // Decode tokens discarded because a routed expert was non-resident (#123).
     std::uint32_t deferred_miss_fallbacks() const { return deferred_miss_fallbacks_; }
@@ -156,11 +132,9 @@ private:
         ExpertLayerLayout expert_layout;
     };
 
-    friend class Gemma4MoePrefillRunner;
-    PrefillStageResult run_layer_stage_impl(void* cmd_buf,
-                                            const ActivationChunk& activation_chunk,
-                                            const LayerWeightsView& layer_weights,
-                                            ActivePrefixState& active_prefix_state);
+    PrefillStageResult run_layer_stage(void* cmd_buf, const ActivationChunk& activation_chunk,
+                                       std::uint32_t layer_idx,
+                                       ActivePrefixState& active_prefix_state);
 
     struct ModeAPrefetch {
         bool active = false;
@@ -217,13 +191,11 @@ private:
     metal::SharedEventSync shared_event_;
 
     std::vector<LayerView> layers_;
-    std::vector<LayerWeightsView> layer_weights_views_;
     TensorSlice token_embd_;
     TensorSlice output_norm_;
     TensorSlice output_weight_;
     // Global-layer proportional RoPE factors (rope_freqs.weight), if present.
     TensorSlice rope_freqs_;
-    std::unique_ptr<Gemma4MoePrefillRunner> prefill_runner_;
     ModeAPrefetch cur_prefetch_;
     bool pipeline_warm_cb_ = false;
     void* pending_warm_cmd_ = nullptr;

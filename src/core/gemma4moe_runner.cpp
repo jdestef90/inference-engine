@@ -105,29 +105,6 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
         lw.expert_layout = pool.expert_layout(l);
     }
 
-    layer_weights_views_.resize(cfg_.n_layers);
-    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
-        const auto& src = layers_[l];
-        auto& dst = layer_weights_views_[l];
-        dst.layer_idx = l;
-        dst.is_full_attention = true;
-        dst.attn_norm = src.attn_norm;
-        dst.post_attention_norm = src.post_attention_norm;
-        dst.ffn_gate = src.ffn_gate;
-        dst.ffn_up = src.ffn_up;
-        dst.ffn_down = src.ffn_down;
-        dst.ffn_norm = src.ffn_norm;
-        dst.ffn_post_norm = src.post_ffw_norm;
-        dst.layer_output_scale = src.layer_output_scale;
-        dst.has_layer_output_scale = src.has_layer_output_scale;
-        dst.attn_q = src.attn_q;
-        dst.attn_k = src.attn_k;
-        dst.attn_v = src.attn_v;
-        dst.attn_output = src.attn_output;
-        dst.attn_q_norm = src.attn_q_norm;
-        dst.attn_k_norm = src.attn_k_norm;
-    }
-
     // Scratch layout for the allocated chunk ceiling.
     const std::size_t M = allocated_max_chunk_tokens_;
     const std::size_t f16 = 2;
@@ -202,24 +179,6 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
     if (ledger_ != nullptr) {
         scratch_reserved_ = ledger_->reserve(page_align(scratch_.size()), LedgerCategory::Scratch);
     }
-    prefill_runner_ = std::make_unique<Gemma4MoePrefillRunner>(*this);
-}
-
-PrefillStageResult Gemma4MoePrefillRunner::run_layer_stage(
-    void* cmd_buf,
-    const ActivationChunk& activation_chunk,
-    const LayerWeightsView& layer_weights,
-    ActivePrefixState& active_prefix_state) {
-    return owner_.run_layer_stage_impl(cmd_buf, activation_chunk, layer_weights,
-                                       active_prefix_state);
-}
-
-std::uint32_t Gemma4MoePrefillRunner::max_chunk_tokens() const {
-    return owner_.max_chunk_tokens();
-}
-
-void Gemma4MoePrefillRunner::set_max_chunk_tokens(std::uint32_t chunk_tokens) {
-    owner_.set_max_chunk_tokens(chunk_tokens);
 }
 
 Gemma4MoeRunner::~Gemma4MoeRunner() {
@@ -574,8 +533,7 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         void* pass_cmd = pending_warm_cmd_;
         pending_warm_cmd_ = nullptr;
-        act = prefill_runner_->run_layer_stage(pass_cmd, act, layer_weights_views_[l], state)
-                  .updated_activations;
+        act = run_layer_stage(pass_cmd, act, l, state).updated_activations;
     }
     cur_prefetch_ = {};
     pipeline_warm_cb_ = false;
@@ -595,11 +553,8 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     guard.active = false;
 }
 
-PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
-                                                          const ActivationChunk& act,
-                                                          const LayerWeightsView& layer_weights,
-                                                          ActivePrefixState& state) {
-    const std::uint32_t l = layer_weights.layer_idx;
+PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const ActivationChunk& act,
+                                                    std::uint32_t l, ActivePrefixState& state) {
     const std::uint32_t chunk_n = act.n_tokens;
     void* sb = scratch_.native_buffer();
     const std::size_t slot_off = off_slot_table_ +
@@ -1232,8 +1187,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step_deferred_miss
     ActivationChunk act{sb, off_hidden_, 1, pos, cfg_.d_model};
     optimistic_layer_ = true;
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
-        act = prefill_runner_->run_layer_stage(cmd, act, layer_weights_views_[l], state)
-                  .updated_activations;
+        act = run_layer_stage(cmd, act, l, state).updated_activations;
     }
     optimistic_layer_ = false;
     {
