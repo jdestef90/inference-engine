@@ -539,7 +539,7 @@ GgufFile GgufFile::open(const std::filesystem::path& path) {
             }
             const std::uint32_t raw_type = r.read_pod<std::uint32_t>();
             desc.type = static_cast<GgmlType>(raw_type);
-            desc.offset = r.read_pod<std::uint64_t>();
+            desc.region_offset = r.read_pod<std::uint64_t>();
             desc.shard = shard;
             desc.byte_size = compute_tensor_bytes(desc.dims, desc.n_dims, desc.type);
             desc.is_skipped = is_skipped_tensor(file.architecture_, desc.name);
@@ -561,10 +561,10 @@ GgufFile GgufFile::open(const std::filesystem::path& path) {
         }
 
         for (auto& desc : parsed) {
-            if (desc.offset > r.file_size() - tensor_data_offset) {
+            if (desc.region_offset > r.file_size() - tensor_data_offset) {
                 throw GgufError("tensor offset out of bounds: " + desc.name);
             }
-            desc.file_offset = tensor_data_offset + desc.offset;
+            desc.file_offset = tensor_data_offset + desc.region_offset;
             if (desc.byte_size > r.file_size() - desc.file_offset) {
                 throw GgufError("tensor data extends past EOF: " + desc.name);
             }

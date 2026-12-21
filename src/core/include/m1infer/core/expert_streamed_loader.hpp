@@ -16,7 +16,7 @@
 namespace m1infer::core {
 
 struct LoadedDenseTensorView {
-    weights::DenseTensorDescriptor descriptor;
+    weights::TensorDescriptor descriptor;
     std::uint64_t buffer_offset = 0;
     void* data = nullptr;
 };

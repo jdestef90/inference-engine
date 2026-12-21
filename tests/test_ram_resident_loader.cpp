@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -74,6 +75,11 @@ struct TempFile {
 };
 
 } // namespace
+
+TEST_CASE("GgufFile and WeightPack are both WeightSource adapters") {
+    static_assert(std::is_base_of_v<WeightSource, GgufFile>);
+    static_assert(std::is_base_of_v<WeightSource, WeightPack>);
+}
 
 TEST_CASE("compute_ram_resident_budget partitions ceiling into weights, scratch, and 100% remaining prefix state") {
     MemoryLedger ledger(13.5);
