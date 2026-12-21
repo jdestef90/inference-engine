@@ -2,17 +2,20 @@
 #include <m1infer/server/json_support.hpp>
 
 #include <algorithm>
-#include <utility>
+#include <initializer_list>
 #include <optional>
 #include <utility>
 
 namespace m1infer::server {
 namespace {
 
-constexpr std::string_view kToolCallOpen = "<tool_call>";
-constexpr std::string_view kToolCallClose = "</tool_call>";
-constexpr std::string_view kFunctionClose = "</function>";
-constexpr std::string_view kParameterClose = "</parameter>";
+constexpr std::string_view kQwenToolCallOpen = "<tool_call>";
+constexpr std::string_view kQwenToolCallClose = "</tool_call>";
+constexpr std::string_view kQwenFunctionClose = "</function>";
+constexpr std::string_view kQwenParameterClose = "</parameter>";
+
+constexpr std::string_view kGemmaToolCallOpen = "<|tool_call>";
+constexpr std::string_view kGemmaToolCallClose = "<tool_call|>";
 
 bool is_space(char c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; }
 
@@ -29,26 +32,15 @@ bool all_space(std::string_view s) {
     return true;
 }
 
-// Longest suffix of s (shorter than tag) that is a proper prefix of tag.
-std::size_t partial_tag_suffix_len(std::string_view s, std::string_view tag) {
-    std::size_t best = 0;
-    const std::size_t max_check = std::min(s.size(), tag.size() - 1);
-    for (std::size_t len = 1; len <= max_check; ++len) {
-        if (s.substr(s.size() - len) == tag.substr(0, len)) {
-            best = len;
-        }
-    }
-    return best;
-}
-
-// Parse one complete raw `<tool_call>...</tool_call>` block. Returns nullopt
-// on any malformation (caller falls back to raw content).
-std::optional<ToolCallDelta> parse_tool_call(std::string_view raw, int index) {
-    if (!raw.starts_with(kToolCallOpen) || !raw.ends_with(kToolCallClose)) {
+// Parse one complete raw qwen35 `<tool_call>...</tool_call>` block. Returns
+// nullopt on any malformation (caller falls back to raw content).
+std::optional<ToolCallDelta> parse_qwen35_tool_call(std::string_view raw, int index) {
+    if (!raw.starts_with(kQwenToolCallOpen) || !raw.ends_with(kQwenToolCallClose)) {
         return std::nullopt;
     }
-    std::string_view inner = raw.substr(kToolCallOpen.size(),
-                                        raw.size() - kToolCallOpen.size() - kToolCallClose.size());
+    std::string_view inner =
+        raw.substr(kQwenToolCallOpen.size(),
+                   raw.size() - kQwenToolCallOpen.size() - kQwenToolCallClose.size());
     inner = trim(inner);
     constexpr std::string_view kFunctionOpen = "<function=";
     if (!inner.starts_with(kFunctionOpen)) {
@@ -68,11 +60,11 @@ std::optional<ToolCallDelta> parse_tool_call(std::string_view raw, int index) {
         }
     }
     std::string_view body = inner.substr(name_end + 1);
-    const std::size_t fn_close = body.find(kFunctionClose);
+    const std::size_t fn_close = body.find(kQwenFunctionClose);
     if (fn_close == std::string_view::npos) {
         return std::nullopt;
     }
-    if (!trim(body.substr(fn_close + kFunctionClose.size())).empty()) {
+    if (!trim(body.substr(fn_close + kQwenFunctionClose.size())).empty()) {
         return std::nullopt;
     }
     body = body.substr(0, fn_close);
@@ -100,13 +92,13 @@ std::optional<ToolCallDelta> parse_tool_call(std::string_view raw, int index) {
             }
         }
         std::string_view rest = body.substr(p_name_end + 1);
-        const std::size_t p_close = rest.find(kParameterClose);
+        const std::size_t p_close = rest.find(kQwenParameterClose);
         if (p_close == std::string_view::npos) {
             return std::nullopt;
         }
         const std::string_view value = trim(rest.substr(0, p_close));
         kvs.emplace_back(std::string(p_name), std::string(value));
-        body = rest.substr(p_close + kParameterClose.size());
+        body = rest.substr(p_close + kQwenParameterClose.size());
     }
 
     ToolCallDelta tc;
@@ -117,270 +109,16 @@ std::optional<ToolCallDelta> parse_tool_call(std::string_view raw, int index) {
     return tc;
 }
 
-} // namespace
-
-Qwen35StreamParser::Qwen35StreamParser(StreamParserOptions opts) : opts_(opts) {
-    if (opts_.starts_in_reasoning) {
-        mode_ = Mode::Reasoning;
-    }
-}
-
-std::size_t Qwen35StreamParser::incomplete_utf8_tail_len(std::string_view s) {
-    const std::size_t n = s.size();
-    if (n == 0) return 0;
-    std::size_t i = n;
-    std::size_t continuations = 0;
-    while (i > 0 && continuations < 3) {
-        const auto c = static_cast<unsigned char>(s[i - 1]);
-        if ((c & 0xC0u) == 0x80u) {
-            ++continuations;
-            --i;
-            continue;
-        }
-        std::size_t need = 0;
-        if ((c & 0xE0u) == 0xC0u) need = 1;
-        else if ((c & 0xF0u) == 0xE0u) need = 2;
-        else if ((c & 0xF8u) == 0xF0u) need = 3;
-        else return 0; // ASCII or invalid lead: sequence is not truncated here
-        if (continuations < need) {
-            return (n - (i - 1));
-        }
-        return 0;
-    }
-    return 0;
-}
-
-std::size_t Qwen35StreamParser::safe_prefix_len(std::string_view s, bool hold_angle_fragment) {
-    std::size_t safe = s.size() - incomplete_utf8_tail_len(s);
-    if (hold_angle_fragment) {
-        const std::size_t lt = s.rfind('<');
-        if (lt != std::string_view::npos && s.find('>', lt) == std::string_view::npos) {
-            safe = std::min(safe, lt);
-        }
-    }
-    return safe;
-}
-
-void Qwen35StreamParser::emit_reasoning(ParsedDelta& delta, std::string_view text) {
-    if (text.empty()) return;
-    if (opts_.reasoning_budget == 0) return; // thinking disabled: suppress
-    delta.reasoning_content.append(text);
-    reasoning_text_.append(text);
-}
-
-void Qwen35StreamParser::emit_content(ParsedDelta& delta, std::string_view text) {
-    if (text.empty()) return;
-    delta.content.append(text);
-    content_text_.append(text);
-}
-
-bool Qwen35StreamParser::in_reasoning() const {
-    return mode_ == Mode::Reasoning || (mode_ == Mode::Initial && opts_.starts_in_reasoning);
-}
-
-ParsedDelta Qwen35StreamParser::push(std::string_view piece) {
-    pending_.append(piece);
-    return process(/*final=*/false);
-}
-
-ParsedDelta Qwen35StreamParser::push_token(std::string_view piece) {
-    const bool was_reasoning = in_reasoning();
-    pending_.append(piece);
-    ParsedDelta delta = process(/*final=*/false);
-    if (was_reasoning) {
-        ++reasoning_tokens_;
-        if (opts_.reasoning_budget > 0 && mode_ == Mode::Reasoning &&
-            reasoning_tokens_ >= opts_.reasoning_budget) {
-            ParsedDelta close = clean_close_reasoning();
-            delta.reasoning_content += close.reasoning_content;
-            delta.content += close.content;
-            delta.reasoning_just_closed = true;
-        }
-    }
-    return delta;
-}
-
-ParsedDelta Qwen35StreamParser::force_close_reasoning() {
-    if (!in_reasoning()) return {};
-    return clean_close_reasoning();
-}
-
-ParsedDelta Qwen35StreamParser::clean_close_reasoning() {
-    ParsedDelta delta;
-    // Drop the held suffix: partial UTF-8 sequence, partial tag, or partial
-    // XML/code-fence fragment is never emitted. The conceptual injection of
-    // "</think>" is represented by reasoning_just_closed + the mode switch.
-    if (incomplete_utf8_tail_len(pending_) > 0) {
-        drop_leading_continuations_ = true;
-    }
-    pending_.clear();
-    // Trim a trailing un-emitted angle fragment from accumulated reasoning
-    // for consistency (bytes already streamed in earlier deltas cannot be
-    // retracted, but held fragments were never emitted by construction).
-    const std::size_t lt = reasoning_text_.rfind('<');
-    if (lt != std::string::npos && reasoning_text_.find('>', lt) == std::string::npos) {
-        reasoning_text_.erase(lt);
-    }
-    mode_ = Mode::Content;
-    reasoning_closed_ = true;
-    budget_exhausted_ = true;
-    delta.reasoning_just_closed = true;
-    return delta;
-}
-
-ParsedDelta Qwen35StreamParser::process(bool /*final*/) {
-    ParsedDelta delta;
-    while (true) {
-        if (mode_ == Mode::Initial) {
-            if (pending_.empty()) break;
-            if (pending_.size() < kThinkOpen.size() &&
-                kThinkOpen.substr(0, pending_.size()) == pending_) {
-                break; // may still become <think>
-            }
-            if (pending_.starts_with(kThinkOpen)) {
-                pending_.erase(0, kThinkOpen.size());
-                mode_ = Mode::Reasoning;
-                continue;
-            }
-            mode_ = Mode::Content;
-            continue;
-        }
-        if (mode_ == Mode::Reasoning) {
-            const std::size_t close = pending_.find(kThinkClose);
-            if (close != std::string::npos) {
-                emit_reasoning(delta, std::string_view(pending_).substr(0, close));
-                pending_.erase(0, close + kThinkClose.size());
-                mode_ = Mode::Content;
-                reasoning_closed_ = true;
-                delta.reasoning_just_closed = true;
-                continue;
-            }
-            const std::size_t safe = safe_prefix_len(pending_, /*hold_angle_fragment=*/true);
-            emit_reasoning(delta, std::string_view(pending_).substr(0, safe));
-            pending_.erase(0, safe);
-            break;
-        }
-        if (mode_ == Mode::Content) {
-            if (drop_leading_continuations_ && !pending_.empty()) {
-                const auto first = static_cast<unsigned char>(pending_.front());
-                if ((first & 0xC0u) == 0x80u) {
-                    pending_.erase(pending_.begin());
-                    continue;
-                }
-                drop_leading_continuations_ = false;
-            }
-            if (!opts_.parse_tool_calls) {
-                const std::size_t safe = safe_prefix_len(pending_, /*hold_angle_fragment=*/false);
-                emit_content(delta, std::string_view(pending_).substr(0, safe));
-                pending_.erase(0, safe);
-                break;
-            }
-            const std::size_t open = pending_.find(kToolCallOpen);
-            if (open != std::string::npos) {
-                std::string_view before = std::string_view(pending_).substr(0, open);
-                if (!(tool_sequence_ && all_space(before))) {
-                    emit_content(delta, before);
-                }
-                pending_.erase(0, open + kToolCallOpen.size());
-                tool_raw_ = std::string(kToolCallOpen);
-                mode_ = Mode::ToolCall;
-                continue;
-            }
-            std::size_t safe = pending_.size() - incomplete_utf8_tail_len(pending_);
-            safe = std::min(safe, pending_.size() - partial_tag_suffix_len(pending_, kToolCallOpen));
-            if (tool_sequence_) {
-                // Hold separator whitespace after a tool call until the next
-                // piece disambiguates tool-vs-content.
-                while (safe > 0 && is_space(pending_[safe - 1])) --safe;
-            }
-            emit_content(delta, std::string_view(pending_).substr(0, safe));
-            pending_.erase(0, safe);
-            break;
-        }
-        // Mode::ToolCall
-        const std::size_t close = pending_.find(kToolCallClose);
-        if (close == std::string::npos) {
-            tool_raw_ += pending_;
-            pending_.clear();
-            break;
-        }
-        const std::size_t total = close + kToolCallClose.size();
-        tool_raw_.append(pending_.substr(0, total));
-        pending_.erase(0, total);
-        if (auto tc = parse_tool_call(tool_raw_, next_tool_index_)) {
-            delta.tool_calls.push_back(*tc);
-            tool_calls_.push_back(*tc);
-            ++next_tool_index_;
-            tool_sequence_ = true;
-        } else {
-            // Malformed tool call: fall back to raw content, never swallow.
-            emit_content(delta, tool_raw_);
-            tool_sequence_ = false;
-        }
-        tool_raw_.clear();
-        mode_ = Mode::Content;
-    }
-    return delta;
-}
-
-ParsedDelta Qwen35StreamParser::flush() {
-    ParsedDelta delta = process(/*final=*/true);
-    if (mode_ == Mode::ToolCall) {
-        std::string raw = tool_raw_ + pending_;
-        emit_content(delta, raw);
-        tool_raw_.clear();
-        pending_.clear();
-        mode_ = Mode::Content;
-        return delta;
-    }
-    if (mode_ == Mode::Reasoning) {
-        const std::size_t safe = pending_.size() - incomplete_utf8_tail_len(pending_);
-        emit_reasoning(delta, std::string_view(pending_).substr(0, safe));
-        pending_.clear();
-        return delta;
-    }
-    // Initial/Content: release any held partial tag as raw content, dropping
-    // only a truncated trailing UTF-8 sequence. Whitespace held purely as a
-    // separator between tool calls is dropped at end of stream.
-    if (tool_sequence_ && mode_ == Mode::Content && all_space(pending_)) {
-        pending_.clear();
-        return delta;
-    }
-    const std::size_t safe = pending_.size() - incomplete_utf8_tail_len(pending_);
-    emit_content(delta, std::string_view(pending_).substr(0, safe));
-    pending_.clear();
-    return delta;
-}
-
-std::string Qwen35StreamParser::finish_reason(bool hit_length) const {
-    if (!tool_calls_.empty()) return "tool_calls";
-    if (hit_length) return "length";
-    return "stop";
-}
-
-// ---------------------------------------------------------------------------
-// Gemma4StreamParser
-// ---------------------------------------------------------------------------
-namespace {
-
-std::size_t partial_suffix_len(std::string_view s, std::string_view tag) {
-    std::size_t best = 0;
-    const std::size_t max_check = std::min(s.size(), tag.size() - 1);
-    for (std::size_t len = 1; len <= max_check; ++len) {
-        if (s.substr(s.size() - len) == tag.substr(0, len)) {
-            best = len;
-        }
-    }
-    return best;
-}
-
-std::optional<ToolCallDelta> parse_gemma_tool_call(std::string_view raw, int index) {
-    constexpr std::string_view kOpen = "<|tool_call>";
-    constexpr std::string_view kClose = "<tool_call|>";
-    if (!raw.starts_with(kOpen) || !raw.ends_with(kClose)) {
+// Parse one complete raw gemma4 `<|tool_call>call:name{...}<tool_call|>`
+// block. Returns nullopt on any malformation (caller falls back to raw
+// content).
+std::optional<ToolCallDelta> parse_gemma4_tool_call(std::string_view raw, int index) {
+    if (!raw.starts_with(kGemmaToolCallOpen) || !raw.ends_with(kGemmaToolCallClose)) {
         return std::nullopt;
     }
-    std::string_view inner = raw.substr(kOpen.size(), raw.size() - kOpen.size() - kClose.size());
+    std::string_view inner =
+        raw.substr(kGemmaToolCallOpen.size(),
+                   raw.size() - kGemmaToolCallOpen.size() - kGemmaToolCallClose.size());
     constexpr std::string_view kCall = "call:";
     if (!inner.starts_with(kCall)) {
         return std::nullopt;
@@ -411,15 +149,56 @@ std::optional<ToolCallDelta> parse_gemma_tool_call(std::string_view raw, int ind
     return tc;
 }
 
+// qwen35/qwen35moe: ` thinking...</think>` and XML tool calls.
+class Qwen35Grammar final : public StreamGrammar {
+public:
+    std::string_view reasoning_open() const override { return "<think>"; }
+    std::string_view reasoning_close() const override { return "</think>"; }
+    std::string_view tool_open() const override { return kQwenToolCallOpen; }
+    std::string_view tool_close() const override { return kQwenToolCallClose; }
+    std::optional<ToolCallDelta> parse_tool_call(std::string_view raw,
+                                                 int index) const override {
+        return parse_qwen35_tool_call(raw, index);
+    }
+};
+
+// gemma4: `<|channel>thought...<channel|>` and the Gemma DSL tool calls.
+class Gemma4Grammar final : public StreamGrammar {
+public:
+    std::string_view reasoning_open() const override { return "<|channel>"; }
+    std::string_view reasoning_close() const override { return "<channel|>"; }
+    std::string_view tool_open() const override { return kGemmaToolCallOpen; }
+    std::string_view tool_close() const override { return kGemmaToolCallClose; }
+    std::string_view reasoning_name() const override { return "thought"; }
+    bool reasoning_reopens_from_content() const override { return true; }
+    bool strip_newline_after_reasoning_name() const override { return true; }
+    bool scans_accumulated_tool_call() const override { return true; }
+    std::optional<ToolCallDelta> parse_tool_call(std::string_view raw,
+                                                 int index) const override {
+        return parse_gemma4_tool_call(raw, index);
+    }
+};
+
 } // namespace
 
-Gemma4StreamParser::Gemma4StreamParser(StreamParserOptions opts) : opts_(opts) {
+const StreamGrammar& qwen35_stream_grammar() {
+    static const Qwen35Grammar grammar;
+    return grammar;
+}
+
+const StreamGrammar& gemma4_stream_grammar() {
+    static const Gemma4Grammar grammar;
+    return grammar;
+}
+
+StreamParser::StreamParser(const StreamGrammar& grammar, StreamParserOptions opts)
+    : opts_(opts), grammar_(grammar) {
     if (opts_.starts_in_reasoning) {
         mode_ = Mode::Reasoning;
     }
 }
 
-std::size_t Gemma4StreamParser::incomplete_utf8_tail_len(std::string_view s) {
+std::size_t StreamParser::incomplete_utf8_tail_len(std::string_view s) {
     const std::size_t n = s.size();
     if (n == 0) return 0;
     std::size_t i = n;
@@ -435,38 +214,74 @@ std::size_t Gemma4StreamParser::incomplete_utf8_tail_len(std::string_view s) {
         if ((c & 0xE0u) == 0xC0u) need = 1;
         else if ((c & 0xF0u) == 0xE0u) need = 2;
         else if ((c & 0xF8u) == 0xF0u) need = 3;
-        else return 0;
-        return (continuations < need) ? (n - (i - 1)) : 0;
+        else return 0; // ASCII or invalid lead: sequence is not truncated here
+        if (continuations < need) {
+            return (n - (i - 1));
+        }
+        return 0;
     }
     return 0;
 }
 
-bool Gemma4StreamParser::in_reasoning() const {
-    return mode_ == Mode::Reasoning;
+// Longest suffix of s (shorter than tag) that is a proper prefix of tag.
+std::size_t StreamParser::partial_tag_suffix_len(std::string_view s, std::string_view tag) {
+    if (tag.empty()) return 0;
+    std::size_t best = 0;
+    const std::size_t max_check = std::min(s.size(), tag.size() - 1);
+    for (std::size_t len = 1; len <= max_check; ++len) {
+        if (s.substr(s.size() - len) == tag.substr(0, len)) {
+            best = len;
+        }
+    }
+    return best;
 }
 
-void Gemma4StreamParser::emit_reasoning(ParsedDelta& delta, std::string_view text) {
+std::size_t StreamParser::safe_prefix_len(std::string_view s,
+                                          std::initializer_list<std::string_view> held_tags,
+                                          bool hold_angle_fragment) {
+    std::size_t safe = s.size() - incomplete_utf8_tail_len(s);
+    for (std::string_view tag : held_tags) {
+        safe = std::min(safe, s.size() - partial_tag_suffix_len(s, tag));
+    }
+    if (hold_angle_fragment) {
+        const std::size_t lt = s.rfind('<');
+        if (lt != std::string_view::npos && s.find('>', lt) == std::string_view::npos) {
+            safe = std::min(safe, lt);
+        }
+    }
+    return safe;
+}
+
+void StreamParser::emit_reasoning(ParsedDelta& delta, std::string_view text) {
     if (text.empty()) return;
-    if (opts_.reasoning_budget == 0) return;
+    if (opts_.reasoning_budget == 0) return; // thinking disabled: suppress
     delta.reasoning_content.append(text);
     reasoning_text_.append(text);
 }
 
-void Gemma4StreamParser::emit_content(ParsedDelta& delta, std::string_view text) {
+void StreamParser::emit_content(ParsedDelta& delta, std::string_view text) {
     if (text.empty()) return;
     delta.content.append(text);
     content_text_.append(text);
 }
 
-ParsedDelta Gemma4StreamParser::push(std::string_view piece) {
-    pending_.append(piece);
-    return process(/*final=*/false);
+bool StreamParser::in_reasoning() const {
+    return mode_ == Mode::Reasoning || (mode_ == Mode::Initial && opts_.starts_in_reasoning);
 }
 
-ParsedDelta Gemma4StreamParser::push_token(std::string_view piece) {
+StreamParser::Mode StreamParser::enter_reasoning() {
+    return grammar_.reasoning_name().empty() ? Mode::Reasoning : Mode::ReasoningName;
+}
+
+ParsedDelta StreamParser::push(std::string_view piece) {
+    pending_.append(piece);
+    return process();
+}
+
+ParsedDelta StreamParser::push_token(std::string_view piece) {
     const bool was_reasoning = in_reasoning();
     pending_.append(piece);
-    ParsedDelta delta = process(/*final=*/false);
+    ParsedDelta delta = process();
     if (was_reasoning) {
         ++reasoning_tokens_;
         if (opts_.reasoning_budget > 0 && mode_ == Mode::Reasoning &&
@@ -480,18 +295,25 @@ ParsedDelta Gemma4StreamParser::push_token(std::string_view piece) {
     return delta;
 }
 
-ParsedDelta Gemma4StreamParser::force_close_reasoning() {
+ParsedDelta StreamParser::force_close_reasoning() {
     if (!in_reasoning()) return {};
     return clean_close_reasoning();
 }
 
-ParsedDelta Gemma4StreamParser::clean_close_reasoning() {
+ParsedDelta StreamParser::clean_close_reasoning() {
     ParsedDelta delta;
+    // Drop the held suffix: partial UTF-8 sequence, partial tag, or partial
+    // XML/code-fence fragment is never emitted. The conceptual injection of
+    // the family closing tag is represented by reasoning_just_closed + the
+    // mode switch.
     if (incomplete_utf8_tail_len(pending_) > 0) {
         drop_leading_continuations_ = true;
     }
     pending_.clear();
     strip_leading_newline_ = false;
+    // Trim a trailing un-emitted angle fragment from accumulated reasoning
+    // for consistency (bytes already streamed in earlier deltas cannot be
+    // retracted, but held fragments were never emitted by construction).
     const std::size_t lt = reasoning_text_.rfind('<');
     if (lt != std::string::npos && reasoning_text_.find('>', lt) == std::string::npos) {
         reasoning_text_.erase(lt);
@@ -503,70 +325,68 @@ ParsedDelta Gemma4StreamParser::clean_close_reasoning() {
     return delta;
 }
 
-ParsedDelta Gemma4StreamParser::process(bool /*final*/) {
+ParsedDelta StreamParser::process() {
     ParsedDelta delta;
     while (true) {
-        if (mode_ == Mode::Initial) {
-            if (pending_.empty()) break;
-            if (pending_.size() < kChannelOpen.size() &&
-                kChannelOpen.substr(0, pending_.size()) == pending_) {
-                break; // may still become <|channel>
+        switch (mode_) {
+        case Mode::Initial: {
+            if (pending_.empty()) return delta;
+            const std::string_view open = grammar_.reasoning_open();
+            if (pending_.size() < open.size() &&
+                open.substr(0, pending_.size()) == pending_) {
+                return delta; // may still become the reasoning opener
             }
-            if (pending_.starts_with(kChannelOpen)) {
-                pending_.erase(0, kChannelOpen.size());
-                mode_ = Mode::ChannelName;
+            if (pending_.starts_with(open)) {
+                pending_.erase(0, open.size());
+                mode_ = enter_reasoning();
                 continue;
             }
             mode_ = Mode::Content;
             continue;
         }
-        if (mode_ == Mode::ChannelName) {
-            if (pending_.size() < kThoughtName.size() &&
-                (kThoughtName.substr(0, pending_.size()) == pending_)) {
-                if (pending_.empty()) break;
-                break; // may still become "thought"
+        case Mode::ReasoningName: {
+            const std::string_view name = grammar_.reasoning_name();
+            if (pending_.size() < name.size() &&
+                name.substr(0, pending_.size()) == pending_) {
+                return delta; // may still become the channel name
             }
-            if (pending_.starts_with(kThoughtName)) {
-                pending_.erase(0, kThoughtName.size());
+            if (pending_.starts_with(name)) {
+                pending_.erase(0, name.size());
+                strip_leading_newline_ = grammar_.strip_newline_after_reasoning_name();
                 mode_ = Mode::Reasoning;
-                strip_leading_newline_ = true;
                 continue;
             }
             // Unknown channel: fall back to raw content.
-            emit_content(delta, kChannelOpen);
+            emit_content(delta, grammar_.reasoning_open());
             mode_ = Mode::Content;
             continue;
         }
-        if (mode_ == Mode::Reasoning) {
+        case Mode::Reasoning: {
             if (strip_leading_newline_) {
-                if (pending_.empty()) break;
+                if (pending_.empty()) return delta;
                 if (pending_.front() == '\n') {
                     pending_.erase(pending_.begin());
                 }
                 strip_leading_newline_ = false;
                 continue;
             }
-            const std::size_t close = pending_.find(kChannelClose);
+            const std::string_view close_tag = grammar_.reasoning_close();
+            const std::size_t close = pending_.find(close_tag);
             if (close != std::string::npos) {
                 emit_reasoning(delta, std::string_view(pending_).substr(0, close));
-                pending_.erase(0, close + kChannelClose.size());
+                pending_.erase(0, close + close_tag.size());
                 mode_ = Mode::Content;
                 reasoning_closed_ = true;
                 delta.reasoning_just_closed = true;
                 continue;
             }
-            std::size_t safe = pending_.size() - incomplete_utf8_tail_len(pending_);
-            safe = std::min(safe, pending_.size() - partial_suffix_len(pending_, kChannelClose));
-            const std::size_t lt = std::string_view(pending_).rfind('<');
-            if (lt != std::string_view::npos &&
-                std::string_view(pending_).find('>', lt) == std::string_view::npos) {
-                safe = std::min(safe, lt);
-            }
+            const std::size_t safe =
+                safe_prefix_len(pending_, {close_tag}, /*hold_angle_fragment=*/true);
             emit_reasoning(delta, std::string_view(pending_).substr(0, safe));
             pending_.erase(0, safe);
-            break;
+            return delta;
         }
-        if (mode_ == Mode::Content) {
+        case Mode::Content: {
             if (drop_leading_continuations_ && !pending_.empty()) {
                 const auto first = static_cast<unsigned char>(pending_.front());
                 if ((first & 0xC0u) == 0x80u) {
@@ -576,71 +396,95 @@ ParsedDelta Gemma4StreamParser::process(bool /*final*/) {
                 drop_leading_continuations_ = false;
             }
             if (!opts_.parse_tool_calls) {
-                const std::size_t safe = pending_.size() - incomplete_utf8_tail_len(pending_);
+                const std::size_t safe = safe_prefix_len(pending_, {}, false);
                 emit_content(delta, std::string_view(pending_).substr(0, safe));
                 pending_.erase(0, safe);
-                break;
+                return delta;
             }
-            const std::size_t tool_open = pending_.find(kToolCallOpen);
-            const std::size_t chan_open = pending_.find(kChannelOpen);
+            const std::size_t tool_open = pending_.find(grammar_.tool_open());
+            const std::size_t channel_open =
+                grammar_.reasoning_reopens_from_content()
+                    ? pending_.find(grammar_.reasoning_open())
+                    : std::string::npos;
             const std::size_t open =
-                (tool_open == std::string::npos) ? chan_open
-                : (chan_open == std::string::npos) ? tool_open
-                                                  : std::min(tool_open, chan_open);
+                (tool_open == std::string::npos) ? channel_open
+                : (channel_open == std::string::npos) ? tool_open
+                                                     : std::min(tool_open, channel_open);
             if (open != std::string::npos) {
-                std::string_view before = std::string_view(pending_).substr(0, open);
+                const std::string_view before = std::string_view(pending_).substr(0, open);
                 if (!(tool_sequence_ && all_space(before))) {
                     emit_content(delta, before);
                 }
                 if (open == tool_open) {
-                    pending_.erase(0, open + kToolCallOpen.size());
-                    tool_raw_ = std::string(kToolCallOpen);
+                    pending_.erase(0, open + grammar_.tool_open().size());
+                    tool_raw_ = std::string(grammar_.tool_open());
                     mode_ = Mode::ToolCall;
                 } else {
-                    pending_.erase(0, open + kChannelOpen.size());
-                    mode_ = Mode::ChannelName;
+                    pending_.erase(0, open + grammar_.reasoning_open().size());
+                    mode_ = enter_reasoning();
                 }
                 continue;
             }
-            std::size_t safe = pending_.size() - incomplete_utf8_tail_len(pending_);
-            safe = std::min(safe, pending_.size() - partial_suffix_len(pending_, kToolCallOpen));
-            safe =
-                std::min(safe, pending_.size() - partial_suffix_len(pending_, kChannelOpen));
+            std::size_t safe = 0;
+            if (grammar_.reasoning_reopens_from_content()) {
+                safe = safe_prefix_len(
+                    pending_, {grammar_.tool_open(), grammar_.reasoning_open()}, false);
+            } else {
+                safe = safe_prefix_len(pending_, {grammar_.tool_open()}, false);
+            }
             if (tool_sequence_) {
+                // Hold separator whitespace after a tool call until the next
+                // piece disambiguates tool-vs-content.
                 while (safe > 0 && is_space(pending_[safe - 1])) --safe;
             }
             emit_content(delta, std::string_view(pending_).substr(0, safe));
             pending_.erase(0, safe);
-            break;
+            return delta;
         }
-        // Mode::ToolCall: accumulate first, then scan the accumulated raw
-        // text so a close tag split across pieces is still detected.
-        tool_raw_ += pending_;
-        pending_.clear();
-        const std::size_t close = tool_raw_.find(kToolCallClose);
-        if (close == std::string::npos) {
-            break;
+        case Mode::ToolCall: {
+            std::size_t close = std::string::npos;
+            std::size_t total = 0;
+            if (grammar_.scans_accumulated_tool_call()) {
+                // Accumulate first, then scan the accumulated raw text so a
+                // close tag split across pieces is still detected.
+                tool_raw_ += pending_;
+                pending_.clear();
+                close = tool_raw_.find(grammar_.tool_close());
+                if (close == std::string::npos) return delta;
+                total = close + grammar_.tool_close().size();
+                pending_ = tool_raw_.substr(total);
+                tool_raw_.resize(total);
+            } else {
+                close = pending_.find(grammar_.tool_close());
+                if (close == std::string::npos) {
+                    tool_raw_ += pending_;
+                    pending_.clear();
+                    return delta;
+                }
+                total = close + grammar_.tool_close().size();
+                tool_raw_.append(pending_.substr(0, total));
+                pending_.erase(0, total);
+            }
+            if (auto tc = grammar_.parse_tool_call(tool_raw_, next_tool_index_)) {
+                delta.tool_calls.push_back(*tc);
+                tool_calls_.push_back(*tc);
+                ++next_tool_index_;
+                tool_sequence_ = true;
+            } else {
+                // Malformed tool call: fall back to raw content, never swallow.
+                emit_content(delta, tool_raw_);
+                tool_sequence_ = false;
+            }
+            tool_raw_.clear();
+            mode_ = Mode::Content;
+            continue;
         }
-        const std::size_t total = close + kToolCallClose.size();
-        pending_ = tool_raw_.substr(total);
-        tool_raw_.resize(total);
-        if (auto tc = parse_gemma_tool_call(tool_raw_, next_tool_index_)) {
-            delta.tool_calls.push_back(*tc);
-            tool_calls_.push_back(*tc);
-            ++next_tool_index_;
-            tool_sequence_ = true;
-        } else {
-            emit_content(delta, tool_raw_);
-            tool_sequence_ = false;
         }
-        tool_raw_.clear();
-        mode_ = Mode::Content;
     }
-    return delta;
 }
 
-ParsedDelta Gemma4StreamParser::flush() {
-    ParsedDelta delta = process(/*final=*/true);
+ParsedDelta StreamParser::flush() {
+    ParsedDelta delta = process();
     if (mode_ == Mode::ToolCall) {
         std::string raw = tool_raw_ + pending_;
         emit_content(delta, raw);
@@ -649,8 +493,8 @@ ParsedDelta Gemma4StreamParser::flush() {
         mode_ = Mode::Content;
         return delta;
     }
-    if (mode_ == Mode::ChannelName) {
-        std::string raw = std::string(kChannelOpen) + pending_;
+    if (mode_ == Mode::ReasoningName) {
+        std::string raw = std::string(grammar_.reasoning_open()) + pending_;
         emit_content(delta, raw);
         pending_.clear();
         mode_ = Mode::Content;
@@ -666,6 +510,9 @@ ParsedDelta Gemma4StreamParser::flush() {
         pending_.clear();
         return delta;
     }
+    // Initial/Content: release any held partial tag as raw content, dropping
+    // only a truncated trailing UTF-8 sequence. Whitespace held purely as a
+    // separator between tool calls is dropped at end of stream.
     if (tool_sequence_ && mode_ == Mode::Content && all_space(pending_)) {
         pending_.clear();
         return delta;
@@ -676,7 +523,7 @@ ParsedDelta Gemma4StreamParser::flush() {
     return delta;
 }
 
-std::string Gemma4StreamParser::finish_reason(bool hit_length) const {
+std::string StreamParser::finish_reason(bool hit_length) const {
     if (!tool_calls_.empty()) return "tool_calls";
     if (hit_length) return "length";
     return "stop";
