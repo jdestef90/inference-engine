@@ -9,30 +9,45 @@
 
 ## Verdict
 
-**SUPPORTED (static + synthetic): the residual is explained by F16 precision and
-accumulation order, not by a single structural defect.** The final call between
-"spread accumulation noise" and "one bad layer" needs the real-model per-layer
-curve, which is **PENDING** because this machine must stay quiet (no model load).
-The harness for that curve is delivered here and exercised end to end on the
-synthetic model.
+**MEASURED on the real model (2026-12-21): the residual is precision-driven
+(F16 storage plus accumulation order), amplified by discrete MoE routing, not a
+single structural layer defect.** The per-layer curve against the CPU oracle is
+not perfectly flat: every layer sits at a baseline `incr_rel` of `~1.5e-3` (the
+F16 storage floor), and a few layers add token-specific excursions. The
+excursions belong to one token row at a time, not to a layer, which is the
+signature of a near-tied router flipping an expert after a tiny upstream
+difference - not of a wrong kernel, which would raise every token in that
+layer.
 
-What the evidence already rules in or out:
+- Full 8-token cold chunk: first `incr_rel > 0.01` at **L29**, peak at **L34**
+  (`0.0487`). The whole L29+ regime is carried by token position 2: per token,
+  pos2 rises from `~1.5e-3` to `0.032` at L29 and peaks `0.166` at L34, while
+  the other seven tokens stay near the floor (decomposition below).
+- The gated last token (pos7, whose logits are the Cold Prefill gate): nothing
+  above `0.01` until **L36** (`0.0117`, also the peak), final `accum_cos`
+  `0.999985`, `accum_rel` `0.0054` - a smooth curve with one marginal
+  excursion.
+- The pos2 event is deterministic arithmetic, not a chunk artifact: an
+  independent one-token-at-a-time (step) run reproduces it exactly (L29
+  `0.0321`, L34 `0.1659`).
+- Logits: Cold Prefill for this 8-token prompt cosine `0.999996`, top-1 match;
+  Warm Prefix step minimum `0.9968` (pos4), top-1 match at every step.
 
-- **Ruled out as the sole cause:** a one-layer structural mismatch. The first
-  token's greedy top-1 matches the oracle exactly, and the residual is only
-  `~1.1e-3` in cosine. A layout/scale bug of the kind #88 already fixed moves
-  cosine to `0.36`-`0.71`, not `0.9988`.
-- **Supported as the dominant mechanism:** the Metal path stores the residual
-  stream and nearly every intermediate activation in F16, while the CPU tracer
-  oracle is F32 with `double` accumulation. That is a different arithmetic
-  path by construction, and the F16 rounding floor is the same order as the
-  observed residual (error budget below).
-- **Still open:** whether the per-layer curve is flat (accumulation) or has one
-  dominant incremental spike (a remaining layer bug). Exact commands are in
-  [PENDING real-model evidence](#pending-real-model-evidence).
+What the evidence rules in or out:
 
-No gate threshold was changed. No model was loaded, no bench/serve run was
-made, and no other family's code or gate was touched.
+- **Ruled out as the sole cause:** a one-layer structural mismatch. No layer is
+  wrong for all tokens; the largest excursions are single-token and cascade
+  forward. The pre-#88 structural mismatch was cosine `0.361`, not `0.9988`.
+- **Supported as the dominant mechanism:** F16 storage and accumulation order.
+  The Metal path rounds the residual stream and most intermediates to F16 with
+  tiled FP32 accumulation; the CPU tracer keeps F32 with `double`
+  accumulation. The measured floor (`~1.5e-3` per layer) matches the F16 unit
+  roundoff.
+- **Not fully excluded:** a data-dependent per-expert defect. `qwen4exp` only
+  dumps `hidden`, so router logits cannot yet be compared to prove a routing
+  flip; that sub-stage bisect is the documented follow-up.
+
+No gate threshold was changed, and no other family's code or gate was touched.
 
 ## What "accumulation order" means here
 
@@ -141,9 +156,17 @@ python3 scripts/layer_diff.py --oracle /tmp/q4dumps/a --m1 /tmp/q4dumps/b \
 # -> 1280 values per layer, accum_cos 1, first diverging layer: none
 ```
 
-## PENDING real-model evidence
+## Real-model evidence (measured 2026-12-21)
 
-All of these need the 33 GiB weights and a quiet host; none was run here.
+Measured on the real two-shard model on a quiet M1 host: the full 8-token cold
+chunk from the commands below, nothing reduced. Prompt: the first 8 ids of "The
+quick brown fox jumps over the lazy dog."
+(`760 3841 13477 37550 33075 888 279 15217`), F16 KV on both sides (the Metal
+runner's default, `Q4EXP_KV_F16=1` on the CPU oracle). `block_count=41`
+includes one non-executable nextn block, so 40 trunk layers are dumped. Wall
+times: Metal cold `4.82 s`, CPU oracle cold `33.40 s`, Metal step `4.30 s`, CPU
+oracle step `38.67 s`. Raw dumps, logs and analyses are preserved outside the
+repo under `results/114/`.
 
 1. **Metal per-layer dumps, cold chunk** (8-token chunk, F16 KV is the Metal
    default):
@@ -181,18 +204,72 @@ All of these need the 33 GiB weights and a quiet host; none was run here.
    For the step run, compare one position at a time (`--chunk 1 --pos P`,
    `P = 0..7`) against the matching Metal step dump.
 
-   Expected if accumulation is the cause: `accum_cos` decays smoothly and no
-   layer is named. Expected if a layer is wrong: one layer is named with a
-   large `incr_rel`.
+   Measured: `first diverging layer: L29`, `peak incremental error: L34`
+   (`incr_rel 0.0487`). `accum_cos` stays `1.000000` through L28 (6 decimals)
+   and ends `0.999931`; `accum_rel` ends `0.0118`.
 
-4. **The confirming experiment (if a layer is named):** re-run that layer's
-   sub-stage dumps (`ffn_out`, `router`) with `stage_diff.py` before touching
-   any kernel, per the #107 order "per-layer oracle bisect → within-layer
-   sub-stage bisect".
+   `incr_rel` per layer, full 8-token cold chunk (the metric the threshold
+   applies to):
 
-5. **Higher-precision experiment (only if the curve is flat):** keep a
-   master copy of the Hyper-Connection streams in F32 and round only at the
-   sublayer boundary, then re-run the same curve and the gate. This is a
+   | pair | pair |
+   |---|---|
+   | L0 -- | L1 0.000946 |
+   | L2 0.000913 | L3 0.001212 |
+   | L4 0.000719 | L5 0.001173 |
+   | L6 0.001079 | L7 0.002723 |
+   | L8 0.002898 | L9 0.001980 |
+   | L10 0.000921 | L11 0.000620 |
+   | L12 0.001437 | L13 0.002021 |
+   | L14 0.001195 | L15 0.001525 |
+   | L16 0.003310 | L17 0.001944 |
+   | L18 0.001489 | L19 0.001372 |
+   | L20 0.003233 | L21 0.001934 |
+   | L22 0.000831 | L23 0.001644 |
+   | L24 0.001707 | L25 0.001142 |
+   | L26 0.001316 | L27 0.001495 |
+   | L28 0.002136 | L29 0.012269 |
+   | L30 0.020680 | L31 0.011622 |
+   | L32 0.013287 | L33 0.003566 |
+   | L34 0.048730 | L35 0.015170 |
+   | L36 0.014628 | L37 0.015243 |
+   | L38 0.034666 | L39 0.010455 |
+
+   **Per-token decomposition.** The dump is `[tokens, hc*d_model]` and the model
+   is causal, so each token row is independent. The L29 regime is one token:
+
+   | token | median incr_rel L1-28 | median incr_rel L29-39 | max incr_rel (layer) | accum_rel at L39 |
+   |---|---|---|---|---|
+   | pos0 | 0.00153 | 0.00208 | 0.00935 (L17) | 0.00096 |
+   | pos1 | 0.00130 | 0.00225 | 0.00504 (L27) | 0.00104 |
+   | pos2 | 0.00152 | 0.04089 | 0.16593 (L34) | 0.03211 |
+   | pos3 | 0.00159 | 0.00731 | 0.03258 (L38) | 0.00959 |
+   | pos4 | 0.00171 | 0.00405 | 0.00825 (L36) | 0.00343 |
+   | pos5 | 0.00152 | 0.00482 | 0.08805 (L38) | 0.01714 |
+   | pos6 | 0.00158 | 0.00357 | 0.00662 (L36) | 0.00372 |
+   | pos7 | 0.00162 | 0.00295 | 0.01172 (L36) | 0.00540 |
+
+   The pos2 event reproduces in the independent step run (`first diverging
+   L29`, peak L34 `0.165856`). The step curve of the gated token pos7 is
+   `first diverging L17` (`0.0102`), peak L38 (`0.0471`), `accum_cos 0.999765`:
+   the warm path carries more KV and summation-order error, which is why the
+   Warm Prefix minimum is lower than Cold Prefill.
+
+   **Logits** from the saved binaries: cold `0.999996` (top-1 match); step per
+   position `1.000000 1.000000 0.999752 0.999956 0.996797 0.998596 0.998863
+   0.999861`, top-1 match at every step.
+
+4. **The confirming experiment (follow-up):** `qwen4exp` currently dumps only
+   `hidden`, so the token-pos2 L29-L34 window cannot yet be bisected to router
+   logits. Add `router` (and `ffn_out`) dumps to both runners, then run
+   `stage_diff.py` on that window before touching any kernel, per the #107
+   order "per-layer oracle bisect → within-layer sub-stage bisect". That is
+   what would turn "consistent with a routing flip" into proof and exclude a
+   data-dependent per-expert defect.
+
+5. **Higher-precision experiment:** keep a master copy of the
+   Hyper-Connection streams in F32 and round only at the sublayer boundary,
+   then re-run the same curve and the gate. This is the direct test of the
+   precision hypothesis and the way to close the remaining step-path gap. It is a
    kernel change behind a flag and must be re-validated on the real model; it
    is not attempted here because it touches the Qwen4 runner/SSM files that
    #125 is editing in parallel.
