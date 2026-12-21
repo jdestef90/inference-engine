@@ -27,8 +27,14 @@ struct Gemma4MoeRunnerOptions {
     bool no_shader_cache = false;
     std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
     // Deferred-miss decode (#123): one command buffer per decode token, with
-    // the miss path replayed only when the GPU-written miss flags say so.
+    // the miss path replayed only when the GPU-written miss flags say so. It
+    // is only attempted while the Expert Cache is predicted to hold every
+    // routed expert; otherwise the classic per-layer path (which streams just
+    // the missing experts) runs instead of paying twice (#127).
     bool deferred_miss_decode = true;
+    // Consecutive miss-free decode tokens required before the optimistic pass
+    // is attempted. 0 forces it on every token.
+    std::uint32_t min_miss_free_tokens = 3;
 };
 
 class Gemma4MoeRunner;
@@ -83,6 +89,8 @@ public:
     const ExpertCache::Stats& expert_cache_stats() const { return pool_->expert_cache().stats(); }
     // Decode tokens discarded because a routed expert was non-resident (#123).
     std::uint32_t deferred_miss_fallbacks() const { return deferred_miss_fallbacks_; }
+    // Decode tokens that took the optimistic single-command-buffer pass.
+    std::uint32_t deferred_miss_passes() const { return deferred_miss_passes_; }
 
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
@@ -225,9 +233,12 @@ private:
     std::size_t off_topk_out_[2] = {0, 0};
 
     bool deferred_miss_decode_ = true;
+    std::uint32_t min_miss_free_tokens_ = 3;
+    std::uint32_t miss_free_streak_ = 0;
     // Set while encode_deferred_miss_token() drives one layer of the single
     // command buffer pass; run_layer_stage_impl then skips its usual pipeline.
     bool optimistic_layer_ = false;
+    std::uint32_t deferred_miss_passes_ = 0;
     std::uint32_t deferred_miss_fallbacks_ = 0;
 
     std::uint32_t decode_slot_ = 0;

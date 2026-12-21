@@ -111,6 +111,7 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens)) {
     deferred_miss_decode_ = opts.deferred_miss_decode;
+    min_miss_free_tokens_ = opts.min_miss_free_tokens;
     if (!cfg_.is_moe) {
         throw std::runtime_error("Gemma4MoeRunner: config is not gemma4 MoE");
     }
@@ -1221,6 +1222,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step_deferred_miss
     void* sb = scratch_.native_buffer();
     const std::uint32_t slot = decode_slot_ & 1u;
     decode_slot_ ^= 1u;
+    ++deferred_miss_passes_;
     auto* ids = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(scratch_.contents()) +
                                                  off_token_ids_);
     ids[0] = static_cast<std::uint32_t>(token_id);
@@ -1279,6 +1281,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step_deferred_miss
     }
 
     if (any_miss) {
+        miss_free_streak_ = 0;
         ++deferred_miss_fallbacks_;
         run_chunk(1, pos, state, /*flush_tail=*/false, /*prefill_math=*/false);
         if (pending_warm_cmd_ != nullptr) {
@@ -1299,6 +1302,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step_deferred_miss
         kernels_.commit_async(cmd2);
         prof.lap_gpu("moe.lm_head", kernels_.wait_completed_gpu_ms(cmd2));
     } else {
+        ++miss_free_streak_;
         ExpertCache& cache = pool_->expert_cache();
         for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
             const RouterBuffers rb = deferred_router_buffers(l);
@@ -1325,9 +1329,17 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
     // Attribute this token's command-buffer waits and encoders to the stage
     // profiler (issue #121); inert unless M1INFER_STAGE_PROFILE is set.
     [[maybe_unused]] const auto dispatch_scope = StageProfiler::instance().token_scope();
+    // Only attempt the optimistic single-command-buffer pass when it is
+    // predicted to pay (see the option comment); otherwise stay on the classic
+    // per-layer path, which streams just the missing experts (#127).
+    bool use_deferred = false;
     if (deferred_miss_decode_) {
+        use_deferred = miss_free_streak_ >= min_miss_free_tokens_ || all_experts_resident();
+    }
+    if (use_deferred) {
         return decode_step_deferred_miss(token_id, pos, state, top_k);
     }
+    const std::uint64_t misses_before = pool_->expert_cache().stats().misses;
     const std::uint32_t slot = decode_slot_ & 1u;
     decode_slot_ ^= 1u;
     auto* ids = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(scratch_.contents()) +
@@ -1360,6 +1372,11 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
     kernels_.commit_async(cmd);
     prof.lap_gpu("moe.lm_head", kernels_.wait_completed_gpu_ms(cmd));
     state.current_seq_len = pos + 1u;
+    if (pool_->expert_cache().stats().misses == misses_before) {
+        ++miss_free_streak_;
+    } else {
+        miss_free_streak_ = 0;
+    }
     const auto* ptr = reinterpret_cast<const metal::TopKCandidate*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_out_[slot]);
     return std::span<const metal::TopKCandidate>(ptr, k);
