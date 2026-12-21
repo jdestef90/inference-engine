@@ -474,6 +474,80 @@ TEST_CASE("qwen4exp Metal Prefix Store spill and restore survives an engine rest
     std::filesystem::remove_all(dir, ec);
 }
 
+TEST_CASE("qwen4exp Metal sub-agent handoff restores the main prefix and evaluates only its suffix") {
+    // The bench scenario (#99) in miniature: main prefix -> spill -> a
+    // sub-agent turn on a separate prompt -> restore -> warm main turn. The
+    // restored turn must reuse the prefix, not re-prefill it.
+    auto file = write_model("m1infer_qwen4exp_metal_prefix_handoff", make_model());
+    const auto pack = WeightPack::open(file.path);
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.skip_dense_tensor = [](std::string_view name) {
+        return name == "per_layer_token_embd.weight";
+    };
+    lopts.expert_cache_capacity_bytes_override = 1u << 20;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("m1infer_qwen4exp_metal_handoff_" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    constexpr std::uint64_t kFingerprint = 0x0BADF00D12345678ULL;
+
+    Qwen4ExpMetalRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 8;
+    ropts.kv_type = m1infer::metal::KvQuantType::Q8_0;
+    ropts.prefix_pool_pages = 64;
+
+    {
+        PrefixStore store(PrefixStoreConfig{.store_dir = dir});
+        Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+        runner.prefix_pool().attach_prefix_store(&store, kFingerprint);
+
+        const auto main_prefix = token_seq(600, 2);
+        const auto sub_prompt = token_seq(200, 9);
+        const auto suffix = token_seq(16, 5);
+        auto with_suffix = [&] {
+            auto ids = main_prefix;
+            ids.insert(ids.end(), suffix.begin(), suffix.end());
+            return ids;
+        };
+        const auto main_before = with_suffix();
+        auto main_after = main_prefix;
+        const auto new_turn = token_seq(16, 11);
+        main_after.insert(main_after.end(), new_turn.begin(), new_turn.end());
+
+        auto main_state = runner.create_state(1024, m1infer::metal::KvQuantType::Q8_0);
+        auto sub_state = runner.create_state(512, m1infer::metal::KvQuantType::Q8_0);
+
+        // A normal Warm Prefix Turn establishes the main prefix.
+        (void)runner.prefill_warm(main_prefix, main_state, {.branch_id = 1});
+        const auto before = runner.prefill_warm(main_before, main_state, {.branch_id = 2});
+        CHECK(before.cache_n == main_prefix.size());
+        CHECK(before.prompt_n == suffix.size());
+
+        // Spill and shed the whole in-memory branch.
+        CHECK(runner.prefix_pool().flush_to_prefix_store() >= 1);
+        runner.prefix_pool().cache().clear();
+
+        // Sub-agent turn on a separate prompt: a cold prefill.
+        const auto sub = runner.prefill_warm(sub_prompt, sub_state, {.branch_id = 7});
+        CHECK(sub.cache_n == 0);
+        CHECK(sub.prompt_n == sub_prompt.size());
+
+        // Restore the main prefix, then a warm main turn.
+        const auto after = runner.prefill_warm(main_after, main_state, {.branch_id = 3});
+        CHECK(after.restored_from_prefix_store);
+        CHECK(after.cache_n == main_prefix.size());
+        CHECK(after.prompt_n == new_turn.size());
+        CHECK(after.prompt_n < main_prefix.size());
+        }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 TEST_CASE("qwen4exp Metal aborting mid-prefill preserves pages and an abort checkpoint") {
     auto file = write_model("m1infer_qwen4exp_metal_prefix_abort", make_model());
     const auto pack = WeightPack::open(file.path);

@@ -6216,7 +6216,7 @@
   },
   "subagent_handoff": {
     "status": "measured-report-only",
-    "note": "Sub-agent handoff scenario (#95). REPORTED METRIC, NOT A GATE YET: opt-in via --gates subagent, never FAILs, and is promoted to a hard gate only after two stable baseline runs. Measured 2026-12-20: the restored main turn evaluated only the 64-token suffix with 8192 cached prefix tokens (no re-prefill), 0.00 MiB swap delta.",
+    "note": "Sub-agent handoff scenario (#95). REPORTED METRIC, NOT A GATE YET: opt-in via --gates subagent, never FAILs, and is promoted to a hard gate only after two stable baseline runs. Measured 2026-12-20: the restored main turn evaluated only the 64-token suffix with 8192 cached prefix tokens (no re-prefill), 0.00 MiB swap delta. Qwen4-35B-A3B was measured 2026-12-21 through its runner-owned Prefix State; see its models entry for the swap caveat on a non-quiet host.",
     "command": "python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer --gates subagent --models Qwen3.5-4B --allow-skip",
     "direct_command": "build/src/cli/m1infer bench --model <Qwen3.5-4B.gguf> --warm-prefix --subagent-handoff --subagent-main-tokens 8192 --subagent-sub-tokens 2048 --prefix-store-dir /tmp/subagent-prefix-store --prefix-store-gib 2 --max-tokens 8",
     "measured_utc": "2026-12-20T08:46:14.253345+00:00",
@@ -6240,8 +6240,32 @@
         "would_gate_pass": true
       },
       "Qwen4-35B-A3B": {
-        "status": "documented-limitation",
-        "note": "qwen4exp's bench runner does not own a paged PrefixPool, so --warm-prefix / --prefix-store-* / --subagent-handoff exit 2; serve keeps its Prefix State path."
+        "status": "measured-report-only",
+        "note": "Measured 2026-12-21 on the Metal Expert-Streamed runner through the runner-owned Qwen4ExpPrefixPool (Q8_0 KV Pages). The restored main turn evaluated only the 64-token suffix with 8192 cached prefix tokens (restored=1), so no re-prefill. The swap delta is not 0.00 MiB because the host was not quiet: vm.swapusage already held ~3.9 GiB before the run and other processes were resident; the growth was reclaimed after exit. evaluated_ok and bytes_ok are true; swap_ok is false, so would_gate_pass is false pending a quiet-machine rerun.",
+        "main_prefix_n": 8192,
+        "suffix_n": 64,
+        "main_before_ttft_ms": 10955.73,
+        "main_before_cache_n": 8192,
+        "main_after_ttft_ms": 11624.76,
+        "main_after_cache_n": 8192,
+        "main_after_prompt_n": 64,
+        "prefix_spill_ms": 3842.36,
+        "prefix_restore_ms": 177.75,
+        "restored": 1,
+        "sub_prompt_n": 2048,
+        "sub_ttft_ms": 82743.63,
+        "spill_bytes": 899530752,
+        "restore_bytes": 155385856,
+        "store_segments": 6,
+        "store_sync_flushes": 6,
+        "store_restores": 1,
+        "swap_before_mib": 3988.19,
+        "swap_after_mib": 6835.06,
+        "swap_delta_mib": 2846.87,
+        "evaluated_ok": true,
+        "bytes_ok": true,
+        "swap_ok": false,
+        "would_gate_pass": false
       }
     }
   }
