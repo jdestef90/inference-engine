@@ -270,6 +270,146 @@ kernel void gemm_q8_0(device const block_q8_0* W [[buffer(0)]],
     gemm_epilogue(C, p.M, p.N, m0, n0, c_f16, tid, sgitg, smem, acc);
 }
 
+// ---------------------------------------------------------------------------
+// Half-operand MMA variant of gemm_q8_0 (#116), behind a flag.
+//
+// The arithmetic contract (#107 workstream B): stage activations and
+// dequantized Q8_0 weights as half, multiply with the half matrix unit, and
+// accumulate in FP32 walking K in ascending order (ggml's K order). The
+// staging strides are padded so rows land on distinct 4-byte banks:
+// 40 halves = 80 B (20 banks) for A, 72 halves = 144 B (36 banks) for B.
+// The default gemm_q8_0 above is unchanged and remains the default path.
+// ---------------------------------------------------------------------------
+
+#define GEMM_H_SA_STRIDE 40
+#define GEMM_H_SB_STRIDE 72
+#define GEMM_H_SMEM_HALFS (GEMM_BM * GEMM_H_SA_STRIDE + GEMM_BK * GEMM_H_SB_STRIDE)
+
+inline void gemm_load_a_tile_half(device const void* A,
+                                  uint M, uint K,
+                                  uint m0, uint k0,
+                                  bool a_f16,
+                                  uint tid,
+                                  threadgroup half* sa) {
+    const uint m_local = tid >> 2;          // 0..63
+    const uint k_local = (tid & 3u) * 8u;   // 0, 8, 16, 24
+    const uint gm = m0 + m_local;
+    threadgroup half* dst = sa + m_local * GEMM_H_SA_STRIDE + k_local;
+
+    if (gm >= M) {
+        *reinterpret_cast<threadgroup half4*>(dst + 0) = half4(0.0h);
+        *reinterpret_cast<threadgroup half4*>(dst + 4) = half4(0.0h);
+        return;
+    }
+
+    if (a_f16) {
+        device const half* a_ptr = reinterpret_cast<device const half*>(A);
+        const size_t base = size_t(gm) * K + k0 + k_local;
+        if (k0 + k_local + 8u <= K && (base & 3u) == 0u) {
+            device const half4* src = reinterpret_cast<device const half4*>(a_ptr + base);
+            *reinterpret_cast<threadgroup half4*>(dst + 0) = src[0];
+            *reinterpret_cast<threadgroup half4*>(dst + 4) = src[1];
+        } else {
+            for (uint i = 0; i < 8u; ++i) {
+                const uint gk = k0 + k_local + i;
+                dst[i] = (gk < K) ? a_ptr[size_t(gm) * K + gk] : half(0.0h);
+            }
+        }
+    } else {
+        device const float* a_ptr = reinterpret_cast<device const float*>(A);
+        for (uint i = 0; i < 8u; ++i) {
+            const uint gk = k0 + k_local + i;
+            dst[i] = (gk < K) ? half(a_ptr[size_t(gm) * K + gk]) : half(0.0h);
+        }
+    }
+}
+
+inline void gemm_compute_half(uint sgitg,
+                              threadgroup half* sa,
+                              threadgroup half* sb,
+                              thread simdgroup_float8x8 acc[4][2]) {
+    const uint sg_m = (sgitg >> 2) * 32u;  // 0 or 32
+    const uint sg_n = (sgitg & 3u) * 16u;  // 0, 16, 32, 48
+
+    for (uint kk = 0; kk < GEMM_BK; kk += 8u) {
+        simdgroup_half8x8 ma[4];
+        simdgroup_half8x8 mb0, mb1;
+        simdgroup_load(mb0, sb + kk * GEMM_H_SB_STRIDE + (sg_n + 0u), GEMM_H_SB_STRIDE);
+        simdgroup_load(mb1, sb + kk * GEMM_H_SB_STRIDE + (sg_n + 8u), GEMM_H_SB_STRIDE);
+        for (uint i = 0; i < 4u; ++i) {
+            simdgroup_load(ma[i], sa + (sg_m + i * 8u) * GEMM_H_SA_STRIDE + kk, GEMM_H_SA_STRIDE);
+        }
+        for (uint i = 0; i < 4u; ++i) {
+            simdgroup_multiply_accumulate(acc[i][0], ma[i], mb0, acc[i][0]);
+            simdgroup_multiply_accumulate(acc[i][1], ma[i], mb1, acc[i][1]);
+        }
+    }
+}
+
+kernel void gemm_q8_0_half_mma(device const block_q8_0* W [[buffer(0)]],
+                              device const void* A [[buffer(1)]],
+                              device void* C [[buffer(2)]],
+                              constant GemmParams& p [[buffer(3)]],
+                              uint2 tgpig [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint m0 = tgpig.y * GEMM_BM;
+    const uint n0 = tgpig.x * GEMM_BN;
+    if (m0 >= p.M || n0 >= p.N) return;
+
+    const bool a_f16 = (p.flags & 1u) != 0;
+    const bool c_f16 = (p.flags & 2u) != 0;
+    const uint nb = p.K / QK8_0;
+
+    // Half staging for both operands, then a float epilogue tile. The staging
+    // is dead by the time the epilogue runs, but the two regions coexist in
+    // the declaration, so the total stays under the 32 KB threadgroup limit.
+    threadgroup half smem_h[GEMM_H_SMEM_HALFS];
+    threadgroup half* sa = smem_h;
+    threadgroup half* sb = smem_h + GEMM_BM * GEMM_H_SA_STRIDE;
+    threadgroup float sc[GEMM_BM * GEMM_BN];
+
+    simdgroup_float8x8 acc[4][2];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 2; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint n_local = tid >> 2;
+    const uint k_local = (tid & 3u) * 8u;
+    const uint gn = n0 + n_local;
+
+    for (uint k0 = 0; k0 < p.K; k0 += GEMM_BK) {
+        gemm_load_a_tile_half(A, p.M, p.K, m0, k0, a_f16, tid, sa);
+        if (gn < p.N) {
+            const uint ib = k0 >> 5;
+            device const block_q8_0* b = W + size_t(gn) * nb + ib;
+            const float d = float(b->d);
+            device const packed_char4* qs4 = reinterpret_cast<device const packed_char4*>(b->qs + k_local);
+            const float4 v0 = float4(qs4[0]) * d;
+            const float4 v1 = float4(qs4[1]) * d;
+            // ggml rounds each dequantized weight to half before the half
+            // multiply; the assignment to the half staging does that rounding.
+            sb[(k_local + 0u) * GEMM_H_SB_STRIDE + n_local] = half(v0.x);
+            sb[(k_local + 1u) * GEMM_H_SB_STRIDE + n_local] = half(v0.y);
+            sb[(k_local + 2u) * GEMM_H_SB_STRIDE + n_local] = half(v0.z);
+            sb[(k_local + 3u) * GEMM_H_SB_STRIDE + n_local] = half(v0.w);
+            sb[(k_local + 4u) * GEMM_H_SB_STRIDE + n_local] = half(v1.x);
+            sb[(k_local + 5u) * GEMM_H_SB_STRIDE + n_local] = half(v1.y);
+            sb[(k_local + 6u) * GEMM_H_SB_STRIDE + n_local] = half(v1.z);
+            sb[(k_local + 7u) * GEMM_H_SB_STRIDE + n_local] = half(v1.w);
+        } else {
+            for (uint i = 0; i < 8u; ++i) {
+                sb[(k_local + i) * GEMM_H_SB_STRIDE + n_local] = half(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        gemm_compute_half(sgitg, sa, sb, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    gemm_epilogue(C, p.M, p.N, m0, n0, c_f16, tid, sgitg, sc, acc);
+}
+
 kernel void gemm_q4_k(device const block_q4_k* W [[buffer(0)]],
                       device const void* A [[buffer(1)]],
                       device void* C [[buffer(2)]],
