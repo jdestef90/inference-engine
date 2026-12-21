@@ -468,7 +468,11 @@ void run_moe_case_impl(TestEnv& env,
                        std::uint32_t d_model,
                        std::uint32_t d_ff_exp,
                        std::uint32_t seed,
-                       bool use_shared_encoder = false) {
+                       bool use_shared_encoder = false,
+                       bool identical_rows = false,
+                       std::vector<float>* out_f32 = nullptr,
+                       std::vector<float>* ref_f32 = nullptr,
+                       bool out_f16 = true) {
     INFO("wtype=" << static_cast<int>(wtype)
          << " act=" << static_cast<int>(act)
          << " tokens=" << num_tokens
@@ -558,6 +562,16 @@ void run_moe_case_impl(TestEnv& env,
             topk_weights[t * top_k + k] /= wsum;
         }
     }
+    if (identical_rows) {
+        for (std::uint32_t t = 0; t < num_tokens; ++t) {
+            for (std::uint32_t k = 0; k < top_k; ++k) {
+                topk_ids[t * top_k + k] = k;
+                topk_weights[t * top_k + k] = 1.0f / static_cast<float>(top_k);
+            }
+            std::copy_n(x_f16.begin(), d_model, x_f16.begin() + t * d_model);
+            std::copy_n(x_f32.begin(), d_model, x_f32.begin() + t * d_model);
+        }
+    }
 
     // CPU FP32 reference (Accelerate cblas_sgemv per active expert)
     std::vector<float> out_ref(static_cast<std::size_t>(num_tokens) * d_model, 0.0f);
@@ -595,7 +609,7 @@ void run_moe_case_impl(TestEnv& env,
     ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
     ZeroCopyBuffer ids_buf(topk_ids.size() * sizeof(std::uint32_t));
     ZeroCopyBuffer w_buf(topk_weights.size() * sizeof(float));
-    ZeroCopyBuffer out_buf(out_ref.size() * sizeof(std::uint16_t));
+    ZeroCopyBuffer out_buf(out_ref.size() * (out_f16 ? sizeof(std::uint16_t) : sizeof(float)));
     const std::size_t sbytes = MoEKernels::scratch_bytes(num_tokens, num_experts, top_k, d_model, d_ff_exp);
     ZeroCopyBuffer scratch_buf(std::max<std::size_t>(sbytes, 256u));
 
@@ -618,17 +632,31 @@ void run_moe_case_impl(TestEnv& env,
         out_buf.native_buffer(), 0,
         scratch_buf.native_buffer(), 0,
         num_tokens, num_experts, top_k, d_model, d_ff_exp,
-        true, true);
+        true, out_f16);
     if (use_shared_encoder) {
         env.dense.end_compute_encoder(enc);
     }
     env.dense.commit_and_wait(cmd);
 
-    const auto* out_gpu = static_cast<const std::uint16_t*>(out_buf.contents());
+    const auto read_out = [&](std::size_t i) {
+        if (out_f16) {
+            return f16_to_f32(static_cast<const std::uint16_t*>(out_buf.contents())[i]);
+        }
+        return static_cast<const float*>(out_buf.contents())[i];
+    };
     for (std::size_t i = 0; i < out_ref.size(); ++i) {
-        const float got = f16_to_f32(out_gpu[i]);
+        const float got = read_out(i);
         const float tol = 2e-2f + 3e-3f * std::abs(out_ref[i]);
         CHECK(std::abs(got - out_ref[i]) <= tol);
+    }
+    if (out_f32 != nullptr) {
+        out_f32->resize(out_ref.size());
+        for (std::size_t i = 0; i < out_ref.size(); ++i) {
+            (*out_f32)[i] = read_out(i);
+        }
+    }
+    if (ref_f32 != nullptr) {
+        *ref_f32 = out_ref;
     }
 }
 
@@ -827,6 +855,74 @@ TEST_SUITE("MoEKernels") {
         for (QuantType qt : qtypes) {
             run_moe_case(env, qt, MoEActivation::SwiGLU, false, 1, 16, 8, 2048, 768,
                          1400 + static_cast<std::uint32_t>(qt));
+        }
+    }
+
+    TEST_CASE("Gemma-4-26B-A4B real geometry: IQ3_S gate_up + IQ4_NL down, 128 experts, top_k 8") {
+        TestEnv env;
+        run_moe_case_impl(env, QuantType::IQ3_S, QuantType::IQ4_NL, MoEActivation::GeGLU, true,
+                          1, 128, 8, 2816, 704, 2301);
+        run_moe_case_impl(env, QuantType::IQ3_S, QuantType::IQ4_NL, MoEActivation::GeGLU, true,
+                          37, 128, 8, 2816, 704, 2302);
+    }
+
+    TEST_CASE("MoE decode GEMV agrees with prefill gather-GEMM on identical rows") {
+        // One token through the fused decode GEMV vs. the same token repeated
+        // through the prefill gather-GEMM: identical rows must produce
+        // identical columns, and the two paths must agree to F16 precision.
+        TestEnv env;
+        const auto max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b,
+                                     std::size_t stride, std::size_t rows_a,
+                                     std::size_t rows_b) {
+            float m = 0.0f;
+            for (std::size_t r = 0; r < rows_b; ++r) {
+                for (std::size_t i = 0; i < stride; ++i) {
+                    m = std::max(m, std::abs(b[r * stride + i] - a[(r % rows_a) * stride + i]));
+                }
+            }
+            return m;
+        };
+        for (const bool real_geom : {false, true}) {
+            const std::uint32_t d_model = real_geom ? 2816u : 256u;
+            const std::uint32_t d_ff = real_geom ? 704u : 256u;
+            const std::uint32_t experts = real_geom ? 128u : 8u;
+            const std::uint32_t top_k = real_geom ? 8u : 4u;
+            const QuantType wt = real_geom ? QuantType::IQ3_S : QuantType::F32;
+            const QuantType dt = real_geom ? QuantType::IQ4_NL : QuantType::F32;
+            const std::uint32_t seed = real_geom ? 5102u : 5101u;
+            std::vector<float> single;
+            std::vector<float> batch;
+            run_moe_case_impl(env, wt, dt, MoEActivation::GeGLU, true, 1, experts, top_k,
+                              d_model, d_ff, seed, false, true, &single);
+            run_moe_case_impl(env, wt, dt, MoEActivation::GeGLU, true, 16, experts, top_k,
+                              d_model, d_ff, seed, false, true, &batch);
+            const float self = max_abs_diff(batch, batch, d_model, 1, 16);
+            const float cross = max_abs_diff(single, batch, d_model, 1, 16);
+            INFO("real_geom=" << real_geom << " self=" << self << " cross=" << cross);
+            CHECK(self == 0.0f);
+            CHECK(cross <= 1e-2f);
+        }
+    }
+
+    TEST_CASE("MoE GeGLU F32 weights match the CPU reference tightly in decode and prefill") {
+        TestEnv env;
+        for (const std::uint32_t tokens : {1u, 37u}) {
+            std::vector<float> out;
+            std::vector<float> ref;
+            run_moe_case_impl(env, QuantType::F32, QuantType::F32, MoEActivation::GeGLU, true,
+                              tokens, 8, 4, 256, 256, 5200u + tokens, false, true, &out, &ref,
+                              /*out_f16=*/false);
+            float max_abs = 0.0f;
+            float max_rel = 0.0f;
+            float mag = 0.0f;
+            for (std::size_t i = 0; i < ref.size(); ++i) {
+                max_abs = std::max(max_abs, std::abs(out[i] - ref[i]));
+                max_rel = std::max(max_rel, std::abs(out[i] - ref[i]) / (std::abs(ref[i]) + 1e-3f));
+                mag = std::max(mag, std::abs(ref[i]));
+            }
+            INFO("tokens=" << tokens << " max_abs=" << max_abs << " max_rel=" << max_rel
+                           << " mag=" << mag);
+            CHECK(max_rel < 1e-3f);
         }
     }
 }

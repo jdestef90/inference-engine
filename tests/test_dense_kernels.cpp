@@ -1101,6 +1101,71 @@ TEST_SUITE("DenseKernels") {
         }
     }
 
+    TEST_CASE("Same-input multi-projection GEMV matches separate projections") {
+        // gate+up (and Q/K/V) fusion: encode_linear_multi must compute the
+        // same result as encoding each projection on its own. The fused
+        // kernel only exists for M == 1 and Q8_0/IQ4_XS, which is the decode
+        // path of the dense and MoE runners.
+        TestEnv env;
+        const QuantType qtypes[] = {QuantType::Q8_0, QuantType::IQ4_XS};
+        struct Shape { std::uint32_t N0; std::uint32_t N1; std::uint32_t K; };
+        const Shape shapes[] = {
+            {64, 64, 512},       // aligned, one full projection each
+            {37, 53, 512},       // neither N is a multiple of R
+            {2112, 2112, 2816},  // Gemma-4-26B dense FFN gate/up
+            {2816, 640, 2816},   // Gemma-4-26B attention QKV-ish
+        };
+        for (QuantType qt : qtypes) {
+            for (const auto& s : shapes) {
+                INFO("QuantType=" << static_cast<int>(qt) << " N0=" << s.N0
+                                  << " N1=" << s.N1 << " K=" << s.K);
+                const auto q0 = make_random_quant(qt, s.N0, s.K, 8100 + static_cast<int>(qt));
+                const auto q1 = make_random_quant(qt, s.N1, s.K, 8200 + static_cast<int>(qt));
+                const auto x_f32 = make_random_f32(s.K, 8300, 0.5f);
+                std::vector<std::uint16_t> x_f16(x_f32.size());
+                for (std::size_t i = 0; i < x_f32.size(); ++i) x_f16[i] = f32_to_f16(x_f32[i]);
+
+                ZeroCopyBuffer w0(q0.bytes.size());
+                ZeroCopyBuffer w1(q1.bytes.size());
+                ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+                ZeroCopyBuffer y_fused0(static_cast<std::size_t>(s.N0) * sizeof(std::uint16_t));
+                ZeroCopyBuffer y_fused1(static_cast<std::size_t>(s.N1) * sizeof(std::uint16_t));
+                ZeroCopyBuffer y_sep0(static_cast<std::size_t>(s.N0) * sizeof(std::uint16_t));
+                ZeroCopyBuffer y_sep1(static_cast<std::size_t>(s.N1) * sizeof(std::uint16_t));
+                std::memcpy(w0.contents(), q0.bytes.data(), q0.bytes.size());
+                std::memcpy(w1.contents(), q1.bytes.data(), q1.bytes.size());
+                std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+
+                void* cmd = env.kernels.new_command_buffer();
+                const DenseKernels::LinearProjectionSpec specs[2] = {
+                    {qt, w0.native_buffer(), 0, y_fused0.native_buffer(), 0, s.N0},
+                    {qt, w1.native_buffer(), 0, y_fused1.native_buffer(), 0, s.N1},
+                };
+                env.kernels.encode_linear_multi(cmd, x_buf.native_buffer(), 0, 1, s.K,
+                                               specs, 2, true, true);
+                env.kernels.encode_linear(cmd, qt, w0.native_buffer(), 0, x_buf.native_buffer(),
+                                          0, y_sep0.native_buffer(), 0, 1, s.N0, s.K, true, true);
+                env.kernels.encode_linear(cmd, qt, w1.native_buffer(), 0, x_buf.native_buffer(),
+                                          0, y_sep1.native_buffer(), 0, 1, s.N1, s.K, true, true);
+                env.kernels.commit_and_wait(cmd);
+
+                const auto* f0 = static_cast<const std::uint16_t*>(y_fused0.contents());
+                const auto* f1 = static_cast<const std::uint16_t*>(y_fused1.contents());
+                const auto* s0 = static_cast<const std::uint16_t*>(y_sep0.contents());
+                const auto* s1 = static_cast<const std::uint16_t*>(y_sep1.contents());
+                float max_diff = 0.0f;
+                for (std::uint32_t i = 0; i < s.N0; ++i) {
+                    max_diff = std::max(max_diff, std::abs(f16_to_f32(f0[i]) - f16_to_f32(s0[i])));
+                }
+                for (std::uint32_t i = 0; i < s.N1; ++i) {
+                    max_diff = std::max(max_diff, std::abs(f16_to_f32(f1[i]) - f16_to_f32(s1[i])));
+                }
+                INFO("max_diff=" << max_diff);
+                CHECK(max_diff <= 2e-2f);
+            }
+        }
+    }
+
     TEST_CASE("Small-batch GEMV M sweep diagnostic (M=1..8)") {
         // Print-only: shows how cost grows with M so the marginal cost per
         // extra token (MAC + x loads) can be compared with the first token

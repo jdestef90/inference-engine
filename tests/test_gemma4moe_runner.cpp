@@ -475,6 +475,39 @@ TEST_CASE("Gemma4MoeRunner synthetic: Mode A/B parity, warm turn, and .m1pack pa
     runner.reset();
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0);
+
+    // Chunk invariance (#108) extended to the MoE runner: a multi-token
+    // prefill chunk keeps the tiled GEMM/tiled attention path for every M, so
+    // the logits are bit-identical across chunk sizes. (A single token is the
+    // decode GEMV path by design and is not part of this check.) This runs
+    // last so its Expert Cache traffic cannot perturb the checks above.
+    {
+        const auto pack3 = m1infer::weights::WeightPack::open(tmp.path);
+        const auto cfg3 = Gemma4Config::from_weight_pack(pack3);
+        auto pool3 = ExpertStreamedModelPool::load(pack3, ledger, lopts);
+        Gemma4MoeRunnerOptions ropts3;
+        ropts3.max_chunk_tokens = 300;
+        ropts3.no_shader_cache = true;
+        auto runner3 = std::make_unique<Gemma4MoeRunner>(pool3, cfg3, &ledger, ropts3);
+        auto state3 = runner3->create_prefix_state(4096, m1infer::metal::KvQuantType::F16);
+        const auto logits3 = runner3->eval_logits_f32(tokens, state3, 0);
+        const auto argmax3 = argmax_of(logits3);
+        for (const std::uint32_t chunk : {128u, 64u, 16u, 8u, 4u, 2u}) {
+            runner3->set_max_chunk_tokens(chunk);
+            auto st = runner3->create_prefix_state(4096, m1infer::metal::KvQuantType::F16);
+            const auto lg = runner3->eval_logits_f32(tokens, st, 0);
+            float max_diff = 0.0f;
+            for (std::size_t i = 0; i < lg.size(); ++i) {
+                max_diff = std::max(max_diff, std::abs(lg[i] - logits3[i]));
+            }
+            INFO("chunk=" << chunk << " max_diff=" << max_diff);
+            CHECK(max_diff == 0.0f);
+            CHECK(argmax_of(lg) == argmax3);
+        }
+        runner3.reset();
+        pool3.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
 }
 
 TEST_CASE("serve: Gemma-4-26B-A4B / -Code same-weight aliases switch in 0 ms with Prefix State retained") {
