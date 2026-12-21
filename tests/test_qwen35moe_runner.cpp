@@ -475,6 +475,10 @@ TEST_CASE("Qwen35MoeRunner deferred-miss decode: forced miss falls back and load
     Qwen35MoeRunnerOptions ropts;
     ropts.max_chunk_tokens = 300;
     ropts.no_shader_cache = true;
+    // Force the optimistic pass on every token so this test keeps exercising
+    // the miss-then-replay-and-load fallback; the steady-state gate is covered
+    // by the miss-heavy test below.
+    ropts.min_miss_free_tokens = 0;
     std::vector<std::int32_t> tokens(16);
     for (std::uint32_t i = 0; i < tokens.size(); ++i) {
         tokens[i] = static_cast<std::int32_t>(20 + (i * 13) % 200);
@@ -533,6 +537,75 @@ TEST_CASE("Qwen35MoeRunner deferred-miss decode: forced miss falls back and load
 
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0);
+}
+
+// #123: the miss-heavy steady state (a cache far too small for the working
+// set) must not pay for an optimistic pass and then replay it. The gate keeps
+// the stream on the classic path, so total GPU work is no worse than classic.
+TEST_CASE("Qwen35MoeRunner deferred-miss decode: miss-heavy steady state never pays twice") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_heavymiss.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen35Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+    std::vector<std::int32_t> tokens(24);
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(20 + (i * 13) % 200);
+    }
+
+    struct Result {
+        m1infer::metal::DispatchCounts counts;
+        std::uint32_t passes = 0;
+        std::uint32_t fallbacks = 0;
+    };
+    auto run = [&](bool deferred) {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        // One slot against 2 layers x 8 experts and top_k = 2: every token
+        // routes to at least one non-resident expert, so the working set can
+        // never be held and the steady state is miss-heavy.
+        lopts.expert_cache_capacity_bytes_override = 1 * slot_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        Qwen35MoeRunnerOptions ropts;
+        ropts.max_chunk_tokens = 300;
+        ropts.no_shader_cache = true;
+        ropts.deferred_miss_decode = deferred;
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+        auto state = runner->create_prefix_state(4096);
+        constexpr std::uint32_t kWarmup = 8;
+        constexpr std::uint32_t kMeasured = 8;
+        std::uint32_t i = 0;
+        for (; i < kWarmup; ++i) {
+            runner->decode_step(tokens[i], i, state);
+        }
+        const std::uint32_t passes_before = runner->deferred_miss_passes();
+        const std::uint32_t fallbacks_before = runner->deferred_miss_fallbacks();
+        m1infer::metal::set_dispatch_counting(true);
+        m1infer::metal::reset_dispatch_counts();
+        for (; i < kWarmup + kMeasured; ++i) {
+            runner->decode_step(tokens[i], i, state);
+        }
+        const auto counts = m1infer::metal::dispatch_counts();
+        m1infer::metal::set_dispatch_counting(false);
+        Result result{counts, runner->deferred_miss_passes() - passes_before,
+                      runner->deferred_miss_fallbacks() - fallbacks_before};
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+        return result;
+    };
+
+    const Result adaptive = run(/*deferred=*/true);
+    const Result classic = run(/*deferred=*/false);
+
+    // Miss-heavy: no optimistic pass is attempted, so nothing is replayed.
+    CHECK(adaptive.passes == 0);
+    CHECK(adaptive.fallbacks == 0);
+    // ...and the total GPU work matches the classic path instead of doubling.
+    CHECK(adaptive.counts.waits <= classic.counts.waits);
+    CHECK(adaptive.counts.encoders <= classic.counts.encoders);
+    CHECK(adaptive.counts.dispatches <= classic.counts.dispatches);
 }
 
 TEST_CASE("Qwen35MoeRunner synthetic: mixed expert quant types across layers dispatch per-layer") {

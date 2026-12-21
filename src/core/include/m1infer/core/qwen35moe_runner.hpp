@@ -27,10 +27,20 @@ struct Qwen35MoeRunnerOptions {
     bool no_shader_cache = false;
     std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
     // Deferred-miss decode (#123): encode a whole decode token into one
-    // command buffer, resolving routed experts on the GPU, and only fall back
-    // to the per-layer miss path when the GPU-written miss flags report that
-    // expert I/O actually happened. Warm decode is then one wait per token.
+    // command buffer, resolving routed experts on the GPU. It is only worth
+    // attempting while the Expert Cache is predicted to hold every routed
+    // expert: a miss cannot be repaired inside the command buffer, so the
+    // token would be replayed through the classic path and the optimistic
+    // work wasted (#127). The runner therefore stays on the classic per-layer
+    // path (which streams only the missing experts) until either every expert
+    // is resident or `min_miss_free_tokens` consecutive decode tokens have
+    // run without a miss. Warm decode is then one wait per token.
     bool deferred_miss_decode = true;
+    // Consecutive miss-free decode tokens required before the optimistic
+    // single-command-buffer pass is attempted. 0 forces the attempt on every
+    // token, which the forced-miss correctness test uses to exercise the
+    // replay-and-load fallback.
+    std::uint32_t min_miss_free_tokens = 3;
 };
 
 class Qwen35MoeRunner;
@@ -87,6 +97,11 @@ public:
     // fully warm decode; the fallback re-runs the token through the classic
     // per-layer miss path.
     std::uint32_t deferred_miss_fallbacks() const { return deferred_miss_fallbacks_; }
+    // Number of decode tokens that took the optimistic single-command-buffer
+    // pass (whether or not it later fell back). The miss-heavy steady-state
+    // test asserts this stays at zero when the cache cannot hold the working
+    // set, i.e. the deferred path is never attempted where it cannot pay.
+    std::uint32_t deferred_miss_passes() const { return deferred_miss_passes_; }
 
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
@@ -176,7 +191,8 @@ private:
     std::span<const metal::TopKCandidate> decode_step_deferred_miss(std::int32_t token_id,
                                                                     std::uint32_t pos,
                                                                     ActivePrefixState& state,
-                                                                    std::uint32_t top_k);
+                                                                    std::uint32_t top_k,
+                                                                    bool provably_warm);
     void run_chunk(std::uint32_t chunk_tokens, std::uint32_t start_pos, ActivePrefixState& state,
                    bool flush_tail = true);
     struct ExpertLoadItem {
@@ -233,6 +249,12 @@ private:
     std::size_t off_topk_out_[2] = {0, 0};
 
     bool deferred_miss_decode_ = true;
+    std::uint32_t min_miss_free_tokens_ = 3;
+    // Consecutive decode tokens that ran without a routed-expert miss. The
+    // optimistic pass is only attempted once this reaches the threshold (or
+    // every expert is resident), so a miss-heavy stream never pays twice.
+    std::uint32_t miss_free_streak_ = 0;
+    std::uint32_t deferred_miss_passes_ = 0;
     std::uint32_t deferred_miss_fallbacks_ = 0;
     // Pre-token SSM state for the optimistic pass; only captured when a
     // routed expert could actually be non-resident.
