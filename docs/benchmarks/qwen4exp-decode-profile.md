@@ -217,3 +217,51 @@ gemma4moe, server and shared seams. The changes are confined to
 Real-model gates for the other families were not re-run in this session
 (they need their own 30+ GiB models and long runs), so their decode numbers are
 guarded by their tests, not re-measured here.
+
+## Hyper-Connection stage fusion (#124)
+
+Branch `ticket/124-fuse-hyper-connection` off `main` (`d218415`). These are
+kernel-level numbers from `test_hyper_connection` (shape `d_model=2048`,
+`low_rank=256`, 4 streams, 20 repetitions per command buffer, M1 16 GiB). The
+host was running parallel builds (load 3.6), so **timings are PROVISIONAL**. No
+model was loaded in this session, so there is no new `m1infer bench` row here.
+
+Dispatch counts per HC stage (one dispatch = one `dispatchThreadgroups:`), as
+counted by the `DispatchCounts` profiler counter:
+
+| stage | before | after |
+|---|---:|---:|
+| mix (`norm, down, silu, up, mix`) | 5 | **3** (`norm, down, up+mix`) |
+| update (`norm, down, update`) | 3 | **1** (`hc_update_fused`) |
+| `update_from_mix` (decode) | 1 | 1 |
+
+A decode layer runs two mixes and two `update_from_mix`, so its HC dispatch
+count falls from 12 to 8.
+
+Kernel time, median of 3 trials, repeated runs (PROVISIONAL - one run under a
+heavily loaded host inverted the Q8_0 rows, so treat the small mix deltas as
+noise and only the update delta as signal):
+
+| weights | stage | before ms | after ms | change |
+|---|---|---:|---:|---:|
+| F32 | mix | 0.772 | 0.797 | +3% (slightly slower) |
+| Q8_0 | mix | 0.101 | 0.096-0.100 | -1% to -5% |
+| F32 | update | 0.453 | 0.053 | **-88%** |
+| Q8_0 | update | 0.060 | 0.017 | **-71%** |
+
+The update win is mostly because `hc_update_fused` evaluates only the
+`n_streams` inject rows the residual update consumes, instead of all
+`low_rank + n_streams` rows, and does it in one dispatch.
+
+Parity: `test_hyper_connection` asserts the fused stages are **bitwise
+identical** (F16 output bits) to the dispatch sequence at `{128, 32}` and
+`{2048, 256}` for F32 weights and at `{2048, 256}` for Q8_0, with the dispatch
+counts above asserted through the same profiler counter. All 40 ctest suites
+pass.
+
+Why not one dispatch per site: a single threadgroup has to carry the down/up
+matvec, and one GPU core cannot saturate weight bandwidth - measured **8x
+slower** for mix (6.1 ms vs 0.77 ms). The mix tail is fused but the down matvec
+stays its own dispatch. A truly single-dispatch mix would mean folding into the
+attention/GEMM kernels, which this ticket leaves out to keep the change scoped
+to Hyper-Connection.

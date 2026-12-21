@@ -209,6 +209,7 @@ set_source_files_properties(test_ple.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 m1infer_add_test(test_hyper_connection
+  PERF
   SOURCES test_hyper_connection.mm
   LIBS m1infer::metal)
 set_source_files_properties(test_hyper_connection.mm

@@ -74,6 +74,21 @@ public:
              std::size_t streams_offset = 0,
              std::size_t sublayer_input_offset = 0);
 
+    // Same result as mix(), with the silu -> up -> mix tail fused into one wide
+    // kernel: three compute dispatches instead of five. Every phase keeps its
+    // accumulation order, so the output is bitwise identical. The fused tail
+    // covers n_streams <= 4 and low_rank <= 2048; outside that geometry it
+    // falls back to the multi-kernel path transparently. (Fusing the whole
+    // primitive into one threadgroup was measured 8x slower: one GPU core
+    // cannot saturate weight bandwidth.)
+    void mix_fused(void* cmd_buf,
+                   const HyperConnectionConfig& cfg,
+                   const HyperConnectionWeights& weights,
+                   const void* streams_f16,
+                   void* sublayer_input_f16,
+                   std::size_t streams_offset = 0,
+                   std::size_t sublayer_input_offset = 0);
+
     // Phase 2, after the sublayer: recomputes the normalized input and injects
     // the sublayer output into every stream in place:
     //   streams[s][d] += sublayer_out[d] * (2 * sigmoid(inject[s]))
@@ -86,8 +101,23 @@ public:
                 std::size_t streams_offset = 0,
                 std::size_t sublayer_out_offset = 0);
 
+    // Same result as update(), computed by one fused kernel (one compute
+    // dispatch instead of three). The kernel runs a single 1024-thread
+    // threadgroup with barrier-separated phases and keeps each phase's
+    // accumulation order, so the output is bitwise identical. It covers
+    // n_streams <= 4 and low_rank <= 2048; outside that geometry, or on a GPU
+    // whose pipeline cannot run 1024 threads, it falls back to update().
+    void update_fused(void* cmd_buf,
+                      const HyperConnectionConfig& cfg,
+                      const HyperConnectionWeights& weights,
+                      void* streams_f16,
+                      const void* sublayer_out_f16,
+                      std::size_t streams_offset = 0,
+                      std::size_t sublayer_out_offset = 0);
+
     // Same result as update(), but reuses the normalized input and low-rank
-    // inject computed by the immediately preceding mix() on this connection.
+    // inject computed by the immediately preceding mix()/mix_fused() on this
+    // connection.
     // Valid only when the streams buffer (and offset) are unchanged since that
     // mix(): for one token that is exactly the mix -> sublayer -> update
     // sequence, where the sublayer writes its own output buffer and leaves the

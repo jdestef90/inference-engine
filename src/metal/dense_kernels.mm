@@ -23,6 +23,7 @@ namespace {
 std::atomic<bool> g_dispatch_counting{false};
 std::atomic<std::uint64_t> g_dispatch_waits{0};
 std::atomic<std::uint64_t> g_dispatch_encoders{0};
+std::atomic<std::uint64_t> g_dispatch_dispatches{0};
 
 inline void count_wait() {
     if (g_dispatch_counting.load(std::memory_order_relaxed)) {
@@ -164,14 +165,22 @@ bool dispatch_counting_enabled() {
     return g_dispatch_counting.load(std::memory_order_relaxed);
 }
 
+void count_dispatch() {
+    if (g_dispatch_counting.load(std::memory_order_relaxed)) {
+        g_dispatch_dispatches.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 DispatchCounts dispatch_counts() {
     return DispatchCounts{g_dispatch_waits.load(std::memory_order_relaxed),
-                          g_dispatch_encoders.load(std::memory_order_relaxed)};
+                          g_dispatch_encoders.load(std::memory_order_relaxed),
+                          g_dispatch_dispatches.load(std::memory_order_relaxed)};
 }
 
 void reset_dispatch_counts() {
     g_dispatch_waits.store(0, std::memory_order_relaxed);
     g_dispatch_encoders.store(0, std::memory_order_relaxed);
+    g_dispatch_dispatches.store(0, std::memory_order_relaxed);
 }
 
 MetalDevice::MetalDevice() {

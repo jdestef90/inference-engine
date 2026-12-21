@@ -209,3 +209,282 @@ kernel void hc_update(
     const float coeff = 2.0f * hc_sigmoid(inject);
     streams[tid] = half(float(streams[tid]) + float(sublayer_out[d]) * coeff);
 }
+
+// ---------------------------------------------------------------------------
+// Fused Hyper-Connection stages (ticket #124).
+//
+// Two fusions, both keeping the standalone kernels' thread/lane mapping and
+// accumulation order so the result is bitwise identical to the dispatch
+// sequence above:
+//
+//   hc_up_mix     fuses silu -> up -> mix into one wide kernel (the mix tail).
+//                 The heavy down matvec stays a separate dispatch: running the
+//                 whole primitive in one threadgroup was measured 8x slower
+//                 because one GPU core cannot saturate weight bandwidth.
+//   hc_update_fused  runs norm -> down -> update in one threadgroup, separated
+//                 by threadgroup barriers. It also evaluates only the inject
+//                 rows the update consumes, instead of all low_rank rows.
+//
+// The norm keeps one 256-thread slice per stream, exactly the standalone norm's
+// reduction (strided partials, simd_sum, then the 8 partials summed in order).
+// The fused update's threadgroup is 1024 threads: n_streams * 256 for the norm,
+// 32 SIMD groups for the matvec, then the stream elements are walked in strides.
+// ---------------------------------------------------------------------------
+
+#define HC_FUSED_THREADS 1024u
+#define HC_NORM_SLICE 256u
+#define HC_MAX_STREAMS 4u
+#define HC_MAX_LOW_RANK 2048u
+
+inline void hc_fused_norm(device const half* streams,
+                          device const float* norm_weight,
+                          device float* xn,
+                          constant hc_Params& p,
+                          uint tid,
+                          threadgroup float* partial) {
+    const uint s = tid / HC_NORM_SLICE;
+    const uint t = tid % HC_NORM_SLICE;
+    const uint lane = tid & 31u;
+    const uint sg = t >> 5;
+    if (s < p.n_streams) {
+        const device half* src = streams + ulong(s) * p.d_model;
+        float ss = 0.0f;
+        for (uint d = t; d < p.d_model; d += HC_NORM_SLICE) {
+            const float v = float(src[d]);
+            ss += v * v;
+        }
+        ss = simd_sum(ss);
+        if (lane == 0u) {
+            partial[s * 8u + sg] = ss;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (s < p.n_streams && t == 0u) {
+        float total = 0.0f;
+        for (uint i = 0; i < 8u; ++i) {
+            total += partial[s * 8u + i];
+        }
+        partial[s * 8u] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (s < p.n_streams) {
+        const float inv = rsqrt(partial[s * 8u] / float(p.d_model) + p.norm_eps);
+        const device half* src = streams + ulong(s) * p.d_model;
+        for (uint d = t; d < p.d_model; d += HC_NORM_SLICE) {
+            const uint i = s * p.d_model + d;
+            xn[i] = float(src[d]) * inv * norm_weight[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+}
+
+inline float hc_down_row_f32(device const float* row, device const float* xn,
+                             uint n, uint lane) {
+    const uint chunk = n >> 5;
+    const device float* w = row + ulong(lane) * chunk;
+    const device float* x = xn + ulong(lane) * chunk;
+    float acc = 0.0f;
+    for (uint i = 0; i < chunk; ++i) {
+        acc += w[i] * x[i];
+    }
+    return simd_sum(acc);
+}
+
+inline float hc_down_row_q8_0(device const block_q8_0* row, device const float* xn,
+                             uint n, uint lane) {
+    const uint nb = n / QK8_0;
+    const uint per_lane = nb >> 5;
+    device const block_q8_0* w = row + ulong(lane) * per_lane;
+    float acc = 0.0f;
+    for (uint b = 0; b < per_lane; ++b) {
+        const float d = float(w[b].d);
+        const uint base = (lane * per_lane + b) * QK8_0;
+        for (uint i = 0; i < QK8_0; ++i) {
+            acc += (d * float(w[b].qs[i])) * xn[base + i];
+        }
+    }
+    return simd_sum(acc);
+}
+
+inline float hc_up_row_f32(device const float* row, threadgroup const float* lo,
+                           uint low_rank) {
+    float acc = 0.0f;
+    for (uint k = 0; k < low_rank; ++k) {
+        acc += row[k] * lo[k];
+    }
+    return acc;
+}
+
+inline float hc_up_row_q8_0(device const block_q8_0* row, threadgroup const float* lo,
+                            uint low_rank) {
+    const uint nb = low_rank / QK8_0;
+    float acc = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        const float d = float(row[b].d);
+        for (uint i = 0; i < QK8_0; ++i) {
+            acc += (d * float(row[b].qs[i])) * lo[b * QK8_0 + i];
+        }
+    }
+    return acc;
+}
+
+// The mix tail in one wide kernel: a 1024-thread threadgroup owns 256
+// channels. Its threads first evaluate the SiLU branch into threadgroup memory,
+// then one thread per (stream, channel) evaluates that gate row with the same
+// sequential k loop as hc_up, and finally the first 256 threads mix the streams
+// in stream order as hc_mix does. Row math and mix order are unchanged, so the
+// result is bitwise identical to silu -> up -> mix, while the grid keeps
+// hc_up's thread count (d_model / 256 threadgroups of 1024).
+#define HC_UP_MIX_CHANNELS 256u
+
+kernel void hc_up_mix(
+    device const float* lo_inject [[buffer(0)]],
+    device const float* up [[buffer(1)]],
+    device const float* xn [[buffer(2)]],
+    device half* out [[buffer(3)]],
+    constant hc_Params& p [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]]) {
+    threadgroup float lo[HC_MAX_LOW_RANK];
+    threadgroup float gate[HC_MAX_STREAMS * HC_UP_MIX_CHANNELS];
+    for (uint k = tid; k < p.low_rank; k += HC_FUSED_THREADS) {
+        lo[k] = hc_silu(lo_inject[k] / float(p.n_streams));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint base_d = tgid * HC_UP_MIX_CHANNELS;
+    const uint rows = p.n_streams * HC_UP_MIX_CHANNELS;
+    for (uint j = tid; j < rows; j += HC_FUSED_THREADS) {
+        const uint s = j / HC_UP_MIX_CHANNELS;
+        const uint d = base_d + j % HC_UP_MIX_CHANNELS;
+        if (d >= p.d_model) {
+            continue;
+        }
+        const uint row = s * p.d_model + d;
+        gate[j] = hc_up_row_f32(up + ulong(row) * p.low_rank, lo, p.low_rank);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < HC_UP_MIX_CHANNELS) {
+        const uint d = base_d + tid;
+        if (d < p.d_model) {
+            float acc = 0.0f;
+            for (uint s = 0; s < p.n_streams; ++s) {
+                acc += xn[s * p.d_model + d] * hc_sigmoid(gate[s * HC_UP_MIX_CHANNELS + tid]);
+            }
+            out[d] = half(acc / float(p.n_streams));
+        }
+    }
+}
+
+kernel void hc_up_mix_q8_0(
+    device const float* lo_inject [[buffer(0)]],
+    device const block_q8_0* up [[buffer(1)]],
+    device const float* xn [[buffer(2)]],
+    device half* out [[buffer(3)]],
+    constant hc_Params& p [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]]) {
+    threadgroup float lo[HC_MAX_LOW_RANK];
+    threadgroup float gate[HC_MAX_STREAMS * HC_UP_MIX_CHANNELS];
+    for (uint k = tid; k < p.low_rank; k += HC_FUSED_THREADS) {
+        lo[k] = hc_silu(lo_inject[k] / float(p.n_streams));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint up_nb = p.low_rank / QK8_0;
+    const uint base_d = tgid * HC_UP_MIX_CHANNELS;
+    const uint rows = p.n_streams * HC_UP_MIX_CHANNELS;
+    for (uint j = tid; j < rows; j += HC_FUSED_THREADS) {
+        const uint s = j / HC_UP_MIX_CHANNELS;
+        const uint d = base_d + j % HC_UP_MIX_CHANNELS;
+        if (d >= p.d_model) {
+            continue;
+        }
+        const uint row = s * p.d_model + d;
+        gate[j] = hc_up_row_q8_0(up + ulong(row) * up_nb, lo, p.low_rank);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < HC_UP_MIX_CHANNELS) {
+        const uint d = base_d + tid;
+        if (d < p.d_model) {
+            float acc = 0.0f;
+            for (uint s = 0; s < p.n_streams; ++s) {
+                acc += xn[s * p.d_model + d] * hc_sigmoid(gate[s * HC_UP_MIX_CHANNELS + tid]);
+            }
+            out[d] = half(acc / float(p.n_streams));
+        }
+    }
+}
+
+kernel void hc_update_fused(
+    device half* streams [[buffer(0)]],
+    device const float* norm_weight [[buffer(1)]],
+    device const float* down [[buffer(2)]],
+    device const half* sublayer_out [[buffer(3)]],
+    device float* xn [[buffer(4)]],
+    device float* lo_inject [[buffer(5)]],
+    constant hc_Params& p [[buffer(6)]],
+    uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup float partial[HC_MAX_STREAMS * 8];
+
+    hc_fused_norm(streams, norm_weight, xn, p, tid, partial);
+
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    const uint n = p.n_streams * p.d_model;
+    if (sg < p.n_streams) {
+        const uint row = p.low_rank + sg;
+        const float acc = hc_down_row_f32(down + ulong(row) * n, xn, n, lane);
+        if (lane == 0u) {
+            lo_inject[row] = acc;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    const uint total = p.n_streams * p.d_model;
+    for (uint i = tid; i < total; i += HC_FUSED_THREADS) {
+        const uint s = i / p.d_model;
+        const uint d = i % p.d_model;
+        const float inject = lo_inject[p.low_rank + s] / float(p.n_streams);
+        const float coeff = 2.0f * hc_sigmoid(inject);
+        streams[i] = half(float(streams[i]) + float(sublayer_out[d]) * coeff);
+    }
+}
+
+kernel void hc_update_fused_q8_0(
+    device half* streams [[buffer(0)]],
+    device const float* norm_weight [[buffer(1)]],
+    device const block_q8_0* down [[buffer(2)]],
+    device const half* sublayer_out [[buffer(3)]],
+    device float* xn [[buffer(4)]],
+    device float* lo_inject [[buffer(5)]],
+    constant hc_Params& p [[buffer(6)]],
+    uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup float partial[HC_MAX_STREAMS * 8];
+
+    hc_fused_norm(streams, norm_weight, xn, p, tid, partial);
+
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    const uint n = p.n_streams * p.d_model;
+    const uint nb = n / QK8_0;
+    if (sg < p.n_streams) {
+        const uint row = p.low_rank + sg;
+        const float acc = hc_down_row_q8_0(down + ulong(row) * nb, xn, n, lane);
+        if (lane == 0u) {
+            lo_inject[row] = acc;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    const uint total = p.n_streams * p.d_model;
+    for (uint i = tid; i < total; i += HC_FUSED_THREADS) {
+        const uint s = i / p.d_model;
+        const uint d = i % p.d_model;
+        const float inject = lo_inject[p.low_rank + s] / float(p.n_streams);
+        const float coeff = 2.0f * hc_sigmoid(inject);
+        streams[i] = half(float(streams[i]) + float(sublayer_out[d]) * coeff);
+    }
+}
