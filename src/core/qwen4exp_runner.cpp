@@ -2,6 +2,7 @@
 #include <m1infer/core/ple_table_cache.hpp>
 #include <m1infer/core/qwen4exp_prefix.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
+#include <m1infer/core/stage_profiler.hpp>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -1804,6 +1805,19 @@ std::vector<float> Qwen4ExpRunner::eval_logits_f32(std::span<const std::int32_t>
                               cfg.hyper_connection_low_rank, cfg.rms_norm_eps);
             const auto ffn_out = moe_forward(weights_, l, fm.streams);
             hc_combine(fm.coeff, ffn_out, hc, d, res[t]);
+        }
+        // Per-layer hidden dump for parity localization, [tokens, hc*d_model]
+        // F32 in token-major order, matching the Metal runner's F16 dump of the
+        // same stream. Off unless M1INFER_STAGE_DUMP includes "hidden".
+        StageProfiler& prof = StageProfiler::instance();
+        if (prof.wants_dump("hidden")) {
+            std::vector<float> flat(static_cast<std::size_t>(T) * hc * d);
+            for (std::uint32_t t = 0; t < T; ++t) {
+                std::copy(res[t].begin(), res[t].end(),
+                          flat.begin() + static_cast<std::ptrdiff_t>(t) * hc * d);
+            }
+            prof.dump("hidden", stage_tag(T, start_pos, l), flat.data(), flat.size(),
+                      /*src_is_f16=*/false);
         }
     }
 

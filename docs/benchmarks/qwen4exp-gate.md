@@ -124,7 +124,10 @@ negative delta coming from system reclamation during the run.
 
 Open questions for follow-up: the remaining `0.0011`-`0.0012` cosine residual is
 consistent with F16 accumulation order rather than a layout defect, and the
-served decode was last measured before #89 so it needs a fresh run. The Sparse
+served decode was last measured before #89 so it needs a fresh run. The
+per-layer curve harness and the static precision audit for that residual are in
+[`qwen4exp-parity-proof.md`](qwen4exp-parity-proof.md) (#114); the real-model
+curve is still pending a quiet-host run. The Sparse
 Attention Indexer cannot run on the served Q8_0 KV Pages (see below), so long
 prompts still pay dense attention cost.
 

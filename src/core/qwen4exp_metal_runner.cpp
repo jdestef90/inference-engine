@@ -1482,6 +1482,14 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
         } else {
             run_ssm_layer(l, T, state);
         }
+        // Per-layer hidden dump for parity localization: the Hyper-Connection
+        // residual streams after layer `l`, as [tokens, hc*d_model] F16. The
+        // layer's command buffers have completed here, so the read is
+        // consistent. Off unless M1INFER_STAGE_DUMP includes "hidden".
+        if (prof.wants_dump("hidden")) {
+            prof.dump("hidden", stage_tag(T, start_pos, l), streams_.contents(),
+                      static_cast<std::size_t>(T) * H, /*src_is_f16=*/true);
+        }
     }
 }
 

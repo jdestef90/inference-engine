@@ -57,6 +57,13 @@ logits, Expert-Streamed models), `ffn_out` (the FFN branch output after the
 sandwich norms, before it is added to the residual) and `logits` (LM-head
 output, cold and warm paths). `all` dumps every stage.
 
+The qwen4exp runners dump `hidden` too: the Metal runner writes the
+Hyper-Connection residual streams after each layer (`[tokens, hc*d_model]`,
+F16 converted to F32) and the CPU tracer writes the same streams in F32. Both
+use the `chunk<N>_pos<P>_L<L>` tag, so a Metal dump can be diffed directly
+against the CPU oracle with `layer_diff.py`; see
+[`qwen4exp-parity-proof.md`](qwen4exp-parity-proof.md).
+
 The dense Gemma4 runner dumps `hidden` per layer too. Its activation scratch
 is `MTLHeap`-aliased, and aliasing resolves per command buffer, so a plain
 CPU read (or a blit in a separate command buffer) can see a different alias
@@ -184,9 +191,11 @@ python3 scripts/layer_diff.py --oracle /tmp/dumps/oracle --m1 /tmp/dumps/m1 --js
 Both sides are headerless little-endian f32 (m1infer writes f32 even when the
 source activation is f16) and are compared as flat vectors over their common
 prefix. Oracle files are `layer_<L>.f32` (zero padding allowed); use repeated
-`--oracle-layer L=PATH` for a differently named dump. If the dump directory
-holds several `(chunk, pos)` runs, select one with `--chunk`/`--pos`; with a
-single run they are inferred.
+`--oracle-layer L=PATH` for a differently named dump. The oracle directory may
+also hold m1infer-style `hidden__*.f32` stage dumps (for example the qwen4exp
+CPU tracer): those are layer outputs, so the alignment offset defaults to 0.
+If the dump directory holds several `(chunk, pos)` runs, select one with
+`--chunk`/`--pos`; with a single run they are inferred.
 
 m1infer's `hidden` dump for layer `L` is the activation **after** layer `L`,
 while `layer_L.f32` is the input **to** layer `L`, so the default alignment is
