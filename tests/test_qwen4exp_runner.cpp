@@ -6,6 +6,7 @@
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/core/qwen4exp_ple.hpp>
 #include <m1infer/weights/gguf.hpp>
+#include <m1infer/weights/ple_table.hpp>
 #include <m1infer/weights/weight_pack.hpp>
 
 #include <algorithm>
@@ -288,6 +289,18 @@ TEST_CASE("PLE table rows come from the tensor shape, not the head vocabulary su
     CHECK(cfg.ple_table_rows() == 300); // head vocabulary sum (padded table is larger)
     CHECK(m1infer::core::ple_table_rows(cfg, gguf) == 400);
 
+    // The weights module is the one owner of the table geometry: tensor shape,
+    // row stride, owning shard, offset and type all come from one fact.
+    const auto* table = gguf.find_tensor("per_layer_token_embd.weight");
+    REQUIRE(table != nullptr);
+    const auto gguf_geometry = m1infer::weights::ple_table_geometry(gguf);
+    REQUIRE(gguf_geometry.valid());
+    CHECK(gguf_geometry.table_rows == 400);
+    CHECK(gguf_geometry.row_bytes == table->byte_size / 400);
+    CHECK(gguf_geometry.file_offset == table->file_offset);
+    CHECK(gguf_geometry.path == gguf.shard_path(table->shard));
+    CHECK(gguf_geometry.type == table->type);
+
     // The Weight Pack exposes the PLE table as its own region, and the loader
     // still resolves the row count from the extent's tensor shape.
     const auto pack_path = tmp.path.parent_path() / "m1infer_qwen4exp_ple_rows.m1pack";
@@ -297,6 +310,14 @@ TEST_CASE("PLE table rows come from the tensor shape, not the head vocabulary su
         CHECK(pack.find_dense_tensor("per_layer_token_embd.weight") == nullptr);
         REQUIRE(pack.find_ple("per_layer_token_embd.weight") != nullptr);
         CHECK(m1infer::core::ple_table_rows(cfg, pack) == 400);
+        const auto* extent = pack.find_ple("per_layer_token_embd.weight");
+        const auto pack_geometry = m1infer::weights::ple_table_geometry(pack);
+        REQUIRE(pack_geometry.valid());
+        CHECK(pack_geometry.table_rows == 400);
+        CHECK(pack_geometry.row_bytes == extent->payload_size / 400);
+        CHECK(pack_geometry.file_offset == extent->file_offset);
+        CHECK(pack_geometry.path == pack.shard_path(extent->shard));
+        CHECK(pack_geometry.type == extent->type);
     }
     std::filesystem::remove(pack_path);
 
