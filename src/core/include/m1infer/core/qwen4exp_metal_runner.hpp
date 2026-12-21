@@ -215,9 +215,9 @@ private:
     // pinned dense.
     void gather_ple_rows(std::span<const std::uint64_t> rows, std::uint32_t row_elems,
                          std::vector<float>& out) const;
-    void run_ple_sublayer(std::uint32_t layer, std::vector<float>& streams,
-                          const std::vector<float>& ple_emb, std::vector<float>& conv_hist,
-                          bool use_gpu_matvec);
+    void run_ple_sublayer(std::uint32_t layer, std::uint32_t n_tokens,
+                          const std::vector<std::vector<float>>& ple_emb,
+                          std::vector<float>& conv_hist);
 
     Qwen4ExpConfig cfg_;
     Qwen4ExpWeights weights_;
@@ -247,18 +247,16 @@ private:
 
     std::vector<LayerView> layers_;
     std::vector<LayerWeightsView> attn_views_;
-    // Host-side PLE projection weights, read once at load instead of on every
-    // token. Indexed by trunk layer; empty when the layer has no PLE.
+    // PLE sublayer weights, uploaded once at load and consumed by the Metal
+    // kernels. Indexed by trunk layer; empty when the layer has no PLE.
     struct PleLayerWeights {
-        std::vector<float> key;
-        std::vector<float> value;
-        std::vector<float> norm_key;
-        std::vector<float> norm_query;
-        std::vector<float> norm_conv;
-        std::vector<float> conv;
-        // Device copies of the two projection matrices for the Metal matvec.
         metal::ZeroCopyBuffer key_gpu;
         metal::ZeroCopyBuffer value_gpu;
+        metal::ZeroCopyBuffer norm_key_gpu;
+        metal::ZeroCopyBuffer norm_query_gpu;
+        metal::ZeroCopyBuffer norm_conv_gpu;
+        // Transposed to the kernel's [conv_kernel, hc * d] layout.
+        metal::ZeroCopyBuffer conv_gpu;
     };
     std::vector<PleLayerWeights> ple_layer_weights_;
     // Hyper-Connection weights are addressed as bare buffer handles by the Metal
@@ -293,9 +291,17 @@ private:
     std::size_t off_logits_ = 0;
     std::size_t off_token_ids_ = 0;
     std::size_t off_ple_emb_ = 0;
-    std::size_t off_ple_rows_ = 0;
     std::size_t off_ple_key_ = 0;
+    std::size_t off_ple_hidden_ = 0;
     std::size_t off_ple_value_ = 0;
+    std::size_t off_ple_gate_ = 0;
+    std::size_t off_ple_gated_ = 0;
+    std::size_t off_ple_conv_in_ = 0;
+    std::size_t off_ple_conv_out_ = 0;
+    std::size_t off_ple_streams_ = 0;
+    // Reusable device-side conv history for the PLE kernels; the canonical
+    // copy lives in Qwen4ExpMetalState::ple_conv (checkpointed per layer).
+    std::unique_ptr<metal::PleConvState> ple_conv_scratch_;
 
     PleTableCache* ple_cache_ = nullptr;
 

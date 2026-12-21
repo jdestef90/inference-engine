@@ -42,9 +42,14 @@ struct PleConfig {
     std::uint32_t eos_token_id = 0;
     std::uint32_t table_rows = 0;
     float norm_eps = 1e-6f;
+    // Width of one Hyper-Connection stream. The gate and gated-norm reduce over
+    // this width, while the gather/projection use `n_embd()`. Zero means the
+    // embedding width (the historical single-width behaviour).
+    std::uint32_t stream_dim = 0;
 
     std::uint32_t n_embd() const { return n_heads * embd_per_head; }
-    std::uint32_t hc_dim() const { return n_streams * n_embd(); }
+    std::uint32_t stream_width() const { return stream_dim != 0 ? stream_dim : n_embd(); }
+    std::uint32_t hc_dim() const { return n_streams * stream_width(); }
     // Tokens of conv history a chunk needs: (K - 1) * dilation.
     std::uint32_t conv_history() const {
         return conv_kernel > 0 ? (conv_kernel - 1) * ngram_size : 0;
@@ -165,14 +170,17 @@ public:
                      std::uint32_t n_tokens);
 
     // Broadcasts the value over streams, scales by the gate, then normalizes:
-    //   gated[s, d, t] = value[d, t] * gate[s, t]
-    //   conv_in[s, d, t] = RMSNorm(gated[s, :, t]) * norm_conv[s, d]
+    //   gated[t, s, d] = value[d, t] * gate[s, t]
+    //   conv_in[t, s, d] = RMSNorm(gated[t, s, :]) * norm_conv[s, d]
     //
-    //   value:     [n_embd, n_tokens] FP32
+    // The outputs are token-major ([n_tokens][n_streams][stream_width]), the
+    // same layout as the Hyper-Connection stream and conv buffers.
+    //
+    //   value:     [stream_width, n_tokens] FP32
     //   gate:      [n_streams, n_tokens] FP32
     //   norm_conv: [hc_dim] FP32
-    //   gated:     [hc_dim, n_tokens] FP32 (may alias none of the inputs)
-    //   conv_in:   [hc_dim, n_tokens] FP32
+    //   gated:     [n_tokens * hc_dim] FP32 (may alias none of the inputs)
+    //   conv_in:   [n_tokens * hc_dim] FP32
     void encode_gated_norm(void* cmd_buf,
                            const void* value, std::size_t value_offset,
                            const void* gate, std::size_t gate_offset,
@@ -183,15 +191,16 @@ public:
                            std::uint32_t n_tokens);
 
     // Dilated depthwise causal conv1d + SiLU:
-    //   out[c, t] = silu(sum_k w[k, c] * in[c, t - (K-1-k) * dilation])
+    //   out[t, c] = silu(sum_k w[k, c] * in[t - (K-1-k) * dilation, c])
     // Positions before the chunk come from `state` (oldest first); the state is
     // advanced to the last `conv_history()` rows of `in` afterwards.
     //
-    //   in:    [hc_dim, n_tokens] FP32
-    //   w:     [conv_kernel, hc_dim] F16
-    //   out:   [hc_dim, n_tokens] FP32
+    //   in:    [n_tokens, hc_dim] FP32
+    //   w:     [conv_kernel, hc_dim] in `weight_type`
+    //   out:   [n_tokens, hc_dim] FP32
     void encode_conv1d(void* cmd_buf,
                        const void* in, std::size_t in_offset,
+                       PleWeightType weight_type,
                        const void* w, std::size_t w_offset,
                        PleConvState& state,
                        void* out, std::size_t out_offset,
