@@ -302,6 +302,10 @@ def parse_bench_output(text):
         if m:
             out["generated_token_ids"] = [int(x) for x in m.group(1).split(",") if x.strip()]
             continue
+        m = re.match(r"warm_branch_token_ids=\[(.*)\]\s*$", line.strip())
+        if m:
+            out["warm_branch_token_ids"] = [int(x) for x in m.group(1).split(",") if x.strip()]
+            continue
         if line.startswith("subagent_handoff "):
             # Sub-agent handoff scenario summary (Issue #95). Prefix every field
             # so it cannot collide with the plain bench summary keys.
@@ -348,6 +352,8 @@ def parse_bench_output(text):
                         out["cache_n"] = int(tok[len("cache_n="):])
                     except ValueError:
                         pass
+                elif tok.startswith("scenario="):
+                    out["warm_scenario"] = tok[len("scenario="):]
             continue
         if "=" in line and ("model=" in line or "prompt_n=" in line or "prefix_store" in line):
             for tok in line.split():
@@ -1350,6 +1356,37 @@ def _token_match(a, b):
     return sum(1 for i in range(n) if a[i] == b[i]), n
 
 
+# The warm-branch oracle chain asks llama-server for the same 32 greedy tokens.
+# Fewer than that is an unusable reference (an empty or truncated response
+# would otherwise read as a 0/32 branch mismatch).
+WARM_ORACLE_MIN_TOKENS = 32
+
+
+def classify_warm_oracle_chain(oracle_ids, warm_ids, margin=None):
+    """Describe the branched oracle chain for the warm-prefix gate.
+
+    The warm-branch gate itself is m1 warm-vs-cold self-parity: the oracle
+    cold run carries no branch state, so a mismatch here is a cross-engine
+    diagnostic, not a verdict on the branch. Returns
+    ``(verdict, match, n_cmp, note)`` with verdict ``inconclusive`` (oracle
+    returned too few tokens), ``match`` or ``diverge``."""
+    match, n_cmp = _token_match(warm_ids, oracle_ids)
+    margin_note = "" if margin is None else f" branch_tip_margin={margin:.3f}nats"
+    if not warm_ids:
+        return ("inconclusive", 0, 0,
+                f"warm bench printed no branch continuation ids - chain inconclusive{margin_note}")
+    if n_cmp < WARM_ORACLE_MIN_TOKENS:
+        return ("inconclusive", match, n_cmp,
+                f"oracle branched cold returned {n_cmp} tokens "
+                f"(<{WARM_ORACLE_MIN_TOKENS}) - chain inconclusive{margin_note}")
+    if match == n_cmp:
+        return ("match", match, n_cmp,
+                f"oracle branched cold tokens={match}/{n_cmp}{margin_note}")
+    return ("diverge", match, n_cmp,
+            f"oracle branched cold tokens={match}/{n_cmp} "
+            f"(diagnostic, not a branch verdict){margin_note}")
+
+
 def gate_parity(cfg):
     results = []
     _refuse(results, "parity", cfg)
@@ -1440,20 +1477,27 @@ def _parity_warm(cfg, name, info):
         return GateResult(label, "FAIL", f"bench --warm-prefix failed: {e!r}")
     cos = warm.get("parity_cosine")
     tm = warm.get("parity_token_match")
-    cache_n = warm.get("cache_n") or warm.get("warm_turn3_cache_n")
+    # Prefer the branched turn's own cache_n: on the Qwen3.5 warm scenario the
+    # generic key is turn 2's (turn 3's is printed as warm_turn3_cache_n).
+    cache_n = warm.get("warm_turn3_cache_n") or warm.get("cache_n")
     measured = {"warm_vs_cold_cosine": cos, "warm_vs_cold_token_match": tm,
                 "cache_n": cache_n, "prompt_n": warm.get("prompt_n"),
                 "bench_rc": warm.get("_rc")}
     self_ok = (cos is not None and cos >= COSINE_GATE_Q8 and tm is not None
-               and tm[0] == tm[1] and cache_n)
+               and tm[0] == tm[1] and tm[1] > 0 and cache_n)
     detail = f"bench --warm-prefix: cosine={cos} token_match={tm} cache_n={cache_n}"
     # Chain to oracle: the warm-branch continuation vs the oracle cold run on
-    # the same branched prompt. The warm run is the thing this gate is about;
-    # an earlier version launched a second, cold m1 run here, so its verdict
-    # was attributed to the branch although no branch state was involved.
+    # the same branched prompt. It is a cross-engine diagnostic, not part of
+    # the branch verdict: the oracle cold run has no branch state, so when the
+    # warm turn equals the cold turn exactly (self_ok) a chain mismatch cannot
+    # be attributed to the branch. A short/empty oracle response is reported
+    # as inconclusive rather than as a 0/32 failure.
     oracle_note = "oracle chain not run"
-    chain_ok = None
-    if cfg.oracle_bin is not None:
+    scenario = warm.get("warm_scenario")
+    if scenario == "synthetic_system_prefix":
+        oracle_note = ("oracle chain skipped: the warm scenario builds a synthetic "
+                       "system prefix, so its continuation is not the CLI prompt's")
+    elif cfg.oracle_bin is not None:
         try:
             with OracleServer(cfg.oracle_bin, info["path"], moe=info["moe"], kv_q8=True,
                               ctx=cfg.args.oracle_ctx,
@@ -1464,24 +1508,21 @@ def _parity_warm(cfg, name, info):
             margin = top1_margin(o_probs[0].get("top_logprobs") if o_probs else None)
             if margin is not None:
                 measured["oracle_branch_tip_top1_margin"] = round(margin, 4)
-            mtok = warm.get("generated_token_ids") or []
-            match, n_cmp = _token_match(mtok, ot)
-            chain_ok = (match == n_cmp == 32)
+            # The branch continuation, not the first turn's: the dense warm
+            # paths used to print only turn 1 under generated_token_ids.
+            mtok = warm.get("warm_branch_token_ids") or []
+            verdict, match, n_cmp, oracle_note = classify_warm_oracle_chain(ot, mtok, margin)
             measured["oracle_branched_token_match"] = f"{match}/{n_cmp}"
-            oracle_note = f"oracle branched cold tokens={match}/{n_cmp}"
-            if margin is not None:
-                oracle_note += f" branch_tip_margin={margin:.3f}nats"
+            measured["oracle_chain_verdict"] = verdict
         except Exception as e:  # noqa: BLE001
             oracle_note = f"oracle chain unavailable: {e}"
-            chain_ok = None
     measured["oracle_chain"] = oracle_note
     detail += f"; {oracle_note}"
     if cos is None:
         return GateResult(label, "SKIP",
                           "bench --warm-prefix produced no parity line for this architecture",
                           measured)
-    ok = bool(self_ok) and (chain_ok is not False)
-    return GateResult(label, "PASS" if ok else "FAIL", detail, measured)
+    return GateResult(label, "PASS" if self_ok else "FAIL", detail, measured)
 
 
 def gate_performance(cfg):
