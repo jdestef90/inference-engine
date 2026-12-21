@@ -1,31 +1,20 @@
 #include <m1infer/core/qwen4exp_ple.hpp>
 
+#include <m1infer/weights/ple_table.hpp>
+
 #include <limits>
 #include <stdexcept>
 
 namespace m1infer::core {
 
 std::uint64_t ple_table_rows(const Qwen4ExpConfig& cfg, const weights::GgufFile& gguf) {
-    if (const auto* table = gguf.find_tensor("per_layer_token_embd.weight")) {
-        if (table->n_dims >= 2) {
-            return table->dims[1];
-        }
-    }
-    return cfg.ple_table_rows();
+    const auto geometry = weights::ple_table_geometry(gguf);
+    return geometry.table_rows > 0 ? geometry.table_rows : cfg.ple_table_rows();
 }
 
 std::uint64_t ple_table_rows(const Qwen4ExpConfig& cfg, const weights::WeightPack& pack) {
-    if (const auto* table = pack.find_ple("per_layer_token_embd.weight")) {
-        if (table->n_dims >= 2) {
-            return table->dims[1];
-        }
-    }
-    if (const auto* table = pack.find_dense_tensor("per_layer_token_embd.weight")) {
-        if (table->n_dims >= 2) {
-            return table->dims[1];
-        }
-    }
-    return cfg.ple_table_rows();
+    const auto geometry = weights::ple_table_geometry(pack);
+    return geometry.table_rows > 0 ? geometry.table_rows : cfg.ple_table_rows();
 }
 
 metal::PleConfig ple_config(const Qwen4ExpConfig& cfg, std::uint64_t table_rows) {

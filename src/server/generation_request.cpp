@@ -108,14 +108,14 @@ void GenerationRequestHandler::run_generation(
     popts.reasoning_budget = prep.sampling.reasoning_budget;
     popts.parse_tool_calls = prep.request.parse_tool_calls;
     popts.starts_in_reasoning = prep.starts_in_reasoning;
-    bool use_gemma4_parser = false;
+    bool use_gemma4_grammar = false;
     try {
-        use_gemma4_parser = engine_.architecture(*prep.entry) == "gemma4";
+        use_gemma4_grammar = engine_.architecture(*prep.entry) == "gemma4";
     } catch (...) {
-        use_gemma4_parser = false;
+        use_gemma4_grammar = false;
     }
-    Qwen35StreamParser qwen_parser(popts);
-    Gemma4StreamParser gemma_parser(popts);
+    StreamParser parser(use_gemma4_grammar ? gemma4_stream_grammar() : qwen35_stream_grammar(),
+                        popts);
     GenerationCallbacks cbs;
     cbs.should_abort = [this, should_abort]() {
         return (should_abort && should_abort()) || coordinator_.cancel_requested();
@@ -124,12 +124,9 @@ void GenerationRequestHandler::run_generation(
     bool inject_close_pending = false;
     cbs.on_token = [&](std::string_view piece) {
         if (prep.request.is_chat) {
-            const bool was_budget_exhausted = use_gemma4_parser ? gemma_parser.budget_exhausted()
-                                                               : qwen_parser.budget_exhausted();
-            ParsedDelta d = use_gemma4_parser ? gemma_parser.push_token(piece)
-                                             : qwen_parser.push_token(piece);
-            const bool now_budget_exhausted = use_gemma4_parser ? gemma_parser.budget_exhausted()
-                                                               : qwen_parser.budget_exhausted();
+            const bool was_budget_exhausted = parser.budget_exhausted();
+            ParsedDelta d = parser.push_token(piece);
+            const bool now_budget_exhausted = parser.budget_exhausted();
             if (!was_budget_exhausted && now_budget_exhausted) {
                 inject_close_pending = true;
             }
@@ -163,21 +160,16 @@ void GenerationRequestHandler::run_generation(
         if (out.result.stop != StopKind::Aborted) {
             // On abort the incomplete assistant tail is discarded: neither
             // flushed through the parser nor emitted downstream.
-            ParsedDelta tail = use_gemma4_parser ? gemma_parser.flush() : qwen_parser.flush();
+            ParsedDelta tail = parser.flush();
             if (!tail.reasoning_content.empty() || !tail.content.empty() ||
                 !tail.tool_calls.empty()) {
                 on_delta(tail);
             }
         }
-        out.reasoning =
-            use_gemma4_parser ? gemma_parser.reasoning_text() : qwen_parser.reasoning_text();
-        out.content = use_gemma4_parser ? gemma_parser.content_text() : qwen_parser.content_text();
-        out.tool_calls =
-            use_gemma4_parser ? gemma_parser.tool_calls() : qwen_parser.tool_calls();
-        out.finish_reason =
-            use_gemma4_parser
-                ? gemma_parser.finish_reason(out.result.stop == StopKind::Length)
-                : qwen_parser.finish_reason(out.result.stop == StopKind::Length);
+        out.reasoning = parser.reasoning_text();
+        out.content = parser.content_text();
+        out.tool_calls = parser.tool_calls();
+        out.finish_reason = parser.finish_reason(out.result.stop == StopKind::Length);
     } else {
         out.content = out.raw_text;
         out.finish_reason = out.result.stop == StopKind::Length ? "length" : "stop";

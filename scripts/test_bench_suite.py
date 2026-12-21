@@ -223,7 +223,7 @@ class TestWorkloadTiers(unittest.TestCase):
 
     def test_cpp_tier_chain_matches_python_authority(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
-                            "src", "cli", "main.cpp")
+                            "src", "cli", "bench.cpp")
         with open(path) as f:
             text = f.read()
         pairs = {m.group(1): int(m.group(2)) for m in re.finditer(
@@ -457,7 +457,7 @@ class TestSubagentHandoff(unittest.TestCase):
 
     def test_suffix_slack_matches_cpp_constant(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
-                            "src", "cli", "main.cpp")
+                            "src", "cli", "bench.cpp")
         with open(path) as f:
             text = f.read()
         m = re.search(r"kSubagentSuffixSlack\s*=\s*(\d+)u?;", text)

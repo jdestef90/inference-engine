@@ -4,6 +4,7 @@
 #include <m1infer/metal/paged_attention.hpp>
 #include <m1infer/metal/zero_copy_buffer.hpp>
 #include <m1infer/weights/gguf.hpp>
+#include <m1infer/weights/ple_table.hpp>
 #include <m1infer/weights/weight_pack.hpp>
 
 #include <array>
@@ -174,6 +175,9 @@ public:
 
     const Qwen4ExpTensorRef* find(std::string_view name) const;
     const std::vector<Qwen4ExpTensorRef>& tensors() const { return tensors_; }
+    // The PLE table's on-disk geometry, resolved once from the weights module
+    // at bind time. Invalid when the model has no PLE table.
+    const weights::PleTableGeometry& ple_table() const { return ple_table_; }
     // Bound tensors of the embedded nextn MTP head and its block body. They
     // are classified and kept for a later speculative-decode ticket, but no
     // runtime path loads or executes them.
@@ -199,6 +203,7 @@ private:
     std::vector<Qwen4ExpTensorRef> tensors_;
     std::unordered_map<std::string, std::size_t> index_;
     std::vector<Qwen4ExpExpertLayout> expert_layouts_;
+    weights::PleTableGeometry ple_table_;
 };
 
 // Dequantizes `n_elements` values of `type` from `src` into `dst`.

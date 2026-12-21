@@ -185,7 +185,9 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     plan_scratch();
 
     if (!cfg_.ple_layers.empty()) {
-        metal::PleConfig pc = ple_config(cfg_, cfg_.ple_table_rows());
+        metal::PleConfig pc = ple_config(
+            cfg_, weights_.ple_table().valid() ? weights_.ple_table().table_rows
+                                               : cfg_.ple_table_rows());
         pc.stream_dim = cfg_.d_model;
         ple_conv_scratch_ = std::make_unique<metal::PleConvState>(pc);
     }
@@ -939,8 +941,8 @@ void Qwen4ExpMetalRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
                                           std::uint32_t row_elems,
                                           std::vector<float>& out) const {
     const std::string name = "per_layer_token_embd.weight";
-    const Qwen4ExpTensorRef* t = weights_.find(name);
-    if (t == nullptr) {
+    const auto& table = weights_.ple_table();
+    if (!table.valid()) {
         throw std::runtime_error("Qwen4ExpMetalRunner: tensor not bound: " + name);
     }
     out.resize(rows.size() * row_elems);
@@ -957,9 +959,7 @@ void Qwen4ExpMetalRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
     // The cache is the source of truth for the table geometry; refuse a cache
     // that describes a different table rather than indexing past its rows.
     const PleTableLayout& layout = ple_cache_->layout();
-    const std::uint64_t total_rows = t->dims[1];
-    const std::uint64_t row_bytes = t->byte_size / total_rows;
-    if (layout.table_rows != total_rows || layout.row_bytes != row_bytes ||
+    if (layout.table_rows != table.table_rows || layout.row_bytes != table.row_bytes ||
         layout.rows_per_block == 0) {
         throw std::runtime_error(
             "Qwen4ExpMetalRunner: the attached PLE cache does not match the "
@@ -984,7 +984,7 @@ void Qwen4ExpMetalRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
         }
         const auto* src =
             static_cast<const std::uint8_t*>(ple_cache_->row_pointer(*placement, row));
-        dequantize_to_f32(t->type, src,
+        dequantize_to_f32(table.type, src,
                           out.data() + static_cast<std::ptrdiff_t>(r * row_elems),
                           row_elems);
     }
@@ -1000,7 +1000,9 @@ void Qwen4ExpMetalRunner::run_ple_sublayer(std::uint32_t layer, std::uint32_t n_
     const std::uint32_t d = cfg_.d_model;
     const std::uint32_t H = hc * d;
 
-    metal::PleConfig pcfg = ple_config(cfg_, cfg_.ple_table_rows());
+    metal::PleConfig pcfg = ple_config(
+        cfg_, weights_.ple_table().valid() ? weights_.ple_table().table_rows
+                                           : cfg_.ple_table_rows());
     pcfg.stream_dim = d;
     const std::uint32_t ple_dim = pcfg.n_embd();
     if (ple_dim == 0) {
@@ -1355,8 +1357,7 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
     std::vector<std::vector<float>> ple_emb(T);
     if (ple_dim > 0) {
         if (prof.enabled()) prof.start();
-        const auto* table = weights_.find("per_layer_token_embd.weight");
-        const std::uint64_t table_rows = table ? table->dims[1] : 0;
+        const std::uint64_t table_rows = weights_.ple_table().table_rows;
         if (table_rows > 0) {
             for (std::uint32_t t = 0; t < T; ++t) {
                 const auto rows = ple_rows_for(cfg_, seq, start_pos + t);
