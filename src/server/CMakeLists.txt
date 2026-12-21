@@ -6,6 +6,7 @@ add_library(m1infer::server ALIAS m1infer_server)
 target_sources(m1infer_server
   PRIVATE
     server.cpp
+    generation_request.cpp
     json_support.cpp
     chat_template.cpp
     stream_parser.cpp

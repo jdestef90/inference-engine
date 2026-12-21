@@ -17,7 +17,15 @@
 #include <string_view>
 #include <vector>
 
+namespace httplib {
+struct Request;
+struct Response;
+} // namespace httplib
+
 namespace m1infer::server {
+
+struct ApiError;
+struct PreparedGeneration;
 
 using core::CoordinatorState;
 using core::MemoryPressureLevel;
@@ -157,6 +165,25 @@ public:
     bool install_memory_pressure_listener();
 
 private:
+    // Request handlers live on the server (not in start()'s stack frame), so
+    // httplib worker threads can invoke them for as long as it serves.
+    void send_error(const httplib::Request& req, httplib::Response& res, ApiError err);
+    bool authorized(const httplib::Request& req) const;
+    bool require_auth(const httplib::Request& req, httplib::Response& res);
+    const ModelEntry* resolve_entry(const std::string& model_id, ApiError& err) const;
+    bool prepare_generation(const httplib::Request& req, httplib::Response& res, bool is_chat,
+                            PreparedGeneration& prep);
+    void handle_generation(const httplib::Request& req, httplib::Response& res, bool is_chat);
+    void handle_health(const httplib::Request& req, httplib::Response& res);
+    void handle_models(const httplib::Request& req, httplib::Response& res);
+    void handle_model(const httplib::Request& req, httplib::Response& res);
+    void handle_status(const httplib::Request& req, httplib::Response& res);
+    void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
+    void handle_completions(const httplib::Request& req, httplib::Response& res);
+    void handle_unload(const httplib::Request& req, httplib::Response& res);
+    void handle_error(const httplib::Request& req, httplib::Response& res);
+    void register_routes();
+
     struct Impl;
     ServerConfig cfg_;
     std::unique_ptr<GenerationEngine> engine_;
