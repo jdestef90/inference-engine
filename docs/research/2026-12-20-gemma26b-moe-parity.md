@@ -24,6 +24,11 @@ same value, and F16 is not better than Q8_0 - unlike the dense Gemma-4-12b,
 where F16 is far ahead. The greedy chain already agrees, so the residual is a
 distribution-level difference, not a wrong answer.
 
+Like the Qwen3.6 residual in #112, these numbers predate the parity fixes that
+landed afterwards (#108 chunk invariance, #122/#123 decode work, #128 metadata,
+proportional RoPE, softcap ordering), so they may be stale. They are
+re-measured by the PENDING gate run below, not assumed.
+
 ## What the gate compares
 
 `scripts/bench_suite.py` (`gate_parity`) compares the first-token logits of a
