@@ -546,6 +546,7 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                     self.pending_warm_enc_ = nullptr;
                 }
                 self.kernels_.commit_and_wait(cmd);
+                self.pending_dispatch_scope_.reset();
             }
             self.drain_pending_io();
         }
@@ -586,6 +587,7 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
             pending_warm_enc_ = nullptr;
         }
         prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(cmd));
+        pending_dispatch_scope_.reset();
         prof.dump("hidden", stage_tag(chunk_n, start_pos, cfg_.n_layers - 1u),
                   static_cast<const std::uint8_t*>(scratch_.contents()) + off_hidden_,
                   chunk_n * cfg_.d_model, /*src_is_f16=*/true);
@@ -835,6 +837,9 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
             }
         }
         prof.lap_gpu("moe.L" + std::to_string(l) + ".attn", attn_gpu_ms);
+        // Any command buffer inherited from the previous layer has completed
+        // by here, so its slots are free.
+        pending_dispatch_scope_.reset();
 
         std::vector<RouterTopK> routes;
         if (gpu_router) {
@@ -981,6 +986,10 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
             }
             cur_prefetch = std::move(next_prefetch);
         } else {
+            // #163: pin the slots this layer's dispatches resolve or admit so
+            // admission for the miss wave cannot recycle a slot a still
+            // in-flight dispatch reads.
+            ExpertCache::DispatchScope dispatch_pins(cache);
             // Mode B: cached-first wave splitting.
             std::vector<std::uint32_t> distinct;
             {
@@ -1133,6 +1142,11 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage_impl(void* cmd_buf,
                 dump_hidden(layer_tag);
                 dump_ffn_out(layer_tag);
             }
+            if (pending_warm_cmd_ != nullptr) {
+                // The deferred command buffer still reads these slots; keep
+                // them pinned until it completes.
+                pending_dispatch_scope_ = std::move(dispatch_pins);
+            }
         }
     }
 
@@ -1194,6 +1208,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step_deferred_miss
             pending_warm_enc_ = nullptr;
         }
         prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
+        pending_dispatch_scope_.reset();
     }
     drain_pending_io();
 
@@ -1251,6 +1266,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step_deferred_miss
                 pending_warm_enc_ = nullptr;
             }
             prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
+            pending_dispatch_scope_.reset();
         }
         void* cmd2 = kernels_.new_command_buffer();
         void* enc2 = kernels_.begin_compute_encoder(cmd2);
@@ -1315,6 +1331,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
             pending_warm_enc_ = nullptr;
         }
         prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
+        pending_dispatch_scope_.reset();
         prof.dump("hidden", stage_tag(1u, pos, cfg_.n_layers - 1u),
                   static_cast<const std::uint8_t*>(scratch_.contents()) + off_hidden_,
                   cfg_.d_model, /*src_is_f16=*/true);

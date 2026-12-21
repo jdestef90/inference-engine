@@ -98,8 +98,45 @@ public:
 
     // Evicts coldest-first (probation LRU, then protected LRU) until at
     // least `bytes` were evicted or the cache is empty. Returns evicted bytes.
+    // Pinned slots are skipped; with every remaining slot pinned nothing is
+    // evicted, because an in-flight dispatch still reads them.
     std::uint64_t trim_bytes(std::uint64_t bytes);
+    // Evicts every unpinned entry; pinned slots stay resident until their
+    // dispatch completes.
     void clear();
+
+    // Dispatch pinning (#163): while a GPU dispatch that reads cache slots is
+    // in flight, the host admission policy must not evict those slots. Open a
+    // scope before resolving/encoding the dispatch; every slot touched by
+    // lookup()/insert() while it is open is pinned. Nested scopes are allowed
+    // and pins release when the outermost scope closes.
+    void begin_dispatch();
+    void end_dispatch();
+
+    // RAII form of begin_dispatch()/end_dispatch().
+    class DispatchScope {
+    public:
+        explicit DispatchScope(ExpertCache& cache) : cache_(&cache) { cache_->begin_dispatch(); }
+        ~DispatchScope() {
+            if (cache_ != nullptr) cache_->end_dispatch();
+        }
+        DispatchScope(const DispatchScope&) = delete;
+        DispatchScope& operator=(const DispatchScope&) = delete;
+        DispatchScope(DispatchScope&& other) noexcept : cache_(other.cache_) {
+            other.cache_ = nullptr;
+        }
+        DispatchScope& operator=(DispatchScope&& other) noexcept {
+            if (this != &other) {
+                if (cache_ != nullptr) cache_->end_dispatch();
+                cache_ = other.cache_;
+                other.cache_ = nullptr;
+            }
+            return *this;
+        }
+
+    private:
+        ExpertCache* cache_;
+    };
 
     void set_ledger_hooks(std::function<bool()> on_acquire_slot,
                           std::function<void()> on_release_slot) {
@@ -118,6 +155,7 @@ private:
     struct Entry {
         std::uint64_t key = 0;
         std::uint32_t freq = 0;
+        std::uint32_t pins = 0; // in-flight dispatch references (#163)
         int segment = 0; // 0 probation, 1 protected
         std::list<std::uint32_t>::iterator lru_it;
     };
@@ -128,6 +166,8 @@ private:
     void evict_slot(std::uint32_t slot);
     void remove_from_lru(Entry& e);
     void push_mru(int segment, std::uint32_t slot);
+    void note_dispatch_use(std::uint32_t slot);
+    std::optional<std::uint32_t> pick_victim() const;
 
     std::uint64_t slot_bytes_ = 0;
     std::uint32_t capacity_slots_ = 0;
@@ -140,6 +180,8 @@ private:
     std::list<std::uint32_t> probation_lru_; // front = coldest
     std::list<std::uint32_t> protected_lru_; // front = coldest
     std::uint64_t sketch_accesses_ = 0;
+    std::uint32_t open_dispatches_ = 0;
+    std::unordered_map<std::uint32_t, std::uint32_t> dispatch_pins_; // slot -> refs
     Stats stats_{};
     std::function<bool()> acquire_hook_;
     std::function<void()> release_hook_;

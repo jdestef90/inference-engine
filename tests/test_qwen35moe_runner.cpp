@@ -388,6 +388,15 @@ TEST_CASE("Qwen35MoeRunner synthetic: decode miss wave-split agrees with the all
     CHECK(split_misses > 0);
     CHECK(split.first == warm.first);
     CHECK(split.second == doctest::Approx(warm.second).epsilon(0.02));
+
+    // #163: a one-slot cache makes admission contend with an in-flight dispatch
+    // for the only slot. Pinning the slots a dispatch reads must keep the result
+    // equal to the all-hit decode instead of returning recycled weights.
+    std::uint64_t tiny_misses = 0;
+    const auto tiny = decode_twice(1ULL * slot_bytes, tiny_misses);
+    CHECK(tiny_misses > 0);
+    CHECK(tiny.first == warm.first);
+    CHECK(tiny.second == doctest::Approx(warm.second).epsilon(0.02));
 }
 
 // #123: warm decode encodes the whole token into one command buffer, so the

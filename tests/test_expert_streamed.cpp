@@ -158,6 +158,68 @@ TEST_SUITE("ExpertCache SLRU/TinyLFU") {
         const double hit_rate = static_cast<double>(dh) / static_cast<double>(dh + dm);
         CHECK(hit_rate >= 0.90);
     }
+
+    TEST_CASE("admission cannot evict a slot an in-flight dispatch still reads") {
+        // #163: with a tiny cache the host admission policy runs ahead of the
+        // GPU. While a dispatch reads a slot it must be un-evictable, even
+        // though insert() is already admitting the next wave.
+        ExpertCache cache(2ULL * MiB, MiB);
+        const auto a = cache.insert(expert_key(0, 1));
+        const auto b = cache.insert(expert_key(0, 2));
+        REQUIRE(a.has_value());
+        REQUIRE(b.has_value());
+        REQUIRE(*a != *b);
+
+        // Slot contents stand in for the expert weights the GPU reads; a
+        // recycled slot would overwrite them under the in-flight dispatch.
+        std::vector<std::uint32_t> slot_data(cache.capacity_slots(), 0);
+        slot_data[*a] = 0xA5A5A5A5u;
+        slot_data[*b] = 0x5A5A5A5Au;
+
+        {
+            ExpertCache::DispatchScope dispatch(cache);
+            REQUIRE(cache.lookup(expert_key(0, 1)) == a);
+            REQUIRE(cache.lookup(expert_key(0, 2)) == b);
+
+            // Next wave's misses cannot recycle either slot.
+            CHECK_FALSE(cache.insert(expert_key(0, 3)).has_value());
+            CHECK_FALSE(cache.insert(expert_key(0, 4)).has_value());
+            CHECK(cache.contains(expert_key(0, 1)));
+            CHECK(cache.contains(expert_key(0, 2)));
+            CHECK(cache.peek(expert_key(0, 1)) == a);
+            CHECK(cache.peek(expert_key(0, 2)) == b);
+            // Pressure trimming while the dispatch runs must not reclaim it.
+            CHECK(cache.trim_bytes(2ULL * MiB) == 0);
+            CHECK(cache.resident_count() == 2);
+
+            // The data the dispatch reads is bitwise unchanged.
+            CHECK(slot_data[*a] == 0xA5A5A5A5u);
+            CHECK(slot_data[*b] == 0x5A5A5A5Au);
+        }
+
+        // Command buffer completed: admission may now recycle a slot.
+        CHECK(cache.insert(expert_key(0, 3)).has_value());
+        CHECK(cache.resident_count() == 2);
+    }
+
+    TEST_CASE("dispatch pins protect only the slots the dispatch touched") {
+        ExpertCache cache(3ULL * MiB, MiB);
+        const auto a = cache.insert(expert_key(1, 1));
+        REQUIRE(cache.insert(expert_key(1, 2)).has_value());
+        REQUIRE(cache.insert(expert_key(1, 3)).has_value());
+        REQUIRE(a.has_value());
+        {
+            ExpertCache::DispatchScope dispatch(cache);
+            REQUIRE(cache.lookup(expert_key(1, 1)) == a);
+            // The other slots were not read by this dispatch, so the coldest
+            // of them is still a valid victim.
+            REQUIRE(cache.insert(expert_key(1, 4)).has_value());
+            CHECK(cache.contains(expert_key(1, 1)));
+            CHECK_FALSE(cache.contains(expert_key(1, 2)));
+            CHECK(cache.resident_count() == 3);
+        }
+        CHECK(cache.contains(expert_key(1, 1)));
+    }
 }
 
 TEST_SUITE("Router top-k") {
