@@ -9,6 +9,10 @@
 #include <span>
 #include <vector>
 
+namespace m1infer::weights {
+struct PleTableGeometry;
+} // namespace m1infer::weights
+
 namespace m1infer::core {
 
 // Where the ~11 GiB PLE n-gram table lives on disk and how it is sliced into
@@ -23,6 +27,11 @@ struct PleTableLayout {
     std::uint64_t table_rows = 0;
     std::uint32_t rows_per_block = 0; // rows cached per slot (one pread per slot)
 
+    // Builds the cache layout from the weights module's single PLE geometry
+    // fact. `rows_per_block` is cache policy (how many rows one pread serves).
+    static PleTableLayout from_geometry(const weights::PleTableGeometry& geometry,
+                                        std::uint32_t rows_per_block);
+
     std::uint64_t block_count() const;
     // Page-aligned slot stride: rows_per_block * row_bytes rounded up to the
     // 16 KiB Memory Ledger page so each resident slot is one ledger unit.
@@ -31,6 +40,9 @@ struct PleTableLayout {
     std::uint64_t block_data_bytes(std::uint64_t block) const;
     // Absolute file offset of the first row of `block`.
     std::uint64_t block_file_offset(std::uint64_t block) const;
+    // Whole-slot backing pool size for a cap of `max_bytes`: never more than
+    // the table itself, and never smaller than one slot.
+    std::uint64_t capacity_bytes(std::uint64_t max_bytes) const;
 };
 
 // Snapshot of the PLE cache for /status. `capacity_bytes` is the bounded

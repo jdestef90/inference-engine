@@ -586,6 +586,7 @@ Qwen4ExpWeights Qwen4ExpWeights::bind(const weights::GgufFile& gguf) {
     Qwen4ExpWeights out;
     out.gguf_ = gguf;
     out.config_ = Qwen4ExpConfig::from_gguf(gguf);
+    out.ple_table_ = weights::ple_table_geometry(gguf);
     const auto& cfg = out.config_;
 
     out.tensors_.reserve(gguf.tensors().size());
@@ -662,6 +663,7 @@ Qwen4ExpWeights Qwen4ExpWeights::bind(const weights::WeightPack& pack) {
     Qwen4ExpWeights out;
     out.pack_ = pack;
     out.config_ = Qwen4ExpConfig::from_weight_pack(pack);
+    out.ple_table_ = weights::ple_table_geometry(pack);
     const auto& cfg = out.config_;
 
     auto add_ref = [&out](std::string name, std::uint32_t shard, std::uint64_t file_offset,
@@ -1639,8 +1641,8 @@ void Qwen4ExpRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
                                      std::uint32_t row_elems,
                                      std::vector<float>& out) const {
     const std::string name = "per_layer_token_embd.weight";
-    const Qwen4ExpTensorRef* t = weights_.find(name);
-    if (t == nullptr) {
+    const auto& table = weights_.ple_table();
+    if (!table.valid()) {
         throw std::runtime_error("Qwen4ExpRunner: tensor not bound: " + name);
     }
     out.resize(rows.size() * row_elems);
@@ -1654,9 +1656,7 @@ void Qwen4ExpRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
     }
 
     const PleTableLayout& layout = ple_cache_->layout();
-    const std::uint64_t total_rows = t->dims[1];
-    const std::uint64_t row_bytes = t->byte_size / total_rows;
-    if (layout.table_rows != total_rows || layout.row_bytes != row_bytes ||
+    if (layout.table_rows != table.table_rows || layout.row_bytes != table.row_bytes ||
         layout.rows_per_block == 0) {
         throw std::runtime_error(
             "Qwen4ExpRunner: the attached PLE cache does not match the "
@@ -1681,7 +1681,7 @@ void Qwen4ExpRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
         }
         const auto* src =
             static_cast<const std::uint8_t*>(ple_cache_->row_pointer(*placement, row));
-        dequantize_to_f32(t->type, src,
+        dequantize_to_f32(table.type, src,
                           out.data() + static_cast<std::ptrdiff_t>(r * row_elems),
                           row_elems);
     }
@@ -1740,10 +1740,7 @@ std::vector<float> Qwen4ExpRunner::eval_logits_f32(std::span<const std::int32_t>
     }
 
     // PLE gather is per token, shared by the one PLE layer.
-    const auto table_rows = [&]() -> std::uint64_t {
-        const auto* t = weights_.find("per_layer_token_embd.weight");
-        return t ? t->dims[1] : 0;
-    }();
+    const std::uint64_t table_rows = weights_.ple_table().table_rows;
     const std::uint32_t ple_heads = (cfg.ple_ngram_size - 1) * cfg.ple_heads_per_ngram;
     const std::uint32_t ple_embd = cfg.ple_embd_per_layer;
     std::vector<std::vector<float>> ple_emb(T);

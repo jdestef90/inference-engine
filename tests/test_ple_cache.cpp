@@ -3,6 +3,7 @@
 
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/ple_table_cache.hpp>
+#include <m1infer/weights/ple_table.hpp>
 
 #include <unistd.h>
 
@@ -104,6 +105,26 @@ TEST_SUITE("PleTableLayout") {
         CHECK(layout.block_data_bytes(0) == 16 * 1000);
         CHECK(layout.block_data_bytes(25) == 5 * 1000);
         CHECK(layout.block_file_offset(3) == 3ULL * 16 * 1000);
+    }
+
+    TEST_CASE("the cache layout is built from the weights geometry fact") {
+        m1infer::weights::PleTableGeometry geometry;
+        geometry.path = "/tmp/ple-table.bin";
+        geometry.file_offset = 4096;
+        geometry.table_rows = 405;
+        geometry.row_bytes = 1000;
+
+        const auto layout = PleTableLayout::from_geometry(geometry, 16);
+        CHECK(layout.path == geometry.path);
+        CHECK(layout.file_offset == 4096);
+        CHECK(layout.table_rows == 405);
+        CHECK(layout.row_bytes == 1000);
+        CHECK(layout.rows_per_block == 16);
+
+        // The backing pool is capped to whole slots, never below one slot.
+        const std::uint64_t slot = layout.slot_bytes();
+        CHECK(layout.capacity_bytes(1ULL << 40) == layout.block_count() * slot);
+        CHECK(layout.capacity_bytes(1) == slot);
     }
 }
 
