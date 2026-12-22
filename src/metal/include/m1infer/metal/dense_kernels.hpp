@@ -157,6 +157,14 @@ public:
     // K order. It is ignored for every other format, and the default (false)
     // keeps the original kernel. The flag stays until the new path wins on
     // both throughput and parity.
+    // Perf diagnostic only (#53): dispatches the bare simdgroup_float8x8
+    // accumulation loop (no staging) so a benchmark can measure the
+    // matrix-unit issue rate in isolation.
+    void encode_gemm_mma_peak(void* command_buffer,
+                              void* out_buf,
+                              std::uint32_t iters,
+                              std::uint32_t n_threadgroups);
+
     void encode_gemm(void* command_buffer,
                      QuantType wtype,
                      const void* w_buf,

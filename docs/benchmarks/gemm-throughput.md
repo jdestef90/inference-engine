@@ -196,6 +196,82 @@ Interleaved in one process so the host state is shared:
 - Function constants (K, N, layout, M tile) remove the runtime bounds branch
   and the parameter reloads; they do not move the matrix-unit ceiling.
 
+## Where the prefill GEMM time goes (#53)
+
+Before-table for the dense prefill throughput ticket. The question is whether the
+remaining gap to the `llama-server` baseline (`Qwen3.5-4B` 133.7 vs 205 tok/s,
+`Gemma-4-12b` 46.6 vs 62.2) is the matrix unit or the code around it. No kernel
+change from this investigation is kept: every variant measured at or below the
+current kernel, so the default path is unchanged and the table below is the
+evidence for the ceiling.
+
+### Attribution on the real model
+
+`Qwen3.5-4B`, Q8_0 KV, 1024-token Cold Prefill, `M1INFER_STAGE_PROFILE=1`.
+The per-layer stage total is 7.56 s of the 7.70 s prefill; 24 GDN layers cost
+~246 ms each and 8 full-attention layers ~207 ms each.
+
+| Probe (timing only, results invalid) | Prefill stage total | Change |
+|---|---:|---:|
+| current kernel | 7749.9 ms | - |
+| skip the K-stage shared-memory writes after the first block | 6103.0 ms | **-21%** |
+| keep the writes, drop the second barrier per K step | 7864.4 ms | ~0% |
+
+The write probe also lets the compiler drop the dequantization feeding those
+writes, so the 21% is stores **plus** dequantization, not the barrier. The
+barrier probe confirms the barrier itself is free: the cost is the staging
+traffic and the ALU work that competes with the matrix pipe, not the
+synchronization.
+
+### Matrix-unit ceiling
+
+New diagnostic `GEMM raw simdgroup MMA issue rate [perf]`
+(`gemm_mma_peak` in `shaders/20_gemm.metal`): the bare `simdgroup_float8x8`
+accumulation loop, operands loaded from memory and each iteration's operands
+taken from the previous iteration's accumulators (a constant-operand loop is
+folded away by fast math).
+
+| Case | TFLOP/s median | Load |
+|---|---:|---:|
+| raw MMA loop, 16 simdgroups, 1024 threadgroups | **3.52** | 2.38 (PROVISIONAL) |
+| `encode_gemm` Q8_0, M=2048 N=K=4096 | **1.38** | 1.94 |
+
+The raw loop is above the research note's 2.62 TFLOP/s theoretical peak, so read
+it as an upper bound with a wide error bar, not a calibrated peak. Even with
+that caveat it is at least 1.9x the real GEMM: the matrix unit is not issuing at
+its ceiling inside `encode_gemm`.
+
+### Variants measured, all neutral or worse
+
+Same model and command for the end-to-end rows; same-process A/B where noted.
+
+| Variant | Result |
+|---|---|
+| 4x4 accumulators per simdgroup (8 simdgroups, 32x32 patch, 8 loads per 16 MMAs) | GEMM 1.38 (vs 1.38), model 131.0 vs 132.8 tok/s - **neutral** |
+| 32-row M tile for M <= 32 | M=8 microbench 0.174 vs 0.161 TFLOP/s (+8%), but no effect at prefill M |
+| 32-row M tile everywhere (2 threadgroups/core if 32 KB smem budget) | model **80.2** tok/s - 4x the weight reads dominates |
+| 64-row M tile, no shared-memory padding (exactly 16 KB stage) | model **110.3** tok/s - bank conflicts and 2x weight reads |
+| Half-operand MMA (#116) | 1.25 vs 1.38 TFLOP/s - slower, already documented |
+
+### Reading the result
+
+- The kernel is not limited by MMA issue: the raw loop is at least ~1.9x faster.
+- It is not limited by fragment loads either: halving the load:MMA ratio (4x4)
+  changed nothing.
+- It is not limited by occupancy in the tested range: a 32-row tile loses far
+  more to duplicated weight reads than it could gain.
+- ~21% is staging stores plus dequantization, which run on the same ALUs as the
+  MMA and are serialized with it by the single-buffered stage. Two buffers do
+  not fit at the 128x64x32 tile (54 KB against the 32 KB limit), and a
+  double-buffered 128x64x16 variant was not pursued because BK=16 halves the
+  MMA per barrier and the barrier probe shows no barrier cost to recover.
+
+Reaching the `llama-server` baseline from here needs the staging to cost less
+per output, which in this kernel means half-precision staging (it is 2x smaller
+and is what `llama.cpp` uses) - and the half-MMA path measured slower on M1
+(#116), so that is not a drop-in either. This ticket records the evidence and
+leaves the default kernel unchanged; the 1.0x Cold Prefill gate stays open.
+
 ## Reading the baseline
 
 
