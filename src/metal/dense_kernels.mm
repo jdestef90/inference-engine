@@ -465,6 +465,24 @@ void DenseKernels::encode_gemv(void* command_buffer,
         threadsPerThreadgroup:MTLSizeMake(threads_per_tg, 1, 1)];
 }
 
+void DenseKernels::encode_gemm_mma_peak(void* command_buffer,
+                                        void* out_buf,
+                                        std::uint32_t iters,
+                                        std::uint32_t n_threadgroups) {
+    if (iters == 0 || n_threadgroups == 0) {
+        return;
+    }
+    id<MTLBuffer> out = (__bridge id<MTLBuffer>)out_buf;
+    id<MTLComputePipelineState> pso = impl_->pso("gemm_mma_peak");
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:out offset:0 atIndex:0];
+    [enc setBytes:&iters length:sizeof(iters) atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake(n_threadgroups, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+}
+
 void DenseKernels::encode_gemm(void* command_buffer,
                                QuantType wtype,
                                const void* w_buf,

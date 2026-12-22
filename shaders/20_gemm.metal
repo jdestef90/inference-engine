@@ -739,6 +739,42 @@ kernel void gemm_iq3_s(device const block_iq3_s* W [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------
+// Perf diagnostic only (not on any model path): the raw simdgroup_float8x8
+// issue rate with no staging, shared-memory traffic or barriers. It separates a
+// matrix-unit ceiling from the code around the MMA (#53).
+// ---------------------------------------------------------------------------
+
+kernel void gemm_mma_peak(device float* out [[buffer(0)]],
+                         constant uint& iters [[buffer(1)]],
+                         uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    // Operands come from memory, not constants: with constant operands (and
+    // Metal's fast math) the compiler folds the whole accumulation chain.
+    device float* src = out + sgitg * 64u;
+    simdgroup_float8x8 ma[4], mb[2], acc[4][2];
+    for (uint i = 0; i < 4u; ++i) {
+        simdgroup_load(ma[i], src, 8);
+    }
+    simdgroup_load(mb[0], src, 8);
+    simdgroup_load(mb[1], src + 32, 8);
+    for (uint i = 0; i < 4u; ++i) {
+        for (uint j = 0; j < 2u; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    for (uint it = 0; it < iters; ++it) {
+        for (uint i = 0; i < 4u; ++i) {
+            simdgroup_multiply_accumulate(acc[i][0], ma[i], mb[0], acc[i][0]);
+            simdgroup_multiply_accumulate(acc[i][1], ma[i], mb[1], acc[i][1]);
+        }
+        // Loop-carried dependency: next iteration's operands are this
+        // iteration's results.
+        ma[0] = acc[0][0]; ma[1] = acc[1][0]; ma[2] = acc[2][0]; ma[3] = acc[3][0];
+        mb[0] = acc[0][1]; mb[1] = acc[1][1];
+    }
+    simdgroup_store(acc[0][0], out + sgitg * 64u, 8);
+}
+
+// ---------------------------------------------------------------------------
 // Half-operand MMA variant of Q8_0 (#116), behind a flag. It is a negative
 // result on M1 (~10% slower than the default), so it keeps its original
 // 64x64x32 tile and 2x4 simdgroup layout and is not built on by #118.

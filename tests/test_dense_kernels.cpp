@@ -1734,6 +1734,55 @@ TEST_SUITE("DenseKernels") {
         }
     }
 
+    // Diagnostic for the prefill GEMM ceiling (#53): the bare
+    // simdgroup_float8x8 accumulation loop with no staging, shared-memory
+    // traffic or barriers. If it lands near the real GEMM's TFLOP/s, the matrix
+    // unit is the wall; if it is much higher, the code around the MMA is.
+    TEST_CASE("GEMM raw simdgroup MMA issue rate [perf]") {
+        TestEnv env;
+
+        constexpr std::uint32_t kIters = 4096;        // 8 MMAs per iteration
+        constexpr std::uint32_t kThreadgroups = 1024; // same grid as the M=2048 GEMM
+        constexpr std::uint32_t kSimdgroups = 16;     // 512 threads
+        constexpr int kTrials = 3;
+        constexpr double kQuietLoadMax = 2.0;
+
+        ZeroCopyBuffer out(static_cast<std::size_t>(kSimdgroups) * 64u * sizeof(float));
+        std::memset(out.contents(), 0, out.size());
+
+        auto encode_window = [&]() {
+            void* cmd = env.kernels.new_command_buffer();
+            env.kernels.encode_gemm_mma_peak(cmd, out.native_buffer(), kIters, kThreadgroups);
+            return cmd;
+        };
+
+        env.kernels.commit_and_wait(encode_window());
+
+        std::vector<double> tflops_samples;
+        std::vector<double> load_samples;
+        for (int t = 0; t < kTrials; ++t) {
+            const double load = load_average_1m();
+            const double gpu_ms = env.kernels.commit_and_wait_gpu_ms(encode_window());
+            REQUIRE(gpu_ms > 0.0);
+            load_samples.push_back(load);
+            const double macs = static_cast<double>(kThreadgroups) * kSimdgroups *
+                                kIters * 8.0 * 512.0;
+            tflops_samples.push_back((2.0 * macs / (gpu_ms * 1e-3)) / 1e12);
+        }
+
+        const auto tf = summarize_samples(tflops_samples);
+        const auto ld = summarize_samples(load_samples);
+        // Informational, not a gate: the absolute rate depends on host state,
+        // so a contended run is marked rather than failed.
+        const char* status = (ld.max > kQuietLoadMax) ? "PROVISIONAL" : "OK";
+        std::cout << "[GEMM raw MMA] threadgroups=" << kThreadgroups
+                  << " simdgroups=" << kSimdgroups << " iters=" << kIters
+                  << " load=" << ld.max << " " << status << "\n"
+                  << "       TFLOP/s  min=" << tf.min << " median=" << tf.median
+                  << " max=" << tf.max << " cv=" << (tf.cv * 100.0) << "%\n";
+        CHECK(tf.median > 0.0);
+    }
+
     // #116 measurement: the flagged half-MMA Q8_0 path against the default
     // Q8_0 kernel at the same #115 shapes and statistics (median-of-3 GPU
     // timestamps, quiet-host check, PROVISIONAL/INVALID on contention). The
