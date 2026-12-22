@@ -12,6 +12,16 @@ struct fa_Params {
     uint kv_len;
     uint page_stride_override; // 0 = derive; otherwise stride in kernel index units (bytes for Q8_0, elements for F16)
     float attn_scale;
+    // Decode split-K: 1 = the single-pass kernel (unchanged). >1 partitions the
+    // KV range across that many threadgroups in tgid.z, each writing an online
+    // softmax partial to `partials`; fa_combine merges them.
+    uint n_splits;
+};
+
+struct fa_CombineParams {
+    uint n_q_heads;
+    uint d_head;
+    uint n_splits;
 };
 
 kernel void fa_append_kv_q8_0(
@@ -115,6 +125,7 @@ kernel void fa_paged_q8_0(
     device const uint* page_table [[buffer(3)]],
     device half* out [[buffer(4)]],
     constant fa_Params& p [[buffer(5)]],
+    device float* partials [[buffer(6)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint3 tid_in_tg [[thread_position_in_threadgroup]],
     uint3 tg_size [[threads_per_threadgroup]])
@@ -144,7 +155,22 @@ kernel void fa_paged_q8_0(
     if (p.window_size > 0 && q_pos + 1 > p.window_size) {
         k_begin = q_pos + 1 - p.window_size;
     }
-    const uint k_end = min(p.kv_len, q_pos + 1);
+    const uint k_end_full = min(p.kv_len, q_pos + 1);
+
+    // Split-K: partition [k_begin, k_end) into p.n_splits contiguous ranges,
+    // one per threadgroup in tgid.z. Each range accumulates the same online
+    // softmax independently; fa_combine merges the partials afterwards. With
+    // n_splits == 1 the range is the whole thing and this is the original
+    // single-pass kernel.
+    uint k_end = k_end_full;
+    const uint split = tgid.z;
+    if (p.n_splits > 1) {
+        const uint span = k_end_full - k_begin;
+        const uint per = (span + p.n_splits - 1) / p.n_splits;
+        const uint lo = min(span, split * per);
+        k_begin = k_begin + lo;
+        k_end = k_begin + min(span - lo, per);
+    }
 
     float m_prev = -INFINITY;
     float l_prev = 0.0f;
@@ -190,6 +216,19 @@ kernel void fa_paged_q8_0(
                 }
             }
         }
+    }
+
+    if (p.n_splits > 1) {
+        // Write this split's online-softmax partial (o, m, l) for fa_combine.
+        device float* part = partials + (ulong(split) * p.n_q_heads + qh) * (p.d_head + 2);
+        for (uint b = 0; b < n_blocks; ++b) {
+            part[(b << 5) + lane] = o_reg[b];
+        }
+        if (lane == 0) {
+            part[p.d_head] = m_prev;
+            part[p.d_head + 1] = l_prev;
+        }
+        return;
     }
 
     const float inv_l = (l_prev > 0.0f) ? (1.0f / l_prev) : 0.0f;
@@ -282,6 +321,42 @@ kernel void fa_paged_f16(
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Split-K combine for the scalar decode kernel (M == 1). One threadgroup per
+// query head, one thread per head-dim element; merges the per-split online
+// softmax partials written by fa_paged_q8_0 when p.n_splits > 1.
+// ---------------------------------------------------------------------------
+kernel void fa_combine_q8_0(
+    device const float* partials [[buffer(0)]],
+    device half* out [[buffer(1)]],
+    constant fa_CombineParams& p [[buffer(2)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]])
+{
+    const uint qh = tgid.x;
+    const uint d = tid.x;
+    if (d >= p.d_head) {
+        return;
+    }
+    float m = -INFINITY;
+    for (uint s = 0; s < p.n_splits; ++s) {
+        m = max(m, partials[(ulong(s) * p.n_q_heads + qh) * (p.d_head + 2) + p.d_head]);
+    }
+    if (m == -INFINITY) {
+        out[qh * p.d_head + d] = half(0.0f);
+        return;
+    }
+    float l = 0.0f;
+    float o = 0.0f;
+    for (uint s = 0; s < p.n_splits; ++s) {
+        const ulong base = (ulong(s) * p.n_q_heads + qh) * (p.d_head + 2);
+        const float w = exp(partials[base + p.d_head] - m);
+        l += partials[base + p.d_head + 1] * w;
+        o += partials[base + d] * w;
+    }
+    out[qh * p.d_head + d] = half(o / max(l, 1e-30f));
+}
 
 // ---------------------------------------------------------------------------
 // Tiled Prefill FlashAttention (n_q_tokens > 1) using simdgroup_matrix

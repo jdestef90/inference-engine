@@ -391,3 +391,62 @@ next levers, in order of the measured medium-tier cost:
    thrashes over the ~11 GiB table on a long sequence.
 4. **Expert I/O wave splitting** to hide the remaining ~6 ms/token of exposed
    expert wait.
+
+## Split-K decode attention (#91, second lever)
+
+**Date:** 2026-12-22. Same host, model, Q8_0 KV and 128 MiB PLE cache as above.
+
+**Why this lever.** The medium-tier steady-state profile above put
+`attn.layer1_gpu` at **65.0 ms/token** (6.50 ms per full-attention layer), the
+single largest decode item, and it grows with context. Isolating the scalar
+decode kernel (`fa_paged_q8_0`) at the real geometry (16Q/2KV, d=256, Q8_0)
+with wall time around one command buffer shows it is **latency-bound**:
+
+- ~1.0 ms at kv_len 256, ~3.4-4.8 ms at 1024, ~6.9-8.6 ms at 2048 across runs
+  (the spread is thermal; the point is the near-linear growth with context).
+- The time is **flat in the number of head threadgroups** (1 to 16 query heads
+  all took ~4 ms at kv_len 1024), so one 32-lane simdgroup walking the KV range
+  with a serial online-softmax chain leaves the GPU idle. A stale comment
+  claiming 0.019 ms at kv_len 1024 was from a different setup and is corrected
+  in `paged_attention.mm`.
+
+**Lever.** For a single query row the KV range is now partitioned across
+`n_splits` threadgroups (`tgid.z`). Each split accumulates its own online
+softmax partial `(o, m, l)` into a scratch buffer, and a new `fa_combine_q8_0`
+kernel merges them (`m = max`, `o = sum(o_s * exp(m_s - m))`, `l` likewise).
+`n_splits = clamp(kv_len / 128, 1, 8)` for `M == 1` Q8_0 KV; the
+`M1INFER_Q4_ATTN_SPLITS` environment variable caps it (default 8, `1` disables).
+
+Kernel ms, 16Q/2KV d=256 Q8_0, final build (wall, one command buffer):
+
+| kv_len | 1 split | 2 | 4 | 8 | 16 |
+|---:|---:|---:|---:|---:|---:|
+| 1024 | 3.37 | 1.85 | 1.19 | **0.86** | 0.93 |
+| 2048 | 6.88 | 3.45 | 2.07 | 1.43 | **1.42** |
+
+**End-to-end decode**, median of 3, same binary with `M1INFER_Q4_ATTN_SPLITS`
+(the controlled A/B):
+
+| tier | 1 split | 8 splits | change |
+|---|---:|---:|---:|
+| short (256 / 256) | 7.12 | **7.73** | 1.09x |
+| medium (1024 / 1024) | 5.40 | **7.85** | 1.45x |
+
+Against `main` before this change (no split-K, previous session's medians):
+short 7.12 -> 7.73 and medium 5.39 -> 7.85. The medium tier gains much more
+because attention is a larger share at longer context. The medium tier now
+clears the 7.8 tok/s floor on this host (thin, +0.6%); the short tier is 0.99x
+of it.
+
+**Rejected within this lever.** Unrolling the head-dim loops to a fixed
+16-block bound (to keep the per-lane accumulators in registers) gave no
+measurable kernel gain and perturbed one Gemma-4 warm-prefix parity case
+(cosine 0.9983 against its 0.999 gate), so it is not in the final change.
+
+**Parity.** The 8-token step run (Metal vs the CPU oracle) produces
+**identical per-position cosines with 1 and 8 splits** (8/8 greedy top-1, min
+cosine `0.995306`), so split-K adds no parity error; the residual is the
+pre-existing Q8_0 KV quantization (the F16 gate run is `0.9968`). The new
+`PagedAttention Q8_0 decode split-K matches the single-pass kernel` test pins
+the split output against the single-pass kernel for 2/4/8/16 splits. Full
+`ctest` is 42/42. No gate threshold was changed.

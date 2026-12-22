@@ -3,6 +3,7 @@
 #include "qwen4exp_internal.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -384,11 +385,32 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
     // 8. Dense PagedAttention is the fallback (and the only path without an
     // indexer): short KV lengths pay no indexer cost in attention.
     if (!used_sparse) {
+        // Decode (one query row) splits the KV range across threadgroups: the
+        // scalar kernel is latency-bound, and more threadgroups hide that
+        // latency almost linearly (measured: flat from 1 to 16 head groups).
+        // Small KV lengths keep one split to amortize startup.
+        std::uint32_t max_splits = 8;
+        if (const char* e = std::getenv("M1INFER_Q4_ATTN_SPLITS")) {
+            max_splits = static_cast<std::uint32_t>(std::max(1, std::atoi(e)));
+        }
+        std::uint32_t n_splits = 1;
+        if (M == 1 && kv_len >= 256 && max_splits > 1) {
+            n_splits = std::min<std::uint32_t>(
+                max_splits, std::max<std::uint32_t>(1u, kv_len / 128u));
+            const std::size_t need = static_cast<std::size_t>(n_splits) *
+                                    cfg_.n_q_heads * (cfg_.d_head + 2u) * sizeof(float);
+            if (!split_partials_.valid() || split_partials_.size() < need) {
+                split_partials_ = metal::ZeroCopyBuffer(need);
+            }
+        }
         paged_attn_.forward_offset(cmd_buf, attn_cfg_,
                                   sb, off_q_,
                                   kv.k_pages, kv.v_pages, kv.page_table,
                                   sb, off_attn_out_,
-                                  chunk.start_pos, M, kv_len);
+                                  chunk.start_pos, M, kv_len,
+                                  /*force_tiled=*/false,
+                                  n_splits > 1 ? split_partials_.native_buffer() : nullptr,
+                                  n_splits);
     }
 
     // 9. Sigmoid gate, output projection, residual.

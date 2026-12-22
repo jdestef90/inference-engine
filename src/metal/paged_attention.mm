@@ -22,6 +22,13 @@ struct alignas(16) FaParams {
     std::uint32_t kv_len;
     std::uint32_t page_stride_override;
     float attn_scale;
+    std::uint32_t n_splits;
+};
+
+struct alignas(16) CombineParams {
+    std::uint32_t n_q_heads;
+    std::uint32_t d_head;
+    std::uint32_t n_splits;
 };
 
 void validate_config(const PagedAttentionConfig& cfg) {
@@ -39,7 +46,8 @@ void validate_config(const PagedAttentionConfig& cfg) {
 FaParams make_params(const PagedAttentionConfig& cfg,
                      std::uint32_t q_start_pos,
                      std::uint32_t n_q_tokens,
-                     std::uint32_t kv_len) {
+                     std::uint32_t kv_len,
+                     std::uint32_t n_splits = 1) {
     float scale = cfg.attn_scale;
     if (scale == 0.0f) {
         scale = 1.0f / std::sqrt(static_cast<float>(cfg.d_head));
@@ -62,6 +70,7 @@ FaParams make_params(const PagedAttentionConfig& cfg,
         kv_len,
         stride_override,
         scale,
+        n_splits,
     };
 }
 
@@ -73,6 +82,7 @@ struct PagedAttention::Impl {
     id<MTLComputePipelineState> append_f16 = nil;
     id<MTLComputePipelineState> fwd_q8_0 = nil;
     id<MTLComputePipelineState> fwd_f16 = nil;
+    id<MTLComputePipelineState> combine_q8_0 = nil;
     id<MTLComputePipelineState> prefill_q8_0 = nil;
     id<MTLComputePipelineState> prefill_f16 = nil;
 };
@@ -87,6 +97,7 @@ PagedAttention::PagedAttention(void* device, ShaderRuntime& runtime)
     impl_->append_f16 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_append_kv_f16");
     impl_->fwd_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_paged_q8_0");
     impl_->fwd_f16 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_paged_f16");
+    impl_->combine_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_combine_q8_0");
     impl_->prefill_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_prefill_q8_0");
     impl_->prefill_f16 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_prefill_f16");
 }
@@ -178,7 +189,9 @@ void PagedAttention::forward_offset(void* cmd_buf,
                                     std::uint32_t q_start_pos,
                                     std::uint32_t n_q_tokens,
                                     std::uint32_t kv_len,
-                                    bool force_tiled) {
+                                    bool force_tiled,
+                                    void* split_partials,
+                                    std::uint32_t n_splits) {
     if (n_q_tokens == 0) {
         return;
     }
@@ -193,15 +206,21 @@ void PagedAttention::forward_offset(void* cmd_buf,
     // bit-identical without matching the scalar row reduction exactly, which
     // would give up the tiling it exists for.
     //
-    // Measured (16Q/8KV, d=256, Q8_0, kv_len=1024, GPU timestamps): the scalar
-    // kernel is also faster through M=8 -- M=1 0.019 ms, M=2 0.028, M=4 0.038,
-    // M=8 0.071 -- while the tiled kernel is flat at ~0.11 ms from M=2 to M=32.
-    // So the M<=8 range loses nothing by using the scalar path; the tiled path
-    // only wins once it has enough rows to amortize its tile.
+    // Measured (16Q/2KV, d=256, Q8_0, wall time around one command buffer):
+    // the scalar decode kernel is ~1.0 ms at kv_len=256, ~4.8 ms at 1024 and
+    // ~8.6 ms at 2048 - it is latency-bound, not throughput-bound, and the
+    // cost is flat in the number of head threadgroups. forward_offset therefore
+    // splits the KV range across threadgroups for M == 1 (see n_splits below);
+    // a 8-way split measured ~0.9 ms at kv_len=1024.
     // force_tiled (prefill) keeps per-row results independent of chunk size:
     // the tiled kernel's per-row reduction follows the global key-tile grid,
     // so the same row is bit-identical whether it ran alone or in a big chunk.
     const bool use_tiled_prefill = force_tiled || (n_q_tokens > 8u);
+    // Split-K only applies to the scalar decode path (one query row) with Q8_0
+    // KV and a partials buffer; anything else stays the single-pass kernel.
+    const bool use_split =
+        !use_tiled_prefill && cfg.kv_type == KvQuantType::Q8_0 && n_q_tokens == 1u &&
+        n_splits > 1u && split_partials != nullptr;
     id<MTLComputePipelineState> pso = nil;
     if (use_tiled_prefill) {
         pso = (cfg.kv_type == KvQuantType::Q8_0) ? impl_->prefill_q8_0 : impl_->prefill_f16;
@@ -214,8 +233,16 @@ void PagedAttention::forward_offset(void* cmd_buf,
     [enc setBuffer:(__bridge id<MTLBuffer>)v_pages_buf offset:0 atIndex:2];
     [enc setBuffer:(__bridge id<MTLBuffer>)page_table_buf offset:0 atIndex:3];
     [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:4];
-    FaParams params = make_params(cfg, q_start_pos, n_q_tokens, kv_len);
+    FaParams params = make_params(cfg, q_start_pos, n_q_tokens, kv_len,
+                                  use_split ? n_splits : 1u);
     [enc setBytes:&params length:sizeof(params) atIndex:5];
+    if (pso == impl_->fwd_q8_0) {
+        // The scalar Q8_0 kernel declares the split partials at index 6 even
+        // when it does not split; bind a valid buffer either way.
+        void* partials = use_split ? split_partials : out_f16;
+        [enc setBuffer:(__bridge id<MTLBuffer>)partials offset:use_split ? 0 : out_offset
+                atIndex:6];
+    }
 
     if (use_tiled_prefill) {
         constexpr NSUInteger kPrefillBr = 32;
@@ -226,9 +253,22 @@ void PagedAttention::forward_offset(void* cmd_buf,
     } else {
         const NSUInteger sg_per_tg = (n_q_tokens >= 4) ? 4 : n_q_tokens;
         const NSUInteger n_q_tiles = (n_q_tokens + sg_per_tg - 1) / sg_per_tg;
-        MTLSize tg_count = MTLSizeMake(n_q_tiles, cfg.n_q_heads, 1);
+        MTLSize tg_count = MTLSizeMake(n_q_tiles, cfg.n_q_heads, use_split ? n_splits : 1);
         MTLSize tg_size = MTLSizeMake(32, sg_per_tg, 1);
         [enc dispatchThreadgroups:tg_count threadsPerThreadgroup:tg_size];
+        if (use_split) {
+            // The combine reads every split's partials: order the two
+            // dispatches with an explicit buffer barrier.
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            CombineParams cp{cfg.n_q_heads, cfg.d_head, n_splits};
+            [enc setComputePipelineState:impl_->combine_q8_0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)split_partials offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:1];
+            [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+            MTLSize combine_count = MTLSizeMake(cfg.n_q_heads, 1, 1);
+            MTLSize combine_size = MTLSizeMake(cfg.d_head, 1, 1);
+            [enc dispatchThreadgroups:combine_count threadsPerThreadgroup:combine_size];
+        }
     }
 }
 

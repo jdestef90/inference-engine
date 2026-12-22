@@ -194,6 +194,9 @@ private:
     std::size_t off_idx_k_ = 0;
     metal::ZeroCopyBuffer idx_scores_;
     metal::ZeroCopyBuffer idx_selection_;
+    // Split-K partials for the scalar decode attention kernel (M == 1):
+    // n_splits * n_q_heads * (d_head + 2) floats, allocated on first use.
+    metal::ZeroCopyBuffer split_partials_;
 };
 
 } // namespace m1infer::core
