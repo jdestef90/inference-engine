@@ -580,11 +580,13 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
 
     // Rows per threadgroup for formats whose batch kernel maps 4 rows onto
     // each simdgroup (4 simdgroups * 4 rows = 16 rows, 128 threads): Q4_K and
-    // IQ4_XS always (4-row blocks also serve M > 1, #160/#40), and Q8_0/Q5_K/
-    // Q6_K at M == 1. The rest compute one row per simdgroup (4 rows per
-    // threadgroup). Keep in sync with the R=4 mappings in
-    // shaders/15_gemv_batch.metal; the shader and this dispatch cannot share a
-    // constant across languages.
+    // IQ4_XS always (their 4-row blocks also serve M > 1, #160/#40), and
+    // Q6_K/Q8_0/Q5_K at M == 1. The rest compute one row per simdgroup (4 rows
+    // per threadgroup). Q5_K stays R=1 at M > 1: porting the Q4_K R=4
+    // structure to it was measured at 2.0 GB/s for M=5 (6.0 -> 21.7 ms, 2x
+    // slower than the GEMM) from register spilling, #54. Keep in sync with the
+    // R=4 mappings in shaders/15_gemv_batch.metal; the shader and this
+    // dispatch cannot share a constant across languages.
     const bool r4 = (wtype == QuantType::Q4_K || wtype == QuantType::IQ4_XS) ||
         (M == 1u && (wtype == QuantType::Q5_K || wtype == QuantType::Q6_K ||
                      wtype == QuantType::Q8_0));

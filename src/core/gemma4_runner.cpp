@@ -851,7 +851,12 @@ std::span<const metal::TopKCandidate> Gemma4Runner::decode_step(
     if (pending_decode_cmd_[next_slot] == nullptr) {
         pending_decode_cmd_[next_slot] = kernels_.new_command_buffer();
     }
-    kernels_.wait_completed(cmd);
+    StageProfiler& prof = StageProfiler::instance();
+    if (prof.enabled()) {
+        prof.lap_gpu("decode.gpu", kernels_.wait_completed_gpu_ms(cmd));
+    } else {
+        kernels_.wait_completed(cmd);
+    }
     state.current_seq_len = pos + 1u;
 
     const auto* ptr = prefill_runner_->topk_out_ptr(slot);
@@ -923,7 +928,12 @@ Gemma4VerifyResult Gemma4Runner::verify_batch(std::span<const std::int32_t> toke
                              cfg_.vocab_size, 1u, false);
     }
     kernels_.end_compute_encoder(enc);
-    kernels_.commit_and_wait(cmd);
+    StageProfiler& prof = StageProfiler::instance();
+    if (prof.enabled()) {
+        prof.lap_gpu("mtp.verify_gpu", kernels_.commit_and_wait_gpu_ms(cmd));
+    } else {
+        kernels_.commit_and_wait(cmd);
+    }
     ++verify_command_buffers_;
     state.current_seq_len = start_pos + m;
     last_h_in_verify_ = true;

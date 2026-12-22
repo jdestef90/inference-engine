@@ -21,6 +21,9 @@
 
 #include <malloc/malloc.h>
 
+#include <cstdio>
+#include <cstdlib>
+
 #include <algorithm>
 #include <chrono>
 #include <climits>
@@ -333,6 +336,23 @@ struct Gemma4Traits {
                     return false;
                 }
             }
+        }
+        // Decode attribution (#54): acceptance and per-round token yield, only
+        // when the stage profiler is requested.
+        if (std::getenv("M1INFER_STAGE_PROFILE") != nullptr) {
+            const auto& s = spec.stats();
+            const double rounds = static_cast<double>(s.rounds);
+            std::fprintf(stderr,
+                         "[mtp] rounds=%llu draft_rounds=%llu offered=%llu accepted=%llu "
+                         "tokens=%llu rollbacks=%llu rolled_back=%llu accept_rate=%.3f "
+                         "tokens_per_round=%.3f\n",
+                         (unsigned long long)s.rounds, (unsigned long long)s.draft_rounds,
+                         (unsigned long long)s.drafts_offered,
+                         (unsigned long long)s.drafts_accepted,
+                         (unsigned long long)s.tokens_emitted,
+                         (unsigned long long)s.rollbacks,
+                         (unsigned long long)s.tokens_rolled_back, s.acceptance_rate(),
+                         rounds > 0.0 ? static_cast<double>(s.tokens_emitted) / rounds : 0.0);
         }
         return true;
     }
