@@ -397,8 +397,10 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
         }
         std::uint32_t n_splits = 1;
         if (M == 1 && kv_len >= 256 && max_splits > 1) {
-            n_splits = std::min<std::uint32_t>(
-                max_splits, std::max<std::uint32_t>(1u, kv_len / 128u));
+            // Measured at the real geometry: 8 splits is fastest from kv_len
+            // 256 (0.37 ms) through 2048, and more than 8 stops helping. The
+            // per-split range is then as small as 32 tokens at kv_len 256.
+            n_splits = std::min<std::uint32_t>(max_splits, 8u);
             const std::size_t need = static_cast<std::size_t>(n_splits) *
                                     cfg_.n_q_heads * (cfg_.d_head + 2u) * sizeof(float);
             if (!split_partials_.valid() || split_partials_.size() < need) {

@@ -414,8 +414,11 @@ with wall time around one command buffer shows it is **latency-bound**:
 `n_splits` threadgroups (`tgid.z`). Each split accumulates its own online
 softmax partial `(o, m, l)` into a scratch buffer, and a new `fa_combine_q8_0`
 kernel merges them (`m = max`, `o = sum(o_s * exp(m_s - m))`, `l` likewise).
-`n_splits = clamp(kv_len / 128, 1, 8)` for `M == 1` Q8_0 KV; the
+`n_splits = 8` for `M == 1` Q8_0 KV with `kv_len >= 256`; the
 `M1INFER_Q4_ATTN_SPLITS` environment variable caps it (default 8, `1` disables).
+The first policy was `clamp(kv_len / 128, 1, 8)`; a short-context sweep (below)
+showed 8 splits is fastest from `kv_len` 256 up, so the ratio rule was leaving
+~2 ms/token on the short tier.
 
 Kernel ms, 16Q/2KV d=256 Q8_0, final build (wall, one command buffer):
 
@@ -500,3 +503,39 @@ the one-wait-per-layer router readback. The only remaining large slack is that
 wait gap; closing it needs optimistic GPU routing with a miss-repair path
 (restore the pre-FFN streams and re-run the FFN when `miss_flag` is set), which
 this ticket has not attempted.
+
+### Split-count policy (#91, tuning)
+
+Kernel ms at short-context KV lengths, 16Q/2KV d=256 Q8_0 (wall, one command
+buffer), after the projection fusion:
+
+| kv_len | 1 split | 2 | 4 | 8 |
+|---:|---:|---:|---:|---:|
+| 256 | 0.98 | 0.62 | 0.43 | **0.37** |
+| 384 | 1.71 | 0.75 | 0.49 | **0.41** |
+| 512 | 1.90 | 1.01 | 0.68 | **0.51** |
+| 768 | 3.15 | 1.72 | 1.05 | **0.62** |
+
+Eight splits wins at every length, so the policy is now a flat 8 (capped by the
+env var) instead of `kv_len / 128`. Median of 3, one run at a time:
+
+| tier | before | after | change |
+|---|---:|---:|---:|
+| short (256 / 256) | 7.74 | **8.03** | 1.04x |
+| medium (1024 / 1024) | 7.90 | **7.93** | 1.00x |
+
+Parity is unchanged (8/8 greedy top-1, min cosine `0.996797`); full `ctest`
+42/42. Both tiers now clear the 7.8 floor: short `1.03x`, medium `1.02x`.
+
+### Router-rework evaluation (#91)
+
+Removing the per-layer CPU router readback with optimistic GPU routing plus
+miss repair was evaluated and not landed. Its ceiling is the CPU critical path
+it removes - router top-k plus expert prepare, `0.57+0.87` (SSM) and
+`0.19+0.27` (attention) = **1.9 ms/token**, at most +0.12 tok/s. The ~21 ms
+wait gap is not that path; it is one command-buffer completion wait per layer,
+which the optimistic scheme still pays because it still needs `miss_flag`
+before the next layer can depend on the result. With a 79% per-layer all-hit
+probability (`0.97^8` at the medium hit rate) the 21% miss path pays a repair
+command buffer, a stream restore and an FFN re-run (~1.2 ms), so the expected
+value is negative (~-0.2 ms/layer, ~-9 ms/token). No flag was added.
