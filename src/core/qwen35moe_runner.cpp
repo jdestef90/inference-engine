@@ -700,7 +700,9 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     // indexed by expert id, so the host does not need the routed ids first.
     const bool gpu_router = !mode_a && chunk_n == 1 && !act.prefill_math;
     if (gpu_router) {
+        prof.start();
         build_slot_table_from_cache();
+        prof.lap("moe.host_slot_table");
     }
     {
         const auto& lw = layers_[l];
@@ -907,6 +909,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             // The pins release when the layer's command buffers are committed.
             ExpertCache::DispatchScope dispatch_pins(cache);
             // Mode B: cached-first wave splitting.
+            prof.start();
             std::vector<std::uint32_t> distinct;
             {
                 std::unordered_set<std::uint32_t> seen;
@@ -975,6 +978,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         }
                     }
                     build_slot_table(by_expert);
+                    prof.lap("moe.host_lookup");
                     encode_layer_moe(enc1, lw, 0, 1, n_cached_wave, off_wave_ids_,
                                      off_wave_weights_, off_moe_out_, 0, slot_off,
                                      kNoTopkSlots, act.prefill_math);
@@ -984,6 +988,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
 
                 // Stream misses in parallel with wave 1 above: admit into the
                 // Expert Cache when possible, otherwise the staging ring.
+                prof.start();
                 std::vector<ExpertLoadItem> items;
                 std::uint32_t next_ring_slot = 0;
                 for (const std::uint32_t e : miss_list) {
@@ -996,6 +1001,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         ++next_ring_slot;
                     }
                 }
+                prof.lap("moe.host_insert");
                 const std::uint64_t ev = shared_event_.next_value();
                 // Reusing the staging-ring side: the previous layer's batch is
                 // already complete (the joined command buffer consumed its
@@ -1273,28 +1279,45 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
     run_chunk(1, pos, state, /*flush_tail=*/false);
 
     StageProfiler& prof = StageProfiler::instance();
-    if (pending_warm_cmd_ != nullptr) {
-        void* tail = pending_warm_cmd_;
-        pending_warm_cmd_ = nullptr;
-        if (pending_warm_enc_ != nullptr) {
-            kernels_.end_compute_encoder(pending_warm_enc_);
-            pending_warm_enc_ = nullptr;
-        }
-        prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
-        pending_dispatch_scope_.reset();
-    }
-    drain_pending_io();
-    void* cmd = kernels_.new_command_buffer();
-    void* enc = kernels_.begin_compute_encoder(cmd);
-    run_lm_head(enc, 0);
     const std::uint32_t k =
         std::clamp<std::uint32_t>(top_k, 1u, std::min<std::uint32_t>(256u, cfg_.vocab_size));
-    kernels_.encode_topk(enc, scratch_.native_buffer(), off_logits_,
-                         scratch_.native_buffer(), off_topk_out_[slot], scratch_.native_buffer(),
-                         off_topk_scratch_, cfg_.vocab_size, k, false);
-    kernels_.end_compute_encoder(enc);
-    kernels_.commit_async(cmd);
-    prof.lap_gpu("moe.lm_head", kernels_.wait_completed_gpu_ms(cmd));
+    if (pending_warm_cmd_ != nullptr && pending_warm_enc_ != nullptr) {
+        // The last layer's command buffer is still open: append the LM head and
+        // top-k to it after an explicit barrier instead of paying another
+        // command-buffer round trip. One wait covers the whole tail.
+        void* tail = pending_warm_cmd_;
+        pending_warm_cmd_ = nullptr;
+        void* enc = pending_warm_enc_;
+        pending_warm_enc_ = nullptr;
+        kernels_.encode_barrier(enc);
+        run_lm_head(enc, 0);
+        kernels_.encode_topk(enc, scratch_.native_buffer(), off_logits_,
+                             scratch_.native_buffer(), off_topk_out_[slot],
+                             scratch_.native_buffer(), off_topk_scratch_, cfg_.vocab_size, k,
+                             false);
+        kernels_.end_compute_encoder(enc);
+        kernels_.commit_async(tail);
+        prof.lap_gpu("moe.tail", kernels_.wait_completed_gpu_ms(tail));
+        pending_dispatch_scope_.reset();
+    } else {
+        if (pending_warm_cmd_ != nullptr) {
+            void* tail = pending_warm_cmd_;
+            pending_warm_cmd_ = nullptr;
+            prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
+            pending_dispatch_scope_.reset();
+        }
+        drain_pending_io();
+        void* cmd = kernels_.new_command_buffer();
+        void* enc = kernels_.begin_compute_encoder(cmd);
+        run_lm_head(enc, 0);
+        kernels_.encode_topk(enc, scratch_.native_buffer(), off_logits_,
+                             scratch_.native_buffer(), off_topk_out_[slot],
+                             scratch_.native_buffer(), off_topk_scratch_, cfg_.vocab_size, k,
+                             false);
+        kernels_.end_compute_encoder(enc);
+        kernels_.commit_async(cmd);
+        prof.lap_gpu("moe.lm_head", kernels_.wait_completed_gpu_ms(cmd));
+    }
     state.current_seq_len = pos + 1u;
     if (pool_->expert_cache().stats().misses == misses_before) {
         ++miss_free_streak_;
