@@ -248,9 +248,11 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
     }
 
     // 2. Q(+gate) / K / V projections.
-    encode_linear(kernels_, cmd_buf, weights.attn_q, norm_buf, norm_off, sb, off_q_gate_, M);
-    encode_linear(kernels_, cmd_buf, weights.attn_k, norm_buf, norm_off, sb, off_k_, M);
-    encode_linear(kernels_, cmd_buf, weights.attn_v, norm_buf, norm_off, sb, off_v_, M);
+    // Q(+gate) / K / V share the normalized input: one fused dispatch on
+    // decode, the sequential GEMVs on prefill.
+    const TensorSlice qkv_projs[3] = {weights.attn_q, weights.attn_k, weights.attn_v};
+    const std::size_t qkv_y[3] = {off_q_gate_, off_k_, off_v_};
+    encode_linear_multi(kernels_, cmd_buf, qkv_projs, qkv_y, 3, sb, norm_buf, norm_off, M);
 
     // 3. Split the interleaved per-head [q, gate] rows.
     kernels_.encode_deinterleave_q_gate(cmd_buf,

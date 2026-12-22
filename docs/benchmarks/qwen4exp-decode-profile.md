@@ -450,3 +450,53 @@ pre-existing Q8_0 KV quantization (the F16 gate run is `0.9968`). The new
 `PagedAttention Q8_0 decode split-K matches the single-pass kernel` test pins
 the split output against the single-pass kernel for 2/4/8/16 splits. Full
 `ctest` is 42/42. No gate threshold was changed.
+
+## Same-input projection fusion (#91, third lever)
+
+**Date:** 2026-12-22. Re-profile of the medium tier after split-K lands the
+remaining per-token budget (ms, 1024 prompt / 1024 generated, decode 7.80 in
+that profiled run):
+
+| stage | ms/token |
+|---|---:|
+| `ssm.attn_gpu` (x30) | 37.2 |
+| `ssm.moe_gpu` (x30) | 21.5 |
+| `attn.layer1_gpu` (x10) | 16.7 |
+| `lm_head` | 7.4 |
+| `attn.layer2_gpu` (x10) | 7.2 |
+| `ssm.io_wait` + `moe.io_wait` | 4.6 |
+| `ple_gather` + `ple_gpu` | 4.8 |
+| host encode/top-k/prepare | ~5 |
+| stage total | 107.2 |
+
+The remaining wall (128 ms) is 107 ms of staged GPU work plus a ~21 ms
+CPU<->GPU wait gap, one wait per layer. **The router boundary was evaluated and
+not chosen**: qwen35moe, which already has GPU top-k/finalize, still reads the
+routed ids back every layer (`moe.router_readback`) because Expert Cache
+admission needs them, so GPU routing alone does not remove the wait. Removing
+it would need optimistic execution plus miss repair.
+
+**Lever.** Every qwen4exp projection is Q8_0, and several share one input row.
+`encode_linear_multi` fuses up to four same-input Q8_0 GEMVs into one dispatch
+(decode only; M > 1 keeps the sequential GEMVs, so prefill is unchanged). Wired
+for the four SSM projections (`qkv`, `gate`, `beta`, `alpha`), attention
+`Q/K/V`, and shared-expert `gate/up` in both layer kinds.
+
+Median of 3, one run at a time:
+
+| tier | before | after | change |
+|---|---:|---:|---:|
+| short (256 / 256) | 7.73 | **7.74** | 1.00x |
+| medium (1024 / 1024) | 7.85 | **7.90** | 1.01x |
+
+Parity is unchanged: the 8-token step run is still 8/8 greedy top-1 with min
+cosine `0.996797`, the same per-position values as before the fusion. Full
+`ctest` 42/42.
+
+**Remaining gap.** Medium is `1.01x` the 7.8 floor and short `0.99x` - a thin
+margin, not headroom. After split-K and fusion the decode budget is dominated by
+bandwidth-bound weight reads (the per-layer projections and expert gathers) and
+the one-wait-per-layer router readback. The only remaining large slack is that
+wait gap; closing it needs optimistic GPU routing with a miss-repair path
+(restore the pre-FFN streams and re-run the FFN when `miss_flag` is set), which
+this ticket has not attempted.
