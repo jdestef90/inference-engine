@@ -1,6 +1,7 @@
 #include <m1infer/core/gemma4_mtp.hpp>
 #include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/runner_common.hpp>
+#include <m1infer/core/stage_profiler.hpp>
 
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
@@ -454,7 +455,12 @@ std::vector<std::int32_t> Gemma4AssistantRunner::draft_chain(
         }
     }
     kernels_.end_compute_encoder(enc);
-    kernels_.commit_and_wait(cmd);
+    StageProfiler& prof = StageProfiler::instance();
+    if (prof.enabled()) {
+        prof.lap_gpu("mtp.draft_gpu", kernels_.commit_and_wait_gpu_ms(cmd));
+    } else {
+        kernels_.commit_and_wait(cmd);
+    }
     ++chain_buffers_;
     ++chain_waits_;
     chain_steps_ += steps;
@@ -532,8 +538,10 @@ Gemma4MtpRoundResult Gemma4MtpSpeculator::step(ActivePrefixState& state,
     round.rolled_back = k - accepted;
 
     const std::uint32_t new_len = seq_len_ + accepted + 1;
+    StageProfiler& prof = StageProfiler::instance();
     if (round.rolled_back > 0) {
         rollback_fn_(state, new_len);
+        prof.lap("mtp.rollback_cpu");
     }
 
     pending_h_ = verify.row_h_nextn_f16[accepted];
