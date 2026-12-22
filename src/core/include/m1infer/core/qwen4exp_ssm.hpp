@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <string_view>
 
 namespace m1infer::core {
 
@@ -80,6 +81,13 @@ struct Qwen4ExpExpertResidency {
     // when the caller keeps every expert resident.
     std::function<void(std::span<const std::uint32_t>)> prepare_experts;
     std::function<void()> wait_experts;
+
+    // Optional deferred-commit seam for single-token decode. When set, the
+    // layer commits its FFN command buffer asynchronously and hands it (with
+    // its profiler stage name) to this callback instead of waiting on it. The
+    // caller must reap it after a later wait on the same command queue. This
+    // removes one CPU<->GPU round trip per layer; the math is unchanged.
+    std::function<void(void*, std::string_view)> defer_ffn_commit;
 };
 
 // Executes one qwen4exp SSM layer on Metal, reusing the existing kernels:

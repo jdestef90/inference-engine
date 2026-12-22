@@ -342,7 +342,13 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     }
     if (prof.enabled()) prof.lap(mode + "ssm.hc_update_ffn_encode");
     s.kernels->end_compute_encoder(enc);
-    if (prof.enabled()) {
+    if (M == 1 && residency.defer_ffn_commit) {
+        // Decode: commit without waiting and hand the buffer to the caller,
+        // which reaps it once a later command buffer on the same queue has
+        // completed. One CPU<->GPU round trip saved per layer.
+        s.kernels->commit_async(cmd);
+        residency.defer_ffn_commit(cmd, mode + "ssm.moe_gpu");
+    } else if (prof.enabled()) {
         prof.lap_gpu(mode + "ssm.moe_gpu", s.kernels->commit_and_wait_gpu_ms(cmd));
     } else {
         s.kernels->commit_and_wait(cmd);

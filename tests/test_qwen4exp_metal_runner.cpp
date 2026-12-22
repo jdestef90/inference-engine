@@ -276,6 +276,45 @@ TEST_CASE("qwen4exp Metal trunk and LM head match the CPU oracle on a synthetic 
     CHECK(cosine(got_warm, want_warm) >= 0.999);
 }
 
+TEST_CASE("qwen4exp Metal single-token steps match the CPU oracle across a deferred pipeline") {
+    // max_chunk_tokens = 1 makes every chunk a decode step, so every layer's FFN
+    // command buffer is committed asynchronously and reaped by the next layer's
+    // wait. Each step must still match the CPU oracle: a stale or racy deferred
+    // buffer anywhere in the pipeline would show up as a logit mismatch here.
+    auto file = write_model("m1infer_qwen4exp_metal_deferred", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.skip_dense_tensor = [](std::string_view name) {
+        return name == "per_layer_token_embd.weight";
+    };
+    lopts.expert_cache_capacity_bytes_override = 1u << 20;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen4ExpMetalRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 1;
+    Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+    auto state = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+
+    Qwen4ExpRunner oracle(pack);
+    auto oracle_state = oracle.create_forward_state(64);
+
+    const auto tokens = token_seq(8, 2);
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const std::int32_t one[1] = {tokens[i]};
+        const auto span = std::span<const std::int32_t>(one, 1);
+        const auto pos = static_cast<std::uint32_t>(i);
+        const auto want = oracle.eval_logits_f32(span, oracle_state, pos);
+        const auto got = runner.eval_logits_f32(span, state, pos);
+        REQUIRE(got.size() == want.size());
+        CHECK(spread(got) > 1e-4f);
+        CHECK(argmax(got) == argmax(want));
+        CHECK(cosine(got, want) >= 0.999);
+    }
+}
+
 TEST_CASE("qwen4exp Metal Warm Prefix Turn reuses the LCP, shares KV Pages, and restores checkpoints") {
     auto file = write_model("m1infer_qwen4exp_metal_prefix_warm", make_model());
     const auto pack = WeightPack::open(file.path);

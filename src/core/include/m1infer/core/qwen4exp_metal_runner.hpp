@@ -319,6 +319,21 @@ private:
     // In-flight expert I/O for the current layer (see prepare_experts).
     ExpertStreamer::Batch pending_batch_;
     bool pending_stream_ = false;
+
+    // Deferred FFN command buffer (decode only). The FFN half of a layer is
+    // committed asynchronously and left in flight while the next layer's
+    // attention half is encoded and committed. Both go through the same
+    // MTLCommandQueue, so waiting on the later buffer guarantees this one
+    // completed; reaping it then costs no extra round trip. That halves the
+    // per-token CPU<->GPU waits (one per layer instead of two) without moving
+    // any math onto a different path.
+    void* deferred_cmd_ = nullptr;
+    std::string deferred_stage_;
+    // Commits `cmd` asynchronously and remembers it for reap_deferred().
+    void defer_command(void* cmd, std::string_view stage);
+    // Releases (and, when profiling, attributes the GPU time of) the deferred
+    // command buffer. Only safe once a later wait on the same queue returned.
+    void reap_deferred();
 };
 
 } // namespace m1infer::core
