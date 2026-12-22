@@ -59,7 +59,7 @@ std::uint16_t f32_to_bf16_bits(float v) {
 constexpr std::uint32_t kPleBatchTokens = 64;
 
 // Attributes a command buffer's own GPU execution time to `stage` when the
-// StageProfiler is enabled; otherwise just waits, exactly as before.
+// StageProfiler is enabled; otherwise just waits.
 void commit_wait_profiled(metal::DenseKernels& kernels, void* cmd, StageProfiler& prof,
                           std::string_view stage) {
     if (!prof.enabled()) {
@@ -205,6 +205,11 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
 }
 
 Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
+    try {
+        reap_deferred();
+    } catch (...) {
+        // A destructor must not throw; the deferred buffer is released anyway.
+    }
     if (decode_active_ && prefix_pool_) {
         try {
             prefix_pool_->cache().abort_branch_write(
@@ -500,6 +505,29 @@ void Qwen4ExpMetalRunner::wait_experts() {
         throw;
     }
     pending_stream_ = false;
+}
+
+void Qwen4ExpMetalRunner::reap_deferred() {
+    if (deferred_cmd_ == nullptr) return;
+    // A later command buffer on the same queue has already completed, so this
+    // one has too: waiting only collects its GPU time and error status.
+    if (StageProfiler::instance().enabled()) {
+        StageProfiler::instance().lap_gpu(
+            deferred_stage_, kernels_.wait_completed_gpu_ms(deferred_cmd_));
+    } else {
+        kernels_.wait_completed(deferred_cmd_);
+    }
+    deferred_cmd_ = nullptr;
+    deferred_stage_.clear();
+}
+
+void Qwen4ExpMetalRunner::defer_command(void* cmd, std::string_view stage) {
+    // This layer's attention half was committed after the previous deferred
+    // buffer and already waited on, so reaping it here is free. Reap before
+    // overwriting the slot or the previous buffer would leak its reference.
+    reap_deferred();
+    deferred_cmd_ = cmd;
+    deferred_stage_.assign(stage);
 }
 
 ExpertStreamer::Batch Qwen4ExpMetalRunner::submit_expert_loads(
@@ -996,6 +1024,9 @@ void Qwen4ExpMetalRunner::run_ple_sublayer(std::uint32_t layer, std::uint32_t n_
     if (n_tokens == 0 || ple_conv_scratch_ == nullptr || emb.size() < n_tokens) {
         return;
     }
+    // The host prep below reads the Hyper-Connection streams, which a deferred
+    // FFN buffer may still be writing, so drain it first (one layer only).
+    reap_deferred();
     const std::uint32_t hc = cfg_.hyper_connection_count;
     const std::uint32_t d = cfg_.d_model;
     const std::uint32_t H = hc * d;
@@ -1097,6 +1128,9 @@ void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tok
         prepare_experts(layer, routed, mode_a);
     };
     res.wait_experts = [this]() { wait_experts(); };
+    res.defer_ffn_commit = [this](void* cmd, std::string_view stage) {
+        defer_command(cmd, stage);
+    };
 
     auto& ssm_state =
         state.prefix.ssm_states[state.prefix.layer_state_index[layer]];
@@ -1327,7 +1361,12 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     }
     if (prof.enabled()) prof.lap(mode + "ffn.hc_update_encode");
     kernels_.end_compute_encoder(enc);
-    if (prof.enabled()) {
+    if (n_tokens == 1) {
+        // Defer the wait: the next layer's attention buffer is committed after
+        // this one on the same queue, so its wait covers this buffer too.
+        kernels_.commit_async(cmd);
+        defer_command(cmd, mode + "attn.layer2_gpu");
+    } else if (prof.enabled()) {
         prof.lap_gpu(mode + "attn.layer2_gpu", kernels_.commit_and_wait_gpu_ms(cmd));
     } else {
         kernels_.commit_and_wait(cmd);
@@ -1405,6 +1444,9 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
         // layer's command buffers have completed here, so the read is
         // consistent. Off unless M1INFER_STAGE_DUMP includes "hidden".
         if (prof.wants_dump("hidden")) {
+            // The dump reads the streams on the host, so a deferred FFN buffer
+            // must have completed first.
+            reap_deferred();
             prof.dump("hidden", stage_tag(T, start_pos, l), streams_.contents(),
                       static_cast<std::size_t>(T) * H, /*src_is_f16=*/true);
         }
@@ -1483,6 +1525,7 @@ void Qwen4ExpMetalRunner::run_output_head(std::uint32_t token_row,
                       /*x_is_f16=*/true, /*y_is_f16=*/false);
         commit_wait_profiled(kernels_, cmd, prof, "output_head.lm_head");
     }
+    reap_deferred();
     const auto* ptr = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);
     logits.assign(ptr, ptr + cfg_.vocab_size);
