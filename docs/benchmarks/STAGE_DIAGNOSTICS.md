@@ -4,6 +4,26 @@ Opt-in tooling for parity and throughput work: per-stage GPU timing and
 stage dumps that can be diffed between runs. Off by default, with no output
 and no effect on results.
 
+## Prefix Store restore trace (`M1INFER_PREFIX_TRACE`, #185)
+
+`M1INFER_PREFIX_TRACE=1` prints one line per Prefix Store restore and spill to
+stderr, splitting a warm turn's restore into the pieces that matter when a
+branch is evicted and returned to:
+
+```
+[prefix-bind]    pages_evicted=105 tip_spills=2 hist_spills=9 cow=0 active_pages=386 ...
+[prefix-restore] restored seg=3 tokens=96260 pages=377 skip_pages=272 runs=2
+                 kv_mib=446.2 read_ms=293.96 read_mib_s=1518.1 bind_ms=1389.73
+                 commit_ms=0.34 lookup_ms=0.65 ram_lookup_ms=0.03 total_ms=1684.71
+                 cp_bytes=52690944
+[prefix-spill]   tokens=96260 pages=377 tip=0 cp=1 flush_ms=859.40 store_seg=3 ...
+```
+
+`skip_pages` are the pages reused from the resident radix match (only the
+missing tail is read), `bind_ms` is `PrefixCache::begin_branch_write` including
+any eviction/spill, and `flush_ms` is a synchronous Prefix Store write. The
+same switch is off by default and changes no result.
+
 ## Per-stage timing
 
 ```bash

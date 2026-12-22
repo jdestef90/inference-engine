@@ -622,7 +622,7 @@ public:
         const GenerationCallbacks& callbacks) override {
         const std::uint32_t seq_cap =
             static_cast<std::uint32_t>(ids.size()) + gen_cap + 256u;
-        ensure_pool_capacity(seq_cap);
+        ensure_pool_capacity(seq_cap, ids);
         return std::make_unique<Session>(*this, ids, seq_cap, callbacks);
     }
 
@@ -762,19 +762,44 @@ private:
         pool_pages_ = pages;
     }
 
-    void ensure_pool_capacity(std::uint32_t seq_cap) {
-        std::uint32_t needed = std::max<std::uint32_t>(64, (seq_cap + 255u) / 256u + 8u);
-        if (moe_pool_) {
-            needed = std::min(needed, moe_prefix_page_cap());
+    // How many pages this turn allocates on top of the resident match: the
+    // Prefix Store's longest matching segment (if any) is at least as long as
+    // what the radix tree already holds, so the difference is what a restore
+    // would have to read and bind.
+    std::uint32_t restore_extra_pages(std::span<const std::int32_t> ids) const {
+        if (prefix_pool_ == nullptr || ids.empty()) return 0;
+        const std::uint32_t page_tokens = prefix_pool_->cache().config().page_tokens;
+        const auto ram = prefix_pool_->cache().lookup(ids);
+        std::uint32_t target_pages =
+            (static_cast<std::uint32_t>(ids.size()) + page_tokens - 1u) / page_tokens;
+        if (prefix_store_ != nullptr) {
+            if (const auto match =
+                    prefix_store_->find_best_match(prefix_pool_->prefix_store_scope(), ids)) {
+                target_pages = std::max(target_pages, match->num_pages);
+            }
         }
-        if (prefix_pool_ && pool_pages_ >= needed) return;
+        const std::uint32_t resident_target = ram.cache_n / page_tokens;
+        return target_pages > resident_target ? target_pages - resident_target : 0u;
+    }
+
+    void ensure_pool_capacity(std::uint32_t seq_cap, std::span<const std::int32_t> ids = {}) {
+        std::uint32_t needed = std::max<std::uint32_t>(64, (seq_cap + 255u) / 256u + 8u);
+        const std::uint32_t cap = moe_pool_ ? moe_prefix_page_cap() : 0u;
         if (prefix_pool_) {
+            // Keep the branches already resident while this turn writes: a
+            // return to a long session must not evict (and synchronously
+            // re-spill) the pages it is about to reuse.
+            needed = core::planned_pool_pages(
+                needed, static_cast<std::uint32_t>(prefix_pool_->cache().stats().active_physical_pages),
+                restore_extra_pages(ids), cap);
+            if (pool_pages_ >= needed) return;
             // Grow in-place without destroying live cached branches mid-session.
             if (prefix_pool_->grow(needed)) {
                 pool_pages_ = prefix_pool_->max_pool_pages();
             }
             return;
         }
+        if (cap > 0) needed = std::min(needed, cap);
         create_prefix_pool(needed);
     }
 

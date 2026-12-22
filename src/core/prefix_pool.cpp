@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <stdexcept>
@@ -64,14 +66,32 @@ PrefixPool::PrefixPool(MemoryLedger* ledger,
     cache_cfg.max_ram_bytes =
         max_ram_bytes > 0 ? max_ram_bytes : kv_ledger_bytes + kPrefixRamHeadroom;
     cache_cfg.spill_callback = [this](const PrefixSpillRecord& rec) {
+        const bool trace = std::getenv("M1INFER_PREFIX_TRACE") != nullptr;
         if (prefix_store_ != nullptr &&
             rec.tokens.size() >= prefix_store_->config().min_sync_flush_tokens &&
             (!cache_->has_opaque_state() || rec.has_checkpoint)) {
-            prefix_store_->flush_sync(
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto meta = prefix_store_->flush_sync(
                 prefix_store_scope(), rec.tokens, rec.physical_page_ids,
                 kv_pool_view(),
                 rec.has_checkpoint ? &rec.checkpoint : nullptr,
                 rec.is_branch_tip);
+            if (trace) {
+                const auto t1 = std::chrono::steady_clock::now();
+                std::fprintf(stderr,
+                             "[prefix-spill] tokens=%zu pages=%zu tip=%d cp=%d "
+                             "flush_ms=%.2f store_seg=%llu store_bytes=%llu\n",
+                             rec.tokens.size(), rec.physical_page_ids.size(),
+                             rec.is_branch_tip ? 1 : 0, rec.has_checkpoint ? 1 : 0,
+                             std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                             static_cast<unsigned long long>(meta ? meta->segment_id : 0),
+                             static_cast<unsigned long long>(meta ? meta->total_file_size : 0));
+            }
+        } else if (trace) {
+            std::fprintf(stderr,
+                         "[prefix-spill] skipped tokens=%zu pages=%zu tip=%d cp=%d\n",
+                         rec.tokens.size(), rec.physical_page_ids.size(),
+                         rec.is_branch_tip ? 1 : 0, rec.has_checkpoint ? 1 : 0);
         }
         if (user_spill_cb_) {
             user_spill_cb_(rec);
@@ -163,15 +183,32 @@ bool PrefixPool::try_restore_from_prefix_store(std::span<const std::int32_t> tok
     if (prefix_store_ == nullptr || !cache_ || tokens.empty()) {
         return false;
     }
+    const bool trace = std::getenv("M1INFER_PREFIX_TRACE") != nullptr;
+    auto ms_since = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
     const auto t0 = std::chrono::steady_clock::now();
     const auto scope = prefix_store_scope();
     const auto matches = prefix_store_->find_best_matches(scope, tokens);
+    const auto t_lookup = std::chrono::steady_clock::now();
     if (matches.empty()) {
+        if (trace) {
+            std::fprintf(stderr, "[prefix-restore] miss tokens=%zu lookup_ms=%.2f\n",
+                         tokens.size(), ms_since(t0, t_lookup));
+        }
         return false;
     }
 
     const auto ram_match = cache_->lookup(tokens);
+    const auto t_ram = std::chrono::steady_clock::now();
     if (ram_match.cache_n >= matches.front().token_count) {
+        if (trace) {
+            std::fprintf(stderr,
+                         "[prefix-restore] ram-hit tokens=%zu cache_n=%u store_n=%u "
+                         "lookup_ms=%.2f ram_lookup_ms=%.2f\n",
+                         tokens.size(), ram_match.cache_n, matches.front().token_count,
+                         ms_since(t0, t_lookup), ms_since(t_lookup, t_ram));
+        }
         return false;
     }
 
@@ -181,16 +218,35 @@ bool PrefixPool::try_restore_from_prefix_store(std::span<const std::int32_t> tok
             break;
         }
         prefix_store_->pin_segment(m.segment_id);
+        const auto stats0 = cache_->stats();
         // Reuse the pages already resident for this prefix so the restore only
         // reads the missing tail from NVMe instead of the whole segment.
         auto plan = cache_->begin_branch_write(
             tokens.subspan(0, m.token_count),
             policy_.restore_reuses_resident_pages ? ram_match : PrefixLookupResult{});
+        const auto t_bind = std::chrono::steady_clock::now();
+        if (trace) {
+            const auto stats1 = cache_->stats();
+            std::fprintf(stderr,
+                         "[prefix-bind] pages_evicted=%llu tip_spills=%llu "
+                         "hist_spills=%llu cow=%llu active_pages=%u tip_bytes=%llu "
+                         "hist_bytes=%llu kv_bytes=%llu ram_bytes=%llu\n",
+                         static_cast<unsigned long long>(stats1.page_evictions - stats0.page_evictions),
+                         static_cast<unsigned long long>(stats1.tip_spills - stats0.tip_spills),
+                         static_cast<unsigned long long>(stats1.historical_spills - stats0.historical_spills),
+                         static_cast<unsigned long long>(stats1.cow_copies - stats0.cow_copies),
+                         stats1.active_physical_pages,
+                         static_cast<unsigned long long>(stats1.tip_checkpoints_ram_bytes),
+                         static_cast<unsigned long long>(stats1.historical_checkpoints_ram_bytes),
+                         static_cast<unsigned long long>(stats1.kv_pages_ram_bytes),
+                         static_cast<unsigned long long>(stats1.total_ram_bytes));
+        }
         const std::uint32_t skip_pages = policy_.restore_reuses_resident_pages
             ? ram_match.cache_n / cache_->config().page_tokens
             : 0;
         auto rr =
             prefix_store_->restore_segment(m.segment_id, plan.page_table, view, skip_pages);
+        const auto t_read = std::chrono::steady_clock::now();
         prefix_store_->unpin_segment(m.segment_id);
 
         if (!rr.ok) {
@@ -208,6 +264,33 @@ bool PrefixPool::try_restore_from_prefix_store(std::span<const std::int32_t> tok
         }
         cache_->commit_branch_write(plan.pin_handle, rr.tokens, plan, branch_id,
                                     std::move(cps));
+        const auto t_commit = std::chrono::steady_clock::now();
+        if (trace) {
+            std::uint32_t runs = 0;
+            for (std::size_t i = 0; i < plan.page_table.size(); ++i) {
+                if (i == 0 || plan.page_table[i] != plan.page_table[i - 1] + 1u) ++runs;
+            }
+            const std::uint64_t kv_bytes =
+                static_cast<std::uint64_t>(m.num_pages - skip_pages) *
+                scope.kv_page_bytes_per_layer * scope.num_kv_layers * 2ULL;
+            const double read_ms = ms_since(t_bind, t_read);
+            std::fprintf(stderr,
+                         "[prefix-restore] restored seg=%llu tokens=%u pages=%u "
+                         "skip_pages=%u runs=%u kv_mib=%.1f read_ms=%.2f "
+                         "read_mib_s=%.1f bind_ms=%.2f commit_ms=%.2f lookup_ms=%.2f "
+                         "ram_lookup_ms=%.2f total_ms=%.2f cp_bytes=%llu\n",
+                         static_cast<unsigned long long>(m.segment_id), m.token_count,
+                         m.num_pages, skip_pages, runs,
+                         static_cast<double>(kv_bytes) / (1024.0 * 1024.0), read_ms,
+                         read_ms > 0.0 ? (static_cast<double>(kv_bytes) / (1024.0 * 1024.0)) /
+                                             (read_ms / 1000.0)
+                                       : 0.0,
+                         ms_since(t_ram, t_bind), ms_since(t_read, t_commit),
+                         ms_since(t0, t_lookup), ms_since(t_lookup, t_ram),
+                         ms_since(t0, t_commit),
+                         static_cast<unsigned long long>(
+                             rr.checkpoint.has_value() ? rr.checkpoint->effective_bytes() : 0));
+        }
         if (out_restore_ms != nullptr) {
             const auto t1 = std::chrono::steady_clock::now();
             *out_restore_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -358,6 +441,22 @@ void PrefixPool::ensure_capacity(std::uint32_t required_pages) {
     if (!grow(required_pages)) {
         throw std::bad_alloc();
     }
+}
+
+std::uint32_t PrefixPool::ensure_turn_capacity(std::uint32_t seq_pages,
+                                                std::uint32_t restore_extra_pages,
+                                                std::uint32_t page_cap) {
+    const std::uint32_t resident_pages = cache_
+        ? static_cast<std::uint32_t>(cache_->stats().active_physical_pages)
+        : 0u;
+    const std::uint32_t needed = planned_pool_pages(
+        seq_pages, resident_pages, restore_extra_pages, page_cap);
+    if (needed > max_pool_pages_) {
+        // A failed grow (Memory Ledger or page cap) keeps the old pool: the
+        // turn then falls back to the previous evict-and-spill behaviour.
+        (void)grow(needed);
+    }
+    return max_pool_pages_;
 }
 
 void PrefixPool::release_kv_backing() {

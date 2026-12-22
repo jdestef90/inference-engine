@@ -1774,7 +1774,13 @@ def _pingpong_model(cfg, name, info):
     measured = {"main_tokens": main_tokens, "sub_tokens": sub_tokens,
                 "stray_tokens": stray_tokens, "return_cache_n": t_ret.get("cache_n"),
                 "return_prompt_n": t_ret.get("prompt_n"), "reuse": reuse,
-                "return_ttft_ms": ttft, "swap_before_mib": swap_before,
+                "return_ttft_ms": ttft,
+                # Return-turn split: Prefix Store restore vs suffix prefill vs
+                # LM head/first-token overhead (#185).
+                "return_prompt_ms": t_ret.get("prompt_ms"),
+                "return_prefix_restore_ms": t_ret.get("prefix_restore_ms"),
+                "return_predicted_ms": t_ret.get("predicted_ms"),
+                "swap_before_mib": swap_before,
                 "swap_after_mib": swap_after, "swap_delta_mib": delta,
                 "process_swap_before_mib": proc_swap_before,
                 "process_swap_after_mib": proc_swap_after,
