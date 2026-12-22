@@ -858,12 +858,25 @@ TEST_SUITE("DenseKernels") {
     // path here is what made the #160 gap visible: Q4_K sat at ~34 GB/s while
     // the dedicated kernel read ~60 GB/s on the same weights. No gate - it is
     // a report, and the M=5-vs-GEMM cliff case gates the batch behaviour.
-    TEST_CASE("Decode linear M=1 bandwidth diagnostic [perf]") {
+    //
+    // The sweep covers M = 1 (decode) and M = 4/5 (MTP verification) because
+    // the batch kernels map rows onto simdgroups differently per M and per
+    // format (R=4 rows/simdgroup is M=1-only for Q5_K/Q6_K/Q8_0), so a
+    // per-token weight-bandwidth number at M > 1 is what a verify round
+    // actually pays (#54).
+    TEST_CASE("Decode linear small-M bandwidth diagnostic [perf]") {
         TestEnv env;
-        const std::uint32_t N = 15360;
-        const std::uint32_t K = 4096;
+        // Two shapes: the microbench shape and a Qwen3.5-4B layer shape
+        // (ffn_gate: N=9216, K=2560). The second exists because the real
+        // decode gap lives at the model's own K, not at K=4096.
+        struct Shape {
+            std::uint32_t N;
+            std::uint32_t K;
+        };
+        const Shape shapes[] = {{15360, 4096}, {9216, 2560}};
         const int iters = 32;
         const int trials = 5;
+        const std::uint32_t max_m = 5;
 
         struct Entry {
             QuantType qt;
@@ -873,56 +886,70 @@ TEST_SUITE("DenseKernels") {
             ZeroCopyBuffer y;
         };
 
-        std::vector<Entry> entries;
-        for (QuantType qt : {QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K,
-                             QuantType::Q8_0, QuantType::IQ4_XS}) {
-            const auto qdata = make_random_quant(qt, N, K, 909 + static_cast<int>(qt));
-            Entry e{qt,
-                    qdata.bytes.size(),
-                    ZeroCopyBuffer(qdata.bytes.size()),
-                    ZeroCopyBuffer(K * sizeof(std::uint16_t)),
-                    ZeroCopyBuffer(static_cast<std::size_t>(iters) * N * sizeof(std::uint16_t))};
-            std::memcpy(e.w.contents(), qdata.bytes.data(), qdata.bytes.size());
-            std::memset(e.x.contents(), 0, e.x.size());
-            std::memset(e.y.contents(), 0, e.y.size());
-            entries.push_back(std::move(e));
-        }
-
-        auto encode_window = [&](Entry& e) {
-            void* cmd = env.kernels.new_command_buffer();
-            for (int i = 0; i < iters; ++i) {
-                env.kernels.encode_linear(cmd, e.qt, e.w.native_buffer(), 0,
-                                          e.x.native_buffer(), 0, e.y.native_buffer(),
-                                          static_cast<std::size_t>(i) * N * sizeof(std::uint16_t),
-                                          1, N, K, true, true);
+        // Merging every dispatch of a window into one compute encoder was
+        // measured at the same bandwidth as the per-dispatch encoder path
+        // (e.g. Q5_K M=1: 46.93 vs 46.93 GB/s), so the encoder boundary is
+        // not a cost and the sweep only measures the normal path.
+        for (const Shape& shape : shapes) {
+            const std::uint32_t N = shape.N;
+            const std::uint32_t K = shape.K;
+            std::vector<Entry> entries;
+            for (QuantType qt : {QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K,
+                                 QuantType::Q8_0, QuantType::IQ4_XS}) {
+                const auto qdata = make_random_quant(qt, N, K, 909 + static_cast<int>(qt));
+                Entry e{qt,
+                        qdata.bytes.size(),
+                        ZeroCopyBuffer(qdata.bytes.size()),
+                        ZeroCopyBuffer(max_m * K * sizeof(std::uint16_t)),
+                        ZeroCopyBuffer(static_cast<std::size_t>(iters) * max_m * N *
+                                       sizeof(std::uint16_t))};
+                std::memcpy(e.w.contents(), qdata.bytes.data(), qdata.bytes.size());
+                std::memset(e.x.contents(), 0, e.x.size());
+                std::memset(e.y.contents(), 0, e.y.size());
+                entries.push_back(std::move(e));
             }
-            return cmd;
-        };
 
-        for (int w = 0; w < 2; ++w) {
-            for (auto& e : entries) {
-                env.kernels.commit_and_wait(encode_window(e));
+            auto encode_window = [&](Entry& e, std::uint32_t M) {
+                void* cmd = env.kernels.new_command_buffer();
+                for (int i = 0; i < iters; ++i) {
+                    env.kernels.encode_linear(
+                        cmd, e.qt, e.w.native_buffer(), 0,
+                        e.x.native_buffer(), 0, e.y.native_buffer(),
+                        static_cast<std::size_t>(i) * M * N * sizeof(std::uint16_t),
+                        M, N, K, true, true);
+                }
+                return cmd;
+            };
+
+            for (std::uint32_t M : {1u, 2u, 3u, 4u, 5u}) {
+                for (int w = 0; w < 2; ++w) {
+                    for (auto& e : entries) {
+                        env.kernels.commit_and_wait(encode_window(e, M));
+                    }
+                }
+
+                std::vector<std::vector<double>> samples(entries.size());
+                for (int t = 0; t < trials; ++t) {
+                    for (std::size_t i = 0; i < entries.size(); ++i) {
+                        Entry& e = entries[i];
+                        const double gpu_ms =
+                            env.kernels.commit_and_wait_gpu_ms(encode_window(e, M));
+                        REQUIRE(gpu_ms > 0.0);
+                        const double bytes = static_cast<double>(e.weight_bytes) * iters;
+                        samples[i].push_back((bytes / (gpu_ms * 1e-3)) / 1e9);
+                    }
+                }
+
+                for (std::size_t i = 0; i < entries.size(); ++i) {
+                    const TrialSummary s = summarize_trials(samples[i]);
+                    print_trial_summary(
+                        "decode M=" + std::to_string(M) + " type=" +
+                            std::to_string(static_cast<int>(entries[i].qt)) +
+                            " (" + std::to_string(N) + "x" + std::to_string(K) + ")",
+                        s);
+                    CHECK(s.max > 0.0);
+                }
             }
-        }
-
-        std::vector<std::vector<double>> samples(entries.size());
-        for (int t = 0; t < trials; ++t) {
-            for (std::size_t i = 0; i < entries.size(); ++i) {
-                Entry& e = entries[i];
-                const double gpu_ms = env.kernels.commit_and_wait_gpu_ms(encode_window(e));
-                REQUIRE(gpu_ms > 0.0);
-                const double bytes = static_cast<double>(e.weight_bytes) * iters;
-                samples[i].push_back((bytes / (gpu_ms * 1e-3)) / 1e9);
-            }
-        }
-
-        for (std::size_t i = 0; i < entries.size(); ++i) {
-            const TrialSummary s = summarize_trials(samples[i]);
-            print_trial_summary("decode M=1 type=" +
-                                    std::to_string(static_cast<int>(entries[i].qt)) +
-                                    " (" + std::to_string(N) + "x" + std::to_string(K) + ")",
-                                s);
-            CHECK(s.max > 0.0);
         }
     }
 
