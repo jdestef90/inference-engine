@@ -579,15 +579,19 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
     // Rows per threadgroup for formats whose batch kernel maps 4 rows onto
-    // each simdgroup (4 simdgroups * 4 rows = 16 rows, 128 threads): Q4_K and
-    // IQ4_XS always (their 4-row blocks also serve M > 1, #160/#40), and
-    // Q6_K/Q8_0/Q5_K at M == 1. The rest compute one row per simdgroup (4 rows
-    // per threadgroup). Q5_K stays R=1 at M > 1: porting the Q4_K R=4
-    // structure to it was measured at 2.0 GB/s for M=5 (6.0 -> 21.7 ms, 2x
-    // slower than the GEMM) from register spilling, #54. Keep in sync with the
-    // R=4 mappings in shaders/15_gemv_batch.metal; the shader and this
-    // dispatch cannot share a constant across languages.
-    const bool r4 = (wtype == QuantType::Q4_K || wtype == QuantType::IQ4_XS) ||
+    // each simdgroup (4 simdgroups * 4 rows = 16 rows, 128 threads). Q4_K uses
+    // that mapping at M == 1 and M > 5; for the verification range M = 2..5 it
+    // runs one row per simdgroup because the 4-row mapping cannot amortize
+    // across tokens (#194). M = 6..8 keep the 4-row mapping: at M = 8 the
+    // 1-row codegen does not stay bit-identical to M = 1, and the bit-exact
+    // guarantee is a hard requirement. IQ4_XS always uses its 4-row mapping;
+    // Q6_K/Q8_0/Q5_K use 4-row only at M == 1. Q5_K stays R=1 at M > 1:
+    // porting the Q4_K R=4 structure to it was measured at 2.0 GB/s for M=5
+    // (6.0 -> 21.7 ms, 2x slower than the GEMM) from register spilling, #54.
+    // Keep in sync with the R mappings in shaders/15_gemv_batch.metal; the
+    // shader and this dispatch cannot share a constant across languages.
+    const bool r4 = (wtype == QuantType::IQ4_XS) ||
+        ((M == 1u || M > 5u) && wtype == QuantType::Q4_K) ||
         (M == 1u && (wtype == QuantType::Q5_K || wtype == QuantType::Q6_K ||
                      wtype == QuantType::Q8_0));
     // IQ4_XS runs two simdgroups (8 rows) like its dedicated M=1 kernel; the

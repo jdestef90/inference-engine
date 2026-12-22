@@ -339,11 +339,13 @@ kernel void gemv_batch_q4_k(device const block_q4_k* W [[buffer(0)]],
     // GEMV already did; the batched kernel used to compute a single row per
     // simdgroup for Q4_K, which left it at ~34 GB/s against the ~60 GB/s
     // microbench ceiling (#160).
-    const uint row0 = (tgpig * GEMV_BATCH_NSG + sgitg) * 4u;
-    if (row0 >= p.N) {
-        return;
-    }
-
+    //
+    // Both mappings below inline the same helper into different shapes (a
+    // float4 of four rows vs one scalar accumulator), and the verification
+    // path must be bit-identical to the M=1 path. Pinning contraction off
+    // makes both emit the same multiply/add sequence. Q4_K decode is
+    // bandwidth-bound at M=1, so this does not cost its throughput (#194).
+#pragma clang fp contract(off)
     const bool x_f16 = (p.flags & 1u) != 0;
     const bool y_f16 = (p.flags & 2u) != 0;
     const uint M = min(p.M, 8u);
@@ -359,6 +361,59 @@ kernel void gemv_batch_q4_k(device const block_q4_k* W [[buffer(0)]],
     const uint sh = 16u * (ir & 1u);
     const bool hi_ir = (ir >= 2u);
 
+    // M > 1: one row per simdgroup, the same shape as the Q5_K/Q6_K batch
+    // path. The 4-row mapping that wins at M=1 (x shared across four rows,
+    // near the bandwidth ceiling) carries four rows' worth of M token
+    // accumulators at M > 1; measured per-token speedup over M=1 at M=5 was
+    // only 1.05x for that mapping against 1.52x for the 1-row Q5_K path
+    // (#194). The per-row arithmetic is unchanged (same helper, same block
+    // partition), so a batched row stays bit-identical to M=1.
+    if (M > 1u && M <= 5u) {
+        const uint row = tgpig * GEMV_BATCH_NSG + sgitg;
+        if (row >= p.N) {
+            return;
+        }
+        device const block_q4_k* w_row = W + size_t(row) * nb;
+        float acc[8] = {};
+        for (uint ib = ib_local; ib < nb; ib += 4u) {
+            device const block_q4_k* b = w_row + ib;
+            const uint4 hdr = *reinterpret_cast<device const uint4*>(b);
+            const uint4 q = *reinterpret_cast<device const uint4*>(b->qs + 32u * ir + il);
+            const uint base_x = ib * QK_K + ir * 64u + il;
+#define Q4K_R1_TOKEN(MIDX) \
+            if (M > (MIDX)) { \
+                const Q4KX xv = q4k_load_x(x, uint(MIDX) * K + base_x, x_f16); \
+                acc[MIDX] += q4k_block_dot_m1(hdr, q, sh, hi_ir, \
+                    xv.lo0, xv.lo1, xv.lo2, xv.lo3, xv.hi0, xv.hi1, xv.hi2, xv.hi3, \
+                    xv.sum_lo, xv.sum_hi); \
+            }
+            Q4K_R1_TOKEN(0)
+            Q4K_R1_TOKEN(1)
+            Q4K_R1_TOKEN(2)
+            Q4K_R1_TOKEN(3)
+            Q4K_R1_TOKEN(4)
+            Q4K_R1_TOKEN(5)
+            Q4K_R1_TOKEN(6)
+            Q4K_R1_TOKEN(7)
+#undef Q4K_R1_TOKEN
+        }
+        float4 sa = float4(acc[0], acc[1], acc[2], acc[3]);
+        float4 sb = float4(acc[4], acc[5], acc[6], acc[7]);
+        sa = simd_sum(sa);
+        sb = simd_sum(sb);
+        if (tiisg == 0u) {
+            for (uint m = 0u; m < M; ++m) {
+                store_act_f32(y, size_t(m) * p.N + row,
+                              (m < 4u) ? sa[m] : sb[m - 4u], y_f16);
+            }
+        }
+        return;
+    }
+
+    const uint row0 = (tgpig * GEMV_BATCH_NSG + sgitg) * 4u;
+    if (row0 >= p.N) {
+        return;
+    }
     device const block_q4_k* w_row0 = W + size_t(row0) * nb;
 
     // 4 rows x up to 8 tokens of accumulators, indexed by literal constants
