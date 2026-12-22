@@ -88,6 +88,13 @@ public:
     // force_tiled runs the tiled prefill kernel for any row count so a
     // prefill chunk's per-row result does not depend on its size. Decode and
     // MTP verification keep the scalar kernel (bit-identical to decode_step).
+    //
+    // split_partials/n_splits enable decode split-K: when n_splits > 1 (Q8_0
+    // scalar path, n_q_tokens == 1) the KV range is partitioned across
+    // n_splits threadgroups, each writing an online-softmax partial into
+    // split_partials, then fa_combine merges them. split_partials must hold
+    // n_splits * n_q_heads * (d_head + 2) floats. The default (1, nullptr)
+    // is the unchanged single-pass kernel.
     void forward_offset(void* cmd_buf,
                         const PagedAttentionConfig& cfg,
                         void* q_in_f16, std::size_t q_in_offset,
@@ -98,7 +105,9 @@ public:
                         std::uint32_t q_start_pos,
                         std::uint32_t n_q_tokens,
                         std::uint32_t kv_len,
-                        bool force_tiled = false);
+                        bool force_tiled = false,
+                        void* split_partials = nullptr,
+                        std::uint32_t n_splits = 1);
 
 private:
     struct Impl;

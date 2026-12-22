@@ -307,3 +307,69 @@ TEST_CASE("PagedAttention small non-tile-multiple prefill and odd d_head=96 (Q8_
         run_paged_attention_case(env, cfg, /*kv_len=*/107, /*q_start_pos=*/100, /*n_q_tokens=*/7, {2, 0, 1}, tol, 505);
     }
 }
+
+TEST_CASE("PagedAttention Q8_0 decode split-K matches the single-pass kernel") {
+    // Decode splits the KV range across threadgroups and merges the online
+    // softmax partials; the result must track the single-pass kernel. The
+    // tolerance matches the Q8_0 decode case above (F16 output rounding).
+    MetalEnv env;
+    PagedAttention pa((__bridge void*)env.device, *env.runtime);
+    PagedAttentionConfig cfg;
+    cfg.n_q_heads = 16;
+    cfg.n_kv_heads = 2;
+    cfg.d_head = 256;
+    cfg.page_tokens = 256;
+    cfg.kv_type = KvQuantType::Q8_0;
+
+    const std::uint32_t kv_len = 1024;
+    const std::uint32_t n_pages = (kv_len + 255) / 256;
+    const std::size_t page_bytes = PagedAttention::kv_page_bytes(cfg);
+    ZeroCopyBuffer k_pages(n_pages * page_bytes);
+    ZeroCopyBuffer v_pages(n_pages * page_bytes);
+    std::mt19937 rng(7);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    auto h = [](float x) {
+        __fp16 t = static_cast<__fp16>(x);
+        std::uint16_t u;
+        std::memcpy(&u, &t, 2);
+        return u;
+    };
+    auto* kp = static_cast<std::uint16_t*>(k_pages.contents());
+    auto* vp = static_cast<std::uint16_t*>(v_pages.contents());
+    for (std::size_t i = 0; i < k_pages.size() / 2; ++i) kp[i] = h(dist(rng));
+    for (std::size_t i = 0; i < v_pages.size() / 2; ++i) vp[i] = h(dist(rng));
+    ZeroCopyBuffer pt(n_pages * sizeof(std::uint32_t));
+    auto* ptp = static_cast<std::uint32_t*>(pt.contents());
+    for (std::uint32_t i = 0; i < n_pages; ++i) ptp[i] = i;
+    ZeroCopyBuffer q(16 * 256 * sizeof(std::uint16_t));
+    auto* qp = static_cast<std::uint16_t*>(q.contents());
+    for (std::size_t i = 0; i < 16 * 256; ++i) qp[i] = h(dist(rng));
+    ZeroCopyBuffer out(16 * 256 * sizeof(std::uint16_t));
+    ZeroCopyBuffer out_ref(16 * 256 * sizeof(std::uint16_t));
+
+    for (const std::uint32_t n_splits : {2u, 4u, 8u, 16u}) {
+        ZeroCopyBuffer partials(std::size_t(n_splits) * 16 * 258 * sizeof(float));
+        auto run = [&](void* dst, std::uint32_t splits, void* part) {
+            id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+            pa.forward_offset((__bridge void*)cb, cfg, q.native_buffer(), 0,
+                              k_pages.native_buffer(), v_pages.native_buffer(),
+                              pt.native_buffer(), dst, 0, kv_len - 1, 1, kv_len, false, part,
+                              splits);
+            [cb commit];
+            [cb waitUntilCompleted];
+        };
+        run(out_ref.native_buffer(), 1, nullptr);
+        run(out.native_buffer(), n_splits, partials.native_buffer());
+        auto* a = static_cast<const std::uint16_t*>(out.contents());
+        auto* r = static_cast<const std::uint16_t*>(out_ref.contents());
+        float max_err = 0.0f;
+        for (std::size_t i = 0; i < 16 * 256; ++i) {
+            __fp16 ha, hr;
+            std::memcpy(&ha, &a[i], 2);
+            std::memcpy(&hr, &r[i], 2);
+            max_err = std::max(max_err, std::abs(static_cast<float>(ha) - static_cast<float>(hr)));
+        }
+        CHECK(max_err < 1.5e-2f);
+    }
+}
+
