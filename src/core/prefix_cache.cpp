@@ -326,15 +326,30 @@ struct PrefixCache::Impl {
         std::size_t best_idx = 0;
         std::uint64_t best_seq = std::numeric_limits<std::uint64_t>::max();
 
-        for (RadixNode* n : nodes) {
-            for (std::size_t i = 0; i < n->checkpoints.size(); ++i) {
-                const auto& cp = n->checkpoints[i];
-                if (!cp.is_branch_tip && cp.last_access_seq < best_seq) {
-                    best_seq = cp.last_access_seq;
-                    best_node = n;
-                    best_idx = i;
+        // The SystemBoundary checkpoint is the anchor every later branched
+        // turn in the session resumes from, so spill every other historical
+        // checkpoint first. It is still evicted when nothing else is left, so
+        // a many-session working set cannot pin it forever (#185).
+        auto consider = [&](bool include_system_boundary) {
+            for (RadixNode* n : nodes) {
+                for (std::size_t i = 0; i < n->checkpoints.size(); ++i) {
+                    const auto& cp = n->checkpoints[i];
+                    if (cp.is_branch_tip) continue;
+                    if (!include_system_boundary &&
+                        cp.data->kind == CheckpointKind::SystemBoundary) {
+                        continue;
+                    }
+                    if (cp.last_access_seq < best_seq) {
+                        best_seq = cp.last_access_seq;
+                        best_node = n;
+                        best_idx = i;
+                    }
                 }
             }
+        };
+        consider(/*include_system_boundary=*/false);
+        if (!best_node) {
+            consider(/*include_system_boundary=*/true);
         }
         if (!best_node) {
             return false;

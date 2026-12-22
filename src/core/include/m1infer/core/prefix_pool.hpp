@@ -19,6 +19,7 @@
 #include <m1infer/metal/paged_attention.hpp>
 #include <m1infer/metal/zero_copy_buffer.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -47,6 +48,24 @@ struct PrefixPoolPolicy {
     // missing tail (qwen35/gemma4). Qwen4 restores into a fresh branch plan.
     bool restore_reuses_resident_pages = true;
 };
+
+// Chooses the KV Page capacity for one turn. `seq_pages` is what the incoming
+// sequence needs, `resident_pages` is what the radix tree already holds for
+// every resident branch, and `restore_extra_pages` is how many pages a Prefix
+// Store restore must allocate beyond the resident match. Sizing for the sum
+// keeps a returning branch from evicting (and synchronously re-spilling) the
+// branches whose pages it is about to reuse. `page_cap` is the model's Prefix
+// State page cap (0 = uncapped).
+inline std::uint32_t planned_pool_pages(std::uint32_t seq_pages,
+                                       std::uint32_t resident_pages,
+                                       std::uint32_t restore_extra_pages,
+                                       std::uint32_t page_cap) {
+    std::uint32_t needed = std::max(seq_pages, resident_pages + restore_extra_pages);
+    if (page_cap > 0) {
+        needed = std::min(needed, page_cap);
+    }
+    return needed;
+}
 
 // Shared Prefix State pool: KV Page buffers, the Prefix Cache over them, and
 // the Prefix Store adapter. Accounted in MemoryLedger under
@@ -103,6 +122,13 @@ public:
     // Grows to at least `required_pages`; throws std::bad_alloc when the
     // Memory Ledger cannot satisfy the growth.
     virtual void ensure_capacity(std::uint32_t required_pages);
+
+    // Grows the KV pool so this turn's sequence and any Prefix Store restore
+    // fit beside the branches already resident, clamped to `page_cap`
+    // (0 = uncapped). Returns the capacity actually available.
+    std::uint32_t ensure_turn_capacity(std::uint32_t seq_pages,
+                                       std::uint32_t restore_extra_pages,
+                                       std::uint32_t page_cap = 0);
 
     // Releases all KV backing and MemoryLedger reservations (idempotent),
     // flushing to an attached Prefix Store first.

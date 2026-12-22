@@ -257,6 +257,63 @@ TEST_CASE("Hybrid leaf eviction spills every checkpoint it holds (#58)") {
     CHECK(saw_turn_tip);
 }
 
+TEST_CASE("SystemBoundary checkpoint is spilled last among historical anchors (#185)") {
+    constexpr std::uint64_t kMb = 1024ULL * 1024ULL;
+    std::vector<PrefixSpillRecord> spills;
+
+    PrefixCacheConfig cfg;
+    cfg.page_tokens = 256;
+    cfg.max_ram_bytes = 70 * kMb;
+    cfg.historical_checkpoint_soft_cap_ratio = 0.50; // 35 MiB
+    cfg.layers.push_back({0, LayerStateKind::PagedGlobalKV, 1 * kMb, 0, 0});
+    cfg.layers.push_back({1, LayerStateKind::OpaqueCheckpointState, 0, 0, 15 * kMb});
+    cfg.spill_callback = [&](const PrefixSpillRecord& rec) { spills.push_back(rec); };
+
+    PrefixCache cache(std::move(cfg));
+
+    auto tokens = make_tokens(1024, 5000);
+    auto plan = cache.begin_branch_write(tokens, cache.lookup(tokens));
+    std::vector<PrefixCheckpointData> cps;
+    auto add = [&](CheckpointKind kind, std::uint32_t pos) {
+        PrefixCheckpointData cp;
+        cp.kind = kind;
+        cp.token_pos = pos;
+        cp.branch_id = 1;
+        cp.accounted_bytes = 15 * kMb;
+        cps.push_back(std::move(cp));
+    };
+    add(CheckpointKind::SystemBoundary, 512);
+    add(CheckpointKind::Periodic, 640);
+    add(CheckpointKind::Periodic, 768);
+    add(CheckpointKind::Periodic, 896);
+    add(CheckpointKind::TurnTip, 1024);
+    cache.commit_branch_write(plan.pin_handle, tokens, plan, 1, std::move(cps));
+
+    // 4 MiB KV + 15 MiB tip + 60 MiB historical > the 50 MiB soft cap. A
+    // Periodic is spilled; the SystemBoundary anchor every later branched turn
+    // resumes from stays resident.
+    auto count = [&](CheckpointKind kind) {
+        int n = 0;
+        for (const auto& rec : spills) {
+            if (rec.has_checkpoint && rec.checkpoint.kind == kind) ++n;
+        }
+        return n;
+    };
+    CHECK(count(CheckpointKind::SystemBoundary) == 0);
+    CHECK(count(CheckpointKind::Periodic) >= 1);
+
+    // Real pressure with no other historical left still evicts the anchor.
+    auto big = make_tokens(8192, 9000); // 32 pages
+    auto pb = cache.begin_branch_write(big, cache.lookup(big));
+    PrefixCheckpointData tip_b;
+    tip_b.kind = CheckpointKind::TurnTip;
+    tip_b.token_pos = 8192;
+    tip_b.branch_id = 2;
+    tip_b.accounted_bytes = 15 * kMb;
+    cache.commit_branch_write(pb.pin_handle, big, pb, 2, {tip_b});
+    CHECK(count(CheckpointKind::SystemBoundary) >= 1);
+}
+
 TEST_CASE("Slice 2b: Abort-boundary checkpoint threshold (>= 1,024 new tokens)") {
     constexpr std::uint64_t kMb = 1024ULL * 1024ULL;
     PrefixCacheConfig cfg;

@@ -527,6 +527,56 @@ TEST_CASE("Slice 5 (Ticket 22): Qwen35PrefixPool cross-restart PrefixStore resto
     CHECK(ledger.reserved_bytes() == 0);
 }
 
+TEST_CASE("PrefixPool::ensure_turn_capacity grows for the resident working set before a restore") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_capacity.gguf"};
+    write_synthetic_qwen35_gguf(tmp.path);
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger);
+        Qwen35RunnerOptions opts;
+        opts.max_chunk_tokens = 64;
+        Qwen35Runner runner(gguf, model_pool, opts);
+
+        // Four pages fit exactly one 1,024-token branch or two 512-token ones.
+        m1infer::core::Qwen35PrefixPool pool(runner.config(), ledger,
+                                            /*max_pool_pages=*/4, /*max_ram_bytes=*/0,
+                                            KvQuantType::F16);
+        auto st = pool.create_active_state(2048);
+        std::vector<std::int32_t> branch_a(512);
+        std::vector<std::int32_t> branch_b(512);
+        for (std::size_t i = 0; i < 512; ++i) {
+            branch_a[i] = static_cast<std::int32_t>((i * 3 + 1) % 256);
+            branch_b[i] = static_cast<std::int32_t>((i * 5 + 77) % 256);
+        }
+        (void)runner.eval_logits_f32_warm(branch_a, pool, st, {.branch_id = 10});
+        (void)runner.eval_logits_f32_warm(branch_b, pool, st, {.branch_id = 11});
+        CHECK(pool.cache().stats().active_physical_pages == 4);
+
+        // A returning turn needs branch_a's two pages again on top of the two
+        // resident branch_b pages. Without headroom the restore would evict and
+        // re-spill branch_b; the capacity planner must grow the pool instead.
+        const std::uint32_t grown =
+            pool.ensure_turn_capacity(/*seq_pages=*/2, /*restore_extra_pages=*/2,
+                                      /*page_cap=*/0);
+        CHECK(grown >= 6);
+        CHECK(pool.max_pool_pages() >= 6);
+        CHECK(pool.cache().lookup(branch_a).cache_n == 512);
+        CHECK(pool.cache().lookup(branch_b).cache_n == 512);
+
+        // The model's Prefix State page cap still wins over the working set.
+        CHECK(pool.ensure_turn_capacity(/*seq_pages=*/64, /*restore_extra_pages=*/64,
+                                        /*page_cap=*/6) == 6);
+        CHECK(m1infer::core::planned_pool_pages(10, 0, 0, 0) == 10);
+        CHECK(m1infer::core::planned_pool_pages(10, 20, 5, 0) == 25);
+        CHECK(m1infer::core::planned_pool_pages(10, 20, 5, 30) == 25);
+        CHECK(m1infer::core::planned_pool_pages(40, 20, 5, 30) == 30);
+        pool.release();
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
 TEST_CASE("Slice 6 (Ticket 24): warm prefill abort at chunk boundary commits pages + AbortBoundary checkpoint, retry is warm and exact") {
     TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_abort24.gguf"};
     write_synthetic_qwen35_gguf(tmp.path);
