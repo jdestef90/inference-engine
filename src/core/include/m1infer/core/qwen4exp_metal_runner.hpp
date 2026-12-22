@@ -211,7 +211,7 @@ private:
     void run_full_attention_layer(std::uint32_t layer, std::uint32_t n_tokens,
                                   std::uint32_t start_pos, Qwen4ExpMetalState& state);
     void run_ssm_layer(std::uint32_t layer, std::uint32_t n_tokens,
-                       Qwen4ExpMetalState& state);
+                       std::uint32_t start_pos, Qwen4ExpMetalState& state);
     void run_moe_router(std::uint32_t layer, std::uint32_t n_tokens,
                         std::size_t x_ffn_offset, void* enc);
     void run_moe_experts(std::uint32_t layer, std::uint32_t n_tokens,

@@ -1114,7 +1114,7 @@ void Qwen4ExpMetalRunner::run_ple_sublayer(std::uint32_t layer, std::uint32_t n_
 }
 
 void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tokens,
-                                        Qwen4ExpMetalState& state) {
+                                        std::uint32_t start_pos, Qwen4ExpMetalState& state) {
     Qwen4ExpExpertResidency res;
     res.expert_cache = pool_->expert_cache_buffer().native_buffer();
     res.expert_cache_offset = 0;
@@ -1134,7 +1134,8 @@ void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tok
 
     auto& ssm_state =
         state.prefix.ssm_states[state.prefix.layer_state_index[layer]];
-    ssm_layer_->run(layers_[layer].ssm, ssm_state, streams_.native_buffer(), n_tokens, res);
+    ssm_layer_->run(layers_[layer].ssm, ssm_state, streams_.native_buffer(), n_tokens, res,
+                    layer, start_pos);
 }
 
 void Qwen4ExpMetalRunner::run_moe_router(std::uint32_t layer, std::uint32_t n_tokens,
@@ -1331,6 +1332,18 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
         }
     }
     if (prof.enabled()) prof.lap(mode + "moe.router_topk");
+    if (prof.wants_dump("router") || prof.wants_dump("router_ids") ||
+        prof.wants_dump("router_weights")) {
+        for (std::uint32_t t = 0; t < n_tokens; ++t) {
+            const std::size_t row = static_cast<std::size_t>(t);
+            prof.dump_router(
+                stage_tag(1, start_pos + t, layer),
+                std::span<const float>(router_logits + row * cfg_.n_experts, cfg_.n_experts),
+                std::span<const std::uint32_t>(ids + row * cfg_.top_k_experts,
+                                              cfg_.top_k_experts),
+                std::span<const float>(ws + row * cfg_.top_k_experts, cfg_.top_k_experts));
+        }
+    }
 
     // Resolve the routed experts now; the NVMe loads overlap with the second
     // command buffer's encode and are waited on only before the MoE dispatch.
@@ -1439,7 +1452,7 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
         if (layers_[l].is_full_attention) {
             run_full_attention_layer(l, T, start_pos, state);
         } else {
-            run_ssm_layer(l, T, state);
+            run_ssm_layer(l, T, start_pos, state);
         }
         // Per-layer hidden dump for parity localization: the Hyper-Connection
         // residual streams after layer `l`, as [tokens, hc*d_model] F16. The

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -92,6 +93,13 @@ public:
     // line. Must be called after the producing command buffer completed.
     void dump(std::string_view stage, std::string_view tag, const void* src,
               std::size_t count, bool src_is_f16);
+
+    // Router diagnostics for one token (issue #91): dumps the router logits as
+    // "router", the selected expert ids as "router_ids" and their weights as
+    // "router_weights", each only when requested. Ids are written as f32
+    // (exact: expert ids are far below 2^24).
+    void dump_router(std::string_view tag, std::span<const float> logits,
+                     std::span<const std::uint32_t> ids, std::span<const float> weights);
 
     // Dispatch counters accumulated by token scopes (issue #121).
     DispatchCounters& dispatch_counters() { return dispatch_; }

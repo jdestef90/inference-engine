@@ -262,7 +262,7 @@ int main(int argc, char** argv) {
 
         Qwen4ExpSsmLayer metal_layer(cfg, dense, gdn, moe, hc, {.max_chunk_tokens = 4});
         GatedDeltaNetState state(cfg.ssm_config());
-        metal_layer.run(gpu.lw, state, streams.native_buffer(), 1, gpu.residency);
+        metal_layer.run(gpu.lw, state, streams.native_buffer(), 1, gpu.residency, 0, 0);
 
         const auto* got_p = static_cast<const std::uint16_t*>(streams.contents());
         double max_abs = 0.0, dot = 0.0, na = 0.0, nb = 0.0, diff_sq = 0.0;

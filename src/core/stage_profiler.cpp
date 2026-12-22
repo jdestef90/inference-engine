@@ -145,6 +145,20 @@ void StageProfiler::lap_gpu(std::string_view stage, double gpu_ms) {
     ++e.count;
 }
 
+void StageProfiler::dump_router(std::string_view tag, std::span<const float> logits,
+                                std::span<const std::uint32_t> ids,
+                                std::span<const float> weights) {
+    dump("router", tag, logits.data(), logits.size(), /*src_is_f16=*/false);
+    if (wants_dump("router_ids") && !ids.empty()) {
+        std::vector<float> as_f32(ids.size());
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            as_f32[i] = static_cast<float>(ids[i]);
+        }
+        dump("router_ids", tag, as_f32.data(), as_f32.size(), /*src_is_f16=*/false);
+    }
+    dump("router_weights", tag, weights.data(), weights.size(), /*src_is_f16=*/false);
+}
+
 void StageProfiler::dump(std::string_view stage, std::string_view tag, const void* src,
                          std::size_t count, bool src_is_f16) {
     if (!wants_dump(stage) || src == nullptr || count == 0) {

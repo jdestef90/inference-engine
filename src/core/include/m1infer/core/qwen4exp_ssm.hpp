@@ -128,7 +128,9 @@ public:
              metal::GatedDeltaNetState& ssm_state,
              void* streams_f16,
              std::uint32_t n_tokens,
-             const Qwen4ExpExpertResidency& residency);
+             const Qwen4ExpExpertResidency& residency,
+             std::uint32_t layer = 0,
+             std::uint32_t start_pos = 0);
 
 private:
     struct Impl;

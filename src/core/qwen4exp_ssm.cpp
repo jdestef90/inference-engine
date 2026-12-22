@@ -146,7 +146,9 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
                            metal::GatedDeltaNetState& ssm_state,
                            void* streams_f16,
                            std::uint32_t n_tokens,
-                           const Qwen4ExpExpertResidency& residency) {
+                           const Qwen4ExpExpertResidency& residency,
+                           std::uint32_t layer,
+                           std::uint32_t start_pos) {
     Impl& s = *impl_;
     if (n_tokens == 0) return;
     if (n_tokens > s.max_chunk_tokens) {
@@ -273,6 +275,17 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
         }
     }
     if (prof.enabled()) prof.lap(mode + "ssm.router_topk");
+    if (prof.wants_dump("router") || prof.wants_dump("router_ids") ||
+        prof.wants_dump("router_weights")) {
+        for (std::uint32_t t = 0; t < M; ++t) {
+            const std::size_t row = static_cast<std::size_t>(t);
+            prof.dump_router(
+                stage_tag(1, start_pos + t, layer),
+                std::span<const float>(router_logits + row * s.n_experts, s.n_experts),
+                std::span<const std::uint32_t>(ids + row * s.top_k, s.top_k),
+                std::span<const float>(ws + row * s.top_k, s.top_k));
+        }
+    }
 
     // Resolve this layer's routed experts while the shared expert runs: the
     // runner fills the slot table and starts NVMe loads now, and we wait only
