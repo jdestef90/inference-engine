@@ -43,9 +43,11 @@ What the evidence rules in or out:
   tiled FP32 accumulation; the CPU tracer keeps F32 with `double`
   accumulation. The measured floor (`~1.5e-3` per layer) matches the F16 unit
   roundoff.
-- **Not fully excluded:** a data-dependent per-expert defect. `qwen4exp` only
-  dumps `hidden`, so router logits cannot yet be compared to prove a routing
-  flip; that sub-stage bisect is the documented follow-up.
+- **Excluded by the router bisect (2026-12-22):** a data-dependent per-expert
+  defect. Router logits are now dumped on both sides and the pos2 flips are
+  near-ties (margins `8e-5`-`2e-4` nats) flipped by F16-scale logit
+  differences; see [Router bisect](#router-bisect-measured-2026-12-22). The
+  residual is precision-driven, not a wrong expert.
 
 No gate threshold was changed, and no other family's code or gate was touched.
 
@@ -258,13 +260,11 @@ repo under `results/114/`.
    position `1.000000 1.000000 0.999752 0.999956 0.996797 0.998596 0.998863
    0.999861`, top-1 match at every step.
 
-4. **The confirming experiment (follow-up):** `qwen4exp` currently dumps only
-   `hidden`, so the token-pos2 L29-L34 window cannot yet be bisected to router
-   logits. Add `router` (and `ffn_out`) dumps to both runners, then run
-   `stage_diff.py` on that window before touching any kernel, per the #107
-   order "per-layer oracle bisect → within-layer sub-stage bisect". That is
-   what would turn "consistent with a routing flip" into proof and exclude a
-   data-dependent per-expert defect.
+4. **The confirming experiment (done, 2026-12-22):** both runners now dump
+   `router` / `router_ids` / `router_weights`, and `scripts/router_diff.py`
+   compares them. The pos2 L29-L34 window is a confirmed near-tied routing
+   flip: see [Router bisect](#router-bisect-measured-2026-12-22). A
+   data-dependent per-expert defect is excluded.
 
 5. **Higher-precision experiment:** keep a master copy of the
    Hyper-Connection streams in F32 and round only at the sublayer boundary,
@@ -273,6 +273,60 @@ repo under `results/114/`.
    kernel change behind a flag and must be re-validated on the real model; it
    is not attempted here because it touches the Qwen4 runner/SSM files that
    #125 is editing in parallel.
+
+## Router bisect (measured 2026-12-22)
+
+Same model, prompt, 8-token cold chunk and F16 KV as the curve above. Both
+runners dumped the router decision (`M1INFER_STAGE_DUMP=router,router_ids,
+router_weights`): `router` is the `[n_experts]` logits row, `router_ids` the
+selected experts and `router_weights` their renormalized weights, one row per
+token tagged `chunk1_pos<P>_L<L>`. `scripts/router_diff.py` compares the two
+directories. That is 320 rows (8 positions x 40 layers), `top_k` 8 of 256
+experts.
+
+Margin is the selection margin in nats (logit units): the 8th selected logit
+minus the first rejected. `max|dlogit|` is the largest per-expert logit
+difference between Metal and the CPU oracle on that row.
+
+| pos2 | metal margin | cpu margin | max\|dlogit\| | expert set |
+|---|---|---|---|---|
+| L28 | 0.048581 | 0.049257 | 0.001888 | same |
+| L29 | 0.000232 | 0.000196 | 0.001493 | **differs** (96 vs 126) |
+| L30 | 0.045301 | 0.062905 | 0.086702 | same |
+| L31 | 0.085192 | 0.112676 | 0.057562 | same |
+| L32 | 0.073523 | 0.083893 | 0.052136 | same |
+| L33 | 0.008169 | 0.026754 | 0.032494 | same |
+| L34 | 0.000083 | 0.001244 | 0.035873 | **differs** (48 vs 154) |
+| L35 | 0.060077 | 0.065202 | 0.064483 | same |
+
+Three of the 320 rows select a different set: pos2 L29 (Metal 96, oracle 126),
+pos2 L34 (Metal 48, oracle 154) and pos5 L38 (Metal 208, oracle 2). Every one
+is a near-tie: the boundary margin is `6.5e-5`-`2.3e-4` nats, one to two
+orders of magnitude below the logit difference on the same row
+(`1.5e-3`-`3.6e-2`). The logits are around `-4`, so those differences are
+`~4e-4` to `~1e-2` relative: the F16 unit roundoff `u = 4.9e-4` is exactly the
+scale. The largest single-row delta (pos2 L36, `0.188`) is downstream of the
+L34 flip, not an independent router error. At L34 the order of experts 150
+and 214 also swaps without changing the selected set; the set difference is
+only at the boundary.
+
+**Tie-break comparison with llama.cpp.** At `88405c1af`,
+`src/models/qwen4exp.cpp` calls `build_moe_ffn` with
+`LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX` and `norm_w = true`. Selection is
+`ggml_argsort_top_k(softmax(logits), n_expert_used)`, a full descending
+argsort with `std::sort` and a value-only comparator, so on exact ties the
+order is unspecified. m1infer's `compute_router_topk` selects descending with
+a lower-id tie-break and renormalizes the selected weights. Softmax is
+monotone, so selection and the normalized weights agree in exact arithmetic.
+No measured flip has equal boundary logits, so no tie-break rule would change
+them; there is no production semantic change to make here.
+
+**Verdict: irreducible at F16.** The flips are inherent to the F16 residual /
+activation path feeding the router, not a wrong expert or a tie-break rule.
+Closing the remaining gap needs higher precision on that path (the F32
+master-stream experiment in item 5), which is a separate decision. This pass
+added dump-gated diagnostics only; no computation changed, and the cold and
+step logits are bitwise identical to the saved #114 runs.
 
 ## Other families
 
@@ -291,3 +345,13 @@ construction; the full `ctest` suite passes.
   accumulation-vs-structural signature tests.
 - `docs/benchmarks/STAGE_DIAGNOSTICS.md`, `docs/benchmarks/qwen4exp-gate.md`:
   document the qwen4exp dumps and point at this proof.
+
+Router bisect (2026-12-22):
+
+- `src/core/stage_profiler.{hpp,cpp}`: `dump_router` for the `router`,
+  `router_ids` and `router_weights` stages.
+- `src/core/qwen4exp_metal_runner.cpp`, `src/core/qwen4exp_ssm.cpp`: router
+  dumps on the full-attention and SSM MoE paths.
+- `src/core/qwen4exp_runner.cpp`: router dumps in the CPU oracle.
+- `scripts/router_diff.py`, `scripts/test_router_diff.py`: margin and expert-set
+  diff tool plus its unit tests.

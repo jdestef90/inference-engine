@@ -1183,7 +1183,7 @@ std::vector<float> gated_delta_net(const Qwen4ExpWeights& w, std::uint32_t layer
 }
 
 std::vector<float> moe_forward(const Qwen4ExpWeights& w, std::uint32_t layer,
-                               std::span<const float> x) {
+                               std::span<const float> x, std::uint32_t pos) {
     const auto& cfg = w.config();
     const std::string p = layer_prefix(layer);
     const std::uint32_t d = cfg.d_model;
@@ -1191,6 +1191,11 @@ std::vector<float> moe_forward(const Qwen4ExpWeights& w, std::uint32_t layer,
     const auto router_w = w.read_f32(p + "ffn_gate_inp.weight");
     const auto router = matvec(router_w, cfg.n_experts, d, x);
     const auto topk = compute_router_topk(router, cfg.top_k_experts, /*renormalize=*/true);
+    StageProfiler& prof = StageProfiler::instance();
+    if (prof.wants_dump("router") || prof.wants_dump("router_ids") ||
+        prof.wants_dump("router_weights")) {
+        prof.dump_router(stage_tag(1, pos, layer), router, topk.ids, topk.weights);
+    }
 
     const auto shexp_gate_in = w.read_f32(p + "ffn_gate_inp_shexp.weight");
     const float shexp_scale = sigmoid(dot(shexp_gate_in.data(), x.data(), d));
@@ -1272,7 +1277,7 @@ std::vector<float> Qwen4ExpRunner::eval_ssm_layer(std::uint32_t layer,
     const auto ffn_hc =
         hc_mix(weights_, layer, "ffn", after_attn, hc, d, cfg.hyper_connection_low_rank,
                cfg.rms_norm_eps);
-    const auto ffn_out = moe_forward(weights_, layer, ffn_hc.streams);
+    const auto ffn_out = moe_forward(weights_, layer, ffn_hc.streams, /*pos=*/0);
 
     std::vector<float> out = after_attn;
     hc_combine(ffn_hc.coeff, ffn_out, hc, d, out);
@@ -1789,7 +1794,7 @@ std::vector<float> Qwen4ExpRunner::eval_logits_f32(std::span<const std::int32_t>
 
             HcMix fm = hc_mix(weights_, l, "ffn", res[t], hc, d,
                               cfg.hyper_connection_low_rank, cfg.rms_norm_eps);
-            const auto ffn_out = moe_forward(weights_, l, fm.streams);
+            const auto ffn_out = moe_forward(weights_, l, fm.streams, start_pos + t);
             hc_combine(fm.coeff, ffn_out, hc, d, res[t]);
         }
         // Per-layer hidden dump for parity localization, [tokens, hc*d_model]

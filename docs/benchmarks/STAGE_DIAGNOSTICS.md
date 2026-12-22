@@ -83,9 +83,10 @@ machine-readable output). Dumps are headerless little-endian f32; the
 element count and source dtype.
 
 Dumpable stages are `hidden` (activation after each layer), `router` (router
-logits, Expert-Streamed models), `ffn_out` (the FFN branch output after the
-sandwich norms, before it is added to the residual) and `logits` (LM-head
-output, cold and warm paths). `all` dumps every stage.
+logits, Expert-Streamed models), `router_ids` / `router_weights` (the selected
+expert ids and their renormalized weights, written as f32), `ffn_out` (the FFN
+branch output after the sandwich norms, before it is added to the residual)
+and `logits` (LM-head output, cold and warm paths). `all` dumps every stage.
 
 The qwen4exp runners dump `hidden` too: the Metal runner writes the
 Hyper-Connection residual streams after each layer (`[tokens, hc*d_model]`,
@@ -93,6 +94,30 @@ F16 converted to F32) and the CPU tracer writes the same streams in F32. Both
 use the `chunk<N>_pos<P>_L<L>` tag, so a Metal dump can be diffed directly
 against the CPU oracle with `layer_diff.py`; see
 [`qwen4exp-parity-proof.md`](qwen4exp-parity-proof.md).
+
+The qwen4exp runners also dump the router decision, from both the full-attention
+and the SSM MoE paths: `router` (the `[n_experts]` logits row), `router_ids`
+(selected ids) and `router_weights` (renormalized weights). Each row is one
+token, so the tag is `chunk1_pos<P>_L<L>` and a cold chunk lines up with a step
+run. `scripts/router_diff.py --metal M --cpu C` compares two directories and
+reports, per (pos, layer), the selection margin (k-th selected logit minus the
+first rejected), the largest logit difference and the expert-set difference:
+
+```bash
+M1INFER_STAGE_DUMP=router,router_ids,router_weights \
+M1INFER_STAGE_DUMP_DIR=/tmp/dumps/metal Q4EXP_METAL=1 \
+  build/tests/verify_live_qwen4exp_forward <model> ids.txt metal.bin
+M1INFER_STAGE_DUMP=router,router_ids,router_weights \
+M1INFER_STAGE_DUMP_DIR=/tmp/dumps/cpu Q4EXP_KV_F16=1 \
+  build/tests/verify_live_qwen4exp_forward <model> ids.txt cpu.bin
+python3 scripts/router_diff.py --metal /tmp/dumps/metal --cpu /tmp/dumps/cpu \
+  --pos 2 --layer-min 28 --layer-max 35
+```
+
+A selection differs only when the margin is smaller than the logit
+difference; that is a near-tied router flipping on a rounding difference, not
+a tie-break rule. Its unit tests run standalone:
+`python3 scripts/test_router_diff.py`.
 
 The dense Gemma4 runner dumps `hidden` per layer too. Its activation scratch
 is `MTLHeap`-aliased, and aliasing resolves per command buffer, so a plain
