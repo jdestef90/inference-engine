@@ -50,6 +50,26 @@ explicitly unwired for the MoE models: the bench exits 2 with a clear
 message, never a silent cold run. Results are written as JSON
 (`--out`, default `./bench-results.json`).
 
+## Cross-engine comparison (`engine_compare.py`)
+
+`scripts/engine_compare.py` (zero-dependency stdlib Python 3, unit tests in
+`scripts/test_engine_compare.py`) runs the same deterministic prompt set
+through bmoe (`m1infer serve`) and llama.cpp (`llama-server`) sequentially and
+prints a side-by-side table (prefill/decode tok/s, TTFT, warm-turn prefix reuse
+`cache_n`), with JSON via `--out`. Both engines are driven over their OpenAI
+`/v1/completions` endpoint with identical raw prompts; `--with-bench` adds
+`m1infer bench` vs `llama-bench` numbers, and `--llama-spec ngram-mod` adds a
+second llama.cpp arm with n-gram speculative decode.
+
+```bash
+python3 scripts/engine_compare.py --model /path/to/model.gguf --dry-run
+python3 scripts/engine_compare.py --model /path/to/model.gguf --with-bench
+python3 scripts/test_engine_compare.py          # harness-logic unit tests (standalone)
+```
+
+Missing binaries or an unloadable engine are reported as SKIP with the reason
+and exit non-zero, like the gates above; `--allow-skip` downgrades them.
+
 `scripts/benchmark_baseline.py` (the legacy baseline collector) was updated
 from llama-swap's `GET /unload` + `GET /running` to m1infer's synchronous
 `POST /unload` + `GET /status` (`active_model`), and its process sampler now
