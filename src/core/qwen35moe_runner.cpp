@@ -437,6 +437,12 @@ void Qwen35MoeRunner::build_slot_table_from_cache(std::uint32_t layer, std::size
 // pass cannot miss and needs neither a state snapshot nor a fallback.
 bool Qwen35MoeRunner::all_experts_resident() const {
     const ExpertCache& cache = pool_->expert_cache();
+    // Decode asks this every token: the cache cannot hold all experts unless it
+    // has at least that many slots, so reject in O(1) before the full scan.
+    if (static_cast<std::uint64_t>(cache.resident_count()) <
+        static_cast<std::uint64_t>(cfg_.n_layers) * cfg_.n_experts) {
+        return false;
+    }
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
             if (!cache.contains(expert_key(l, e))) {
