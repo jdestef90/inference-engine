@@ -1285,31 +1285,51 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
     run_chunk(1, pos, state, /*flush_tail=*/false, /*prefill_math=*/false);
 
     StageProfiler& prof = StageProfiler::instance();
-    if (pending_warm_cmd_ != nullptr) {
+    const std::uint32_t k =
+        std::clamp<std::uint32_t>(top_k, 1u, std::min<std::uint32_t>(256u, cfg_.vocab_size));
+    if (pending_warm_cmd_ != nullptr && pending_warm_enc_ != nullptr) {
+        // The last layer's command buffer is still open: append the LM head and
+        // top-k to it after an explicit barrier instead of paying another
+        // command-buffer round trip. One wait covers the whole tail.
         void* tail = pending_warm_cmd_;
         pending_warm_cmd_ = nullptr;
-        if (pending_warm_enc_ != nullptr) {
-            kernels_.end_compute_encoder(pending_warm_enc_);
-            pending_warm_enc_ = nullptr;
-        }
-        prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
+        void* enc = pending_warm_enc_;
+        pending_warm_enc_ = nullptr;
+        kernels_.encode_barrier(enc);
+        run_lm_head(enc, 0);
+        kernels_.encode_topk(enc, scratch_.native_buffer(), off_logits_,
+                             scratch_.native_buffer(), off_topk_out_[slot],
+                             scratch_.native_buffer(), off_topk_scratch_, cfg_.vocab_size, k,
+                             false);
+        kernels_.end_compute_encoder(enc);
+        kernels_.commit_async(tail);
+        prof.lap_gpu("moe.tail", kernels_.wait_completed_gpu_ms(tail));
         pending_dispatch_scope_.reset();
         prof.dump("hidden", stage_tag(1u, pos, cfg_.n_layers - 1u),
                   static_cast<const std::uint8_t*>(scratch_.contents()) + off_hidden_,
                   cfg_.d_model, /*src_is_f16=*/true);
+    } else {
+        if (pending_warm_cmd_ != nullptr) {
+            void* tail = pending_warm_cmd_;
+            pending_warm_cmd_ = nullptr;
+            prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
+            pending_dispatch_scope_.reset();
+            prof.dump("hidden", stage_tag(1u, pos, cfg_.n_layers - 1u),
+                      static_cast<const std::uint8_t*>(scratch_.contents()) + off_hidden_,
+                      cfg_.d_model, /*src_is_f16=*/true);
+        }
+        drain_pending_io();
+        void* cmd = kernels_.new_command_buffer();
+        void* enc = kernels_.begin_compute_encoder(cmd);
+        run_lm_head(enc, 0);
+        kernels_.encode_topk(enc, scratch_.native_buffer(), off_logits_,
+                             scratch_.native_buffer(), off_topk_out_[slot],
+                             scratch_.native_buffer(), off_topk_scratch_, cfg_.vocab_size, k,
+                             false);
+        kernels_.end_compute_encoder(enc);
+        kernels_.commit_async(cmd);
+        prof.lap_gpu("moe.lm_head", kernels_.wait_completed_gpu_ms(cmd));
     }
-    drain_pending_io();
-    void* cmd = kernels_.new_command_buffer();
-    void* enc = kernels_.begin_compute_encoder(cmd);
-    run_lm_head(enc, 0);
-    const std::uint32_t k =
-        std::clamp<std::uint32_t>(top_k, 1u, std::min<std::uint32_t>(256u, cfg_.vocab_size));
-    kernels_.encode_topk(enc, scratch_.native_buffer(), off_logits_,
-                         scratch_.native_buffer(), off_topk_out_[slot], scratch_.native_buffer(),
-                         off_topk_scratch_, cfg_.vocab_size, k, false);
-    kernels_.end_compute_encoder(enc);
-    kernels_.commit_async(cmd);
-    prof.lap_gpu("moe.lm_head", kernels_.wait_completed_gpu_ms(cmd));
     state.current_seq_len = pos + 1u;
     if (pool_->expert_cache().stats().misses == misses_before) {
         ++miss_free_streak_;
