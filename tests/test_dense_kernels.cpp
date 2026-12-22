@@ -876,7 +876,9 @@ TEST_SUITE("DenseKernels") {
         const Shape shapes[] = {{15360, 4096}, {9216, 2560}};
         const int iters = 32;
         const int trials = 5;
-        const std::uint32_t max_m = 5;
+        // M=1..8 is the whole small-batch range encode_gemv_batch serves, so
+        // the sweep shows where weight reuse stops paying (#194).
+        const std::uint32_t max_m = 8;
 
         struct Entry {
             QuantType qt;
@@ -921,7 +923,7 @@ TEST_SUITE("DenseKernels") {
                 return cmd;
             };
 
-            for (std::uint32_t M : {1u, 2u, 3u, 4u, 5u}) {
+            for (std::uint32_t M : {1u, 2u, 3u, 4u, 5u, 6u, 8u}) {
                 for (int w = 0; w < 2; ++w) {
                     for (auto& e : entries) {
                         env.kernels.commit_and_wait(encode_window(e, M));
