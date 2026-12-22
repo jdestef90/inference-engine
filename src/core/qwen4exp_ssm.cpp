@@ -194,14 +194,16 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     }
     barrier("hc_mix_attn");
 
-    encode_linear(*s.kernels, enc, weights.attn_qkv_gate, sb, s.off_x_attn, sb,
-                  s.off_qkv_gate, M);
-    encode_linear(*s.kernels, enc, weights.attn_gate, sb, s.off_x_attn, sb,
-                  s.off_qkv_gate + static_cast<std::size_t>(M) * s.qkv_dim * f16, M);
-    encode_linear(*s.kernels, enc, weights.ssm_beta_alpha, sb, s.off_x_attn, sb,
-                  s.off_beta_alpha, M);
-    encode_linear(*s.kernels, enc, weights.ssm_alpha, sb, s.off_x_attn, sb,
-                  s.off_beta_alpha + static_cast<std::size_t>(M) * s.n_v_heads * f16, M);
+    const TensorSlice ssm_projs[4] = {weights.attn_qkv_gate, weights.attn_gate,
+                                      weights.ssm_beta_alpha, weights.ssm_alpha};
+    const std::size_t ssm_y[4] = {
+        s.off_qkv_gate,
+        s.off_qkv_gate + static_cast<std::size_t>(M) * s.qkv_dim * f16,
+        s.off_beta_alpha,
+        s.off_beta_alpha + static_cast<std::size_t>(M) * s.n_v_heads * f16};
+    // One dispatch for the four same-input projections on decode (the fused
+    // kernel); prefill falls back to the sequential GEMVs unchanged.
+    encode_linear_multi(*s.kernels, enc, ssm_projs, ssm_y, 4, sb, sb, s.off_x_attn, M);
     barrier("qkv_proj");
 
     s.gdn->forward_offset(
@@ -292,9 +294,9 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     cmd = s.kernels->new_command_buffer();
     enc = s.kernels->begin_compute_encoder(cmd);
 
-    encode_linear(*s.kernels, enc, weights.shexp_gate, sb, s.off_x_ffn, sb,
-                  s.off_shexp_gate, M);
-    encode_linear(*s.kernels, enc, weights.shexp_up, sb, s.off_x_ffn, sb, s.off_shexp_up, M);
+    const TensorSlice shexp_projs[2] = {weights.shexp_gate, weights.shexp_up};
+    const std::size_t shexp_y[2] = {s.off_shexp_gate, s.off_shexp_up};
+    encode_linear_multi(*s.kernels, enc, shexp_projs, shexp_y, 2, sb, sb, s.off_x_ffn, M);
     barrier("shexp_gate_up");
 
     s.kernels->encode_swiglu(enc, sb, s.off_shexp_gate, sb, s.off_shexp_up, sb,

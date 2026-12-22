@@ -1159,8 +1159,10 @@ void Qwen4ExpMetalRunner::run_moe_experts(std::uint32_t layer, std::uint32_t n_t
     void* sb = scratch_.native_buffer();
     StageProfiler& prof = StageProfiler::instance();
 
-    encode_linear(kernels_, enc, lv.shexp_gate, sb, x_ffn_offset, sb, off_shexp_gate_, n_tokens);
-    encode_linear(kernels_, enc, lv.shexp_up, sb, x_ffn_offset, sb, off_shexp_up_, n_tokens);
+    const TensorSlice shexp_projs[2] = {lv.shexp_gate, lv.shexp_up};
+    const std::size_t shexp_y[2] = {off_shexp_gate_, off_shexp_up_};
+    encode_linear_multi(kernels_, enc, shexp_projs, shexp_y, 2, sb, sb, x_ffn_offset,
+                        n_tokens);
     if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.shexp_gate_up_encode"));
     kernels_.encode_barrier(enc);
 
