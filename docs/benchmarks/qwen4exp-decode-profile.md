@@ -294,3 +294,100 @@ is what this change removes, and `ple_gpu` now carries it on the GPU. The
 kernel-level parity tests and the full Qwen4 Metal-vs-CPU oracle suite pass
 (`ctest` 40/40), which is the correctness evidence available without the real
 weights.
+
+## Steady-state attribution and deferred command-buffer waits (#91)
+
+**Date:** 2026-12-22. **Runner:** Qwen4 Metal Expert-Streamed, Q8_0 KV, 128 MiB
+PLE cache. **Method:** `M1INFER_STAGE_PROFILE=1 m1infer bench --prompt-tokens <P>
+--tier <tier> --temperature 0`, one run at a time on a quiet host. Unlike the
+8-token profile above (cold cache, hit 0.60), these runs are warm (Expert Cache
+hit 0.92 at the short tier, 0.97 at medium) and average over every decode step,
+so the per-token numbers are steady state rather than a cold first token.
+
+### Where a decode token goes (short tier, before)
+
+256-token prompt, 256 generated, 255 decode steps, decode **5.77-5.80 tok/s**.
+The `StageProfiler` accounts for **133.2 ms/token**; the measured decode is
+**173.3 ms/token**. `sample(1)` of the process during decode shows the main
+thread almost entirely in `__psynch_cvwait` inside
+`MTLCommandBuffer waitUntilCompleted`: the missing ~40 ms/token is CPU<->GPU
+wait latency, not math. The decode step issued ~83 `commit_and_wait` calls per
+token (two per layer over 40 layers, plus PLE and the two output-head buffers),
+each paying a submission/completion round trip.
+
+Per-token stage attribution (ms):
+
+| category | before |
+|---|---:|
+| SSM attention half GPU (`ssm.attn_gpu`, x30) | 40.26 |
+| attention layer, attention half GPU (`attn.layer1_gpu`, x10) | 28.46 |
+| SSM MoE half GPU (`ssm.moe_gpu`, x30) | 25.05 |
+| attention layer, MoE half GPU (`attn.layer2_gpu`, x10) | 8.49 |
+| SSM expert I/O wait (`ssm.io_wait`) | 8.31 |
+| LM head (HC mix + `output.weight` GEMV) | 9.58 |
+| attention expert I/O wait (`moe.io_wait`) | 2.94 |
+| PLE (`ple_gpu` + `ple_gather` + `ple_prepare`) | 1.68 |
+| host encode + top-k + expert prepare | 8.18 |
+| embed | 0.26 |
+| **stage total** | **133.2** |
+| **measured wall** | **173.3** |
+
+### Lever: defer the FFN wait
+
+The FFN half of a layer is only consumed by the next layer, and both halves are
+submitted to the same `MTLCommandQueue`, which executes command buffers in
+commit order. So the FFN buffer is committed with `commit_async` and reaped
+only after the next layer's attention wait returns: one wait now covers both.
+Waits per token fall from ~83 to ~42. No arithmetic moves - the same kernels run
+in the same order inside each buffer.
+
+Median of 3, one run at a time:
+
+| tier (prompt / generated) | before | after | change |
+|---|---:|---:|---:|
+| short (256 / 256) | 5.78 | **7.12** | 1.23x |
+| medium (1024 / 1024) | 4.95 | **5.39** | 1.09x |
+
+Short-tier attribution after the change: stage total 115.2, measured wall 136.0,
+so the wait gap halves (**40.1 -> 20.6 ms/token**) and the stage total also
+falls (133.2 -> 115.2) because back-to-back queued buffers keep the GPU busy
+instead of idling between synchronous waits.
+
+### Why the medium tier gains less
+
+Medium-tier steady-state profile (1024 prompt, 1024 generated, after the
+change, decode 5.14 tok/s profiled): stage total **178.3 ms/token** against
+**194.6 ms/token** measured, so waits are already a small share. The time is
+context-scaling GPU work:
+
+| stage | ms/token | note |
+|---|---:|---|
+| `attn.layer1_gpu` | **65.0** | 6.50 ms per attention layer at ~1.5K context |
+| `ssm.attn_gpu` | 39.7 | 1.32 ms per SSM layer |
+| `ple_gather` | **25.4** | PLE table NVMe misses under the 128 MiB cache |
+| `ssm.moe_gpu` | 21.8 | 0.73 ms per SSM layer |
+| `lm_head` | 7.9 | |
+| `attn.layer2_gpu` | 7.3 | |
+| `ssm.io_wait` + `moe.io_wait` | 6.0 | expert NVMe stall |
+
+Both `attn.layer1_gpu` and `ple_gather` grow with sequence length, so a fixed
+per-token wait saving matters proportionally less as the tier grows.
+
+### Remaining gap to the 7.8 tok/s gate
+
+No gate threshold was changed. The deferred-wait lever is real but not enough:
+short 7.12 (0.91x of the gate), medium 5.39 (0.69x). The profile points at the
+next levers, in order of the measured medium-tier cost:
+
+1. **Dense attention at context** (65 ms/token at medium). The Sparse Attention
+   Indexer would bound it, but it is disabled on the served Q8_0 KV Pages (the
+   gather kernel reads F16) and only selects beyond `top_k = 2048` anyway, so a
+   Q8_0 gather kernel plus a longer context are both needed.
+2. **Remove the per-layer CPU router boundary.** ADR-0004 already specifies
+   GPU top-k (<=256) + CPU final sampling, and `encode_topk` /
+   `encode_router_finalize` exist for qwen35moe and gemma4moe. With no boundary,
+   many layers can share one command buffer instead of one wait per layer.
+3. **PLE table I/O** (25 ms/token of gather at medium): the 128 MiB cache
+   thrashes over the ~11 GiB table on a long sequence.
+4. **Expert I/O wave splitting** to hide the remaining ~6 ms/token of exposed
+   expert wait.
