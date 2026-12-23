@@ -37,6 +37,7 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
     , paged_attn_(device_.handle(), shader_runtime_)
     , moe_kernels_(device_.handle(), shader_runtime_)
     , shared_event_(device_.handle())
+    , phase_sampler_(kernels_)
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens)) {
     deferred_miss_decode_ = opts.deferred_miss_decode;
@@ -495,6 +496,7 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     pipeline_warm_cb_ = !mode_a;
     pending_warm_cmd_ = nullptr;
     pending_warm_enc_ = nullptr;
+    phase_sampler_.forget();
     StageProfiler& prof = StageProfiler::instance();
     prof.start();
     struct PipelineGuard {
@@ -509,6 +511,7 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                 if (self.pending_warm_enc_ != nullptr) {
                     self.kernels_.end_compute_encoder(self.pending_warm_enc_);
                     self.pending_warm_enc_ = nullptr;
+                    self.phase_sampler_.forget();
                 }
                 self.kernels_.commit_and_wait(cmd);
                 self.pending_dispatch_scope_.reset();
@@ -548,6 +551,7 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         if (pending_warm_enc_ != nullptr) {
             kernels_.end_compute_encoder(pending_warm_enc_);
             pending_warm_enc_ = nullptr;
+            phase_sampler_.forget();
         }
         prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(cmd));
         pending_dispatch_scope_.reset();
@@ -707,8 +711,10 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
         // encoder when pipelining decode: an explicit in-encoder memory
         // barrier orders every aliased RAW/WAR/WAW between them. A barrier
         // encoded in a *separate* encoder does not order these dispatches.
-        auto encode_attn_phase = [&](void* enc) {
+        auto encode_attn_math = [&](void* enc) {
             run_attn_phase(enc, lw, state, act);
+        };
+        auto encode_post_attn = [&](void* enc) {
             run_dense_branch(enc, lw, chunk_n, act.prefill_math);
             // Router input: rmsnorm(attn_out) * gate_inp_scale (weight_offset 0);
             // moe_in: pre_ffw_norm_2(attn_out) (hidden still holds attn_out).
@@ -737,6 +743,10 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                                     cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false, true,
                                     true);
         };
+        auto encode_attn_phase = [&](void* enc) {
+            encode_attn_math(enc);
+            encode_post_attn(enc);
+        };
         if (optimistic_layer_) {
             // Deferred-miss decode (#123): the caller owns one command buffer
             // for the whole token; each layer is one encoder in it.
@@ -752,12 +762,27 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
         }
         void* cmd = nullptr;
         bool joined = false;
-        if (cmd_buf != nullptr && pending_warm_enc_ != nullptr) {
+        if (cmd_buf != nullptr &&
+            (pending_warm_enc_ != nullptr || phase_sampler_.sampling())) {
             void* enc = pending_warm_enc_;
             pending_warm_enc_ = nullptr;
+            if (enc == nullptr) {
+                // Sampled join (#221): the MoE phase was closed after its
+                // timestamped pass, so reopen on the same command buffer.
+                enc = phase_sampler_.begin(cmd_buf, JoinedPhase::Attn, /*sample=*/true);
+            }
             kernels_.encode_barrier(enc);
-            encode_attn_phase(enc);
-            kernels_.end_compute_encoder(enc);
+            encode_attn_math(enc);
+            if (phase_sampler_.sampling()) {
+                enc = phase_sampler_.next(cmd_buf, JoinedPhase::Shared);
+            }
+            encode_post_attn(enc);
+            if (phase_sampler_.sampling()) {
+                phase_sampler_.close();
+            } else {
+                kernels_.end_compute_encoder(enc);
+                phase_sampler_.forget();
+            }
             cmd = cmd_buf;
             joined = true;
         } else {
@@ -771,6 +796,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
         }
         ModeAPrefetch next_prefetch;
         double attn_gpu_ms = 0.0;
+        double joined_wall_ms = 0.0;
         if (mode_a) {
             if (cmd_buf != nullptr) {
                 prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
@@ -786,7 +812,12 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             attn_gpu_ms = kernels_.wait_completed_gpu_ms(cmd);
         } else {
             if (joined) {
+                const auto wall_begin = std::chrono::steady_clock::now();
                 attn_gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
+                joined_wall_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                              wall_begin)
+                        .count();
             } else {
                 if (cmd_buf != nullptr) {
                     prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
@@ -798,7 +829,14 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 attn_gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
             }
         }
-        prof.lap_gpu("moe.L" + std::to_string(l) + ".attn", attn_gpu_ms);
+        if (joined && phase_sampler_.sampling()) {
+            // The joined wait is the opaque bucket the backlog calls `.attn`;
+            // under sampling it is the total that the phases decompose.
+            prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred", attn_gpu_ms);
+            phase_sampler_.report(l - 1, l, attn_gpu_ms, joined_wall_ms);
+        } else {
+            prof.lap_gpu("moe.L" + std::to_string(l) + ".attn", attn_gpu_ms);
+        }
         // Any command buffer inherited from the previous layer has completed
         // by here, so its slots are free.
         pending_dispatch_scope_.reset();
@@ -983,7 +1021,8 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 // layer l+1's attention+router encodes into the same command buffer.
                 build_slot_table(by_expert);
                 void* cmd1 = kernels_.new_command_buffer();
-                void* enc1 = kernels_.begin_compute_encoder(cmd1);
+                const bool sample = pipeline_warm_cb_ && l + 1 < cfg_.n_layers;
+                void* enc1 = phase_sampler_.begin(cmd1, JoinedPhase::Moe, sample);
                 encode_moe(enc1, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
                            off_topk_weights_, off_moe_out_, 0,
                            gpu_router ? off_topk_slots_ : kNoTopkSlots);
@@ -992,9 +1031,11 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     // Leave the encoder open: the next layer appends its
                     // attention after a same-encoder barrier.
                     pending_warm_cmd_ = cmd1;
-                    pending_warm_enc_ = enc1;
+                    phase_sampler_.close();
+                    pending_warm_enc_ = phase_sampler_.encoder();
                 } else {
                     kernels_.end_compute_encoder(enc1);
+                    phase_sampler_.forget();
                     prof.lap_gpu("moe.L" + std::to_string(l) + ".warm",
                                  kernels_.commit_and_wait_gpu_ms(cmd1));
                     dump_hidden(layer_tag);
@@ -1052,7 +1093,9 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
 
                 void* cmd2 = kernels_.new_command_buffer();
                 shared_event_.encode_wait(cmd2, ev);
-                void* enc2 = kernels_.begin_compute_encoder(cmd2);
+                const bool sample =
+                    pipeline_warm_cb_ && pipeline_expert_io_ && l + 1 < cfg_.n_layers;
+                void* enc2 = phase_sampler_.begin(cmd2, JoinedPhase::Moe, sample);
                 if (chunk_n == 1 && !act.prefill_math) {
                     // Wave-1 reads the wave/slot-table buffers being rewritten
                     // below; it must be complete first (streaming above already
@@ -1091,9 +1134,14 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     // event at first use, and one command-buffer wait covers
                     // the whole layer.
                     pending_warm_cmd_ = cmd2;
-                    pending_warm_enc_ = enc2;
+                    phase_sampler_.close();
+                    pending_warm_enc_ = phase_sampler_.encoder();
+                    if (sample) {
+                        phase_sampler_.note_event_wait();
+                    }
                 } else {
                     kernels_.end_compute_encoder(enc2);
+                    phase_sampler_.forget();
                     kernels_.commit_async(cmd2);
                     drain_pending_io();
                     if (cmd1 != nullptr) {
@@ -1169,6 +1217,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step_deferred_miss
         if (pending_warm_enc_ != nullptr) {
             kernels_.end_compute_encoder(pending_warm_enc_);
             pending_warm_enc_ = nullptr;
+            phase_sampler_.forget();
         }
         prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
         pending_dispatch_scope_.reset();
@@ -1226,6 +1275,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step_deferred_miss
             if (pending_warm_enc_ != nullptr) {
                 kernels_.end_compute_encoder(pending_warm_enc_);
                 pending_warm_enc_ = nullptr;
+                phase_sampler_.forget();
             }
             prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
             pending_dispatch_scope_.reset();
@@ -1302,6 +1352,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
                              scratch_.native_buffer(), off_topk_scratch_, cfg_.vocab_size, k,
                              false);
         kernels_.end_compute_encoder(enc);
+        phase_sampler_.forget();
         kernels_.commit_async(tail);
         prof.lap_gpu("moe.tail", kernels_.wait_completed_gpu_ms(tail));
         pending_dispatch_scope_.reset();

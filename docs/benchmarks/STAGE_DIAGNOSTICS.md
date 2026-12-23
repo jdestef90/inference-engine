@@ -40,13 +40,26 @@ models readable):
 | stage | where it is recorded |
 | --- | --- |
 | `prefill.embed`, `prefill.L<n>.<attn\|gdn>`, `decode.L<n>.<attn\|gdn>`, `decode.lm_head` | dense Qwen runner |
-| `moe.L<n>.<attn\|warm\|miss\|wave\|wave_final\|wave1\|prefetch\|moe_deferred>`, `moe.deferred`, `moe.router`, `moe.router_readback`, `moe.lm_head`, `moe.tail` | Expert-Streamed Gemma and Qwen MoE runners |
+| `moe.L<n>.<attn\|warm\|miss\|wave\|wave_final\|wave1\|prefetch\|moe_deferred\|joined_moe\|joined_shared\|joined_attn\|joined_gap\|event_wait>`, `moe.deferred`, `moe.router`, `moe.router_readback`, `moe.lm_head`, `moe.tail` | Expert-Streamed Gemma and Qwen MoE runners |
 | `{prefill,decode}.ssm.<stage>_encode`, `ssm.{attn,moe}_gpu`, `ssm.io_wait`, `ssm.router_topk`, `ssm.expert_prepare` | Qwen4 Expert-Streamed SSM layer |
 | `{prefill,decode}.{attn,ffn}.<stage>_encode`, `attn.layer{1,2}_gpu`, `moe.io_wait`, `moe.router_topk` | Qwen4 Expert-Streamed attention layer |
 | `{prefill,decode}.{ple_gpu,ple_prepare,ple_gather,embed}`, `output_head.*` | Qwen4 PLE (Metal projection/norm/conv, host staging and table gather), embedding and LM head |
 
 `moe.io_wait` is CPU wall time spent waiting for an expert streaming batch
 (NVMe) to land, i.e. decode time that is not hidden behind GPU work.
+
+The joined MoE command buffer (#221) is decomposed further:
+`joined_moe` (routed GEMV/GEMM + residual), `joined_shared` (Qwen shared expert
+/ Gemma dense branch + router), `joined_attn` (attention math) and
+`joined_gap` (GPU span not covered by a sampled pass). `event_wait` is the
+host-observed exposure of the expert-I/O event wait
+(`wall(commit..complete) - GPU span`): the GPU timestamp window starts after
+the wait, so it is an upper bound. This GPU cannot sample counters per dispatch,
+so each phase is a separate compute pass **inside the same command buffer**,
+ordered with an `MTLFence` and timestamped at pass boundaries through
+`MTLComputePassDescriptor` sample buffer attachments. All of it is inert
+unless `M1INFER_STAGE_PROFILE` is set (and the device exposes the timestamp
+counter set), and greedy output is unchanged.
 
 `gdn` marks GatedDeltaNet/SSM layers, `attn` full-attention layers.
 
