@@ -36,6 +36,15 @@ class TestFamily(unittest.TestCase):
                          "decode.encode")
         self.assertEqual(sa.family("output_head.hc_mix"), "output_head")
 
+    def test_gemma_dense_layers_and_swa(self):
+        self.assertEqual(sa.family("prefill.L4.attn"), "prefill.attn")
+        self.assertEqual(sa.family("decode.L4.attn_swa"), "decode.attn")
+        self.assertEqual(sa.family("prefill.embed"), "embed")
+        self.assertEqual(sa.family("mtp.verify.L0.attn_swa"),
+                         "mtp.verify.attn")
+        self.assertEqual(sa.family("mtp.verify.lm_head"),
+                         "mtp.verify.lm_head")
+
     def test_unknown_stage_is_kept_readable(self):
         self.assertEqual(sa.family("mystery.stage"), "mystery.stage")
 
