@@ -12,8 +12,8 @@ Runs. Every later ranking in #207 and every bucket in #208–#213 cites this.
 
 At the time of measurement the supported set on the integration branch is
 Qwen3.5-4B, Gemma-4-12b (+ MTP draft), Qwen3.6-35B-A3B, Gemma-4-26B-A4B and
-Qwen4-35B-A3B. **Qwen3-Next-80B-A3B is not in the set yet**: it joins this
-report after its parity gate in #198 (bucket #210 is blocked on #198).
+Qwen4-35B-A3B. **Qwen3-Next-80B-A3B** joined this report after its spec #198
+closed (its section is at the end); bucket #210 inherits it.
 
 ## Quiet Run protocol
 
@@ -185,6 +185,27 @@ attack here. Decode is dominated by SSM GPU work (12.6%) with 4.8% I/O wait.
 PLE is small but visible in prefill (3.8%). Levers: expert streaming overlap
 for prefill, SSM prefill kernel, PLE staging.
 
+### Qwen3-Next-80B-A3B (Expert-Streamed MoE, joined after #198)
+
+Measured on the merged tree after #198 closed. The run started at load average
+2.07, so it is labelled **contended** by the same threshold.
+
+| family | total ms | share | n |
+| --- | ---: | ---: | ---: |
+| moe.layer.moe_deferred | 4315.4 | 83.7% | 816 |
+| moe.layer.wave1 | 538.9 | 10.5% | 558 |
+| moe.tail | 204.3 | 4.0% | 17 |
+| moe.host_lookup | 41.3 | 0.8% | 546 |
+| moe.layer.attn | 28.0 | 0.5% | 17 |
+| router | 19.7 | 0.4% | 816 |
+| moe.host_insert | 6.7 | 0.1% | 606 |
+| moe.host_slot_table | 0.9 | 0.0% | 768 |
+| io_wait | 0.4 | 0.0% | 606 |
+
+Cold Prefill 8220 ms (6.45 tok/s), decode 4.73 tok/s, Expert Cache hit rate
+42%. The shape matches Qwen3.6: the deferred MoE wave is 84% and the first
+wave 11%, so the same top lever applies to this bucket.
+
 ## Findings
 
 1. **Prefill and decode have different bottlenecks per model.** Dense Qwen3.5
@@ -201,7 +222,9 @@ for prefill, SSM prefill kernel, PLE staging.
 4. **Instrumentation gaps:** Gemma-4-12b has no prefill or per-layer stages;
    the MoE stage names (`moe.L<n>.*`) do not distinguish prefill from decode.
    Both limit attribution and are worth fixing before deep bucket work.
-5. **Qwen3-Next is absent** until #198 closes; #210 inherits this spine then.
+5. **Qwen3-Next joined after #198** and reproduces the Qwen3.6 shape
+   (`moe_deferred` 84%, `wave1` 11%, 42% hit rate): the MoE wave lever is the
+   first thing its bucket should take, not a new investigation.
 
 ## Reproduce
 
