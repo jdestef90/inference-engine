@@ -169,3 +169,84 @@ cmake --build build --target test_dense_kernels -j8
 ./build/tests/test_dense_kernels \
   --test-case="Small-M linear is bit-identical per row to M=1"
 ```
+
+## Instruction-per-MAC pass (#194, second attempt)
+
+The first pass concluded that above M=2 the K-quant GEMV is no longer
+bandwidth-bound and that the only remaining lever is *fewer ALU ops per MAC*.
+This pass tested that conclusion directly: it counted the per-MAC instruction
+mix, then tried three concrete reductions on Q5_K (the worst-amortizing MTP
+format) and kept only what measured a win. **None did; every kernel change was
+reverted.** The measurements are recorded here so the next attempt does not
+repeat them.
+
+Host: Apple M1, 16 GiB, Release build, `-DM1INFER_PERF_TESTS=ON`,
+`N=15360, K=4096`. The host was shared with other agents (1-minute load
+3-9 during this pass), so absolute GB/s are **PROVISIONAL**; the per-token
+ratio `M * BW(M) / BW(1)` and same-process A/B comparisons are what the
+conclusions rest on.
+
+### Ops/MAC by format (M > 1 path)
+
+Approximate scalar ALU instructions per lane per 256-element block at M=5,
+split by class. Counts are hand-derived from `shaders/15_gemv_batch.metal`
+(loads are not counted as ALU). "MACs/lane/block" is the work the dot covers.
+
+| Format | MACs/lane/block | FMA (dot) | x loads | x -> float + sums | scale apply | block unpack (int) | ~ops/MAC | measured GMAC/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q8_0   | 8  | 8  | 2 | 8 + 1  | 1 | ~5  | ~2.4 | ~116 |
+| Q6_K   | 16 | 16 | 4 | 16 + 0 | 8 | ~36 | ~3.1 | ~85  |
+| Q4_K   | 32 | 32 | 8 | 32 + 14| ~6 | ~47 | ~3.1 | ~191 |
+| Q5_K   | 16 | 16 | 4 | 16 + 14| 9 | ~30 | ~3.9 | ~105 |
+| IQ4_XS | 16 | 16 | 4 | 4 (shared x4 rows) | 4 | ~40 (table lookups) | ~3.5 | ~100 |
+
+Q5_K has the highest ops/MAC: its block carries only 16 MACs per lane while
+paying the same scale-unpack and x-conversion as a 32-MAC Q4_K block. But the
+last column shows the table does **not** predict throughput: Q4_K and Q6_K have
+the same ops/MAC and differ 2.2x in GMAC/s. The ops/MAC model is therefore not
+the limiter, which the experiments below confirm.
+
+### Experiment 1 - fold scale/offset and x-sums into per-block weight vectors
+
+For each block, precompute `Qlo = (d*sc)*q_lo - (dmin*m)` (and the three
+siblings), so each token is four plain dots with no x-sum and no per-token
+scale apply. This removes ~40% of the per-token ALU for Q5_K.
+
+Result: Q5_K per-token speedup at M=5 **1.53 -> 1.57 (+2.5%)**, consistent
+across M=2..5. It changes the floating-point association, so it is not
+bit-identical to M=1 and would need the same restructure in the M=1 path; a
+2.5% gain does not justify that. Reverted.
+
+### Experiment 2 - two rows per simdgroup to share x loads
+
+Stubbing the four activation loads out of the Q5_K dot (timing-only, results
+invalid) cut the M=5 time by ~2.9x, so activation loads looked like the cost.
+A two-rows-per-simdgroup mapping halves them while keeping only 2x (not 4x)
+the accumulators of the 4-row mapping that previously spilled. It reuses the
+exact per-row expression, so it stayed **bit-identical** (the
+`Small-M linear is bit-identical per row to M=1` case passed, 168/168).
+
+Result: Q5_K M=5 **14.39 -> 14.56 GB/s** in the full sweep (within run-to-run
+noise; the gate run showed a one-off ~11%). Not a reproducible win.
+Reverted.
+
+### Experiment 3 - stage x in threadgroup memory
+
+Stage the pair of x blocks once per threadgroup into threadgroup memory
+(shared by the four row-simdgroups), then read the dot operands from there.
+Same arithmetic, so bit-identical by construction.
+
+Result: Q5_K M=5 **14.39 -> 13.33 GB/s** (worse). The staging stores, the
+two barriers per block pair and the extra threadgroup traffic cost more than
+the saved global reads. Reverted.
+
+### Reading the result
+
+The activation-load probe overstated the opportunity: removing the loads
+also removes their dependency chain and lets the compiler reorder the loop.
+Halving them (2 rows) or sharing them (threadgroup) does not reproduce the
+gain. Combined with experiment 1, neither the ALU count nor the x-load count
+is a lever the compiler is not already exploiting. The K-quant small-M GEMV is
+at its practical ceiling for this kernel shape (~100-190 GMAC/s), and closing
+the remaining MTP gap needs a different structure (matrix-unit arithmetic, or
+fewer verified rows) rather than a cheaper scalar inner loop.
