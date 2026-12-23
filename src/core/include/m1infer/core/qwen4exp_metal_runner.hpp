@@ -202,6 +202,21 @@ private:
     void prepare_experts(std::uint32_t layer, std::span<const std::uint32_t> routed,
                          bool mode_a);
     void wait_experts();
+    // Whole-layer Mode-A prefetch: layer `layer`'s non-cached experts stream into
+    // one Prefill Staging Ring side while the previous layer runs on the GPU.
+    // Inactive (no-op) when the misses do not fit one side.
+    struct LayerPrefetch {
+        bool active = false;
+        std::uint32_t layer = 0;
+        std::uint32_t side = 0;
+        std::vector<std::int32_t> ring_slot_of;
+        ExpertStreamer::Batch batch;
+    };
+    void start_prefetch(std::uint32_t layer, std::uint32_t side);
+    void drain_prefetch();
+    // Byte offset of a Prefill Staging Ring side (each side holds a whole layer
+    // when the ring is big enough).
+    std::uint64_t ring_side_offset(std::uint32_t side) const;
     ExpertStreamer::Batch submit_expert_loads(std::uint32_t layer,
                                               const std::vector<ExpertLoadItem>& items,
                                               std::uint32_t ring_side);
@@ -319,6 +334,8 @@ private:
     // In-flight expert I/O for the current layer (see prepare_experts).
     ExpertStreamer::Batch pending_batch_;
     bool pending_stream_ = false;
+    // Prefetch for the next layer, started while the current layer's MoE runs.
+    LayerPrefetch cur_prefetch_;
 
     // Deferred FFN command buffer (decode only). The FFN half of a layer is
     // committed asynchronously and left in flight while the next layer's

@@ -251,6 +251,29 @@ struct DecodePartition {
     std::vector<std::uint32_t> misses;   // deduped miss expert ids, route order
 };
 
+// Ring slot marker for an expert that is resident in the Expert Cache, so a
+// whole-layer prefetch leaves it where it is.
+inline constexpr std::int32_t kNoRingSlot = -1;
+
+// Whole-layer Mode-A prefetch plan: every expert of `layer` that is not in the
+// Expert Cache is streamed into ONE Prefill Staging Ring side while the
+// previous layer's GPU work runs, instead of starting the I/O only after the
+// router of the layer that needs it.
+struct LayerPrefetchPlan {
+    std::vector<std::uint32_t> experts_to_stream; // in load order
+    std::vector<std::uint32_t> ring_slots;        // parallel to experts_to_stream
+    std::vector<std::int32_t> ring_slot_of;       // per expert, kNoRingSlot = cached
+};
+
+// Plans a whole-layer prefetch without touching the cache's LRU/frequency state
+// or its hit/miss counters (contains() only). Returns nullopt when the
+// non-cached set does not fit `ring_slots`; the caller then falls back to the
+// per-layer load path.
+std::optional<LayerPrefetchPlan> plan_layer_prefetch(const ExpertCache& cache,
+                                                     std::uint32_t layer,
+                                                     std::uint32_t expert_count,
+                                                     std::uint32_t ring_slots);
+
 // Mode B (decode / <256 tokens): partition one token's routed experts into
 // Expert Cache hits (dispatched immediately) and misses (streamed in
 // parallel while the shared expert and cached wave run).

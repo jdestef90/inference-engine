@@ -327,6 +327,34 @@ TEST_SUITE("Mode planning") {
         CHECK_FALSE(cache.contains(expert_key(3, 0)));
     }
 
+    TEST_CASE("whole-layer prefetch plans every non-cached expert into one ring side") {
+        ExpertCache cache(8ULL * MiB, MiB);
+        REQUIRE(cache.insert(expert_key(4, 0)).has_value());
+        REQUIRE(cache.insert(expert_key(4, 2)).has_value());
+        const auto hits = cache.stats().hits;
+        const auto misses = cache.stats().misses;
+        const auto plan = plan_layer_prefetch(cache, /*layer=*/4, /*expert_count=*/8,
+                                              /*ring_slots=*/8);
+        REQUIRE(plan.has_value());
+        REQUIRE(plan->ring_slot_of.size() == 8);
+        CHECK(plan->ring_slot_of[0] == kNoRingSlot);
+        CHECK(plan->ring_slot_of[2] == kNoRingSlot);
+        REQUIRE(plan->experts_to_stream.size() == 6);
+        // Experts 1,3,4,5,6,7 get side-relative slots 0..5 in id order.
+        CHECK(plan->ring_slot_of[1] == 0);
+        CHECK(plan->ring_slot_of[3] == 1);
+        CHECK(plan->ring_slot_of[7] == 5);
+        REQUIRE(plan->ring_slots.size() == 6);
+        CHECK(plan->ring_slots[0] == 0);
+        CHECK(plan->ring_slots[5] == 5);
+        // Planning is a scan: no policy mutation and no hit/miss accounting.
+        CHECK(cache.stats().hits == hits);
+        CHECK(cache.stats().misses == misses);
+        CHECK(cache.resident_count() == 2);
+        // Too many misses for the ring side: no plan, caller falls back.
+        CHECK_FALSE(plan_layer_prefetch(cache, 4, 8, /*ring_slots=*/5).has_value());
+    }
+
     TEST_CASE("Mode B partitions a decode token into cache hits and misses") {
         ExpertCache cache(8ULL * MiB, MiB);
         auto slot5 = cache.insert(expert_key(2, 5));
