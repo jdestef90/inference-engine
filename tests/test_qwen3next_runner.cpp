@@ -3,9 +3,11 @@
 
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/prefix_cache.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/core/qwen3next_runner.hpp>
+#include <m1infer/core/warm_turn.hpp>
 #include <m1infer/weights/gguf.hpp>
 #include <m1infer/weights/weight_pack.hpp>
 
@@ -411,4 +413,171 @@ TEST_CASE("Qwen3NextRunner splits fused ssm_ba like Qwen35Moe's separate alpha/b
     moe_pool.unload();
     CHECK(next_ledger.reserved_bytes() == 0);
     CHECK(moe_ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Qwen3NextRunner warm prefix: linear and branched turns reuse SSM checkpoints and match cold prefill") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_q3n_warm.gguf"};
+    write_synthetic_hybrid_gguf(tmp.path, /*qwen3next=*/true);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen3NextConfig::from_weight_pack(pack);
+    REQUIRE(cfg.is_moe);
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL; // F16 gate+up+down
+    lopts.expert_cache_capacity_bytes_override = 16 * slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+    REQUIRE(pool.is_loaded());
+
+    Qwen3NextRunnerOptions ropts;
+    ropts.max_chunk_tokens = 64;
+    ropts.no_shader_cache = true;
+    auto runner = std::make_unique<Qwen3NextRunner>(pool, cfg, &ledger, ropts);
+
+    // sys is not page-aligned, so the branch below reuses a partially filled KV
+    // page and must copy it (CoW) before writing the divergent suffix.
+    std::vector<std::int32_t> sys(40);
+    for (std::size_t i = 0; i < sys.size(); ++i) {
+        sys[i] = static_cast<std::int32_t>((i * 7 + 3) % 256);
+    }
+    auto turn1 = sys;
+    for (int i = 0; i < 8; ++i) turn1.push_back((i * 11 + 5) % 256);
+    auto turn2_linear = turn1;
+    for (int i = 0; i < 8; ++i) turn2_linear.push_back((i * 13 + 17) % 256);
+    auto turn3_branch = sys;
+    for (int i = 0; i < 10; ++i) turn3_branch.push_back((i * 19 + 101) % 256);
+
+    const auto argmax = [](const std::vector<float>& v) -> std::int32_t {
+        return static_cast<std::int32_t>(
+            std::distance(v.begin(), std::max_element(v.begin(), v.end())));
+    };
+
+    // Cold Prefill baselines (F16 KV, matching the Prefix Pool below).
+    auto cold_st2 = runner->create_prefix_state(512, m1infer::metal::KvQuantType::F16);
+    const auto cold2 = runner->eval_logits_f32(turn2_linear, cold_st2, 0);
+    auto cold_st3 = runner->create_prefix_state(512, m1infer::metal::KvQuantType::F16);
+    const auto cold3 = runner->eval_logits_f32(turn3_branch, cold_st3, 0);
+
+    Qwen35PrefixPool prefix_pool(cfg, ledger, /*max_pool_pages=*/16, /*max_ram_bytes=*/0,
+                                 m1infer::metal::KvQuantType::F16);
+    auto warm_st = prefix_pool.create_active_state(512);
+
+    // Turn 1 populates the cache and captures SystemBoundary(40) + TurnTip(48).
+    WarmPrefillOptions w1;
+    w1.branch_id = 1;
+    w1.system_prefix_len = 40;
+    WarmPrefillResult r1;
+    (void)runner->eval_logits_f32_warm(turn1, prefix_pool, warm_st, w1, &r1);
+    CHECK(r1.cache_n == 0);
+    CHECK(r1.prompt_n == 48);
+    CHECK(r1.checkpoints_captured == 2);
+
+    // The TurnTip checkpoint is the SSM state at the turn boundary.
+    const auto tip = prefix_pool.cache().lookup(turn1);
+    REQUIRE(tip.checkpoint != nullptr);
+    CHECK(tip.checkpoint->token_pos == turn1.size());
+    CHECK(tip.checkpoint->kind == CheckpointKind::TurnTip);
+    CHECK(tip.checkpoint->accounted_bytes > 0);
+
+    // Turn 2: linear continuation reuses the TurnTip checkpoint and only
+    // evaluates the 8 new tokens.
+    WarmPrefillOptions w2;
+    w2.branch_id = 1;
+    WarmPrefillResult r2;
+    const auto warm2 = runner->eval_logits_f32_warm(turn2_linear, prefix_pool, warm_st, w2, &r2);
+    CHECK(r2.cache_n == 48);
+    CHECK(r2.prompt_n == 8);
+    CHECK(cosine(warm2, cold2) > 0.9999);
+    CHECK(argmax(warm2) == argmax(cold2));
+
+    // Turn 3: branched turn diverges inside the SystemBoundary page, restoring
+    // the SSM checkpoint at 40 and CoW-ing the KV page.
+    WarmPrefillOptions w3;
+    w3.branch_id = 2;
+    WarmPrefillResult r3;
+    const auto warm3 = runner->eval_logits_f32_warm(turn3_branch, prefix_pool, warm_st, w3, &r3);
+    CHECK(r3.cache_n == 40);
+    CHECK(r3.prompt_n == 10);
+    CHECK(cosine(warm3, cold3) > 0.9999);
+    CHECK(argmax(warm3) == argmax(cold3));
+    CHECK(prefix_pool.cache().stats().cow_copies >= 1);
+
+    prefix_pool.release();
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Qwen3NextRunner 32-token continuation from a warm prefix matches cold prefill") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_q3n_cont.gguf"};
+    write_synthetic_hybrid_gguf(tmp.path, /*qwen3next=*/true);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen3NextConfig::from_weight_pack(pack);
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+    lopts.expert_cache_capacity_bytes_override = 16 * slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+    REQUIRE(pool.is_loaded());
+
+    Qwen3NextRunnerOptions ropts;
+    ropts.max_chunk_tokens = 64;
+    ropts.no_shader_cache = true;
+    auto runner = std::make_unique<Qwen3NextRunner>(pool, cfg, &ledger, ropts);
+
+    std::vector<std::int32_t> prompt(20);
+    for (std::size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<std::int32_t>((i * 5 + 9) % 256);
+    }
+    constexpr int kContinuation = 32;
+
+    // Cold baseline: prefill the prompt, then greedily continue 32 tokens.
+    auto cold_st = runner->create_prefix_state(512, m1infer::metal::KvQuantType::F16);
+    const auto cold_logits = runner->eval_logits_f32(prompt, cold_st, 0);
+    std::vector<std::uint32_t> cold_tokens;
+    std::uint32_t next = static_cast<std::uint32_t>(
+        std::distance(cold_logits.begin(),
+                      std::max_element(cold_logits.begin(), cold_logits.end())));
+    for (int i = 0; i < kContinuation; ++i) {
+        cold_tokens.push_back(next);
+        const auto cands =
+            runner->decode_step(static_cast<std::int32_t>(next), prompt.size() + i, cold_st);
+        next = cands[0].token_id;
+    }
+
+    // Warm: turn 1 prefills and captures the turn tip; turn 2 is a 100% hit.
+    Qwen35PrefixPool prefix_pool(cfg, ledger, /*max_pool_pages=*/16, /*max_ram_bytes=*/0,
+                                 m1infer::metal::KvQuantType::F16);
+    auto warm_st = prefix_pool.create_active_state(512);
+    WarmPrefillOptions w;
+    w.branch_id = 1;
+    WarmPrefillResult r1;
+    (void)runner->eval_logits_f32_warm(prompt, prefix_pool, warm_st, w, &r1);
+    CHECK(r1.cache_n == 0);
+    CHECK(r1.checkpoints_captured == 1); // TurnTip(prompt.size())
+
+    WarmPrefillResult r2;
+    const auto warm_logits = runner->eval_logits_f32_warm(prompt, prefix_pool, warm_st, w, &r2);
+    CHECK(r2.cache_n == prompt.size());
+    CHECK(r2.prompt_n == 0);
+    CHECK(cosine(warm_logits, cold_logits) > 0.999);
+
+    // The warm state must continue identically to the cold one for 32 greedy
+    // tokens (the hybrid SSM state + KV pages were restored, not re-derived).
+    std::uint32_t warm_next = static_cast<std::uint32_t>(
+        std::distance(warm_logits.begin(), std::max_element(warm_logits.begin(), warm_logits.end())));
+    for (int i = 0; i < kContinuation; ++i) {
+        CHECK(warm_next == cold_tokens[static_cast<std::size_t>(i)]);
+        const auto cands = runner->decode_step(static_cast<std::int32_t>(cold_tokens[i]),
+                                               prompt.size() + i, warm_st);
+        warm_next = cands[0].token_id;
+    }
+
+    prefix_pool.release();
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
 }
