@@ -302,6 +302,24 @@ TEST_CASE("GgufFile accepts qwen4exp BF16 indexer tensors and Uint64 metadata ar
     CHECK(gguf.shard_count() == 1);
 }
 
+TEST_CASE("GgufFile accepts the qwen3next architecture") {
+    GgufBuilder b;
+    b.write_header(3, 1, 2);
+    b.write_kv_string("general.architecture", "qwen3next");
+    b.write_kv_u32("qwen3next.block_count", 48);
+    b.write_tensor_info("token_embd.weight", {256}, GgmlType::IQ4_XS, 0);
+    b.pad_to(32);
+    b.append_zero_bytes(136);
+
+    TempFile tmp("m1infer_qwen3next.gguf", b.buf);
+    GgufFile gguf = GgufFile::open(tmp.path);
+
+    CHECK(gguf.architecture() == "qwen3next");
+    CHECK(gguf.get_u32("qwen3next.block_count") == 48);
+    REQUIRE(gguf.find_tensor("token_embd.weight") != nullptr);
+    CHECK(gguf.find_tensor("token_embd.weight")->type == GgmlType::IQ4_XS);
+}
+
 TEST_CASE("GgufFile aggregates split GGUF shards from the first shard") {
     // Shard 1 of 2: metadata + one F32 tensor.
     GgufBuilder b0;
