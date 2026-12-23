@@ -385,7 +385,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 const auto geometry =
                     m1infer::weights::ple_table_geometry(bench_pack);
                 if (geometry.valid()) {
-                    constexpr std::uint64_t kSlotTarget = 144ULL * 1024;
+                    constexpr std::uint64_t kSlotTarget = 16ULL * 1024;
                     constexpr std::uint64_t kCacheBytes = 128ULL * 1024 * 1024;
                     const auto layout = m1infer::core::PleTableLayout::from_geometry(
                         geometry, static_cast<std::uint32_t>(std::max<std::uint64_t>(

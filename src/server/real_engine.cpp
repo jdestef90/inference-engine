@@ -1449,7 +1449,7 @@ private:
             layout, ple_backing_.data(), capacity, ledger_);
     }
 
-    static constexpr std::uint64_t kPleSlotTargetBytes = 144ULL * 1024;
+    static constexpr std::uint64_t kPleSlotTargetBytes = 16ULL * 1024;
     static constexpr std::uint64_t kPleCacheBytes = 128ULL * 1024 * 1024;
 
     RealEngineConfig cfg_;

@@ -392,6 +392,27 @@ LayerPlan plan_mode_a(ExpertCache& cache, std::uint32_t layer,
     return plan;
 }
 
+std::optional<LayerPrefetchPlan> plan_layer_prefetch(const ExpertCache& cache,
+                                                     std::uint32_t layer,
+                                                     std::uint32_t expert_count,
+                                                     std::uint32_t ring_slots) {
+    LayerPrefetchPlan plan;
+    plan.ring_slot_of.assign(expert_count, kNoRingSlot);
+    for (std::uint32_t e = 0; e < expert_count; ++e) {
+        if (cache.contains(expert_key(layer, e))) {
+            continue;
+        }
+        if (plan.experts_to_stream.size() >= ring_slots) {
+            return std::nullopt;
+        }
+        const auto slot = static_cast<std::uint32_t>(plan.experts_to_stream.size());
+        plan.ring_slot_of[e] = static_cast<std::int32_t>(slot);
+        plan.experts_to_stream.push_back(e);
+        plan.ring_slots.push_back(slot);
+    }
+    return plan;
+}
+
 DecodePartition partition_decode_token(ExpertCache& cache, std::uint32_t layer,
                                        std::span<const std::uint32_t> routed_experts) {
     DecodePartition out;

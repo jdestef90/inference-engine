@@ -422,9 +422,34 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
     ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t n_experts = cfg_.n_experts;
     const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+    // Double-buffered ring: a layer's MoE reads one side while the next layer's
+    // prefetch fills the other. Layer l-1 completed before layer l starts, so
+    // the alternate side is free.
+    const std::uint32_t ring_side = layer & 1u;
     auto* table = reinterpret_cast<metal::MoEExpertSlot*>(
         static_cast<std::uint8_t*>(scratch_.contents()) + layers_[layer].slot_table_offset);
     for (std::uint32_t e = 0; e < n_experts; ++e) table[e] = {0u, 0u};
+
+    // Whole-layer prefetch started by the previous layer: its I/O overlapped
+    // that layer's GPU work, so the table is resolved from the cache (peek, no
+    // policy mutation) plus the prefetched ring side, and the wait below is
+    // normally already satisfied.
+    if (mode_a && cur_prefetch_.active && cur_prefetch_.layer == layer) {
+        for (std::uint32_t e = 0; e < n_experts; ++e) {
+            if (const auto slot = cache.peek(expert_key(layer, e)); slot.has_value()) {
+                table[e] = {0u, *slot};
+            } else {
+                table[e] = {1u, static_cast<std::uint32_t>(cur_prefetch_.ring_slot_of[e])};
+            }
+        }
+        pending_batch_ = cur_prefetch_.batch;
+        pending_stream_ = true;
+        cur_prefetch_ = {};
+        if (layer + 1 < n_trunk_) {
+            start_prefetch(layer + 1, ring_side ^ 1u);
+        }
+        return;
+    }
 
     std::vector<std::uint32_t> distinct;
     {
@@ -435,8 +460,11 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
     }
     std::vector<ExpertLoadItem> loads;
     if (distinct.empty()) {
-        pending_batch_ = submit_expert_loads(layer, loads, 0);
+        pending_batch_ = submit_expert_loads(layer, loads, mode_a ? ring_side : 0u);
         pending_stream_ = true;
+        if (mode_a && layer + 1 < n_trunk_) {
+            start_prefetch(layer + 1, ring_side ^ 1u);
+        }
         return;
     }
 
@@ -492,8 +520,49 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
     for (const auto& [e, p] : by_expert) {
         table[e] = {p.pool_id, p.slot_index};
     }
-    pending_batch_ = submit_expert_loads(layer, loads, 0);
+    pending_batch_ = submit_expert_loads(layer, loads, mode_a ? ring_side : 0u);
     pending_stream_ = true;
+    if (mode_a && layer + 1 < n_trunk_) {
+        start_prefetch(layer + 1, ring_side ^ 1u);
+    }
+}
+
+std::uint64_t Qwen4ExpMetalRunner::ring_side_offset(std::uint32_t side) const {
+    return static_cast<std::uint64_t>(side) * pool_->budget().staging_slots_per_side *
+           pool_->slot_stride_bytes();
+}
+
+void Qwen4ExpMetalRunner::start_prefetch(std::uint32_t layer, std::uint32_t side) {
+    drain_prefetch();
+    const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+    const auto plan = plan_layer_prefetch(pool_->expert_cache(), layer, cfg_.n_experts,
+                                         slots_per_side);
+    if (!plan.has_value()) {
+        return; // too many misses for one ring side: per-layer loads stay
+    }
+    std::vector<ExpertLoadItem> items;
+    items.reserve(plan->experts_to_stream.size());
+    for (std::size_t i = 0; i < plan->experts_to_stream.size(); ++i) {
+        items.push_back({plan->experts_to_stream[i], 1u, plan->ring_slots[i]});
+    }
+    cur_prefetch_.layer = layer;
+    cur_prefetch_.side = side;
+    cur_prefetch_.ring_slot_of = plan->ring_slot_of;
+    cur_prefetch_.batch = submit_expert_loads(layer, items, side);
+    cur_prefetch_.active = true;
+}
+
+void Qwen4ExpMetalRunner::drain_prefetch() {
+    if (!cur_prefetch_.active) {
+        return;
+    }
+    try {
+        cur_prefetch_.batch.wait();
+    } catch (...) {
+        // A failed prefetch is re-raised by the layer that consumes it; here we
+        // only guarantee the ring writes are finished before it is reused.
+    }
+    cur_prefetch_ = {};
 }
 
 void Qwen4ExpMetalRunner::wait_experts() {
@@ -1119,11 +1188,12 @@ void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tok
     res.expert_cache = pool_->expert_cache_buffer().native_buffer();
     res.expert_cache_offset = 0;
     res.staging_ring = pool_->staging_ring_buffer().native_buffer();
-    res.staging_ring_offset = 0;
+    const bool mode_a = n_tokens >= kModeBMaxTokens;
+    // Mode A double-buffers the ring side per layer; Mode B keeps side 0.
+    res.staging_ring_offset = ring_side_offset(mode_a ? (layer & 1u) : 0u);
     res.slot_table = scratch_.native_buffer();
     res.slot_table_offset = layers_[layer].slot_table_offset;
     res.slot_stride_bytes = pool_->slot_stride_bytes();
-    const bool mode_a = n_tokens >= kModeBMaxTokens;
     res.prepare_experts = [this, layer, mode_a](std::span<const std::uint32_t> routed) {
         prepare_experts(layer, routed, mode_a);
     };
@@ -1186,11 +1256,14 @@ void Qwen4ExpMetalRunner::run_moe_experts(std::uint32_t layer, std::uint32_t n_t
     if (prof.enabled()) prof.start();
     wait_experts();
     if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.io_wait"));
+    // Mode A alternates ring sides per layer; Mode B keeps side 0.
+    const std::uint32_t ring_side =
+        n_tokens >= kModeBMaxTokens ? (layer & 1u) : 0u;
     moe_kernels_.encode_moe_forward(
         enc, to_metal_quant(lv.ssm.expert_layout.gate_type),
         to_metal_quant(lv.ssm.expert_layout.down_type), metal::MoEActivation::SwiGLU,
         pool_->expert_cache_buffer().native_buffer(), 0,
-        pool_->staging_ring_buffer().native_buffer(), 0,
+        pool_->staging_ring_buffer().native_buffer(), ring_side_offset(ring_side),
         scratch_.native_buffer(), slot_table_offset, pool_->slot_stride_bytes(),
         lv.ssm.expert_layout.gate_offset, lv.ssm.expert_layout.up_offset,
         lv.ssm.expert_layout.down_offset, nullptr, 0, sb, x_ffn_offset, sb, off_topk_ids_,
@@ -1396,6 +1469,19 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
     const std::uint32_t T = static_cast<std::uint32_t>(chunk.size());
     const std::size_t H = static_cast<std::size_t>(hc) * d;
     StageProfiler& prof = StageProfiler::instance();
+    const bool mode_a = T >= kModeBMaxTokens;
+    if (mode_a) {
+        // A deferred decode FFN may still read a ring side; reap it before the
+        // prefetch writes the ring.
+        reap_deferred();
+        start_prefetch(0, 0);
+    }
+    // If the chunk unwinds with a prefetch in flight, finish its writes before
+    // the ring can be reused.
+    struct PrefetchDrain {
+        Qwen4ExpMetalRunner* self;
+        ~PrefetchDrain() { self->drain_prefetch(); }
+    } prefetch_drain{this};
 
     auto* host = static_cast<std::uint8_t*>(scratch_.contents());
     auto* ids = reinterpret_cast<std::uint32_t*>(host + off_token_ids_);
