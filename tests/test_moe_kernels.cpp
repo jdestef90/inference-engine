@@ -846,7 +846,13 @@ void run_moe_gemm_isolation_bench(TestEnv& env,
     std::vector<double> base_tf, fused_tf, down_tf;
     double max_load = 0.0;
     int contended = 0;
-    constexpr double kQuietLoadMax = 2.0;
+    // Default 2.0 (the #94 quiet ceiling). M1INFER_QUIET_LOAD_MAX lets a
+    // contended shared host still record samples, which are then labelled
+    // PROVISIONAL instead of INVALID - never silently dropped.
+    const double kQuietLoadMax = [] {
+        const char* s = std::getenv("M1INFER_QUIET_LOAD_MAX");
+        return s != nullptr ? std::atof(s) : 2.0;
+    }();
     for (int t = 0; t < trials; ++t) {
         const bool fused_first = (t % 2) != 0;
         for (int slot = 0; slot < 2; ++slot) {
@@ -1195,7 +1201,10 @@ TEST_SUITE("MoEKernels") {
         // The end-to-end run was expert-I/O-bound and could not resolve the
         // kernel; here the GEMM is the whole timed region.
         TestEnv env;
-        const std::uint32_t shapes[] = {64u, 128u, 256u, 512u};
+        // 1/8/16/32 are the decode regime (M=1 is one routed pair per expert):
+        // the 64-row M tile then does 64x the matrix work per real pair, which
+        // is where the decode gather-GEMM efficiency is decided (#208).
+        const std::uint32_t shapes[] = {1u, 8u, 16u, 32u, 64u, 128u, 256u, 512u};
         std::uint32_t seed = 7300u;
         for (const std::uint32_t tokens : shapes) {
             INFO("tokens=" << tokens);

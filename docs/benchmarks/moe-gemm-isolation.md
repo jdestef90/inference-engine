@@ -17,15 +17,18 @@ re-attempt").
   gather-GEMM dispatches through the experimental
   `MoEKernels::encode_moe_gemm_bench` entry point. No binning, no expert
   transfer, no token reduction in the timed region.
-- Shapes: `M` tokens in `{64, 128, 256, 512}`, `d_model = 2048`, `d_ff = 512`,
-  `top_k = 8`, 8 experts, pairs `= M * top_k` (`512 … 4096`) routed round-robin
-  so every expert bucket has an even pair count. Gate/up is IQ4_XS, down is
+- Shapes: `M` tokens in `{1, 8, 16, 32, 64, 128, 256, 512}`, `d_model = 2048`,
+  `d_ff = 512`, `top_k = 8`, 8 experts, pairs `= M * top_k` (`8 … 4096`) routed
+  round-robin so every expert bucket has an even pair count. `M = 1` is the
+  decode regime (one routed pair per expert) added for bucket #208. Gate/up is IQ4_XS, down is
   IQ4_NL (the real Qwen/Gemma split), SwiGLU, F16 activations.
 - Statistics: **median of 5** GPU-timestamped windows (`commit_and_wait_gpu_ms`,
   i.e. `GPUEndTime - GPUStartTime`) per kernel, 8 dispatches per window, two
   warm-up windows discarded. The 1-minute load average is sampled per window;
   a window above the `2.0` quiet ceiling is dropped (`OK` / `PROVISIONAL` /
   `INVALID`, same convention as `docs/benchmarks/gemm-throughput.md`).
+  `M1INFER_QUIET_LOAD_MAX` overrides the ceiling so a contended shared host can
+  still record labelled `PROVISIONAL` samples instead of dropping every window.
 - TFLOP/s: `2 * M * N * K / seconds` per GEMM. Gate+up is two GEMMs over the
   gathered rows (`2 * 2 * pairs * d_ff * d_model`); down is one
   (`2 * pairs * d_model * d_ff`). The pure math lives in
@@ -76,6 +79,26 @@ cmake --build build --target test_moe_gemm_bench_math test_moe_kernels -j8
 | 512 | 4096 | 32 | **0.982** | 0.745 | **-24.1%** | 0.977 |
 
 `h_max_abs = 0` for the baseline-vs-fused `h_out` in every shape.
+
+### Decode-regime shapes (M = 1 … 32, #208)
+
+Added for bucket #208: at `M = 1` every expert has one routed pair, yet the
+gather-GEMM still runs the 64-row tile and its grid is identical to `M = 64`.
+Measured on a **contended** host (load 2.08-2.39, `M1INFER_QUIET_LOAD_MAX=8`, so
+`PROVISIONAL`), per-dispatch ms derived from the median TFLOP/s:
+
+| M | pairs | gate_up ms | down ms | gate_up TFLOP/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 8 | 1.99 | 1.04 | 0.0169 |
+| 8 | 64 | 1.99 | 1.05 | 0.135 |
+| 16 | 128 | 2.00 | 1.06 | 0.268 |
+| 32 | 256 | 2.05 | 1.08 | 0.524 |
+| 64 | 512 | 2.17 | 1.13 | 0.990 |
+
+Useful work grows 64x from M=1 to M=64 while time grows 9%: the kernel is
+weight-staging bound, so the M=1 dispatch is ~98% wasted rows. This is the
+decode gather-GEMV headroom recorded in
+[`../research/2026-12-23-qwen36-bucket.md`](../research/2026-12-23-qwen36-bucket.md).
 
 ## Verdict: reject the gate+up A-staging fusion
 
