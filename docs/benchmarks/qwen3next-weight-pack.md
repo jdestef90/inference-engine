@@ -70,27 +70,50 @@ parity cosine=1.000000 token_match=32/32 cache_n=13 restored=0
 Both gates pass on the packed path: Prefill is bit-identical, and the warm
 branch reproduces all 32 continuation tokens.
 
-## 4. Packed vs raw decode (short tier, 256 tokens)
+## 4. Packed vs raw A/B (short and medium tiers)
 
-Two samples per source, same prompt and settings, alternated to spread any
-drift. Expert-cache hit/miss counts are identical on both sources
-(110,025 hits / 15,856 misses, hit rate **0.87**) because routing is
-deterministic.
+Re-run 2026-12-23 with a rebuilt pack: three samples per source per tier,
+alternated (raw, packed, packed, raw, raw, packed) to cancel drift. Same
+prompt, greedy (`--temperature 0`), Q8_0 KV, `--tier short|medium`. One bench
+at a time; no builds or tests ran during measurement. Generated token counts
+are identical per tier on both sources (256 short, 905 medium).
 
-| Source | Decode tok/s | Median | Prefill tok/s | Expert-cache hit rate |
+### Samples
+
+| Tier | Source | Decode tok/s | Prefill tok/s | Hit rate | Load avg (1m, before -> after) |
+|---|---|---:|---:|---:|---|
+| short | raw | 5.64 | 2.85 | 0.87 | 1.30 -> 1.84 |
+| short | packed | 6.24 | 3.36 | 0.87 | 1.84 -> 2.20 |
+| short | packed | 6.16 | 3.43 | 0.87 | 2.20 -> 1.82 |
+| short | raw | 5.62 | 2.99 | 0.87 | 1.82 -> 2.00 |
+| short | raw | 5.58 | 3.05 | 0.87 | 2.00 -> 2.56 |
+| short | packed | 6.17 | 3.36 | 0.87 | 2.56 -> 1.84 |
+| medium | raw | 5.39 | 3.03 | 0.90 | 1.84 -> 1.78 |
+| medium | packed | 5.88 | 3.37 | 0.90 | 1.78 -> 1.68 |
+| medium | packed | 5.87 | 3.45 | 0.90 | 1.68 -> 1.56 |
+| medium | raw | 5.38 | 3.03 | 0.90 | 1.56 -> 1.87 |
+| medium | raw | 5.38 | 3.06 | 0.90 | 1.87 -> 2.25 |
+| medium | packed | 5.86 | 3.36 | 0.90 | 2.25 -> 1.62 |
+
+### Medians
+
+| Tier | Metric | raw | packed | packed/raw |
 |---|---|---:|---:|---:|
-| raw `.gguf` | 5.58, 5.60 | **5.59** | 3.05, 3.03 | 0.87 |
-| `.m1pack` | 6.08, 6.20 | **6.14** | 3.40, 3.44 | 0.87 |
+| short | decode tok/s | 5.62 | 6.17 | **1.10x** |
+| short | prefill tok/s | 2.99 | 3.36 | **1.12x** |
+| medium | decode tok/s | 5.38 | 5.87 | **1.09x** |
+| medium | prefill tok/s | 3.03 | 3.37 | **1.11x** |
 
-Packed / raw: **1.10x decode** (6.14 / 5.59) and **~1.13x prefill**
-(~3.42 / ~3.04). The gain is the expected one: each expert miss is a single
-aligned `pread()` from the pack instead of 2-3 unaligned reads from the GGUF.
+Hit/miss counts are identical for every pair at a given tier (short:
+110,025 / 15,856 = 0.87; medium: 392,212 / 45,189 = 0.90) because routing is
+deterministic. The packed advantage appears in all six paired samples on both
+tiers and both metrics, so the direction and rough size hold.
 
-Quiet Run labelling: the 1-minute load average was 1.6-2.05 during these runs
-(another session was active on the host), so samples at or above 2.0 are
-**contended**; all six runs are kept above, none is dropped. The hit rate
-matches the #203 baseline exactly, and the packed/raw ratio is consistent
-across both sample pairs, so contention does not change the conclusion.
+Quiet Run labelling: the 1-minute load average never dropped below 1.30
+(WindowServer and opencode sessions), so every sample is **contended** by the
+stated rule; all are kept, none is dropped. Swap did not grow: 103.69 MiB used
+across all 12 runs. Absolute tok/s are contended numbers; the ratio is the
+usable result.
 
 ## 5. Rotation gate
 
