@@ -45,7 +45,9 @@ const Gpt2ByteTable& gpt2_table() {
 
 // `tokenizer.ggml.pre` selects the pre-tokenizer variant. Only qwen4 differs
 // from the original qwen35 rules; every other value (including absent) keeps
-// the existing behavior.
+// the existing behavior. In particular qwen2 (Qwen3-Next) intentionally maps
+// to Qwen35: llama.cpp's LLAMA_VOCAB_PRE_TYPE_QWEN2 also excludes combining
+// marks from a letter run, so no separate variant is needed (ticket #200).
 Qwen35Tokenizer::PreTokenizer pre_tokenizer_from_name(std::string_view pre) {
     if (pre == "qwen4") return Qwen35Tokenizer::PreTokenizer::Qwen4;
     return Qwen35Tokenizer::PreTokenizer::Qwen35;
