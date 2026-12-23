@@ -277,6 +277,93 @@ TEST_CASE("pack_gguf_to_m1pack and WeightPack::open preserve qwen35moe metadata,
     }
 }
 
+TEST_CASE("qwen3next packs shared experts dense and routed experts as expert extents") {
+    TempDir tmp("qwen3next_pack");
+    const auto gguf_path = tmp.path / "qwen3next.gguf";
+    const auto m1pack_path = tmp.path / "qwen3next.m1pack";
+
+    struct TensorSpec {
+        std::string name;
+        std::vector<std::uint64_t> dims;
+        GgmlType type;
+        std::uint8_t seed;
+        std::uint64_t offset = 0;
+        std::uint64_t byte_size = 0;
+    };
+
+    // One hybrid layer: shared experts (dense) plus 2 routed experts.
+    std::vector<TensorSpec> specs = {
+        {"token_embd.weight", {256, 4}, GgmlType::IQ4_XS, 1},
+        {"blk.0.attn_norm.weight", {256}, GgmlType::F32, 2},
+        {"blk.0.ffn_gate_inp.weight", {256, 2}, GgmlType::F32, 3},
+        {"blk.0.ffn_gate_inp_shexp.weight", {256}, GgmlType::F32, 4},
+        {"blk.0.ffn_gate_shexp.weight", {256, 32}, GgmlType::Q8_0, 5},
+        {"blk.0.ffn_up_shexp.weight", {256, 32}, GgmlType::Q8_0, 6},
+        {"blk.0.ffn_down_shexp.weight", {256, 32}, GgmlType::Q8_0, 7},
+        {"blk.0.ffn_gate_exps.weight", {256, 32, 2}, GgmlType::IQ4_XS, 8},
+        {"blk.0.ffn_up_exps.weight", {256, 32, 2}, GgmlType::IQ4_XS, 9},
+        {"blk.0.ffn_down_exps.weight", {256, 32, 2}, GgmlType::IQ4_XS, 10},
+    };
+
+    std::uint64_t rel_off = 0;
+    for (auto& s : specs) {
+        std::array<std::uint64_t, 4> d = {1, 1, 1, 1};
+        for (std::size_t i = 0; i < s.dims.size(); ++i) d[i] = s.dims[i];
+        s.byte_size = compute_tensor_bytes(d, static_cast<std::uint32_t>(s.dims.size()), s.type);
+        s.offset = rel_off;
+        rel_off = ((rel_off + s.byte_size + 31) / 32) * 32;
+    }
+
+    GgufBuilder b;
+    b.write_header(3, specs.size(), 2);
+    b.write_kv_string("general.architecture", "qwen3next");
+    b.write_kv_u32("qwen3next.block_count", 1);
+
+    for (const auto& s : specs) {
+        b.write_tensor_info(s.name, s.dims, s.type, s.offset);
+    }
+    b.pad_to(32);
+    const std::uint64_t data_start = b.buf.size();
+    for (const auto& s : specs) {
+        b.pad_to(32);
+        REQUIRE(b.buf.size() - data_start == s.offset);
+        b.append_pattern(static_cast<std::size_t>(s.byte_size), s.seed);
+    }
+
+    {
+        std::ofstream out(gguf_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(b.buf.data()), static_cast<std::streamsize>(b.buf.size()));
+    }
+
+    const PackResult res = pack_gguf_to_m1pack(gguf_path, m1pack_path, {.verify_after_write = true});
+    CHECK(res.architecture == "qwen3next");
+    CHECK(res.layer_count == 1);
+    CHECK(res.expert_count == 2);
+    CHECK(res.dense_tensor_count == 7);
+    CHECK(res.expert_extent_count == 2);
+    CHECK(verify_pack_bit_parity(gguf_path, m1pack_path));
+
+    const WeightPack wp = WeightPack::open(m1pack_path);
+    CHECK(wp.format_version() == 2);
+    CHECK(wp.architecture() == "qwen3next");
+
+    // Shared experts stay in the dense region; only routed experts stream.
+    for (const char* name : {"blk.0.ffn_gate_inp_shexp.weight",
+                             "blk.0.ffn_gate_shexp.weight",
+                             "blk.0.ffn_up_shexp.weight",
+                             "blk.0.ffn_down_shexp.weight"}) {
+        CHECK(wp.find_dense_tensor(name) != nullptr);
+    }
+    for (const char* name : {"blk.0.ffn_gate_exps.weight",
+                             "blk.0.ffn_up_exps.weight",
+                             "blk.0.ffn_down_exps.weight"}) {
+        CHECK(wp.find_dense_tensor(name) == nullptr);
+    }
+    for (std::uint32_t e = 0; e < 2; ++e) {
+        CHECK(wp.find_expert(0, e) != nullptr);
+    }
+}
+
 TEST_CASE("pack_gguf_to_m1pack handles gemma4 fused ffn_gate_up_exps and dense ffn_down_exps.scale") {
     TempDir tmp("gemma4_moe");
     const auto gguf_path = tmp.path / "gemma4.gguf";
