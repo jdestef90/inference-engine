@@ -47,6 +47,8 @@ struct Qwen35Config {
     // (blk.40 nextn/MTP layers are excluded when nextn_predict_layers > 0).
     std::string architecture = "qwen35";
     bool is_moe = false;
+    // Qwen3-Next pre-repeats GDN Q/K to n_v_heads; see GatedDeltaNetConfig.
+    bool gdn_kv_head_repeat_interleave = false;
     std::uint32_t n_experts = 0;
     std::uint32_t top_k_experts = 8;
     std::uint32_t expert_ff = 0;
@@ -72,6 +74,8 @@ struct Qwen35Config {
         // the kernel's generic 1e-12 default is the wrong epsilon here (#128).
         c.l2_eps = rms_norm_eps;
         c.ssm_a_is_log = false;
+        // Qwen3-Next pre-repeats Q/K before the GDN op (notes 02 §2b).
+        c.kv_head_repeat_interleave = gdn_kv_head_repeat_interleave;
         return c;
     }
 
