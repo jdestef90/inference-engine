@@ -72,8 +72,16 @@ def family(stage):
         return "embed"
     if s.startswith("output_head") or s.startswith("lm_head"):
         return "output_head"
-    if s.startswith("L") and "." in s and s.split(".")[-1] in ("attn", "gdn"):
-        return _p(phase, s.split(".")[-1])
+    if s.startswith("L") and "." in s:
+        suffix = s.split(".")[-1]
+        if suffix in ("attn", "gdn"):
+            return _p(phase, suffix)
+        # Gemma slides a window on some layers; keep the raw name's distinction
+        # in the log but fold both attention variants into one family.
+        if suffix == "attn_swa":
+            return _p(phase, "attn")
+    if s.startswith("mtp.verify.L"):
+        return "mtp.verify.attn" if "attn" in s.split(".")[-1] else "mtp.verify.other"
     if s == "gpu":
         return _p(phase, "gpu")
     return _p(phase, "other") if phase else s
