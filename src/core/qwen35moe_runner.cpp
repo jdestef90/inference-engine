@@ -784,7 +784,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             if (l + 1 < cfg_.n_layers) {
                 next_prefetch = maybe_prefetch(l + 1, cur_prefetch.side ^ 1u);
             }
-            kernels_.wait_completed(cmd);
+            prof.lap_gpu("moe.prefill_attn_gpu", kernels_.wait_completed_gpu_ms(cmd));
         } else {
             if (joined) {
                 const auto wall_begin = std::chrono::steady_clock::now();
@@ -943,12 +943,14 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     }
                     kernels_.end_compute_encoder(enc2);
                     kernels_.commit_async(cmd2);
+                    prof.start();
                     try {
                         batch.wait();
                     } catch (...) {
                         kernels_.wait_completed(cmd2);
                         throw;
                     }
+                    prof.lap("moe.prefill_wave_io_wait");
                     kernels_.wait_completed(cmd2);
                 }
             }
