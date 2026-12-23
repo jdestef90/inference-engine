@@ -13,6 +13,8 @@
 #include <m1infer/weights/gguf.hpp>
 #include <m1infer/weights/weight_pack.hpp>
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -686,4 +688,55 @@ TEST_CASE("qwen3next serve family loads, generates, reports status and unloads")
     engine->unload();
     CHECK_FALSE(engine->status().loaded);
     CHECK(engine->resident_model_bytes() == 0);
+}
+
+TEST_CASE("qwen3next Prefix Store persists and restores a warm prefix across restart") {
+    TempFile tmp{std::filesystem::temp_directory_path() /
+                 "m1infer_synth_qwen3next_store.gguf"};
+    write_synthetic_hybrid_gguf(tmp.path, /*qwen3next=*/true, /*trivial_moe=*/false,
+                                /*with_tokenizer=*/true);
+    const auto store_dir = std::filesystem::temp_directory_path() /
+                           ("m1infer_q3n_prefix_store_" + std::to_string(::getpid()));
+
+    m1infer::server::ModelEntry entry;
+    entry.id = "qwen3next-store-test";
+    entry.path = tmp.path;
+
+    m1infer::server::RealEngineConfig cfg;
+    cfg.no_shader_cache = true;
+    cfg.max_memory_gib = 3.0;
+    cfg.prefix_store_dir = store_dir;
+
+    m1infer::server::ResolvedSampling greedy;
+    greedy.temperature = 0.0f;
+    m1infer::server::GenerationCallbacks cbs;
+    // The Prefix Store only flushes >= min_sync_flush_tokens (512).
+    const std::string prompt(700, 'a');
+
+    {
+        auto engine = m1infer::server::make_unified_engine(cfg);
+        const auto r = engine->generate(entry, prompt, greedy, /*max_tokens=*/1,
+                                       /*seed=*/0, cbs);
+        CHECK(r.prompt_tokens == 700);
+        CHECK(r.timings.cache_n == 0);
+        (void)engine->flush_prefix_state_on_shutdown();
+        const auto st = engine->status();
+        CHECK(st.prefix_store_segments >= 1);
+        CHECK(st.prefix_store_bytes > 0);
+        engine->unload();
+    }
+
+    {
+        auto engine = m1infer::server::make_unified_engine(cfg);
+        const auto r = engine->generate(entry, prompt, greedy, /*max_tokens=*/1,
+                                       /*seed=*/0, cbs);
+        CHECK(r.prompt_tokens == 700);
+        // The prefix was restored from disk rather than re-prefilled cold.
+        CHECK(r.timings.cache_n > 0);
+        CHECK(r.timings.prefix_restore_ms > 0.0);
+        engine->unload();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(store_dir, ec);
 }
