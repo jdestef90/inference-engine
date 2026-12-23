@@ -27,6 +27,10 @@ struct GatedDeltaNetConfig {
     float q_scale = 0.0f; // 0.0f = 1.0f / sqrt(d_head)
     bool ssm_a_is_log = true; // true: a_exp = -exp(ssm_a); false: a_exp = ssm_a (GGUF)
     GdnGateActivation gate_activation = GdnGateActivation::Silu;
+    // Qwen3-Next repeats Q/K up to n_v_heads before the GDN op, so the
+    // effective v->k mapping is vh / (n_v_heads / n_k_heads) rather than the
+    // modulo mapping used by Qwen3.5/Qwen4. Default false keeps those exact.
+    bool kv_head_repeat_interleave = false;
 
     std::uint32_t qkv_dim() const {
         return (2 * n_k_heads + n_v_heads) * d_head;

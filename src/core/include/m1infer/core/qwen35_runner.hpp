@@ -72,6 +72,8 @@ struct Qwen35Config {
         // the kernel's generic 1e-12 default is the wrong epsilon here (#128).
         c.l2_eps = rms_norm_eps;
         c.ssm_a_is_log = false;
+        // Qwen3-Next pre-repeats Q/K before the GDN op (notes 02 §2b).
+        c.kv_head_repeat_interleave = architecture == "qwen3next";
         return c;
     }
 
