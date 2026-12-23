@@ -122,4 +122,10 @@ std::string json_object_from_kv_pairs(
     const std::vector<std::pair<std::string, std::string>>& kvs);
 std::optional<std::string> parse_gemma_tool_args_json(std::string_view args_text);
 
+// Parse a Qwen-family JSON tool-call body (the Qwen3-Next template shape):
+// `{"name": "...", "arguments": {...}}` or an arguments string holding a JSON
+// object. Returns {name, arguments-object-json}.
+std::optional<std::pair<std::string, std::string>> parse_qwen_tool_json(
+    std::string_view body);
+
 } // namespace m1infer::server

@@ -285,7 +285,7 @@ m1infer_add_test(test_qwen35moe_runner
 
 m1infer_add_test(test_qwen3next_runner
   SOURCES test_qwen3next_runner.cpp
-  LIBS m1infer::core)
+  LIBS m1infer::core m1infer::server)
 
 m1infer_add_test(test_gemma4moe_runner
   SOURCES test_gemma4moe_runner.cpp

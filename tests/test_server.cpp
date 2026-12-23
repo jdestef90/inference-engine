@@ -83,6 +83,46 @@ TEST_CASE("stream parser: single and parallel tool calls") {
     CHECK(p.finish_reason(false) == "tool_calls");
 }
 
+TEST_CASE("stream parser: qwen3next reasoning and JSON tool calls") {
+    StreamParser p(qwen3next_stream_grammar());
+    p.push("<think>");
+    p.push("check the forecast");
+    p.push("</think>Looking it up. ");
+    // Qwen3-Next's chat template wraps a JSON object, not the qwen35 XML
+    // <function=...> grammar: <tool_call>{"name": ..., "arguments": {...}}</tool_call>
+    p.push("<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>");
+    p.push("<tool_call>\n{\"name\": \"noop\", \"arguments\": {}}\n</tool_call>");
+    p.flush();
+    REQUIRE(p.tool_calls().size() == 2);
+    CHECK(p.tool_calls()[0].name == "get_weather");
+    CHECK(p.tool_calls()[0].arguments == R"({"city":"Paris"})");
+    CHECK(p.tool_calls()[0].index == 0);
+    CHECK(p.tool_calls()[1].name == "noop");
+    CHECK(p.tool_calls()[1].arguments == "{}");
+    CHECK(p.tool_calls()[1].index == 1);
+    CHECK(p.reasoning_text() == "check the forecast");
+    CHECK(p.content_text() == "Looking it up. ");
+    CHECK(p.finish_reason(false) == "tool_calls");
+}
+
+TEST_CASE("stream parser: qwen3next JSON arguments as a string are parsed") {
+    StreamParser p(qwen3next_stream_grammar());
+    p.push("<tool_call>{\"name\": \"echo\", \"arguments\": \"{\\\"text\\\": \\\"hi\\\"}\"}</tool_call>");
+    p.flush();
+    REQUIRE(p.tool_calls().size() == 1);
+    CHECK(p.tool_calls()[0].name == "echo");
+    CHECK(p.tool_calls()[0].arguments == R"({"text":"hi"})");
+}
+
+TEST_CASE("stream parser: qwen3next malformed tool JSON falls back to raw content") {
+    StreamParser p(qwen3next_stream_grammar());
+    const std::string bad = "<tool_call>\n{\"name\": \"x\"\n</tool_call>";
+    p.push(bad);
+    p.flush();
+    CHECK(p.tool_calls().empty());
+    CHECK(p.content_text() == bad);
+}
+
 TEST_CASE("stream parser: truncated tool call at flush falls back to raw content") {
     StreamParser p(qwen35_stream_grammar());
     p.push("text ");
@@ -1682,6 +1722,30 @@ TEST_CASE("HTTP chat/completions: reasoning_budget > 0 signals decode-loop close
         CHECK(res->body.find(R"("name":"lookup")") != std::string::npos);
         CHECK(res->body.find(R"("finish_reason":"tool_calls")") != std::string::npos);
     }
+}
+
+TEST_CASE("HTTP chat/completions: qwen3next selects its JSON tool-call grammar") {
+    auto engine = std::make_unique<FakeEngine>();
+    FakeEngine* fake = engine.get();
+    fake->arch_str = "qwen3next";
+    // Qwen3-Next shares ChatML/think markers with qwen35 but its chat template
+    // emits JSON tool-call bodies, so the qwen35 XML parser would fall back to
+    // raw content.
+    fake->pieces = {"<think>", "thinking", "</think>Answer. ",
+                    "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"/tmp/a.txt\"}}\n</tool_call>"};
+    TestServer ts(std::move(engine));
+    auto cli = ts.client();
+
+    auto res = cli.Post("/v1/chat/completions",
+                        R"({"model":"fake-model","stream":true,"messages":[{"role":"user","content":"read it"}]})",
+                        "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->body.find(R"("reasoning_content":"thinking")") != std::string::npos);
+    CHECK(res->body.find(R"("content":"Answer. ")") != std::string::npos);
+    CHECK(res->body.find(R"("name":"read_file")") != std::string::npos);
+    CHECK(res->body.find(R"("/tmp/a.txt)") != std::string::npos);
+    CHECK(res->body.find(R"("finish_reason":"tool_calls")") != std::string::npos);
 }
 
 TEST_CASE("HTTP chat/completions: qwen4exp native reasoning and tool calls use the Qwen parser") {
