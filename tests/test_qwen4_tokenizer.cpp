@@ -199,3 +199,17 @@ TEST_CASE("qwen4 pre-tokenizer keeps combining marks in a letter run; qwen35 doe
     CHECK(open_tokenizer(legacy).encode(text, false) ==
           std::vector<std::int32_t>{101, 204, 129});
 }
+
+TEST_CASE("qwen2 pre-tokenizer (Qwen3-Next) keeps the qwen35 no-marks rules") {
+    // Decision for ticket #200: tokenizer.ggml.pre = "qwen2" (Qwen3-Next) maps
+    // to the existing qwen35 rules, matching llama.cpp's LLAMA_VOCAB_PRE_TYPE_QWEN2
+    // (a combining mark is not part of a letter run). No separate variant.
+    const auto vocab = make_vocab();
+    TempFile qwen2("m1infer_qwen2_tok.gguf", make_tokenizer_gguf(vocab, "qwen2"));
+    const auto tok = open_tokenizer(qwen2);
+    CHECK(tok.pre_tokenizer() == Qwen35Tokenizer::PreTokenizer::Qwen35);
+    CHECK_FALSE(tok.ignore_merges());
+
+    const std::string text = "e\xCC\x81"; // e + U+0301 COMBINING ACUTE ACCENT
+    CHECK(tok.encode(text, false) == std::vector<std::int32_t>{101, 204, 129});
+}
