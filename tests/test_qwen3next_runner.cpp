@@ -8,6 +8,8 @@
 #include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/core/qwen3next_runner.hpp>
 #include <m1infer/core/warm_turn.hpp>
+#include <m1infer/server/generation_engine.hpp>
+#include <m1infer/server/model_registry.hpp>
 #include <m1infer/weights/gguf.hpp>
 #include <m1infer/weights/weight_pack.hpp>
 
@@ -66,6 +68,51 @@ void append_kv_f32(std::vector<std::uint8_t>& buf, std::string_view k, float v) 
     append_str(buf, k);
     append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Float32));
     append_f32(buf, v);
+}
+void append_kv_str_array(std::vector<std::uint8_t>& buf, std::string_view k,
+                         const std::vector<std::string>& values) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Array));
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::String));
+    append_u64(buf, values.size());
+    for (const auto& v : values) append_str(buf, v);
+}
+
+std::string utf8_encode(std::uint32_t cp) {
+    std::string out;
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    return out;
+}
+
+// GPT-2 byte-level alphabet: printable bytes map to themselves, the rest to
+// code points 256+n. A token list built from this round-trips arbitrary bytes.
+std::string gpt2_byte_to_utf8(std::uint8_t b) {
+    auto printable = [](int c) {
+        return (c >= 33 && c <= 126) || (c >= 161 && c <= 172) || (c >= 174 && c <= 255);
+    };
+    if (printable(b)) return std::string(1, static_cast<char>(b));
+    std::uint32_t n = 0;
+    for (int c = 0; c < 256; ++c) {
+        if (printable(c)) continue;
+        if (c == b) break;
+        ++n;
+    }
+    return utf8_encode(256 + n);
+}
+
+std::vector<std::string> byte_tokens() {
+    std::vector<std::string> tokens;
+    for (int b = 0; b < 256; ++b) tokens.push_back(gpt2_byte_to_utf8(static_cast<std::uint8_t>(b)));
+    return tokens;
 }
 
 std::uint16_t f32_to_f16(float x) {
@@ -169,7 +216,7 @@ void add_layer_common(std::vector<TensorSpec>& tensors, std::mt19937& rng, std::
 // natural head order. Both files are otherwise identical, so their logits
 // must agree.
 void write_synthetic_hybrid_gguf(const std::filesystem::path& path, bool qwen3next,
-                                 bool trivial_moe = false) {
+                                 bool trivial_moe = false, bool with_tokenizer = false) {
     constexpr std::uint32_t n_q = 4, n_kv = 2, d_head = 128;
     constexpr std::uint32_t ssm_k = 2, ssm_v = 4, ssm_d = 128;
     constexpr std::uint32_t ssm_inner = ssm_v * ssm_d;
@@ -273,6 +320,18 @@ void write_synthetic_hybrid_gguf(const std::filesystem::path& path, bool qwen3ne
     kv_u32(arch + ".ssm.time_step_rank", ssm_v);
     kv_u32(arch + ".ssm.inner_size", ssm_inner);
     kv_u32("tokenizer.ggml.eos_token_id", 255);
+    if (with_tokenizer) {
+        auto kv_str_array = [&](std::string_view k, const std::vector<std::string>& v) {
+            append_kv_str_array(hdr, k, v);
+            ++kv_count;
+        };
+        kv_str("tokenizer.ggml.model", "gpt2");
+        kv_str("tokenizer.ggml.pre", "qwen2");
+        kv_str_array("tokenizer.ggml.tokens", byte_tokens());
+        kv_str_array("tokenizer.ggml.merges", {});
+        kv_str("tokenizer.chat_template",
+               "<|im_start|>user\n{{ m.content }}<|im_end|>\n<|im_start|>assistant\n");
+    }
     std::memcpy(hdr.data() + 16, &kv_count, 8);
 
     std::uint64_t cur_off = 0;
@@ -580,4 +639,51 @@ TEST_CASE("Qwen3NextRunner 32-token continuation from a warm prefix matches cold
     runner.reset();
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("qwen3next serve family loads, generates, reports status and unloads") {
+    TempFile tmp{std::filesystem::temp_directory_path() /
+                 "m1infer_synth_qwen3next_srv.gguf"};
+    write_synthetic_hybrid_gguf(tmp.path, /*qwen3next=*/true, /*trivial_moe=*/false,
+                                /*with_tokenizer=*/true);
+
+    m1infer::server::ModelEntry entry;
+    entry.id = "qwen3next-test";
+    entry.path = tmp.path;
+
+    m1infer::server::RealEngineConfig cfg;
+    cfg.no_shader_cache = true;
+    cfg.max_memory_gib = 3.0;
+    auto engine = m1infer::server::make_unified_engine(cfg);
+
+    // Dispatch reaches the qwen3next family rather than falling through to
+    // qwen35 (which rejects the architecture at load time).
+    CHECK(engine->architecture(entry) == "qwen3next");
+    CHECK(engine->max_context_tokens(entry) > 0);
+    REQUIRE(engine->tokenize_prompt(entry, "hello") ==
+            std::vector<std::int32_t>{104, 101, 108, 108, 111});
+
+    m1infer::server::ResolvedSampling greedy;
+    greedy.temperature = 0.0f;
+    std::vector<std::string> pieces;
+    m1infer::server::GenerationCallbacks cbs;
+    cbs.on_token = [&](std::string_view p) { pieces.emplace_back(p); };
+    const auto r = engine->generate(entry, "hello", greedy, /*max_tokens=*/3,
+                                   /*seed=*/0, cbs);
+    CHECK(r.prompt_tokens == 5);
+    CHECK(r.timings.predicted_n == 3);
+    CHECK(pieces.size() == 3);
+
+    const auto loaded = engine->status();
+    REQUIRE(loaded.loaded);
+    CHECK(loaded.residency_mode == "Expert-Streamed");
+    CHECK(loaded.ledger_prefix_state_bytes > 0);
+
+    // Prefix Store hooks operate on the qwen3next pool, and unload releases
+    // every byte the family reserved.
+    (void)engine->flush_prefix_state_on_shutdown();
+    (void)engine->shed_cold_prefix_state();
+    engine->unload();
+    CHECK_FALSE(engine->status().loaded);
+    CHECK(engine->resident_model_bytes() == 0);
 }

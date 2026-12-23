@@ -10,6 +10,7 @@
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35_tokenizer.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
+#include <m1infer/core/qwen3next_runner.hpp>
 #include <m1infer/core/qwen4exp_metal_runner.hpp>
 #include <m1infer/core/qwen4exp_prefix.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
@@ -211,6 +212,19 @@ struct Qwen35Traits {
                                EmitFn&&, EnsurePagesFn&&, std::uint32_t&, bool&, bool&) {
         return false;
     }
+};
+
+// Qwen3-Next shares the qwen35 tokenizer/config/prefix-pool shape but is
+// always MoE and dispatches to the Qwen3NextRunner (fused group-interleaved
+// ssm_ba, repeat-interleaved GDN Q/K heads).
+struct Qwen3NextTraits : Qwen35Traits {
+    using MoeRunner = core::Qwen3NextRunner;
+
+    static constexpr const char* kUnsupportedMsg =
+        "m1infer serve: unsupported architecture (qwen3next runner only)";
+
+    static bool supports_arch(std::string_view arch) { return arch == "qwen3next"; }
+    static bool is_moe_arch(std::string_view, const Config&) { return true; }
 };
 
 struct Gemma4Traits {
@@ -1684,6 +1698,7 @@ public:
 
     EngineStatus status() const override {
         if (qwen35_ && qwen35_->loaded()) return qwen35_->status();
+        if (qwen3next_ && qwen3next_->loaded()) return qwen3next_->status();
         if (gemma4_ && gemma4_->loaded()) return gemma4_->status();
         if (qwen4_ && qwen4_->loaded()) return qwen4_->status();
         EngineStatus st;
@@ -1712,6 +1727,7 @@ public:
     std::size_t flush_prefix_state_on_shutdown() override {
         std::size_t n = 0;
         if (qwen35_) n += qwen35_->flush_prefix_state_on_shutdown();
+        if (qwen3next_) n += qwen3next_->flush_prefix_state_on_shutdown();
         if (gemma4_) n += gemma4_->flush_prefix_state_on_shutdown();
         if (qwen4_) n += qwen4_->flush_prefix_state_on_shutdown();
         return n;
@@ -1720,6 +1736,7 @@ public:
     std::size_t shed_cold_prefix_state() override {
         std::size_t n = 0;
         if (qwen35_) n += qwen35_->shed_cold_prefix_state();
+        if (qwen3next_) n += qwen3next_->shed_cold_prefix_state();
         if (gemma4_) n += gemma4_->shed_cold_prefix_state();
         if (qwen4_) n += qwen4_->shed_cold_prefix_state();
         return n;
@@ -1728,6 +1745,7 @@ public:
     bool trim_expert_cache(std::size_t bytes) override {
         bool trimmed = false;
         if (qwen35_) trimmed = qwen35_->trim_expert_cache(bytes) || trimmed;
+        if (qwen3next_) trimmed = qwen3next_->trim_expert_cache(bytes) || trimmed;
         if (gemma4_) trimmed = gemma4_->trim_expert_cache(bytes) || trimmed;
         if (qwen4_) trimmed = qwen4_->trim_expert_cache(bytes) || trimmed;
         return trimmed;
@@ -1737,6 +1755,7 @@ public:
         std::function<bool(std::size_t)> callback) override {
         trim_callback_ = callback;
         if (qwen35_) qwen35_->set_expert_cache_trim_callback(callback);
+        if (qwen3next_) qwen3next_->set_expert_cache_trim_callback(callback);
         if (gemma4_) gemma4_->set_expert_cache_trim_callback(callback);
         if (qwen4_) qwen4_->set_expert_cache_trim_callback(callback);
     }
@@ -1744,15 +1763,18 @@ public:
     void set_prefill_chunk_tokens(std::uint32_t tokens) override {
         desired_chunk_tokens_ = tokens;
         if (qwen35_) qwen35_->set_prefill_chunk_tokens(tokens);
+        if (qwen3next_) qwen3next_->set_prefill_chunk_tokens(tokens);
         if (gemma4_) gemma4_->set_prefill_chunk_tokens(tokens);
         if (qwen4_) qwen4_->set_prefill_chunk_tokens(tokens);
     }
 
     std::uint32_t prefill_chunk_tokens() const override {
         if (qwen35_ && qwen35_->loaded()) return qwen35_->prefill_chunk_tokens();
+        if (qwen3next_ && qwen3next_->loaded()) return qwen3next_->prefill_chunk_tokens();
         if (gemma4_ && gemma4_->loaded()) return gemma4_->prefill_chunk_tokens();
         if (qwen4_ && qwen4_->loaded()) return qwen4_->prefill_chunk_tokens();
         if (qwen35_) return qwen35_->prefill_chunk_tokens();
+        if (qwen3next_) return qwen3next_->prefill_chunk_tokens();
         if (gemma4_) return gemma4_->prefill_chunk_tokens();
         if (qwen4_) return qwen4_->prefill_chunk_tokens();
         return desired_chunk_tokens_;
@@ -1760,12 +1782,13 @@ public:
 
     void unload() override {
         if (qwen35_) qwen35_->unload();
+        if (qwen3next_) qwen3next_->unload();
         if (gemma4_) gemma4_->unload();
         if (qwen4_) qwen4_->unload();
     }
 
 private:
-    enum class Family { Qwen35, Gemma4, Qwen4Exp };
+    enum class Family { Qwen35, Qwen3Next, Gemma4, Qwen4Exp };
 
     std::string peek_architecture(const core::ModelDescriptor& entry) {
         const auto canonical = entry.canonical_path();
@@ -1796,6 +1819,13 @@ private:
                     configure(*qwen4_);
                 }
                 return *qwen4_;
+            case Family::Qwen3Next:
+                if (!qwen3next_) {
+                    qwen3next_ =
+                        std::make_unique<PagedFamilyStrategy<Qwen3NextTraits>>(cfg_, ledger_);
+                    configure(*qwen3next_);
+                }
+                return *qwen3next_;
             case Family::Qwen35:
             default:
                 if (!qwen35_) {
@@ -1813,6 +1843,7 @@ private:
 
     FamilyStrategy& strategy_for(const core::ModelDescriptor& entry) {
         const std::string arch = peek_architecture(entry);
+        if (arch == "qwen3next") return make(Family::Qwen3Next);
         if (arch == "gemma4") return make(Family::Gemma4);
         if (arch == "qwen4exp") return make(Family::Qwen4Exp);
         return make(Family::Qwen35);
@@ -1820,6 +1851,7 @@ private:
 
     void unload_others(FamilyStrategy& keep) {
         if (qwen35_ && qwen35_.get() != &keep) qwen35_->unload();
+        if (qwen3next_ && qwen3next_.get() != &keep) qwen3next_->unload();
         if (gemma4_ && gemma4_.get() != &keep) gemma4_->unload();
         if (qwen4_ && qwen4_.get() != &keep) qwen4_->unload();
     }
@@ -1827,6 +1859,7 @@ private:
     RealEngineConfig cfg_;
     core::MemoryLedger ledger_;
     std::unique_ptr<PagedFamilyStrategy<Qwen35Traits>> qwen35_;
+    std::unique_ptr<PagedFamilyStrategy<Qwen3NextTraits>> qwen3next_;
     std::unique_ptr<PagedFamilyStrategy<Gemma4Traits>> gemma4_;
     std::unique_ptr<Qwen4ExpFamilyStrategy> qwen4_;
     mutable std::mutex arch_mutex_;
