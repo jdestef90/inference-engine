@@ -147,6 +147,12 @@ the session scratch dir; paths `Q` = `src/core/qwen35moe_runner.cpp`, `G` =
   deferring the embed command-buffer wait in the Gemma MoE runner measured
   71.14 vs 71.02 tok/s prefill and 4.85 vs 4.85 tok/s decode (median of 3,
   identical output). Reverted. Same masking by expert streaming as above.
+- **Grouped optimistic decode (sub-lever 3).** Tried on
+  `ticket/223-grouped-optimistic-decode`: splitting the optimistic pass into
+  `G` layer groups with SSM snapshots at the boundaries measured 3.18-3.26 vs
+  4.58 tok/s decode at a 0.70 hit rate (median of 3, G = 4/8, identical greedy
+  output) - 29-31% slower, because 98-100% of groups still miss and replay at
+  that hit rate. See [`2026-12-23-grouped-optimistic-decode.md`](2026-12-23-grouped-optimistic-decode.md).
 
 ### What must be measured before ranking further
 
