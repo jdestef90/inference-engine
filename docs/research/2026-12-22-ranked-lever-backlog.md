@@ -37,6 +37,7 @@ verdicts are provisional until re-measured on an idle machine.
 | 4 | Memory Ledger ceiling | 13.5 / 12.0 / 11.0 GiB | Qwen3.6-35B-A3B, 512 | 70.57 / 71.14 / 71.80 | 2.77 / 2.71 / 2.65 | prefill +1.7% at 11 GiB, decode −4% | **Reject** (no win; keep 13.5) |
 | 5 | Q4 attention splits | default / 4 / 8 | Qwen3.5-4B, 2048 | 132.82 / 132.98 / 132.89 | 7.41 / 7.41 / 7.42 | ≤ 0.2% | **Reject** |
 | 6 | MoE gate+up A-staging fusion (one gathered A stage per K, gate and up back to back) | fused loop vs two loops | Qwen3.6-35B-A3B, 512 | 73.37 vs 73.28 t/s (median of 8 pairs) | identical output | **+0.1%** | **Reject** (end-to-end I/O-bound at 0% Expert Cache hit) |
+| 7 | Gemma host-side batch: Expert Cache slot mirror + deferred embed wait | mirror + defer vs baseline | Gemma-4-26B-A4B, 512 / 48 | 71.14 vs 71.02 t/s (median of 3) | 4.85 vs 4.85 tok/s | prefill +0.2%, decode 0% | **Reject** (identical output; no > 2% gain) |
 
 Notes:
 
@@ -49,6 +50,18 @@ Notes:
   prefill is flat-to-slightly-worse and decode gets worse.
 - Qwen3.6 decode samples at this context are noisy (one 0.75 tok/s outlier);
   nothing there clears the 2% plateau with confidence.
+
+### Reading the flat results
+
+The three MoE prototypes (gate+up fusion, slot mirror, embed deferral) all came
+back at ≤ 0.2% with identical output, and every MoE run showed a low Expert
+Cache hit rate (0–42% on these prompts) with near-zero attributed `io_wait`.
+The consistent explanation is that the MoE path is limited by expert
+streaming and wave scheduling, not by host-side or GEMM micro-work: those
+changes are masked. That re-ranks the remaining work toward I/O and
+scheduling levers (Expert Cache hit rate, pread overlap, Prefill Staging Ring,
+grouped optimistic decode) and says a micro-optimization needs an isolated
+microbenchmark to be judged at all.
 
 ## Prototype-pending levers, ranked
 
@@ -101,7 +114,7 @@ the session scratch dir; paths `Q` = `src/core/qwen35moe_runner.cpp`, `G` =
 | 1 | Decompose the joined CB with per-phase GPU timestamps | `Q:758-760`, `G:788-801` | Turns the opaque bucket into attention vs shared expert vs routed GEMV vs event wait; prerequisite for ranking the rest | Low / Low |
 | 2 | Fuse the gate+up K loop in prefill gather-GEMM (stage A once) | `SH:1065-1070`, `SH:859-882` | Halves A staging and K-loop barriers for the gate/up pair; staging is ~21% of GEMM time. **Measured end-to-end: +0.1% → rejected** (the run was I/O-bound at 0% hit rate; needs a GEMM microbenchmark to resolve the kernel effect) | Medium / Low-Med |
 | 3 | Grouped optimistic decode: G layer groups, replay only the missed group | `Q:1127-1256`, `G:1155-1257` | Makes the optimistic floor reachable below 100% hit rate; replay drops from 1 token to 1/G | High / High |
-| 4 | Port the Qwen slot-table mirror to Gemma + defer the embed wait | `G:598-606`, `G:521-532` vs `Q:446-451`, `Q:621-631` | 1.5% measured for the mirror on Qwen; embed is one CB round trip per Gemma token | Low / Low |
+| 4 | Port the Qwen slot-table mirror to Gemma + defer the embed wait | `G:598-606`, `G:521-532` vs `Q:446-451`, `Q:621-631` | 1.5% was measured for the mirror on Qwen; embed is one CB round trip per Gemma token. **Measured end-to-end: prefill +0.2%, decode 0% → rejected** | Low / Low |
 | 5 | Defer the Mode-A host I/O wait to the next drain | `Q:823`, `G:856` | Host stops blocking on I/O already fenced by a GPU event; ring is double-buffered | Low-Med / Med |
 | 6 | `peek()` instead of `lookup()` in the Mode-A slot-table scan | `Q:803`, `G:838` | Stops 256 LRU/stat mutations per layer and the inflated hit rate (`ES:214-240`) | Low / Low |
 | 7 | Fuse top-k + router-finalize; merge residual adds | `Q:380-386`, `G:727-733`, `Q:430-444`, `G:654-686` | 1-3 fewer dispatches per layer on the GEMV-bound path | Low / Low |
@@ -129,6 +142,11 @@ the session scratch dir; paths `Q` = `src/core/qwen35moe_runner.cpp`, `G` =
   not prove the kernel change is worthless - it proves end-to-end cannot
   resolve it. Measure the GEMM in isolation (`docs/benchmarks/gemm-throughput.md`)
   before spending more time here.
+- **Gemma slot mirror + embed deferral end-to-end.** Tried on
+  `integration/spec-199-work`: mirroring the Expert Cache slot table and
+  deferring the embed command-buffer wait in the Gemma MoE runner measured
+  71.14 vs 71.02 tok/s prefill and 4.85 vs 4.85 tok/s decode (median of 3,
+  identical output). Reverted. Same masking by expert streaming as above.
 
 ### What must be measured before ranking further
 
