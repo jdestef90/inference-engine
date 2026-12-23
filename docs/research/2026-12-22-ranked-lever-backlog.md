@@ -114,6 +114,12 @@ the session scratch dir; paths `Q` = `src/core/qwen35moe_runner.cpp`, `G` =
 - Splitting command buffers to overlap host encode (same doc).
 - Epilogue-barrier micro-optimizations: barriers inside the GEMM K loop are
   free at the measured ceiling.
+- **Decomposing the joined CB by disabling the join under profiling.** Tried on
+  `integration/spec-199-work`: gating the join on `!prof.enabled()` in both MoE
+  runners left the process blocked at 0% CPU for hours on a 16-token run (the
+  unjoined path waits per layer for expert I/O that the join otherwise
+  pipelines). Reverted. Decomposition needs counter sample buffers or
+  per-encoder laps inside the joined encoder, not an execution-path change.
 
 ### What must be measured before ranking further
 
