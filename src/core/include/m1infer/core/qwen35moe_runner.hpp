@@ -95,6 +95,20 @@ public:
     // GPU is the only waiter, so blocking drains stay at zero.
     std::uint64_t io_drains() const { return io_drains_; }
     std::uint64_t io_blocking_drains() const { return io_blocking_drains_; }
+    // Grouped optimistic decode prototype (#223). `optimistic_layer_groups` is
+    // 0 unless enabled (M1INFER_OPTIMISTIC_GROUPS): the historical whole-token
+    // pass. When > 0 the token is split into that many layer groups with an SSM
+    // snapshot at each boundary, and only a group whose routed experts missed
+    // is replayed. These accessors expose the prototype's bookkeeping so tests
+    // and measurement runs can read it.
+    std::uint32_t optimistic_layer_groups() const { return optimistic_layer_groups_; }
+    std::uint32_t grouped_group_passes() const { return grouped_group_passes_; }
+    std::uint32_t grouped_group_replays() const { return grouped_group_replays_; }
+    double grouped_snapshot_us() const { return grouped_snapshot_us_; }
+    double grouped_restore_us() const { return grouped_restore_us_; }
+    const std::vector<std::uint32_t>& optimistic_layer_misses() const {
+        return optimistic_layer_misses_;
+    }
 
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
@@ -183,6 +197,17 @@ private:
     RouterBuffers deferred_router_buffers(std::uint32_t layer) const;
     void snapshot_ssm_state(const ActivePrefixState& state);
     void restore_ssm_state(ActivePrefixState& state);
+    // Grouped optimistic decode (#223): snapshot/restore the SSM states and the
+    // hidden activation belonging to layers [l0, l1), and replay one group
+    // through the classic per-layer path.
+    void snapshot_group_state(const ActivePrefixState& state, std::uint32_t l0, std::uint32_t l1);
+    void restore_group_state(ActivePrefixState& state);
+    void run_classic_layer_range(std::uint32_t l0, std::uint32_t l1, std::uint32_t start_pos,
+                                 ActivePrefixState& state);
+    std::span<const metal::TopKCandidate> decode_step_grouped_optimistic(std::int32_t token_id,
+                                                                        std::uint32_t pos,
+                                                                        ActivePrefixState& state,
+                                                                        std::uint32_t top_k);
     std::span<const metal::TopKCandidate> decode_step_deferred_miss(std::int32_t token_id,
                                                                     std::uint32_t pos,
                                                                     ActivePrefixState& state,
@@ -277,6 +302,20 @@ private:
     // Pre-token SSM state for the optimistic pass; only captured when a
     // routed expert could actually be non-resident.
     std::vector<std::vector<std::uint8_t>> ssm_snapshot_;
+
+    // Grouped optimistic decode prototype (#223). Zero unless enabled.
+    std::uint32_t optimistic_layer_groups_ = 0;
+    std::uint32_t grouped_group_passes_ = 0;
+    std::uint32_t grouped_group_replays_ = 0;
+    double grouped_snapshot_us_ = 0.0;
+    double grouped_restore_us_ = 0.0;
+    std::vector<std::uint32_t> optimistic_layer_misses_;
+    struct SsmGroupSnapshot {
+        std::size_t ssm_index = 0;
+        std::vector<std::uint8_t> blob;
+    };
+    std::vector<SsmGroupSnapshot> ssm_group_snapshot_;
+    std::vector<std::uint8_t> hidden_group_snapshot_;
 
     std::uint32_t decode_slot_ = 0;
 };

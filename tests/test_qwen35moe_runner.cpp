@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -668,6 +669,84 @@ TEST_CASE("Qwen35MoeRunner deferred-miss decode: forced miss falls back and load
 
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0);
+}
+
+// #223: grouped optimistic decode must produce the same candidates as the
+// classic path while replaying only the groups that missed, and the SSM
+// snapshot/restore at group boundaries must be exact.
+TEST_CASE("Qwen35MoeRunner grouped optimistic decode matches classic") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_grouped.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen35Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+    std::vector<std::int32_t> tokens(16);
+    for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(20 + (i * 13) % 200);
+    }
+
+    std::vector<std::vector<m1infer::metal::TopKCandidate>> grouped(16);
+    std::uint32_t replays = 0;
+    double snapshot_us = 0;
+    double restore_us = 0;
+    {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        // Half the working set fits: a mix of clean and missed groups.
+        lopts.expert_cache_capacity_bytes_override = 6 * slot_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        setenv("M1INFER_OPTIMISTIC_GROUPS", "4", 1);
+        Qwen35MoeRunnerOptions ropts;
+        ropts.max_chunk_tokens = 300;
+        ropts.no_shader_cache = true;
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+        auto state = runner->create_prefix_state(4096);
+        for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+            const auto cands = runner->decode_step(tokens[i], i, state);
+            REQUIRE(!cands.empty());
+            grouped[i].assign(cands.begin(), cands.end());
+        }
+        unsetenv("M1INFER_OPTIMISTIC_GROUPS");
+        CHECK(runner->optimistic_layer_groups() == 4);
+        CHECK(runner->grouped_group_passes() ==
+              std::min<std::uint32_t>(4u, cfg.n_layers) * tokens.size());
+        replays = runner->grouped_group_replays();
+        snapshot_us = runner->grouped_snapshot_us();
+        restore_us = runner->grouped_restore_us();
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+    }
+    CHECK(replays > 0);
+    CHECK(snapshot_us > 0);
+    CHECK(restore_us > 0);
+
+    {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.expert_cache_capacity_bytes_override = 6 * slot_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        Qwen35MoeRunnerOptions ropts;
+        ropts.max_chunk_tokens = 300;
+        ropts.no_shader_cache = true;
+        ropts.deferred_miss_decode = false;
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+        auto state = runner->create_prefix_state(4096);
+        for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+            const auto cands = runner->decode_step(tokens[i], i, state);
+            REQUIRE(cands.size() == grouped[i].size());
+            bool identical = true;
+            for (std::size_t j = 0; j < cands.size(); ++j) {
+                identical = identical && cands[j].token_id == grouped[i][j].token_id &&
+                            cands[j].logit == grouped[i][j].logit;
+            }
+            CHECK(identical);
+        }
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+    }
 }
 
 // #123: the miss-heavy steady state (a cache far too small for the working

@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <unordered_map>
@@ -44,6 +46,13 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     deferred_miss_decode_ = opts.deferred_miss_decode;
     pipeline_expert_io_ = opts.pipeline_expert_io;
     min_miss_free_tokens_ = opts.min_miss_free_tokens;
+    // #223 prototype knob: 0 (unset) keeps the historical whole-token pass.
+    // A positive value splits the token into that many layer groups. This is a
+    // measurement knob, not a production option, so it is env-only.
+    if (const char* groups = std::getenv("M1INFER_OPTIMISTIC_GROUPS")) {
+        optimistic_layer_groups_ = static_cast<std::uint32_t>(std::max(0, std::atoi(groups)));
+    }
+    optimistic_layer_misses_.assign(cfg_.n_layers, 0u);
     if (!cfg_.is_moe) {
         throw std::runtime_error("Qwen35MoeRunner: config is not qwen35moe");
     }
@@ -200,6 +209,21 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
 }
 
 Qwen35MoeRunner::~Qwen35MoeRunner() {
+    if (std::getenv("M1INFER_OPTIMISTIC_STATS") != nullptr) {
+        // #223 measurement dump (env-gated, stderr): per-layer optimistic miss
+        // counts and the group-boundary snapshot/restore cost.
+        std::fprintf(stderr,
+                     "[optimistic] groups=%u passes=%u fallbacks=%u group_passes=%u "
+                     "group_replays=%u snapshot_us=%.1f restore_us=%.1f\n",
+                     optimistic_layer_groups_, deferred_miss_passes_,
+                     deferred_miss_fallbacks_, grouped_group_passes_, grouped_group_replays_,
+                     grouped_snapshot_us_, grouped_restore_us_);
+        std::fprintf(stderr, "[optimistic] layer_misses=");
+        for (std::uint32_t l = 0; l < optimistic_layer_misses_.size(); ++l) {
+            std::fprintf(stderr, "%s%u", l == 0 ? "" : ",", optimistic_layer_misses_[l]);
+        }
+        std::fprintf(stderr, "\n");
+    }
     pool_->expert_cache().remove_slot_change_hook(slot_mirror_hook_id_);
     // An in-flight expert batch holds a callback into this runner and targets
     // the staging ring: it must finish before the scratch/event go away.
@@ -534,6 +558,81 @@ void Qwen35MoeRunner::restore_ssm_state(ActivePrefixState& state) {
         std::memcpy(ssm.ssm_ptr(), blob.data() + ssm.conv_bytes(), ssm.ssm_bytes());
     }
 }
+
+void Qwen35MoeRunner::snapshot_group_state(const ActivePrefixState& state, std::uint32_t l0,
+                                           std::uint32_t l1) {
+    const auto t0 = std::chrono::steady_clock::now();
+    ssm_group_snapshot_.clear();
+    for (std::uint32_t l = l0; l < l1; ++l) {
+        if (state.layer_is_full_attention[l]) {
+            continue;
+        }
+        const std::size_t idx = state.layer_state_index[l];
+        const auto& ssm = state.ssm_states[idx];
+        SsmGroupSnapshot entry;
+        entry.ssm_index = idx;
+        entry.blob.resize(ssm.conv_bytes() + ssm.ssm_bytes());
+        std::memcpy(entry.blob.data(), ssm.conv_ptr(), ssm.conv_bytes());
+        std::memcpy(entry.blob.data() + ssm.conv_bytes(), ssm.ssm_ptr(), ssm.ssm_bytes());
+        ssm_group_snapshot_.push_back(std::move(entry));
+    }
+    if (l0 > 0) {
+        // Group 0 is preceded by the embedding write, which the caller redoes
+        // on replay; every later group starts from a settled hidden buffer.
+        hidden_group_snapshot_.resize(static_cast<std::size_t>(cfg_.d_model) * sizeof(std::uint16_t));
+        std::memcpy(hidden_group_snapshot_.data(),
+                    static_cast<std::uint8_t*>(scratch_.contents()) + off_hidden_,
+                    hidden_group_snapshot_.size());
+    }
+    grouped_snapshot_us_ +=
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void Qwen35MoeRunner::restore_group_state(ActivePrefixState& state) {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (const auto& entry : ssm_group_snapshot_) {
+        auto& ssm = state.ssm_states[entry.ssm_index];
+        std::memcpy(ssm.conv_ptr(), entry.blob.data(), ssm.conv_bytes());
+        std::memcpy(ssm.ssm_ptr(), entry.blob.data() + ssm.conv_bytes(), ssm.ssm_bytes());
+    }
+    if (!hidden_group_snapshot_.empty()) {
+        std::memcpy(static_cast<std::uint8_t*>(scratch_.contents()) + off_hidden_,
+                    hidden_group_snapshot_.data(), hidden_group_snapshot_.size());
+    }
+    grouped_restore_us_ +=
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void Qwen35MoeRunner::run_classic_layer_range(std::uint32_t l0, std::uint32_t l1,
+                                              std::uint32_t start_pos,
+                                              ActivePrefixState& state) {
+    pipeline_warm_cb_ = true;
+    pending_warm_cmd_ = nullptr;
+    pending_warm_enc_ = nullptr;
+    phase_sampler_.forget();
+    ActivationChunk act{scratch_.native_buffer(), off_hidden_, 1, start_pos, cfg_.d_model, false};
+    cur_prefetch_ = {};
+    for (std::uint32_t l = l0; l < l1; ++l) {
+        void* pass_cmd = pending_warm_cmd_;
+        pending_warm_cmd_ = nullptr;
+        act = run_layer_stage(pass_cmd, act, l, state).updated_activations;
+    }
+    pipeline_warm_cb_ = false;
+    if (pending_warm_cmd_ != nullptr) {
+        void* cmd = pending_warm_cmd_;
+        pending_warm_cmd_ = nullptr;
+        if (pending_warm_enc_ != nullptr) {
+            kernels_.end_compute_encoder(pending_warm_enc_);
+            pending_warm_enc_ = nullptr;
+            phase_sampler_.forget();
+        }
+        kernels_.commit_and_wait(cmd);
+        pending_dispatch_scope_.reset();
+    }
+    drain_pending_io();
+    cur_prefetch_ = {};
+}
+
 
 ExpertStreamer::Batch Qwen35MoeRunner::submit_expert_loads(std::uint32_t layer,
                                                            const std::vector<ExpertLoadItem>& items,
@@ -1310,6 +1409,135 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step_deferred_miss
     return std::span<const metal::TopKCandidate>(ptr, k);
 }
 
+std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step_grouped_optimistic(
+    std::int32_t token_id, std::uint32_t pos, ActivePrefixState& state, std::uint32_t top_k) {
+    void* sb = scratch_.native_buffer();
+    const std::uint32_t slot = decode_slot_ & 1u;
+    decode_slot_ ^= 1u;
+    ++deferred_miss_passes_;
+    auto* ids = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(scratch_.contents()) +
+                                                 off_token_ids_);
+    ids[0] = static_cast<std::uint32_t>(token_id);
+    StageProfiler& prof = StageProfiler::instance();
+
+    // Any deferred encoder from an earlier token must land before the buffers
+    // below are reused (same reap as decode_step_deferred_miss).
+    if (pending_warm_cmd_ != nullptr) {
+        void* tail = pending_warm_cmd_;
+        pending_warm_cmd_ = nullptr;
+        if (pending_warm_enc_ != nullptr) {
+            kernels_.end_compute_encoder(pending_warm_enc_);
+            pending_warm_enc_ = nullptr;
+            phase_sampler_.forget();
+        }
+        prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
+        pending_dispatch_scope_.reset();
+    }
+
+    const std::uint32_t groups =
+        std::clamp<std::uint32_t>(optimistic_layer_groups_, 1u, cfg_.n_layers);
+    const std::uint32_t k =
+        std::clamp<std::uint32_t>(top_k, 1u, std::min<std::uint32_t>(256u, cfg_.vocab_size));
+    ActivationChunk act{sb, off_hidden_, 1, pos, cfg_.d_model};
+    bool any_miss = false;
+
+    for (std::uint32_t g = 0; g < groups; ++g) {
+        const std::uint32_t l0 = static_cast<std::uint32_t>(
+            (static_cast<std::uint64_t>(g) * cfg_.n_layers) / groups);
+        const std::uint32_t l1 = static_cast<std::uint32_t>(
+            (static_cast<std::uint64_t>(g + 1) * cfg_.n_layers) / groups);
+        snapshot_group_state(state, l0, l1);
+        for (std::uint32_t l = l0; l < l1; ++l) {
+            build_slot_table_from_cache(l, deferred_router_buffers(l).slot_table);
+        }
+
+        void* cmd = kernels_.new_command_buffer();
+        if (g == 0) {
+            void* enc = kernels_.begin_compute_encoder(cmd);
+            kernels_.encode_embed_lookup(enc, token_embd_.qtype, token_embd_.mtl_buffer,
+                                         token_embd_.offset, sb, off_token_ids_, sb, off_hidden_, 1,
+                                         cfg_.d_model, true);
+            kernels_.end_compute_encoder(enc);
+        }
+        for (std::uint32_t l = l0; l < l1; ++l) {
+            const auto& lw = layers_[l];
+            const RouterBuffers rb = deferred_router_buffers(l);
+            void* enc = kernels_.begin_compute_encoder(cmd);
+            run_attn_phase(enc, lw, state, act, /*gpu_router=*/true, rb);
+            kernels_.encode_barrier(enc);
+            run_shared_expert(enc, lw, 1);
+            encode_layer_moe(enc, lw, 0, 1, cfg_.top_k_experts, rb.topk_ids, rb.topk_weights,
+                             off_moe_out_, 0, rb.slot_table, rb.topk_slots);
+            encode_residual_adds(enc, 1, true, false);
+            kernels_.end_compute_encoder(enc);
+        }
+        kernels_.commit_async(cmd);
+        prof.lap_gpu("moe.group", kernels_.wait_completed_gpu_ms(cmd));
+
+        bool group_miss = false;
+        for (std::uint32_t l = l0; l < l1; ++l) {
+            const auto* flag = reinterpret_cast<const std::uint32_t*>(
+                static_cast<const std::uint8_t*>(scratch_.contents()) +
+                deferred_router_buffers(l).miss_flag);
+            if (flag[0] != 0u) {
+                group_miss = true;
+                ++optimistic_layer_misses_[l];
+            }
+        }
+        ++grouped_group_passes_;
+        if (group_miss) {
+            any_miss = true;
+            ++grouped_group_replays_;
+            restore_group_state(state);
+            if (g == 0) {
+                // hidden holds the previous token's activation; the classic
+                // range expects this token's embedding.
+                void* ecmd = kernels_.new_command_buffer();
+                void* eenc = kernels_.begin_compute_encoder(ecmd);
+                kernels_.encode_embed_lookup(eenc, token_embd_.qtype, token_embd_.mtl_buffer,
+                                             token_embd_.offset, sb, off_token_ids_, sb, off_hidden_,
+                                             1, cfg_.d_model, true);
+                kernels_.end_compute_encoder(eenc);
+                kernels_.commit_and_wait(ecmd);
+            }
+            run_classic_layer_range(l0, l1, pos, state);
+        } else {
+            // Match the classic path's admission/promotion policy for a clean
+            // group (everything routed was resident, so these are promotions).
+            ExpertCache& cache = pool_->expert_cache();
+            for (std::uint32_t l = l0; l < l1; ++l) {
+                const RouterBuffers rb = deferred_router_buffers(l);
+                const auto* gid = reinterpret_cast<const std::uint32_t*>(
+                    static_cast<const std::uint8_t*>(scratch_.contents()) + rb.topk_ids);
+                for (std::uint32_t kk = 0; kk < cfg_.top_k_experts; ++kk) {
+                    (void)cache.lookup(expert_key(l, gid[kk]));
+                }
+            }
+        }
+    }
+
+    if (any_miss) {
+        miss_free_streak_ = 0;
+        ++deferred_miss_fallbacks_;
+    } else {
+        ++miss_free_streak_;
+    }
+
+    void* cmd = kernels_.new_command_buffer();
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    run_lm_head(enc, 0);
+    kernels_.encode_topk(enc, sb, off_logits_, sb, off_topk_out_[slot], sb, off_topk_scratch_,
+                         cfg_.vocab_size, k, false);
+    kernels_.end_compute_encoder(enc);
+    kernels_.commit_async(cmd);
+    prof.lap_gpu("moe.lm_head", kernels_.wait_completed_gpu_ms(cmd));
+
+    state.current_seq_len = pos + 1u;
+    const auto* ptr = reinterpret_cast<const metal::TopKCandidate*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_out_[slot]);
+    return std::span<const metal::TopKCandidate>(ptr, k);
+}
+
 std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t token_id,
                                                                   std::uint32_t pos,
                                                                   ActivePrefixState& state,
@@ -1326,6 +1554,11 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
     // experts instead of replaying the whole token (#127).
     bool provably_warm = false;
     bool use_deferred = false;
+    if (deferred_miss_decode_ && optimistic_layer_groups_ > 0) {
+        // #223 prototype: grouped optimistic pass. It tolerates misses (only
+        // the missed group is replayed), so it does not use the streak gate.
+        return decode_step_grouped_optimistic(token_id, pos, state, top_k);
+    }
     if (deferred_miss_decode_) {
         use_deferred = miss_free_streak_ >= min_miss_free_tokens_;
         if (!use_deferred) {
