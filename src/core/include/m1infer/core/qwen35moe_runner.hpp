@@ -130,6 +130,9 @@ private:
         // SSM
         TensorSlice attn_qkv, attn_gate, ssm_a, ssm_dt_bias, ssm_alpha, ssm_beta, ssm_conv1d,
             ssm_norm, ssm_out;
+        // Qwen3-Next packs beta and alpha into one group-interleaved
+        // ssm_ba [d_model, 2*n_v_heads] tensor instead.
+        TensorSlice ssm_ba;
         // Full attention
         TensorSlice attn_q, attn_k, attn_v, attn_output, attn_q_norm, attn_k_norm;
         bool is_full_attention = false;

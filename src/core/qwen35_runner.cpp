@@ -49,6 +49,7 @@ Qwen35Config config_from_kv(const Source& src, const std::string& arch,
     cfg.architecture = arch;
     // Qwen3-Next is a MoE model (512 experts, 10 active + shared expert).
     cfg.is_moe = arch == "qwen35moe" || arch == "qwen3next";
+    cfg.gdn_kv_head_repeat_interleave = arch == "qwen3next";
     const std::uint32_t block_count = src.get_u32(p + "block_count");
     if (cfg.is_moe) {
         cfg.nextn_predict_layers =
