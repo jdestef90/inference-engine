@@ -26,6 +26,7 @@ struct alignas(16) GdnParams {
     std::uint32_t ssm_a_is_log;
     std::uint32_t n_chunks;
     std::uint32_t gate_activation;
+    std::uint32_t kv_head_repeat_interleave;
 };
 
 constexpr std::uint32_t kGdnChunkSize = 64u;
@@ -182,6 +183,7 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
         cfg.ssm_a_is_log ? 1u : 0u,
         n_chunks,
         static_cast<std::uint32_t>(cfg.gate_activation),
+        cfg.kv_head_repeat_interleave ? 1u : 0u,
     };
 
     // Pass 1: causal conv1d + SiLU + conv_state update

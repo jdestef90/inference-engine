@@ -799,6 +799,31 @@ std::string json_object_from_kv_pairs(
     return args.dump();
 }
 
+std::optional<std::pair<std::string, std::string>> parse_qwen_tool_json(
+    std::string_view body) {
+    const json root = json::parse(body, nullptr, /*allow_exceptions=*/false);
+    if (root.is_discarded() || !root.is_object()) return std::nullopt;
+    const auto name_it = root.find("name");
+    if (name_it == root.end() || !name_it->is_string()) return std::nullopt;
+    std::string name = name_it->get<std::string>();
+    if (name.empty()) return std::nullopt;
+    json args = json::object();
+    const auto args_it = root.find("arguments");
+    if (args_it != root.end() && !args_it->is_null()) {
+        if (args_it->is_string()) {
+            auto parsed = json::parse(args_it->get<std::string>(), nullptr,
+                                      /*allow_exceptions=*/false);
+            if (parsed.is_discarded() || !parsed.is_object()) return std::nullopt;
+            args = std::move(parsed);
+        } else if (args_it->is_object()) {
+            args = *args_it;
+        } else {
+            return std::nullopt;
+        }
+    }
+    return std::make_pair(std::move(name), args.dump());
+}
+
 std::optional<std::string> parse_gemma_tool_args_json(std::string_view args_text) {
     GemmaValueParser parser{args_text, 0, true};
     json args = parser.parse_value();
