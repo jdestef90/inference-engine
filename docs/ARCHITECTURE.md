@@ -137,7 +137,7 @@ m1infer (CLI: serve | pack | bench)
 ### Two-Mode NVMe Expert Streaming & `Expert Cache`
 
 - **Transport**: 4 async I/O worker threads issuing `pread()` + `F_NOCACHE` directly into `MTLResourceStorageModeShared` buffers, synchronized with Metal via `MTLSharedEvent`.
-- **Mode A — Prefill (`≥ 256` tokens)**: Proactive next-layer prefetch into the double-buffered **Prefill Staging Ring** (`~700–832 MiB`), hiding ~90%+ of NVMe latency without polluting hot decode experts.
+- **Mode A — Prefill (`≥ 256` tokens)**: Proactive next-layer prefetch into the double-buffered **Prefill Staging Ring** (`~700–1280 MiB`), hiding ~90%+ of NVMe latency without polluting hot decode experts.
 - **Mode B — Decode & Small Turns (`< 256` tokens)**: **Cached-first wave splitting**—dispatch shared expert + **Expert Cache** hits immediately while streaming missing experts in parallel via `MTLSharedEvent`.
 - **Eviction**: Frequency-biased **SLRU / TinyLFU** **Expert Cache** targeting `≥ 90%` warm hit rate on `Qwen3.6-35B-A3B`.
 
@@ -173,7 +173,7 @@ m1infer (CLI: serve | pack | bench)
 - **Ceiling**: **`13.5 GiB` default hard ceiling** (overridable up to `14.0 GiB` via `--max-memory-gib`) + live `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` listener. *(Confirmed by live M1 telemetry: running `opencode` + `opencode serve` locally on the same host adds `~560 MiB` on top of the `~1.44 GiB` headless OS floor—`~2.0 GiB` total—leaving `13.5 GiB` as the safe default ceiling with `0.00 MiB` swap growth.)*
 - **Fixed load-time Residency Mode partitions**:
   - **RAM-Resident** (`Qwen3.5-4B` `2.71 GiB`, `Gemma-4-12b` + MTP `8.45 GiB`): pinned weights + `~0.50–0.55 GiB` scratch, with `100%` of remaining budget (`~10.2 GiB` / `~4.5 GiB`) available as lazy **Prefix State**.
-  - **Expert-Streamed** (`Qwen3.6-35B-A3B`, `Gemma-4-26B-A4B`): pinned non-experts (`1.60–2.40 GiB`) + permanently reserved **Prefill Staging Ring** (`~700–832 MiB`) + activation scratch (`~0.35 GiB`) + fixed `1.75 GiB` lazy **Prefix State** cap (`~150K–220K` tokens; multi-session `~140K` working sets spill evicted branch tips cleanly to the NVMe **Prefix Store**) + `100%` of remaining budget (`~8.3–9.0 GiB`) for the **Expert Cache**.
+  - **Expert-Streamed** (`Qwen3.6-35B-A3B`, `Gemma-4-26B-A4B`): pinned non-experts (`1.60–2.40 GiB`) + permanently reserved **Prefill Staging Ring** (`~700–1280 MiB`) + activation scratch (`~0.35 GiB`) + fixed `1.75 GiB` lazy **Prefix State** cap (`~150K–220K` tokens; multi-session `~140K` working sets spill evicted branch tips cleanly to the NVMe **Prefix Store**) + `100%` of remaining budget (`~7.8–9.0 GiB`) for the **Expert Cache**.
 
 ### Zero-Overlap Coordinator & Coexistence Contract
 

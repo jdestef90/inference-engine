@@ -837,7 +837,10 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 // cur_prefetch.event_value on completion (maybe_prefetch).
                 std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
                 for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-                    if (const auto slot = cache.lookup(expert_key(l, e)); slot.has_value()) {
+                    // Slot-table scan only: peek() keeps LRU/frequency and the
+                    // hit/miss counters untouched. Nothing is dispatched yet, so
+                    // there is nothing to pin (#222).
+                    if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
                         by_expert[e] = {e, 0u, *slot};
                     } else {
                         by_expert[e] = {e, 1u,
