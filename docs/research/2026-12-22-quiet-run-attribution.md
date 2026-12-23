@@ -96,6 +96,16 @@ itself (`opencode`) is part of that residual load; the machine's idle floor with
 2 logged-in users is around 1.6, so these runs sit close to the threshold and
 are labelled, not discarded.
 
+**Post-hoc contention disclosure.** After the runs, a concurrent agent session
+was found to be building and running tests for the Qwen3-Next work (#198) on
+the same machine. The numeric threshold above only caught the two runs it
+sampled over 2.0, but no run in this session can claim a fully idle machine:
+the concurrent build/test activity is a second contention source that the load
+average under-reports. Treat every absolute number here as **contended** and
+indicative; the per-stage *shares* remain useful for ranking, and relative
+A/B deltas remain indicative but are not Quiet Run medians until re-measured on
+an idle machine.
+
 ### Qwen3.5-4B (dense hybrid, 32 layers)
 
 | family | total ms | share | n |

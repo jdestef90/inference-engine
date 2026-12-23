@@ -18,10 +18,12 @@ default KV (Q8_0), 2048-token prompt for Qwen3.5-4B and 512-token prompt for the
 MoE models unless the lever changes it. `prefill_tps` and `decode_tps` come
 from the CLI summary line.
 
-Limitation: these lever runs were serialized on an otherwise-quiet machine but
-did not sample the load average per repetition (the #206 profile runs did).
-Deltas below 2% are treated as noise, which is the same plateau threshold the
-spec uses.
+Limitation: these lever runs were serialized on the same machine but did not
+sample the load average per repetition (the #206 profile runs did), and a
+concurrent Qwen3-Next build/test agent (#198) was active on the machine. Every
+number here is therefore **contended**: deltas below 2% are treated as noise,
+but a real gain under 2% could also be masked by that noise, so "Reject"
+verdicts are provisional until re-measured on an idle machine.
 
 ## Measured levers
 
