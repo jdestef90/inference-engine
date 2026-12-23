@@ -114,6 +114,38 @@ TEST_SUITE("ExpertCache SLRU/TinyLFU") {
         CHECK(ledger_delta == 0);
     }
 
+    TEST_CASE("slot-change hooks mirror admissions and evictions") {
+        ExpertCache cache(2ULL * MiB, MiB);
+        std::unordered_map<std::uint64_t, std::uint32_t> mirror;
+        const std::uint64_t hook = cache.add_slot_change_hook(
+            [&](std::uint64_t key, std::uint32_t slot, bool resident) {
+                if (resident) {
+                    mirror[key] = slot;
+                } else {
+                    mirror.erase(key);
+                }
+            });
+        const auto s0 = cache.insert(expert_key(0, 0));
+        const auto s1 = cache.insert(expert_key(0, 1));
+        REQUIRE(s0.has_value());
+        REQUIRE(s1.has_value());
+        CHECK(mirror.size() == 2);
+        CHECK(mirror.at(expert_key(0, 0)) == *s0);
+        // A third admission into the full cache evicts one entry: the mirror
+        // sees both the eviction and the admission, so it never goes stale.
+        REQUIRE(cache.insert(expert_key(0, 2)).has_value());
+        CHECK(mirror.size() == 2);
+        CHECK(mirror.count(expert_key(0, 2)) == 1);
+        cache.trim_bytes(MiB);
+        CHECK(mirror.size() == 1);
+        cache.clear();
+        CHECK(mirror.empty());
+        // A removed hook stops receiving changes.
+        cache.remove_slot_change_hook(hook);
+        REQUIRE(cache.insert(expert_key(1, 0)).has_value());
+        CHECK(mirror.empty());
+    }
+
     TEST_CASE("TinyLFU scaled decay window keeps MoE decode hit rate >= 0.90") {
         // MoE decode workload: 500-slot cache, 460 hot experts + cold noise.
         // With 320+ accesses/token across 40+ layers, a fixed 1024-access

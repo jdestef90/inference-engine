@@ -166,12 +166,35 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     off_token_ids_ = cur; cur = align256(cur + M * sizeof(std::uint32_t));
 
     scratch_ = metal::ScratchHeap(cur, device_.handle());
+    slot_mirror_.assign(static_cast<std::size_t>(cfg_.n_layers) * cfg_.n_experts,
+                        metal::MoEExpertSlot{kMoEInvalidPool, 0u});
+    {
+        ExpertCache& cache = pool_->expert_cache();
+        for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+            for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
+                if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
+                    slot_mirror_[static_cast<std::size_t>(l) * cfg_.n_experts + e] = {0u, *slot};
+                }
+            }
+        }
+        slot_mirror_hook_id_ = cache.add_slot_change_hook(
+            [this](std::uint64_t key, std::uint32_t slot, bool resident) {
+                const auto layer = static_cast<std::uint32_t>(key >> 32);
+                const auto expert = static_cast<std::uint32_t>(key & 0xffffffffu);
+                if (layer < cfg_.n_layers && expert < cfg_.n_experts) {
+                    slot_mirror_[static_cast<std::size_t>(layer) * cfg_.n_experts + expert] =
+                        resident ? metal::MoEExpertSlot{0u, slot}
+                                 : metal::MoEExpertSlot{kMoEInvalidPool, 0u};
+                }
+            });
+    }
     if (ledger_ != nullptr) {
         scratch_reserved_ = ledger_->reserve(page_align(scratch_.size()), LedgerCategory::Scratch);
     }
 }
 
 Qwen35MoeRunner::~Qwen35MoeRunner() {
+    pool_->expert_cache().remove_slot_change_hook(slot_mirror_hook_id_);
     // An in-flight expert batch holds a callback into this runner and targets
     // the staging ring: it must finish before the scratch/event go away.
     try {
@@ -421,16 +444,10 @@ void Qwen35MoeRunner::encode_residual_adds(void* cmd, std::uint32_t chunk_n, boo
 }
 
 void Qwen35MoeRunner::build_slot_table_from_cache(std::uint32_t layer, std::size_t table_off) {
-    ExpertCache& cache = pool_->expert_cache();
     auto* table = reinterpret_cast<metal::MoEExpertSlot*>(
         static_cast<std::uint8_t*>(scratch_.contents()) + table_off);
-    for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-        if (const auto slot = cache.peek(expert_key(layer, e)); slot.has_value()) {
-            table[e] = {0u, *slot};
-        } else {
-            table[e] = {kMoEInvalidPool, 0u};
-        }
-    }
+    std::memcpy(table, slot_mirror_.data() + static_cast<std::size_t>(layer) * cfg_.n_experts,
+                static_cast<std::size_t>(cfg_.n_experts) * sizeof(metal::MoEExpertSlot));
 }
 
 // True when every expert of every layer is resident, so an optimistic decode
@@ -657,15 +674,9 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     };
     // Warm decode: index every resident expert so GPU-resolved routes can read
     // their row offsets without the host knowing which experts were routed.
-    auto build_slot_table_from_cache = [&]() {
-        for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-            if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
-                slot_table_ptr[e] = {0u, *slot};
-            } else {
-                slot_table_ptr[e] = {kMoEInvalidPool, 0u};
-            }
-        }
-    };
+    // The expert->slot mirror behind this is refreshed only when the Expert
+    // Cache changes, so the per-layer cost is a memcpy.
+    auto build_slot_table_from_cache = [&]() { this->build_slot_table_from_cache(l, slot_off); };
     auto compute_routes = [&]() {
         std::vector<RouterTopK> routes;
         routes.reserve(chunk_n);

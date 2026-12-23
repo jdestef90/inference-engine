@@ -101,3 +101,41 @@ plus the LM head only if the round-trip and host budget shrink to ~10 ms. The
 honest read is that the floor needs a faster GEMV pipeline (fewer, larger
 dispatches per layer) or a safe way to run the optimistic pass with misses,
 not another host-side tweak.
+
+## Second pass: attacking the round trips (#57 overhead)
+
+Re-measured on `origin/main` (4b059d4) with the medium tier and a real prompt
+(`--prompt "Explain why unified memory helps." --tier medium`, hit 0.97),
+median of three: **8.02 tok/s** (8.01 / 8.02 / 8.05), ~125 ms/token, against
+the 10.5 tok/s gate. The 75 ms compute floor is unchanged, so ~50 ms/token is
+classic-path overhead and serialization.
+
+Three changes were tried and their outcomes are recorded here so they are not
+re-attempted:
+
+1. **Split the joined tail+attention command buffer** so the host encodes
+   layer `l + 1`'s attention while the GPU runs layer `l`'s MoE. A bare
+   command-buffer boundary is *not* enough: the two buffers executed
+   concurrently and the greedy output changed run to run (chunk-invariance
+   cosine fell to 0.989-0.999). Adding a GPU-signalled/GPU-waited event made
+   it deterministic and bitwise-correct, but **slower**: 8.15 tok/s vs 9.24
+   for the same 64-token run without the split. Each extra command buffer
+   costs roughly 0.3 ms of GPU scheduling on this machine, which is more than
+   the host encode it hides. Do not split command buffers to overlap host
+   work.
+2. **Drop the wave-1 host wait** (double-buffering the wave id/weight rows and
+   the slot table so the miss wave never rewrites what wave 1 reads). No
+   wall-clock gain: `moe.L*.wave1` (~0.7 ms x ~10 miss layers) is GPU work the
+   wait merely exposes, and the host has only tens of microseconds of work to
+   overlap. It also needed the same GPU event to stay correct.
+3. **Slot-table mirror** (landed): the per-layer 256-entry `cache.peek()` scan
+   that fills the GPU slot table is now a `memcpy` from a host mirror kept
+   current by a cache slot-change hook. This was the only safe host-side win:
+   **8.02 -> 8.14 tok/s** (8.12 / 8.14 / 8.14), ~123 ms/token, hit 0.97.
+
+What this implies: host work is now ~0.3 ms/token, so even eliminating all of
+it leaves decode above 120 ms/token. The gate is reachable only by making the
+optimistic whole-token pass viable in the presence of misses (e.g. GPU-
+initiated demand loading of a missed expert while the pass stays in one
+command buffer, or a cheap per-layer replay), not by removing round trips
+around the classic path.
