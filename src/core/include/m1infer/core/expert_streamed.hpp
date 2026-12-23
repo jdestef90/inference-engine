@@ -151,6 +151,17 @@ public:
     std::uint64_t resident_bytes() const { return resident_count() * slot_bytes_; }
     const Stats& stats() const { return stats_; }
 
+    // Slot-change mirror hooks: each fires with resident=true (key, slot) when
+    // an expert is admitted and resident=false when its slot is evicted (trim,
+    // clear or pressure). A caller can keep an expert->slot mirror current in
+    // O(1) per change instead of rescanning the cache, which is the decode hot
+    // path. Hooks run on the thread that mutates the cache, after the change;
+    // remove them before the owning object dies.
+    using SlotChangeHook =
+        std::function<void(std::uint64_t key, std::uint32_t slot, bool resident)>;
+    std::uint64_t add_slot_change_hook(SlotChangeHook hook);
+    void remove_slot_change_hook(std::uint64_t hook_id);
+
 private:
     struct Entry {
         std::uint64_t key = 0;
@@ -185,6 +196,9 @@ private:
     Stats stats_{};
     std::function<bool()> acquire_hook_;
     std::function<void()> release_hook_;
+    std::vector<std::pair<std::uint64_t, SlotChangeHook>> slot_change_hooks_;
+    std::uint64_t next_hook_id_ = 1;
+    void notify_slot_change(std::uint64_t key, std::uint32_t slot, bool resident);
 };
 
 // ---------------------------------------------------------------------------

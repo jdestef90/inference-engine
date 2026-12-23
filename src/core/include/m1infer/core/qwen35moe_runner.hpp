@@ -251,6 +251,12 @@ private:
                 off_layer_miss_flags_ = 0;
     std::size_t off_topk_out_[2] = {0, 0};
 
+    // Host mirror of the Expert Cache's expert->slot map, kept current by a
+    // cache slot-change hook. Indexing a layer's slot table is then a memcpy
+    // instead of a 256-entry hash lookup per layer per token.
+    std::vector<metal::MoEExpertSlot> slot_mirror_;
+    std::uint64_t slot_mirror_hook_id_ = 0;
+
     bool deferred_miss_decode_ = true;
     std::uint32_t min_miss_free_tokens_ = 3;
     // Consecutive decode tokens that ran without a routed-expert miss. The

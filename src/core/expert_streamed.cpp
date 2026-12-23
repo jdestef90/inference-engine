@@ -144,10 +144,30 @@ void ExpertCache::evict_slot(std::uint32_t slot) {
     remove_from_lru(e);
     index_.erase(key);
     dispatch_pins_.erase(slot);
+    notify_slot_change(key, slot, false);
     if (release_hook_) {
         release_hook_();
     }
     free_slots_.push_back(slot);
+}
+
+std::uint64_t ExpertCache::add_slot_change_hook(SlotChangeHook hook) {
+    const std::uint64_t id = next_hook_id_++;
+    slot_change_hooks_.emplace_back(id, std::move(hook));
+    return id;
+}
+
+void ExpertCache::remove_slot_change_hook(std::uint64_t hook_id) {
+    std::erase_if(slot_change_hooks_, [hook_id](const auto& entry) { return entry.first == hook_id; });
+}
+
+void ExpertCache::notify_slot_change(std::uint64_t key, std::uint32_t slot, bool resident) {
+    for (const auto& [id, hook] : slot_change_hooks_) {
+        (void)id;
+        if (hook) {
+            hook(key, slot, resident);
+        }
+    }
 }
 
 std::optional<std::uint32_t> ExpertCache::pick_victim() const {
@@ -263,6 +283,7 @@ std::optional<std::uint32_t> ExpertCache::insert(std::uint64_t key) {
     index_.emplace(key, slot);
     push_mru(0, slot);
     ++stats_.inserts;
+    notify_slot_change(key, slot, true);
     rebalance();
     if (!contains(key)) {
         // Rebalance evicted the newcomer itself under a full cache; the
