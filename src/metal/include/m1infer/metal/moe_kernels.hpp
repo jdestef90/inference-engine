@@ -68,6 +68,54 @@ public:
                                 std::uint32_t top_k,
                                 bool renormalize);
 
+    // Experimental gather-GEMM isolation benchmark selector (#220).
+    enum class GemmBenchKernel : std::uint8_t {
+        GateUpBaseline = 0,   // production moe_gate_up_gemm (two K loops)
+        GateUpFusedAStage = 1, // moe_gate_up_gemm_fused_a (one gathered A stage)
+        Down = 2,             // production moe_down_gemm
+    };
+
+    // Experimental entry point (#220): encodes only the gather-GEMM dispatch
+    // selected by `kernel`, against routing scratch (sorted_pairs, tile_info,
+    // indirect args) already populated by a prior encode_moe_forward on the
+    // same scratch buffer. Expert binning and the token reduction stay out of
+    // the timed region, so this times the GEMM alone. `h_buf` is the gate/up
+    // output and the down input; `y_buf` is the down output. Weights must be
+    // resident (no streaming) for the duration.
+    void encode_moe_gemm_bench(void* command_buffer,
+                               GemmBenchKernel kernel,
+                               QuantType wtype,
+                               QuantType down_wtype,
+                               MoEActivation activation,
+                               const void* expert_cache_buf,
+                               std::size_t expert_cache_offset,
+                               const void* staging_ring_buf,
+                               std::size_t staging_ring_offset,
+                               const void* slot_table_buf,
+                               std::size_t slot_table_offset,
+                               std::size_t slot_stride_bytes,
+                               std::size_t gate_offset_in_slot,
+                               std::size_t up_offset_in_slot,
+                               std::size_t down_offset_in_slot,
+                               const void* down_scale_buf,
+                               std::size_t down_scale_offset,
+                               const void* x_buf,
+                               std::size_t x_offset,
+                               const void* topk_weights_buf,
+                               std::size_t topk_weights_offset,
+                               void* h_buf,
+                               std::size_t h_offset,
+                               void* y_buf,
+                               std::size_t y_offset,
+                               void* scratch_buf,
+                               std::size_t scratch_offset,
+                               std::uint32_t num_tokens,
+                               std::uint32_t num_experts,
+                               std::uint32_t top_k,
+                               std::uint32_t d_model,
+                               std::uint32_t d_ff_exp,
+                               bool x_is_f16 = true);
+
     // `wtype` is the gate/up quant; `down_wtype` is the down-projection
     // quant (they differ in e.g. Gemma-4-26B-A4B IQ3_S gate_up + IQ4_NL down).
     // `topk_slots_buf`, when non-null, holds GPU-resolved slot-table entries

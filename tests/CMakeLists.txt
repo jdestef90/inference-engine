@@ -61,6 +61,11 @@ m1infer_add_test(test_moe_kernels
   SOURCES test_moe_kernels.cpp
   LIBS m1infer::metal "-framework Accelerate")
 
+# Pure harness math for the MoE gather-GEMM isolation microbenchmark (#220):
+# no Metal, so it runs anywhere the doctest suite runs.
+m1infer_add_test(test_moe_gemm_bench_math
+  SOURCES test_moe_gemm_bench_math.cpp)
+
 m1infer_add_test(test_gguf
   SOURCES test_gguf.cpp
   LIBS m1infer::weights)
