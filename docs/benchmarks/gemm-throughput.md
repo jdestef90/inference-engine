@@ -272,6 +272,65 @@ and is what `llama.cpp` uses) - and the half-MMA path measured slower on M1
 (#116), so that is not a drop-in either. This ticket records the evidence and
 leaves the default kernel unchanged; the 1.0x Cold Prefill gate stays open.
 
+### Half-precision staging with the FP32 MMA: negative result
+
+The one lever left after the table above is half-precision staging: a half K
+stage is 13,568 B instead of 27,136 B, so two stages fit in the 32 KB threadgroup
+budget and the K loop can be double-buffered (one barrier per K step, the writes
+of K+1 overlapping the matrix unit on K) without changing the MMA. A variant of
+the 128x64x32 kernel was built exactly that way, behind a flag: half A stage
+(stride 36 halfs) and half B stage (stride 68 halfs), double-buffered, still
+`simdgroup_float8x8` with FP32 accumulation. Only the stage type and the K loop
+changed.
+
+**The conversion is the wall.** In this MSL, `thread_elements()` of an 8x8
+`simdgroup_matrix` is the entire logical tile in a lane-distributed
+`vec<T, 64>`, not a per-lane pointer. A half fragment therefore has to be
+widened to a float fragment elementwise over all 64 logical elements: a
+dynamic-index loop is miscompiled (wrong results), and only a fully unrolled
+loop is numerically correct. That materializes the whole storage vector per
+operand - six fragments per 8-wide K slice - on the ALU pipe.
+
+**Parity holds.** Against the FP32-staged kernel, with
+`|C_hs - C_f32| <= (2u + 1e-4) * sum_k |a_k w_k| + u * |C| + 1e-3` per element
+(`u = 2^-11` half unit roundoff, the absolute-product sum computed on the CPU in
+double), every element passed for all nine formats on M=1/17/256, 19/65/512,
+67/131/512 and 128/192/1024, and the cosine of each format/shape pair was
+>= 0.9999.
+
+**Throughput does not.** Same-process interleaved A/B of the FP32 stage and the
+half stage, median of 3 GPU-timestamped windows, M=2048 N=K=4096, load 2.4-2.7
+(PROVISIONAL, other builds running):
+
+| Format | FP32 stage TFLOP/s | Half stage TFLOP/s | Ratio |
+|---|---:|---:|---:|
+| Q4_K   | 1.095 | 0.134 | 0.12 |
+| Q5_K   | 1.107 | 0.122 | 0.11 |
+| Q6_K   | 1.088 | 0.121 | 0.11 |
+| IQ4_XS | 1.102 | 0.126 | 0.11 |
+| IQ4_NL | 1.136 | 0.136 | 0.12 |
+| IQ3_S  | 1.093 | 0.122 | 0.11 |
+| Q8_0   | 1.136 | 0.123 | 0.11 |
+| F16    | 1.124 | 0.143 | 0.13 |
+| F32    | 0.953 | 0.140 | 0.15 |
+
+At M=8 the ratio is 0.24-0.30. The half stage is **6.8-9x slower**, not faster:
+the fragment widening costs far more than the staging and the double buffering
+save. Even under an optimistic reading (widening free, the full ~21% staging
+overlap recovered) the kernel would land near 1.3 TFLOP/s, still short of the
+1.8 TFLOP/s target and of the ~1.54x Cold Prefill gate.
+
+**Decision: reverted.** Half staging can only be consumed cheaply by the
+half-operand MMA, which is already measured slower on M1 (#116). The
+"half-precision staging" lever is closed on this hardware with this arithmetic.
+
+Cold Prefill baseline re-confirmed on this host while measuring: Qwen3.5-4B,
+1024-token prompt, Q8_0 KV, `m1infer bench --prompt-tokens 1024 --max-tokens 1`
+gave 133.21 / 133.27 / 133.89 tok/s (median 133.27) over three runs, matching
+the 133.7 in the issue. No end-to-end run of the half-staged path was needed:
+the GEMM it would run is 7-9x slower than the one behind the baseline, so the
+after-number is bounded well below it.
+
 ## Reading the baseline
 
 
