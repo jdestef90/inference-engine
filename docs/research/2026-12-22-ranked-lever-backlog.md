@@ -111,7 +111,7 @@ the session scratch dir; paths `Q` = `src/core/qwen35moe_runner.cpp`, `G` =
 
 | # | Sub-lever | Where | Expected | Effort / risk |
 | --- | --- | --- | --- | --- |
-| 1 | Decompose the joined CB with per-phase GPU timestamps | `Q:758-760`, `G:788-801` | Turns the opaque bucket into attention vs shared expert vs routed GEMV vs event wait; prerequisite for ranking the rest | Low / Low |
+| 1 | Decompose the joined CB with per-phase GPU timestamps | `Q:758-760`, `G:788-801` | **Done (#221):** per-pass counter samples split it into routed vs shared vs attention vs event wait. At hit 0.43-0.49 the exposed event wait is ~2x the GPU span; of the span Qwen is 58% routed / 41% attention, Gemma 62% / 23% / 14% routed / attention / dense. See [`2026-12-23-joined-cb-decomposition.md`](2026-12-23-joined-cb-decomposition.md) | Low / Low (done) |
 | 2 | Fuse the gate+up K loop in prefill gather-GEMM (stage A once) | `SH:1065-1070`, `SH:859-882` | Halves A staging and K-loop barriers for the gate/up pair; staging is ~21% of GEMM time. **Measured end-to-end: +0.1% → rejected** (the run was I/O-bound at 0% hit rate; needs a GEMM microbenchmark to resolve the kernel effect) | Medium / Low-Med |
 | 3 | Grouped optimistic decode: G layer groups, replay only the missed group | `Q:1127-1256`, `G:1155-1257` | Makes the optimistic floor reachable below 100% hit rate; replay drops from 1 token to 1/G | High / High |
 | 4 | Port the Qwen slot-table mirror to Gemma + defer the embed wait | `G:598-606`, `G:521-532` vs `Q:446-451`, `Q:621-631` | 1.5% was measured for the mirror on Qwen; embed is one CB round trip per Gemma token. **Measured end-to-end: prefill +0.2%, decode 0% → rejected** | Low / Low |
@@ -150,7 +150,8 @@ the session scratch dir; paths `Q` = `src/core/qwen35moe_runner.cpp`, `G` =
 
 ### What must be measured before ranking further
 
-1. Composition of the joined CB (sub-lever 1).
+1. Composition of the joined CB (sub-lever 1). **Done (#221)** - see
+   [`2026-12-23-joined-cb-decomposition.md`](2026-12-23-joined-cb-decomposition.md).
 2. Whether the prefill host keeps up (encode gap before the next commit).
 3. Prefill wave count and per-wave cost (Qwen's Mode-A wave loop has no lap).
 4. Gate/up fused-loop occupancy and TFLOP/s A/B.

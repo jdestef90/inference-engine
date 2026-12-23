@@ -3,6 +3,7 @@
 #include <m1infer/core/expert_streamed.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/gemma4_runner.hpp>
+#include <m1infer/core/joined_phase_sampler.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_cache.hpp>
 #include <m1infer/core/prefill_runner.hpp>
@@ -206,6 +207,10 @@ private:
     // layer continues it (after a same-encoder memory barrier) instead of
     // starting a new command buffer.
     void* pending_warm_enc_ = nullptr;
+    // Per-phase GPU timestamps of the joined command buffer (ticket #221).
+    // Inert unless M1INFER_STAGE_PROFILE is set and the device can sample at
+    // compute-pass boundaries.
+    JoinedPhaseSampler phase_sampler_;
     // Expert-I/O pipeline (#159): the miss path's load batch is submitted and
     // its completion is awaited on the GPU (MTLSharedEvent) at first use, so
     // the host keeps encoding instead of blocking per layer. The batch is

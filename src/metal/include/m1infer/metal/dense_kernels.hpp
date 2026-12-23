@@ -85,6 +85,42 @@ public:
     void* begin_compute_encoder(void* command_buffer);
     void end_compute_encoder(void* encoder);
 
+    // Per-encoder GPU timestamps (ticket #221). This GPU samples counter
+    // sample buffers only at compute-pass boundaries (MTLCounterSamplingPoint-
+    // AtStageBoundary), never per dispatch, so a phase is one compute encoder
+    // carrying a timestamp at its start and end. Everything here is inert
+    // (null or no-op) when the device lacks the timestamp counter set or
+    // stage-boundary sampling.
+    static constexpr std::uint32_t kNoSampleIndex = ~std::uint32_t{0};
+
+    bool supports_gpu_timestamps() const;
+
+    // Creates a retained timestamp sample buffer for `sample_count` samples.
+    // Returns nullptr when unsupported. Pass it back to
+    // release_timestamp_sample_buffer() (or keep it for the process lifetime).
+    void* new_timestamp_sample_buffer(std::uint32_t sample_count);
+    void release_timestamp_sample_buffer(void* sample_buffer);
+
+    // Like begin_compute_encoder(), but the pass writes a timestamp to
+    // `sample_buffer` at its start (start_index) and end (end_index). Pass
+    // kNoSampleIndex to skip either. Falls back to begin_compute_encoder()
+    // when sample_buffer is null.
+    void* begin_sampled_compute_encoder(void* command_buffer, void* sample_buffer,
+                                        std::uint32_t start_index, std::uint32_t end_index);
+
+    // Resolves `sample_count` timestamps (nanoseconds on the GPU clock) after
+    // the command buffer completed. Entries the GPU did not write are 0.
+    std::vector<std::uint64_t> resolve_timestamp_sample_buffer(void* sample_buffer,
+                                                              std::uint32_t sample_count);
+
+    // Cross-encoder ordering for sampled phase passes: a fence updated at the
+    // end of one compute pass and waited at the start of the next orders their
+    // aliased memory traffic without an extra command buffer.
+    void* new_fence();
+    void release_fence(void* fence);
+    void update_fence(void* encoder, void* fence);
+    void wait_fence(void* encoder, void* fence);
+
     // Vectorized decode GEMV: y = W * x, where W is [N, K] row-major in `wtype`,
     // x is [K] (F16 if x_is_f16, else F32), y is [N] (F16 if y_is_f16, else F32).
     void encode_gemv(void* command_buffer,

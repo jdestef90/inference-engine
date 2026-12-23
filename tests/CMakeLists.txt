@@ -66,6 +66,12 @@ m1infer_add_test(test_moe_kernels
 m1infer_add_test(test_moe_gemm_bench_math
   SOURCES test_moe_gemm_bench_math.cpp)
 
+# Pure phase layout/aggregation of the joined MoE command-buffer decomposition
+# (#221): no Metal device needed.
+m1infer_add_test(test_joined_phase_sampler
+  SOURCES test_joined_phase_sampler.cpp
+  LIBS m1infer::core)
+
 m1infer_add_test(test_gguf
   SOURCES test_gguf.cpp
   LIBS m1infer::weights)
