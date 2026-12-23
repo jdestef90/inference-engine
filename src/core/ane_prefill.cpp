@@ -98,7 +98,12 @@ AnePrefillConfig AnePrefillConfig::from_env(const char* enable_value,
                 trim(raw.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
             if (!token.empty()) {
                 std::size_t consumed = 0;
-                const unsigned long value = std::stoul(token, &consumed, 10);
+                unsigned long value = 0;
+                try {
+                    value = std::stoul(token, &consumed, 10);
+                } catch (const std::out_of_range&) {
+                    throw std::invalid_argument("AnePrefillConfig: invalid bucket '" + token + "'");
+                }
                 if (consumed != token.size() || value == 0 || value > 0xFFFFFFFFul) {
                     throw std::invalid_argument("AnePrefillConfig: invalid bucket '" + token + "'");
                 }

@@ -87,6 +87,9 @@ TEST_CASE("config parses a bucket override and rejects malformed lists") {
 
     CHECK_THROWS_AS(AnePrefillConfig::from_env("1", "128,,0"), std::invalid_argument);
     CHECK_THROWS_AS(AnePrefillConfig::from_env("1", "abc"), std::invalid_argument);
+    // A numeric overflow is reported as a malformed bucket, not std::out_of_range.
+    CHECK_THROWS_AS(AnePrefillConfig::from_env("1", "999999999999999999999999"),
+                    std::invalid_argument);
     // An empty override keeps the defaults.
     CHECK(AnePrefillConfig::from_env("1", "").buckets.max_capacity() == 2048);
 }

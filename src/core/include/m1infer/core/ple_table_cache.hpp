@@ -15,6 +15,11 @@ struct PleTableGeometry;
 
 namespace m1infer::core {
 
+// Slicing policy shared by every PLE consumer: one cache slot targets 16 KiB
+// of table rows (a miss is one pread) and the cache holds 128 MiB of them.
+inline constexpr std::uint64_t kPleSlotTargetBytes = 16ULL * 1024;
+inline constexpr std::uint64_t kPleCacheBytes = 128ULL * 1024 * 1024;
+
 // Where the ~11 GiB PLE n-gram table lives on disk and how it is sliced into
 // cache slots. The table is a single tensor inside one (split-GGUF) shard, so
 // `path` is that shard's file and `file_offset` is the tensor's absolute byte

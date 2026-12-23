@@ -29,7 +29,7 @@ verdicts are provisional until re-measured on an idle machine.
 
 | # | Lever | A/B | Model / workload | Prefill median | Decode median | Delta | Verdict |
 | --- | --- | --- | --- | ---: | ---: | ---: | --- |
-| 1 | Speculative decode (Gemma MTP) | serve+MTP vs raw bench | Gemma-4-12b | — | 9.6 vs 4.81–5.3 tok/s | **≈ +1.8–2.0×** | **Keep** (already on in `serve --draft-model`; no new code) |
+| 1 | Speculative decode (Gemma MTP) | serve+MTP vs raw bench | Gemma-4-12b | — | 9.6 vs 4.81–5.3 tok/s (baseline JSON) | **≈ +1.8–2.0×** in the baseline | **Keep with caveat** (already on in `serve --draft-model`; #212 re-measured 4.832 tok/s at 64 tokens and 4.631 at 256, at or below the raw bench 5.07, so the recorded gain did not reproduce on its prompt and is flagged for re-measurement) |
 | 2 | KV precision | F16 vs Q8_0 | Qwen3.5-4B, 2048 | 132.85 vs 132.91 t/s | 6.58 vs 7.40 t/s | prefill −0.1%, decode **−11%** | **Reject** |
 | 2 | KV precision | F16 vs Q8_0 | Gemma-4-26B-A4B, 512 | 70.87 vs 71.40 t/s | 3.89 vs 4.30 t/s | prefill −0.7%, decode **−9.7%** | **Reject** |
 | 3 | Prefill chunk size | 512 / 1024 / 2048 | Qwen3.5-4B, 2048 | 132.19 / 132.58 / 132.77 | 7.39 / 7.53 / 7.40 | ≤ 0.4% | **Reject** (no > 2% gain) |
