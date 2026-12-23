@@ -108,14 +108,18 @@ void GenerationRequestHandler::run_generation(
     popts.reasoning_budget = prep.sampling.reasoning_budget;
     popts.parse_tool_calls = prep.request.parse_tool_calls;
     popts.starts_in_reasoning = prep.starts_in_reasoning;
-    bool use_gemma4_grammar = false;
+    const StreamGrammar* grammar = &qwen35_stream_grammar();
     try {
-        use_gemma4_grammar = engine_.architecture(*prep.entry) == "gemma4";
+        const std::string arch = engine_.architecture(*prep.entry);
+        if (arch == "gemma4") {
+            grammar = &gemma4_stream_grammar();
+        } else if (arch == "qwen3next") {
+            grammar = &qwen3next_stream_grammar();
+        }
     } catch (...) {
-        use_gemma4_grammar = false;
+        grammar = &qwen35_stream_grammar();
     }
-    StreamParser parser(use_gemma4_grammar ? gemma4_stream_grammar() : qwen35_stream_grammar(),
-                        popts);
+    StreamParser parser(*grammar, popts);
     GenerationCallbacks cbs;
     cbs.should_abort = [this, should_abort]() {
         return (should_abort && should_abort()) || coordinator_.cancel_requested();
