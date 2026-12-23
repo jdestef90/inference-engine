@@ -36,6 +36,7 @@ verdicts are provisional until re-measured on an idle machine.
 | 3 | Prefill chunk size | 512 vs 2048 | Qwen3.6-35B-A3B, 512 | 72.06 vs 72.16 | 2.31 vs 2.72 (noisy) | prefill −0.1% | **Inconclusive → reject** |
 | 4 | Memory Ledger ceiling | 13.5 / 12.0 / 11.0 GiB | Qwen3.6-35B-A3B, 512 | 70.57 / 71.14 / 71.80 | 2.77 / 2.71 / 2.65 | prefill +1.7% at 11 GiB, decode −4% | **Reject** (no win; keep 13.5) |
 | 5 | Q4 attention splits | default / 4 / 8 | Qwen3.5-4B, 2048 | 132.82 / 132.98 / 132.89 | 7.41 / 7.41 / 7.42 | ≤ 0.2% | **Reject** |
+| 6 | MoE gate+up A-staging fusion (one gathered A stage per K, gate and up back to back) | fused loop vs two loops | Qwen3.6-35B-A3B, 512 | 73.37 vs 73.28 t/s (median of 8 pairs) | identical output | **+0.1%** | **Reject** (end-to-end I/O-bound at 0% Expert Cache hit) |
 
 Notes:
 
@@ -98,7 +99,7 @@ the session scratch dir; paths `Q` = `src/core/qwen35moe_runner.cpp`, `G` =
 | # | Sub-lever | Where | Expected | Effort / risk |
 | --- | --- | --- | --- | --- |
 | 1 | Decompose the joined CB with per-phase GPU timestamps | `Q:758-760`, `G:788-801` | Turns the opaque bucket into attention vs shared expert vs routed GEMV vs event wait; prerequisite for ranking the rest | Low / Low |
-| 2 | Fuse the gate+up K loop in prefill gather-GEMM (stage A once) | `SH:1065-1070`, `SH:859-882` | Halves A staging and K-loop barriers for the gate/up pair; staging is ~21% of GEMM time | Medium / Low-Med |
+| 2 | Fuse the gate+up K loop in prefill gather-GEMM (stage A once) | `SH:1065-1070`, `SH:859-882` | Halves A staging and K-loop barriers for the gate/up pair; staging is ~21% of GEMM time. **Measured end-to-end: +0.1% → rejected** (the run was I/O-bound at 0% hit rate; needs a GEMM microbenchmark to resolve the kernel effect) | Medium / Low-Med |
 | 3 | Grouped optimistic decode: G layer groups, replay only the missed group | `Q:1127-1256`, `G:1155-1257` | Makes the optimistic floor reachable below 100% hit rate; replay drops from 1 token to 1/G | High / High |
 | 4 | Port the Qwen slot-table mirror to Gemma + defer the embed wait | `G:598-606`, `G:521-532` vs `Q:446-451`, `Q:621-631` | 1.5% measured for the mirror on Qwen; embed is one CB round trip per Gemma token | Low / Low |
 | 5 | Defer the Mode-A host I/O wait to the next drain | `Q:823`, `G:856` | Host stops blocking on I/O already fenced by a GPU event; ring is double-buffered | Low-Med / Med |
@@ -120,6 +121,14 @@ the session scratch dir; paths `Q` = `src/core/qwen35moe_runner.cpp`, `G` =
   unjoined path waits per layer for expert I/O that the join otherwise
   pipelines). Reverted. Decomposition needs counter sample buffers or
   per-encoder laps inside the joined encoder, not an execution-path change.
+- **Gate+up A-staging fusion end-to-end.** Tried on
+  `integration/spec-199-work`: a fused `MOE_GEMM_LOOP_GATE_UP` in
+  `shaders/50_moe_gemm.metal` measured 73.37 vs 73.28 tok/s prefill (median of
+  8 alternating pairs, identical output) on Qwen3.6-35B-A3B. Reverted. The run
+  had a 0% Expert Cache hit rate, i.e. it was expert-I/O-bound, so this does
+  not prove the kernel change is worthless - it proves end-to-end cannot
+  resolve it. Measure the GEMM in isolation (`docs/benchmarks/gemm-throughput.md`)
+  before spending more time here.
 
 ### What must be measured before ranking further
 
