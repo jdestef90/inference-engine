@@ -76,8 +76,13 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
             lw.attn_gate = require_tensor(pool, p + "attn_gate.weight");
             lw.ssm_a = require_tensor(pool, p + "ssm_a");
             lw.ssm_dt_bias = require_tensor(pool, p + "ssm_dt.bias");
-            lw.ssm_alpha = require_tensor(pool, p + "ssm_alpha.weight");
-            lw.ssm_beta = require_tensor(pool, p + "ssm_beta.weight");
+            if (cfg_.uses_fused_ssm_ba) {
+                // Fused, group-interleaved [b0,b1,a0,a1] per GQA group.
+                lw.ssm_ba = require_tensor(pool, p + "ssm_ba.weight");
+            } else {
+                lw.ssm_alpha = require_tensor(pool, p + "ssm_alpha.weight");
+                lw.ssm_beta = require_tensor(pool, p + "ssm_beta.weight");
+            }
             lw.ssm_conv1d = require_tensor(pool, p + "ssm_conv1d.weight");
             lw.ssm_norm = require_tensor(pool, p + "ssm_norm.weight");
             lw.ssm_out = require_tensor(pool, p + "ssm_out.weight");
@@ -292,10 +297,21 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
             encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, M, true, true,
                                 prefill_math);
         }
-        encode_linear(kernels_, cmd_buf, lw.ssm_alpha, sb, off_norm_, sb, off_alpha_, M, true, true,
-                      prefill_math);
-        encode_linear(kernels_, cmd_buf, lw.ssm_beta, sb, off_norm_, sb, off_beta_, M, true, true,
-                      prefill_math);
+        if (cfg_.uses_fused_ssm_ba) {
+            // One fused linear into [M, 2*n_v], then split the per-group
+            // [b0,b1,a0,a1] layout into natural-order beta/alpha. off_attn_out_
+            // is a safe staging area: it is only written by the GDN op below.
+            encode_linear(kernels_, cmd_buf, lw.ssm_ba, sb, off_norm_, sb, off_attn_out_, M, true,
+                          true, prefill_math);
+            const auto ssm = cfg_.ssm_config();
+            kernels_.encode_deinterleave_q_gate(cmd_buf, sb, off_attn_out_, sb, off_beta_, sb,
+                                               off_alpha_, M, ssm.n_k_heads, 2, true);
+        } else {
+            encode_linear(kernels_, cmd_buf, lw.ssm_alpha, sb, off_norm_, sb, off_alpha_, M, true,
+                          true, prefill_math);
+            encode_linear(kernels_, cmd_buf, lw.ssm_beta, sb, off_norm_, sb, off_beta_, M, true,
+                          true, prefill_math);
+        }
         const std::size_t ssm_idx = state.layer_state_index[lw.layer_idx];
         auto& ssm_state = state.ssm_states[ssm_idx];
         if (M > 1) {

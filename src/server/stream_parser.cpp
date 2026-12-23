@@ -150,7 +150,7 @@ std::optional<ToolCallDelta> parse_gemma4_tool_call(std::string_view raw, int in
 }
 
 // qwen35/qwen35moe: ` thinking...</think>` and XML tool calls.
-class Qwen35Grammar final : public StreamGrammar {
+class Qwen35Grammar : public StreamGrammar {
 public:
     std::string_view reasoning_open() const override { return "<think>"; }
     std::string_view reasoning_close() const override { return "</think>"; }
@@ -159,6 +159,30 @@ public:
     std::optional<ToolCallDelta> parse_tool_call(std::string_view raw,
                                                  int index) const override {
         return parse_qwen35_tool_call(raw, index);
+    }
+};
+
+// qwen3next: same think markers as qwen35, but the chat template wraps a JSON
+// object in <tool_call> tags instead of the XML <function=...> body.
+class Qwen3NextGrammar final : public Qwen35Grammar {
+public:
+    std::optional<ToolCallDelta> parse_tool_call(std::string_view raw,
+                                                 int index) const override {
+        if (!raw.starts_with(kQwenToolCallOpen) || !raw.ends_with(kQwenToolCallClose)) {
+            return std::nullopt;
+        }
+        const std::string_view inner =
+            trim(raw.substr(kQwenToolCallOpen.size(),
+                            raw.size() - kQwenToolCallOpen.size() -
+                                kQwenToolCallClose.size()));
+        auto parsed = parse_qwen_tool_json(inner);
+        if (!parsed) return std::nullopt;
+        ToolCallDelta tc;
+        tc.index = index;
+        tc.id = "call_qwen_" + std::to_string(index);
+        tc.name = std::move(parsed->first);
+        tc.arguments = std::move(parsed->second);
+        return tc;
     }
 };
 
@@ -188,6 +212,11 @@ const StreamGrammar& qwen35_stream_grammar() {
 
 const StreamGrammar& gemma4_stream_grammar() {
     static const Gemma4Grammar grammar;
+    return grammar;
+}
+
+const StreamGrammar& qwen3next_stream_grammar() {
+    static const Qwen3NextGrammar grammar;
     return grammar;
 }
 

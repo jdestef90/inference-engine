@@ -1,6 +1,6 @@
 {
   "workload_tiers": {
-    "_note": "Tier-keyed workloads (#93). Prompt length is independent of the generated-token tier (suite stays at 1024 cold / 4096 warm prefix). The authority for these values is WORKLOAD_TIERS in scripts/bench_suite.py; this file mirrors it and a unit test pins the copy. models_decode_tps/models_decode_wall_s and cold_prefill_tps were filled by the measurement phase (2026-12-20); null means no usable sample (see anomalies).",
+    "_note": "Tier-keyed workloads (#93). Prompt length is independent of the generated-token tier (suite stays at 1024 cold / 4096 warm prefix). The authority for these values is WORKLOAD_TIERS in scripts/bench_suite.py; this file mirrors it and a unit test pins the copy. models_decode_tps/models_decode_wall_s and cold_prefill_tps were filled by the measurement phase (2026-12-20); null means no usable sample (see anomalies). Qwen3-Next-80B-A3B was added by #203 on 2026-12-23; its bmoe decode reference is recorded under bmoe_decode_reference_tps.",
     "tiers": {
       "short": 256,
       "medium": 1024,
@@ -62,6 +62,11 @@
         "short": 2.93,
         "medium": 2.79,
         "long": 2.35
+      },
+      "Qwen3-Next-80B-A3B": {
+        "short": 5.6,
+        "medium": 5.38,
+        "long": 5.36
       }
     },
     "models_decode_wall_s": {
@@ -89,6 +94,11 @@
         "short": 97.44,
         "medium": 375.0,
         "long": 1750.0
+      },
+      "Qwen3-Next-80B-A3B": {
+        "short": 50.42,
+        "medium": 172.85,
+        "long": 173.51
       }
     },
     "gate_impact": {
@@ -130,6 +140,11 @@
         "short": 2.93,
         "medium": 2.79,
         "long": 2.35
+      },
+      "Qwen3-Next-80B-A3B": {
+        "short": 5.6,
+        "medium": 5.38,
+        "long": 5.36
       }
     },
     "cold_prefill_tps": {
@@ -361,7 +376,10 @@
       "Qwen4-35B-A3B: re-measured on the Metal Expert-Streamed runner (invest/qwen4-metal-merge). The earlier 0.22 tok/s entries measured the CPU parity tracer, which has no PLE or expert cache, and were replaced. Cold prefill is tier-independent, so one 3-sample batch is recorded under every tier; one sample had a 2.11 load average (>2.0) so the row is CONTENDED, but the samples agreed within 0.02 tok/s.",
       "Gemma-4-12b: at least one run was marked CONTENDED - its numbers are unreliable and should be re-measured on a quiet machine.",
       "Gemma-4-26B-A4B: at least one run was marked CONTENDED - its numbers are unreliable and should be re-measured on a quiet machine.",
-      "Gemma-4-12b: models_decode_tps records the serve+MTP effective rate; models_decode_tps_raw_bench holds the lower raw bench decode rate."
+      "Gemma-4-12b: models_decode_tps records the serve+MTP effective rate; models_decode_tps_raw_bench holds the lower raw bench decode rate.",
+      "Qwen3-Next-80B-A3B: decode measured 2026-12-23 at 5.60/5.38/5.36 tok/s (short/medium/long medians; expert-cache hit rate 0.87/0.90/0.90). The spec's bmoe ~28 tok/s reference is a PREFILL number mis-scraped from qwen3next-tune.txt by tune.sh; bmoe's actual decode on this host is 6.61 tok/s (4096 MiB cache) and 9.16 tok/s (10240 MiB). The 0.95x floor against 28 tok/s (26.6) FAILs at 0.19x; against bmoe's real base decode the engine is 0.81x, still below the 0.95x floor. The medians are tight (every valid sample 5.35-5.71), so contention is not the explanation: the gap is per-layer M=1 MoE kernel/dispatch time, not expert I/O (hit rate 0.90, io_wait ~0.02%).",
+      "Qwen3-Next-80B-A3B: several samples were CONTENDED (load average >2.0 on short/medium/long; swap grew 128.69 MiB on one medium and 19.93 MiB on one short sample). One short sample ran while the host was suspended (wall 17401 s, 0.01 tok/s): it is kept in models_decode_samples.invalid_samples with its reason, and excluded from the median - not silently dropped.",
+      "Qwen3-Next-80B-A3B: the answer ends at <|im_end|> after 905 tokens, so the medium (1024) and long (4096) tiers both generated 905 tokens; only the short tier (256) differs in decode length."
     ],
     "cli_runs": {
       "short": {
@@ -428,6 +446,22 @@
           "expert_cache_misses": 3109,
           "expert_cache_hit_rate": 0.9624,
           "wall_s": 97.44
+        },
+        "Qwen3-Next-80B-A3B": {
+          "model": "/Users/justin/models/gguf/Qwen3-Next-80B-A3B-Instruct-IQ4_XS/Qwen_Qwen3-Next-80B-A3B-Instruct-IQ4_XS.gguf",
+          "kv_type": "Q8_0",
+          "runner": "metal",
+          "prompt_n": 13,
+          "predicted_n": 256,
+          "prefill_ms": 3971.43,
+          "prompt_per_second": 3.02,
+          "decode_ms": 45723.38,
+          "predicted_per_second": 5.6,
+          "load_ms": 841.02,
+          "expert_cache_hits": 110025,
+          "expert_cache_misses": 15856,
+          "expert_cache_hit_rate": 0.87,
+          "wall_s": 50.74
         }
       },
       "medium": {
@@ -494,6 +528,22 @@
           "expert_cache_misses": 11775,
           "expert_cache_hit_rate": 0.9642,
           "wall_s": 375.0
+        },
+        "Qwen3-Next-80B-A3B": {
+          "model": "/Users/justin/models/gguf/Qwen3-Next-80B-A3B-Instruct-IQ4_XS/Qwen_Qwen3-Next-80B-A3B-Instruct-IQ4_XS.gguf",
+          "kv_type": "Q8_0",
+          "runner": "metal",
+          "prompt_n": 13,
+          "predicted_n": 905,
+          "prefill_ms": 3917.57,
+          "prompt_per_second": 3.06,
+          "decode_ms": 168177.12,
+          "predicted_per_second": 5.38,
+          "load_ms": 580.24,
+          "expert_cache_hits": 392212,
+          "expert_cache_misses": 45189,
+          "expert_cache_hit_rate": 0.9,
+          "wall_s": 172.85
         }
       },
       "long": {
@@ -560,6 +610,107 @@
           "expert_cache_misses": 52622,
           "expert_cache_hit_rate": 0.9599,
           "wall_s": 1750.0
+        },
+        "Qwen3-Next-80B-A3B": {
+          "model": "/Users/justin/models/gguf/Qwen3-Next-80B-A3B-Instruct-IQ4_XS/Qwen_Qwen3-Next-80B-A3B-Instruct-IQ4_XS.gguf",
+          "kv_type": "Q8_0",
+          "runner": "metal",
+          "prompt_n": 13,
+          "predicted_n": 905,
+          "prefill_ms": 3907.77,
+          "prompt_per_second": 3.07,
+          "decode_ms": 168858.51,
+          "predicted_per_second": 5.36,
+          "load_ms": 574.12,
+          "expert_cache_hits": 392212,
+          "expert_cache_misses": 45189,
+          "expert_cache_hit_rate": 0.9,
+          "wall_s": 173.51
+        }
+      }
+    },
+    "models_decode_samples": {
+      "Qwen3-Next-80B-A3B": {
+        "_note": "Median of the valid samples; every sample is kept. A sample is CONTENDED when the 1-minute load average is >2.0, swap grew, or a thermal/CPU limit was reported; invalid samples are listed with their reason and are never folded into the median.",
+        "measured_utc": "2026-12-23",
+        "short": {
+          "n": 3,
+          "median_tps": 5.6,
+          "min_tps": 5.6,
+          "max_tps": 5.71,
+          "samples_tps": [
+            5.6,
+            5.71,
+            5.6
+          ],
+          "invalid_samples": [
+            {
+              "tps": 0.01,
+              "hit_rate": 0.87,
+              "wall_s": 17401.05,
+              "reason": "host_suspended_invalid_sample"
+            }
+          ],
+          "median_expert_cache_hit_rate": 0.87,
+          "contended": true,
+          "contention_reasons": [
+            "load_avg_1m=2.27>2 on one sample",
+            "swap_delta_mib=19.93>0 on one sample",
+            "host_suspended_invalid_sample"
+          ]
+        },
+        "medium": {
+          "n": 3,
+          "median_tps": 5.38,
+          "min_tps": 5.36,
+          "max_tps": 5.65,
+          "samples_tps": [
+            5.65,
+            5.36,
+            5.38
+          ],
+          "invalid_samples": [],
+          "median_expert_cache_hit_rate": 0.9,
+          "contended": true,
+          "contention_reasons": [
+            "load_avg_1m=2.39>2 and swap_delta_mib=128.69>0 on one sample",
+            "load_avg_1m=2.17>2 on one sample"
+          ]
+        },
+        "long": {
+          "n": 3,
+          "median_tps": 5.36,
+          "min_tps": 5.35,
+          "max_tps": 5.38,
+          "samples_tps": [
+            5.38,
+            5.36,
+            5.35
+          ],
+          "invalid_samples": [],
+          "median_expert_cache_hit_rate": 0.9,
+          "contended": true,
+          "contention_reasons": [
+            "load_avg_1m=2.17>2 on one sample",
+            "load_avg_1m=2.03>2 on one sample"
+          ]
+        }
+      }
+    },
+    "bmoe_decode_reference_tps": {
+      "_note": "bmoe 0.59.0 decode (predicted_per_second) for this model on this host. The ~28 tok/s quoted from qwen3next-tune.txt is bmoe's PREFILL rate: tune.sh scrapes the last 'tok/s' from the log and the last one is the prefill parenthetical on the 'bmoe: answer:' line. See docs/benchmarks/qwen3next-decode.md.",
+      "Qwen3-Next-80B-A3B": {
+        "fresh_2026-12-23_same_prompt_986_tokens": {
+          "cache_mb_4096": 6.607,
+          "cache_mb_10240": 9.158
+        },
+        "earlier_logs_2026-12-22_128_tokens": {
+          "base": 6.329,
+          "cache5120": 6.57,
+          "cache6144": 7.412,
+          "cache8192": 8.685,
+          "cache10240": 8.71,
+          "final_3801_token_prompt": 7.973
         }
       }
     }

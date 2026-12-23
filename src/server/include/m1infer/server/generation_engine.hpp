@@ -213,7 +213,7 @@ struct RealEngineConfig {
 };
 
 // Real engine dispatching on GGUF architecture through per-family traits:
-// qwen35/qwen35moe and gemma4 (dense + MoE) plus qwen4exp. Throws
+// qwen35/qwen35moe, qwen3next, gemma4 (dense + MoE) and qwen4exp. Throws
 // std::runtime_error for unsupported architectures and on GGUF load failures.
 std::unique_ptr<GenerationEngine> make_unified_engine(RealEngineConfig cfg);
 

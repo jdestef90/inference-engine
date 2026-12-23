@@ -17,6 +17,7 @@ struct gdn_Params {
     uint ssm_a_is_log;
     uint n_chunks;
     uint gate_activation;
+    uint kv_head_repeat_interleave;
 };
 
 inline float gdn_silu(float x) {
@@ -30,6 +31,19 @@ inline float gdn_softplus(float x) {
 // Output-gate activation: 0 = SiLU (Qwen3.5), 1 = sigmoid (Qwen4 reference).
 inline float gdn_gate_act(float x, uint mode) {
     return (mode == 1u) ? (1.0f / (1.0f + exp(-x))) : gdn_silu(x);
+}
+
+// Map a value head to the key head it reads. When the V heads repeat each K
+// head contiguously (Qwen3-Next) they interleave; otherwise they wrap.
+inline uint gdn_k_head(constant gdn_Params& p, uint vh) {
+    return p.kv_head_repeat_interleave ? (vh / (p.n_v_heads / p.n_k_heads))
+                                      : (vh % p.n_k_heads);
+}
+
+// Only the value heads that own a key head write the normalized Q/K back.
+inline bool gdn_write_qk_norm(constant gdn_Params& p, uint vh) {
+    return p.kv_head_repeat_interleave ? (vh % (p.n_v_heads / p.n_k_heads) == 0)
+                                      : (vh < p.n_k_heads);
 }
 
 kernel void gdn_conv1d_silu(
@@ -95,7 +109,7 @@ kernel void gdn_chunk_scan(
     uint sg [[simdgroup_index_in_threadgroup]])
 {
     const uint vh = tgid.x;
-    const uint kh = vh % p.n_k_heads;
+    const uint kh = gdn_k_head(p, vh);
 
     const uint j = tid >> 2;
     const uint q_idx = tid & 3;
@@ -241,7 +255,7 @@ kernel void gdn_chunk_prep(
 {
     const uint chunk_idx = tgid.x;
     const uint vh = tgid.y;
-    const uint kh = vh % p.n_k_heads;
+    const uint kh = gdn_k_head(p, vh);
     const uint c0 = chunk_idx * GDN_CHUNK_SIZE;
     const uint c_len = min(GDN_CHUNK_SIZE, p.n_tokens - c0);
 
@@ -320,7 +334,7 @@ kernel void gdn_chunk_prep(
 
     const uint sg_row = (sg >> 1) * 32u;
     const uint sg_col = (sg & 1u) * 32u;
-    const bool write_qk_norm = (vh < p.n_k_heads);
+    const bool write_qk_norm = gdn_write_qk_norm(p, vh);
 
     for (uint d0 = 0; d0 < p.d_head; d0 += 32u) {
         // Load 64 x 32 tiles of K_norm and Q_norm (128 threads x 16 elems = 2048).
@@ -542,7 +556,7 @@ kernel void gdn_chunk_scan_wy(
 {
     const uint vh = tgid.x;
     const uint d_tile = tgid.y;
-    const uint kh = vh % p.n_k_heads;
+    const uint kh = gdn_k_head(p, vh);
     const uint col_base = d_tile * 32u;
     const uint col_sg = col_base + sg * 8u;
     const uint n_d_blocks = p.d_head >> 3; // d_head / 8 (<= 16)

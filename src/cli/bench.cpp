@@ -10,6 +10,7 @@
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
+#include <m1infer/core/qwen3next_runner.hpp>
 #include <m1infer/core/qwen35_tokenizer.hpp>
 #include <m1infer/core/qwen4exp_metal_runner.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
@@ -732,7 +733,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
             return rc == 0 && ledger.reserved_bytes() == 0 ? 0 : 1;
         }
-        if (bench_pack.architecture() == "qwen35moe") {
+        if (bench_pack.architecture() == "qwen35moe" ||
+            bench_pack.architecture() == "qwen3next") {
             if (prefix_store_evict_test || prefix_store_64k_bench) {
                 // Explicitly unwired sub-modes (finding #8): never run these
                 // silently cold. --warm-prefix / --prefix-store-flush /
@@ -754,8 +756,14 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             ropts.shader_dir = globals.shader_dir;
             ropts.no_shader_cache = globals.no_shader_cache;
             ropts.max_chunk_tokens = chunk_size;
-            auto moe_runner =
-                std::make_unique<m1infer::core::Qwen35MoeRunner>(moe_pool, moe_cfg, &ledger, ropts);
+            auto moe_runner = [&]() -> std::unique_ptr<m1infer::core::Qwen35MoeRunner> {
+                if (bench_pack.architecture() == "qwen3next") {
+                    return std::make_unique<m1infer::core::Qwen3NextRunner>(moe_pool, moe_cfg,
+                                                                            &ledger, ropts);
+                }
+                return std::make_unique<m1infer::core::Qwen35MoeRunner>(moe_pool, moe_cfg,
+                                                                        &ledger, ropts);
+            }();
 
             std::vector<std::int32_t> prompt_ids;
             if (prompt_tokens_synth > 0) {
