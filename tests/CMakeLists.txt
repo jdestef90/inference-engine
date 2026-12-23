@@ -169,6 +169,11 @@ target_link_libraries(verify_live_gemma4_mtp PRIVATE m1infer_flags m1infer::core
 add_executable(verify_live_qwen4_tokenizer verify_live_qwen4_tokenizer.cpp)
 target_link_libraries(verify_live_qwen4_tokenizer PRIVATE m1infer_flags m1infer::core)
 
+# On-demand live Qwen3-Next tokenizer verification against llama.cpp on the
+# real Qwen3-Next GGUF (not registered with ctest: it needs the model on disk).
+add_executable(verify_live_qwen3next_tokenizer verify_live_qwen3next_tokenizer.cpp)
+target_link_libraries(verify_live_qwen3next_tokenizer PRIVATE m1infer_flags m1infer::core)
+
 # On-demand live qwen4exp PLE-table verification binary (not registered with ctest).
 add_executable(verify_live_qwen4exp_ple verify_live_qwen4exp_ple.cpp)
 target_link_libraries(verify_live_qwen4exp_ple PRIVATE m1infer_flags m1infer::core)
