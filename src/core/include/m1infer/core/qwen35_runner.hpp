@@ -49,6 +49,9 @@ struct Qwen35Config {
     bool is_moe = false;
     // Qwen3-Next pre-repeats GDN Q/K to n_v_heads; see GatedDeltaNetConfig.
     bool gdn_kv_head_repeat_interleave = false;
+    // Qwen3-Next fuses GDN beta/alpha into one group-interleaved `ssm_ba`
+    // projection; qwen35 keeps separate `ssm_alpha`/`ssm_beta` tensors.
+    bool uses_fused_ssm_ba = false;
     std::uint32_t n_experts = 0;
     std::uint32_t top_k_experts = 8;
     std::uint32_t expert_ff = 0;

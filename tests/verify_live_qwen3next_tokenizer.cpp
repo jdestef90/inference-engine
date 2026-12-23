@@ -1,6 +1,6 @@
-// On-demand verification of the Qwen3-Next tokenizer against llama.cpp's
-// reference tokenizer on the real Qwen3-Next GGUF. Not registered with ctest:
-// it needs the 42.8 GB model on disk.
+// Verification of the Qwen3-Next tokenizer against llama.cpp's reference
+// tokenizer on the real Qwen3-Next GGUF. Registered with ctest but skips
+// (exit code 77) when the 42.8 GB model is absent, so it runs where it exists.
 //
 //   ./build/tests/verify_live_qwen3next_tokenizer [model.gguf]
 //
@@ -11,12 +11,17 @@
 #include <m1infer/core/qwen35_tokenizer.hpp>
 #include <m1infer/weights/gguf.hpp>
 
+#include <unistd.h>
+
 #include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
 
 namespace {
+
+// ctest SKIP_RETURN_CODE convention (see tests/CMakeLists.txt).
+constexpr int kSkipReturnCode = 77;
 
 struct Case {
     const char* prompt;
@@ -31,6 +36,10 @@ constexpr const char* kDefaultModel =
 
 int main(int argc, char** argv) {
     const std::string model = argc > 1 ? argv[1] : kDefaultModel;
+    if (::access(model.c_str(), R_OK) != 0) {
+        std::fprintf(stderr, "skip: model not found at %s\n", model.c_str());
+        return kSkipReturnCode;
+    }
     try {
         const auto gguf = m1infer::weights::GgufFile::open(model);
         const auto tokenizer = m1infer::core::Qwen35Tokenizer::from_gguf(gguf);

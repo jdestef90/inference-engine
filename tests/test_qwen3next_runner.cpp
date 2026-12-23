@@ -396,7 +396,8 @@ TEST_CASE("Qwen3NextConfig parses qwen3next GGUF metadata") {
     CHECK_FALSE(cfg.is_full_attention(0));
     CHECK(cfg.is_full_attention(1));
     CHECK(cfg.ssm_config().kv_head_repeat_interleave);
-    CHECK_FALSE(m1infer::weights::WeightPack::open(tmp.path).architecture() == "qwen35moe");
+    CHECK(cfg.uses_fused_ssm_ba);
+    CHECK(m1infer::weights::WeightPack::open(tmp.path).architecture() != "qwen35moe");
 }
 
 TEST_CASE("Qwen3NextRunner splits fused ssm_ba like Qwen35Moe's separate alpha/beta") {
@@ -411,6 +412,7 @@ TEST_CASE("Qwen3NextRunner splits fused ssm_ba like Qwen35Moe's separate alpha/b
     const auto next_cfg = Qwen3NextConfig::from_weight_pack(next_pack);
     const auto moe_cfg = [&] {
         auto c = Qwen35Config::from_weight_pack(moe_pack);
+        CHECK_FALSE(c.uses_fused_ssm_ba);
         // The twin must use the same head mapping so the comparison isolates
         // the fused ssm_ba split.
         c.gdn_kv_head_repeat_interleave = true;
@@ -427,7 +429,7 @@ TEST_CASE("Qwen3NextRunner splits fused ssm_ba like Qwen35Moe's separate alpha/b
     REQUIRE(next_pool.is_loaded());
     REQUIRE(moe_pool.is_loaded());
 
-    Qwen3NextRunnerOptions next_opts;
+    Qwen35MoeRunnerOptions next_opts;
     next_opts.max_chunk_tokens = 64;
     next_opts.no_shader_cache = true;
     auto next_runner =
@@ -491,7 +493,7 @@ TEST_CASE("Qwen3NextRunner warm prefix: linear and branched turns reuse SSM chec
     auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
     REQUIRE(pool.is_loaded());
 
-    Qwen3NextRunnerOptions ropts;
+    Qwen35MoeRunnerOptions ropts;
     ropts.max_chunk_tokens = 64;
     ropts.no_shader_cache = true;
     auto runner = std::make_unique<Qwen3NextRunner>(pool, cfg, &ledger, ropts);
@@ -584,7 +586,7 @@ TEST_CASE("Qwen3NextRunner 32-token continuation from a warm prefix matches cold
     auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
     REQUIRE(pool.is_loaded());
 
-    Qwen3NextRunnerOptions ropts;
+    Qwen35MoeRunnerOptions ropts;
     ropts.max_chunk_tokens = 64;
     ropts.no_shader_cache = true;
     auto runner = std::make_unique<Qwen3NextRunner>(pool, cfg, &ledger, ropts);

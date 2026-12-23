@@ -171,6 +171,8 @@ public:
 struct Qwen35Traits {
     using Tokenizer = core::Qwen35Tokenizer;
     using Config = core::Qwen35Config;
+    // Type shared by the dense and MoE configs for the active-config view.
+    using RuntimeConfig = Config;
     using DenseRunner = core::Qwen35Runner;
     using DenseRunnerOptions = core::Qwen35RunnerOptions;
     using MoeRunner = core::Qwen35MoeRunner;
@@ -218,6 +220,7 @@ struct Qwen35Traits {
 // always MoE and dispatches to the Qwen3NextRunner (fused group-interleaved
 // ssm_ba, repeat-interleaved GDN Q/K heads).
 struct Qwen3NextTraits : Qwen35Traits {
+    using Config = core::Qwen3NextConfig;
     using MoeRunner = core::Qwen3NextRunner;
 
     static constexpr const char* kUnsupportedMsg =
@@ -230,6 +233,7 @@ struct Qwen3NextTraits : Qwen35Traits {
 struct Gemma4Traits {
     using Tokenizer = core::Gemma4Tokenizer;
     using Config = core::Gemma4Config;
+    using RuntimeConfig = Config;
     using DenseRunner = core::Gemma4Runner;
     using DenseRunnerOptions = core::Gemma4RunnerOptions;
     using MoeRunner = core::Gemma4MoeRunner;
@@ -662,6 +666,7 @@ public:
 
 private:
     using Config = typename Traits::Config;
+    using RuntimeConfig = typename Traits::RuntimeConfig;
     using DenseRunner = typename Traits::DenseRunner;
     using DenseRunnerOptions = typename Traits::DenseRunnerOptions;
     using MoeRunner = typename Traits::MoeRunner;
@@ -669,8 +674,9 @@ private:
     using PrefixPool = typename Traits::PrefixPool;
     using Tokenizer = typename Traits::Tokenizer;
 
-    const Config& active_config() const {
-        return moe_runner_ ? moe_cfg_ : runner_->config();
+    const RuntimeConfig& active_config() const {
+        return moe_runner_ ? static_cast<const RuntimeConfig&>(moe_cfg_)
+                           : runner_->config();
     }
 
     std::uint32_t moe_prefix_page_cap() const {
