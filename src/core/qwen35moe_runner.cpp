@@ -76,7 +76,7 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
             lw.attn_gate = require_tensor(pool, p + "attn_gate.weight");
             lw.ssm_a = require_tensor(pool, p + "ssm_a");
             lw.ssm_dt_bias = require_tensor(pool, p + "ssm_dt.bias");
-            if (cfg_.architecture == "qwen3next") {
+            if (cfg_.uses_fused_ssm_ba) {
                 // Fused, group-interleaved [b0,b1,a0,a1] per GQA group.
                 lw.ssm_ba = require_tensor(pool, p + "ssm_ba.weight");
             } else {
@@ -297,7 +297,7 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
             encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, M, true, true,
                                 prefill_math);
         }
-        if (cfg_.architecture == "qwen3next") {
+        if (cfg_.uses_fused_ssm_ba) {
             // One fused linear into [M, 2*n_v], then split the per-group
             // [b0,b1,a0,a1] layout into natural-order beta/alpha. off_attn_out_
             // is a safe staging area: it is only written by the GDN op below.

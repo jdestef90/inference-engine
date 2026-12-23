@@ -14,13 +14,13 @@ struct Qwen3NextConfig : Qwen35Config {
     static Qwen3NextConfig from_weight_pack(const weights::WeightPack& pack);
 };
 
-using Qwen3NextRunnerOptions = Qwen35MoeRunnerOptions;
-
-// Qwen3-Next runner. It reuses the shared Expert-Streamed hybrid MoE
-// implementation in Qwen35MoeRunner; the only family-specific behavior
-// (fused group-interleaved ssm_ba and repeat-interleaved GDN Q/K heads) is
-// selected from Qwen3NextConfig::architecture. This keeps the qwen35 paths
-// untouched while giving Qwen3-Next its own type at the call site.
+// Qwen3-Next runner: the family seam for qwen3next. It adds no behaviour of
+// its own; it reuses the shared Expert-Streamed hybrid MoE implementation in
+// Qwen35MoeRunner, and the family-specific choices (fused group-interleaved
+// ssm_ba, repeat-interleaved GDN Q/K heads) are carried by Qwen3NextConfig's
+// semantic flags rather than by architecture-string checks in the runner.
+// The distinct type lets the server/bench dispatch and registry name the
+// family without duplicating the qwen35 engine.
 class Qwen3NextRunner final : public Qwen35MoeRunner {
 public:
     using Qwen35MoeRunner::Qwen35MoeRunner;
