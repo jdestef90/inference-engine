@@ -47,6 +47,17 @@ TEST_SUITE("ExpertStreamed budget") {
         CHECK(ledger.ceiling_bytes() - sum < 16ULL * MiB);
     }
 
+    TEST_CASE("staging ring fits a whole layer when it fits under the cap") {
+        // Gemma-4-26B-A4B-like: 128 experts of ~4 MiB. The full double-buffered
+        // ring is 1 GiB, above the old 832 MiB cap, so that cap forced the
+        // Mode-A prefetch into serial waves. It must now fit (#222).
+        MemoryLedger ledger(13.5);
+        const std::uint64_t slot = 4ULL * MiB;
+        const auto b = compute_expert_streamed_budget(ledger, 1800ULL * MiB, slot, 128);
+        CHECK(b.staging_slots_per_side == 128);
+        CHECK(b.staging_ring_bytes == 2ULL * 128ULL * slot);
+    }
+
     TEST_CASE("rejects pinned weights that cannot fit the partition") {
         MemoryLedger ledger(13.5);
         CHECK_THROWS_AS(compute_expert_streamed_budget(ledger, 13ULL * GiB, 1671168, 256),
@@ -94,6 +105,20 @@ TEST_SUITE("ExpertCache SLRU/TinyLFU") {
         // Coldest (earliest inserted, never re-touched) went first.
         CHECK_FALSE(cache.contains(expert_key(1, 0)));
         CHECK(cache.contains(expert_key(1, 19)));
+    }
+
+    TEST_CASE("peek does not touch hit/miss counters or LRU state") {
+        ExpertCache cache(4ULL * MiB, MiB);
+        REQUIRE(cache.insert(expert_key(0, 0)).has_value());
+        const auto before = cache.stats();
+        for (int i = 0; i < 10; ++i) {
+            CHECK(cache.peek(expert_key(0, 0)).has_value());
+        }
+        CHECK_FALSE(cache.peek(expert_key(0, 1)).has_value());
+        // The Mode-A slot-table scan uses peek(): probing the table must never
+        // count as a cache hit/miss or promote an entry (#222).
+        CHECK(cache.stats().hits == before.hits);
+        CHECK(cache.stats().misses == before.misses);
     }
 
     TEST_CASE("ledger hooks reserve on insert and release on trim") {

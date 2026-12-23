@@ -45,6 +45,25 @@ namespace {
 // scripts/bench_suite.py; a unit test pins the two values together.
 constexpr std::uint32_t kSubagentSuffixSlack = 2;
 
+// Per-phase Expert Cache hit rate as the delta between two stat snapshots. The
+// aggregate hit rate mixes the Mode-A prefill sweep with decode admission, so
+// prefill and decode are reported separately (ticket #222).
+std::string cache_phase_stats(const char* phase, const m1infer::core::ExpertCache::Stats& before,
+                              const m1infer::core::ExpertCache::Stats& after) {
+    const std::uint64_t hits = after.hits - before.hits;
+    const std::uint64_t misses = after.misses - before.misses;
+    const std::uint64_t total = hits + misses;
+    const double rate =
+        total > 0 ? static_cast<double>(hits) / static_cast<double>(total) : 0.0;
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  " expert_cache_%s_hits=%llu expert_cache_%s_misses=%llu"
+                  " expert_cache_%s_hit_rate=%.4f",
+                  phase, static_cast<unsigned long long>(hits), phase,
+                  static_cast<unsigned long long>(misses), phase, rate);
+    return std::string(buf);
+}
+
 // Cold reference for warm-prefix parity that keeps the warm turn's chunk
 // segmentation: prefill the shared prefix in one call, then evaluate the
 // uncached suffix from `cache_n`. Chunked prefill is not bitwise
@@ -928,6 +947,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             auto state = moe_runner->create_prefix_state(max_seq, kv_type);
             m1infer::core::PrefillStats pstats{};
             std::vector<float> first_logits;
+            const auto cache_stats_before_prefill = moe_pool.expert_cache().stats();
             if (!dump_logits_path.empty()) {
                 const auto t0 = std::chrono::steady_clock::now();
                 first_logits = moe_runner->eval_logits_f32(prompt_ids, state, 0);
@@ -941,6 +961,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     std::span<const std::int32_t>(prompt_ids.data(), prompt_ids.size() - 1),
                     state, 0);
             }
+            const auto cache_stats_after_prefill = moe_pool.expert_cache().stats();
             BenchDriver driver(sampling, seed, max_tokens);
             auto& sampler = driver.sampler();
             const auto decoded = driver.decode(
@@ -981,7 +1002,11 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                       << " load_ms=" << load_ms
                       << " expert_cache_hits=" << cache_stats.hits
                       << " expert_cache_misses=" << cache_stats.misses
-                      << " expert_cache_hit_rate=" << cache_stats.hit_rate() << "\n";
+                      << " expert_cache_hit_rate=" << cache_stats.hit_rate()
+                      << cache_phase_stats("prefill", cache_stats_before_prefill,
+                                           cache_stats_after_prefill)
+                      << cache_phase_stats("decode", cache_stats_after_prefill, cache_stats)
+                      << "\n";
             print_ids_line("prompt_token_ids", prompt_ids);
             print_ids_line("generated_token_ids", generated);
             std::cout << "generated_text=" << gen_text << "\n";
@@ -1182,6 +1207,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 auto state = moe_runner->create_prefix_state(max_seq, kv_type);
                 m1infer::core::PrefillStats pstats{};
                 std::vector<float> first_logits;
+                const auto cache_stats_before_prefill = moe_pool.expert_cache().stats();
                 if (!dump_logits_path.empty()) {
                     const auto t0 = std::chrono::steady_clock::now();
                     first_logits = moe_runner->eval_logits_f32(prompt_ids, state, 0);
@@ -1195,6 +1221,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         std::span<const std::int32_t>(prompt_ids.data(), prompt_ids.size() - 1),
                         state, 0);
                 }
+                const auto cache_stats_after_prefill = moe_pool.expert_cache().stats();
                 BenchDriver driver(sampling, seed, max_tokens);
                 auto& sampler = driver.sampler();
                 const auto decoded = driver.decode(
@@ -1235,7 +1262,11 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                           << " load_ms=" << load_ms
                           << " expert_cache_hits=" << cache_stats.hits
                           << " expert_cache_misses=" << cache_stats.misses
-                          << " expert_cache_hit_rate=" << cache_stats.hit_rate() << "\n";
+                          << " expert_cache_hit_rate=" << cache_stats.hit_rate()
+                          << cache_phase_stats("prefill", cache_stats_before_prefill,
+                                               cache_stats_after_prefill)
+                          << cache_phase_stats("decode", cache_stats_after_prefill, cache_stats)
+                          << "\n";
                 print_ids_line("prompt_token_ids", prompt_ids);
                 print_ids_line("generated_token_ids", generated);
                 std::cout << "generated_text=" << gen_text << "\n";

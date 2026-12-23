@@ -26,7 +26,11 @@ namespace m1infer::core {
 
 inline constexpr std::uint64_t kExpertStreamedScratchBytes = (35ULL << 30) / 100ULL; // ~0.35 GiB
 inline constexpr std::uint64_t kExpertStreamedPrefixCapBytes = (175ULL << 30) / 100ULL; // 1.75 GiB
-inline constexpr std::uint64_t kExpertStreamedMaxStagingBytes = 832ULL * 1024 * 1024;
+// Cap on the double-buffered Prefill Staging Ring. Sized so a whole layer of
+// experts fits per side on the 16 GB MoE packs (Gemma-4-26B-A4B's full ring is
+// just over 1 GiB): below that the Mode-A prefetch falls back to serial waves.
+// Measured +58% prefill throughput on Gemma-4-26B-A4B with decode flat (#222).
+inline constexpr std::uint64_t kExpertStreamedMaxStagingBytes = 1280ULL * 1024 * 1024;
 inline constexpr std::uint64_t kExpertCacheTrimStepBytes = 256ULL * 1024 * 1024;
 // Small-turn / decode threshold for cached-first wave splitting (ADR-0004).
 inline constexpr std::uint32_t kModeBMaxTokens = 256;
