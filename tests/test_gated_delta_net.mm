@@ -121,7 +121,9 @@ std::vector<float> cpu_gdn_step_by_step(const GatedDeltaNetConfig& cfg,
         const std::uint32_t v_offset = 2 * cfg.n_k_heads * cfg.d_head;
 
         for (std::uint32_t vh = 0; vh < cfg.n_v_heads; ++vh) {
-            const std::uint32_t kh = vh % cfg.n_k_heads;
+            const std::uint32_t kh = cfg.kv_head_repeat_interleave
+                                         ? vh / (cfg.n_v_heads / cfg.n_k_heads)
+                                         : vh % cfg.n_k_heads;
             const float* q_raw = &conv_x[kh * cfg.d_head];
             const float* k_raw = &conv_x[k_offset + kh * cfg.d_head];
             const float* v_vec = &conv_x[v_offset + vh * cfg.d_head];
@@ -340,14 +342,16 @@ TEST_CASE("GatedDeltaNet chunkwise WY prefill across exact, partial, and multi-c
 
     for (std::uint32_t d_head : {64u, 128u}) {
         for (bool a_is_log : {true, false}) {
+            for (bool repeat_kv_heads : {false, true}) {
             GatedDeltaNetConfig cfg;
             cfg.n_k_heads = 4;
             cfg.n_v_heads = 8;
             cfg.d_head = d_head;
             cfg.conv_kernel = 4;
             cfg.ssm_a_is_log = a_is_log;
+            cfg.kv_head_repeat_interleave = repeat_kv_heads;
 
-            std::mt19937 rng(1234 + d_head + (a_is_log ? 1 : 0));
+            std::mt19937 rng(1234 + d_head + (a_is_log ? 1 : 0) + (repeat_kv_heads ? 2 : 0));
             std::normal_distribution<float> w_dist(0.0f, 0.25f);
             std::uniform_real_distribution<float> a_dist(a_is_log ? -2.0f : -1.5f,
                                                          a_is_log ? 0.5f : -0.05f);
@@ -418,6 +422,7 @@ TEST_CASE("GatedDeltaNet chunkwise WY prefill across exact, partial, and multi-c
                 max_ssm_err = std::max(max_ssm_err, std::abs(gpu_state.ssm_ptr()[i] - cpu_state.ssm_state[i]));
             }
             CHECK(max_ssm_err < 2.0e-4f);
+            }
         }
     }
 }

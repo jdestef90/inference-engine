@@ -17,6 +17,7 @@ struct gdn_Params {
     uint ssm_a_is_log;
     uint n_chunks;
     uint gate_activation;
+    uint kv_head_repeat_interleave;
 };
 
 inline float gdn_silu(float x) {
@@ -95,7 +96,8 @@ kernel void gdn_chunk_scan(
     uint sg [[simdgroup_index_in_threadgroup]])
 {
     const uint vh = tgid.x;
-    const uint kh = vh % p.n_k_heads;
+    const uint kh = p.kv_head_repeat_interleave ? (vh / (p.n_v_heads / p.n_k_heads))
+                                                : (vh % p.n_k_heads);
 
     const uint j = tid >> 2;
     const uint q_idx = tid & 3;
@@ -241,7 +243,8 @@ kernel void gdn_chunk_prep(
 {
     const uint chunk_idx = tgid.x;
     const uint vh = tgid.y;
-    const uint kh = vh % p.n_k_heads;
+    const uint kh = p.kv_head_repeat_interleave ? (vh / (p.n_v_heads / p.n_k_heads))
+                                                : (vh % p.n_k_heads);
     const uint c0 = chunk_idx * GDN_CHUNK_SIZE;
     const uint c_len = min(GDN_CHUNK_SIZE, p.n_tokens - c0);
 
@@ -320,7 +323,9 @@ kernel void gdn_chunk_prep(
 
     const uint sg_row = (sg >> 1) * 32u;
     const uint sg_col = (sg & 1u) * 32u;
-    const bool write_qk_norm = (vh < p.n_k_heads);
+    const bool write_qk_norm =
+        p.kv_head_repeat_interleave ? (vh % (p.n_v_heads / p.n_k_heads) == 0)
+                                    : (vh < p.n_k_heads);
 
     for (uint d0 = 0; d0 < p.d_head; d0 += 32u) {
         // Load 64 x 32 tiles of K_norm and Q_norm (128 threads x 16 elems = 2048).
@@ -542,7 +547,8 @@ kernel void gdn_chunk_scan_wy(
 {
     const uint vh = tgid.x;
     const uint d_tile = tgid.y;
-    const uint kh = vh % p.n_k_heads;
+    const uint kh = p.kv_head_repeat_interleave ? (vh / (p.n_v_heads / p.n_k_heads))
+                                                : (vh % p.n_k_heads);
     const uint col_base = d_tile * 32u;
     const uint col_sg = col_base + sg * 8u;
     const uint n_d_blocks = p.d_head >> 3; // d_head / 8 (<= 16)
