@@ -77,7 +77,7 @@ needs a prototype or kernel change before it can move into the measured table.
 | 5 | LM head / output head | Qwen3.5 `output_head` 9.7%; MoE `tail` 6–9% | Second-largest non-layer cost on dense; shared by all models | Low–Medium |
 | 6 | ANE heterogeneous prefill spike (#214) | Dense prefill is GPU-ALU-bound (see [`m1-prefill-ceilings.md`](m1-prefill-ceilings.md)) | The only path the research sees to ≥ 2× prefill; success bar is 1.3× on Qwen3.5-4B | High (spike) |
 | 7 | Inline KV dequant in prefill attention | Qwen3.5 `prefill.attn` 6% | Lower share than expected, and F16 KV measured *worse*, so the ceiling is small | Medium |
-| 8 | Speculative decode via external draft (`qwen3next`) | Blocked | No MTP head; tracked in #215, blocked on #198 | High |
+| 8 | Speculative decode via external draft (`qwen3next`) | Measured (#215) | No MTP head. A Qwen2.5-0.5B draft is tokenizer-compatible (151932/151936 ids, same `gpt2`/`qwen2`) and accepted 46-83% (mean 61%) on real prompts, but there is no external-draft seam for `qwen3next` and the e2e delta is unmeasured -> **defer**. See [`2026-12-23-external-draft-qwen3next.md`](2026-12-23-external-draft-qwen3next.md) | High |
 | 9 | Memory Ledger partition tuning | Measured | Already rejected above (no gain) | Done |
 
 ## Explicit rejections (with data)
