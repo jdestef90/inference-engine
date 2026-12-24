@@ -908,6 +908,237 @@ void run_moe_gemm_isolation_bench(TestEnv& env,
     CHECK((down_tf.empty() || down_med > 0.0));
 }
 
+const char* quant_name(QuantType t) {
+    switch (t) {
+        case QuantType::F32: return "F32";
+        case QuantType::F16: return "F16";
+        case QuantType::Q8_0: return "Q8_0";
+        case QuantType::Q4_K: return "Q4_K";
+        case QuantType::Q5_K: return "Q5_K";
+        case QuantType::Q6_K: return "Q6_K";
+        case QuantType::IQ4_XS: return "IQ4_XS";
+        case QuantType::IQ4_NL: return "IQ4_NL";
+        case QuantType::IQ3_S: return "IQ3_S";
+    }
+    return "UNKNOWN";
+}
+
+// Isolated M=1 decode GEMV microbenchmark (#226): measures GPU-timestamped
+// latency and effective weight bandwidth (GB/s) for `moe_gate_up_gemv` and
+// `moe_down_reduce_gemv` separately using rotating disjoint expert sets so
+// weights stream from DRAM rather than staying warm in L2/SLC.
+void run_moe_gemv_isolation_bench(TestEnv& env,
+                                  QuantType wtype,
+                                  QuantType down_wtype,
+                                  MoEActivation act,
+                                  std::uint32_t experts,
+                                  std::uint32_t top_k,
+                                  std::uint32_t d_model,
+                                  std::uint32_t d_ff_exp,
+                                  std::uint32_t seed,
+                                  int iters,
+                                  int trials) {
+    const std::size_t gu_row_bytes = quant_row_bytes(wtype, d_model);
+    const std::size_t dn_row_bytes = quant_row_bytes(down_wtype, d_ff_exp);
+    const std::size_t gate_bytes = static_cast<std::size_t>(d_ff_exp) * gu_row_bytes;
+    const std::size_t up_bytes = gate_bytes;
+    const std::size_t down_bytes = static_cast<std::size_t>(d_model) * dn_row_bytes;
+    const std::size_t gate_offset = 0;
+    const std::size_t up_offset = (gate_bytes + 255u) & ~std::size_t(255u);
+    const std::size_t down_offset = (up_offset + up_bytes + 255u) & ~std::size_t(255u);
+    const std::size_t slot_stride = (down_offset + down_bytes + 255u) & ~std::size_t(255u);
+
+    // Keep enough distinct slots to exceed M1's ~12 MiB L2/SLC while staying
+    // comfortably within the 16 GiB unified memory budget.
+    const std::uint32_t num_slots =
+        std::min<std::uint32_t>(experts, static_cast<std::uint32_t>(std::max<std::size_t>(
+                                             top_k * static_cast<std::uint32_t>(iters),
+                                             (192u * 1024u * 1024u) / std::max<std::size_t>(slot_stride, 1u))));
+    const std::uint32_t effective_slots = std::max<std::uint32_t>(std::min(experts, num_slots), top_k);
+
+    ZeroCopyBuffer expert_cache_buf(static_cast<std::size_t>(effective_slots) * slot_stride);
+    ZeroCopyBuffer slot_table_buf(static_cast<std::size_t>(experts) * sizeof(MoEExpertSlot));
+    auto* slot_table = static_cast<MoEExpertSlot*>(slot_table_buf.contents());
+    for (std::uint32_t e = 0; e < experts; ++e) {
+        slot_table[e] = {0u, e % effective_slots};
+    }
+
+    for (std::uint32_t s = 0; s < effective_slots; ++s) {
+        auto mg = make_random_quant_matrix(wtype, d_ff_exp, d_model, seed + s * 3u + 0u);
+        auto mu = make_random_quant_matrix(wtype, d_ff_exp, d_model, seed + s * 3u + 1u);
+        auto md = make_random_quant_matrix(down_wtype, d_model, d_ff_exp, seed + s * 3u + 2u);
+        auto* slot = static_cast<std::uint8_t*>(expert_cache_buf.contents()) +
+                     static_cast<std::size_t>(s) * slot_stride;
+        std::memcpy(slot + gate_offset, mg.bytes.data(), mg.bytes.size());
+        std::memcpy(slot + up_offset, mu.bytes.data(), mu.bytes.size());
+        std::memcpy(slot + down_offset, md.bytes.data(), md.bytes.size());
+    }
+
+    std::mt19937 rng(seed + 11u);
+    std::uniform_real_distribution<float> x_dist(-0.5f, 0.5f);
+    std::vector<std::uint16_t> x_f16(d_model);
+    for (std::uint32_t i = 0; i < d_model; ++i) x_f16[i] = f32_to_f16(x_dist(rng));
+
+    // Pre-build `iters` distinct topk_ids buffers rotating through experts so
+    // back-to-back dispatches inside a window read cold slots from DRAM.
+    std::vector<ZeroCopyBuffer> ids_bufs;
+    ids_bufs.reserve(iters);
+    for (int i = 0; i < iters; ++i) {
+        ids_bufs.emplace_back(static_cast<std::size_t>(top_k) * sizeof(std::uint32_t));
+        auto* ids = static_cast<std::uint32_t*>(ids_bufs.back().contents());
+        for (std::uint32_t k = 0; k < top_k; ++k) {
+            ids[k] = (static_cast<std::uint32_t>(i) * top_k + k) % experts;
+        }
+    }
+
+    ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+    ZeroCopyBuffer w_buf(static_cast<std::size_t>(top_k) * sizeof(float));
+    ZeroCopyBuffer down_scale_buf(static_cast<std::size_t>(experts) * sizeof(float));
+    ZeroCopyBuffer h_buf(static_cast<std::size_t>(top_k) * d_ff_exp * sizeof(float));
+    ZeroCopyBuffer out_buf(static_cast<std::size_t>(d_model) * sizeof(std::uint16_t));
+    ZeroCopyBuffer out_ref_buf(static_cast<std::size_t>(d_model) * sizeof(std::uint16_t));
+    std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+    {
+        std::vector<float> weights(top_k, 1.0f / static_cast<float>(top_k));
+        std::memcpy(w_buf.contents(), weights.data(), weights.size() * sizeof(float));
+        std::vector<float> scales(experts, 1.0f);
+        std::memcpy(down_scale_buf.contents(), scales.data(), scales.size() * sizeof(float));
+    }
+
+    // Correctness check: bench sequence must match production encode_moe_forward
+    // bit-for-bit on M=1.
+    {
+        void* cmd_ref = env.dense.new_command_buffer();
+        env.moe.encode_moe_forward(
+            cmd_ref, wtype, down_wtype, act,
+            expert_cache_buf.native_buffer(), 0, nullptr, 0,
+            slot_table_buf.native_buffer(), 0, slot_stride,
+            gate_offset, up_offset, down_offset,
+            down_scale_buf.native_buffer(), 0,
+            x_buf.native_buffer(), 0,
+            ids_bufs[0].native_buffer(), 0,
+            w_buf.native_buffer(), 0,
+            out_ref_buf.native_buffer(), 0,
+            h_buf.native_buffer(), 0,
+            1u, experts, top_k, d_model, d_ff_exp, true, true);
+        env.dense.commit_and_wait(cmd_ref);
+
+        void* cmd_bench = env.dense.new_command_buffer();
+        env.moe.encode_moe_gemv_bench(
+            cmd_bench, MoEKernels::GemvBenchKernel::GateUp, wtype, down_wtype, act,
+            expert_cache_buf.native_buffer(), 0, nullptr, 0,
+            slot_table_buf.native_buffer(), 0, slot_stride,
+            gate_offset, up_offset, down_offset,
+            down_scale_buf.native_buffer(), 0,
+            x_buf.native_buffer(), 0,
+            ids_bufs[0].native_buffer(), 0,
+            w_buf.native_buffer(), 0,
+            h_buf.native_buffer(), 0,
+            out_buf.native_buffer(), 0,
+            experts, top_k, d_model, d_ff_exp, true, true);
+        env.moe.encode_moe_gemv_bench(
+            cmd_bench, MoEKernels::GemvBenchKernel::DownReduce, wtype, down_wtype, act,
+            expert_cache_buf.native_buffer(), 0, nullptr, 0,
+            slot_table_buf.native_buffer(), 0, slot_stride,
+            gate_offset, up_offset, down_offset,
+            down_scale_buf.native_buffer(), 0,
+            x_buf.native_buffer(), 0,
+            ids_bufs[0].native_buffer(), 0,
+            w_buf.native_buffer(), 0,
+            h_buf.native_buffer(), 0,
+            out_buf.native_buffer(), 0,
+            experts, top_k, d_model, d_ff_exp, true, true);
+        env.dense.commit_and_wait(cmd_bench);
+
+        REQUIRE(std::memcmp(out_ref_buf.contents(), out_buf.contents(),
+                            static_cast<std::size_t>(d_model) * sizeof(std::uint16_t)) == 0);
+    }
+
+    auto encode_gemv = [&](MoEKernels::GemvBenchKernel kernel, int n) {
+        void* cmd = env.dense.new_command_buffer();
+        for (int i = 0; i < n; ++i) {
+            env.moe.encode_moe_gemv_bench(
+                cmd, kernel, wtype, down_wtype, act,
+                expert_cache_buf.native_buffer(), 0, nullptr, 0,
+                slot_table_buf.native_buffer(), 0, slot_stride,
+                gate_offset, up_offset, down_offset,
+                down_scale_buf.native_buffer(), 0,
+                x_buf.native_buffer(), 0,
+                ids_bufs[static_cast<std::size_t>(i % iters)].native_buffer(), 0,
+                w_buf.native_buffer(), 0,
+                h_buf.native_buffer(), 0,
+                out_buf.native_buffer(), 0,
+                experts, top_k, d_model, d_ff_exp, true, true);
+        }
+        return cmd;
+    };
+
+    // Warm-up both kernels.
+    env.dense.commit_and_wait(encode_gemv(MoEKernels::GemvBenchKernel::GateUp, 2));
+    env.dense.commit_and_wait(encode_gemv(MoEKernels::GemvBenchKernel::DownReduce, 2));
+
+    const double gu_bytes = moe_bench::gate_up_weight_bytes(top_k, d_ff_exp, gu_row_bytes);
+    const double dn_bytes = moe_bench::down_weight_bytes(top_k, d_model, dn_row_bytes);
+
+    std::vector<double> gu_ms, dn_ms, gu_gbs, dn_gbs;
+    double max_load = 0.0;
+    int contended = 0;
+    const double kQuietLoadMax = [] {
+        const char* s = std::getenv("M1INFER_QUIET_LOAD_MAX");
+        return s != nullptr ? std::atof(s) : 2.0;
+    }();
+
+    for (int t = 0; t < trials; ++t) {
+        const double load_gu = load_average_1m();
+        max_load = std::max(max_load, load_gu);
+        const double ms_gu = env.dense.commit_and_wait_gpu_ms(
+            encode_gemv(MoEKernels::GemvBenchKernel::GateUp, iters));
+        REQUIRE(ms_gu > 0.0);
+        if (load_gu > kQuietLoadMax) {
+            ++contended;
+        } else {
+            gu_ms.push_back(ms_gu / iters);
+            gu_gbs.push_back(moe_bench::gb_per_s(gu_bytes * iters, ms_gu));
+        }
+
+        const double load_dn = load_average_1m();
+        max_load = std::max(max_load, load_dn);
+        const double ms_dn = env.dense.commit_and_wait_gpu_ms(
+            encode_gemv(MoEKernels::GemvBenchKernel::DownReduce, iters));
+        REQUIRE(ms_dn > 0.0);
+        if (load_dn > kQuietLoadMax) {
+            ++contended;
+        } else {
+            dn_ms.push_back(ms_dn / iters);
+            dn_gbs.push_back(moe_bench::gb_per_s(dn_bytes * iters, ms_dn));
+        }
+    }
+
+    const double gu_ms_med = moe_bench::median(gu_ms);
+    const double dn_ms_med = moe_bench::median(dn_ms);
+    const double gu_gbs_med = moe_bench::median(gu_gbs);
+    const double dn_gbs_med = moe_bench::median(dn_gbs);
+    const double comb_ms = gu_ms_med + dn_ms_med;
+    const double comb_gbs = moe_bench::gb_per_s(gu_bytes + dn_bytes, comb_ms);
+    const char* status = (contended == 0) ? "OK"
+        : ((gu_ms.empty() || dn_ms.empty()) ? "INVALID" : "PROVISIONAL");
+
+    std::cout << "[MOE GEMV ISO] shape=" << experts << "/" << top_k
+              << " d_model=" << d_model << " d_ff=" << d_ff_exp
+              << " gu=" << quant_name(wtype) << " dn=" << quant_name(down_wtype)
+              << " slots=" << effective_slots
+              << " iters=" << iters << " trials=" << trials
+              << " load=" << max_load << " " << status << "\n"
+              << "       gate_up     " << gu_bytes / 1e6 << " MB  median=" << gu_ms_med
+              << " ms  bw=" << gu_gbs_med << " GB/s (n=" << gu_gbs.size() << ")\n"
+              << "       down_reduce " << dn_bytes / 1e6 << " MB  median=" << dn_ms_med
+              << " ms  bw=" << dn_gbs_med << " GB/s (n=" << dn_gbs.size() << ")\n"
+              << "       combined    " << (gu_bytes + dn_bytes) / 1e6 << " MB  median=" << comb_ms
+              << " ms  bw=" << comb_gbs << " GB/s\n";
+    CHECK((gu_gbs.empty() || gu_gbs_med > 0.0));
+    CHECK((dn_gbs.empty() || dn_gbs_med > 0.0));
+}
+
 void run_moe_case(TestEnv& env,
                   QuantType wtype,
                   MoEActivation act,
@@ -1212,5 +1443,35 @@ TEST_SUITE("MoEKernels") {
                                          MoEActivation::SwiGLU, tokens, 8u, 8u, 2048u, 512u,
                                          seed++, /*iters=*/8, /*trials=*/5);
         }
+    }
+
+    TEST_CASE("MoE M=1 decode GEMV isolation microbenchmark [perf]") {
+        // #226: measure the actual M=1 decode MoE GEMV kernels (gate_up and
+        // down_reduce separately) across IQ4_XS, IQ4_NL, IQ3_S, and Q8_0 at
+        // real MoE shapes (256/8, 512/10, and Gemma-4-26B's 128/8 mixed quant).
+        TestEnv env;
+        const QuantType qtypes[] = {
+            QuantType::IQ4_XS, QuantType::IQ4_NL, QuantType::IQ3_S, QuantType::Q8_0
+        };
+        std::uint32_t seed = 8100u;
+        // Qwen3.6-35B-A3B / Qwen4-35B-A3B shape: 256 experts, top_k 8, 2048x512.
+        for (QuantType qt : qtypes) {
+            INFO("shape=256/8 quant=" << quant_name(qt));
+            run_moe_gemv_isolation_bench(env, qt, qt, MoEActivation::SwiGLU,
+                                         256u, 8u, 2048u, 512u, seed++,
+                                         /*iters=*/8, /*trials=*/5);
+        }
+        // Qwen3-Next-80B-A3B shape: 512 experts, top_k 10, 2048x512.
+        for (QuantType qt : qtypes) {
+            INFO("shape=512/10 quant=" << quant_name(qt));
+            run_moe_gemv_isolation_bench(env, qt, qt, MoEActivation::SwiGLU,
+                                         512u, 10u, 2048u, 512u, seed++,
+                                         /*iters=*/8, /*trials=*/5);
+        }
+        // Gemma-4-26B-A4B real shape: 128 experts, top_k 8, 2816x704, IQ3_S gate_up + IQ4_NL down.
+        INFO("shape=128/8 quant=IQ3_S/IQ4_NL");
+        run_moe_gemv_isolation_bench(env, QuantType::IQ3_S, QuantType::IQ4_NL, MoEActivation::GeGLU,
+                                     128u, 8u, 2816u, 704u, seed++,
+                                     /*iters=*/8, /*trials=*/5);
     }
 }
