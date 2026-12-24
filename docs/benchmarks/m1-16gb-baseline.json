@@ -709,6 +709,33 @@
           "final_3801_token_prompt": 7.973
         }
       }
+    },
+    "bmoe_decode_references": {
+      "_note": "Uniform per-MoE decode reference schema (#224): records both bmoe default 4 GiB cache and matched-memory (~9-10 GiB) cache matching m1infer's Expert Cache size.",
+      "Gemma-4-26B-A4B": {
+        "cache_4gib_default_tps": null,
+        "cache_matched_tps": null,
+        "matched_cache_mib": null,
+        "source": "pending cross-engine matrix (#219)"
+      },
+      "Qwen3.6-35B-A3B": {
+        "cache_4gib_default_tps": null,
+        "cache_matched_tps": null,
+        "matched_cache_mib": null,
+        "source": "pending cross-engine matrix (#219)"
+      },
+      "Qwen4-35B-A3B": {
+        "cache_4gib_default_tps": null,
+        "cache_matched_tps": null,
+        "matched_cache_mib": null,
+        "source": "pending cross-engine matrix (#219)"
+      },
+      "Qwen3-Next-80B-A3B": {
+        "cache_4gib_default_tps": 6.607,
+        "cache_matched_tps": 9.158,
+        "matched_cache_mib": 10240,
+        "source": "bmoe 0.59.0 same-prompt 986 tokens (2026-12-23)"
+      }
     }
   },
   "timestamp_utc": "2026-12-12T23:58:05.705561+00:00",

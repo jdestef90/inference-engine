@@ -143,6 +143,19 @@ MODEL_SPECS = {
         # 0.95x of the measured 8.2 tg t/s baseline floor.
         "decode_gate_tps": 7.8,
     },
+    "Qwen3-Next-80B-A3B": {
+        "candidates": [
+            "Qwen3-Next-80B-A3B-Instruct-IQ4_XS/Qwen_Qwen3-Next-80B-A3B-Instruct-IQ4_XS.gguf",
+            "Qwen_Qwen3-Next-80B-A3B-Instruct-IQ4_XS.gguf",
+        ],
+        "draft_candidates": [],
+        "kind": "moe",            # qwen3next Expert-Streamed
+        "moe": True,
+        # 0.95x of matched-memory bmoe decode reference (9.158 tok/s at 10 GiB cache).
+        # Default 4 GiB bmoe cache (6.607 tok/s) is tracked alongside it in
+        # workload_tiers.bmoe_decode_references.
+        "decode_gate_tps": 8.7,
+    },
 }
 HYBRID_SSM_MODELS = ["Qwen3.5-4B", "Qwen3.6-35B-A3B"]
 # Open-ended enumeration prompt: reaches the full 32 generated tokens on
@@ -218,6 +231,7 @@ TIER_REFERENCE_TPS = {
     "Qwen3.6-35B-A3B": 10.5,
     "Gemma-4-26B-A4B": 8.5,
     "Qwen4-35B-A3B": 2.5,
+    "Qwen3-Next-80B-A3B": 5.38,
 }
 
 
@@ -379,10 +393,33 @@ def _num(entry, *keys):
     return cur if isinstance(cur, (int, float)) else None
 
 
+def bmoe_decode_references(data):
+    """Extract matched-memory (~9-10 GiB) and default (4 GiB) bmoe decode refs."""
+    wt = data.get("workload_tiers") or {}
+    refs = {}
+    raw = wt.get("bmoe_decode_references") or {}
+    for name, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        refs[name] = {
+            "cache_4gib_default_tps": entry.get("cache_4gib_default_tps"),
+            "cache_matched_tps": entry.get("cache_matched_tps"),
+            "matched_cache_mib": entry.get("matched_cache_mib"),
+            "source": entry.get("source"),
+        }
+    return refs
+
+
 def baseline_summary(data):
     """Extract per-model reference numbers from m1-16gb-baseline.json."""
     summary = {}
-    for name, m in (data.get("models") or {}).items():
+    wt = data.get("workload_tiers") or {}
+    bench_prefill = wt.get("cold_prefill_tps") or {}
+    bmoe_refs = bmoe_decode_references(data)
+    models = data.get("models") or {}
+    all_names = list(dict.fromkeys(list(models) + list(bench_prefill) + list(bmoe_refs)))
+    for name in all_names:
+        m = models.get(name) or {}
         cold_sweep = m.get("cold_sweep") or {}
         prefill_tps = None
         for plen in ("1024", "4096", "8192", "16384"):
@@ -390,10 +427,28 @@ def baseline_summary(data):
             if v is not None:
                 prefill_tps = v
                 break
-        summary[name] = {
-            "cold_load_s": (_num(m.get("cold_load", {}), "total_wall_ms") or None)
-            and _num(m.get("cold_load", {}), "total_wall_ms") / 1000.0,
+        tier_entries = bench_prefill.get(name) if isinstance(bench_prefill.get(name), dict) else {}
+        bench_by_tier = {}
+        for tier_name, tv in tier_entries.items():
+            if isinstance(tv, dict) and isinstance(tv.get("median_tps"), (int, float)):
+                bench_by_tier[tier_name] = float(tv["median_tps"])
+            elif isinstance(tv, (int, float)):
+                bench_by_tier[tier_name] = float(tv)
+        bench_prefill_tps = None
+        for tier_name in ("medium", "short", "long"):
+            if tier_name in bench_by_tier:
+                bench_prefill_tps = bench_by_tier[tier_name]
+                break
+        cold_load_ms = _num(m.get("cold_load", {}), "total_wall_ms")
+        entry = {
+            "cold_load_s": (cold_load_ms / 1000.0) if cold_load_ms is not None else None,
+            # Legacy key: serve-path cold_sweep measurement.
             "cold_prefill_tps": prefill_tps,
+            "cold_prefill_serve_tps": prefill_tps,
+            # Bench-path cold prefill median from workload_tiers.cold_prefill_tps.
+            # Never falls back to serve-path cold_sweep.
+            "cold_prefill_bench_tps": bench_prefill_tps,
+            "cold_prefill_bench_by_tier": bench_by_tier,
             "cold_prefill_1024_tps": _num(cold_sweep.get("1024", {}), "timings", "prompt_per_second"),
             "warm_branched_ttft_ms": _num(
                 (m.get("warm_prefix") or {}).get("turn3_branched_warm", {}),
@@ -402,6 +457,9 @@ def baseline_summary(data):
                 (m.get("warm_prefix") or {}).get("turn1_cold", {}),
                 "ttft_first_token_ms"),
         }
+        if name in bmoe_refs:
+            entry["bmoe_decode_reference"] = bmoe_refs[name]
+        summary[name] = entry
     return summary
 
 
@@ -1617,6 +1675,8 @@ def _perf_model(cfg, name, info):
     if info["moe"]:
         measured["expert_cache_hit_rate"] = bench_decode.get("expert_cache_hit_rate")
         measured["expert_cache_decode_tokens"] = decode_tokens
+        if "bmoe_decode_reference" in base:
+            measured["bmoe_decode_reference"] = base["bmoe_decode_reference"]
     if name == "Gemma-4-12b" and info.get("draft_path"):
         serve_tps, serve_note = _serve_decode_tps(cfg, name, info)
         measured["decode_tps_serve_mtp"] = serve_tps
@@ -1649,19 +1709,34 @@ def _perf_model(cfg, name, info):
         status = "PASS" if ok else "FAIL"
     out.append(GateResult(f"performance/{name} decode", status,
                           detail + contended_tag, measured))
-    # Dense cold-prefill vs baseline (>=1.0x hard gate, dense only)
+    # Dense cold-prefill vs baseline (>=1.0x hard gate, dense only).
+    # Like-for-like: compares the bench-path measurement against the bench-path
+    # baseline in workload_tiers.cold_prefill_tps, never the serve-path row.
+    # Prompt length is tier-independent (1024 tokens), so falling back to
+    # cold_prefill_bench_tps (medium-tier median) when a tier key is absent is safe.
     if not info["moe"]:
-        base_tps = base.get("cold_prefill_tps")
+        active_tier = getattr(cfg.args, "tier", None) or "medium"
+        by_tier = base.get("cold_prefill_bench_by_tier") or {}
+        base_tps = by_tier.get(active_tier)
+        if base_tps is None:
+            base_tps = base.get("cold_prefill_bench_tps")
+        serve_base_tps = base.get("cold_prefill_serve_tps", base.get("cold_prefill_tps"))
         meas_tps = cold_medians.get("prompt_per_second")
-        ratio = (meas_tps / base_tps) if (meas_tps and base_tps) else None
-        ok = ratio is not None and ratio >= 1.0
+        if base_tps is None:
+            status, ratio = "SKIP", None
+            detail = (f"no bench-path cold prefill baseline recorded for {name} "
+                      f"(serve-path baseline={serve_base_tps} tok/s not comparable){contended_tag}")
+        else:
+            ratio = (meas_tps / base_tps) if (meas_tps and base_tps) else None
+            status = "PASS" if (ratio is not None and ratio >= 1.0) else "FAIL"
+            detail = (f"prefill={meas_tps} tok/s (median of {cold['n']}) vs bench baseline={base_tps} "
+                      f"tok/s ratio={ratio}{contended_tag}")
         out.append(GateResult(
-            f"performance/{name} dense-cold-prefill", "PASS" if ok else "FAIL",
-            f"prefill={meas_tps} tok/s (median of {cold['n']}) vs baseline={base_tps} "
-            f"tok/s ratio={ratio}{contended_tag}",
+            f"performance/{name} dense-cold-prefill", status, detail,
             dict(quiet_measured,
-                 measured_tps=meas_tps, baseline_tps=base_tps, ratio=ratio,
-                 prefill_samples=cold["metrics"].get("prompt_per_second"))))
+                 measured_tps=meas_tps, baseline_tps=base_tps,
+                 baseline_path="bench", serve_baseline_tps=serve_base_tps,
+                 ratio=ratio, prefill_samples=cold["metrics"].get("prompt_per_second"))))
     # Warm branched TTFT via serve (>=2x hard; >=10x hybrid target reported)
     out.append(_perf_warm_ttft(cfg, name, info, base))
     return out

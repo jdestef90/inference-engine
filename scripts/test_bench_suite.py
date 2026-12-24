@@ -487,7 +487,141 @@ class TestFilterModels(unittest.TestCase):
 
     def test_filter_none_keeps_all(self):
         found = bs.discover_models("/nonexistent-dir-xyz", overrides={})
-        self.assertEqual(len(bs.filter_models(found, None)), 5)
+        self.assertEqual(len(bs.filter_models(found, None)), len(bs.MODEL_SPECS))
+        self.assertIn("Qwen3-Next-80B-A3B", bs.filter_models(found, None))
+
+
+class TestIssue224SuiteReconciliation(unittest.TestCase):
+    def test_qwen3next_registered_in_model_specs_and_tier_reference(self):
+        self.assertIn("Qwen3-Next-80B-A3B", bs.MODEL_SPECS)
+        spec = bs.MODEL_SPECS["Qwen3-Next-80B-A3B"]
+        self.assertTrue(spec["moe"])
+        self.assertEqual(spec["kind"], "moe")
+        self.assertIn("Qwen3-Next-80B-A3B", bs.TIER_REFERENCE_TPS)
+        self.assertGreater(spec["decode_gate_tps"], 0)
+
+    def test_baseline_summary_separates_bench_and_serve_cold_prefill(self):
+        data = {
+            "models": {
+                "Qwen3.5-4B": {
+                    "cold_load": {"total_wall_ms": 3940.04},
+                    "cold_sweep": {"1024": {"timings": {"prompt_per_second": 204.98}}},
+                    "warm_prefix": {"turn3_branched_warm": {"ttft_first_token_ms": 520.07}},
+                },
+            },
+            "workload_tiers": {
+                "cold_prefill_tps": {
+                    "Qwen3.5-4B": {
+                        "short": {"median_tps": 133.73},
+                        "medium": {"median_tps": 133.72},
+                        "long": {"median_tps": 133.35},
+                    },
+                },
+            },
+        }
+        s = bs.baseline_summary(data)
+        self.assertAlmostEqual(s["Qwen3.5-4B"]["cold_prefill_serve_tps"], 204.98)
+        self.assertAlmostEqual(s["Qwen3.5-4B"]["cold_prefill_bench_tps"], 133.72)
+        self.assertEqual(
+            s["Qwen3.5-4B"]["cold_prefill_bench_by_tier"],
+            {"short": 133.73, "medium": 133.72, "long": 133.35},
+        )
+
+    def test_baseline_summary_does_not_fall_back_to_serve_for_bench_prefill(self):
+        data = {
+            "models": {
+                "Gemma-4-12b": {
+                    "cold_sweep": {"1024": {"timings": {"prompt_per_second": 62.16}}},
+                },
+            },
+        }
+        s = bs.baseline_summary(data)
+        self.assertAlmostEqual(s["Gemma-4-12b"]["cold_prefill_serve_tps"], 62.16)
+        self.assertIsNone(s["Gemma-4-12b"]["cold_prefill_bench_tps"])
+
+    @staticmethod
+    def _make_fake_cfg(prompt_tps, decode_tps, baseline):
+        class FakeBench:
+            def bench(self, path, prompt_tokens=None, prompt=None, max_tokens=8):
+                if prompt_tokens:
+                    return {"_rc": 0, "prompt_per_second": prompt_tps, "prefill_ms": 7500.0,
+                            "predicted_per_second": decode_tps, "load_ms": 500.0, "_wall_s": 8.0}
+                return {"_rc": 0, "predicted_per_second": decode_tps, "_wall_s": 10.0}
+
+        class FakeArgs:
+            cold_prompt_tokens = 1024
+            decode_tokens = 1024
+            tier = "medium"
+            repetitions = 1
+            quiet_abort = False
+            quiet_load_max = 2.0
+            quiet_swap_max_mib = 0.0
+            warm_prefix_tokens = 4096
+            max_memory_gib = 13.5
+
+        class FakeCfg:
+            bench = FakeBench()
+            args = FakeArgs()
+            quiet_sampler = None
+            m1infer = "/nonexistent"
+
+        cfg = FakeCfg()
+        cfg.baseline = baseline
+        return cfg
+
+    def test_dense_cold_prefill_gate_compares_bench_to_bench(self):
+        cfg = self._make_fake_cfg(135.0, 12.0, {
+            "Qwen3.5-4B": {
+                "cold_prefill_tps": 204.98,
+                "cold_prefill_serve_tps": 204.98,
+                "cold_prefill_bench_tps": 133.72,
+                "cold_prefill_bench_by_tier": {"medium": 133.72},
+            },
+        })
+        info = {"path": "/tmp/fake.gguf", "draft_path": None, "moe": False,
+                "decode_gate_tps": 16.0}
+        results = bs._perf_model(cfg, "Qwen3.5-4B", info)
+        prefill_gate = next(r for r in results if r.name.endswith("dense-cold-prefill"))
+        # 135.0 >= 133.72 (bench-to-bench PASS), NOT compared against 204.98 (serve).
+        self.assertEqual(prefill_gate.status, "PASS")
+        self.assertAlmostEqual(prefill_gate.measured["baseline_tps"], 133.72)
+        self.assertEqual(prefill_gate.measured["baseline_path"], "bench")
+        self.assertAlmostEqual(prefill_gate.measured["serve_baseline_tps"], 204.98)
+
+    def test_dense_cold_prefill_skips_when_bench_baseline_missing(self):
+        cfg = self._make_fake_cfg(46.0, 4.5, {
+            "Gemma-4-12b": {
+                "cold_prefill_tps": 62.16,
+                "cold_prefill_serve_tps": 62.16,
+                "cold_prefill_bench_tps": None,
+            },
+        })
+        info = {"path": "/tmp/fake.gguf", "draft_path": None, "moe": False,
+                "decode_gate_tps": 9.6}
+        results = bs._perf_model(cfg, "Gemma-4-12b", info)
+        prefill_gate = next(r for r in results if r.name.endswith("dense-cold-prefill"))
+        self.assertEqual(prefill_gate.status, "SKIP")
+        self.assertIn("bench", prefill_gate.detail.lower())
+
+    def test_repo_baseline_has_dual_bmoe_references_for_all_moes(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            os.pardir, "docs", "benchmarks", "m1-16gb-baseline.json")
+        with open(path) as f:
+            data = json.load(f)
+        refs = bs.bmoe_decode_references(data)
+        moe_models = [name for name, spec in bs.MODEL_SPECS.items() if spec["moe"]]
+        for name in moe_models:
+            self.assertIn(name, refs, f"missing bmoe_decode_references entry for {name}")
+            self.assertIn("cache_4gib_default_tps", refs[name])
+            self.assertIn("cache_matched_tps", refs[name])
+            self.assertIn("matched_cache_mib", refs[name])
+        q3n = refs["Qwen3-Next-80B-A3B"]
+        self.assertAlmostEqual(q3n["cache_4gib_default_tps"], 6.607, places=3)
+        self.assertAlmostEqual(q3n["cache_matched_tps"], 9.158, places=3)
+        self.assertEqual(q3n["matched_cache_mib"], 10240)
+        summary = bs.baseline_summary(data)
+        self.assertIn("Qwen3-Next-80B-A3B", summary)
+        self.assertEqual(summary["Qwen3-Next-80B-A3B"]["bmoe_decode_reference"], q3n)
 
 
 class TestSubagentHandoff(unittest.TestCase):
