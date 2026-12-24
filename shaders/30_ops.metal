@@ -215,6 +215,24 @@ kernel void row_sigmoid_scale_mul_op(device const void* x [[buffer(0)]],
     store_act_f32(out, gid, load_act_f32(x, gid, io_f16) * sig, io_f16);
 }
 
+// Per-column bias add: out[row, i] = x[row, i] + bias[i].
+// flags bit 0: io_is_f16 (x and out), bit 1: bias_is_f16.
+kernel void bias_add_op(device const void* x [[buffer(0)]],
+                        device const void* bias [[buffer(1)]],
+                        device void* out [[buffer(2)]],
+                        constant RowScaleParams& p [[buffer(3)]],
+                        uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.count) {
+        return;
+    }
+    const bool io_f16 = (p.flags & 1u) != 0;
+    const bool bias_f16 = (p.flags & 2u) != 0;
+    const uint col = (p.dim == 0u) ? 0u : gid % p.dim;
+    const float vx = load_act_f32(x, gid, io_f16);
+    const float vb = load_act_f32(bias, col, bias_f16);
+    store_act_f32(out, gid, vx + vb, io_f16);
+}
+
 kernel void embed_lookup_f32(device const float* embd [[buffer(0)]],
                              device const uint* token_ids [[buffer(1)]],
                              device void* out [[buffer(2)]],
