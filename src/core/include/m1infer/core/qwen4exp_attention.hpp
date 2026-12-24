@@ -154,8 +154,8 @@ public:
     // Sparse Attention Indexer selection over compressed KV blocks (honoring
     // this layer's `compress_ratio`) and runs sparse gather attention instead
     // of the dense forward. It falls back to the dense path unchanged when the
-    // KV length is at or below the indexer's top-k. Only F16 KV is supported
-    // on the sparse path; Q8_0 KV throws std::invalid_argument.
+    // KV length is at or below the indexer's top-k. Both F16 and Q8_0 KV are
+    // supported on the sparse path.
     std::vector<std::uint32_t> run(void* cmd_buf,
                                   const ActivationChunk& chunk,
                                   const LayerWeightsView& weights,

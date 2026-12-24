@@ -426,11 +426,11 @@ TEST_CASE("qwen4exp engine owns the bounded PLE cache and unload releases it") {
     const auto loaded = engine->status();
     REQUIRE(loaded.loaded);
     CHECK(loaded.has_ple_cache);
-    // The served KV is Q8_0, so the F16-only sparse indexer is reported as
-    // unavailable instead of silently running dense.
+    // The served KV is Q8_0, and the sparse indexer now supports inline Q8_0
+    // dequantization on the gather-attention kernel.
     CHECK(loaded.has_sparse_indexer);
-    CHECK_FALSE(loaded.sparse_indexer_enabled);
-    CHECK(loaded.sparse_indexer_reason.find("Q8_0") != std::string::npos);
+    CHECK(loaded.sparse_indexer_enabled);
+    CHECK(loaded.sparse_indexer_reason.empty());
     CHECK(loaded.ple_cache.capacity_bytes > 0);
     // The gather ran through the cache, so blocks were admitted and the ledger
     // accounts exactly that residency.
