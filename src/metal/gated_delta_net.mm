@@ -153,7 +153,8 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
                                    std::uint32_t n_tokens,
                                    void* wy_scratch_buf,
                                    std::size_t wy_scratch_offset,
-                                   std::size_t wy_scratch_capacity) {
+                                   std::size_t wy_scratch_capacity,
+                                   bool force_sequential) {
     if (n_tokens == 0) {
         return;
     }
@@ -203,8 +204,9 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
             threadsPerThreadgroup:MTLSizeMake(threads_per_tg, 1, 1)];
     }
 
-    if (n_tokens == 1u) {
-        // Decode: fast single-token FP32 recurrence + RMSNorm + SiLU(gate)
+    if (n_tokens == 1u || force_sequential) {
+        // Decode & small-batch speculative verify/replay: exact sequential FP32
+        // recurrence + RMSNorm + gate (bit-identical to repeated M=1 decode).
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
         [enc setComputePipelineState:impl_->scan_pso];

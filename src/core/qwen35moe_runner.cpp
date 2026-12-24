@@ -162,7 +162,9 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
         metal::MoEKernels::scratch_bytes(static_cast<std::uint32_t>(M), cfg_.n_experts,
                                          cfg_.top_k_experts, cfg_.d_model, cfg_.expert_ff);
     off_moe_scratch_ = cur; cur = align256(cur + std::max<std::size_t>(moe_scratch, 256));
-    off_logits_ = cur; cur = align256(cur + static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float));
+    off_logits_ = cur;
+    cur = align256(cur + static_cast<std::size_t>(kMaxVerifyBatchTokens) * cfg_.vocab_size *
+                             sizeof(float));
     off_topk_scratch_ = cur;
     cur = align256(cur + std::max<std::size_t>(
                              metal::DenseKernels::topk_scratch_bytes(cfg_.vocab_size, 256), 256));
@@ -210,6 +212,11 @@ Qwen35MoeRunner::~Qwen35MoeRunner() {
     } catch (...) {
     }
     rollback_snapshot_.release();
+    gdn_replay_buf_.release();
+    if (ledger_ != nullptr && gdn_replay_reserved_ > 0) {
+        ledger_->release(gdn_replay_reserved_, LedgerCategory::Scratch);
+        gdn_replay_reserved_ = 0;
+    }
     scratch_.release();
     wy_scratch_.release();
     if (ledger_ != nullptr && wy_scratch_reserved_ > 0) {
@@ -277,8 +284,10 @@ void Qwen35MoeRunner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
     kernels_.encode_rmsnorm(cmd_buf, scratch_.native_buffer(), row_off, output_norm_.mtl_buffer,
                             output_norm_.offset, scratch_.native_buffer(), off_norm_, 1,
                             cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false, true);
+    kernels_.encode_barrier(cmd_buf);
     encode_linear(kernels_, cmd_buf, output_weight_, scratch_.native_buffer(), off_norm_,
                   scratch_.native_buffer(), off_logits_, 1, true, false);
+    kernels_.encode_barrier(cmd_buf);
 }
 
 void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
@@ -293,6 +302,7 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
     kernels_.encode_rmsnorm(cmd_buf, x_buf, x_off, lw.attn_norm.mtl_buffer, lw.attn_norm.offset,
                             sb, off_norm_, M, cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false,
                             true);
+    kernels_.encode_barrier(cmd_buf);
 
     if (!lw.is_full_attention) {
         {
@@ -307,6 +317,7 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
             // is a safe staging area: it is only written by the GDN op below.
             encode_linear(kernels_, cmd_buf, lw.ssm_ba, sb, off_norm_, sb, off_attn_out_, M, true,
                           true, prefill_math);
+            kernels_.encode_barrier(cmd_buf);
             const auto ssm = cfg_.ssm_config();
             kernels_.encode_deinterleave_q_gate(cmd_buf, sb, off_attn_out_, sb, off_beta_, sb,
                                                off_alpha_, M, ssm.n_k_heads, 2, true);
@@ -316,9 +327,11 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
             encode_linear(kernels_, cmd_buf, lw.ssm_beta, sb, off_norm_, sb, off_beta_, M, true,
                           true, prefill_math);
         }
+        kernels_.encode_barrier(cmd_buf);
         const std::size_t ssm_idx = state.layer_state_index[lw.layer_idx];
         auto& ssm_state = state.ssm_states[ssm_idx];
-        if (M > 1) {
+        const bool gdn_sequential = (M == 1u) || (!prefill_math && M <= 8u);
+        if (!gdn_sequential) {
             const auto ssm = cfg_.ssm_config();
             const std::uint32_t n_chunks = (M + 63u) / 64u;
             auto align_up = [](std::size_t v) { return (v + 255u) & ~std::size_t(255u); };
@@ -345,7 +358,9 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                             lw.ssm_a.mtl_buffer, lw.ssm_a.offset, lw.ssm_dt_bias.mtl_buffer,
                             lw.ssm_dt_bias.offset, lw.ssm_norm.mtl_buffer, lw.ssm_norm.offset,
                             ssm_state, sb, off_attn_out_, M,
-                            wy_scratch_.native_buffer(), 0, wy_scratch_.size());
+                            gdn_sequential ? nullptr : wy_scratch_.native_buffer(), 0,
+                            gdn_sequential ? 0 : wy_scratch_.size(), gdn_sequential);
+        kernels_.encode_barrier(cmd_buf);
         encode_linear(kernels_, cmd_buf, lw.ssm_out, sb, off_attn_out_, sb, off_norm_, M, true,
                       true, prefill_math);
     } else {
@@ -355,41 +370,51 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                       prefill_math);
         encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M, true, true,
                       prefill_math);
+        kernels_.encode_barrier(cmd_buf);
         kernels_.encode_deinterleave_q_gate(cmd_buf, sb, off_qkv_, sb, off_q_, sb, off_gate_, M,
                                             cfg_.n_q_heads, cfg_.d_head, true);
+        kernels_.encode_barrier(cmd_buf);
         kernels_.encode_rmsnorm(cmd_buf, sb, off_q_, lw.attn_q_norm.mtl_buffer,
                                 lw.attn_q_norm.offset, sb, off_q_, M * cfg_.n_q_heads, cfg_.d_head,
                                 cfg_.rms_norm_eps, 0.0f, true, false, true);
         kernels_.encode_rmsnorm(cmd_buf, sb, off_k_, lw.attn_k_norm.mtl_buffer,
                                 lw.attn_k_norm.offset, sb, off_k_, M * cfg_.n_kv_heads, cfg_.d_head,
                                 cfg_.rms_norm_eps, 0.0f, true, false, true);
+        kernels_.encode_barrier(cmd_buf);
         kernels_.encode_rope(cmd_buf, sb, off_q_, sb, off_q_, nullptr, 0, M, cfg_.n_q_heads,
                              cfg_.d_head, cfg_.rope_rot_dim, act.start_pos, cfg_.rope_freq_base,
                              1.0f, true, true);
         kernels_.encode_rope(cmd_buf, sb, off_k_, sb, off_k_, nullptr, 0, M, cfg_.n_kv_heads,
                              cfg_.d_head, cfg_.rope_rot_dim, act.start_pos, cfg_.rope_freq_base,
                              1.0f, true, true);
+        kernels_.encode_barrier(cmd_buf);
         const std::size_t kv_idx = state.layer_state_index[lw.layer_idx];
         auto& kv = state.attn_kv[kv_idx];
         const std::uint32_t kv_len = act.start_pos + M;
         paged_attn_.append_kv_offset(cmd_buf, state.attn_cfg, sb, off_k_, sb, off_v_, kv.k_buf(),
                                      kv.v_buf(), state.page_table_buf.native_buffer(),
                                      act.start_pos, M);
+        kernels_.encode_barrier(cmd_buf);
         paged_attn_.forward_offset(cmd_buf, state.attn_cfg, sb, off_q_, kv.k_buf(), kv.v_buf(),
                                    state.page_table_buf.native_buffer(), sb, off_attn_out_,
                                    act.start_pos, M, kv_len, prefill_math);
+        kernels_.encode_barrier(cmd_buf);
         kernels_.encode_sigmoid_mul(cmd_buf, sb, off_attn_out_, sb, off_gate_, sb, off_attn_out_,
                                     M * cfg_.n_q_heads * cfg_.d_head, true);
+        kernels_.encode_barrier(cmd_buf);
         encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M, true,
                       true, prefill_math);
     }
 
     // Residual + post-attention norm + router logits.
+    kernels_.encode_barrier(cmd_buf);
     kernels_.encode_residual_add(cmd_buf, x_buf, x_off, sb, off_norm_, x_buf, x_off,
                                  M * cfg_.d_model, 1.0f, true);
+    kernels_.encode_barrier(cmd_buf);
     kernels_.encode_rmsnorm(cmd_buf, x_buf, x_off, lw.post_attention_norm.mtl_buffer,
                             lw.post_attention_norm.offset, sb, off_norm_, M, cfg_.d_model,
                             cfg_.rms_norm_eps, 0.0f, true, false, true);
+    kernels_.encode_barrier(cmd_buf);
     encode_linear(kernels_, cmd_buf, lw.router, sb, off_norm_, sb, off_router_logits_, M, true,
                   false, prefill_math);
     encode_linear(kernels_, cmd_buf, lw.shexp_gate_inp, sb, off_norm_, sb, off_shexp_scalar_, M,
@@ -400,6 +425,7 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
         kernels_.encode_barrier(cmd_buf);
         kernels_.encode_topk(cmd_buf, sb, off_router_logits_, sb, off_router_candidates_, sb,
                              off_topk_scratch_, cfg_.n_experts, cfg_.top_k_experts, false);
+        kernels_.encode_barrier(cmd_buf);
         moe_kernels_.encode_router_finalize(
             cmd_buf, sb, off_router_candidates_, sb, off_router_logits_, sb, rb.slot_table, sb,
             rb.topk_ids, sb, rb.topk_weights, sb, rb.topk_slots, sb, rb.miss_flag,
@@ -416,10 +442,13 @@ void Qwen35MoeRunner::run_shared_expert(void* cmd_buf, const LayerView& lw, std:
         encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, tokens, true, true,
                             prefill_math);
     }
+    kernels_.encode_barrier(cmd_buf);
     kernels_.encode_swiglu(cmd_buf, sb, off_ffn_gate_, sb, off_ffn_up_, sb, off_ffn_gate_,
                            tokens * cfg_.shared_ff, true);
+    kernels_.encode_barrier(cmd_buf);
     encode_linear(kernels_, cmd_buf, lw.shexp_down, sb, off_ffn_gate_, sb, off_shared_out_,
                   tokens, true, true, prefill_math);
+    kernels_.encode_barrier(cmd_buf);
     kernels_.encode_row_sigmoid_scale_mul(cmd_buf, sb, off_shared_out_, sb, off_shexp_scalar_, sb,
                                           off_shared_out_, tokens, cfg_.d_model, true);
 }
@@ -451,13 +480,16 @@ void Qwen35MoeRunner::encode_residual_adds(void* cmd, std::uint32_t chunk_n, boo
                                            bool add_moe_out2) {
     void* sb = scratch_.native_buffer();
     const std::uint32_t count = chunk_n * cfg_.d_model;
+    kernels_.encode_barrier(cmd);
     if (add_moe_out) {
         kernels_.encode_residual_add(cmd, sb, off_hidden_, sb, off_moe_out_, sb, off_hidden_,
                                      count, 1.0f, true);
+        kernels_.encode_barrier(cmd);
     }
     if (add_moe_out2) {
         kernels_.encode_residual_add(cmd, sb, off_hidden_, sb, off_moe_out2_, sb, off_hidden_,
                                      count, 1.0f, true);
+        kernels_.encode_barrier(cmd);
     }
     kernels_.encode_residual_add(cmd, sb, off_hidden_, sb, off_shared_out_, sb, off_hidden_,
                                  count, 1.0f, true);
@@ -809,6 +841,26 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
         // Any command buffer inherited from the previous layer has completed
         // by here (joined wait or explicit wait above), so its slots are free.
         pending_dispatch_scope_.reset();
+
+        // Capture per-layer GDN inputs (qkv, alpha, beta) right after the
+        // attention command buffer completes and before MoE/shared-expert
+        // aliases off_qkv_. Used for fast GDN-only rollback replay (#243).
+        if (capture_gdn_replay_ && !lw.is_full_attention && gdn_replay_buf_.valid() &&
+            chunk_n <= kMaxVerifyBatchTokens) {
+            const auto ssm = cfg_.ssm_config();
+            const std::size_t ssm_idx = state.layer_state_index[l];
+            auto* dst = static_cast<std::uint8_t*>(gdn_replay_buf_.contents()) +
+                        ssm_idx * gdn_replay_layer_stride_;
+            const auto* src = static_cast<const std::uint8_t*>(scratch_.contents());
+            const std::size_t qkv_bytes =
+                static_cast<std::size_t>(chunk_n) * ssm.qkv_dim() * sizeof(std::uint16_t);
+            const std::size_t ab_bytes =
+                static_cast<std::size_t>(chunk_n) * ssm.n_v_heads * sizeof(std::uint16_t);
+            std::memcpy(dst, src + off_qkv_, qkv_bytes);
+            std::memcpy(dst + gdn_replay_qkv_stride_, src + off_alpha_, ab_bytes);
+            std::memcpy(dst + gdn_replay_qkv_stride_ + gdn_replay_alpha_stride_, src + off_beta_,
+                        ab_bytes);
+        }
 
         std::vector<RouterTopK> routes;
         if (gpu_router) {
@@ -1650,6 +1702,200 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
     const auto* ptr = reinterpret_cast<const metal::TopKCandidate*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_out_[slot]);
     return std::span<const metal::TopKCandidate>(ptr, k);
+}
+
+std::uint64_t Qwen35MoeRunner::speculative_rollback_budget_bytes(const Qwen35Config& cfg) {
+    std::uint32_t n_ssm_layers = 0;
+    for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+        if (!cfg.is_full_attention(l)) {
+            ++n_ssm_layers;
+        }
+    }
+    const auto ssm_cfg = cfg.ssm_config();
+    const std::uint64_t snap_bytes =
+        GdnRollbackLayout::from_config(n_ssm_layers, ssm_cfg).reserved_bytes();
+    const std::size_t qkv_stride = align256(
+        static_cast<std::size_t>(kMaxVerifyBatchTokens) * ssm_cfg.qkv_dim() * sizeof(std::uint16_t));
+    const std::size_t ab_stride = align256(
+        static_cast<std::size_t>(kMaxVerifyBatchTokens) * ssm_cfg.n_v_heads * sizeof(std::uint16_t));
+    const std::size_t layer_stride = qkv_stride + ab_stride + ab_stride;
+    const std::uint64_t replay_bytes =
+        page_align(static_cast<std::uint64_t>(n_ssm_layers) * layer_stride);
+    return snap_bytes + replay_bytes;
+}
+
+void Qwen35MoeRunner::ensure_gdn_replay_buffer() {
+    if (gdn_replay_buf_.valid()) {
+        return;
+    }
+    std::uint32_t n_ssm_layers = 0;
+    for (const auto& lw : layers_) {
+        if (!lw.is_full_attention) {
+            ++n_ssm_layers;
+        }
+    }
+    if (n_ssm_layers == 0) {
+        return;
+    }
+    const auto ssm_cfg = cfg_.ssm_config();
+    gdn_replay_qkv_stride_ = align256(
+        static_cast<std::size_t>(kMaxVerifyBatchTokens) * ssm_cfg.qkv_dim() * sizeof(std::uint16_t));
+    gdn_replay_alpha_stride_ = align256(
+        static_cast<std::size_t>(kMaxVerifyBatchTokens) * ssm_cfg.n_v_heads * sizeof(std::uint16_t));
+    gdn_replay_layer_stride_ =
+        gdn_replay_qkv_stride_ + gdn_replay_alpha_stride_ + gdn_replay_alpha_stride_;
+    const std::uint64_t total_bytes =
+        page_align(static_cast<std::uint64_t>(n_ssm_layers) * gdn_replay_layer_stride_);
+    std::uint64_t reserved = 0;
+    if (ledger_ != nullptr) {
+        reserved = ledger_->reserve(total_bytes, LedgerCategory::Scratch);
+    }
+    try {
+        gdn_replay_buf_ = metal::ZeroCopyBuffer(static_cast<std::size_t>(total_bytes));
+    } catch (...) {
+        if (ledger_ != nullptr && reserved > 0) {
+            ledger_->release(reserved, LedgerCategory::Scratch);
+        }
+        throw;
+    }
+    gdn_replay_reserved_ = reserved;
+}
+
+std::vector<std::int32_t> Qwen35MoeRunner::verify_batch(std::span<const std::int32_t> tokens,
+                                                       std::uint32_t start_pos,
+                                                       ActivePrefixState& state) {
+    if (tokens.empty()) {
+        throw std::invalid_argument("Qwen35MoeRunner::verify_batch: empty tokens");
+    }
+    const std::uint32_t m = static_cast<std::uint32_t>(tokens.size());
+    if (m > kMaxVerifyBatchTokens || m > max_chunk_tokens_) {
+        throw std::invalid_argument(
+            "Qwen35MoeRunner::verify_batch: batch exceeds kMaxVerifyBatchTokens/max_chunk_tokens");
+    }
+    if (start_pos + m > state.max_seq_len()) {
+        throw std::runtime_error("Qwen35MoeRunner::verify_batch: position exceeds capacity");
+    }
+    [[maybe_unused]] const auto dispatch_scope = StageProfiler::instance().token_scope();
+    ensure_gdn_replay_buffer();
+
+    const std::uint32_t slot = decode_slot_ & 1u;
+    decode_slot_ ^= 1u;
+    auto* ids = reinterpret_cast<std::uint32_t*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + off_token_ids_);
+    for (std::uint32_t i = 0; i < m; ++i) {
+        ids[i] = static_cast<std::uint32_t>(tokens[i]);
+    }
+
+    struct CaptureGuard {
+        bool& flag;
+        ~CaptureGuard() { flag = false; }
+    };
+    capture_gdn_replay_ = true;
+    {
+        CaptureGuard cg{capture_gdn_replay_};
+        run_chunk(m, start_pos, state, /*flush_tail=*/false, /*prefill_math=*/false);
+    }
+    gdn_replay_captured_tokens_ = m;
+
+    StageProfiler& prof = StageProfiler::instance();
+    void* sb = scratch_.native_buffer();
+    auto encode_batched_lm_head_and_argmax = [&](void* enc) {
+        kernels_.encode_rmsnorm(enc, sb, off_hidden_, output_norm_.mtl_buffer,
+                                output_norm_.offset, sb, off_norm_, m, cfg_.d_model,
+                                cfg_.rms_norm_eps, 0.0f, true, false, true);
+        kernels_.encode_barrier(enc);
+        encode_linear(kernels_, enc, output_weight_, sb, off_norm_, sb, off_logits_, m, true,
+                      false);
+        for (std::uint32_t r = 0; r < m; ++r) {
+            kernels_.encode_barrier(enc);
+            kernels_.encode_topk(
+                enc, sb,
+                off_logits_ + static_cast<std::size_t>(r) * cfg_.vocab_size * sizeof(float),
+                sb, off_topk_out_[slot] + static_cast<std::size_t>(r) * sizeof(metal::TopKCandidate),
+                sb, off_topk_scratch_, cfg_.vocab_size, 1u, false);
+        }
+    };
+
+    if (pending_warm_cmd_ != nullptr && pending_warm_enc_ != nullptr) {
+        void* tail = pending_warm_cmd_;
+        pending_warm_cmd_ = nullptr;
+        void* enc = pending_warm_enc_;
+        pending_warm_enc_ = nullptr;
+        kernels_.encode_barrier(enc);
+        encode_batched_lm_head_and_argmax(enc);
+        kernels_.end_compute_encoder(enc);
+        phase_sampler_.forget();
+        kernels_.commit_async(tail);
+        prof.lap_gpu("moe.verify_tail", kernels_.wait_completed_gpu_ms(tail));
+        pending_dispatch_scope_.reset();
+    } else {
+        if (pending_warm_cmd_ != nullptr) {
+            void* tail = pending_warm_cmd_;
+            pending_warm_cmd_ = nullptr;
+            prof.lap_gpu("moe.verify_tail", kernels_.commit_and_wait_gpu_ms(tail));
+            pending_dispatch_scope_.reset();
+        }
+        void* cmd = kernels_.new_command_buffer();
+        void* enc = kernels_.begin_compute_encoder(cmd);
+        encode_batched_lm_head_and_argmax(enc);
+        kernels_.end_compute_encoder(enc);
+        kernels_.commit_async(cmd);
+        prof.lap_gpu("moe.verify_lm_head", kernels_.wait_completed_gpu_ms(cmd));
+    }
+    drain_pending_io();
+    state.current_seq_len = start_pos + m;
+
+    const auto* cands = reinterpret_cast<const metal::TopKCandidate*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_out_[slot]);
+    std::vector<std::int32_t> argmax(m);
+    for (std::uint32_t r = 0; r < m; ++r) {
+        argmax[r] = static_cast<std::int32_t>(cands[r].token_id);
+    }
+    return argmax;
+}
+
+void Qwen35MoeRunner::replay_gdn_from_captured(std::uint32_t adv_tokens,
+                                               std::uint32_t start_pos,
+                                               ActivePrefixState& state) {
+    if (adv_tokens == 0) {
+        state.current_seq_len = start_pos;
+        return;
+    }
+    if (adv_tokens > gdn_replay_captured_tokens_) {
+        throw std::invalid_argument(
+            "Qwen35MoeRunner::replay_gdn_from_captured: adv_tokens exceeds captured count");
+    }
+    if (!gdn_replay_buf_.valid()) {
+        state.current_seq_len = start_pos + adv_tokens;
+        return;
+    }
+    void* sb = scratch_.native_buffer();
+    void* rb = gdn_replay_buf_.native_buffer();
+    void* cmd = kernels_.new_command_buffer();
+    try {
+        for (const auto& lw : layers_) {
+            if (lw.is_full_attention) {
+                continue;
+            }
+            const std::size_t ssm_idx = state.layer_state_index[lw.layer_idx];
+            auto& ssm_state = state.ssm_states[ssm_idx];
+            const std::size_t base = ssm_idx * gdn_replay_layer_stride_;
+            gdn_.forward_offset(cmd, cfg_.ssm_config(), rb, base, rb,
+                                base + gdn_replay_qkv_stride_, rb,
+                                base + gdn_replay_qkv_stride_ + gdn_replay_alpha_stride_, sb,
+                                off_gate_, lw.ssm_conv1d.mtl_buffer, lw.ssm_conv1d.offset,
+                                lw.ssm_a.mtl_buffer, lw.ssm_a.offset, lw.ssm_dt_bias.mtl_buffer,
+                                lw.ssm_dt_bias.offset, lw.ssm_norm.mtl_buffer, lw.ssm_norm.offset,
+                                ssm_state, sb, off_attn_out_, adv_tokens, nullptr, 0, 0,
+                                /*force_sequential=*/true);
+        }
+        StageProfiler::instance().lap_gpu("spec.gdn_replay_gpu",
+                                          kernels_.commit_and_wait_gpu_ms(cmd));
+    } catch (...) {
+        kernels_.release_command_buffer(cmd);
+        throw;
+    }
+    state.current_seq_len = start_pos + adv_tokens;
 }
 
 std::vector<float> Qwen35MoeRunner::eval_logits_f32(std::span<const std::int32_t> tokens,

@@ -211,8 +211,9 @@ Options:
   --model <path>         Single-model shorthand (ID = file stem)
   --preload <model>      Load a model (registry ID or GGUF path) at boot
                          instead of starting unloaded (ADR-0006)
-  --draft-model <path>   gemma4-assistant MTP draft GGUF for Gemma-4-12b
-                         (overridden by models.json draft_model; #27)
+  --draft-model <path>   External draft GGUF (gemma4-assistant MTP for
+                         Gemma-4-12b, or opt-in qwen2 draft for Qwen3-Next;
+                         overridden by models.json draft_model; #27/#243)
   --log-level <level>    debug|info|warn|error (default info)
   -h, --help             Show this help
 )";

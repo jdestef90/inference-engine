@@ -247,6 +247,20 @@ public:
     void restore_checkpoint(ActivePrefixState& state,
                             const PrefixCheckpointData& cp) const;
 
+    // Outcome of an in-place KV Page tail rollback (#243).
+    struct KvTailRollback {
+        std::uint32_t old_len = 0;
+        std::uint32_t new_len = 0;
+        std::uint32_t tokens_rolled_back = 0;
+        std::uint32_t first_page = 0;
+        std::uint32_t last_page = 0;
+    };
+
+    // Zeroes KV rows [new_len, state.current_seq_len) across KV Page boundaries
+    // for every full-attention layer in the shared pool and truncates
+    // `state.current_seq_len` to `new_len`.
+    KvTailRollback rollback_kv_tail(ActivePrefixState& state, std::uint32_t new_len);
+
 private:
     void copy_kv_page(std::uint32_t src_pid,
                       std::uint32_t dst_pid,

@@ -166,7 +166,8 @@ ScratchHeap::ScratchHeap(std::size_t bytes, const void* device)
         if (dev == nil) {
             throw std::runtime_error("MTLCreateSystemDefaultDevice returned nil");
         }
-        const MTLResourceOptions opts = MTLResourceStorageModeShared;
+        const MTLResourceOptions opts =
+            MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked;
         const MTLSizeAndAlign sa = [dev heapBufferSizeAndAlignWithLength:aligned options:opts];
         const std::size_t req_heap_size =
             align_up_pages(std::max<std::size_t>(aligned, sa.size));
@@ -174,6 +175,7 @@ ScratchHeap::ScratchHeap(std::size_t bytes, const void* device)
         MTLHeapDescriptor* desc = [[MTLHeapDescriptor alloc] init];
         desc.size = req_heap_size;
         desc.storageMode = MTLStorageModeShared;
+        desc.hazardTrackingMode = MTLHazardTrackingModeTracked;
         desc.type = MTLHeapTypeAutomatic;
 
         impl_->heap = [dev newHeapWithDescriptor:desc];

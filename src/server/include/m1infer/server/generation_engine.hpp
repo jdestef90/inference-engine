@@ -204,8 +204,10 @@ inline std::uint32_t system_prefix_token_len(std::string_view rendered,
 struct RealEngineConfig {
     std::string shader_dir;
     bool no_shader_cache = false;
-    // Optional gemma4-assistant MTP draft override (serve --draft-model);
-    // per-model models.json `draft_model` takes precedence (ticket #27).
+    // Optional external draft override (serve --draft-model):
+    // gemma4-assistant MTP for Gemma-4-12b (#27) or Qwen2.5-0.5B draft for
+    // Qwen3-Next-80B-A3B (#243, opt-in pending live Quiet Run gate).
+    // Per-model models.json `draft_model` takes precedence.
     std::filesystem::path draft_model_path;
     double max_memory_gib = 13.5;
     std::filesystem::path prefix_store_dir; // empty = default

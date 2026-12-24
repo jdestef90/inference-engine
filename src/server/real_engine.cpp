@@ -12,6 +12,7 @@
 #include <m1infer/core/qwen35_tokenizer.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/core/qwen3next_runner.hpp>
+#include <m1infer/core/qwen3next_speculative.hpp>
 #include <m1infer/core/qwen4exp_metal_runner.hpp>
 #include <m1infer/core/qwen4exp_prefix.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
@@ -222,6 +223,9 @@ struct Qwen35Traits {
     static void load_extra(const RealEngineConfig&, const core::ModelDescriptor&,
                            core::MemoryLedger&, const core::RamResidentModelPool&,
                            const DenseRunner&, ExtraState&) {}
+    static void prepare_moe_load_options(const RealEngineConfig&, const core::ModelDescriptor&,
+                                         const Config&, core::MemoryLedger&, ExtraState&,
+                                         core::ExpertStreamedLoadOptions&) {}
     template <typename EmitFn, typename EnsurePagesFn>
     static bool run_mtp_decode(ExtraState&, DenseRunner&, PrefixPool&,
                                core::ActivePrefixState&, const ResolvedSampling&,
@@ -231,20 +235,169 @@ struct Qwen35Traits {
                                EmitFn&&, EnsurePagesFn&&, std::uint32_t&, bool&, bool&) {
         return false;
     }
+    template <typename EmitFn, typename EnsurePagesFn>
+    static bool run_moe_speculative(ExtraState&, MoeRunner&, PrefixPool&,
+                                    core::ActivePrefixState&,
+                                    std::span<const std::int32_t>,
+                                    const ResolvedSampling&, const core::SamplingParams&,
+                                    std::uint32_t, std::uint32_t,
+                                    std::vector<std::int32_t>&,
+                                    const GenerationCallbacks&, GenerationResult&,
+                                    EmitFn&&, EnsurePagesFn&&, std::uint32_t&, bool&, bool&) {
+        return false;
+    }
 };
 
 // Qwen3-Next shares the qwen35 tokenizer/config/prefix-pool shape but is
 // always MoE and dispatches to the Qwen3NextRunner (fused group-interleaved
-// ssm_ba, repeat-interleaved GDN Q/K heads).
+// ssm_ba, repeat-interleaved GDN Q/K heads). External draft via Qwen2.5-0.5B
+// (#243) is strictly opt-in via `--draft-model` / `models.json` `draft_model`.
 struct Qwen3NextTraits : Qwen35Traits {
     using Config = core::Qwen3NextConfig;
     using MoeRunner = core::Qwen3NextRunner;
+
+    struct ExtraState {
+        std::unique_ptr<core::Qwen2DraftRunner> draft_runner;
+        std::vector<std::int32_t> draft_history;
+
+        void unload() {
+            draft_history.clear();
+            draft_history.shrink_to_fit();
+            if (draft_runner) {
+                draft_runner->unload();
+                draft_runner.reset();
+            }
+        }
+    };
 
     static constexpr const char* kUnsupportedMsg =
         "m1infer serve: unsupported architecture (qwen3next runner only)";
 
     static bool supports_arch(std::string_view arch) { return arch == "qwen3next"; }
     static bool is_moe_arch(std::string_view, const Config&) { return true; }
+
+    static void load_extra(const RealEngineConfig&, const core::ModelDescriptor&,
+                           core::MemoryLedger&, const core::RamResidentModelPool&,
+                           const DenseRunner&, ExtraState&) {}
+    template <typename EmitFn, typename EnsurePagesFn>
+    static bool run_mtp_decode(ExtraState&, DenseRunner&, PrefixPool&,
+                               core::ActivePrefixState&, const ResolvedSampling&,
+                               const core::SamplingParams&, std::uint32_t, std::uint32_t,
+                               std::vector<std::int32_t>&,
+                               const GenerationCallbacks&, GenerationResult&,
+                               EmitFn&&, EnsurePagesFn&&, std::uint32_t&, bool&, bool&) {
+        return false;
+    }
+
+    static void prepare_moe_load_options(const RealEngineConfig& cfg,
+                                         const core::ModelDescriptor& entry,
+                                         const Config& model_cfg,
+                                         core::MemoryLedger& ledger,
+                                         ExtraState& extra,
+                                         core::ExpertStreamedLoadOptions& load_opts) {
+        const std::filesystem::path draft_path =
+            entry.draft_model.empty() ? cfg.draft_model_path
+                                      : std::filesystem::path(entry.draft_model);
+        if (draft_path.empty()) return;
+        const auto draft_gguf = weights::GgufFile::open(draft_path);
+        core::Qwen2DraftRunnerOptions dopts;
+        dopts.shader_dir = cfg.shader_dir;
+        dopts.no_shader_cache = cfg.no_shader_cache;
+        extra.draft_runner = core::Qwen2DraftRunner::load(draft_gguf, ledger, dopts);
+        extra.draft_history.clear();
+        // Reserve draft footprint + GDN rollback scratch (snapshot + replay
+        // capture) out of the Expert Cache budget before ExpertStreamedModelPool
+        // computes its capacity, keeping total usage strictly inside 13.5 GiB.
+        const std::uint64_t draft_total = extra.draft_runner->ledger_usage().total_bytes();
+        const std::uint64_t rollback_budget =
+            core::Qwen35MoeRunner::speculative_rollback_budget_bytes(model_cfg);
+        load_opts.scratch_bytes += draft_total + rollback_budget;
+        if (ledger.reserved_bytes() > core::kQwen3NextExternalDraftLedgerBudgetBytes) {
+            extra.unload();
+            throw std::runtime_error(
+                "m1infer serve: Qwen3-Next external qwen2 draft exceeds the "
+                "13.5 GiB Memory Ledger budget");
+        }
+    }
+
+    template <typename EmitFn, typename EnsurePagesFn>
+    static bool run_moe_speculative(ExtraState& extra, MoeRunner& runner,
+                                    PrefixPool& prefix_pool,
+                                    core::ActivePrefixState& state,
+                                    std::span<const std::int32_t> prompt_tokens,
+                                    const ResolvedSampling& sampling,
+                                    const core::SamplingParams& params,
+                                    std::uint32_t prompt_len, std::uint32_t gen_cap,
+                                    std::vector<std::int32_t>& generated,
+                                    const GenerationCallbacks& callbacks,
+                                    GenerationResult& result, EmitFn&& emit_token,
+                                    EnsurePagesFn&& ensure_pages, std::uint32_t& pos,
+                                    bool& hit_length, bool& budget_cut) {
+        if (!extra.draft_runner || sampling.temperature != 0.0f || generated.empty() ||
+            !core::Qwen3NextExternalDraftSpeculator::can_speculate_for_prompt(*extra.draft_runner,
+                                                                              prompt_len)) {
+            return false;
+        }
+        core::Qwen3NextExternalDraftSpeculator spec(
+            runner, *extra.draft_runner,
+            [&prefix_pool](core::ActivePrefixState& s, std::uint32_t new_len) {
+                (void)prefix_pool.rollback_kv_tail(s, new_len);
+            },
+            &extra.draft_history);
+        spec.reset(prompt_tokens, generated.back(), prompt_len);
+        bool stop_hit = false;
+        while (!hit_length && generated.size() < gen_cap && !stop_hit) {
+            if (callbacks.should_abort && callbacks.should_abort()) {
+                result.stop = StopKind::Aborted;
+                break;
+            }
+            ensure_pages(state.current_seq_len + core::kQwen3NextMaxDraftSteps + 1u);
+            const auto round = spec.step(
+                state, static_cast<std::uint32_t>(gen_cap - generated.size()));
+            for (std::uint32_t idx = 0; idx < round.emitted.size(); ++idx) {
+                const std::int32_t tok = round.emitted[idx];
+                if (std::find(params.stop_tokens.begin(), params.stop_tokens.end(),
+                              tok) != params.stop_tokens.end()) {
+                    spec.rollback_last_round(state, idx);
+                    stop_hit = true;
+                    break;
+                }
+                emit_token(tok);
+                if (generated.size() >= gen_cap) {
+                    hit_length = true;
+                    break;
+                }
+                if (callbacks.should_inject_reasoning_close &&
+                    callbacks.should_inject_reasoning_close()) {
+                    spec.rollback_last_round(state, idx);
+                    pos = state.current_seq_len;
+                    budget_cut = true;
+                    return false;
+                }
+            }
+        }
+        if (std::getenv("M1INFER_STAGE_PROFILE") != nullptr) {
+            const auto& s = spec.stats();
+            std::fprintf(stderr,
+                         "[qwen3next-spec] rounds=%llu draft_rounds=%llu offered=%llu "
+                         "accepted=%llu tokens=%llu rollbacks=%llu rolled_back=%llu "
+                         "resyncs=%llu prefix_reused=%llu accept_rate=%.3f "
+                         "tokens_per_round=%.3f draft_ms=%.2f verify_ms=%.2f "
+                         "verify_ms_per_round=%.2f rollback_ms=%.2f\n",
+                         (unsigned long long)s.rounds, (unsigned long long)s.draft_rounds,
+                         (unsigned long long)s.drafts_offered,
+                         (unsigned long long)s.drafts_accepted,
+                         (unsigned long long)s.tokens_emitted,
+                         (unsigned long long)s.rollbacks,
+                         (unsigned long long)s.tokens_rolled_back,
+                         (unsigned long long)s.draft_resyncs,
+                         (unsigned long long)s.draft_prefix_reused_tokens,
+                         s.acceptance_rate(), s.tokens_per_round(),
+                         s.total_draft_ms, s.total_verify_ms, s.verify_ms_per_round(),
+                         s.total_rollback_ms);
+        }
+        return true;
+    }
 };
 
 struct Gemma4Traits {
@@ -390,6 +543,20 @@ struct Gemma4Traits {
                          rounds > 0.0 ? static_cast<double>(s.tokens_emitted) / rounds : 0.0);
         }
         return true;
+    }
+    static void prepare_moe_load_options(const RealEngineConfig&, const core::ModelDescriptor&,
+                                         const Config&, core::MemoryLedger&, ExtraState&,
+                                         core::ExpertStreamedLoadOptions&) {}
+    template <typename EmitFn, typename EnsurePagesFn>
+    static bool run_moe_speculative(ExtraState&, MoeRunner&, PrefixPool&,
+                                    core::ActivePrefixState&,
+                                    std::span<const std::int32_t>,
+                                    const ResolvedSampling&, const core::SamplingParams&,
+                                    std::uint32_t, std::uint32_t,
+                                    std::vector<std::int32_t>&,
+                                    const GenerationCallbacks&, GenerationResult&,
+                                    EmitFn&&, EnsurePagesFn&&, std::uint32_t&, bool&, bool&) {
+        return false;
     }
 };
 
@@ -761,25 +928,33 @@ private:
 
         if (Traits::is_moe_arch(meta_arch_, model_cfg)) {
             moe_cfg_ = model_cfg;
-            moe_pool_ = std::make_unique<core::ExpertStreamedModelPool>(
-                core::ExpertStreamedModelPool::load(pack, ledger_));
-            MoeRunnerOptions ropts;
-            ropts.shader_dir = cfg_.shader_dir;
-            ropts.no_shader_cache = cfg_.no_shader_cache;
-            moe_runner_ = make_runner_with_chunk_fallback<MoeRunner>(
-                ropts, [this](const MoeRunnerOptions& opts) {
-                    return std::make_unique<MoeRunner>(*moe_pool_, moe_cfg_, &ledger_, opts);
-                });
-            if (chunk_override_set_ && desired_chunk_tokens_ != ropts.max_chunk_tokens) {
-                moe_runner_->set_max_chunk_tokens(
-                    std::min(desired_chunk_tokens_, ropts.max_chunk_tokens));
+            core::ExpertStreamedLoadOptions moe_load_opts;
+            Traits::prepare_moe_load_options(cfg_, entry, model_cfg, ledger_, extra_,
+                                             moe_load_opts);
+            try {
+                moe_pool_ = std::make_unique<core::ExpertStreamedModelPool>(
+                    core::ExpertStreamedModelPool::load(pack, ledger_, moe_load_opts));
+                MoeRunnerOptions ropts;
+                ropts.shader_dir = cfg_.shader_dir;
+                ropts.no_shader_cache = cfg_.no_shader_cache;
+                moe_runner_ = make_runner_with_chunk_fallback<MoeRunner>(
+                    ropts, [this](const MoeRunnerOptions& opts) {
+                        return std::make_unique<MoeRunner>(*moe_pool_, moe_cfg_, &ledger_, opts);
+                    });
+                if (chunk_override_set_ && desired_chunk_tokens_ != ropts.max_chunk_tokens) {
+                    moe_runner_->set_max_chunk_tokens(
+                        std::min(desired_chunk_tokens_, ropts.max_chunk_tokens));
+                }
+                prefix_store_ = std::make_unique<core::PrefixStore>(ps_cfg);
+                prefix_store_->set_expert_streaming_busy_hook(
+                    [this]() { return moe_pool_ && moe_pool_->streamer().busy(); });
+                loaded_path_ = canonical;
+                loaded_id_ = entry.id;
+                create_prefix_pool(64);
+            } catch (...) {
+                unload();
+                throw;
             }
-            prefix_store_ = std::make_unique<core::PrefixStore>(ps_cfg);
-            prefix_store_->set_expert_streaming_busy_hook(
-                [this]() { return moe_pool_ && moe_pool_->streamer().busy(); });
-            loaded_path_ = canonical;
-            loaded_id_ = entry.id;
-            create_prefix_pool(64);
             swap_ms_out = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - t0)
                               .count();
@@ -959,6 +1134,16 @@ private:
         }
 
         bool run_speculative(DecodeLoop& dl) override {
+            if (owner_.moe_runner_) {
+                const bool ran = Traits::run_moe_speculative(
+                    owner_.extra_, *owner_.moe_runner_, *owner_.prefix_pool_, state_, ids_,
+                    dl.sampling, dl.params, dl.prompt_len, dl.gen_cap, dl.generated,
+                    dl.callbacks, dl.result, dl.emit_token,
+                    [this](std::uint32_t target) { ensure_pages(target); }, pos_,
+                    dl.hit_length, dl.budget_cut);
+                ran_mtp_ = ran;
+                return ran;
+            }
             if (!owner_.runner_) return false;
             const bool ran = Traits::run_mtp_decode(
                 owner_.extra_, *owner_.runner_, *owner_.prefix_pool_, state_, dl.sampling,

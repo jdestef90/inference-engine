@@ -343,6 +343,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
             x_mtl, x_offset, ids_mtl, topk_ids_offset, scratch_mtl, scratch_offset,
             params, slots_mtl, slots_off);
 
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
         // 2. Down + Weighted Top-k Reduction
         encode_down_reduce_gemv(
             enc, impl_->gemv_pipeline("moe_down_reduce_gemv", static_cast<std::uint32_t>(down_wtype)),
@@ -365,6 +367,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
         // 2. Indirect Tiled Gather-GEMM (Gate + Up + Activation)
         [enc setComputePipelineState:impl_->gemm_pipeline("moe_gate_up_gemm", d_model)];
         [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
@@ -378,6 +382,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         [enc dispatchThreadgroupsWithIndirectBuffer:scratch_mtl
                                indirectBufferOffset:scratch_offset + lay.indirect_gate_up_off
                               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         // 3. Indirect Tiled Gather-GEMM (Down)
         [enc setComputePipelineState:impl_->gemm_pipeline("moe_down_gemm", d_ff_exp)];
@@ -394,6 +400,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         [enc dispatchThreadgroupsWithIndirectBuffer:scratch_mtl
                                indirectBufferOffset:scratch_offset + lay.indirect_down_off
                               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         // 4. Deterministic FP32 top-k weighted reduction
         [enc setComputePipelineState:impl_->pipeline("moe_reduce_tokens")];

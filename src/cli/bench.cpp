@@ -11,6 +11,7 @@
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/core/qwen3next_runner.hpp>
+#include <m1infer/core/qwen3next_speculative.hpp>
 #include <m1infer/core/qwen35_tokenizer.hpp>
 #include <m1infer/core/qwen4exp_metal_runner.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
@@ -115,6 +116,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     bool prefix_store_64k_bench = false;
     std::string ps_dir = globals.prefix_store_dir;
     double ps_gib = globals.prefix_store_gib;
+    std::string draft_model_path;
+    std::uint32_t spec_fixed_k = 0;
     std::uint32_t system_tokens = 6000;
     m1infer::core::SamplingParams sampling;
     std::uint64_t seed = 0;
@@ -156,6 +159,10 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             dump_logits_path = need_val("--dump-logits");
         } else if (a == "--kv-f16") {
             kv_f16 = true;
+        } else if (a == "--draft-model") {
+            draft_model_path = need_val("--draft-model");
+        } else if (a == "--spec-k") {
+            spec_fixed_k = static_cast<std::uint32_t>(std::stoul(need_val("--spec-k")));
         } else if (a == "--warm-prefix") {
             warm_prefix = true;
         } else if (a == "--subagent-handoff") {
@@ -774,12 +781,33 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             }
             const auto t_load0 = std::chrono::steady_clock::now();
             m1infer::core::MemoryLedger ledger(globals.max_memory_gib);
-            auto moe_pool = m1infer::core::ExpertStreamedModelPool::load(bench_pack, ledger);
+            const auto moe_cfg = m1infer::core::Qwen35Config::from_weight_pack(bench_pack);
+            std::unique_ptr<m1infer::core::Qwen2DraftRunner> draft_runner;
+            std::uint64_t draft_bytes = 0;
+            m1infer::core::ExpertStreamedLoadOptions moe_load_opts;
+            if (!draft_model_path.empty()) {
+                if (sampling.temperature != 0.0f) {
+                    std::cerr << "m1infer bench: --draft-model requires greedy decoding "
+                                 "(--temperature 0)\n";
+                    return 2;
+                }
+                const auto draft_gguf = m1infer::weights::GgufFile::open(draft_model_path);
+                m1infer::core::Qwen2DraftRunnerOptions dopts;
+                dopts.shader_dir = globals.shader_dir;
+                dopts.no_shader_cache = globals.no_shader_cache;
+                draft_runner =
+                    m1infer::core::Qwen2DraftRunner::load(draft_gguf, ledger, dopts);
+                draft_bytes = draft_runner->ledger_usage().total_bytes();
+                moe_load_opts.scratch_bytes +=
+                    draft_bytes +
+                    m1infer::core::Qwen35MoeRunner::speculative_rollback_budget_bytes(moe_cfg);
+            }
+            auto moe_pool =
+                m1infer::core::ExpertStreamedModelPool::load(bench_pack, ledger, moe_load_opts);
             const double load_ms = std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - t_load0)
                                        .count();
             const auto tokenizer = m1infer::core::Qwen35Tokenizer::from_weight_pack(bench_pack);
-            const auto moe_cfg = m1infer::core::Qwen35Config::from_weight_pack(bench_pack);
             m1infer::core::Qwen35MoeRunnerOptions ropts;
             ropts.shader_dir = globals.shader_dir;
             ropts.no_shader_cache = globals.no_shader_cache;
@@ -840,10 +868,67 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         m1infer::core::PrefixStore::compute_model_fingerprint(model_path));
                 }
                 auto st = prefix_pool.create_active_state(seq_cap);
+                std::vector<std::int32_t> draft_history;
                 auto gen_from = [&](const std::vector<float>& logits,
                                     std::span<const std::int32_t> ctx,
                                     m1infer::core::ActivePrefixState& run_state,
-                                    bool warm_state) {
+                                    bool warm_state,
+                                    bool use_spec) {
+                    if (use_spec && draft_runner &&
+                        m1infer::core::Qwen3NextExternalDraftSpeculator::can_speculate_for_prompt(
+                            *draft_runner, static_cast<std::uint32_t>(ctx.size()))) {
+                        if (warm_state) {
+                            auto* pt = static_cast<std::uint32_t*>(
+                                run_state.page_table_buf.contents());
+                            const std::uint32_t used_pages =
+                                (static_cast<std::uint32_t>(ctx.size()) + 255u) / 256u;
+                            for (std::uint32_t pi = used_pages; pi < run_state.max_pages; ++pi) {
+                                pt[pi] = pool_pages - 1u;
+                            }
+                        }
+                        std::vector<std::int32_t> out;
+                        out.reserve(max_tokens);
+                        if (max_tokens > 0 && !logits.empty()) {
+                            const auto it = std::max_element(logits.begin(), logits.end());
+                            out.push_back(static_cast<std::int32_t>(it - logits.begin()));
+                        }
+                        m1infer::core::Qwen3NextExternalDraftSpeculator spec(
+                            *moe_runner, *draft_runner,
+                            [&](m1infer::core::ActivePrefixState& s, std::uint32_t new_len) {
+                                if (warm_state) {
+                                    (void)prefix_pool.rollback_kv_tail(s, new_len);
+                                } else {
+                                    (void)m1infer::core::rollback_qwen35_kv_tail(moe_cfg, s,
+                                                                                 new_len);
+                                }
+                            },
+                            &draft_history);
+                        if (spec_fixed_k > 0) spec.set_fixed_k(spec_fixed_k);
+                        if (!out.empty()) {
+                            spec.reset(ctx, out.back(), static_cast<std::uint32_t>(ctx.size()));
+                        }
+                        bool stopped = !out.empty() &&
+                                       std::find(sampling.stop_tokens.begin(),
+                                                 sampling.stop_tokens.end(),
+                                                 out.back()) != sampling.stop_tokens.end();
+                        while (!stopped && out.size() < max_tokens) {
+                            const auto round = spec.step(
+                                run_state, static_cast<std::uint32_t>(max_tokens - out.size()));
+                            for (std::uint32_t i = 0; i < round.emitted.size(); ++i) {
+                                const std::int32_t tok = round.emitted[i];
+                                out.push_back(tok);
+                                if (std::find(sampling.stop_tokens.begin(),
+                                              sampling.stop_tokens.end(),
+                                              tok) != sampling.stop_tokens.end()) {
+                                    spec.rollback_last_round(run_state, i);
+                                    stopped = true;
+                                    break;
+                                }
+                                if (out.size() >= max_tokens) break;
+                            }
+                        }
+                        return out;
+                    }
                     BenchDriver driver(sampling, seed, max_tokens);
                     auto& sampler = driver.sampler();
                     return driver
@@ -877,9 +962,13 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     prompt_ids, prefix_pool, st, {.branch_id = 1}, &wres1);
                 if (!write_logits_file(dump_logits_path, logits1)) {
                     prefix_pool.release();
+                    if (draft_runner) {
+                        draft_runner->unload();
+                        draft_runner.reset();
+                    }
                     return 1;
                 }
-                auto generated = gen_from(logits1, prompt_ids, st, true);
+                auto generated = gen_from(logits1, prompt_ids, st, true, draft_runner != nullptr);
                 std::cout << std::fixed << std::setprecision(2)
                           << "turn=turn1_warm cache_n=" << wres1.cache_n
                           << " prompt_n=" << wres1.prompt_n
@@ -899,12 +988,12 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 m1infer::core::WarmPrefillResult wres2;
                 const auto logits2 = moe_runner->eval_logits_f32_warm(
                     turn2, prefix_pool, st, {.branch_id = 1}, &wres2);
-                const auto warm_gen = gen_from(logits2, turn2, st, true);
+                const auto warm_gen = gen_from(logits2, turn2, st, true, draft_runner != nullptr);
 
                 auto cold_st = moe_runner->create_prefix_state(seq_cap, kv_type);
                 const auto cold_logits =
                     eval_cold_matched(*moe_runner, turn2, wres2.cache_n, cold_st);
-                const auto cold_gen = gen_from(cold_logits, turn2, cold_st, false);
+                const auto cold_gen = gen_from(cold_logits, turn2, cold_st, false, false);
 
                 double dot = 0.0, na = 0.0, nb = 0.0;
                 for (std::size_t i = 0; i < logits2.size(); ++i) {
@@ -949,6 +1038,10 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 std::cout << "generated_text="
                           << tokenizer.decode(warm_gen, false) << "\n";
                 prefix_pool.release();
+                if (draft_runner) {
+                    draft_runner->unload();
+                    draft_runner.reset();
+                }
                 moe_runner.reset();
                 moe_pool.unload();
                 std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
@@ -965,13 +1058,125 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 pstats.tokens_processed = static_cast<std::uint32_t>(prompt_ids.size());
                 pstats.elapsed_ms =
                     std::chrono::duration<double, std::milli>(t1 - t0).count();
-                if (!write_logits_file(dump_logits_path, first_logits)) return 1;
+                if (!write_logits_file(dump_logits_path, first_logits)) {
+                    if (draft_runner) {
+                        draft_runner->unload();
+                        draft_runner.reset();
+                    }
+                    return 1;
+                }
             } else if (prompt_ids.size() > 1) {
                 pstats = moe_runner->prefill(
                     std::span<const std::int32_t>(prompt_ids.data(), prompt_ids.size() - 1),
                     state, 0);
             }
             const auto cache_stats_after_prefill = moe_pool.expert_cache().stats();
+            if (draft_runner) {
+                const auto t_dec0 = std::chrono::steady_clock::now();
+                std::vector<std::int32_t> generated;
+                generated.reserve(max_tokens);
+                if (!dump_logits_path.empty()) {
+                    if (max_tokens > 0 && !first_logits.empty()) {
+                        const auto it = std::max_element(first_logits.begin(), first_logits.end());
+                        generated.push_back(static_cast<std::int32_t>(it - first_logits.begin()));
+                    }
+                } else {
+                    const auto first_cands = moe_runner->decode_step(
+                        prompt_ids.back(), static_cast<std::uint32_t>(prompt_ids.size() - 1),
+                        state);
+                    if (max_tokens > 0 && !first_cands.empty()) {
+                        generated.push_back(static_cast<std::int32_t>(first_cands[0].token_id));
+                    }
+                }
+                m1infer::core::Qwen3NextExternalDraftSpeculator spec(
+                    *moe_runner, *draft_runner,
+                    [&moe_cfg](m1infer::core::ActivePrefixState& s, std::uint32_t new_len) {
+                        (void)m1infer::core::rollback_qwen35_kv_tail(moe_cfg, s, new_len);
+                    });
+                if (spec_fixed_k > 0) {
+                    spec.set_fixed_k(spec_fixed_k);
+                }
+                if (!generated.empty()) {
+                    spec.reset(prompt_ids, generated.back(),
+                               static_cast<std::uint32_t>(prompt_ids.size()));
+                }
+                bool stopped = !generated.empty() &&
+                               std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
+                                         generated.back()) != sampling.stop_tokens.end();
+                while (!stopped && generated.size() < max_tokens) {
+                    const auto round = spec.step(
+                        state, static_cast<std::uint32_t>(max_tokens - generated.size()));
+                    for (std::uint32_t idx = 0; idx < round.emitted.size(); ++idx) {
+                        const std::int32_t tok = round.emitted[idx];
+                        generated.push_back(tok);
+                        if (std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
+                                      tok) != sampling.stop_tokens.end()) {
+                            spec.rollback_last_round(state, idx);
+                            stopped = true;
+                            break;
+                        }
+                        if (generated.size() >= max_tokens) {
+                            break;
+                        }
+                    }
+                }
+                const double decode_ms = std::chrono::duration<double, std::milli>(
+                                             std::chrono::steady_clock::now() - t_dec0)
+                                             .count();
+                const double decode_tps =
+                    decode_ms > 0.0
+                        ? (static_cast<double>(generated.size()) * 1000.0 / decode_ms)
+                        : 0.0;
+                const auto cache_stats = moe_pool.expert_cache().stats();
+                const auto& ss = spec.stats();
+                const std::uint64_t gdn_snap_bytes =
+                    moe_runner->rollback_snapshot().reserved_bytes();
+                const std::uint64_t gdn_replay_bytes = moe_runner->gdn_replay_reserved_bytes();
+                std::cout << std::fixed << std::setprecision(2)
+                          << "model=" << model_path
+                          << " draft_model=" << draft_model_path
+                          << " kv_type=" << (kv_f16 ? "F16" : "Q8_0")
+                          << " prompt_n=" << prompt_ids.size()
+                          << " predicted_n=" << generated.size()
+                          << " prefill_ms=" << pstats.elapsed_ms
+                          << " prompt_per_second=" << pstats.tok_per_sec()
+                          << " decode_ms=" << decode_ms
+                          << " predicted_per_second=" << decode_tps
+                          << " load_ms=" << load_ms
+                          << " spec_rounds=" << ss.rounds
+                          << " spec_offered=" << ss.drafts_offered
+                          << " spec_accepted=" << ss.drafts_accepted
+                          << " spec_accept_rate=" << ss.acceptance_rate()
+                          << " spec_tokens_per_round=" << ss.tokens_per_round()
+                          << " spec_rollbacks=" << ss.rollbacks
+                          << " spec_rolled_back=" << ss.tokens_rolled_back
+                          << " spec_draft_ms=" << ss.total_draft_ms
+                          << " spec_verify_ms=" << ss.total_verify_ms
+                          << " spec_verify_ms_per_round=" << ss.verify_ms_per_round()
+                          << " spec_rollback_ms=" << ss.total_rollback_ms
+                          << " spec_draft_bytes=" << draft_bytes
+                          << " spec_gdn_snapshot_bytes=" << gdn_snap_bytes
+                          << " spec_gdn_replay_bytes=" << gdn_replay_bytes
+                          << " expert_cache_capacity_bytes="
+                          << moe_pool.budget().expert_cache_capacity_bytes
+                          << " expert_cache_hits=" << cache_stats.hits
+                          << " expert_cache_misses=" << cache_stats.misses
+                          << " expert_cache_hit_rate=" << cache_stats.hit_rate()
+                          << cache_phase_stats("prefill", cache_stats_before_prefill,
+                                               cache_stats_after_prefill)
+                          << cache_phase_stats("decode", cache_stats_after_prefill, cache_stats)
+                          << "\n";
+                print_ids_line("prompt_token_ids", prompt_ids);
+                print_ids_line("generated_token_ids", generated);
+                std::cout << "generated_text="
+                          << tokenizer.decode(generated, /*skip_special_tokens=*/false) << "\n";
+                draft_runner->unload();
+                draft_runner.reset();
+                moe_runner.reset();
+                moe_pool.unload();
+                std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
+                return ledger.reserved_bytes() == 0 ? 0 : 1;
+            }
             BenchDriver driver(sampling, seed, max_tokens);
             auto& sampler = driver.sampler();
             const auto decoded = driver.decode(
@@ -1010,6 +1215,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                       << " decode_ms=" << decode_ms
                       << " predicted_per_second=" << decode_tps
                       << " load_ms=" << load_ms
+                      << " expert_cache_capacity_bytes="
+                      << moe_pool.budget().expert_cache_capacity_bytes
                       << " expert_cache_hits=" << cache_stats.hits
                       << " expert_cache_misses=" << cache_stats.misses
                       << " expert_cache_hit_rate=" << cache_stats.hit_rate()

@@ -102,6 +102,36 @@ public:
     GdnRollbackSnapshot& rollback_snapshot() { return rollback_snapshot_; }
     const GdnRollbackSnapshot& rollback_snapshot() const { return rollback_snapshot_; }
 
+    // Maximum tokens accepted by verify_batch (M = K + 1 with K <= 4).
+    static constexpr std::uint32_t kMaxVerifyBatchTokens = 5;
+
+    // Total page-aligned Memory Ledger bytes needed for speculative rollback
+    // (GdnRollbackSnapshot + captured per-layer GDN replay inputs).
+    static std::uint64_t speculative_rollback_budget_bytes(const Qwen35Config& cfg);
+
+    // Bytes currently reserved in MemoryLedger::Scratch for captured GDN replay inputs.
+    std::uint64_t gdn_replay_reserved_bytes() const noexcept { return gdn_replay_reserved_; }
+
+    // Batched speculative verification pass (#243): evaluates `tokens`
+    // (1 <= tokens.size() <= kMaxVerifyBatchTokens) at [start_pos, start_pos + M)
+    // using the decode-math MoE path (`prefill_math=false`, sequential FP32 GDN
+    // recurrence, batched M-row LM head), advances `state.current_seq_len` to
+    // `start_pos + M`, captures per-layer GDN inputs for fast rejection replay,
+    // and returns the greedy argmax next token for every verified row r in [0, M).
+    std::vector<std::int32_t> verify_batch(std::span<const std::int32_t> tokens,
+                                           std::uint32_t start_pos,
+                                           ActivePrefixState& state);
+
+    // Fast GDN-only rollback replay (#243): after restoring S_0 from
+    // `rollback_snapshot()`, replays `adv_tokens` (0 <= adv_tokens <= last
+    // verify batch size) of GDN conv1d + sequential FP32 recurrence across all
+    // SSM layers in a single Metal command buffer using the inputs captured
+    // during `verify_batch` (zero MoE, attention, or NVMe work), and sets
+    // `state.current_seq_len = start_pos + adv_tokens`.
+    void replay_gdn_from_captured(std::uint32_t adv_tokens,
+                                  std::uint32_t start_pos,
+                                  ActivePrefixState& state);
+
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
         metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) const;
@@ -255,6 +285,14 @@ private:
     metal::ScratchHeap scratch_;
     std::uint64_t scratch_reserved_ = 0;
     GdnRollbackSnapshot rollback_snapshot_;
+    metal::ZeroCopyBuffer gdn_replay_buf_;
+    std::uint64_t gdn_replay_reserved_ = 0;
+    std::size_t gdn_replay_qkv_stride_ = 0;
+    std::size_t gdn_replay_alpha_stride_ = 0;
+    std::size_t gdn_replay_layer_stride_ = 0;
+    std::uint32_t gdn_replay_captured_tokens_ = 0;
+    bool capture_gdn_replay_ = false;
+    void ensure_gdn_replay_buffer();
     metal::ZeroCopyBuffer wy_scratch_;
     std::uint64_t wy_scratch_reserved_ = 0;
     std::size_t off_hidden_ = 0, off_norm_ = 0, off_qkv_ = 0, off_q_ = 0, off_gate_ = 0,

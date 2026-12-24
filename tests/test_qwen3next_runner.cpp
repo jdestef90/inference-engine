@@ -7,6 +7,7 @@
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/core/qwen3next_runner.hpp>
+#include <m1infer/core/qwen3next_speculative.hpp>
 #include <m1infer/core/warm_turn.hpp>
 #include <m1infer/server/generation_engine.hpp>
 #include <m1infer/server/model_registry.hpp>
@@ -572,6 +573,7 @@ TEST_CASE("Qwen3NextRunner warm prefix: linear and branched turns reuse SSM chec
     CHECK(ledger.reserved_bytes() == 0);
 }
 
+
 TEST_CASE("Qwen3NextRunner 32-token continuation from a warm prefix matches cold prefill") {
     TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_q3n_cont.gguf"};
     write_synthetic_hybrid_gguf(tmp.path, /*qwen3next=*/true);
@@ -644,6 +646,7 @@ TEST_CASE("Qwen3NextRunner 32-token continuation from a warm prefix matches cold
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0);
 }
+
 
 TEST_CASE("qwen3next serve family loads, generates, reports status and unloads") {
     TempFile tmp{std::filesystem::temp_directory_path() /
@@ -741,4 +744,633 @@ TEST_CASE("qwen3next Prefix Store persists and restores a warm prefix across res
 
     std::error_code ec;
     std::filesystem::remove_all(store_dir, ec);
+}
+
+TEST_CASE("qwen3next adaptive K controller grows on full accept and shrinks on reject") {
+    Qwen3NextAdaptiveK ak(/*initial_k=*/3, /*max_k=*/4);
+    CHECK(ak.current() == 3);
+    CHECK(ak.next_after_round(/*accepted=*/3, /*offered=*/3) == 4);
+    CHECK(ak.next_after_round(/*accepted=*/4, /*offered=*/4) == 4); // capped at max_k
+    CHECK(ak.next_after_round(/*accepted=*/0, /*offered=*/4) == 1); // floored at 1
+    CHECK(ak.next_after_round(/*accepted=*/1, /*offered=*/3) == 2); // accepted + 1
+    CHECK(ak.next_after_round(/*accepted=*/0, /*offered=*/0) == 2); // no-op when offered == 0
+    ak.reset();
+    CHECK(ak.current() == 3);
+}
+
+TEST_CASE("qwen3next KV tail rollback zeroes rows across KV Page boundaries without touching prefix") {
+    Qwen35Config cfg;
+    cfg.n_layers = 4;
+    cfg.full_attention_interval = 4; // layer 3 is full attention
+    cfg.n_q_heads = 2;
+    cfg.n_kv_heads = 2;
+    cfg.d_head = 32;
+    cfg.ssm_group_count = 2;
+    cfg.ssm_time_step_rank = 4;
+    cfg.ssm_state_size = 32;
+    cfg.ssm_conv_kernel = 4;
+
+    MemoryLedger ledger(1.0);
+    Qwen35PrefixPool pool(cfg, ledger, /*max_pool_pages=*/4, 0, m1infer::metal::KvQuantType::Q8_0);
+    auto st = pool.create_active_state(512);
+    auto* pt = static_cast<std::uint32_t*>(st.page_table_buf.contents());
+    pt[0] = 2; // deliberately non-identity physical pages to test page-table indirection
+    pt[1] = 1;
+    st.current_seq_len = 260;
+
+    // Fill physical pages 2 and 1 with non-zero sentinel bytes.
+    const auto view = pool.kv_pool_view();
+    REQUIRE(view.k_pools.size() == 1);
+    const auto acfg = cfg.attn_config(st.kv_type);
+    const std::size_t page_bytes = m1infer::metal::PagedAttention::kv_page_bytes(acfg);
+    const std::size_t row_bytes = (acfg.d_head / 32u) * 34u;
+    const std::size_t head_stride = static_cast<std::size_t>(acfg.page_tokens) * row_bytes;
+
+    auto* k_pool_base = static_cast<std::uint8_t*>(view.k_pools[0]);
+    auto* v_pool_base = static_cast<std::uint8_t*>(view.v_pools[0]);
+    std::memset(k_pool_base + 2 * page_bytes, 0x5A, page_bytes);
+    std::memset(v_pool_base + 2 * page_bytes, 0xA5, page_bytes);
+    std::memset(k_pool_base + 1 * page_bytes, 0x5A, page_bytes);
+    std::memset(v_pool_base + 1 * page_bytes, 0xA5, page_bytes);
+
+    CHECK_THROWS_AS(pool.rollback_kv_tail(st, 261), std::invalid_argument);
+
+    const auto rb = pool.rollback_kv_tail(st, 254);
+    CHECK(rb.old_len == 260);
+    CHECK(rb.new_len == 254);
+    CHECK(rb.tokens_rolled_back == 6);
+    CHECK(rb.first_page == 0);
+    CHECK(rb.last_page == 1);
+    CHECK(st.current_seq_len == 254);
+
+    // Verify prefix rows [0, 254) on physical page 2 are intact and tail [254, 256)
+    // on page 2 plus [0, 4) on physical page 1 are zeroed for every KV head.
+    for (std::uint32_t h = 0; h < acfg.n_kv_heads; ++h) {
+        const auto* k_p0 = k_pool_base + 2 * page_bytes + h * head_stride;
+        const auto* v_p0 = v_pool_base + 2 * page_bytes + h * head_stride;
+        for (std::uint32_t t = 0; t < 254; ++t) {
+            CHECK(k_p0[t * row_bytes] == 0x5A);
+            CHECK(v_p0[t * row_bytes] == 0xA5);
+        }
+        for (std::uint32_t t = 254; t < 256; ++t) {
+            for (std::size_t b = 0; b < row_bytes; ++b) {
+                CHECK(k_p0[t * row_bytes + b] == 0);
+                CHECK(v_p0[t * row_bytes + b] == 0);
+            }
+        }
+        const auto* k_p1 = k_pool_base + 1 * page_bytes + h * head_stride;
+        const auto* v_p1 = v_pool_base + 1 * page_bytes + h * head_stride;
+        for (std::uint32_t t = 0; t < 4; ++t) {
+            for (std::size_t b = 0; b < row_bytes; ++b) {
+                CHECK(k_p1[t * row_bytes + b] == 0);
+                CHECK(v_p1[t * row_bytes + b] == 0);
+            }
+        }
+        // Unwritten tail past old_len on page 1 stays untouched.
+        CHECK(k_p1[4 * row_bytes] == 0x5A);
+        CHECK(v_p1[4 * row_bytes] == 0xA5);
+    }
+
+    pool.release();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("qwen3next verify_batch matches sequential decode_step and GDN replay matches for all accepted lengths 0..K") {
+    TempFile tmp{std::filesystem::temp_directory_path() /
+                 ("m1infer_synth_q3n_verify_" + std::to_string(::getpid()) + ".gguf")};
+    write_synthetic_hybrid_gguf(tmp.path, /*qwen3next=*/true, /*trivial_moe=*/false);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen3NextConfig::from_weight_pack(pack);
+    MemoryLedger ledger(13.5);
+    auto pool = ExpertStreamedModelPool::load(pack, ledger);
+    Qwen35MoeRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    auto runner = std::make_unique<Qwen3NextRunner>(pool, cfg, &ledger, ropts);
+
+    const std::vector<std::int32_t> prompt = {11, 22, 33, 44, 55, 66, 77, 88};
+    const std::vector<std::int32_t> batch = {9, 17, 25, 33, 41}; // M = K + 1 = 5 (K = 4)
+    constexpr std::int32_t kCorrectionTok = 53;
+
+    // Reference: sequential decode_step for each token in `batch`, capturing
+    // argmax and exact continuation after a correction token at every prefix length 1..5.
+    std::vector<std::int32_t> ref_argmax;
+    std::vector<std::int32_t> ref_after_correction(batch.size());
+    std::vector<std::vector<std::vector<float>>> ref_ssm(batch.size());
+    {
+        auto st = runner->create_prefix_state(128);
+        runner->prefill(prompt, st, 0);
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            const auto cands = runner->decode_step(
+                batch[i], static_cast<std::uint32_t>(prompt.size() + i), st);
+            ref_argmax.push_back(static_cast<std::int32_t>(cands[0].token_id));
+            ref_ssm[i].resize(st.ssm_states.size());
+            for (std::size_t s = 0; s < st.ssm_states.size(); ++s) {
+                const std::size_t nf = st.ssm_states[s].ssm_bytes() / sizeof(float);
+                ref_ssm[i][s].assign(st.ssm_states[s].ssm_ptr(),
+                                     st.ssm_states[s].ssm_ptr() + nf);
+            }
+            // Branch a copy for the continuation check at accepted_count = i + 1.
+            auto probe = runner->create_prefix_state(128);
+            runner->prefill(prompt, probe, 0);
+            for (std::size_t j = 0; j <= i; ++j) {
+                (void)runner->decode_step(batch[j], static_cast<std::uint32_t>(prompt.size() + j),
+                                          probe);
+            }
+            const auto next_c = runner->decode_step(
+                kCorrectionTok, static_cast<std::uint32_t>(prompt.size() + i + 1), probe);
+            ref_after_correction[i] = static_cast<std::int32_t>(next_c[0].token_id);
+        }
+    }
+
+    // Verify batched M = 5 pass and rollback + GDN replay for every accepted count in 0..K-1
+    // (adv = accepted + 1 in 1..4) as well as full acceptance (adv = 5).
+    for (std::uint32_t adv = 1; adv <= batch.size(); ++adv) {
+        auto st = runner->create_prefix_state(128);
+        runner->prefill(prompt, st, 0);
+
+        auto& snap = runner->rollback_snapshot();
+        snap.ensure_for_state(st);
+        snap.snapshot(st);
+
+        const auto got_argmax = runner->verify_batch(
+            batch, static_cast<std::uint32_t>(prompt.size()), st);
+        REQUIRE(got_argmax == ref_argmax);
+        CHECK(st.current_seq_len == prompt.size() + batch.size());
+        CHECK(runner->gdn_replay_reserved_bytes() > 0);
+
+        if (adv < batch.size()) {
+            const std::uint32_t new_len = static_cast<std::uint32_t>(prompt.size()) + adv;
+            (void)rollback_qwen35_kv_tail(cfg, st, new_len);
+            snap.rollback_to(st, adv, [&](std::uint32_t n) {
+                runner->replay_gdn_from_captured(n, static_cast<std::uint32_t>(prompt.size()), st);
+            });
+            CHECK(st.current_seq_len == new_len);
+        } else {
+            snap.discard();
+        }
+
+        // Check FP32 SSM state parity and exact greedy continuation after rollback/replay.
+        float max_ssm_diff = 0.0f;
+        for (std::size_t s = 0; s < st.ssm_states.size(); ++s) {
+            const std::size_t nf = st.ssm_states[s].ssm_bytes() / sizeof(float);
+            const float* got = st.ssm_states[s].ssm_ptr();
+            for (std::size_t k = 0; k < nf; ++k) {
+                max_ssm_diff = std::max(max_ssm_diff, std::abs(got[k] - ref_ssm[adv - 1][s][k]));
+            }
+        }
+        INFO("adv=" << adv << " max_ssm_diff=" << max_ssm_diff);
+        CHECK(max_ssm_diff < 1e-3f);
+
+        const auto cont = runner->decode_step(
+            kCorrectionTok, static_cast<std::uint32_t>(prompt.size() + adv), st);
+        CHECK(static_cast<std::int32_t>(cont[0].token_id) == ref_after_correction[adv - 1]);
+    }
+
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+namespace {
+
+void write_synthetic_qwen2_draft_gguf(const std::filesystem::path& path,
+                                      std::uint32_t seed = 99u,
+                                      std::uint32_t vocab = 256u) {
+    constexpr std::uint32_t n_layers = 2;
+    constexpr std::uint32_t d_model = 64;
+    constexpr std::uint32_t d_ff = 128;
+    constexpr std::uint32_t n_q_heads = 2;
+    constexpr std::uint32_t n_kv_heads = 1;
+    constexpr std::uint32_t d_head = 32;
+    constexpr std::uint32_t context_length = 1024;
+    constexpr float rms_eps = 1e-6f;
+    constexpr float rope_base = 1000000.0f;
+
+    std::mt19937 rng(seed);
+    std::vector<TensorSpec> tensors;
+    tensors.push_back(make_f16_tensor("token_embd.weight", {d_model, vocab}, rng, 0.05f));
+    tensors.push_back(make_f32_tensor("output_norm.weight", {d_model}, 1.0f));
+    tensors.push_back(make_f16_tensor("output.weight", {d_model, vocab}, rng, 0.05f));
+    for (std::uint32_t l = 0; l < n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        tensors.push_back(make_f32_tensor(p + "attn_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f16_tensor(p + "attn_q.weight", {d_model, n_q_heads * d_head}, rng, 0.05f));
+        tensors.push_back(make_f16_tensor(p + "attn_k.weight", {d_model, n_kv_heads * d_head}, rng, 0.05f));
+        tensors.push_back(make_f16_tensor(p + "attn_v.weight", {d_model, n_kv_heads * d_head}, rng, 0.05f));
+        tensors.push_back(make_f16_tensor(p + "attn_output.weight", {n_q_heads * d_head, d_model}, rng, 0.05f));
+        tensors.push_back(make_f32_tensor(p + "ffn_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f16_tensor(p + "ffn_gate.weight", {d_model, d_ff}, rng, 0.05f));
+        tensors.push_back(make_f16_tensor(p + "ffn_up.weight", {d_model, d_ff}, rng, 0.05f));
+        tensors.push_back(make_f16_tensor(p + "ffn_down.weight", {d_ff, d_model}, rng, 0.05f));
+    }
+
+    std::vector<std::uint8_t> hdr;
+    append_u32(hdr, 0x46554747u);
+    append_u32(hdr, 3u);
+    append_u64(hdr, tensors.size());
+    append_u64(hdr, 10u);
+    append_kv_str(hdr, "general.architecture", "qwen2");
+    append_kv_u32(hdr, "qwen2.block_count", n_layers);
+    append_kv_u32(hdr, "qwen2.embedding_length", d_model);
+    append_kv_u32(hdr, "qwen2.feed_forward_length", d_ff);
+    append_kv_u32(hdr, "qwen2.attention.head_count", n_q_heads);
+    append_kv_u32(hdr, "qwen2.attention.head_count_kv", n_kv_heads);
+    append_kv_u32(hdr, "qwen2.attention.key_length", d_head);
+    append_kv_u32(hdr, "qwen2.context_length", context_length);
+    append_kv_f32(hdr, "qwen2.attention.layer_norm_rms_epsilon", rms_eps);
+    append_kv_f32(hdr, "qwen2.rope.freq_base", rope_base);
+
+    std::uint64_t cur_off = 0;
+    for (const auto& t : tensors) {
+        cur_off = (cur_off + 31u) & ~std::uint64_t(31u);
+        append_str(hdr, t.name);
+        append_u32(hdr, static_cast<std::uint32_t>(t.dims.size()));
+        for (std::uint64_t d : t.dims) append_u64(hdr, d);
+        append_u32(hdr, static_cast<std::uint32_t>(t.type));
+        append_u64(hdr, cur_off);
+        cur_off += t.data.size();
+    }
+    while ((hdr.size() % 32u) != 0) hdr.push_back(0);
+
+    std::vector<std::uint8_t> file_bytes = std::move(hdr);
+    const std::size_t data_start = file_bytes.size();
+    std::uint64_t written = 0;
+    for (const auto& t : tensors) {
+        written = (written + 31u) & ~std::uint64_t(31u);
+        file_bytes.resize(data_start + written, 0);
+        file_bytes.insert(file_bytes.end(), t.data.begin(), t.data.end());
+        written += t.data.size();
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(file_bytes.data()),
+              static_cast<std::streamsize>(file_bytes.size()));
+    REQUIRE(ofs.good());
+}
+
+} // namespace
+
+TEST_CASE("qwen3next external draft speculator matches greedy decode across cold, linear warm, and branched warm turns") {
+    const std::string pid = std::to_string(::getpid());
+    TempFile target_tmp{std::filesystem::temp_directory_path() /
+                        ("m1infer_synth_q3n_spec_tgt_" + pid + ".gguf")};
+    TempFile draft_tmp{std::filesystem::temp_directory_path() /
+                       ("m1infer_synth_q2_spec_dft_" + pid + ".gguf")};
+    write_synthetic_hybrid_gguf(target_tmp.path, /*qwen3next=*/true, /*trivial_moe=*/false);
+    write_synthetic_qwen2_draft_gguf(draft_tmp.path, /*seed=*/99u, /*vocab=*/256u);
+
+    auto pack = m1infer::weights::WeightPack::open(target_tmp.path);
+    const auto cfg = Qwen3NextConfig::from_weight_pack(pack);
+    auto draft_gguf = m1infer::weights::GgufFile::open(draft_tmp.path);
+
+    MemoryLedger ledger(13.5);
+    Qwen2DraftRunnerOptions dopts;
+    dopts.no_shader_cache = true;
+    auto draft = Qwen2DraftRunner::load(draft_gguf, ledger, dopts);
+    REQUIRE(draft->is_loaded());
+
+    ExpertStreamedLoadOptions lopts;
+    lopts.scratch_bytes = kExpertStreamedScratchBytes +
+                          draft->ledger_usage().total_bytes() +
+                          Qwen35MoeRunner::speculative_rollback_budget_bytes(cfg);
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+    Qwen35MoeRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    auto runner = std::make_unique<Qwen3NextRunner>(pool, cfg, &ledger, ropts);
+    CHECK(ledger.reserved_bytes() <= kQwen3NextExternalDraftLedgerBudgetBytes);
+
+    const std::vector<std::int32_t> prompt = {11, 22, 33, 44, 55, 66, 77, 88};
+    constexpr std::uint32_t gen_tokens = 12;
+
+    // 1. Cold Prefill non-speculative reference.
+    std::vector<std::int32_t> ref_tokens;
+    {
+        auto st = runner->create_prefix_state(128);
+        runner->prefill(std::span<const std::int32_t>(prompt.data(), prompt.size() - 1), st, 0);
+        auto cands = runner->decode_step(prompt.back(),
+                                         static_cast<std::uint32_t>(prompt.size() - 1), st);
+        ref_tokens.push_back(static_cast<std::int32_t>(cands[0].token_id));
+        for (std::uint32_t i = 1; i < gen_tokens; ++i) {
+            cands = runner->decode_step(ref_tokens.back(),
+                                        static_cast<std::uint32_t>(prompt.size() - 1 + i), st);
+            ref_tokens.push_back(static_cast<std::int32_t>(cands[0].token_id));
+        }
+    }
+
+    // Persistent draft token history across turns for incremental draft KV sync.
+    std::vector<std::int32_t> draft_history;
+
+    // 2. Cold Prefill speculative decode.
+    std::vector<std::int32_t> spec_tokens;
+    {
+        auto st = runner->create_prefix_state(128);
+        runner->prefill(std::span<const std::int32_t>(prompt.data(), prompt.size() - 1), st, 0);
+        auto cands = runner->decode_step(prompt.back(),
+                                         static_cast<std::uint32_t>(prompt.size() - 1), st);
+        spec_tokens.push_back(static_cast<std::int32_t>(cands[0].token_id));
+
+        Qwen3NextExternalDraftSpeculator spec(
+            *runner, *draft,
+            [&cfg](ActivePrefixState& s, std::uint32_t new_len) {
+                (void)rollback_qwen35_kv_tail(cfg, s, new_len);
+            },
+            &draft_history);
+        spec.reset(prompt, spec_tokens.back(), static_cast<std::uint32_t>(prompt.size()));
+        while (spec_tokens.size() < gen_tokens) {
+            const auto round = spec.step(
+                st, static_cast<std::uint32_t>(gen_tokens - spec_tokens.size()));
+            for (std::int32_t tok : round.emitted) {
+                spec_tokens.push_back(tok);
+            }
+        }
+        CHECK(spec_tokens == ref_tokens);
+        CHECK(spec.stats().rounds > 0);
+        CHECK(spec.stats().drafts_offered > 0);
+        CHECK(runner->rollback_snapshot().reserved_bytes() > 0);
+        CHECK(st.current_seq_len == prompt.size() + gen_tokens - 1);
+        CHECK(draft->current_seq_len() == prompt.size() + gen_tokens - 1);
+        CHECK(draft_history.size() == draft->current_seq_len());
+    }
+
+    // 3. Linear & Branched Warm Prefix Turns via Qwen35PrefixPool.
+    {
+        Qwen35PrefixPool prefix_pool(cfg, ledger, /*max_pool_pages=*/16);
+        const std::vector<std::int32_t> linear_prompt = {
+            11, 22, 33, 44, 55, 66, 77, 88, spec_tokens[0], spec_tokens[1], 101, 102};
+        const std::vector<std::int32_t> branch_prompt = {11, 22, 33, 44, 55, 66, 99, 100};
+
+        // Prime target PrefixPool with original prompt.
+        {
+            auto st = prefix_pool.create_active_state(128);
+            (void)runner->eval_logits_f32_warm(prompt, prefix_pool, st);
+        }
+
+        auto run_warm_ref = [&](const std::vector<std::int32_t>& p) {
+            std::vector<std::int32_t> out;
+            auto st = prefix_pool.create_active_state(128);
+            const auto logits = runner->eval_logits_f32_warm(p, prefix_pool, st);
+            const auto it = std::max_element(logits.begin(), logits.end());
+            out.push_back(static_cast<std::int32_t>(it - logits.begin()));
+            for (std::uint32_t i = 1; i < gen_tokens; ++i) {
+                const auto cands = runner->decode_step(
+                    out.back(), static_cast<std::uint32_t>(p.size() - 1 + i), st);
+                out.push_back(static_cast<std::int32_t>(cands[0].token_id));
+            }
+            return out;
+        };
+
+        const auto linear_ref = run_warm_ref(linear_prompt);
+        const auto branch_ref = run_warm_ref(branch_prompt);
+
+        // 3a. Linear warm turn: draft KV should reuse matching prefix [0..9] (10 tokens).
+        {
+            std::vector<std::int32_t> linear_spec;
+            auto st = prefix_pool.create_active_state(128);
+            const auto logits = runner->eval_logits_f32_warm(linear_prompt, prefix_pool, st);
+            const auto it = std::max_element(logits.begin(), logits.end());
+            linear_spec.push_back(static_cast<std::int32_t>(it - logits.begin()));
+
+            Qwen3NextExternalDraftSpeculator spec(
+                *runner, *draft,
+                [&prefix_pool](ActivePrefixState& s, std::uint32_t new_len) {
+                    (void)prefix_pool.rollback_kv_tail(s, new_len);
+                },
+                &draft_history);
+            spec.reset(linear_prompt, linear_spec.back(),
+                       static_cast<std::uint32_t>(linear_prompt.size()));
+            CHECK(spec.stats().draft_prefix_reused_tokens == prompt.size() + 2);
+            while (linear_spec.size() < gen_tokens) {
+                const auto round = spec.step(
+                    st, static_cast<std::uint32_t>(gen_tokens - linear_spec.size()));
+                for (std::int32_t tok : round.emitted) {
+                    linear_spec.push_back(tok);
+                }
+            }
+            CHECK(linear_spec == linear_ref);
+            CHECK(st.current_seq_len == linear_prompt.size() + gen_tokens - 1);
+            CHECK(draft->current_seq_len() == linear_prompt.size() + gen_tokens - 1);
+        }
+
+        // 3b. Branched warm turn: diverges at index 6 -> draft KV rolls back to 6 and
+        //     reuses those 6 tokens cleanly.
+        {
+            std::vector<std::int32_t> branch_spec;
+            auto st = prefix_pool.create_active_state(128);
+            const auto logits = runner->eval_logits_f32_warm(branch_prompt, prefix_pool, st);
+            const auto it = std::max_element(logits.begin(), logits.end());
+            branch_spec.push_back(static_cast<std::int32_t>(it - logits.begin()));
+
+            Qwen3NextExternalDraftSpeculator spec(
+                *runner, *draft,
+                [&prefix_pool](ActivePrefixState& s, std::uint32_t new_len) {
+                    (void)prefix_pool.rollback_kv_tail(s, new_len);
+                },
+                &draft_history);
+            spec.reset(branch_prompt, branch_spec.back(),
+                       static_cast<std::uint32_t>(branch_prompt.size()));
+            CHECK(spec.stats().draft_prefix_reused_tokens == 6);
+            while (branch_spec.size() < gen_tokens) {
+                const auto round = spec.step(
+                    st, static_cast<std::uint32_t>(gen_tokens - branch_spec.size()));
+                for (std::int32_t tok : round.emitted) {
+                    branch_spec.push_back(tok);
+                }
+            }
+            CHECK(branch_spec == branch_ref);
+            CHECK(st.current_seq_len == branch_prompt.size() + gen_tokens - 1);
+            CHECK(draft->current_seq_len() == branch_prompt.size() + gen_tokens - 1);
+        }
+
+        // 4. Mid-round rollback_last_round (simulating stop token / reasoning budget cut):
+        //    rolls back BOTH KV tail and GDN state cleanly so subsequent decode_step matches ref.
+        {
+            auto st = prefix_pool.create_active_state(128);
+            const auto logits = runner->eval_logits_f32_warm(branch_prompt, prefix_pool, st);
+            const auto it = std::max_element(logits.begin(), logits.end());
+            const std::int32_t first_tok = static_cast<std::int32_t>(it - logits.begin());
+
+            Qwen3NextExternalDraftSpeculator spec(
+                *runner, *draft,
+                [&prefix_pool](ActivePrefixState& s, std::uint32_t new_len) {
+                    (void)prefix_pool.rollback_kv_tail(s, new_len);
+                },
+                &draft_history);
+            spec.set_fixed_k(3);
+            spec.reset(branch_prompt, first_tok, static_cast<std::uint32_t>(branch_prompt.size()));
+            const auto round = spec.step(st, /*emit_limit=*/4);
+            REQUIRE(!round.emitted.empty());
+            // Roll back to keeping only 0 of the round's emitted tokens (i.e. keep only
+            // `first_tok` fed at pos = branch_prompt.size(), so seq_len == branch_prompt.size() + 1).
+            const std::uint32_t target_len = static_cast<std::uint32_t>(branch_prompt.size()) + 1u;
+            spec.rollback_last_round(st, /*keep_emitted=*/0);
+            CHECK(st.current_seq_len == target_len);
+            CHECK(draft->current_seq_len() == target_len);
+            CHECK(draft_history.size() == target_len);
+            // Continuing with branch_ref[1] at target_len must produce branch_ref[2].
+            const auto next_c = runner->decode_step(branch_ref[1], target_len, st);
+            CHECK(static_cast<std::int32_t>(next_c[0].token_id) == branch_ref[2]);
+        }
+
+        prefix_pool.release();
+    }
+
+    // 5. Clean unload releases all draft + GDN snapshot + GDN replay + target bytes to 0.
+    draft->unload();
+    draft.reset();
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("qwen3next server engine supports opt-in external draft across cold + branched warm turns and clean unload") {
+    const std::string pid = std::to_string(::getpid());
+    TempFile target_tmp{std::filesystem::temp_directory_path() /
+                        ("m1infer_synth_q3n_srv_draft_" + pid + ".gguf")};
+    TempFile draft_tmp{std::filesystem::temp_directory_path() /
+                       ("m1infer_synth_q2_srv_draft_" + pid + ".gguf")};
+    write_synthetic_hybrid_gguf(target_tmp.path, /*qwen3next=*/true, /*trivial_moe=*/false,
+                                /*with_tokenizer=*/true);
+    write_synthetic_qwen2_draft_gguf(draft_tmp.path, /*seed=*/123u, /*vocab=*/256u);
+
+    m1infer::server::ModelEntry entry;
+    entry.id = "qwen3next-draft-test";
+    entry.path = target_tmp.path;
+
+    m1infer::server::RealEngineConfig base_cfg;
+    base_cfg.no_shader_cache = true;
+    base_cfg.max_memory_gib = 13.5;
+
+    m1infer::server::ResolvedSampling greedy;
+    greedy.temperature = 0.0f;
+
+    const std::string turn1_prompt = "hello world alpha";
+    const std::string turn2_branch = "hello world beta";
+
+    // Baseline without draft model (cold turn + branched warm turn).
+    std::string base_t1, base_t2;
+    std::uint64_t base_weights_bytes = 0;
+    {
+        auto engine = m1infer::server::make_unified_engine(base_cfg);
+        m1infer::server::GenerationCallbacks cbs1;
+        cbs1.on_token = [&](std::string_view p) { base_t1.append(p); };
+        const auto r1 = engine->generate(entry, turn1_prompt, greedy, /*max_tokens=*/8,
+                                         /*seed=*/0, cbs1);
+        CHECK(r1.timings.predicted_n == 8);
+        base_weights_bytes = engine->status().ledger_weights_bytes;
+
+        m1infer::server::GenerationCallbacks cbs2;
+        cbs2.on_token = [&](std::string_view p) { base_t2.append(p); };
+        const auto r2 = engine->generate(entry, turn2_branch, greedy, /*max_tokens=*/8,
+                                         /*seed=*/0, cbs2);
+        CHECK(r2.timings.predicted_n == 8);
+        engine->unload();
+        CHECK(engine->resident_model_bytes() == 0);
+    }
+
+    // Opt-in via models.json `draft_model` (cold turn + branched warm turn + non-greedy fallback).
+    std::string draft_t1, draft_t2;
+    {
+        entry.draft_model = draft_tmp.path.string();
+        auto engine = m1infer::server::make_unified_engine(base_cfg);
+        m1infer::server::GenerationCallbacks cbs1;
+        cbs1.on_token = [&](std::string_view p) { draft_t1.append(p); };
+        const auto r1 = engine->generate(entry, turn1_prompt, greedy, /*max_tokens=*/8,
+                                         /*seed=*/0, cbs1);
+        CHECK(r1.timings.predicted_n == 8);
+        CHECK(draft_t1 == base_t1);
+
+        const auto st = engine->status();
+        REQUIRE(st.loaded);
+        CHECK(st.ledger_weights_bytes > base_weights_bytes);
+        CHECK(st.ledger_reserved_bytes <= kQwen3NextExternalDraftLedgerBudgetBytes);
+
+        m1infer::server::GenerationCallbacks cbs2;
+        cbs2.on_token = [&](std::string_view p) { draft_t2.append(p); };
+        const auto r2 = engine->generate(entry, turn2_branch, greedy, /*max_tokens=*/8,
+                                         /*seed=*/0, cbs2);
+        CHECK(r2.timings.predicted_n == 8);
+        CHECK(draft_t2 == base_t2);
+
+        // Non-greedy temperature falls back cleanly without failing.
+        m1infer::server::ResolvedSampling sampled;
+        sampled.temperature = 0.7f;
+        m1infer::server::GenerationCallbacks cbs3;
+        const auto r3 = engine->generate(entry, turn2_branch, sampled, /*max_tokens=*/4,
+                                         /*seed=*/7, cbs3);
+        CHECK(r3.timings.predicted_n == 4);
+
+        engine->unload();
+        CHECK_FALSE(engine->status().loaded);
+        CHECK(engine->resident_model_bytes() == 0);
+        CHECK(engine->status().ledger_reserved_bytes == 0);
+    }
+
+    // Opt-in via CLI `RealEngineConfig::draft_model_path` override (serve --draft-model).
+    std::string cli_draft_t1;
+    {
+        entry.draft_model.clear();
+        m1infer::server::RealEngineConfig cli_cfg = base_cfg;
+        cli_cfg.draft_model_path = draft_tmp.path;
+        auto engine = m1infer::server::make_unified_engine(cli_cfg);
+        m1infer::server::GenerationCallbacks cbs;
+        cbs.on_token = [&](std::string_view p) { cli_draft_t1.append(p); };
+        const auto r = engine->generate(entry, turn1_prompt, greedy, /*max_tokens=*/8,
+                                        /*seed=*/0, cbs);
+        CHECK(r.timings.predicted_n == 8);
+        CHECK(cli_draft_t1 == base_t1);
+        CHECK(engine->status().ledger_weights_bytes > base_weights_bytes);
+        engine->unload();
+        CHECK(engine->status().ledger_reserved_bytes == 0);
+    }
+}
+
+TEST_CASE("qwen3next external draft deducts draft + rollback budget from Expert Cache and guards draft context cap") {
+    const std::string pid = std::to_string(::getpid());
+    TempFile target_tmp{std::filesystem::temp_directory_path() /
+                        ("m1infer_synth_q3n_budget_" + pid + ".gguf")};
+    TempFile draft_tmp{std::filesystem::temp_directory_path() /
+                       ("m1infer_synth_q2_budget_" + pid + ".gguf")};
+    write_synthetic_hybrid_gguf(target_tmp.path, /*qwen3next=*/true, /*trivial_moe=*/false);
+    write_synthetic_qwen2_draft_gguf(draft_tmp.path, /*seed=*/77u, /*vocab=*/256u);
+
+    const auto pack = m1infer::weights::WeightPack::open(target_tmp.path);
+    const auto cfg = Qwen3NextConfig::from_weight_pack(pack);
+    const auto draft_gguf = m1infer::weights::GgufFile::open(draft_tmp.path);
+
+    // Compare Expert Cache capacity with vs without external draft budget deduction.
+    std::uint64_t base_cache_cap = 0;
+    {
+        MemoryLedger ledger(13.5);
+        auto pool = ExpertStreamedModelPool::load(pack, ledger);
+        base_cache_cap = pool.budget().expert_cache_capacity_bytes;
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+    }
+
+    {
+        MemoryLedger ledger(13.5);
+        Qwen2DraftRunnerOptions dopts;
+        dopts.no_shader_cache = true;
+        dopts.max_context_tokens = 256; // 1 KV page -> cap = 256 tokens
+        auto draft = Qwen2DraftRunner::load(draft_gguf, ledger, dopts);
+        REQUIRE(draft->is_loaded());
+
+        CHECK(Qwen3NextExternalDraftSpeculator::draft_max_context(*draft) == 256);
+        CHECK(Qwen3NextExternalDraftSpeculator::can_speculate_for_prompt(*draft, 254));
+        CHECK_FALSE(Qwen3NextExternalDraftSpeculator::can_speculate_for_prompt(*draft, 255));
+
+        const std::uint64_t extra_budget =
+            draft->ledger_usage().total_bytes() +
+            Qwen35MoeRunner::speculative_rollback_budget_bytes(cfg);
+        ExpertStreamedLoadOptions lopts;
+        lopts.scratch_bytes += extra_budget;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        CHECK(pool.budget().expert_cache_capacity_bytes + extra_budget <= base_cache_cap + 16384u);
+        CHECK(pool.budget().expert_cache_capacity_bytes < base_cache_cap);
+
+        draft->unload();
+        draft.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+    }
 }

@@ -127,7 +127,8 @@ public:
                         std::uint32_t n_tokens,
                         void* wy_scratch_buf = nullptr,
                         std::size_t wy_scratch_offset = 0,
-                        std::size_t wy_scratch_capacity = 0);
+                        std::size_t wy_scratch_capacity = 0,
+                        bool force_sequential = false);
 
 private:
     struct Impl;
