@@ -33,6 +33,13 @@ m1infer_add_test(test_memory_ledger
   SOURCES test_memory_ledger.cpp
   LIBS m1infer::core)
 
+# Shared speculative-verify GatedDeltaNet + conv1d + PLE rollback seam (#239).
+m1infer_add_test(test_gdn_rollback
+  SOURCES test_gdn_rollback.mm
+  LIBS m1infer::core)
+set_source_files_properties(test_gdn_rollback.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
 # ShaderRuntime end-to-end test: .mm so it can drive Metal directly.
 # -fobjc-arc matches the metal library's Obj-C++ convention.
 m1infer_add_test(test_shader_runtime

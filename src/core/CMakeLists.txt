@@ -6,6 +6,7 @@ add_library(m1infer::core ALIAS m1infer_core)
 target_sources(m1infer_core
   PRIVATE
     memory_ledger.cpp
+    gdn_rollback.cpp
     model_coordinator.cpp
     ane_prefill.cpp
     prefix_cache.cpp

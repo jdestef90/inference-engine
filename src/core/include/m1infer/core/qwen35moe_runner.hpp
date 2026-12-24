@@ -2,6 +2,7 @@
 
 #include <m1infer/core/expert_streamed.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
+#include <m1infer/core/gdn_rollback.hpp>
 #include <m1infer/core/joined_phase_sampler.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_cache.hpp>
@@ -95,6 +96,11 @@ public:
     // GPU is the only waiter, so blocking drains stay at zero.
     std::uint64_t io_drains() const { return io_drains_; }
     std::uint64_t io_blocking_drains() const { return io_blocking_drains_; }
+
+    // Shared speculative-verify GDN rollback seam (#239).
+    // Lazily allocated: 0 bytes and 0 decode overhead when inactive.
+    GdnRollbackSnapshot& rollback_snapshot() { return rollback_snapshot_; }
+    const GdnRollbackSnapshot& rollback_snapshot() const { return rollback_snapshot_; }
 
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
@@ -248,6 +254,7 @@ private:
 
     metal::ScratchHeap scratch_;
     std::uint64_t scratch_reserved_ = 0;
+    GdnRollbackSnapshot rollback_snapshot_;
     metal::ZeroCopyBuffer wy_scratch_;
     std::uint64_t wy_scratch_reserved_ = 0;
     std::size_t off_hidden_ = 0, off_norm_ = 0, off_qkv_ = 0, off_q_ = 0, off_gate_ = 0,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <m1infer/core/expert_streamed_loader.hpp>
+#include <m1infer/core/gdn_rollback.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/qwen4exp_attention.hpp>
@@ -159,6 +160,11 @@ public:
                        CheckpointKind kind = CheckpointKind::TurnTip);
     void abort_decode(Qwen4ExpMetalState& state);
 
+    // Shared speculative-verify GDN + PLE rollback seam (#239).
+    // Lazily allocated: 0 bytes and 0 decode overhead when inactive.
+    GdnRollbackSnapshot& rollback_snapshot() { return rollback_snapshot_; }
+    const GdnRollbackSnapshot& rollback_snapshot() const { return rollback_snapshot_; }
+
 private:
     // Points `state`'s full-attention KV buffers at the owned pool's Metal
     // pages and uploads `page_table` for PagedAttention.
@@ -295,6 +301,7 @@ private:
 
     metal::ScratchHeap scratch_;
     std::uint64_t scratch_reserved_ = 0;
+    GdnRollbackSnapshot rollback_snapshot_;
     std::size_t off_x_attn_ = 0;
     std::size_t off_proj_ = 0;
     std::size_t off_x_ffn_ = 0;

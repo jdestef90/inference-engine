@@ -40,7 +40,8 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     , shared_event_(device_.handle())
     , phase_sampler_(kernels_)
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
-    , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens)) {
+    , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
+    , rollback_snapshot_(ledger) {
     deferred_miss_decode_ = opts.deferred_miss_decode;
     pipeline_expert_io_ = opts.pipeline_expert_io;
     min_miss_free_tokens_ = opts.min_miss_free_tokens;
@@ -208,6 +209,7 @@ Qwen35MoeRunner::~Qwen35MoeRunner() {
         drain_pending_io();
     } catch (...) {
     }
+    rollback_snapshot_.release();
     scratch_.release();
     wy_scratch_.release();
     if (ledger_ != nullptr && wy_scratch_reserved_ > 0) {
