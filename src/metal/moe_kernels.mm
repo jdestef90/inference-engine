@@ -322,6 +322,115 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
     }
 }
 
+void MoEKernels::encode_moe_gemv_bench(void* command_buffer,
+                                       GemvBenchKernel kernel,
+                                       QuantType wtype,
+                                       QuantType down_wtype,
+                                       MoEActivation activation,
+                                       const void* expert_cache_buf,
+                                       std::size_t expert_cache_offset,
+                                       const void* staging_ring_buf,
+                                       std::size_t staging_ring_offset,
+                                       const void* slot_table_buf,
+                                       std::size_t slot_table_offset,
+                                       std::size_t slot_stride_bytes,
+                                       std::size_t gate_offset_in_slot,
+                                       std::size_t up_offset_in_slot,
+                                       std::size_t down_offset_in_slot,
+                                       const void* down_scale_buf,
+                                       std::size_t down_scale_offset,
+                                       const void* x_buf,
+                                       std::size_t x_offset,
+                                       const void* topk_ids_buf,
+                                       std::size_t topk_ids_offset,
+                                       const void* topk_weights_buf,
+                                       std::size_t topk_weights_offset,
+                                       void* h_buf,
+                                       std::size_t h_offset,
+                                       void* out_buf,
+                                       std::size_t out_offset,
+                                       std::uint32_t num_experts,
+                                       std::uint32_t top_k,
+                                       std::uint32_t d_model,
+                                       std::uint32_t d_ff_exp,
+                                       bool x_is_f16,
+                                       bool out_is_f16,
+                                       const void* topk_slots_buf,
+                                       std::size_t topk_slots_offset) {
+    if (num_experts == 0 || top_k == 0 || d_model == 0 || d_ff_exp == 0) {
+        return;
+    }
+
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    if (enc == nil) {
+        throw std::runtime_error("failed to create MTLComputeCommandEncoder");
+    }
+
+    const MoEParams params{
+        1u,
+        num_experts,
+        top_k,
+        d_model,
+        d_ff_exp,
+        static_cast<std::uint32_t>(wtype),
+        static_cast<std::uint32_t>(activation),
+        (x_is_f16 ? 1u : 0u) | (out_is_f16 ? 2u : 0u) | (down_scale_buf != nullptr ? 4u : 0u) |
+            (topk_slots_buf != nullptr ? 8u : 0u),
+        static_cast<std::uint32_t>(slot_stride_bytes),
+        static_cast<std::uint32_t>(gate_offset_in_slot),
+        static_cast<std::uint32_t>(up_offset_in_slot),
+        static_cast<std::uint32_t>(down_offset_in_slot),
+        static_cast<std::uint32_t>(down_wtype),
+    };
+
+    id<MTLBuffer> cache_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(expert_cache_buf);
+    id<MTLBuffer> ring_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(
+        staging_ring_buf != nullptr ? staging_ring_buf : expert_cache_buf);
+    const NSUInteger ring_off = staging_ring_buf != nullptr ? staging_ring_offset : expert_cache_offset;
+    id<MTLBuffer> slot_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(slot_table_buf);
+    id<MTLBuffer> x_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
+    id<MTLBuffer> ids_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(topk_ids_buf);
+    id<MTLBuffer> w_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(topk_weights_buf);
+    id<MTLBuffer> h_mtl = (__bridge id<MTLBuffer>)h_buf;
+    id<MTLBuffer> out_mtl = (__bridge id<MTLBuffer>)out_buf;
+    id<MTLBuffer> scale_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(
+        down_scale_buf != nullptr ? down_scale_buf : topk_weights_buf);
+    const NSUInteger scale_off = down_scale_buf != nullptr ? down_scale_offset : topk_weights_offset;
+    id<MTLBuffer> slots_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(
+        topk_slots_buf != nullptr ? topk_slots_buf : topk_ids_buf);
+    const NSUInteger slots_off = topk_slots_buf != nullptr ? topk_slots_offset : topk_ids_offset;
+
+    if (kernel == GemvBenchKernel::GateUp) {
+        [enc setComputePipelineState:impl_->pipeline("moe_gate_up_gemv")];
+        [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
+        [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
+        [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
+        [enc setBuffer:x_mtl offset:x_offset atIndex:3];
+        [enc setBuffer:ids_mtl offset:topk_ids_offset atIndex:4];
+        [enc setBuffer:h_mtl offset:h_offset atIndex:5];
+        [enc setBytes:&params length:sizeof(params) atIndex:6];
+        [enc setBuffer:slots_mtl offset:slots_off atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_ff_exp, 16u), top_k, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        return;
+    }
+
+    [enc setComputePipelineState:impl_->pipeline("moe_down_reduce_gemv")];
+    [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
+    [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
+    [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
+    [enc setBuffer:scale_mtl offset:scale_off atIndex:3];
+    [enc setBuffer:h_mtl offset:h_offset atIndex:4];
+    [enc setBuffer:ids_mtl offset:topk_ids_offset atIndex:5];
+    [enc setBuffer:w_mtl offset:topk_weights_offset atIndex:6];
+    [enc setBuffer:out_mtl offset:out_offset atIndex:7];
+    [enc setBytes:&params length:sizeof(params) atIndex:8];
+    [enc setBuffer:slots_mtl offset:slots_off atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_model, 16u), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+}
+
 void MoEKernels::encode_moe_gemm_bench(void* command_buffer,
                                        GemmBenchKernel kernel,
                                        QuantType wtype,

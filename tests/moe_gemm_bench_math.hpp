@@ -56,6 +56,28 @@ inline double tflops(double flops, double ms) {
     return flops / (ms * 1e-3) / 1e12;
 }
 
+// Weight bytes read by moe_gate_up_gemv for one M=1 token: gate + up matrices
+// across all `top_k` active experts.
+inline double gate_up_weight_bytes(std::uint32_t top_k, std::uint32_t d_ff_exp,
+                                   std::size_t row_bytes_k) {
+    return 2.0 * static_cast<double>(top_k) * static_cast<double>(d_ff_exp) *
+           static_cast<double>(row_bytes_k);
+}
+
+// Weight bytes read by moe_down_reduce_gemv for one M=1 token: down matrix
+// across all `top_k` active experts.
+inline double down_weight_bytes(std::uint32_t top_k, std::uint32_t d_model,
+                                std::size_t row_bytes_ff) {
+    return static_cast<double>(top_k) * static_cast<double>(d_model) *
+           static_cast<double>(row_bytes_ff);
+}
+
+// Effective memory bandwidth in decimal GB/s for `bytes` transferred in `ms`.
+inline double gb_per_s(double bytes, double ms) {
+    if (ms <= 0.0) return 0.0;
+    return (bytes / (ms * 1e-3)) / 1e9;
+}
+
 // Median of the samples, matching the dense GEMM harness (median_of): an even
 // count returns the upper of the two middle samples. Empty -> 0.
 inline double median(std::vector<double> samples) {
