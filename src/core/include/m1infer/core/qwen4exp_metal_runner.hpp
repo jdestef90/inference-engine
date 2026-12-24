@@ -98,13 +98,11 @@ public:
     std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
     metal::KvQuantType kv_type() const { return kv_type_; }
 
-    // The Sparse Attention Indexer's gather-attention kernel reads the main KV
-    // pages as F16, so selection can only run when the KV Pages are F16. With
-    // Q8_0 KV (the served default) the runner takes the dense paged path and
-    // reports this as unavailable rather than reserving an indexer K cache.
+    // The Sparse Attention Indexer's gather-attention kernel supports both F16
+    // and Q8_0 (inline dequantization) KV Pages.
     bool sparse_indexer_supported() const {
         return cfg_.indexer_head_count > 0 && cfg_.indexer_key_length > 0 &&
-               kv_type_ == metal::KvQuantType::F16;
+               (kv_type_ == metal::KvQuantType::F16 || kv_type_ == metal::KvQuantType::Q8_0);
     }
 
     // Routes PLE table row reads through `cache` (the bounded, ledger-accounted
