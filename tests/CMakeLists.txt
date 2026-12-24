@@ -238,6 +238,14 @@ target_link_libraries(verify_live_qwen4exp_metal_ssm PRIVATE m1infer_flags m1inf
 add_executable(verify_live_qwen4exp_rotation verify_live_qwen4exp_rotation.cpp)
 target_link_libraries(verify_live_qwen4exp_rotation PRIVATE m1infer_flags m1infer::server)
 
+m1infer_add_test(test_qwen4exp_nextn
+  SOURCES test_qwen4exp_nextn.cpp
+  LIBS m1infer::core)
+
+# On-demand live qwen4exp nextn MTP budget-gate harness (#240; not registered with ctest).
+add_executable(verify_live_qwen4exp_nextn_budget verify_live_qwen4exp_nextn_budget.cpp)
+target_link_libraries(verify_live_qwen4exp_nextn_budget PRIVATE m1infer_flags m1infer::core)
+
 m1infer_add_test(test_paged_attention
   SOURCES test_paged_attention.mm
   LIBS m1infer::metal)
