@@ -713,22 +713,22 @@
     "bmoe_decode_references": {
       "_note": "Uniform per-MoE decode reference schema (#224): records both bmoe default 4 GiB cache and matched-memory (~9-10 GiB) cache matching m1infer's Expert Cache size.",
       "Gemma-4-26B-A4B": {
-        "cache_4gib_default_tps": null,
-        "cache_matched_tps": null,
-        "matched_cache_mib": null,
-        "source": "pending cross-engine matrix (#219)"
+        "cache_4gib_default_tps": 9.931,
+        "cache_matched_tps": 10.724,
+        "matched_cache_mib": 10240,
+        "source": "bmoe-server cross-engine matrix #219 (2026-12-24, medium tier, n=1024)"
       },
       "Qwen3.6-35B-A3B": {
-        "cache_4gib_default_tps": null,
-        "cache_matched_tps": null,
-        "matched_cache_mib": null,
-        "source": "pending cross-engine matrix (#219)"
+        "cache_4gib_default_tps": 10.915,
+        "cache_matched_tps": 15.729,
+        "matched_cache_mib": 10240,
+        "source": "bmoe-server cross-engine matrix #219 (2026-12-24, medium tier, n=1024)"
       },
       "Qwen4-35B-A3B": {
-        "cache_4gib_default_tps": null,
-        "cache_matched_tps": null,
-        "matched_cache_mib": null,
-        "source": "pending cross-engine matrix (#219)"
+        "cache_4gib_default_tps": 8.999,
+        "cache_matched_tps": 9.903,
+        "matched_cache_mib": 10240,
+        "source": "bmoe-server cross-engine matrix #219 (2026-12-24, short tier, n=256)"
       },
       "Qwen3-Next-80B-A3B": {
         "cache_4gib_default_tps": 6.607,

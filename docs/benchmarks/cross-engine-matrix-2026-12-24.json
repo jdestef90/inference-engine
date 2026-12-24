@@ -1,0 +1,2911 @@
+{
+  "issue": 219,
+  "generated_utc": "2026-12-24T06:18:25.755134+00:00",
+  "prompt": "Explain why Apple Silicon unified memory helps local LLM inference.",
+  "kv_type": "Q8_0",
+  "temperature": 0.0,
+  "cells": {
+    "Qwen3.5-4B": {
+      "kind": "dense",
+      "tier": "medium",
+      "max_tokens": 1024,
+      "variants": {
+        "m1infer_raw": {
+          "n": 3,
+          "decode_tps_median": 11.52,
+          "prefill_tps_median": 22.84,
+          "ttft_ms_median": 525.31,
+          "expert_cache_hit_rate_median": null,
+          "contended": false,
+          "contention_reasons": [],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 11.51,
+              "prefill_tps": 22.86,
+              "ttft_ms": 524.83,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            },
+            {
+              "rc": 0,
+              "decode_tps": 11.52,
+              "prefill_tps": 22.84,
+              "ttft_ms": 525.45,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            },
+            {
+              "rc": 0,
+              "decode_tps": 11.52,
+              "prefill_tps": 22.84,
+              "ttft_ms": 525.31,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 1.68,
+              "swap_before_mib": 529.19,
+              "swap_after_mib": 147.0,
+              "swap_delta_mib": -382.19,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.37,
+              "load_avg_1m_after": 1.68,
+              "wall_s": 90.713,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.68,
+              "swap_before_mib": 147.0,
+              "swap_after_mib": 147.0,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.68,
+              "load_avg_1m_after": 1.68,
+              "wall_s": 90.115,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.75,
+              "swap_before_mib": 147.0,
+              "swap_after_mib": 147.0,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.68,
+              "load_avg_1m_after": 1.75,
+              "wall_s": 90.097,
+              "contended": false,
+              "contention_reasons": []
+            }
+          ],
+          "status": "OK"
+        },
+        "m1infer_packed": {
+          "n": 3,
+          "decode_tps_median": 11.52,
+          "prefill_tps_median": 22.98,
+          "ttft_ms_median": 522.22,
+          "expert_cache_hit_rate_median": null,
+          "contended": false,
+          "contention_reasons": [],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 11.52,
+              "prefill_tps": 22.98,
+              "ttft_ms": 522.22,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            },
+            {
+              "rc": 0,
+              "decode_tps": 11.52,
+              "prefill_tps": 22.95,
+              "ttft_ms": 522.85,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            },
+            {
+              "rc": 0,
+              "decode_tps": 11.51,
+              "prefill_tps": 22.99,
+              "ttft_ms": 521.97,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 1.49,
+              "swap_before_mib": 147.0,
+              "swap_after_mib": 147.0,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.75,
+              "load_avg_1m_after": 1.49,
+              "wall_s": 89.937,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.07,
+              "swap_before_mib": 147.0,
+              "swap_after_mib": 147.0,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.49,
+              "load_avg_1m_after": 1.07,
+              "wall_s": 89.949,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.15,
+              "swap_before_mib": 147.0,
+              "swap_after_mib": 147.0,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.07,
+              "load_avg_1m_after": 1.15,
+              "wall_s": 89.969,
+              "contended": false,
+              "contention_reasons": []
+            }
+          ],
+          "status": "OK"
+        },
+        "llama_server": {
+          "n": 3,
+          "decode_tps_median": 17.536191671905062,
+          "prefill_tps_median": 49.86440716973461,
+          "ttft_ms_median": 260.707,
+          "expert_cache_hit_rate_median": null,
+          "contended": false,
+          "contention_reasons": [],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 17.47681165466825,
+              "prefill_tps": 49.11943958497852,
+              "ttft_ms": 264.661,
+              "prompt_n": 13,
+              "predicted_n": 1003,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            },
+            {
+              "rc": 0,
+              "decode_tps": 17.550506618493973,
+              "prefill_tps": 49.86440716973461,
+              "ttft_ms": 260.707,
+              "prompt_n": 13,
+              "predicted_n": 1003,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            },
+            {
+              "rc": 0,
+              "decode_tps": 17.536191671905062,
+              "prefill_tps": 49.930864956214464,
+              "ttft_ms": 260.36,
+              "prompt_n": 13,
+              "predicted_n": 1003,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 1.46,
+              "swap_before_mib": 1891.62,
+              "swap_after_mib": 1891.62,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.64,
+              "load_avg_1m_after": 1.46,
+              "wall_s": 59.746,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.95,
+              "swap_before_mib": 1891.62,
+              "swap_after_mib": 1891.62,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.46,
+              "load_avg_1m_after": 1.95,
+              "wall_s": 58.463,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.83,
+              "swap_before_mib": 1891.62,
+              "swap_after_mib": 1891.62,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.95,
+              "load_avg_1m_after": 1.83,
+              "wall_s": 58.512,
+              "contended": false,
+              "contention_reasons": []
+            }
+          ],
+          "status": "OK"
+        }
+      }
+    },
+    "Gemma-4-12b": {
+      "kind": "dense",
+      "tier": "medium",
+      "max_tokens": 1024,
+      "variants": {
+        "m1infer_raw": {
+          "n": 3,
+          "decode_tps_median": 3.41,
+          "prefill_tps_median": 5.63,
+          "ttft_ms_median": 2307.38,
+          "expert_cache_hit_rate_median": null,
+          "contended": false,
+          "contention_reasons": [],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 3.41,
+              "prefill_tps": 5.93,
+              "ttft_ms": 2191.62,
+              "prompt_n": 13,
+              "predicted_n": 893,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            },
+            {
+              "rc": 0,
+              "decode_tps": 3.42,
+              "prefill_tps": 5.47,
+              "ttft_ms": 2375.31,
+              "prompt_n": 13,
+              "predicted_n": 893,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            },
+            {
+              "rc": 0,
+              "decode_tps": 3.41,
+              "prefill_tps": 5.63,
+              "ttft_ms": 2307.38,
+              "prompt_n": 13,
+              "predicted_n": 893,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 1.23,
+              "swap_before_mib": 147.0,
+              "swap_after_mib": 147.0,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.15,
+              "load_avg_1m_after": 1.23,
+              "wall_s": 267.965,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.17,
+              "swap_before_mib": 147.0,
+              "swap_after_mib": 147.0,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.23,
+              "load_avg_1m_after": 1.17,
+              "wall_s": 267.804,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.09,
+              "swap_before_mib": 147.0,
+              "swap_after_mib": 147.0,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.17,
+              "load_avg_1m_after": 1.09,
+              "wall_s": 267.131,
+              "contended": false,
+              "contention_reasons": []
+            }
+          ],
+          "status": "OK"
+        },
+        "m1infer_packed": {
+          "n": 3,
+          "decode_tps_median": 3.41,
+          "prefill_tps_median": 5.22,
+          "ttft_ms_median": 2492.04,
+          "expert_cache_hit_rate_median": null,
+          "contended": true,
+          "contention_reasons": [
+            "swap_delta_mib=97.94>0"
+          ],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 3.41,
+              "prefill_tps": 5.22,
+              "ttft_ms": 2492.04,
+              "prompt_n": 13,
+              "predicted_n": 893,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            },
+            {
+              "rc": 0,
+              "decode_tps": 3.42,
+              "prefill_tps": 5.14,
+              "ttft_ms": 2528.86,
+              "prompt_n": 13,
+              "predicted_n": 893,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            },
+            {
+              "rc": 0,
+              "decode_tps": 3.41,
+              "prefill_tps": 5.31,
+              "ttft_ms": 2446.95,
+              "prompt_n": 13,
+              "predicted_n": 893,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 1.17,
+              "swap_before_mib": 147.0,
+              "swap_after_mib": 244.94,
+              "swap_delta_mib": 97.94,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.07,
+              "load_avg_1m_after": 1.17,
+              "wall_s": 269.287,
+              "contended": true,
+              "contention_reasons": [
+                "swap_delta_mib=97.94>0"
+              ]
+            },
+            {
+              "load_avg_1m": 1.33,
+              "swap_before_mib": 244.94,
+              "swap_after_mib": 244.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.17,
+              "load_avg_1m_after": 1.33,
+              "wall_s": 267.54,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.23,
+              "swap_before_mib": 244.94,
+              "swap_after_mib": 244.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.33,
+              "load_avg_1m_after": 1.23,
+              "wall_s": 266.992,
+              "contended": false,
+              "contention_reasons": []
+            }
+          ],
+          "status": "OK"
+        },
+        "llama_server": {
+          "n": 3,
+          "decode_tps_median": 6.521098040023705,
+          "prefill_tps_median": 17.771896343363974,
+          "ttft_ms_median": 731.492,
+          "expert_cache_hit_rate_median": null,
+          "contended": false,
+          "contention_reasons": [],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 6.497534833918984,
+              "prefill_tps": 17.771896343363974,
+              "ttft_ms": 731.492,
+              "prompt_n": 13,
+              "predicted_n": 953,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            },
+            {
+              "rc": 0,
+              "decode_tps": 6.525506615108949,
+              "prefill_tps": 17.674402163346823,
+              "ttft_ms": 735.527,
+              "prompt_n": 13,
+              "predicted_n": 953,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            },
+            {
+              "rc": 0,
+              "decode_tps": 6.521098040023705,
+              "prefill_tps": 17.855524087101994,
+              "ttft_ms": 728.066,
+              "prompt_n": 13,
+              "predicted_n": 953,
+              "load_ms": null,
+              "expert_cache_hit_rate": null
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 1.46,
+              "swap_before_mib": 6227.94,
+              "swap_after_mib": 6219.94,
+              "swap_delta_mib": -8.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.4,
+              "load_avg_1m_after": 1.46,
+              "wall_s": 153.524,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.63,
+              "swap_before_mib": 6219.94,
+              "swap_after_mib": 6203.94,
+              "swap_delta_mib": -16.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.46,
+              "load_avg_1m_after": 1.63,
+              "wall_s": 148.802,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.36,
+              "swap_before_mib": 6203.94,
+              "swap_after_mib": 6203.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.63,
+              "load_avg_1m_after": 1.36,
+              "wall_s": 148.909,
+              "contended": false,
+              "contention_reasons": []
+            }
+          ],
+          "status": "OK"
+        }
+      }
+    },
+    "Gemma-4-26B-A4B": {
+      "kind": "moe",
+      "tier": "medium",
+      "max_tokens": 1024,
+      "variants": {
+        "m1infer_raw": {
+          "n": 3,
+          "decode_tps_median": 5.45,
+          "prefill_tps_median": 4.25,
+          "ttft_ms_median": 2824.42,
+          "expert_cache_hit_rate_median": 0.97,
+          "contended": false,
+          "contention_reasons": [],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 5.45,
+              "prefill_tps": 4.25,
+              "ttft_ms": 2824.42,
+              "prompt_n": 13,
+              "predicted_n": 978,
+              "load_ms": 907.54,
+              "expert_cache_hit_rate": 0.97
+            },
+            {
+              "rc": 0,
+              "decode_tps": 5.45,
+              "prefill_tps": 4.39,
+              "ttft_ms": 2731.15,
+              "prompt_n": 13,
+              "predicted_n": 978,
+              "load_ms": 978.46,
+              "expert_cache_hit_rate": 0.97
+            },
+            {
+              "rc": 0,
+              "decode_tps": 5.44,
+              "prefill_tps": 4.25,
+              "ttft_ms": 2826.24,
+              "prompt_n": 13,
+              "predicted_n": 978,
+              "load_ms": 909.94,
+              "expert_cache_hit_rate": 0.97
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 1.64,
+              "swap_before_mib": 244.94,
+              "swap_after_mib": 196.94,
+              "swap_delta_mib": -48.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.23,
+              "load_avg_1m_after": 1.64,
+              "wall_s": 183.588,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.62,
+              "swap_before_mib": 196.94,
+              "swap_after_mib": 196.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.64,
+              "load_avg_1m_after": 1.62,
+              "wall_s": 183.456,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.4,
+              "swap_before_mib": 196.94,
+              "swap_after_mib": 196.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.62,
+              "load_avg_1m_after": 1.4,
+              "wall_s": 183.832,
+              "contended": false,
+              "contention_reasons": []
+            }
+          ],
+          "status": "OK"
+        },
+        "m1infer_packed": {
+          "n": 3,
+          "decode_tps_median": 5.36,
+          "prefill_tps_median": 4.53,
+          "ttft_ms_median": 2649.28,
+          "expert_cache_hit_rate_median": 0.97,
+          "contended": false,
+          "contention_reasons": [],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 5.46,
+              "prefill_tps": 4.19,
+              "ttft_ms": 2866.17,
+              "prompt_n": 13,
+              "predicted_n": 965,
+              "load_ms": 1407.87,
+              "expert_cache_hit_rate": 0.97
+            },
+            {
+              "rc": 0,
+              "decode_tps": 5.36,
+              "prefill_tps": 4.53,
+              "ttft_ms": 2649.28,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": 1012.68,
+              "expert_cache_hit_rate": 0.97
+            },
+            {
+              "rc": 0,
+              "decode_tps": 5.36,
+              "prefill_tps": 4.58,
+              "ttft_ms": 2622.48,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": 950.02,
+              "expert_cache_hit_rate": 0.97
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 1.45,
+              "swap_before_mib": 196.94,
+              "swap_after_mib": 196.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.36,
+              "load_avg_1m_after": 1.45,
+              "wall_s": 181.168,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.77,
+              "swap_before_mib": 196.94,
+              "swap_after_mib": 196.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.45,
+              "load_avg_1m_after": 1.77,
+              "wall_s": 194.956,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.55,
+              "swap_before_mib": 196.94,
+              "swap_after_mib": 196.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.77,
+              "load_avg_1m_after": 1.55,
+              "wall_s": 194.842,
+              "contended": false,
+              "contention_reasons": []
+            }
+          ],
+          "status": "OK"
+        },
+        "bmoe_4gib": {
+          "n": 3,
+          "decode_tps_median": 9.931261603629617,
+          "prefill_tps_median": 11.942282489410124,
+          "ttft_ms_median": 1088.569125,
+          "expert_cache_hit_rate_median": 0.91,
+          "contended": true,
+          "contention_reasons": [
+            "load_avg_1m=4.14>2",
+            "load_avg_1m=3.77>2",
+            "load_avg_1m=4.29>2"
+          ],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 9.614423425748738,
+              "prefill_tps": 11.683747903161578,
+              "ttft_ms": 1112.656667,
+              "prompt_n": 13,
+              "predicted_n": 927,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.91
+            },
+            {
+              "rc": 0,
+              "decode_tps": 9.959875889924652,
+              "prefill_tps": 13.225347798848446,
+              "ttft_ms": 982.960917,
+              "prompt_n": 13,
+              "predicted_n": 927,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.91
+            },
+            {
+              "rc": 0,
+              "decode_tps": 9.931261603629617,
+              "prefill_tps": 11.942282489410124,
+              "ttft_ms": 1088.569125,
+              "prompt_n": 13,
+              "predicted_n": 927,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.91
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 4.14,
+              "swap_before_mib": 196.94,
+              "swap_after_mib": 196.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.55,
+              "load_avg_1m_after": 4.14,
+              "wall_s": 131.698,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=4.14>2"
+              ]
+            },
+            {
+              "load_avg_1m": 3.77,
+              "swap_before_mib": 196.94,
+              "swap_after_mib": 196.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 4.14,
+              "load_avg_1m_after": 3.77,
+              "wall_s": 123.614,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=3.77>2"
+              ]
+            },
+            {
+              "load_avg_1m": 4.29,
+              "swap_before_mib": 196.94,
+              "swap_after_mib": 196.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 3.77,
+              "load_avg_1m_after": 4.29,
+              "wall_s": 123.962,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=4.29>2"
+              ]
+            }
+          ],
+          "status": "OK",
+          "cache_mb": 4096
+        },
+        "bmoe_matched": {
+          "n": 3,
+          "decode_tps_median": 10.724266573758554,
+          "prefill_tps_median": 12.748978978404702,
+          "ttft_ms_median": 1019.6895,
+          "expert_cache_hit_rate_median": 0.98,
+          "contended": true,
+          "contention_reasons": [
+            "load_avg_1m=4.17>2",
+            "load_avg_1m=3.73>2",
+            "load_avg_1m=3.67>2"
+          ],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 10.724266573758554,
+              "prefill_tps": 13.296596079381636,
+              "ttft_ms": 977.693834,
+              "prompt_n": 13,
+              "predicted_n": 927,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.98
+            },
+            {
+              "rc": 0,
+              "decode_tps": 10.698464710046103,
+              "prefill_tps": 11.868387340837714,
+              "ttft_ms": 1095.346792,
+              "prompt_n": 13,
+              "predicted_n": 927,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.98
+            },
+            {
+              "rc": 0,
+              "decode_tps": 10.751331851454545,
+              "prefill_tps": 12.748978978404702,
+              "ttft_ms": 1019.6895,
+              "prompt_n": 13,
+              "predicted_n": 927,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.98
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 4.17,
+              "swap_before_mib": 196.94,
+              "swap_after_mib": 196.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 4.29,
+              "load_avg_1m_after": 4.17,
+              "wall_s": 117.432,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=4.17>2"
+              ]
+            },
+            {
+              "load_avg_1m": 3.73,
+              "swap_before_mib": 196.94,
+              "swap_after_mib": 196.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 4.17,
+              "load_avg_1m_after": 3.73,
+              "wall_s": 119.365,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=3.73>2"
+              ]
+            },
+            {
+              "load_avg_1m": 3.67,
+              "swap_before_mib": 196.94,
+              "swap_after_mib": 196.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 3.73,
+              "load_avg_1m_after": 3.67,
+              "wall_s": 118.761,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=3.67>2"
+              ]
+            }
+          ],
+          "status": "OK",
+          "cache_mb": 10240
+        }
+      }
+    },
+    "Qwen3.6-35B-A3B": {
+      "kind": "moe",
+      "tier": "medium",
+      "max_tokens": 1024,
+      "variants": {
+        "m1infer_raw": {
+          "n": 3,
+          "decode_tps_median": 8.14,
+          "prefill_tps_median": 4.49,
+          "ttft_ms_median": 2674.22,
+          "expert_cache_hit_rate_median": 0.97,
+          "contended": false,
+          "contention_reasons": [],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 8.14,
+              "prefill_tps": 4.32,
+              "ttft_ms": 2779.94,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": 673.24,
+              "expert_cache_hit_rate": 0.97
+            },
+            {
+              "rc": 0,
+              "decode_tps": 8.14,
+              "prefill_tps": 4.49,
+              "ttft_ms": 2674.22,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": 595.84,
+              "expert_cache_hit_rate": 0.97
+            },
+            {
+              "rc": 0,
+              "decode_tps": 8.13,
+              "prefill_tps": 4.51,
+              "ttft_ms": 2661.76,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": 566.45,
+              "expert_cache_hit_rate": 0.97
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 1.54,
+              "swap_before_mib": 196.94,
+              "swap_after_mib": 196.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 3.67,
+              "load_avg_1m_after": 1.54,
+              "wall_s": 129.526,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.65,
+              "swap_before_mib": 196.94,
+              "swap_after_mib": 196.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.54,
+              "load_avg_1m_after": 1.65,
+              "wall_s": 129.332,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.69,
+              "swap_before_mib": 196.94,
+              "swap_after_mib": 196.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.65,
+              "load_avg_1m_after": 1.69,
+              "wall_s": 129.325,
+              "contended": false,
+              "contention_reasons": []
+            }
+          ],
+          "status": "OK"
+        },
+        "m1infer_packed": {
+          "n": 3,
+          "decode_tps_median": 8.33,
+          "prefill_tps_median": 5.0,
+          "ttft_ms_median": 2398.44,
+          "expert_cache_hit_rate_median": 0.97,
+          "contended": false,
+          "contention_reasons": [],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 8.29,
+              "prefill_tps": 4.63,
+              "ttft_ms": 2592.5,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": 695.08,
+              "expert_cache_hit_rate": 0.97
+            },
+            {
+              "rc": 0,
+              "decode_tps": 8.33,
+              "prefill_tps": 5.0,
+              "ttft_ms": 2398.44,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": 721.66,
+              "expert_cache_hit_rate": 0.97
+            },
+            {
+              "rc": 0,
+              "decode_tps": 8.34,
+              "prefill_tps": 5.04,
+              "ttft_ms": 2380.29,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": 610.84,
+              "expert_cache_hit_rate": 0.97
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 1.58,
+              "swap_before_mib": 188.94,
+              "swap_after_mib": 188.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.53,
+              "load_avg_1m_after": 1.58,
+              "wall_s": 127.037,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.92,
+              "swap_before_mib": 188.94,
+              "swap_after_mib": 188.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.86,
+              "load_avg_1m_after": 1.92,
+              "wall_s": 126.273,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.38,
+              "swap_before_mib": 188.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": -8.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.92,
+              "load_avg_1m_after": 1.38,
+              "wall_s": 125.925,
+              "contended": false,
+              "contention_reasons": []
+            }
+          ],
+          "status": "OK"
+        },
+        "bmoe_4gib": {
+          "n": 3,
+          "decode_tps_median": 10.914790766473446,
+          "prefill_tps_median": 10.897584054067547,
+          "ttft_ms_median": 1192.924958,
+          "expert_cache_hit_rate_median": 0.82,
+          "contended": true,
+          "contention_reasons": [
+            "load_avg_1m=2.71>2",
+            "load_avg_1m=3.24>2",
+            "load_avg_1m=2.99>2"
+          ],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 10.914790766473446,
+              "prefill_tps": 11.110058266914235,
+              "ttft_ms": 1170.110875,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.82
+            },
+            {
+              "rc": 0,
+              "decode_tps": 10.90696748806209,
+              "prefill_tps": 10.571573104814348,
+              "ttft_ms": 1229.712917,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.82
+            },
+            {
+              "rc": 0,
+              "decode_tps": 10.940371010569399,
+              "prefill_tps": 10.897584054067547,
+              "ttft_ms": 1192.924958,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.82
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 2.71,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.38,
+              "load_avg_1m_after": 2.71,
+              "wall_s": 126.515,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=2.71>2"
+              ]
+            },
+            {
+              "load_avg_1m": 3.24,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 2.71,
+              "load_avg_1m_after": 3.24,
+              "wall_s": 124.129,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=3.24>2"
+              ]
+            },
+            {
+              "load_avg_1m": 2.99,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 3.24,
+              "load_avg_1m_after": 2.99,
+              "wall_s": 123.801,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=2.99>2"
+              ]
+            }
+          ],
+          "status": "OK",
+          "cache_mb": 4096
+        },
+        "bmoe_matched": {
+          "n": 3,
+          "decode_tps_median": 15.729422427960179,
+          "prefill_tps_median": 13.67758949319139,
+          "ttft_ms_median": 950.459875,
+          "expert_cache_hit_rate_median": 0.94,
+          "contended": true,
+          "contention_reasons": [
+            "load_avg_1m=3.43>2",
+            "load_avg_1m=3.75>2",
+            "load_avg_1m=3.28>2"
+          ],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 15.419446108957452,
+              "prefill_tps": 13.218202222575222,
+              "ttft_ms": 983.492292,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.94
+            },
+            {
+              "rc": 0,
+              "decode_tps": 15.729422427960179,
+              "prefill_tps": 13.687578996282841,
+              "ttft_ms": 949.766208,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.94
+            },
+            {
+              "rc": 0,
+              "decode_tps": 16.120559438989435,
+              "prefill_tps": 13.67758949319139,
+              "ttft_ms": 950.459875,
+              "prompt_n": 13,
+              "predicted_n": 1024,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.95
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 3.43,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 2.99,
+              "load_avg_1m_after": 3.43,
+              "wall_s": 96.74,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=3.43>2"
+              ]
+            },
+            {
+              "load_avg_1m": 3.75,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 3.43,
+              "load_avg_1m_after": 3.75,
+              "wall_s": 95.824,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=3.75>2"
+              ]
+            },
+            {
+              "load_avg_1m": 3.28,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 3.75,
+              "load_avg_1m_after": 3.28,
+              "wall_s": 94.134,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=3.28>2"
+              ]
+            }
+          ],
+          "status": "OK",
+          "cache_mb": 10240
+        }
+      }
+    },
+    "Qwen4-35B-A3B": {
+      "kind": "moe",
+      "tier": "short",
+      "max_tokens": 256,
+      "variants": {
+        "m1infer_raw": {
+          "n": 3,
+          "decode_tps_median": 6.83,
+          "prefill_tps_median": 3.77,
+          "ttft_ms_median": 3447.97,
+          "expert_cache_hit_rate_median": 0.9262,
+          "contended": true,
+          "contention_reasons": [
+            "load_avg_1m=2.58>2",
+            "load_avg_1m=3.00>2"
+          ],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 6.81,
+              "prefill_tps": 3.7,
+              "ttft_ms": 3508.81,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": 1080.9,
+              "expert_cache_hit_rate": 0.9262
+            },
+            {
+              "rc": 0,
+              "decode_tps": 6.83,
+              "prefill_tps": 3.77,
+              "ttft_ms": 3447.97,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": 1031.01,
+              "expert_cache_hit_rate": 0.9262
+            },
+            {
+              "rc": 0,
+              "decode_tps": 6.87,
+              "prefill_tps": 3.78,
+              "ttft_ms": 3443.66,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": 1001.06,
+              "expert_cache_hit_rate": 0.9262
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 2.58,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 3.28,
+              "load_avg_1m_after": 2.58,
+              "wall_s": 42.696,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=2.58>2"
+              ]
+            },
+            {
+              "load_avg_1m": 1.99,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 2.58,
+              "load_avg_1m_after": 1.99,
+              "wall_s": 42.38,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 3.0,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.99,
+              "load_avg_1m_after": 3.0,
+              "wall_s": 42.139,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=3.00>2"
+              ]
+            }
+          ],
+          "status": "OK"
+        },
+        "m1infer_packed": {
+          "n": 3,
+          "decode_tps_median": 7.17,
+          "prefill_tps_median": 4.16,
+          "ttft_ms_median": 3125.36,
+          "expert_cache_hit_rate_median": 0.9262,
+          "contended": true,
+          "contention_reasons": [
+            "load_avg_1m=2.05>2"
+          ],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 6.84,
+              "prefill_tps": 2.77,
+              "ttft_ms": 4691.45,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": 1601.73,
+              "expert_cache_hit_rate": 0.9262
+            },
+            {
+              "rc": 0,
+              "decode_tps": 7.17,
+              "prefill_tps": 4.17,
+              "ttft_ms": 3116.19,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": 1035.69,
+              "expert_cache_hit_rate": 0.9262
+            },
+            {
+              "rc": 0,
+              "decode_tps": 7.27,
+              "prefill_tps": 4.16,
+              "ttft_ms": 3125.36,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": 975.79,
+              "expert_cache_hit_rate": 0.9262
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 2.05,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 2.18,
+              "load_avg_1m_after": 2.05,
+              "wall_s": 44.153,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=2.05>2"
+              ]
+            },
+            {
+              "load_avg_1m": 1.88,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 2.05,
+              "load_avg_1m_after": 1.88,
+              "wall_s": 40.258,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.9,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.88,
+              "load_avg_1m_after": 1.9,
+              "wall_s": 39.691,
+              "contended": false,
+              "contention_reasons": []
+            }
+          ],
+          "status": "OK"
+        },
+        "bmoe_4gib": {
+          "n": 3,
+          "decode_tps_median": 8.998754505167039,
+          "prefill_tps_median": 9.0291943392344,
+          "ttft_ms_median": 1439.774083,
+          "expert_cache_hit_rate_median": 0.82,
+          "contended": true,
+          "contention_reasons": [
+            "load_avg_1m=2.62>2",
+            "load_avg_1m=2.93>2",
+            "load_avg_1m=3.10>2"
+          ],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 8.989572344487565,
+              "prefill_tps": 9.0291943392344,
+              "ttft_ms": 1439.774083,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.82
+            },
+            {
+              "rc": 0,
+              "decode_tps": 9.005216325376708,
+              "prefill_tps": 9.026180175227667,
+              "ttft_ms": 1440.2548749999999,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.82
+            },
+            {
+              "rc": 0,
+              "decode_tps": 8.998754505167039,
+              "prefill_tps": 9.305508431506448,
+              "ttft_ms": 1397.022,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.82
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 2.62,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.9,
+              "load_avg_1m_after": 2.62,
+              "wall_s": 63.69,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=2.62>2"
+              ]
+            },
+            {
+              "load_avg_1m": 2.93,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 2.62,
+              "load_avg_1m_after": 2.93,
+              "wall_s": 59.609,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=2.93>2"
+              ]
+            },
+            {
+              "load_avg_1m": 3.1,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 2.93,
+              "load_avg_1m_after": 3.1,
+              "wall_s": 59.564,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=3.10>2"
+              ]
+            }
+          ],
+          "status": "OK",
+          "cache_mb": 4096
+        },
+        "bmoe_matched": {
+          "n": 3,
+          "decode_tps_median": 9.902940899851439,
+          "prefill_tps_median": 8.335595122263136,
+          "ttft_ms_median": 1559.576708,
+          "expert_cache_hit_rate_median": 0.88,
+          "contended": true,
+          "contention_reasons": [
+            "load_avg_1m=2.71>2",
+            "load_avg_1m=3.08>2",
+            "load_avg_1m=3.02>2"
+          ],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 9.902940899851439,
+              "prefill_tps": 8.335595122263136,
+              "ttft_ms": 1559.576708,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.87
+            },
+            {
+              "rc": 0,
+              "decode_tps": 10.399905410455318,
+              "prefill_tps": 7.451422992746336,
+              "ttft_ms": 1744.633208,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.89
+            },
+            {
+              "rc": 0,
+              "decode_tps": 9.900033244485657,
+              "prefill_tps": 8.55082859173444,
+              "ttft_ms": 1520.3205,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.88
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 2.71,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 3.1,
+              "load_avg_1m_after": 2.71,
+              "wall_s": 57.813,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=2.71>2"
+              ]
+            },
+            {
+              "load_avg_1m": 3.08,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 2.71,
+              "load_avg_1m_after": 3.08,
+              "wall_s": 57.166,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=3.08>2"
+              ]
+            },
+            {
+              "load_avg_1m": 3.02,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 3.08,
+              "load_avg_1m_after": 3.02,
+              "wall_s": 57.711,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=3.02>2"
+              ]
+            }
+          ],
+          "status": "OK",
+          "cache_mb": 10240
+        }
+      }
+    },
+    "Qwen3-Next-80B-A3B": {
+      "kind": "moe",
+      "tier": "short",
+      "max_tokens": 256,
+      "variants": {
+        "m1infer_raw": {
+          "n": 3,
+          "decode_tps_median": 5.42,
+          "prefill_tps_median": 3.01,
+          "ttft_ms_median": 3984.97,
+          "expert_cache_hit_rate_median": 0.87,
+          "contended": true,
+          "contention_reasons": [
+            "load_avg_1m=2.47>2",
+            "load_avg_1m=2.25>2"
+          ],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 5.43,
+              "prefill_tps": 3.04,
+              "ttft_ms": 3950.62,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": 426.49,
+              "expert_cache_hit_rate": 0.87
+            },
+            {
+              "rc": 0,
+              "decode_tps": 5.42,
+              "prefill_tps": 2.95,
+              "ttft_ms": 4072.86,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": 755.71,
+              "expert_cache_hit_rate": 0.87
+            },
+            {
+              "rc": 0,
+              "decode_tps": 5.37,
+              "prefill_tps": 3.01,
+              "ttft_ms": 3984.97,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": 619.55,
+              "expert_cache_hit_rate": 0.87
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 2.47,
+              "swap_before_mib": 164.94,
+              "swap_after_mib": 164.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 3.25,
+              "load_avg_1m_after": 2.47,
+              "wall_s": 52.942,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=2.47>2"
+              ]
+            },
+            {
+              "load_avg_1m": 1.96,
+              "swap_before_mib": 164.94,
+              "swap_after_mib": 164.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 2.47,
+              "load_avg_1m_after": 1.96,
+              "wall_s": 52.199,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 2.25,
+              "swap_before_mib": 164.94,
+              "swap_after_mib": 164.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.96,
+              "load_avg_1m_after": 2.25,
+              "wall_s": 52.47,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=2.25>2"
+              ]
+            }
+          ],
+          "status": "OK"
+        },
+        "m1infer_packed": {
+          "n": 3,
+          "decode_tps_median": 5.88,
+          "prefill_tps_median": 3.31,
+          "ttft_ms_median": 3625.09,
+          "expert_cache_hit_rate_median": 0.87,
+          "contended": false,
+          "contention_reasons": [],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 5.89,
+              "prefill_tps": 3.13,
+              "ttft_ms": 3830.8,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": 739.75,
+              "expert_cache_hit_rate": 0.87
+            },
+            {
+              "rc": 0,
+              "decode_tps": 5.88,
+              "prefill_tps": 3.31,
+              "ttft_ms": 3625.09,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": 669.44,
+              "expert_cache_hit_rate": 0.87
+            },
+            {
+              "rc": 0,
+              "decode_tps": 5.86,
+              "prefill_tps": 3.33,
+              "ttft_ms": 3608.49,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": 665.63,
+              "expert_cache_hit_rate": 0.87
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 1.75,
+              "swap_before_mib": 164.94,
+              "swap_after_mib": 164.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 2.01,
+              "load_avg_1m_after": 1.75,
+              "wall_s": 48.192,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.95,
+              "swap_before_mib": 164.94,
+              "swap_after_mib": 164.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.75,
+              "load_avg_1m_after": 1.95,
+              "wall_s": 47.995,
+              "contended": false,
+              "contention_reasons": []
+            },
+            {
+              "load_avg_1m": 1.75,
+              "swap_before_mib": 164.94,
+              "swap_after_mib": 164.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 1.95,
+              "load_avg_1m_after": 1.75,
+              "wall_s": 48.125,
+              "contended": false,
+              "contention_reasons": []
+            }
+          ],
+          "status": "OK"
+        },
+        "bmoe_4gib": {
+          "n": 3,
+          "decode_tps_median": 6.716406062248531,
+          "prefill_tps_median": 6.187746460232167,
+          "ttft_ms_median": 2100.926417,
+          "expert_cache_hit_rate_median": 0.71,
+          "contended": true,
+          "contention_reasons": [
+            "load_avg_1m=4.01>2",
+            "load_avg_1m=3.14>2",
+            "load_avg_1m=2.77>2"
+          ],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 6.769047838674389,
+              "prefill_tps": 6.187746460232167,
+              "ttft_ms": 2100.926417,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.71
+            },
+            {
+              "rc": 0,
+              "decode_tps": 6.716406062248531,
+              "prefill_tps": 5.955799946970473,
+              "ttft_ms": 2182.74625,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.71
+            },
+            {
+              "rc": 0,
+              "decode_tps": 6.709740118561952,
+              "prefill_tps": 6.247884205078389,
+              "ttft_ms": 2080.704375,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.71
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 4.01,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 3.02,
+              "load_avg_1m_after": 4.01,
+              "wall_s": 86.884,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=4.01>2"
+              ]
+            },
+            {
+              "load_avg_1m": 3.14,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 4.01,
+              "load_avg_1m_after": 3.14,
+              "wall_s": 83.678,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=3.14>2"
+              ]
+            },
+            {
+              "load_avg_1m": 2.77,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 3.14,
+              "load_avg_1m_after": 2.77,
+              "wall_s": 82.641,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=2.77>2"
+              ]
+            }
+          ],
+          "status": "OK",
+          "cache_mb": 4096
+        },
+        "bmoe_matched": {
+          "n": 3,
+          "decode_tps_median": 9.133344858456233,
+          "prefill_tps_median": 5.92365074989411,
+          "ttft_ms_median": 2194.592583,
+          "expert_cache_hit_rate_median": 0.83,
+          "contended": true,
+          "contention_reasons": [
+            "load_avg_1m=2.94>2",
+            "load_avg_1m=3.00>2",
+            "load_avg_1m=2.94>2"
+          ],
+          "samples": [
+            {
+              "rc": 0,
+              "decode_tps": 9.133344858456233,
+              "prefill_tps": 6.303591513692947,
+              "ttft_ms": 2062.316375,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.83
+            },
+            {
+              "rc": 0,
+              "decode_tps": 9.126475581054,
+              "prefill_tps": 5.472695380881969,
+              "ttft_ms": 2375.429125,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.83
+            },
+            {
+              "rc": 0,
+              "decode_tps": 9.308954334883056,
+              "prefill_tps": 5.92365074989411,
+              "ttft_ms": 2194.592583,
+              "prompt_n": 13,
+              "predicted_n": 256,
+              "load_ms": null,
+              "expert_cache_hit_rate": 0.84
+            }
+          ],
+          "quiet_samples": [
+            {
+              "load_avg_1m": 2.94,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 2.77,
+              "load_avg_1m_after": 2.94,
+              "wall_s": 74.635,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=2.94>2"
+              ]
+            },
+            {
+              "load_avg_1m": 3.0,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 180.94,
+              "swap_delta_mib": 0.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 2.94,
+              "load_avg_1m_after": 3.0,
+              "wall_s": 74.95,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=3.00>2"
+              ]
+            },
+            {
+              "load_avg_1m": 2.94,
+              "swap_before_mib": 180.94,
+              "swap_after_mib": 164.94,
+              "swap_delta_mib": -16.0,
+              "cpu_speed_limit": null,
+              "cpu_scheduler_limit": null,
+              "cpu_available_cpus": null,
+              "cpu_power_status": null,
+              "thermal_notes": [
+                "No thermal warning level has been recorded",
+                "No performance warning level has been recorded",
+                "No CPU power status has been recorded"
+              ],
+              "thermal": {
+                "notes": [
+                  "No thermal warning level has been recorded",
+                  "No performance warning level has been recorded",
+                  "No CPU power status has been recorded"
+                ]
+              },
+              "load_avg_1m_before": 3.0,
+              "load_avg_1m_after": 2.94,
+              "wall_s": 75.223,
+              "contended": true,
+              "contention_reasons": [
+                "load_avg_1m=2.94>2"
+              ]
+            }
+          ],
+          "status": "OK",
+          "cache_mb": 10240
+        }
+      }
+    }
+  }
+}
