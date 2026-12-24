@@ -12,6 +12,24 @@
 namespace m1infer::core {
 
 inline constexpr std::uint32_t kDefaultPrefillChunkTokens = 2048;
+inline constexpr std::uint32_t kDefaultRamResidentPrefillChunkTokens = 2048;
+inline constexpr std::uint32_t kDefaultExpertStreamedPrefillChunkTokens = 4096;
+
+enum class ResidencyMode {
+    RamResident,
+    ExpertStreamed,
+};
+
+// ADR-0011: Expert-Streamed models default to 4,096-token prefill chunks when
+// the Memory Ledger has headroom for the larger activation scratch; RAM-Resident
+// models retain 2,048-token chunks.
+inline constexpr std::uint32_t default_prefill_chunk_tokens(ResidencyMode mode,
+                                                            bool has_budget_headroom = true) {
+    if (mode == ResidencyMode::ExpertStreamed && has_budget_headroom) {
+        return kDefaultExpertStreamedPrefillChunkTokens;
+    }
+    return kDefaultRamResidentPrefillChunkTokens;
+}
 
 struct TensorSlice {
     const void* mtl_buffer = nullptr;

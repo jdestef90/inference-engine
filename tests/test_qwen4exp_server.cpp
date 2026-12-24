@@ -426,11 +426,11 @@ TEST_CASE("qwen4exp engine owns the bounded PLE cache and unload releases it") {
     const auto loaded = engine->status();
     REQUIRE(loaded.loaded);
     CHECK(loaded.has_ple_cache);
-    // The served KV is Q8_0, so the F16-only sparse indexer is reported as
-    // unavailable instead of silently running dense.
+    // The served KV is Q8_0, and the sparse indexer now supports inline Q8_0
+    // dequantization on the gather-attention kernel.
     CHECK(loaded.has_sparse_indexer);
-    CHECK_FALSE(loaded.sparse_indexer_enabled);
-    CHECK(loaded.sparse_indexer_reason.find("Q8_0") != std::string::npos);
+    CHECK(loaded.sparse_indexer_enabled);
+    CHECK(loaded.sparse_indexer_reason.empty());
     CHECK(loaded.ple_cache.capacity_bytes > 0);
     // The gather ran through the cache, so blocks were admitted and the ledger
     // accounts exactly that residency.
@@ -536,20 +536,22 @@ TEST_CASE("qwen4exp follows the memory-pressure ladder to 503") {
     auto engine = m1infer::server::make_unified_engine(cfg);
     m1infer::core::ModelCoordinator coord(engine.get());
     coord.preload(entry);
-    CHECK(engine->prefill_chunk_tokens() == 2048);
+    // ADR-0011: Expert-Streamed qwen4exp defaults to 4,096-token chunks.
+    CHECK(engine->prefill_chunk_tokens() == 4096);
 
-    // Rung 1 sheds cold Prefix State, rung 2 trims the PLE cache, rungs 3-4
-    // step the prefill chunk down, and only rung 5 rejects new turns.
+    // Rung 1 sheds cold Prefix State, rung 2 trims the PLE cache, rungs 3-5
+    // step the prefill chunk down (4096 -> 2048 -> 1024 -> 512), and rung 6
+    // rejects new turns.
     coord.handle_memory_pressure(m1infer::core::MemoryPressureLevel::Critical);
     CHECK(engine->prefill_chunk_tokens() == 512);
-    CHECK(coord.pressure_rung() == 5);
+    CHECK(coord.pressure_rung() == 6);
     CHECK_FALSE(coord.accepting_turns());
     CHECK(coord.reject_reason() ==
           m1infer::core::ModelCoordinator::RejectReason::MemoryPressure);
 
-    // Relief restores the default chunk and accepts turns again.
+    // Relief restores the Expert-Streamed default chunk and accepts turns again.
     coord.handle_memory_pressure(m1infer::core::MemoryPressureLevel::Normal);
-    CHECK(engine->prefill_chunk_tokens() == 2048);
+    CHECK(engine->prefill_chunk_tokens() == 4096);
     CHECK(coord.accepting_turns());
     CHECK(coord.pressure_rung() == 0);
 }

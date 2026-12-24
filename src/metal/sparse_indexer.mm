@@ -61,6 +61,65 @@ NSUInteger group_count(NSUInteger total, NSUInteger tg) {
     return (total + tg - 1) / tg;
 }
 
+void encode_gather_attention_impl(const char* op_name,
+                                  id<MTLComputePipelineState> pipeline,
+                                  void* cmd_buf,
+                                  const void* q_f16,
+                                  std::size_t q_offset,
+                                  const void* k_pages,
+                                  const void* v_pages,
+                                  const void* page_table,
+                                  const void* selection_u32,
+                                  std::size_t selection_offset,
+                                  void* out_f16,
+                                  std::size_t out_offset,
+                                  std::uint32_t q_start_pos,
+                                  std::uint32_t n_q_tokens,
+                                  std::uint32_t kv_len,
+                                  std::uint32_t sel_count,
+                                  std::uint32_t compress_ratio,
+                                  std::uint32_t top_k,
+                                  std::uint32_t n_q_heads,
+                                  std::uint32_t n_kv_heads,
+                                  std::uint32_t d_head,
+                                  std::uint32_t page_tokens,
+                                  float attn_scale) {
+    if (q_f16 == nullptr || k_pages == nullptr || v_pages == nullptr ||
+        page_table == nullptr || selection_u32 == nullptr || out_f16 == nullptr) {
+        throw std::invalid_argument(std::string(op_name) + ": buffers cannot be null");
+    }
+    if (n_q_tokens == 0 || kv_len == 0 || sel_count == 0 || compress_ratio == 0 ||
+        top_k == 0 || n_q_heads == 0 || n_kv_heads == 0 || d_head == 0 || page_tokens == 0) {
+        throw std::invalid_argument(std::string(op_name) + ": dimensions must be > 0");
+    }
+    if (d_head % 32 != 0 || d_head > 512) {
+        throw std::invalid_argument(std::string(op_name) +
+                                    ": d_head must be a multiple of 32 <= 512");
+    }
+    if (n_q_heads % n_kv_heads != 0) {
+        throw std::invalid_argument(std::string(op_name) +
+                                    ": n_q_heads must be a multiple of n_kv_heads");
+    }
+    const si_GatherParams params{n_q_heads, n_kv_heads, d_head, page_tokens, q_start_pos,
+                                 n_q_tokens, kv_len, sel_count, compress_ratio, top_k,
+                                 attn_scale};
+    detail::ScopedComputeEncoder se(cmd_buf);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:pipeline];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(q_f16) offset:q_offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(k_pages) offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(v_pages) offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(page_table) offset:0 atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(selection_u32) offset:selection_offset atIndex:4];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:5];
+    [enc setBytes:&params length:sizeof(params) atIndex:6];
+
+    const NSUInteger sg_per_tg = (n_q_tokens >= 4) ? 4 : n_q_tokens;
+    const NSUInteger n_q_tiles = (n_q_tokens + sg_per_tg - 1) / sg_per_tg;
+    [enc dispatchThreadgroups:MTLSizeMake(n_q_tiles, n_q_heads, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, sg_per_tg, 1)];
+}
+
 } // namespace
 
 struct SparseIndexer::Impl {
@@ -71,6 +130,7 @@ struct SparseIndexer::Impl {
     id<MTLComputePipelineState> scores = nil;
     id<MTLComputePipelineState> topk = nil;
     id<MTLComputePipelineState> gather = nil;
+    id<MTLComputePipelineState> gather_q8_0 = nil;
 };
 
 SparseIndexer::SparseIndexer(void* device, ShaderRuntime& runtime)
@@ -85,6 +145,7 @@ SparseIndexer::SparseIndexer(void* device, ShaderRuntime& runtime)
     impl_->scores = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_scores");
     impl_->topk = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_topk");
     impl_->gather = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_gather_attention");
+    impl_->gather_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_gather_attention_q8_0");
 }
 
 SparseIndexer::~SparseIndexer() = default;
@@ -250,40 +311,41 @@ void SparseIndexer::encode_gather_attention(void* cmd_buf,
                                             std::uint32_t d_head,
                                             std::uint32_t page_tokens,
                                             float attn_scale) {
-    if (q_f16 == nullptr || k_pages == nullptr || v_pages == nullptr ||
-        page_table == nullptr || selection_u32 == nullptr || out_f16 == nullptr) {
-        throw std::invalid_argument("SparseIndexer::encode_gather_attention: buffers cannot be null");
-    }
-    if (n_q_tokens == 0 || kv_len == 0 || sel_count == 0 || compress_ratio == 0 ||
-        top_k == 0 || n_q_heads == 0 || n_kv_heads == 0 || d_head == 0 || page_tokens == 0) {
-        throw std::invalid_argument("SparseIndexer::encode_gather_attention: dimensions must be > 0");
-    }
-    if (d_head % 32 != 0 || d_head > 512) {
-        throw std::invalid_argument(
-            "SparseIndexer::encode_gather_attention: d_head must be a multiple of 32 <= 512");
-    }
-    if (n_q_heads % n_kv_heads != 0) {
-        throw std::invalid_argument(
-            "SparseIndexer::encode_gather_attention: n_q_heads must be a multiple of n_kv_heads");
-    }
-    const si_GatherParams params{n_q_heads, n_kv_heads, d_head, page_tokens, q_start_pos,
-                                 n_q_tokens, kv_len, sel_count, compress_ratio, top_k,
-                                 attn_scale};
-    detail::ScopedComputeEncoder se(cmd_buf);
-    id<MTLComputeCommandEncoder> enc = se.enc;
-    [enc setComputePipelineState:impl_->gather];
-    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(q_f16) offset:q_offset atIndex:0];
-    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(k_pages) offset:0 atIndex:1];
-    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(v_pages) offset:0 atIndex:2];
-    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(page_table) offset:0 atIndex:3];
-    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(selection_u32) offset:selection_offset atIndex:4];
-    [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:5];
-    [enc setBytes:&params length:sizeof(params) atIndex:6];
+    encode_gather_attention_impl("SparseIndexer::encode_gather_attention",
+                                 impl_->gather,
+                                 cmd_buf, q_f16, q_offset, k_pages, v_pages, page_table,
+                                 selection_u32, selection_offset, out_f16, out_offset,
+                                 q_start_pos, n_q_tokens, kv_len, sel_count, compress_ratio,
+                                 top_k, n_q_heads, n_kv_heads, d_head, page_tokens, attn_scale);
+}
 
-    const NSUInteger sg_per_tg = (n_q_tokens >= 4) ? 4 : n_q_tokens;
-    const NSUInteger n_q_tiles = (n_q_tokens + sg_per_tg - 1) / sg_per_tg;
-    [enc dispatchThreadgroups:MTLSizeMake(n_q_tiles, n_q_heads, 1)
-        threadsPerThreadgroup:MTLSizeMake(32, sg_per_tg, 1)];
+void SparseIndexer::encode_gather_attention_q8_0(void* cmd_buf,
+                                                 const void* q_f16,
+                                                 std::size_t q_offset,
+                                                 const void* k_pages,
+                                                 const void* v_pages,
+                                                 const void* page_table,
+                                                 const void* selection_u32,
+                                                 std::size_t selection_offset,
+                                                 void* out_f16,
+                                                 std::size_t out_offset,
+                                                 std::uint32_t q_start_pos,
+                                                 std::uint32_t n_q_tokens,
+                                                 std::uint32_t kv_len,
+                                                 std::uint32_t sel_count,
+                                                 std::uint32_t compress_ratio,
+                                                 std::uint32_t top_k,
+                                                 std::uint32_t n_q_heads,
+                                                 std::uint32_t n_kv_heads,
+                                                 std::uint32_t d_head,
+                                                 std::uint32_t page_tokens,
+                                                 float attn_scale) {
+    encode_gather_attention_impl("SparseIndexer::encode_gather_attention_q8_0",
+                                 impl_->gather_q8_0,
+                                 cmd_buf, q_f16, q_offset, k_pages, v_pages, page_table,
+                                 selection_u32, selection_offset, out_f16, out_offset,
+                                 q_start_pos, n_q_tokens, kv_len, sel_count, compress_ratio,
+                                 top_k, n_q_heads, n_kv_heads, d_head, page_tokens, attn_scale);
 }
 
 } // namespace m1infer::metal

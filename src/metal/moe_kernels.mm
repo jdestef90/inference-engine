@@ -400,6 +400,7 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         [enc setBuffer:scratch_mtl offset:scratch_offset + lay.y_off atIndex:0];
         [enc setBuffer:out_mtl offset:out_offset atIndex:1];
         [enc setBytes:&params length:sizeof(params) atIndex:2];
+        [enc setBuffer:ids_mtl offset:topk_ids_offset atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_model, 256u), num_tokens, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }

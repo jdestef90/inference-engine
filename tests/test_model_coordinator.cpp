@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include <m1infer/core/model_coordinator.hpp>
+#include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/server/generation_engine.hpp>
 
 #include <atomic>
@@ -625,6 +626,102 @@ TEST_CASE("coordinator: install reports failure when the pressure listener is un
         std::make_unique<FakeMemoryPressureListener>(state)));
     CHECK(state->starts == 1);
     CHECK_FALSE(coord.install_memory_pressure_listener(nullptr));
+}
+
+TEST_CASE("ADR-0011: default prefill chunk size splits by Residency Mode and ledger headroom") {
+    CHECK(default_prefill_chunk_tokens(ResidencyMode::RamResident) == 2048);
+    CHECK(default_prefill_chunk_tokens(ResidencyMode::RamResident, false) == 2048);
+    CHECK(default_prefill_chunk_tokens(ResidencyMode::ExpertStreamed) == 4096);
+    CHECK(default_prefill_chunk_tokens(ResidencyMode::ExpertStreamed, true) == 4096);
+    CHECK(default_prefill_chunk_tokens(ResidencyMode::ExpertStreamed, false) == 2048);
+}
+
+TEST_CASE("ADR-0011: Expert-Streamed 4096 ladder steps 4096 -> 2048 -> 1024 -> 512 -> 503") {
+    auto fake = std::make_unique<FakeEngine>();
+    FakeEngine* f = fake.get();
+    f->chunk = 4096;
+    ModelCoordinator coord(fake.get());
+    coord.preload(entry_a());
+
+    CHECK(coord.prefill_chunk_tokens() == 4096);
+    CHECK(coord.pressure_rung() == 0);
+    CHECK(coord.accepting_turns());
+
+    coord.handle_memory_pressure(MemoryPressureLevel::Warn); // rung 1: shed
+    CHECK(coord.pressure_rung() == 1);
+    CHECK(f->shed_calls == 1);
+    CHECK(f->chunk == 4096);
+
+    coord.handle_memory_pressure(MemoryPressureLevel::Warn); // rung 2: trim
+    CHECK(coord.pressure_rung() == 2);
+    CHECK(f->trim_steps.size() == 1);
+    CHECK(f->chunk == 4096);
+
+    coord.handle_memory_pressure(MemoryPressureLevel::Warn); // rung 3: 4096 -> 2048
+    CHECK(coord.pressure_rung() == 3);
+    CHECK(f->chunk == 2048);
+    CHECK(coord.prefill_chunk_tokens() == 2048);
+    CHECK(coord.accepting_turns());
+
+    coord.handle_memory_pressure(MemoryPressureLevel::Warn); // rung 4: 2048 -> 1024
+    CHECK(coord.pressure_rung() == 4);
+    CHECK(f->chunk == 1024);
+    CHECK(coord.prefill_chunk_tokens() == 1024);
+    CHECK(coord.accepting_turns());
+
+    coord.handle_memory_pressure(MemoryPressureLevel::Warn); // rung 5: 1024 -> 512
+    CHECK(coord.pressure_rung() == 5);
+    CHECK(f->chunk == 512);
+    CHECK(coord.prefill_chunk_tokens() == 512);
+    CHECK(coord.accepting_turns());
+
+    coord.handle_memory_pressure(MemoryPressureLevel::Warn); // rung 6: reject 503
+    CHECK(coord.pressure_rung() == 6);
+    CHECK(f->chunk == 512);
+    CHECK_FALSE(coord.accepting_turns());
+    CHECK(coord.reject_reason() == ModelCoordinator::RejectReason::MemoryPressure);
+
+    // Normal resets to the Expert-Streamed 4096 default.
+    coord.handle_memory_pressure(MemoryPressureLevel::Normal);
+    CHECK(coord.pressure_rung() == 0);
+    CHECK(f->chunk == 4096);
+    CHECK(coord.prefill_chunk_tokens() == 4096);
+    CHECK(coord.accepting_turns());
+
+    // Critical steps straight through the full 4096 -> 2048 -> 1024 -> 512 -> 503 ladder.
+    f->chunk_values.clear();
+    coord.handle_memory_pressure(MemoryPressureLevel::Critical);
+    CHECK(coord.pressure_rung() == 6);
+    CHECK(f->chunk == 512);
+    CHECK_FALSE(coord.accepting_turns());
+    REQUIRE(f->chunk_values.size() == 3);
+    CHECK(f->chunk_values[0] == 2048);
+    CHECK(f->chunk_values[1] == 1024);
+    CHECK(f->chunk_values[2] == 512);
+
+    coord.handle_memory_pressure(MemoryPressureLevel::Normal);
+    CHECK(f->chunk == 4096);
+    CHECK(coord.accepting_turns());
+}
+
+TEST_CASE("ADR-0011: swapping from 2048 to 4096 model updates the ladder base chunk") {
+    auto fake = std::make_unique<FakeEngine>();
+    FakeEngine* f = fake.get();
+    f->chunk = 2048;
+    ModelCoordinator coord(fake.get());
+    coord.preload(entry_a());
+    CHECK(coord.prefill_chunk_tokens() == 2048);
+
+    // Simulate loading an Expert-Streamed model whose default chunk is 4096.
+    f->chunk = 4096;
+    coord.preload(entry_b());
+    CHECK(coord.prefill_chunk_tokens() == 4096);
+
+    coord.handle_memory_pressure(MemoryPressureLevel::Critical);
+    CHECK(coord.pressure_rung() == 6);
+    CHECK(f->chunk == 512);
+    coord.handle_memory_pressure(MemoryPressureLevel::Normal);
+    CHECK(f->chunk == 4096);
 }
 
 } // namespace

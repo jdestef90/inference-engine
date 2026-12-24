@@ -146,6 +146,7 @@ private:
 
     struct ModeAPrefetch {
         bool active = false;
+        bool is_partial = false;
         std::uint32_t layer = 0;
         std::uint32_t side = 0;
         std::uint64_t event_value = 0;
@@ -197,7 +198,8 @@ private:
     };
     ExpertStreamer::Batch submit_expert_loads(std::uint32_t layer,
                                               const std::vector<ExpertLoadItem>& items,
-                                              std::uint32_t ring_side);
+                                              std::uint32_t ring_side,
+                                              bool high_priority = false);
 
     Qwen35Config cfg_;
     const ExpertStreamedModelPool* pool_ = nullptr;
@@ -253,7 +255,8 @@ private:
         off_topk_scratch_ = 0, off_token_ids_ = 0, off_router_logits_ = 0, off_shexp_scalar_ = 0,
         off_ffn_gate_ = 0, off_ffn_up_ = 0, off_shared_out_ = 0, off_moe_out_ = 0,
         off_moe_out2_ = 0, off_moe_scratch_ = 0, off_topk_ids_ = 0, off_topk_weights_ = 0,
-        off_slot_table_ = 0, off_wave_ids_ = 0, off_wave_weights_ = 0, off_router_candidates_ = 0,
+        off_slot_table_ = 0, off_wave_ids_ = 0, off_wave_weights_ = 0, off_prefill_wave_ids_ = 0,
+        off_router_candidates_ = 0,
         off_topk_slots_ = 0, off_miss_flag_ = 0;
     // Deferred-miss decode per-layer buffers (#123).
     std::size_t off_layer_slot_tables_ = 0, off_layer_topk_ids_ = 0, off_layer_topk_weights_ = 0,

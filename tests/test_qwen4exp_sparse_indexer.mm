@@ -929,7 +929,262 @@ TEST_CASE("per-layer compression ratio decides block granularity and selection")
     }
 }
 
-TEST_CASE("sparse indexer rejects Q8_0 KV and undersized K caches") {
+TEST_CASE("sparse gather attention Q8_0 matches F16 gather and CPU Q8_0 reference") {
+    MetalEnv env;
+    SparseIndexer indexer((__bridge void*)env.device, *env.runtime);
+
+    constexpr std::uint32_t P = 8;     // page tokens
+    constexpr std::uint32_t HKV = 1;   // shared KV head
+    constexpr std::uint32_t HQ = 2;    // query heads (GQA 2:1)
+    constexpr std::uint32_t DH = 64;   // two 32-wide Q8_0 blocks per position
+    constexpr std::uint32_t kv_len = 20;
+    constexpr std::uint32_t cr = 2;
+    constexpr std::uint32_t top_k = 4;
+    constexpr std::uint32_t M = 3;
+    constexpr std::uint32_t q_start = 8;
+    const std::uint32_t n_blocks = (kv_len + cr - 1) / cr;
+    const std::uint32_t n_pages = (kv_len + P - 1) / P;
+    const std::uint32_t q8_blocks_per_tok = DH / 32;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
+    REQUIRE(top_k < n_blocks);
+
+    std::mt19937 rng(42);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+
+    std::vector<float> q(static_cast<std::size_t>(M) * HQ * DH);
+    for (auto& x : q) x = round_f16(dist(rng));
+    const std::size_t page_elems = static_cast<std::size_t>(HKV) * P * DH;
+    std::vector<float> k(page_elems * n_pages), v(page_elems * n_pages);
+    for (auto& x : k) x = round_f16(dist(rng));
+    for (auto& x : v) x = round_f16(dist(rng));
+
+    // Quantize K and V pages into Q8_0 layout (34 bytes per 32 elements) and
+    // record the dequantized values for the CPU reference.
+    const std::size_t page_q8_bytes = static_cast<std::size_t>(HKV) * P * q8_blocks_per_tok * 34;
+    auto pack_q8_0 = [&](const std::vector<float>& src, std::vector<float>& deq_out) {
+        ZeroCopyBuffer buf(page_q8_bytes * n_pages);
+        auto* dst = static_cast<std::uint8_t*>(buf.contents());
+        deq_out.resize(src.size());
+        for (std::size_t blk = 0; blk < src.size() / 32; ++blk) {
+            float amax = 0.0f;
+            for (std::size_t i = 0; i < 32; ++i) {
+                amax = std::max(amax, std::abs(src[blk * 32 + i]));
+            }
+            const float d = amax / 127.0f;
+            const std::uint16_t d_bits = f32_to_f16_bits(d);
+            const float d_f16 = f16_bits_to_f32(d_bits);
+            const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            std::uint8_t* out_blk = dst + blk * 34;
+            std::memcpy(out_blk, &d_bits, sizeof(d_bits));
+            for (std::size_t i = 0; i < 32; ++i) {
+                const int qi = std::clamp(static_cast<int>(std::rint(src[blk * 32 + i] * inv_d)),
+                                          -127, 127);
+                const auto q_char = static_cast<std::int8_t>(qi);
+                std::memcpy(out_blk + 2 + i, &q_char, 1);
+                deq_out[blk * 32 + i] = d_f16 * static_cast<float>(q_char);
+            }
+        }
+        return buf;
+    };
+
+    std::vector<float> k_deq, v_deq;
+    ZeroCopyBuffer k_q8_buf = pack_q8_0(k, k_deq);
+    ZeroCopyBuffer v_q8_buf = pack_q8_0(v, v_deq);
+
+    auto to_buf = [](const std::vector<float>& src) {
+        ZeroCopyBuffer buf(src.size() * sizeof(std::uint16_t));
+        const auto h = to_f16(src);
+        std::memcpy(buf.contents(), h.data(), h.size() * sizeof(std::uint16_t));
+        return buf;
+    };
+    ZeroCopyBuffer q_buf = to_buf(q);
+    ZeroCopyBuffer k_f16_buf = to_buf(k);
+    ZeroCopyBuffer v_f16_buf = to_buf(v);
+
+    std::vector<std::uint32_t> pt(n_pages);
+    for (std::uint32_t p = 0; p < n_pages; ++p) pt[p] = (p + 1) % n_pages;
+    std::vector<std::uint32_t> sel = {
+        0, 1, 3, 4,
+        1, 2, 5, 6,
+        0, 3, 4, 7,
+    };
+
+    ZeroCopyBuffer pt_buf(n_pages * sizeof(std::uint32_t));
+    std::memcpy(pt_buf.contents(), pt.data(), pt.size() * sizeof(std::uint32_t));
+    ZeroCopyBuffer sel_buf(sel.size() * sizeof(std::uint32_t));
+    std::memcpy(sel_buf.contents(), sel.data(), sel.size() * sizeof(std::uint32_t));
+    ZeroCopyBuffer out_q8_buf(static_cast<std::size_t>(M) * HQ * DH * sizeof(std::uint16_t));
+    ZeroCopyBuffer out_f16_buf(static_cast<std::size_t>(M) * HQ * DH * sizeof(std::uint16_t));
+    std::memset(out_q8_buf.contents(), 0, out_q8_buf.size());
+    std::memset(out_f16_buf.contents(), 0, out_f16_buf.size());
+
+    id<MTLCommandBuffer> cb = env.command_buffer();
+    indexer.encode_gather_attention_q8_0((__bridge void*)cb,
+                                         q_buf.native_buffer(), 0,
+                                         k_q8_buf.native_buffer(), v_q8_buf.native_buffer(),
+                                         pt_buf.native_buffer(),
+                                         sel_buf.native_buffer(), 0,
+                                         out_q8_buf.native_buffer(), 0,
+                                         q_start, M, kv_len, top_k, cr, top_k,
+                                         HQ, HKV, DH, P, scale);
+    indexer.encode_gather_attention((__bridge void*)cb,
+                                    q_buf.native_buffer(), 0,
+                                    k_f16_buf.native_buffer(), v_f16_buf.native_buffer(),
+                                    pt_buf.native_buffer(),
+                                    sel_buf.native_buffer(), 0,
+                                    out_f16_buf.native_buffer(), 0,
+                                    q_start, M, kv_len, top_k, cr, top_k,
+                                    HQ, HKV, DH, P, scale);
+    finish(cb);
+
+    auto kv_at = [&](const std::vector<float>& buf, std::uint32_t pos, std::uint32_t d) {
+        const std::uint32_t phys = pt[pos / P];
+        return static_cast<double>(buf[(static_cast<std::size_t>(phys) * HKV * P + pos % P) *
+                                           DH + d]);
+    };
+
+    const auto* got_q8_h = static_cast<const std::uint16_t*>(out_q8_buf.contents());
+    const auto* got_f16_h = static_cast<const std::uint16_t*>(out_f16_buf.contents());
+    std::vector<float> got_q8(static_cast<std::size_t>(M) * HQ * DH);
+    std::vector<float> got_f16(static_cast<std::size_t>(M) * HQ * DH);
+    for (std::size_t i = 0; i < got_q8.size(); ++i) {
+        got_q8[i] = f16_bits_to_f32(got_q8_h[i]);
+        got_f16[i] = f16_bits_to_f32(got_f16_h[i]);
+    }
+
+    // Q8_0 gather vs F16 gather parity.
+    CHECK(cosine_similarity(got_q8, got_f16) >= 0.9999);
+
+    // Exact match against CPU reference over dequantized Q8_0 pages.
+    for (std::uint32_t m = 0; m < M; ++m) {
+        const std::uint32_t q_pos = q_start + m;
+        for (std::uint32_t h = 0; h < HQ; ++h) {
+            std::vector<std::uint32_t> positions;
+            for (std::uint32_t s = 0; s < top_k; ++s) {
+                const std::uint32_t b = sel[static_cast<std::size_t>(m) * top_k + s];
+                const std::uint32_t begin = b * cr;
+                const std::uint32_t end = std::min(begin + cr, std::min(kv_len, q_pos + 1));
+                for (std::uint32_t pos = begin; pos < end; ++pos) positions.push_back(pos);
+            }
+            REQUIRE_FALSE(positions.empty());
+            std::vector<double> scores(positions.size());
+            double max_score = -std::numeric_limits<double>::infinity();
+            for (std::size_t i = 0; i < positions.size(); ++i) {
+                double acc = 0.0;
+                for (std::uint32_t d = 0; d < DH; ++d) {
+                    acc += static_cast<double>(q[(static_cast<std::size_t>(m) * HQ + h) * DH + d]) *
+                           kv_at(k_deq, positions[i], d);
+                }
+                scores[i] = acc * scale;
+                max_score = std::max(max_score, scores[i]);
+            }
+            double denom = 0.0;
+            for (auto& s : scores) {
+                s = std::exp(s - max_score);
+                denom += s;
+            }
+            for (std::uint32_t d = 0; d < DH; ++d) {
+                double acc = 0.0;
+                for (std::size_t i = 0; i < positions.size(); ++i) {
+                    acc += scores[i] / denom * kv_at(v_deq, positions[i], d);
+                }
+                const float want = round_f16(static_cast<float>(acc));
+                const float g = got_q8[(static_cast<std::size_t>(m) * HQ + h) * DH + d];
+                CHECK(std::abs(g - want) <= 2e-3f + 2e-3f * std::abs(want));
+            }
+        }
+    }
+}
+
+TEST_CASE("Q8_0 sparse attention falls back below top-k and matches dense Q8_0 and F16 gather above top-k") {
+    MetalEnv env;
+    DenseKernels kernels((__bridge void*)env.device, *env.runtime);
+    PagedAttention paged_attn((__bridge void*)env.device, *env.runtime);
+
+    // Below top_k: Q8_0 falls back to dense Q8_0 bit-identically.
+    {
+        const Qwen4ExpConfig cfg = make_test_config(/*top_k=*/32);
+        LayerPack pack = make_layer_pack(env, cfg, 0, /*total_tokens=*/16);
+        Qwen4ExpAttentionOptions opts;
+        opts.max_chunk_tokens = 16;
+        opts.page_tokens = 8;
+        opts.kv_type = KvQuantType::Q8_0;
+        Qwen4ExpFullAttentionLayer layer(cfg, kernels, paged_attn, opts);
+
+        const std::vector<std::uint32_t> chunks = {8, 5, 3};
+        std::vector<Qwen4ExpIndexerResult> results;
+        const auto sparse_out = run_tokens(env, pack, layer, chunks, /*sparse=*/true, &results);
+        const auto dense_out = run_tokens(env, pack, layer, chunks, /*sparse=*/false);
+
+        REQUIRE(results.size() == chunks.size());
+        for (const auto& r : results) {
+            CHECK_FALSE(r.used_sparse);
+            CHECK(r.indices == nullptr);
+        }
+        REQUIRE(sparse_out.size() == dense_out.size());
+        for (std::size_t i = 0; i < sparse_out.size(); ++i) {
+            CHECK(sparse_out[i] == dense_out[i]);
+        }
+    }
+
+    // Above top_k with all blocks selected: matches dense Q8_0 and F16 gather.
+    {
+        const Qwen4ExpConfig cfg = make_test_config(/*top_k=*/8);
+        LayerPack pack_q8 = make_layer_pack(env, cfg, 0, /*total_tokens=*/24);
+        LayerPack pack_f16 = make_layer_pack(env, cfg, 0, /*total_tokens=*/24);
+        Qwen4ExpAttentionOptions opts_q8;
+        opts_q8.max_chunk_tokens = 16;
+        opts_q8.page_tokens = 8;
+        opts_q8.kv_type = KvQuantType::Q8_0;
+        Qwen4ExpFullAttentionLayer layer_q8(cfg, kernels, paged_attn, opts_q8);
+
+        Qwen4ExpAttentionOptions opts_f16 = opts_q8;
+        opts_f16.kv_type = KvQuantType::F16;
+        Qwen4ExpFullAttentionLayer layer_f16(cfg, kernels, paged_attn, opts_f16);
+
+        const std::vector<std::uint32_t> chunks = {12, 5, 1, 6};
+        std::vector<Qwen4ExpIndexerResult> results_q8;
+        const auto sparse_q8 = run_tokens(env, pack_q8, layer_q8, chunks, /*sparse=*/true, &results_q8);
+        const auto dense_q8 = run_tokens(env, pack_q8, layer_q8, chunks, /*sparse=*/false);
+        const auto sparse_f16 = run_tokens(env, pack_f16, layer_f16, chunks, /*sparse=*/true);
+
+        for (const auto& r : results_q8) {
+            CHECK(r.used_sparse);
+            CHECK(r.selected == r.n_blocks);
+        }
+        CHECK(cosine_similarity(sparse_q8, dense_q8) >= 0.9999);
+        CHECK(cosine_similarity(sparse_q8, sparse_f16) >= 0.999);
+    }
+
+    // Above top_k with partial block selection: Q8_0 gather matches F16 gather.
+    {
+        const Qwen4ExpConfig cfg = make_test_config(/*top_k=*/2);
+        LayerPack pack_q8 = make_layer_pack(env, cfg, 0, /*total_tokens=*/24);
+        LayerPack pack_f16 = make_layer_pack(env, cfg, 0, /*total_tokens=*/24);
+        Qwen4ExpAttentionOptions opts_q8;
+        opts_q8.max_chunk_tokens = 16;
+        opts_q8.page_tokens = 8;
+        opts_q8.kv_type = KvQuantType::Q8_0;
+        Qwen4ExpFullAttentionLayer layer_q8(cfg, kernels, paged_attn, opts_q8);
+
+        Qwen4ExpAttentionOptions opts_f16 = opts_q8;
+        opts_f16.kv_type = KvQuantType::F16;
+        Qwen4ExpFullAttentionLayer layer_f16(cfg, kernels, paged_attn, opts_f16);
+
+        const std::vector<std::uint32_t> chunks = {12, 12};
+        std::vector<Qwen4ExpIndexerResult> results_q8;
+        const auto sparse_q8 = run_tokens(env, pack_q8, layer_q8, chunks, /*sparse=*/true, &results_q8);
+        const auto sparse_f16 = run_tokens(env, pack_f16, layer_f16, chunks, /*sparse=*/true);
+
+        for (const auto& r : results_q8) {
+            CHECK(r.used_sparse);
+            CHECK(r.selected == std::min(cfg.indexer_top_k, r.n_blocks));
+        }
+        CHECK(cosine_similarity(sparse_q8, sparse_f16) >= 0.999);
+    }
+}
+
+TEST_CASE("sparse indexer rejects undersized K caches") {
     MetalEnv env;
     const Qwen4ExpConfig cfg = make_test_config(/*top_k=*/4);
     LayerPack pack = make_layer_pack(env, cfg, 0, /*total_tokens=*/16);
@@ -940,10 +1195,9 @@ TEST_CASE("sparse indexer rejects Q8_0 KV and undersized K caches") {
     Qwen4ExpAttentionOptions opts;
     opts.max_chunk_tokens = 16;
     opts.page_tokens = 8;
-    opts.kv_type = KvQuantType::Q8_0;
-    Qwen4ExpFullAttentionLayer q8_layer(cfg, kernels, paged_attn, opts);
-
-    KvFixture kv = make_kv(q8_layer, 2);
+    opts.kv_type = KvQuantType::F16;
+    Qwen4ExpFullAttentionLayer layer(cfg, kernels, paged_attn, opts);
+    KvFixture kv16 = make_kv(layer, 2);
     ZeroCopyBuffer hidden(static_cast<std::size_t>(16) * cfg.d_model * sizeof(std::uint16_t));
     ActivationChunk chunk{hidden.native_buffer(), 0, 1, 0, cfg.d_model};
 
@@ -951,26 +1205,14 @@ TEST_CASE("sparse indexer rejects Q8_0 KV and undersized K caches") {
     Qwen4ExpIndexerContext ctx;
     ctx.kernel = &indexer;
     ctx.weights = &pack.indexer_weights;
-    ctx.cache = &pack.indexer_cache;
     ctx.result = &result;
-
-    id<MTLCommandBuffer> cb = env.command_buffer();
-    void* enc = kernels.begin_compute_encoder((__bridge void*)cb);
-    CHECK_THROWS_AS(q8_layer.run(enc, chunk, pack.lw, kv.kv, ctx), std::invalid_argument);
-    kernels.end_compute_encoder(enc);
-
-    Qwen4ExpAttentionOptions f16_opts = opts;
-    f16_opts.kv_type = KvQuantType::F16;
-    Qwen4ExpFullAttentionLayer layer(cfg, kernels, paged_attn, f16_opts);
-    KvFixture kv16 = make_kv(layer, 2);
 
     Qwen4ExpIndexerCache small = pack.indexer_cache;
     small.capacity_tokens = 0;
-    Qwen4ExpIndexerContext bad_cache = ctx;
-    bad_cache.cache = &small;
+    ctx.cache = &small;
 
-    id<MTLCommandBuffer> cb2 = env.command_buffer();
-    void* enc2 = kernels.begin_compute_encoder((__bridge void*)cb2);
-    CHECK_THROWS_AS(layer.run(enc2, chunk, pack.lw, kv16.kv, bad_cache), std::invalid_argument);
-    kernels.end_compute_encoder(enc2);
+    id<MTLCommandBuffer> cb = env.command_buffer();
+    void* enc = kernels.begin_compute_encoder((__bridge void*)cb);
+    CHECK_THROWS_AS(layer.run(enc, chunk, pack.lw, kv16.kv, ctx), std::invalid_argument);
+    kernels.end_compute_encoder(enc);
 }

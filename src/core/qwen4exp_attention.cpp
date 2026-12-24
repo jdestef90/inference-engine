@@ -220,9 +220,9 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
                 "Qwen4ExpFullAttentionLayer: indexer K cache cannot hold KV positions up to " +
                 std::to_string(chunk.start_pos + M));
         }
-        if (attn_cfg_.kv_type != metal::KvQuantType::F16) {
+        if (!supports_sparse_indexer_kv(attn_cfg_.kv_type)) {
             throw std::invalid_argument(
-                "Qwen4ExpFullAttentionLayer: the sparse indexer path requires F16 KV");
+                "Qwen4ExpFullAttentionLayer: the sparse indexer path requires F16 or Q8_0 KV");
         }
     }
 
@@ -371,15 +371,27 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
             const float attn_scale = attn_cfg_.attn_scale != 0.0f
                                          ? attn_cfg_.attn_scale
                                          : 1.0f / std::sqrt(static_cast<float>(cfg_.d_head));
-            ix.encode_gather_attention(cmd_buf,
-                                       sb, off_q_,
-                                       kv.k_pages, kv.v_pages, kv.page_table,
-                                       idx_selection_.native_buffer(), 0,
-                                       sb, off_attn_out_,
-                                       chunk.start_pos, M, kv_len,
-                                       std::min(top_k, n_blocks), cr, top_k,
-                                       cfg_.n_q_heads, cfg_.n_kv_heads, cfg_.d_head,
-                                       attn_cfg_.page_tokens, attn_scale);
+            if (attn_cfg_.kv_type == metal::KvQuantType::Q8_0) {
+                ix.encode_gather_attention_q8_0(cmd_buf,
+                                                sb, off_q_,
+                                                kv.k_pages, kv.v_pages, kv.page_table,
+                                                idx_selection_.native_buffer(), 0,
+                                                sb, off_attn_out_,
+                                                chunk.start_pos, M, kv_len,
+                                                std::min(top_k, n_blocks), cr, top_k,
+                                                cfg_.n_q_heads, cfg_.n_kv_heads, cfg_.d_head,
+                                                attn_cfg_.page_tokens, attn_scale);
+            } else {
+                ix.encode_gather_attention(cmd_buf,
+                                           sb, off_q_,
+                                           kv.k_pages, kv.v_pages, kv.page_table,
+                                           idx_selection_.native_buffer(), 0,
+                                           sb, off_attn_out_,
+                                           chunk.start_pos, M, kv_len,
+                                           std::min(top_k, n_blocks), cr, top_k,
+                                           cfg_.n_q_heads, cfg_.n_kv_heads, cfg_.d_head,
+                                           attn_cfg_.page_tokens, attn_scale);
+            }
             used_sparse = true;
         }
     }

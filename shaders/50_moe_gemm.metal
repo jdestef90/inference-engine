@@ -976,7 +976,9 @@ kernel void moe_count_and_bin(device const uint* topk_ids [[buffer(0)]],
 
     for (uint idx = tid; idx < total_pairs; idx += 256u) {
         const uint e = topk_ids[idx];
-        atomic_fetch_add_explicit(&expert_counts[e], 1u, memory_order_relaxed);
+        if (e < p.num_experts) {
+            atomic_fetch_add_explicit(&expert_counts[e], 1u, memory_order_relaxed);
+        }
     }
     threadgroup_barrier(mem_flags::mem_device);
 
@@ -1007,8 +1009,10 @@ kernel void moe_count_and_bin(device const uint* topk_ids [[buffer(0)]],
 
     for (uint idx = tid; idx < total_pairs; idx += 256u) {
         const uint e = topk_ids[idx];
-        const uint pos = atomic_fetch_add_explicit(&expert_counts[e], 1u, memory_order_relaxed);
-        sorted_pairs[pos] = idx;
+        if (e < p.num_experts) {
+            const uint pos = atomic_fetch_add_explicit(&expert_counts[e], 1u, memory_order_relaxed);
+            sorted_pairs[pos] = idx;
+        }
     }
 }
 
@@ -1215,6 +1219,7 @@ kernel void moe_down_gemm(device const uint8_t* expert_cache [[buffer(0)]],
 kernel void moe_reduce_tokens(device const float* y_in [[buffer(0)]],
                               device void* out [[buffer(1)]],
                               constant MoEParams& p [[buffer(2)]],
+                              device const uint* topk_ids [[buffer(3)]],
                               uint2 gid [[thread_position_in_grid]]) {
     const uint col = gid.x;
     const uint tok = gid.y;
@@ -1223,7 +1228,9 @@ kernel void moe_reduce_tokens(device const float* y_in [[buffer(0)]],
     const bool out_f16 = (p.flags & 2u) != 0;
     float sum = 0.0f;
     for (uint k_idx = 0u; k_idx < p.top_k; ++k_idx) {
-        sum += y_in[size_t(tok * p.top_k + k_idx) * p.d_model + col];
+        const uint pair_idx = tok * p.top_k + k_idx;
+        if (topk_ids[pair_idx] >= p.num_experts) continue;
+        sum += y_in[size_t(pair_idx) * p.d_model + col];
     }
     store_act_f32(out, size_t(tok) * p.d_model + col, sum, out_f16);
 }

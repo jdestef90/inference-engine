@@ -138,6 +138,7 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     off_miss_flag_ = cur; cur = align256(cur + 16u);
     off_wave_ids_ = cur; cur = align256(cur + cfg_.top_k_experts * sizeof(std::uint32_t));
     off_wave_weights_ = cur; cur = align256(cur + cfg_.top_k_experts * sizeof(float));
+    off_prefill_wave_ids_ = cur; cur = align256(cur + M * cfg_.top_k_experts * sizeof(std::uint32_t));
     off_slot_table_ = cur;
     // Ping-pong: layer l+1 prepares its table while layer l's deferred MoE
     // encoder may still be reading the other one.
@@ -537,7 +538,8 @@ void Qwen35MoeRunner::restore_ssm_state(ActivePrefixState& state) {
 
 ExpertStreamer::Batch Qwen35MoeRunner::submit_expert_loads(std::uint32_t layer,
                                                            const std::vector<ExpertLoadItem>& items,
-                                                           std::uint32_t ring_side) {
+                                                           std::uint32_t ring_side,
+                                                           bool high_priority) {
     std::vector<ExpertStreamer::Job> jobs;
     const auto& pack = pool_->weight_pack();
     const std::uint64_t side_base =
@@ -559,7 +561,7 @@ ExpertStreamer::Batch Qwen35MoeRunner::submit_expert_loads(std::uint32_t layer,
         auto expert_jobs = expert_stream_jobs(*ext, pack.is_m1pack(), dst);
         jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
     }
-    return pool_->streamer().submit(std::move(jobs));
+    return pool_->streamer().submit(std::move(jobs), high_priority);
 }
 
 void Qwen35MoeRunner::drain_pending_io() {
@@ -582,18 +584,16 @@ Qwen35MoeRunner::ModeAPrefetch Qwen35MoeRunner::maybe_prefetch(std::uint32_t lay
     ModeAPrefetch pf;
     pf.layer = layer;
     pf.side = side;
-    pf.ring_slot_of.assign(cfg_.n_experts, -1);
-    ExpertCache& cache = pool_->expert_cache();
+    const ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+    const LayerPrefetchPlan plan =
+        plan_partial_layer_prefetch(cache, layer, cfg_.n_experts, slots_per_side);
+    pf.ring_slot_of = plan.ring_slot_of;
+    pf.is_partial = plan.is_partial();
     std::vector<ExpertLoadItem> items;
-    for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-        if (!cache.contains(expert_key(layer, e))) {
-            pf.ring_slot_of[e] = static_cast<std::int32_t>(items.size());
-            items.push_back({e, 1u, static_cast<std::uint32_t>(items.size())});
-        }
-    }
-    if (items.size() > slots_per_side) {
-        return pf; // too many misses: caller falls back to per-wave loads
+    items.reserve(plan.experts_to_stream.size());
+    for (std::size_t i = 0; i < plan.experts_to_stream.size(); ++i) {
+        items.push_back({plan.experts_to_stream[i], 1u, plan.ring_slots[i]});
     }
     pf.event_value = shared_event_.next_value();
     pf.batch = submit_expert_loads(layer, items, side);
@@ -832,7 +832,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
         }
 
         if (mode_a) {
-            if (cur_prefetch.active) {
+            if (cur_prefetch.active && !cur_prefetch.is_partial) {
+                // Full-layer prefetch path (untouched when whole layer fits).
                 // I/O may still be in flight; the worker signals
                 // cur_prefetch.event_value on completion (maybe_prefetch).
                 std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
@@ -867,6 +868,136 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 }
                 prof.lap("moe.io_wait");
                 kernels_.wait_completed(cmd2);
+            } else if (cur_prefetch.active && cur_prefetch.is_partial) {
+                // Partial-layer Mode-A prefetch: Wave 0 dispatches Expert Cache
+                // hits + prefetched experts on cur_prefetch.side immediately;
+                // only after Wave 0 completes (so cur_prefetch.side is free and
+                // cur_prefetch.side ^ 1u stays untouched for next_prefetch) do
+                // we stream the remaining tail experts into cur_prefetch.side.
+                const std::size_t n_pairs =
+                    static_cast<std::size_t>(chunk_n) * cfg_.top_k_experts;
+                const auto* routed_ptr = reinterpret_cast<const std::uint32_t*>(
+                    static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_ids_);
+                const PartialModeAWavePlan wave_plan = plan_partial_mode_a_waves(
+                    cache, l, std::span<const std::uint32_t>(routed_ptr, n_pairs),
+                    cur_prefetch.ring_slot_of, slots_per_side);
+                bool has_ready = false;
+                for (const std::uint32_t id : wave_plan.ready_topk_ids) {
+                    if (id != kSkippedExpert) {
+                        has_ready = true;
+                        break;
+                    }
+                }
+                bool has_moe_out = has_ready;
+                const bool has_tail_waves = !wave_plan.tail_waves.empty();
+                if (has_ready) {
+                    std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
+                    for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
+                        if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
+                            by_expert[e] = {e, 0u, *slot};
+                        } else if (cur_prefetch.ring_slot_of[e] >= 0) {
+                            by_expert[e] = {
+                                e, 1u,
+                                static_cast<std::uint32_t>(cur_prefetch.ring_slot_of[e])};
+                        }
+                    }
+                    build_slot_table(by_expert);
+                    auto* wave_ids_ptr = reinterpret_cast<std::uint32_t*>(
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_prefill_wave_ids_);
+                    std::memcpy(wave_ids_ptr, wave_plan.ready_topk_ids.data(),
+                                n_pairs * sizeof(std::uint32_t));
+                    void* cmd2 = kernels_.new_command_buffer();
+                    shared_event_.encode_wait(cmd2, cur_prefetch.event_value);
+                    void* enc2 = kernels_.begin_compute_encoder(cmd2);
+                    run_shared_expert(enc2, lw, chunk_n, act.prefill_math);
+                    encode_layer_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts,
+                                     off_prefill_wave_ids_, off_topk_weights_, off_moe_out_,
+                                     cur_prefetch.side, slot_off, kNoTopkSlots,
+                                     act.prefill_math);
+                    // Defer adding into FP16 off_hidden_ until all tail waves
+                    // finish accumulating into off_moe_out_, avoiding repeated
+                    // FP16 residual-stream round-trips.
+                    if (!has_tail_waves) {
+                        encode_residual_adds(enc2, chunk_n, true, false);
+                    }
+                    kernels_.end_compute_encoder(enc2);
+                    kernels_.commit_async(cmd2);
+                    prof.start();
+                    try {
+                        cur_prefetch.batch.wait();
+                    } catch (...) {
+                        kernels_.wait_completed(cmd2);
+                        throw;
+                    }
+                    prof.lap("moe.io_wait");
+                    kernels_.wait_completed(cmd2);
+                } else {
+                    prof.start();
+                    cur_prefetch.batch.wait();
+                    prof.lap("moe.io_wait");
+                    void* cmd2 = kernels_.new_command_buffer();
+                    void* enc2 = kernels_.begin_compute_encoder(cmd2);
+                    run_shared_expert(enc2, lw, chunk_n, act.prefill_math);
+                    if (!has_tail_waves) {
+                        encode_residual_adds(enc2, chunk_n, false, false);
+                    }
+                    kernels_.end_compute_encoder(enc2);
+                    kernels_.commit_and_wait(cmd2);
+                }
+
+                // Ring side `cur_prefetch.side` is now idle; stream tail waves
+                // into it while `cur_prefetch.side ^ 1u` remains owned by
+                // `next_prefetch` for layer l+1.
+                for (std::size_t tw_idx = 0; tw_idx < wave_plan.tail_waves.size(); ++tw_idx) {
+                    const auto& tw = wave_plan.tail_waves[tw_idx];
+                    const bool is_last_tail = (tw_idx + 1 == wave_plan.tail_waves.size());
+                    std::vector<ExpertLoadItem> items;
+                    items.reserve(tw.experts_to_stream.size());
+                    std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
+                    for (std::size_t i = 0; i < tw.experts_to_stream.size(); ++i) {
+                        items.push_back({tw.experts_to_stream[i], 1u, tw.ring_slots[i]});
+                        by_expert[tw.experts_to_stream[i]] = {tw.experts_to_stream[i], 1u,
+                                                              tw.ring_slots[i]};
+                    }
+                    const std::uint64_t ev = shared_event_.next_value();
+                    auto batch = submit_expert_loads(l, items, cur_prefetch.side,
+                                                     /*high_priority=*/true);
+                    batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
+                    build_slot_table(by_expert);
+                    auto* wave_ids_ptr = reinterpret_cast<std::uint32_t*>(
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_prefill_wave_ids_);
+                    std::memcpy(wave_ids_ptr, tw.topk_ids.data(),
+                                n_pairs * sizeof(std::uint32_t));
+                    void* cmd_tw = kernels_.new_command_buffer();
+                    shared_event_.encode_wait(cmd_tw, ev);
+                    void* enc_tw = kernels_.begin_compute_encoder(cmd_tw);
+                    const std::size_t dst_moe_off = has_moe_out ? off_moe_out2_ : off_moe_out_;
+                    encode_layer_moe(enc_tw, lw, 0, chunk_n, cfg_.top_k_experts,
+                                     off_prefill_wave_ids_, off_topk_weights_, dst_moe_off,
+                                     cur_prefetch.side, slot_off, kNoTopkSlots,
+                                     act.prefill_math);
+                    if (has_moe_out) {
+                        kernels_.encode_residual_add(enc_tw, scratch_.native_buffer(), off_moe_out_,
+                                                     scratch_.native_buffer(), off_moe_out2_,
+                                                     scratch_.native_buffer(), off_moe_out_,
+                                                     chunk_n * cfg_.d_model, 1.0f, true);
+                    }
+                    has_moe_out = true;
+                    if (is_last_tail) {
+                        encode_residual_adds(enc_tw, chunk_n, true, false);
+                    }
+                    kernels_.end_compute_encoder(enc_tw);
+                    kernels_.commit_async(cmd_tw);
+                    prof.start();
+                    try {
+                        batch.wait();
+                    } catch (...) {
+                        kernels_.wait_completed(cmd_tw);
+                        throw;
+                    }
+                    prof.lap("moe.prefill_wave_io_wait");
+                    kernels_.wait_completed(cmd_tw);
+                }
             } else {
                 // Wave fallback: split tokens so each wave's ring misses fit.
                 std::vector<std::pair<std::uint32_t, std::uint32_t>> waves;
@@ -915,7 +1046,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                             {plan.experts_to_stream[i], 1u, plan.ring_slots[i]});
                     }
                     const std::uint64_t ev = shared_event_.next_value();
-                    auto batch = submit_expert_loads(l, items, cur_prefetch.side);
+                    auto batch = submit_expert_loads(l, items, cur_prefetch.side,
+                                                     /*high_priority=*/true);
                     batch.set_on_complete(
                         [this, ev]() { shared_event_.signal(ev); });
                     std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
