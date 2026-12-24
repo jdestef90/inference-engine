@@ -62,13 +62,15 @@ Prompt: `"Explain why Apple Silicon unified memory helps local LLM inference."` 
 | `moe.L*.wave1` | `15.87` | `15.98` | `+0.11` |
 | `moe.tail` | `9.24` | `9.31` | `+0.07` |
 | `moe.L*.joined_gap` | `2.89` | `2.93` | `+0.04` |
-| **`moe.host_lookup`** | **`2.42`** (`n=7,148`) | **`0.92`** (`n=12,336`) | **`−1.50 ms/tok` (−62%)** |
+| **`moe.host_lookup`** | **`2.42`** (`n=7,148`) | **`0.92`** (`n=12,336`) | **`−1.50 ms/tok` (−62%)* ** |
 | `moe.L*.joined_shared` | `1.65` | `1.64` | `−0.01` |
 | `moe.L*.attn` | `1.09` | `1.09` | `0.00` |
 | `moe.router_readback` | `0.27` | `0.31` | `+0.04` |
 | `moe.host_insert` | `0.24` | `0.21` | `−0.03` |
 | `moe.io_wait` | `0.02` | `0.02` | `0.00` |
 | `waits_per_token` / `encoders_per_token` | `77.93` / `143.59` | `77.93` / `143.59` | unchanged |
+
+*\*`moe.host_lookup` was narrowed in scope to exclude `new_command_buffer()`, `begin_compute_encoder()`, and `run_shared_expert()`, so the `2.42 → 0.92 ms/tok` delta reflects both saved allocations and narrower scoping.*
 
 ## 3. Cross-Model 32-Token Decode Check (Zero Regression)
 

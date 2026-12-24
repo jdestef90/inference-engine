@@ -967,18 +967,19 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             std::vector<std::uint32_t> cached_list;
             std::vector<std::uint32_t> miss_list;
             std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
+            constexpr std::uint32_t kSmallDecodeMaxTopK = 32u;
             const bool small_decode_route =
-                chunk_n == 1 && !act.prefill_math && cfg_.top_k_experts <= 32u;
-            std::uint32_t small_distinct[32];
+                chunk_n == 1 && !act.prefill_math && cfg_.top_k_experts <= kSmallDecodeMaxTopK;
+            std::uint32_t small_distinct[kSmallDecodeMaxTopK];
             std::uint32_t n_small_distinct = 0;
-            std::uint32_t small_cached_ids[32];
-            float small_cached_ws[32];
-            std::uint32_t small_cached_slots[32];
+            std::uint32_t small_cached_ids[kSmallDecodeMaxTopK];
+            float small_cached_ws[kSmallDecodeMaxTopK];
+            std::uint32_t small_cached_slots[kSmallDecodeMaxTopK];
             std::uint32_t n_small_cached = 0;
-            std::uint32_t small_miss_ids[32];
-            float small_miss_ws[32];
+            std::uint32_t small_miss_ids[kSmallDecodeMaxTopK];
+            float small_miss_ws[kSmallDecodeMaxTopK];
             std::uint32_t n_small_miss = 0;
-            ExpertPlacement small_miss_placements[32];
+            ExpertPlacement small_miss_placements[kSmallDecodeMaxTopK];
             if (small_decode_route) {
                 // Fast path for M=1 decode: avoid per-miss-layer heap/hash
                 // allocations for the tiny (top_k <= 32) routed expert set (#218).

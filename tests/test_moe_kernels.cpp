@@ -1121,7 +1121,7 @@ void run_moe_gemv_isolation_bench(TestEnv& env,
     const double comb_ms = gu_ms_med + dn_ms_med;
     const double comb_gbs = moe_bench::gb_per_s(gu_bytes + dn_bytes, comb_ms);
     const char* status = (contended == 0) ? "OK"
-        : ((gu_ms.empty() || dn_ms.empty()) ? "INVALID" : "PROVISIONAL");
+        : ((gu_ms.empty() || dn_ms.empty()) ? "INVALID" : "contended");
 
     std::cout << "[MOE GEMV ISO] shape=" << experts << "/" << top_k
               << " d_model=" << d_model << " d_ff=" << d_ff_exp
@@ -1350,6 +1350,14 @@ TEST_SUITE("MoEKernels") {
         // through the prefill gather-GEMM: identical rows must produce
         // identical columns, and the two paths must agree to F16 precision.
         TestEnv env;
+        // 1 ULP of IEEE-754 binary16 at magnitude |v| (10 mantissa bits; subnormal floor 2^-24).
+        const auto f16_ulp = [](float v) {
+            const float mag = std::abs(v);
+            if (mag < 6.103515625e-5f) {
+                return 5.960464477539063e-8f;
+            }
+            return std::ldexp(1.0f, std::ilogb(mag) - 10);
+        };
         const auto max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b,
                                      std::size_t stride, std::size_t rows_a,
                                      std::size_t rows_b) {
@@ -1360,6 +1368,25 @@ TEST_SUITE("MoEKernels") {
                 }
             }
             return m;
+        };
+        const auto within_f16_tol = [&](const std::vector<float>& a, const std::vector<float>& b,
+                                        std::size_t stride, std::size_t rows_a,
+                                        std::size_t rows_b, float& max_excess) {
+            max_excess = 0.0f;
+            for (std::size_t r = 0; r < rows_b; ++r) {
+                for (std::size_t i = 0; i < stride; ++i) {
+                    const float av = a[(r % rows_a) * stride + i];
+                    const float bv = b[r * stride + i];
+                    const float diff = std::abs(bv - av);
+                    // Allow up to 1 F16 ULP for reduction-order rounding (e.g. IQ3_S
+                    // 0.015625 at magnitude [16, 32)) with a 1e-2 absolute floor.
+                    const float tol = std::max(1e-2f, f16_ulp(std::max(std::abs(av), std::abs(bv))));
+                    if (diff > tol) {
+                        max_excess = std::max(max_excess, diff - tol);
+                    }
+                }
+            }
+            return max_excess == 0.0f;
         };
         for (const bool real_geom : {false, true}) {
             const std::uint32_t d_model = real_geom ? 2816u : 256u;
@@ -1377,9 +1404,12 @@ TEST_SUITE("MoEKernels") {
                               d_model, d_ff, seed, false, true, &batch);
             const float self = max_abs_diff(batch, batch, d_model, 1, 16);
             const float cross = max_abs_diff(single, batch, d_model, 1, 16);
-            INFO("real_geom=" << real_geom << " self=" << self << " cross=" << cross);
+            float cross_excess = 0.0f;
+            const bool cross_ok = within_f16_tol(single, batch, d_model, 1, 16, cross_excess);
+            INFO("real_geom=" << real_geom << " self=" << self << " cross=" << cross
+                              << " cross_excess=" << cross_excess);
             CHECK(self == 0.0f);
-            CHECK(cross <= 1e-2f);
+            CHECK(cross_ok);
         }
     }
 

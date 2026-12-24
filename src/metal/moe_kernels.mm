@@ -43,6 +43,106 @@ constexpr std::size_t align16(std::size_t v) {
     return (v + 15u) & ~std::size_t(15u);
 }
 
+MoEParams make_moe_params(std::uint32_t num_tokens,
+                          std::uint32_t num_experts,
+                          std::uint32_t top_k,
+                          std::uint32_t d_model,
+                          std::uint32_t d_ff_exp,
+                          QuantType wtype,
+                          QuantType down_wtype,
+                          MoEActivation activation,
+                          std::size_t slot_stride_bytes,
+                          std::size_t gate_offset_in_slot,
+                          std::size_t up_offset_in_slot,
+                          std::size_t down_offset_in_slot,
+                          bool x_is_f16,
+                          bool out_is_f16,
+                          bool has_down_scale,
+                          bool has_topk_slots) {
+    return MoEParams{
+        num_tokens,
+        num_experts,
+        top_k,
+        d_model,
+        d_ff_exp,
+        static_cast<std::uint32_t>(wtype),
+        static_cast<std::uint32_t>(activation),
+        (x_is_f16 ? 1u : 0u) | (out_is_f16 ? 2u : 0u) | (has_down_scale ? 4u : 0u) |
+            (has_topk_slots ? 8u : 0u),
+        static_cast<std::uint32_t>(slot_stride_bytes),
+        static_cast<std::uint32_t>(gate_offset_in_slot),
+        static_cast<std::uint32_t>(up_offset_in_slot),
+        static_cast<std::uint32_t>(down_offset_in_slot),
+        static_cast<std::uint32_t>(down_wtype),
+    };
+}
+
+void encode_gate_up_gemv(id<MTLComputeCommandEncoder> enc,
+                         id<MTLComputePipelineState> pso,
+                         id<MTLBuffer> cache_mtl,
+                         NSUInteger cache_off,
+                         id<MTLBuffer> ring_mtl,
+                         NSUInteger ring_off,
+                         id<MTLBuffer> slot_mtl,
+                         NSUInteger slot_off,
+                         id<MTLBuffer> x_mtl,
+                         NSUInteger x_off,
+                         id<MTLBuffer> ids_mtl,
+                         NSUInteger ids_off,
+                         id<MTLBuffer> h_mtl,
+                         NSUInteger h_off,
+                         const MoEParams& params,
+                         id<MTLBuffer> slots_mtl,
+                         NSUInteger slots_off) {
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:cache_mtl offset:cache_off atIndex:0];
+    [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
+    [enc setBuffer:slot_mtl offset:slot_off atIndex:2];
+    [enc setBuffer:x_mtl offset:x_off atIndex:3];
+    [enc setBuffer:ids_mtl offset:ids_off atIndex:4];
+    [enc setBuffer:h_mtl offset:h_off atIndex:5];
+    [enc setBytes:&params length:sizeof(params) atIndex:6];
+    [enc setBuffer:slots_mtl offset:slots_off atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(params.d_ff_exp, 16u), params.top_k, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+}
+
+void encode_down_reduce_gemv(id<MTLComputeCommandEncoder> enc,
+                             id<MTLComputePipelineState> pso,
+                             id<MTLBuffer> cache_mtl,
+                             NSUInteger cache_off,
+                             id<MTLBuffer> ring_mtl,
+                             NSUInteger ring_off,
+                             id<MTLBuffer> slot_mtl,
+                             NSUInteger slot_off,
+                             id<MTLBuffer> scale_mtl,
+                             NSUInteger scale_off,
+                             id<MTLBuffer> h_mtl,
+                             NSUInteger h_off,
+                             id<MTLBuffer> ids_mtl,
+                             NSUInteger ids_off,
+                             id<MTLBuffer> w_mtl,
+                             NSUInteger w_off,
+                             id<MTLBuffer> out_mtl,
+                             NSUInteger out_off,
+                             const MoEParams& params,
+                             id<MTLBuffer> slots_mtl,
+                             NSUInteger slots_off) {
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:cache_mtl offset:cache_off atIndex:0];
+    [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
+    [enc setBuffer:slot_mtl offset:slot_off atIndex:2];
+    [enc setBuffer:scale_mtl offset:scale_off atIndex:3];
+    [enc setBuffer:h_mtl offset:h_off atIndex:4];
+    [enc setBuffer:ids_mtl offset:ids_off atIndex:5];
+    [enc setBuffer:w_mtl offset:w_off atIndex:6];
+    [enc setBuffer:out_mtl offset:out_off atIndex:7];
+    [enc setBytes:&params length:sizeof(params) atIndex:8];
+    [enc setBuffer:slots_mtl offset:slots_off atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(params.d_model, 16u), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+}
+
 struct PrefillScratchLayout {
     std::size_t indirect_gate_up_off;
     std::size_t indirect_down_off;
@@ -211,22 +311,10 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         throw std::runtime_error("failed to create MTLComputeCommandEncoder");
     }
 
-    const MoEParams params{
-        num_tokens,
-        num_experts,
-        top_k,
-        d_model,
-        d_ff_exp,
-        static_cast<std::uint32_t>(wtype),
-        static_cast<std::uint32_t>(activation),
-        (x_is_f16 ? 1u : 0u) | (out_is_f16 ? 2u : 0u) | (down_scale_buf != nullptr ? 4u : 0u) |
-            (topk_slots_buf != nullptr ? 8u : 0u),
-        static_cast<std::uint32_t>(slot_stride_bytes),
-        static_cast<std::uint32_t>(gate_offset_in_slot),
-        static_cast<std::uint32_t>(up_offset_in_slot),
-        static_cast<std::uint32_t>(down_offset_in_slot),
-        static_cast<std::uint32_t>(down_wtype),
-    };
+    const MoEParams params = make_moe_params(
+        num_tokens, num_experts, top_k, d_model, d_ff_exp, wtype, down_wtype, activation,
+        slot_stride_bytes, gate_offset_in_slot, up_offset_in_slot, down_offset_in_slot,
+        x_is_f16, out_is_f16, down_scale_buf != nullptr, topk_slots_buf != nullptr);
 
     id<MTLBuffer> cache_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(expert_cache_buf);
     id<MTLBuffer> ring_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(
@@ -249,32 +337,18 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
 
     if (num_tokens == 1u && !force_prefill) {
         // 1. Gate + Up + Activation
-        [enc setComputePipelineState:impl_->gemv_pipeline("moe_gate_up_gemv", static_cast<std::uint32_t>(wtype))];
-        [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
-        [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
-        [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
-        [enc setBuffer:x_mtl offset:x_offset atIndex:3];
-        [enc setBuffer:ids_mtl offset:topk_ids_offset atIndex:4];
-        [enc setBuffer:scratch_mtl offset:scratch_offset atIndex:5];
-        [enc setBytes:&params length:sizeof(params) atIndex:6];
-        [enc setBuffer:slots_mtl offset:slots_off atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_ff_exp, 16u), top_k, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        encode_gate_up_gemv(
+            enc, impl_->gemv_pipeline("moe_gate_up_gemv", static_cast<std::uint32_t>(wtype)),
+            cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
+            x_mtl, x_offset, ids_mtl, topk_ids_offset, scratch_mtl, scratch_offset,
+            params, slots_mtl, slots_off);
 
         // 2. Down + Weighted Top-k Reduction
-        [enc setComputePipelineState:impl_->gemv_pipeline("moe_down_reduce_gemv", static_cast<std::uint32_t>(down_wtype))];
-        [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
-        [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
-        [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
-        [enc setBuffer:scale_mtl offset:scale_off atIndex:3];
-        [enc setBuffer:scratch_mtl offset:scratch_offset atIndex:4];
-        [enc setBuffer:ids_mtl offset:topk_ids_offset atIndex:5];
-        [enc setBuffer:w_mtl offset:topk_weights_offset atIndex:6];
-        [enc setBuffer:out_mtl offset:out_offset atIndex:7];
-        [enc setBytes:&params length:sizeof(params) atIndex:8];
-        [enc setBuffer:slots_mtl offset:slots_off atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_model, 16u), 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        encode_down_reduce_gemv(
+            enc, impl_->gemv_pipeline("moe_down_reduce_gemv", static_cast<std::uint32_t>(down_wtype)),
+            cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
+            scale_mtl, scale_off, scratch_mtl, scratch_offset, ids_mtl, topk_ids_offset,
+            w_mtl, topk_weights_offset, out_mtl, out_offset, params, slots_mtl, slots_off);
     } else {
         const auto lay = compute_prefill_layout(num_tokens, num_experts, top_k, d_model, d_ff_exp);
 
@@ -376,22 +450,10 @@ void MoEKernels::encode_moe_gemv_bench(void* command_buffer,
         throw std::runtime_error("failed to create MTLComputeCommandEncoder");
     }
 
-    const MoEParams params{
-        1u,
-        num_experts,
-        top_k,
-        d_model,
-        d_ff_exp,
-        static_cast<std::uint32_t>(wtype),
-        static_cast<std::uint32_t>(activation),
-        (x_is_f16 ? 1u : 0u) | (out_is_f16 ? 2u : 0u) | (down_scale_buf != nullptr ? 4u : 0u) |
-            (topk_slots_buf != nullptr ? 8u : 0u),
-        static_cast<std::uint32_t>(slot_stride_bytes),
-        static_cast<std::uint32_t>(gate_offset_in_slot),
-        static_cast<std::uint32_t>(up_offset_in_slot),
-        static_cast<std::uint32_t>(down_offset_in_slot),
-        static_cast<std::uint32_t>(down_wtype),
-    };
+    const MoEParams params = make_moe_params(
+        1u, num_experts, top_k, d_model, d_ff_exp, wtype, down_wtype, activation,
+        slot_stride_bytes, gate_offset_in_slot, up_offset_in_slot, down_offset_in_slot,
+        x_is_f16, out_is_f16, down_scale_buf != nullptr, topk_slots_buf != nullptr);
 
     id<MTLBuffer> cache_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(expert_cache_buf);
     id<MTLBuffer> ring_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(
@@ -411,33 +473,19 @@ void MoEKernels::encode_moe_gemv_bench(void* command_buffer,
     const NSUInteger slots_off = topk_slots_buf != nullptr ? topk_slots_offset : topk_ids_offset;
 
     if (kernel == GemvBenchKernel::GateUp) {
-        [enc setComputePipelineState:impl_->gemv_pipeline("moe_gate_up_gemv", static_cast<std::uint32_t>(wtype))];
-        [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
-        [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
-        [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
-        [enc setBuffer:x_mtl offset:x_offset atIndex:3];
-        [enc setBuffer:ids_mtl offset:topk_ids_offset atIndex:4];
-        [enc setBuffer:h_mtl offset:h_offset atIndex:5];
-        [enc setBytes:&params length:sizeof(params) atIndex:6];
-        [enc setBuffer:slots_mtl offset:slots_off atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_ff_exp, 16u), top_k, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        encode_gate_up_gemv(
+            enc, impl_->gemv_pipeline("moe_gate_up_gemv", static_cast<std::uint32_t>(wtype)),
+            cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
+            x_mtl, x_offset, ids_mtl, topk_ids_offset, h_mtl, h_offset,
+            params, slots_mtl, slots_off);
         return;
     }
 
-    [enc setComputePipelineState:impl_->gemv_pipeline("moe_down_reduce_gemv", static_cast<std::uint32_t>(down_wtype))];
-    [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
-    [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
-    [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
-    [enc setBuffer:scale_mtl offset:scale_off atIndex:3];
-    [enc setBuffer:h_mtl offset:h_offset atIndex:4];
-    [enc setBuffer:ids_mtl offset:topk_ids_offset atIndex:5];
-    [enc setBuffer:w_mtl offset:topk_weights_offset atIndex:6];
-    [enc setBuffer:out_mtl offset:out_offset atIndex:7];
-    [enc setBytes:&params length:sizeof(params) atIndex:8];
-    [enc setBuffer:slots_mtl offset:slots_off atIndex:9];
-    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_model, 16u), 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    encode_down_reduce_gemv(
+        enc, impl_->gemv_pipeline("moe_down_reduce_gemv", static_cast<std::uint32_t>(down_wtype)),
+        cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
+        scale_mtl, scale_off, h_mtl, h_offset, ids_mtl, topk_ids_offset,
+        w_mtl, topk_weights_offset, out_mtl, out_offset, params, slots_mtl, slots_off);
 }
 
 void MoEKernels::encode_moe_gemm_bench(void* command_buffer,
