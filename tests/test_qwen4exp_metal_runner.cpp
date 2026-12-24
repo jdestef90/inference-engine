@@ -711,12 +711,13 @@ TEST_CASE("qwen4exp Metal Prefix State is accounted in the Memory Ledger") {
         kv_reserved = pp.reserved_ledger_bytes();
         CHECK(kv_reserved > 0);
         CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == kv_reserved);
-        // The sparse indexer needs F16 KV Pages, so a Q8_0 pool reserves only
-        // the K/V pages and not an indexer K cache that is never read.
-        CHECK(pp.kv_pages().indexer_page_bytes() == 0);
+        // Both F16 and Q8_0 KV Pages support the sparse indexer, so the pool
+        // reserves the indexer K cache alongside K and V pages.
+        CHECK(pp.kv_pages().indexer_page_bytes() > 0);
         const std::uint64_t expected = page_align(
             static_cast<std::uint64_t>(runner.config().full_attention_count()) *
-            2ULL * pp.page_bytes() * pp.max_pool_pages());
+            (2ULL * pp.page_bytes() + pp.kv_pages().indexer_page_bytes()) *
+            pp.max_pool_pages());
         CHECK(kv_reserved == expected);
 
         auto state = runner.create_state(512, m1infer::metal::KvQuantType::Q8_0);

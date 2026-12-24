@@ -345,6 +345,19 @@ TEST_CASE("Slice 2b: Abort-boundary checkpoint threshold (>= 1,024 new tokens)")
     CHECK(m2_after.cache_n == 1024);
     REQUIRE(m2_after.checkpoint != nullptr);
     CHECK(m2_after.checkpoint->kind == CheckpointKind::AbortBoundary);
+
+    // ADR-0011: Abort at a 4,096-token Expert-Streamed chunk boundary preserves
+    // the AbortBoundary checkpoint cleanly for warm retry.
+    auto t_4k = make_tokens(4096, 3000);
+    auto m3 = cache.lookup(t_4k);
+    auto p3 = cache.begin_branch_write(t_4k, m3);
+    PrefixCheckpointData cp_4k;
+    cp_4k.accounted_bytes = 1 * kMb;
+    cache.abort_branch_write(p3.pin_handle, t_4k, p3, /*branch_id=*/3, cp_4k);
+    auto m3_after = cache.lookup(t_4k);
+    CHECK(m3_after.cache_n == 4096);
+    REQUIRE(m3_after.checkpoint != nullptr);
+    CHECK(m3_after.checkpoint->kind == CheckpointKind::AbortBoundary);
 }
 
 TEST_CASE("Slice 3: Branch-aware refcounted LRU and 3-session interleaved simulation (~64K + 2x ~16-32K + ~2K)") {

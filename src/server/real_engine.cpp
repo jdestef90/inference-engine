@@ -646,6 +646,7 @@ public:
     }
 
     void set_prefill_chunk_tokens(std::uint32_t tokens) override {
+        chunk_override_set_ = true;
         desired_chunk_tokens_ = tokens;
         if (runner_) runner_->prefill_runner().set_max_chunk_tokens(tokens);
         if (moe_runner_) moe_runner_->set_max_chunk_tokens(tokens);
@@ -749,10 +750,22 @@ private:
             MoeRunnerOptions ropts;
             ropts.shader_dir = cfg_.shader_dir;
             ropts.no_shader_cache = cfg_.no_shader_cache;
-            ropts.max_chunk_tokens = core::kDefaultPrefillChunkTokens;
-            moe_runner_ = std::make_unique<MoeRunner>(*moe_pool_, moe_cfg_, &ledger_, ropts);
-            if (desired_chunk_tokens_ != core::kDefaultPrefillChunkTokens) {
-                moe_runner_->set_max_chunk_tokens(desired_chunk_tokens_);
+            // ADR-0011: Expert-Streamed defaults to 4,096-token chunks when the
+            // Memory Ledger has headroom for the larger activation scratch,
+            // falling back to 2,048 when tight.
+            const std::uint32_t preferred_chunk =
+                core::default_prefill_chunk_tokens(core::ResidencyMode::ExpertStreamed, true);
+            ropts.max_chunk_tokens = preferred_chunk;
+            try {
+                moe_runner_ = std::make_unique<MoeRunner>(*moe_pool_, moe_cfg_, &ledger_, ropts);
+            } catch (const std::bad_alloc&) {
+                ropts.max_chunk_tokens =
+                    core::default_prefill_chunk_tokens(core::ResidencyMode::ExpertStreamed, false);
+                moe_runner_ = std::make_unique<MoeRunner>(*moe_pool_, moe_cfg_, &ledger_, ropts);
+            }
+            if (chunk_override_set_ && desired_chunk_tokens_ != ropts.max_chunk_tokens) {
+                moe_runner_->set_max_chunk_tokens(
+                    std::min(desired_chunk_tokens_, ropts.max_chunk_tokens));
             }
             prefix_store_ = std::make_unique<core::PrefixStore>(ps_cfg);
             prefix_store_->set_expert_streaming_busy_hook(
@@ -773,9 +786,10 @@ private:
         ropts.no_shader_cache = cfg_.no_shader_cache;
         // Always allocate scratch at the 2048 ceiling so a memory-pressure
         // step-down can later be restored; apply the desired chunk after.
-        ropts.max_chunk_tokens = core::kDefaultPrefillChunkTokens;
+        ropts.max_chunk_tokens =
+            core::default_prefill_chunk_tokens(core::ResidencyMode::RamResident);
         runner_ = std::make_unique<DenseRunner>(pack, *pool_, ropts, &ledger_);
-        if (desired_chunk_tokens_ != core::kDefaultPrefillChunkTokens) {
+        if (chunk_override_set_ && desired_chunk_tokens_ != ropts.max_chunk_tokens) {
             runner_->prefill_runner().set_max_chunk_tokens(desired_chunk_tokens_);
         }
         Traits::load_extra(cfg_, entry, ledger_, *pool_, *runner_, extra_);
@@ -1036,7 +1050,8 @@ private:
     std::unique_ptr<core::PrefixStore> prefix_store_;
     std::filesystem::path loaded_path_;
     std::string loaded_id_;
-    std::uint32_t desired_chunk_tokens_ = 2048;
+    std::uint32_t desired_chunk_tokens_ = core::kDefaultRamResidentPrefillChunkTokens;
+    bool chunk_override_set_ = false;
     std::uint32_t pool_pages_ = 0;
     std::function<bool(std::size_t)> trim_callback_;
 };
@@ -1205,15 +1220,13 @@ public:
         st.has_ple_cache = ple_cache_ != nullptr;
         if (ple_cache_) st.ple_cache = ple_cache_->stats();
         if (runner_) {
-            // The indexer's gather-attention kernel reads F16 KV Pages, so the
-            // served Q8_0 path reports it as unavailable instead of silently
-            // running dense.
             st.has_sparse_indexer = true;
             st.sparse_indexer_enabled = runner_->sparse_indexer_supported();
             if (!st.sparse_indexer_enabled) {
                 st.sparse_indexer_reason =
-                    runner_->kv_type() == metal::KvQuantType::Q8_0
-                        ? "Q8_0 KV Pages: sparse gather attention requires F16"
+                    (runner_->kv_type() != metal::KvQuantType::F16 &&
+                     runner_->kv_type() != metal::KvQuantType::Q8_0)
+                        ? "unsupported KV quant type for sparse gather attention"
                         : "model has no sparse indexer geometry";
             }
         }
@@ -1255,9 +1268,13 @@ public:
     }
 
     void set_prefill_chunk_tokens(std::uint32_t tokens) override {
+        chunk_override_set_ = true;
         desired_chunk_tokens_ = tokens;
     }
-    std::uint32_t prefill_chunk_tokens() const override { return desired_chunk_tokens_; }
+    std::uint32_t prefill_chunk_tokens() const override {
+        if (runner_ || chunk_override_set_) return desired_chunk_tokens_;
+        return core::kDefaultRamResidentPrefillChunkTokens;
+    }
 
     std::unique_ptr<GenerationSession> begin_turn(
         std::span<const std::int32_t> ids, std::uint32_t gen_cap,
@@ -1304,7 +1321,11 @@ private:
             core::Qwen4ExpMetalRunnerOptions ropts;
             ropts.shader_dir = cfg_.shader_dir;
             ropts.no_shader_cache = cfg_.no_shader_cache;
-            ropts.max_chunk_tokens = core::kDefaultPrefillChunkTokens;
+            // ADR-0011: Expert-Streamed defaults to 4,096-token chunks when the
+            // Memory Ledger has headroom for the larger activation scratch,
+            // falling back to 2,048 when tight.
+            ropts.max_chunk_tokens =
+                core::default_prefill_chunk_tokens(core::ResidencyMode::ExpertStreamed, true);
             ropts.kv_type = metal::KvQuantType::Q8_0;
             // ADR-0006 partition: split the fixed Prefix State cap between KV
             // Pages and opaque SSM/PLE checkpoints, and never size the pool
@@ -1326,7 +1347,18 @@ private:
             // checkpoints; the KV pool itself reserved only half above, so
             // the two together stay within the ADR-0006 Prefix State cap.
             ropts.prefix_max_ram_bytes = prefix_cap;
-            runner_ = std::make_unique<core::Qwen4ExpMetalRunner>(*moe_pool_, &ledger_, ropts);
+            try {
+                runner_ = std::make_unique<core::Qwen4ExpMetalRunner>(*moe_pool_, &ledger_, ropts);
+            } catch (const std::bad_alloc&) {
+                ropts.max_chunk_tokens =
+                    core::default_prefill_chunk_tokens(core::ResidencyMode::ExpertStreamed, false);
+                runner_ = std::make_unique<core::Qwen4ExpMetalRunner>(*moe_pool_, &ledger_, ropts);
+            }
+            if (!chunk_override_set_) {
+                desired_chunk_tokens_ = ropts.max_chunk_tokens;
+            } else if (desired_chunk_tokens_ > ropts.max_chunk_tokens) {
+                desired_chunk_tokens_ = ropts.max_chunk_tokens;
+            }
 
             open_ple_cache(pack);
             if (ple_cache_) runner_->attach_ple_cache(ple_cache_.get());
@@ -1470,7 +1502,8 @@ private:
     std::unique_ptr<core::PleTableCache> ple_cache_;
     std::filesystem::path loaded_path_;
     std::string loaded_id_;
-    std::uint32_t desired_chunk_tokens_ = 2048;
+    std::uint32_t desired_chunk_tokens_ = core::kDefaultRamResidentPrefillChunkTokens;
+    bool chunk_override_set_ = false;
     std::function<bool(std::size_t)> trim_callback_;
 };
 
@@ -1764,6 +1797,7 @@ public:
     }
 
     void set_prefill_chunk_tokens(std::uint32_t tokens) override {
+        chunk_override_set_ = true;
         desired_chunk_tokens_ = tokens;
         if (qwen35_) qwen35_->set_prefill_chunk_tokens(tokens);
         if (qwen3next_) qwen3next_->set_prefill_chunk_tokens(tokens);
@@ -1776,11 +1810,8 @@ public:
         if (qwen3next_ && qwen3next_->loaded()) return qwen3next_->prefill_chunk_tokens();
         if (gemma4_ && gemma4_->loaded()) return gemma4_->prefill_chunk_tokens();
         if (qwen4_ && qwen4_->loaded()) return qwen4_->prefill_chunk_tokens();
-        if (qwen35_) return qwen35_->prefill_chunk_tokens();
-        if (qwen3next_) return qwen3next_->prefill_chunk_tokens();
-        if (gemma4_) return gemma4_->prefill_chunk_tokens();
-        if (qwen4_) return qwen4_->prefill_chunk_tokens();
-        return desired_chunk_tokens_;
+        if (chunk_override_set_) return desired_chunk_tokens_;
+        return core::kDefaultRamResidentPrefillChunkTokens;
     }
 
     void unload() override {
@@ -1841,7 +1872,7 @@ private:
 
     void configure(FamilyStrategy& s) {
         if (trim_callback_) s.set_expert_cache_trim_callback(trim_callback_);
-        if (desired_chunk_tokens_ != 2048) s.set_prefill_chunk_tokens(desired_chunk_tokens_);
+        if (chunk_override_set_) s.set_prefill_chunk_tokens(desired_chunk_tokens_);
     }
 
     FamilyStrategy& strategy_for(const core::ModelDescriptor& entry) {
@@ -1867,7 +1898,8 @@ private:
     std::unique_ptr<Qwen4ExpFamilyStrategy> qwen4_;
     mutable std::mutex arch_mutex_;
     mutable std::map<std::string, std::string> arch_cache_;
-    std::uint32_t desired_chunk_tokens_ = 2048;
+    std::uint32_t desired_chunk_tokens_ = core::kDefaultRamResidentPrefillChunkTokens;
+    bool chunk_override_set_ = false;
     std::function<bool(std::size_t)> trim_callback_;
 };
 

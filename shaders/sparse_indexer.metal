@@ -315,3 +315,85 @@ kernel void si_gather_attention(
         out[q_base + (b << 5) + lane] = half(o_reg[b] * inv_l);
     }
 }
+
+// Sparse gather attention over Q8_0 KV pages with inline dequantization.
+// Each 32-element block is stored as 34 bytes: half scale `d` followed by
+// 32 signed int8 quants (identical layout to fa_paged_q8_0).
+kernel void si_gather_attention_q8_0(
+    device const half* q_in [[buffer(0)]],
+    device const uchar* k_pages [[buffer(1)]],
+    device const uchar* v_pages [[buffer(2)]],
+    device const uint* page_table [[buffer(3)]],
+    device const uint* selection [[buffer(4)]],
+    device half* out [[buffer(5)]],
+    constant si_GatherParams& p [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid_in_tg [[thread_position_in_threadgroup]],
+    uint3 tg_size [[threads_per_threadgroup]]) {
+    const uint lane = tid_in_tg.x;
+    const uint sg = tid_in_tg.y;
+    const uint q_idx = tgid.x * tg_size.y + sg;
+    if (q_idx >= p.n_q_tokens) {
+        return;
+    }
+
+    const uint qh = tgid.y;
+    const uint gqa = p.n_q_heads / p.n_kv_heads;
+    const uint kvh = qh / gqa;
+    const uint q_pos = p.q_start_pos + q_idx;
+    const uint n_blocks = p.d_head >> 5;
+
+    float q_reg[16];
+    float o_reg[16];
+    const ulong q_base = (ulong(q_idx) * p.n_q_heads + qh) * p.d_head;
+    for (uint b = 0; b < n_blocks; ++b) {
+        q_reg[b] = float(q_in[q_base + (b << 5) + lane]);
+        o_reg[b] = 0.0f;
+    }
+
+    const ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * n_blocks * 34;
+    const ulong head_stride = ulong(p.page_tokens) * n_blocks * 34;
+    const ulong tok_stride = ulong(n_blocks) * 34;
+
+    float m_prev = -INFINITY;
+    float l_prev = 0.0f;
+
+    const ulong sel_row = ulong(q_idx) * p.top_k;
+    for (uint s = 0; s < p.sel_count; ++s) {
+        const uint block = selection[sel_row + s];
+        const uint pos_begin = block * p.compress_ratio;
+        const uint pos_end = min(pos_begin + p.compress_ratio, min(p.kv_len, q_pos + 1u));
+        for (uint pos = pos_begin; pos < pos_end; ++pos) {
+            const uint lp = pos / p.page_tokens;
+            const uint tok_in_page = pos % p.page_tokens;
+            const uint phys = page_table[lp];
+            const ulong tok_base = ulong(phys) * page_stride + ulong(kvh) * head_stride +
+                                   ulong(tok_in_page) * tok_stride;
+            float partial = 0.0f;
+            for (uint b = 0; b < n_blocks; ++b) {
+                const ulong blk = tok_base + ulong(b) * 34;
+                const float kd = float(*(device const half*)(k_pages + blk));
+                const float kq = float(*(device const char*)(k_pages + blk + 2 + lane));
+                partial += q_reg[b] * (kd * kq);
+            }
+            const float score = simd_sum(partial) * p.attn_scale;
+            const float m_new = max(m_prev, score);
+            const float alpha = exp(m_prev - m_new);
+            const float prob = exp(score - m_new);
+            l_prev = l_prev * alpha + prob;
+            m_prev = m_new;
+
+            for (uint b = 0; b < n_blocks; ++b) {
+                const ulong blk = tok_base + ulong(b) * 34;
+                const float vd = float(*(device const half*)(v_pages + blk));
+                const float vq = float(*(device const char*)(v_pages + blk + 2 + lane));
+                o_reg[b] = o_reg[b] * alpha + prob * (vd * vq);
+            }
+        }
+    }
+
+    const float inv_l = (l_prev > 0.0f) ? (1.0f / l_prev) : 0.0f;
+    for (uint b = 0; b < n_blocks; ++b) {
+        out[q_base + (b << 5) + lane] = half(o_reg[b] * inv_l);
+    }
+}

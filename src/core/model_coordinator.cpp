@@ -20,6 +20,7 @@ ModelCoordinator::ModelCoordinator(CoordinatedEngine* engine, Clock clock)
     } catch (const std::exception&) {
     }
     if (chunk_tokens_ == 0) chunk_tokens_ = kCoordinatorDefaultChunkTokens;
+    base_chunk_tokens_ = chunk_tokens_;
 }
 
 ModelCoordinator::~ModelCoordinator() {
@@ -99,12 +100,21 @@ SwapOutcome ModelCoordinator::ensure_loaded_locked(const ModelDescriptor& entry,
     // Step 4: load incoming weights/pools (Prefix Store attached here;
     // step 5, prefix restore, runs in the following generate prefill).
     engine_->load_model(entry, on_keepalive);
+    std::uint32_t loaded_chunk = 0;
+    try {
+        loaded_chunk = engine_->prefill_chunk_tokens();
+    } catch (const std::exception&) {
+    }
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         state_ = CoordinatorState::Loaded;
         loaded_path_ = canonical;
         loaded_id_ = entry.id;
         idle_evict_sec_ = entry.idle_evict_sec;
+        if (pressure_rung_ == 0 && loaded_chunk > 0) {
+            base_chunk_tokens_ = loaded_chunk;
+            chunk_tokens_ = loaded_chunk;
+        }
         touch_activity_locked();
     }
     const double swap_ms =
@@ -223,16 +233,18 @@ void ModelCoordinator::handle_memory_pressure(MemoryPressureLevel level) {
     std::lock_guard<std::mutex> pressure_lock(pressure_mutex_);
     if (level == MemoryPressureLevel::Normal) {
         std::uint32_t chunk = 0;
+        std::uint32_t base_chunk = kCoordinatorDefaultChunkTokens;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             pressure_rung_ = 0;
             rejecting_ = false;
             chunk = chunk_tokens_;
+            base_chunk = base_chunk_tokens_;
         }
-        if (chunk != kCoordinatorDefaultChunkTokens) {
-            engine_->set_prefill_chunk_tokens(kCoordinatorDefaultChunkTokens);
+        if (chunk != base_chunk) {
+            engine_->set_prefill_chunk_tokens(base_chunk);
             std::lock_guard<std::mutex> lock(state_mutex_);
-            chunk_tokens_ = kCoordinatorDefaultChunkTokens;
+            chunk_tokens_ = base_chunk;
         }
         return;
     }
@@ -242,41 +254,49 @@ void ModelCoordinator::handle_memory_pressure(MemoryPressureLevel level) {
     std::unique_lock<std::mutex> turn_lock(turn_mutex_, std::try_to_lock);
     const bool have_turn_lock = turn_lock.owns_lock();
 
-    auto run_rung = [&](int rung) {
-        switch (rung) {
-        case 1: // shed cold Prefix State (flushed to the Prefix Store first)
-            if (have_turn_lock) (void)engine_->shed_cold_prefix_state();
-            break;
-        case 2: // pluggable Expert Cache trim, 256 MiB steps
-            if (have_turn_lock) (void)engine_->trim_expert_cache(kExpertCacheTrimStepBytes);
-            break;
-        case 3:
-            engine_->set_prefill_chunk_tokens(kCoordinatorMidChunkTokens);
-            break;
-        case 4:
-            engine_->set_prefill_chunk_tokens(kCoordinatorMinChunkTokens);
-            break;
-        default: // rung 5: retryable 503 to new turns rather than paging to swap
-            break;
+    // Build chunk step-downs strictly below base_chunk_tokens_ down to 512.
+    // 4096 -> {2048, 1024, 512} (rungs 3, 4, 5; reject at rung 6)
+    // 2048 -> {1024, 512}       (rungs 3, 4;    reject at rung 5)
+    std::uint32_t chunk_steps[3] = {0, 0, 0};
+    int n_chunk_steps = 0;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        const std::uint32_t base = base_chunk_tokens_;
+        for (const std::uint32_t candidate :
+             {kCoordinatorDefaultChunkTokens, kCoordinatorMidChunkTokens,
+              kCoordinatorMinChunkTokens}) {
+            if (candidate < base) {
+                chunk_steps[n_chunk_steps++] = candidate;
+            }
         }
+    }
+    const int reject_rung = 3 + n_chunk_steps;
+
+    auto run_rung = [&](int rung) {
+        if (rung == 1) { // shed cold Prefix State (flushed to the Prefix Store first)
+            if (have_turn_lock) (void)engine_->shed_cold_prefix_state();
+        } else if (rung == 2) { // pluggable Expert Cache trim, 256 MiB steps
+            if (have_turn_lock) (void)engine_->trim_expert_cache(kExpertCacheTrimStepBytes);
+        } else if (rung >= 3 && rung < reject_rung) {
+            engine_->set_prefill_chunk_tokens(chunk_steps[rung - 3]);
+        }
+        // reject_rung: retryable 503 to new turns rather than paging to swap
     };
 
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (level == MemoryPressureLevel::Critical) {
-        for (int rung = pressure_rung_ + 1; rung <= 5; ++rung) {
+        for (int rung = pressure_rung_ + 1; rung <= reject_rung; ++rung) {
             run_rung(rung);
             pressure_rung_ = rung;
-            if (rung == 3) chunk_tokens_ = kCoordinatorMidChunkTokens;
-            if (rung == 4) chunk_tokens_ = kCoordinatorMinChunkTokens;
-            if (rung == 5) rejecting_ = true;
+            if (rung >= 3 && rung < reject_rung) chunk_tokens_ = chunk_steps[rung - 3];
+            if (rung == reject_rung) rejecting_ = true;
         }
     } else {
-        const int rung = std::min(5, pressure_rung_ + 1);
+        const int rung = std::min(reject_rung, pressure_rung_ + 1);
         run_rung(rung);
         pressure_rung_ = rung;
-        if (rung == 3) chunk_tokens_ = kCoordinatorMidChunkTokens;
-        if (rung == 4) chunk_tokens_ = kCoordinatorMinChunkTokens;
-        if (rung == 5) rejecting_ = true;
+        if (rung >= 3 && rung < reject_rung) chunk_tokens_ = chunk_steps[rung - 3];
+        if (rung == reject_rung) rejecting_ = true;
     }
 }
 
