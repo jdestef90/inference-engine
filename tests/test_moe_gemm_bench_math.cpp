@@ -47,6 +47,22 @@ TEST_SUITE("MoEGemmBenchMath") {
         CHECK(tflops(1e12, -1.0) == 0.0);
     }
 
+    TEST_CASE("M=1 GEMV weight bytes and GB/s match gate+up and down footprints") {
+        // Qwen3.6-35B-A3B IQ4_XS: 256/8, d_model=2048, d_ff=512.
+        // 2048 / 256 = 8 blocks * 136 B = 1088 B per gate/up row.
+        // 512 / 256 = 2 blocks * 136 B = 272 B per down row.
+        const double gu = gate_up_weight_bytes(8, 512, 1088);
+        const double dn = down_weight_bytes(8, 2048, 272);
+        CHECK(gu == doctest::Approx(2.0 * 8 * 512 * 1088));
+        CHECK(dn == doctest::Approx(8 * 2048 * 272));
+        // Gate+up reads exactly 2x the weight bytes of down at the same quant.
+        CHECK(gu == doctest::Approx(2.0 * dn));
+        // 1e9 bytes in 100 ms = 10 GB/s; non-positive ms guards to 0.
+        CHECK(gb_per_s(1e9, 100.0) == doctest::Approx(10.0));
+        CHECK(gb_per_s(1e9, 0.0) == 0.0);
+        CHECK(gb_per_s(1e9, -5.0) == 0.0);
+    }
+
     TEST_CASE("median matches the dense harness convention") {
         CHECK(median({}) == 0.0);
         CHECK(median({7.0}) == 7.0);

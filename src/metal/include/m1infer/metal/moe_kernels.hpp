@@ -75,6 +75,52 @@ public:
         Down = 2,             // production moe_down_gemm
     };
 
+    // Isolation benchmark selector for the M=1 decode MoE GEMV kernels (#226).
+    enum class GemvBenchKernel : std::uint8_t {
+        GateUp = 0,     // production moe_gate_up_gemv
+        DownReduce = 1, // production moe_down_reduce_gemv
+    };
+
+    // Encodes only the selected M=1 decode MoE GEMV kernel with the exact same
+    // buffer bindings, params, and dispatch geometry as encode_moe_forward's
+    // decode branch, so gate_up and down_reduce can be GPU-timestamped in
+    // isolation (#226).
+    void encode_moe_gemv_bench(void* command_buffer,
+                               GemvBenchKernel kernel,
+                               QuantType wtype,
+                               QuantType down_wtype,
+                               MoEActivation activation,
+                               const void* expert_cache_buf,
+                               std::size_t expert_cache_offset,
+                               const void* staging_ring_buf,
+                               std::size_t staging_ring_offset,
+                               const void* slot_table_buf,
+                               std::size_t slot_table_offset,
+                               std::size_t slot_stride_bytes,
+                               std::size_t gate_offset_in_slot,
+                               std::size_t up_offset_in_slot,
+                               std::size_t down_offset_in_slot,
+                               const void* down_scale_buf,
+                               std::size_t down_scale_offset,
+                               const void* x_buf,
+                               std::size_t x_offset,
+                               const void* topk_ids_buf,
+                               std::size_t topk_ids_offset,
+                               const void* topk_weights_buf,
+                               std::size_t topk_weights_offset,
+                               void* h_buf,
+                               std::size_t h_offset,
+                               void* out_buf,
+                               std::size_t out_offset,
+                               std::uint32_t num_experts,
+                               std::uint32_t top_k,
+                               std::uint32_t d_model,
+                               std::uint32_t d_ff_exp,
+                               bool x_is_f16 = true,
+                               bool out_is_f16 = true,
+                               const void* topk_slots_buf = nullptr,
+                               std::size_t topk_slots_offset = 0);
+
     // Experimental entry point (#220): encodes only the gather-GEMM dispatch
     // selected by `kernel`, against routing scratch (sorted_pairs, tile_info,
     // indirect args) already populated by a prior encode_moe_forward on the
