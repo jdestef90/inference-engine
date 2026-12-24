@@ -964,7 +964,66 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             // Mode B: cached-first wave splitting.
             prof.start();
             std::vector<std::uint32_t> distinct;
-            {
+            std::vector<std::uint32_t> cached_list;
+            std::vector<std::uint32_t> miss_list;
+            std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
+            const bool small_decode_route =
+                chunk_n == 1 && !act.prefill_math && cfg_.top_k_experts <= 32u;
+            std::uint32_t small_distinct[32];
+            std::uint32_t n_small_distinct = 0;
+            std::uint32_t small_cached_ids[32];
+            float small_cached_ws[32];
+            std::uint32_t small_cached_slots[32];
+            std::uint32_t n_small_cached = 0;
+            std::uint32_t small_miss_ids[32];
+            float small_miss_ws[32];
+            std::uint32_t n_small_miss = 0;
+            ExpertPlacement small_miss_placements[32];
+            if (small_decode_route) {
+                // Fast path for M=1 decode: avoid per-miss-layer heap/hash
+                // allocations for the tiny (top_k <= 32) routed expert set (#218).
+                for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+                    const std::uint32_t e = routes[0].ids[k];
+                    const float w = routes[0].weights[k];
+                    bool seen = false;
+                    for (std::uint32_t i = 0; i < n_small_distinct; ++i) {
+                        if (small_distinct[i] == e) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) {
+                        small_distinct[n_small_distinct++] = e;
+                        if (const auto slot = cache.lookup(expert_key(l, e)); slot.has_value()) {
+                            small_cached_ids[n_small_cached] = e;
+                            small_cached_ws[n_small_cached] = w;
+                            small_cached_slots[n_small_cached] = *slot;
+                            ++n_small_cached;
+                        } else {
+                            small_miss_ids[n_small_miss] = e;
+                            small_miss_ws[n_small_miss] = w;
+                            ++n_small_miss;
+                        }
+                    } else {
+                        bool is_cached = false;
+                        for (std::uint32_t i = 0; i < n_small_cached; ++i) {
+                            if (small_cached_ids[i] == e) {
+                                small_cached_ids[n_small_cached] = e;
+                                small_cached_ws[n_small_cached] = w;
+                                small_cached_slots[n_small_cached] = small_cached_slots[i];
+                                ++n_small_cached;
+                                is_cached = true;
+                                break;
+                            }
+                        }
+                        if (!is_cached) {
+                            small_miss_ids[n_small_miss] = e;
+                            small_miss_ws[n_small_miss] = w;
+                            ++n_small_miss;
+                        }
+                    }
+                }
+            } else {
                 std::unordered_set<std::uint32_t> seen;
                 for (const auto& r : routes) {
                     for (const std::uint32_t e : r.ids) {
@@ -973,25 +1032,32 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         }
                     }
                 }
-            }
-            std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
-            std::vector<std::uint32_t> cached_list;
-            std::vector<std::uint32_t> miss_list;
-            for (const std::uint32_t e : distinct) {
-                if (const auto slot = cache.lookup(expert_key(l, e)); slot.has_value()) {
-                    by_expert[e] = {e, 0u, *slot};
-                    cached_list.push_back(e);
-                } else {
-                    miss_list.push_back(e);
+                for (const std::uint32_t e : distinct) {
+                    if (const auto slot = cache.lookup(expert_key(l, e)); slot.has_value()) {
+                        by_expert[e] = {e, 0u, *slot};
+                        cached_list.push_back(e);
+                    } else {
+                        miss_list.push_back(e);
+                    }
                 }
             }
-            if (miss_list.empty()) {
+            prof.lap("moe.host_lookup");
+            const bool all_hit = small_decode_route ? (n_small_miss == 0) : miss_list.empty();
+            if (all_hit) {
                 // Warm-hit collapse: all routed experts are in Expert Cache;
                 // run shared expert + routed experts + residual adds in one
                 // command buffer and one encoder with zero split-wave sync.
                 // When pipelined inside run_chunk(), defer commit_and_wait so
                 // layer l+1's attention+router encodes into the same command buffer.
-                build_slot_table(by_expert);
+                if (!gpu_router) {
+                    if (small_decode_route) {
+                        for (std::uint32_t i = 0; i < n_small_cached; ++i) {
+                            slot_table_ptr[small_cached_ids[i]] = {0u, small_cached_slots[i]};
+                        }
+                    } else {
+                        build_slot_table(by_expert);
+                    }
+                }
                 void* cmd1 = kernels_.new_command_buffer();
                 const bool sample = pipeline_warm_cb_ && l + 1 < cfg_.n_layers;
                 void* enc1 = phase_sampler_.begin(cmd1, JoinedPhase::Shared, sample);
@@ -1016,48 +1082,46 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                                  kernels_.commit_and_wait_gpu_ms(cmd1));
                 }
             } else {
-                // Wave 1 (immediate): shared expert + cached routed experts.
-                void* cmd1 = kernels_.new_command_buffer();
-                void* enc1 = kernels_.begin_compute_encoder(cmd1);
-                run_shared_expert(enc1, lw, chunk_n, act.prefill_math);
-                const bool decode_wave_split =
-                    chunk_n == 1 && !cached_list.empty() && !act.prefill_math;
-                if (decode_wave_split) {
-                    auto* wave_ids = reinterpret_cast<std::uint32_t*>(
-                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
-                    auto* wave_ws = reinterpret_cast<float*>(
-                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
-                    std::uint32_t n_cached_wave = 0;
-                    for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
-                        const std::uint32_t e = routes[0].ids[k];
-                        if (by_expert.count(e) != 0) {
-                            wave_ids[n_cached_wave] = e;
-                            wave_ws[n_cached_wave] = routes[0].weights[k];
-                            ++n_cached_wave;
-                        }
-                    }
-                    build_slot_table(by_expert);
-                    prof.lap("moe.host_lookup");
-                    encode_layer_moe(enc1, lw, 0, 1, n_cached_wave, off_wave_ids_,
-                                     off_wave_weights_, off_moe_out_, 0, slot_off,
-                                     kNoTopkSlots, act.prefill_math);
-                }
-                kernels_.end_compute_encoder(enc1);
-                kernels_.commit_async(cmd1);
-
-                // Stream misses in parallel with wave 1 above: admit into the
-                // Expert Cache when possible, otherwise the staging ring.
+                // Admit misses and launch async NVMe loads immediately so I/O
+                // overlaps wave-1 CPU encoding as well as wave-1 GPU execution
+                // (#218). Wave-1 cached slots are already pinned by
+                // dispatch_pins above, so insert() cannot evict them.
                 prof.start();
                 std::vector<ExpertLoadItem> items;
                 std::uint32_t next_ring_slot = 0;
-                for (const std::uint32_t e : miss_list) {
-                    if (const auto slot = cache.insert(expert_key(l, e)); slot.has_value()) {
-                        by_expert[e] = {e, 0u, *slot};
-                        items.push_back({e, 0u, *slot});
-                    } else {
-                        by_expert[e] = {e, 1u, next_ring_slot};
-                        items.push_back({e, 1u, next_ring_slot});
-                        ++next_ring_slot;
+                if (small_decode_route) {
+                    items.reserve(n_small_miss);
+                    for (std::uint32_t i = 0; i < n_small_miss; ++i) {
+                        const std::uint32_t e = small_miss_ids[i];
+                        bool dup = false;
+                        for (std::uint32_t j = 0; j < i; ++j) {
+                            if (small_miss_ids[j] == e) {
+                                small_miss_placements[i] = small_miss_placements[j];
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup) continue;
+                        if (const auto slot = cache.insert(expert_key(l, e)); slot.has_value()) {
+                            small_miss_placements[i] = {e, 0u, *slot};
+                            items.push_back({e, 0u, *slot});
+                        } else {
+                            small_miss_placements[i] = {e, 1u, next_ring_slot};
+                            items.push_back({e, 1u, next_ring_slot});
+                            ++next_ring_slot;
+                        }
+                    }
+                } else {
+                    items.reserve(miss_list.size());
+                    for (const std::uint32_t e : miss_list) {
+                        if (const auto slot = cache.insert(expert_key(l, e)); slot.has_value()) {
+                            by_expert[e] = {e, 0u, *slot};
+                            items.push_back({e, 0u, *slot});
+                        } else {
+                            by_expert[e] = {e, 1u, next_ring_slot};
+                            items.push_back({e, 1u, next_ring_slot});
+                            ++next_ring_slot;
+                        }
                     }
                 }
                 prof.lap("moe.host_insert");
@@ -1068,6 +1132,48 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 drain_pending_io();
                 auto batch = submit_expert_loads(l, items, 0);
                 batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
+
+                // Wave 1 (immediate): shared expert + cached routed experts.
+                void* cmd1 = kernels_.new_command_buffer();
+                void* enc1 = kernels_.begin_compute_encoder(cmd1);
+                run_shared_expert(enc1, lw, chunk_n, act.prefill_math);
+                const bool has_cached =
+                    small_decode_route ? (n_small_cached > 0) : !cached_list.empty();
+                const bool decode_wave_split = chunk_n == 1 && has_cached && !act.prefill_math;
+                if (decode_wave_split) {
+                    auto* wave_ids = reinterpret_cast<std::uint32_t*>(
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
+                    auto* wave_ws = reinterpret_cast<float*>(
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
+                    std::uint32_t n_cached_wave = 0;
+                    if (small_decode_route) {
+                        for (std::uint32_t i = 0; i < n_small_cached; ++i) {
+                            const std::uint32_t e = small_cached_ids[i];
+                            wave_ids[n_cached_wave] = e;
+                            wave_ws[n_cached_wave] = small_cached_ws[i];
+                            slot_table_ptr[e] = {0u, small_cached_slots[i]};
+                            ++n_cached_wave;
+                        }
+                    } else {
+                        for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+                            const std::uint32_t e = routes[0].ids[k];
+                            if (const auto it = by_expert.find(e);
+                                it != by_expert.end() &&
+                                std::find(miss_list.begin(), miss_list.end(), e) ==
+                                    miss_list.end()) {
+                                wave_ids[n_cached_wave] = e;
+                                wave_ws[n_cached_wave] = routes[0].weights[k];
+                                slot_table_ptr[e] = {it->second.pool_id, it->second.slot_index};
+                                ++n_cached_wave;
+                            }
+                        }
+                    }
+                    encode_layer_moe(enc1, lw, 0, 1, n_cached_wave, off_wave_ids_,
+                                     off_wave_weights_, off_moe_out_, 0, slot_off,
+                                     kNoTopkSlots, act.prefill_math);
+                }
+                kernels_.end_compute_encoder(enc1);
+                kernels_.commit_async(cmd1);
 
                 void* cmd2 = kernels_.new_command_buffer();
                 shared_event_.encode_wait(cmd2, ev);
@@ -1086,15 +1192,28 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     auto* wave_ws = reinterpret_cast<float*>(
                         static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
                     std::uint32_t n_miss_wave = 0;
-                    for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
-                        const std::uint32_t e = routes[0].ids[k];
-                        if (std::find(miss_list.begin(), miss_list.end(), e) != miss_list.end()) {
+                    if (small_decode_route) {
+                        for (std::uint32_t i = 0; i < n_small_miss; ++i) {
+                            const std::uint32_t e = small_miss_ids[i];
                             wave_ids[n_miss_wave] = e;
-                            wave_ws[n_miss_wave] = routes[0].weights[k];
+                            wave_ws[n_miss_wave] = small_miss_ws[i];
+                            slot_table_ptr[e] = {small_miss_placements[i].pool_id,
+                                                 small_miss_placements[i].slot_index};
                             ++n_miss_wave;
                         }
+                    } else {
+                        for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+                            const std::uint32_t e = routes[0].ids[k];
+                            if (std::find(miss_list.begin(), miss_list.end(), e) !=
+                                miss_list.end()) {
+                                wave_ids[n_miss_wave] = e;
+                                wave_ws[n_miss_wave] = routes[0].weights[k];
+                                const auto& p = by_expert[e];
+                                slot_table_ptr[e] = {p.pool_id, p.slot_index};
+                                ++n_miss_wave;
+                            }
+                        }
                     }
-                    build_slot_table(by_expert);
                     encode_layer_moe(enc2, lw, 0, 1, n_miss_wave, off_wave_ids_,
                                      off_wave_weights_, off_moe_out2_, 0, slot_off,
                                      kNoTopkSlots, act.prefill_math);
