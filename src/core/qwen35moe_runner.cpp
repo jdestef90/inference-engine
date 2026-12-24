@@ -888,6 +888,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         break;
                     }
                 }
+                bool has_moe_out = has_ready;
+                const bool has_tail_waves = !wave_plan.tail_waves.empty();
                 if (has_ready) {
                     std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
                     for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
@@ -912,7 +914,12 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                                      off_prefill_wave_ids_, off_topk_weights_, off_moe_out_,
                                      cur_prefetch.side, slot_off, kNoTopkSlots,
                                      act.prefill_math);
-                    encode_residual_adds(enc2, chunk_n, true, false);
+                    // Defer adding into FP16 off_hidden_ until all tail waves
+                    // finish accumulating into off_moe_out_, avoiding repeated
+                    // FP16 residual-stream round-trips.
+                    if (!has_tail_waves) {
+                        encode_residual_adds(enc2, chunk_n, true, false);
+                    }
                     kernels_.end_compute_encoder(enc2);
                     kernels_.commit_async(cmd2);
                     prof.start();
@@ -931,7 +938,9 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     void* cmd2 = kernels_.new_command_buffer();
                     void* enc2 = kernels_.begin_compute_encoder(cmd2);
                     run_shared_expert(enc2, lw, chunk_n, act.prefill_math);
-                    encode_residual_adds(enc2, chunk_n, false, false);
+                    if (!has_tail_waves) {
+                        encode_residual_adds(enc2, chunk_n, false, false);
+                    }
                     kernels_.end_compute_encoder(enc2);
                     kernels_.commit_and_wait(cmd2);
                 }
@@ -939,7 +948,9 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 // Ring side `cur_prefetch.side` is now idle; stream tail waves
                 // into it while `cur_prefetch.side ^ 1u` remains owned by
                 // `next_prefetch` for layer l+1.
-                for (const auto& tw : wave_plan.tail_waves) {
+                for (std::size_t tw_idx = 0; tw_idx < wave_plan.tail_waves.size(); ++tw_idx) {
+                    const auto& tw = wave_plan.tail_waves[tw_idx];
+                    const bool is_last_tail = (tw_idx + 1 == wave_plan.tail_waves.size());
                     std::vector<ExpertLoadItem> items;
                     items.reserve(tw.experts_to_stream.size());
                     std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
@@ -960,14 +971,21 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     void* cmd_tw = kernels_.new_command_buffer();
                     shared_event_.encode_wait(cmd_tw, ev);
                     void* enc_tw = kernels_.begin_compute_encoder(cmd_tw);
+                    const std::size_t dst_moe_off = has_moe_out ? off_moe_out2_ : off_moe_out_;
                     encode_layer_moe(enc_tw, lw, 0, chunk_n, cfg_.top_k_experts,
-                                     off_prefill_wave_ids_, off_topk_weights_, off_moe_out2_,
+                                     off_prefill_wave_ids_, off_topk_weights_, dst_moe_off,
                                      cur_prefetch.side, slot_off, kNoTopkSlots,
                                      act.prefill_math);
-                    kernels_.encode_residual_add(enc_tw, scratch_.native_buffer(), off_hidden_,
-                                                 scratch_.native_buffer(), off_moe_out2_,
-                                                 scratch_.native_buffer(), off_hidden_,
-                                                 chunk_n * cfg_.d_model, 1.0f, true);
+                    if (has_moe_out) {
+                        kernels_.encode_residual_add(enc_tw, scratch_.native_buffer(), off_moe_out_,
+                                                     scratch_.native_buffer(), off_moe_out2_,
+                                                     scratch_.native_buffer(), off_moe_out_,
+                                                     chunk_n * cfg_.d_model, 1.0f, true);
+                    }
+                    has_moe_out = true;
+                    if (is_last_tail) {
+                        encode_residual_adds(enc_tw, chunk_n, true, false);
+                    }
                     kernels_.end_compute_encoder(enc_tw);
                     kernels_.commit_async(cmd_tw);
                     prof.start();

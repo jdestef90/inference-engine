@@ -22,6 +22,11 @@ enum class Qwen4ExpLayerKind : std::uint8_t {
     FullAttention,
 };
 
+// Whether the sparse attention indexer supports the given KV cache format.
+inline bool supports_sparse_indexer_kv(metal::KvQuantType kv_type) {
+    return kv_type == metal::KvQuantType::F16 || kv_type == metal::KvQuantType::Q8_0;
+}
+
 // Classifies `layer_idx` from the per-layer recurrent mask. Throws
 // std::out_of_range when `layer_idx >= cfg.n_layers`.
 Qwen4ExpLayerKind qwen4exp_layer_kind(const Qwen4ExpConfig& cfg, std::uint32_t layer_idx);

@@ -172,8 +172,7 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     pcfg.periodic_checkpoint_interval = opts.prefix_periodic_checkpoint_interval;
     pcfg.abort_checkpoint_min_new_tokens = opts.prefix_abort_checkpoint_min_new_tokens;
     // The sparse indexer K cache is needed on both F16 and Q8_0 KV Pages.
-    pcfg.indexer_k_pages = (kv_type_ == metal::KvQuantType::F16 ||
-                            kv_type_ == metal::KvQuantType::Q8_0);
+    pcfg.indexer_k_pages = supports_sparse_indexer_kv(kv_type_);
     pcfg.metal_backed = true;
     prefix_pool_ = std::make_unique<Qwen4ExpPrefixPool>(cfg_, pcfg, ledger_);
 
@@ -723,7 +722,7 @@ Qwen4ExpMetalState Qwen4ExpMetalRunner::create_state(std::uint32_t max_seq_len,
             kv.layer_idx = l;
             kv.k_pages = metal::ZeroCopyBuffer(pool_bytes);
             kv.v_pages = metal::ZeroCopyBuffer(pool_bytes);
-            if ((kv_type == metal::KvQuantType::F16 || kv_type == metal::KvQuantType::Q8_0) &&
+            if (supports_sparse_indexer_kv(kv_type) &&
                 cfg_.indexer_head_count > 0 && cfg_.indexer_key_length > 0) {
                 const std::uint64_t idx_row_bytes =
                     static_cast<std::uint64_t>(cfg_.indexer_key_length) * sizeof(std::uint16_t);
@@ -755,7 +754,7 @@ Qwen4ExpMetalState Qwen4ExpMetalRunner::create_state(std::uint32_t max_seq_len,
     // per full-attention layer, allocated from that layer's KV Pages. Both F16
     // and Q8_0 KV Pages support the sparse gather kernel.
     st.indexer.resize(n_trunk_);
-    if ((kv_type == metal::KvQuantType::F16 || kv_type == metal::KvQuantType::Q8_0) &&
+    if (supports_sparse_indexer_kv(kv_type) &&
         cfg_.indexer_head_count > 0 && cfg_.indexer_key_length > 0) {
         for (std::uint32_t l = 0; l < n_trunk_; ++l) {
             if (!cfg_.is_full_attention(l)) continue;
@@ -1330,7 +1329,7 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
         const Qwen4ExpIndexerWeights& iw = layers_[layer].indexer;
         const bool indexer_ready =
             ix != nullptr && kv.indexer_k_buf() != nullptr &&
-            (kv_type_ == metal::KvQuantType::F16 || kv_type_ == metal::KvQuantType::Q8_0) &&
+            supports_sparse_indexer_kv(kv_type_) &&
             iw.q_proj.valid() && iw.k_proj.valid();
 
         Qwen4ExpIndexerCache cache;

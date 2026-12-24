@@ -220,8 +220,7 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
                 "Qwen4ExpFullAttentionLayer: indexer K cache cannot hold KV positions up to " +
                 std::to_string(chunk.start_pos + M));
         }
-        if (attn_cfg_.kv_type != metal::KvQuantType::F16 &&
-            attn_cfg_.kv_type != metal::KvQuantType::Q8_0) {
+        if (!supports_sparse_indexer_kv(attn_cfg_.kv_type)) {
             throw std::invalid_argument(
                 "Qwen4ExpFullAttentionLayer: the sparse indexer path requires F16 or Q8_0 KV");
         }

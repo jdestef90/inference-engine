@@ -46,6 +46,22 @@ struct StreamingBusyGuard {
     }
 };
 
+// ADR-0011: Expert-Streamed defaults to 4,096-token chunks when the Memory
+// Ledger has headroom for the larger activation scratch, falling back to 2,048
+// on std::bad_alloc.
+template <typename Runner, typename Options, typename MakeRunner>
+std::unique_ptr<Runner> make_runner_with_chunk_fallback(Options& ropts, MakeRunner&& make_runner) {
+    ropts.max_chunk_tokens =
+        core::default_prefill_chunk_tokens(core::ResidencyMode::ExpertStreamed, true);
+    try {
+        return make_runner(ropts);
+    } catch (const std::bad_alloc&) {
+        ropts.max_chunk_tokens =
+            core::default_prefill_chunk_tokens(core::ResidencyMode::ExpertStreamed, false);
+        return make_runner(ropts);
+    }
+}
+
 // Partial-sort the full-vocabulary logits down to the sampler's Top-K input.
 std::vector<metal::TopKCandidate> topk_from_full_logits(const std::vector<float>& full_logits,
                                                         std::size_t k = 256) {
@@ -750,19 +766,10 @@ private:
             MoeRunnerOptions ropts;
             ropts.shader_dir = cfg_.shader_dir;
             ropts.no_shader_cache = cfg_.no_shader_cache;
-            // ADR-0011: Expert-Streamed defaults to 4,096-token chunks when the
-            // Memory Ledger has headroom for the larger activation scratch,
-            // falling back to 2,048 when tight.
-            const std::uint32_t preferred_chunk =
-                core::default_prefill_chunk_tokens(core::ResidencyMode::ExpertStreamed, true);
-            ropts.max_chunk_tokens = preferred_chunk;
-            try {
-                moe_runner_ = std::make_unique<MoeRunner>(*moe_pool_, moe_cfg_, &ledger_, ropts);
-            } catch (const std::bad_alloc&) {
-                ropts.max_chunk_tokens =
-                    core::default_prefill_chunk_tokens(core::ResidencyMode::ExpertStreamed, false);
-                moe_runner_ = std::make_unique<MoeRunner>(*moe_pool_, moe_cfg_, &ledger_, ropts);
-            }
+            moe_runner_ = make_runner_with_chunk_fallback<MoeRunner>(
+                ropts, [this](const MoeRunnerOptions& opts) {
+                    return std::make_unique<MoeRunner>(*moe_pool_, moe_cfg_, &ledger_, opts);
+                });
             if (chunk_override_set_ && desired_chunk_tokens_ != ropts.max_chunk_tokens) {
                 moe_runner_->set_max_chunk_tokens(
                     std::min(desired_chunk_tokens_, ropts.max_chunk_tokens));
@@ -1321,11 +1328,6 @@ private:
             core::Qwen4ExpMetalRunnerOptions ropts;
             ropts.shader_dir = cfg_.shader_dir;
             ropts.no_shader_cache = cfg_.no_shader_cache;
-            // ADR-0011: Expert-Streamed defaults to 4,096-token chunks when the
-            // Memory Ledger has headroom for the larger activation scratch,
-            // falling back to 2,048 when tight.
-            ropts.max_chunk_tokens =
-                core::default_prefill_chunk_tokens(core::ResidencyMode::ExpertStreamed, true);
             ropts.kv_type = metal::KvQuantType::Q8_0;
             // ADR-0006 partition: split the fixed Prefix State cap between KV
             // Pages and opaque SSM/PLE checkpoints, and never size the pool
@@ -1347,13 +1349,10 @@ private:
             // checkpoints; the KV pool itself reserved only half above, so
             // the two together stay within the ADR-0006 Prefix State cap.
             ropts.prefix_max_ram_bytes = prefix_cap;
-            try {
-                runner_ = std::make_unique<core::Qwen4ExpMetalRunner>(*moe_pool_, &ledger_, ropts);
-            } catch (const std::bad_alloc&) {
-                ropts.max_chunk_tokens =
-                    core::default_prefill_chunk_tokens(core::ResidencyMode::ExpertStreamed, false);
-                runner_ = std::make_unique<core::Qwen4ExpMetalRunner>(*moe_pool_, &ledger_, ropts);
-            }
+            runner_ = make_runner_with_chunk_fallback<core::Qwen4ExpMetalRunner>(
+                ropts, [this](const core::Qwen4ExpMetalRunnerOptions& opts) {
+                    return std::make_unique<core::Qwen4ExpMetalRunner>(*moe_pool_, &ledger_, opts);
+                });
             if (!chunk_override_set_) {
                 desired_chunk_tokens_ = ropts.max_chunk_tokens;
             } else if (desired_chunk_tokens_ > ropts.max_chunk_tokens) {
