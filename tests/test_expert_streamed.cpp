@@ -355,6 +355,98 @@ TEST_SUITE("Mode planning") {
         CHECK_FALSE(plan_layer_prefetch(cache, 4, 8, /*ring_slots=*/5).has_value());
     }
 
+    TEST_CASE("partial-layer prefetch fills one ring side and records tail without touching cache") {
+        ExpertCache cache(8ULL * MiB, MiB);
+        REQUIRE(cache.insert(expert_key(4, 0)).has_value());
+        REQUIRE(cache.insert(expert_key(4, 2)).has_value());
+        const auto hits = cache.stats().hits;
+        const auto misses = cache.stats().misses;
+
+        // Full fit: identical to plan_layer_prefetch, not partial.
+        const auto full = plan_partial_layer_prefetch(cache, /*layer=*/4, /*expert_count=*/8,
+                                                      /*ring_slots=*/6);
+        CHECK_FALSE(full.is_partial());
+        REQUIRE(full.experts_to_stream.size() == 6);
+        CHECK(full.tail_experts.empty());
+
+        // Partial fit: 6 uncached experts, 4 ring slots -> 4 prefetched + 2 tail.
+        const auto partial = plan_partial_layer_prefetch(cache, /*layer=*/4, /*expert_count=*/8,
+                                                         /*ring_slots=*/4);
+        CHECK(partial.is_partial());
+        REQUIRE(partial.experts_to_stream == std::vector<std::uint32_t>{1, 3, 4, 5});
+        REQUIRE(partial.ring_slots == std::vector<std::uint32_t>{0, 1, 2, 3});
+        REQUIRE(partial.tail_experts == std::vector<std::uint32_t>{6, 7});
+        CHECK(partial.ring_slot_of[0] == kNoRingSlot); // cached
+        CHECK(partial.ring_slot_of[2] == kNoRingSlot); // cached
+        CHECK(partial.ring_slot_of[1] == 0);
+        CHECK(partial.ring_slot_of[3] == 1);
+        CHECK(partial.ring_slot_of[4] == 2);
+        CHECK(partial.ring_slot_of[5] == 3);
+        CHECK(partial.ring_slot_of[6] == kNoRingSlot); // tail
+        CHECK(partial.ring_slot_of[7] == kNoRingSlot); // tail
+        // Cache stats and residency untouched.
+        CHECK(cache.stats().hits == hits);
+        CHECK(cache.stats().misses == misses);
+        CHECK(cache.resident_count() == 2);
+    }
+
+    TEST_CASE("partial Mode-A waves partition routed pairs completely with no duplicate tail loads") {
+        ExpertCache cache(8ULL * MiB, MiB);
+        REQUIRE(cache.insert(expert_key(1, 0)).has_value());
+        REQUIRE(cache.insert(expert_key(1, 2)).has_value());
+        // 10 experts, 2 cached (0,2), ring_slots=3 -> prefetched={1,3,4}, tail={5,6,7,8,9}.
+        const auto pf = plan_partial_layer_prefetch(cache, /*layer=*/1, /*expert_count=*/10,
+                                                    /*ring_slots=*/3);
+        REQUIRE(pf.is_partial());
+        const std::vector<std::uint32_t> routed = {
+            0, 1, 5, 9,  // token 0: hit, prefetched, tail, tail
+            2, 4, 6, 5,  // token 1: hit, prefetched, tail, duplicate tail
+            7, 8, 9, 3,  // token 2: tail, tail, duplicate tail, prefetched
+        };
+        const auto waves = plan_partial_mode_a_waves(cache, /*layer=*/1, routed, pf.ring_slot_of,
+                                                     /*ring_slots=*/3);
+        // 5 distinct tail experts (5,6,7,8,9) with ring_slots=3 -> 2 tail waves (3 + 2).
+        REQUIRE(waves.tail_waves.size() == 2);
+        CHECK(waves.tail_waves[0].experts_to_stream == std::vector<std::uint32_t>{5, 6, 7});
+        CHECK(waves.tail_waves[0].ring_slots == std::vector<std::uint32_t>{0, 1, 2});
+        CHECK(waves.tail_waves[1].experts_to_stream == std::vector<std::uint32_t>{8, 9});
+        CHECK(waves.tail_waves[1].ring_slots == std::vector<std::uint32_t>{0, 1});
+
+        // Every routed pair must be dispatched in EXACTLY one wave (hit+prefetched or tail).
+        for (std::size_t i = 0; i < routed.size(); ++i) {
+            int count = 0;
+            std::uint32_t dispatched = kSkippedExpert;
+            if (waves.ready_topk_ids[i] != kSkippedExpert) {
+                ++count;
+                dispatched = waves.ready_topk_ids[i];
+            }
+            for (const auto& tw : waves.tail_waves) {
+                if (tw.topk_ids[i] != kSkippedExpert) {
+                    ++count;
+                    dispatched = tw.topk_ids[i];
+                }
+            }
+            CHECK(count == 1);
+            CHECK(dispatched == routed[i]);
+        }
+
+        // If a cached expert is evicted before dispatch, it moves cleanly into tail waves.
+        cache.clear();
+        const auto evicted_waves = plan_partial_mode_a_waves(cache, /*layer=*/1, routed,
+                                                             pf.ring_slot_of, /*ring_slots=*/3);
+        // Ready wave still holds prefetched {1,3,4}; evicted {0,2} move to tail.
+        CHECK(evicted_waves.ready_topk_ids[0] == kSkippedExpert);
+        CHECK(evicted_waves.ready_topk_ids[4] == kSkippedExpert);
+        CHECK(evicted_waves.ready_topk_ids[1] == 1);
+        CHECK(evicted_waves.ready_topk_ids[5] == 4);
+        CHECK(evicted_waves.ready_topk_ids[11] == 3);
+        // Distinct tail experts are now {0,2,5,6,7,8,9} -> 3 tail waves (3 + 3 + 1).
+        REQUIRE(evicted_waves.tail_waves.size() == 3);
+        CHECK(evicted_waves.tail_waves[0].experts_to_stream == std::vector<std::uint32_t>{0, 2, 5});
+        CHECK(evicted_waves.tail_waves[1].experts_to_stream == std::vector<std::uint32_t>{6, 7, 8});
+        CHECK(evicted_waves.tail_waves[2].experts_to_stream == std::vector<std::uint32_t>{9});
+    }
+
     TEST_CASE("Mode B partitions a decode token into cache hits and misses") {
         ExpertCache cache(8ULL * MiB, MiB);
         auto slot5 = cache.insert(expert_key(2, 5));
