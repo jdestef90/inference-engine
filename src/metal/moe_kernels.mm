@@ -86,6 +86,15 @@ struct MoEKernels::Impl {
         return (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline(name);
     }
 
+    // Specialized decode GEMV pipeline: wtype is a function constant (#227)
+    // so Metal compiles a minimal, branch-free kernel per format with no
+    // cross-format register-pressure pollution.
+    id<MTLComputePipelineState> gemv_pipeline(const char* name, std::uint32_t wtype) {
+        const FunctionConstant constants[] = {{4u, wtype}};
+        return (__bridge id<MTLComputePipelineState>)
+            runtime.compute_pipeline(name, constants);
+    }
+
     // Specialized gather-GEMM pipeline: K is a function constant (#118), so the
     // K loop trip count and its tail predicate fold away. Distinct K values get
     // distinct pipeline states, cached by ShaderRuntime.
@@ -240,7 +249,7 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
 
     if (num_tokens == 1u && !force_prefill) {
         // 1. Gate + Up + Activation
-        [enc setComputePipelineState:impl_->pipeline("moe_gate_up_gemv")];
+        [enc setComputePipelineState:impl_->gemv_pipeline("moe_gate_up_gemv", static_cast<std::uint32_t>(wtype))];
         [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
         [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
         [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
@@ -253,7 +262,7 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 
         // 2. Down + Weighted Top-k Reduction
-        [enc setComputePipelineState:impl_->pipeline("moe_down_reduce_gemv")];
+        [enc setComputePipelineState:impl_->gemv_pipeline("moe_down_reduce_gemv", static_cast<std::uint32_t>(down_wtype))];
         [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
         [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
         [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
@@ -402,7 +411,7 @@ void MoEKernels::encode_moe_gemv_bench(void* command_buffer,
     const NSUInteger slots_off = topk_slots_buf != nullptr ? topk_slots_offset : topk_ids_offset;
 
     if (kernel == GemvBenchKernel::GateUp) {
-        [enc setComputePipelineState:impl_->pipeline("moe_gate_up_gemv")];
+        [enc setComputePipelineState:impl_->gemv_pipeline("moe_gate_up_gemv", static_cast<std::uint32_t>(wtype))];
         [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
         [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
         [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
@@ -416,7 +425,7 @@ void MoEKernels::encode_moe_gemv_bench(void* command_buffer,
         return;
     }
 
-    [enc setComputePipelineState:impl_->pipeline("moe_down_reduce_gemv")];
+    [enc setComputePipelineState:impl_->gemv_pipeline("moe_down_reduce_gemv", static_cast<std::uint32_t>(down_wtype))];
     [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
     [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
     [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
