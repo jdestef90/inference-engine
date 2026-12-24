@@ -94,7 +94,12 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     std::uint32_t max_tokens = 1024;
     bool max_tokens_set = false;
     std::string tier;
-    std::uint32_t chunk_size = m1infer::core::kDefaultPrefillChunkTokens;
+    std::uint32_t chunk_size = 0;
+    bool chunk_size_explicit = false;
+    auto resolve_chunk_size = [&](m1infer::core::ResidencyMode mode) {
+        return chunk_size_explicit ? chunk_size
+                                   : m1infer::core::default_prefill_chunk_tokens(mode);
+    };
     std::uint32_t prompt_tokens_synth = 0;
     bool kv_f16 = false;
     bool warm_prefix = false;
@@ -183,6 +188,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             system_tokens = static_cast<std::uint32_t>(std::stoul(need_val("--system-tokens")));
         } else if (a == "--chunk-size") {
             chunk_size = static_cast<std::uint32_t>(std::stoul(need_val("--chunk-size")));
+            chunk_size_explicit = true;
         } else {
             std::cerr << "m1infer bench: unknown option '" << a << "'\n";
             return 2;
@@ -401,7 +407,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             m1infer::core::Qwen4ExpMetalRunnerOptions ropts;
             ropts.shader_dir = globals.shader_dir;
             ropts.no_shader_cache = globals.no_shader_cache;
-            ropts.max_chunk_tokens = chunk_size;
+            const std::uint32_t q4_chunk =
+                resolve_chunk_size(m1infer::core::ResidencyMode::ExpertStreamed);
+            ropts.max_chunk_tokens = q4_chunk;
             ropts.kv_type = kv_f16 ? m1infer::metal::KvQuantType::F16
                                    : m1infer::metal::KvQuantType::Q8_0;
             if (q4_prefix_mode) {
@@ -569,7 +577,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                             m1infer::core::Qwen4ExpWarmOptions wopts;
                             wopts.branch_id = branch_id;
                             wopts.system_prefix_len = sys_prefix_len;
-                            wopts.chunk_tokens = chunk_size;
+                            wopts.chunk_tokens = q4_chunk;
                             wopts.capture_turn_tip = true;
                             m1infer::core::Qwen4ExpWarmResult wres;
                             const auto t0 = std::chrono::steady_clock::now();
@@ -678,7 +686,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         auto st = runner.create_state(seq_cap, ropts.kv_type);
                         m1infer::core::Qwen4ExpWarmOptions wopts;
                         wopts.branch_id = 1;
-                        wopts.chunk_tokens = chunk_size;
+                        wopts.chunk_tokens = q4_chunk;
                         wopts.capture_turn_tip = true;
                         m1infer::core::Qwen4ExpWarmResult wres1;
                         const auto logits1 = runner.eval_logits_f32_warm(
@@ -775,7 +783,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             m1infer::core::Qwen35MoeRunnerOptions ropts;
             ropts.shader_dir = globals.shader_dir;
             ropts.no_shader_cache = globals.no_shader_cache;
-            ropts.max_chunk_tokens = chunk_size;
+            ropts.max_chunk_tokens =
+                resolve_chunk_size(m1infer::core::ResidencyMode::ExpertStreamed);
             auto moe_runner = [&]() -> std::unique_ptr<m1infer::core::Qwen35MoeRunner> {
                 if (bench_pack.architecture() == "qwen3next") {
                     return std::make_unique<m1infer::core::Qwen3NextRunner>(moe_pool, moe_cfg,
@@ -1038,7 +1047,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 m1infer::core::Gemma4MoeRunnerOptions ropts;
                 ropts.shader_dir = globals.shader_dir;
                 ropts.no_shader_cache = globals.no_shader_cache;
-                ropts.max_chunk_tokens = chunk_size;
+                ropts.max_chunk_tokens =
+                    resolve_chunk_size(m1infer::core::ResidencyMode::ExpertStreamed);
                 auto moe_runner = std::make_unique<m1infer::core::Gemma4MoeRunner>(
                     moe_pool, gemma_cfg, &ledger, ropts);
 
@@ -1285,7 +1295,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             m1infer::core::Gemma4RunnerOptions gropts;
             gropts.shader_dir = globals.shader_dir;
             gropts.no_shader_cache = globals.no_shader_cache;
-            gropts.max_chunk_tokens = chunk_size;
+            gropts.max_chunk_tokens =
+                resolve_chunk_size(m1infer::core::ResidencyMode::RamResident);
             m1infer::core::Gemma4Runner grunner(bench_pack, gpool, gropts);
 
             std::vector<std::int32_t> prompt_ids;
@@ -1464,7 +1475,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
         m1infer::core::Qwen35RunnerOptions runner_opts;
         runner_opts.shader_dir = globals.shader_dir;
         runner_opts.no_shader_cache = globals.no_shader_cache;
-        runner_opts.max_chunk_tokens = chunk_size;
+        runner_opts.max_chunk_tokens =
+            resolve_chunk_size(m1infer::core::ResidencyMode::RamResident);
         m1infer::core::Qwen35Runner runner(bench_pack, pool, runner_opts);
 
         std::vector<std::int32_t> prompt_ids;

@@ -1592,6 +1592,41 @@ TEST_CASE("http: memory pressure ladder steps the chunk down then returns retrya
     CHECK(after->status == 200);
 }
 
+TEST_CASE("http: Expert-Streamed 4096 memory pressure ladder steps 4096 -> 2048 -> 1024 -> 512 -> 503") {
+    auto owned = make_fake({"x"});
+    FakeEngine* fake = owned.get();
+    fake->chunk_tokens = 4096;
+    TestServer ts(std::move(owned));
+    auto cli = ts.client();
+
+    ts.server.coordinator().handle_memory_pressure(MemoryPressureLevel::Warn); // rung 1: shed
+    CHECK(fake->shed_calls.load() >= 1);
+    ts.server.coordinator().handle_memory_pressure(MemoryPressureLevel::Warn); // rung 2: expert trim
+    ts.server.coordinator().handle_memory_pressure(MemoryPressureLevel::Warn); // rung 3: 4096 -> 2048
+    CHECK(fake->chunk_tokens == 2048);
+    ts.server.coordinator().handle_memory_pressure(MemoryPressureLevel::Warn); // rung 4: 2048 -> 1024
+    CHECK(fake->chunk_tokens == 1024);
+    ts.server.coordinator().handle_memory_pressure(MemoryPressureLevel::Warn); // rung 5: 1024 -> 512
+    CHECK(fake->chunk_tokens == 512);
+    auto ok = cli.Post("/v1/chat/completions", chat_body("still accepted prompt"), "application/json");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+
+    ts.server.coordinator().handle_memory_pressure(MemoryPressureLevel::Warn); // rung 6: reject 503
+    auto rejected = cli.Post("/v1/chat/completions", chat_body("rejected prompt words"),
+                             "application/json");
+    REQUIRE(rejected);
+    CHECK(rejected->status == 503);
+    CHECK(rejected->body.find("memory_pressure") != std::string::npos);
+    CHECK(rejected->get_header_value("Retry-After") == "1");
+
+    ts.server.coordinator().handle_memory_pressure(MemoryPressureLevel::Normal);
+    CHECK(fake->chunk_tokens == 4096);
+    auto after = cli.Post("/v1/chat/completions", chat_body("accepted again prompt"), "application/json");
+    REQUIRE(after);
+    CHECK(after->status == 200);
+}
+
 TEST_CASE("http: cross-model swap turn keeps SSE alive and reports swap_ms; alias reports 0") {
     auto owned = make_fake({"swap-ok"});
     FakeEngine* fake = owned.get();

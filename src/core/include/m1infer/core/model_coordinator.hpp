@@ -16,6 +16,7 @@
 
 namespace m1infer::core {
 
+inline constexpr std::uint32_t kCoordinatorHighChunkTokens = 4096;
 inline constexpr std::uint32_t kCoordinatorDefaultChunkTokens = 2048;
 inline constexpr std::uint32_t kCoordinatorMidChunkTokens = 1024;
 inline constexpr std::uint32_t kCoordinatorMinChunkTokens = 512;
@@ -156,7 +157,9 @@ public:
     // Memory-pressure escalation ladder (one rung per Warn event, the full
     // ladder in order for Critical, Normal resets):
     //   1 shed cold Prefix State -> 2 Expert Cache trim (256 MiB step) ->
-    //   3 chunk 2048->1024 -> 4 chunk 1024->512 -> 5 reject new turns (503).
+    //   chunk step-downs from the loaded model's base chunk (4096->2048->1024->512
+    //   for Expert-Streamed, 2048->1024->512 for RAM-Resident) ->
+    //   final rung rejects new turns (503).
     void handle_memory_pressure(MemoryPressureLevel level);
 
     // Installs / cancels a live memory-pressure listener routed to
@@ -200,6 +203,7 @@ private:
     bool activity_set_ = false;
     std::chrono::steady_clock::time_point last_activity_{};
     int pressure_rung_ = 0;
+    std::uint32_t base_chunk_tokens_ = kCoordinatorDefaultChunkTokens;
     std::uint32_t chunk_tokens_ = kCoordinatorDefaultChunkTokens;
     bool rejecting_ = false;
 
