@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <list>
@@ -251,18 +252,23 @@ struct DecodePartition {
     std::vector<std::uint32_t> misses;   // deduped miss expert ids, route order
 };
 
-// Ring slot marker for an expert that is resident in the Expert Cache, so a
-// whole-layer prefetch leaves it where it is.
+// Ring slot marker for an expert that is resident in the Expert Cache or
+// deferred to the tail wave of a partial-layer prefetch.
 inline constexpr std::int32_t kNoRingSlot = -1;
 
-// Whole-layer Mode-A prefetch plan: every expert of `layer` that is not in the
-// Expert Cache is streamed into ONE Prefill Staging Ring side while the
-// previous layer's GPU work runs, instead of starting the I/O only after the
-// router of the layer that needs it.
+// Marker for an expert id skipped in a partial-layer MoE wave dispatch (must
+// be >= num_experts so moe_count_and_bin and moe_reduce_tokens skip it).
+inline constexpr std::uint32_t kSkippedExpert = 0xffffffffu;
+
+// Mode-A prefetch plan covering either the full uncached set of `layer`
+// (tail_experts empty) or a partial prefix fitting in `ring_slots` when the
+// uncached set exceeds one Prefill Staging Ring side.
 struct LayerPrefetchPlan {
-    std::vector<std::uint32_t> experts_to_stream; // in load order
+    std::vector<std::uint32_t> experts_to_stream; // in load order (<= ring_slots)
     std::vector<std::uint32_t> ring_slots;        // parallel to experts_to_stream
-    std::vector<std::int32_t> ring_slot_of;       // per expert, kNoRingSlot = cached
+    std::vector<std::int32_t> ring_slot_of;       // per expert, kNoRingSlot = cached or tail
+    std::vector<std::uint32_t> tail_experts;      // uncached experts beyond ring_slots
+    bool is_partial() const { return !tail_experts.empty(); }
 };
 
 // Plans a whole-layer prefetch without touching the cache's LRU/frequency state
@@ -273,6 +279,33 @@ std::optional<LayerPrefetchPlan> plan_layer_prefetch(const ExpertCache& cache,
                                                      std::uint32_t layer,
                                                      std::uint32_t expert_count,
                                                      std::uint32_t ring_slots);
+
+// Plans a Mode-A prefetch that fills up to `ring_slots` uncached experts of
+// `layer` into one Prefill Staging Ring side without touching the cache's
+// LRU/frequency state or hit/miss counters. When every uncached expert fits,
+// tail_experts is empty (identical to plan_layer_prefetch).
+LayerPrefetchPlan plan_partial_layer_prefetch(const ExpertCache& cache, std::uint32_t layer,
+                                              std::uint32_t expert_count,
+                                              std::uint32_t ring_slots);
+
+// Disjoint wave partition for a partial Mode-A prefetch: Wave 0 dispatches
+// Expert Cache hits plus prefetched experts immediately; each TailWave streams
+// at most `ring_slots` remaining uncached routed experts into the freed ring
+// side without duplicating any expert across waves.
+struct PartialModeAWavePlan {
+    std::vector<std::uint32_t> ready_topk_ids; // non-ready pairs = kSkippedExpert
+    struct TailWave {
+        std::vector<std::uint32_t> experts_to_stream; // distinct, <= ring_slots
+        std::vector<std::uint32_t> ring_slots;        // 0..experts_to_stream.size()-1
+        std::vector<std::uint32_t> topk_ids;          // non-wave pairs = kSkippedExpert
+    };
+    std::vector<TailWave> tail_waves;
+};
+
+PartialModeAWavePlan plan_partial_mode_a_waves(
+    const ExpertCache& cache, std::uint32_t layer,
+    std::span<const std::uint32_t> routed_topk_ids,
+    std::span<const std::int32_t> prefetched_ring_slot_of, std::uint32_t ring_slots);
 
 // Mode B (decode / <256 tokens): partition one token's routed experts into
 // Expert Cache hits (dispatched immediately) and misses (streamed in
@@ -334,7 +367,7 @@ public:
     ExpertStreamer(const ExpertStreamer&) = delete;
     ExpertStreamer& operator=(const ExpertStreamer&) = delete;
 
-    Batch submit(std::vector<Job> jobs);
+    Batch submit(std::vector<Job> jobs, bool high_priority = false);
     bool busy() const { return pending_jobs_.load(std::memory_order_acquire) > 0; }
     Stats stats() const {
         return {jobs_completed_.load(std::memory_order_relaxed),
@@ -348,14 +381,14 @@ private:
         std::shared_ptr<BatchState> batch;
     };
     void worker_loop(int fd);
-    void enqueue(Job job, std::shared_ptr<BatchState> batch);
+    void enqueue(Job job, std::shared_ptr<BatchState> batch, bool high_priority = false);
 
     std::filesystem::path path_;
     std::vector<std::thread> workers_;
     std::vector<int> worker_fds_;
     std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
-    std::queue<WorkItem> queue_;
+    std::deque<WorkItem> queue_;
     bool shutdown_ = false;
     std::atomic<std::uint64_t> pending_jobs_{0};
     std::atomic<std::uint64_t> jobs_completed_{0};

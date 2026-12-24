@@ -413,6 +413,91 @@ std::optional<LayerPrefetchPlan> plan_layer_prefetch(const ExpertCache& cache,
     return plan;
 }
 
+LayerPrefetchPlan plan_partial_layer_prefetch(const ExpertCache& cache, std::uint32_t layer,
+                                              std::uint32_t expert_count,
+                                              std::uint32_t ring_slots) {
+    LayerPrefetchPlan plan;
+    plan.ring_slot_of.assign(expert_count, kNoRingSlot);
+    for (std::uint32_t e = 0; e < expert_count; ++e) {
+        if (cache.contains(expert_key(layer, e))) {
+            continue;
+        }
+        if (plan.experts_to_stream.size() >= ring_slots) {
+            plan.tail_experts.push_back(e);
+            continue;
+        }
+        const auto slot = static_cast<std::uint32_t>(plan.experts_to_stream.size());
+        plan.ring_slot_of[e] = static_cast<std::int32_t>(slot);
+        plan.experts_to_stream.push_back(e);
+        plan.ring_slots.push_back(slot);
+    }
+    return plan;
+}
+
+PartialModeAWavePlan plan_partial_mode_a_waves(
+    const ExpertCache& cache, std::uint32_t layer,
+    std::span<const std::uint32_t> routed_topk_ids,
+    std::span<const std::int32_t> prefetched_ring_slot_of, std::uint32_t ring_slots) {
+    const std::size_t n_pairs = routed_topk_ids.size();
+    const std::size_t n_experts = prefetched_ring_slot_of.size();
+    PartialModeAWavePlan out;
+    out.ready_topk_ids.assign(n_pairs, kSkippedExpert);
+
+    // Map each tail expert id -> its tail wave index (dense over n_experts).
+    std::vector<std::int32_t> tail_wave_of(n_experts, -1);
+    std::vector<std::uint32_t> tail_experts;
+    for (std::size_t i = 0; i < n_pairs; ++i) {
+        const std::uint32_t e = routed_topk_ids[i];
+        if (e >= n_experts) {
+            throw std::invalid_argument("plan_partial_mode_a_waves: expert id out of range");
+        }
+        if (cache.contains(expert_key(layer, e)) || prefetched_ring_slot_of[e] >= 0) {
+            out.ready_topk_ids[i] = e;
+            continue;
+        }
+        if (tail_wave_of[e] < 0) {
+            if (ring_slots == 0) {
+                throw std::invalid_argument(
+                    "plan_partial_mode_a_waves: ring_slots must be > 0 for tail experts");
+            }
+            const auto wave_idx = static_cast<std::int32_t>(tail_experts.size() / ring_slots);
+            tail_wave_of[e] = wave_idx;
+            tail_experts.push_back(e);
+        }
+    }
+    if (tail_experts.empty()) {
+        return out;
+    }
+
+    std::sort(tail_experts.begin(), tail_experts.end());
+    tail_wave_of.assign(n_experts, -1);
+    const std::size_t num_waves = (tail_experts.size() + ring_slots - 1) / ring_slots;
+    out.tail_waves.resize(num_waves);
+    for (std::size_t w = 0; w < num_waves; ++w) {
+        const std::size_t begin = w * ring_slots;
+        const std::size_t end = std::min(begin + ring_slots, tail_experts.size());
+        auto& tw = out.tail_waves[w];
+        tw.experts_to_stream.reserve(end - begin);
+        tw.ring_slots.reserve(end - begin);
+        tw.topk_ids.assign(n_pairs, kSkippedExpert);
+        for (std::size_t k = begin; k < end; ++k) {
+            const std::uint32_t e = tail_experts[k];
+            tail_wave_of[e] = static_cast<std::int32_t>(w);
+            tw.experts_to_stream.push_back(e);
+            tw.ring_slots.push_back(static_cast<std::uint32_t>(k - begin));
+        }
+    }
+    for (std::size_t i = 0; i < n_pairs; ++i) {
+        if (out.ready_topk_ids[i] != kSkippedExpert) {
+            continue;
+        }
+        const std::uint32_t e = routed_topk_ids[i];
+        const std::int32_t w = tail_wave_of[e];
+        out.tail_waves[static_cast<std::size_t>(w)].topk_ids[i] = e;
+    }
+    return out;
+}
+
 DecodePartition partition_decode_token(ExpertCache& cache, std::uint32_t layer,
                                        std::span<const std::uint32_t> routed_experts) {
     DecodePartition out;
@@ -486,21 +571,32 @@ ExpertStreamer::~ExpertStreamer() {
     }
 }
 
-void ExpertStreamer::enqueue(Job job, std::shared_ptr<BatchState> batch) {
+void ExpertStreamer::enqueue(Job job, std::shared_ptr<BatchState> batch, bool high_priority) {
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        queue_.push(WorkItem{job, std::move(batch)});
+        if (high_priority) {
+            queue_.push_front(WorkItem{job, std::move(batch)});
+        } else {
+            queue_.push_back(WorkItem{job, std::move(batch)});
+        }
     }
     queue_cv_.notify_one();
 }
 
-ExpertStreamer::Batch ExpertStreamer::submit(std::vector<Job> jobs) {
+ExpertStreamer::Batch ExpertStreamer::submit(std::vector<Job> jobs, bool high_priority) {
     auto state = std::make_shared<BatchState>();
     state->remaining = jobs.size();
     state->finished = jobs.empty();
     pending_jobs_.fetch_add(jobs.size(), std::memory_order_acq_rel);
-    for (auto& job : jobs) {
-        enqueue(job, state);
+    if (high_priority) {
+        // Insert in reverse so the first job in `jobs` sits at the front.
+        for (auto it = jobs.rbegin(); it != jobs.rend(); ++it) {
+            enqueue(*it, state, true);
+        }
+    } else {
+        for (auto& job : jobs) {
+            enqueue(job, state, false);
+        }
     }
     return Batch(std::move(state));
 }
@@ -518,7 +614,7 @@ void ExpertStreamer::worker_loop(int fd) {
                 continue;
             }
             item = std::move(queue_.front());
-            queue_.pop();
+            queue_.pop_front();
         }
         std::exception_ptr error;
         try {

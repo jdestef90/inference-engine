@@ -1435,6 +1435,75 @@ TEST_SUITE("MoEKernels") {
         }
     }
 
+    TEST_CASE("MoE prefill partial wave split with skipped expert id sums to full dispatch") {
+        TestEnv env;
+        const std::uint32_t tokens = 37, n_experts = 16, top_k = 4, d_model = 256, d_ff = 256;
+        const std::size_t gate_bytes = static_cast<std::size_t>(d_ff) * d_model * sizeof(float);
+        const std::size_t stride = gate_bytes * 3;
+        ZeroCopyBuffer cache(n_experts * stride);
+        std::mt19937 rng(777);
+        std::uniform_real_distribution<float> wdist(-0.05f, 0.05f);
+        auto* cp = static_cast<float*>(cache.contents());
+        for (std::size_t i = 0; i < n_experts * stride / sizeof(float); ++i) cp[i] = wdist(rng);
+
+        ZeroCopyBuffer x(tokens * d_model * sizeof(float));
+        auto* xp = static_cast<float*>(x.contents());
+        for (std::size_t i = 0; i < tokens * d_model; ++i) xp[i] = wdist(rng) * 10.0f;
+
+        std::vector<std::uint32_t> full_ids(tokens * top_k);
+        std::vector<std::uint32_t> w0_ids(tokens * top_k, 0xffffffffu);
+        std::vector<std::uint32_t> w1_ids(tokens * top_k, 0xffffffffu);
+        std::vector<float> ws(tokens * top_k);
+        for (std::uint32_t t = 0; t < tokens; ++t) {
+            for (std::uint32_t k = 0; k < top_k; ++k) {
+                const std::uint32_t e = (t * 3 + k * 5) % n_experts;
+                const std::size_t idx = static_cast<std::size_t>(t) * top_k + k;
+                full_ids[idx] = e;
+                ws[idx] = 0.25f;
+                if (e < 10) w0_ids[idx] = e;
+                else w1_ids[idx] = e;
+            }
+        }
+        std::vector<MoEExpertSlot> slots(n_experts);
+        for (std::uint32_t e = 0; e < n_experts; ++e) slots[e] = {0u, e};
+
+        ZeroCopyBuffer slot_buf(slots.size() * sizeof(MoEExpertSlot));
+        std::memcpy(slot_buf.contents(), slots.data(), slots.size() * sizeof(MoEExpertSlot));
+        ZeroCopyBuffer w_buf(ws.size() * sizeof(float));
+        std::memcpy(w_buf.contents(), ws.data(), ws.size() * sizeof(float));
+        const std::size_t scratch_sz = MoEKernels::scratch_bytes(tokens, n_experts, top_k, d_model, d_ff);
+        ZeroCopyBuffer scratch(scratch_sz);
+
+        auto run_with_ids = [&](const std::vector<std::uint32_t>& ids) {
+            ZeroCopyBuffer id_buf(ids.size() * sizeof(std::uint32_t));
+            std::memcpy(id_buf.contents(), ids.data(), ids.size() * sizeof(std::uint32_t));
+            ZeroCopyBuffer out_buf(tokens * d_model * sizeof(float));
+            // Poison scratch y_off so skipping works even on garbage memory.
+            std::memset(scratch.contents(), 0x7f, scratch_sz);
+            void* cmd = env.dense.new_command_buffer();
+            env.moe.encode_moe_forward(
+                cmd, QuantType::F32, QuantType::F32, MoEActivation::SwiGLU,
+                cache.native_buffer(), 0, nullptr, 0, slot_buf.native_buffer(), 0, stride, 0,
+                gate_bytes, gate_bytes * 2, nullptr, 0, x.native_buffer(), 0, id_buf.native_buffer(),
+                0, w_buf.native_buffer(), 0, out_buf.native_buffer(), 0, scratch.native_buffer(), 0,
+                tokens, n_experts, top_k, d_model, d_ff, false, false);
+            env.dense.commit_and_wait(cmd);
+            std::vector<float> res(tokens * d_model);
+            std::memcpy(res.data(), out_buf.contents(), res.size() * sizeof(float));
+            return res;
+        };
+
+        const auto full = run_with_ids(full_ids);
+        const auto w0 = run_with_ids(w0_ids);
+        const auto w1 = run_with_ids(w1_ids);
+        float max_abs = 0.0f;
+        for (std::size_t i = 0; i < full.size(); ++i) {
+            max_abs = std::max(max_abs, std::abs(full[i] - (w0[i] + w1[i])));
+        }
+        INFO("partial wave split max_abs=" << max_abs);
+        CHECK(max_abs < 1e-5f);
+    }
+
     TEST_CASE("MoE gather-GEMM prefill throughput microbenchmark [perf]") {
         // Real expert geometry, 2048-token chunk, median of 3 GPU-timestamped
         // trials per model. The host load is printed with every trial; a run
