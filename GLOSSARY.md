@@ -53,7 +53,7 @@ The qwen4exp BF16 Q/K projection on full-attention layers that scores compressed
 _Avoid_: Block selector, QSA (when referring to the whole indexer)
 
 **nextn MTP Head**:
-The embedded multi-token-prediction block at the end of the qwen4exp stack (`nextn.*` tensors). It is classified and bound but never executed by the trunk forward; speculative decoding through it is deferred.
+The embedded multi-token-prediction block at the end of the qwen4exp stack (`nextn.*` tensors) that drafts future tokens from trunk hidden states.
 _Avoid_: Draft head, speculative head
 
 **Prefix Store**:
@@ -80,16 +80,16 @@ _Avoid_: Scratch buffer, streaming buffer, rolling tray
 The layer-stage execution seam that advances a chunk of token activations through a model's layers and updates Prefix State, decoupling prefill compute backends from the prefix tree, Prefix Store, and decode loop.
 _Avoid_: Prefill engine, graph executor, backend hook
 
+**ANE Prefill Bundle**:
+A pre-compiled, on-disk set of statically shaped Apple Neural Engine layer graphs prepared offline for a specific model so live serving can execute prefill projections on the ANE without invoking the compiler during a request.
+_Avoid_: CoreML cache, ANE weights, mlpackage cache
+
 **Memory Ledger**:
 The single unified-memory accounting authority that tracks resident allocations across weights, caches, scratch buffers, and Prefix State against the zero-swap ceiling and computes each model's effective context limit.
 _Avoid_: Memory manager, RAM budget, allocator
 
 **Workload Tier**:
-The generated-token budget a benchmark run measures: `short` 256, `medium` 1024, `long` 4096. It is independent of prompt length (the suite keeps its 1024 cold / 4096 warm prefix). Gating runs use the medium tier (1024 tokens) by default; short and long are opt-in because decode cost grows linearly, so qwen4exp at ~2.5 tok/s spends about 27 minutes on the long tier.
-The values are defined once in `scripts/bench_suite.py` (`WORKLOAD_TIERS`); the
-CLI, baseline JSON, bench-suite doc and this glossary mirror that authority and
-tests pin them.
-
+The generated-token budget a benchmark run measures: `short` 256, `medium` 1024, `long` 4096, independent of prompt length. Gating runs use the medium tier (1024 tokens) by default; short and long are opt-in.
 _Avoid_: Response length, max tokens (when naming the benchmark tier)
 
 **Spec**:
