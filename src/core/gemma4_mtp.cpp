@@ -8,6 +8,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -513,16 +514,25 @@ Gemma4MtpRoundResult Gemma4MtpSpeculator::step(ActivePrefixState& state,
         : std::min({fixed_k_ > 0 ? fixed_k_ : adaptive_.current(),
                     kGemma4MtpMaxDraftSteps, emit_limit - 1});
 
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    };
+
     std::vector<std::int32_t> drafts;
     if (k > 0) {
+        const auto t_draft = Clock::now();
         drafts = draft_.draft_chain(last_token_, pending_h_, seq_len_, seq_len_, state, k);
+        round.draft_ms = ms_since(t_draft);
     }
 
     std::vector<std::int32_t> verify_tokens;
     verify_tokens.reserve(k + 1);
     verify_tokens.push_back(last_token_);
     verify_tokens.insert(verify_tokens.end(), drafts.begin(), drafts.end());
+    const auto t_verify = Clock::now();
     const auto verify = target_.verify_batch(verify_tokens, state, seq_len_);
+    round.verify_ms = ms_since(t_verify);
 
     std::uint32_t accepted = 0;
     while (accepted < k && verify.row_argmax[accepted] == drafts[accepted]) {
@@ -540,7 +550,9 @@ Gemma4MtpRoundResult Gemma4MtpSpeculator::step(ActivePrefixState& state,
     const std::uint32_t new_len = seq_len_ + accepted + 1;
     StageProfiler& prof = StageProfiler::instance();
     if (round.rolled_back > 0) {
+        const auto t_rb = Clock::now();
         rollback_fn_(state, new_len);
+        round.rollback_ms = ms_since(t_rb);
         prof.lap("mtp.rollback_cpu");
     }
 
@@ -556,6 +568,9 @@ Gemma4MtpRoundResult Gemma4MtpSpeculator::step(ActivePrefixState& state,
     stats_.drafts_offered += k;
     stats_.drafts_accepted += accepted;
     stats_.tokens_emitted += round.emitted.size();
+    stats_.total_draft_ms += round.draft_ms;
+    stats_.total_verify_ms += round.verify_ms;
+    stats_.total_rollback_ms += round.rollback_ms;
     if (round.rolled_back > 0) {
         ++stats_.rollbacks;
         stats_.tokens_rolled_back += round.rolled_back;

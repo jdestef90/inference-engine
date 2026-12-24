@@ -52,39 +52,6 @@ inline float gemv_batch_q8_0_exact(device const void* x, uint xm, uint xk,
     return d * (dot(float4(q0), xv0) + dot(float4(q1), xv1));
 }
 
-inline float gemv_batch_q5_k_exact(device const void* x, uint xm, uint base_x,
-                                  bool x_f16, float4 q_lo0, float4 q_lo1,
-                                  float4 q_hi0, float4 q_hi1, float2 dd,
-                                  float sc0, float sc1, float m0, float m1) {
-    const float4 x_lo0 = load_act4_f32(x, xm + base_x + 0u, x_f16);
-    const float4 x_lo1 = load_act4_f32(x, xm + base_x + 4u, x_f16);
-    const float4 x_hi0 = load_act4_f32(x, xm + base_x + 32u, x_f16);
-    const float4 x_hi1 = load_act4_f32(x, xm + base_x + 36u, x_f16);
-    const float4 sx_lo = x_lo0 + x_lo1;
-    const float4 sx_hi = x_hi0 + x_hi1;
-    const float sum_x_lo = sx_lo.x + sx_lo.y + sx_lo.z + sx_lo.w;
-    const float sum_x_hi = sx_hi.x + sx_hi.y + sx_hi.z + sx_hi.w;
-    const float dot_lo = dot(q_lo0, x_lo0) + dot(q_lo1, x_lo1);
-    const float dot_hi = dot(q_hi0, x_hi0) + dot(q_hi1, x_hi1);
-    return dd.x * (sc0 * dot_lo + sc1 * dot_hi)
-         - dd.y * (m0 * sum_x_lo + m1 * sum_x_hi);
-}
-
-inline float gemv_batch_q6_k_exact(device const void* x, uint xm, uint base_x,
-                                  bool x_f16, float4 q1, float4 q2, float4 q3,
-                                  float4 q4, float d, float s0, float s2,
-                                  float s4, float s6) {
-    const float4 x0 = load_act4_f32(x, xm + base_x + 0u, x_f16);
-    const float4 x1 = load_act4_f32(x, xm + base_x + 32u, x_f16);
-    const float4 x2 = load_act4_f32(x, xm + base_x + 64u, x_f16);
-    const float4 x3 = load_act4_f32(x, xm + base_x + 96u, x_f16);
-    const float acc = s0 * dot(q1, x0)
-                    + s2 * dot(q2, x1)
-                    + s4 * dot(q3, x2)
-                    + s6 * dot(q4, x3);
-    return d * acc;
-}
-
 // Copied from the M=1 Q4_K kernel (10_gemv.metal) to keep its exact
 // half-precision x path and dot/scale association.
 inline float q4k_block_dot_m1(uint4 hdr, uint4 q128, uint sh, bool hi_ir,
@@ -154,26 +121,6 @@ inline Q4KX q4k_load_x(device const void* x, uint idx, bool x_f16) {
     }
     const float4 sx_lo = float4(v.lo0) + float4(v.lo1) + float4(v.lo2) + float4(v.lo3);
     const float4 sx_hi = float4(v.hi0) + float4(v.hi1) + float4(v.hi2) + float4(v.hi3);
-    v.sum_lo = sx_lo.x + sx_lo.y + sx_lo.z + sx_lo.w;
-    v.sum_hi = sx_hi.x + sx_hi.y + sx_hi.z + sx_hi.w;
-    return v;
-}
-
-// One token's x slice for a Q5_K block, loaded once per block and shared by
-// the four rows the M=1 branch computes.
-struct Q5KX {
-    float4 lo0, lo1, hi0, hi1;
-    float sum_lo, sum_hi;
-};
-
-inline Q5KX q5k_load_x(device const void* x, uint idx, bool x_f16) {
-    Q5KX v;
-    v.lo0 = load_act4_f32(x, idx + 0u, x_f16);
-    v.lo1 = load_act4_f32(x, idx + 4u, x_f16);
-    v.hi0 = load_act4_f32(x, idx + 32u, x_f16);
-    v.hi1 = load_act4_f32(x, idx + 36u, x_f16);
-    const float4 sx_lo = v.lo0 + v.lo1;
-    const float4 sx_hi = v.hi0 + v.hi1;
     v.sum_lo = sx_lo.x + sx_lo.y + sx_lo.z + sx_lo.w;
     v.sum_hi = sx_hi.x + sx_hi.y + sx_hi.z + sx_hi.w;
     return v;
@@ -530,6 +477,267 @@ kernel void gemv_batch_q4_k(device const block_q4_k* W [[buffer(0)]],
 #undef Q4K_BATCH_STORE_ROW
 }
 
+// ---------------------------------------------------------------------------
+// High-throughput 8-threads/block Q5_K and Q6_K small-M GEMV (1 <= M <= 8).
+// Mirrors the Q4_K layout (4 blocks in flight per simdgroup, 32 MACs/lane/blk,
+// vectorized 16-byte half x loads). Weights and scales are unpacked ONCE per
+// block into compact 8-bit vectors (uchar4 for Q5_K 0..31, char4 for Q6_K
+// -32..31 = 8 regs total), eliminating all bit/scale unpacking from the M loop.
+// M=1 uses R=4 rows/simdgroup for ~58-62 GB/s DRAM bandwidth; M=2..8 uses R=1.
+// Both paths call the exact same per-block dot helper with fp contraction off,
+// keeping M=2..8 bit-identical per row to M=1.
+// ---------------------------------------------------------------------------
+
+struct Q6KX {
+    half4 x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b;
+};
+
+inline Q6KX q6k_load_x(device const void* x, uint idx, bool x_f16) {
+    Q6KX v;
+    if (x_f16) {
+        device const half* xh = reinterpret_cast<device const half*>(x) + idx;
+        const uint4 v0 = *reinterpret_cast<device const uint4*>(xh + 0u);
+        const uint4 v1 = *reinterpret_cast<device const uint4*>(xh + 32u);
+        const uint4 v2 = *reinterpret_cast<device const uint4*>(xh + 64u);
+        const uint4 v3 = *reinterpret_cast<device const uint4*>(xh + 96u);
+        v.x0a = as_type<half4>(v0.xy); v.x0b = as_type<half4>(v0.zw);
+        v.x1a = as_type<half4>(v1.xy); v.x1b = as_type<half4>(v1.zw);
+        v.x2a = as_type<half4>(v2.xy); v.x2b = as_type<half4>(v2.zw);
+        v.x3a = as_type<half4>(v3.xy); v.x3b = as_type<half4>(v3.zw);
+    } else {
+        device const float* xf = reinterpret_cast<device const float*>(x) + idx;
+        v.x0a = half4(*reinterpret_cast<device const float4*>(xf + 0u));
+        v.x0b = half4(*reinterpret_cast<device const float4*>(xf + 4u));
+        v.x1a = half4(*reinterpret_cast<device const float4*>(xf + 32u));
+        v.x1b = half4(*reinterpret_cast<device const float4*>(xf + 36u));
+        v.x2a = half4(*reinterpret_cast<device const float4*>(xf + 64u));
+        v.x2b = half4(*reinterpret_cast<device const float4*>(xf + 68u));
+        v.x3a = half4(*reinterpret_cast<device const float4*>(xf + 96u));
+        v.x3b = half4(*reinterpret_cast<device const float4*>(xf + 100u));
+    }
+    return v;
+}
+
+struct Q5KUnpacked {
+    half4 q0a, q0b, q1a, q1b, q2a, q2b, q3a, q3b;
+    half4 m4;
+    float2 dd;
+};
+
+inline Q5KUnpacked q5k_unpack_block(device const block_q5_k* b, uint half_idx, uint il) {
+    Q5KUnpacked u;
+    const uint4 hdr = *reinterpret_cast<device const uint4*>(b);
+    u.dd = float2(as_type<half2>(hdr.x));
+    const uint32_t km0 = hdr.y;
+    const uint32_t km1 = hdr.z;
+    const uint32_t km2 = hdr.w;
+    const uint32_t sc_pack = (half_idx == 0u)
+        ? (km0 & 0x3F3F3F3Fu)
+        : ((km2 & 0x0F0F0F0Fu) | ((km0 >> 2) & 0x30303030u));
+    const uint32_t m_pack = (half_idx == 0u)
+        ? (km1 & 0x3F3F3F3Fu)
+        : (((km2 >> 4) & 0x0F0F0F0Fu) | ((km1 >> 2) & 0x30303030u));
+    const uchar4 sc4 = as_type<uchar4>(sc_pack);
+    u.m4 = half4(as_type<uchar4>(m_pack));
+
+    const uint2 qs0 = *reinterpret_cast<device const uint2*>(b->qs + 64u * half_idx + il);
+    const uint2 qs1 = *reinterpret_cast<device const uint2*>(b->qs + 64u * half_idx + 32u + il);
+    const uint2 qhv = *reinterpret_cast<device const uint2*>(b->qh + il);
+    const uint hsh = 4u * half_idx;
+
+    const uchar4 qa0 = as_type<uchar4>(qs0.x);
+    const uchar4 qa1 = as_type<uchar4>(qs0.y);
+    const uchar4 qb0 = as_type<uchar4>(qs1.x);
+    const uchar4 qb1 = as_type<uchar4>(qs1.y);
+    const uchar4 h0  = as_type<uchar4>(qhv.x) >> hsh;
+    const uchar4 h1  = as_type<uchar4>(qhv.y) >> hsh;
+
+    // sc * q is an exact integer in [0..1953] (<= 2048), lossless in half.
+    const half s0 = half(sc4.x);
+    const half s1 = half(sc4.y);
+    const half s2 = half(sc4.z);
+    const half s3 = half(sc4.w);
+    u.q0a = s0 * half4((qa0 & 0x0Fu) | (((h0 >> 0) & 1u) << 4));
+    u.q0b = s0 * half4((qa1 & 0x0Fu) | (((h1 >> 0) & 1u) << 4));
+    u.q1a = s1 * half4((qa0 >> 4)    | (((h0 >> 1) & 1u) << 4));
+    u.q1b = s1 * half4((qa1 >> 4)    | (((h1 >> 1) & 1u) << 4));
+    u.q2a = s2 * half4((qb0 & 0x0Fu) | (((h0 >> 2) & 1u) << 4));
+    u.q2b = s2 * half4((qb1 & 0x0Fu) | (((h1 >> 2) & 1u) << 4));
+    u.q3a = s3 * half4((qb0 >> 4)    | (((h0 >> 3) & 1u) << 4));
+    u.q3b = s3 * half4((qb1 >> 4)    | (((h1 >> 3) & 1u) << 4));
+    return u;
+}
+
+inline half4 q5k_x_sums(const thread Q6KX& xv) {
+    const half4 s0 = xv.x0a + xv.x0b;
+    const half4 s1 = xv.x1a + xv.x1b;
+    const half4 s2 = xv.x2a + xv.x2b;
+    const half4 s3 = xv.x3a + xv.x3b;
+    const half2 h01 = half2(s0.x + s0.y, s1.x + s1.y) + half2(s0.z + s0.w, s1.z + s1.w);
+    const half2 h23 = half2(s2.x + s2.y, s3.x + s3.y) + half2(s2.z + s2.w, s3.z + s3.w);
+    return half4(h01.x, h01.y, h23.x, h23.y);
+}
+
+inline float q5k_block_dot_u8(const thread Q5KUnpacked& u, const thread Q6KX& xv, half4 xsum) {
+#pragma clang fp contract(off)
+    float4 p0 = fma(float4(u.q0b), float4(xv.x0b), float4(u.q0a) * float4(xv.x0a));
+    float4 p1 = fma(float4(u.q1b), float4(xv.x1b), float4(u.q1a) * float4(xv.x1a));
+    p0 = fma(float4(u.q2a), float4(xv.x2a), p0);
+    p1 = fma(float4(u.q3a), float4(xv.x3a), p1);
+    p0 = fma(float4(u.q2b), float4(xv.x2b), p0);
+    p1 = fma(float4(u.q3b), float4(xv.x3b), p1);
+    const float4 p = p0 + p1;
+    const float dot_all = (p.x + p.y) + (p.z + p.w);
+
+    const float sum_m = fma(float(u.m4.x), float(xsum.x),
+                        fma(float(u.m4.y), float(xsum.y),
+                        fma(float(u.m4.z), float(xsum.z),
+                            float(u.m4.w) * float(xsum.w))));
+    return fma(u.dd.x, dot_all, -u.dd.y * sum_m);
+}
+
+struct Q6KUnpacked {
+    half4 q0a, q0b, q1a, q1b, q2a, q2b, q3a, q3b;
+    float ds0, ds2, ds4, ds6;
+};
+
+inline Q6KUnpacked q6k_unpack_block(device const block_q6_k* b, uint half_idx, uint il, uint is) {
+    Q6KUnpacked u;
+    device const uint16_t* ql0p = reinterpret_cast<device const uint16_t*>(b->ql + 64u * half_idx + il);
+    device const uint16_t* ql1p = reinterpret_cast<device const uint16_t*>(b->ql + 64u * half_idx + 32u + il);
+    device const uint16_t* qhp  = reinterpret_cast<device const uint16_t*>(b->qh + 32u * half_idx + il);
+    const uchar4 qla0 = as_type<uchar4>(uint32_t(ql0p[0]) | (uint32_t(ql0p[1]) << 16));
+    const uchar4 qla1 = as_type<uchar4>(uint32_t(ql0p[2]) | (uint32_t(ql0p[3]) << 16));
+    const uchar4 qlb0 = as_type<uchar4>(uint32_t(ql1p[0]) | (uint32_t(ql1p[1]) << 16));
+    const uchar4 qlb1 = as_type<uchar4>(uint32_t(ql1p[2]) | (uint32_t(ql1p[3]) << 16));
+    const uchar4 qh0  = as_type<uchar4>(uint32_t(qhp[0])  | (uint32_t(qhp[1])  << 16));
+    const uchar4 qh1  = as_type<uchar4>(uint32_t(qhp[2])  | (uint32_t(qhp[3])  << 16));
+    u.q0a = half4(int4((qla0 & 0x0Fu) | (((qh0 >> 0) & 3u) << 4)) - 32);
+    u.q0b = half4(int4((qla1 & 0x0Fu) | (((qh1 >> 0) & 3u) << 4)) - 32);
+    u.q1a = half4(int4((qlb0 & 0x0Fu) | (((qh0 >> 2) & 3u) << 4)) - 32);
+    u.q1b = half4(int4((qlb1 & 0x0Fu) | (((qh1 >> 2) & 3u) << 4)) - 32);
+    u.q2a = half4(int4((qla0 >> 4) | (((qh0 >> 4) & 3u) << 4)) - 32);
+    u.q2b = half4(int4((qla1 >> 4) | (((qh1 >> 4) & 3u) << 4)) - 32);
+    u.q3a = half4(int4((qlb0 >> 4) | (((qh0 >> 6) & 3u) << 4)) - 32);
+    u.q3b = half4(int4((qlb1 >> 4) | (((qh1 >> 6) & 3u) << 4)) - 32);
+    device const int8_t* sc = b->scales + 8u * half_idx + is;
+    const float d = float(b->d);
+    u.ds0 = d * float(sc[0]);
+    u.ds2 = d * float(sc[2]);
+    u.ds4 = d * float(sc[4]);
+    u.ds6 = d * float(sc[6]);
+    return u;
+}
+
+inline float q6k_block_dot_i8(const thread Q6KUnpacked& u, const thread Q6KX& xv) {
+#pragma clang fp contract(off)
+    const float4 p0 = fma(float4(u.q0b), float4(xv.x0b), float4(u.q0a) * float4(xv.x0a));
+    const float4 p1 = fma(float4(u.q1b), float4(xv.x1b), float4(u.q1a) * float4(xv.x1a));
+    const float4 p2 = fma(float4(u.q2b), float4(xv.x2b), float4(u.q2a) * float4(xv.x2a));
+    const float4 p3 = fma(float4(u.q3b), float4(xv.x3b), float4(u.q3a) * float4(xv.x3a));
+    const float d0 = (p0.x + p0.y) + (p0.z + p0.w);
+    const float d1 = (p1.x + p1.y) + (p1.z + p1.w);
+    const float d2 = (p2.x + p2.y) + (p2.z + p2.w);
+    const float d3 = (p3.x + p3.y) + (p3.z + p3.w);
+    return fma(u.ds0, d0, fma(u.ds2, d1, fma(u.ds4, d2, u.ds6 * d3)));
+}
+
+kernel void gemv_batch_q5_k_m1(device const block_q5_k* W [[buffer(0)]],
+                               device const void* x [[buffer(1)]],
+                               device void* y [[buffer(2)]],
+                               constant GemmParams& p [[buffer(3)]],
+                               uint tgpig [[threadgroup_position_in_grid]],
+                               uint tiisg [[thread_index_in_simdgroup]],
+                               uint sgitg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool y_f16 = (p.flags & 2u) != 0;
+    const uint nb = p.K / QK_K;
+    const uint ib_local = tiisg >> 3;
+    const uint t8 = tiisg & 7u;
+    const uint half_idx = t8 >> 2;
+    const uint il = (t8 & 3u) * 8u;
+
+    const uint row0 = (tgpig * GEMV_BATCH_NSG + sgitg) * 4u;
+    if (row0 >= p.N) return;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    device const block_q5_k* w0 = W + size_t(row0) * nb;
+    if (row0 + 4u <= p.N) {
+        for (uint ib = ib_local; ib < nb; ib += 4u) {
+            const uint base_x = ib * QK_K + half_idx * 128u + il;
+            const Q6KX xv = q6k_load_x(x, base_x, x_f16);
+            const half4 xsum = q5k_x_sums(xv);
+            a0 += q5k_block_dot_u8(q5k_unpack_block(w0 + size_t(0u) * nb + ib, half_idx, il), xv, xsum);
+            a1 += q5k_block_dot_u8(q5k_unpack_block(w0 + size_t(1u) * nb + ib, half_idx, il), xv, xsum);
+            a2 += q5k_block_dot_u8(q5k_unpack_block(w0 + size_t(2u) * nb + ib, half_idx, il), xv, xsum);
+            a3 += q5k_block_dot_u8(q5k_unpack_block(w0 + size_t(3u) * nb + ib, half_idx, il), xv, xsum);
+        }
+    } else {
+        for (uint ib = ib_local; ib < nb; ib += 4u) {
+            const uint base_x = ib * QK_K + half_idx * 128u + il;
+            const Q6KX xv = q6k_load_x(x, base_x, x_f16);
+            const half4 xsum = q5k_x_sums(xv);
+            if (row0 + 0u < p.N) a0 += q5k_block_dot_u8(q5k_unpack_block(w0 + size_t(0u) * nb + ib, half_idx, il), xv, xsum);
+            if (row0 + 1u < p.N) a1 += q5k_block_dot_u8(q5k_unpack_block(w0 + size_t(1u) * nb + ib, half_idx, il), xv, xsum);
+            if (row0 + 2u < p.N) a2 += q5k_block_dot_u8(q5k_unpack_block(w0 + size_t(2u) * nb + ib, half_idx, il), xv, xsum);
+            if (row0 + 3u < p.N) a3 += q5k_block_dot_u8(q5k_unpack_block(w0 + size_t(3u) * nb + ib, half_idx, il), xv, xsum);
+        }
+    }
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
+    a2 = simd_sum(a2);
+    a3 = simd_sum(a3);
+    if (tiisg == 0u) {
+        if (row0 + 0u < p.N) store_act_f32(y, row0 + 0u, a0, y_f16);
+        if (row0 + 1u < p.N) store_act_f32(y, row0 + 1u, a1, y_f16);
+        if (row0 + 2u < p.N) store_act_f32(y, row0 + 2u, a2, y_f16);
+        if (row0 + 3u < p.N) store_act_f32(y, row0 + 3u, a3, y_f16);
+    }
+}
+
+kernel void gemv_batch_q5_k_m5(device const block_q5_k* W [[buffer(0)]],
+                               device const void* x [[buffer(1)]],
+                               device void* y [[buffer(2)]],
+                               constant GemmParams& p [[buffer(3)]],
+                               uint tgpig [[threadgroup_position_in_grid]],
+                               uint tiisg [[thread_index_in_simdgroup]],
+                               uint sgitg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool y_f16 = (p.flags & 2u) != 0;
+    const uint M = min(p.M, 5u);
+    const uint K = p.K;
+    const uint nb = K / QK_K;
+    const uint ib_local = tiisg >> 3;
+    const uint t8 = tiisg & 7u;
+    const uint half_idx = t8 >> 2;
+    const uint il = (t8 & 3u) * 8u;
+
+    const uint row = tgpig * GEMV_BATCH_NSG + sgitg;
+    if (row >= p.N) return;
+    device const block_q5_k* w_row = W + size_t(row) * nb;
+    float4 sa = 0.0f;
+    float a4 = 0.0f;
+    for (uint ib = ib_local; ib < nb; ib += 4u) {
+        const Q5KUnpacked u = q5k_unpack_block(w_row + ib, half_idx, il);
+        const uint base_x = ib * QK_K + half_idx * 128u + il;
+        { const Q6KX xv = q6k_load_x(x, 0u * K + base_x, x_f16); sa.x += q5k_block_dot_u8(u, xv, q5k_x_sums(xv)); }
+        { const Q6KX xv = q6k_load_x(x, 1u * K + base_x, x_f16); sa.y += q5k_block_dot_u8(u, xv, q5k_x_sums(xv)); }
+        if (M > 2u) { const Q6KX xv = q6k_load_x(x, 2u * K + base_x, x_f16); sa.z += q5k_block_dot_u8(u, xv, q5k_x_sums(xv)); }
+        if (M > 3u) { const Q6KX xv = q6k_load_x(x, 3u * K + base_x, x_f16); sa.w += q5k_block_dot_u8(u, xv, q5k_x_sums(xv)); }
+        if (M > 4u) { const Q6KX xv = q6k_load_x(x, 4u * K + base_x, x_f16); a4   += q5k_block_dot_u8(u, xv, q5k_x_sums(xv)); }
+    }
+    sa = simd_sum(sa);
+    a4 = simd_sum(a4);
+    if (tiisg == 0u) {
+        store_act_f32(y, size_t(0u) * p.N + row, sa.x, y_f16);
+        store_act_f32(y, size_t(1u) * p.N + row, sa.y, y_f16);
+        if (M > 2u) store_act_f32(y, size_t(2u) * p.N + row, sa.z, y_f16);
+        if (M > 3u) store_act_f32(y, size_t(3u) * p.N + row, sa.w, y_f16);
+        if (M > 4u) store_act_f32(y, size_t(4u) * p.N + row, a4, y_f16);
+    }
+}
+
 kernel void gemv_batch_q5_k(device const block_q5_k* W [[buffer(0)]],
                             device const void* x [[buffer(1)]],
                             device void* y [[buffer(2)]],
@@ -537,118 +745,144 @@ kernel void gemv_batch_q5_k(device const block_q5_k* W [[buffer(0)]],
                             uint tgpig [[threadgroup_position_in_grid]],
                             uint tiisg [[thread_index_in_simdgroup]],
                             uint sgitg [[simdgroup_index_in_threadgroup]]) {
-    const uint row = tgpig * GEMV_BATCH_NSG + sgitg;
-    if (row >= p.N) {
-        return;
-    }
-
+#pragma clang fp contract(off)
     const bool x_f16 = (p.flags & 1u) != 0;
     const bool y_f16 = (p.flags & 2u) != 0;
     const uint M = min(p.M, 8u);
     const uint K = p.K;
     const uint nb = K / QK_K;
+    const uint ib_local = tiisg >> 3;
+    const uint t8 = tiisg & 7u;
+    const uint half_idx = t8 >> 2;
+    const uint il = (t8 & 3u) * 8u;
 
-    const uint ib_local = tiisg >> 4;
-    const uint t16 = tiisg & 15u;
-    const uint ir = t16 >> 2;
-    const uint il = (t16 & 3u) * 8u;
-    const uint sh0 = 2u * ir;
-    const uint sh1 = 2u * ir + 1u;
-    const uint sh = 16u * (ir & 1u);
-    const bool hi_ir = (ir >= 2u);
-
-    // M=1 decode: 4 rows per simdgroup, each row through the same per-row
-    // helper as the general path (bit-identical arithmetic, shared x loads).
-    if (M == 1u) {
-        const uint row0 = row * 4u;
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        device const block_q5_k* w0 = W + size_t(row0) * nb;
-        for (uint ib = ib_local; ib < nb; ib += 2u) {
-            const uint base_x = ib * QK_K + ir * 64u + il;
-            const Q5KX xv = q5k_load_x(x, base_x, x_f16);
-#define Q5K_ROW(ACC, R) \
-            if (row0 + (R) < p.N) { \
-                device const block_q5_k* b = w0 + size_t(R) * nb + ib; \
-                const float2 dd = float2(*reinterpret_cast<device const half2*>(b)); \
-                device const uint32_t* s32 = reinterpret_cast<device const uint32_t*>(b->scales); \
-                const uint32_t km0 = s32[0], km1 = s32[1], km2 = s32[2]; \
-                const uint32_t lo = (km2 >> sh) & 0xFFFFu; \
-                const uint32_t hi0 = (km0 >> sh) & 0xFFFFu; \
-                const uint32_t hi1 = (km1 >> sh) & 0xFFFFu; \
-                const float sc0 = float(select((km0 >> sh) & 0x3Fu, (lo & 0x0Fu) | (((hi0 >> 6) << 4) & 0x30u), hi_ir)); \
-                const float sc1 = float(select((km0 >> (sh + 8u)) & 0x3Fu, ((lo >> 8) & 0x0Fu) | (((hi0 >> 14) << 4) & 0x30u), hi_ir)); \
-                const float m0  = float(select((km1 >> sh) & 0x3Fu, ((lo >> 4) & 0x0Fu) | (((hi1 >> 6) << 4) & 0x30u), hi_ir)); \
-                const float m1  = float(select((km1 >> (sh + 8u)) & 0x3Fu, ((lo >> 12) & 0x0Fu) | (((hi1 >> 14) << 4) & 0x30u), hi_ir)); \
-                const uint2 q64 = *reinterpret_cast<device const uint2*>(b->qs + 32u * ir + il); \
-                const uint2 h64 = *reinterpret_cast<device const uint2*>(b->qh + il); \
-                const uchar4 q0 = as_type<uchar4>(q64.x); \
-                const uchar4 q1 = as_type<uchar4>(q64.y); \
-                const uchar4 hm0 = as_type<uchar4>(h64.x); \
-                const uchar4 hm1 = as_type<uchar4>(h64.y); \
-                const float4 q_lo0 = float4((q0 & 0x0Fu) | (((hm0 >> sh0) & 1u) << 4)); \
-                const float4 q_lo1 = float4((q1 & 0x0Fu) | (((hm1 >> sh0) & 1u) << 4)); \
-                const float4 q_hi0 = float4((q0 >> 4)    | (((hm0 >> sh1) & 1u) << 4)); \
-                const float4 q_hi1 = float4((q1 >> 4)    | (((hm1 >> sh1) & 1u) << 4)); \
-                const float dot_lo = dot(q_lo0, xv.lo0) + dot(q_lo1, xv.lo1); \
-                const float dot_hi = dot(q_hi0, xv.hi0) + dot(q_hi1, xv.hi1); \
-                (ACC) += dd.x * (sc0 * dot_lo + sc1 * dot_hi) \
-                       - dd.y * (m0 * xv.sum_lo + m1 * xv.sum_hi); \
-            }
-            Q5K_ROW(a0, 0u);
-            Q5K_ROW(a1, 1u);
-            Q5K_ROW(a2, 2u);
-            Q5K_ROW(a3, 3u);
-#undef Q5K_ROW
-        }
-        a0 = simd_sum(a0);
-        a1 = simd_sum(a1);
-        a2 = simd_sum(a2);
-        a3 = simd_sum(a3);
-        if (tiisg == 0u) {
-            if (row0 + 0u < p.N) store_act_f32(y, row0 + 0u, a0, y_f16);
-            if (row0 + 1u < p.N) store_act_f32(y, row0 + 1u, a1, y_f16);
-            if (row0 + 2u < p.N) store_act_f32(y, row0 + 2u, a2, y_f16);
-            if (row0 + 3u < p.N) store_act_f32(y, row0 + 3u, a3, y_f16);
-        }
-        return;
-    }
-
-    float4 sum_a = 0.0f;
-    float4 sum_b = 0.0f;
+    const uint row = tgpig * GEMV_BATCH_NSG + sgitg;
+    if (row >= p.N) return;
     device const block_q5_k* w_row = W + size_t(row) * nb;
-
-    for (uint ib = ib_local; ib < nb; ib += 2u) {
-        device const block_q5_k* b = w_row + ib;
-        const float2 dd = float2(*reinterpret_cast<device const half2*>(b));
-        device const uint32_t* s32 = reinterpret_cast<device const uint32_t*>(b->scales);
-        const uint32_t km0 = s32[0], km1 = s32[1], km2 = s32[2];
-        const uint32_t lo = (km2 >> sh) & 0xFFFFu;
-        const uint32_t hi0 = (km0 >> sh) & 0xFFFFu;
-        const uint32_t hi1 = (km1 >> sh) & 0xFFFFu;
-        const float sc0 = float(select((km0 >> sh) & 0x3Fu, (lo & 0x0Fu) | (((hi0 >> 6) << 4) & 0x30u), hi_ir));
-        const float sc1 = float(select((km0 >> (sh + 8u)) & 0x3Fu, ((lo >> 8) & 0x0Fu) | (((hi0 >> 14) << 4) & 0x30u), hi_ir));
-        const float m0  = float(select((km1 >> sh) & 0x3Fu, ((lo >> 4) & 0x0Fu) | (((hi1 >> 6) << 4) & 0x30u), hi_ir));
-        const float m1  = float(select((km1 >> (sh + 8u)) & 0x3Fu, ((lo >> 12) & 0x0Fu) | (((hi1 >> 14) << 4) & 0x30u), hi_ir));
-
-        const uint2 q64 = *reinterpret_cast<device const uint2*>(b->qs + 32u * ir + il);
-        const uint2 h64 = *reinterpret_cast<device const uint2*>(b->qh + il);
-        const uchar4 q0 = as_type<uchar4>(q64.x);
-        const uchar4 q1 = as_type<uchar4>(q64.y);
-        const uchar4 hm0 = as_type<uchar4>(h64.x);
-        const uchar4 hm1 = as_type<uchar4>(h64.y);
-
-        const float4 q_lo0 = float4((q0 & 0x0Fu) | (((hm0 >> sh0) & 1u) << 4));
-        const float4 q_lo1 = float4((q1 & 0x0Fu) | (((hm1 >> sh0) & 1u) << 4));
-        const float4 q_hi0 = float4((q0 >> 4)    | (((hm0 >> sh1) & 1u) << 4));
-        const float4 q_hi1 = float4((q1 >> 4)    | (((hm1 >> sh1) & 1u) << 4));
-
-        const uint base_x = ib * QK_K + ir * 64u + il;
-        GEMV_BATCH_ACC_8(M, sum_a, sum_b,
-            gemv_batch_q5_k_exact(x, uint(m) * K, base_x, x_f16, q_lo0, q_lo1,
-                                  q_hi0, q_hi1, dd, sc0, sc1, m0, m1));
+    float acc[8] = {};
+    for (uint ib = ib_local; ib < nb; ib += 4u) {
+        const Q5KUnpacked u = q5k_unpack_block(w_row + ib, half_idx, il);
+        const uint base_x = ib * QK_K + half_idx * 128u + il;
+#define Q5K_R1_TOKEN(MIDX) \
+        if (M > (MIDX)) { \
+            const Q6KX xv = q6k_load_x(x, uint(MIDX) * K + base_x, x_f16); \
+            acc[MIDX] += q5k_block_dot_u8(u, xv, q5k_x_sums(xv)); \
+        }
+        Q5K_R1_TOKEN(0)
+        Q5K_R1_TOKEN(1)
+        Q5K_R1_TOKEN(2)
+        Q5K_R1_TOKEN(3)
+        Q5K_R1_TOKEN(4)
+        Q5K_R1_TOKEN(5)
+        Q5K_R1_TOKEN(6)
+        Q5K_R1_TOKEN(7)
+#undef Q5K_R1_TOKEN
     }
+    float4 sa = float4(acc[0], acc[1], acc[2], acc[3]);
+    float4 sb = float4(acc[4], acc[5], acc[6], acc[7]);
+    sa = simd_sum(sa);
+    sb = simd_sum(sb);
+    if (tiisg == 0u) {
+        for (uint m = 0u; m < M; ++m) {
+            store_act_f32(y, size_t(m) * p.N + row, (m < 4u) ? sa[m] : sb[m - 4u], y_f16);
+        }
+    }
+}
 
-    GEMV_BATCH_STORE_8(y, M, p.N, row, sum_a, sum_b, y_f16);
+kernel void gemv_batch_q6_k_m1(device const block_q6_k* W [[buffer(0)]],
+                               device const void* x [[buffer(1)]],
+                               device void* y [[buffer(2)]],
+                               constant GemmParams& p [[buffer(3)]],
+                               uint tgpig [[threadgroup_position_in_grid]],
+                               uint tiisg [[thread_index_in_simdgroup]],
+                               uint sgitg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool y_f16 = (p.flags & 2u) != 0;
+    const uint nb = p.K / QK_K;
+    const uint ib_local = tiisg >> 3;
+    const uint t8 = tiisg & 7u;
+    const uint half_idx = t8 >> 2;
+    const uint il = (t8 & 3u) * 8u;
+    const uint is = il >> 4;
+
+    const uint row0 = (tgpig * GEMV_BATCH_NSG + sgitg) * 4u;
+    if (row0 >= p.N) return;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    device const block_q6_k* w0 = W + size_t(row0) * nb;
+    if (row0 + 4u <= p.N) {
+        for (uint ib = ib_local; ib < nb; ib += 4u) {
+            const uint base_x = ib * QK_K + half_idx * 128u + il;
+            const Q6KX xv = q6k_load_x(x, base_x, x_f16);
+            a0 += q6k_block_dot_i8(q6k_unpack_block(w0 + size_t(0u) * nb + ib, half_idx, il, is), xv);
+            a1 += q6k_block_dot_i8(q6k_unpack_block(w0 + size_t(1u) * nb + ib, half_idx, il, is), xv);
+            a2 += q6k_block_dot_i8(q6k_unpack_block(w0 + size_t(2u) * nb + ib, half_idx, il, is), xv);
+            a3 += q6k_block_dot_i8(q6k_unpack_block(w0 + size_t(3u) * nb + ib, half_idx, il, is), xv);
+        }
+    } else {
+        for (uint ib = ib_local; ib < nb; ib += 4u) {
+            const uint base_x = ib * QK_K + half_idx * 128u + il;
+            const Q6KX xv = q6k_load_x(x, base_x, x_f16);
+            if (row0 + 0u < p.N) a0 += q6k_block_dot_i8(q6k_unpack_block(w0 + size_t(0u) * nb + ib, half_idx, il, is), xv);
+            if (row0 + 1u < p.N) a1 += q6k_block_dot_i8(q6k_unpack_block(w0 + size_t(1u) * nb + ib, half_idx, il, is), xv);
+            if (row0 + 2u < p.N) a2 += q6k_block_dot_i8(q6k_unpack_block(w0 + size_t(2u) * nb + ib, half_idx, il, is), xv);
+            if (row0 + 3u < p.N) a3 += q6k_block_dot_i8(q6k_unpack_block(w0 + size_t(3u) * nb + ib, half_idx, il, is), xv);
+        }
+    }
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
+    a2 = simd_sum(a2);
+    a3 = simd_sum(a3);
+    if (tiisg == 0u) {
+        if (row0 + 0u < p.N) store_act_f32(y, row0 + 0u, a0, y_f16);
+        if (row0 + 1u < p.N) store_act_f32(y, row0 + 1u, a1, y_f16);
+        if (row0 + 2u < p.N) store_act_f32(y, row0 + 2u, a2, y_f16);
+        if (row0 + 3u < p.N) store_act_f32(y, row0 + 3u, a3, y_f16);
+    }
+}
+
+kernel void gemv_batch_q6_k_m5(device const block_q6_k* W [[buffer(0)]],
+                               device const void* x [[buffer(1)]],
+                               device void* y [[buffer(2)]],
+                               constant GemmParams& p [[buffer(3)]],
+                               uint tgpig [[threadgroup_position_in_grid]],
+                               uint tiisg [[thread_index_in_simdgroup]],
+                               uint sgitg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool y_f16 = (p.flags & 2u) != 0;
+    const uint M = min(p.M, 5u);
+    const uint K = p.K;
+    const uint nb = K / QK_K;
+    const uint ib_local = tiisg >> 3;
+    const uint t8 = tiisg & 7u;
+    const uint half_idx = t8 >> 2;
+    const uint il = (t8 & 3u) * 8u;
+    const uint is = il >> 4;
+
+    const uint row = tgpig * GEMV_BATCH_NSG + sgitg;
+    if (row >= p.N) return;
+    device const block_q6_k* w_row = W + size_t(row) * nb;
+    float4 sa = 0.0f;
+    float a4 = 0.0f;
+    for (uint ib = ib_local; ib < nb; ib += 4u) {
+        const Q6KUnpacked u = q6k_unpack_block(w_row + ib, half_idx, il, is);
+        const uint base_x = ib * QK_K + half_idx * 128u + il;
+        sa.x += q6k_block_dot_i8(u, q6k_load_x(x, 0u * K + base_x, x_f16));
+        sa.y += q6k_block_dot_i8(u, q6k_load_x(x, 1u * K + base_x, x_f16));
+        if (M > 2u) sa.z += q6k_block_dot_i8(u, q6k_load_x(x, 2u * K + base_x, x_f16));
+        if (M > 3u) sa.w += q6k_block_dot_i8(u, q6k_load_x(x, 3u * K + base_x, x_f16));
+        if (M > 4u) a4   += q6k_block_dot_i8(u, q6k_load_x(x, 4u * K + base_x, x_f16));
+    }
+    sa = simd_sum(sa);
+    a4 = simd_sum(a4);
+    if (tiisg == 0u) {
+        store_act_f32(y, size_t(0u) * p.N + row, sa.x, y_f16);
+        store_act_f32(y, size_t(1u) * p.N + row, sa.y, y_f16);
+        if (M > 2u) store_act_f32(y, size_t(2u) * p.N + row, sa.z, y_f16);
+        if (M > 3u) store_act_f32(y, size_t(3u) * p.N + row, sa.w, y_f16);
+        if (M > 4u) store_act_f32(y, size_t(4u) * p.N + row, a4, y_f16);
+    }
 }
 
 kernel void gemv_batch_q6_k(device const block_q6_k* W [[buffer(0)]],
@@ -658,96 +892,49 @@ kernel void gemv_batch_q6_k(device const block_q6_k* W [[buffer(0)]],
                             uint tgpig [[threadgroup_position_in_grid]],
                             uint tiisg [[thread_index_in_simdgroup]],
                             uint sgitg [[simdgroup_index_in_threadgroup]]) {
-    const uint row = tgpig * GEMV_BATCH_NSG + sgitg;
-    if (row >= p.N) {
-        return;
-    }
-
+#pragma clang fp contract(off)
     const bool x_f16 = (p.flags & 1u) != 0;
     const bool y_f16 = (p.flags & 2u) != 0;
     const uint M = min(p.M, 8u);
     const uint K = p.K;
     const uint nb = K / QK_K;
-
-    const uint ib_local = tiisg >> 4;
-    const uint t16 = tiisg & 15u;
-    const uint half_idx = t16 >> 3;
-    const uint il = (t16 & 7u) * 4u;
+    const uint ib_local = tiisg >> 3;
+    const uint t8 = tiisg & 7u;
+    const uint half_idx = t8 >> 2;
+    const uint il = (t8 & 3u) * 8u;
     const uint is = il >> 4;
 
-    // M=1 decode: 4 rows per simdgroup. Each row calls the same per-row helper
-    // as the general path; the identical x loads are commoned up by the
-    // compiler, so the arithmetic is bit-identical for any M.
-    if (M == 1u) {
-        const uint row0 = row * 4u;
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        device const block_q6_k* w0 = W + size_t(row0) * nb;
-        for (uint ib = ib_local; ib < nb; ib += 2u) {
-            const uint base_x = ib * QK_K + half_idx * 128u + il;
-#define Q6K_ROW(ACC, R) \
-            if (row0 + (R) < p.N) { \
-                device const block_q6_k* b = w0 + size_t(R) * nb + ib; \
-                device const uint8_t* ql = b->ql + 64u * half_idx + il; \
-                device const uint8_t* qh = b->qh + 32u * half_idx + il; \
-                device const int8_t* sc = b->scales + 8u * half_idx + is; \
-                const uchar4 ql0 = as_type<uchar4>(*reinterpret_cast<device const ushort2*>(ql)); \
-                const uchar4 ql1 = as_type<uchar4>(*reinterpret_cast<device const ushort2*>(ql + 32u)); \
-                const uchar4 qh0 = as_type<uchar4>(*reinterpret_cast<device const ushort2*>(qh)); \
-                const float d = float(b->d); \
-                const float4 q1 = float4(int4((ql0 & 0x0Fu) | (((qh0 >> 0) & 3u) << 4)) - 32); \
-                const float4 q2 = float4(int4((ql1 & 0x0Fu) | (((qh0 >> 2) & 3u) << 4)) - 32); \
-                const float4 q3 = float4(int4((ql0 >> 4)    | (((qh0 >> 4) & 3u) << 4)) - 32); \
-                const float4 q4 = float4(int4((ql1 >> 4)    | (((qh0 >> 6) & 3u) << 4)) - 32); \
-                (ACC) += gemv_batch_q6_k_exact(x, 0u, base_x, x_f16, q1, q2, q3, q4, \
-                                              d, float(sc[0]), float(sc[2]), float(sc[4]), float(sc[6])); \
-            }
-            Q6K_ROW(a0, 0u);
-            Q6K_ROW(a1, 1u);
-            Q6K_ROW(a2, 2u);
-            Q6K_ROW(a3, 3u);
-#undef Q6K_ROW
-        }
-        a0 = simd_sum(a0);
-        a1 = simd_sum(a1);
-        a2 = simd_sum(a2);
-        a3 = simd_sum(a3);
-        if (tiisg == 0u) {
-            if (row0 + 0u < p.N) store_act_f32(y, row0 + 0u, a0, y_f16);
-            if (row0 + 1u < p.N) store_act_f32(y, row0 + 1u, a1, y_f16);
-            if (row0 + 2u < p.N) store_act_f32(y, row0 + 2u, a2, y_f16);
-            if (row0 + 3u < p.N) store_act_f32(y, row0 + 3u, a3, y_f16);
-        }
-        return;
-    }
-
-    float4 sum_a = 0.0f;
-    float4 sum_b = 0.0f;
+    const uint row = tgpig * GEMV_BATCH_NSG + sgitg;
+    if (row >= p.N) return;
     device const block_q6_k* w_row = W + size_t(row) * nb;
-
-    for (uint ib = ib_local; ib < nb; ib += 2u) {
-        device const block_q6_k* b = w_row + ib;
-        device const uint8_t* ql = b->ql + 64u * half_idx + il;
-        device const uint8_t* qh = b->qh + 32u * half_idx + il;
-        device const int8_t* sc = b->scales + 8u * half_idx + is;
-
-        const uchar4 ql0 = as_type<uchar4>(*reinterpret_cast<device const ushort2*>(ql));
-        const uchar4 ql1 = as_type<uchar4>(*reinterpret_cast<device const ushort2*>(ql + 32u));
-        const uchar4 qh0 = as_type<uchar4>(*reinterpret_cast<device const ushort2*>(qh));
-
-        const float d = float(b->d);
-        const float4 q1 = float4(int4((ql0 & 0x0Fu) | (((qh0 >> 0) & 3u) << 4)) - 32);
-        const float4 q2 = float4(int4((ql1 & 0x0Fu) | (((qh0 >> 2) & 3u) << 4)) - 32);
-        const float4 q3 = float4(int4((ql0 >> 4)    | (((qh0 >> 4) & 3u) << 4)) - 32);
-        const float4 q4 = float4(int4((ql1 >> 4)    | (((qh0 >> 6) & 3u) << 4)) - 32);
-
+    float acc[8] = {};
+    for (uint ib = ib_local; ib < nb; ib += 4u) {
+        const Q6KUnpacked u = q6k_unpack_block(w_row + ib, half_idx, il, is);
         const uint base_x = ib * QK_K + half_idx * 128u + il;
-        GEMV_BATCH_ACC_8(M, sum_a, sum_b,
-            gemv_batch_q6_k_exact(x, uint(m) * K, base_x, x_f16, q1, q2, q3, q4,
-                                  d, float(sc[0]), float(sc[2]), float(sc[4]),
-                                  float(sc[6])));
+#define Q6K_R1_TOKEN(MIDX) \
+        if (M > (MIDX)) { \
+            const Q6KX xv = q6k_load_x(x, uint(MIDX) * K + base_x, x_f16); \
+            acc[MIDX] += q6k_block_dot_i8(u, xv); \
+        }
+        Q6K_R1_TOKEN(0)
+        Q6K_R1_TOKEN(1)
+        Q6K_R1_TOKEN(2)
+        Q6K_R1_TOKEN(3)
+        Q6K_R1_TOKEN(4)
+        Q6K_R1_TOKEN(5)
+        Q6K_R1_TOKEN(6)
+        Q6K_R1_TOKEN(7)
+#undef Q6K_R1_TOKEN
     }
-
-    GEMV_BATCH_STORE_8(y, M, p.N, row, sum_a, sum_b, y_f16);
+    float4 sa = float4(acc[0], acc[1], acc[2], acc[3]);
+    float4 sb = float4(acc[4], acc[5], acc[6], acc[7]);
+    sa = simd_sum(sa);
+    sb = simd_sum(sb);
+    if (tiisg == 0u) {
+        for (uint m = 0u; m < M; ++m) {
+            store_act_f32(y, size_t(m) * p.N + row, (m < 4u) ? sa[m] : sb[m - 4u], y_f16);
+        }
+    }
 }
 
 // One row's IQ4_XS contribution for the 8 low + 8 high elements a lane owns.

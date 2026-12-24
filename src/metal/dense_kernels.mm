@@ -676,7 +676,18 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
     id<MTLBuffer> x = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
     id<MTLBuffer> y = (__bridge id<MTLBuffer>)y_buf;
 
-    id<MTLComputePipelineState> pso = impl_->gemv_batch(wtype);
+    id<MTLComputePipelineState> pso = nil;
+    if (wtype == QuantType::Q5_K) {
+        pso = (M == 1u) ? impl_->pso("gemv_batch_q5_k_m1")
+            : (M <= 5u) ? impl_->pso("gemv_batch_q5_k_m5")
+                        : impl_->gemv_batch(wtype);
+    } else if (wtype == QuantType::Q6_K) {
+        pso = (M == 1u) ? impl_->pso("gemv_batch_q6_k_m1")
+            : (M <= 5u) ? impl_->pso("gemv_batch_q6_k_m5")
+                        : impl_->gemv_batch(wtype);
+    } else {
+        pso = impl_->gemv_batch(wtype);
+    }
     detail::ScopedComputeEncoder se(command_buffer);
     id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pso];

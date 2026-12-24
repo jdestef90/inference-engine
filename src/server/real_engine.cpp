@@ -353,6 +353,14 @@ struct Gemma4Traits {
             for (std::int32_t tok : round.emitted) {
                 if (std::find(params.stop_tokens.begin(), params.stop_tokens.end(),
                               tok) != params.stop_tokens.end()) {
+                    // Truncate any KV rows written for this stop token and
+                    // subsequent accepted drafts in the round so PrefixCache
+                    // commit matches recent_tokens exactly.
+                    const std::uint32_t target_kv_len =
+                        prompt_len + static_cast<std::uint32_t>(generated.size());
+                    if (state.current_seq_len > target_kv_len) {
+                        (void)prefix_pool.rollback_kv_tail(state, target_kv_len);
+                    }
                     stop_hit = true;
                     break;
                 }
@@ -372,22 +380,27 @@ struct Gemma4Traits {
                 }
             }
         }
-        // Decode attribution (#54): acceptance and per-round token yield, only
-        // when the stage profiler is requested.
-        if (std::getenv("M1INFER_STAGE_PROFILE") != nullptr) {
+        // Decode attribution (#54, #238): acceptance, per-round yield, and
+        // unsplit draft/verify timings. Use M1INFER_MTP_STATS=1 for zero-split
+        // attribution without triggering StageProfiler's per-layer waits.
+        if (std::getenv("M1INFER_MTP_STATS") != nullptr ||
+            std::getenv("M1INFER_STAGE_PROFILE") != nullptr) {
             const auto& s = spec.stats();
-            const double rounds = static_cast<double>(s.rounds);
             std::fprintf(stderr,
                          "[mtp] rounds=%llu draft_rounds=%llu offered=%llu accepted=%llu "
                          "tokens=%llu rollbacks=%llu rolled_back=%llu accept_rate=%.3f "
-                         "tokens_per_round=%.3f\n",
+                         "offered_per_round=%.3f accepted_per_round=%.3f tokens_per_round=%.3f "
+                         "draft_ms=%.2f verify_ms=%.2f rollback_ms=%.2f "
+                         "mean_draft_ms=%.2f mean_verify_ms=%.2f\n",
                          (unsigned long long)s.rounds, (unsigned long long)s.draft_rounds,
                          (unsigned long long)s.drafts_offered,
                          (unsigned long long)s.drafts_accepted,
                          (unsigned long long)s.tokens_emitted,
                          (unsigned long long)s.rollbacks,
                          (unsigned long long)s.tokens_rolled_back, s.acceptance_rate(),
-                         rounds > 0.0 ? static_cast<double>(s.tokens_emitted) / rounds : 0.0);
+                         s.offered_per_round(), s.accepted_per_round(), s.tokens_per_round(),
+                         s.total_draft_ms, s.total_verify_ms, s.total_rollback_ms,
+                         s.mean_draft_ms(), s.mean_verify_ms());
         }
         return true;
     }
@@ -981,6 +994,10 @@ private:
                                          std::nullopt);
                 pin_active_ = false;
             } else if (kv > prompt_len_) {
+                if (kv > recent_tokens.size()) {
+                    throw std::logic_error(
+                        "Session::finish: kv_len exceeds recent_tokens length");
+                }
                 std::vector<core::PrefixCheckpointData> cps;
                 cps.push_back(owner_.prefix_pool_->capture_checkpoint(
                     state_, core::CheckpointKind::TurnTip, kv, branch_id_));

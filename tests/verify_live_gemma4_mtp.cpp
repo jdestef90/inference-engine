@@ -253,6 +253,7 @@ int main(int argc, char** argv) {
                     st, static_cast<std::uint32_t>(max_tokens - speculative.size()));
                 std::cout << "round start=" << before << " k=" << round.offered_drafts
                           << " acc=" << round.accepted_drafts << " seq_len=" << st.current_seq_len
+                          << " draft_ms=" << round.draft_ms << " verify_ms=" << round.verify_ms
                           << " emitted=";
                 for (auto tok : round.emitted) {
                     if (speculative.size() >= max_tokens) break;
@@ -299,6 +300,14 @@ int main(int argc, char** argv) {
                   << " drafts_offered=" << stats.drafts_offered
                   << " drafts_accepted=" << stats.drafts_accepted
                   << " acceptance_rate=" << stats.acceptance_rate()
+                  << " offered_per_round=" << stats.offered_per_round()
+                  << " accepted_per_round=" << stats.accepted_per_round()
+                  << " tokens_per_round=" << stats.tokens_per_round()
+                  << " total_draft_ms=" << stats.total_draft_ms
+                  << " total_verify_ms=" << stats.total_verify_ms
+                  << " total_rollback_ms=" << stats.total_rollback_ms
+                  << " mean_draft_ms=" << stats.mean_draft_ms()
+                  << " mean_verify_ms=" << stats.mean_verify_ms()
                   << " rollbacks=" << stats.rollbacks
                   << " tokens_rolled_back=" << stats.tokens_rolled_back
                   << " chain_buffers=" << draft.chain_command_buffers()
@@ -347,7 +356,7 @@ int main(int argc, char** argv) {
             std::cout << "phase_ms draft_chain_k4=" << chain_ms
                       << " verify_batch_m5=" << verify_ms
                       << " decode_step_m1=" << decode_ms << "\n";
-            for (std::uint32_t mrows : {1u, 2u, 3u}) {
+            for (std::uint32_t mrows : {1u, 2u, 3u, 4u}) {
                 const std::vector<std::int32_t> rows(five.begin(), five.begin() + mrows);
                 const auto tv = std::chrono::steady_clock::now();
                 for (int i = 0; i < kReps; ++i) {

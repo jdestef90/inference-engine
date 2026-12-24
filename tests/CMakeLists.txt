@@ -179,7 +179,7 @@ m1infer_add_test(test_gemma4_runner
 
 m1infer_add_test(test_gemma4_mtp
   SOURCES test_gemma4_mtp.cpp
-  LIBS m1infer::core)
+  LIBS m1infer::server)
 
 # On-demand live Qwen3.5-4B verification binary (not registered with ctest).
 add_executable(verify_live_qwen35 verify_live_qwen35.cpp)
