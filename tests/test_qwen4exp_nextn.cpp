@@ -1,0 +1,668 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include <m1infer/core/expert_streamed_loader.hpp>
+#include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/qwen4exp_metal_runner.hpp>
+#include <m1infer/core/qwen4exp_nextn.hpp>
+#include <m1infer/core/qwen4exp_runner.hpp>
+#include <m1infer/weights/weight_pack.hpp>
+
+#include "qwen4exp_test_model.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace m1infer::core;
+using namespace q4test;
+using m1infer::weights::GgmlType;
+
+constexpr std::uint32_t kNextnVocab = 16;
+constexpr std::uint32_t kNextnQHeads = 4;
+constexpr std::uint32_t kNextnKvHeads = 2;
+constexpr float kNextnEps = 1e-6f;
+
+std::vector<float> det_vec(std::size_t n, std::uint64_t seed, float scale = 0.25f) {
+    std::vector<float> out(n);
+    for (std::size_t i = 0; i < n; ++i) out[i] = synth_value(seed * 131u + i, scale);
+    return out;
+}
+
+std::vector<float> ref_rmsnorm(const std::vector<float>& x, const std::vector<float>& w,
+                               float eps) {
+    double ss = 0.0;
+    for (float v : x) ss += static_cast<double>(v) * v;
+    const float inv = static_cast<float>(1.0 / std::sqrt(ss / x.size() + eps));
+    std::vector<float> out(x.size());
+    for (std::size_t i = 0; i < x.size(); ++i) out[i] = x[i] * inv * w[i];
+    return out;
+}
+
+std::vector<float> ref_grouped_rmsnorm(const std::vector<float>& x, const std::vector<float>& w,
+                                       std::uint32_t hc, std::uint32_t d, float eps) {
+    std::vector<float> out(hc * d);
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        double ss = 0.0;
+        for (std::uint32_t i = 0; i < d; ++i) {
+            const double v = x[s * d + i];
+            ss += v * v;
+        }
+        const float inv = static_cast<float>(1.0 / std::sqrt(ss / d + eps));
+        for (std::uint32_t i = 0; i < d; ++i) {
+            out[s * d + i] = x[s * d + i] * inv * w[s * d + i];
+        }
+    }
+    return out;
+}
+
+std::vector<float> ref_matvec(const std::vector<float>& w, std::uint32_t rows,
+                              std::uint32_t cols, const std::vector<float>& x) {
+    std::vector<float> out(rows, 0.0f);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        double acc = 0.0;
+        for (std::uint32_t c = 0; c < cols; ++c) {
+            acc += static_cast<double>(w[static_cast<std::size_t>(r) * cols + c]) * x[c];
+        }
+        out[r] = static_cast<float>(acc);
+    }
+    return out;
+}
+
+std::vector<SynTensor> make_nextn_model(bool with_body) {
+    constexpr std::uint32_t H = kSynHc * kSynD;
+    std::vector<SynTensor> ts;
+    std::uint64_t salt = 1;
+    auto add = [&](std::string name, std::vector<std::uint64_t> dims, float scale = 0.1f) {
+        auto t = make_tensor(std::move(name), std::move(dims), GgmlType::F32, scale);
+        auto* p = reinterpret_cast<float*>(t.data.data());
+        const std::size_t elems = t.data.size() / sizeof(float);
+        for (std::size_t i = 0; i < elems; ++i) {
+            p[i] = synth_value(salt * 100003u + i, scale);
+        }
+        ++salt;
+        ts.push_back(std::move(t));
+    };
+
+    add("token_embd.weight", {kSynD, kNextnVocab});
+    add("output.weight", {kSynD, kNextnVocab});
+    add("output_hc_norm.weight", {H}, 0.5f);
+    add("output_hc_down.weight", {H, kSynLowRank});
+    add("output_hc_up.weight", {kSynLowRank, H});
+
+    // Trunk layer 0 (SSM)
+    {
+        const std::string p = "blk.0.";
+        add(p + "hc_attn_norm.weight", {H}, 0.5f);
+        add(p + "hc_attn_down_inject.weight", {H, kSynLowRank + kSynHc});
+        add(p + "hc_attn_up.weight", {kSynLowRank, H});
+        add(p + "hc_ffn_norm.weight", {H}, 0.5f);
+        add(p + "hc_ffn_down_inject.weight", {H, kSynLowRank + kSynHc});
+        add(p + "hc_ffn_up.weight", {kSynLowRank, H});
+        add(p + "ffn_gate_inp.weight", {kSynD, kSynExperts});
+        add(p + "ffn_gate_inp_shexp.weight", {kSynD});
+        add(p + "ffn_gate_exps.weight", {kSynD, kSynExpertFF, kSynExperts});
+        add(p + "ffn_up_exps.weight", {kSynD, kSynExpertFF, kSynExperts});
+        add(p + "ffn_down_exps.weight", {kSynExpertFF, kSynD, kSynExperts});
+        add(p + "ffn_gate_shexp.weight", {kSynD, kSynSharedFF});
+        add(p + "ffn_up_shexp.weight", {kSynD, kSynSharedFF});
+        add(p + "ffn_down_shexp.weight", {kSynSharedFF, kSynD});
+        add(p + "attn_qkv_gate.weight", {kSynD, kSynQkv + kSynInner});
+        add(p + "ssm_a", {kSynVHeads}, 0.02f);
+        add(p + "ssm_beta_alpha.weight", {kSynD, 2 * kSynVHeads});
+        add(p + "ssm_conv1d.weight", {4, kSynQkv});
+        add(p + "ssm_dt.bias", {kSynVHeads});
+        add(p + "ssm_norm.weight", {kSynHeadDim}, 0.5f);
+        add(p + "ssm_out.weight", {kSynInner, kSynD});
+    }
+
+    // Embedded nextn MTP block at layer 1 (matches real Qwen4-35B-A3B blk.40 layout:
+    // attn_q.weight is [d_model, 2 * n_q_heads * d_head] with interleaved [q, gate]).
+    {
+        const std::string p = "blk.1.";
+        add(p + "nextn.eh_proj.weight", {2 * kSynD, kSynD});
+        add(p + "nextn.enorm.weight", {kSynD}, 0.5f);
+        add(p + "nextn.hnorm.weight", {H}, 0.5f);
+        add(p + "nextn.hc_head_down.weight", {H, kSynLowRank});
+        add(p + "nextn.hc_head_norm.weight", {H}, 0.5f);
+        add(p + "nextn.hc_head_up.weight", {kSynLowRank, H});
+        if (with_body) {
+            add(p + "hc_attn_norm.weight", {H}, 0.5f);
+            add(p + "hc_attn_down_inject.weight", {H, kSynLowRank + kSynHc});
+            add(p + "hc_attn_up.weight", {kSynLowRank, H});
+            add(p + "hc_ffn_norm.weight", {H}, 0.5f);
+            add(p + "hc_ffn_down_inject.weight", {H, kSynLowRank + kSynHc});
+            add(p + "hc_ffn_up.weight", {kSynLowRank, H});
+            add(p + "attn_q.weight", {kSynD, 2 * kNextnQHeads * kSynHeadDim});
+            add(p + "attn_k.weight", {kSynD, kNextnKvHeads * kSynHeadDim});
+            add(p + "attn_v.weight", {kSynD, kNextnKvHeads * kSynHeadDim});
+            add(p + "attn_output.weight", {kNextnQHeads * kSynHeadDim, kSynD});
+            add(p + "attn_q_norm.weight", {kSynHeadDim}, 0.5f);
+            add(p + "attn_k_norm.weight", {kSynHeadDim}, 0.5f);
+            add(p + "ffn_gate_inp.weight", {kSynD, kSynExperts});
+            add(p + "ffn_gate_inp_shexp.weight", {kSynD});
+            add(p + "ffn_gate_exps.weight", {kSynD, kSynExpertFF, kSynExperts});
+            add(p + "ffn_up_exps.weight", {kSynD, kSynExpertFF, kSynExperts});
+            add(p + "ffn_down_exps.weight", {kSynExpertFF, kSynD, kSynExperts});
+            add(p + "ffn_gate_shexp.weight", {kSynD, kSynSharedFF});
+            add(p + "ffn_up_shexp.weight", {kSynD, kSynSharedFF});
+            add(p + "ffn_down_shexp.weight", {kSynSharedFF, kSynD});
+        }
+    }
+    return ts;
+}
+
+void write_nextn_metadata(GgufBuilder& b) {
+    b.write_kv_string("general.architecture", "qwen4exp");
+    b.write_kv_u32("qwen4exp.block_count", 2);
+    b.write_kv_u32("qwen4exp.nextn_predict_layers", 1);
+    b.write_kv_u32("qwen4exp.embedding_length", kSynD);
+    b.write_kv_u32("qwen4exp.attention.head_count", kNextnQHeads);
+    b.write_kv_u32("qwen4exp.attention.head_count_kv", kNextnKvHeads);
+    b.write_kv_u32("qwen4exp.attention.key_length", kSynHeadDim);
+    b.write_kv_u32("qwen4exp.full_attention_interval", 4);
+    b.write_kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", kNextnEps);
+    b.write_kv_f32("qwen4exp.rope.freq_base", 10000.0f);
+    b.write_kv_u32("qwen4exp.rope.dimension_count", 8);
+    b.write_kv_i32_array("qwen4exp.rope.dimension_sections", {2, 2, 2, 2});
+    b.write_kv_u32("qwen4exp.ssm.conv_kernel", 4);
+    b.write_kv_u32("qwen4exp.ssm.state_size", kSynHeadDim);
+    b.write_kv_u32("qwen4exp.ssm.group_count", kSynHeads);
+    b.write_kv_u32("qwen4exp.ssm.time_step_rank", kSynVHeads);
+    b.write_kv_u32("qwen4exp.ssm.inner_size", kSynInner);
+    b.write_kv_u32("qwen4exp.expert_count", kSynExperts);
+    b.write_kv_u32("qwen4exp.expert_used_count", 2);
+    b.write_kv_u32("qwen4exp.expert_feed_forward_length", kSynExpertFF);
+    b.write_kv_u32("qwen4exp.expert_shared_feed_forward_length", kSynSharedFF);
+    b.write_kv_u32("qwen4exp.hyper_connection.count", kSynHc);
+    b.write_kv_u32("qwen4exp.hyper_connection.low_rank", kSynLowRank);
+    b.write_kv_u32("qwen4exp.attention.indexer.head_count", 2);
+    b.write_kv_u32("qwen4exp.attention.indexer.key_length", 8);
+    b.write_kv_u32("qwen4exp.attention.indexer.top_k", 8);
+    b.write_kv_u32("qwen4exp.ple.ngram_size", 3);
+    b.write_kv_u32("qwen4exp.ple.heads_per_ngram", 2);
+    b.write_kv_u32("qwen4exp.ple.conv_kernel", 4);
+    b.write_kv_u32("qwen4exp.embedding_length_per_layer_input", kFwdPleEmbd);
+    b.write_kv_u32("qwen4exp.ple.eos_token_id", 100);
+    b.write_kv_u32("qwen4exp.ple.image_token_id", 101);
+    b.write_kv_u32("tokenizer.ggml.eos_token_id", 99);
+    b.write_kv_i32_array("qwen4exp.ple.layers", {});
+    b.write_kv_u64_array("qwen4exp.ple.head_offsets", {0, 16, 32, 48});
+    b.write_kv_u64_array("qwen4exp.ple.head_vocab_sizes", {16, 16, 16, 16});
+    b.write_kv_u64_array("qwen4exp.ple.layer_multipliers", {3, 5, 7});
+    b.write_kv_bool_array("qwen4exp.attention.recurrent_layers", {true, false});
+    b.write_kv_i32_array("qwen4exp.attention.compress_ratios", {0, 0});
+    b.write_kv_u32("qwen4exp.vocab_size", kNextnVocab);
+    b.write_kv_u32("qwen4exp.context_length", 64);
+}
+
+SingleModelFile write_nextn_model(const std::string& stem,
+                                  const std::vector<SynTensor>& tensors) {
+    SingleModelFile out;
+    out.path = std::filesystem::temp_directory_path() / (stem + ".gguf");
+    GgufBuilder meta;
+    write_nextn_metadata(meta);
+
+    GgufBuilder b;
+    b.write_header(tensors.size(), meta.kv_count);
+    b.buf.insert(b.buf.end(), meta.buf.begin(), meta.buf.end());
+
+    std::vector<std::uint64_t> offsets;
+    std::uint64_t cursor = 0;
+    for (const auto& t : tensors) {
+        offsets.push_back(cursor);
+        cursor += t.data.size();
+        cursor = (cursor + 31u) & ~std::uint64_t(31u);
+    }
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        b.write_tensor_info(tensors[i].name, tensors[i].dims, tensors[i].type, offsets[i]);
+    }
+    b.pad_to(32);
+    const std::uint64_t data_start = b.buf.size();
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        while (b.buf.size() - data_start < offsets[i]) b.buf.push_back(0);
+        b.buf.insert(b.buf.end(), tensors[i].data.begin(), tensors[i].data.end());
+    }
+    std::ofstream file(out.path, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(b.buf.data()),
+               static_cast<std::streamsize>(b.buf.size()));
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("Qwen4ExpNextnHead project_input_cpu matches per-stream and mean-stream formulas") {
+    auto tensors = make_nextn_model(/*with_body=*/true);
+    auto file = write_nextn_model("m1infer_qwen4exp_nextn_proj", tensors);
+    auto gguf = m1infer::weights::GgufFile::open(file.path);
+    auto weights = Qwen4ExpWeights::bind(gguf);
+
+    const auto h = det_vec(kSynHc * kSynD, 77, 0.3f);
+    const auto e = det_vec(kSynD, 88, 0.3f);
+    const auto e_n = ref_rmsnorm(e, weights.read_f32("blk.1.nextn.enorm.weight"), kNextnEps);
+    const auto h_n = ref_grouped_rmsnorm(h, weights.read_f32("blk.1.nextn.hnorm.weight"),
+                                         kSynHc, kSynD, kNextnEps);
+    const auto eh_proj = weights.read_f32("blk.1.nextn.eh_proj.weight");
+
+    // 1. Per-stream EH grouped norm produces 4 distinct streams.
+    {
+        Qwen4ExpNextnHead head(weights, Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm);
+        CHECK(head.layer_index() == 1);
+        CHECK(head.has_body());
+
+        const auto got = head.project_input_cpu(h, e);
+        REQUIRE(got.size() == kSynHc * kSynD);
+        for (std::uint32_t s = 0; s < kSynHc; ++s) {
+            std::vector<float> cat(2 * kSynD, 0.0f);
+            for (std::uint32_t i = 0; i < kSynD; ++i) {
+                cat[i] = e_n[i];
+                cat[kSynD + i] = h_n[s * kSynD + i];
+            }
+            const auto proj = ref_matvec(eh_proj, kSynD, 2 * kSynD, cat);
+            for (std::uint32_t i = 0; i < kSynD; ++i) {
+                CHECK(got[s * kSynD + i] == doctest::Approx(proj[i]).epsilon(1e-5));
+            }
+        }
+        // Streams must be distinct (stream 0 != stream 1).
+        bool any_diff = false;
+        for (std::uint32_t i = 0; i < kSynD; ++i) {
+            if (std::abs(got[i] - got[kSynD + i]) > 1e-4f) any_diff = true;
+        }
+        CHECK(any_diff);
+    }
+
+    // 2. Mean-streams EH grouped norm replicates one projection across streams.
+    {
+        Qwen4ExpNextnHead head(weights, Qwen4ExpNextnInputFormula::MeanStreams_EH_GroupedNorm);
+        const auto got = head.project_input_cpu(h, e);
+        REQUIRE(got.size() == kSynHc * kSynD);
+
+        std::vector<float> cat(2 * kSynD, 0.0f);
+        for (std::uint32_t i = 0; i < kSynD; ++i) {
+            cat[i] = e_n[i];
+            float sum = 0.0f;
+            for (std::uint32_t s = 0; s < kSynHc; ++s) sum += h_n[s * kSynD + i];
+            cat[kSynD + i] = sum / static_cast<float>(kSynHc);
+        }
+        const auto proj = ref_matvec(eh_proj, kSynD, 2 * kSynD, cat);
+        for (std::uint32_t s = 0; s < kSynHc; ++s) {
+            for (std::uint32_t i = 0; i < kSynD; ++i) {
+                CHECK(got[s * kSynD + i] == doctest::Approx(proj[i]).epsilon(1e-5));
+            }
+        }
+    }
+
+    // 3. Shape mismatch throws std::invalid_argument.
+    {
+        Qwen4ExpNextnHead head(weights);
+        std::vector<float> bad_h(kSynD, 0.0f);
+        CHECK_THROWS_AS(head.project_input_cpu(bad_h, e), std::invalid_argument);
+    }
+}
+
+TEST_CASE("Qwen4ExpNextnHead forward_logits_cpu matches independent scalar CPU reference across positions") {
+    auto tensors = make_nextn_model(/*with_body=*/true);
+    auto file = write_nextn_model("m1infer_qwen4exp_nextn_parity", tensors);
+    auto gguf = m1infer::weights::GgufFile::open(file.path);
+    auto weights = Qwen4ExpWeights::bind(gguf);
+
+    for (auto formula : {Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm,
+                         Qwen4ExpNextnInputFormula::MeanStreams_EH_GroupedNorm,
+                         Qwen4ExpNextnInputFormula::HcHeadMix_HE}) {
+        Qwen4ExpNextnHead head(weights, formula);
+        auto st_fast = head.create_state(8);
+        auto st_ref = head.create_state(8);
+
+        for (std::uint32_t pos = 0; pos < 3; ++pos) {
+            const auto h = det_vec(kSynHc * kSynD, 11 + pos * 7, 0.35f);
+            const auto e = weights.read_rows("token_embd.weight", pos + 1, 1);
+
+            std::vector<float> fast_streams;
+            std::vector<float> fast_logits;
+            Qwen4ExpNextnTimings timings;
+            const std::int32_t top1 = head.predict_top1_cpu(
+                h, e, pos, st_fast, &fast_streams, &fast_logits, &timings);
+
+            std::vector<float> ref_streams;
+            const auto ref_logits = reference_nextn_forward_logits(
+                weights, h, e, pos, st_ref, formula, &ref_streams);
+
+            REQUIRE(fast_logits.size() == kNextnVocab);
+            REQUIRE(ref_logits.size() == kNextnVocab);
+            REQUIRE(fast_streams.size() == kSynHc * kSynD);
+            REQUIRE(ref_streams.size() == kSynHc * kSynD);
+            CHECK(st_fast.n_tokens == pos + 1);
+            CHECK(st_ref.n_tokens == pos + 1);
+            CHECK(timings.body_ms >= 0.0);
+            CHECK(timings.lm_head_ms >= 0.0);
+
+            std::int32_t ref_top1 = 0;
+            for (std::size_t i = 0; i < kNextnVocab; ++i) {
+                CHECK(std::isfinite(fast_logits[i]));
+                CHECK(fast_logits[i] == doctest::Approx(ref_logits[i]).epsilon(1e-4));
+                if (ref_logits[i] > ref_logits[ref_top1]) ref_top1 = static_cast<std::int32_t>(i);
+            }
+            CHECK(top1 == ref_top1);
+            for (std::size_t i = 0; i < fast_streams.size(); ++i) {
+                CHECK(fast_streams[i] == doctest::Approx(ref_streams[i]).epsilon(1e-4));
+            }
+        }
+
+        // Reset reproduces pos=0 identically.
+        st_fast.reset();
+        CHECK(st_fast.n_tokens == 0);
+        const auto h0 = det_vec(kSynHc * kSynD, 11, 0.35f);
+        const auto e0 = weights.read_rows("token_embd.weight", 1, 1);
+        auto st_fresh = head.create_state(8);
+        const auto l_reset = head.forward_logits_cpu(h0, e0, 0, st_fast);
+        const auto l_fresh = head.forward_logits_cpu(h0, e0, 0, st_fresh);
+        for (std::size_t i = 0; i < l_reset.size(); ++i) {
+            CHECK(l_reset[i] == doctest::Approx(l_fresh[i]).epsilon(1e-6));
+        }
+    }
+}
+
+TEST_CASE("Qwen4ExpNextnHead full attention applies interleaved Q-gate sigmoid gating") {
+    auto tensors_a = make_nextn_model(/*with_body=*/true);
+    auto tensors_b = tensors_a;
+    // Set the gate rows (interleaved second half of each head) in blk.1.attn_q.weight
+    // to large positive vs large negative values so sigmoid(gate) swings from ~1 to ~0.
+    auto set_gate = [](std::vector<SynTensor>& ts, float bias) {
+        for (auto& t : ts) {
+            if (t.name == "blk.1.attn_q.weight") {
+                auto* p = reinterpret_cast<float*>(t.data.data());
+                for (std::uint32_t h = 0; h < kNextnQHeads; ++h) {
+                    for (std::uint32_t r = 0; r < kSynHeadDim; ++r) {
+                        const std::size_t row =
+                            static_cast<std::size_t>(h * 2 * kSynHeadDim + kSynHeadDim + r);
+                        for (std::uint32_t c = 0; c < kSynD; ++c) {
+                            p[row * kSynD + c] = bias;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    set_gate(tensors_a, 8.0f);
+    set_gate(tensors_b, -8.0f);
+
+    auto fa = write_nextn_model("m1infer_qwen4exp_nextn_qgate_a", tensors_a);
+    auto fb = write_nextn_model("m1infer_qwen4exp_nextn_qgate_b", tensors_b);
+    auto ga = m1infer::weights::GgufFile::open(fa.path);
+    auto gb = m1infer::weights::GgufFile::open(fb.path);
+    auto wa = Qwen4ExpWeights::bind(ga);
+    auto wb = Qwen4ExpWeights::bind(gb);
+
+    Qwen4ExpNextnHead ha(wa);
+    Qwen4ExpNextnHead hb(wb);
+    auto sta = ha.create_state(4);
+    auto stb = hb.create_state(4);
+    const auto h0 = det_vec(kSynHc * kSynD, 42, 0.35f);
+    const auto e0 = wa.read_rows("token_embd.weight", 1, 1);
+
+    const auto sa = ha.forward_streams_cpu(h0, e0, 0, sta);
+    const auto sb = hb.forward_streams_cpu(h0, e0, 0, stb);
+    float max_diff = 0.0f;
+    for (std::size_t i = 0; i < sa.size(); ++i) {
+        max_diff = std::max(max_diff, std::abs(sa[i] - sb[i]));
+    }
+    CHECK(max_diff > 1e-3f);
+}
+
+TEST_CASE("Qwen4ExpNextnHead matches identically across GgufFile, WeightPack(GGUF), WeightPack(.m1pack), and external output pointer") {
+    auto tensors = make_nextn_model(/*with_body=*/true);
+    auto file = write_nextn_model("m1infer_qwen4exp_nextn_wp", tensors);
+    const auto m1pack_path =
+        std::filesystem::temp_directory_path() / "m1infer_qwen4exp_nextn_wp.m1pack";
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        }
+    } cleanup{m1pack_path};
+
+    m1infer::weights::pack_gguf_to_m1pack(file.path, m1pack_path);
+
+    auto gguf = m1infer::weights::GgufFile::open(file.path);
+    auto wp_gguf = m1infer::weights::WeightPack::open(file.path);
+    auto wp_pack = m1infer::weights::WeightPack::open(m1pack_path);
+
+    auto w_gguf = Qwen4ExpWeights::bind(gguf);
+    auto w_wp_gguf = Qwen4ExpWeights::bind(wp_gguf);
+    auto w_wp_pack = Qwen4ExpWeights::bind(wp_pack);
+
+    const auto raw_output = w_gguf.read_raw("output.weight");
+    Qwen4ExpNextnHead h_gguf(w_gguf);
+    Qwen4ExpNextnHead h_wp_gguf(w_wp_gguf);
+    Qwen4ExpNextnHead h_wp_pack(w_wp_pack, Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm,
+                                raw_output.data());
+
+    auto st_gguf = h_gguf.create_state(4);
+    auto st_wp_gguf = h_wp_gguf.create_state(4);
+    auto st_wp_pack = h_wp_pack.create_state(4);
+    auto st_ref_pack = h_wp_pack.create_state(4);
+
+    for (std::uint32_t pos = 0; pos < 2; ++pos) {
+        const auto h = det_vec(kSynHc * kSynD, 50 + pos * 13, 0.3f);
+        const auto e = w_gguf.read_rows("token_embd.weight", pos + 3, 1);
+
+        const auto lg = h_gguf.forward_logits_cpu(h, e, pos, st_gguf);
+        const auto lwg = h_wp_gguf.forward_logits_cpu(h, e, pos, st_wp_gguf);
+        const auto lwp = h_wp_pack.forward_logits_cpu(h, e, pos, st_wp_pack);
+        const auto lref = reference_nextn_forward_logits(w_wp_pack, h, e, pos, st_ref_pack);
+
+        REQUIRE(lg.size() == kNextnVocab);
+        for (std::size_t i = 0; i < kNextnVocab; ++i) {
+            CHECK(lwg[i] == doctest::Approx(lg[i]).epsilon(1e-6));
+            CHECK(lwp[i] == doctest::Approx(lg[i]).epsilon(1e-6));
+            CHECK(lref[i] == doctest::Approx(lg[i]).epsilon(1e-4));
+        }
+    }
+}
+
+TEST_CASE("Qwen4ExpNextnHead handles head-only models without body tensors") {
+    auto tensors = make_nextn_model(/*with_body=*/false);
+    auto file = write_nextn_model("m1infer_qwen4exp_nextn_headonly", tensors);
+    auto gguf = m1infer::weights::GgufFile::open(file.path);
+    auto weights = Qwen4ExpWeights::bind(gguf);
+
+    Qwen4ExpNextnHead head(weights);
+    CHECK(head.layer_index() == 1);
+    CHECK_FALSE(head.has_body());
+
+    const auto h = det_vec(kSynHc * kSynD, 9, 0.2f);
+    const auto e = det_vec(kSynD, 10, 0.2f);
+    const auto proj = head.project_input_cpu(h, e);
+    CHECK(proj.size() == kSynHc * kSynD);
+    const auto logits = head.logits_cpu(proj);
+    CHECK(logits.size() == kNextnVocab);
+
+    auto st = head.create_state(4);
+    CHECK_THROWS_AS(head.forward_streams_cpu(h, e, 0, st), std::runtime_error);
+}
+
+TEST_CASE("Qwen4ExpMetalRunner eval_logits_and_streams_f32 matches eval_logits_f32 and captures all token streams") {
+    // Metal-friendly geometry (d_head=32 multiple of 32, d_model=64).
+    constexpr std::uint32_t kMD = 64;
+    constexpr std::uint32_t kMHc = 4;
+    constexpr std::uint32_t kMLowRank = 8;
+    constexpr std::uint32_t kMHeads = 4;
+    constexpr std::uint32_t kMVHeads = 4;
+    constexpr std::uint32_t kMHeadDim = 32;
+    constexpr std::uint32_t kMInner = kMVHeads * kMHeadDim;
+    constexpr std::uint32_t kMQkv = (2 * 2 + kMVHeads) * kMHeadDim;
+    constexpr std::uint32_t kMExperts = 4;
+    constexpr std::uint32_t kMExpertFF = 64;
+    constexpr std::uint32_t kMSharedFF = 64;
+    constexpr std::uint32_t kMH = kMHc * kMD;
+    constexpr std::uint32_t kMVocab = 12;
+
+    std::vector<SynTensor> tensors;
+    auto add = [&](std::string name, std::vector<std::uint64_t> dims) {
+        tensors.push_back(make_tensor(std::move(name), std::move(dims), GgmlType::F32, 0.1f));
+    };
+    add("token_embd.weight", {kMD, kMVocab});
+    add("output.weight", {kMD, kMVocab});
+    add("output_hc_norm.weight", {kMH});
+    add("output_hc_down.weight", {kMH, kMLowRank});
+    add("output_hc_up.weight", {kMLowRank, kMH});
+
+    // Trunk layer 0 (SSM) + nextn layer 1 (head-only, skipped by Metal trunk).
+    {
+        const std::string p = "blk.0.";
+        add(p + "hc_attn_norm.weight", {kMH});
+        add(p + "hc_attn_down_inject.weight", {kMH, kMLowRank + kMHc});
+        add(p + "hc_attn_up.weight", {kMLowRank, kMH});
+        add(p + "hc_ffn_norm.weight", {kMH});
+        add(p + "hc_ffn_down_inject.weight", {kMH, kMLowRank + kMHc});
+        add(p + "hc_ffn_up.weight", {kMLowRank, kMH});
+        add(p + "ffn_gate_inp.weight", {kMD, kMExperts});
+        add(p + "ffn_gate_inp_shexp.weight", {kMD});
+        add(p + "ffn_gate_exps.weight", {kMD, kMExpertFF, kMExperts});
+        add(p + "ffn_up_exps.weight", {kMD, kMExpertFF, kMExperts});
+        add(p + "ffn_down_exps.weight", {kMExpertFF, kMD, kMExperts});
+        add(p + "ffn_gate_shexp.weight", {kMD, kMSharedFF});
+        add(p + "ffn_up_shexp.weight", {kMD, kMSharedFF});
+        add(p + "ffn_down_shexp.weight", {kMSharedFF, kMD});
+        add(p + "attn_qkv_gate.weight", {kMD, kMQkv + kMInner});
+        add(p + "ssm_a", {kMVHeads});
+        add(p + "ssm_beta_alpha.weight", {kMD, 2 * kMVHeads});
+        add(p + "ssm_conv1d.weight", {4, kMQkv});
+        add(p + "ssm_dt.bias", {kMVHeads});
+        add(p + "ssm_norm.weight", {kMHeadDim});
+        add(p + "ssm_out.weight", {kMInner, kMD});
+    }
+    {
+        const std::string p = "blk.1.";
+        add(p + "nextn.eh_proj.weight", {2 * kMD, kMD});
+        add(p + "nextn.enorm.weight", {kMD});
+        add(p + "nextn.hnorm.weight", {kMH});
+        add(p + "nextn.hc_head_down.weight", {kMH, kMLowRank});
+        add(p + "nextn.hc_head_norm.weight", {kMH});
+        add(p + "nextn.hc_head_up.weight", {kMLowRank, kMH});
+    }
+
+    SingleModelFile file;
+    file.path = std::filesystem::temp_directory_path() / "m1infer_qwen4exp_nextn_metal_streams.gguf";
+    {
+        GgufBuilder meta;
+        meta.write_kv_string("general.architecture", "qwen4exp");
+        meta.write_kv_u32("qwen4exp.block_count", 2);
+        meta.write_kv_u32("qwen4exp.nextn_predict_layers", 1);
+        meta.write_kv_u32("qwen4exp.embedding_length", kMD);
+        meta.write_kv_u32("qwen4exp.attention.head_count", kMHeads);
+        meta.write_kv_u32("qwen4exp.attention.head_count_kv", 2);
+        meta.write_kv_u32("qwen4exp.attention.key_length", kMHeadDim);
+        meta.write_kv_u32("qwen4exp.full_attention_interval", 4);
+        meta.write_kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+        meta.write_kv_f32("qwen4exp.rope.freq_base", 10000.0f);
+        meta.write_kv_u32("qwen4exp.rope.dimension_count", 8);
+        meta.write_kv_i32_array("qwen4exp.rope.dimension_sections", {2, 2, 2, 2});
+        meta.write_kv_u32("qwen4exp.context_length", 128);
+        meta.write_kv_u32("qwen4exp.ssm.conv_kernel", 4);
+        meta.write_kv_u32("qwen4exp.ssm.state_size", kMHeadDim);
+        meta.write_kv_u32("qwen4exp.ssm.group_count", 2);
+        meta.write_kv_u32("qwen4exp.ssm.time_step_rank", kMVHeads);
+        meta.write_kv_u32("qwen4exp.ssm.inner_size", kMInner);
+        meta.write_kv_u32("qwen4exp.expert_count", kMExperts);
+        meta.write_kv_u32("qwen4exp.expert_used_count", 2);
+        meta.write_kv_u32("qwen4exp.expert_feed_forward_length", kMExpertFF);
+        meta.write_kv_u32("qwen4exp.expert_shared_feed_forward_length", kMSharedFF);
+        meta.write_kv_u32("qwen4exp.hyper_connection.count", kMHc);
+        meta.write_kv_u32("qwen4exp.hyper_connection.low_rank", kMLowRank);
+        meta.write_kv_u32("qwen4exp.attention.indexer.head_count", 2);
+        meta.write_kv_u32("qwen4exp.attention.indexer.key_length", 8);
+        meta.write_kv_u32("qwen4exp.attention.indexer.top_k", 8);
+        meta.write_kv_u32("qwen4exp.ple.ngram_size", 3);
+        meta.write_kv_u32("qwen4exp.ple.heads_per_ngram", 2);
+        meta.write_kv_u32("qwen4exp.ple.conv_kernel", 4);
+        meta.write_kv_u32("qwen4exp.embedding_length_per_layer_input", 8);
+        meta.write_kv_u32("qwen4exp.ple.eos_token_id", 100);
+        meta.write_kv_u32("qwen4exp.ple.image_token_id", 101);
+        meta.write_kv_u32("tokenizer.ggml.eos_token_id", 9);
+        meta.write_kv_i32_array("qwen4exp.ple.layers", {});
+        meta.write_kv_u64_array("qwen4exp.ple.head_offsets", {0, 16, 32, 48});
+        meta.write_kv_u64_array("qwen4exp.ple.head_vocab_sizes", {16, 16, 16, 16});
+        meta.write_kv_u64_array("qwen4exp.ple.layer_multipliers", {3, 5, 7});
+        meta.write_kv_bool_array("qwen4exp.attention.recurrent_layers", {1, 0});
+        meta.write_kv_i32_array("qwen4exp.attention.compress_ratios", {0, 0});
+
+        GgufBuilder b;
+        b.write_header(tensors.size(), meta.kv_count);
+        b.buf.insert(b.buf.end(), meta.buf.begin(), meta.buf.end());
+        std::vector<std::uint64_t> offsets;
+        std::uint64_t cursor = 0;
+        for (const auto& t : tensors) {
+            offsets.push_back(cursor);
+            cursor += t.data.size();
+            cursor = (cursor + 31u) & ~std::uint64_t(31u);
+        }
+        for (std::size_t i = 0; i < tensors.size(); ++i) {
+            b.write_tensor_info(tensors[i].name, tensors[i].dims, tensors[i].type, offsets[i]);
+        }
+        b.pad_to(32);
+        const std::uint64_t data_start = b.buf.size();
+        for (std::size_t i = 0; i < tensors.size(); ++i) {
+            while (b.buf.size() - data_start < offsets[i]) b.buf.push_back(0);
+            b.buf.insert(b.buf.end(), tensors[i].data.begin(), tensors[i].data.end());
+        }
+        std::ofstream out(file.path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(b.buf.data()),
+                  static_cast<std::streamsize>(b.buf.size()));
+    }
+
+    auto pack = m1infer::weights::WeightPack::open(file.path);
+
+    MemoryLedger ledger(1.0);
+    ExpertStreamedLoadOptions lopts;
+    lopts.scratch_bytes = 32ULL * 1024 * 1024;
+    lopts.prefix_state_cap_bytes = 32ULL * 1024 * 1024;
+    lopts.expert_cache_capacity_bytes_override = 16ULL * 1024 * 1024;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen4ExpMetalRunnerOptions ropts;
+    ropts.max_chunk_tokens = 2; // force 2 chunks for 4 tokens
+    ropts.kv_type = m1infer::metal::KvQuantType::Q8_0;
+    Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+    const std::vector<std::int32_t> tokens = {1, 3, 5, 7};
+    const std::size_t H = static_cast<std::size_t>(kMHc) * kMD;
+
+    auto st_base = runner.create_state(16, m1infer::metal::KvQuantType::Q8_0);
+    const auto logits_base = runner.eval_logits_f32(tokens, st_base, 0);
+
+    auto st_cap = runner.create_state(16, m1infer::metal::KvQuantType::Q8_0);
+    std::vector<float> captured;
+    const auto logits_cap = runner.eval_logits_and_streams_f32(tokens, st_cap, 0, captured);
+
+    REQUIRE(logits_cap.size() == logits_base.size());
+    for (std::size_t i = 0; i < logits_base.size(); ++i) {
+        CHECK(logits_cap[i] == doctest::Approx(logits_base[i]).epsilon(1e-5));
+    }
+    REQUIRE(captured.size() == tokens.size() * H);
+    REQUIRE(st_cap.last_streams.size() == H);
+    for (std::size_t i = 0; i < H; ++i) {
+        CHECK(captured[(tokens.size() - 1) * H + i] ==
+              doctest::Approx(st_base.last_streams[i]).epsilon(1e-5));
+    }
+
+    // Compare each captured row against single-token step evaluation.
+    auto st_step = runner.create_state(16, m1infer::metal::KvQuantType::Q8_0);
+    for (std::uint32_t t = 0; t < tokens.size(); ++t) {
+        const std::int32_t one[1] = {tokens[t]};
+        runner.eval_logits_f32(one, st_step, t);
+        for (std::size_t i = 0; i < H; ++i) {
+            CHECK(captured[t * H + i] == doctest::Approx(st_step.last_streams[i]).epsilon(2e-2));
+        }
+    }
+
+    const auto& stats = runner.expert_cache_stats();
+    CHECK(stats.hits + stats.misses > 0);
+}
+
+
+

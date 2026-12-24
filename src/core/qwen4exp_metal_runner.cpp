@@ -1605,6 +1605,55 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32(
     return logits;
 }
 
+std::vector<float> Qwen4ExpMetalRunner::eval_logits_and_streams_f32(
+    std::span<const std::int32_t> tokens, Qwen4ExpMetalState& state, std::uint32_t start_pos,
+    std::vector<float>& out_token_streams) {
+    const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());
+    if (T == 0) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_logits_and_streams_f32: empty tokens");
+    }
+    if (state.prefix.current_seq_len != start_pos ||
+        state.tokens.size() != static_cast<std::size_t>(start_pos)) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_logits_and_streams_f32: start_pos " +
+            std::to_string(start_pos) + " does not match the state's " +
+            std::to_string(state.prefix.current_seq_len) + " tokens");
+    }
+    if (start_pos + T > state.prefix.max_seq_len()) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_logits_and_streams_f32: tokens exceed the state capacity");
+    }
+
+    const std::size_t H = static_cast<std::size_t>(cfg_.hyper_connection_count) * cfg_.d_model;
+    out_token_streams.resize(static_cast<std::size_t>(T) * H);
+
+    std::uint32_t offset = 0;
+    std::uint32_t last_chunk = 0;
+    while (offset < T) {
+        const std::uint32_t chunk = std::min(max_chunk_tokens_, T - offset);
+        run_chunk(tokens.subspan(offset, chunk), start_pos + offset, state);
+        reap_deferred();
+        const auto* src = static_cast<const std::uint16_t*>(streams_.contents());
+        float* dst = out_token_streams.data() + static_cast<std::size_t>(offset) * H;
+        const std::size_t count = static_cast<std::size_t>(chunk) * H;
+        for (std::size_t i = 0; i < count; ++i) dst[i] = f16_bits_to_f32(src[i]);
+        state.tokens.insert(state.tokens.end(), tokens.begin() + offset,
+                            tokens.begin() + offset + chunk);
+        offset += chunk;
+        last_chunk = chunk;
+    }
+    state.prefix.current_seq_len = start_pos + T;
+
+    std::vector<float> logits;
+    run_output_head(last_chunk - 1u, logits);
+
+    state.last_streams.assign(
+        out_token_streams.end() - static_cast<std::ptrdiff_t>(H),
+        out_token_streams.end());
+    return logits;
+}
+
 void Qwen4ExpMetalRunner::run_output_head(std::uint32_t token_row,
                                           std::vector<float>& logits) {
     const std::uint32_t hc = cfg_.hyper_connection_count;

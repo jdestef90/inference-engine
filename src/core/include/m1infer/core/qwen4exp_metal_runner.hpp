@@ -96,6 +96,7 @@ public:
 
     const Qwen4ExpConfig& config() const { return cfg_; }
     const Qwen4ExpWeights& weights() const { return weights_; }
+    const ExpertCache::Stats& expert_cache_stats() const { return pool_->expert_cache().stats(); }
     std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
     metal::KvQuantType kv_type() const { return kv_type_; }
 
@@ -130,6 +131,14 @@ public:
     // populated one continues it.
     std::vector<float> eval_logits_f32(std::span<const std::int32_t> tokens,
                                        Qwen4ExpMetalState& state, std::uint32_t start_pos = 0);
+
+    // Same trunk evaluation as eval_logits_f32, additionally capturing every
+    // evaluated token's post-trunk Hyper-Connection streams ([tokens.size(), hc * d_model]
+    // F32, row-major) into `out_token_streams`. Not called by default serve paths.
+    std::vector<float> eval_logits_and_streams_f32(std::span<const std::int32_t> tokens,
+                                                   Qwen4ExpMetalState& state,
+                                                   std::uint32_t start_pos,
+                                                   std::vector<float>& out_token_streams);
 
     // Prefix State owned by this runner: KV Pages on full-attention layers,
     // SSM/PLE Prefix Checkpoints on recurrent layers, branched Warm Prefix
