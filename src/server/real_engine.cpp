@@ -1220,15 +1220,13 @@ public:
         st.has_ple_cache = ple_cache_ != nullptr;
         if (ple_cache_) st.ple_cache = ple_cache_->stats();
         if (runner_) {
-            // The indexer's gather-attention kernel reads F16 KV Pages, so the
-            // served Q8_0 path reports it as unavailable instead of silently
-            // running dense.
             st.has_sparse_indexer = true;
             st.sparse_indexer_enabled = runner_->sparse_indexer_supported();
             if (!st.sparse_indexer_enabled) {
                 st.sparse_indexer_reason =
-                    runner_->kv_type() == metal::KvQuantType::Q8_0
-                        ? "Q8_0 KV Pages: sparse gather attention requires F16"
+                    (runner_->kv_type() != metal::KvQuantType::F16 &&
+                     runner_->kv_type() != metal::KvQuantType::Q8_0)
+                        ? "unsupported KV quant type for sparse gather attention"
                         : "model has no sparse indexer geometry";
             }
         }
