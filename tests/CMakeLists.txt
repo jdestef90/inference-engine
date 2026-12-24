@@ -243,6 +243,11 @@ m1infer_add_test(test_gated_delta_net
 set_source_files_properties(test_gated_delta_net.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
+add_executable(bench_gdn_prefill bench_gdn_prefill.mm)
+target_link_libraries(bench_gdn_prefill PRIVATE m1infer::metal)
+set_source_files_properties(bench_gdn_prefill.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
 m1infer_add_test(test_ple
   SOURCES test_ple.mm
   LIBS m1infer::metal)
