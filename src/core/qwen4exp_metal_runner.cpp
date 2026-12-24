@@ -143,7 +143,8 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     , ple_(device_.handle(), shader_runtime_)
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
-    , kv_type_(opts.kv_type) {
+    , kv_type_(opts.kv_type)
+    , rollback_snapshot_(ledger) {
     cfg_ = weights_.config();
     n_trunk_ = cfg_.trunk_layer_count();
     if (n_trunk_ == 0) {
@@ -217,6 +218,7 @@ Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
         }
     }
     prefix_pool_.reset();
+    rollback_snapshot_.release();
     scratch_.release();
     streams_.release();
     if (ledger_ != nullptr && scratch_reserved_ > 0) {
