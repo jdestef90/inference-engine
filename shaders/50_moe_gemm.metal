@@ -1075,6 +1075,84 @@ kernel void moe_gate_up_gemm(device const uint8_t* expert_cache [[buffer(0)]],
                          p.activation, tid, sgitg, acc_g, acc_u);
 }
 
+// Experimental gate+up A-staging fusion for #220, kept as a separate entry
+// point so the production kernel is untouched. The gathered A stage is written
+// once per K and reused by both projections; only B (gate, then up) is restaged
+// through the single B stage buffer. Same math and epilogue as moe_gate_up_gemm.
+kernel void moe_gate_up_gemm_fused_a(device const uint8_t* expert_cache [[buffer(0)]],
+                                     device const uint8_t* staging_ring [[buffer(1)]],
+                                     device const MoEExpertSlot* slot_table [[buffer(2)]],
+                                     device const void* x [[buffer(3)]],
+                                     device const uint* sorted_pairs [[buffer(4)]],
+                                     device const MoETileInfo* tile_info [[buffer(5)]],
+                                     device float* h_out [[buffer(6)]],
+                                     constant MoEParams& p [[buffer(7)]],
+                                     uint2 tgpig [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const MoETileInfo tile = tile_info[tgpig.y];
+    const uint n0 = tgpig.x * MOE_GEMM_BN;
+    if (n0 >= p.d_ff_exp) return;
+
+    const bool x_f16 = (p.flags & 1u) != 0;
+    device const uint8_t* w_gate = moe_slot_ptr(
+        expert_cache, staging_ring, slot_table, tile.expert_id, p.slot_stride_bytes, p.gate_offset_in_slot);
+    device const uint8_t* w_up = moe_slot_ptr(
+        expert_cache, staging_ring, slot_table, tile.expert_id, p.slot_stride_bytes, p.up_offset_in_slot);
+
+    const uint K = moe_gemm_k(p, p.d_model);
+    const uint pair_start = tile.pair_start;
+    const uint pair_count = tile.pair_count;
+    const uint top_k = p.top_k;
+
+    threadgroup float smem[GEMM_SMEM_FLOATS];
+    threadgroup float* sa = smem;
+    threadgroup float* sb = smem + MOE_GEMM_BM * GEMM_SA_STRIDE_F;
+
+    simdgroup_float8x8 acc_g[4][2];
+    simdgroup_float8x8 acc_u[4][2];
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            acc_g[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc_u[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    ARegs ar;
+    BRegs br;
+    MOE_STAGE_A_GATHER(0u, ar);
+    MOE_STAGE_B_GATE(0u);
+    gemm_write_a(sa, tid, ar);
+    gemm_write_b(sb, tid, br);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint nk = (K + MOE_GEMM_BK - 1u) / MOE_GEMM_BK;
+    for (uint ki = 0u; ki < nk; ++ki) {
+        const uint kk = ki * MOE_GEMM_BK;
+        const bool more = (kk + MOE_GEMM_BK) < K;
+        gemm_compute(tid >> 5, sa, sb, acc_g);
+        // A stays staged: swap only B from gate to up for this K.
+        MOE_STAGE_B_UP(kk);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        gemm_write_b(sb, tid, br);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        gemm_compute(tid >> 5, sa, sb, acc_u);
+        if (more) {
+            MOE_STAGE_A_GATHER(kk + MOE_GEMM_BK, ar);
+            MOE_STAGE_B_GATE(kk + MOE_GEMM_BK);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (more) {
+            gemm_write_a(sa, tid, ar);
+            gemm_write_b(sb, tid, br);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    moe_gate_up_epilogue(smem, h_out, p.d_ff_exp, n0, pair_start, pair_count,
+                         p.activation, tid, sgitg, acc_g, acc_u);
+}
+
 // Down staging macros. h_in is contiguous per pair, so the dense A stage is
 // reused directly on the tile's first row.
 #define MOE_STAGE_A_LINEAR(kk, rr)                                             \

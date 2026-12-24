@@ -456,6 +456,15 @@ Qwen35Runner::Qwen35Runner(const Qwen35Config& cfg,
 
     prefill_runner_ = std::make_unique<Qwen35PrefillRunner>(
         cfg_, kernels_, paged_attn_, gdn_, opts.max_chunk_tokens, ledger, device_.handle());
+    if (opts.ane_prefill.enabled) {
+        // ANE prototype: snap full chunks to a compiled static shape. Chunk
+        // size is invariant for results (chunk-invariance tests), so this only
+        // changes how the prompt is split when the ANE path is explicitly on.
+        const std::uint32_t bucket = opts.ane_prefill.buckets.largest_fitting(opts.max_chunk_tokens);
+        if (bucket > 0) {
+            prefill_runner_->set_max_chunk_tokens(bucket);
+        }
+    }
 }
 
 Qwen35Runner::~Qwen35Runner() {

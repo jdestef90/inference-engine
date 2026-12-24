@@ -38,6 +38,7 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     , gdn_(device_.handle(), shader_runtime_)
     , moe_kernels_(device_.handle(), shader_runtime_)
     , shared_event_(device_.handle())
+    , phase_sampler_(kernels_)
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens)) {
     deferred_miss_decode_ = opts.deferred_miss_decode;
@@ -611,6 +612,7 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     pipeline_warm_cb_ = !mode_a;
     pending_warm_cmd_ = nullptr;
     pending_warm_enc_ = nullptr;
+    phase_sampler_.forget();
     StageProfiler& prof = StageProfiler::instance();
     prof.start();
     struct PipelineGuard {
@@ -625,6 +627,7 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                 if (self.pending_warm_enc_ != nullptr) {
                     self.kernels_.end_compute_encoder(self.pending_warm_enc_);
                     self.pending_warm_enc_ = nullptr;
+                    self.phase_sampler_.forget();
                 }
                 self.kernels_.commit_and_wait(cmd);
                 self.pending_dispatch_scope_.reset();
@@ -660,6 +663,7 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         if (pending_warm_enc_ != nullptr) {
             kernels_.end_compute_encoder(pending_warm_enc_);
             pending_warm_enc_ = nullptr;
+            phase_sampler_.forget();
         }
         prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(cmd));
         pending_dispatch_scope_.reset();
@@ -739,15 +743,26 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
         // encoded in a *separate* encoder does not order these dispatches.
         void* cmd = nullptr;
         bool joined = false;
-        if (cmd_buf != nullptr && pending_warm_enc_ != nullptr) {
+        if (cmd_buf != nullptr &&
+            (pending_warm_enc_ != nullptr || phase_sampler_.sampling())) {
             // Continue the deferred MoE encoder in place: same encoder plus an
             // explicit memory barrier, so every aliased RAW/WAR/WAW between the
             // MoE and this attention is ordered by the GPU itself.
             void* enc = pending_warm_enc_;
             pending_warm_enc_ = nullptr;
+            if (enc == nullptr) {
+                // Sampled join (#221): the MoE phases were closed after their
+                // timestamped passes, so reopen on the same command buffer.
+                enc = phase_sampler_.begin(cmd_buf, JoinedPhase::Attn, /*sample=*/true);
+            }
             kernels_.encode_barrier(enc);
             run_attn_phase(enc, lw, state, act, gpu_router, classic_router_buffers(l));
-            kernels_.end_compute_encoder(enc);
+            if (phase_sampler_.sampling()) {
+                phase_sampler_.close();
+            } else {
+                kernels_.end_compute_encoder(enc);
+                phase_sampler_.forget();
+            }
             cmd = cmd_buf;
             joined = true;
         } else {
@@ -769,11 +784,17 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             if (l + 1 < cfg_.n_layers) {
                 next_prefetch = maybe_prefetch(l + 1, cur_prefetch.side ^ 1u);
             }
-            kernels_.wait_completed(cmd);
+            prof.lap_gpu("moe.prefill_attn_gpu", kernels_.wait_completed_gpu_ms(cmd));
         } else {
             if (joined) {
-                prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
-                             kernels_.commit_and_wait_gpu_ms(cmd));
+                const auto wall_begin = std::chrono::steady_clock::now();
+                const double gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
+                const double wall_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                             wall_begin)
+                        .count();
+                prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred", gpu_ms);
+                phase_sampler_.report(l - 1, l, gpu_ms, wall_ms);
             } else {
                 if (cmd_buf != nullptr) {
                     prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
@@ -816,7 +837,10 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 // cur_prefetch.event_value on completion (maybe_prefetch).
                 std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
                 for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-                    if (const auto slot = cache.lookup(expert_key(l, e)); slot.has_value()) {
+                    // Slot-table scan only: peek() keeps LRU/frequency and the
+                    // hit/miss counters untouched. Nothing is dispatched yet, so
+                    // there is nothing to pin (#222).
+                    if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
                         by_expert[e] = {e, 0u, *slot};
                     } else {
                         by_expert[e] = {e, 1u,
@@ -919,12 +943,14 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     }
                     kernels_.end_compute_encoder(enc2);
                     kernels_.commit_async(cmd2);
+                    prof.start();
                     try {
                         batch.wait();
                     } catch (...) {
                         kernels_.wait_completed(cmd2);
                         throw;
                     }
+                    prof.lap("moe.prefill_wave_io_wait");
                     kernels_.wait_completed(cmd2);
                 }
             }
@@ -967,8 +993,10 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 // layer l+1's attention+router encodes into the same command buffer.
                 build_slot_table(by_expert);
                 void* cmd1 = kernels_.new_command_buffer();
-                void* enc1 = kernels_.begin_compute_encoder(cmd1);
+                const bool sample = pipeline_warm_cb_ && l + 1 < cfg_.n_layers;
+                void* enc1 = phase_sampler_.begin(cmd1, JoinedPhase::Shared, sample);
                 run_shared_expert(enc1, lw, chunk_n, act.prefill_math);
+                enc1 = phase_sampler_.next(cmd1, JoinedPhase::Moe);
                 encode_layer_moe(enc1, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
                                  off_topk_weights_, off_moe_out_, 0, slot_off,
                                  gpu_router ? off_topk_slots_ : kNoTopkSlots, act.prefill_math);
@@ -977,9 +1005,13 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     // Leave the encoder open: the next layer appends its
                     // attention after a same-encoder barrier.
                     pending_warm_cmd_ = cmd1;
-                    pending_warm_enc_ = enc1;
+                    // Sampling closes the pass after its phases; the join then
+                    // reopens a sampled pass on the same command buffer.
+                    phase_sampler_.close();
+                    pending_warm_enc_ = phase_sampler_.encoder();
                 } else {
                     kernels_.end_compute_encoder(enc1);
+                    phase_sampler_.forget();
                     prof.lap_gpu("moe.L" + std::to_string(l) + ".warm",
                                  kernels_.commit_and_wait_gpu_ms(cmd1));
                 }
@@ -1039,7 +1071,9 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
 
                 void* cmd2 = kernels_.new_command_buffer();
                 shared_event_.encode_wait(cmd2, ev);
-                void* enc2 = kernels_.begin_compute_encoder(cmd2);
+                const bool sample =
+                    pipeline_warm_cb_ && pipeline_expert_io_ && l + 1 < cfg_.n_layers;
+                void* enc2 = phase_sampler_.begin(cmd2, JoinedPhase::Moe, sample);
                 if (chunk_n == 1 && !act.prefill_math) {
                     // Wave-1 reads the wave/slot-table buffers being rewritten
                     // below; it must be complete first (streaming above already
@@ -1081,9 +1115,14 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     // event at first use, and one command-buffer wait covers
                     // the whole layer.
                     pending_warm_cmd_ = cmd2;
-                    pending_warm_enc_ = enc2;
+                    phase_sampler_.close();
+                    pending_warm_enc_ = phase_sampler_.encoder();
+                    if (sample) {
+                        phase_sampler_.note_event_wait();
+                    }
                 } else {
                     kernels_.end_compute_encoder(enc2);
+                    phase_sampler_.forget();
                     kernels_.commit_async(cmd2);
                     drain_pending_io();
                     if (cmd1 != nullptr) {
@@ -1160,6 +1199,7 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step_deferred_miss
         if (pending_warm_enc_ != nullptr) {
             kernels_.end_compute_encoder(pending_warm_enc_);
             pending_warm_enc_ = nullptr;
+            phase_sampler_.forget();
         }
         prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
         pending_dispatch_scope_.reset();
@@ -1238,6 +1278,7 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step_deferred_miss
             if (pending_warm_enc_ != nullptr) {
                 kernels_.end_compute_encoder(pending_warm_enc_);
                 pending_warm_enc_ = nullptr;
+                phase_sampler_.forget();
             }
             prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(tail));
             pending_dispatch_scope_.reset();
@@ -1323,6 +1364,7 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
                              scratch_.native_buffer(), off_topk_scratch_, cfg_.vocab_size, k,
                              false);
         kernels_.end_compute_encoder(enc);
+        phase_sampler_.forget();
         kernels_.commit_async(tail);
         prof.lap_gpu("moe.tail", kernels_.wait_completed_gpu_ms(tail));
         pending_dispatch_scope_.reset();

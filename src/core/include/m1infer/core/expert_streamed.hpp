@@ -26,7 +26,11 @@ namespace m1infer::core {
 
 inline constexpr std::uint64_t kExpertStreamedScratchBytes = (35ULL << 30) / 100ULL; // ~0.35 GiB
 inline constexpr std::uint64_t kExpertStreamedPrefixCapBytes = (175ULL << 30) / 100ULL; // 1.75 GiB
-inline constexpr std::uint64_t kExpertStreamedMaxStagingBytes = 832ULL * 1024 * 1024;
+// Cap on the double-buffered Prefill Staging Ring. Sized so a whole layer of
+// experts fits per side on the 16 GB MoE packs (Gemma-4-26B-A4B's full ring is
+// just over 1 GiB): below that the Mode-A prefetch falls back to serial waves.
+// Measured +58% prefill throughput on Gemma-4-26B-A4B with decode flat (#222).
+inline constexpr std::uint64_t kExpertStreamedMaxStagingBytes = 1280ULL * 1024 * 1024;
 inline constexpr std::uint64_t kExpertCacheTrimStepBytes = 256ULL * 1024 * 1024;
 // Small-turn / decode threshold for cached-first wave splitting (ADR-0004).
 inline constexpr std::uint32_t kModeBMaxTokens = 256;
@@ -246,6 +250,29 @@ struct DecodePartition {
     std::vector<ExpertPlacement> cached; // pool_id 0 placements (deduped)
     std::vector<std::uint32_t> misses;   // deduped miss expert ids, route order
 };
+
+// Ring slot marker for an expert that is resident in the Expert Cache, so a
+// whole-layer prefetch leaves it where it is.
+inline constexpr std::int32_t kNoRingSlot = -1;
+
+// Whole-layer Mode-A prefetch plan: every expert of `layer` that is not in the
+// Expert Cache is streamed into ONE Prefill Staging Ring side while the
+// previous layer's GPU work runs, instead of starting the I/O only after the
+// router of the layer that needs it.
+struct LayerPrefetchPlan {
+    std::vector<std::uint32_t> experts_to_stream; // in load order
+    std::vector<std::uint32_t> ring_slots;        // parallel to experts_to_stream
+    std::vector<std::int32_t> ring_slot_of;       // per expert, kNoRingSlot = cached
+};
+
+// Plans a whole-layer prefetch without touching the cache's LRU/frequency state
+// or its hit/miss counters (contains() only). Returns nullopt when the
+// non-cached set does not fit `ring_slots`; the caller then falls back to the
+// per-layer load path.
+std::optional<LayerPrefetchPlan> plan_layer_prefetch(const ExpertCache& cache,
+                                                     std::uint32_t layer,
+                                                     std::uint32_t expert_count,
+                                                     std::uint32_t ring_slots);
 
 // Mode B (decode / <256 tokens): partition one token's routed experts into
 // Expert Cache hits (dispatched immediately) and misses (streamed in

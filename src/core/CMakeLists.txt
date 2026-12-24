@@ -7,6 +7,7 @@ target_sources(m1infer_core
   PRIVATE
     memory_ledger.cpp
     model_coordinator.cpp
+    ane_prefill.cpp
     prefix_cache.cpp
     prefix_pool.cpp
     prefix_store.cpp
@@ -18,6 +19,7 @@ target_sources(m1infer_core
     gemma4_mtp.cpp
     sampler.cpp
     stage_profiler.cpp
+    joined_phase_sampler.cpp
     expert_streamed.cpp
     expert_streamed_loader.cpp
     qwen35moe_runner.cpp

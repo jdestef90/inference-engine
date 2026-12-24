@@ -4,6 +4,7 @@
 #include <m1infer/core/prefix_cache.hpp>
 #include <m1infer/core/prefix_pool.hpp>
 #include <m1infer/core/prefix_store.hpp>
+#include <m1infer/core/ane_prefill.hpp>
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/metal/dense_kernels.hpp>
@@ -193,6 +194,11 @@ struct Qwen35RunnerOptions {
     std::string shader_dir;
     bool no_shader_cache = false;
     std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
+    // ANE heterogeneous prefill prototype (ticket #214). Default-off: only
+    // M1INFER_ANE_PREFILL=1 selects it. When enabled, full prefill chunks are
+    // sized to a compiled ANE shape bucket; padded tail rows are masked in the
+    // ANE graph. See docs/research/2026-12-23-ane-prefill-spike.md.
+    AnePrefillConfig ane_prefill = AnePrefillConfig::from_env();
 };
 
 struct WarmPrefillOptions {

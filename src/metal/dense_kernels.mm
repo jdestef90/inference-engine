@@ -421,6 +421,120 @@ void DenseKernels::end_compute_encoder(void* encoder) {
     }
 }
 
+// Per-encoder GPU timestamps (ticket #221): see dense_kernels.hpp.
+bool DenseKernels::supports_gpu_timestamps() const {
+    id<MTLDevice> dev = impl_->device;
+    if (dev == nil ||
+        ![dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+        return false;
+    }
+    for (id<MTLCounterSet> set in dev.counterSets) {
+        if ([set.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void* DenseKernels::new_timestamp_sample_buffer(std::uint32_t sample_count) {
+    if (sample_count == 0 || !supports_gpu_timestamps()) {
+        return nullptr;
+    }
+    id<MTLCounterSet> timestamp_set = nil;
+    for (id<MTLCounterSet> set in impl_->device.counterSets) {
+        if ([set.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+            timestamp_set = set;
+            break;
+        }
+    }
+    if (timestamp_set == nil) {
+        return nullptr;
+    }
+    MTLCounterSampleBufferDescriptor* desc = [MTLCounterSampleBufferDescriptor new];
+    desc.counterSet = timestamp_set;
+    desc.sampleCount = sample_count;
+    desc.storageMode = MTLStorageModeShared;
+    NSError* error = nil;
+    id<MTLCounterSampleBuffer> buffer =
+        [impl_->device newCounterSampleBufferWithDescriptor:desc error:&error];
+    return (__bridge_retained void*)buffer;
+}
+
+void DenseKernels::release_timestamp_sample_buffer(void* sample_buffer) {
+    if (sample_buffer != nullptr) {
+        id<MTLCounterSampleBuffer> buffer =
+            (__bridge_transfer id<MTLCounterSampleBuffer>)sample_buffer;
+        (void)buffer;
+    }
+}
+
+void* DenseKernels::begin_sampled_compute_encoder(void* command_buffer, void* sample_buffer,
+                                                 std::uint32_t start_index,
+                                                 std::uint32_t end_index) {
+    if (sample_buffer == nullptr ||
+        (start_index == kNoSampleIndex && end_index == kNoSampleIndex)) {
+        return begin_compute_encoder(command_buffer);
+    }
+    id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)command_buffer;
+    id<MTLCounterSampleBuffer> samples = (__bridge id<MTLCounterSampleBuffer>)sample_buffer;
+    MTLComputePassDescriptor* desc = [MTLComputePassDescriptor computePassDescriptor];
+    desc.sampleBufferAttachments[0].sampleBuffer = samples;
+    desc.sampleBufferAttachments[0].startOfEncoderSampleIndex =
+        start_index == kNoSampleIndex ? MTLCounterDontSample : start_index;
+    desc.sampleBufferAttachments[0].endOfEncoderSampleIndex =
+        end_index == kNoSampleIndex ? MTLCounterDontSample : end_index;
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoderWithDescriptor:desc];
+    count_encoder();
+    return (__bridge_retained void*)enc;
+}
+
+std::vector<std::uint64_t> DenseKernels::resolve_timestamp_sample_buffer(
+    void* sample_buffer, std::uint32_t sample_count) {
+    std::vector<std::uint64_t> out(sample_count, 0);
+    if (sample_buffer == nullptr || sample_count == 0) {
+        return out;
+    }
+    id<MTLCounterSampleBuffer> samples = (__bridge id<MTLCounterSampleBuffer>)sample_buffer;
+    NSData* data = [samples resolveCounterRange:NSMakeRange(0, sample_count)];
+    if (data.length < static_cast<NSUInteger>(sample_count * sizeof(MTLCounterResultTimestamp))) {
+        return out;
+    }
+    const auto* timestamps =
+        static_cast<const MTLCounterResultTimestamp*>(data.bytes);
+    for (std::uint32_t i = 0; i < sample_count; ++i) {
+        out[i] = timestamps[i].timestamp;
+    }
+    return out;
+}
+
+void* DenseKernels::new_fence() {
+    id<MTLFence> fence = [impl_->device newFence];
+    return (__bridge_retained void*)fence;
+}
+
+void DenseKernels::release_fence(void* fence) {
+    if (fence != nullptr) {
+        id<MTLFence> f = (__bridge_transfer id<MTLFence>)fence;
+        (void)f;
+    }
+}
+
+void DenseKernels::update_fence(void* encoder, void* fence) {
+    if (encoder == nullptr || fence == nullptr) {
+        return;
+    }
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
+    [enc updateFence:(__bridge id<MTLFence>)fence];
+}
+
+void DenseKernels::wait_fence(void* encoder, void* fence) {
+    if (encoder == nullptr || fence == nullptr) {
+        return;
+    }
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
+    [enc waitForFence:(__bridge id<MTLFence>)fence];
+}
+
 void DenseKernels::encode_gemv(void* command_buffer,
                                QuantType wtype,
                                const void* w_buf,

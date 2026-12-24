@@ -6,6 +6,7 @@
 #include <m1infer/core/gemma4_tokenizer.hpp>
 #include <m1infer/core/gemma4moe_runner.hpp>
 #include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/ple_table_cache.hpp>
 #include <m1infer/core/prefix_store.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35_tokenizer.hpp>
@@ -1438,19 +1439,15 @@ private:
         if (!geometry.valid()) {
             return; // no PLE table in this model: /status renders ple_cache: null
         }
-        // One slot is a fixed row block (~144 KiB on the real IQ4_NL table), so
-        // a miss is one pread.
+        // One slot is a fixed 16 KiB row block, so a miss is one pread.
         const auto layout = core::PleTableLayout::from_geometry(
             geometry, static_cast<std::uint32_t>(std::max<std::uint64_t>(
-                          1, kPleSlotTargetBytes / geometry.row_bytes)));
-        const std::uint64_t capacity = layout.capacity_bytes(kPleCacheBytes);
+                          1, core::kPleSlotTargetBytes / geometry.row_bytes)));
+        const std::uint64_t capacity = layout.capacity_bytes(core::kPleCacheBytes);
         ple_backing_.assign(static_cast<std::size_t>(capacity), 0);
         ple_cache_ = std::make_unique<core::PleTableCache>(
             layout, ple_backing_.data(), capacity, ledger_);
     }
-
-    static constexpr std::uint64_t kPleSlotTargetBytes = 144ULL * 1024;
-    static constexpr std::uint64_t kPleCacheBytes = 128ULL * 1024 * 1024;
 
     RealEngineConfig cfg_;
     core::MemoryLedger& ledger_;

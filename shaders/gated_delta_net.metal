@@ -567,7 +567,7 @@ kernel void gdn_chunk_scan_wy(
         simdgroup_load(s_mat[ii], ssm_state + ssm_base + ulong(ii * 8u) * p.d_head + col_sg, p.d_head);
     }
 
-    threadgroup float tg_mat[64 * 64];   // 16 KiB
+    threadgroup float tg_mat[64 * 32];   // 8 KiB: A is consumed in two 32-column halves
     threadgroup float tg_delta[64 * 32]; // 8 KiB
     threadgroup float tg_gamma[64];
 
@@ -654,21 +654,26 @@ kernel void gdn_chunk_scan_wy(
         }
 
         const ulong a_base = (ulong(chunk_idx) * p.n_v_heads + vh) * 4096u;
-        for (uint idx = tid; idx < 4096u; idx += 128u) {
-            tg_mat[idx] = a_in[a_base + idx];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint k = 0; k < 8u; ++k) {
-            simdgroup_float8x8 md;
-            simdgroup_load(md, tg_delta + (k * 8u) * 32u + sg * 8u, 32);
-            for (uint r = 0; r < 8u; ++r) {
-                simdgroup_float8x8 ma;
-                simdgroup_load(ma, tg_mat + (r * 8u) * 64u + k * 8u, 64);
-                simdgroup_multiply_accumulate(o_acc[r], ma, md, o_acc[r]);
+        // A is 64 x 64; stage it in two 64 x 32 halves so tg_mat stays 8 KiB
+        // and the threadgroup can keep two blocks resident per core.
+        for (uint h = 0; h < 2u; ++h) {
+            for (uint idx = tid; idx < 2048u; idx += 128u) {
+                const uint rr = idx >> 5;
+                const uint cc = idx & 31u;
+                tg_mat[idx] = a_in[a_base + rr * 64u + h * 32u + cc];
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint k = h * 4u; k < h * 4u + 4u; ++k) {
+                simdgroup_float8x8 md;
+                simdgroup_load(md, tg_delta + (k * 8u) * 32u + sg * 8u, 32);
+                for (uint r = 0; r < 8u; ++r) {
+                    simdgroup_float8x8 ma;
+                    simdgroup_load(ma, tg_mat + (r * 8u) * 32u + (k - h * 4u) * 8u, 32);
+                    simdgroup_multiply_accumulate(o_acc[r], ma, md, o_acc[r]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint r = 0; r < 8u; ++r) {
             simdgroup_store(o_acc[r], tg_mat + (r * 8u) * 32u + sg * 8u, 32);
@@ -721,7 +726,9 @@ kernel void gdn_chunk_scan_wy(
 }
 
 // Pass 4 (prefill): RMSNorm + SiLU(gate) -> out_f16.
-// Dispatched as (n_tokens, n_v_heads, 1) TGs x (32, 1, 1) threads.
+// Dispatched as (ceil(n_tokens / 4), n_v_heads, 1) TGs x (128, 1, 1) threads:
+// one SIMD-group per token, four tokens per threadgroup, so the tiny per-row
+// work is not one whole threadgroup per row.
 kernel void gdn_rmsnorm_gate(
     device const float* o_in [[buffer(0)]],
     device const half* gate_in [[buffer(1)]],
@@ -729,10 +736,14 @@ kernel void gdn_rmsnorm_gate(
     device half* out [[buffer(3)]],
     constant gdn_Params& p [[buffer(4)]],
     uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    const uint t = tgid.x;
+    const uint t = tgid.x * 4u + (tid >> 5);
     const uint vh = tgid.y;
+    if (t >= p.n_tokens) {
+        return;
+    }
     const ulong base = (ulong(t) * p.n_v_heads + vh) * p.d_head;
     const uint n_elems = p.d_head >> 5;
 

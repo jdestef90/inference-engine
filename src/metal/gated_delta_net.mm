@@ -307,8 +307,8 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
         [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:3];
         [enc setBytes:&params length:sizeof(params) atIndex:4];
 
-        [enc dispatchThreadgroups:MTLSizeMake(n_tokens, cfg.n_v_heads, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((n_tokens + 3u) / 4u, cfg.n_v_heads, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 }
 

@@ -23,6 +23,8 @@
 #include <string>
 #include <vector>
 
+#include "moe_gemm_bench_math.hpp"
+
 namespace {
 
 using m1infer::metal::DenseKernels;
@@ -698,6 +700,214 @@ void run_moe_case_impl(TestEnv& env,
     }
 }
 
+// Isolated MoE gather-GEMM microbenchmark (#220). Weights stay resident and
+// the routing scratch (sorted_pairs, tile_info, indirect args) is primed once
+// by a full forward, so the timed windows contain only the gather-GEMM
+// dispatches - no expert I/O, no binning, no token reduction. The gate/up A/B
+// alternates the production kernel with the fused-A variant in one process.
+void run_moe_gemm_isolation_bench(TestEnv& env,
+                                  QuantType wtype,
+                                  QuantType down_wtype,
+                                  MoEActivation act,
+                                  std::uint32_t tokens,
+                                  std::uint32_t experts,
+                                  std::uint32_t top_k,
+                                  std::uint32_t d_model,
+                                  std::uint32_t d_ff_exp,
+                                  std::uint32_t seed,
+                                  int iters,
+                                  int trials) {
+    const std::uint64_t pairs = moe_bench::pair_count(tokens, top_k);
+    const std::size_t gate_bytes =
+        static_cast<std::size_t>(d_ff_exp) * quant_row_bytes(wtype, d_model);
+    const std::size_t up_bytes = gate_bytes;
+    const std::size_t down_bytes =
+        static_cast<std::size_t>(d_model) * quant_row_bytes(down_wtype, d_ff_exp);
+    const std::size_t gate_offset = 0;
+    const std::size_t up_offset = gate_bytes;
+    const std::size_t down_offset = gate_bytes + up_bytes;
+    const std::size_t slot_stride =
+        ((gate_bytes + up_bytes + down_bytes + 255u) / 256u) * 256u;
+
+    // Every expert resident in the Expert Cache (pool 0): no streaming.
+    std::vector<MoEExpertSlot> slot_table(experts);
+    for (std::uint32_t e = 0; e < experts; ++e) slot_table[e] = {0u, e};
+    ZeroCopyBuffer expert_cache_buf(static_cast<std::size_t>(experts) * slot_stride);
+    ZeroCopyBuffer slot_table_buf(experts * sizeof(MoEExpertSlot));
+    std::memcpy(slot_table_buf.contents(), slot_table.data(),
+                experts * sizeof(MoEExpertSlot));
+    for (std::uint32_t e = 0; e < experts; ++e) {
+        auto mg = make_random_quant_matrix(wtype, d_ff_exp, d_model, seed + e * 3u + 0u);
+        auto mu = make_random_quant_matrix(wtype, d_ff_exp, d_model, seed + e * 3u + 1u);
+        auto md = make_random_quant_matrix(down_wtype, d_model, d_ff_exp, seed + e * 3u + 2u);
+        auto* slot = static_cast<std::uint8_t*>(expert_cache_buf.contents()) +
+                     static_cast<std::size_t>(e) * slot_stride;
+        std::memcpy(slot + gate_offset, mg.bytes.data(), mg.bytes.size());
+        std::memcpy(slot + up_offset, mu.bytes.data(), mu.bytes.size());
+        std::memcpy(slot + down_offset, md.bytes.data(), md.bytes.size());
+    }
+
+    std::mt19937 rng(seed + 7u);
+    std::uniform_real_distribution<float> x_dist(-0.5f, 0.5f);
+    std::vector<std::uint16_t> x_f16(static_cast<std::size_t>(tokens) * d_model);
+    for (std::size_t i = 0; i < x_f16.size(); ++i) x_f16[i] = f32_to_f16(x_dist(rng));
+
+    // Round-robin routing keeps each expert's pair count even, so the tile
+    // count is exactly pairs / MOE_GEMM_BM per expert bucket.
+    std::vector<std::uint32_t> topk_ids(pairs);
+    std::vector<float> topk_weights(pairs, 1.0f / static_cast<float>(top_k));
+    std::vector<std::uint32_t> per_expert_pairs(experts, 0u);
+    for (std::uint64_t q = 0; q < pairs; ++q) {
+        const std::uint32_t e = static_cast<std::uint32_t>(q % experts);
+        topk_ids[q] = e;
+        ++per_expert_pairs[e];
+    }
+    const std::uint32_t tiles =
+        moe_bench::total_tile_count(per_expert_pairs, 128u);
+
+    ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+    ZeroCopyBuffer ids_buf(topk_ids.size() * sizeof(std::uint32_t));
+    ZeroCopyBuffer w_buf(topk_weights.size() * sizeof(float));
+    ZeroCopyBuffer down_scale_buf(experts * sizeof(float));
+    ZeroCopyBuffer out_buf(static_cast<std::size_t>(tokens) * d_model * sizeof(std::uint16_t));
+    ZeroCopyBuffer h_buf(pairs * d_ff_exp * sizeof(float));
+    ZeroCopyBuffer y_buf(pairs * d_model * sizeof(float));
+    const std::size_t sbytes =
+        MoEKernels::scratch_bytes(tokens, experts, top_k, d_model, d_ff_exp);
+    ZeroCopyBuffer scratch_buf(std::max<std::size_t>(sbytes, 256u));
+
+    std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+    std::memcpy(ids_buf.contents(), topk_ids.data(), topk_ids.size() * sizeof(std::uint32_t));
+    std::memcpy(w_buf.contents(), topk_weights.data(), topk_weights.size() * sizeof(float));
+    {
+        std::vector<float> scales(experts, 1.0f);
+        std::memcpy(down_scale_buf.contents(), scales.data(), scales.size() * sizeof(float));
+    }
+
+    // Prime the routing scratch once with the full production forward.
+    {
+        void* cmd = env.dense.new_command_buffer();
+        env.moe.encode_moe_forward(
+            cmd, wtype, down_wtype, act,
+            expert_cache_buf.native_buffer(), 0, nullptr, 0,
+            slot_table_buf.native_buffer(), 0, slot_stride,
+            gate_offset, up_offset, down_offset,
+            down_scale_buf.native_buffer(), 0,
+            x_buf.native_buffer(), 0, ids_buf.native_buffer(), 0,
+            w_buf.native_buffer(), 0, out_buf.native_buffer(), 0,
+            scratch_buf.native_buffer(), 0,
+            tokens, experts, top_k, d_model, d_ff_exp, true, true,
+            nullptr, 0, true);
+        env.dense.commit_and_wait(cmd);
+    }
+
+    auto encode_kernel = [&](MoEKernels::GemmBenchKernel kernel, int n) {
+        void* cmd = env.dense.new_command_buffer();
+        for (int i = 0; i < n; ++i) {
+            env.moe.encode_moe_gemm_bench(
+                cmd, kernel, wtype, down_wtype, act,
+                expert_cache_buf.native_buffer(), 0, nullptr, 0,
+                slot_table_buf.native_buffer(), 0, slot_stride,
+                gate_offset, up_offset, down_offset,
+                down_scale_buf.native_buffer(), 0,
+                x_buf.native_buffer(), 0,
+                w_buf.native_buffer(), 0,
+                h_buf.native_buffer(), 0, y_buf.native_buffer(), 0,
+                scratch_buf.native_buffer(), 0,
+                tokens, experts, top_k, d_model, d_ff_exp, true);
+        }
+        return cmd;
+    };
+
+    // Pipeline warm-up for every kernel under test.
+    env.dense.commit_and_wait(encode_kernel(MoEKernels::GemmBenchKernel::GateUpBaseline, 2));
+    env.dense.commit_and_wait(encode_kernel(MoEKernels::GemmBenchKernel::GateUpFusedAStage, 2));
+    env.dense.commit_and_wait(encode_kernel(MoEKernels::GemmBenchKernel::Down, 2));
+
+    // A/B correctness: both gate/up variants compute the same tile in the same
+    // order, so h_out must be bit-identical.
+    const std::size_t h_elems = pairs * d_ff_exp;
+    std::vector<float> h_base(h_elems);
+    std::vector<float> h_fused(h_elems);
+    env.dense.commit_and_wait(encode_kernel(MoEKernels::GemmBenchKernel::GateUpBaseline, 1));
+    std::memcpy(h_base.data(), h_buf.contents(), h_elems * sizeof(float));
+    env.dense.commit_and_wait(encode_kernel(MoEKernels::GemmBenchKernel::GateUpFusedAStage, 1));
+    std::memcpy(h_fused.data(), h_buf.contents(), h_elems * sizeof(float));
+    float h_max_abs = 0.0f;
+    for (std::size_t i = 0; i < h_elems; ++i) {
+        h_max_abs = std::max(h_max_abs, std::abs(h_fused[i] - h_base[i]));
+    }
+
+    const double gate_up_flops =
+        moe_bench::gate_up_flops(pairs, d_model, d_ff_exp);
+    const double down_flops = moe_bench::down_flops(pairs, d_model, d_ff_exp);
+
+    // Alternate the variants trial by trial so both see the same host state.
+    std::vector<double> base_tf, fused_tf, down_tf;
+    double max_load = 0.0;
+    int contended = 0;
+    // Default 2.0 (the #94 quiet ceiling). M1INFER_QUIET_LOAD_MAX lets a
+    // contended shared host still record samples, which are then labelled
+    // PROVISIONAL instead of INVALID - never silently dropped.
+    const double kQuietLoadMax = [] {
+        const char* s = std::getenv("M1INFER_QUIET_LOAD_MAX");
+        return s != nullptr ? std::atof(s) : 2.0;
+    }();
+    for (int t = 0; t < trials; ++t) {
+        const bool fused_first = (t % 2) != 0;
+        for (int slot = 0; slot < 2; ++slot) {
+            const bool fused = fused_first ? (slot == 0) : (slot == 1);
+            const double load = load_average_1m();
+            max_load = std::max(max_load, load);
+            const double ms = env.dense.commit_and_wait_gpu_ms(encode_kernel(
+                fused ? MoEKernels::GemmBenchKernel::GateUpFusedAStage
+                      : MoEKernels::GemmBenchKernel::GateUpBaseline,
+                iters));
+            REQUIRE(ms > 0.0);
+            if (load > kQuietLoadMax) {
+                ++contended;
+                continue;
+            }
+            (fused ? fused_tf : base_tf).push_back(
+                moe_bench::tflops(gate_up_flops * iters, ms));
+        }
+        const double load = load_average_1m();
+        max_load = std::max(max_load, load);
+        const double ms = env.dense.commit_and_wait_gpu_ms(
+            encode_kernel(MoEKernels::GemmBenchKernel::Down, iters));
+        REQUIRE(ms > 0.0);
+        if (load > kQuietLoadMax) {
+            ++contended;
+        } else {
+            down_tf.push_back(moe_bench::tflops(down_flops * iters, ms));
+        }
+    }
+
+    const double base_med = moe_bench::median(base_tf);
+    const double fused_med = moe_bench::median(fused_tf);
+    const double down_med = moe_bench::median(down_tf);
+    const double delta = moe_bench::relative_delta_pct(base_med, fused_med);
+    const char* status = (contended == 0) ? "OK"
+        : ((base_tf.empty() || fused_tf.empty()) ? "INVALID" : "PROVISIONAL");
+    std::cout << "[MOE GEMM ISO] tokens=" << tokens << " experts=" << experts
+              << " top_k=" << top_k << " d_model=" << d_model << " d_ff=" << d_ff_exp
+              << " pairs=" << pairs << " tiles=" << tiles
+              << " iters=" << iters << " trials=" << trials
+              << " load=" << max_load << " " << status << "\n"
+              << "       gate_up baseline   median=" << base_med << " TFLOP/s"
+              << " (n=" << base_tf.size() << ")\n"
+              << "       gate_up fused_A    median=" << fused_med << " TFLOP/s"
+              << " (n=" << fused_tf.size() << ")\n"
+              << "       gate_up A/B delta  " << delta << " %"
+              << " (h_max_abs=" << h_max_abs << ")\n"
+              << "       down               median=" << down_med << " TFLOP/s"
+              << " (n=" << down_tf.size() << ")\n";
+    CHECK(h_max_abs == 0.0f);
+    CHECK((base_tf.empty() || base_med > 0.0));
+    CHECK((fused_tf.empty() || fused_med > 0.0));
+    CHECK((down_tf.empty() || down_med > 0.0));
+}
+
 void run_moe_case(TestEnv& env,
                   QuantType wtype,
                   MoEActivation act,
@@ -983,5 +1193,24 @@ TEST_SUITE("MoEKernels") {
                           tokens, experts, 8, 2816, 704, 6201, false, false, nullptr, nullptr, true, 3);
         run_moe_case_impl(env, QuantType::IQ3_S, QuantType::IQ4_NL, MoEActivation::GeGLU, true,
                           tokens, experts, 8, 2816, 704, 6202, false, false, nullptr, nullptr, true, 3);
+    }
+
+    TEST_CASE("MoE gather-GEMM isolation microbenchmark and gate+up A-staging A/B [perf]") {
+        // #220: time only the gather-GEMM kernels on synthetic tile/pair data
+        // with resident weights, then re-judge the gate+up A-staging fusion.
+        // The end-to-end run was expert-I/O-bound and could not resolve the
+        // kernel; here the GEMM is the whole timed region.
+        TestEnv env;
+        // 1/8/16/32 are the decode regime (M=1 is one routed pair per expert):
+        // the 64-row M tile then does 64x the matrix work per real pair, which
+        // is where the decode gather-GEMM efficiency is decided (#208).
+        const std::uint32_t shapes[] = {1u, 8u, 16u, 32u, 64u, 128u, 256u, 512u};
+        std::uint32_t seed = 7300u;
+        for (const std::uint32_t tokens : shapes) {
+            INFO("tokens=" << tokens);
+            run_moe_gemm_isolation_bench(env, QuantType::IQ4_XS, QuantType::IQ4_NL,
+                                         MoEActivation::SwiGLU, tokens, 8u, 8u, 2048u, 512u,
+                                         seed++, /*iters=*/8, /*trials=*/5);
+        }
     }
 }

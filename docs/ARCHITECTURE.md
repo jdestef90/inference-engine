@@ -74,7 +74,7 @@ m1infer (CLI: serve | pack | bench)
 
 - **Compiler flags**: Release `-std=c++20 -O3 -mcpu=apple-m1`; Debug/Sanitizer option `-O1 -g -fsanitize=address,undefined`; `-Wall -Wextra -Wpedantic` on first-party targets only (`third_party/` included as `SYSTEM`).
 - **Objective-C++ isolation**: `.mm` and `-fobjc-arc` apply strictly to `metal`.
-- **Apple frameworks**: `Metal` and `Foundation` linked to `metal`; `Accelerate` linked to `core` for CPU-side reference math and small vector ops.
+- **Apple frameworks**: `Metal` and `Foundation` linked to `metal`; `Accelerate` linked to `core` for CPU-side reference math and small vector ops. The ANE prefill spike (#214, default-off) additionally links `CoreML`, `CoreVideo` and `IOSurface` to `metal` for the zero-copy `MTLBuffer`/`MLMultiArray` shared surface; it is behind `M1INFER_ANE_PREFILL` and not part of the production path.
 - **Vendored `third_party/` (exactly 4 zero-dependency libs)**:
   1. `cpp-httplib` (HTTP/1.1 + SSE)
   2. `nlohmann/json` (wrapped behind thin `.cpp` translation units so header parsing never slows core rebuilds)
@@ -122,7 +122,7 @@ m1infer (CLI: serve | pack | bench)
   1. **Pinned & Expert Pool**: 16 KiB page-aligned `newBufferWithBytesNoCopy:` regions for direct NVMe-to-GPU `pread()`.
   2. **Paged KV Pool**: 256-token `Q8_0` **KV Pages** (`K=Q8_0, V=Q8_0`; opt-in `F16` diagnostic toggle).
   3. **Activation Scratch**: Single layer-aliased `MTLHeap`.
-- **Prototype #9 Reclamation Invariant**: All large `newBufferWithBytesNoCopy:` host allocations MUST be backed by `vm_allocate`/`vm_deallocate` (or `mmap(MAP_ANON)`/`munmap`) rather than `posix_memalign`/`free` so synchronous clean-unload and **Model-Swap Turns** drop `phys_footprint` immediately instead of deferring OS reclamation.
+- **Prototype #9 Reclamation Invariant**: All large `newBufferWithBytesNoCopy:` host allocations MUST be backed by `vm_allocate`/`vm_deallocate` (or `mmap(MAP_ANON)`/`munmap`) rather than `posix_memalign`/`free` so synchronous clean-unload and **Model-Swap Turns** drop `phys_footprint` immediately instead of deferring OS reclamation. Exception (documented in #214): the ANE spike's shared surface wraps an `IOSurfaceGetBaseAddress` with `deallocator:nil`, so the IOSurface owns the memory; it is default-off and outside the Model-Swap path, and the IOSurface release drops the footprint when the surface is destroyed.
 
 ### Kernel Boundary & Precision Contract
 
@@ -137,7 +137,7 @@ m1infer (CLI: serve | pack | bench)
 ### Two-Mode NVMe Expert Streaming & `Expert Cache`
 
 - **Transport**: 4 async I/O worker threads issuing `pread()` + `F_NOCACHE` directly into `MTLResourceStorageModeShared` buffers, synchronized with Metal via `MTLSharedEvent`.
-- **Mode A — Prefill (`≥ 256` tokens)**: Proactive next-layer prefetch into the double-buffered **Prefill Staging Ring** (`~700–832 MiB`), hiding ~90%+ of NVMe latency without polluting hot decode experts.
+- **Mode A — Prefill (`≥ 256` tokens)**: Proactive next-layer prefetch into the double-buffered **Prefill Staging Ring** (`~700–1280 MiB`), hiding ~90%+ of NVMe latency without polluting hot decode experts.
 - **Mode B — Decode & Small Turns (`< 256` tokens)**: **Cached-first wave splitting**—dispatch shared expert + **Expert Cache** hits immediately while streaming missing experts in parallel via `MTLSharedEvent`.
 - **Eviction**: Frequency-biased **SLRU / TinyLFU** **Expert Cache** targeting `≥ 90%` warm hit rate on `Qwen3.6-35B-A3B`.
 
@@ -173,7 +173,7 @@ m1infer (CLI: serve | pack | bench)
 - **Ceiling**: **`13.5 GiB` default hard ceiling** (overridable up to `14.0 GiB` via `--max-memory-gib`) + live `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` listener. *(Confirmed by live M1 telemetry: running `opencode` + `opencode serve` locally on the same host adds `~560 MiB` on top of the `~1.44 GiB` headless OS floor—`~2.0 GiB` total—leaving `13.5 GiB` as the safe default ceiling with `0.00 MiB` swap growth.)*
 - **Fixed load-time Residency Mode partitions**:
   - **RAM-Resident** (`Qwen3.5-4B` `2.71 GiB`, `Gemma-4-12b` + MTP `8.45 GiB`): pinned weights + `~0.50–0.55 GiB` scratch, with `100%` of remaining budget (`~10.2 GiB` / `~4.5 GiB`) available as lazy **Prefix State**.
-  - **Expert-Streamed** (`Qwen3.6-35B-A3B`, `Gemma-4-26B-A4B`): pinned non-experts (`1.60–2.40 GiB`) + permanently reserved **Prefill Staging Ring** (`~700–832 MiB`) + activation scratch (`~0.35 GiB`) + fixed `1.75 GiB` lazy **Prefix State** cap (`~150K–220K` tokens; multi-session `~140K` working sets spill evicted branch tips cleanly to the NVMe **Prefix Store**) + `100%` of remaining budget (`~8.3–9.0 GiB`) for the **Expert Cache**.
+  - **Expert-Streamed** (`Qwen3.6-35B-A3B`, `Gemma-4-26B-A4B`): pinned non-experts (`1.60–2.40 GiB`) + permanently reserved **Prefill Staging Ring** (`~700–1280 MiB`) + activation scratch (`~0.35 GiB`) + fixed `1.75 GiB` lazy **Prefix State** cap (`~150K–220K` tokens; multi-session `~140K` working sets spill evicted branch tips cleanly to the NVMe **Prefix Store**) + `100%` of remaining budget (`~7.8–9.0 GiB`) for the **Expert Cache**.
 
 ### Zero-Overlap Coordinator & Coexistence Contract
 

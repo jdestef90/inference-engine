@@ -47,6 +47,17 @@ TEST_SUITE("ExpertStreamed budget") {
         CHECK(ledger.ceiling_bytes() - sum < 16ULL * MiB);
     }
 
+    TEST_CASE("staging ring fits a whole layer when it fits under the cap") {
+        // Gemma-4-26B-A4B-like: 128 experts of ~4 MiB. The full double-buffered
+        // ring is 1 GiB, above the old 832 MiB cap, so that cap forced the
+        // Mode-A prefetch into serial waves. It must now fit (#222).
+        MemoryLedger ledger(13.5);
+        const std::uint64_t slot = 4ULL * MiB;
+        const auto b = compute_expert_streamed_budget(ledger, 1800ULL * MiB, slot, 128);
+        CHECK(b.staging_slots_per_side == 128);
+        CHECK(b.staging_ring_bytes == 2ULL * 128ULL * slot);
+    }
+
     TEST_CASE("rejects pinned weights that cannot fit the partition") {
         MemoryLedger ledger(13.5);
         CHECK_THROWS_AS(compute_expert_streamed_budget(ledger, 13ULL * GiB, 1671168, 256),
@@ -94,6 +105,20 @@ TEST_SUITE("ExpertCache SLRU/TinyLFU") {
         // Coldest (earliest inserted, never re-touched) went first.
         CHECK_FALSE(cache.contains(expert_key(1, 0)));
         CHECK(cache.contains(expert_key(1, 19)));
+    }
+
+    TEST_CASE("peek does not touch hit/miss counters or LRU state") {
+        ExpertCache cache(4ULL * MiB, MiB);
+        REQUIRE(cache.insert(expert_key(0, 0)).has_value());
+        const auto before = cache.stats();
+        for (int i = 0; i < 10; ++i) {
+            CHECK(cache.peek(expert_key(0, 0)).has_value());
+        }
+        CHECK_FALSE(cache.peek(expert_key(0, 1)).has_value());
+        // The Mode-A slot-table scan uses peek(): probing the table must never
+        // count as a cache hit/miss or promote an entry (#222).
+        CHECK(cache.stats().hits == before.hits);
+        CHECK(cache.stats().misses == before.misses);
     }
 
     TEST_CASE("ledger hooks reserve on insert and release on trim") {
@@ -300,6 +325,34 @@ TEST_SUITE("Mode planning") {
         // Scan resistance: a prefill sweep must not pollute the Expert Cache.
         CHECK(cache.resident_bytes() == resident_before);
         CHECK_FALSE(cache.contains(expert_key(3, 0)));
+    }
+
+    TEST_CASE("whole-layer prefetch plans every non-cached expert into one ring side") {
+        ExpertCache cache(8ULL * MiB, MiB);
+        REQUIRE(cache.insert(expert_key(4, 0)).has_value());
+        REQUIRE(cache.insert(expert_key(4, 2)).has_value());
+        const auto hits = cache.stats().hits;
+        const auto misses = cache.stats().misses;
+        const auto plan = plan_layer_prefetch(cache, /*layer=*/4, /*expert_count=*/8,
+                                              /*ring_slots=*/8);
+        REQUIRE(plan.has_value());
+        REQUIRE(plan->ring_slot_of.size() == 8);
+        CHECK(plan->ring_slot_of[0] == kNoRingSlot);
+        CHECK(plan->ring_slot_of[2] == kNoRingSlot);
+        REQUIRE(plan->experts_to_stream.size() == 6);
+        // Experts 1,3,4,5,6,7 get side-relative slots 0..5 in id order.
+        CHECK(plan->ring_slot_of[1] == 0);
+        CHECK(plan->ring_slot_of[3] == 1);
+        CHECK(plan->ring_slot_of[7] == 5);
+        REQUIRE(plan->ring_slots.size() == 6);
+        CHECK(plan->ring_slots[0] == 0);
+        CHECK(plan->ring_slots[5] == 5);
+        // Planning is a scan: no policy mutation and no hit/miss accounting.
+        CHECK(cache.stats().hits == hits);
+        CHECK(cache.stats().misses == misses);
+        CHECK(cache.resident_count() == 2);
+        // Too many misses for the ring side: no plan, caller falls back.
+        CHECK_FALSE(plan_layer_prefetch(cache, 4, 8, /*ring_slots=*/5).has_value());
     }
 
     TEST_CASE("Mode B partitions a decode token into cache hits and misses") {

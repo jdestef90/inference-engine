@@ -51,6 +51,18 @@ m1infer_add_test(test_zero_copy_buffer
 set_source_files_properties(test_zero_copy_buffer.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
+# ANE prefill static-shape bucketing (ticket #214): pure host logic.
+m1infer_add_test(test_ane_prefill
+  SOURCES test_ane_prefill.cpp
+  LIBS m1infer::core)
+
+# Zero-copy IOSurface handoff between Metal and CoreML/ANE (ticket #214).
+m1infer_add_test(test_ane_shared_surface
+  SOURCES test_ane_shared_surface.mm
+  LIBS m1infer::metal "-framework CoreML")
+set_source_files_properties(test_ane_shared_surface.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
 m1infer_add_test(test_dense_kernels
   PERF
   SOURCES test_dense_kernels.cpp
@@ -60,6 +72,17 @@ m1infer_add_test(test_moe_kernels
   PERF
   SOURCES test_moe_kernels.cpp
   LIBS m1infer::metal "-framework Accelerate")
+
+# Pure harness math for the MoE gather-GEMM isolation microbenchmark (#220):
+# no Metal, so it runs anywhere the doctest suite runs.
+m1infer_add_test(test_moe_gemm_bench_math
+  SOURCES test_moe_gemm_bench_math.cpp)
+
+# Pure phase layout/aggregation of the joined MoE command-buffer decomposition
+# (#221): no Metal device needed.
+m1infer_add_test(test_joined_phase_sampler
+  SOURCES test_joined_phase_sampler.cpp
+  LIBS m1infer::core)
 
 m1infer_add_test(test_gguf
   SOURCES test_gguf.cpp

@@ -744,6 +744,8 @@ PrefillStats Gemma4Runner::prefill(std::span<const std::int32_t> tokens,
     const auto t0 = std::chrono::steady_clock::now();
     std::uint32_t offset = 0;
     const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+    StageProfiler& prof = StageProfiler::instance();
+    prof.start();
     while (offset < total) {
         const std::uint32_t chunk_n =
             std::min(prefill_runner_->max_chunk_tokens(), total - offset);
@@ -761,6 +763,15 @@ PrefillStats Gemma4Runner::prefill(std::span<const std::int32_t> tokens,
                                      prefill_runner_->hidden_offset(),
                                      chunk_n, cfg_.d_model, true);
         scale_embeddings(enc, chunk_n);
+        if (prof.enabled()) {
+            // Attribute GPU completion time: end the encoder and wait before
+            // the lap so the next stage starts clean. Inert unless profiling.
+            kernels_.end_compute_encoder(enc);
+            kernels_.commit_and_wait(cmd);
+            prof.lap("prefill.embed");
+            cmd = kernels_.new_command_buffer();
+            enc = kernels_.begin_compute_encoder(cmd);
+        }
         ActivationChunk act{prefill_runner_->hidden_buffer(),
                             prefill_runner_->hidden_offset(),
                             chunk_n, start_pos + offset, cfg_.d_model,
@@ -769,25 +780,30 @@ PrefillStats Gemma4Runner::prefill(std::span<const std::int32_t> tokens,
         // at layer boundaries only while diagnosing, and blit the aliased
         // scratch out to a host-visible buffer before reading it. Off by
         // default; results are unchanged.
-        const bool dump_hidden = StageProfiler::instance().wants_dump("hidden");
-        auto dump_scratch = [&](const std::string& tag, std::size_t offset,
-                                std::size_t elements, bool src_is_f16) {
-            kernels_.end_compute_encoder(enc);
-            const std::size_t bytes = elements * (src_is_f16 ? 2u : 4u);
-            const auto host = kernels_.readback(cmd, prefill_runner_->hidden_buffer(),
-                                               offset, bytes);
-            StageProfiler::instance().dump("hidden", tag, host.data(), elements,
-                                           src_is_f16);
-            cmd = kernels_.new_command_buffer();
-            enc = kernels_.begin_compute_encoder(cmd);
-        };
+        const bool dump_hidden = prof.wants_dump("hidden");
         for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
             act = prefill_runner_->run_layer_stage(enc, act, layers_[l], state)
                       .updated_activations;
-            if (dump_hidden) {
-                dump_scratch(stage_tag(chunk_n, start_pos + offset, l),
-                             prefill_runner_->hidden_offset(), chunk_n * cfg_.d_model,
-                             true);
+            if (prof.diagnosing()) {
+                kernels_.end_compute_encoder(enc);
+                const double gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
+                if (prof.enabled()) {
+                    prof.lap_gpu("prefill.L" + std::to_string(l) +
+                                     (cfg_.is_swa(l) ? ".attn_swa" : ".attn"),
+                                 gpu_ms);
+                }
+                if (dump_hidden) {
+                    void* blit = kernels_.new_command_buffer();
+                    const std::size_t elements = chunk_n * cfg_.d_model;
+                    const auto host = kernels_.readback(
+                        blit, prefill_runner_->hidden_buffer(),
+                        prefill_runner_->hidden_offset(), elements * 2u);
+                    prof.dump("hidden",
+                              stage_tag(chunk_n, start_pos + offset, l),
+                              host.data(), elements, true);
+                }
+                cmd = kernels_.new_command_buffer();
+                enc = kernels_.begin_compute_encoder(cmd);
             }
         }
         kernels_.end_compute_encoder(enc);
@@ -832,9 +848,23 @@ std::span<const metal::TopKCandidate> Gemma4Runner::decode_step(
     scale_embeddings(enc, 1u);
     ActivationChunk act{prefill_runner_->hidden_buffer(),
                         prefill_runner_->hidden_offset(), 1u, pos, cfg_.d_model};
+    StageProfiler& prof = StageProfiler::instance();
+    double layer_gpu_ms = 0.0;
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         act = prefill_runner_->run_layer_stage(enc, act, layers_[l], state)
                   .updated_activations;
+        if (prof.diagnosing()) {
+            kernels_.end_compute_encoder(enc);
+            const double gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
+            layer_gpu_ms += gpu_ms;
+            if (prof.enabled()) {
+                prof.lap_gpu("decode.L" + std::to_string(l) +
+                                 (cfg_.is_swa(l) ? ".attn_swa" : ".attn"),
+                             gpu_ms);
+            }
+            cmd = kernels_.new_command_buffer();
+            enc = kernels_.begin_compute_encoder(cmd);
+        }
     }
     run_lm_head(enc, 0u);
     const std::uint32_t k = std::clamp<std::uint32_t>(
@@ -851,9 +881,13 @@ std::span<const metal::TopKCandidate> Gemma4Runner::decode_step(
     if (pending_decode_cmd_[next_slot] == nullptr) {
         pending_decode_cmd_[next_slot] = kernels_.new_command_buffer();
     }
-    StageProfiler& prof = StageProfiler::instance();
     if (prof.enabled()) {
-        prof.lap_gpu("decode.gpu", kernels_.wait_completed_gpu_ms(cmd));
+        // The per-layer laps above already waited each layer; this final wait
+        // covers the LM head and top-k. Keep the aggregate decode.gpu row so
+        // the whole-token GPU span stays comparable with earlier reports.
+        const double tail_ms = kernels_.wait_completed_gpu_ms(cmd);
+        prof.lap_gpu("decode.lm_head", tail_ms);
+        prof.lap_gpu("decode.gpu", layer_gpu_ms + tail_ms);
     } else {
         kernels_.wait_completed(cmd);
     }
@@ -892,8 +926,20 @@ Gemma4VerifyResult Gemma4Runner::verify_batch(std::span<const std::int32_t> toke
     scale_embeddings(enc, m);
     ActivationChunk act{prefill_runner_->hidden_buffer(),
                         prefill_runner_->hidden_offset(), m, start_pos, cfg_.d_model};
+    StageProfiler& prof = StageProfiler::instance();
+    double layer_gpu_ms = 0.0;
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         act = prefill_runner_->run_layer_stage(enc, act, layers_[l], state).updated_activations;
+        if (prof.enabled()) {
+            kernels_.end_compute_encoder(enc);
+            const double gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
+            layer_gpu_ms += gpu_ms;
+            prof.lap_gpu("mtp.verify.L" + std::to_string(l) +
+                             (cfg_.is_swa(l) ? ".attn_swa" : ".attn"),
+                         gpu_ms);
+            cmd = kernels_.new_command_buffer();
+            enc = kernels_.begin_compute_encoder(cmd);
+        }
     }
     // Per-row post-final-norm hidden (h_nextn) doubles as the LM-head input.
     void* sb = prefill_runner_->hidden_buffer();
@@ -928,9 +974,10 @@ Gemma4VerifyResult Gemma4Runner::verify_batch(std::span<const std::int32_t> toke
                              cfg_.vocab_size, 1u, false);
     }
     kernels_.end_compute_encoder(enc);
-    StageProfiler& prof = StageProfiler::instance();
     if (prof.enabled()) {
-        prof.lap_gpu("mtp.verify_gpu", kernels_.commit_and_wait_gpu_ms(cmd));
+        const double tail_ms = kernels_.commit_and_wait_gpu_ms(cmd);
+        prof.lap_gpu("mtp.verify.lm_head", tail_ms);
+        prof.lap_gpu("mtp.verify_gpu", layer_gpu_ms + tail_ms);
     } else {
         kernels_.commit_and_wait(cmd);
     }

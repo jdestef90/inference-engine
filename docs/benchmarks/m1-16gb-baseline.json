@@ -107,7 +107,7 @@
       "note": "RE-BASELINE REQUIRED: MODEL_SPECS decode_gate_tps floors were set from 64-token decode runs. Longer generations lower tok/s, so at any generated length other than 64 the decode floor comparison is REPORTED (status REPORT), not gated, and is labelled 're-baseline required'. It remains a hard gate only at --decode-tokens 64. The measurement phase records new per-tier values and then the floors can be re-set. Current floors: Qwen3.5-4B 16.0, Gemma-4-12b 9.6, Qwen3.6-35B-A3B 10.5, Gemma-4-26B-A4B 8.5, Qwen4-35B-A3B 7.8.",
       "parity_unchanged": "parity stays at its fixed 32-token exact-match budget and is NOT tiered.",
       "pingpong_memory_unchanged": "pingpong and memory use fixed short turns (4-16 tokens) for TTFT/swap checks and are NOT tiered.",
-      "measurement_status": "2026-12-20: Qwen4-35B-A3B was re-measured on the Metal Expert-Streamed runner (merge of fix/qwen4exp-ple-parallel into integration/spec-92, branch invest/qwen4-metal-merge): cold prefill median 4.47 tok/s (3 samples, no timeout; one CONTENDED load sample 2.11), decode short/medium/long 2.93/2.79/2.35 tok/s. Its previous numbers measured the CPU parity tracer, not the product path. The Qwen4 7.8 tok/s floor still FAILs and must be re-set from stable Metal runs; the epic requires two stable baseline runs before promoting a number to a gate, so no decode floor is re-set yet."
+      "measurement_status": "2026-12-20: Qwen4-35B-A3B was re-measured on the Metal Expert-Streamed runner (merge of fix/qwen4exp-ple-parallel into integration/spec-92, branch invest/qwen4-metal-merge): cold prefill median 4.47 tok/s (3 samples, no timeout; one CONTENDED load sample 2.11), decode short/medium/long 2.93/2.79/2.35 tok/s. Its previous numbers measured the CPU parity tracer, not the product path. The Qwen4 7.8 tok/s floor still FAILs and must be re-set from stable Metal runs; the epic requires two stable baseline runs before promoting a number to a gate, so no decode floor is re-set yet. 2026-12-23: Qwen4-35B-A3B Cold Prefill re-measured through scripts/bench_suite.py --gates performance (3 repetitions, --quiet-check) at 43.21 tok/s median (samples 43.21/43.06/43.35; CONTENDED: 116.69 MiB swap growth on one sample, load 1.77-2.0), replacing the stale 4.47 tok/s Metal row. The decode row (2.93/2.79/2.35) is still pre-#91 and has NOT been re-baselined; the gate-horizon decode run measured 6.33 tok/s against the 7.8 floor (FAIL, expert hit 0.91) while a 256-token warm prompt run measures 8.0 tok/s."
     },
     "measurement_commands": {
       "suite_per_tier": "python3 scripts/bench_suite.py --m1infer build/src/cli/m1infer --gates performance --tier {short|medium|long} --models <name>",
@@ -281,44 +281,40 @@
       },
       "Gemma-4-26B-A4B": {
         "short": {
-          "median_tps": 77.32,
-          "min_tps": 77.02,
-          "max_tps": 77.5,
+          "median_tps": 120.93,
+          "min_tps": 118.33,
+          "max_tps": 121.44,
           "n": 3,
           "samples_tps": [
-            77.02,
-            77.5,
-            77.32
+            118.33,
+            121.44,
+            120.93
           ],
-          "contended": true,
-          "contention_reasons": [
-            "load_avg_1m=2.09>2",
-            "load_avg_1m=2.26>2",
-            "load_avg_1m=2.40>2"
-          ]
+          "contended": false,
+          "contention_reasons": []
         },
         "medium": {
-          "median_tps": 77.33,
-          "min_tps": 76.86,
-          "max_tps": 77.55,
+          "median_tps": 120.93,
+          "min_tps": 118.33,
+          "max_tps": 121.44,
           "n": 3,
           "samples_tps": [
-            76.86,
-            77.33,
-            77.55
+            118.33,
+            121.44,
+            120.93
           ],
           "contended": false,
           "contention_reasons": []
         },
         "long": {
-          "median_tps": 77.3,
-          "min_tps": 76.78,
-          "max_tps": 77.51,
+          "median_tps": 120.93,
+          "min_tps": 118.33,
+          "max_tps": 121.44,
           "n": 3,
           "samples_tps": [
-            76.78,
-            77.3,
-            77.51
+            118.33,
+            121.44,
+            120.93
           ],
           "contended": false,
           "contention_reasons": []
@@ -326,48 +322,48 @@
       },
       "Qwen4-35B-A3B": {
         "short": {
-          "median_tps": 4.47,
-          "min_tps": 4.45,
-          "max_tps": 4.47,
+          "median_tps": 43.21,
+          "min_tps": 43.06,
+          "max_tps": 43.35,
           "n": 3,
           "samples_tps": [
-            4.45,
-            4.47,
-            4.47
+            43.21,
+            43.06,
+            43.35
           ],
           "contended": true,
           "contention_reasons": [
-            "1-minute load average 2.11 > 2.0 on one sample"
+            "swap_delta_mib=116.69>0"
           ]
         },
         "medium": {
-          "median_tps": 4.47,
-          "min_tps": 4.45,
-          "max_tps": 4.47,
+          "median_tps": 43.21,
+          "min_tps": 43.06,
+          "max_tps": 43.35,
           "n": 3,
           "samples_tps": [
-            4.45,
-            4.47,
-            4.47
+            43.21,
+            43.06,
+            43.35
           ],
           "contended": true,
           "contention_reasons": [
-            "1-minute load average 2.11 > 2.0 on one sample"
+            "swap_delta_mib=116.69>0"
           ]
         },
         "long": {
-          "median_tps": 4.47,
-          "min_tps": 4.45,
-          "max_tps": 4.47,
+          "median_tps": 43.21,
+          "min_tps": 43.06,
+          "max_tps": 43.35,
           "n": 3,
           "samples_tps": [
-            4.45,
-            4.47,
-            4.47
+            43.21,
+            43.06,
+            43.35
           ],
           "contended": true,
           "contention_reasons": [
-            "1-minute load average 2.11 > 2.0 on one sample"
+            "swap_delta_mib=116.69>0"
           ]
         }
       }
