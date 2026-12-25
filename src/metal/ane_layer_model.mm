@@ -155,4 +155,21 @@ void* metal_buffer_contents(void* mtl_buffer) {
     return buffer.contents;
 }
 
+std::string ane_host_os_version() {
+    @autoreleasepool {
+        NSString* s = [[NSProcessInfo processInfo] operatingSystemVersionString];
+        return s != nil ? std::string(s.UTF8String) : std::string("unknown-macos");
+    }
+}
+
+std::string ane_host_gpu_name() {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (dev == nil || dev.name == nil) {
+            return "unknown-gpu";
+        }
+        return std::string(dev.name.UTF8String);
+    }
+}
+
 } // namespace m1infer::metal

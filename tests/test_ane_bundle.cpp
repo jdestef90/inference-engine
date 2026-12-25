@@ -249,3 +249,109 @@ TEST_CASE("serve and bench libraries and sources contain no compileModelAtURL pa
     CHECK(serve_body.find("ane_compile") == std::string::npos);
     CHECK(serve_body.find("ane_offline_compile") == std::string::npos);
 }
+
+TEST_CASE("load_ane_bundle_manifest validates cache key, schema, quant, and .mlmodelc files") {
+    ScopedTempDir td("m1infer_test_ane_bundle_load");
+    const std::string cache_key = "0123456789abcdef0123456789abcdef";
+
+    // Missing bundle dir.
+    {
+        const auto res = load_ane_bundle_manifest(td.path, cache_key);
+        CHECK_FALSE(res.found);
+        CHECK(!res.reason.empty());
+    }
+
+    const auto bundle_dir = td.path / cache_key;
+    std::filesystem::create_directories(bundle_dir);
+
+    // Missing manifest.
+    {
+        const auto res = load_ane_bundle_manifest(td.path, cache_key);
+        CHECK_FALSE(res.found);
+    }
+
+    // Corrupt manifest.
+    {
+        std::ofstream out(bundle_dir / "bundle_manifest.json", std::ios::binary);
+        out << "{not valid json";
+        out.close();
+        const auto res = load_ane_bundle_manifest(td.path, cache_key);
+        CHECK_FALSE(res.found);
+    }
+
+    auto make_valid_manifest = [&]() {
+        AneBundleManifest m;
+        m.schema_version = kAneBundleManifestSchemaVersion;
+        m.cache_key = cache_key;
+        m.quant_scheme = std::string(kAneQuantSchemeU8PerChannel);
+        m.architecture = "qwen35";
+        m.model_fingerprint = "fp-test";
+        m.os_version = "macOS 26.6.2";
+        m.gpu_name = "Apple M1";
+        m.bucket_shapes = {64};
+        m.total_bytes = 24u * 1024u;
+        for (std::uint32_t l = 0; l < 32; ++l) {
+            AneBundleLayerEntry e;
+            e.layer_index = l;
+            const bool is_full = ((l + 1u) % 4u) == 0u;
+            e.kind = is_full ? "full_attn" : "gdn";
+            e.bucket_tokens = 64u;
+            e.compiled = !is_full;
+            if (e.compiled) {
+                e.mlmodelc_path = "layers/blk_" + std::to_string(l) + "_m64.mlmodelc";
+                e.bytes = 1024u;
+            }
+            m.layers.push_back(std::move(e));
+        }
+        return m;
+    };
+
+    // Cache key mismatch.
+    {
+        AneBundleManifest bad = make_valid_manifest();
+        bad.cache_key = "ffffffffffffffffffffffffffffffff";
+        write_ane_bundle_manifest_atomic(bundle_dir / "bundle_manifest.json", bad);
+        const auto res = load_ane_bundle_manifest(td.path, cache_key);
+        CHECK_FALSE(res.found);
+    }
+
+    // Schema version mismatch.
+    {
+        AneBundleManifest bad = make_valid_manifest();
+        bad.schema_version = 999u;
+        write_ane_bundle_manifest_atomic(bundle_dir / "bundle_manifest.json", bad);
+        const auto res = load_ane_bundle_manifest(td.path, cache_key);
+        CHECK_FALSE(res.found);
+    }
+
+    // Quant scheme mismatch.
+    {
+        AneBundleManifest bad = make_valid_manifest();
+        bad.quant_scheme = "linear_u4_per_channel";
+        write_ane_bundle_manifest_atomic(bundle_dir / "bundle_manifest.json", bad);
+        const auto res = load_ane_bundle_manifest(td.path, cache_key);
+        CHECK_FALSE(res.found);
+    }
+
+    // Missing compiled .mlmodelc directories on disk.
+    const AneBundleManifest valid = make_valid_manifest();
+    write_ane_bundle_manifest_atomic(bundle_dir / "bundle_manifest.json", valid);
+    {
+        const auto res = load_ane_bundle_manifest(td.path, cache_key);
+        CHECK_FALSE(res.found);
+    }
+
+    // Populate all 24 GDN .mlmodelc fixture directories.
+    for (const auto& entry : valid.layers) {
+        if (entry.compiled) {
+            std::filesystem::create_directories(bundle_dir / entry.mlmodelc_path);
+        }
+    }
+    {
+        const auto res = load_ane_bundle_manifest(td.path, cache_key);
+        CHECK(res.found);
+        CHECK(res.bundle_dir == bundle_dir);
+        CHECK(res.manifest.layers.size() == 32u);
+        CHECK(res.manifest.total_bytes == 24u * 1024u);
+    }
+}

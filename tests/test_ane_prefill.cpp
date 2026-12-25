@@ -93,3 +93,14 @@ TEST_CASE("config parses a bucket override and rejects malformed lists") {
     // An empty override keeps the defaults.
     CHECK(AnePrefillConfig::from_env("1", "").buckets.max_capacity() == 2048);
 }
+
+TEST_CASE("config reads M1INFER_ANE_CACHE_DIR override") {
+    const AnePrefillConfig dflt = AnePrefillConfig::from_env("0", "", "");
+    CHECK(dflt.cache_dir.empty());
+
+    const AnePrefillConfig custom =
+        AnePrefillConfig::from_env("1", "64,128", "  /tmp/custom-ane-cache  ");
+    CHECK(custom.enabled);
+    CHECK(custom.cache_dir == "/tmp/custom-ane-cache");
+    CHECK(custom.buckets.capacities() == std::vector<std::uint32_t>{64, 128});
+}

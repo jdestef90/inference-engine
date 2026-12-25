@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -228,6 +229,86 @@ void Qwen35PrefillRunner::attach_ane_layer(std::uint32_t layer_idx,
     ane_layers_[layer_idx] = std::make_unique<AneLayerState>(cfg_, bucket_tokens, model_path);
 }
 
+bool Qwen35PrefillRunner::load_ane_bundle(const AneBundleManifest& manifest,
+                                          const std::filesystem::path& bundle_dir,
+                                          std::string* error_out,
+                                          const AneLayerAttachFn& attach_fn) {
+    clear_ane_layers();
+
+    std::vector<const AneBundleLayerEntry*> compiled_entries;
+    std::uint64_t total_bytes = 0;
+    for (const auto& entry : manifest.layers) {
+        if (!entry.compiled) {
+            continue;
+        }
+        if (entry.bucket_tokens == 0 || entry.mlmodelc_path.empty()) {
+            if (error_out != nullptr) {
+                *error_out = "invalid compiled entry at layer " +
+                             std::to_string(entry.layer_index);
+            }
+            return false;
+        }
+        const std::filesystem::path model_path = bundle_dir / entry.mlmodelc_path;
+        std::error_code ec;
+        if (!std::filesystem::exists(model_path, ec)) {
+            if (error_out != nullptr) {
+                *error_out = "missing compiled .mlmodelc for layer " +
+                             std::to_string(entry.layer_index) + ": " +
+                             model_path.string();
+            }
+            return false;
+        }
+        const std::uint64_t layer_bytes =
+            entry.bytes > 0 ? entry.bytes : directory_size_bytes(model_path);
+        total_bytes += layer_bytes;
+        compiled_entries.push_back(&entry);
+    }
+
+    if (compiled_entries.empty()) {
+        if (error_out != nullptr) {
+            *error_out = "manifest contains no compiled layers";
+        }
+        return false;
+    }
+
+    // Reserve ANE bundle residency in the 13.5 GiB Memory Ledger under
+    // LedgerCategory::Weights before loading CoreML layer models so oversized
+    // bundles fail cleanly and fall back to Metal GPU.
+    if (ledger_ != nullptr && total_bytes > 0) {
+        try {
+            ane_bundle_reserved_ =
+                ledger_->reserve(page_align(total_bytes), LedgerCategory::Weights);
+        } catch (const std::bad_alloc&) {
+            if (error_out != nullptr) {
+                *error_out = "ANE bundle (" + std::to_string(total_bytes) +
+                             " bytes) exceeds remaining Memory Ledger ceiling";
+            }
+            return false;
+        }
+    }
+    ane_bundle_bytes_ = total_bytes;
+
+    try {
+        for (const AneBundleLayerEntry* entry : compiled_entries) {
+            const std::filesystem::path model_path = bundle_dir / entry->mlmodelc_path;
+            if (attach_fn) {
+                attach_fn(entry->layer_index, entry->bucket_tokens, model_path.string());
+            } else {
+                attach_ane_layer(entry->layer_index, entry->bucket_tokens, model_path.string());
+            }
+        }
+    } catch (const std::exception& e) {
+        clear_ane_layers();
+        if (error_out != nullptr) {
+            *error_out = e.what();
+        }
+        return false;
+    }
+
+    ane_bundle_layer_count_ = static_cast<std::uint32_t>(compiled_entries.size());
+    return true;
+}
+
 bool Qwen35PrefillRunner::has_ane_layer(std::uint32_t layer_idx) const {
     return ane_layers_.find(layer_idx) != ane_layers_.end();
 }
@@ -238,10 +319,16 @@ void Qwen35PrefillRunner::set_ane_sync_callbacks(AneSyncCallbacks callbacks) {
 
 void Qwen35PrefillRunner::clear_ane_layers() {
     ane_layers_.clear();
+    ane_bundle_layer_count_ = 0;
+    ane_bundle_bytes_ = 0;
+    if (ledger_ != nullptr && ane_bundle_reserved_ > 0) {
+        ledger_->release(ane_bundle_reserved_, LedgerCategory::Weights);
+        ane_bundle_reserved_ = 0;
+    }
 }
 
 Qwen35PrefillRunner::~Qwen35PrefillRunner() {
-    ane_layers_.clear();
+    clear_ane_layers();
     scratch_.release();
     wy_scratch_.release();
     if (ledger_ != nullptr && wy_scratch_reserved_ > 0) {
@@ -540,18 +627,37 @@ Qwen35Runner::Qwen35Runner(const weights::GgufFile& gguf,
                            const RamResidentModelPool& pool,
                            const Qwen35RunnerOptions& opts,
                            MemoryLedger* ledger)
-    : Qwen35Runner(Qwen35Config::from_gguf(gguf), pool, opts, ledger) {}
+    : Qwen35Runner(Qwen35Config::from_gguf(gguf),
+                   pool,
+                   opts,
+                   ledger,
+                   opts.ane_prefill.enabled ? compute_ane_model_fingerprint(gguf) : std::string{}) {}
 
 Qwen35Runner::Qwen35Runner(const weights::WeightPack& pack,
                            const RamResidentModelPool& pool,
                            const Qwen35RunnerOptions& opts,
                            MemoryLedger* ledger)
-    : Qwen35Runner(Qwen35Config::from_weight_pack(pack), pool, opts, ledger) {}
+    : Qwen35Runner(Qwen35Config::from_weight_pack(pack),
+                   pool,
+                   opts,
+                   ledger,
+                   [&pack, &opts]() -> std::string {
+                       if (!opts.ane_prefill.enabled || pack.is_m1pack()) {
+                           return {};
+                       }
+                       try {
+                           const auto gguf = weights::GgufFile::open(pack.path());
+                           return compute_ane_model_fingerprint(gguf);
+                       } catch (const std::exception&) {
+                           return {};
+                       }
+                   }()) {}
 
 Qwen35Runner::Qwen35Runner(const Qwen35Config& cfg,
                            const RamResidentModelPool& pool,
                            const Qwen35RunnerOptions& opts,
-                           MemoryLedger* ledger)
+                           MemoryLedger* ledger,
+                           std::string ane_model_fingerprint)
     : cfg_(cfg)
     , shader_runtime_(device_.handle(), make_shader_options(opts))
     , kernels_(device_.handle(), shader_runtime_)
@@ -601,12 +707,57 @@ Qwen35Runner::Qwen35Runner(const Qwen35Config& cfg,
     prefill_runner_ = std::make_unique<Qwen35PrefillRunner>(
         cfg_, kernels_, paged_attn_, gdn_, opts.max_chunk_tokens, ledger, device_.handle());
     if (opts.ane_prefill.enabled) {
-        // ANE prototype: snap full chunks to a compiled static shape. Chunk
+        // ANE prefill: snap full chunks to a compiled static shape. Chunk
         // size is invariant for results (chunk-invariance tests), so this only
         // changes how the prompt is split when the ANE path is explicitly on.
         const std::uint32_t bucket = opts.ane_prefill.buckets.largest_fitting(opts.max_chunk_tokens);
         if (bucket > 0) {
             prefill_runner_->set_max_chunk_tokens(bucket);
+        }
+
+        // Strict offline bundle lookup — never invokes offline compilation.
+        // Any missing, mismatched, or unloadable bundle falls back cleanly to
+        // all-Metal GPU without failing model load or serving.
+        if (ane_model_fingerprint.empty()) {
+            std::cerr << "m1infer: ANE prefill requested, but model fingerprint is unavailable "
+                         "(use a raw .gguf paired with `m1infer pack --ane`); "
+                         "falling back to Metal GPU\n";
+        } else {
+            try {
+                const std::string cache_key = compute_ane_cache_key({
+                    .model_fingerprint = ane_model_fingerprint,
+                    .bucket_shapes = opts.ane_prefill.buckets.capacities(),
+                    .os_version = metal::ane_host_os_version(),
+                    .gpu_name = metal::ane_host_gpu_name(),
+                    .quant_scheme = std::string(kAneQuantSchemeU8PerChannel),
+                });
+                const std::filesystem::path cache_root =
+                    opts.ane_prefill.cache_dir.empty()
+                        ? default_ane_cache_root()
+                        : std::filesystem::path(opts.ane_prefill.cache_dir);
+                const AneBundleLoadResult lookup =
+                    load_ane_bundle_manifest(cache_root, cache_key, kAneQuantSchemeU8PerChannel);
+                if (!lookup.found) {
+                    std::cerr << "m1infer: ANE prefill bundle not loaded (" << lookup.reason
+                              << "); falling back to Metal GPU\n";
+                } else {
+                    std::string load_err;
+                    if (prefill_runner_->load_ane_bundle(
+                            lookup.manifest, lookup.bundle_dir, &load_err)) {
+                        std::cerr << "m1infer: loaded ANE prefill bundle ("
+                                  << prefill_runner_->ane_layer_count() << " layers, "
+                                  << prefill_runner_->ane_bundle_bytes() << " bytes, "
+                                  << "cache_key=" << cache_key << ")\n";
+                    } else {
+                        std::cerr << "m1infer: ANE prefill bundle load failed (" << load_err
+                                  << "); falling back to Metal GPU\n";
+                    }
+                }
+            } catch (const std::exception& e) {
+                prefill_runner_->clear_ane_layers();
+                std::cerr << "m1infer: ANE prefill initialization error (" << e.what()
+                          << "); falling back to Metal GPU\n";
+            }
         }
     }
 }

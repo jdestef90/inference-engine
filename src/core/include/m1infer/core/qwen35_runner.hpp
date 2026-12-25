@@ -4,6 +4,7 @@
 #include <m1infer/core/prefix_cache.hpp>
 #include <m1infer/core/prefix_pool.hpp>
 #include <m1infer/core/prefix_store.hpp>
+#include <m1infer/core/ane_bundle.hpp>
 #include <m1infer/core/ane_prefill.hpp>
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
@@ -16,6 +17,7 @@
 #include <m1infer/weights/weight_pack.hpp>
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <span>
@@ -167,10 +169,29 @@ public:
         std::function<void()> flush_and_wait;
         std::function<void*()> reopen_encoder;
     };
+    using AneLayerAttachFn = std::function<void(std::uint32_t layer_idx,
+                                                std::uint32_t bucket_tokens,
+                                                const std::string& model_path)>;
     void attach_ane_layer(std::uint32_t layer_idx,
                           std::uint32_t bucket_tokens,
                           const std::string& model_path);
+    // Loads every `compiled: true` layer from a validated ANE Prefill Bundle
+    // manifest strictly from pre-compiled `.mlmodelc` paths (never triggers
+    // compilation) and accounts for bundle residency in `MemoryLedger` under
+    // `LedgerCategory::Weights`. On any failure (missing files, load error, or
+    // insufficient ledger headroom), clears all ANE layers, releases ledger
+    // bytes, and returns false (transparent Metal fallback).
+    bool load_ane_bundle(const AneBundleManifest& manifest,
+                         const std::filesystem::path& bundle_dir,
+                         std::string* error_out = nullptr,
+                         const AneLayerAttachFn& attach_fn = {});
     bool has_ane_layer(std::uint32_t layer_idx) const;
+    std::uint32_t ane_layer_count() const {
+        return ane_bundle_layer_count_ > 0 ? ane_bundle_layer_count_
+                                           : static_cast<std::uint32_t>(ane_layers_.size());
+    }
+    std::uint64_t ane_bundle_bytes() const { return ane_bundle_bytes_; }
+    std::uint64_t ane_bundle_reserved_bytes() const { return ane_bundle_reserved_; }
     void set_ane_sync_callbacks(AneSyncCallbacks callbacks);
     void clear_ane_layers();
 
@@ -207,6 +228,9 @@ private:
     std::size_t off_token_ids_ = 0;
 
     std::unordered_map<std::uint32_t, std::unique_ptr<AneLayerState>> ane_layers_;
+    std::uint32_t ane_bundle_layer_count_ = 0;
+    std::uint64_t ane_bundle_bytes_ = 0;
+    std::uint64_t ane_bundle_reserved_ = 0;
     AneSyncCallbacks ane_sync_{};
 };
 
@@ -299,6 +323,12 @@ public:
     std::uint64_t scratch_reserved_bytes() const {
         return prefill_runner_->scratch_reserved_bytes();
     }
+    bool has_ane_bundle() const { return prefill_runner_->ane_layer_count() > 0; }
+    std::uint32_t ane_layer_count() const { return prefill_runner_->ane_layer_count(); }
+    std::uint64_t ane_bundle_bytes() const { return prefill_runner_->ane_bundle_bytes(); }
+    std::uint64_t ane_bundle_reserved_bytes() const {
+        return prefill_runner_->ane_bundle_reserved_bytes();
+    }
     std::uint32_t decode_slot() const { return decode_slot_; }
     bool has_pending_decode_cmd(std::uint32_t slot) const {
         return pending_decode_cmd_[slot & 1u] != nullptr;
@@ -350,7 +380,8 @@ private:
     Qwen35Runner(const Qwen35Config& cfg,
                  const RamResidentModelPool& pool,
                  const Qwen35RunnerOptions& opts,
-                 MemoryLedger* ledger);
+                 MemoryLedger* ledger,
+                 std::string ane_model_fingerprint = {});
     void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
 
     Qwen35Config cfg_;

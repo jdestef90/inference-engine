@@ -790,4 +790,96 @@ AnePackResult pack_ane_prefill_bundle(const std::filesystem::path& gguf_path,
     return result;
 }
 
+AneBundleLoadResult load_ane_bundle_manifest(
+    const std::filesystem::path& cache_root,
+    const std::string& cache_key,
+    std::string_view expected_quant_scheme) {
+    AneBundleLoadResult out;
+    if (cache_key.empty()) {
+        out.reason = "empty cache key";
+        return out;
+    }
+    out.bundle_dir = cache_root / cache_key;
+    std::error_code ec;
+    if (!std::filesystem::exists(out.bundle_dir, ec) ||
+        !std::filesystem::is_directory(out.bundle_dir, ec)) {
+        out.reason = "bundle directory does not exist: " + out.bundle_dir.string();
+        return out;
+    }
+    const std::filesystem::path manifest_path = out.bundle_dir / "bundle_manifest.json";
+    if (!std::filesystem::exists(manifest_path, ec)) {
+        out.reason = "bundle_manifest.json not found in " + out.bundle_dir.string();
+        return out;
+    }
+    std::ifstream in(manifest_path, std::ios::binary);
+    if (!in) {
+        out.reason = "failed to open " + manifest_path.string();
+        return out;
+    }
+    std::ostringstream oss;
+    oss << in.rdbuf();
+    AneBundleManifest manifest;
+    try {
+        manifest = parse_ane_bundle_manifest(oss.str());
+    } catch (const std::exception& e) {
+        out.reason = std::string("invalid bundle_manifest.json: ") + e.what();
+        return out;
+    }
+    if (manifest.schema_version != kAneBundleManifestSchemaVersion) {
+        out.reason = "unsupported manifest schema_version " +
+                     std::to_string(manifest.schema_version);
+        return out;
+    }
+    if (manifest.cache_key != cache_key) {
+        out.reason = "manifest cache_key mismatch (expected " + cache_key +
+                     ", got " + manifest.cache_key + ")";
+        return out;
+    }
+    if (!expected_quant_scheme.empty() && manifest.quant_scheme != expected_quant_scheme) {
+        out.reason = "manifest quant_scheme mismatch (expected " +
+                     std::string(expected_quant_scheme) + ", got " +
+                     manifest.quant_scheme + ")";
+        return out;
+    }
+    std::uint32_t compiled_count = 0;
+    for (const auto& entry : manifest.layers) {
+        if (!entry.compiled) {
+            continue;
+        }
+        ++compiled_count;
+        if (entry.bucket_tokens == 0) {
+            out.reason = "compiled layer " + std::to_string(entry.layer_index) +
+                         " has bucket_tokens == 0";
+            return out;
+        }
+        if (entry.mlmodelc_path.empty()) {
+            out.reason = "compiled layer " + std::to_string(entry.layer_index) +
+                         " has empty mlmodelc_path";
+            return out;
+        }
+        const std::filesystem::path model_path = out.bundle_dir / entry.mlmodelc_path;
+        std::string ext = model_path.extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext != ".mlmodelc") {
+            out.reason = "compiled layer " + std::to_string(entry.layer_index) +
+                         " path is not a pre-compiled .mlmodelc: " + entry.mlmodelc_path;
+            return out;
+        }
+        ec.clear();
+        if (!std::filesystem::exists(model_path, ec)) {
+            out.reason = "missing compiled .mlmodelc for layer " +
+                         std::to_string(entry.layer_index) + ": " + model_path.string();
+            return out;
+        }
+    }
+    if (compiled_count == 0) {
+        out.reason = "manifest contains no compiled layers";
+        return out;
+    }
+    out.manifest = std::move(manifest);
+    out.found = true;
+    return out;
+}
+
 } // namespace m1infer::core

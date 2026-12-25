@@ -79,14 +79,20 @@ std::uint32_t AneShapeBuckets::largest_fitting(std::uint32_t limit) const {
 }
 
 AnePrefillConfig AnePrefillConfig::from_env(const char* enable_value,
-                                            const char* buckets_value) {
+                                            const char* buckets_value,
+                                            const char* cache_dir_value) {
     const char* enable_raw = enable_value != nullptr ? enable_value : std::getenv(kEnableEnv);
     const char* buckets_raw = buckets_value != nullptr ? buckets_value : std::getenv(kBucketsEnv);
+    const char* cache_dir_raw =
+        cache_dir_value != nullptr ? cache_dir_value : std::getenv(kCacheDirEnv);
 
     AnePrefillConfig cfg;
     if (enable_raw != nullptr) {
         const std::string v = lower(trim(enable_raw));
         cfg.enabled = v == "1" || v == "true" || v == "yes" || v == "on";
+    }
+    if (cache_dir_raw != nullptr) {
+        cfg.cache_dir = trim(cache_dir_raw);
     }
     if (buckets_raw != nullptr) {
         const std::string raw = trim(buckets_raw);
