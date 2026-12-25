@@ -228,9 +228,9 @@ TEST_CASE("GgufFile rejects malformed files, unsupported arch, and unsupported a
     }
 }
 
-TEST_CASE("GgufFile supports all 7 v1 quant types + F16/F32 and skips qwen35moe blk.40 BF16") {
+TEST_CASE("GgufFile supports all 8 v1 quant types + F16/F32 and skips qwen35moe blk.40 BF16") {
     GgufBuilder b;
-    b.write_header(3, 11, 1);
+    b.write_header(3, 12, 1);
     b.write_kv_string("general.architecture", "qwen35moe");
 
     struct Spec {
@@ -242,6 +242,7 @@ TEST_CASE("GgufFile supports all 7 v1 quant types + F16/F32 and skips qwen35moe 
     const std::vector<Spec> specs = {
         {"t_f32", {32}, GgmlType::F32, 128},
         {"t_f16", {32}, GgmlType::F16, 64},
+        {"t_q5_0", {32}, GgmlType::Q5_0, 22},
         {"t_q8_0", {32}, GgmlType::Q8_0, 34},
         {"t_q6_k", {256}, GgmlType::Q6_K, 210},
         {"t_q5_k", {256}, GgmlType::Q5_K, 176},
@@ -270,10 +271,11 @@ TEST_CASE("GgufFile supports all 7 v1 quant types + F16/F32 and skips qwen35moe 
     GgufFile gguf = GgufFile::open(tmp.path);
 
     CHECK(gguf.architecture() == "qwen35moe");
-    CHECK(gguf.tensors().size() == 9);
+    CHECK(gguf.tensors().size() == 10);
     CHECK(gguf.skipped_tensor_count() == 2);
     CHECK(gguf.active_tensor_bytes() == expected_active_bytes);
     CHECK(gguf.find_tensor("blk.40.ffn_gate_inp.weight") == nullptr);
+    CHECK(gguf.find_tensor("t_q5_0") != nullptr);
     CHECK(gguf.find_tensor("t_iq3_s") != nullptr);
 }
 

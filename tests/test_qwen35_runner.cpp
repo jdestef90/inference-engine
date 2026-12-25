@@ -694,12 +694,13 @@ TEST_CASE("Slice 6c (Ticket 24): abort preserves Periodic checkpoint captured in
     CHECK(ledger.reserved_bytes() == 0);
 }
 
-TEST_CASE("quant_utils: to_metal_quant covers all 7 v1 quant formats plus F16/F32") {
+TEST_CASE("quant_utils: to_metal_quant covers all 8 v1 quant formats plus F16/F32") {
     using m1infer::core::to_metal_quant;
     using m1infer::metal::QuantType;
 
     CHECK(to_metal_quant(GgmlType::F32) == QuantType::F32);
     CHECK(to_metal_quant(GgmlType::F16) == QuantType::F16);
+    CHECK(to_metal_quant(GgmlType::Q5_0) == QuantType::Q5_0);
     CHECK(to_metal_quant(GgmlType::Q8_0) == QuantType::Q8_0);
     CHECK(to_metal_quant(GgmlType::Q6_K) == QuantType::Q6_K);
     CHECK(to_metal_quant(GgmlType::Q5_K) == QuantType::Q5_K);
