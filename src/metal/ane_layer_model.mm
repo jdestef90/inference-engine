@@ -19,7 +19,7 @@ std::string ns_error_message(NSError* err, const char* fallback) {
     return desc != nil ? std::string(desc.UTF8String) : std::string(fallback);
 }
 
-NSURL* compile_or_locate_model(const std::string& path) {
+NSURL* locate_compiled_model(const std::string& path) {
     NSString* ns_path = [NSString stringWithUTF8String:path.c_str()];
     NSURL* url = [NSURL fileURLWithPath:ns_path];
     if (url == nil) {
@@ -30,16 +30,12 @@ NSURL* compile_or_locate_model(const std::string& path) {
         throw std::runtime_error("AneLayerModel: model path does not exist: " + path);
     }
     NSString* ext = ns_path.pathExtension.lowercaseString;
-    if ([ext isEqualToString:@"mlmodelc"]) {
-        return url;
+    if (![ext isEqualToString:@"mlmodelc"]) {
+        throw std::invalid_argument(
+            "AneLayerModel: expected pre-compiled .mlmodelc bundle (use `m1infer pack --ane`): " +
+            path);
     }
-    NSError* err = nil;
-    NSURL* compiled = [MLModel compileModelAtURL:url error:&err];
-    if (compiled == nil) {
-        throw std::runtime_error("AneLayerModel: compileModelAtURL failed: " +
-                                 ns_error_message(err, "unknown CoreML compile error"));
-    }
-    return compiled;
+    return url;
 }
 
 } // namespace
@@ -57,7 +53,7 @@ AneLayerModel::AneLayerModel(const std::string& model_path,
         throw std::invalid_argument("AneLayerModel: model_path must not be empty");
     }
     @autoreleasepool {
-        NSURL* compiled_url = compile_or_locate_model(model_path);
+        NSURL* compiled_url = locate_compiled_model(model_path);
         MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
         cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
         if (!function_name.empty()) {

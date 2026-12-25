@@ -65,6 +65,13 @@ set_source_files_properties(test_ane_mil_writer.mm
 target_compile_definitions(test_ane_mil_writer
   PRIVATE M1INFER_ANE_STAGE1A_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures/ane_stage1a_qwen35_l0")
 
+# ANE Prefill Bundle cache key, manifest, cleanup, and serve/bench isolation (#245).
+m1infer_add_test(test_ane_bundle
+  SOURCES test_ane_bundle.cpp
+  LIBS m1infer::core)
+target_compile_definitions(test_ane_bundle
+  PRIVATE M1INFER_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
 # Zero-copy IOSurface handoff between Metal and CoreML/ANE (ticket #214).
 m1infer_add_test(test_ane_shared_surface
   SOURCES test_ane_shared_surface.mm
@@ -81,8 +88,11 @@ set_source_files_properties(test_ane_layer_model.mm
 
 # Single-layer Qwen3.5-4B ANE vs all-Metal parity test (ticket #234).
 m1infer_add_test(test_ane_stage1a_parity
-  SOURCES test_ane_stage1a_parity.cpp
+  SOURCES test_ane_stage1a_parity.cpp ${CMAKE_SOURCE_DIR}/src/cli/ane_offline_compile.mm
   LIBS m1infer::core)
+set_source_files_properties(${CMAKE_SOURCE_DIR}/src/cli/ane_offline_compile.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+target_include_directories(test_ane_stage1a_parity PRIVATE ${CMAKE_SOURCE_DIR}/src/cli)
 target_compile_definitions(test_ane_stage1a_parity
   PRIVATE M1INFER_ANE_STAGE1A_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures/ane_stage1a_qwen35_l0")
 

@@ -9,6 +9,7 @@ target_sources(m1infer_core
     model_coordinator.cpp
     ane_prefill.cpp
     ane_mil_writer.cpp
+    ane_bundle.cpp
     prefix_cache.cpp
     prefix_pool.cpp
     prefix_store.cpp

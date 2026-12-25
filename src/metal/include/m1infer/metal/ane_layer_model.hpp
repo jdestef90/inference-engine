@@ -13,14 +13,15 @@ struct AneNamedSurface {
     const AneSharedSurface* surface = nullptr;
 };
 
-// Loads a CoreML .mlpackage or pre-compiled .mlmodelc function for ANE
-// execution and runs predictions directly over caller-owned AneSharedSurface
-// buffers (zero-copy MLMultiArray inputs and MLPredictionOptions.outputBackings).
+// Loads a pre-compiled CoreML .mlmodelc function for ANE execution and runs
+// predictions directly over caller-owned AneSharedSurface buffers (zero-copy
+// MLMultiArray inputs and MLPredictionOptions.outputBackings). Never triggers
+// offline compilation.
 class AneLayerModel {
 public:
-    // Loads `model_path` (.mlpackage is compiled via CoreML; .mlmodelc is loaded
-    // directly). If `function_name` is non-empty, selects that function from a
-    // multi-function MLProgram via MLModelConfiguration.functionName.
+    // Loads pre-compiled `model_path` (.mlmodelc). If `function_name` is
+    // non-empty, selects that function from a multi-function MLProgram via
+    // MLModelConfiguration.functionName. Throws on non-.mlmodelc paths.
     explicit AneLayerModel(const std::string& model_path,
                            const std::string& function_name = "");
     ~AneLayerModel();
