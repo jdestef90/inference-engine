@@ -156,6 +156,7 @@ const char* quant_suffix(QuantType t) {
     switch (t) {
         case QuantType::F32: return "f32";
         case QuantType::F16: return "f16";
+        case QuantType::Q5_0: return "q5_0";
         case QuantType::Q8_0: return "q8_0";
         case QuantType::Q4_K: return "q4_k";
         case QuantType::Q5_K: return "q5_k";

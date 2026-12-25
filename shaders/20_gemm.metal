@@ -200,6 +200,22 @@ inline void gemm_stage_b_f16(device const half* W, uint N, uint K,
     }
 }
 
+inline void gemm_stage_b_q5_0(device const block_q5_0* W, uint N, uint K,
+                              uint n0, uint k0, uint tid, thread BRegs& r) {
+    if (tid >= 256u) return;
+    const uint n_local = tid >> 2;
+    const uint k_local = (tid & 3u) * 8u;
+    const uint gn = n0 + n_local;
+    if (gn >= N) {
+        r.v0 = float4(0.0f);
+        r.v1 = float4(0.0f);
+        return;
+    }
+    const uint nb = K / QK5_0;
+    device const block_q5_0* b = W + size_t(gn) * nb + (k0 >> 5);
+    dequant_q5_0_8(b, k_local, r.v0, r.v1);
+}
+
 inline void gemm_stage_b_q8_0(device const block_q8_0* W, uint N, uint K,
                               uint n0, uint k0, uint tid, thread BRegs& r) {
     if (tid >= 256u) return;
@@ -506,6 +522,7 @@ inline void gemm_epilogue(device void* C,
 // are in scope at the expansion site.
 #define GEMM_STAGE_B_F32(kk) gemm_stage_b_f32(W, N, K, n0, kk, tid, br)
 #define GEMM_STAGE_B_F16(kk) gemm_stage_b_f16(W, N, K, n0, kk, tid, br)
+#define GEMM_STAGE_B_Q5_0(kk) gemm_stage_b_q5_0(W, N, K, n0, kk, tid, br)
 #define GEMM_STAGE_B_Q8_0(kk) gemm_stage_b_q8_0(W, N, K, n0, kk, tid, br)
 #define GEMM_STAGE_B_Q4_K(kk) gemm_stage_b_q4_k(W, N, K, n0, kk, tid, br)
 #define GEMM_STAGE_B_Q5_K(kk) gemm_stage_b_q5_k(W, N, K, n0, kk, tid, br)
@@ -580,6 +597,28 @@ kernel void gemm_f16(device const half* W [[buffer(0)]],
     GEMM_ACC_INIT
 
     GEMM_MAIN_LOOP(GEMM_STAGE_B_F16)
+
+    gemm_epilogue(C, p.M, N, m0, n0, c_f16, tid, tid >> 5, smem, acc);
+}
+
+kernel void gemm_q5_0(device const block_q5_0* W [[buffer(0)]],
+                      device const void* A [[buffer(1)]],
+                      device void* C [[buffer(2)]],
+                      constant GemmParams& p [[buffer(3)]],
+                      uint2 tgpig [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]],
+                      uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint m0 = tgpig.y * gemm_bm(p);
+    const uint n0 = tgpig.x * GEMM_BN;
+    GEMM_PROLOGUE
+    if (m0 >= p.M || n0 >= N) return;
+
+    threadgroup float smem[GEMM_SMEM_FLOATS];
+    threadgroup float* sa = smem;
+    threadgroup float* sb = smem + GEMM_BM * GEMM_SA_STRIDE_F;
+    GEMM_ACC_INIT
+
+    GEMM_MAIN_LOOP(GEMM_STAGE_B_Q5_0)
 
     gemm_epilogue(C, p.M, N, m0, n0, c_f16, tid, tid >> 5, smem, acc);
 }

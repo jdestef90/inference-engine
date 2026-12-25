@@ -196,6 +196,44 @@ kernel void gemv_batch_f16(device const half* W [[buffer(0)]],
     GEMV_BATCH_STORE_8(y, M, p.N, row, sum_a, sum_b, y_f16);
 }
 
+kernel void gemv_batch_q5_0(device const block_q5_0* W [[buffer(0)]],
+                            device const void* x [[buffer(1)]],
+                            device void* y [[buffer(2)]],
+                            constant GemmParams& p [[buffer(3)]],
+                            uint tgpig [[threadgroup_position_in_grid]],
+                            uint tiisg [[thread_index_in_simdgroup]],
+                            uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = tgpig * GEMV_BATCH_NSG + sgitg;
+    if (row >= p.N) {
+        return;
+    }
+
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool y_f16 = (p.flags & 2u) != 0;
+    const uint M = min(p.M, 8u);
+    const uint K = p.K;
+    const uint nb = K / QK5_0;
+
+    const uint ib_local = tiisg >> 2;
+    const uint il = (tiisg & 3u) * 8u;
+
+    float4 sum_a = 0.0f;
+    float4 sum_b = 0.0f;
+    device const block_q5_0* w_row = W + size_t(row) * nb;
+
+    for (uint ib = ib_local; ib < nb; ib += 8u) {
+        device const block_q5_0* b = w_row + ib;
+        float4 w0, w1;
+        dequant_q5_0_8(b, il, w0, w1);
+        const uint xk = ib * QK5_0 + il;
+        GEMV_BATCH_ACC_8(M, sum_a, sum_b,
+            dot(w0, load_act4_f32(x, uint(m) * K + xk + 0u, x_f16)) +
+            dot(w1, load_act4_f32(x, uint(m) * K + xk + 4u, x_f16)));
+    }
+
+    GEMV_BATCH_STORE_8(y, M, p.N, row, sum_a, sum_b, y_f16);
+}
+
 kernel void gemv_batch_q8_0(device const block_q8_0* W [[buffer(0)]],
                             device const void* x [[buffer(1)]],
                             device void* y [[buffer(2)]],

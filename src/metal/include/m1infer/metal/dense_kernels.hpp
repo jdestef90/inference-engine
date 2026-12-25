@@ -19,12 +19,13 @@ enum class QuantType : std::uint8_t {
     IQ4_XS = 6,
     IQ4_NL = 7,
     IQ3_S = 8,
+    Q5_0 = 9,
 };
 
 // Number of QuantType values. Per-format pipeline tables index by the raw
 // enum value, so size them with this instead of a literal.
-inline constexpr std::uint32_t kQuantTypeCount = 9;
-static_assert(static_cast<std::uint32_t>(QuantType::IQ3_S) + 1u == kQuantTypeCount,
+inline constexpr std::uint32_t kQuantTypeCount = 10;
+static_assert(static_cast<std::uint32_t>(QuantType::Q5_0) + 1u == kQuantTypeCount,
               "kQuantTypeCount must cover every QuantType");
 
 struct TopKCandidate {

@@ -17,6 +17,7 @@ inline metal::QuantType to_metal_quant(weights::GgmlType t,
     switch (t) {
         case weights::GgmlType::F32: return metal::QuantType::F32;
         case weights::GgmlType::F16: return metal::QuantType::F16;
+        case weights::GgmlType::Q5_0: return metal::QuantType::Q5_0;
         case weights::GgmlType::Q8_0: return metal::QuantType::Q8_0;
         case weights::GgmlType::Q6_K: return metal::QuantType::Q6_K;
         case weights::GgmlType::Q5_K: return metal::QuantType::Q5_K;

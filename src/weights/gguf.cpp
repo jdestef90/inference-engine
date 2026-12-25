@@ -326,6 +326,7 @@ bool is_supported_v1_quant(GgmlType type) {
     switch (type) {
     case GgmlType::F32:
     case GgmlType::F16:
+    case GgmlType::Q5_0:
     case GgmlType::Q8_0:
     case GgmlType::Q6_K:
     case GgmlType::Q5_K:
