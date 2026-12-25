@@ -442,11 +442,33 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
     // GatedDeltaNet recurrence on Metal GPU.
     if (!lw.is_full_attention && !ane_layers_.empty() &&
         ane_sync_.flush_and_wait && ane_sync_.reopen_encoder) {
+        // Exact match first; otherwise pad to the smallest compiled bucket >= M
+        // when utilization is >= 50% (since pre_gdn and post_gdn are token-wise
+        // [1, B, C] graphs and GDN recurrence still runs on Metal for M rows).
         auto it = ane_layers_.find(ane_layer_key(lw.layer_idx, M));
+        std::uint32_t bucket_m = M;
+        if (it == ane_layers_.end() && M >= 64u) {
+            std::uint32_t best_b = 0;
+            auto best_it = ane_layers_.end();
+            for (auto cand = ane_layers_.begin(); cand != ane_layers_.end(); ++cand) {
+                const std::uint32_t l = static_cast<std::uint32_t>(cand->first >> 32);
+                const std::uint32_t b = static_cast<std::uint32_t>(cand->first & 0xFFFFFFFFu);
+                if (l == lw.layer_idx && b > M && M * 2u >= b && (best_b == 0 || b < best_b)) {
+                    best_b = b;
+                    best_it = cand;
+                }
+            }
+            if (best_it != ane_layers_.end()) {
+                it = best_it;
+                bucket_m = best_b;
+            }
+        }
         if (it != ane_layers_.end() && it->second->pre_gdn && it->second->post_gdn) {
             AneLayerState& ane = *it->second;
             const std::size_t x_bytes =
                 static_cast<std::size_t>(M) * cfg_.d_model * sizeof(std::uint16_t);
+            const std::size_t pad_x_bytes =
+                static_cast<std::size_t>(bucket_m - M) * cfg_.d_model * sizeof(std::uint16_t);
 
             // 1. Pre-SSM RMSNorm on Metal GPU directly into zero-copy AneSharedSurface.
             kernels_.encode_rmsnorm(cmd_buf,
@@ -457,6 +479,10 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
                                     /*weight_offset=*/0.0f,
                                     /*x_is_f16=*/true, /*w_is_f16=*/false, /*out_is_f16=*/true);
             ane_sync_.flush_and_wait();
+            if (pad_x_bytes > 0) {
+                std::memset(static_cast<std::uint8_t*>(ane.x_norm.base_address()) + x_bytes,
+                            0, pad_x_bytes);
+            }
 
             // 2. pre_gdn projections on ANE over AneSharedSurface (zero-copy).
             ane.pre_gdn->predict(
@@ -484,10 +510,24 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
             ane_sync_.flush_and_wait();
 
             // 4. post_gdn (ssm_out + residual + post_norm + SwiGLU FFN + residual) on ANE.
+            if (pad_x_bytes > 0) {
+                const std::size_t gdn_dim =
+                    static_cast<std::size_t>(cfg_.ssm_time_step_rank) * cfg_.ssm_state_size;
+                const std::size_t gdn_bytes =
+                    static_cast<std::size_t>(M) * gdn_dim * sizeof(std::uint16_t);
+                const std::size_t pad_gdn_bytes =
+                    static_cast<std::size_t>(bucket_m - M) * gdn_dim * sizeof(std::uint16_t);
+                std::memset(static_cast<std::uint8_t*>(ane.gdn_out.base_address()) + gdn_bytes,
+                            0, pad_gdn_bytes);
+            }
             if (x_buf != ane.x_in.metal_buffer() || x_off != 0) {
                 const auto* src = static_cast<const std::uint8_t*>(
                                       metal::metal_buffer_contents(x_buf)) + x_off;
                 std::memcpy(ane.x_in.base_address(), src, x_bytes);
+            }
+            if (pad_x_bytes > 0) {
+                std::memset(static_cast<std::uint8_t*>(ane.x_in.base_address()) + x_bytes,
+                            0, pad_x_bytes);
             }
             ane.post_gdn->predict(
                 {{"gdn_out", &ane.gdn_out}, {"x_in", &ane.x_in}},
