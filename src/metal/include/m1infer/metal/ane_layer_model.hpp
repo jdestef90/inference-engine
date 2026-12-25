@@ -49,4 +49,12 @@ private:
 // Returns the CPU-visible contents pointer for a shared-storage id<MTLBuffer>.
 void* metal_buffer_contents(void* mtl_buffer);
 
+// Returns macOS version string (NSProcessInfo.operatingSystemVersionString).
+// Shared by offline `m1infer pack --ane` and runtime bundle lookup.
+std::string ane_host_os_version();
+
+// Returns the default Metal GPU device name (e.g. "Apple M1").
+// Shared by offline `m1infer pack --ane` and runtime bundle lookup.
+std::string ane_host_gpu_name();
+
 } // namespace m1infer::metal

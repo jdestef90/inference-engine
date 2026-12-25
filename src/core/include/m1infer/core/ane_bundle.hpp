@@ -114,4 +114,20 @@ AnePackResult pack_ane_prefill_bundle(const std::filesystem::path& gguf_path,
                                       const AnePackOptions& options,
                                       const AneCompileFn& compile_fn);
 
+struct AneBundleLoadResult {
+    bool found = false;
+    std::filesystem::path bundle_dir;
+    AneBundleManifest manifest;
+    std::string reason; // Human-readable reason when found == false
+};
+
+// Strictly looks up and validates a pre-compiled ANE Prefill Bundle from the
+// keyed disk cache (`cache_root / cache_key / bundle_manifest.json`). Never
+// triggers compilation. Checks schema version, cache key, quantization scheme,
+// and that every `compiled: true` entry references an existing `.mlmodelc` path.
+AneBundleLoadResult load_ane_bundle_manifest(
+    const std::filesystem::path& cache_root,
+    const std::string& cache_key,
+    std::string_view expected_quant_scheme = kAneQuantSchemeU8PerChannel);
+
 } // namespace m1infer::core

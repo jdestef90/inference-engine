@@ -1,10 +1,10 @@
 #include "ane_offline_compile.hpp"
 
 #include <m1infer/core/ane_bundle.hpp>
+#include <m1infer/metal/ane_layer_model.hpp>
 
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
 
 #include <stdexcept>
 #include <system_error>
@@ -24,20 +24,11 @@ std::string ns_error_message(NSError* err, const char* fallback) {
 } // namespace
 
 std::string ane_host_os_version() {
-    @autoreleasepool {
-        NSString* s = [[NSProcessInfo processInfo] operatingSystemVersionString];
-        return s != nil ? std::string(s.UTF8String) : std::string("unknown-macos");
-    }
+    return metal::ane_host_os_version();
 }
 
 std::string ane_host_gpu_name() {
-    @autoreleasepool {
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (dev == nil || dev.name == nil) {
-            return "unknown-gpu";
-        }
-        return std::string(dev.name.UTF8String);
-    }
+    return metal::ane_host_gpu_name();
 }
 
 std::uint64_t ane_compile_mlpackage_offline(const std::filesystem::path& mlpackage_dir,

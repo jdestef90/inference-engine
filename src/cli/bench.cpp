@@ -1477,7 +1477,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
         runner_opts.no_shader_cache = globals.no_shader_cache;
         runner_opts.max_chunk_tokens =
             resolve_chunk_size(m1infer::core::ResidencyMode::RamResident);
-        m1infer::core::Qwen35Runner runner(bench_pack, pool, runner_opts);
+        m1infer::core::Qwen35Runner runner(bench_pack, pool, runner_opts, &ledger);
 
         std::vector<std::int32_t> prompt_ids;
         if (prompt_tokens_synth > 0) {
