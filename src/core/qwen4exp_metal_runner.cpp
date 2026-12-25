@@ -1737,6 +1737,8 @@ void Qwen4ExpMetalRunner::run_output_head_batch(std::uint32_t n_rows,
     hcfg.low_rank = cfg_.hyper_connection_low_rank;
     hcfg.norm_eps = cfg_.rms_norm_eps;
 
+    // Fuse HC mix and LM head projection into one command buffer with a single
+    // encoder barrier to eliminate a synchronous CPU<->GPU round trip per verify step.
     {
         void* cmd = kernels_.new_command_buffer();
         void* enc = kernels_.begin_compute_encoder(cmd);
@@ -1746,18 +1748,14 @@ void Qwen4ExpMetalRunner::run_output_head_batch(std::uint32_t n_rows,
                                         static_cast<std::size_t>(r) * H * f16,
                                         static_cast<std::size_t>(r) * d * f16);
         }
-        kernels_.end_compute_encoder(enc);
-        commit_wait_profiled(kernels_, cmd, prof, "output_head.hc_mix_batch");
-    }
-    {
-        void* cmd = kernels_.new_command_buffer();
-        encode_linear(kernels_, cmd, output_weight_,
+        kernels_.encode_barrier(enc);
+        encode_linear(kernels_, enc, output_weight_,
                       spec_head_buf_.native_buffer(), 0,
                       spec_logits_buf_.native_buffer(), 0,
                       n_rows, /*x_is_f16=*/true, /*y_is_f16=*/false);
-        commit_wait_profiled(kernels_, cmd, prof, "output_head.lm_head_batch");
+        kernels_.end_compute_encoder(enc);
+        commit_wait_profiled(kernels_, cmd, prof, "output_head.batch_gpu");
     }
-    reap_deferred();
     const auto* ptr = static_cast<const float*>(spec_logits_buf_.contents());
     out_logits.assign(ptr, ptr + static_cast<std::size_t>(n_rows) * vocab);
 }
@@ -1957,14 +1955,17 @@ GreedyVerifyOutcome Qwen4ExpSpeculativeSession::step_greedy(
     const std::uint64_t hits_before = cs_before.hits;
     const std::uint64_t misses_before = cs_before.misses;
 
-    // Save pre-step trunk streams for prompt-aligning nextn KV after commit.
-    const std::vector<float> prev_streams = trunk_state.last_streams;
+    // Save pre-step trunk streams into reusable buffer for prompt-aligning nextn KV.
+    prev_streams_.assign(trunk_state.last_streams.begin(), trunk_state.last_streams.end());
 
     // 1. Draft K tokens with nextn body (CPU) + shared output.weight (Metal ~5 ms).
+    //    Iteration i=0 writes mtp_state[P-1] with the exact trunk stream prev_streams_
+    //    and pending_token, so Step 5 skips re-computing i=0.
     std::vector<std::int32_t> drafted;
     drafted.reserve(K);
-    if (K > 0 && P > 0 && prev_streams.size() == H) {
-        std::vector<float> cur_h = prev_streams;
+    bool step0_mtp_done = false;
+    if (K > 0 && P > 0 && prev_streams_.size() == H) {
+        std::vector<float> cur_h = prev_streams_;
         std::int32_t cur_tok = pending_token;
         const std::uint32_t mtp_base = P - 1u;
         mtp_state.n_tokens = mtp_base;
@@ -1972,6 +1973,7 @@ GreedyVerifyOutcome Qwen4ExpSpeculativeSession::step_greedy(
             const auto emb = weights.read_rows(
                 "token_embd.weight", static_cast<std::uint64_t>(cur_tok), 1);
             cur_h = head_.forward_streams_cpu(cur_h, emb, mtp_base + i, mtp_state);
+            if (i == 0u) step0_mtp_done = true;
             const auto mixed = head_.mix_head_cpu(cur_h);
             const auto logits = runner_.project_lm_head_from_hidden_f32(mixed);
             const std::int32_t d_tok = argmax_vec(logits);
@@ -1991,11 +1993,11 @@ GreedyVerifyOutcome Qwen4ExpSpeculativeSession::step_greedy(
         outcome.bonus_token = argmax_vec(logits);
         outcome.emitted.push_back(outcome.bonus_token);
 
-        if (P > 0 && prev_streams.size() == H) {
+        if (P > 0 && prev_streams_.size() == H && !step0_mtp_done) {
             mtp_state.n_tokens = P - 1u;
             const auto emb = weights.read_rows(
                 "token_embd.weight", static_cast<std::uint64_t>(pending_token), 1);
-            (void)head_.forward_streams_cpu(prev_streams, emb, P - 1u, mtp_state);
+            (void)head_.forward_streams_cpu(prev_streams_, emb, P - 1u, mtp_state);
         }
     } else {
         // 2. Snapshot pre-verify GDN + PLE state (#239) and run batched M=K+1 verify.
@@ -2003,14 +2005,14 @@ GreedyVerifyOutcome Qwen4ExpSpeculativeSession::step_greedy(
         snap.ensure_for_state(trunk_state.prefix, trunk_state.ple_conv);
         snap.snapshot(trunk_state.prefix, trunk_state.ple_conv);
 
-        std::vector<std::int32_t> batch;
-        batch.reserve(used_k + 1u);
-        batch.push_back(pending_token);
-        batch.insert(batch.end(), drafted.begin(), drafted.end());
+        batch_.clear();
+        batch_.reserve(used_k + 1u);
+        batch_.push_back(pending_token);
+        batch_.insert(batch_.end(), drafted.begin(), drafted.end());
 
         runner_.ensure_decode_pages(trunk_state, P + used_k + 1u);
         runner_.eval_logits_and_streams_batch_f32(
-            batch, trunk_state, P, batch_streams_, batch_logits_);
+            batch_, trunk_state, P, batch_streams_, batch_logits_);
 
         // 3. Exact greedy verification.
         outcome = verify_greedy_speculative_logits(drafted, batch_logits_, cfg.vocab_size);
@@ -2022,7 +2024,7 @@ GreedyVerifyOutcome Qwen4ExpSpeculativeSession::step_greedy(
                 trunk_state, advance_n,
                 [&](std::uint32_t adv) {
                     runner_.eval_chunk_only_f32(
-                        std::span<const std::int32_t>(batch.data(), adv),
+                        std::span<const std::int32_t>(batch_.data(), adv),
                         trunk_state, P);
                 });
             // Keep the exact verified stream at position P + accepted.
@@ -2036,15 +2038,17 @@ GreedyVerifyOutcome Qwen4ExpSpeculativeSession::step_greedy(
 
         // 5. Re-align nextn KV cache to the trunk's exact Hyper-Connection streams
         //    over positions P-1 .. P+accepted-1 so future drafts stay prompt-aligned.
-        if (P > 0 && prev_streams.size() == H) {
-            mtp_state.n_tokens = P - 1u;
-            for (std::uint32_t i = 0; i <= outcome.accepted; ++i) {
+        //    Position P-1 (i=0) is skipped when Step 1 already computed it identically.
+        if (P > 0 && prev_streams_.size() == H) {
+            mtp_state.n_tokens = step0_mtp_done ? P : (P - 1u);
+            const std::uint32_t start_i = step0_mtp_done ? 1u : 0u;
+            for (std::uint32_t i = start_i; i <= outcome.accepted; ++i) {
                 const float* h_ptr = (i == 0)
-                                         ? prev_streams.data()
+                                         ? prev_streams_.data()
                                          : (batch_streams_.data() +
                                             static_cast<std::size_t>(i - 1u) * H);
                 const auto emb = weights.read_rows(
-                    "token_embd.weight", static_cast<std::uint64_t>(batch[i]), 1);
+                    "token_embd.weight", static_cast<std::uint64_t>(batch_[i]), 1);
                 (void)head_.forward_streams_cpu(
                     std::span<const float>(h_ptr, H), emb, P - 1u + i, mtp_state);
             }

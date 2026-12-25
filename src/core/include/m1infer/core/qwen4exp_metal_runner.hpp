@@ -438,6 +438,8 @@ private:
     SpecDecodeStats stats_;
     std::uint64_t prev_cache_hits_ = 0;
     std::uint64_t prev_cache_misses_ = 0;
+    std::vector<float> prev_streams_;
+    std::vector<std::int32_t> batch_;
     std::vector<float> batch_streams_;
     std::vector<float> batch_logits_;
 };
