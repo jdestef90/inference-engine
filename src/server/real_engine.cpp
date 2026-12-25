@@ -324,7 +324,7 @@ struct Qwen3NextTraits : Qwen35Traits {
         }
         core::Qwen3NextTargetBackendAdapter target(runner, state);
         core::Qwen2DraftBackendAdapter draft(*extra.draft_runner);
-        core::AdaptiveKConfig k_cfg;
+        core::AdaptiveSpecConfig k_cfg = core::AdaptiveSpecConfig::qwen3next_default();
         core::Qwen3NextSpeculator spec(target, draft, extra.draft_sync, k_cfg);
         spec.reset(prompt_ids, generated.back());
         bool stop_hit = false;
@@ -377,13 +377,14 @@ struct Qwen3NextTraits : Qwen35Traits {
                          "emitted=%llu bonus=%llu rollbacks=%llu fallback=%llu "
                          "accept_rate=%.3f tok_per_round=%.3f draft_ms=%.2f "
                          "verify_ms=%.2f rollback_ms=%.2f final_k=%u\n",
-                         (unsigned long long)s.rounds, (unsigned long long)s.drafted_tokens,
-                         (unsigned long long)s.accepted_tokens,
-                         (unsigned long long)s.emitted_tokens,
+                         (unsigned long long)(s.steps - s.fallback_tokens),
+                         (unsigned long long)s.drafted,
+                         (unsigned long long)s.accepted,
+                         (unsigned long long)s.emitted,
                          (unsigned long long)s.bonus_tokens,
                          (unsigned long long)s.rollbacks,
                          (unsigned long long)s.fallback_tokens,
-                         s.acceptance_rate(), s.tokens_per_round(),
+                         s.accept_rate(), s.tokens_per_step(),
                          s.draft_ms, s.verify_ms, s.rollback_ms, s.final_k);
         }
         return true;
@@ -535,14 +536,14 @@ struct Gemma4Traits {
                          "offered_per_round=%.3f accepted_per_round=%.3f tokens_per_round=%.3f "
                          "draft_ms=%.2f verify_ms=%.2f rollback_ms=%.2f "
                          "mean_draft_ms=%.2f mean_verify_ms=%.2f\n",
-                         (unsigned long long)s.rounds, (unsigned long long)s.draft_rounds,
-                         (unsigned long long)s.drafts_offered,
-                         (unsigned long long)s.drafts_accepted,
-                         (unsigned long long)s.tokens_emitted,
+                         (unsigned long long)s.steps, (unsigned long long)s.draft_rounds,
+                         (unsigned long long)s.drafted,
+                         (unsigned long long)s.accepted,
+                         (unsigned long long)s.emitted,
                          (unsigned long long)s.rollbacks,
-                         (unsigned long long)s.tokens_rolled_back, s.acceptance_rate(),
-                         s.offered_per_round(), s.accepted_per_round(), s.tokens_per_round(),
-                         s.total_draft_ms, s.total_verify_ms, s.total_rollback_ms,
+                         (unsigned long long)s.tokens_rolled_back, s.accept_rate(),
+                         s.offered_per_step(), s.accepted_per_step(), s.tokens_per_step(),
+                         s.draft_ms, s.verify_ms, s.rollback_ms,
                          s.mean_draft_ms(), s.mean_verify_ms());
         }
         return true;
