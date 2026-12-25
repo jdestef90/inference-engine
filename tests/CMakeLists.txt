@@ -160,6 +160,7 @@ target_include_directories(test_bench_driver PRIVATE ${CMAKE_SOURCE_DIR}/src/cli
 m1infer_add_test(test_qwen35_runner
   SOURCES test_qwen35_runner.cpp
   LIBS m1infer::core)
+target_include_directories(test_qwen35_runner PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 
 m1infer_add_test(test_qwen4exp_runner
   SOURCES test_qwen4exp_runner.cpp
