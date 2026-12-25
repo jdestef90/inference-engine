@@ -174,8 +174,16 @@ std::int32_t Qwen3NextTargetBackendAdapter::greedy_at_row(std::uint32_t row) {
 }
 
 void Qwen3NextTargetBackendAdapter::rollback_and_advance(
-    std::uint32_t start_pos, std::span<const std::int32_t> accepted_prefix) {
+    std::uint32_t start_pos, std::span<const std::int32_t> accepted_prefix,
+    bool keep_snapshot) {
     auto& snap = runner_.rollback_snapshot();
+    if (keep_snapshot) {
+        snap.restore(state_);
+        if (!accepted_prefix.empty()) {
+            runner_.forward_verify_batch(accepted_prefix, start_pos, state_);
+        }
+        return;
+    }
     snap.rollback_to(state_, static_cast<std::uint32_t>(accepted_prefix.size()),
                      [this, start_pos, accepted_prefix](std::uint32_t) {
                          runner_.forward_verify_batch(accepted_prefix, start_pos, state_);
@@ -205,6 +213,13 @@ Qwen3NextSpeculator::Qwen3NextSpeculator(Qwen3NextTargetBackend& target,
 
 void Qwen3NextSpeculator::reset(std::span<const std::int32_t> prefilled_prefix,
                                 std::int32_t pending_token) {
+    if (last_round_has_snapshot_) {
+        target_.discard_snapshot();
+        last_round_has_snapshot_ = false;
+    }
+    last_round_batch_.clear();
+    last_round_start_pos_ = 0;
+    last_round_accepted_ = 0;
     sync_.sync_prefix(draft_, prefilled_prefix);
     pos_ = static_cast<std::uint32_t>(prefilled_prefix.size());
     pending_token_ = pending_token;
@@ -216,6 +231,10 @@ void Qwen3NextSpeculator::reset(std::span<const std::int32_t> prefilled_prefix,
 Qwen3NextSpecRoundResult Qwen3NextSpeculator::step(std::uint32_t max_new_tokens) {
     if (!initialized_) {
         throw std::logic_error("Qwen3NextSpeculator::step: reset() has not been called");
+    }
+    if (last_round_has_snapshot_) {
+        target_.discard_snapshot();
+        last_round_has_snapshot_ = false;
     }
     Qwen3NextSpecRoundResult result;
     if (max_new_tokens == 0) {
@@ -298,10 +317,12 @@ Qwen3NextSpecRoundResult Qwen3NextSpeculator::step(std::uint32_t max_new_tokens)
     stats_.verify_ms += std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
 
     // 4. Sync target (GDN + conv1d + KV) and draft KV to new_pos = pos_ + accepted + 1.
+    //    Keep the pre-verify snapshot active until the next step()/reset()/
+    //    rollback_emitted_tail() so callers can roll back mid-round on a stop
+    //    token or reasoning-close budget cut.
     const std::uint32_t new_pos = pos_ + accepted + 1u;
     if (accepted == actual_k) {
         // All K drafts accepted: target is already exact at new_pos.
-        target_.discard_snapshot();
         // Draft still needs d_K fed so its KV length matches target's new_pos.
         if (actual_k > 0) {
             const std::int32_t last_draft[1] = {drafts.back()};
@@ -318,7 +339,7 @@ Qwen3NextSpecRoundResult Qwen3NextSpeculator::step(std::uint32_t max_new_tokens)
         const auto t_rb0 = std::chrono::steady_clock::now();
         const auto accepted_prefix =
             std::span<const std::int32_t>(batch.data(), static_cast<std::size_t>(accepted) + 1u);
-        target_.rollback_and_advance(pos_, accepted_prefix);
+        target_.rollback_and_advance(pos_, accepted_prefix, /*keep_snapshot=*/true);
         // Rollback draft KV tail [new_pos, pos_ + actual_k).
         if (new_pos < draft_.current_seq_len()) {
             draft_.rollback_kv(new_pos);
@@ -330,6 +351,11 @@ Qwen3NextSpecRoundResult Qwen3NextSpeculator::step(std::uint32_t max_new_tokens)
         stats_.tokens_rolled_back += (actual_k - accepted);
         result.rolled_back = true;
     }
+
+    last_round_start_pos_ = pos_;
+    last_round_accepted_ = accepted;
+    last_round_batch_ = std::move(batch);
+    last_round_has_snapshot_ = true;
 
     pos_ = new_pos;
     pending_token_ = target_tok;
@@ -345,6 +371,26 @@ Qwen3NextSpecRoundResult Qwen3NextSpeculator::step(std::uint32_t max_new_tokens)
     adaptive_k_.observe_round(actual_k, accepted);
     stats_.final_k = adaptive_k_.current_k();
     return result;
+}
+
+std::uint32_t Qwen3NextSpeculator::rollback_emitted_tail(std::uint32_t keep_emitted) {
+    if (!last_round_has_snapshot_ || keep_emitted >= last_round_accepted_) {
+        return pos_;
+    }
+    const std::uint32_t new_pos = last_round_start_pos_ + keep_emitted + 1u;
+    const auto accepted_prefix = std::span<const std::int32_t>(
+        last_round_batch_.data(), static_cast<std::size_t>(keep_emitted) + 1u);
+    target_.rollback_and_advance(last_round_start_pos_, accepted_prefix,
+                                 /*keep_snapshot=*/false);
+    if (new_pos < draft_.current_seq_len()) {
+        draft_.rollback_kv(new_pos);
+        sync_.truncate_to(new_pos);
+    }
+    pos_ = new_pos;
+    pending_token_ = last_round_batch_[static_cast<std::size_t>(keep_emitted) + 1u];
+    last_round_accepted_ = keep_emitted;
+    last_round_has_snapshot_ = false;
+    return new_pos;
 }
 
 } // namespace m1infer::core

@@ -337,9 +337,15 @@ struct Qwen3NextTraits : Qwen35Traits {
             ensure_pages(state.current_seq_len + max_k + 1u);
             const auto round = spec.step(
                 static_cast<std::uint32_t>(gen_cap - generated.size()));
-            for (std::int32_t tok : round.emitted) {
+            for (std::size_t i = 0; i < round.emitted.size(); ++i) {
+                const std::int32_t tok = round.emitted[i];
                 if (std::find(params.stop_tokens.begin(), params.stop_tokens.end(),
                               tok) != params.stop_tokens.end()) {
+                    // Roll back target KV + GDN/conv1d state and draft KV/sync
+                    // to the exact emitted token boundary (recent_tokens.size())
+                    // before returning so Session::finish's kv <= recent_tokens
+                    // guard and PrefixCache checkpoints stay consistent.
+                    (void)spec.rollback_emitted_tail(static_cast<std::uint32_t>(i));
                     stop_hit = true;
                     break;
                 }
@@ -350,14 +356,13 @@ struct Qwen3NextTraits : Qwen35Traits {
                 }
                 if (callbacks.should_inject_reasoning_close &&
                     callbacks.should_inject_reasoning_close()) {
-                    const std::uint32_t rollback_len =
-                        prompt_len + static_cast<std::uint32_t>(generated.size()) - 1u;
+                    // Roll back target KV + GDN/conv1d state and draft KV/sync
+                    // to prompt_len + generated.size() - 1 so maybe_inject_close
+                    // can step from generated.back() with exact recurrent state.
                     (void)prefix_pool;
-                    state.current_seq_len = rollback_len;
-                    if (rollback_len < extra.draft_runner->current_seq_len()) {
-                        (void)extra.draft_runner->rollback_kv(rollback_len);
-                        extra.draft_sync.truncate_to(rollback_len);
-                    }
+                    const std::uint32_t rollback_len =
+                        spec.rollback_emitted_tail(static_cast<std::uint32_t>(i));
+                    (void)prompt_len;
                     pos = rollback_len;
                     budget_cut = true;
                     return false;

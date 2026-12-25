@@ -216,6 +216,22 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
         }
     }
 
+    if (spec_nextn && spec_k > 3u) {
+        std::cerr << "m1infer bench: --spec-k must be in 0..3 with --spec-nextn "
+                     "(M = K+1 must be <= 4 for small-M verify fast path)\n";
+        return 2;
+    }
+    if (!spec_nextn && spec_k_cfg.min_k > spec_k_cfg.max_k) {
+        std::cerr << "m1infer bench: --spec-min-k (" << spec_k_cfg.min_k
+                  << ") must be <= --spec-max-k (" << spec_k_cfg.max_k << ")\n";
+        return 2;
+    }
+    if (!spec_nextn && spec_k_cfg.initial_k > spec_k_cfg.max_k) {
+        std::cerr << "m1infer bench: --spec-k (" << spec_k_cfg.initial_k
+                  << ") must be <= --spec-max-k (" << spec_k_cfg.max_k << ")\n";
+        return 2;
+    }
+
     if (!tier.empty()) {
         std::uint32_t tier_tokens = 0;
         if (tier == "short") {

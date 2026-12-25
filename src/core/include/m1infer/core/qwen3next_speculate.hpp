@@ -155,8 +155,12 @@ public:
     // Restores pre-verify GDN + conv1d snapshot and advances strictly over
     // `accepted_prefix` tokens ([x_0, d_1, ..., d_a]), leaving KV/GDN at
     // start_pos + accepted_prefix.size().
+    // When `keep_snapshot` is true, keeps the pre-verify snapshot active so a
+    // caller can roll back further within the same round (e.g. mid-round stop
+    // token or reasoning-close budget cut) before the next step/reset/discard.
     virtual void rollback_and_advance(std::uint32_t start_pos,
-                                      std::span<const std::int32_t> accepted_prefix) = 0;
+                                      std::span<const std::int32_t> accepted_prefix,
+                                      bool keep_snapshot = false) = 0;
     // Marks the pre-verify snapshot discarded when all K drafts are accepted.
     virtual void discard_snapshot() noexcept = 0;
     // Non-speculative single-token decode step (used when adaptive K == 0).
@@ -213,7 +217,8 @@ public:
                               std::uint32_t start_pos) override;
     std::int32_t greedy_at_row(std::uint32_t row) override;
     void rollback_and_advance(std::uint32_t start_pos,
-                              std::span<const std::int32_t> accepted_prefix) override;
+                              std::span<const std::int32_t> accepted_prefix,
+                              bool keep_snapshot = false) override;
     void discard_snapshot() noexcept override;
     std::int32_t decode_greedy_single(std::int32_t token, std::uint32_t pos) override;
 
@@ -250,6 +255,14 @@ public:
     // adaptive K == 0 or max_new_tokens == 1), returning emitted tokens.
     Qwen3NextSpecRoundResult step(std::uint32_t max_new_tokens);
 
+    // Rolls back target KV + GDN/conv1d state and draft KV/sync to the exact
+    // boundary after keeping the first `keep_emitted` tokens of the most recent
+    // step()'s `emitted` vector (e.g. when a stop token or reasoning-close
+    // budget cut fires mid-round). No-op when `keep_emitted` is already at or
+    // past the end of the accepted prefix (or after a fallback step).
+    // Returns the resulting synced KV length (position()).
+    std::uint32_t rollback_emitted_tail(std::uint32_t keep_emitted);
+
     std::uint32_t position() const noexcept { return pos_; }
     std::int32_t pending_token() const noexcept { return pending_token_; }
     const Qwen3NextSpecStats& stats() const noexcept { return stats_; }
@@ -264,6 +277,10 @@ private:
     std::uint32_t pos_ = 0;
     std::int32_t pending_token_ = 0;
     bool initialized_ = false;
+    std::uint32_t last_round_start_pos_ = 0;
+    std::uint32_t last_round_accepted_ = 0;
+    std::vector<std::int32_t> last_round_batch_;
+    bool last_round_has_snapshot_ = false;
 };
 
 } // namespace m1infer::core

@@ -176,14 +176,23 @@ public:
     }
 
     void rollback_and_advance(std::uint32_t start_pos,
-                              std::span<const std::int32_t> accepted_prefix) override {
-        snapshot_.rollback_to(state_, static_cast<std::uint32_t>(accepted_prefix.size()),
-                              [this, start_pos, accepted_prefix](std::uint32_t) {
-                                  kv_tokens_.resize(start_pos);
-                                  for (std::int32_t tok : accepted_prefix) {
-                                      advance_one(tok);
-                                  }
-                              });
+                              std::span<const std::int32_t> accepted_prefix,
+                              bool keep_snapshot = false) override {
+        if (keep_snapshot) {
+            snapshot_.restore(state_);
+            kv_tokens_.resize(start_pos);
+            for (std::int32_t tok : accepted_prefix) {
+                advance_one(tok);
+            }
+        } else {
+            snapshot_.rollback_to(state_, static_cast<std::uint32_t>(accepted_prefix.size()),
+                                  [this, start_pos, accepted_prefix](std::uint32_t) {
+                                      kv_tokens_.resize(start_pos);
+                                      for (std::int32_t tok : accepted_prefix) {
+                                          advance_one(tok);
+                                      }
+                                  });
+        }
         rollbacks_ += 1;
     }
 
@@ -525,4 +534,67 @@ TEST_CASE("Qwen3Next MemoryLedger accounting reserves draft + GDN rollback insid
     GdnRollbackSnapshot rejected(&tiny);
     CHECK_THROWS_AS(rejected.reserve(layout), std::bad_alloc);
     CHECK(tiny.reserved_bytes() == 0);
+}
+
+TEST_CASE("Qwen3NextSpeculator::rollback_emitted_tail restores exact KV + GDN/conv1d state") {
+    MemoryLedger ledger(2.0);
+    const std::vector<std::int32_t> prompt = {2, 4, 8, 16};
+    const std::int32_t first_tok = 32;
+    constexpr std::uint32_t kDraftK = 4;
+
+    // Cover both partial acceptance (force_a = 2 < K) and full acceptance (force_a = K).
+    for (std::uint32_t force_a : {2u, kDraftK}) {
+        for (std::uint32_t keep = 0; keep <= force_a; ++keep) {
+            CAPTURE(force_a);
+            CAPTURE(keep);
+
+            MockTargetBackend target(ledger, 4);
+            MockDraftBackend draft(19);
+            Qwen3NextDraftSync sync;
+            target.seed_prefix(prompt);
+
+            draft.set_force_mismatch_fn([&](std::uint32_t step_idx, std::size_t) {
+                return step_idx == force_a;
+            });
+
+            AdaptiveKConfig k_cfg;
+            k_cfg.initial_k = kDraftK;
+            k_cfg.min_k = kDraftK;
+            k_cfg.max_k = kDraftK;
+            k_cfg.enabled = false;
+
+            Qwen3NextSpeculator spec(target, draft, sync, k_cfg);
+            spec.reset(prompt, first_tok);
+
+            const auto round = spec.step(kDraftK + 2u);
+            REQUIRE(round.accepted == force_a);
+            REQUIRE(round.emitted.size() == force_a + 1u);
+
+            const std::uint32_t expected_len =
+                static_cast<std::uint32_t>(prompt.size()) + 1u + keep;
+            const std::uint32_t new_pos = spec.rollback_emitted_tail(keep);
+            CHECK(new_pos == expected_len);
+            CHECK(spec.position() == expected_len);
+            CHECK(target.current_seq_len() == expected_len);
+            CHECK(draft.current_seq_len() == expected_len);
+            CHECK(target.kv_tokens() == draft.kv_tokens());
+            CHECK(sync.tokens() == draft.kv_tokens());
+            CHECK(spec.pending_token() == round.emitted[keep]);
+
+            // Build non-speculative reference over the exact retained prefix.
+            std::vector<std::int32_t> expected_tokens = prompt;
+            expected_tokens.push_back(first_tok);
+            for (std::uint32_t j = 0; j < keep; ++j) {
+                expected_tokens.push_back(round.emitted[j]);
+            }
+            CHECK(target.kv_tokens() == expected_tokens);
+
+            MockTargetBackend ref(ledger, 4);
+            ref.seed_prefix(expected_tokens);
+            CHECK(target.ssm_fingerprint() == ref.ssm_fingerprint());
+            ref.release_snapshot();
+            target.release_snapshot();
+        }
+    }
+    CHECK(ledger.reserved_bytes() == 0);
 }
