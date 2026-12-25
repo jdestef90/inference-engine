@@ -124,6 +124,47 @@ inline float4 load_act4_f32(device const void* buf, uint idx, bool is_f16) {
         reinterpret_cast<device const float*>(buf) + idx);
 }
 
+kernel void gemv_q5_0(device const block_q5_0* W [[buffer(0)]],
+                      device const void* x [[buffer(1)]],
+                      device void* y [[buffer(2)]],
+                      constant GemvParams& p [[buffer(3)]],
+                      uint tgpig [[threadgroup_position_in_grid]],
+                      uint tiisg [[thread_index_in_simdgroup]],
+                      uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgpig * GEMV_NSG + sgitg) * GEMV_NR;
+    if (row0 >= p.N) {
+        return;
+    }
+
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool y_f16 = (p.flags & 2u) != 0;
+    const uint nb = p.K / QK5_0;
+    const uint nr = min(uint(GEMV_NR), p.N - row0);
+
+    const uint ib_local = tiisg >> 2;
+    const uint il = (tiisg & 3u) * 8u;
+
+    float sumf[GEMV_NR] = {0.0f};
+    for (uint ib = ib_local; ib < nb; ib += 8u) {
+        const uint xk = ib * QK5_0 + il;
+        const float4 xv0 = load_act4_f32(x, xk + 0u, x_f16);
+        const float4 xv1 = load_act4_f32(x, xk + 4u, x_f16);
+        for (uint r = 0; r < nr; ++r) {
+            device const block_q5_0* b = W + size_t(row0 + r) * nb + ib;
+            float4 w0, w1;
+            dequant_q5_0_8(b, il, w0, w1);
+            sumf[r] += dot(w0, xv0) + dot(w1, xv1);
+        }
+    }
+
+    for (uint r = 0; r < nr; ++r) {
+        sumf[r] = simd_sum(sumf[r]);
+        if (tiisg == 0) {
+            store_act_f32(y, row0 + r, sumf[r], y_f16);
+        }
+    }
+}
+
 kernel void gemv_q8_0(device const block_q8_0* W [[buffer(0)]],
                       device const void* x [[buffer(1)]],
                       device void* y [[buffer(2)]],

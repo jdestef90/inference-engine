@@ -251,11 +251,30 @@ struct Gemma4MtpStats {
     std::uint64_t tokens_emitted = 0;
     std::uint64_t rollbacks = 0;
     std::uint64_t tokens_rolled_back = 0;
+    double total_draft_ms = 0.0;
+    double total_verify_ms = 0.0;
+    double total_rollback_ms = 0.0;
 
     double acceptance_rate() const {
         return drafts_offered > 0
                    ? static_cast<double>(drafts_accepted) / static_cast<double>(drafts_offered)
                    : 0.0;
+    }
+    double offered_per_round() const {
+        return rounds > 0 ? static_cast<double>(drafts_offered) / static_cast<double>(rounds) : 0.0;
+    }
+    double accepted_per_round() const {
+        return rounds > 0 ? static_cast<double>(drafts_accepted) / static_cast<double>(rounds)
+                          : 0.0;
+    }
+    double tokens_per_round() const {
+        return rounds > 0 ? static_cast<double>(tokens_emitted) / static_cast<double>(rounds) : 0.0;
+    }
+    double mean_draft_ms() const {
+        return draft_rounds > 0 ? total_draft_ms / static_cast<double>(draft_rounds) : 0.0;
+    }
+    double mean_verify_ms() const {
+        return rounds > 0 ? total_verify_ms / static_cast<double>(rounds) : 0.0;
     }
 };
 
@@ -265,6 +284,9 @@ struct Gemma4MtpRoundResult {
     std::uint32_t offered_drafts = 0;
     bool bonus_token = false; // all drafts accepted; last emitted is the bonus
     std::uint32_t rolled_back = 0;
+    double draft_ms = 0.0;
+    double verify_ms = 0.0;
+    double rollback_ms = 0.0;
 };
 
 // Speculative driver: owns the (last_token, pending_h, seq_len) pairing

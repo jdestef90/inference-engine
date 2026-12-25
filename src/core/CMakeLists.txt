@@ -6,6 +6,7 @@ add_library(m1infer::core ALIAS m1infer_core)
 target_sources(m1infer_core
   PRIVATE
     memory_ledger.cpp
+    gdn_rollback.cpp
     model_coordinator.cpp
     ane_prefill.cpp
     ane_mil_writer.cpp
@@ -27,12 +28,15 @@ target_sources(m1infer_core
     qwen35moe_runner.cpp
     qwen35_runner.cpp
     qwen3next_runner.cpp
+    qwen3next_speculate.cpp
+    qwen2_draft_runner.cpp
     qwen4exp_runner.cpp
     qwen4exp_prefix.cpp
     qwen4exp_internal.hpp
     qwen4exp_attention.cpp
     qwen4exp_ssm.cpp
     qwen4exp_metal_runner.cpp
+    qwen4exp_nextn.cpp
     qwen4exp_ple.cpp
     ple_table_cache.cpp)
 

@@ -203,8 +203,10 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
             threadsPerThreadgroup:MTLSizeMake(threads_per_tg, 1, 1)];
     }
 
-    if (n_tokens == 1u) {
-        // Decode: fast single-token FP32 recurrence + RMSNorm + SiLU(gate)
+    if (n_tokens <= 4u) {
+        // Decode & small-batch speculative verify (M = 1..4): sequential FP32
+        // recurrence keeps s_reg in registers across all tokens and avoids the
+        // 3-pass chunkwise WY prefill scan and scratch traffic.
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
         [enc setComputePipelineState:impl_->scan_pso];

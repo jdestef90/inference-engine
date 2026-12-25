@@ -1149,12 +1149,13 @@ TEST_SUITE("DenseKernels") {
             {63, 3840, true},   // N not a multiple of 4*R
             {65, 512, true},
             {128, 3840, true},  // Gemma layer projection width
+            {64, 15360, true},  // Gemma-4-12b FFN down projection K width
             {256, 3840, false}, // LM head writes F32 logits
         };
-        // M spans the small-batch range: 2 (minimum batch), 5 (MTP verify),
-        // 8 (largest accumulator set). The IQ4_XS 4-row tile indexes its
+        // M spans the small-batch range: 2..5 (MTP verify K=1..4) and 8
+        // (largest accumulator set). The IQ4_XS 4-row tile indexes its
         // accumulators by M literal, so the bounds matter.
-        for (std::uint32_t M : {2u, 5u, 8u}) {
+        for (std::uint32_t M : {2u, 3u, 4u, 5u, 8u}) {
             for (QuantType qt : qtypes) {
                 for (const auto& s : shapes) {
                     INFO("QuantType=" << static_cast<int>(qt) << " N=" << s.N

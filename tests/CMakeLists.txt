@@ -33,6 +33,13 @@ m1infer_add_test(test_memory_ledger
   SOURCES test_memory_ledger.cpp
   LIBS m1infer::core)
 
+# Shared speculative-verify GatedDeltaNet + conv1d + PLE rollback seam (#239).
+m1infer_add_test(test_gdn_rollback
+  SOURCES test_gdn_rollback.mm
+  LIBS m1infer::core)
+set_source_files_properties(test_gdn_rollback.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
 # ShaderRuntime end-to-end test: .mm so it can drive Metal directly.
 # -fobjc-arc matches the metal library's Obj-C++ convention.
 m1infer_add_test(test_shader_runtime
@@ -205,7 +212,7 @@ m1infer_add_test(test_gemma4_runner
 
 m1infer_add_test(test_gemma4_mtp
   SOURCES test_gemma4_mtp.cpp
-  LIBS m1infer::core)
+  LIBS m1infer::server)
 
 # On-demand live Qwen3.5-4B verification binary (not registered with ctest).
 add_executable(verify_live_qwen35 verify_live_qwen35.cpp)
@@ -263,6 +270,14 @@ target_link_libraries(verify_live_qwen4exp_metal_ssm PRIVATE m1infer_flags m1inf
 # the real serve engine (not registered with ctest: it needs the model files).
 add_executable(verify_live_qwen4exp_rotation verify_live_qwen4exp_rotation.cpp)
 target_link_libraries(verify_live_qwen4exp_rotation PRIVATE m1infer_flags m1infer::server)
+
+m1infer_add_test(test_qwen4exp_nextn
+  SOURCES test_qwen4exp_nextn.cpp
+  LIBS m1infer::core)
+
+# On-demand live qwen4exp nextn MTP budget-gate harness (#240; not registered with ctest).
+add_executable(verify_live_qwen4exp_nextn_budget verify_live_qwen4exp_nextn_budget.cpp)
+target_link_libraries(verify_live_qwen4exp_nextn_budget PRIVATE m1infer_flags m1infer::core)
 
 m1infer_add_test(test_paged_attention
   SOURCES test_paged_attention.mm
@@ -352,6 +367,14 @@ m1infer_add_test(test_qwen35moe_runner
 m1infer_add_test(test_qwen3next_runner
   SOURCES test_qwen3next_runner.cpp
   LIBS m1infer::core m1infer::server)
+
+m1infer_add_test(test_qwen3next_speculate
+  SOURCES test_qwen3next_speculate.cpp
+  LIBS m1infer::core)
+
+m1infer_add_test(test_qwen2_draft_runner
+  SOURCES test_qwen2_draft_runner.cpp
+  LIBS m1infer::core)
 
 m1infer_add_test(test_gemma4moe_runner
   SOURCES test_gemma4moe_runner.cpp

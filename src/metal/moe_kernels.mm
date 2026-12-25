@@ -333,22 +333,58 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
     // buffer when the shader will take the slot-table-by-id path instead.
     id<MTLBuffer> slots_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(
         topk_slots_buf != nullptr ? topk_slots_buf : topk_ids_buf);
-    const NSUInteger slots_off = topk_slots_buf != nullptr ? topk_slots_offset : topk_ids_offset;
 
-    if (num_tokens == 1u && !force_prefill) {
-        // 1. Gate + Up + Activation
-        encode_gate_up_gemv(
-            enc, impl_->gemv_pipeline("moe_gate_up_gemv", static_cast<std::uint32_t>(wtype)),
-            cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
-            x_mtl, x_offset, ids_mtl, topk_ids_offset, scratch_mtl, scratch_offset,
-            params, slots_mtl, slots_off);
+    if (num_tokens <= 4u && !force_prefill) {
+        // Decode & small-batch speculative verify (M = 1..4): loop #227's
+        // specialized GEMV kernels per token instead of falling off onto the
+        // count/bin + M=64 tiled gather-GEMM prefill path.
+        const std::size_t x_stride = static_cast<std::size_t>(d_model) * (x_is_f16 ? 2u : 4u);
+        const std::size_t out_stride = static_cast<std::size_t>(d_model) * (out_is_f16 ? 2u : 4u);
+        const std::size_t ids_stride = static_cast<std::size_t>(top_k) * sizeof(std::uint32_t);
+        const std::size_t w_stride = static_cast<std::size_t>(top_k) * sizeof(float);
+        const std::size_t slots_stride = static_cast<std::size_t>(top_k) * 8u;
+        const std::size_t h_stride = align16(static_cast<std::size_t>(top_k) * d_ff_exp * sizeof(float));
 
-        // 2. Down + Weighted Top-k Reduction
-        encode_down_reduce_gemv(
-            enc, impl_->gemv_pipeline("moe_down_reduce_gemv", static_cast<std::uint32_t>(down_wtype)),
-            cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
-            scale_mtl, scale_off, scratch_mtl, scratch_offset, ids_mtl, topk_ids_offset,
-            w_mtl, topk_weights_offset, out_mtl, out_offset, params, slots_mtl, slots_off);
+        id<MTLComputePipelineState> gate_up_pso =
+            impl_->gemv_pipeline("moe_gate_up_gemv", static_cast<std::uint32_t>(wtype));
+        id<MTLComputePipelineState> down_pso =
+            impl_->gemv_pipeline("moe_down_reduce_gemv", static_cast<std::uint32_t>(down_wtype));
+
+        // Group all gate+up dispatches before all down+reduce dispatches so
+        // each pipeline state is bound once per layer instead of M times.
+        // Each token uses disjoint x, h, and out offsets.
+        for (std::uint32_t t = 0; t < num_tokens; ++t) {
+            const NSUInteger x_off_t = x_offset + static_cast<std::size_t>(t) * x_stride;
+            const NSUInteger ids_off_t = topk_ids_offset + static_cast<std::size_t>(t) * ids_stride;
+            const NSUInteger slots_off_t =
+                topk_slots_buf != nullptr
+                    ? (topk_slots_offset + static_cast<std::size_t>(t) * slots_stride)
+                    : ids_off_t;
+            const NSUInteger h_off_t = scratch_offset + static_cast<std::size_t>(t) * h_stride;
+
+            encode_gate_up_gemv(
+                enc, gate_up_pso,
+                cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
+                x_mtl, x_off_t, ids_mtl, ids_off_t, scratch_mtl, h_off_t,
+                params, slots_mtl, slots_off_t);
+        }
+
+        for (std::uint32_t t = 0; t < num_tokens; ++t) {
+            const NSUInteger out_off_t = out_offset + static_cast<std::size_t>(t) * out_stride;
+            const NSUInteger ids_off_t = topk_ids_offset + static_cast<std::size_t>(t) * ids_stride;
+            const NSUInteger w_off_t = topk_weights_offset + static_cast<std::size_t>(t) * w_stride;
+            const NSUInteger slots_off_t =
+                topk_slots_buf != nullptr
+                    ? (topk_slots_offset + static_cast<std::size_t>(t) * slots_stride)
+                    : ids_off_t;
+            const NSUInteger h_off_t = scratch_offset + static_cast<std::size_t>(t) * h_stride;
+
+            encode_down_reduce_gemv(
+                enc, down_pso,
+                cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
+                scale_mtl, scale_off, scratch_mtl, h_off_t, ids_mtl, ids_off_t,
+                w_mtl, w_off_t, out_mtl, out_off_t, params, slots_mtl, slots_off_t);
+        }
     } else {
         const auto lay = compute_prefill_layout(num_tokens, num_experts, top_k, d_model, d_ff_exp);
 

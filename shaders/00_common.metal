@@ -3,7 +3,32 @@ using namespace metal;
 
 #define QK_K 256
 #define K_SCALE_SIZE 12
+#define QK5_0 32
 #define QK8_0 32
+
+struct block_q5_0 {
+    half d;
+    uint8_t qh[4];
+    uint8_t qs[QK5_0 / 2];
+};
+
+inline void dequant_q5_0_8(device const block_q5_0* b, uint il,
+                           thread float4& v0, thread float4& v1) {
+    const float d = float(b->d);
+    const uint qh = uint(b->qh[0]) | (uint(b->qh[1]) << 8u) |
+                    (uint(b->qh[2]) << 16u) | (uint(b->qh[3]) << 24u);
+    const bool hi = il >= 16u;
+    const uint qs_base = hi ? (il - 16u) : il;
+    float vals[8];
+    for (uint i = 0u; i < 8u; ++i) {
+        const uint qbyte = uint(b->qs[qs_base + i]);
+        const uint q4 = hi ? (qbyte >> 4u) : (qbyte & 0x0Fu);
+        const uint q5 = ((qh >> (il + i)) & 1u) << 4u;
+        vals[i] = float(int(q4 | q5) - 16) * d;
+    }
+    v0 = float4(vals[0], vals[1], vals[2], vals[3]);
+    v1 = float4(vals[4], vals[5], vals[6], vals[7]);
+}
 
 struct block_q8_0 {
     half d;

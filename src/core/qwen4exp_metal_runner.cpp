@@ -143,7 +143,8 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     , ple_(device_.handle(), shader_runtime_)
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
-    , kv_type_(opts.kv_type) {
+    , kv_type_(opts.kv_type)
+    , rollback_snapshot_(ledger) {
     cfg_ = weights_.config();
     n_trunk_ = cfg_.trunk_layer_count();
     if (n_trunk_ == 0) {
@@ -217,6 +218,9 @@ Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
         }
     }
     prefix_pool_.reset();
+    rollback_snapshot_.release();
+    spec_head_buf_.release();
+    spec_logits_buf_.release();
     scratch_.release();
     streams_.release();
     if (ledger_ != nullptr && scratch_reserved_ > 0) {
@@ -976,6 +980,24 @@ void Qwen4ExpMetalRunner::begin_decode(Qwen4ExpMetalState& state,
     decode_active_ = true;
 }
 
+void Qwen4ExpMetalRunner::ensure_decode_pages(Qwen4ExpMetalState& state,
+                                              std::uint32_t end_pos) {
+    if (!decode_active_ || decode_state_ != &state) return;
+    if (end_pos == 0) return;
+    const std::uint32_t last_pos = end_pos - 1u;
+    if (end_pos > state.prefix.max_seq_len()) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::ensure_decode_pages: tokens exceed the state capacity");
+    }
+    const std::uint32_t last_page = last_pos / state.prefix.page_tokens;
+    auto* table = static_cast<std::uint32_t*>(state.prefix.page_table_buf.contents());
+    while (decode_plan_.page_table.size() <= last_page) {
+        prefix_pool_->cache().allocate_decode_page(decode_plan_.pin_handle, decode_plan_);
+        const std::size_t idx = decode_plan_.page_table.size() - 1u;
+        table[idx] = decode_plan_.page_table[idx];
+    }
+}
+
 std::vector<float> Qwen4ExpMetalRunner::decode_step(std::int32_t token,
                                                     Qwen4ExpMetalState& state) {
     if (!decode_active_ || decode_state_ != &state) {
@@ -1453,9 +1475,10 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     }
     if (prof.enabled()) prof.lap(mode + "ffn.hc_update_encode");
     kernels_.end_compute_encoder(enc);
-    if (n_tokens == 1) {
-        // Defer the wait: the next layer's attention buffer is committed after
-        // this one on the same queue, so its wait covers this buffer too.
+    if (n_tokens <= 4) {
+        // Defer the wait for decode and small-batch speculative verify (M <= 4):
+        // the next layer's attention buffer is committed after this one on the
+        // same queue, so its wait covers this buffer too.
         kernels_.commit_async(cmd);
         defer_command(cmd, mode + "attn.layer2_gpu");
     } else if (prof.enabled()) {
@@ -1474,10 +1497,10 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
     const std::size_t H = static_cast<std::size_t>(hc) * d;
     StageProfiler& prof = StageProfiler::instance();
     const bool mode_a = T >= kModeBMaxTokens;
+    // Always reap any deferred FFN command buffer before the CPU overwrites
+    // `streams_` with this chunk's embeddings (no-op when already reaped).
+    reap_deferred();
     if (mode_a) {
-        // A deferred decode FFN may still read a ring side; reap it before the
-        // prefetch writes the ring.
-        reap_deferred();
         start_prefetch(0, 0);
     }
     // If the chunk unwinds with a prefetch in flight, finish its writes before
@@ -1603,6 +1626,55 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32(
     return logits;
 }
 
+std::vector<float> Qwen4ExpMetalRunner::eval_logits_and_streams_f32(
+    std::span<const std::int32_t> tokens, Qwen4ExpMetalState& state, std::uint32_t start_pos,
+    std::vector<float>& out_token_streams) {
+    const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());
+    if (T == 0) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_logits_and_streams_f32: empty tokens");
+    }
+    if (state.prefix.current_seq_len != start_pos ||
+        state.tokens.size() != static_cast<std::size_t>(start_pos)) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_logits_and_streams_f32: start_pos " +
+            std::to_string(start_pos) + " does not match the state's " +
+            std::to_string(state.prefix.current_seq_len) + " tokens");
+    }
+    if (start_pos + T > state.prefix.max_seq_len()) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_logits_and_streams_f32: tokens exceed the state capacity");
+    }
+
+    const std::size_t H = static_cast<std::size_t>(cfg_.hyper_connection_count) * cfg_.d_model;
+    out_token_streams.resize(static_cast<std::size_t>(T) * H);
+
+    std::uint32_t offset = 0;
+    std::uint32_t last_chunk = 0;
+    while (offset < T) {
+        const std::uint32_t chunk = std::min(max_chunk_tokens_, T - offset);
+        run_chunk(tokens.subspan(offset, chunk), start_pos + offset, state);
+        reap_deferred();
+        const auto* src = static_cast<const std::uint16_t*>(streams_.contents());
+        float* dst = out_token_streams.data() + static_cast<std::size_t>(offset) * H;
+        const std::size_t count = static_cast<std::size_t>(chunk) * H;
+        for (std::size_t i = 0; i < count; ++i) dst[i] = f16_bits_to_f32(src[i]);
+        state.tokens.insert(state.tokens.end(), tokens.begin() + offset,
+                            tokens.begin() + offset + chunk);
+        offset += chunk;
+        last_chunk = chunk;
+    }
+    state.prefix.current_seq_len = start_pos + T;
+
+    std::vector<float> logits;
+    run_output_head(last_chunk - 1u, logits);
+
+    state.last_streams.assign(
+        out_token_streams.end() - static_cast<std::ptrdiff_t>(H),
+        out_token_streams.end());
+    return logits;
+}
+
 void Qwen4ExpMetalRunner::run_output_head(std::uint32_t token_row,
                                           std::vector<float>& logits) {
     const std::uint32_t hc = cfg_.hyper_connection_count;
@@ -1634,6 +1706,374 @@ void Qwen4ExpMetalRunner::run_output_head(std::uint32_t token_row,
     const auto* ptr = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);
     logits.assign(ptr, ptr + cfg_.vocab_size);
+}
+
+void Qwen4ExpMetalRunner::run_output_head_batch(std::uint32_t n_rows,
+                                                std::vector<float>& out_logits) {
+    if (n_rows == 0) {
+        out_logits.clear();
+        return;
+    }
+    if (n_rows == 1) {
+        run_output_head(0, out_logits);
+        return;
+    }
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::uint32_t vocab = cfg_.vocab_size;
+    const std::size_t H = static_cast<std::size_t>(hc) * d;
+    constexpr std::size_t f16 = sizeof(std::uint16_t);
+    StageProfiler& prof = StageProfiler::instance();
+
+    if (spec_logits_rows_ < n_rows) {
+        spec_head_buf_ = metal::ZeroCopyBuffer(static_cast<std::size_t>(n_rows) * d * f16);
+        spec_logits_buf_ = metal::ZeroCopyBuffer(static_cast<std::size_t>(n_rows) * vocab * sizeof(float));
+        spec_logits_rows_ = n_rows;
+    }
+
+    metal::HyperConnectionConfig hcfg;
+    hcfg.n_streams = hc;
+    hcfg.d_model = d;
+    hcfg.low_rank = cfg_.hyper_connection_low_rank;
+    hcfg.norm_eps = cfg_.rms_norm_eps;
+
+    // Fuse HC mix and LM head projection into one command buffer with a single
+    // encoder barrier to eliminate a synchronous CPU<->GPU round trip per verify step.
+    {
+        void* cmd = kernels_.new_command_buffer();
+        void* enc = kernels_.begin_compute_encoder(cmd);
+        for (std::uint32_t r = 0; r < n_rows; ++r) {
+            hyper_connection_.mix_fused(enc, hcfg, output_hc_, streams_.native_buffer(),
+                                        spec_head_buf_.native_buffer(),
+                                        static_cast<std::size_t>(r) * H * f16,
+                                        static_cast<std::size_t>(r) * d * f16);
+        }
+        kernels_.encode_barrier(enc);
+        encode_linear(kernels_, enc, output_weight_,
+                      spec_head_buf_.native_buffer(), 0,
+                      spec_logits_buf_.native_buffer(), 0,
+                      n_rows, /*x_is_f16=*/true, /*y_is_f16=*/false);
+        kernels_.end_compute_encoder(enc);
+        commit_wait_profiled(kernels_, cmd, prof, "output_head.batch_gpu");
+    }
+    const auto* ptr = static_cast<const float*>(spec_logits_buf_.contents());
+    out_logits.assign(ptr, ptr + static_cast<std::size_t>(n_rows) * vocab);
+}
+
+void Qwen4ExpMetalRunner::eval_logits_and_streams_batch_f32(
+    std::span<const std::int32_t> tokens,
+    Qwen4ExpMetalState& state,
+    std::uint32_t start_pos,
+    std::vector<float>& out_token_streams,
+    std::vector<float>& out_logits) {
+    const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());
+    if (T == 0) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_logits_and_streams_batch_f32: empty tokens");
+    }
+    if (T > max_chunk_tokens_) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_logits_and_streams_batch_f32: batch exceeds max_chunk_tokens");
+    }
+    if (state.prefix.current_seq_len != start_pos ||
+        state.tokens.size() != static_cast<std::size_t>(start_pos)) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_logits_and_streams_batch_f32: start_pos mismatch");
+    }
+    if (start_pos + T > state.prefix.max_seq_len()) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_logits_and_streams_batch_f32: exceeds state capacity");
+    }
+
+    const std::size_t H = static_cast<std::size_t>(cfg_.hyper_connection_count) * cfg_.d_model;
+    out_token_streams.resize(static_cast<std::size_t>(T) * H);
+
+    run_chunk(tokens, start_pos, state);
+    reap_deferred();
+
+    const auto* src = static_cast<const std::uint16_t*>(streams_.contents());
+    const std::size_t count = static_cast<std::size_t>(T) * H;
+    for (std::size_t i = 0; i < count; ++i) {
+        out_token_streams[i] = f16_bits_to_f32(src[i]);
+    }
+    state.tokens.insert(state.tokens.end(), tokens.begin(), tokens.end());
+    state.prefix.current_seq_len = start_pos + T;
+
+    run_output_head_batch(T, out_logits);
+
+    state.last_streams.assign(
+        out_token_streams.end() - static_cast<std::ptrdiff_t>(H),
+        out_token_streams.end());
+}
+
+void Qwen4ExpMetalRunner::eval_chunk_only_f32(std::span<const std::int32_t> tokens,
+                                              Qwen4ExpMetalState& state,
+                                              std::uint32_t start_pos) {
+    const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());
+    if (T == 0) return;
+    if (state.prefix.current_seq_len != start_pos ||
+        state.tokens.size() != static_cast<std::size_t>(start_pos)) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_chunk_only_f32: start_pos mismatch");
+    }
+    if (start_pos + T > state.prefix.max_seq_len()) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::eval_chunk_only_f32: exceeds state capacity");
+    }
+    std::uint32_t offset = 0;
+    std::uint32_t last_chunk = 0;
+    while (offset < T) {
+        const std::uint32_t chunk = std::min(max_chunk_tokens_, T - offset);
+        run_chunk(tokens.subspan(offset, chunk), start_pos + offset, state);
+        state.tokens.insert(state.tokens.end(), tokens.begin() + offset,
+                            tokens.begin() + offset + chunk);
+        offset += chunk;
+        last_chunk = chunk;
+    }
+    reap_deferred();
+    state.prefix.current_seq_len = start_pos + T;
+    const std::size_t H = static_cast<std::size_t>(cfg_.hyper_connection_count) * cfg_.d_model;
+    const auto* row = static_cast<const std::uint16_t*>(streams_.contents()) +
+                      static_cast<std::size_t>(last_chunk - 1u) * H;
+    state.last_streams.resize(H);
+    for (std::size_t i = 0; i < H; ++i) state.last_streams[i] = f16_bits_to_f32(row[i]);
+}
+
+std::vector<float> Qwen4ExpMetalRunner::project_lm_head_from_streams_f32(
+    std::span<const float> streams_f32) {
+    const std::size_t H = static_cast<std::size_t>(cfg_.hyper_connection_count) * cfg_.d_model;
+    if (streams_f32.size() != H) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::project_lm_head_from_streams_f32: size mismatch");
+    }
+    reap_deferred();
+    auto* dst = static_cast<std::uint16_t*>(streams_.contents());
+    for (std::size_t i = 0; i < H; ++i) dst[i] = f32_to_f16_bits(streams_f32[i]);
+    std::vector<float> logits;
+    run_output_head(0, logits);
+    return logits;
+}
+
+std::vector<float> Qwen4ExpMetalRunner::project_lm_head_from_hidden_f32(
+    std::span<const float> hidden_f32) {
+    const std::uint32_t d = cfg_.d_model;
+    if (hidden_f32.size() != d) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::project_lm_head_from_hidden_f32: size mismatch");
+    }
+    reap_deferred();
+    void* sb = scratch_.native_buffer();
+    auto* dst = reinterpret_cast<std::uint16_t*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + off_head_);
+    for (std::uint32_t i = 0; i < d; ++i) dst[i] = f32_to_f16_bits(hidden_f32[i]);
+
+    StageProfiler& prof = StageProfiler::instance();
+    void* cmd = kernels_.new_command_buffer();
+    encode_linear(kernels_, cmd, output_weight_, sb, off_head_, sb, off_logits_, 1,
+                  /*x_is_f16=*/true, /*y_is_f16=*/false);
+    commit_wait_profiled(kernels_, cmd, prof, "nextn.lm_head");
+
+    const auto* ptr = reinterpret_cast<const float*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);
+    return std::vector<float>(ptr, ptr + cfg_.vocab_size);
+}
+
+Qwen4ExpSpeculativeSession::Qwen4ExpSpeculativeSession(Qwen4ExpMetalRunner& runner,
+                                                       Qwen4ExpNextnHead& head,
+                                                       const AdaptiveSpecConfig& cfg)
+    : runner_(runner), head_(head), controller_(cfg) {
+    const auto& cs = runner_.expert_cache_stats();
+    prev_cache_hits_ = cs.hits;
+    prev_cache_misses_ = cs.misses;
+    stats_.final_k = controller_.current_k();
+}
+
+void Qwen4ExpSpeculativeSession::reset_stats() noexcept {
+    controller_.reset();
+    stats_ = {};
+    stats_.final_k = controller_.current_k();
+    const auto& cs = runner_.expert_cache_stats();
+    prev_cache_hits_ = cs.hits;
+    prev_cache_misses_ = cs.misses;
+}
+
+void Qwen4ExpSpeculativeSession::prefill_nextn(
+    std::span<const std::int32_t> prompt_tokens,
+    std::span<const float> prompt_streams,
+    Qwen4ExpNextnState& mtp_state) {
+    const std::size_t H = static_cast<std::size_t>(runner_.config().hyper_connection_count) *
+                          runner_.config().d_model;
+    mtp_state.reset();
+    if (prompt_tokens.size() < 2) return;
+    if (prompt_streams.size() < prompt_tokens.size() * H) {
+        throw std::invalid_argument(
+            "Qwen4ExpSpeculativeSession::prefill_nextn: prompt_streams too small");
+    }
+    const auto& weights = runner_.weights();
+    for (std::uint32_t pos = 0; pos + 1u < prompt_tokens.size(); ++pos) {
+        const auto h_row = prompt_streams.subspan(static_cast<std::size_t>(pos) * H, H);
+        const auto emb = weights.read_rows(
+            "token_embd.weight",
+            static_cast<std::uint64_t>(prompt_tokens[pos + 1u]), 1);
+        (void)head_.forward_streams_cpu(h_row, emb, pos, mtp_state);
+    }
+}
+
+GreedyVerifyOutcome Qwen4ExpSpeculativeSession::step_greedy(
+    std::int32_t pending_token,
+    Qwen4ExpMetalState& trunk_state,
+    Qwen4ExpNextnState& mtp_state) {
+    const auto& cfg = runner_.config();
+    const auto& weights = runner_.weights();
+    const std::size_t H = static_cast<std::size_t>(cfg.hyper_connection_count) * cfg.d_model;
+    const std::uint32_t P = trunk_state.prefix.current_seq_len;
+    const std::uint32_t avail = trunk_state.prefix.max_seq_len() > P
+                                    ? (trunk_state.prefix.max_seq_len() - P)
+                                    : 0u;
+    if (avail == 0u) {
+        throw std::invalid_argument(
+            "Qwen4ExpSpeculativeSession::step_greedy: trunk state at capacity");
+    }
+
+    const std::uint32_t K = std::min<std::uint32_t>(
+        controller_.current_k(),
+        std::min<std::uint32_t>(avail - 1u, runner_.max_chunk_tokens() - 1u));
+
+    auto argmax_vec = [](const std::vector<float>& v) -> std::int32_t {
+        std::size_t best = 0;
+        float best_val = v[0];
+        for (std::size_t i = 1; i < v.size(); ++i) {
+            if (v[i] > best_val) {
+                best_val = v[i];
+                best = i;
+            }
+        }
+        return static_cast<std::int32_t>(best);
+    };
+
+    const auto& cs_before = runner_.expert_cache_stats();
+    const std::uint64_t hits_before = cs_before.hits;
+    const std::uint64_t misses_before = cs_before.misses;
+
+    // Save pre-step trunk streams into reusable buffer for prompt-aligning nextn KV.
+    prev_streams_.assign(trunk_state.last_streams.begin(), trunk_state.last_streams.end());
+
+    // 1. Draft K tokens with nextn body (CPU) + shared output.weight (Metal ~5 ms).
+    //    Iteration i=0 writes mtp_state[P-1] with the exact trunk stream prev_streams_
+    //    and pending_token, so Step 5 skips re-computing i=0.
+    std::vector<std::int32_t> drafted;
+    drafted.reserve(K);
+    bool step0_mtp_done = false;
+    if (K > 0 && P > 0 && prev_streams_.size() == H) {
+        std::vector<float> cur_h = prev_streams_;
+        std::int32_t cur_tok = pending_token;
+        const std::uint32_t mtp_base = P - 1u;
+        mtp_state.n_tokens = mtp_base;
+        for (std::uint32_t i = 0; i < K; ++i) {
+            const auto emb = weights.read_rows(
+                "token_embd.weight", static_cast<std::uint64_t>(cur_tok), 1);
+            cur_h = head_.forward_streams_cpu(cur_h, emb, mtp_base + i, mtp_state);
+            if (i == 0u) step0_mtp_done = true;
+            const auto mixed = head_.mix_head_cpu(cur_h);
+            const auto logits = runner_.project_lm_head_from_hidden_f32(mixed);
+            const std::int32_t d_tok = argmax_vec(logits);
+            drafted.push_back(d_tok);
+            cur_tok = d_tok;
+        }
+    }
+
+    GreedyVerifyOutcome outcome;
+    const std::uint32_t used_k = static_cast<std::uint32_t>(drafted.size());
+    if (used_k == 0) {
+        // K=0 fallback: single-token M=1 decode step.
+        runner_.ensure_decode_pages(trunk_state, P + 1u);
+        const std::int32_t one[1] = {pending_token};
+        const auto logits = runner_.eval_logits_f32(one, trunk_state, P);
+        outcome.accepted = 0;
+        outcome.bonus_token = argmax_vec(logits);
+        outcome.emitted.push_back(outcome.bonus_token);
+
+        if (P > 0 && prev_streams_.size() == H && !step0_mtp_done) {
+            mtp_state.n_tokens = P - 1u;
+            const auto emb = weights.read_rows(
+                "token_embd.weight", static_cast<std::uint64_t>(pending_token), 1);
+            (void)head_.forward_streams_cpu(prev_streams_, emb, P - 1u, mtp_state);
+        }
+    } else {
+        // 2. Snapshot pre-verify GDN + PLE state (#239) and run batched M=K+1 verify.
+        auto& snap = runner_.rollback_snapshot();
+        snap.ensure_for_state(trunk_state.prefix, trunk_state.ple_conv);
+        snap.snapshot(trunk_state.prefix, trunk_state.ple_conv);
+
+        batch_.clear();
+        batch_.reserve(used_k + 1u);
+        batch_.push_back(pending_token);
+        batch_.insert(batch_.end(), drafted.begin(), drafted.end());
+
+        runner_.ensure_decode_pages(trunk_state, P + used_k + 1u);
+        runner_.eval_logits_and_streams_batch_f32(
+            batch_, trunk_state, P, batch_streams_, batch_logits_);
+
+        // 3. Exact greedy verification.
+        outcome = verify_greedy_speculative_logits(drafted, batch_logits_, cfg.vocab_size);
+
+        // 4. Rollback trunk state if any drafted token was rejected.
+        if (outcome.accepted < used_k) {
+            const std::uint32_t advance_n = outcome.accepted + 1u;
+            snap.rollback_state_to(
+                trunk_state, advance_n,
+                [&](std::uint32_t adv) {
+                    runner_.eval_chunk_only_f32(
+                        std::span<const std::int32_t>(batch_.data(), adv),
+                        trunk_state, P);
+                });
+            // Keep the exact verified stream at position P + accepted.
+            const auto* srow = batch_streams_.data() +
+                               static_cast<std::size_t>(outcome.accepted) * H;
+            trunk_state.last_streams.assign(srow, srow + H);
+            ++stats_.rollbacks;
+        } else {
+            snap.discard();
+        }
+
+        // 5. Re-align nextn KV cache to the trunk's exact Hyper-Connection streams
+        //    over positions P-1 .. P+accepted-1 so future drafts stay prompt-aligned.
+        //    Position P-1 (i=0) is skipped when Step 1 already computed it identically.
+        if (P > 0 && prev_streams_.size() == H) {
+            mtp_state.n_tokens = step0_mtp_done ? P : (P - 1u);
+            const std::uint32_t start_i = step0_mtp_done ? 1u : 0u;
+            for (std::uint32_t i = start_i; i <= outcome.accepted; ++i) {
+                const float* h_ptr = (i == 0)
+                                         ? prev_streams_.data()
+                                         : (batch_streams_.data() +
+                                            static_cast<std::size_t>(i - 1u) * H);
+                const auto emb = weights.read_rows(
+                    "token_embd.weight", static_cast<std::uint64_t>(batch_[i]), 1);
+                (void)head_.forward_streams_cpu(
+                    std::span<const float>(h_ptr, H), emb, P - 1u + i, mtp_state);
+            }
+        }
+    }
+
+    // 6. Update Expert Cache delta hit rate and adaptive K controller.
+    const auto& cs_after = runner_.expert_cache_stats();
+    const std::uint64_t d_hits = cs_after.hits - hits_before;
+    const std::uint64_t d_misses = cs_after.misses - misses_before;
+    const double hit_rate =
+        (d_hits + d_misses > 0)
+            ? static_cast<double>(d_hits) / static_cast<double>(d_hits + d_misses)
+            : -1.0;
+    prev_cache_hits_ = cs_after.hits;
+    prev_cache_misses_ = cs_after.misses;
+
+    const std::uint32_t next_k = controller_.observe(used_k, outcome.accepted, hit_rate);
+    ++stats_.steps;
+    stats_.drafted += used_k;
+    stats_.accepted += outcome.accepted;
+    stats_.emitted += outcome.emitted.size();
+    stats_.final_k = next_k;
+
+    return outcome;
 }
 
 } // namespace m1infer::core

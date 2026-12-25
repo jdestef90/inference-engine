@@ -5,6 +5,7 @@
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
+#include <m1infer/server/generation_engine.hpp>
 #include <m1infer/weights/gguf.hpp>
 
 #include <algorithm>
@@ -83,6 +84,14 @@ void append_kv_bool_array(std::vector<std::uint8_t>& buf, std::string_view k,
     append_u64(buf, vals.size());
     buf.insert(buf.end(), vals.begin(), vals.end());
 }
+void append_kv_str_array(std::vector<std::uint8_t>& buf, std::string_view k,
+                         const std::vector<std::string>& vals) {
+    append_str(buf, k);
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::Array));
+    append_u32(buf, static_cast<std::uint32_t>(GgufKvType::String));
+    append_u64(buf, vals.size());
+    for (const auto& s : vals) append_str(buf, s);
+}
 
 std::uint16_t f32_to_f16(float x) {
     __fp16 h = static_cast<__fp16>(x);
@@ -154,20 +163,37 @@ void write_gguf(const std::filesystem::path& path, std::vector<TensorSpec>& tens
 
 // Synthetic gemma4-assistant: 4 layers (3 SWA + 1 global shared-KV), no K/V
 // projections, nextn pre/post projections, backbone width = target d_model.
-void write_synthetic_assistant_gguf(const std::filesystem::path& path, std::uint32_t seed = 777) {
+void write_synthetic_assistant_gguf(const std::filesystem::path& path, std::uint32_t seed = 777,
+                                    std::int32_t force_predict_token = -1) {
     constexpr std::uint32_t d_model = 64;
     constexpr std::uint32_t backbone = 256;
     constexpr std::uint32_t d_ff = 128;
     constexpr std::uint32_t n_q = 4;
     constexpr std::uint32_t vocab = 256;
     const std::vector<std::uint32_t> kv_expected = {2, 2, 2, 1};
+    const float wscale = force_predict_token >= 0 ? 0.0f : 0.04f;
 
     std::mt19937 rng(seed);
     std::vector<TensorSpec> tensors;
-    tensors.push_back(make_f16_tensor("token_embd.weight", {d_model, vocab}, rng, 0.05f));
+    auto embd = make_f16_tensor("token_embd.weight", {d_model, vocab}, rng,
+                                force_predict_token >= 0 ? 0.0f : 0.05f);
+    auto pre = make_f16_tensor("nextn.pre_projection.weight", {2 * backbone, d_model}, rng, wscale);
+    if (force_predict_token >= 0) {
+        auto* ep = reinterpret_cast<std::uint16_t*>(embd.data.data());
+        for (std::uint32_t c = 0; c < d_model; ++c) {
+            ep[static_cast<std::size_t>(force_predict_token) * d_model + c] = f32_to_f16(1.0f);
+        }
+        auto* pp = reinterpret_cast<std::uint16_t*>(pre.data.data());
+        for (std::uint32_t row = 0; row < d_model; ++row) {
+            for (std::uint32_t col = 0; col < backbone; ++col) {
+                pp[static_cast<std::size_t>(row) * (2 * backbone) + col] = f32_to_f16(0.25f);
+            }
+        }
+    }
+    tensors.push_back(std::move(embd));
     tensors.push_back(make_f32_tensor("output_norm.weight", {d_model}, 1.0f));
-    tensors.push_back(make_f16_tensor("nextn.pre_projection.weight", {2 * backbone, d_model}, rng, 0.04f));
-    tensors.push_back(make_f16_tensor("nextn.post_projection.weight", {d_model, backbone}, rng, 0.04f));
+    tensors.push_back(std::move(pre));
+    tensors.push_back(make_f16_tensor("nextn.post_projection.weight", {d_model, backbone}, rng, wscale));
 
     for (std::uint32_t l = 0; l < 4; ++l) {
         const bool swa = l < 3;
@@ -177,12 +203,12 @@ void write_synthetic_assistant_gguf(const std::filesystem::path& path, std::uint
         tensors.push_back(make_f32_tensor(p + "post_attention_norm.weight", {d_model}, 1.0f));
         tensors.push_back(make_f32_tensor(p + "ffn_norm.weight", {d_model}, 1.0f));
         tensors.push_back(make_f32_tensor(p + "post_ffw_norm.weight", {d_model}, 1.0f));
-        tensors.push_back(make_f16_tensor(p + "attn_q.weight", {d_model, n_q * d_head}, rng, 0.04f));
+        tensors.push_back(make_f16_tensor(p + "attn_q.weight", {d_model, n_q * d_head}, rng, wscale));
         tensors.push_back(make_f32_tensor(p + "attn_q_norm.weight", {d_head}, 1.0f));
-        tensors.push_back(make_f16_tensor(p + "attn_output.weight", {n_q * d_head, d_model}, rng, 0.04f));
-        tensors.push_back(make_f16_tensor(p + "ffn_gate.weight", {d_model, d_ff}, rng, 0.04f));
-        tensors.push_back(make_f16_tensor(p + "ffn_up.weight", {d_model, d_ff}, rng, 0.04f));
-        tensors.push_back(make_f16_tensor(p + "ffn_down.weight", {d_ff, d_model}, rng, 0.04f));
+        tensors.push_back(make_f16_tensor(p + "attn_output.weight", {n_q * d_head, d_model}, rng, wscale));
+        tensors.push_back(make_f16_tensor(p + "ffn_gate.weight", {d_model, d_ff}, rng, wscale));
+        tensors.push_back(make_f16_tensor(p + "ffn_up.weight", {d_model, d_ff}, rng, wscale));
+        tensors.push_back(make_f16_tensor(p + "ffn_down.weight", {d_ff, d_model}, rng, wscale));
         tensors.push_back(make_f32_tensor(p + "layer_output_scale.weight", {1}, 1.0f));
     }
 
@@ -227,7 +253,9 @@ void write_synthetic_assistant_gguf(const std::filesystem::path& path, std::uint
 // input token by a wide margin, so GEMM-vs-GEMV numeric noise cannot flip
 // tokens (the identity test exercises verify/rollback, not tie-breaking).
 void write_synthetic_gemma4_gguf(const std::filesystem::path& path, std::uint32_t seed = 2026,
-                                 bool structured = false) {
+                                 bool structured = false,
+                                 bool include_tokenizer = false,
+                                 bool emit_eos_after_first = false) {
     const float wscale = structured ? 0.0f : 0.04f;
     constexpr std::uint32_t d_model = 256;
     constexpr std::uint32_t d_ff = 512;
@@ -237,7 +265,34 @@ void write_synthetic_gemma4_gguf(const std::filesystem::path& path, std::uint32_
 
     std::mt19937 rng(seed);
     std::vector<TensorSpec> tensors;
-    tensors.push_back(make_f16_tensor("token_embd.weight", {d_model, vocab}, rng, 0.05f));
+    auto embd = make_f16_tensor("token_embd.weight", {d_model, vocab}, rng,
+                                emit_eos_after_first ? 0.0f : 0.05f);
+    if (emit_eos_after_first) {
+        // Orthogonal positive embeddings for 'a' (97), '2' (50), EOS (106) so
+        // structured target deterministically emits '2' on prefill and then
+        // EOS (106) on every subsequent step, triggering mid-round stop_hit.
+        auto* ep = reinterpret_cast<std::uint16_t*>(embd.data.data());
+        auto set_block = [&](std::uint32_t tok, std::uint32_t block) {
+            for (std::uint32_t c = 0; c < 32; ++c) {
+                ep[static_cast<std::size_t>(tok) * d_model + block * 32 + c] = f32_to_f16(1.0f);
+            }
+        };
+        set_block(97, 0);   // 'a' -> predicts 50 ('2')
+        set_block(98, 0);   // 'b' -> predicts 50 ('2')
+        set_block(50, 1);   // '2' -> predicts 106 (EOS)
+        set_block(106, 2);  // EOS -> predicts 106 (EOS)
+        auto out_w = make_f16_tensor("output.weight", {d_model, vocab}, rng, 0.0f);
+        auto* op = reinterpret_cast<std::uint16_t*>(out_w.data.data());
+        for (std::uint32_t c = 0; c < 32; ++c) {
+            op[static_cast<std::size_t>(50) * d_model + 0 * 32 + c] = f32_to_f16(1.0f);
+            op[static_cast<std::size_t>(106) * d_model + 1 * 32 + c] = f32_to_f16(1.0f);
+            op[static_cast<std::size_t>(106) * d_model + 2 * 32 + c] = f32_to_f16(1.0f);
+        }
+        tensors.push_back(std::move(embd));
+        tensors.push_back(std::move(out_w));
+    } else {
+        tensors.push_back(std::move(embd));
+    }
     tensors.push_back(make_f32_tensor("output_norm.weight", {d_model}, 1.0f));
 
     for (std::uint32_t l = 0; l < 6; ++l) {
@@ -292,6 +347,30 @@ void write_synthetic_gemma4_gguf(const std::filesystem::path& path, std::uint32_
     ku("gemma4.attention.shared_kv_layers", 0);
     ku("gemma4.embedding_length_per_layer_input", 0);
     ku("tokenizer.ggml.eos_token_id", 106);
+    if (include_tokenizer) {
+        ks("tokenizer.ggml.model", "gemma4");
+        ku("tokenizer.ggml.bos_token_id", 2);
+        ku("tokenizer.ggml.padding_token_id", 0);
+        ku("tokenizer.ggml.unknown_token_id", 3);
+        std::vector<std::string> tokens(vocab);
+        for (std::uint32_t i = 0; i < vocab; ++i) {
+            if (i >= 33 && i < 127 && i != 106) {
+                tokens[i] = std::string(1, static_cast<char>(i));
+            } else {
+                tokens[i] = "<tok" + std::to_string(i) + ">";
+            }
+        }
+        tokens[0] = "<pad>";
+        tokens[1] = "<eos>";
+        tokens[2] = "<bos>";
+        tokens[3] = "<unk>";
+        tokens[32] = "\xE2\x96\x81";
+        tokens[106] = "<turn|>";
+        append_kv_str_array(kvs, "tokenizer.ggml.tokens", tokens);
+        ++kv_count;
+        append_kv_str_array(kvs, "tokenizer.ggml.merges", {});
+        ++kv_count;
+    }
 
     write_gguf(path, tensors, kvs, kv_count);
 }
@@ -634,4 +713,192 @@ TEST_CASE("Speculative greedy tokens match non-draft greedy bit-for-bit (synthet
     pool_t.unload();
     pool_d.unload();
     CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Gemma4MtpSpeculator records draft/verify/rollback timing attribution") {
+    // Zero-safe defaults on empty stats.
+    m1infer::core::Gemma4MtpStats empty;
+    CHECK(empty.acceptance_rate() == 0.0);
+    CHECK(empty.offered_per_round() == 0.0);
+    CHECK(empty.accepted_per_round() == 0.0);
+    CHECK(empty.tokens_per_round() == 0.0);
+    CHECK(empty.mean_draft_ms() == 0.0);
+    CHECK(empty.mean_verify_ms() == 0.0);
+
+    TempFile tmp_t{std::filesystem::temp_directory_path() / "m1infer_synth_mtp_attr_t.gguf"};
+    TempFile tmp_d{std::filesystem::temp_directory_path() / "m1infer_synth_mtp_attr_d.gguf"};
+    write_synthetic_gemma4_gguf(tmp_t.path, 2026, /*structured=*/true);
+    write_synthetic_assistant_gguf(tmp_d.path);
+    auto gguf_t = GgufFile::open(tmp_t.path);
+    auto gguf_d = GgufFile::open(tmp_d.path);
+    MemoryLedger ledger(13.5);
+    auto pool_t = m1infer::core::RamResidentModelPool::load(gguf_t, ledger);
+    auto pool_d = m1infer::core::RamResidentModelPool::load(gguf_d, ledger, /*scratch_bytes=*/0);
+    m1infer::core::Gemma4RunnerOptions opts;
+    opts.max_chunk_tokens = 64;
+    m1infer::core::Gemma4Runner runner(gguf_t, pool_t, opts);
+    m1infer::core::Gemma4AssistantRunner draft(gguf_d, pool_d, runner.target_embedding(),
+                                               runner.config());
+
+    const std::vector<std::int32_t> prompt = {1, 5, 17, 42, 99, 7, 200, 3};
+    auto st = runner.create_prefix_state(256, KvQuantType::Q8_0);
+    const auto logits = runner.eval_logits_f32(prompt, st, 0);
+    const std::int32_t first = static_cast<std::int32_t>(
+        std::distance(logits.begin(), std::max_element(logits.begin(), logits.end())));
+    m1infer::core::Gemma4MtpSpeculator spec(
+        runner, draft,
+        [&runner](m1infer::core::ActivePrefixState& s, std::uint32_t new_len) {
+            (void)m1infer::core::rollback_gemma4_kv_tail(runner.config(), s, new_len);
+        });
+    spec.reset(first, static_cast<std::uint32_t>(prompt.size()), runner.last_h_nextn_f16());
+
+    double sum_draft_ms = 0.0;
+    double sum_verify_ms = 0.0;
+    double sum_rollback_ms = 0.0;
+    std::uint32_t remaining = 12;
+    while (remaining > 0) {
+        const auto round = spec.step(st, remaining);
+        CHECK(round.verify_ms > 0.0);
+        if (round.offered_drafts > 0) {
+            CHECK(round.draft_ms > 0.0);
+        } else {
+            CHECK(round.draft_ms == 0.0);
+        }
+        CHECK(round.rollback_ms >= 0.0);
+        sum_draft_ms += round.draft_ms;
+        sum_verify_ms += round.verify_ms;
+        sum_rollback_ms += round.rollback_ms;
+        remaining -= std::min<std::uint32_t>(remaining, static_cast<std::uint32_t>(round.emitted.size()));
+    }
+
+    const auto& s = spec.stats();
+    CHECK(s.rounds > 0);
+    CHECK(s.draft_rounds > 0);
+    CHECK(s.total_draft_ms == doctest::Approx(sum_draft_ms));
+    CHECK(s.total_verify_ms == doctest::Approx(sum_verify_ms));
+    CHECK(s.total_rollback_ms == doctest::Approx(sum_rollback_ms));
+    CHECK(s.mean_draft_ms() == doctest::Approx(s.total_draft_ms / static_cast<double>(s.draft_rounds)));
+    CHECK(s.mean_verify_ms() == doctest::Approx(s.total_verify_ms / static_cast<double>(s.rounds)));
+    CHECK(s.offered_per_round() == doctest::Approx(static_cast<double>(s.drafts_offered) / static_cast<double>(s.rounds)));
+    CHECK(s.accepted_per_round() == doctest::Approx(static_cast<double>(s.drafts_accepted) / static_cast<double>(s.rounds)));
+    CHECK(s.tokens_per_round() == doctest::Approx(static_cast<double>(s.tokens_emitted) / static_cast<double>(s.rounds)));
+
+    pool_t.unload();
+    pool_d.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Serve-path MTP: Cold/Warm Prefix Turn parity and mid-round stop_token KV rollback") {
+    using namespace m1infer::server;
+
+    auto make_entry = [](const std::filesystem::path& p, const std::string& id) {
+        ModelEntry entry;
+        entry.id = id;
+        entry.path = p;
+        return entry;
+    };
+
+    auto run_gen = [](GenerationEngine& eng, const ModelEntry& entry,
+                      std::string_view prompt, std::uint32_t max_tok) {
+        ResolvedSampling greedy;
+        greedy.temperature = 0.0f;
+        std::string text;
+        std::vector<std::string> pieces;
+        GenerationCallbacks cb;
+        cb.on_token = [&](std::string_view piece) {
+            text.append(piece);
+            pieces.emplace_back(piece);
+        };
+        auto res = eng.generate(entry, prompt, greedy, max_tok, 0, cb);
+        return std::tuple{res, text, pieces};
+    };
+
+    SUBCASE("Cold Prefill and Warm Prefix Turn match non-draft greedy bit-for-bit") {
+        TempFile tmp_t{std::filesystem::temp_directory_path() / "m1infer_serve_mtp_t.gguf"};
+        TempFile tmp_d{std::filesystem::temp_directory_path() / "m1infer_serve_mtp_d.gguf"};
+        write_synthetic_gemma4_gguf(tmp_t.path, 2026, /*structured=*/true,
+                                    /*include_tokenizer=*/true, /*emit_eos_after_first=*/false);
+        write_synthetic_assistant_gguf(tmp_d.path, 777);
+
+        RealEngineConfig ref_cfg;
+        ref_cfg.prefix_store_dir =
+            std::filesystem::temp_directory_path() / "m1infer_serve_mtp_ref_ps";
+        RealEngineConfig mtp_cfg;
+        mtp_cfg.draft_model_path = tmp_d.path;
+        mtp_cfg.prefix_store_dir =
+            std::filesystem::temp_directory_path() / "m1infer_serve_mtp_ps";
+
+        auto ref_eng = make_unified_engine(ref_cfg);
+        auto mtp_eng = make_unified_engine(mtp_cfg);
+        const auto entry = make_entry(tmp_t.path, "synth-gemma4");
+
+        // Turn 1: Cold Prefill
+        const std::string prompt1 = "hello world";
+        const auto [ref1, ref1_text, ref1_pieces] = run_gen(*ref_eng, entry, prompt1, 12);
+        const auto [mtp1, mtp1_text, mtp1_pieces] = run_gen(*mtp_eng, entry, prompt1, 12);
+        CHECK(mtp1_text == ref1_text);
+        CHECK(mtp1_pieces == ref1_pieces);
+        CHECK(mtp1.timings.predicted_n == ref1.timings.predicted_n);
+
+        // Turn 2: Warm Prefix Turn reusing Turn 1's cached Prefix State
+        const std::string prompt2 = prompt1 + ref1_text + " follow";
+        const auto [ref2, ref2_text, ref2_pieces] = run_gen(*ref_eng, entry, prompt2, 12);
+        const auto [mtp2, mtp2_text, mtp2_pieces] = run_gen(*mtp_eng, entry, prompt2, 12);
+        CHECK(mtp2.timings.cache_n > 0);
+        CHECK(mtp2_text == ref2_text);
+        CHECK(mtp2_pieces == ref2_pieces);
+        CHECK(mtp2.timings.predicted_n == ref2.timings.predicted_n);
+
+        ref_eng->unload();
+        mtp_eng->unload();
+        std::error_code ec;
+        std::filesystem::remove_all(ref_cfg.prefix_store_dir, ec);
+        std::filesystem::remove_all(mtp_cfg.prefix_store_dir, ec);
+    }
+
+    SUBCASE("Mid-round stop_token rolls back un-emitted KV tail before PrefixCache commit") {
+        TempFile tmp_t{std::filesystem::temp_directory_path() / "m1infer_serve_mtp_stop_t.gguf"};
+        TempFile tmp_d{std::filesystem::temp_directory_path() / "m1infer_serve_mtp_stop_d.gguf"};
+        write_synthetic_gemma4_gguf(tmp_t.path, 2026, /*structured=*/true,
+                                    /*include_tokenizer=*/true, /*emit_eos_after_first=*/true);
+        write_synthetic_assistant_gguf(tmp_d.path, 777, /*force_predict_token=*/106);
+
+        RealEngineConfig ref_cfg;
+        ref_cfg.prefix_store_dir =
+            std::filesystem::temp_directory_path() / "m1infer_serve_mtp_stop_ref_ps";
+        RealEngineConfig mtp_cfg;
+        mtp_cfg.draft_model_path = tmp_d.path;
+        mtp_cfg.prefix_store_dir =
+            std::filesystem::temp_directory_path() / "m1infer_serve_mtp_stop_ps";
+
+        auto ref_eng = make_unified_engine(ref_cfg);
+        auto mtp_eng = make_unified_engine(mtp_cfg);
+        const auto entry = make_entry(tmp_t.path, "synth-gemma4-stop");
+
+        // Turn 1: prefill predicts '2' (50), then round 1 drafts [106, 106, 106],
+        // target accepts all 3 (state.current_seq_len = L+4), and stop_token 106
+        // triggers on round.emitted[0] with only 1 generated token (L+1).
+        const std::string prompt1 = "aaaa";
+        const auto [ref1, ref1_text, ref1_pieces] = run_gen(*ref_eng, entry, prompt1, 12);
+        const auto [mtp1, mtp1_text, mtp1_pieces] = run_gen(*mtp_eng, entry, prompt1, 12);
+        CHECK(ref1_text == "2");
+        CHECK(mtp1_text == ref1_text);
+        CHECK(mtp1_pieces == ref1_pieces);
+        CHECK(mtp1.stop == StopKind::Stop);
+
+        // Turn 2: Warm Prefix Turn extending Turn 1's committed prefix ("aaaa2b")
+        // must reuse Turn 1's clean Prefix State and match non-draft output.
+        const std::string prompt2 = prompt1 + ref1_text + "b";
+        const auto [ref2, ref2_text, ref2_pieces] = run_gen(*ref_eng, entry, prompt2, 12);
+        const auto [mtp2, mtp2_text, mtp2_pieces] = run_gen(*mtp_eng, entry, prompt2, 12);
+        CHECK(mtp2.timings.cache_n > 0);
+        CHECK(mtp2_text == ref2_text);
+        CHECK(mtp2_pieces == ref2_pieces);
+
+        ref_eng->unload();
+        mtp_eng->unload();
+        std::error_code ec;
+        std::filesystem::remove_all(ref_cfg.prefix_store_dir, ec);
+        std::filesystem::remove_all(mtp_cfg.prefix_store_dir, ec);
+    }
 }

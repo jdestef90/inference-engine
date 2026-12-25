@@ -40,7 +40,8 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     , shared_event_(device_.handle())
     , phase_sampler_(kernels_)
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
-    , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens)) {
+    , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
+    , rollback_snapshot_(ledger) {
     deferred_miss_decode_ = opts.deferred_miss_decode;
     pipeline_expert_io_ = opts.pipeline_expert_io;
     min_miss_free_tokens_ = opts.min_miss_free_tokens;
@@ -208,6 +209,7 @@ Qwen35MoeRunner::~Qwen35MoeRunner() {
         drain_pending_io();
     } catch (...) {
     }
+    rollback_snapshot_.release();
     scratch_.release();
     wy_scratch_.release();
     if (ledger_ != nullptr && wy_scratch_reserved_ > 0) {
@@ -394,14 +396,26 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                   true, false, prefill_math);
     if (gpu_router) {
         // Router top-k and expert row-offset resolution stay on the GPU, so a
-        // fully cache-hit layer never reads router logits back to the host.
+        // fully cache-hit layer never reads router logits back to the host and
+        // batched verify (M = 2..8) uses bitwise-identical routing to M = 1.
         kernels_.encode_barrier(cmd_buf);
-        kernels_.encode_topk(cmd_buf, sb, off_router_logits_, sb, off_router_candidates_, sb,
-                             off_topk_scratch_, cfg_.n_experts, cfg_.top_k_experts, false);
-        moe_kernels_.encode_router_finalize(
-            cmd_buf, sb, off_router_candidates_, sb, off_router_logits_, sb, rb.slot_table, sb,
-            rb.topk_ids, sb, rb.topk_weights, sb, rb.topk_slots, sb, rb.miss_flag,
-            cfg_.n_experts, cfg_.top_k_experts, /*renormalize=*/true);
+        const std::size_t n_exp = cfg_.n_experts;
+        const std::size_t top_k = cfg_.top_k_experts;
+        for (std::uint32_t t = 0; t < M; ++t) {
+            if (t > 0u) {
+                kernels_.encode_barrier(cmd_buf);
+            }
+            const std::size_t logits_off_t =
+                off_router_logits_ + static_cast<std::size_t>(t) * n_exp * sizeof(float);
+            kernels_.encode_topk(cmd_buf, sb, logits_off_t, sb, off_router_candidates_, sb,
+                                 off_topk_scratch_, cfg_.n_experts, cfg_.top_k_experts, false);
+            moe_kernels_.encode_router_finalize(
+                cmd_buf, sb, off_router_candidates_, sb, logits_off_t, sb, rb.slot_table,
+                sb, rb.topk_ids + static_cast<std::size_t>(t) * top_k * sizeof(std::uint32_t),
+                sb, rb.topk_weights + static_cast<std::size_t>(t) * top_k * sizeof(float),
+                sb, rb.topk_slots + static_cast<std::size_t>(t) * top_k * sizeof(metal::MoEExpertSlot),
+                sb, rb.miss_flag, cfg_.n_experts, cfg_.top_k_experts, /*renormalize=*/true);
+        }
     }
 }
 
@@ -727,9 +741,10 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     if (cur_prefetch.active && cur_prefetch.layer != l) {
         cur_prefetch = {};
     }
-    // Decode (one token) keeps the router on the GPU; the full slot table is
-    // indexed by expert id, so the host does not need the routed ids first.
-    const bool gpu_router = !mode_a && chunk_n == 1 && !act.prefill_math;
+    // Decode and small-M speculative verify (prefill_math == false) keep the
+    // router on the GPU so top-k selection and FP32 softmax weights match
+    // bitwise between M = 1 decode and M > 1 verify.
+    const bool gpu_router = !mode_a && !act.prefill_math;
     if (gpu_router) {
         prof.start();
         build_slot_table_from_cache();
@@ -1684,6 +1699,28 @@ std::vector<float> Qwen35MoeRunner::eval_logits_f32_warm(std::span<const std::in
                                                          WarmPrefillResult* out_result) {
     return run_eval_logits_warm(*this, prefix_pool, tokens, state, opts, out_result,
                                 WarmTurnPolicy{});
+}
+
+void Qwen35MoeRunner::forward_verify_batch(std::span<const std::int32_t> tokens,
+                                           std::uint32_t start_pos,
+                                           ActivePrefixState& state) {
+    if (tokens.empty()) {
+        return;
+    }
+    const std::uint32_t m = static_cast<std::uint32_t>(tokens.size());
+    if (m > max_chunk_tokens_) {
+        throw std::invalid_argument("Qwen35MoeRunner::forward_verify_batch: batch exceeds max_chunk_tokens");
+    }
+    if (start_pos + m > state.max_seq_len()) {
+        throw std::runtime_error("Qwen35MoeRunner::forward_verify_batch: sequence exceeds capacity");
+    }
+    auto* ids = reinterpret_cast<std::uint32_t*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + off_token_ids_);
+    for (std::uint32_t i = 0; i < m; ++i) {
+        ids[i] = static_cast<std::uint32_t>(tokens[i]);
+    }
+    run_chunk(m, start_pos, state, /*flush_tail=*/true, /*prefill_math=*/false);
+    state.current_seq_len = start_pos + m;
 }
 
 void Qwen35MoeRunner::run_lm_head_wait(std::uint32_t token_row_idx) {

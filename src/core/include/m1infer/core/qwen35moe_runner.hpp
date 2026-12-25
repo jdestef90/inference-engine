@@ -2,6 +2,7 @@
 
 #include <m1infer/core/expert_streamed.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
+#include <m1infer/core/gdn_rollback.hpp>
 #include <m1infer/core/joined_phase_sampler.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_cache.hpp>
@@ -96,6 +97,11 @@ public:
     std::uint64_t io_drains() const { return io_drains_; }
     std::uint64_t io_blocking_drains() const { return io_blocking_drains_; }
 
+    // Shared speculative-verify GDN rollback seam (#239).
+    // Lazily allocated: 0 bytes and 0 decode overhead when inactive.
+    GdnRollbackSnapshot& rollback_snapshot() { return rollback_snapshot_; }
+    const GdnRollbackSnapshot& rollback_snapshot() const { return rollback_snapshot_; }
+
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
         metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) const;
@@ -109,6 +115,13 @@ public:
     std::span<const metal::TopKCandidate> decode_step(std::int32_t token_id, std::uint32_t pos,
                                                       ActivePrefixState& state,
                                                       std::uint32_t top_k = 256);
+
+    // Batched speculative verify forward (M = K + 1 <= max_chunk_tokens_) at
+    // `start_pos` using Mode B decode math (prefill_math=false). Leaves hidden
+    // states [0..M-1] in scratch so callers can invoke run_lm_head_wait(row)
+    // and logits_ptr() per row with early exit on first rejection.
+    void forward_verify_batch(std::span<const std::int32_t> tokens, std::uint32_t start_pos,
+                              ActivePrefixState& state);
 
     std::vector<float> eval_logits_f32(std::span<const std::int32_t> tokens,
                                        ActivePrefixState& state, std::uint32_t start_pos = 0);
@@ -248,6 +261,7 @@ private:
 
     metal::ScratchHeap scratch_;
     std::uint64_t scratch_reserved_ = 0;
+    GdnRollbackSnapshot rollback_snapshot_;
     metal::ZeroCopyBuffer wy_scratch_;
     std::uint64_t wy_scratch_reserved_ = 0;
     std::size_t off_hidden_ = 0, off_norm_ = 0, off_qkv_ = 0, off_q_ = 0, off_gate_ = 0,
