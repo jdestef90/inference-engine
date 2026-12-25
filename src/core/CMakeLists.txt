@@ -26,6 +26,8 @@ target_sources(m1infer_core
     expert_streamed.cpp
     expert_streamed_loader.cpp
     qwen35moe_runner.cpp
+    qwen35_ane_executor.hpp
+    qwen35_ane_executor.cpp
     qwen35_runner.cpp
     qwen3next_runner.cpp
     qwen3next_speculate.cpp
