@@ -662,6 +662,171 @@ TEST_CASE("Qwen4ExpMetalRunner eval_logits_and_streams_f32 matches eval_logits_f
 
     const auto& stats = runner.expert_cache_stats();
     CHECK(stats.hits + stats.misses > 0);
+
+    // Small-M batch verify (M=2) + GDN rollback parity + Metal LM head helper (#241).
+    {
+        const std::vector<std::int32_t> prompt = {1, 2};
+        const std::vector<std::int32_t> verify_batch = {5, 6}; // M=2 == max_chunk_tokens
+        const std::size_t V = runner.config().vocab_size;
+
+        auto st_ref = runner.create_state(16, m1infer::metal::KvQuantType::Q8_0);
+        (void)runner.eval_logits_f32(prompt, st_ref, 0);
+        std::vector<std::vector<float>> ref_logits(verify_batch.size());
+        for (std::size_t i = 0; i < verify_batch.size(); ++i) {
+            const std::int32_t one[1] = {verify_batch[i]};
+            ref_logits[i] = runner.eval_logits_f32(
+                one, st_ref, static_cast<std::uint32_t>(prompt.size() + i));
+        }
+
+        auto st_batch = runner.create_state(16, m1infer::metal::KvQuantType::Q8_0);
+        (void)runner.eval_logits_f32(prompt, st_batch, 0);
+
+        auto& snap = runner.rollback_snapshot();
+        snap.ensure_for_state(st_batch.prefix, st_batch.ple_conv);
+        snap.snapshot(st_batch.prefix, st_batch.ple_conv);
+        const std::uint32_t base_pos = st_batch.prefix.current_seq_len;
+
+        std::vector<float> batch_streams;
+        std::vector<float> batch_logits;
+        runner.eval_logits_and_streams_batch_f32(
+            verify_batch, st_batch, base_pos, batch_streams, batch_logits);
+
+        REQUIRE(batch_logits.size() == verify_batch.size() * V);
+        REQUIRE(batch_streams.size() == verify_batch.size() * H);
+        for (std::size_t t = 0; t < verify_batch.size(); ++t) {
+            for (std::size_t v = 0; v < V; ++v) {
+                CHECK(batch_logits[t * V + v] ==
+                      doctest::Approx(ref_logits[t][v]).epsilon(2e-2).scale(1.0));
+            }
+        }
+
+        // Roll back to accepted=0 (commit [5] only, drop [6]) and verify next token.
+        snap.rollback_state_to(
+            st_batch, 1u,
+            [&](std::uint32_t adv) {
+                runner.eval_chunk_only_f32(
+                    std::span<const std::int32_t>(verify_batch.data(), adv),
+                    st_batch, base_pos);
+            });
+        CHECK(st_batch.prefix.current_seq_len == base_pos + 1u);
+        CHECK(st_batch.tokens.size() == base_pos + 1u);
+
+        const std::int32_t next_tok[1] = {9};
+        const auto logits_after_rb = runner.eval_logits_f32(next_tok, st_batch, base_pos + 1u);
+
+        auto st_ref2 = runner.create_state(16, m1infer::metal::KvQuantType::Q8_0);
+        (void)runner.eval_logits_f32(prompt, st_ref2, 0);
+        const std::int32_t first_v[1] = {verify_batch[0]};
+        (void)runner.eval_logits_f32(first_v, st_ref2, base_pos);
+        const auto logits_ref_after = runner.eval_logits_f32(next_tok, st_ref2, base_pos + 1u);
+
+        REQUIRE(logits_after_rb.size() == logits_ref_after.size());
+        for (std::size_t v = 0; v < V; ++v) {
+            CHECK(logits_after_rb[v] ==
+                  doctest::Approx(logits_ref_after[v]).epsilon(2e-2).scale(1.0));
+        }
+
+        std::vector<float> dummy_h(kMD, 0.05f);
+        const auto h_logits = runner.project_lm_head_from_hidden_f32(dummy_h);
+        CHECK(h_logits.size() == V);
+    }
+}
+
+TEST_CASE("AdaptiveDraftController: default K=2, step-down, probe-up, and reset") {
+    AdaptiveSpecConfig cfg;
+    cfg.max_k = 2;
+    cfg.min_hit_rate_for_k2 = 0.85;
+    cfg.min_hit_rate_for_k1 = 0.70;
+    cfg.min_accept_for_k2 = 0.60;
+    cfg.min_accept_for_k1 = 0.40;
+    cfg.warmup_steps = 2;
+    cfg.probe_interval = 3;
+    cfg.ema_alpha = 0.5;
+
+    AdaptiveDraftController ctrl(cfg);
+    CHECK(ctrl.current_k() == 2);
+
+    // High hit rate + high acceptance stays at K=2.
+    CHECK(ctrl.observe(2, 2, 0.92) == 2);
+    CHECK(ctrl.observe(2, 2, 0.90) == 2);
+
+    // Cache hit rate drop below 85% steps down to K=1 immediately.
+    CHECK(ctrl.observe(2, 2, 0.80) == 1);
+    // Drop below 70% steps down to K=0 immediately.
+    CHECK(ctrl.observe(1, 1, 0.65) == 0);
+
+    // Recovery probes back up after probe_interval good steps.
+    CHECK(ctrl.observe(0, 0, 0.95) == 0);
+    CHECK(ctrl.observe(0, 0, 0.95) == 0);
+    CHECK(ctrl.observe(0, 0, 0.95) == 1);
+    CHECK(ctrl.observe(1, 1, 0.95) == 1);
+    CHECK(ctrl.observe(1, 1, 0.95) == 1);
+    CHECK(ctrl.observe(1, 1, 0.95) == 2);
+
+    // Low rolling acceptance steps down to K=1 then K=0.
+    ctrl.reset();
+    CHECK(ctrl.current_k() == 2);
+    CHECK(ctrl.total_steps() == 0);
+    CHECK(ctrl.observe(2, 1, 0.95) == 2); // warmup step 1 (ema=0.5)
+    CHECK(ctrl.observe(2, 1, 0.95) == 1); // warmup step 2 (ema=0.5 < 0.60)
+    CHECK(ctrl.observe(1, 0, 0.95) == 0); // ema=0.25 < 0.40 -> K=0
+}
+
+TEST_CASE("verify_greedy_speculative_logits: all, partial, zero, and K=0") {
+    constexpr std::uint32_t V = 6;
+    auto make_row = [&](std::uint32_t winner) {
+        std::vector<float> row(V, -1.0f);
+        row[winner] = 5.0f;
+        return row;
+    };
+    auto concat_rows = [](std::initializer_list<std::vector<float>> rows) {
+        std::vector<float> out;
+        for (const auto& r : rows) out.insert(out.end(), r.begin(), r.end());
+        return out;
+    };
+
+    // All K=2 drafts accepted -> emitted = [d0, d1, bonus]
+    {
+        const std::int32_t drafted[2] = {2, 4};
+        const auto logits = concat_rows({make_row(2), make_row(4), make_row(5)});
+        const auto res = verify_greedy_speculative_logits(drafted, logits, V);
+        CHECK(res.accepted == 2);
+        CHECK(res.bonus_token == 5);
+        REQUIRE(res.emitted.size() == 3);
+        CHECK(res.emitted[0] == 2);
+        CHECK(res.emitted[1] == 4);
+        CHECK(res.emitted[2] == 5);
+    }
+    // Partial accept (1 of 2) -> emitted = [d0, target1]
+    {
+        const std::int32_t drafted[2] = {2, 4};
+        const auto logits = concat_rows({make_row(2), make_row(1), make_row(5)});
+        const auto res = verify_greedy_speculative_logits(drafted, logits, V);
+        CHECK(res.accepted == 1);
+        CHECK(res.bonus_token == 1);
+        REQUIRE(res.emitted.size() == 2);
+        CHECK(res.emitted[0] == 2);
+        CHECK(res.emitted[1] == 1);
+    }
+    // Zero accept (0 of 2) -> emitted = [target0]
+    {
+        const std::int32_t drafted[2] = {2, 4};
+        const auto logits = concat_rows({make_row(3), make_row(4), make_row(5)});
+        const auto res = verify_greedy_speculative_logits(drafted, logits, V);
+        CHECK(res.accepted == 0);
+        CHECK(res.bonus_token == 3);
+        REQUIRE(res.emitted.size() == 1);
+        CHECK(res.emitted[0] == 3);
+    }
+    // K=0 -> emitted = [argmax(row[0])]
+    {
+        const auto logits = make_row(4);
+        const auto res = verify_greedy_speculative_logits({}, logits, V);
+        CHECK(res.accepted == 0);
+        CHECK(res.bonus_token == 4);
+        REQUIRE(res.emitted.size() == 1);
+        CHECK(res.emitted[0] == 4);
+    }
 }
 
 

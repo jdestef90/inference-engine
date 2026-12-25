@@ -5,6 +5,7 @@
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/qwen4exp_attention.hpp>
+#include <m1infer/core/qwen4exp_nextn.hpp>
 #include <m1infer/core/qwen4exp_prefix.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/core/qwen4exp_ssm.hpp>
@@ -140,6 +141,33 @@ public:
                                                    std::uint32_t start_pos,
                                                    std::vector<float>& out_token_streams);
 
+    // Evaluates a small verify batch (1 <= tokens.size() <= max_chunk_tokens)
+    // through the trunk and projects ALL rows through the Metal LM head in one
+    // batched output.weight read. Captures [M, hc * d_model] F32 streams and
+    // [M, vocab_size] F32 logits for speculative verification (#241).
+    void eval_logits_and_streams_batch_f32(std::span<const std::int32_t> tokens,
+                                           Qwen4ExpMetalState& state,
+                                           std::uint32_t start_pos,
+                                           std::vector<float>& out_token_streams,
+                                           std::vector<float>& out_logits);
+
+    // Advances the trunk and state over `tokens` starting at `start_pos` without
+    // running the LM head (used by speculative rollback advance_fn in #241).
+    void eval_chunk_only_f32(std::span<const std::int32_t> tokens,
+                             Qwen4ExpMetalState& state,
+                             std::uint32_t start_pos);
+
+    // Projects a single [hc * d_model] F32 Hyper-Connection stream vector through
+    // the resident Metal output_hc + output.weight LM head (~5 ms vs ~344 ms CPU).
+    // Used by the nextn MTP Head drafter (#241).
+    std::vector<float> project_lm_head_from_streams_f32(
+        std::span<const float> streams_f32);
+
+    // Projects a single [d_model] F32 post-hc_head vector directly through the
+    // resident Metal output.weight LM head (for nextn.hc_head_* already mixed).
+    std::vector<float> project_lm_head_from_hidden_f32(
+        std::span<const float> hidden_f32);
+
     // Prefix State owned by this runner: KV Pages on full-attention layers,
     // SSM/PLE Prefix Checkpoints on recurrent layers, branched Warm Prefix
     // Turns, Prefix Store spill/restore, and abort-boundary checkpoints.
@@ -163,6 +191,10 @@ public:
     // allocates a new KV Page through the Prefix Cache when decode crosses a
     // page boundary; `finish_decode` commits the decoded tokens and a Prefix
     // Checkpoint, `abort_decode` preserves completed pages.
+    // Ensures KV Pages are allocated in the active decode branch for every
+    // position up to `end_pos - 1` (used by batched speculative verify #241).
+    void ensure_decode_pages(Qwen4ExpMetalState& state, std::uint32_t end_pos);
+
     void begin_decode(Qwen4ExpMetalState& state, std::uint64_t branch_id);
     std::vector<float> decode_step(std::int32_t token, Qwen4ExpMetalState& state);
     void finish_decode(Qwen4ExpMetalState& state,
@@ -245,6 +277,12 @@ private:
     void run_moe_experts(std::uint32_t layer, std::uint32_t n_tokens,
                          std::size_t x_ffn_offset, std::size_t slot_table_offset, void* enc);
     void run_output_head(std::uint32_t token_row, std::vector<float>& logits);
+    void run_output_head_batch(std::uint32_t n_rows, std::vector<float>& out_logits);
+
+    // Lazy scratch for batched speculative verify LM head (0 bytes when inactive).
+    metal::ZeroCopyBuffer spec_head_buf_{16};
+    metal::ZeroCopyBuffer spec_logits_buf_{16};
+    std::uint32_t spec_logits_rows_ = 0;
 
     // Host-side PLE helpers. Rows come through the attached PleTableCache when
     // present, otherwise straight from the model file; the table is never
@@ -365,6 +403,43 @@ private:
     // Releases (and, when profiling, attributes the GPU time of) the deferred
     // command buffer. Only safe once a later wait on the same queue returned.
     void reap_deferred();
+};
+
+// End-to-end greedy speculative decode session over Qwen4ExpMetalRunner using
+// the embedded nextn MTP Head (#240/#241), Metal LM head offload, small-batch
+// M=2..4 verify, #239's GdnRollbackSnapshot + tail KV trim, and adaptive K.
+class Qwen4ExpSpeculativeSession {
+public:
+    Qwen4ExpSpeculativeSession(Qwen4ExpMetalRunner& runner,
+                               Qwen4ExpNextnHead& head,
+                               const AdaptiveSpecConfig& cfg = {});
+
+    // Prefills `mtp_state` for positions 0 .. prompt_tokens.size()-2 using the
+    // trunk's per-token Hyper-Connection streams [prompt_tokens.size(), hc * d].
+    void prefill_nextn(std::span<const std::int32_t> prompt_tokens,
+                       std::span<const float> prompt_streams,
+                       Qwen4ExpNextnState& mtp_state);
+
+    // Executes one greedy (temperature = 0) speculative draft + verify + rollback
+    // step for pending input token `pending_token`. Returns 1..K+1 emitted tokens
+    // ending with `outcome.bonus_token` (the next pending token).
+    GreedyVerifyOutcome step_greedy(std::int32_t pending_token,
+                                    Qwen4ExpMetalState& trunk_state,
+                                    Qwen4ExpNextnState& mtp_state);
+
+    const SpecDecodeStats& stats() const noexcept { return stats_; }
+    const AdaptiveDraftController& controller() const noexcept { return controller_; }
+    void reset_stats() noexcept;
+
+private:
+    Qwen4ExpMetalRunner& runner_;
+    Qwen4ExpNextnHead& head_;
+    AdaptiveDraftController controller_;
+    SpecDecodeStats stats_;
+    std::uint64_t prev_cache_hits_ = 0;
+    std::uint64_t prev_cache_misses_ = 0;
+    std::vector<float> batch_streams_;
+    std::vector<float> batch_logits_;
 };
 
 } // namespace m1infer::core

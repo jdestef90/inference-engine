@@ -13,6 +13,7 @@
 #include <m1infer/core/qwen3next_runner.hpp>
 #include <m1infer/core/qwen35_tokenizer.hpp>
 #include <m1infer/core/qwen4exp_metal_runner.hpp>
+#include <m1infer/core/qwen4exp_nextn.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/core/sampler.hpp>
@@ -111,6 +112,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     std::uint32_t subagent_sub_tokens = 2048;
     bool verify_parity = false;
     bool cpu_oracle = false;
+    bool spec_nextn = false;
+    std::uint32_t spec_k = 2;
     bool prefix_store_evict_test = false;
     bool prefix_store_64k_bench = false;
     std::string ps_dir = globals.prefix_store_dir;
@@ -189,6 +192,14 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
         } else if (a == "--chunk-size") {
             chunk_size = static_cast<std::uint32_t>(std::stoul(need_val("--chunk-size")));
             chunk_size_explicit = true;
+        } else if (a == "--spec-nextn") {
+            spec_nextn = true;
+        } else if (a == "--spec-k") {
+            spec_k = static_cast<std::uint32_t>(std::stoul(need_val("--spec-k")));
+            if (spec_k > 4u) {
+                std::cerr << "m1infer bench: --spec-k must be in 0..4\n";
+                return 2;
+            }
         } else {
             std::cerr << "m1infer bench: unknown option '" << a << "'\n";
             return 2;
@@ -459,7 +470,111 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 // pool and PLE cache so the ledger really returns to zero.
                 m1infer::core::Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
                 if (ple_cache) runner.attach_ple_cache(ple_cache.get());
-                if (!q4_prefix_mode) {
+                if (!q4_prefix_mode && spec_nextn) {
+                    const auto* out_tv = pool.find_tensor("output.weight");
+                    const std::uint8_t* ext_out =
+                        out_tv != nullptr
+                            ? (static_cast<const std::uint8_t*>(pool.dense_buffer().contents()) +
+                               out_tv->buffer_offset)
+                            : nullptr;
+                    m1infer::core::Qwen4ExpNextnHead nextn_head(
+                        runner.weights(),
+                        m1infer::core::Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm,
+                        ext_out);
+                    m1infer::core::AdaptiveSpecConfig acfg;
+                    acfg.max_k = spec_k;
+                    m1infer::core::Qwen4ExpSpeculativeSession spec(runner, nextn_head, acfg);
+
+                    auto state = runner.create_state(max_seq, ropts.kv_type);
+                    auto mtp_state = nextn_head.create_state(max_seq);
+
+                    std::vector<float> prompt_streams;
+                    const auto t_p0 = std::chrono::steady_clock::now();
+                    const auto first_logits = runner.eval_logits_and_streams_f32(
+                        prompt_ids, state, 0, prompt_streams);
+                    spec.prefill_nextn(prompt_ids, prompt_streams, mtp_state);
+                    const auto t_p1 = std::chrono::steady_clock::now();
+                    const double ttft_ms =
+                        std::chrono::duration<double, std::milli>(t_p1 - t_p0).count();
+
+                    auto argmax_v = [](const std::vector<float>& v) -> std::int32_t {
+                        std::size_t best = 0;
+                        float bv = v[0];
+                        for (std::size_t i = 1; i < v.size(); ++i) {
+                            if (v[i] > bv) { bv = v[i]; best = i; }
+                        }
+                        return static_cast<std::int32_t>(best);
+                    };
+
+                    std::vector<std::int32_t> generated;
+                    generated.reserve(max_tokens);
+                    std::int32_t next_tok = argmax_v(first_logits);
+                    if (max_tokens > 0) generated.push_back(next_tok);
+
+                    const auto t_d0 = std::chrono::steady_clock::now();
+                    while (generated.size() < max_tokens) {
+                        const auto outcome = spec.step_greedy(next_tok, state, mtp_state);
+                        for (std::int32_t tok : outcome.emitted) {
+                            if (generated.size() < max_tokens) generated.push_back(tok);
+                        }
+                        next_tok = outcome.bonus_token;
+                    }
+                    const auto t_d1 = std::chrono::steady_clock::now();
+                    const double decode_ms =
+                        std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
+                    const double decode_tok_s =
+                        decode_ms > 0.0
+                            ? (static_cast<double>(generated.size() > 1 ? generated.size() - 1 : 0) /
+                               (decode_ms / 1000.0))
+                            : 0.0;
+                    const auto& ss = spec.stats();
+                    std::cout << std::fixed << std::setprecision(2)
+                              << "mode=spec_nextn"
+                              << " load_ms=" << load_ms
+                              << " ttft_ms=" << ttft_ms
+                              << " decode_ms=" << decode_ms
+                              << " decode_tok_s=" << decode_tok_s
+                              << " predicted_n=" << generated.size()
+                              << " spec_k_max=" << spec_k
+                              << " spec_k_final=" << ss.final_k
+                              << " spec_steps=" << ss.steps
+                              << " spec_drafted=" << ss.drafted
+                              << " spec_accepted=" << ss.accepted
+                              << " spec_accept_rate=" << (ss.accept_rate() * 100.0) << "%"
+                              << " spec_tok_per_step=" << ss.tokens_per_step()
+                              << " spec_rollbacks=" << ss.rollbacks
+                              << "\n";
+
+                    if (verify_parity) {
+                        auto ref_state = runner.create_state(max_seq, ropts.kv_type);
+                        const auto ref_first = runner.eval_logits_f32(prompt_ids, ref_state, 0);
+                        std::vector<std::int32_t> ref_gen;
+                        ref_gen.reserve(max_tokens);
+                        std::int32_t rt = argmax_v(ref_first);
+                        if (max_tokens > 0) ref_gen.push_back(rt);
+                        while (ref_gen.size() < max_tokens) {
+                            const std::int32_t one[1] = {rt};
+                            const auto rl = runner.eval_logits_f32(
+                                std::span<const std::int32_t>(one, 1),
+                                ref_state, ref_state.prefix.current_seq_len);
+                            rt = argmax_v(rl);
+                            ref_gen.push_back(rt);
+                        }
+                        bool exact = (ref_gen == generated);
+                        std::size_t first_mismatch = ref_gen.size();
+                        for (std::size_t i = 0; i < std::min(ref_gen.size(), generated.size()); ++i) {
+                            if (ref_gen[i] != generated[i]) {
+                                first_mismatch = i;
+                                break;
+                            }
+                        }
+                        std::cout << "spec_parity=" << (exact ? "PASS" : "FAIL")
+                                  << " compared=" << generated.size()
+                                  << " first_mismatch=" << first_mismatch << "\n";
+                        if (!exact) rc = 1;
+                    }
+                    std::cout << stats_line() << "\n";
+                } else if (!q4_prefix_mode) {
                     auto state = runner.create_state(max_seq, ropts.kv_type);
                     rc = run_generate(
                         runner, state,
