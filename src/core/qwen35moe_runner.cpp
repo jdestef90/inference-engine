@@ -1688,6 +1688,28 @@ std::vector<float> Qwen35MoeRunner::eval_logits_f32_warm(std::span<const std::in
                                 WarmTurnPolicy{});
 }
 
+void Qwen35MoeRunner::forward_verify_batch(std::span<const std::int32_t> tokens,
+                                           std::uint32_t start_pos,
+                                           ActivePrefixState& state) {
+    if (tokens.empty()) {
+        return;
+    }
+    const std::uint32_t m = static_cast<std::uint32_t>(tokens.size());
+    if (m > max_chunk_tokens_) {
+        throw std::invalid_argument("Qwen35MoeRunner::forward_verify_batch: batch exceeds max_chunk_tokens");
+    }
+    if (start_pos + m > state.max_seq_len()) {
+        throw std::runtime_error("Qwen35MoeRunner::forward_verify_batch: sequence exceeds capacity");
+    }
+    auto* ids = reinterpret_cast<std::uint32_t*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + off_token_ids_);
+    for (std::uint32_t i = 0; i < m; ++i) {
+        ids[i] = static_cast<std::uint32_t>(tokens[i]);
+    }
+    run_chunk(m, start_pos, state, /*flush_tail=*/true, /*prefill_math=*/false);
+    state.current_seq_len = start_pos + m;
+}
+
 void Qwen35MoeRunner::run_lm_head_wait(std::uint32_t token_row_idx) {
     void* cmd = kernels_.new_command_buffer();
     void* enc = kernels_.begin_compute_encoder(cmd);

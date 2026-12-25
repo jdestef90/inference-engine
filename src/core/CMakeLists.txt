@@ -26,6 +26,7 @@ target_sources(m1infer_core
     qwen35moe_runner.cpp
     qwen35_runner.cpp
     qwen3next_runner.cpp
+    qwen3next_speculate.cpp
     qwen2_draft_runner.cpp
     qwen4exp_runner.cpp
     qwen4exp_prefix.cpp
