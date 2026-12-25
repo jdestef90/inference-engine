@@ -116,6 +116,13 @@ public:
                                                       ActivePrefixState& state,
                                                       std::uint32_t top_k = 256);
 
+    // Batched speculative verify forward (M = K + 1 <= max_chunk_tokens_) at
+    // `start_pos` using Mode B decode math (prefill_math=false). Leaves hidden
+    // states [0..M-1] in scratch so callers can invoke run_lm_head_wait(row)
+    // and logits_ptr() per row with early exit on first rejection.
+    void forward_verify_batch(std::span<const std::int32_t> tokens, std::uint32_t start_pos,
+                              ActivePrefixState& state);
+
     std::vector<float> eval_logits_f32(std::span<const std::int32_t> tokens,
                                        ActivePrefixState& state, std::uint32_t start_pos = 0);
 
