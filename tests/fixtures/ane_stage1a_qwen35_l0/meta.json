@@ -1,0 +1,50 @@
+{
+  "model": "Qwen3.5-4B-UD-Q4_K_XL.gguf",
+  "layer_idx": 0,
+  "bucket_tokens": 64,
+  "d_model": 2560,
+  "d_ff": 9216,
+  "qkv_dim": 8192,
+  "gate_dim": 4096,
+  "ssm_heads": 32,
+  "rms_norm_eps": 1e-06,
+  "seed": 42,
+  "mlpackage_path": "/tmp/ane-stage1a/qwen35_4b_l0_m64_fp16.mlpackage",
+  "compute_plan": {
+    "pre_gdn": {
+      "device_counts": {
+        "MLNeuralEngineComputeDevice": 4
+      },
+      "matmul_devices": {
+        "qkv": "MLNeuralEngineComputeDevice",
+        "gate": "MLNeuralEngineComputeDevice",
+        "alpha": "MLNeuralEngineComputeDevice",
+        "beta": "MLNeuralEngineComputeDevice"
+      }
+    },
+    "post_gdn": {
+      "device_counts": {
+        "MLNeuralEngineComputeDevice": 14
+      },
+      "matmul_devices": {
+        "ssm_out": "MLNeuralEngineComputeDevice",
+        "ffn_gate": "MLNeuralEngineComputeDevice",
+        "ffn_up": "MLNeuralEngineComputeDevice",
+        "ffn_down": "MLNeuralEngineComputeDevice"
+      }
+    }
+  },
+  "files": {
+    "x_in": "x_in.f16.bin",
+    "x_norm_ref": "x_norm_ref.f16.bin",
+    "gdn_out": "gdn_out.f16.bin",
+    "x_out_ref": "x_out_ref.f16.bin"
+  },
+  "ref_stats": {
+    "qkv_norm": 577.5439453125,
+    "gate_norm": 429.3652038574219,
+    "alpha_norm": 71.00819396972656,
+    "beta_norm": 32.80348587036133,
+    "x_out_norm": 135.86163330078125
+  }
+}

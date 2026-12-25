@@ -8,6 +8,7 @@ target_sources(m1infer_metal
   PRIVATE
     zero_copy_buffer.mm
     ane_shared_surface.mm
+    ane_layer_model.mm
     shader_runtime.mm
     dense_kernels.mm
     moe_kernels.mm
@@ -24,7 +25,7 @@ target_include_directories(m1infer_metal
   PUBLIC include)
 
 # -fobjc-arc strictly on .mm files in this library.
-set_source_files_properties(zero_copy_buffer.mm ane_shared_surface.mm shader_runtime.mm dense_kernels.mm moe_kernels.mm shared_event_sync.mm paged_attention.mm gated_delta_net.mm ple.mm hyper_connection.mm bf16_kernels.mm sparse_indexer.mm
+set_source_files_properties(zero_copy_buffer.mm ane_shared_surface.mm ane_layer_model.mm shader_runtime.mm dense_kernels.mm moe_kernels.mm shared_event_sync.mm paged_attention.mm gated_delta_net.mm ple.mm hyper_connection.mm bf16_kernels.mm sparse_indexer.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 target_link_libraries(m1infer_metal

@@ -16,8 +16,11 @@
 #include <m1infer/weights/weight_pack.hpp>
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace m1infer::core {
@@ -158,7 +161,21 @@ public:
     std::uint64_t scratch_reserved_bytes() const { return scratch_reserved_; }
     void* scratch_heap() const { return scratch_.native_heap(); }
 
+    // Stage 1a ANE single-layer hook (ticket #234). Default-off: when no ANE
+    // layer is attached, run_layer_stage follows the unmodified Metal path.
+    struct AneSyncCallbacks {
+        std::function<void()> flush_and_wait;
+        std::function<void*()> reopen_encoder;
+    };
+    void attach_ane_layer(std::uint32_t layer_idx,
+                          std::uint32_t bucket_tokens,
+                          const std::string& model_path);
+    bool has_ane_layer(std::uint32_t layer_idx) const;
+    void set_ane_sync_callbacks(AneSyncCallbacks callbacks);
+    void clear_ane_layers();
+
 private:
+    struct AneLayerState;
     Qwen35Config cfg_;
     metal::DenseKernels& kernels_;
     metal::PagedAttention& paged_attn_;
@@ -188,6 +205,9 @@ private:
     std::size_t off_topk_scratch_ = 0;
     std::size_t off_topk_out_[2] = {0, 0};
     std::size_t off_token_ids_ = 0;
+
+    std::unordered_map<std::uint32_t, std::unique_ptr<AneLayerState>> ane_layers_;
+    AneSyncCallbacks ane_sync_{};
 };
 
 struct Qwen35RunnerOptions {

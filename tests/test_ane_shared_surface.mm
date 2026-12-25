@@ -22,6 +22,7 @@ using m1infer::metal::AneSharedSurface;
 TEST_CASE("fp16 surface aliases one allocation between Metal and CoreML") {
     AneSharedSurface surface(std::vector<std::size_t>{1, 16, 8}, 2);
     REQUIRE(surface.valid());
+    REQUIRE(surface.base_address() != nullptr);
     CHECK(surface.shape() == std::vector<std::size_t>{1, 16, 8});
     CHECK(surface.size_bytes() >= 128 * 2);
 
