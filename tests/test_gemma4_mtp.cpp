@@ -438,28 +438,31 @@ TEST_CASE("Gemma4 MTP pinned budget is 8.45 GiB and admits main plus draft weigh
 }
 
 TEST_CASE("Gemma4 MTP adaptive draft length stays within K<=4 and reacts to acceptance") {
-    m1infer::core::Gemma4MtpAdaptiveK k;
-    CHECK(k.current() == m1infer::core::kGemma4MtpTunedDraftCap);
+    m1infer::core::AdaptiveDraftController k(
+        m1infer::core::AdaptiveSpecConfig::gemma4_mtp_default(
+            m1infer::core::kGemma4MtpTunedDraftCap,
+            m1infer::core::kGemma4MtpMaxDraftSteps));
+    CHECK(k.current_k() == m1infer::core::kGemma4MtpTunedDraftCap);
     // Full acceptance keeps (or grows to) the tuned cap, never above it.
-    CHECK(k.next_after_round(/*accepted=*/4, /*offered=*/4) ==
+    CHECK(k.observe(/*drafted=*/4, /*accepted=*/4) ==
           m1infer::core::kGemma4MtpTunedDraftCap);
     // Rejection after 1 accepted draft shrinks next round to 2.
-    CHECK(k.next_after_round(1, 4) == 2);
+    CHECK(k.observe(4, 1) == 2);
     // Immediate rejection shrinks to 1 but never 0.
-    CHECK(k.next_after_round(0, 2) == 1);
+    CHECK(k.observe(2, 0) == 1);
     // Recovery grows by one per fully-accepted round.
-    CHECK(k.next_after_round(1, 1) == 2);
-    CHECK(k.next_after_round(2, 2) == 3);
-    CHECK(k.next_after_round(3, 3) == m1infer::core::kGemma4MtpTunedDraftCap);
-    CHECK(k.next_after_round(4, 4) == m1infer::core::kGemma4MtpTunedDraftCap);
+    CHECK(k.observe(1, 1) == 2);
+    CHECK(k.observe(2, 2) == 3);
+    CHECK(k.observe(3, 3) == m1infer::core::kGemma4MtpTunedDraftCap);
+    CHECK(k.observe(4, 4) == m1infer::core::kGemma4MtpTunedDraftCap);
     for (std::uint32_t accepted = 0; accepted <= 4; ++accepted) {
-        const std::uint32_t nxt = k.next_after_round(accepted, 4);
+        const std::uint32_t nxt = k.observe(4, accepted);
         CHECK(nxt >= 1);
         CHECK(nxt <= m1infer::core::kGemma4MtpMaxDraftSteps);
     }
     k.reset();
-    CHECK(k.current() == m1infer::core::kGemma4MtpTunedDraftCap);
-    CHECK_THROWS_AS(k.next_after_round(5, 4), std::invalid_argument);
+    CHECK(k.current_k() == m1infer::core::kGemma4MtpTunedDraftCap);
+    CHECK_THROWS_AS(k.observe(4, 5), std::invalid_argument);
 }
 
 TEST_CASE("Gemma4 KV tail rollback truncates in place across a KV Page boundary") {
@@ -668,7 +671,7 @@ TEST_CASE("Speculative greedy tokens match non-draft greedy bit-for-bit (synthet
 
     // Speculative greedy: same target, draft-chained rounds + batched verify.
     std::vector<std::int32_t> speculative;
-    m1infer::core::Gemma4MtpStats stats;
+    m1infer::core::SpecDecodeStats stats;
     std::uint64_t chain_buffers_before = 0;
     {
         auto st = runner.create_prefix_state(512, KvQuantType::Q8_0);
@@ -698,15 +701,15 @@ TEST_CASE("Speculative greedy tokens match non-draft greedy bit-for-bit (synthet
         // batched verify pass; no per-token target decode steps.
         CHECK(draft.chain_command_buffers() - chain_buffers_before == stats.draft_rounds);
         CHECK(draft.chain_cpu_waits() - chain_buffers_before == stats.draft_rounds);
-        CHECK(draft.chain_steps_executed() == stats.drafts_offered);
-        CHECK(stats.rounds < kGen);
-        CHECK(stats.tokens_emitted == kGen - 1);
-        CHECK(stats.drafts_offered <= stats.rounds * m1infer::core::kGemma4MtpMaxDraftSteps);
+        CHECK(draft.chain_steps_executed() == stats.drafted);
+        CHECK(stats.steps < kGen);
+        CHECK(stats.emitted == kGen - 1);
+        CHECK(stats.drafted <= stats.steps * m1infer::core::kGemma4MtpMaxDraftSteps);
     }
 
-    INFO("drafts offered=" << stats.drafts_offered
-                           << " accepted=" << stats.drafts_accepted
-                           << " rounds=" << stats.rounds
+    INFO("drafts offered=" << stats.drafted
+                           << " accepted=" << stats.accepted
+                           << " rounds=" << stats.steps
                            << " rollbacks=" << stats.rollbacks);
     CHECK(speculative == reference);
 
@@ -717,11 +720,11 @@ TEST_CASE("Speculative greedy tokens match non-draft greedy bit-for-bit (synthet
 
 TEST_CASE("Gemma4MtpSpeculator records draft/verify/rollback timing attribution") {
     // Zero-safe defaults on empty stats.
-    m1infer::core::Gemma4MtpStats empty;
-    CHECK(empty.acceptance_rate() == 0.0);
-    CHECK(empty.offered_per_round() == 0.0);
-    CHECK(empty.accepted_per_round() == 0.0);
-    CHECK(empty.tokens_per_round() == 0.0);
+    m1infer::core::SpecDecodeStats empty;
+    CHECK(empty.accept_rate() == 0.0);
+    CHECK(empty.offered_per_step() == 0.0);
+    CHECK(empty.accepted_per_step() == 0.0);
+    CHECK(empty.tokens_per_step() == 0.0);
     CHECK(empty.mean_draft_ms() == 0.0);
     CHECK(empty.mean_verify_ms() == 0.0);
 
@@ -772,16 +775,16 @@ TEST_CASE("Gemma4MtpSpeculator records draft/verify/rollback timing attribution"
     }
 
     const auto& s = spec.stats();
-    CHECK(s.rounds > 0);
+    CHECK(s.steps > 0);
     CHECK(s.draft_rounds > 0);
-    CHECK(s.total_draft_ms == doctest::Approx(sum_draft_ms));
-    CHECK(s.total_verify_ms == doctest::Approx(sum_verify_ms));
-    CHECK(s.total_rollback_ms == doctest::Approx(sum_rollback_ms));
-    CHECK(s.mean_draft_ms() == doctest::Approx(s.total_draft_ms / static_cast<double>(s.draft_rounds)));
-    CHECK(s.mean_verify_ms() == doctest::Approx(s.total_verify_ms / static_cast<double>(s.rounds)));
-    CHECK(s.offered_per_round() == doctest::Approx(static_cast<double>(s.drafts_offered) / static_cast<double>(s.rounds)));
-    CHECK(s.accepted_per_round() == doctest::Approx(static_cast<double>(s.drafts_accepted) / static_cast<double>(s.rounds)));
-    CHECK(s.tokens_per_round() == doctest::Approx(static_cast<double>(s.tokens_emitted) / static_cast<double>(s.rounds)));
+    CHECK(s.draft_ms == doctest::Approx(sum_draft_ms));
+    CHECK(s.verify_ms == doctest::Approx(sum_verify_ms));
+    CHECK(s.rollback_ms == doctest::Approx(sum_rollback_ms));
+    CHECK(s.mean_draft_ms() == doctest::Approx(s.draft_ms / static_cast<double>(s.draft_rounds)));
+    CHECK(s.mean_verify_ms() == doctest::Approx(s.verify_ms / static_cast<double>(s.steps)));
+    CHECK(s.offered_per_step() == doctest::Approx(static_cast<double>(s.drafted) / static_cast<double>(s.steps)));
+    CHECK(s.accepted_per_step() == doctest::Approx(static_cast<double>(s.accepted) / static_cast<double>(s.steps)));
+    CHECK(s.tokens_per_step() == doctest::Approx(static_cast<double>(s.emitted) / static_cast<double>(s.steps)));
 
     pool_t.unload();
     pool_d.unload();

@@ -231,7 +231,7 @@ int main(int argc, char** argv) {
         // --- Speculative greedy ---
         std::vector<std::int32_t> speculative;
         double spec_decode_ms = 0.0;
-        Gemma4MtpStats stats;
+        SpecDecodeStats stats;
         std::uint64_t verify_buffers = 0;
         {
             auto st = runner.create_prefix_state(seq_cap, m1infer::metal::KvQuantType::Q8_0);
@@ -295,17 +295,17 @@ int main(int argc, char** argv) {
                   << "mtp predicted_n=" << speculative.size()
                   << " decode_ms=" << spec_decode_ms
                   << " predicted_per_second=" << spec_tps << "\n"
-                  << "mtp rounds=" << stats.rounds
+                  << "mtp rounds=" << stats.steps
                   << " draft_rounds=" << stats.draft_rounds
-                  << " drafts_offered=" << stats.drafts_offered
-                  << " drafts_accepted=" << stats.drafts_accepted
-                  << " acceptance_rate=" << stats.acceptance_rate()
-                  << " offered_per_round=" << stats.offered_per_round()
-                  << " accepted_per_round=" << stats.accepted_per_round()
-                  << " tokens_per_round=" << stats.tokens_per_round()
-                  << " total_draft_ms=" << stats.total_draft_ms
-                  << " total_verify_ms=" << stats.total_verify_ms
-                  << " total_rollback_ms=" << stats.total_rollback_ms
+                  << " drafts_offered=" << stats.drafted
+                  << " drafts_accepted=" << stats.accepted
+                  << " acceptance_rate=" << stats.accept_rate()
+                  << " offered_per_round=" << stats.offered_per_step()
+                  << " accepted_per_round=" << stats.accepted_per_step()
+                  << " tokens_per_round=" << stats.tokens_per_step()
+                  << " total_draft_ms=" << stats.draft_ms
+                  << " total_verify_ms=" << stats.verify_ms
+                  << " total_rollback_ms=" << stats.rollback_ms
                   << " mean_draft_ms=" << stats.mean_draft_ms()
                   << " mean_verify_ms=" << stats.mean_verify_ms()
                   << " rollbacks=" << stats.rollbacks

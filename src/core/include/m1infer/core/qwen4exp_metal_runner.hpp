@@ -1,5 +1,7 @@
 #pragma once
 
+#include <m1infer/core/spec_policy.hpp>
+
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/gdn_rollback.hpp>
 #include <m1infer/core/memory_ledger.hpp>

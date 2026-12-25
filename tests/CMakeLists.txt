@@ -150,6 +150,13 @@ m1infer_add_test(test_sampler
   SOURCES test_sampler.cpp
   LIBS m1infer::core)
 
+# Pure-CPU unified speculative policy core: compiles spec_policy.cpp directly
+# with zero Metal, CoreML, Accelerate, or I/O dependencies.
+m1infer_add_test(test_spec_policy
+  SOURCES test_spec_policy.cpp ${CMAKE_SOURCE_DIR}/src/core/spec_policy.cpp)
+target_include_directories(test_spec_policy
+  PRIVATE ${CMAKE_SOURCE_DIR}/src/core/include)
+
 # Bench driver (#151): the shared sampling/decode loop with a fake family,
 # so the bench path is testable without loading a model.
 m1infer_add_test(test_bench_driver
