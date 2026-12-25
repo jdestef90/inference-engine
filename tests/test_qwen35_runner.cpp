@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include "chunk_invariance.hpp"
+#include "qwen35_ane_executor.hpp"
 
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_store.hpp>
@@ -694,12 +695,13 @@ TEST_CASE("Slice 6c (Ticket 24): abort preserves Periodic checkpoint captured in
     CHECK(ledger.reserved_bytes() == 0);
 }
 
-TEST_CASE("quant_utils: to_metal_quant covers all 7 v1 quant formats plus F16/F32") {
+TEST_CASE("quant_utils: to_metal_quant covers all 8 v1 quant formats plus F16/F32") {
     using m1infer::core::to_metal_quant;
     using m1infer::metal::QuantType;
 
     CHECK(to_metal_quant(GgmlType::F32) == QuantType::F32);
     CHECK(to_metal_quant(GgmlType::F16) == QuantType::F16);
+    CHECK(to_metal_quant(GgmlType::Q5_0) == QuantType::Q5_0);
     CHECK(to_metal_quant(GgmlType::Q8_0) == QuantType::Q8_0);
     CHECK(to_metal_quant(GgmlType::Q6_K) == QuantType::Q6_K);
     CHECK(to_metal_quant(GgmlType::Q5_K) == QuantType::Q5_K);
@@ -1103,53 +1105,8 @@ TEST_CASE("Qwen35PrefillRunner accounts 32-layer ANE bundle bytes in MemoryLedge
             Qwen35Runner runner(gguf, pool, opts, &ledger);
             const auto base_scratch = runner.scratch_reserved_bytes();
 
-            // 1. Load 24 compiled GDN layers (skipping 8 full_attn layers) via fixture attach seam.
-            std::vector<std::uint32_t> attached_layers;
+            // 1. Real CoreML load failure on dummy .mlmodelc dir rolls back cleanly via production interface.
             std::string err;
-            REQUIRE(runner.prefill_runner().load_ane_bundle(
-                manifest, bundle_dir, &err,
-                [&](std::uint32_t layer_idx, std::uint32_t bucket_tokens, const std::string&) {
-                    CHECK(bucket_tokens == 64u);
-                    attached_layers.push_back(layer_idx);
-                }));
-            CHECK(attached_layers.size() == 24u);
-            CHECK(runner.has_ane_bundle());
-            CHECK(runner.ane_layer_count() == 24u);
-            CHECK(runner.ane_bundle_bytes() == expected_raw_bytes);
-            CHECK(runner.ane_bundle_reserved_bytes() == expected_reserved);
-            CHECK(runner.prefill_runner().ane_surface_reserved_bytes() > 0u);
-            CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Weights) ==
-                  base_weights + expected_reserved);
-            CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) ==
-                  base_scratch + runner.prefill_runner().ane_surface_reserved_bytes());
-
-            // 2. clear_ane_layers() releases ANE residency and surface bytes synchronously.
-            runner.prefill_runner().clear_ane_layers();
-            CHECK_FALSE(runner.has_ane_bundle());
-            CHECK(runner.ane_layer_count() == 0u);
-            CHECK(runner.ane_bundle_bytes() == 0u);
-            CHECK(runner.ane_bundle_reserved_bytes() == 0u);
-            CHECK(runner.prefill_runner().ane_surface_reserved_bytes() == 0u);
-            CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Weights) == base_weights);
-            CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) == base_scratch);
-
-            // 3. Partial attach failure rolls back cleanly to 0 ANE ledger bytes.
-            std::uint32_t seen = 0;
-            CHECK_FALSE(runner.prefill_runner().load_ane_bundle(
-                manifest, bundle_dir, &err,
-                [&](std::uint32_t, std::uint32_t, const std::string&) {
-                    if (++seen == 5u) {
-                        throw std::runtime_error("simulated layer load failure");
-                    }
-                }));
-            CHECK_FALSE(runner.has_ane_bundle());
-            CHECK(runner.ane_layer_count() == 0u);
-            CHECK(runner.ane_bundle_reserved_bytes() == 0u);
-            CHECK(runner.prefill_runner().ane_surface_reserved_bytes() == 0u);
-            CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Weights) == base_weights);
-            CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) == base_scratch);
-
-            // 4. Real CoreML load failure on dummy .mlmodelc dir rolls back cleanly without compiling.
             CHECK_FALSE(runner.prefill_runner().load_ane_bundle(manifest, bundle_dir, &err));
             CHECK_FALSE(runner.has_ane_bundle());
             CHECK_FALSE(runner.prefill_runner().has_ane_layer(0));
@@ -1158,14 +1115,67 @@ TEST_CASE("Qwen35PrefillRunner accounts 32-layer ANE bundle bytes in MemoryLedge
             CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Weights) == base_weights);
             CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) == base_scratch);
 
-            // 5. Re-load and verify runner destruction releases ANE residency and surface bytes.
-            REQUIRE(runner.prefill_runner().load_ane_bundle(
-                manifest, bundle_dir, &err,
-                [](std::uint32_t, std::uint32_t, const std::string&) {}));
-            CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Weights) ==
-                  base_weights + expected_reserved);
-            CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) ==
-                  base_scratch + runner.prefill_runner().ane_surface_reserved_bytes());
+            // 2. Load 24 compiled GDN layers (skipping 8 full_attn layers) via executor seam.
+            std::vector<std::uint32_t> attached_layers;
+            {
+                m1infer::core::Qwen35AneExecutor executor(
+                    runner.config(), &ledger,
+                    [&](std::uint32_t layer_idx, std::uint32_t bucket_tokens, const std::string&) {
+                        CHECK(bucket_tokens == 64u);
+                        attached_layers.push_back(layer_idx);
+                    });
+                REQUIRE(executor.load_bundle(manifest, bundle_dir, &err));
+                CHECK(attached_layers.size() == 24u);
+                CHECK(executor.layer_count() == 24u);
+                CHECK(executor.bundle_bytes() == expected_raw_bytes);
+                CHECK(executor.bundle_reserved_bytes() == expected_reserved);
+                CHECK(executor.surface_reserved_bytes() > 0u);
+                CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Weights) ==
+                      base_weights + expected_reserved);
+                CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) ==
+                      base_scratch + executor.surface_reserved_bytes());
+
+                // 3. clear() releases ANE residency and surface bytes synchronously.
+                executor.clear();
+                CHECK(executor.layer_count() == 0u);
+                CHECK(executor.bundle_bytes() == 0u);
+                CHECK(executor.bundle_reserved_bytes() == 0u);
+                CHECK(executor.surface_reserved_bytes() == 0u);
+                CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Weights) == base_weights);
+                CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) == base_scratch);
+            }
+
+            // 4. Partial attach failure rolls back cleanly to 0 ANE ledger bytes.
+            {
+                std::uint32_t seen = 0;
+                m1infer::core::Qwen35AneExecutor executor(
+                    runner.config(), &ledger,
+                    [&](std::uint32_t, std::uint32_t, const std::string&) {
+                        if (++seen == 5u) {
+                            throw std::runtime_error("simulated layer load failure");
+                        }
+                    });
+                CHECK_FALSE(executor.load_bundle(manifest, bundle_dir, &err));
+                CHECK(executor.layer_count() == 0u);
+                CHECK(executor.bundle_reserved_bytes() == 0u);
+                CHECK(executor.surface_reserved_bytes() == 0u);
+                CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Weights) == base_weights);
+                CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) == base_scratch);
+            }
+
+            // 5. Re-load and verify executor destruction releases ANE residency and surface bytes.
+            {
+                m1infer::core::Qwen35AneExecutor executor(
+                    runner.config(), &ledger,
+                    [](std::uint32_t, std::uint32_t, const std::string&) {});
+                REQUIRE(executor.load_bundle(manifest, bundle_dir, &err));
+                CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Weights) ==
+                      base_weights + expected_reserved);
+                CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) ==
+                      base_scratch + executor.surface_reserved_bytes());
+            }
+            CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Weights) == base_weights);
+            CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) == base_scratch);
         }
         // After runner destruction, only base Metal weights remain.
         CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Weights) == base_weights);
@@ -1222,30 +1232,39 @@ TEST_CASE("Qwen35PrefillRunner retains multiple buckets for the same ANE layer a
 
             std::vector<std::uint32_t> buckets_seen;
             std::string err;
-            REQUIRE(runner.prefill_runner().load_ane_bundle(
-                manifest, bundle_dir, &err,
+            m1infer::core::Qwen35AneExecutor executor(
+                runner.config(), &ledger,
                 [&](std::uint32_t layer_idx, std::uint32_t bucket_tokens, const std::string&) {
                     CHECK(layer_idx == 0u);
                     buckets_seen.push_back(bucket_tokens);
-                }));
+                });
+            REQUIRE(executor.load_bundle(manifest, bundle_dir, &err));
             REQUIRE(buckets_seen.size() == 2u);
-            CHECK(runner.prefill_runner().has_ane_layer(0u));
-            CHECK_FALSE(runner.prefill_runner().has_ane_layer(1u));
-            CHECK(runner.ane_layer_count() == 2u);
-            CHECK(runner.ane_bundle_bytes() == expected_raw_bytes);
-            CHECK(runner.ane_bundle_reserved_bytes() == expected_reserved);
-            CHECK(runner.prefill_runner().ane_surface_reserved_bytes() > 0u);
+            CHECK(executor.has_layer(0u));
+            CHECK_FALSE(executor.has_layer(1u));
+            CHECK(executor.layer_count() == 2u);
+            CHECK(executor.bundle_bytes() == expected_raw_bytes);
+            CHECK(executor.bundle_reserved_bytes() == expected_reserved);
+            CHECK(executor.surface_reserved_bytes() > 0u);
             CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Weights) ==
                   base_weights + expected_reserved);
             CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) ==
-                  base_scratch + runner.prefill_runner().ane_surface_reserved_bytes());
+                  base_scratch + executor.surface_reserved_bytes());
 
-            runner.prefill_runner().clear_ane_layers();
-            CHECK_FALSE(runner.prefill_runner().has_ane_layer(0u));
-            CHECK(runner.ane_layer_count() == 0u);
-            CHECK(runner.ane_bundle_bytes() == 0u);
-            CHECK(runner.ane_bundle_reserved_bytes() == 0u);
-            CHECK(runner.prefill_runner().ane_surface_reserved_bytes() == 0u);
+            // Bucket lookup reuses AneShapeBuckets: exact match, >=50% util padding for M>=64.
+            CHECK(executor.select_bucket(0u, 64u) == 64u);
+            CHECK(executor.select_bucket(0u, 128u) == 128u);
+            CHECK(executor.select_bucket(0u, 65u) == 128u);  // 65*2 >= 128
+            CHECK(executor.select_bucket(0u, 32u) == 0u);    // M < 64 non-exact
+            CHECK(executor.select_bucket(0u, 129u) == 0u);   // exceeds max bucket
+            CHECK(executor.select_bucket(1u, 64u) == 0u);    // unloaded layer
+
+            executor.clear();
+            CHECK_FALSE(executor.has_layer(0u));
+            CHECK(executor.layer_count() == 0u);
+            CHECK(executor.bundle_bytes() == 0u);
+            CHECK(executor.bundle_reserved_bytes() == 0u);
+            CHECK(executor.surface_reserved_bytes() == 0u);
             CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Weights) == base_weights);
             CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) == base_scratch);
         }

@@ -28,6 +28,53 @@ inline constexpr std::uint32_t kQuantTypeCount = 10;
 static_assert(static_cast<std::uint32_t>(QuantType::Q5_0) + 1u == kQuantTypeCount,
               "kQuantTypeCount must cover every QuantType");
 
+// Single source of truth for QuantType display name, shader suffix, and block
+// geometry across kernels, core helpers, and tests.
+struct QuantTypeInfo {
+    const char* name;          // Display name, e.g. "Q5_0"
+    const char* suffix;        // Lowercase shader suffix, e.g. "q5_0"
+    std::uint32_t block_size;  // Elements per block (1 for F32/F16)
+    std::uint32_t block_bytes; // Bytes per block
+};
+
+constexpr QuantTypeInfo quant_type_info(QuantType t) {
+    switch (t) {
+        case QuantType::F32:    return {"F32", "f32", 1u, 4u};
+        case QuantType::F16:    return {"F16", "f16", 1u, 2u};
+        case QuantType::Q8_0:   return {"Q8_0", "q8_0", 32u, 34u};
+        case QuantType::Q4_K:   return {"Q4_K", "q4_k", 256u, 144u};
+        case QuantType::Q5_K:   return {"Q5_K", "q5_k", 256u, 176u};
+        case QuantType::Q6_K:   return {"Q6_K", "q6_k", 256u, 210u};
+        case QuantType::IQ4_XS: return {"IQ4_XS", "iq4_xs", 256u, 136u};
+        case QuantType::IQ4_NL: return {"IQ4_NL", "iq4_nl", 32u, 18u};
+        case QuantType::IQ3_S:  return {"IQ3_S", "iq3_s", 256u, 110u};
+        case QuantType::Q5_0:   return {"Q5_0", "q5_0", 32u, 22u};
+    }
+    return {"UNKNOWN", "", 0u, 0u};
+}
+
+constexpr const char* quant_type_name(QuantType t) {
+    return quant_type_info(t).name;
+}
+
+constexpr const char* quant_type_suffix(QuantType t) {
+    return quant_type_info(t).suffix;
+}
+
+constexpr std::uint32_t quant_block_size(QuantType t) {
+    return quant_type_info(t).block_size;
+}
+
+constexpr std::uint32_t quant_block_bytes(QuantType t) {
+    return quant_type_info(t).block_bytes;
+}
+
+constexpr std::size_t quant_row_bytes(QuantType t, std::uint32_t K) {
+    const auto info = quant_type_info(t);
+    if (info.block_size == 0u) return 0u;
+    return (static_cast<std::size_t>(K) / info.block_size) * info.block_bytes;
+}
+
 struct TopKCandidate {
     float logit;
     std::uint32_t token_id;

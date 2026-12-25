@@ -9,8 +9,18 @@
 
 namespace m1infer::core {
 
+// Re-export the single source of truth for QuantType metadata defined in
+// m1infer/metal/dense_kernels.hpp so callers in core have one include.
+using metal::QuantTypeInfo;
+using metal::quant_block_bytes;
+using metal::quant_block_size;
+using metal::quant_row_bytes;
+using metal::quant_type_info;
+using metal::quant_type_name;
+using metal::quant_type_suffix;
+
 // Maps a GGUF/WeightPack tensor type to the Metal kernel QuantType across all
-// 7 v1 quant formats (Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS, IQ4_NL, IQ3_S) plus
+// 8 v1 quant formats (Q5_0, Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS, IQ4_NL, IQ3_S) plus
 // F16 and F32. Throws std::runtime_error for unsupported types.
 inline metal::QuantType to_metal_quant(weights::GgmlType t,
                                        std::string_view context = {}) {
