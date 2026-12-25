@@ -331,11 +331,9 @@ struct Qwen3NextTraits : Qwen35Traits {
         if (!extra.draft_runner || sampling.temperature != 0.0f || generated.empty()) {
             return false;
         }
-        core::Qwen3NextTargetBackendAdapter target(runner, state);
-        core::Qwen2DraftBackendAdapter draft(*extra.draft_runner);
         const core::AdaptiveSpecConfig k_cfg = resolve_spec_config(
             spec_config, core::AdaptiveSpecConfig::qwen3next_default());
-        core::Qwen3NextSpeculator spec(target, draft, extra.draft_sync, k_cfg);
+        core::Qwen3NextSpeculator spec(runner, state, *extra.draft_runner, extra.draft_sync, k_cfg);
         spec.reset(prompt_ids, generated.back());
 
         SpecTurnHooks hooks;

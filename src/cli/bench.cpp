@@ -1010,10 +1010,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         std::vector<std::int32_t> out;
                         if (is_stop(first.token_id)) return out;
                         out.push_back(first.token_id);
-                        m1infer::core::Qwen3NextTargetBackendAdapter target(*moe_runner, run_state);
-                        m1infer::core::Qwen2DraftBackendAdapter draft(*draft_runner);
-                        m1infer::core::Qwen3NextSpeculator spec(target, draft, warm_draft_sync,
-                                                                spec_k_cfg);
+                        m1infer::core::Qwen3NextSpeculator spec(*moe_runner, run_state, *draft_runner,
+                                                                warm_draft_sync, spec_k_cfg);
                         spec.reset(ctx, first.token_id);
                         bool stop_hit = false;
                         while (out.size() < max_tokens && !stop_hit) {
@@ -1183,11 +1181,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         static_cast<std::int32_t>(first_cands[0].token_id);
                     if (!is_stop(first_tok)) {
                         generated.push_back(first_tok);
-                        m1infer::core::Qwen3NextTargetBackendAdapter target(*moe_runner, state);
-                        m1infer::core::Qwen2DraftBackendAdapter draft(*draft_runner);
                         m1infer::core::Qwen3NextDraftSync draft_sync;
-                        m1infer::core::Qwen3NextSpeculator spec(target, draft, draft_sync,
-                                                                spec_k_cfg);
+                        m1infer::core::Qwen3NextSpeculator spec(*moe_runner, state, *draft_runner,
+                                                                draft_sync, spec_k_cfg);
                         spec.reset(prompt_ids, first_tok);
                         bool stop_hit = false;
                         while (generated.size() < max_tokens && !stop_hit) {
