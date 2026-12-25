@@ -947,4 +947,69 @@ TEST_CASE("Qwen35MoeRunner tracks MTLHeap scratch in MemoryLedger and bounds chu
     CHECK(ledger.reserved_bytes() == 0);
 }
 
+TEST_CASE("Qwen35MoeRunner forward_verify_batch matches sequential decode_step logits bitwise") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_verify_parity.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path, /*mixed_expert_types=*/false, /*near_tied_router=*/true);
+    auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    auto cfg = Qwen35Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+
+    const std::vector<std::int32_t> prompt = {11, 22, 33, 44, 55};
+    const std::vector<std::int32_t> batch = {66, 77, 88, 99};
+
+    for (bool deferred_miss : {false, true}) {
+        CAPTURE(deferred_miss);
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.expert_cache_capacity_bytes_override = 32ULL * slot_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+        Qwen35MoeRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 64;
+        ropts.deferred_miss_decode = deferred_miss;
+        ropts.pipeline_expert_io = false;
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+
+        // Reference: sequential decode_step (M=1).
+        auto state_seq = runner->create_prefix_state(256);
+        runner->prefill(prompt, state_seq, 0);
+        std::vector<std::vector<float>> seq_logits;
+        const std::uint32_t start_pos = static_cast<std::uint32_t>(prompt.size());
+        for (std::uint32_t i = 0; i < batch.size(); ++i) {
+            runner->decode_step(batch[i], start_pos + i, state_seq, 1);
+            const float* lp = runner->logits_ptr();
+            seq_logits.emplace_back(lp, lp + cfg.vocab_size);
+        }
+
+        // Candidate: batched forward_verify_batch (M=2, then M=4) with prefill_math=false.
+        for (std::uint32_t m : {2u, 4u}) {
+            CAPTURE(m);
+            auto state_bat = runner->create_prefix_state(256);
+            runner->prefill(prompt, state_bat, 0);
+            runner->forward_verify_batch(std::span<const std::int32_t>(batch.data(), m),
+                                         start_pos, state_bat);
+            std::size_t diffs = 0;
+            float max_diff = 0.0f;
+            for (std::uint32_t r = 0; r < m; ++r) {
+                runner->run_lm_head_wait(r);
+                const float* lp = runner->logits_ptr();
+                for (std::uint32_t v = 0; v < cfg.vocab_size; ++v) {
+                    const float d = std::fabs(lp[v] - seq_logits[r][v]);
+                    if (lp[v] != seq_logits[r][v]) {
+                        ++diffs;
+                        max_diff = std::max(max_diff, d);
+                    }
+                }
+            }
+            CHECK_MESSAGE(diffs == 0, "m=" << m << " deferred_miss=" << deferred_miss
+                                           << " diffs=" << diffs << " max_diff=" << max_diff);
+        }
+
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+    }
+}
+
 } // namespace

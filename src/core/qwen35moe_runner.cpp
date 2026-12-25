@@ -396,14 +396,26 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                   true, false, prefill_math);
     if (gpu_router) {
         // Router top-k and expert row-offset resolution stay on the GPU, so a
-        // fully cache-hit layer never reads router logits back to the host.
+        // fully cache-hit layer never reads router logits back to the host and
+        // batched verify (M = 2..8) uses bitwise-identical routing to M = 1.
         kernels_.encode_barrier(cmd_buf);
-        kernels_.encode_topk(cmd_buf, sb, off_router_logits_, sb, off_router_candidates_, sb,
-                             off_topk_scratch_, cfg_.n_experts, cfg_.top_k_experts, false);
-        moe_kernels_.encode_router_finalize(
-            cmd_buf, sb, off_router_candidates_, sb, off_router_logits_, sb, rb.slot_table, sb,
-            rb.topk_ids, sb, rb.topk_weights, sb, rb.topk_slots, sb, rb.miss_flag,
-            cfg_.n_experts, cfg_.top_k_experts, /*renormalize=*/true);
+        const std::size_t n_exp = cfg_.n_experts;
+        const std::size_t top_k = cfg_.top_k_experts;
+        for (std::uint32_t t = 0; t < M; ++t) {
+            if (t > 0u) {
+                kernels_.encode_barrier(cmd_buf);
+            }
+            const std::size_t logits_off_t =
+                off_router_logits_ + static_cast<std::size_t>(t) * n_exp * sizeof(float);
+            kernels_.encode_topk(cmd_buf, sb, logits_off_t, sb, off_router_candidates_, sb,
+                                 off_topk_scratch_, cfg_.n_experts, cfg_.top_k_experts, false);
+            moe_kernels_.encode_router_finalize(
+                cmd_buf, sb, off_router_candidates_, sb, logits_off_t, sb, rb.slot_table,
+                sb, rb.topk_ids + static_cast<std::size_t>(t) * top_k * sizeof(std::uint32_t),
+                sb, rb.topk_weights + static_cast<std::size_t>(t) * top_k * sizeof(float),
+                sb, rb.topk_slots + static_cast<std::size_t>(t) * top_k * sizeof(metal::MoEExpertSlot),
+                sb, rb.miss_flag, cfg_.n_experts, cfg_.top_k_experts, /*renormalize=*/true);
+        }
     }
 }
 
@@ -729,9 +741,10 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     if (cur_prefetch.active && cur_prefetch.layer != l) {
         cur_prefetch = {};
     }
-    // Decode (one token) keeps the router on the GPU; the full slot table is
-    // indexed by expert id, so the host does not need the routed ids first.
-    const bool gpu_router = !mode_a && chunk_n == 1 && !act.prefill_math;
+    // Decode and small-M speculative verify (prefill_math == false) keep the
+    // router on the GPU so top-k selection and FP32 softmax weights match
+    // bitwise between M = 1 decode and M > 1 verify.
+    const bool gpu_router = !mode_a && !act.prefill_math;
     if (gpu_router) {
         prof.start();
         build_slot_table_from_cache();
