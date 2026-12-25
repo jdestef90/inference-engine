@@ -1,4 +1,5 @@
 #include <m1infer/server/generation_engine.hpp>
+#include <m1infer/server/spec_turn_driver.hpp>
 
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/gemma4_mtp.hpp>
@@ -228,7 +229,9 @@ struct Qwen35Traits {
                                core::MemoryLedger&, ExtraState&) {}
     template <typename EmitFn, typename EnsurePagesFn>
     static bool run_mtp_decode(ExtraState&, DenseRunner&, PrefixPool&,
-                               core::ActivePrefixState&, const ResolvedSampling&,
+                               core::ActivePrefixState&,
+                               const std::optional<core::AdaptiveSpecConfig>&,
+                               const ResolvedSampling&,
                                const core::SamplingParams&, std::uint32_t, std::uint32_t,
                                std::vector<std::int32_t>&,
                                const GenerationCallbacks&, GenerationResult&,
@@ -239,6 +242,7 @@ struct Qwen35Traits {
     static bool run_moe_speculative(ExtraState&, MoeRunner&, PrefixPool&,
                                     core::ActivePrefixState&,
                                     std::span<const std::int32_t>,
+                                    const std::optional<core::AdaptiveSpecConfig>&,
                                     const ResolvedSampling&, const core::SamplingParams&,
                                     std::uint32_t, std::uint32_t,
                                     std::vector<std::int32_t>&,
@@ -279,7 +283,9 @@ struct Qwen3NextTraits : Qwen35Traits {
                            const DenseRunner&, ExtraState&) {}
     template <typename EmitFn, typename EnsurePagesFn>
     static bool run_mtp_decode(ExtraState&, DenseRunner&, PrefixPool&,
-                               core::ActivePrefixState&, const ResolvedSampling&,
+                               core::ActivePrefixState&,
+                               const std::optional<core::AdaptiveSpecConfig>&,
+                               const ResolvedSampling&,
                                const core::SamplingParams&, std::uint32_t, std::uint32_t,
                                std::vector<std::int32_t>&,
                                const GenerationCallbacks&, GenerationResult&,
@@ -311,6 +317,7 @@ struct Qwen3NextTraits : Qwen35Traits {
     static bool run_moe_speculative(ExtraState& extra, MoeRunner& runner, PrefixPool& prefix_pool,
                                     core::ActivePrefixState& state,
                                     std::span<const std::int32_t> prompt_ids,
+                                    const std::optional<core::AdaptiveSpecConfig>& spec_config,
                                     const ResolvedSampling& sampling,
                                     const core::SamplingParams& params,
                                     std::uint32_t prompt_len, std::uint32_t gen_cap,
@@ -319,75 +326,38 @@ struct Qwen3NextTraits : Qwen35Traits {
                                     GenerationResult& result, EmitFn&& emit_token,
                                     EnsurePagesFn&& ensure_pages, std::uint32_t& pos,
                                     bool& hit_length, bool& budget_cut) {
+        (void)prefix_pool;
+        (void)prompt_len;
         if (!extra.draft_runner || sampling.temperature != 0.0f || generated.empty()) {
             return false;
         }
         core::Qwen3NextTargetBackendAdapter target(runner, state);
         core::Qwen2DraftBackendAdapter draft(*extra.draft_runner);
-        core::AdaptiveSpecConfig k_cfg = core::AdaptiveSpecConfig::qwen3next_default();
+        const core::AdaptiveSpecConfig k_cfg = resolve_spec_config(
+            spec_config, core::AdaptiveSpecConfig::qwen3next_default());
         core::Qwen3NextSpeculator spec(target, draft, extra.draft_sync, k_cfg);
         spec.reset(prompt_ids, generated.back());
-        bool stop_hit = false;
-        while (!hit_length && generated.size() < gen_cap && !stop_hit) {
-            if (callbacks.should_abort && callbacks.should_abort()) {
-                result.stop = StopKind::Aborted;
-                break;
-            }
-            const std::uint32_t max_k = spec.adaptive_k().config().max_k;
-            ensure_pages(state.current_seq_len + max_k + 1u);
-            const auto round = spec.step(
-                static_cast<std::uint32_t>(gen_cap - generated.size()));
-            for (std::size_t i = 0; i < round.emitted.size(); ++i) {
-                const std::int32_t tok = round.emitted[i];
-                if (std::find(params.stop_tokens.begin(), params.stop_tokens.end(),
-                              tok) != params.stop_tokens.end()) {
-                    // Roll back target KV + GDN/conv1d state and draft KV/sync
-                    // to the exact emitted token boundary (recent_tokens.size())
-                    // before returning so Session::finish's kv <= recent_tokens
-                    // guard and PrefixCache checkpoints stay consistent.
-                    (void)spec.rollback_emitted_tail(static_cast<std::uint32_t>(i));
-                    stop_hit = true;
-                    break;
-                }
-                emit_token(tok);
-                if (generated.size() >= gen_cap) {
-                    hit_length = true;
-                    break;
-                }
-                if (callbacks.should_inject_reasoning_close &&
-                    callbacks.should_inject_reasoning_close()) {
-                    // Roll back target KV + GDN/conv1d state and draft KV/sync
-                    // to prompt_len + generated.size() - 1 so maybe_inject_close
-                    // can step from generated.back() with exact recurrent state.
-                    (void)prefix_pool;
-                    const std::uint32_t rollback_len =
-                        spec.rollback_emitted_tail(static_cast<std::uint32_t>(i));
-                    (void)prompt_len;
-                    pos = rollback_len;
-                    budget_cut = true;
-                    return false;
-                }
-            }
-        }
-        pos = state.current_seq_len;
-        if (std::getenv("M1INFER_STAGE_PROFILE") != nullptr) {
-            const auto& s = spec.stats();
-            std::fprintf(stderr,
-                         "[qwen3next-spec] rounds=%llu drafted=%llu accepted=%llu "
-                         "emitted=%llu bonus=%llu rollbacks=%llu fallback=%llu "
-                         "accept_rate=%.3f tok_per_round=%.3f draft_ms=%.2f "
-                         "verify_ms=%.2f rollback_ms=%.2f final_k=%u\n",
-                         (unsigned long long)(s.steps - s.fallback_tokens),
-                         (unsigned long long)s.drafted,
-                         (unsigned long long)s.accepted,
-                         (unsigned long long)s.emitted,
-                         (unsigned long long)s.bonus_tokens,
-                         (unsigned long long)s.rollbacks,
-                         (unsigned long long)s.fallback_tokens,
-                         s.accept_rate(), s.tokens_per_step(),
-                         s.draft_ms, s.verify_ms, s.rollback_ms, s.final_k);
-        }
-        return true;
+
+        SpecTurnHooks hooks;
+        hooks.current_seq_len = [&state]() -> std::uint32_t {
+            return state.current_seq_len;
+        };
+        hooks.step_round = [&spec](std::uint32_t remaining) -> std::vector<std::int32_t> {
+            return spec.step(remaining).emitted;
+        };
+        hooks.rollback_to_index = [&spec](std::uint32_t keep_emitted) -> std::uint32_t {
+            return spec.rollback_emitted_tail(keep_emitted);
+        };
+        hooks.stats = [&spec]() -> const core::SpecDecodeStats& {
+            return spec.stats();
+        };
+        hooks.max_draft_k = spec.adaptive_k().config().max_k;
+        hooks.log_opts = SpecTurnLogOptions{"qwen3next-spec", "M1INFER_STAGE_PROFILE", nullptr};
+
+        return drive_speculative_turn(
+            hooks, params.stop_tokens, gen_cap, generated, callbacks, result,
+            std::forward<EmitFn>(emit_token), std::forward<EnsurePagesFn>(ensure_pages),
+            pos, hit_length, budget_cut);
     }
 };
 
@@ -465,6 +435,7 @@ struct Gemma4Traits {
     template <typename EmitFn, typename EnsurePagesFn>
     static bool run_mtp_decode(ExtraState& extra, DenseRunner& runner, PrefixPool& prefix_pool,
                                core::ActivePrefixState& state,
+                               const std::optional<core::AdaptiveSpecConfig>& spec_config,
                                const ResolvedSampling& sampling,
                                const core::SamplingParams& params,
                                std::uint32_t prompt_len, std::uint32_t gen_cap,
@@ -479,74 +450,47 @@ struct Gemma4Traits {
         // GPU-chained gemma4-assistant MTP (ticket #27): greedy only —
         // verification accepts on exact argmax equality, so the emitted
         // stream is bit-identical to the non-draft greedy path.
+        const core::AdaptiveSpecConfig k_cfg = resolve_spec_config(
+            spec_config,
+            core::AdaptiveSpecConfig::gemma4_mtp_default(core::kGemma4MtpTunedDraftCap,
+                                                         core::kGemma4MtpMaxDraftSteps));
         core::Gemma4MtpSpeculator spec(
             runner, *extra.draft_runner,
             [&prefix_pool](core::ActivePrefixState& s, std::uint32_t new_len) {
                 (void)prefix_pool.rollback_kv_tail(s, new_len);
-            });
+            },
+            k_cfg);
         spec.reset(generated.back(), prompt_len, runner.last_h_nextn_f16());
-        bool stop_hit = false;
-        while (!hit_length && generated.size() < gen_cap && !stop_hit) {
-            if (callbacks.should_abort && callbacks.should_abort()) {
-                result.stop = StopKind::Aborted;
-                break;
+
+        std::uint32_t round_base_len = prompt_len;
+        SpecTurnHooks hooks;
+        hooks.current_seq_len = [&state]() -> std::uint32_t {
+            return state.current_seq_len;
+        };
+        hooks.step_round =
+            [&spec, &state, &generated, prompt_len, &round_base_len](
+                std::uint32_t remaining) -> std::vector<std::int32_t> {
+            round_base_len = prompt_len + static_cast<std::uint32_t>(generated.size());
+            return spec.step(state, remaining).emitted;
+        };
+        hooks.rollback_to_index =
+            [&prefix_pool, &state, &round_base_len](std::uint32_t keep_emitted) -> std::uint32_t {
+            const std::uint32_t target_kv_len = round_base_len + keep_emitted;
+            if (state.current_seq_len > target_kv_len) {
+                (void)prefix_pool.rollback_kv_tail(state, target_kv_len);
             }
-            ensure_pages(state.current_seq_len + core::kGemma4MtpMaxDraftSteps + 1u);
-            const auto round = spec.step(
-                state, static_cast<std::uint32_t>(gen_cap - generated.size()));
-            for (std::int32_t tok : round.emitted) {
-                if (std::find(params.stop_tokens.begin(), params.stop_tokens.end(),
-                              tok) != params.stop_tokens.end()) {
-                    // Truncate any KV rows written for this stop token and
-                    // subsequent accepted drafts in the round so PrefixCache
-                    // commit matches recent_tokens exactly.
-                    const std::uint32_t target_kv_len =
-                        prompt_len + static_cast<std::uint32_t>(generated.size());
-                    if (state.current_seq_len > target_kv_len) {
-                        (void)prefix_pool.rollback_kv_tail(state, target_kv_len);
-                    }
-                    stop_hit = true;
-                    break;
-                }
-                emit_token(tok);
-                if (generated.size() >= gen_cap) {
-                    hit_length = true;
-                    break;
-                }
-                if (callbacks.should_inject_reasoning_close &&
-                    callbacks.should_inject_reasoning_close()) {
-                    const std::uint32_t rollback_len =
-                        prompt_len + static_cast<std::uint32_t>(generated.size()) - 1u;
-                    (void)prefix_pool.rollback_kv_tail(state, rollback_len);
-                    pos = rollback_len;
-                    budget_cut = true;
-                    return false;
-                }
-            }
-        }
-        // Decode attribution (#54, #238): acceptance, per-round yield, and
-        // unsplit draft/verify timings. Use M1INFER_MTP_STATS=1 for zero-split
-        // attribution without triggering StageProfiler's per-layer waits.
-        if (std::getenv("M1INFER_MTP_STATS") != nullptr ||
-            std::getenv("M1INFER_STAGE_PROFILE") != nullptr) {
-            const auto& s = spec.stats();
-            std::fprintf(stderr,
-                         "[mtp] rounds=%llu draft_rounds=%llu offered=%llu accepted=%llu "
-                         "tokens=%llu rollbacks=%llu rolled_back=%llu accept_rate=%.3f "
-                         "offered_per_round=%.3f accepted_per_round=%.3f tokens_per_round=%.3f "
-                         "draft_ms=%.2f verify_ms=%.2f rollback_ms=%.2f "
-                         "mean_draft_ms=%.2f mean_verify_ms=%.2f\n",
-                         (unsigned long long)s.steps, (unsigned long long)s.draft_rounds,
-                         (unsigned long long)s.drafted,
-                         (unsigned long long)s.accepted,
-                         (unsigned long long)s.emitted,
-                         (unsigned long long)s.rollbacks,
-                         (unsigned long long)s.tokens_rolled_back, s.accept_rate(),
-                         s.offered_per_step(), s.accepted_per_step(), s.tokens_per_step(),
-                         s.draft_ms, s.verify_ms, s.rollback_ms,
-                         s.mean_draft_ms(), s.mean_verify_ms());
-        }
-        return true;
+            return target_kv_len;
+        };
+        hooks.stats = [&spec]() -> const core::SpecDecodeStats& {
+            return spec.stats();
+        };
+        hooks.max_draft_k = std::max(k_cfg.max_k, core::kGemma4MtpMaxDraftSteps);
+        hooks.log_opts = SpecTurnLogOptions{"mtp", "M1INFER_MTP_STATS", "M1INFER_STAGE_PROFILE"};
+
+        return drive_speculative_turn(
+            hooks, params.stop_tokens, gen_cap, generated, callbacks, result,
+            std::forward<EmitFn>(emit_token), std::forward<EnsurePagesFn>(ensure_pages),
+            pos, hit_length, budget_cut);
     }
     static void load_moe_extra(const RealEngineConfig&, const core::ModelDescriptor&,
                                core::MemoryLedger&, ExtraState&) {}
@@ -554,6 +498,7 @@ struct Gemma4Traits {
     static bool run_moe_speculative(ExtraState&, MoeRunner&, PrefixPool&,
                                     core::ActivePrefixState&,
                                     std::span<const std::int32_t>,
+                                    const std::optional<core::AdaptiveSpecConfig>&,
                                     const ResolvedSampling&, const core::SamplingParams&,
                                     std::uint32_t, std::uint32_t,
                                     std::vector<std::int32_t>&,
@@ -1133,8 +1078,8 @@ private:
             if (owner_.moe_runner_) {
                 const bool ran = Traits::run_moe_speculative(
                     owner_.extra_, *owner_.moe_runner_, *owner_.prefix_pool_, state_, ids_,
-                    dl.sampling, dl.params, dl.prompt_len, dl.gen_cap, dl.generated,
-                    dl.callbacks, dl.result, dl.emit_token,
+                    owner_.cfg_.spec_config, dl.sampling, dl.params, dl.prompt_len, dl.gen_cap,
+                    dl.generated, dl.callbacks, dl.result, dl.emit_token,
                     [this](std::uint32_t target) { ensure_pages(target); }, pos_,
                     dl.hit_length, dl.budget_cut);
                 ran_mtp_ = ran;
@@ -1142,9 +1087,9 @@ private:
             }
             if (!owner_.runner_) return false;
             const bool ran = Traits::run_mtp_decode(
-                owner_.extra_, *owner_.runner_, *owner_.prefix_pool_, state_, dl.sampling,
-                dl.params, dl.prompt_len, dl.gen_cap, dl.generated, dl.callbacks, dl.result,
-                dl.emit_token,
+                owner_.extra_, *owner_.runner_, *owner_.prefix_pool_, state_,
+                owner_.cfg_.spec_config, dl.sampling, dl.params, dl.prompt_len, dl.gen_cap,
+                dl.generated, dl.callbacks, dl.result, dl.emit_token,
                 [this](std::uint32_t target) { ensure_pages(target); }, pos_,
                 dl.hit_length, dl.budget_cut);
             ran_mtp_ = ran;

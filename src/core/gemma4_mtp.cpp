@@ -461,8 +461,9 @@ std::vector<std::int32_t> Gemma4AssistantRunner::draft_chain(
 
 Gemma4MtpSpeculator::Gemma4MtpSpeculator(Gemma4Runner& target,
                                          Gemma4AssistantRunner& draft,
-                                         RollbackFn rollback_fn)
-    : target_(target), draft_(draft), rollback_fn_(std::move(rollback_fn)) {
+                                         RollbackFn rollback_fn,
+                                         const AdaptiveSpecConfig& k_cfg)
+    : target_(target), draft_(draft), rollback_fn_(std::move(rollback_fn)), adaptive_(k_cfg) {
     if (!rollback_fn_) {
         throw std::invalid_argument("Gemma4MtpSpeculator: rollback functor is required");
     }
