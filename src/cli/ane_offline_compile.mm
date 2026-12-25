@@ -1,7 +1,6 @@
 #include "ane_offline_compile.hpp"
 
 #include <m1infer/core/ane_bundle.hpp>
-#include <m1infer/metal/ane_layer_model.hpp>
 
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
@@ -22,14 +21,6 @@ std::string ns_error_message(NSError* err, const char* fallback) {
 }
 
 } // namespace
-
-std::string ane_host_os_version() {
-    return metal::ane_host_os_version();
-}
-
-std::string ane_host_gpu_name() {
-    return metal::ane_host_gpu_name();
-}
 
 std::uint64_t ane_compile_mlpackage_offline(const std::filesystem::path& mlpackage_dir,
                                             const std::filesystem::path& dst_mlmodelc_dir) {

@@ -23,13 +23,6 @@ namespace m1infer::core {
 
 namespace {
 
-std::uint16_t f32_to_f16_bits(float value) {
-    _Float16 h = static_cast<_Float16>(value);
-    std::uint16_t bits = 0;
-    std::memcpy(&bits, &h, sizeof(bits));
-    return bits;
-}
-
 std::vector<std::uint32_t> normalize_u32_list(std::vector<std::uint32_t> values) {
     std::sort(values.begin(), values.end());
     values.erase(std::unique(values.begin(), values.end()), values.end());
@@ -352,7 +345,7 @@ AneGdnLayerSpec load_gdn_layer_spec(const weights::GgufFile& gguf,
     spec.w_ssm_out = quantize_linear_u8_per_channel(w_ssm_out.data(), spec.d_model, spec.gate_dim);
     spec.w_post_norm_f16.resize(spec.d_model);
     for (std::uint32_t i = 0; i < spec.d_model; ++i) {
-        spec.w_post_norm_f16[i] = f32_to_f16_bits(w_post_norm[i]);
+        spec.w_post_norm_f16[i] = ane_f32_to_f16_bits(w_post_norm[i]);
     }
     spec.w_ffn_gate = quantize_linear_u8_per_channel(w_ffn_gate.data(), spec.d_ff, spec.d_model);
     spec.w_ffn_up = quantize_linear_u8_per_channel(w_ffn_up.data(), spec.d_ff, spec.d_model);

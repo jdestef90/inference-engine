@@ -11,6 +11,9 @@
 
 namespace m1infer::core {
 
+// Converts float32 to IEEE 754 binary16 bit representation (round-to-nearest-even).
+std::uint16_t ane_f32_to_f16_bits(float value);
+
 // MIL data types (from apple/coremltools mlmodel/format/MIL.proto).
 enum class MilDataType : std::uint32_t {
     Bool = 1,

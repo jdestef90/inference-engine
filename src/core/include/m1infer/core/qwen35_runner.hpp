@@ -163,8 +163,8 @@ public:
     std::uint64_t scratch_reserved_bytes() const { return scratch_reserved_; }
     void* scratch_heap() const { return scratch_.native_heap(); }
 
-    // Stage 1a ANE single-layer hook (ticket #234). Default-off: when no ANE
-    // layer is attached, run_layer_stage follows the unmodified Metal path.
+    // Stage 2b ANE prefill bundle/layer hook. Default-off: when no ANE layer
+    // is attached, run_layer_stage follows the unmodified Metal path.
     struct AneSyncCallbacks {
         std::function<void()> flush_and_wait;
         std::function<void*()> reopen_encoder;
@@ -187,16 +187,25 @@ public:
                          const AneLayerAttachFn& attach_fn = {});
     bool has_ane_layer(std::uint32_t layer_idx) const;
     std::uint32_t ane_layer_count() const {
-        return ane_bundle_layer_count_ > 0 ? ane_bundle_layer_count_
-                                           : static_cast<std::uint32_t>(ane_layers_.size());
+        return static_cast<std::uint32_t>(ane_layers_.size());
     }
     std::uint64_t ane_bundle_bytes() const { return ane_bundle_bytes_; }
     std::uint64_t ane_bundle_reserved_bytes() const { return ane_bundle_reserved_; }
+    std::uint64_t ane_surface_reserved_bytes() const { return ane_surface_reserved_; }
     void set_ane_sync_callbacks(AneSyncCallbacks callbacks);
     void clear_ane_layers();
 
 private:
     struct AneLayerState;
+    static constexpr std::uint64_t ane_layer_key(std::uint32_t layer_idx,
+                                                 std::uint32_t bucket_tokens) {
+        return (static_cast<std::uint64_t>(layer_idx) << 32) |
+               static_cast<std::uint64_t>(bucket_tokens);
+    }
+    void insert_ane_layer_state(std::uint32_t layer_idx,
+                                std::uint32_t bucket_tokens,
+                                std::unique_ptr<AneLayerState> state);
+    void ensure_wy_scratch(std::uint32_t n_tokens);
     Qwen35Config cfg_;
     metal::DenseKernels& kernels_;
     metal::PagedAttention& paged_attn_;
@@ -227,10 +236,10 @@ private:
     std::size_t off_topk_out_[2] = {0, 0};
     std::size_t off_token_ids_ = 0;
 
-    std::unordered_map<std::uint32_t, std::unique_ptr<AneLayerState>> ane_layers_;
-    std::uint32_t ane_bundle_layer_count_ = 0;
+    std::unordered_map<std::uint64_t, std::unique_ptr<AneLayerState>> ane_layers_;
     std::uint64_t ane_bundle_bytes_ = 0;
     std::uint64_t ane_bundle_reserved_ = 0;
+    std::uint64_t ane_surface_reserved_ = 0;
     AneSyncCallbacks ane_sync_{};
 };
 
