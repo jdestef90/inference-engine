@@ -56,6 +56,15 @@ m1infer_add_test(test_ane_prefill
   SOURCES test_ane_prefill.cpp
   LIBS m1infer::core)
 
+# Native zero-dependency C++ MIL wire-writer + CoreML/ANE load & parity (#235).
+m1infer_add_test(test_ane_mil_writer
+  SOURCES test_ane_mil_writer.mm
+  LIBS m1infer::core "-framework CoreML" "-framework Foundation")
+set_source_files_properties(test_ane_mil_writer.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+target_compile_definitions(test_ane_mil_writer
+  PRIVATE M1INFER_ANE_STAGE1A_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures/ane_stage1a_qwen35_l0")
+
 # Zero-copy IOSurface handoff between Metal and CoreML/ANE (ticket #214).
 m1infer_add_test(test_ane_shared_surface
   SOURCES test_ane_shared_surface.mm
