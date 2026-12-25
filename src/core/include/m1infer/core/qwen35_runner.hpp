@@ -22,10 +22,11 @@
 #include <memory>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace m1infer::core {
+
+class Qwen35AneExecutor;
 
 struct Qwen35Config {
     std::uint32_t n_layers = 32;
@@ -169,42 +170,28 @@ public:
         std::function<void()> flush_and_wait;
         std::function<void*()> reopen_encoder;
     };
-    using AneLayerAttachFn = std::function<void(std::uint32_t layer_idx,
-                                                std::uint32_t bucket_tokens,
-                                                const std::string& model_path)>;
     void attach_ane_layer(std::uint32_t layer_idx,
                           std::uint32_t bucket_tokens,
                           const std::string& model_path);
     // Loads every `compiled: true` layer from a validated ANE Prefill Bundle
     // manifest strictly from pre-compiled `.mlmodelc` paths (never triggers
     // compilation) and accounts for bundle residency in `MemoryLedger` under
-    // `LedgerCategory::Weights`. On any failure (missing files, load error, or
+    // `LedgerCategory::Weights` and shared surfaces under
+    // `LedgerCategory::Scratch`. On any failure (missing files, load error, or
     // insufficient ledger headroom), clears all ANE layers, releases ledger
     // bytes, and returns false (transparent Metal fallback).
     bool load_ane_bundle(const AneBundleManifest& manifest,
                          const std::filesystem::path& bundle_dir,
-                         std::string* error_out = nullptr,
-                         const AneLayerAttachFn& attach_fn = {});
+                         std::string* error_out = nullptr);
     bool has_ane_layer(std::uint32_t layer_idx) const;
-    std::uint32_t ane_layer_count() const {
-        return static_cast<std::uint32_t>(ane_layers_.size());
-    }
-    std::uint64_t ane_bundle_bytes() const { return ane_bundle_bytes_; }
-    std::uint64_t ane_bundle_reserved_bytes() const { return ane_bundle_reserved_; }
-    std::uint64_t ane_surface_reserved_bytes() const { return ane_surface_reserved_; }
+    std::uint32_t ane_layer_count() const;
+    std::uint64_t ane_bundle_bytes() const;
+    std::uint64_t ane_bundle_reserved_bytes() const;
+    std::uint64_t ane_surface_reserved_bytes() const;
     void set_ane_sync_callbacks(AneSyncCallbacks callbacks);
     void clear_ane_layers();
 
 private:
-    struct AneLayerState;
-    static constexpr std::uint64_t ane_layer_key(std::uint32_t layer_idx,
-                                                 std::uint32_t bucket_tokens) {
-        return (static_cast<std::uint64_t>(layer_idx) << 32) |
-               static_cast<std::uint64_t>(bucket_tokens);
-    }
-    void insert_ane_layer_state(std::uint32_t layer_idx,
-                                std::uint32_t bucket_tokens,
-                                std::unique_ptr<AneLayerState> state);
     void ensure_wy_scratch(std::uint32_t n_tokens);
     Qwen35Config cfg_;
     metal::DenseKernels& kernels_;
@@ -236,11 +223,7 @@ private:
     std::size_t off_topk_out_[2] = {0, 0};
     std::size_t off_token_ids_ = 0;
 
-    std::unordered_map<std::uint64_t, std::unique_ptr<AneLayerState>> ane_layers_;
-    std::uint64_t ane_bundle_bytes_ = 0;
-    std::uint64_t ane_bundle_reserved_ = 0;
-    std::uint64_t ane_surface_reserved_ = 0;
-    AneSyncCallbacks ane_sync_{};
+    std::unique_ptr<Qwen35AneExecutor> ane_executor_;
 };
 
 struct Qwen35RunnerOptions {

@@ -9,19 +9,6 @@ namespace m1infer::core {
 
 namespace {
 
-std::int32_t argmax_f32(const float* data, std::uint32_t n) {
-    if (n == 0) return 0;
-    std::uint32_t best = 0;
-    float best_val = data[0];
-    for (std::uint32_t i = 1; i < n; ++i) {
-        if (data[i] > best_val) {
-            best_val = data[i];
-            best = i;
-        }
-    }
-    return static_cast<std::int32_t>(best);
-}
-
 std::uint32_t common_prefix_len(std::span<const std::int32_t> a,
                                 std::span<const std::int32_t> b) noexcept {
     const std::size_t n = std::min(a.size(), b.size());
@@ -33,69 +20,6 @@ std::uint32_t common_prefix_len(std::span<const std::int32_t> a,
 }
 
 } // namespace
-
-// --- AdaptiveDraftK --------------------------------------------------------
-
-AdaptiveDraftK::AdaptiveDraftK(const AdaptiveKConfig& cfg) : cfg_(cfg) {
-    if (cfg_.min_k > cfg_.max_k) {
-        std::swap(cfg_.min_k, cfg_.max_k);
-    }
-    current_k_ = std::clamp(cfg_.initial_k, cfg_.min_k, cfg_.max_k);
-}
-
-void AdaptiveDraftK::observe_round(std::uint32_t drafted, std::uint32_t accepted) {
-    if (drafted == 0) return;
-    const double rate = static_cast<double>(std::min(accepted, drafted)) /
-                        static_cast<double>(drafted);
-    if (!ema_initialized_) {
-        ema_acceptance_ = rate;
-        ema_initialized_ = true;
-    } else {
-        ema_acceptance_ = cfg_.ema_alpha * rate + (1.0 - cfg_.ema_alpha) * ema_acceptance_;
-    }
-    ++total_rounds_;
-    ++rounds_at_k_;
-
-    if (!cfg_.enabled) return;
-    if (rounds_at_k_ < cfg_.min_rounds_before_change) return;
-
-    if (ema_acceptance_ < cfg_.low_threshold && current_k_ > cfg_.min_k) {
-        --current_k_;
-        rounds_at_k_ = 0;
-        fallback_tokens_since_probe_ = 0;
-        ++k_decreases_;
-    } else if (ema_acceptance_ > cfg_.high_threshold && current_k_ < cfg_.max_k) {
-        ++current_k_;
-        rounds_at_k_ = 0;
-        ++k_increases_;
-    }
-}
-
-void AdaptiveDraftK::observe_fallback_token() {
-    ++fallback_rounds_;
-    if (!cfg_.enabled || current_k_ > 0 || cfg_.max_k == 0) return;
-    if (cfg_.fallback_probe_interval == 0) return;
-    ++fallback_tokens_since_probe_;
-    if (fallback_tokens_since_probe_ >= cfg_.fallback_probe_interval) {
-        current_k_ = std::clamp<std::uint32_t>(1, cfg_.min_k, cfg_.max_k);
-        rounds_at_k_ = 0;
-        fallback_tokens_since_probe_ = 0;
-        ema_initialized_ = false;
-        ++k_increases_;
-    }
-}
-
-void AdaptiveDraftK::reset() noexcept {
-    current_k_ = std::clamp(cfg_.initial_k, cfg_.min_k, cfg_.max_k);
-    rounds_at_k_ = 0;
-    fallback_tokens_since_probe_ = 0;
-    ema_initialized_ = false;
-    ema_acceptance_ = 0.0;
-    total_rounds_ = 0;
-    fallback_rounds_ = 0;
-    k_decreases_ = 0;
-    k_increases_ = 0;
-}
 
 // --- Qwen3NextDraftSync ----------------------------------------------------
 
@@ -170,7 +94,7 @@ void Qwen3NextTargetBackendAdapter::forward_verify_batch(
 
 std::int32_t Qwen3NextTargetBackendAdapter::greedy_at_row(std::uint32_t row) {
     runner_.run_lm_head_wait(row);
-    return argmax_f32(runner_.logits_ptr(), runner_.vocab_size());
+    return spec_argmax(std::span<const float>(runner_.logits_ptr(), runner_.vocab_size()));
 }
 
 void Qwen3NextTargetBackendAdapter::rollback_and_advance(
@@ -208,8 +132,25 @@ std::int32_t Qwen3NextTargetBackendAdapter::decode_greedy_single(std::int32_t to
 Qwen3NextSpeculator::Qwen3NextSpeculator(Qwen3NextTargetBackend& target,
                                          Qwen3NextDraftBackend& draft,
                                          Qwen3NextDraftSync& sync,
-                                         const AdaptiveKConfig& k_cfg)
-    : target_(target), draft_(draft), sync_(sync), adaptive_k_(k_cfg) {}
+                                         const AdaptiveSpecConfig& k_cfg)
+    : owned_target_(nullptr),
+      owned_draft_(nullptr),
+      target_(target),
+      draft_(draft),
+      sync_(sync),
+      adaptive_k_(k_cfg) {}
+
+Qwen3NextSpeculator::Qwen3NextSpeculator(Qwen35MoeRunner& runner,
+                                         ActivePrefixState& state,
+                                         Qwen2DraftRunner& draft_runner,
+                                         Qwen3NextDraftSync& sync,
+                                         const AdaptiveSpecConfig& k_cfg)
+    : owned_target_(std::make_unique<Qwen3NextTargetBackendAdapter>(runner, state)),
+      owned_draft_(std::make_unique<Qwen2DraftBackendAdapter>(draft_runner)),
+      target_(*owned_target_),
+      draft_(*owned_draft_),
+      sync_(sync),
+      adaptive_k_(k_cfg) {}
 
 void Qwen3NextSpeculator::reset(std::span<const std::int32_t> prefilled_prefix,
                                 std::int32_t pending_token) {
@@ -250,7 +191,7 @@ Qwen3NextSpecRoundResult Qwen3NextSpeculator::step(std::uint32_t max_new_tokens)
         const auto t0 = std::chrono::steady_clock::now();
         const std::int32_t next_tok = target_.decode_greedy_single(pending_token_, pos_);
         const auto t1 = std::chrono::steady_clock::now();
-        stats_.verify_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double step_verify_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
         // Keep draft KV strictly in lockstep with target.
         const std::int32_t fed[1] = {pending_token_};
@@ -263,12 +204,9 @@ Qwen3NextSpecRoundResult Qwen3NextSpeculator::step(std::uint32_t max_new_tokens)
         result.used_fallback = true;
         result.k_used = 0;
 
-        stats_.emitted_tokens += 1u;
-        stats_.fallback_tokens += 1u;
-        if (k_cur == 0) {
-            adaptive_k_.observe_fallback_token();
-        }
-        stats_.final_k = adaptive_k_.current_k();
+        const std::uint32_t next_k =
+            (k_cur == 0) ? adaptive_k_.observe_fallback_token() : adaptive_k_.current_k();
+        stats_.record_round(0, 0, 1, /*is_fallback=*/true, next_k, 0.0, step_verify_ms, 0.0);
         return result;
     }
 
@@ -278,7 +216,8 @@ Qwen3NextSpecRoundResult Qwen3NextSpeculator::step(std::uint32_t max_new_tokens)
     const auto t_draft0 = std::chrono::steady_clock::now();
     const auto drafts = draft_.draft_tokens(pending_token_, k);
     const auto t_draft1 = std::chrono::steady_clock::now();
-    stats_.draft_ms += std::chrono::duration<double, std::milli>(t_draft1 - t_draft0).count();
+    const double round_draft_ms =
+        std::chrono::duration<double, std::milli>(t_draft1 - t_draft0).count();
 
     const std::uint32_t actual_k = static_cast<std::uint32_t>(drafts.size());
     std::vector<std::int32_t> batch;
@@ -296,31 +235,21 @@ Qwen3NextSpecRoundResult Qwen3NextSpeculator::step(std::uint32_t max_new_tokens)
     target_.forward_verify_batch(batch, pos_);
 
     // 3. Greedy verification with early-exit LM head on first rejection.
-    std::uint32_t accepted = 0;
-    std::int32_t target_tok = 0;
-    for (std::uint32_t i = 0; i < actual_k; ++i) {
-        target_tok = target_.greedy_at_row(i);
-        if (target_tok == drafts[i]) {
-            result.emitted.push_back(drafts[i]);
-            ++accepted;
-        } else {
-            break;
-        }
-    }
-    if (accepted == actual_k) {
-        // Bonus token predicted after d_K.
-        target_tok = target_.greedy_at_row(actual_k);
-        stats_.bonus_tokens += 1u;
-    }
-    result.emitted.push_back(target_tok);
+    auto outcome = verify_greedy_speculative_lazy(
+        drafts, [&](std::uint32_t row) -> std::int32_t { return target_.greedy_at_row(row); });
+    const std::uint32_t accepted = outcome.accepted;
+    const std::int32_t target_tok = outcome.bonus_token;
+    result.emitted = std::move(outcome.emitted);
     const auto t_ver1 = std::chrono::steady_clock::now();
-    stats_.verify_ms += std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
+    const double round_verify_ms =
+        std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
 
     // 4. Sync target (GDN + conv1d + KV) and draft KV to new_pos = pos_ + accepted + 1.
     //    Keep the pre-verify snapshot active until the next step()/reset()/
     //    rollback_emitted_tail() so callers can roll back mid-round on a stop
     //    token or reasoning-close budget cut.
     const std::uint32_t new_pos = pos_ + accepted + 1u;
+    double round_rollback_ms = 0.0;
     if (accepted == actual_k) {
         // All K drafts accepted: target is already exact at new_pos.
         // Draft still needs d_K fed so its KV length matches target's new_pos.
@@ -346,9 +275,7 @@ Qwen3NextSpecRoundResult Qwen3NextSpeculator::step(std::uint32_t max_new_tokens)
             sync_.truncate_to(new_pos);
         }
         const auto t_rb1 = std::chrono::steady_clock::now();
-        stats_.rollback_ms += std::chrono::duration<double, std::milli>(t_rb1 - t_rb0).count();
-        stats_.rollbacks += 1u;
-        stats_.tokens_rolled_back += (actual_k - accepted);
+        round_rollback_ms = std::chrono::duration<double, std::milli>(t_rb1 - t_rb0).count();
         result.rolled_back = true;
     }
 
@@ -363,13 +290,11 @@ Qwen3NextSpecRoundResult Qwen3NextSpeculator::step(std::uint32_t max_new_tokens)
     result.accepted = accepted;
     result.k_used = actual_k;
 
-    stats_.rounds += 1u;
-    stats_.drafted_tokens += actual_k;
-    stats_.accepted_tokens += accepted;
-    stats_.emitted_tokens += result.emitted.size();
-
-    adaptive_k_.observe_round(actual_k, accepted);
-    stats_.final_k = adaptive_k_.current_k();
+    const std::uint32_t next_k = adaptive_k_.observe(actual_k, accepted);
+    stats_.record_round(actual_k, accepted,
+                        static_cast<std::uint32_t>(result.emitted.size()),
+                        /*is_fallback=*/false, next_k,
+                        round_draft_ms, round_verify_ms, round_rollback_ms);
     return result;
 }
 

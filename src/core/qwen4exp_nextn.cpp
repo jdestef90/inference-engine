@@ -1,4 +1,5 @@
 #include <m1infer/core/qwen4exp_nextn.hpp>
+#include <m1infer/core/spec_policy.hpp>
 
 #include <m1infer/core/expert_streamed.hpp>
 #include <m1infer/core/quant_utils.hpp>
@@ -698,10 +699,7 @@ std::int32_t Qwen4ExpNextnHead::predict_top1_cpu(
         out_timings->body_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         out_timings->lm_head_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
     }
-    std::int32_t best = 0;
-    for (std::size_t i = 1; i < logits.size(); ++i) {
-        if (logits[i] > logits[best]) best = static_cast<std::int32_t>(i);
-    }
+    const std::int32_t best = spec_argmax(logits);
     if (out_streams != nullptr) *out_streams = std::move(streams);
     if (out_logits != nullptr) *out_logits = std::move(logits);
     return best;
@@ -976,124 +974,6 @@ std::vector<float> reference_nextn_forward_logits(
         }
     }
     return logits;
-}
-
-AdaptiveDraftController::AdaptiveDraftController(const AdaptiveSpecConfig& cfg)
-    : cfg_(cfg), current_k_(cfg.max_k) {}
-
-void AdaptiveDraftController::reset() noexcept {
-    current_k_ = cfg_.max_k;
-    rolling_accept_ = 1.0;
-    has_accept_sample_ = false;
-    total_steps_ = 0;
-    draft_steps_ = 0;
-    total_drafted_ = 0;
-    total_accepted_ = 0;
-    steps_since_change_ = 0;
-}
-
-std::uint32_t AdaptiveDraftController::observe(std::uint32_t drafted,
-                                               std::uint32_t accepted,
-                                               double cache_hit_rate) noexcept {
-    ++total_steps_;
-    total_drafted_ += drafted;
-    total_accepted_ += accepted;
-
-    if (drafted > 0) {
-        const double step_rate = std::min(1.0, std::max(0.0,
-            static_cast<double>(accepted) / static_cast<double>(drafted)));
-        if (!has_accept_sample_) {
-            rolling_accept_ = step_rate;
-            has_accept_sample_ = true;
-        } else {
-            rolling_accept_ = (1.0 - cfg_.ema_alpha) * rolling_accept_ +
-                              cfg_.ema_alpha * step_rate;
-        }
-        ++draft_steps_;
-    }
-
-    std::uint32_t target_k = cfg_.max_k;
-    if (cache_hit_rate >= 0.0) {
-        if (cache_hit_rate < cfg_.min_hit_rate_for_k1) {
-            target_k = 0;
-        } else if (cache_hit_rate < cfg_.min_hit_rate_for_k2) {
-            target_k = std::min<std::uint32_t>(target_k, 1u);
-        }
-    }
-
-    if (has_accept_sample_ && draft_steps_ >= cfg_.warmup_steps) {
-        if (rolling_accept_ < cfg_.min_accept_for_k1) {
-            target_k = 0;
-        } else if (rolling_accept_ < cfg_.min_accept_for_k2) {
-            target_k = std::min<std::uint32_t>(target_k, 1u);
-        }
-    }
-
-    if (target_k < current_k_) {
-        current_k_ = target_k;
-        steps_since_change_ = 0;
-    } else if (current_k_ < cfg_.max_k) {
-        const bool can_probe =
-            (target_k > current_k_) ||
-            (current_k_ == 0u && (cache_hit_rate < 0.0 || cache_hit_rate >= cfg_.min_hit_rate_for_k1));
-        if (can_probe) {
-            ++steps_since_change_;
-            if (steps_since_change_ >= cfg_.probe_interval) {
-                ++current_k_;
-                steps_since_change_ = 0;
-            }
-        } else {
-            steps_since_change_ = 0;
-        }
-    } else {
-        steps_since_change_ = 0;
-    }
-
-    return current_k_;
-}
-
-GreedyVerifyOutcome verify_greedy_speculative_logits(
-    std::span<const std::int32_t> drafted,
-    std::span<const float> batch_logits,
-    std::uint32_t vocab_size) {
-    const std::uint32_t K = static_cast<std::uint32_t>(drafted.size());
-    if (vocab_size == 0) {
-        throw std::invalid_argument("verify_greedy_speculative_logits: vocab_size is 0");
-    }
-    if (batch_logits.size() < static_cast<std::size_t>(K + 1u) * vocab_size) {
-        throw std::invalid_argument(
-            "verify_greedy_speculative_logits: batch_logits smaller than (K+1)*vocab_size");
-    }
-
-    auto argmax_row = [&](std::uint32_t row) -> std::int32_t {
-        const float* p = batch_logits.data() + static_cast<std::size_t>(row) * vocab_size;
-        std::uint32_t best = 0;
-        float best_v = p[0];
-        for (std::uint32_t v = 1; v < vocab_size; ++v) {
-            if (p[v] > best_v) {
-                best_v = p[v];
-                best = v;
-            }
-        }
-        return static_cast<std::int32_t>(best);
-    };
-
-    GreedyVerifyOutcome out;
-    out.emitted.reserve(K + 1u);
-    for (std::uint32_t i = 0; i < K; ++i) {
-        const std::int32_t target = argmax_row(i);
-        if (target == drafted[i]) {
-            out.emitted.push_back(drafted[i]);
-            ++out.accepted;
-        } else {
-            out.bonus_token = target;
-            out.emitted.push_back(target);
-            return out;
-        }
-    }
-    out.bonus_token = argmax_row(K);
-    out.emitted.push_back(out.bonus_token);
-    return out;
 }
 
 } // namespace m1infer::core

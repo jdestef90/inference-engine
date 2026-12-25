@@ -1839,21 +1839,6 @@ void Qwen4ExpMetalRunner::eval_chunk_only_f32(std::span<const std::int32_t> toke
     for (std::size_t i = 0; i < H; ++i) state.last_streams[i] = f16_bits_to_f32(row[i]);
 }
 
-std::vector<float> Qwen4ExpMetalRunner::project_lm_head_from_streams_f32(
-    std::span<const float> streams_f32) {
-    const std::size_t H = static_cast<std::size_t>(cfg_.hyper_connection_count) * cfg_.d_model;
-    if (streams_f32.size() != H) {
-        throw std::invalid_argument(
-            "Qwen4ExpMetalRunner::project_lm_head_from_streams_f32: size mismatch");
-    }
-    reap_deferred();
-    auto* dst = static_cast<std::uint16_t*>(streams_.contents());
-    for (std::size_t i = 0; i < H; ++i) dst[i] = f32_to_f16_bits(streams_f32[i]);
-    std::vector<float> logits;
-    run_output_head(0, logits);
-    return logits;
-}
-
 std::vector<float> Qwen4ExpMetalRunner::project_lm_head_from_hidden_f32(
     std::span<const float> hidden_f32) {
     const std::uint32_t d = cfg_.d_model;
@@ -1939,18 +1924,6 @@ GreedyVerifyOutcome Qwen4ExpSpeculativeSession::step_greedy(
         controller_.current_k(),
         std::min<std::uint32_t>(avail - 1u, runner_.max_chunk_tokens() - 1u));
 
-    auto argmax_vec = [](const std::vector<float>& v) -> std::int32_t {
-        std::size_t best = 0;
-        float best_val = v[0];
-        for (std::size_t i = 1; i < v.size(); ++i) {
-            if (v[i] > best_val) {
-                best_val = v[i];
-                best = i;
-            }
-        }
-        return static_cast<std::int32_t>(best);
-    };
-
     const auto& cs_before = runner_.expert_cache_stats();
     const std::uint64_t hits_before = cs_before.hits;
     const std::uint64_t misses_before = cs_before.misses;
@@ -1976,7 +1949,7 @@ GreedyVerifyOutcome Qwen4ExpSpeculativeSession::step_greedy(
             if (i == 0u) step0_mtp_done = true;
             const auto mixed = head_.mix_head_cpu(cur_h);
             const auto logits = runner_.project_lm_head_from_hidden_f32(mixed);
-            const std::int32_t d_tok = argmax_vec(logits);
+            const std::int32_t d_tok = spec_argmax(logits);
             drafted.push_back(d_tok);
             cur_tok = d_tok;
         }
@@ -1990,7 +1963,7 @@ GreedyVerifyOutcome Qwen4ExpSpeculativeSession::step_greedy(
         const std::int32_t one[1] = {pending_token};
         const auto logits = runner_.eval_logits_f32(one, trunk_state, P);
         outcome.accepted = 0;
-        outcome.bonus_token = argmax_vec(logits);
+        outcome.bonus_token = spec_argmax(logits);
         outcome.emitted.push_back(outcome.bonus_token);
 
         if (P > 0 && prev_streams_.size() == H && !step0_mtp_done) {
@@ -2031,7 +2004,6 @@ GreedyVerifyOutcome Qwen4ExpSpeculativeSession::step_greedy(
             const auto* srow = batch_streams_.data() +
                                static_cast<std::size_t>(outcome.accepted) * H;
             trunk_state.last_streams.assign(srow, srow + H);
-            ++stats_.rollbacks;
         } else {
             snap.discard();
         }
@@ -2067,11 +2039,9 @@ GreedyVerifyOutcome Qwen4ExpSpeculativeSession::step_greedy(
     prev_cache_misses_ = cs_after.misses;
 
     const std::uint32_t next_k = controller_.observe(used_k, outcome.accepted, hit_rate);
-    ++stats_.steps;
-    stats_.drafted += used_k;
-    stats_.accepted += outcome.accepted;
-    stats_.emitted += outcome.emitted.size();
-    stats_.final_k = next_k;
+    stats_.record_round(used_k, outcome.accepted,
+                        static_cast<std::uint32_t>(outcome.emitted.size()),
+                        /*is_fallback=*/used_k == 0, next_k);
 
     return outcome;
 }

@@ -1,0 +1,112 @@
+#pragma once
+
+#include <m1infer/core/ane_bundle.hpp>
+#include <m1infer/core/ane_prefill.hpp>
+#include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/qwen35_runner.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+
+namespace m1infer::metal {
+class DenseKernels;
+class GatedDeltaNet;
+} // namespace m1infer::metal
+
+namespace m1infer::core {
+
+// Owned internal ANE Prefill Executor for Qwen35PrefillRunner.
+//
+// Encapsulates:
+// - ANE Prefill Bundle manifest validation and strict pre-compiled loading
+// - AneLayerModel & 8 zero-copy AneSharedSurface buffers per (layer, bucket)
+// - Dual MemoryLedger accounting (Weights for bundle residency, Scratch for surfaces)
+// - Bucket lookup & padding via AneShapeBuckets (exact match or >=50% util for M>=64)
+// - pre_gdn / post_gdn dispatch around the runner's Metal encoder sync callbacks
+class Qwen35AneExecutor {
+public:
+    using SyncCallbacks = Qwen35PrefillRunner::AneSyncCallbacks;
+    // Optional internal seam for unit tests: intercepts CoreML model loading
+    // while keeping bundle validation, AneSharedSurface allocation, and dual
+    // MemoryLedger accounting identical to production.
+    using ModelLoaderFn = std::function<void(std::uint32_t layer_idx,
+                                             std::uint32_t bucket_tokens,
+                                             const std::string& model_path)>;
+
+    Qwen35AneExecutor(const Qwen35Config& cfg,
+                      MemoryLedger* ledger = nullptr,
+                      ModelLoaderFn model_loader = {});
+    ~Qwen35AneExecutor();
+
+    Qwen35AneExecutor(const Qwen35AneExecutor&) = delete;
+    Qwen35AneExecutor& operator=(const Qwen35AneExecutor&) = delete;
+
+    void attach_layer(std::uint32_t layer_idx,
+                      std::uint32_t bucket_tokens,
+                      const std::string& model_path);
+
+    // Loads every `compiled: true` layer from a validated ANE Prefill Bundle
+    // manifest strictly from pre-compiled `.mlmodelc` paths and accounts for
+    // bundle residency under LedgerCategory::Weights and surfaces under
+    // LedgerCategory::Scratch. On any failure, clears all state and returns false.
+    bool load_bundle(const AneBundleManifest& manifest,
+                     const std::filesystem::path& bundle_dir,
+                     std::string* error_out = nullptr);
+
+    bool has_layer(std::uint32_t layer_idx) const;
+    std::uint32_t layer_count() const;
+    std::uint64_t bundle_bytes() const { return bundle_bytes_; }
+    std::uint64_t bundle_reserved_bytes() const { return bundle_reserved_; }
+    std::uint64_t surface_reserved_bytes() const { return surface_reserved_; }
+
+    // Returns the bucket capacity for (layer_idx, n_tokens) using AneShapeBuckets
+    // (exact match, or smallest bucket >= n_tokens when n_tokens >= 64 and
+    // utilization is >= 50%), or 0 if no eligible bucket is loaded.
+    std::uint32_t select_bucket(std::uint32_t layer_idx, std::uint32_t n_tokens) const;
+
+    void set_sync_callbacks(SyncCallbacks callbacks);
+    void clear();
+
+    // Runs pre_gdn -> Metal GDN -> post_gdn for a GDN layer if an eligible ANE
+    // bucket and sync callbacks are present. Returns false to fall back to Metal.
+    bool try_run_layer(
+        void* cmd_buf,
+        const ActivationChunk& activation_chunk,
+        const LayerWeightsView& lw,
+        ActivePrefixState& active_prefix_state,
+        metal::DenseKernels& kernels,
+        metal::GatedDeltaNet& gdn,
+        const std::function<std::pair<void*, std::size_t>(std::uint32_t)>& ensure_wy_scratch);
+
+private:
+    struct AneLayerState;
+
+    static constexpr std::uint64_t layer_key(std::uint32_t layer_idx,
+                                             std::uint32_t bucket_tokens) {
+        return (static_cast<std::uint64_t>(layer_idx) << 32) |
+               static_cast<std::uint64_t>(bucket_tokens);
+    }
+
+    void insert_layer_state(std::uint32_t layer_idx,
+                            std::uint32_t bucket_tokens,
+                            std::unique_ptr<AneLayerState> state);
+    void rebuild_buckets_for_layer(std::uint32_t layer_idx);
+
+    Qwen35Config cfg_;
+    MemoryLedger* ledger_ = nullptr;
+    ModelLoaderFn model_loader_{};
+    std::unordered_map<std::uint64_t, std::unique_ptr<AneLayerState>> layers_;
+    std::unordered_map<std::uint32_t, AneShapeBuckets> layer_buckets_;
+    std::uint64_t bundle_bytes_ = 0;
+    std::uint64_t bundle_reserved_ = 0;
+    std::uint64_t surface_reserved_ = 0;
+    SyncCallbacks sync_{};
+};
+
+} // namespace m1infer::core

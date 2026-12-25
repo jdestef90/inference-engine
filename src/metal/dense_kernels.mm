@@ -149,23 +149,15 @@ constexpr std::uint32_t ceil_div(std::uint32_t a, std::uint32_t b) {
     return (a + b - 1u) / b;
 }
 
-// Single shared QuantType -> shader-name suffix mapping (finding: the three
-// per-op switches duplicated it). Per-op entry points compose the prefix;
-// embed_lookup additionally rejects IQ4_NL/IQ3_S, which have no shader.
+// Single shared QuantType -> shader-name suffix mapping backed by
+// quant_type_suffix() in dense_kernels.hpp. Per-op entry points compose the
+// prefix; embed_lookup additionally rejects IQ4_NL/IQ3_S, which have no shader.
 const char* quant_suffix(QuantType t) {
-    switch (t) {
-        case QuantType::F32: return "f32";
-        case QuantType::F16: return "f16";
-        case QuantType::Q5_0: return "q5_0";
-        case QuantType::Q8_0: return "q8_0";
-        case QuantType::Q4_K: return "q4_k";
-        case QuantType::Q5_K: return "q5_k";
-        case QuantType::Q6_K: return "q6_k";
-        case QuantType::IQ4_XS: return "iq4_xs";
-        case QuantType::IQ4_NL: return "iq4_nl";
-        case QuantType::IQ3_S: return "iq3_s";
+    const char* s = quant_type_suffix(t);
+    if (s == nullptr || s[0] == '\0') {
+        throw std::invalid_argument("unknown QuantType in quant_suffix");
     }
-    throw std::invalid_argument("unknown QuantType in quant_suffix");
+    return s;
 }
 
 std::string gemv_kernel_name(QuantType t) { return "gemv_" + std::string(quant_suffix(t)); }

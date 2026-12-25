@@ -3,6 +3,7 @@
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefill_runner.hpp>
+#include <m1infer/core/spec_policy.hpp>
 #include <m1infer/metal/paged_attention.hpp>
 #include <m1infer/weights/gguf.hpp>
 
@@ -114,19 +115,6 @@ struct Gemma4AssistantConfig {
         return is_swa(layer) ? gemma4_last_swa_layer(target_cfg)
                              : gemma4_last_global_layer(target_cfg);
     }
-};
-
-// Adaptive draft-length controller: starts at K=4, grows by one (capped at
-// kGemma4MtpMaxDraftSteps) after a fully accepted round, and shrinks to
-// accepted+1 (floored at 1) after a rejection.
-class Gemma4MtpAdaptiveK {
-public:
-    std::uint32_t current() const { return current_; }
-    void reset() { current_ = kGemma4MtpTunedDraftCap; }
-    std::uint32_t next_after_round(std::uint32_t accepted, std::uint32_t offered);
-
-private:
-    std::uint32_t current_ = kGemma4MtpTunedDraftCap;
 };
 
 // Outcome of an in-place KV tail rollback.
@@ -243,41 +231,6 @@ private:
     std::uint64_t chain_waits_ = 0;
 };
 
-struct Gemma4MtpStats {
-    std::uint64_t rounds = 0;
-    std::uint64_t draft_rounds = 0; // rounds that ran a GPU draft chain
-    std::uint64_t drafts_offered = 0;
-    std::uint64_t drafts_accepted = 0;
-    std::uint64_t tokens_emitted = 0;
-    std::uint64_t rollbacks = 0;
-    std::uint64_t tokens_rolled_back = 0;
-    double total_draft_ms = 0.0;
-    double total_verify_ms = 0.0;
-    double total_rollback_ms = 0.0;
-
-    double acceptance_rate() const {
-        return drafts_offered > 0
-                   ? static_cast<double>(drafts_accepted) / static_cast<double>(drafts_offered)
-                   : 0.0;
-    }
-    double offered_per_round() const {
-        return rounds > 0 ? static_cast<double>(drafts_offered) / static_cast<double>(rounds) : 0.0;
-    }
-    double accepted_per_round() const {
-        return rounds > 0 ? static_cast<double>(drafts_accepted) / static_cast<double>(rounds)
-                          : 0.0;
-    }
-    double tokens_per_round() const {
-        return rounds > 0 ? static_cast<double>(tokens_emitted) / static_cast<double>(rounds) : 0.0;
-    }
-    double mean_draft_ms() const {
-        return draft_rounds > 0 ? total_draft_ms / static_cast<double>(draft_rounds) : 0.0;
-    }
-    double mean_verify_ms() const {
-        return rounds > 0 ? total_verify_ms / static_cast<double>(rounds) : 0.0;
-    }
-};
-
 struct Gemma4MtpRoundResult {
     std::vector<std::int32_t> emitted; // accepted drafts + corrected/bonus token
     std::uint32_t accepted_drafts = 0;
@@ -299,7 +252,10 @@ public:
 
     Gemma4MtpSpeculator(Gemma4Runner& target,
                         Gemma4AssistantRunner& draft,
-                        RollbackFn rollback_fn);
+                        RollbackFn rollback_fn,
+                        const AdaptiveSpecConfig& k_cfg =
+                            AdaptiveSpecConfig::gemma4_mtp_default(kGemma4MtpTunedDraftCap,
+                                                                   kGemma4MtpMaxDraftSteps));
 
     void reset(std::int32_t last_token,
                std::uint32_t seq_len,
@@ -309,8 +265,8 @@ public:
     // in-place rollback of rejected tail KV. Emits at most `emit_limit`.
     Gemma4MtpRoundResult step(ActivePrefixState& state, std::uint32_t emit_limit);
 
-    const Gemma4MtpStats& stats() const { return stats_; }
-    std::uint32_t current_k() const { return adaptive_.current(); }
+    const SpecDecodeStats& stats() const { return stats_; }
+    std::uint32_t current_k() const { return adaptive_.current_k(); }
     // Diagnostic override: pin the draft length (0 restores the adaptive
     // controller). Used by the k-sweep harness; does not change emitted tokens.
     void set_fixed_k(std::uint32_t k) { fixed_k_ = k; }
@@ -321,8 +277,8 @@ private:
     Gemma4Runner& target_;
     Gemma4AssistantRunner& draft_;
     RollbackFn rollback_fn_;
-    Gemma4MtpAdaptiveK adaptive_{};
-    Gemma4MtpStats stats_{};
+    AdaptiveDraftController adaptive_;
+    SpecDecodeStats stats_{};
     std::int32_t last_token_ = 0;
     std::uint32_t seq_len_ = 0;
     std::vector<std::uint16_t> pending_h_;

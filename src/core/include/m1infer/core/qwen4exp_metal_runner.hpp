@@ -1,5 +1,7 @@
 #pragma once
 
+#include <m1infer/core/spec_policy.hpp>
+
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/gdn_rollback.hpp>
 #include <m1infer/core/memory_ledger.hpp>
@@ -141,33 +143,6 @@ public:
                                                    std::uint32_t start_pos,
                                                    std::vector<float>& out_token_streams);
 
-    // Evaluates a small verify batch (1 <= tokens.size() <= max_chunk_tokens)
-    // through the trunk and projects ALL rows through the Metal LM head in one
-    // batched output.weight read. Captures [M, hc * d_model] F32 streams and
-    // [M, vocab_size] F32 logits for speculative verification (#241).
-    void eval_logits_and_streams_batch_f32(std::span<const std::int32_t> tokens,
-                                           Qwen4ExpMetalState& state,
-                                           std::uint32_t start_pos,
-                                           std::vector<float>& out_token_streams,
-                                           std::vector<float>& out_logits);
-
-    // Advances the trunk and state over `tokens` starting at `start_pos` without
-    // running the LM head (used by speculative rollback advance_fn in #241).
-    void eval_chunk_only_f32(std::span<const std::int32_t> tokens,
-                             Qwen4ExpMetalState& state,
-                             std::uint32_t start_pos);
-
-    // Projects a single [hc * d_model] F32 Hyper-Connection stream vector through
-    // the resident Metal output_hc + output.weight LM head (~5 ms vs ~344 ms CPU).
-    // Used by the nextn MTP Head drafter (#241).
-    std::vector<float> project_lm_head_from_streams_f32(
-        std::span<const float> streams_f32);
-
-    // Projects a single [d_model] F32 post-hc_head vector directly through the
-    // resident Metal output.weight LM head (for nextn.hc_head_* already mixed).
-    std::vector<float> project_lm_head_from_hidden_f32(
-        std::span<const float> hidden_f32);
-
     // Prefix State owned by this runner: KV Pages on full-attention layers,
     // SSM/PLE Prefix Checkpoints on recurrent layers, branched Warm Prefix
     // Turns, Prefix Store spill/restore, and abort-boundary checkpoints.
@@ -191,10 +166,6 @@ public:
     // allocates a new KV Page through the Prefix Cache when decode crosses a
     // page boundary; `finish_decode` commits the decoded tokens and a Prefix
     // Checkpoint, `abort_decode` preserves completed pages.
-    // Ensures KV Pages are allocated in the active decode branch for every
-    // position up to `end_pos - 1` (used by batched speculative verify #241).
-    void ensure_decode_pages(Qwen4ExpMetalState& state, std::uint32_t end_pos);
-
     void begin_decode(Qwen4ExpMetalState& state, std::uint64_t branch_id);
     std::vector<float> decode_step(std::int32_t token, Qwen4ExpMetalState& state);
     void finish_decode(Qwen4ExpMetalState& state,
@@ -207,6 +178,24 @@ public:
     const GdnRollbackSnapshot& rollback_snapshot() const { return rollback_snapshot_; }
 
 private:
+    friend class Qwen4ExpSpeculativeSession;
+
+    // Speculative-only hooks used exclusively by Qwen4ExpSpeculativeSession:
+    // batched verify + stream capture, rollback advance without LM head,
+    // direct LM head projection for post-hc_head hidden states, and decode
+    // page pre-allocation for batched verify.
+    void eval_logits_and_streams_batch_f32(std::span<const std::int32_t> tokens,
+                                           Qwen4ExpMetalState& state,
+                                           std::uint32_t start_pos,
+                                           std::vector<float>& out_token_streams,
+                                           std::vector<float>& out_logits);
+    void eval_chunk_only_f32(std::span<const std::int32_t> tokens,
+                             Qwen4ExpMetalState& state,
+                             std::uint32_t start_pos);
+    std::vector<float> project_lm_head_from_hidden_f32(
+        std::span<const float> hidden_f32);
+    void ensure_decode_pages(Qwen4ExpMetalState& state, std::uint32_t end_pos);
+
     // Points `state`'s full-attention KV buffers at the owned pool's Metal
     // pages and uploads `page_table` for PagedAttention.
     void bind_prefix_state(Qwen4ExpMetalState& state);

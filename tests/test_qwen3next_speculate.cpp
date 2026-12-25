@@ -13,8 +13,8 @@
 #include <stdexcept>
 #include <vector>
 
-using m1infer::core::AdaptiveDraftK;
-using m1infer::core::AdaptiveKConfig;
+using m1infer::core::AdaptiveDraftController;
+using m1infer::core::AdaptiveSpecConfig;
 using m1infer::core::ActivePrefixState;
 using m1infer::core::GdnRollbackLayout;
 using m1infer::core::GdnRollbackSnapshot;
@@ -317,7 +317,7 @@ TEST_CASE("Qwen3NextSpeculator exact greedy parity + GDN/KV rollback for a in [0
             return first_round && step_idx == force_a;
         });
 
-        AdaptiveKConfig k_cfg;
+        AdaptiveSpecConfig k_cfg = AdaptiveSpecConfig::qwen3next_default();
         k_cfg.initial_k = kDraftK;
         k_cfg.min_k = kDraftK;
         k_cfg.max_k = kDraftK;
@@ -364,7 +364,7 @@ TEST_CASE("Qwen3NextDraftSync handles Cold Prefill, linear Warm Prefix, and bran
     MockDraftBackend draft(5);
     Qwen3NextDraftSync sync;
 
-    AdaptiveKConfig k_cfg;
+    AdaptiveSpecConfig k_cfg = AdaptiveSpecConfig::qwen3next_default();
     k_cfg.initial_k = 3;
     k_cfg.enabled = false;
     Qwen3NextSpeculator spec(target, draft, sync, k_cfg);
@@ -416,29 +416,30 @@ TEST_CASE("Qwen3NextDraftSync handles Cold Prefill, linear Warm Prefix, and bran
     CHECK(ledger.reserved_bytes() == 0);
 }
 
-TEST_CASE("AdaptiveDraftK drops to K=0 fallback on low acceptance and recovers") {
-    AdaptiveKConfig cfg;
+TEST_CASE("AdaptiveDraftController drops to K=0 fallback on low acceptance and recovers") {
+    AdaptiveSpecConfig cfg = AdaptiveSpecConfig::qwen3next_default();
     cfg.initial_k = 3;
     cfg.min_k = 0;
     cfg.max_k = 5;
     cfg.enabled = true;
     cfg.ema_alpha = 0.5;
-    cfg.low_threshold = 0.35;
-    cfg.high_threshold = 0.65;
-    cfg.min_rounds_before_change = 2;
-    cfg.fallback_probe_interval = 4;
+    cfg.min_accept_for_k2 = 0.35;
+    cfg.min_accept_for_k1 = 0.35;
+    cfg.high_accept_threshold = 0.65;
+    cfg.warmup_steps = 2;
+    cfg.probe_interval = 4;
 
-    AdaptiveDraftK ak(cfg);
+    AdaptiveDraftController ak(cfg);
     CHECK(ak.current_k() == 3);
 
     // Repeated 0% acceptance drives K: 3 -> 2 -> 1 -> 0.
     for (int i = 0; i < 6; ++i) {
-        ak.observe_round(ak.current_k() > 0 ? ak.current_k() : 1, 0);
+        ak.observe(ak.current_k() > 0 ? ak.current_k() : 1, 0);
     }
     CHECK(ak.current_k() == 0);
-    CHECK(ak.stats().k_decreases == 3);
+    CHECK(ak.k_decreases() == 3);
 
-    // Fallback tokens re-probe K=1 after fallback_probe_interval.
+    // Fallback tokens re-probe K=1 after probe_interval.
     for (int i = 0; i < 3; ++i) {
         ak.observe_fallback_token();
         CHECK(ak.current_k() == 0);
@@ -448,16 +449,16 @@ TEST_CASE("AdaptiveDraftK drops to K=0 fallback on low acceptance and recovers")
 
     // High acceptance climbs back up to max_k.
     for (int i = 0; i < 12; ++i) {
-        ak.observe_round(ak.current_k(), ak.current_k());
+        ak.observe(ak.current_k(), ak.current_k());
     }
     CHECK(ak.current_k() == 5);
-    CHECK(ak.stats().k_increases > 0);
+    CHECK(ak.k_increases() > 0);
 
     // Disabled adaptive K keeps initial_k fixed.
     cfg.enabled = false;
-    AdaptiveDraftK fixed(cfg);
+    AdaptiveDraftController fixed(cfg);
     for (int i = 0; i < 10; ++i) {
-        fixed.observe_round(3, 0);
+        fixed.observe(3, 0);
     }
     CHECK(fixed.current_k() == 3);
 }
@@ -470,11 +471,11 @@ TEST_CASE("Qwen3NextSpeculator uses non-speculative fallback when adaptive K rea
     Qwen3NextDraftSync sync;
     target.seed_prefix(prompt);
 
-    AdaptiveKConfig k_cfg;
+    AdaptiveSpecConfig k_cfg = AdaptiveSpecConfig::qwen3next_default();
     k_cfg.initial_k = 0;
     k_cfg.min_k = 0;
     k_cfg.max_k = 4;
-    k_cfg.fallback_probe_interval = 100;
+    k_cfg.probe_interval = 100;
 
     Qwen3NextSpeculator spec(target, draft, sync, k_cfg);
     spec.reset(prompt, 12);
@@ -557,7 +558,7 @@ TEST_CASE("Qwen3NextSpeculator::rollback_emitted_tail restores exact KV + GDN/co
                 return step_idx == force_a;
             });
 
-            AdaptiveKConfig k_cfg;
+            AdaptiveSpecConfig k_cfg = AdaptiveSpecConfig::qwen3next_default();
             k_cfg.initial_k = kDraftK;
             k_cfg.min_k = kDraftK;
             k_cfg.max_k = kDraftK;

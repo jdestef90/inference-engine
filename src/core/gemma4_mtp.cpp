@@ -120,21 +120,6 @@ Gemma4AssistantConfig Gemma4AssistantConfig::from_gguf(const weights::GgufFile& 
     return cfg;
 }
 
-std::uint32_t Gemma4MtpAdaptiveK::next_after_round(std::uint32_t accepted,
-                                                   std::uint32_t offered) {
-    if (accepted > offered || offered > kGemma4MtpMaxDraftSteps) {
-        throw std::invalid_argument(
-            "Gemma4MtpAdaptiveK::next_after_round: accepted/offered out of range");
-    }
-    if (offered == 0) return current_;
-    if (accepted == offered) {
-        current_ = std::min(kGemma4MtpTunedDraftCap, current_ + 1);
-    } else {
-        current_ = std::clamp(accepted + 1, 1u, kGemma4MtpTunedDraftCap);
-    }
-    return current_;
-}
-
 Gemma4KvTailRollback rollback_gemma4_kv_tail_bases(const Gemma4Config& cfg,
                                                     ActivePrefixState& state,
                                                     std::uint32_t new_len,
@@ -476,8 +461,9 @@ std::vector<std::int32_t> Gemma4AssistantRunner::draft_chain(
 
 Gemma4MtpSpeculator::Gemma4MtpSpeculator(Gemma4Runner& target,
                                          Gemma4AssistantRunner& draft,
-                                         RollbackFn rollback_fn)
-    : target_(target), draft_(draft), rollback_fn_(std::move(rollback_fn)) {
+                                         RollbackFn rollback_fn,
+                                         const AdaptiveSpecConfig& k_cfg)
+    : target_(target), draft_(draft), rollback_fn_(std::move(rollback_fn)), adaptive_(k_cfg) {
     if (!rollback_fn_) {
         throw std::invalid_argument("Gemma4MtpSpeculator: rollback functor is required");
     }
@@ -493,7 +479,8 @@ void Gemma4MtpSpeculator::reset(std::int32_t last_token,
     seq_len_ = seq_len;
     pending_h_.assign(pending_h_f16.begin(), pending_h_f16.end());
     adaptive_.reset();
-    stats_ = Gemma4MtpStats{};
+    stats_ = SpecDecodeStats{};
+    stats_.final_k = adaptive_.current_k();
     started_ = true;
 }
 
@@ -511,7 +498,7 @@ Gemma4MtpRoundResult Gemma4MtpSpeculator::step(ActivePrefixState& state,
 
     const std::uint32_t k = emit_limit <= 1
         ? 0
-        : std::min({fixed_k_ > 0 ? fixed_k_ : adaptive_.current(),
+        : std::min({fixed_k_ > 0 ? fixed_k_ : adaptive_.current_k(),
                     kGemma4MtpMaxDraftSteps, emit_limit - 1});
 
     using Clock = std::chrono::steady_clock;
@@ -534,14 +521,11 @@ Gemma4MtpRoundResult Gemma4MtpSpeculator::step(ActivePrefixState& state,
     const auto verify = target_.verify_batch(verify_tokens, state, seq_len_);
     round.verify_ms = ms_since(t_verify);
 
-    std::uint32_t accepted = 0;
-    while (accepted < k && verify.row_argmax[accepted] == drafts[accepted]) {
-        ++accepted;
-    }
+    auto outcome = verify_greedy_speculative_tokens(drafts, verify.row_argmax);
+    const std::uint32_t accepted = outcome.accepted;
     const bool all_accepted = accepted == k;
-    const std::int32_t corrected = verify.row_argmax[accepted];
-    round.emitted.assign(drafts.begin(), drafts.begin() + accepted);
-    round.emitted.push_back(corrected);
+    const std::int32_t corrected = outcome.bonus_token;
+    round.emitted = std::move(outcome.emitted);
     round.accepted_drafts = accepted;
     round.offered_drafts = k;
     round.bonus_token = all_accepted;
@@ -559,22 +543,12 @@ Gemma4MtpRoundResult Gemma4MtpSpeculator::step(ActivePrefixState& state,
     pending_h_ = verify.row_h_nextn_f16[accepted];
     last_token_ = corrected;
     seq_len_ = new_len;
-    if (k > 0) {
-        adaptive_.next_after_round(accepted, k);
-    }
+    const std::uint32_t next_k =
+        k > 0 ? adaptive_.observe(k, accepted) : adaptive_.current_k();
 
-    ++stats_.rounds;
-    if (k > 0) ++stats_.draft_rounds;
-    stats_.drafts_offered += k;
-    stats_.drafts_accepted += accepted;
-    stats_.tokens_emitted += round.emitted.size();
-    stats_.total_draft_ms += round.draft_ms;
-    stats_.total_verify_ms += round.verify_ms;
-    stats_.total_rollback_ms += round.rollback_ms;
-    if (round.rolled_back > 0) {
-        ++stats_.rollbacks;
-        stats_.tokens_rolled_back += round.rolled_back;
-    }
+    stats_.record_round(k, accepted, static_cast<std::uint32_t>(round.emitted.size()),
+                        /*is_fallback=*/false, next_k,
+                        round.draft_ms, round.verify_ms, round.rollback_ms);
     return round;
 }
 

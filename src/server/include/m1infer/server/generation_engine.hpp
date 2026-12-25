@@ -2,6 +2,7 @@
 
 #include <m1infer/core/model_coordinator.hpp>
 #include <m1infer/core/ple_table_cache.hpp>
+#include <m1infer/core/spec_policy.hpp>
 #include <m1infer/server/model_registry.hpp>
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -210,6 +212,10 @@ struct RealEngineConfig {
     double max_memory_gib = 13.5;
     std::filesystem::path prefix_store_dir; // empty = default
     double prefix_store_gib = 16.0;
+    // Explicit adaptive speculative draft-length config shared with bench.
+    // When unset, family strategies select their explicit family default
+    // (qwen3next_default() or gemma4_mtp_default()).
+    std::optional<core::AdaptiveSpecConfig> spec_config;
 };
 
 // Real engine dispatching on GGUF architecture through per-family traits:

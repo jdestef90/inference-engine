@@ -5,6 +5,7 @@
 #include <m1infer/server/json_support.hpp>
 #include <m1infer/server/model_registry.hpp>
 #include <m1infer/server/server.hpp>
+#include <m1infer/server/spec_turn_driver.hpp>
 #include <m1infer/server/stream_parser.hpp>
 
 #include <httplib.h>
@@ -1805,6 +1806,161 @@ TEST_CASE("HTTP chat/completions: qwen4exp native reasoning and tool calls use t
     CHECK(res->body.find(R"("name":"read_file")") != std::string::npos);
     CHECK(res->body.find(R"("/tmp/a.txt)") != std::string::npos);
     CHECK(res->body.find(R"("finish_reason":"tool_calls")") != std::string::npos);
+}
+
+TEST_CASE("spec turn driver: abort stops before next round and marks Aborted") {
+    std::uint32_t seq_len = 10;
+    std::uint32_t steps = 0;
+    std::uint32_t reserved_target = 0;
+    std::vector<std::int32_t> generated = {1};
+    m1infer::core::SpecDecodeStats stats{};
+
+    SpecTurnHooks hooks;
+    hooks.current_seq_len = [&]() { return seq_len; };
+    hooks.step_round = [&](std::uint32_t) -> std::vector<std::int32_t> {
+        ++steps;
+        seq_len += 2;
+        return {20, 21};
+    };
+    hooks.rollback_to_index = [&](std::uint32_t) -> std::uint32_t {
+        REQUIRE(false);
+        return seq_len;
+    };
+    hooks.stats = [&]() -> const m1infer::core::SpecDecodeStats& { return stats; };
+    hooks.max_draft_k = 4;
+
+    GenerationCallbacks callbacks;
+    callbacks.should_abort = [&]() { return steps >= 1; };
+    GenerationResult result;
+    std::uint32_t pos = 0;
+    bool hit_length = false;
+    bool budget_cut = false;
+    const bool completed = drive_speculative_turn(
+        hooks, {}, 16, generated, callbacks, result,
+        [&](std::int32_t tok) { generated.push_back(tok); },
+        [&](std::uint32_t target) { reserved_target = target; },
+        pos, hit_length, budget_cut);
+
+    CHECK(completed);
+    CHECK(result.stop == StopKind::Aborted);
+    CHECK(steps == 1);
+    CHECK(reserved_target == 15); // 10 + max_draft_k(4) + 1
+    CHECK(generated == std::vector<std::int32_t>{1, 20, 21});
+    CHECK(pos == 12);
+    CHECK_FALSE(hit_length);
+    CHECK_FALSE(budget_cut);
+}
+
+TEST_CASE("spec turn driver: mid-round stop token rolls back to exact index") {
+    std::uint32_t seq_len = 8;
+    std::uint32_t rollback_arg = 999;
+    std::uint32_t rollback_calls = 0;
+    std::vector<std::int32_t> generated = {1};
+    const std::int32_t stop_tok = 99;
+    const std::int32_t stops[1] = {stop_tok};
+
+    SpecTurnHooks hooks;
+    hooks.current_seq_len = [&]() { return seq_len; };
+    hooks.step_round = [&](std::uint32_t) -> std::vector<std::int32_t> {
+        seq_len += 3; // simulated accepted drafts before rollback
+        return {10, stop_tok, 12};
+    };
+    hooks.rollback_to_index = [&](std::uint32_t keep_emitted) -> std::uint32_t {
+        ++rollback_calls;
+        rollback_arg = keep_emitted;
+        seq_len = 8 + keep_emitted;
+        return seq_len;
+    };
+    hooks.max_draft_k = 2;
+
+    GenerationCallbacks callbacks;
+    GenerationResult result;
+    std::uint32_t pos = 0;
+    bool hit_length = false;
+    bool budget_cut = false;
+    const bool completed = drive_speculative_turn(
+        hooks, stops, 16, generated, callbacks, result,
+        [&](std::int32_t tok) { generated.push_back(tok); },
+        [&](std::uint32_t) {},
+        pos, hit_length, budget_cut);
+
+    CHECK(completed);
+    CHECK(rollback_calls == 1);
+    CHECK(rollback_arg == 1); // index of stop_tok after emitting token 10
+    CHECK(generated == std::vector<std::int32_t>{1, 10});
+    CHECK(pos == 9);
+    CHECK_FALSE(hit_length);
+    CHECK_FALSE(budget_cut);
+}
+
+TEST_CASE("spec turn driver: reasoning-close rolls back to exact index and returns false") {
+    std::uint32_t seq_len = 5;
+    std::uint32_t rollback_arg = 999;
+    std::uint32_t rollback_calls = 0;
+    std::vector<std::int32_t> generated = {1};
+    std::uint32_t emit_count = 0;
+
+    SpecTurnHooks hooks;
+    hooks.current_seq_len = [&]() { return seq_len; };
+    hooks.step_round = [&](std::uint32_t) -> std::vector<std::int32_t> {
+        seq_len += 4;
+        return {30, 31, 32, 33};
+    };
+    hooks.rollback_to_index = [&](std::uint32_t keep_emitted) -> std::uint32_t {
+        ++rollback_calls;
+        rollback_arg = keep_emitted;
+        seq_len = 5 + keep_emitted;
+        return seq_len;
+    };
+    hooks.max_draft_k = 3;
+
+    GenerationCallbacks callbacks;
+    callbacks.should_inject_reasoning_close = [&]() { return emit_count == 2; };
+    GenerationResult result;
+    std::uint32_t pos = 0;
+    bool hit_length = false;
+    bool budget_cut = false;
+    const bool completed = drive_speculative_turn(
+        hooks, {}, 16, generated, callbacks, result,
+        [&](std::int32_t tok) {
+            generated.push_back(tok);
+            ++emit_count;
+        },
+        [&](std::uint32_t) {},
+        pos, hit_length, budget_cut);
+
+    CHECK_FALSE(completed);
+    CHECK(budget_cut);
+    CHECK_FALSE(hit_length);
+    CHECK(rollback_calls == 1);
+    CHECK(rollback_arg == 1); // fired right after emitting index 1 (token 31)
+    CHECK(generated == std::vector<std::int32_t>{1, 30, 31});
+    CHECK(pos == 6);
+}
+
+TEST_CASE("spec turn driver: explicit AdaptiveSpecConfig propagates over family default") {
+    const auto family_default = m1infer::core::AdaptiveSpecConfig::qwen3next_default();
+    RealEngineConfig engine_cfg;
+    CHECK_FALSE(engine_cfg.spec_config.has_value());
+    const auto defaulted = resolve_spec_config(engine_cfg.spec_config, family_default);
+    CHECK(defaulted.initial_k == family_default.initial_k);
+    CHECK(defaulted.max_k == family_default.max_k);
+    CHECK(defaulted.mode == family_default.mode);
+
+    m1infer::core::AdaptiveSpecConfig custom;
+    custom.mode = m1infer::core::AdaptiveKMode::ImmediateAcceptedPlusOne;
+    custom.enabled = false;
+    custom.initial_k = 2;
+    custom.min_k = 1;
+    custom.max_k = 3;
+    engine_cfg.spec_config = custom;
+
+    const auto resolved = resolve_spec_config(engine_cfg.spec_config, family_default);
+    CHECK(resolved.mode == m1infer::core::AdaptiveKMode::ImmediateAcceptedPlusOne);
+    CHECK_FALSE(resolved.enabled);
+    CHECK(resolved.initial_k == 2);
+    CHECK(resolved.min_k == 1);
+    CHECK(resolved.max_k == 3);
 }
 
 } // namespace

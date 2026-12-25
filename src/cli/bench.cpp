@@ -122,7 +122,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     double ps_gib = globals.prefix_store_gib;
     std::uint32_t system_tokens = 6000;
     std::string draft_model_path;
-    m1infer::core::AdaptiveKConfig spec_k_cfg;
+    m1infer::core::AdaptiveSpecConfig spec_k_cfg =
+        m1infer::core::AdaptiveSpecConfig::qwen3next_default();
     m1infer::core::SamplingParams sampling;
     std::uint64_t seed = 0;
 
@@ -523,18 +524,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     const double ttft_ms =
                         std::chrono::duration<double, std::milli>(t_p1 - t_p0).count();
 
-                    auto argmax_v = [](const std::vector<float>& v) -> std::int32_t {
-                        std::size_t best = 0;
-                        float bv = v[0];
-                        for (std::size_t i = 1; i < v.size(); ++i) {
-                            if (v[i] > bv) { bv = v[i]; best = i; }
-                        }
-                        return static_cast<std::int32_t>(best);
-                    };
-
                     std::vector<std::int32_t> generated;
                     generated.reserve(max_tokens);
-                    std::int32_t next_tok = argmax_v(first_logits);
+                    std::int32_t next_tok = m1infer::core::spec_argmax(first_logits);
                     if (max_tokens > 0) generated.push_back(next_tok);
 
                     const auto t_d0 = std::chrono::steady_clock::now();
@@ -576,14 +568,14 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         const auto ref_first = runner.eval_logits_f32(prompt_ids, ref_state, 0);
                         std::vector<std::int32_t> ref_gen;
                         ref_gen.reserve(max_tokens);
-                        std::int32_t rt = argmax_v(ref_first);
+                        std::int32_t rt = m1infer::core::spec_argmax(ref_first);
                         if (max_tokens > 0) ref_gen.push_back(rt);
                         while (ref_gen.size() < max_tokens) {
                             const std::int32_t one[1] = {rt};
                             const auto rl = runner.eval_logits_f32(
                                 std::span<const std::int32_t>(one, 1),
                                 ref_state, ref_state.prefix.current_seq_len);
-                            rt = argmax_v(rl);
+                            rt = m1infer::core::spec_argmax(rl);
                             ref_gen.push_back(rt);
                         }
                         bool exact = (ref_gen == generated);
@@ -1018,10 +1010,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         std::vector<std::int32_t> out;
                         if (is_stop(first.token_id)) return out;
                         out.push_back(first.token_id);
-                        m1infer::core::Qwen3NextTargetBackendAdapter target(*moe_runner, run_state);
-                        m1infer::core::Qwen2DraftBackendAdapter draft(*draft_runner);
-                        m1infer::core::Qwen3NextSpeculator spec(target, draft, warm_draft_sync,
-                                                                spec_k_cfg);
+                        m1infer::core::Qwen3NextSpeculator spec(*moe_runner, run_state, *draft_runner,
+                                                                warm_draft_sync, spec_k_cfg);
                         spec.reset(ctx, first.token_id);
                         bool stop_hit = false;
                         while (out.size() < max_tokens && !stop_hit) {
@@ -1172,7 +1162,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             const auto cache_stats_after_prefill = moe_pool.expert_cache().stats();
             std::vector<std::int32_t> generated;
             double decode_ms = 0.0;
-            m1infer::core::Qwen3NextSpecStats spec_stats{};
+            m1infer::core::SpecDecodeStats spec_stats{};
             const bool use_spec =
                 draft_runner != nullptr && sampling.temperature == 0.0f &&
                 dump_logits_path.empty();
@@ -1191,11 +1181,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         static_cast<std::int32_t>(first_cands[0].token_id);
                     if (!is_stop(first_tok)) {
                         generated.push_back(first_tok);
-                        m1infer::core::Qwen3NextTargetBackendAdapter target(*moe_runner, state);
-                        m1infer::core::Qwen2DraftBackendAdapter draft(*draft_runner);
                         m1infer::core::Qwen3NextDraftSync draft_sync;
-                        m1infer::core::Qwen3NextSpeculator spec(target, draft, draft_sync,
-                                                                spec_k_cfg);
+                        m1infer::core::Qwen3NextSpeculator spec(*moe_runner, state, *draft_runner,
+                                                                draft_sync, spec_k_cfg);
                         spec.reset(prompt_ids, first_tok);
                         bool stop_hit = false;
                         while (generated.size() < max_tokens && !stop_hit) {
@@ -1266,10 +1254,10 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             if (draft_runner) {
                 std::cout << " draft_model=" << draft_model_path
                           << " draft_ledger_bytes=" << draft_ledger_bytes
-                          << " spec_rounds=" << spec_stats.rounds
-                          << " spec_drafted=" << spec_stats.drafted_tokens
-                          << " spec_accepted=" << spec_stats.accepted_tokens
-                          << " spec_accept_rate=" << spec_stats.acceptance_rate()
+                          << " spec_rounds=" << (spec_stats.steps - spec_stats.fallback_tokens)
+                          << " spec_drafted=" << spec_stats.drafted
+                          << " spec_accepted=" << spec_stats.accepted
+                          << " spec_accept_rate=" << spec_stats.accept_rate()
                           << " spec_rollbacks=" << spec_stats.rollbacks
                           << " spec_fallback_tokens=" << spec_stats.fallback_tokens
                           << " spec_draft_ms=" << spec_stats.draft_ms

@@ -5,114 +5,15 @@
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/qwen2_draft_runner.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
+#include <m1infer/core/spec_policy.hpp>
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <vector>
 
 namespace m1infer::core {
-
-// Adaptive draft length controller for Qwen3-Next external speculative decode
-// (#243). Steps K down when acceptance drops (falling all the way back to K=0
-// non-speculative decode when drafting stops paying off), and recovers K back
-// up when acceptance climbs above high_threshold.
-struct AdaptiveKConfig {
-    std::uint32_t initial_k = 4;
-    std::uint32_t min_k = 0;
-    std::uint32_t max_k = 6;
-    bool enabled = true;
-    // Exponential moving average weight for each round's acceptance rate.
-    double ema_alpha = 0.25;
-    // Drop K by 1 when EMA acceptance falls below low_threshold after
-    // `min_rounds_before_change` rounds at the current K.
-    double low_threshold = 0.35;
-    // Raise K by 1 when EMA acceptance rises above high_threshold after
-    // `min_rounds_before_change` rounds at the current K.
-    double high_threshold = 0.65;
-    std::uint32_t min_rounds_before_change = 4;
-    // When K falls to 0 (non-speculative fallback), re-probe K=1 after this
-    // many non-speculative tokens so recovery is possible if the prompt phase
-    // shifts (e.g. prose -> code).
-    std::uint32_t fallback_probe_interval = 32;
-};
-
-struct AdaptiveKStats {
-    std::uint32_t current_k = 0;
-    double ema_acceptance = 0.0;
-    std::uint64_t total_rounds = 0;
-    std::uint64_t fallback_rounds = 0;
-    std::uint64_t k_decreases = 0;
-    std::uint64_t k_increases = 0;
-};
-
-class AdaptiveDraftK {
-public:
-    explicit AdaptiveDraftK(const AdaptiveKConfig& cfg = {});
-
-    std::uint32_t current_k() const noexcept { return current_k_; }
-    const AdaptiveKConfig& config() const noexcept { return cfg_; }
-
-    // Records the outcome of a speculative verify round (drafted > 0).
-    void observe_round(std::uint32_t drafted, std::uint32_t accepted);
-
-    // Records one non-speculative fallback token while current_k() == 0.
-    // Re-enables K=1 probe once fallback_probe_interval tokens have elapsed.
-    void observe_fallback_token();
-
-    void reset() noexcept;
-
-    AdaptiveKStats stats() const noexcept {
-        return AdaptiveKStats{
-            current_k_, ema_acceptance_, total_rounds_,
-            fallback_rounds_, k_decreases_, k_increases_};
-    }
-
-private:
-    AdaptiveKConfig cfg_;
-    std::uint32_t current_k_ = 0;
-    std::uint32_t rounds_at_k_ = 0;
-    std::uint32_t fallback_tokens_since_probe_ = 0;
-    bool ema_initialized_ = false;
-    double ema_acceptance_ = 0.0;
-    std::uint64_t total_rounds_ = 0;
-    std::uint64_t fallback_rounds_ = 0;
-    std::uint64_t k_decreases_ = 0;
-    std::uint64_t k_increases_ = 0;
-};
-
-// Telemetry reported for Qwen3-Next external-draft speculative decode (#243).
-struct Qwen3NextSpecStats {
-    std::uint64_t rounds = 0;
-    std::uint64_t drafted_tokens = 0;
-    std::uint64_t accepted_tokens = 0;
-    std::uint64_t emitted_tokens = 0;
-    std::uint64_t bonus_tokens = 0;
-    std::uint64_t rollbacks = 0;
-    std::uint64_t tokens_rolled_back = 0;
-    std::uint64_t fallback_tokens = 0;
-    double draft_ms = 0.0;
-    double verify_ms = 0.0;
-    double rollback_ms = 0.0;
-    std::uint32_t final_k = 0;
-
-    double acceptance_rate() const noexcept {
-        return drafted_tokens > 0
-                   ? static_cast<double>(accepted_tokens) / static_cast<double>(drafted_tokens)
-                   : 0.0;
-    }
-
-    double tokens_per_round() const noexcept {
-        const std::uint64_t total_steps = rounds + fallback_tokens;
-        return total_steps > 0
-                   ? static_cast<double>(emitted_tokens) / static_cast<double>(total_steps)
-                   : 0.0;
-    }
-
-    double verify_ms_per_round() const noexcept {
-        return rounds > 0 ? verify_ms / static_cast<double>(rounds) : 0.0;
-    }
-};
 
 struct Qwen3NextSpecRoundResult {
     // Greedy tokens accepted/emitted in this round (length in [1..K+1]).
@@ -243,7 +144,14 @@ public:
     Qwen3NextSpeculator(Qwen3NextTargetBackend& target,
                         Qwen3NextDraftBackend& draft,
                         Qwen3NextDraftSync& sync,
-                        const AdaptiveKConfig& k_cfg = {});
+                        const AdaptiveSpecConfig& k_cfg = AdaptiveSpecConfig::qwen3next_default());
+
+    // Direct production constructor that owns single-adapter target/draft wrappers.
+    Qwen3NextSpeculator(Qwen35MoeRunner& runner,
+                        ActivePrefixState& state,
+                        Qwen2DraftRunner& draft_runner,
+                        Qwen3NextDraftSync& sync,
+                        const AdaptiveSpecConfig& k_cfg = AdaptiveSpecConfig::qwen3next_default());
 
     // Synchronizes draft KV with target's already-prefilled prompt prefix
     // `prefilled_prefix` (i.e. prompt_ids[0..prompt_len-2]) and sets
@@ -265,15 +173,17 @@ public:
 
     std::uint32_t position() const noexcept { return pos_; }
     std::int32_t pending_token() const noexcept { return pending_token_; }
-    const Qwen3NextSpecStats& stats() const noexcept { return stats_; }
-    const AdaptiveDraftK& adaptive_k() const noexcept { return adaptive_k_; }
+    const SpecDecodeStats& stats() const noexcept { return stats_; }
+    const AdaptiveDraftController& adaptive_k() const noexcept { return adaptive_k_; }
 
 private:
+    std::unique_ptr<Qwen3NextTargetBackend> owned_target_;
+    std::unique_ptr<Qwen3NextDraftBackend> owned_draft_;
     Qwen3NextTargetBackend& target_;
     Qwen3NextDraftBackend& draft_;
     Qwen3NextDraftSync& sync_;
-    AdaptiveDraftK adaptive_k_;
-    Qwen3NextSpecStats stats_;
+    AdaptiveDraftController adaptive_k_;
+    SpecDecodeStats stats_;
     std::uint32_t pos_ = 0;
     std::int32_t pending_token_ = 0;
     bool initialized_ = false;
