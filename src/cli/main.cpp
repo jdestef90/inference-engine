@@ -224,6 +224,10 @@ Options:
                          instead of starting unloaded (ADR-0006)
   --draft-model <path>   gemma4-assistant MTP draft GGUF for Gemma-4-12b
                          (overridden by models.json draft_model; #27)
+  --spec-k <n>           Initial speculative draft length K
+  --spec-min-k <n>       Minimum adaptive speculative draft length K
+  --spec-max-k <n>       Maximum adaptive speculative draft length K
+  --no-adaptive-k        Disable adaptive draft-length control (fixed --spec-k)
   --log-level <level>    debug|info|warn|error (default info)
   -h, --help             Show this help
 )";
@@ -241,6 +245,13 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
     std::string draft_model_path;
     std::string prefix_store_dir = globals.prefix_store_dir;
     double prefix_store_gib = globals.prefix_store_gib;
+    std::optional<m1infer::core::AdaptiveSpecConfig> spec_config;
+    auto ensure_spec_cfg = [&]() -> m1infer::core::AdaptiveSpecConfig& {
+        if (!spec_config.has_value()) {
+            spec_config = m1infer::core::AdaptiveSpecConfig::qwen3next_default();
+        }
+        return *spec_config;
+    };
 
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
@@ -272,6 +283,17 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
                 preload_model = need_val("--preload");
             } else if (a == "--draft-model") {
                 draft_model_path = need_val("--draft-model");
+            } else if (a == "--spec-k") {
+                ensure_spec_cfg().initial_k =
+                    static_cast<std::uint32_t>(std::stoul(need_val("--spec-k")));
+            } else if (a == "--spec-min-k") {
+                ensure_spec_cfg().min_k =
+                    static_cast<std::uint32_t>(std::stoul(need_val("--spec-min-k")));
+            } else if (a == "--spec-max-k") {
+                ensure_spec_cfg().max_k =
+                    static_cast<std::uint32_t>(std::stoul(need_val("--spec-max-k")));
+            } else if (a == "--no-adaptive-k") {
+                ensure_spec_cfg().enabled = false;
             } else if (a == "--prefix-store-dir") {
                 prefix_store_dir = need_val("--prefix-store-dir");
             } else if (a == "--prefix-store-gib") {
@@ -321,6 +343,20 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
         logger.warn("no models configured; /v1/models will be empty and completions return 503");
     }
 
+    if (spec_config.has_value()) {
+        if (spec_config->min_k > spec_config->max_k) {
+            std::cerr << "m1infer serve: --spec-min-k (" << spec_config->min_k
+                      << ") must be <= --spec-max-k (" << spec_config->max_k << ")\n";
+            return 2;
+        }
+        if (spec_config->initial_k != m1infer::core::kAdaptiveSpecInitialKUnset &&
+            spec_config->initial_k > spec_config->max_k) {
+            std::cerr << "m1infer serve: --spec-k (" << spec_config->initial_k
+                      << ") must be <= --spec-max-k (" << spec_config->max_k << ")\n";
+            return 2;
+        }
+    }
+
     RealEngineConfig engine_cfg;
     engine_cfg.shader_dir = globals.shader_dir;
     engine_cfg.no_shader_cache = globals.no_shader_cache;
@@ -328,6 +364,7 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
     engine_cfg.max_memory_gib = globals.max_memory_gib;
     engine_cfg.prefix_store_dir = prefix_store_dir;
     engine_cfg.prefix_store_gib = prefix_store_gib;
+    engine_cfg.spec_config = spec_config;
 
     HttpServer server(std::move(cfg), make_unified_engine(std::move(engine_cfg)));
     server.install_signal_handlers();

@@ -252,7 +252,10 @@ public:
 
     Gemma4MtpSpeculator(Gemma4Runner& target,
                         Gemma4AssistantRunner& draft,
-                        RollbackFn rollback_fn);
+                        RollbackFn rollback_fn,
+                        const AdaptiveSpecConfig& k_cfg =
+                            AdaptiveSpecConfig::gemma4_mtp_default(kGemma4MtpTunedDraftCap,
+                                                                   kGemma4MtpMaxDraftSteps));
 
     void reset(std::int32_t last_token,
                std::uint32_t seq_len,
@@ -274,9 +277,7 @@ private:
     Gemma4Runner& target_;
     Gemma4AssistantRunner& draft_;
     RollbackFn rollback_fn_;
-    AdaptiveDraftController adaptive_{
-        AdaptiveSpecConfig::gemma4_mtp_default(kGemma4MtpTunedDraftCap,
-                                               kGemma4MtpMaxDraftSteps)};
+    AdaptiveDraftController adaptive_;
     SpecDecodeStats stats_{};
     std::int32_t last_token_ = 0;
     std::uint32_t seq_len_ = 0;
