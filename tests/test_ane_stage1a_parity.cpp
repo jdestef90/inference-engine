@@ -8,6 +8,7 @@
 //      Qwen35PrefillRunner::run_layer_stage again from the same initial SSM state.
 //   5. Checks cosine >= 0.999, exact greedy top-1 match, and flag-off bit-exactness.
 
+#include "ane_offline_compile.hpp"
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/runner_common.hpp>
 #include <m1infer/metal/dense_kernels.hpp>
@@ -28,6 +29,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <unistd.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -216,8 +218,27 @@ TEST_CASE("Stage 1a single-layer ANE matches all-Metal reference on saved fixtur
     ActivePrefixState metal_state = make_state();
     const auto metal_out = run_once(metal_state);
 
-    // 2. ANE path over AneSharedSurface.
-    runner.attach_ane_layer(0, M, pkg_path);
+    // 2. ANE path over AneSharedSurface (compile .mlpackage offline first;
+    //    AneLayerModel only loads pre-compiled .mlmodelc bundles).
+    std::string compiled_path = pkg_path;
+    std::filesystem::path tmp_compiled;
+    if (std::filesystem::path(pkg_path).extension() == ".mlpackage") {
+        tmp_compiled = std::filesystem::temp_directory_path() /
+                       ("m1infer_stage1a_compiled_" + std::to_string(getpid()) + ".mlmodelc");
+        (void)m1infer::cli::ane_compile_mlpackage_offline(pkg_path, tmp_compiled);
+        compiled_path = tmp_compiled.string();
+    }
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() {
+            if (!p.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(p, ec);
+            }
+        }
+    } cleanup{tmp_compiled};
+
+    runner.attach_ane_layer(0, M, compiled_path);
     REQUIRE(runner.has_ane_layer(0));
     ActivePrefixState ane_state = make_state();
     const auto ane_out = run_once(ane_state);

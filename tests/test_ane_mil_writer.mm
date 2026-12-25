@@ -564,13 +564,9 @@ TEST_CASE("native linear_u8_per_channel Qwen3.5-4B layer 0 loads on ANE and matc
     CHECK(saw_spec_v9);
     CHECK(saw_mlprog);
 
-    // Load via CoreML.framework (AneLayerModel) and verify zero-copy execution.
-    AneLayerModel pre_model(pkg_dir.string(), "pre_gdn");
-    AneLayerModel post_model(pkg_dir.string(), "post_gdn");
-    REQUIRE(pre_model.valid());
-    REQUIRE(post_model.valid());
-
-    // Compile once for MLComputePlan placement verification.
+    // Compile once offline for both MLComputePlan placement verification and
+    // AneLayerModel loading (AneLayerModel loads pre-compiled .mlmodelc only).
+    std::string compiled_path;
     @autoreleasepool {
         NSString* ns_pkg = [NSString stringWithUTF8String:pkg_dir.c_str()];
         NSURL* pkg_url = [NSURL fileURLWithPath:ns_pkg];
@@ -578,6 +574,7 @@ TEST_CASE("native linear_u8_per_channel Qwen3.5-4B layer 0 loads on ANE and matc
         NSURL* compiled = [MLModel compileModelAtURL:pkg_url error:&err];
         REQUIRE_MESSAGE((compiled != nil),
                         "compileModelAtURL failed: " << (err ? err.localizedDescription.UTF8String : "unknown"));
+        compiled_path = compiled.path.UTF8String;
 
         std::map<std::string, std::string> pre_mm, post_mm;
         std::map<std::string, int> pre_devs, post_devs;
@@ -595,6 +592,12 @@ TEST_CASE("native linear_u8_per_channel Qwen3.5-4B layer 0 loads on ANE and matc
         }
         CHECK(post_ane);
     }
+
+    // Load via CoreML.framework (AneLayerModel) and verify zero-copy execution.
+    AneLayerModel pre_model(compiled_path, "pre_gdn");
+    AneLayerModel post_model(compiled_path, "post_gdn");
+    REQUIRE(pre_model.valid());
+    REQUIRE(post_model.valid());
 
     // Run pre_gdn & post_gdn over zero-copy AneSharedSurface.
     AneSharedSurface s_x_norm({1, M, D}, 2);
