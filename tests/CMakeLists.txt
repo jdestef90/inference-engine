@@ -63,6 +63,20 @@ m1infer_add_test(test_ane_shared_surface
 set_source_files_properties(test_ane_shared_surface.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
+# Zero-copy AneLayerModel execution over AneSharedSurface (ticket #234).
+m1infer_add_test(test_ane_layer_model
+  SOURCES test_ane_layer_model.mm
+  LIBS m1infer::metal "-framework CoreML")
+set_source_files_properties(test_ane_layer_model.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+# Single-layer Qwen3.5-4B ANE vs all-Metal parity test (ticket #234).
+m1infer_add_test(test_ane_stage1a_parity
+  SOURCES test_ane_stage1a_parity.cpp
+  LIBS m1infer::core)
+target_compile_definitions(test_ane_stage1a_parity
+  PRIVATE M1INFER_ANE_STAGE1A_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures/ane_stage1a_qwen35_l0")
+
 m1infer_add_test(test_dense_kernels
   PERF
   SOURCES test_dense_kernels.cpp

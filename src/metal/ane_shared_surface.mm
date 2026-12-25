@@ -124,9 +124,11 @@ void* AneSharedSurface::multi_array() const {
 }
 
 void* AneSharedSurface::base_address() const {
-    return (impl_ && impl_->pixel_buffer != nullptr)
-               ? CVPixelBufferGetBaseAddress(impl_->pixel_buffer)
-               : nullptr;
+    if (!impl_ || impl_->pixel_buffer == nullptr) {
+        return nullptr;
+    }
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(impl_->pixel_buffer);
+    return surface != nullptr ? IOSurfaceGetBaseAddress(surface) : nullptr;
 }
 
 std::size_t AneSharedSurface::size_bytes() const {
