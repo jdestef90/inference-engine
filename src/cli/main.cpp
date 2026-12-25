@@ -5,6 +5,7 @@
 // --shader-dir, --no-shader-cache, --prefix-store-dir/-gib) are parsed
 // before the subcommand; see print_usage / per-subcommand usage below.
 
+#include <m1infer/core/ane_bundle.hpp>
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/gemma4_tokenizer.hpp>
 #include <m1infer/core/gemma4moe_runner.hpp>
@@ -19,8 +20,10 @@
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/core/sampler.hpp>
+#include "ane_offline_compile.hpp"
 #include "bench.hpp"
 #include "global_options.hpp"
+#include <m1infer/metal/ane_layer_model.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
 #include <m1infer/server/server.hpp>
 #include <m1infer/weights/gguf.hpp>
@@ -188,12 +191,20 @@ std::string parse_globals(const std::vector<std::string>& args, GlobalOptions& o
 void print_pack_usage(std::ostream& out) {
     out << R"(Usage:
   m1infer pack <input.gguf> [-o <output.m1pack> | <output.m1pack>] [--verify]
+  m1infer pack <input.gguf> --ane [--ane-buckets <csv>] [--ane-layers <csv>]
+                            [--ane-cache-dir <dir>]
 
 Options:
-  -o, --output <path>   Output .m1pack path (default: <input_stem>.m1pack)
-  --verify              Verify checksum, alignment, and bit-for-bit dense,
-                        expert, and PLE tensor parity
-  -h, --help            Show this help
+  -o, --output <path>     Output .m1pack path (default: <input_stem>.m1pack)
+  --verify                Verify checksum, alignment, and bit-for-bit dense,
+                          expert, and PLE tensor parity
+  --ane                   Build an offline ANE Prefill Bundle (linear_u8_per_channel)
+                          into the keyed disk cache; deletes each intermediate
+                          .mlpackage immediately after compilation
+  --ane-buckets <csv>     Comma-separated M bucket capacities (default: 64,128,256,512,1024,2048)
+  --ane-layers <csv>      Comma-separated layer indices to compile (default: all)
+  --ane-cache-dir <dir>   ANE bundle cache root (default: ~/Library/Caches/m1infer/ane)
+  -h, --help              Show this help
 )";
 }
 
@@ -327,6 +338,10 @@ int run_pack(const GlobalOptions&, const std::vector<std::string>& sub_args) {
     std::filesystem::path input_path;
     std::filesystem::path output_path;
     bool verify = false;
+    bool build_ane = false;
+    std::string ane_buckets_csv;
+    std::string ane_layers_csv;
+    std::filesystem::path ane_cache_dir;
 
     for (std::size_t i = 0; i < sub_args.size(); ++i) {
         const std::string& arg = sub_args[i];
@@ -336,6 +351,34 @@ int run_pack(const GlobalOptions&, const std::vector<std::string>& sub_args) {
         }
         if (arg == "--verify") {
             verify = true;
+            continue;
+        }
+        if (arg == "--ane") {
+            build_ane = true;
+            continue;
+        }
+        if (arg == "--ane-buckets") {
+            if (i + 1 >= sub_args.size()) {
+                std::cerr << "m1infer pack: --ane-buckets requires a value\n";
+                return 2;
+            }
+            ane_buckets_csv = sub_args[++i];
+            continue;
+        }
+        if (arg == "--ane-layers") {
+            if (i + 1 >= sub_args.size()) {
+                std::cerr << "m1infer pack: --ane-layers requires a value\n";
+                return 2;
+            }
+            ane_layers_csv = sub_args[++i];
+            continue;
+        }
+        if (arg == "--ane-cache-dir") {
+            if (i + 1 >= sub_args.size()) {
+                std::cerr << "m1infer pack: --ane-cache-dir requires a path\n";
+                return 2;
+            }
+            ane_cache_dir = sub_args[++i];
             continue;
         }
         if (arg == "-o" || arg == "--output") {
@@ -366,6 +409,36 @@ int run_pack(const GlobalOptions&, const std::vector<std::string>& sub_args) {
         print_pack_usage(std::cerr);
         return 2;
     }
+
+    if (build_ane) {
+        try {
+            m1infer::core::AnePackOptions opts;
+            if (!ane_buckets_csv.empty()) {
+                opts.bucket_shapes = m1infer::core::parse_bucket_shape_list(ane_buckets_csv);
+            }
+            if (!ane_layers_csv.empty()) {
+                opts.layer_indices = m1infer::core::parse_layer_index_list(ane_layers_csv);
+            }
+            opts.cache_root = ane_cache_dir;
+            opts.os_version = m1infer::metal::ane_host_os_version();
+            opts.gpu_name = m1infer::metal::ane_host_gpu_name();
+
+            const auto res = m1infer::core::pack_ane_prefill_bundle(
+                input_path, opts, m1infer::cli::ane_compile_mlpackage_offline);
+            std::cout << (res.cache_hit ? "ane bundle cache hit " : "packed ane bundle ")
+                      << res.bundle_dir.string()
+                      << " cache_key=" << res.cache_key
+                      << " compiled_layers=" << res.compiled_layer_count
+                      << " skipped_layers=" << res.skipped_layer_count
+                      << " total_bytes=" << res.total_bytes
+                      << " manifest=" << res.manifest_path.string() << "\n";
+            return 0;
+        } catch (const std::exception& e) {
+            std::cerr << "m1infer pack --ane error: " << e.what() << "\n";
+            return 1;
+        }
+    }
+
     if (output_path.empty()) {
         output_path = input_path;
         output_path.replace_extension(".m1pack");

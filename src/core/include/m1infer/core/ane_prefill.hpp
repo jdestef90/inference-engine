@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace m1infer::core {
@@ -51,16 +52,20 @@ private:
 struct AnePrefillConfig {
     static constexpr const char* kEnableEnv = "M1INFER_ANE_PREFILL";
     static constexpr const char* kBucketsEnv = "M1INFER_ANE_BUCKETS";
+    static constexpr const char* kCacheDirEnv = "M1INFER_ANE_CACHE_DIR";
 
     bool enabled = false;
     AneShapeBuckets buckets{};
+    // Override for the ANE bundle disk-cache root (empty = default ~/Library/Caches/m1infer/ane).
+    std::string cache_dir;
 
-    // `enable_value` / `buckets_value` default to the process environment.
-    // Truthy enable values: 1, true, yes, on (case-insensitive); anything
-    // else is off. Buckets are a comma-separated list of positive integers.
+    // `enable_value` / `buckets_value` / `cache_dir_value` default to the process
+    // environment. Truthy enable values: 1, true, yes, on (case-insensitive);
+    // anything else is off. Buckets are a comma-separated list of positive integers.
     // Throws std::invalid_argument on a malformed bucket list.
     static AnePrefillConfig from_env(const char* enable_value = nullptr,
-                                    const char* buckets_value = nullptr);
+                                     const char* buckets_value = nullptr,
+                                     const char* cache_dir_value = nullptr);
 };
 
 } // namespace m1infer::core

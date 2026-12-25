@@ -4,11 +4,14 @@
 #include <m1infer/core/runner_common.hpp>
 #include <m1infer/core/stage_profiler.hpp>
 #include <m1infer/core/warm_turn.hpp>
+#include <m1infer/metal/ane_layer_model.hpp>
+#include <m1infer/metal/ane_shared_surface.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -188,7 +191,222 @@ Qwen35PrefillRunner::Qwen35PrefillRunner(const Qwen35Config& cfg,
     }
 }
 
+struct Qwen35PrefillRunner::AneLayerState {
+    std::uint32_t bucket_tokens = 0;
+    std::optional<metal::AneLayerModel> pre_gdn;
+    std::optional<metal::AneLayerModel> post_gdn;
+    metal::AneSharedSurface x_norm;
+    metal::AneSharedSurface qkv;
+    metal::AneSharedSurface gate;
+    metal::AneSharedSurface alpha;
+    metal::AneSharedSurface beta;
+    metal::AneSharedSurface gdn_out;
+    metal::AneSharedSurface x_in;
+    metal::AneSharedSurface x_out;
+    std::uint64_t reserved_surface_bytes = 0;
+
+    AneLayerState(const Qwen35Config& cfg,
+                  std::uint32_t M,
+                  const std::string& model_path)
+        : bucket_tokens(M)
+        , x_norm({1, M, cfg.d_model}, 2)
+        , qkv({1, M, (2u * cfg.ssm_group_count + cfg.ssm_time_step_rank) * cfg.ssm_state_size}, 2)
+        , gate({1, M, cfg.ssm_time_step_rank * cfg.ssm_state_size}, 2)
+        , alpha({1, M, cfg.ssm_time_step_rank}, 2)
+        , beta({1, M, cfg.ssm_time_step_rank}, 2)
+        , gdn_out({1, M, cfg.ssm_time_step_rank * cfg.ssm_state_size}, 2)
+        , x_in({1, M, cfg.d_model}, 2)
+        , x_out({1, M, cfg.d_model}, 2) {
+        if (!model_path.empty()) {
+            pre_gdn.emplace(model_path, "pre_gdn");
+            post_gdn.emplace(model_path, "post_gdn");
+        }
+    }
+
+    std::uint64_t surface_bytes() const {
+        return static_cast<std::uint64_t>(x_norm.size_bytes()) +
+               qkv.size_bytes() +
+               gate.size_bytes() +
+               alpha.size_bytes() +
+               beta.size_bytes() +
+               gdn_out.size_bytes() +
+               x_in.size_bytes() +
+               x_out.size_bytes();
+    }
+};
+
+void Qwen35PrefillRunner::insert_ane_layer_state(std::uint32_t layer_idx,
+                                                 std::uint32_t bucket_tokens,
+                                                 std::unique_ptr<AneLayerState> state) {
+    const std::uint64_t surface_reserved = page_align(state->surface_bytes());
+    if (ledger_ != nullptr && surface_reserved > 0) {
+        state->reserved_surface_bytes =
+            ledger_->reserve(surface_reserved, LedgerCategory::Scratch);
+    }
+
+    const std::uint64_t key = ane_layer_key(layer_idx, bucket_tokens);
+    auto existing = ane_layers_.find(key);
+    if (existing != ane_layers_.end()) {
+        const std::uint64_t old_reserved = existing->second->reserved_surface_bytes;
+        if (ledger_ != nullptr && old_reserved > 0) {
+            ledger_->release(old_reserved, LedgerCategory::Scratch);
+        }
+        ane_surface_reserved_ -= old_reserved;
+        ane_layers_.erase(existing);
+    }
+
+    ane_surface_reserved_ += state->reserved_surface_bytes;
+    ane_layers_.emplace(key, std::move(state));
+}
+
+void Qwen35PrefillRunner::attach_ane_layer(std::uint32_t layer_idx,
+                                           std::uint32_t bucket_tokens,
+                                           const std::string& model_path) {
+    if (bucket_tokens == 0) {
+        throw std::invalid_argument("Qwen35PrefillRunner::attach_ane_layer: bucket_tokens must be > 0");
+    }
+    auto state = std::make_unique<AneLayerState>(cfg_, bucket_tokens, model_path);
+    insert_ane_layer_state(layer_idx, bucket_tokens, std::move(state));
+}
+
+bool Qwen35PrefillRunner::load_ane_bundle(const AneBundleManifest& manifest,
+                                          const std::filesystem::path& bundle_dir,
+                                          std::string* error_out,
+                                          const AneLayerAttachFn& attach_fn) {
+    clear_ane_layers();
+
+    std::vector<const AneBundleLayerEntry*> compiled_entries;
+    std::uint64_t total_bytes = 0;
+    for (const auto& entry : manifest.layers) {
+        if (!entry.compiled) {
+            continue;
+        }
+        if (entry.bucket_tokens == 0 || entry.mlmodelc_path.empty()) {
+            if (error_out != nullptr) {
+                *error_out = "invalid compiled entry at layer " +
+                             std::to_string(entry.layer_index);
+            }
+            return false;
+        }
+        const std::filesystem::path model_path = bundle_dir / entry.mlmodelc_path;
+        std::error_code ec;
+        if (!std::filesystem::exists(model_path, ec)) {
+            if (error_out != nullptr) {
+                *error_out = "missing compiled .mlmodelc for layer " +
+                             std::to_string(entry.layer_index) + ": " +
+                             model_path.string();
+            }
+            return false;
+        }
+        const std::uint64_t layer_bytes =
+            entry.bytes > 0 ? entry.bytes : directory_size_bytes(model_path);
+        total_bytes += layer_bytes;
+        compiled_entries.push_back(&entry);
+    }
+
+    if (compiled_entries.empty()) {
+        if (error_out != nullptr) {
+            *error_out = "manifest contains no compiled layers";
+        }
+        return false;
+    }
+
+    // Reserve ANE bundle residency in the 13.5 GiB Memory Ledger under
+    // LedgerCategory::Weights before loading CoreML layer models so oversized
+    // bundles fail cleanly and fall back to Metal GPU.
+    if (ledger_ != nullptr && total_bytes > 0) {
+        try {
+            ane_bundle_reserved_ =
+                ledger_->reserve(page_align(total_bytes), LedgerCategory::Weights);
+        } catch (const std::bad_alloc&) {
+            if (error_out != nullptr) {
+                *error_out = "ANE bundle (" + std::to_string(total_bytes) +
+                             " bytes) exceeds remaining Memory Ledger ceiling";
+            }
+            return false;
+        }
+    }
+    ane_bundle_bytes_ = total_bytes;
+
+    try {
+        for (const AneBundleLayerEntry* entry : compiled_entries) {
+            const std::filesystem::path model_path = bundle_dir / entry->mlmodelc_path;
+            if (attach_fn) {
+                attach_fn(entry->layer_index, entry->bucket_tokens, model_path.string());
+                // Reserve and track AneSharedSurface buffers even when using the
+                // test seam so ane_layer_count() and Scratch ledger reflect reality.
+                auto state = std::make_unique<AneLayerState>(
+                    cfg_, entry->bucket_tokens, std::string{});
+                insert_ane_layer_state(entry->layer_index, entry->bucket_tokens, std::move(state));
+            } else {
+                attach_ane_layer(entry->layer_index, entry->bucket_tokens, model_path.string());
+            }
+        }
+    } catch (const std::exception& e) {
+        clear_ane_layers();
+        if (error_out != nullptr) {
+            *error_out = e.what();
+        }
+        return false;
+    }
+
+    return true;
+}
+
+bool Qwen35PrefillRunner::has_ane_layer(std::uint32_t layer_idx) const {
+    for (const auto& [key, _] : ane_layers_) {
+        if (static_cast<std::uint32_t>(key >> 32) == layer_idx) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Qwen35PrefillRunner::set_ane_sync_callbacks(AneSyncCallbacks callbacks) {
+    ane_sync_ = std::move(callbacks);
+}
+
+void Qwen35PrefillRunner::clear_ane_layers() {
+    ane_layers_.clear();
+    ane_bundle_bytes_ = 0;
+    if (ledger_ != nullptr && ane_surface_reserved_ > 0) {
+        ledger_->release(ane_surface_reserved_, LedgerCategory::Scratch);
+        ane_surface_reserved_ = 0;
+    }
+    if (ledger_ != nullptr && ane_bundle_reserved_ > 0) {
+        ledger_->release(ane_bundle_reserved_, LedgerCategory::Weights);
+        ane_bundle_reserved_ = 0;
+    }
+}
+
+void Qwen35PrefillRunner::ensure_wy_scratch(std::uint32_t n_tokens) {
+    if (n_tokens <= 1) {
+        return;
+    }
+    const auto ssm = cfg_.ssm_config();
+    const std::uint32_t n_chunks = (n_tokens + 63u) / 64u;
+    auto align_up = [](std::size_t v) { return (v + 255u) & ~std::size_t(255u); };
+    const std::size_t qk_bytes = align_up(static_cast<std::size_t>(n_tokens) * ssm.n_k_heads * ssm.d_head * sizeof(float));
+    const std::size_t uw_bytes = align_up(static_cast<std::size_t>(n_tokens) * ssm.n_v_heads * ssm.d_head * sizeof(float));
+    const std::size_t a_bytes = align_up(static_cast<std::size_t>(n_chunks) * ssm.n_v_heads * 64u * 64u * sizeof(float));
+    const std::size_t gamma_bytes = align_up(static_cast<std::size_t>(n_tokens) * ssm.n_v_heads * sizeof(float));
+    const std::size_t gamma_tot_bytes = align_up(static_cast<std::size_t>(n_chunks) * ssm.n_v_heads * sizeof(float));
+    const std::size_t wy_bytes = qk_bytes * 2 + uw_bytes * 2 + a_bytes + gamma_bytes + gamma_tot_bytes;
+    if (!wy_scratch_.valid() || wy_scratch_.size() < wy_bytes) {
+        wy_scratch_.release();
+        if (ledger_ != nullptr && wy_scratch_reserved_ > 0) {
+            ledger_->release(wy_scratch_reserved_, LedgerCategory::Scratch);
+            wy_scratch_reserved_ = 0;
+        }
+        wy_scratch_ = metal::ZeroCopyBuffer(wy_bytes);
+        if (ledger_ != nullptr) {
+            wy_scratch_reserved_ = ledger_->reserve(page_align(wy_scratch_.size()), LedgerCategory::Scratch);
+        }
+    }
+}
+
 Qwen35PrefillRunner::~Qwen35PrefillRunner() {
+    clear_ane_layers();
     scratch_.release();
     wy_scratch_.release();
     if (ledger_ != nullptr && wy_scratch_reserved_ > 0) {
@@ -219,6 +437,116 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
     void* x_buf = activation_chunk.mtl_buffer;
     const std::size_t x_off = activation_chunk.offset;
 
+    // Stage 2b ANE GDN layer path: runs pre_gdn and post_gdn on ANE over
+    // zero-copy AneSharedSurface buffers while keeping RMSNorm (pre) and the
+    // GatedDeltaNet recurrence on Metal GPU.
+    if (!lw.is_full_attention && !ane_layers_.empty() &&
+        ane_sync_.flush_and_wait && ane_sync_.reopen_encoder) {
+        // Exact match first; otherwise pad to the smallest compiled bucket >= M
+        // when utilization is >= 50% (since pre_gdn and post_gdn are token-wise
+        // [1, B, C] graphs and GDN recurrence still runs on Metal for M rows).
+        auto it = ane_layers_.find(ane_layer_key(lw.layer_idx, M));
+        std::uint32_t bucket_m = M;
+        if (it == ane_layers_.end() && M >= 64u) {
+            std::uint32_t best_b = 0;
+            auto best_it = ane_layers_.end();
+            for (auto cand = ane_layers_.begin(); cand != ane_layers_.end(); ++cand) {
+                const std::uint32_t l = static_cast<std::uint32_t>(cand->first >> 32);
+                const std::uint32_t b = static_cast<std::uint32_t>(cand->first & 0xFFFFFFFFu);
+                if (l == lw.layer_idx && b > M && M * 2u >= b && (best_b == 0 || b < best_b)) {
+                    best_b = b;
+                    best_it = cand;
+                }
+            }
+            if (best_it != ane_layers_.end()) {
+                it = best_it;
+                bucket_m = best_b;
+            }
+        }
+        if (it != ane_layers_.end() && it->second->pre_gdn && it->second->post_gdn) {
+            AneLayerState& ane = *it->second;
+            const std::size_t x_bytes =
+                static_cast<std::size_t>(M) * cfg_.d_model * sizeof(std::uint16_t);
+            const std::size_t pad_x_bytes =
+                static_cast<std::size_t>(bucket_m - M) * cfg_.d_model * sizeof(std::uint16_t);
+
+            // 1. Pre-SSM RMSNorm on Metal GPU directly into zero-copy AneSharedSurface.
+            kernels_.encode_rmsnorm(cmd_buf,
+                                    x_buf, x_off,
+                                    lw.attn_norm.mtl_buffer, lw.attn_norm.offset,
+                                    ane.x_norm.metal_buffer(), 0,
+                                    M, cfg_.d_model, cfg_.rms_norm_eps,
+                                    /*weight_offset=*/0.0f,
+                                    /*x_is_f16=*/true, /*w_is_f16=*/false, /*out_is_f16=*/true);
+            ane_sync_.flush_and_wait();
+            if (pad_x_bytes > 0) {
+                std::memset(static_cast<std::uint8_t*>(ane.x_norm.base_address()) + x_bytes,
+                            0, pad_x_bytes);
+            }
+
+            // 2. pre_gdn projections on ANE over AneSharedSurface (zero-copy).
+            ane.pre_gdn->predict(
+                {{"x_norm", &ane.x_norm}},
+                {{"qkv", &ane.qkv}, {"gate", &ane.gate}, {"alpha", &ane.alpha}, {"beta", &ane.beta}});
+
+            // 3. GatedDeltaNet recurrence on Metal GPU reading/writing AneSharedSurface directly.
+            cmd_buf = ane_sync_.reopen_encoder();
+            const std::size_t ssm_idx = active_prefix_state.layer_state_index[lw.layer_idx];
+            auto& ssm_state = active_prefix_state.ssm_states[ssm_idx];
+            ensure_wy_scratch(M);
+            gdn_.forward_offset(cmd_buf, cfg_.ssm_config(),
+                                ane.qkv.metal_buffer(), 0,
+                                ane.alpha.metal_buffer(), 0,
+                                ane.beta.metal_buffer(), 0,
+                                ane.gate.metal_buffer(), 0,
+                                lw.ssm_conv1d.mtl_buffer, lw.ssm_conv1d.offset,
+                                lw.ssm_a.mtl_buffer, lw.ssm_a.offset,
+                                lw.ssm_dt_bias.mtl_buffer, lw.ssm_dt_bias.offset,
+                                lw.ssm_norm.mtl_buffer, lw.ssm_norm.offset,
+                                ssm_state,
+                                ane.gdn_out.metal_buffer(), 0,
+                                M,
+                                wy_scratch_.native_buffer(), 0, wy_scratch_.size());
+            ane_sync_.flush_and_wait();
+
+            // 4. post_gdn (ssm_out + residual + post_norm + SwiGLU FFN + residual) on ANE.
+            if (pad_x_bytes > 0) {
+                const std::size_t gdn_dim =
+                    static_cast<std::size_t>(cfg_.ssm_time_step_rank) * cfg_.ssm_state_size;
+                const std::size_t gdn_bytes =
+                    static_cast<std::size_t>(M) * gdn_dim * sizeof(std::uint16_t);
+                const std::size_t pad_gdn_bytes =
+                    static_cast<std::size_t>(bucket_m - M) * gdn_dim * sizeof(std::uint16_t);
+                std::memset(static_cast<std::uint8_t*>(ane.gdn_out.base_address()) + gdn_bytes,
+                            0, pad_gdn_bytes);
+            }
+            if (x_buf != ane.x_in.metal_buffer() || x_off != 0) {
+                const auto* src = static_cast<const std::uint8_t*>(
+                                      metal::metal_buffer_contents(x_buf)) + x_off;
+                std::memcpy(ane.x_in.base_address(), src, x_bytes);
+            }
+            if (pad_x_bytes > 0) {
+                std::memset(static_cast<std::uint8_t*>(ane.x_in.base_address()) + x_bytes,
+                            0, pad_x_bytes);
+            }
+            ane.post_gdn->predict(
+                {{"gdn_out", &ane.gdn_out}, {"x_in", &ane.x_in}},
+                {{"x_out", &ane.x_out}});
+            if (x_buf != ane.x_out.metal_buffer() || x_off != 0) {
+                auto* dst = static_cast<std::uint8_t*>(
+                                metal::metal_buffer_contents(x_buf)) + x_off;
+                std::memcpy(dst, ane.x_out.base_address(), x_bytes);
+            }
+
+            // Re-open the caller's encoder so subsequent stages proceed cleanly.
+            (void)ane_sync_.reopen_encoder();
+
+            PrefillStageResult result;
+            result.updated_activations = activation_chunk;
+            return result;
+        }
+    }
+
     // 1. Pre-attention / pre-SSM RMSNorm
     kernels_.encode_rmsnorm(cmd_buf,
                             x_buf, x_off,
@@ -243,28 +571,7 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
         // Ensure WY scratch exists for multi-token SSM prefill chunks.
         // Sized for chunk M and this model's SSM shape; allocated once and
         // tracked in MemoryLedger (Scratch) like other activation scratch.
-        if (M > 1) {
-            const auto ssm = cfg_.ssm_config();
-            const std::uint32_t n_chunks = (M + 63u) / 64u;
-            auto align_up = [](std::size_t v) { return (v + 255u) & ~std::size_t(255u); };
-            const std::size_t qk_bytes = align_up(static_cast<std::size_t>(M) * ssm.n_k_heads * ssm.d_head * sizeof(float));
-            const std::size_t uw_bytes = align_up(static_cast<std::size_t>(M) * ssm.n_v_heads * ssm.d_head * sizeof(float));
-            const std::size_t a_bytes = align_up(static_cast<std::size_t>(n_chunks) * ssm.n_v_heads * 64u * 64u * sizeof(float));
-            const std::size_t gamma_bytes = align_up(static_cast<std::size_t>(M) * ssm.n_v_heads * sizeof(float));
-            const std::size_t gamma_tot_bytes = align_up(static_cast<std::size_t>(n_chunks) * ssm.n_v_heads * sizeof(float));
-            const std::size_t wy_bytes = qk_bytes * 2 + uw_bytes * 2 + a_bytes + gamma_bytes + gamma_tot_bytes;
-            if (!wy_scratch_.valid() || wy_scratch_.size() < wy_bytes) {
-                wy_scratch_.release();
-                if (ledger_ != nullptr && wy_scratch_reserved_ > 0) {
-                    ledger_->release(wy_scratch_reserved_, LedgerCategory::Scratch);
-                    wy_scratch_reserved_ = 0;
-                }
-                wy_scratch_ = metal::ZeroCopyBuffer(wy_bytes);
-                if (ledger_ != nullptr) {
-                    wy_scratch_reserved_ = ledger_->reserve(page_align(wy_scratch_.size()), LedgerCategory::Scratch);
-                }
-            }
-        }
+        ensure_wy_scratch(M);
         gdn_.forward_offset(cmd_buf, cfg_.ssm_config(),
                             sb, off_qkv_,
                             sb, off_alpha_,
@@ -396,18 +703,37 @@ Qwen35Runner::Qwen35Runner(const weights::GgufFile& gguf,
                            const RamResidentModelPool& pool,
                            const Qwen35RunnerOptions& opts,
                            MemoryLedger* ledger)
-    : Qwen35Runner(Qwen35Config::from_gguf(gguf), pool, opts, ledger) {}
+    : Qwen35Runner(Qwen35Config::from_gguf(gguf),
+                   pool,
+                   opts,
+                   ledger,
+                   opts.ane_prefill.enabled ? compute_ane_model_fingerprint(gguf) : std::string{}) {}
 
 Qwen35Runner::Qwen35Runner(const weights::WeightPack& pack,
                            const RamResidentModelPool& pool,
                            const Qwen35RunnerOptions& opts,
                            MemoryLedger* ledger)
-    : Qwen35Runner(Qwen35Config::from_weight_pack(pack), pool, opts, ledger) {}
+    : Qwen35Runner(Qwen35Config::from_weight_pack(pack),
+                   pool,
+                   opts,
+                   ledger,
+                   [&pack, &opts]() -> std::string {
+                       if (!opts.ane_prefill.enabled || pack.is_m1pack()) {
+                           return {};
+                       }
+                       try {
+                           const auto gguf = weights::GgufFile::open(pack.path());
+                           return compute_ane_model_fingerprint(gguf);
+                       } catch (const std::exception&) {
+                           return {};
+                       }
+                   }()) {}
 
 Qwen35Runner::Qwen35Runner(const Qwen35Config& cfg,
                            const RamResidentModelPool& pool,
                            const Qwen35RunnerOptions& opts,
-                           MemoryLedger* ledger)
+                           MemoryLedger* ledger,
+                           std::string ane_model_fingerprint)
     : cfg_(cfg)
     , shader_runtime_(device_.handle(), make_shader_options(opts))
     , kernels_(device_.handle(), shader_runtime_)
@@ -457,12 +783,57 @@ Qwen35Runner::Qwen35Runner(const Qwen35Config& cfg,
     prefill_runner_ = std::make_unique<Qwen35PrefillRunner>(
         cfg_, kernels_, paged_attn_, gdn_, opts.max_chunk_tokens, ledger, device_.handle());
     if (opts.ane_prefill.enabled) {
-        // ANE prototype: snap full chunks to a compiled static shape. Chunk
+        // ANE prefill: snap full chunks to a compiled static shape. Chunk
         // size is invariant for results (chunk-invariance tests), so this only
         // changes how the prompt is split when the ANE path is explicitly on.
         const std::uint32_t bucket = opts.ane_prefill.buckets.largest_fitting(opts.max_chunk_tokens);
         if (bucket > 0) {
             prefill_runner_->set_max_chunk_tokens(bucket);
+        }
+
+        // Strict offline bundle lookup — never invokes offline compilation.
+        // Any missing, mismatched, or unloadable bundle falls back cleanly to
+        // all-Metal GPU without failing model load or serving.
+        if (ane_model_fingerprint.empty()) {
+            std::cerr << "m1infer: ANE prefill requested, but model fingerprint is unavailable "
+                         "(use a raw .gguf paired with `m1infer pack --ane`); "
+                         "falling back to Metal GPU\n";
+        } else {
+            try {
+                const std::string cache_key = compute_ane_cache_key({
+                    .model_fingerprint = ane_model_fingerprint,
+                    .bucket_shapes = opts.ane_prefill.buckets.capacities(),
+                    .os_version = metal::ane_host_os_version(),
+                    .gpu_name = metal::ane_host_gpu_name(),
+                    .quant_scheme = std::string(kAneQuantSchemeU8PerChannel),
+                });
+                const std::filesystem::path cache_root =
+                    opts.ane_prefill.cache_dir.empty()
+                        ? default_ane_cache_root()
+                        : std::filesystem::path(opts.ane_prefill.cache_dir);
+                const AneBundleLoadResult lookup =
+                    load_ane_bundle_manifest(cache_root, cache_key, kAneQuantSchemeU8PerChannel);
+                if (!lookup.found) {
+                    std::cerr << "m1infer: ANE prefill bundle not loaded (" << lookup.reason
+                              << "); falling back to Metal GPU\n";
+                } else {
+                    std::string load_err;
+                    if (prefill_runner_->load_ane_bundle(
+                            lookup.manifest, lookup.bundle_dir, &load_err)) {
+                        std::cerr << "m1infer: loaded ANE prefill bundle ("
+                                  << prefill_runner_->ane_layer_count() << " layers, "
+                                  << prefill_runner_->ane_bundle_bytes() << " bytes, "
+                                  << "cache_key=" << cache_key << ")\n";
+                    } else {
+                        std::cerr << "m1infer: ANE prefill bundle load failed (" << load_err
+                                  << "); falling back to Metal GPU\n";
+                    }
+                }
+            } catch (const std::exception& e) {
+                prefill_runner_->clear_ane_layers();
+                std::cerr << "m1infer: ANE prefill initialization error (" << e.what()
+                          << "); falling back to Metal GPU\n";
+            }
         }
     }
 }
@@ -598,6 +969,21 @@ PrefillStats Qwen35Runner::prefill(std::span<const std::int32_t> tokens,
             enc = kernels_.begin_compute_encoder(cmd);
         }
         for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+            if (prefill_runner_->has_ane_layer(l)) {
+                prefill_runner_->set_ane_sync_callbacks({
+                    [&]() {
+                        kernels_.end_compute_encoder(enc);
+                        kernels_.commit_and_wait(cmd);
+                        cmd = nullptr;
+                        enc = nullptr;
+                    },
+                    [&]() -> void* {
+                        cmd = kernels_.new_command_buffer();
+                        enc = kernels_.begin_compute_encoder(cmd);
+                        return enc;
+                    },
+                });
+            }
             act = prefill_runner_->run_layer_stage(enc, act, layers_[l], state).updated_activations;
             if (prof.diagnosing()) {
                 kernels_.end_compute_encoder(enc);
