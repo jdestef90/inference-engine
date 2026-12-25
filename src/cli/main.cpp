@@ -23,6 +23,7 @@
 #include "ane_offline_compile.hpp"
 #include "bench.hpp"
 #include "global_options.hpp"
+#include <m1infer/metal/ane_layer_model.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
 #include <m1infer/server/server.hpp>
 #include <m1infer/weights/gguf.hpp>
@@ -419,8 +420,8 @@ int run_pack(const GlobalOptions&, const std::vector<std::string>& sub_args) {
                 opts.layer_indices = m1infer::core::parse_layer_index_list(ane_layers_csv);
             }
             opts.cache_root = ane_cache_dir;
-            opts.os_version = m1infer::cli::ane_host_os_version();
-            opts.gpu_name = m1infer::cli::ane_host_gpu_name();
+            opts.os_version = m1infer::metal::ane_host_os_version();
+            opts.gpu_name = m1infer::metal::ane_host_gpu_name();
 
             const auto res = m1infer::core::pack_ane_prefill_bundle(
                 input_path, opts, m1infer::cli::ane_compile_mlpackage_offline);

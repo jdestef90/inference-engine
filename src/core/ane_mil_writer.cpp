@@ -10,16 +10,16 @@
 
 namespace m1infer::core {
 
-namespace {
-
 // --- Minimal IEEE 754 binary16 helpers (round-to-nearest-even) ---
 
-std::uint16_t f32_to_f16(float value) {
+std::uint16_t ane_f32_to_f16_bits(float value) {
     _Float16 h = static_cast<_Float16>(value);
     std::uint16_t bits = 0;
     std::memcpy(&bits, &h, sizeof(bits));
     return bits;
 }
+
+namespace {
 
 float f16_to_f32(std::uint16_t bits) {
     _Float16 h;
@@ -304,7 +304,7 @@ void emit_const_f16_scalar(std::vector<AneMilOperation>& ops,
     AneMilOperation op;
     op.type = "const";
     op.outputs.push_back({name, MilDataType::Float16, {}});
-    op.attributes["val"] = AneMilTensorValue::from_float16_bytes(f32_to_f16(value));
+    op.attributes["val"] = AneMilTensorValue::from_float16_bytes(ane_f32_to_f16_bits(value));
     op.attributes["name"] = AneMilTensorValue::from_string(name);
     ops.push_back(std::move(op));
 }
@@ -465,7 +465,7 @@ QuantizedU8Tensor quantize_linear_u8_per_channel(const float* weight_nk,
         }
 
         const float scale_f32 = range / 255.0f;
-        const std::uint16_t scale_bits = f32_to_f16(scale_f32);
+        const std::uint16_t scale_bits = ane_f32_to_f16_bits(scale_f32);
         const float s_eff = f16_to_f32(scale_bits);
         const float inv_s = (s_eff != 0.0f) ? (1.0f / s_eff) : (1.0f / scale_f32);
         const int zp = std::clamp(static_cast<int>(std::lround(-w_min * inv_s)), 0, 255);
