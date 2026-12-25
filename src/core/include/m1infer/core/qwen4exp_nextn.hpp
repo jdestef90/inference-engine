@@ -145,6 +145,13 @@ private:
     const std::uint8_t* output_raw_ptr_ = nullptr;
     weights::GgmlType output_type_ = weights::GgmlType::F32;
     std::uint64_t output_row_bytes_ = 0;
+
+    // Reusable scratch for routed expert loads/dequantization in forward_streams_cpu.
+    // Eliminates per-expert mmap/munmap page-fault churn (8 * 19 MiB per blk.40 call).
+    mutable std::vector<std::uint8_t> expert_raw_scratch_;
+    mutable std::vector<float> expert_gate_scratch_;
+    mutable std::vector<float> expert_up_scratch_;
+    mutable std::vector<float> expert_down_scratch_;
 };
 
 // Independent, deliberately naive scalar FP64-accumulated CPU reference for one

@@ -149,18 +149,22 @@ void apply_rope_neox_f32(float* vec, std::uint32_t n_heads, std::uint32_t d_head
 // without touching Qwen4ExpWeights::expert_layout (which intentionally rejects
 // nextn layers for trunk invariants). Works identically over WeightPack
 // (both raw GGUF and .m1pack) and standalone GgufFile bindings.
-Qwen4ExpExpertWeights read_nextn_expert(const Qwen4ExpWeights& weights,
-                                        std::uint32_t layer_idx,
-                                        std::uint32_t expert_id) {
+// Reuses caller-provided scratch buffers to avoid per-expert mmap/munmap churn.
+void read_nextn_expert_into(const Qwen4ExpWeights& weights,
+                            std::uint32_t layer_idx,
+                            std::uint32_t expert_id,
+                            std::vector<std::uint8_t>& raw_buf,
+                            std::vector<float>& gate_buf,
+                            std::vector<float>& up_buf,
+                            std::vector<float>& down_buf) {
     const auto& cfg = weights.config();
     if (expert_id >= cfg.n_experts) {
         throw std::out_of_range("Qwen4ExpNextnHead: expert id out of range");
     }
     const std::size_t elems = static_cast<std::size_t>(cfg.d_model) * cfg.expert_ff;
-    Qwen4ExpExpertWeights out;
-    out.gate.resize(elems);
-    out.up.resize(elems);
-    out.down.resize(elems);
+    gate_buf.resize(elems);
+    up_buf.resize(elems);
+    down_buf.resize(elems);
 
     if (const auto* pack = weights.pack(); pack != nullptr) {
         const weights::ExpertExtent* ext = pack->find_expert(layer_idx, expert_id);
@@ -168,15 +172,15 @@ Qwen4ExpExpertWeights read_nextn_expert(const Qwen4ExpWeights& weights,
             throw std::runtime_error("Qwen4ExpNextnHead: WeightPack expert extent missing for layer " +
                                      std::to_string(layer_idx));
         }
-        std::vector<std::uint8_t> raw(static_cast<std::size_t>(ext->aligned_size));
-        pack->read_expert(layer_idx, expert_id, raw.data(), raw.size());
-        dequantize_to_f32(ext->gate_type, raw.data() + ext->gate_offset, out.gate.data(), elems);
+        raw_buf.resize(static_cast<std::size_t>(ext->aligned_size));
+        pack->read_expert(layer_idx, expert_id, raw_buf.data(), raw_buf.size());
+        dequantize_to_f32(ext->gate_type, raw_buf.data() + ext->gate_offset, gate_buf.data(), elems);
         const std::uint64_t up_off = ext->is_fused_gate_up
                                          ? (ext->gate_offset + ext->gate_size / 2)
                                          : ext->up_offset;
-        dequantize_to_f32(ext->up_type, raw.data() + up_off, out.up.data(), elems);
-        dequantize_to_f32(ext->down_type, raw.data() + ext->down_offset, out.down.data(), elems);
-        return out;
+        dequantize_to_f32(ext->up_type, raw_buf.data() + up_off, up_buf.data(), elems);
+        dequantize_to_f32(ext->down_type, raw_buf.data() + ext->down_offset, down_buf.data(), elems);
+        return;
     }
 
     const std::string p = "blk." + std::to_string(layer_idx) + ".";
@@ -198,29 +202,37 @@ Qwen4ExpExpertWeights read_nextn_expert(const Qwen4ExpWeights& weights,
 
     {
         ScopedNextnFd fd(weights.gguf().shard_path(gate_t->shard));
-        std::vector<std::uint8_t> raw(static_cast<std::size_t>(gate_bytes));
-        weights::pread_exact_or_throw(fd.fd, raw.data(), gate_bytes,
+        raw_buf.resize(static_cast<std::size_t>(gate_bytes));
+        weights::pread_exact_or_throw(fd.fd, raw_buf.data(), gate_bytes,
                                       gate_t->file_offset + expert_id * gate_stride,
                                       "Qwen4ExpNextnHead");
-        dequantize_to_f32(gate_t->type, raw.data(), out.gate.data(), elems);
+        dequantize_to_f32(gate_t->type, raw_buf.data(), gate_buf.data(), elems);
     }
     {
         ScopedNextnFd fd(weights.gguf().shard_path(up_t->shard));
-        std::vector<std::uint8_t> raw(static_cast<std::size_t>(up_bytes));
+        raw_buf.resize(static_cast<std::size_t>(up_bytes));
         const std::uint64_t extra = fused ? gate_bytes : 0;
-        weights::pread_exact_or_throw(fd.fd, raw.data(), up_bytes,
+        weights::pread_exact_or_throw(fd.fd, raw_buf.data(), up_bytes,
                                       up_t->file_offset + expert_id * up_stride + extra,
                                       "Qwen4ExpNextnHead");
-        dequantize_to_f32(up_t->type, raw.data(), out.up.data(), elems);
+        dequantize_to_f32(up_t->type, raw_buf.data(), up_buf.data(), elems);
     }
     {
         ScopedNextnFd fd(weights.gguf().shard_path(down_t->shard));
-        std::vector<std::uint8_t> raw(static_cast<std::size_t>(down_stride));
-        weights::pread_exact_or_throw(fd.fd, raw.data(), down_stride,
+        raw_buf.resize(static_cast<std::size_t>(down_stride));
+        weights::pread_exact_or_throw(fd.fd, raw_buf.data(), down_stride,
                                       down_t->file_offset + expert_id * down_stride,
                                       "Qwen4ExpNextnHead");
-        dequantize_to_f32(down_t->type, raw.data(), out.down.data(), elems);
+        dequantize_to_f32(down_t->type, raw_buf.data(), down_buf.data(), elems);
     }
+}
+
+Qwen4ExpExpertWeights read_nextn_expert(const Qwen4ExpWeights& weights,
+                                        std::uint32_t layer_idx,
+                                        std::uint32_t expert_id) {
+    Qwen4ExpExpertWeights out;
+    std::vector<std::uint8_t> raw;
+    read_nextn_expert_into(weights, layer_idx, expert_id, raw, out.gate, out.up, out.down);
     return out;
 }
 
@@ -608,18 +620,29 @@ std::vector<float> Qwen4ExpNextnHead::forward_streams_cpu(
     const float sh_scale = sigmoid_f32(static_cast<float>(gate_dot));
     for (std::uint32_t i = 0; i < d; ++i) sh_out[i] *= sh_scale;
 
-    // 5. Routed MoE experts (top-k)
+    // 5. Routed MoE experts (top-k), reusing member scratch buffers to avoid
+    //    per-expert mmap/munmap churn.
     const auto r_logits = matvec_f32(router_, cfg_.n_experts, d, fm.mixed);
     const auto topk = compute_router_topk(r_logits, cfg_.top_k_experts, /*renormalize=*/true);
     std::vector<float> ffn_out = std::move(sh_out);
+    std::vector<float> eg(cfg_.expert_ff, 0.0f);
+    std::vector<float> eu(cfg_.expert_ff, 0.0f);
+    std::vector<float> eo(d, 0.0f);
     for (std::uint32_t k_idx = 0; k_idx < cfg_.top_k_experts; ++k_idx) {
         const std::uint32_t eid = topk.ids[k_idx];
         const float ew = topk.weights[k_idx];
-        const auto expert = read_nextn_expert(weights_, layer_idx_, eid);
-        auto eg = matvec_f32(expert.gate, cfg_.expert_ff, d, fm.mixed);
-        const auto eu = matvec_f32(expert.up, cfg_.expert_ff, d, fm.mixed);
+        read_nextn_expert_into(weights_, layer_idx_, eid, expert_raw_scratch_,
+                               expert_gate_scratch_, expert_up_scratch_, expert_down_scratch_);
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, static_cast<int>(cfg_.expert_ff),
+                    static_cast<int>(d), 1.0f, expert_gate_scratch_.data(),
+                    static_cast<int>(d), fm.mixed.data(), 1, 0.0f, eg.data(), 1);
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, static_cast<int>(cfg_.expert_ff),
+                    static_cast<int>(d), 1.0f, expert_up_scratch_.data(),
+                    static_cast<int>(d), fm.mixed.data(), 1, 0.0f, eu.data(), 1);
         for (std::uint32_t i = 0; i < cfg_.expert_ff; ++i) eg[i] = silu_f32(eg[i]) * eu[i];
-        const auto eo = matvec_f32(expert.down, d, cfg_.expert_ff, eg);
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, static_cast<int>(d),
+                    static_cast<int>(cfg_.expert_ff), 1.0f, expert_down_scratch_.data(),
+                    static_cast<int>(cfg_.expert_ff), eg.data(), 1, 0.0f, eo.data(), 1);
         for (std::uint32_t i = 0; i < d; ++i) ffn_out[i] += ew * eo[i];
     }
 

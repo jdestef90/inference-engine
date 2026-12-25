@@ -350,8 +350,26 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         id<MTLComputePipelineState> down_pso =
             impl_->gemv_pipeline("moe_down_reduce_gemv", static_cast<std::uint32_t>(down_wtype));
 
+        // Group all gate+up dispatches before all down+reduce dispatches so
+        // each pipeline state is bound once per layer instead of M times.
+        // Each token uses disjoint x, h, and out offsets.
         for (std::uint32_t t = 0; t < num_tokens; ++t) {
             const NSUInteger x_off_t = x_offset + static_cast<std::size_t>(t) * x_stride;
+            const NSUInteger ids_off_t = topk_ids_offset + static_cast<std::size_t>(t) * ids_stride;
+            const NSUInteger slots_off_t =
+                topk_slots_buf != nullptr
+                    ? (topk_slots_offset + static_cast<std::size_t>(t) * slots_stride)
+                    : ids_off_t;
+            const NSUInteger h_off_t = scratch_offset + static_cast<std::size_t>(t) * h_stride;
+
+            encode_gate_up_gemv(
+                enc, gate_up_pso,
+                cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
+                x_mtl, x_off_t, ids_mtl, ids_off_t, scratch_mtl, h_off_t,
+                params, slots_mtl, slots_off_t);
+        }
+
+        for (std::uint32_t t = 0; t < num_tokens; ++t) {
             const NSUInteger out_off_t = out_offset + static_cast<std::size_t>(t) * out_stride;
             const NSUInteger ids_off_t = topk_ids_offset + static_cast<std::size_t>(t) * ids_stride;
             const NSUInteger w_off_t = topk_weights_offset + static_cast<std::size_t>(t) * w_stride;
@@ -361,14 +379,6 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
                     : ids_off_t;
             const NSUInteger h_off_t = scratch_offset + static_cast<std::size_t>(t) * h_stride;
 
-            // 1. Gate + Up + Activation
-            encode_gate_up_gemv(
-                enc, gate_up_pso,
-                cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
-                x_mtl, x_off_t, ids_mtl, ids_off_t, scratch_mtl, h_off_t,
-                params, slots_mtl, slots_off_t);
-
-            // 2. Down + Weighted Top-k Reduction
             encode_down_reduce_gemv(
                 enc, down_pso,
                 cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
