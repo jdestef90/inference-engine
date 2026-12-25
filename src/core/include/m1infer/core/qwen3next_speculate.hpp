@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -145,6 +146,13 @@ public:
                         Qwen3NextDraftSync& sync,
                         const AdaptiveSpecConfig& k_cfg = AdaptiveSpecConfig::qwen3next_default());
 
+    // Direct production constructor that owns single-adapter target/draft wrappers.
+    Qwen3NextSpeculator(Qwen35MoeRunner& runner,
+                        ActivePrefixState& state,
+                        Qwen2DraftRunner& draft_runner,
+                        Qwen3NextDraftSync& sync,
+                        const AdaptiveSpecConfig& k_cfg = AdaptiveSpecConfig::qwen3next_default());
+
     // Synchronizes draft KV with target's already-prefilled prompt prefix
     // `prefilled_prefix` (i.e. prompt_ids[0..prompt_len-2]) and sets
     // `pending_token` (prompt_ids.back()) as the next token to verify.
@@ -169,6 +177,8 @@ public:
     const AdaptiveDraftController& adaptive_k() const noexcept { return adaptive_k_; }
 
 private:
+    std::unique_ptr<Qwen3NextTargetBackend> owned_target_;
+    std::unique_ptr<Qwen3NextDraftBackend> owned_draft_;
     Qwen3NextTargetBackend& target_;
     Qwen3NextDraftBackend& draft_;
     Qwen3NextDraftSync& sync_;

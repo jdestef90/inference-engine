@@ -133,7 +133,24 @@ Qwen3NextSpeculator::Qwen3NextSpeculator(Qwen3NextTargetBackend& target,
                                          Qwen3NextDraftBackend& draft,
                                          Qwen3NextDraftSync& sync,
                                          const AdaptiveSpecConfig& k_cfg)
-    : target_(target), draft_(draft), sync_(sync), adaptive_k_(k_cfg) {}
+    : owned_target_(nullptr),
+      owned_draft_(nullptr),
+      target_(target),
+      draft_(draft),
+      sync_(sync),
+      adaptive_k_(k_cfg) {}
+
+Qwen3NextSpeculator::Qwen3NextSpeculator(Qwen35MoeRunner& runner,
+                                         ActivePrefixState& state,
+                                         Qwen2DraftRunner& draft_runner,
+                                         Qwen3NextDraftSync& sync,
+                                         const AdaptiveSpecConfig& k_cfg)
+    : owned_target_(std::make_unique<Qwen3NextTargetBackendAdapter>(runner, state)),
+      owned_draft_(std::make_unique<Qwen2DraftBackendAdapter>(draft_runner)),
+      target_(*owned_target_),
+      draft_(*owned_draft_),
+      sync_(sync),
+      adaptive_k_(k_cfg) {}
 
 void Qwen3NextSpeculator::reset(std::span<const std::int32_t> prefilled_prefix,
                                 std::int32_t pending_token) {

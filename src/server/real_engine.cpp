@@ -322,10 +322,8 @@ struct Qwen3NextTraits : Qwen35Traits {
         if (!extra.draft_runner || sampling.temperature != 0.0f || generated.empty()) {
             return false;
         }
-        core::Qwen3NextTargetBackendAdapter target(runner, state);
-        core::Qwen2DraftBackendAdapter draft(*extra.draft_runner);
         core::AdaptiveSpecConfig k_cfg = core::AdaptiveSpecConfig::qwen3next_default();
-        core::Qwen3NextSpeculator spec(target, draft, extra.draft_sync, k_cfg);
+        core::Qwen3NextSpeculator spec(runner, state, *extra.draft_runner, extra.draft_sync, k_cfg);
         spec.reset(prompt_ids, generated.back());
         bool stop_hit = false;
         while (!hit_length && generated.size() < gen_cap && !stop_hit) {

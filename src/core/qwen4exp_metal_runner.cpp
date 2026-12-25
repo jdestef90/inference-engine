@@ -1839,21 +1839,6 @@ void Qwen4ExpMetalRunner::eval_chunk_only_f32(std::span<const std::int32_t> toke
     for (std::size_t i = 0; i < H; ++i) state.last_streams[i] = f16_bits_to_f32(row[i]);
 }
 
-std::vector<float> Qwen4ExpMetalRunner::project_lm_head_from_streams_f32(
-    std::span<const float> streams_f32) {
-    const std::size_t H = static_cast<std::size_t>(cfg_.hyper_connection_count) * cfg_.d_model;
-    if (streams_f32.size() != H) {
-        throw std::invalid_argument(
-            "Qwen4ExpMetalRunner::project_lm_head_from_streams_f32: size mismatch");
-    }
-    reap_deferred();
-    auto* dst = static_cast<std::uint16_t*>(streams_.contents());
-    for (std::size_t i = 0; i < H; ++i) dst[i] = f32_to_f16_bits(streams_f32[i]);
-    std::vector<float> logits;
-    run_output_head(0, logits);
-    return logits;
-}
-
 std::vector<float> Qwen4ExpMetalRunner::project_lm_head_from_hidden_f32(
     std::span<const float> hidden_f32) {
     const std::uint32_t d = cfg_.d_model;
