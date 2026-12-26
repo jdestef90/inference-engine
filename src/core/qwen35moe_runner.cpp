@@ -1839,12 +1839,30 @@ std::size_t Qwen35MoeRunner::admit_accepted_verify_experts(std::uint32_t accepte
         return 0;
     }
     std::size_t admitted = 0;
+    auto& cache = pool_->expert_cache();
     const std::size_t count = static_cast<std::size_t>(rows) * cfg_.top_k_experts;
     for (std::uint32_t l = 0; l < verify_routed_ids_.size(); ++l) {
-        if (verify_routed_ids_[l].size() >= count) {
-            admitted += m1infer::core::admit_accepted_experts(
-                pool_->expert_cache(), l,
-                std::span<const std::uint32_t>(verify_routed_ids_[l].data(), count));
+        if (verify_routed_ids_[l].size() < count) {
+            continue;
+        }
+        std::vector<ExpertLoadItem> items;
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::uint32_t expert_id = verify_routed_ids_[l][i];
+            const std::uint64_t key = expert_key(l, expert_id);
+            if (cache.contains(key)) {
+                (void)cache.lookup(key);
+                continue;
+            }
+            if (const auto slot = cache.insert(key); slot.has_value()) {
+                items.push_back({expert_id, 0u, *slot});
+            }
+        }
+        if (!items.empty()) {
+            // Stream real expert weights into every newly assigned cache slot
+            // so subsequent lookups never read stale victim weights.
+            auto batch = submit_expert_loads(l, items, /*ring_side=*/0u, /*high_priority=*/true);
+            batch.wait();
+            admitted += items.size();
         }
     }
     return admitted;

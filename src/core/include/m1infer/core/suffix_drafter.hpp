@@ -16,7 +16,9 @@ namespace m1infer::core {
 struct SuffixDrafterConfig {
     std::uint32_t min_n = 2;
     std::uint32_t max_n = 5;
-    std::uint32_t max_k = 4;
+    // Default max_k=3 keeps M = K+1 <= 4 on deduplicated small-M MoE GEMV (#301)
+    // and within the 4.70 MiB M=4 ReplaySSM budget (#303).
+    std::uint32_t max_k = 3;
     // Power-of-two sliding history capacity (default 32768 tokens = 128 KiB).
     std::uint32_t max_history_tokens = 32768;
     // Power-of-two buckets per n-gram order. Each bucket holds 2 recent positions
