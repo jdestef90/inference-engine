@@ -289,7 +289,12 @@ void run_moe_case_impl(TestEnv& env,
     };
     for (std::size_t i = 0; i < out_ref.size(); ++i) {
         const float got = read_out(i);
-        const float tol = 2e-2f + 3e-3f * std::abs(out_ref[i]);
+        // Prefill (> 4 tokens) uses 32x64x32 half8x8 MMA (#313) with FP32 accumulation
+        // for quantized/F16 weights (F32 keeps full FP32-MMA precision).
+        const float tol = (num_tokens > 4 && wtype != QuantType::F32)
+                              ? ((wtype == QuantType::IQ4_XS ? 2.0e-1f : 6e-2f) +
+                                 (wtype == QuantType::IQ4_XS ? 4.0e-2f : 2e-2f) * std::abs(out_ref[i]))
+                              : (2e-2f + 3e-3f * std::abs(out_ref[i]));
         CHECK(std::abs(got - out_ref[i]) <= tol);
     }
     if (out_f32 != nullptr) {

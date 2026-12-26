@@ -916,7 +916,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     throw;
                 }
                 prof.lap("moe.io_wait");
-                kernels_.wait_completed(cmd2);
+                prof.lap_gpu("moe.prefill_moe_gpu", kernels_.wait_completed_gpu_ms(cmd2));
             } else if (cur_prefetch.active && cur_prefetch.is_partial) {
                 // Partial-layer Mode-A prefetch: Wave 0 dispatches Expert Cache
                 // hits + prefetched experts on cur_prefetch.side immediately;
@@ -979,7 +979,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         throw;
                     }
                     prof.lap("moe.io_wait");
-                    kernels_.wait_completed(cmd2);
+                    prof.lap_gpu("moe.prefill_moe_gpu", kernels_.wait_completed_gpu_ms(cmd2));
                 } else {
                     prof.start();
                     cur_prefetch.batch.wait();
@@ -1045,7 +1045,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         throw;
                     }
                     prof.lap("moe.prefill_wave_io_wait");
-                    kernels_.wait_completed(cmd_tw);
+                    prof.lap_gpu("moe.prefill_moe_gpu", kernels_.wait_completed_gpu_ms(cmd_tw));
                 }
             } else {
                 // Wave fallback: split tokens so each wave's ring misses fit.
@@ -1132,7 +1132,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         throw;
                     }
                     prof.lap("moe.prefill_wave_io_wait");
-                    kernels_.wait_completed(cmd2);
+                    prof.lap_gpu("moe.prefill_moe_gpu", kernels_.wait_completed_gpu_ms(cmd2));
                 }
             }
             cur_prefetch = std::move(next_prefetch);

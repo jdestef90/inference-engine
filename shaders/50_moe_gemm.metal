@@ -977,7 +977,7 @@ kernel void moe_down_reduce_gemv(device const uint8_t* expert_cache [[buffer(0)]
 // dense host already picks 64 for small M. A routed expert usually has far
 // fewer than 128 (token, k) pairs, and a wider tile only adds empty rows of
 // matrix-unit work, so the narrow tile is never worse here.
-#define MOE_GEMM_BM 64u
+#define MOE_GEMM_BM 32u
 #define MOE_GEMM_BN GEMM_BN   // columns of an expert projection
 #define MOE_GEMM_BK GEMM_BK   // reduction elements per K stage
 #define MOE_GEMM_SG (MOE_GEMM_BM / 8u)  // simdgroups in a threadgroup
@@ -1161,6 +1161,124 @@ inline void moe_down_epilogue(threadgroup float* scratch,
     threadgroup float* sg = scratch + sgitg * 64u;
 
     for (uint i = 0u; i < 4u; ++i) {
+        for (uint j = 0u; j < 2u; ++j) {
+            moe_store_acc(acc[i][j], sg);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = lane; e < 64u; e += 32u) {
+                const uint gm = sg_m + i * 8u + (e >> 3);
+                const uint gn = n0 + sg_n + j * 8u + (e & 7u);
+                if (gm < pair_count && gn < d_model) {
+                    const uint orig = sorted_pairs[pair_start + gm];
+                    y_out[size_t(orig) * d_model + gn] =
+                        topk_weights[orig] * escale * sg[e];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// --- 32x64x32 half-MMA MoE prefill GEMM (#313) -------------------------------
+// Exact BM=32 matches average pair_count=32 at 1K tokens on Qwen3.6 (256 experts,
+// top_k=8), cutting wasted zero-row FLOPs in half vs BM=64. 8 simdgroups (256
+// threads) laid out 2x4 give each simdgroup a 16x16 (2x2) accumulator tile,
+// cutting register pressure 2x (gate+up) / 4x (down). Padded smem = 6,656 B
+// (sa: 32x36 half = 2,304 B, sb: 32x68 half = 4,352 B), aliased by epilogue.
+#define MOE_H_SA_STRIDE 36u
+#define MOE_H_SB_STRIDE 68u
+#define MOE_H_SMEM_FLOATS 2048u  // 8,192 bytes (>= 6,656 B stage and >= 4,096 B epi)
+
+inline void moe_h_write_a_32(threadgroup half* sa, uint tid, const thread ARegs& r) {
+    if (tid >= 128u) return;
+    threadgroup half4* dst =
+        reinterpret_cast<threadgroup half4*>(sa + (tid >> 2) * MOE_H_SA_STRIDE + (tid & 3u) * 8u);
+    dst[0] = half4(r.v0);
+    dst[1] = half4(r.v1);
+}
+
+inline void moe_h_write_b_32(threadgroup half* sb, uint tid, const thread BRegs& r) {
+    if (tid >= 256u) return;
+    const uint n_local = tid >> 2;
+    const uint k_local = (tid & 3u) * 8u;
+    const half4 h0 = half4(r.v0);
+    const half4 h1 = half4(r.v1);
+    sb[(k_local + 0u) * MOE_H_SB_STRIDE + n_local] = h0.x;
+    sb[(k_local + 1u) * MOE_H_SB_STRIDE + n_local] = h0.y;
+    sb[(k_local + 2u) * MOE_H_SB_STRIDE + n_local] = h0.z;
+    sb[(k_local + 3u) * MOE_H_SB_STRIDE + n_local] = h0.w;
+    sb[(k_local + 4u) * MOE_H_SB_STRIDE + n_local] = h1.x;
+    sb[(k_local + 5u) * MOE_H_SB_STRIDE + n_local] = h1.y;
+    sb[(k_local + 6u) * MOE_H_SB_STRIDE + n_local] = h1.z;
+    sb[(k_local + 7u) * MOE_H_SB_STRIDE + n_local] = h1.w;
+}
+
+inline void moe_h_compute_32(uint sgitg,
+                             threadgroup const half* sa,
+                             threadgroup const half* sb,
+                             thread simdgroup_float8x8 acc[2][2]) {
+    const uint sg_m = (sgitg >> 2) * 16u;
+    const uint sg_n = (sgitg & 3u) * 16u;
+    for (uint kk = 0u; kk < MOE_GEMM_BK; kk += 8u) {
+        simdgroup_half8x8 ma0, ma1;
+        simdgroup_half8x8 mb0, mb1;
+        simdgroup_load(ma0, sa + (sg_m + 0u) * MOE_H_SA_STRIDE + kk, MOE_H_SA_STRIDE);
+        simdgroup_load(ma1, sa + (sg_m + 8u) * MOE_H_SA_STRIDE + kk, MOE_H_SA_STRIDE);
+        simdgroup_load(mb0, sb + kk * MOE_H_SB_STRIDE + (sg_n + 0u), MOE_H_SB_STRIDE);
+        simdgroup_load(mb1, sb + kk * MOE_H_SB_STRIDE + (sg_n + 8u), MOE_H_SB_STRIDE);
+        simdgroup_multiply_accumulate(acc[0][0], ma0, mb0, acc[0][0]);
+        simdgroup_multiply_accumulate(acc[0][1], ma0, mb1, acc[0][1]);
+        simdgroup_multiply_accumulate(acc[1][0], ma1, mb0, acc[1][0]);
+        simdgroup_multiply_accumulate(acc[1][1], ma1, mb1, acc[1][1]);
+    }
+}
+
+inline void moe_gate_up_epilogue_32(threadgroup float* scratch,
+                                    device float* h_out,
+                                    uint d_ff_exp, uint n0,
+                                    uint pair_start, uint pair_count,
+                                    uint activation,
+                                    uint tid, uint sgitg,
+                                    thread simdgroup_float8x8 acc_g[2][2],
+                                    thread simdgroup_float8x8 acc_u[2][2]) {
+    const uint sg_m = (sgitg >> 2) * 16u;
+    const uint sg_n = (sgitg & 3u) * 16u;
+    const uint lane = tid & 31u;
+    threadgroup float* sg_g = scratch + sgitg * 64u;
+    threadgroup float* sg_u = scratch + 8u * 64u + sgitg * 64u;
+
+    for (uint i = 0u; i < 2u; ++i) {
+        for (uint j = 0u; j < 2u; ++j) {
+            moe_store_acc(acc_g[i][j], sg_g);
+            moe_store_acc(acc_u[i][j], sg_u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = lane; e < 64u; e += 32u) {
+                const uint gm = sg_m + i * 8u + (e >> 3);
+                const uint gn = n0 + sg_n + j * 8u + (e & 7u);
+                if (gm < pair_count && gn < d_ff_exp) {
+                    h_out[(pair_start + gm) * d_ff_exp + gn] =
+                        moe_apply_act(sg_g[e], sg_u[e], activation);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+inline void moe_down_epilogue_32(threadgroup float* scratch,
+                                 device float* y_out,
+                                 uint d_model, uint n0,
+                                 uint pair_start, uint pair_count,
+                                 device const uint* sorted_pairs,
+                                 device const float* topk_weights,
+                                 float escale,
+                                 uint tid, uint sgitg,
+                                 thread simdgroup_float8x8 acc[2][2]) {
+    const uint sg_m = (sgitg >> 2) * 16u;
+    const uint sg_n = (sgitg & 3u) * 16u;
+    const uint lane = tid & 31u;
+    threadgroup float* sg = scratch + sgitg * 64u;
+
+    for (uint i = 0u; i < 2u; ++i) {
         for (uint j = 0u; j < 2u; ++j) {
             moe_store_acc(acc[i][j], sg);
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1433,6 +1551,286 @@ kernel void moe_down_gemm(device const uint8_t* expert_cache [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     moe_down_epilogue(smem, y_out, p.d_model, n0, pair_start, pair_count,
                       sorted_pairs, topk_weights, escale, tid, sgitg, acc);
+}
+
+// Prefill Stage 1 (32x64x32 half-MMA, #313): matches avg pair_count=32,
+// single-loop A reuse, half8x8 operands + FP32 accumulation.
+kernel void moe_gate_up_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]],
+                                 device const uint8_t* staging_ring [[buffer(1)]],
+                                 device const MoEExpertSlot* slot_table [[buffer(2)]],
+                                 device const void* x [[buffer(3)]],
+                                 device const uint* sorted_pairs [[buffer(4)]],
+                                 device const MoETileInfo* tile_info [[buffer(5)]],
+                                 device float* h_out [[buffer(6)]],
+                                 constant MoEParams& p [[buffer(7)]],
+                                 uint2 tgpig [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const MoETileInfo tile = tile_info[tgpig.y];
+    const uint n0 = tgpig.x * MOE_GEMM_BN;
+    if (n0 >= p.d_ff_exp) return;
+
+    const bool x_f16 = (p.flags & 1u) != 0;
+    device const uint8_t* w_gate = moe_slot_ptr(
+        expert_cache, staging_ring, slot_table, tile.expert_id, p.slot_stride_bytes, p.gate_offset_in_slot);
+    device const uint8_t* w_up = moe_slot_ptr(
+        expert_cache, staging_ring, slot_table, tile.expert_id, p.slot_stride_bytes, p.up_offset_in_slot);
+
+    const uint K = moe_gemm_k(p, p.d_model);
+    const uint pair_start = tile.pair_start;
+    const uint pair_count = tile.pair_count;
+    const uint top_k = p.top_k;
+
+    threadgroup float smem_raw[MOE_H_SMEM_FLOATS];
+    threadgroup half* sa = reinterpret_cast<threadgroup half*>(smem_raw);
+    threadgroup half* sb = sa + MOE_GEMM_BM * MOE_H_SA_STRIDE;
+
+    simdgroup_float8x8 acc_g[2][2];
+    simdgroup_float8x8 acc_u[2][2];
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            acc_g[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc_u[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    const uint nk = (K + MOE_GEMM_BK - 1u) / MOE_GEMM_BK;
+    for (uint ki = 0u; ki < nk; ++ki) {
+        const uint kk = ki * MOE_GEMM_BK;
+        if (tid < 128u) {
+            ARegs ar;
+            MOE_STAGE_A_GATHER(kk, ar);
+            moe_h_write_a_32(sa, tid, ar);
+        }
+        BRegs br;
+        MOE_STAGE_B_GATE(kk);
+        moe_h_write_b_32(sb, tid, br);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        moe_h_compute_32(sgitg, sa, sb, acc_g);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        MOE_STAGE_B_UP(kk);
+        moe_h_write_b_32(sb, tid, br);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        moe_h_compute_32(sgitg, sa, sb, acc_u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    moe_gate_up_epilogue_32(smem_raw, h_out, p.d_ff_exp, n0, pair_start, pair_count,
+                            p.activation, tid, sgitg, acc_g, acc_u);
+}
+
+// Prefill Stage 2 (32x64x32 half-MMA, #313): matches avg pair_count=32,
+// half8x8 operands + FP32 accumulation.
+kernel void moe_down_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]],
+                              device const uint8_t* staging_ring [[buffer(1)]],
+                              device const MoEExpertSlot* slot_table [[buffer(2)]],
+                              device const float* down_scale [[buffer(3)]],
+                              device const float* h_in [[buffer(4)]],
+                              device const uint* sorted_pairs [[buffer(5)]],
+                              device const MoETileInfo* tile_info [[buffer(6)]],
+                              device const float* topk_weights [[buffer(7)]],
+                              device float* y_out [[buffer(8)]],
+                              constant MoEParams& p [[buffer(9)]],
+                              uint2 tgpig [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const MoETileInfo tile = tile_info[tgpig.y];
+    const uint n0 = tgpig.x * MOE_GEMM_BN;
+    if (n0 >= p.d_model) return;
+
+    const bool has_scale = (p.flags & 4u) != 0;
+    const float escale = has_scale ? down_scale[tile.expert_id] : 1.0f;
+    device const uint8_t* w_down = moe_slot_ptr(
+        expert_cache, staging_ring, slot_table, tile.expert_id, p.slot_stride_bytes, p.down_offset_in_slot);
+
+    const uint K = moe_gemm_k(p, p.d_ff_exp);
+    const uint pair_start = tile.pair_start;
+    const uint pair_count = tile.pair_count;
+    device const float* a_ptr = h_in + size_t(pair_start) * K;
+
+    threadgroup float smem_raw[MOE_H_SMEM_FLOATS];
+    threadgroup half* sa = reinterpret_cast<threadgroup half*>(smem_raw);
+    threadgroup half* sb = sa + MOE_GEMM_BM * MOE_H_SA_STRIDE;
+
+    simdgroup_float8x8 acc[2][2];
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    const uint nk = (K + MOE_GEMM_BK - 1u) / MOE_GEMM_BK;
+    for (uint ki = 0u; ki < nk; ++ki) {
+        const uint kk = ki * MOE_GEMM_BK;
+        if (tid < 128u) {
+            ARegs ar;
+            MOE_STAGE_A_LINEAR(kk, ar);
+            moe_h_write_a_32(sa, tid, ar);
+        }
+        BRegs br;
+        MOE_STAGE_B_DOWN(kk);
+        moe_h_write_b_32(sb, tid, br);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        moe_h_compute_32(sgitg, sa, sb, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    moe_down_epilogue_32(smem_raw, y_out, p.d_model, n0, pair_start, pair_count,
+                         sorted_pairs, topk_weights, escale, tid, sgitg, acc);
+}
+
+// --- 32x64x32 FP32-MMA fallback for F32 weights (#313) -----------------------
+inline void moe_f_write_a_32(threadgroup float* sa, uint tid, const thread ARegs& r) {
+    if (tid >= 128u) return;
+    threadgroup float4* dst =
+        reinterpret_cast<threadgroup float4*>(sa + (tid >> 2) * MOE_H_SA_STRIDE + (tid & 3u) * 8u);
+    dst[0] = r.v0;
+    dst[1] = r.v1;
+}
+
+inline void moe_f_write_b_32(threadgroup float* sb, uint tid, const thread BRegs& r) {
+    if (tid >= 256u) return;
+    const uint n_local = tid >> 2;
+    const uint k_local = (tid & 3u) * 8u;
+    sb[(k_local + 0u) * MOE_H_SB_STRIDE + n_local] = r.v0.x;
+    sb[(k_local + 1u) * MOE_H_SB_STRIDE + n_local] = r.v0.y;
+    sb[(k_local + 2u) * MOE_H_SB_STRIDE + n_local] = r.v0.z;
+    sb[(k_local + 3u) * MOE_H_SB_STRIDE + n_local] = r.v0.w;
+    sb[(k_local + 4u) * MOE_H_SB_STRIDE + n_local] = r.v1.x;
+    sb[(k_local + 5u) * MOE_H_SB_STRIDE + n_local] = r.v1.y;
+    sb[(k_local + 6u) * MOE_H_SB_STRIDE + n_local] = r.v1.z;
+    sb[(k_local + 7u) * MOE_H_SB_STRIDE + n_local] = r.v1.w;
+}
+
+inline void moe_f_compute_32(uint sgitg,
+                             threadgroup const float* sa,
+                             threadgroup const float* sb,
+                             thread simdgroup_float8x8 acc[2][2]) {
+    const uint sg_m = (sgitg >> 2) * 16u;
+    const uint sg_n = (sgitg & 3u) * 16u;
+    for (uint kk = 0u; kk < MOE_GEMM_BK; kk += 8u) {
+        simdgroup_float8x8 ma0, ma1;
+        simdgroup_float8x8 mb0, mb1;
+        simdgroup_load(ma0, sa + (sg_m + 0u) * MOE_H_SA_STRIDE + kk, MOE_H_SA_STRIDE);
+        simdgroup_load(ma1, sa + (sg_m + 8u) * MOE_H_SA_STRIDE + kk, MOE_H_SA_STRIDE);
+        simdgroup_load(mb0, sb + kk * MOE_H_SB_STRIDE + (sg_n + 0u), MOE_H_SB_STRIDE);
+        simdgroup_load(mb1, sb + kk * MOE_H_SB_STRIDE + (sg_n + 8u), MOE_H_SB_STRIDE);
+        simdgroup_multiply_accumulate(acc[0][0], ma0, mb0, acc[0][0]);
+        simdgroup_multiply_accumulate(acc[0][1], ma0, mb1, acc[0][1]);
+        simdgroup_multiply_accumulate(acc[1][0], ma1, mb0, acc[1][0]);
+        simdgroup_multiply_accumulate(acc[1][1], ma1, mb1, acc[1][1]);
+    }
+}
+
+#define MOE_F_SMEM_FLOATS (MOE_GEMM_BM * MOE_H_SA_STRIDE + MOE_GEMM_BK * MOE_H_SB_STRIDE)
+
+kernel void moe_gate_up_gemm_32f(device const uint8_t* expert_cache [[buffer(0)]],
+                                 device const uint8_t* staging_ring [[buffer(1)]],
+                                 device const MoEExpertSlot* slot_table [[buffer(2)]],
+                                 device const void* x [[buffer(3)]],
+                                 device const uint* sorted_pairs [[buffer(4)]],
+                                 device const MoETileInfo* tile_info [[buffer(5)]],
+                                 device float* h_out [[buffer(6)]],
+                                 constant MoEParams& p [[buffer(7)]],
+                                 uint2 tgpig [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const MoETileInfo tile = tile_info[tgpig.y];
+    const uint n0 = tgpig.x * MOE_GEMM_BN;
+    if (n0 >= p.d_ff_exp) return;
+    const bool x_f16 = (p.flags & 1u) != 0;
+    device const uint8_t* w_gate = moe_slot_ptr(
+        expert_cache, staging_ring, slot_table, tile.expert_id, p.slot_stride_bytes, p.gate_offset_in_slot);
+    device const uint8_t* w_up = moe_slot_ptr(
+        expert_cache, staging_ring, slot_table, tile.expert_id, p.slot_stride_bytes, p.up_offset_in_slot);
+    const uint K = moe_gemm_k(p, p.d_model);
+    const uint pair_start = tile.pair_start;
+    const uint pair_count = tile.pair_count;
+    const uint top_k = p.top_k;
+    threadgroup float smem[MOE_F_SMEM_FLOATS];
+    threadgroup float* sa = smem;
+    threadgroup float* sb = smem + MOE_GEMM_BM * MOE_H_SA_STRIDE;
+    simdgroup_float8x8 acc_g[2][2], acc_u[2][2];
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            acc_g[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc_u[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    const uint nk = (K + MOE_GEMM_BK - 1u) / MOE_GEMM_BK;
+    for (uint ki = 0u; ki < nk; ++ki) {
+        const uint kk = ki * MOE_GEMM_BK;
+        if (tid < 128u) {
+            ARegs ar;
+            MOE_STAGE_A_GATHER(kk, ar);
+            moe_f_write_a_32(sa, tid, ar);
+        }
+        BRegs br;
+        MOE_STAGE_B_GATE(kk);
+        moe_f_write_b_32(sb, tid, br);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        moe_f_compute_32(sgitg, sa, sb, acc_g);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        MOE_STAGE_B_UP(kk);
+        moe_f_write_b_32(sb, tid, br);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        moe_f_compute_32(sgitg, sa, sb, acc_u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    moe_gate_up_epilogue_32(smem, h_out, p.d_ff_exp, n0, pair_start, pair_count,
+                            p.activation, tid, sgitg, acc_g, acc_u);
+}
+
+kernel void moe_down_gemm_32f(device const uint8_t* expert_cache [[buffer(0)]],
+                              device const uint8_t* staging_ring [[buffer(1)]],
+                              device const MoEExpertSlot* slot_table [[buffer(2)]],
+                              device const float* down_scale [[buffer(3)]],
+                              device const float* h_in [[buffer(4)]],
+                              device const uint* sorted_pairs [[buffer(5)]],
+                              device const MoETileInfo* tile_info [[buffer(6)]],
+                              device const float* topk_weights [[buffer(7)]],
+                              device float* y_out [[buffer(8)]],
+                              constant MoEParams& p [[buffer(9)]],
+                              uint2 tgpig [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const MoETileInfo tile = tile_info[tgpig.y];
+    const uint n0 = tgpig.x * MOE_GEMM_BN;
+    if (n0 >= p.d_model) return;
+    const bool has_scale = (p.flags & 4u) != 0;
+    const float escale = has_scale ? down_scale[tile.expert_id] : 1.0f;
+    device const uint8_t* w_down = moe_slot_ptr(
+        expert_cache, staging_ring, slot_table, tile.expert_id, p.slot_stride_bytes, p.down_offset_in_slot);
+    const uint K = moe_gemm_k(p, p.d_ff_exp);
+    const uint pair_start = tile.pair_start;
+    const uint pair_count = tile.pair_count;
+    device const float* a_ptr = h_in + size_t(pair_start) * K;
+    threadgroup float smem[MOE_F_SMEM_FLOATS];
+    threadgroup float* sa = smem;
+    threadgroup float* sb = smem + MOE_GEMM_BM * MOE_H_SA_STRIDE;
+    simdgroup_float8x8 acc[2][2];
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    const uint nk = (K + MOE_GEMM_BK - 1u) / MOE_GEMM_BK;
+    for (uint ki = 0u; ki < nk; ++ki) {
+        const uint kk = ki * MOE_GEMM_BK;
+        if (tid < 128u) {
+            ARegs ar;
+            MOE_STAGE_A_LINEAR(kk, ar);
+            moe_f_write_a_32(sa, tid, ar);
+        }
+        BRegs br;
+        MOE_STAGE_B_DOWN(kk);
+        moe_f_write_b_32(sb, tid, br);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        moe_f_compute_32(sgitg, sa, sb, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    moe_down_epilogue_32(smem, y_out, p.d_model, n0, pair_start, pair_count,
+                         sorted_pairs, topk_weights, escale, tid, sgitg, acc);
 }
 
 // Prefill Stage 3: Deterministic FP32 top-k weighted reduction per token.

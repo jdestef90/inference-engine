@@ -420,8 +420,10 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
 
         se.barrier_if_concurrent();
 
-        // 2. Indirect Tiled Gather-GEMM (Gate + Up + Activation)
-        [enc setComputePipelineState:impl_->gemm_pipeline("moe_gate_up_gemm", d_model)];
+        // 2. Indirect Tiled Gather-GEMM (Gate + Up + Activation, 32x64x32 half-MMA; F32 uses FP32-MMA)
+        const char* gate_up_name =
+            (wtype != QuantType::F32) ? "moe_gate_up_gemm_32h" : "moe_gate_up_gemm_32f";
+        [enc setComputePipelineState:impl_->gemm_pipeline(gate_up_name, d_model)];
         [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
         [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
         [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
@@ -436,8 +438,10 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
 
         se.barrier_if_concurrent();
 
-        // 3. Indirect Tiled Gather-GEMM (Down)
-        [enc setComputePipelineState:impl_->gemm_pipeline("moe_down_gemm", d_ff_exp)];
+        // 3. Indirect Tiled Gather-GEMM (Down, 32x64x32 half-MMA; F32 uses FP32-MMA)
+        const char* down_name =
+            (down_wtype != QuantType::F32) ? "moe_down_gemm_32h" : "moe_down_gemm_32f";
+        [enc setComputePipelineState:impl_->gemm_pipeline(down_name, d_ff_exp)];
         [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
         [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
         [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
