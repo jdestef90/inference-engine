@@ -11,9 +11,12 @@
 #include M1INFER_EMBEDDED_SHADER_HEADER
 
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <new>
 #include <random>
 #include <stdexcept>
@@ -489,4 +492,374 @@ TEST_CASE("GdnRollbackSnapshot bit-exact K+1 verify + rollback for every a in [0
         rollback.release();
         CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0);
     }
+}
+
+TEST_CASE("GdnReplayRollback stays <= 6 MiB across target models and releases in MemoryLedger") {
+    constexpr std::uint64_t kMaxRollbackBytes = 6ULL * 1024ULL * 1024ULL; // 6 MiB ceiling
+
+    MemoryLedger ledger(1.0);
+    {
+        GdnReplayRollback replay(&ledger);
+        CHECK(!replay.is_allocated());
+        CHECK(!replay.has_record());
+        CHECK(replay.reserved_bytes() == 0);
+        CHECK(replay.storage_bytes() == 0);
+        CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0);
+    }
+    CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0);
+
+    // Qwen3.6-35B-A3B (qwen35moe): 30 GDN layers, 16K/32V, d_head=128, conv_kernel=4.
+    GatedDeltaNetConfig q36_cfg;
+    q36_cfg.n_k_heads = 16;
+    q36_cfg.n_v_heads = 32;
+    q36_cfg.d_head = 128;
+    q36_cfg.conv_kernel = 4;
+    q36_cfg.ssm_a_is_log = true;
+    q36_cfg.gate_activation = GdnGateActivation::Silu;
+
+    const auto q36_m4 = GdnReplayLayout::from_config(30, q36_cfg, /*max_verify_tokens=*/4);
+    const auto q36_m5 = GdnReplayLayout::from_config(30, q36_cfg, /*max_verify_tokens=*/5);
+    CHECK(q36_m4.reserved_bytes() <= kMaxRollbackBytes);
+    CHECK(q36_m5.reserved_bytes() <= kMaxRollbackBytes);
+    // ~10-13x smaller than full FP32 snapshot (62.81 MiB).
+    const auto q36_full = GdnRollbackLayout::from_config(30, q36_cfg);
+    CHECK(q36_m4.raw_bytes() * 10ULL < q36_full.raw_bytes());
+    CHECK(q36_m5.raw_bytes() * 10ULL < q36_full.raw_bytes());
+
+    // Qwen4-35B-A3B (qwen4exp): 30 GDN layers + 10 PLE conv layers (32 KiB each), M=4.
+    std::vector<std::size_t> qwen4_ple(40, 0);
+    for (std::uint32_t l : {2u, 6u, 10u, 14u, 18u, 22u, 26u, 30u, 34u, 38u}) {
+        qwen4_ple[l] = 32768u;
+    }
+    const auto q4_m4 = GdnReplayLayout::from_config(30, q36_cfg, /*max_verify_tokens=*/4, qwen4_ple);
+    CHECK(q4_m4.reserved_bytes() <= kMaxRollbackBytes);
+
+    // Qwen3-Next: 36 GDN layers, 16K/32V, d_head=128, conv_kernel=4, M=4.
+    const auto q3n_m4 = GdnReplayLayout::from_config(36, q36_cfg, /*max_verify_tokens=*/4);
+    CHECK(q3n_m4.reserved_bytes() <= kMaxRollbackBytes);
+
+    {
+        GdnReplayRollback replay(&ledger);
+        replay.reserve(q36_m4);
+        CHECK(replay.is_allocated());
+        CHECK(replay.storage_bytes() == q36_m4.raw_bytes());
+        CHECK(replay.reserved_bytes() == page_align(q36_m4.raw_bytes()));
+        CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == replay.reserved_bytes());
+        CHECK(ledger.usage(LedgerCategory::Scratch).reservation_count == 1);
+
+        // Move transfers ownership cleanly without double-release.
+        GdnReplayRollback moved(std::move(replay));
+        CHECK(!replay.is_allocated());
+        CHECK(replay.reserved_bytes() == 0);
+        CHECK(moved.is_allocated());
+        CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == moved.reserved_bytes());
+
+        // Idempotent release returns 100% of bytes to ledger.
+        moved.release();
+        CHECK(!moved.is_allocated());
+        CHECK(moved.reserved_bytes() == 0);
+        CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0);
+        moved.release();
+        CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0);
+    }
+
+    // Tight ledger rejects cleanly without mutating state.
+    MemoryLedger tiny(0.002); // ~2 MiB < 4.70 MiB
+    GdnReplayRollback rejected(&tiny);
+    CHECK_THROWS_AS(rejected.reserve(q36_m4), std::bad_alloc);
+    CHECK(!rejected.is_allocated());
+    CHECK(rejected.reserved_bytes() == 0);
+    CHECK(tiny.reserved_bytes(LedgerCategory::Scratch) == 0);
+}
+
+TEST_CASE("GdnReplayRollback matches sequential M=1 decode for every a in [0..K] across d_head=64 and d_head=128") {
+    MetalEnv env;
+    GatedDeltaNet gdn((__bridge void*)env.device, *env.runtime);
+
+    constexpr std::uint32_t kPrefixLen = 5;
+    constexpr std::uint32_t kDraftK = 4;
+    constexpr std::uint32_t kVerifyLen = kDraftK + 1; // M = 5 (> conv_history_len = 3, exercises qkv_extra)
+    constexpr std::uint32_t kLayers = 2;
+    constexpr std::size_t kPleElems = 32;
+
+    struct CaseSpec {
+        const char* name;
+        bool is_qwen4;
+        std::uint32_t d_head;
+    };
+
+    for (const CaseSpec& spec : {
+             CaseSpec{"qwen35moe_d128", false, 128u},
+             CaseSpec{"qwen4exp_d128", true, 128u},
+             CaseSpec{"qwen3next_d64", false, 64u},
+         }) {
+        CAPTURE(spec.name);
+
+        GatedDeltaNetConfig cfg;
+        cfg.n_k_heads = 2;
+        cfg.n_v_heads = 4;
+        cfg.d_head = spec.d_head;
+        cfg.conv_kernel = 4;
+        cfg.ssm_a_is_log = spec.is_qwen4;
+        cfg.kv_head_repeat_interleave = !spec.is_qwen4;
+        cfg.gate_activation = spec.is_qwen4 ? GdnGateActivation::Sigmoid : GdnGateActivation::Silu;
+
+        std::mt19937 rng(spec.is_qwen4 ? 8080u : (spec.d_head == 128u ? 7070u : 6060u));
+        std::vector<LayerWeights> weights;
+        weights.reserve(kLayers);
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+            weights.emplace_back(cfg, rng);
+        }
+
+        GdnTokenBufs prefix_bufs(cfg, kPrefixLen, rng);
+        GdnTokenBufs verify_bufs(cfg, kVerifyLen, rng);
+        GdnTokenBufs next_bufs(cfg, 1, rng);
+
+        std::vector<std::int32_t> prefix_tokens = {10, 11, 12, 13, 14};
+        std::vector<std::int32_t> verify_tokens = {20, 21, 22, 23, 24};
+
+        // 1. Build base state S_0 at pos = kPrefixLen.
+        CompositeState base_state = make_synthetic_state(cfg, kLayers, spec.is_qwen4, kPleElems);
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+            run_layer_tokens(env, gdn, cfg, weights[l], prefix_bufs,
+                             base_state.prefix.ssm_states[l], 0, kPrefixLen);
+        }
+        if (spec.is_qwen4) {
+            for (std::uint32_t t = 0; t < kPrefixLen; ++t) {
+                for (std::uint32_t l = 0; l < kLayers; ++l) {
+                    step_ple_conv(base_state.ple_conv[l], static_cast<std::uint32_t>(prefix_tokens[t]), l);
+                }
+            }
+        }
+        base_state.prefix.current_seq_len = kPrefixLen;
+        base_state.tokens = prefix_tokens;
+
+        MemoryLedger ledger(1.0);
+        GdnReplayRollback replay(&ledger);
+        replay.ensure_for_state(base_state.prefix, kVerifyLen, base_state.ple_conv);
+        REQUIRE(replay.is_allocated());
+        REQUIRE(ledger.reserved_bytes(LedgerCategory::Scratch) == replay.reserved_bytes());
+
+        // 2. Test every accepted prefix length a in [0..kVerifyLen].
+        for (std::uint32_t a = 0; a <= kVerifyLen; ++a) {
+            CAPTURE(a);
+
+            // Reference: plain sequential M=1 decode for `a` tokens.
+            CompositeState ref = make_synthetic_state(cfg, kLayers, spec.is_qwen4, kPleElems);
+            for (std::uint32_t l = 0; l < kLayers; ++l) {
+                ref.prefix.ssm_states[l].copy_from(base_state.prefix.ssm_states[l]);
+            }
+            ref.ple_conv = base_state.ple_conv;
+            ref.prefix.current_seq_len = kPrefixLen;
+            ref.tokens = prefix_tokens;
+            for (std::uint32_t t = 0; t < a; ++t) {
+                for (std::uint32_t l = 0; l < kLayers; ++l) {
+                    run_layer_tokens(env, gdn, cfg, weights[l], verify_bufs,
+                                     ref.prefix.ssm_states[l], t, 1);
+                }
+                ref.prefix.current_seq_len += 1;
+                ref.tokens.push_back(verify_tokens[t]);
+            }
+
+            // Speculative verify + undo-log record + ReplaySSM rollback to `a`.
+            CompositeState spec_st = make_synthetic_state(cfg, kLayers, spec.is_qwen4, kPleElems);
+            for (std::uint32_t l = 0; l < kLayers; ++l) {
+                spec_st.prefix.ssm_states[l].copy_from(base_state.prefix.ssm_states[l]);
+            }
+            spec_st.ple_conv = base_state.ple_conv;
+            spec_st.prefix.current_seq_len = kPrefixLen;
+            spec_st.tokens = prefix_tokens;
+            spec_st.tokens.reserve(64);
+
+            {
+                AllocScope allocs;
+                replay.begin_verify(spec_st.prefix, kVerifyLen, spec_st.ple_conv);
+                for (std::uint32_t l = 0; l < kLayers; ++l) {
+                    replay.record_layer_qkv(l, verify_bufs.qkv.contents());
+                }
+                CHECK(allocs.count() == 0);
+            }
+            CHECK(replay.has_record());
+            CHECK(replay.base_seq_len() == kPrefixLen);
+            CHECK(replay.verify_tokens() == kVerifyLen);
+
+            // Execute verify pass recording (k_n, delta, exp_g).
+            id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+            for (std::uint32_t l = 0; l < kLayers; ++l) {
+                const auto slice = replay.layer_undo_slice(l);
+                gdn.forward_verify_record(
+                    (__bridge void*)cb,
+                    cfg,
+                    verify_bufs.qkv.native_buffer(), 0,
+                    verify_bufs.alpha.native_buffer(), 0,
+                    verify_bufs.beta.native_buffer(), 0,
+                    verify_bufs.gate.native_buffer(), 0,
+                    weights[l].conv_w.native_buffer(), 0,
+                    weights[l].ssm_a.native_buffer(), 0,
+                    weights[l].ssm_dt.native_buffer(), 0,
+                    weights[l].ssm_norm.native_buffer(), 0,
+                    spec_st.prefix.ssm_states[l],
+                    verify_bufs.out.native_buffer(), 0,
+                    kVerifyLen,
+                    slice.buffer,
+                    slice.k_offset,
+                    slice.delta_offset,
+                    slice.g_offset);
+            }
+            [cb commit];
+            [cb waitUntilCompleted];
+            REQUIRE([cb status] == MTLCommandBufferStatusCompleted);
+
+            if (spec.is_qwen4) {
+                for (std::uint32_t t = 0; t < kVerifyLen; ++t) {
+                    for (std::uint32_t l = 0; l < kLayers; ++l) {
+                        step_ple_conv(spec_st.ple_conv[l],
+                                      static_cast<std::uint32_t>(verify_tokens[t]), l);
+                    }
+                }
+            }
+            spec_st.prefix.current_seq_len = kPrefixLen + kVerifyLen;
+            spec_st.tokens.insert(spec_st.tokens.end(), verify_tokens.begin(), verify_tokens.end());
+
+            // Unwind S_M -> S_a using ONLY the bounded ReplaySSM buffer.
+            id<MTLCommandBuffer> rb_cb = [env.queue commandBuffer];
+            replay.rollback_to((__bridge void*)rb_cb, gdn, spec_st.prefix, a,
+                               spec_st.ple_conv, &spec_st.tokens);
+            [rb_cb commit];
+            [rb_cb waitUntilCompleted];
+            REQUIRE([rb_cb status] == MTLCommandBufferStatusCompleted);
+
+            CHECK(!replay.has_record());
+            CHECK(spec_st.prefix.current_seq_len == kPrefixLen + a);
+            CHECK(spec_st.tokens == ref.tokens);
+            if (spec.is_qwen4) {
+                CHECK(spec_st.ple_conv == base_state.ple_conv);
+            }
+
+            // conv_state MUST be 100% bit-exact for every a in [0..M].
+            for (std::uint32_t l = 0; l < kLayers; ++l) {
+                CHECK(std::memcmp(spec_st.prefix.ssm_states[l].conv_ptr(),
+                                  ref.prefix.ssm_states[l].conv_ptr(),
+                                  ref.prefix.ssm_states[l].conv_bytes()) == 0);
+            }
+
+            // ssm_state matches sequential M=1 decode within FP32 inverse-step tolerance.
+            float max_ssm_err = 0.0f;
+            for (std::uint32_t l = 0; l < kLayers; ++l) {
+                const std::size_t n_elems = ref.prefix.ssm_states[l].ssm_bytes() / sizeof(float);
+                const float* got = spec_st.prefix.ssm_states[l].ssm_ptr();
+                const float* exp = ref.prefix.ssm_states[l].ssm_ptr();
+                for (std::size_t i = 0; i < n_elems; ++i) {
+                    const float err = std::fabs(got[i] - exp[i]);
+                    if (err > max_ssm_err) max_ssm_err = err;
+                }
+            }
+            CAPTURE(max_ssm_err);
+            CHECK(max_ssm_err < 1e-4f);
+
+            // Next decode token output matches sequential M=1 decode within FP16 tolerance.
+            GdnTokenBufs ref_next(cfg, 1, rng);
+            std::memcpy(ref_next.qkv.contents(), next_bufs.qkv.contents(), next_bufs.qkv.size());
+            std::memcpy(ref_next.alpha.contents(), next_bufs.alpha.contents(), next_bufs.alpha.size());
+            std::memcpy(ref_next.beta.contents(), next_bufs.beta.contents(), next_bufs.beta.size());
+            std::memcpy(ref_next.gate.contents(), next_bufs.gate.contents(), next_bufs.gate.size());
+            std::memset(ref_next.out.contents(), 0, ref_next.out.size());
+            run_layer_tokens(env, gdn, cfg, weights[0], ref_next,
+                             ref.prefix.ssm_states[0], 0, 1);
+
+            std::memset(next_bufs.out.contents(), 0, next_bufs.out.size());
+            run_layer_tokens(env, gdn, cfg, weights[0], next_bufs,
+                             spec_st.prefix.ssm_states[0], 0, 1);
+            const std::size_t out_n = next_bufs.out.size() / sizeof(std::uint16_t);
+            const auto* got_bits = static_cast<const std::uint16_t*>(next_bufs.out.contents());
+            const auto* ref_bits = static_cast<const std::uint16_t*>(ref_next.out.contents());
+            float max_out_err = 0.0f;
+            for (std::size_t i = 0; i < out_n; ++i) {
+                __fp16 gh = 0, rh = 0;
+                std::memcpy(&gh, &got_bits[i], sizeof(gh));
+                std::memcpy(&rh, &ref_bits[i], sizeof(rh));
+                const float err = std::fabs(static_cast<float>(gh) - static_cast<float>(rh));
+                if (err > max_out_err) max_out_err = err;
+            }
+            CAPTURE(max_out_err);
+            CHECK(max_out_err < 1e-3f);
+        }
+
+        replay.release();
+        CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0);
+    }
+}
+
+TEST_CASE("GdnReplayRollback 30-layer Qwen3.6 rollback latency is sub-10ms within 4.70 MiB") {
+    MetalEnv env;
+    GatedDeltaNet gdn((__bridge void*)env.device, *env.runtime);
+
+    constexpr std::uint32_t kLayers = 30;
+    constexpr std::uint32_t kVerifyLen = 4; // M = 4 (K = 3)
+
+    GatedDeltaNetConfig cfg;
+    cfg.n_k_heads = 16;
+    cfg.n_v_heads = 32;
+    cfg.d_head = 128;
+    cfg.conv_kernel = 4;
+    cfg.ssm_a_is_log = true;
+    cfg.gate_activation = GdnGateActivation::Silu;
+
+    MemoryLedger ledger(1.0);
+    CompositeState st = make_synthetic_state(cfg, kLayers, false, 0);
+    st.prefix.current_seq_len = 128;
+
+    GdnReplayRollback replay(&ledger);
+    replay.ensure_for_state(st.prefix, kVerifyLen);
+    REQUIRE(replay.reserved_bytes() <= 6ULL * 1024ULL * 1024ULL);
+
+    std::mt19937 rng(12345u);
+    GdnTokenBufs verify_bufs(cfg, kVerifyLen, rng);
+    LayerWeights w(cfg, rng);
+
+    replay.begin_verify(st.prefix, kVerifyLen);
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+        replay.record_layer_qkv(l, verify_bufs.qkv.contents());
+    }
+
+    // Warmup GPU verify pass recording undo logs for all 30 layers.
+    id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+        const auto slice = replay.layer_undo_slice(l);
+        gdn.forward_verify_record(
+            (__bridge void*)cb, cfg,
+            verify_bufs.qkv.native_buffer(), 0,
+            verify_bufs.alpha.native_buffer(), 0,
+            verify_bufs.beta.native_buffer(), 0,
+            verify_bufs.gate.native_buffer(), 0,
+            w.conv_w.native_buffer(), 0,
+            w.ssm_a.native_buffer(), 0,
+            w.ssm_dt.native_buffer(), 0,
+            w.ssm_norm.native_buffer(), 0,
+            st.prefix.ssm_states[l],
+            verify_bufs.out.native_buffer(), 0,
+            kVerifyLen,
+            slice.buffer, slice.k_offset, slice.delta_offset, slice.g_offset);
+    }
+    [cb commit];
+    [cb waitUntilCompleted];
+    REQUIRE([cb status] == MTLCommandBufferStatusCompleted);
+
+    // Measure full 30-layer rollback M=4 -> a=0 (worst-case rejection).
+    const auto t0 = std::chrono::steady_clock::now();
+    id<MTLCommandBuffer> rb_cb = [env.queue commandBuffer];
+    replay.rollback_to((__bridge void*)rb_cb, gdn, st.prefix, /*accepted=*/0);
+    [rb_cb commit];
+    [rb_cb waitUntilCompleted];
+    const auto t1 = std::chrono::steady_clock::now();
+    REQUIRE([rb_cb status] == MTLCommandBufferStatusCompleted);
+
+    const double rollback_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::cout << "[ReplaySSM] 30L Qwen3.6 M=4 rollback storage="
+              << (static_cast<double>(replay.reserved_bytes()) / (1024.0 * 1024.0))
+              << " MiB, worst-case M=4->a=0 latency=" << rollback_ms << " ms\n";
+    CHECK(rollback_ms < 20.0); // Orders of magnitude faster than 180-350 ms full-trunk replay.
+
+    replay.release();
+    CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0);
 }

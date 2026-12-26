@@ -167,4 +167,169 @@ private:
     bool has_snapshot_ = false;
 };
 
+// Bounded ReplaySSM-style rollback layout (#303).
+//
+// Instead of snapshotting 60-75 MiB of FP32 ssm_state matrices, stores:
+//   * Pre-verify conv_state anchor in FP16 (exact lossless roundtrip for half qkv_in)
+//   * Extra FP16 qkv rows for tokens [0 .. max_verify_tokens - conv_history_len)
+//   * Compact per-token FP32 undo log: (k_n, delta, exp_g) for unwinding S_M -> S_a
+//   * Optional PLE conv history (tiny: ~320 KiB total on qwen4exp)
+//
+// Sizes for target geometries:
+//   * Qwen3.6-35B-A3B (30L, M=4): 4.70 MiB (13.4x smaller than 62.81 MiB)
+//   * Qwen3.6-35B-A3B (30L, M=5): 5.88 MiB (10.7x smaller than 62.81 MiB)
+//   * Qwen4-35B-A3B   (30L + PLE, M=4): 5.01 MiB (12.6x smaller than 63.13 MiB)
+//   * Qwen3-Next      (36L, M=4): 5.64 MiB (13.4x smaller than 75.38 MiB)
+struct GdnReplayLayout {
+    std::uint32_t n_ssm_layers = 0;
+    std::uint32_t n_k_heads = 0;
+    std::uint32_t n_v_heads = 0;
+    std::uint32_t d_head = 0;
+    std::uint32_t conv_kernel = 0;
+    std::uint32_t max_verify_tokens = 4; // K + 1 (default K=3 -> M=4)
+    std::vector<std::size_t> ple_conv_bytes_per_layer;
+
+    std::uint32_t qkv_dim() const noexcept {
+        return (2u * n_k_heads + n_v_heads) * d_head;
+    }
+    std::uint32_t conv_history_len() const noexcept {
+        return conv_kernel > 0 ? (conv_kernel - 1u) : 0u;
+    }
+    std::uint32_t qkv_extra_rows() const noexcept {
+        const std::uint32_t h = conv_history_len();
+        return max_verify_tokens > h ? (max_verify_tokens - h) : 0u;
+    }
+
+    std::size_t conv_anchor_bytes_per_layer() const noexcept {
+        return static_cast<std::size_t>(conv_history_len()) * qkv_dim() * sizeof(std::uint16_t);
+    }
+    std::size_t qkv_extra_bytes_per_layer() const noexcept {
+        return static_cast<std::size_t>(qkv_extra_rows()) * qkv_dim() * sizeof(std::uint16_t);
+    }
+    std::size_t k_bytes_per_token() const noexcept {
+        return static_cast<std::size_t>(n_k_heads) * d_head * sizeof(float);
+    }
+    std::size_t delta_bytes_per_token() const noexcept {
+        return static_cast<std::size_t>(n_v_heads) * d_head * sizeof(float);
+    }
+    std::size_t g_bytes_per_token() const noexcept {
+        return static_cast<std::size_t>(n_v_heads) * sizeof(float);
+    }
+    std::size_t undo_k_bytes_per_layer() const noexcept {
+        return static_cast<std::size_t>(max_verify_tokens) * k_bytes_per_token();
+    }
+    std::size_t undo_delta_bytes_per_layer() const noexcept {
+        return static_cast<std::size_t>(max_verify_tokens) * delta_bytes_per_token();
+    }
+    std::size_t undo_g_bytes_per_layer() const noexcept {
+        return static_cast<std::size_t>(max_verify_tokens) * g_bytes_per_token();
+    }
+    std::size_t undo_bytes_per_layer() const noexcept {
+        return undo_k_bytes_per_layer() + undo_delta_bytes_per_layer() + undo_g_bytes_per_layer();
+    }
+
+    std::uint64_t raw_bytes() const noexcept;
+    std::uint64_t reserved_bytes() const noexcept { return page_align(raw_bytes()); }
+
+    static GdnReplayLayout from_config(
+        std::uint32_t n_ssm_layers,
+        const metal::GatedDeltaNetConfig& ssm_cfg,
+        std::uint32_t max_verify_tokens = 4,
+        std::vector<std::size_t> ple_conv_bytes = {});
+
+    static GdnReplayLayout from_state(
+        const ActivePrefixState& state,
+        std::uint32_t max_verify_tokens = 4,
+        std::span<const std::vector<float>> ple_conv = {});
+};
+
+struct GdnUndoLogSlice {
+    void* buffer = nullptr;
+    std::size_t k_offset = 0;
+    std::size_t delta_offset = 0;
+    std::size_t g_offset = 0;
+    std::uint32_t max_verify_tokens = 0;
+};
+
+// Reusable, Memory-Ledger-budgeted ReplaySSM-style GDN rollback seam (#303).
+// Zero bytes allocated and zero decode overhead when inactive.
+class GdnReplayRollback {
+public:
+    explicit GdnReplayRollback(MemoryLedger* ledger = nullptr);
+    ~GdnReplayRollback();
+
+    GdnReplayRollback(const GdnReplayRollback&) = delete;
+    GdnReplayRollback& operator=(const GdnReplayRollback&) = delete;
+    GdnReplayRollback(GdnReplayRollback&& other) noexcept;
+    GdnReplayRollback& operator=(GdnReplayRollback&& other) noexcept;
+
+    void reserve(const GdnReplayLayout& layout);
+    void ensure_for_state(const ActivePrefixState& state,
+                          std::uint32_t max_verify_tokens = 4,
+                          std::span<const std::vector<float>> ple_conv = {});
+    void release() noexcept;
+
+    bool is_allocated() const noexcept { return buffer_.valid(); }
+    bool has_record() const noexcept { return has_record_; }
+    std::uint64_t reserved_bytes() const noexcept { return reserved_bytes_; }
+    std::uint64_t storage_bytes() const noexcept { return storage_bytes_; }
+    std::uint32_t base_seq_len() const noexcept { return base_seq_len_; }
+    std::uint32_t verify_tokens() const noexcept { return verify_tokens_; }
+    const GdnReplayLayout& layout() const noexcept { return layout_; }
+
+    // Captures exact FP16 conv_state anchors for all SSM layers, optional PLE
+    // conv histories, and state.current_seq_len before a verify pass of
+    // `n_verify_tokens` (<= layout.max_verify_tokens). Zero heap allocations.
+    void begin_verify(const ActivePrefixState& state,
+                      std::uint32_t n_verify_tokens,
+                      std::span<const std::vector<float>> ple_conv = {});
+
+    // Captures the oldest `max(0, verify_tokens_ - conv_history_len)` FP16 qkv
+    // rows for one SSM layer before conv1d mutates conv_state. Zero heap allocs.
+    void record_layer_qkv(std::uint32_t layer_idx, const void* qkv_f16_ptr);
+
+    // Returns the Metal buffer + offsets for layer `layer_idx`'s undo log.
+    GdnUndoLogSlice layer_undo_slice(std::uint32_t layer_idx) const;
+
+    // Restores exact conv_state for accepted length `accepted` in [0..verify_tokens_],
+    // restores optional PLE conv history to base_seq_len_, and trims
+    // state.current_seq_len (and optional tokens) to base_seq_len_ + accepted.
+    void restore_conv_and_trim(ActivePrefixState& state,
+                               std::uint32_t accepted,
+                               std::span<std::vector<float>> ple_conv = {},
+                               std::vector<std::int32_t>* tokens = nullptr) const;
+
+    // Encodes GPU inverse-step unwind (S_M -> S_a) onto `cmd_buf` for all SSM
+    // layers when accepted < verify_tokens_, restores exact conv_state for `accepted`,
+    // restores optional PLE conv history to base_seq_len_, trims seq_len/tokens,
+    // and clears the active record.
+    void rollback_to(void* cmd_buf,
+                     metal::GatedDeltaNet& gdn,
+                     ActivePrefixState& state,
+                     std::uint32_t accepted,
+                     std::span<std::vector<float>> ple_conv = {},
+                     std::vector<std::int32_t>* tokens = nullptr);
+
+    void commit() noexcept { has_record_ = false; verify_tokens_ = 0; }
+    void discard() noexcept { has_record_ = false; verify_tokens_ = 0; }
+
+private:
+    void compute_offsets(const GdnReplayLayout& layout);
+    void validate_state(const ActivePrefixState& state,
+                        std::span<const std::vector<float>> ple_conv) const;
+
+    MemoryLedger* ledger_ = nullptr;
+    metal::ZeroCopyBuffer buffer_;
+    GdnReplayLayout layout_;
+    std::vector<std::size_t> undo_offsets_;
+    std::vector<std::size_t> conv_anchor_offsets_;
+    std::vector<std::size_t> qkv_extra_offsets_;
+    std::vector<std::size_t> ple_offsets_;
+    std::uint64_t reserved_bytes_ = 0;
+    std::uint64_t storage_bytes_ = 0;
+    std::uint32_t base_seq_len_ = 0;
+    std::uint32_t verify_tokens_ = 0;
+    bool has_record_ = false;
+};
+
 } // namespace m1infer::core

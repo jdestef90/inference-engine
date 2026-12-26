@@ -90,6 +90,8 @@ struct GatedDeltaNet::Impl {
     id<MTLDevice> device = nil;
     id<MTLComputePipelineState> conv1d_pso = nil;
     id<MTLComputePipelineState> decode_coalesced_pso = nil;
+    id<MTLComputePipelineState> decode_record_pso = nil;
+    id<MTLComputePipelineState> rollback_inverse_pso = nil;
     id<MTLComputePipelineState> scan_pso = nil;
     id<MTLComputePipelineState> prep_pso = nil;
     id<MTLComputePipelineState> wy_scan_pso = nil;
@@ -122,6 +124,8 @@ GatedDeltaNet::GatedDeltaNet(void* device, ShaderRuntime& runtime)
     impl_->device = (__bridge id<MTLDevice>)device;
     impl_->conv1d_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_conv1d_silu");
     impl_->decode_coalesced_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_decode_coalesced");
+    impl_->decode_record_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_decode_coalesced_record");
+    impl_->rollback_inverse_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_rollback_inverse");
     impl_->scan_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_chunk_scan");
     impl_->prep_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_chunk_prep");
     impl_->wy_scan_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_chunk_scan_wy");
@@ -385,6 +389,183 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
         [enc dispatchThreadgroups:MTLSizeMake((n_tokens + 3u) / 4u, cfg.n_v_heads, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
+}
+
+void GatedDeltaNet::forward_verify_record(void* cmd_buf,
+                                          const GatedDeltaNetConfig& cfg,
+                                          void* qkv_f16, std::size_t qkv_offset,
+                                          void* alpha_f16, std::size_t alpha_offset,
+                                          void* beta_f16, std::size_t beta_offset,
+                                          void* gate_f16, std::size_t gate_offset,
+                                          const void* conv_weight_f32, std::size_t conv_weight_offset,
+                                          const void* ssm_a_f32, std::size_t ssm_a_offset,
+                                          const void* ssm_dt_bias_f32, std::size_t ssm_dt_bias_offset,
+                                          const void* ssm_norm_weight_f32, std::size_t ssm_norm_offset,
+                                          GatedDeltaNetState& state,
+                                          void* out_f16, std::size_t out_offset,
+                                          std::uint32_t n_tokens,
+                                          void* undo_log_buf,
+                                          std::size_t k_log_offset,
+                                          std::size_t delta_log_offset,
+                                          std::size_t g_log_offset,
+                                          void* conv_scratch_buf,
+                                          std::size_t conv_scratch_offset,
+                                          std::size_t conv_scratch_capacity) {
+    if (n_tokens == 0) {
+        return;
+    }
+    validate_config(cfg);
+    if (undo_log_buf == nullptr) {
+        throw std::invalid_argument("GatedDeltaNet::forward_verify_record: undo_log_buf cannot be null");
+    }
+
+    const std::uint32_t qkv_dim = cfg.qkv_dim();
+    const std::uint32_t inner_size = cfg.inner_size();
+    const float q_scale = (cfg.q_scale == 0.0f)
+                              ? (1.0f / std::sqrt(static_cast<float>(cfg.d_head)))
+                              : cfg.q_scale;
+
+    const std::size_t scratch_bytes = conv_scratch_bytes(cfg, n_tokens);
+    id<MTLBuffer> conv_buf = nil;
+    std::size_t conv_base = 0;
+    if (conv_scratch_buf != nullptr && conv_scratch_capacity >= conv_scratch_offset + scratch_bytes) {
+        conv_buf = (__bridge id<MTLBuffer>)conv_scratch_buf;
+        conv_base = conv_scratch_offset;
+    } else {
+        impl_->ensure_scratch(scratch_bytes);
+        conv_buf = (__bridge id<MTLBuffer>)impl_->conv_scratch.native_buffer();
+        conv_base = 0;
+    }
+
+    GdnParams params{
+        cfg.n_k_heads,
+        cfg.n_v_heads,
+        cfg.d_head,
+        cfg.conv_kernel,
+        n_tokens,
+        qkv_dim,
+        inner_size,
+        cfg.norm_eps,
+        cfg.l2_eps,
+        q_scale,
+        cfg.ssm_a_is_log ? 1u : 0u,
+        1u,
+        static_cast<std::uint32_t>(cfg.gate_activation),
+        cfg.kv_head_repeat_interleave ? 1u : 0u,
+    };
+
+    // Pass 1: causal conv1d + SiLU + conv_state update
+    {
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->conv1d_pso];
+        [enc setBuffer:(__bridge id<MTLBuffer>)qkv_f16 offset:qkv_offset atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(conv_weight_f32) offset:conv_weight_offset atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)state.conv_buffer() offset:0 atIndex:2];
+        [enc setBuffer:conv_buf offset:conv_base atIndex:3];
+        [enc setBytes:&params length:sizeof(params) atIndex:4];
+
+        const NSUInteger threads_per_tg = 256;
+        const NSUInteger tg_count = (qkv_dim + threads_per_tg - 1) / threads_per_tg;
+        [enc dispatchThreadgroups:MTLSizeMake(tg_count, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(threads_per_tg, 1, 1)];
+        se.barrier_if_concurrent();
+    }
+
+    // Pass 2: coalesced recurrence + undo log capture (k_n, delta, exp_g)
+    const std::size_t o_bytes = static_cast<std::size_t>(n_tokens) * inner_size * sizeof(float);
+    impl_->ensure_o_scratch(o_bytes);
+    id<MTLBuffer> o_buf = (__bridge id<MTLBuffer>)impl_->o_scratch.native_buffer();
+    id<MTLBuffer> undo_buf = (__bridge id<MTLBuffer>)undo_log_buf;
+
+    {
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->decode_record_pso];
+        [enc setBuffer:conv_buf offset:conv_base atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)alpha_f16 offset:alpha_offset atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)beta_f16 offset:beta_offset atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(ssm_a_f32) offset:ssm_a_offset atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(ssm_dt_bias_f32) offset:ssm_dt_bias_offset atIndex:4];
+        [enc setBuffer:(__bridge id<MTLBuffer>)state.ssm_buffer() offset:0 atIndex:5];
+        [enc setBuffer:o_buf offset:0 atIndex:6];
+        [enc setBytes:&params length:sizeof(params) atIndex:7];
+        [enc setBuffer:undo_buf offset:k_log_offset atIndex:8];
+        [enc setBuffer:undo_buf offset:delta_log_offset atIndex:9];
+        [enc setBuffer:undo_buf offset:g_log_offset atIndex:10];
+
+        constexpr NSUInteger kSgsPerTg = 4;
+        const NSUInteger j_tiles = (cfg.d_head + kSgsPerTg - 1) / kSgsPerTg;
+        [enc dispatchThreadgroups:MTLSizeMake(cfg.n_v_heads, j_tiles, 1)
+            threadsPerThreadgroup:MTLSizeMake(32 * kSgsPerTg, 1, 1)];
+        se.barrier_if_concurrent();
+    }
+
+    // Pass 3: RMSNorm + gate activation -> out_f16
+    {
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->rmsnorm_gate_pso];
+        [enc setBuffer:o_buf offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)gate_f16 offset:gate_offset atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(ssm_norm_weight_f32) offset:ssm_norm_offset atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:3];
+        [enc setBytes:&params length:sizeof(params) atIndex:4];
+
+        [enc dispatchThreadgroups:MTLSizeMake((n_tokens + 3u) / 4u, cfg.n_v_heads, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+}
+
+void GatedDeltaNet::rollback_inverse(void* cmd_buf,
+                                     const GatedDeltaNetConfig& cfg,
+                                     GatedDeltaNetState& state,
+                                     void* undo_log_buf,
+                                     std::size_t k_log_offset,
+                                     std::size_t delta_log_offset,
+                                     std::size_t g_log_offset,
+                                     std::uint32_t n_verify,
+                                     std::uint32_t accepted) {
+    if (accepted >= n_verify || n_verify == 0) {
+        return;
+    }
+    validate_config(cfg);
+    if (undo_log_buf == nullptr) {
+        throw std::invalid_argument("GatedDeltaNet::rollback_inverse: undo_log_buf cannot be null");
+    }
+
+    GdnParams params{
+        cfg.n_k_heads,
+        cfg.n_v_heads,
+        cfg.d_head,
+        cfg.conv_kernel,
+        n_verify,
+        cfg.qkv_dim(),
+        cfg.inner_size(),
+        cfg.norm_eps,
+        cfg.l2_eps,
+        (cfg.q_scale == 0.0f) ? (1.0f / std::sqrt(static_cast<float>(cfg.d_head))) : cfg.q_scale,
+        cfg.ssm_a_is_log ? 1u : 0u,
+        1u,
+        static_cast<std::uint32_t>(cfg.gate_activation),
+        cfg.kv_head_repeat_interleave ? 1u : 0u,
+    };
+
+    id<MTLBuffer> undo_buf = (__bridge id<MTLBuffer>)undo_log_buf;
+    detail::ScopedComputeEncoder se(cmd_buf);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:impl_->rollback_inverse_pso];
+    [enc setBuffer:undo_buf offset:k_log_offset atIndex:0];
+    [enc setBuffer:undo_buf offset:delta_log_offset atIndex:1];
+    [enc setBuffer:undo_buf offset:g_log_offset atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)state.ssm_buffer() offset:0 atIndex:3];
+    [enc setBytes:&params length:sizeof(params) atIndex:4];
+    [enc setBytes:&accepted length:sizeof(accepted) atIndex:5];
+
+    constexpr NSUInteger kSgsPerTg = 4;
+    const NSUInteger j_tiles = (cfg.d_head + kSgsPerTg - 1) / kSgsPerTg;
+    [enc dispatchThreadgroups:MTLSizeMake(cfg.n_v_heads, j_tiles, 1)
+        threadsPerThreadgroup:MTLSizeMake(32 * kSgsPerTg, 1, 1)];
 }
 
 } // namespace m1infer::metal

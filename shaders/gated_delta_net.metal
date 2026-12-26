@@ -354,6 +354,217 @@ kernel void gdn_decode_coalesced(
     }
 }
 
+// ReplaySSM-style verify kernel: identical recurrence to gdn_decode_coalesced,
+// additionally recording per-token (k_n, delta, exp_g) into compact undo logs
+// so rejected draft tokens can unwind S_M -> S_a without storing a 60-72 MiB
+// full FP32 ssm_state snapshot. Kept as a separate kernel so normal decode
+// (gdn_decode_coalesced) has zero extra branches, bindings, or register cost.
+kernel void gdn_decode_coalesced_record(
+    device const float* conv_out [[buffer(0)]],
+    device const half* alpha_in [[buffer(1)]],
+    device const half* beta_in [[buffer(2)]],
+    device const float* ssm_a [[buffer(3)]],
+    device const float* ssm_dt_bias [[buffer(4)]],
+    device float* ssm_state [[buffer(5)]],
+    device float* o_out [[buffer(6)]],
+    constant gdn_Params& p [[buffer(7)]],
+    device float* k_log [[buffer(8)]],
+    device float* delta_log [[buffer(9)]],
+    device float* g_log [[buffer(10)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint sgs_per_tg [[simdgroups_per_threadgroup]])
+{
+    const uint vh = tgid.x;
+    const uint j = tgid.y * sgs_per_tg + sg;
+    if (j >= p.d_head) {
+        return;
+    }
+
+    const uint kh = gdn_k_head(p, vh);
+    const bool write_k = gdn_write_qk_norm(p, vh) && (j == 0u);
+    const ulong k_offset = ulong(p.n_k_heads) * p.d_head;
+    const ulong v_offset = 2 * k_offset;
+    const ulong ssm_row_off = (ulong(vh) * p.d_head + j) * p.d_head;
+    const float a_exp = (p.ssm_a_is_log != 0) ? -exp(ssm_a[vh]) : ssm_a[vh];
+    const float dt_bias = ssm_dt_bias[vh];
+
+    if (p.d_head == 128u) {
+        device float4* s_row = reinterpret_cast<device float4*>(ssm_state + ssm_row_off);
+        float4 ls = s_row[lane];
+
+        for (uint t = 0; t < p.n_tokens; ++t) {
+            const ulong t_qkv_base = ulong(t) * p.qkv_dim;
+            const float4 q_raw = reinterpret_cast<device const float4*>(
+                conv_out + t_qkv_base + ulong(kh) * 128u)[lane];
+            const float4 k_raw = reinterpret_cast<device const float4*>(
+                conv_out + t_qkv_base + k_offset + ulong(kh) * 128u)[lane];
+
+            const float q_ss = simd_sum(dot(q_raw, q_raw));
+            const float k_ss = simd_sum(dot(k_raw, k_raw));
+            const float4 q_n = q_raw * (p.q_scale * rsqrt(q_ss + p.l2_eps));
+            const float4 k_n = k_raw * rsqrt(k_ss + p.l2_eps);
+
+            if (write_k) {
+                reinterpret_cast<device float4*>(
+                    k_log + (ulong(t) * p.n_k_heads + kh) * 128u)[lane] = k_n;
+            }
+
+            const float a_val = float(alpha_in[ulong(t) * p.n_v_heads + vh]);
+            const float b_val = float(beta_in[ulong(t) * p.n_v_heads + vh]);
+            const float exp_g = exp(a_exp * gdn_softplus(a_val + dt_bias));
+            const float beta = 1.0f / (1.0f + exp(-b_val));
+
+            ls *= exp_g;
+            const float sk = simd_sum(dot(ls, k_n));
+            const float v_j = conv_out[t_qkv_base + v_offset + ulong(vh) * 128u + j];
+            const float delta = beta * (v_j - sk);
+            ls += k_n * delta;
+
+            const float o_j = simd_sum(dot(ls, q_n));
+            if (lane == 0u) {
+                o_out[(ulong(t) * p.n_v_heads + vh) * 128u + j] = o_j;
+                delta_log[(ulong(t) * p.n_v_heads + vh) * 128u + j] = delta;
+                if (j == 0u) {
+                    g_log[ulong(t) * p.n_v_heads + vh] = exp_g;
+                }
+            }
+        }
+
+        s_row[lane] = ls;
+    } else {
+        const uint n_elems = p.d_head >> 5;
+        float ls[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint e = 0; e < n_elems; ++e) {
+            ls[e] = ssm_state[ssm_row_off + lane + e * 32u];
+        }
+
+        for (uint t = 0; t < p.n_tokens; ++t) {
+            const ulong t_qkv_base = ulong(t) * p.qkv_dim;
+            float q_raw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float k_raw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float q_ss = 0.0f;
+            float k_ss = 0.0f;
+            for (uint e = 0; e < n_elems; ++e) {
+                const uint dd = lane + e * 32u;
+                q_raw[e] = conv_out[t_qkv_base + ulong(kh) * p.d_head + dd];
+                k_raw[e] = conv_out[t_qkv_base + k_offset + ulong(kh) * p.d_head + dd];
+                q_ss += q_raw[e] * q_raw[e];
+                k_ss += k_raw[e] * k_raw[e];
+            }
+            const float q_inv = p.q_scale * rsqrt(simd_sum(q_ss) + p.l2_eps);
+            const float k_inv = rsqrt(simd_sum(k_ss) + p.l2_eps);
+
+            if (write_k) {
+                const ulong k_base = (ulong(t) * p.n_k_heads + kh) * p.d_head;
+                for (uint e = 0; e < n_elems; ++e) {
+                    k_log[k_base + lane + e * 32u] = k_raw[e] * k_inv;
+                }
+            }
+
+            const float a_val = float(alpha_in[ulong(t) * p.n_v_heads + vh]);
+            const float b_val = float(beta_in[ulong(t) * p.n_v_heads + vh]);
+            const float exp_g = exp(a_exp * gdn_softplus(a_val + dt_bias));
+            const float beta = 1.0f / (1.0f + exp(-b_val));
+
+            float sk = 0.0f;
+            for (uint e = 0; e < n_elems; ++e) {
+                ls[e] *= exp_g;
+                sk += ls[e] * (k_raw[e] * k_inv);
+            }
+            sk = simd_sum(sk);
+            const float v_j = conv_out[t_qkv_base + v_offset + ulong(vh) * p.d_head + j];
+            const float delta = beta * (v_j - sk);
+
+            float o_j = 0.0f;
+            for (uint e = 0; e < n_elems; ++e) {
+                ls[e] += (k_raw[e] * k_inv) * delta;
+                o_j += ls[e] * (q_raw[e] * q_inv);
+            }
+            o_j = simd_sum(o_j);
+            if (lane == 0u) {
+                o_out[(ulong(t) * p.n_v_heads + vh) * p.d_head + j] = o_j;
+                delta_log[(ulong(t) * p.n_v_heads + vh) * p.d_head + j] = delta;
+                if (j == 0u) {
+                    g_log[ulong(t) * p.n_v_heads + vh] = exp_g;
+                }
+            }
+        }
+
+        for (uint e = 0; e < n_elems; ++e) {
+            ssm_state[ssm_row_off + lane + e * 32u] = ls[e];
+        }
+    }
+}
+
+// ReplaySSM-style inverse-step rollback: unwinds S_M -> S_a in a single
+// coalesced pass over transposed ssm_state S^T[vh, j, i] using the logged
+// (k_n, delta, exp_g) entries for t = n_verify - 1 down to accepted.
+kernel void gdn_rollback_inverse(
+    device const float* k_log [[buffer(0)]],
+    device const float* delta_log [[buffer(1)]],
+    device const float* g_log [[buffer(2)]],
+    device float* ssm_state [[buffer(3)]],
+    constant gdn_Params& p [[buffer(4)]],
+    constant uint& accepted [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint sgs_per_tg [[simdgroups_per_threadgroup]])
+{
+    if (accepted >= p.n_tokens) {
+        return;
+    }
+    const uint vh = tgid.x;
+    const uint j = tgid.y * sgs_per_tg + sg;
+    if (j >= p.d_head) {
+        return;
+    }
+
+    const uint kh = gdn_k_head(p, vh);
+    const ulong ssm_row_off = (ulong(vh) * p.d_head + j) * p.d_head;
+
+    if (p.d_head == 128u) {
+        device float4* s_row = reinterpret_cast<device float4*>(ssm_state + ssm_row_off);
+        float4 ls = s_row[lane];
+
+        for (int t = int(p.n_tokens) - 1; t >= int(accepted); --t) {
+            const float4 k_n = reinterpret_cast<device const float4*>(
+                k_log + (ulong(t) * p.n_k_heads + kh) * 128u)[lane];
+            const float delta = delta_log[(ulong(t) * p.n_v_heads + vh) * 128u + j];
+            const float exp_g = g_log[ulong(t) * p.n_v_heads + vh];
+            if (exp_g > 0.0f) {
+                ls = (ls - k_n * delta) / exp_g;
+            }
+        }
+
+        s_row[lane] = ls;
+    } else {
+        const uint n_elems = p.d_head >> 5;
+        float ls[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint e = 0; e < n_elems; ++e) {
+            ls[e] = ssm_state[ssm_row_off + lane + e * 32u];
+        }
+
+        for (int t = int(p.n_tokens) - 1; t >= int(accepted); --t) {
+            const ulong k_base = (ulong(t) * p.n_k_heads + kh) * p.d_head;
+            const float delta = delta_log[(ulong(t) * p.n_v_heads + vh) * p.d_head + j];
+            const float exp_g = g_log[ulong(t) * p.n_v_heads + vh];
+            if (exp_g > 0.0f) {
+                for (uint e = 0; e < n_elems; ++e) {
+                    const float k_val = k_log[k_base + lane + e * 32u];
+                    ls[e] = (ls[e] - k_val * delta) / exp_g;
+                }
+            }
+        }
+
+        for (uint e = 0; e < n_elems; ++e) {
+            ssm_state[ssm_row_off + lane + e * 32u] = ls[e];
+        }
+    }
+}
+
 // ============================================================================
 // Chunkwise parallel WY GatedDeltaNet prefill kernels (CHUNK_SIZE = 64)
 // ============================================================================

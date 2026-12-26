@@ -142,6 +142,44 @@ public:
                         std::size_t conv_scratch_offset = 0,
                         std::size_t conv_scratch_capacity = 0);
 
+    // Speculative-verify forward pass that additionally records compact
+    // per-token (k_n, delta, exp_g) undo logs for ReplaySSM-style rollback.
+    // Keeps normal forward()/forward_offset() completely untouched (zero cost
+    // when speculative decoding is inactive).
+    void forward_verify_record(void* cmd_buf,
+                               const GatedDeltaNetConfig& cfg,
+                               void* qkv_f16, std::size_t qkv_offset,
+                               void* alpha_f16, std::size_t alpha_offset,
+                               void* beta_f16, std::size_t beta_offset,
+                               void* gate_f16, std::size_t gate_offset,
+                               const void* conv_weight_f32, std::size_t conv_weight_offset,
+                               const void* ssm_a_f32, std::size_t ssm_a_offset,
+                               const void* ssm_dt_bias_f32, std::size_t ssm_dt_bias_offset,
+                               const void* ssm_norm_weight_f32, std::size_t ssm_norm_offset,
+                               GatedDeltaNetState& state,
+                               void* out_f16, std::size_t out_offset,
+                               std::uint32_t n_tokens,
+                               void* undo_log_buf,
+                               std::size_t k_log_offset,
+                               std::size_t delta_log_offset,
+                               std::size_t g_log_offset,
+                               void* conv_scratch_buf = nullptr,
+                               std::size_t conv_scratch_offset = 0,
+                               std::size_t conv_scratch_capacity = 0);
+
+    // Unwinds `state.ssm_buffer()` from `n_verify` back to `accepted`
+    // (0 <= accepted <= n_verify) in a single coalesced pass using the undo
+    // log recorded by forward_verify_record().
+    void rollback_inverse(void* cmd_buf,
+                          const GatedDeltaNetConfig& cfg,
+                          GatedDeltaNetState& state,
+                          void* undo_log_buf,
+                          std::size_t k_log_offset,
+                          std::size_t delta_log_offset,
+                          std::size_t g_log_offset,
+                          std::uint32_t n_verify,
+                          std::uint32_t accepted);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

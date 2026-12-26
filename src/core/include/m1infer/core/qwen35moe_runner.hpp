@@ -104,6 +104,11 @@ public:
     GdnRollbackSnapshot& rollback_snapshot() { return rollback_snapshot_; }
     const GdnRollbackSnapshot& rollback_snapshot() const { return rollback_snapshot_; }
 
+    // Bounded ReplaySSM-style GDN-input rollback seam (#303, <= 6 MiB).
+    // Lazily allocated: 0 bytes and 0 decode overhead when inactive.
+    GdnReplayRollback& replay_rollback() { return replay_rollback_; }
+    const GdnReplayRollback& replay_rollback() const { return replay_rollback_; }
+
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
         metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) const;
@@ -269,6 +274,7 @@ private:
     metal::ScratchHeap scratch_;
     std::uint64_t scratch_reserved_ = 0;
     GdnRollbackSnapshot rollback_snapshot_;
+    GdnReplayRollback replay_rollback_;
     metal::ZeroCopyBuffer wy_scratch_;
     std::uint64_t wy_scratch_reserved_ = 0;
     std::size_t off_hidden_ = 0, off_norm_ = 0, off_qkv_ = 0, off_q_ = 0, off_gate_ = 0,
