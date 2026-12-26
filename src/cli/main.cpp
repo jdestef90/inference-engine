@@ -461,12 +461,16 @@ int run_pack(const GlobalOptions&, const std::vector<std::string>& sub_args) {
             opts.gpu_name = m1infer::metal::ane_host_gpu_name();
 
             const auto res = m1infer::core::pack_ane_prefill_bundle(
-                input_path, opts, m1infer::cli::ane_compile_mlpackage_offline);
+                input_path,
+                opts,
+                m1infer::cli::ane_compile_mlpackage_offline,
+                m1infer::cli::ane_warmup_mlmodelc_offline);
             std::cout << (res.cache_hit ? "ane bundle cache hit " : "packed ane bundle ")
                       << res.bundle_dir.string()
                       << " cache_key=" << res.cache_key
                       << " compiled_layers=" << res.compiled_layer_count
                       << " skipped_layers=" << res.skipped_layer_count
+                      << " warmed_layers=" << res.warmed_layer_count
                       << " total_bytes=" << res.total_bytes
                       << " manifest=" << res.manifest_path.string() << "\n";
             return 0;
