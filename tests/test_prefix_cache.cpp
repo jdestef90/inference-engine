@@ -882,3 +882,34 @@ TEST_CASE("Ticket 276: run_warm_turn_core reuses pre-think checkpoint incrementa
     CHECK(r3.prompt_n == 352);
     CHECK(st.hash == hash_tokens(turn3));
 }
+
+TEST_CASE("PrefixCache evicts checkpoints when MemoryLedger available bytes are exhausted") {
+    constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+    // Tight ledger (0.125 GiB = 128 MiB) while max_ram_bytes is generous (1 GiB).
+    MemoryLedger ledger(0.125);
+    PrefixCacheConfig cfg;
+    cfg.page_tokens = 256;
+    cfg.max_ram_bytes = 1024ULL * kMiB;
+    cfg.ledger = &ledger;
+    cfg.layers.push_back({0, LayerStateKind::PagedGlobalKV, 4096, 0, 0});
+    cfg.layers.push_back({1, LayerStateKind::OpaqueCheckpointState, 0, 0, 32ULL * kMiB});
+    PrefixCache cache(std::move(cfg));
+
+    // Commit 8 unrelated branches each carrying a 32 MiB TurnTip checkpoint.
+    // Without ledger-aware eviction in attach_checkpoint_to_node, branch #5
+    // throws std::bad_alloc inside MemoryLedger::reserve().
+    for (std::uint64_t b = 1; b <= 8; ++b) {
+        auto tok = make_tokens(64, static_cast<std::int32_t>(b * 10000));
+        auto match = cache.lookup(tok);
+        auto plan = cache.begin_branch_write(tok, match);
+        PrefixCheckpointData cp;
+        cp.kind = CheckpointKind::TurnTip;
+        cp.token_pos = static_cast<std::uint32_t>(tok.size());
+        cp.branch_id = b;
+        cp.accounted_bytes = 32ULL * kMiB;
+        std::vector<PrefixCheckpointData> cps;
+        cps.push_back(std::move(cp));
+        REQUIRE_NOTHROW(cache.commit_branch_write(plan.pin_handle, tok, plan, b, std::move(cps)));
+    }
+    CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) <= ledger.ceiling_bytes());
+}

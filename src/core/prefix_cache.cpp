@@ -487,9 +487,18 @@ struct PrefixCache::Impl {
         }
     }
 
-    void evict_if_needed(std::uint64_t needed_bytes) {
+    void evict_if_needed(std::uint64_t needed_bytes, bool check_ledger = false) {
         enforce_historical_soft_cap();
-        while (stats.total_ram_bytes + needed_bytes > cfg.max_ram_bytes) {
+        const auto needs_eviction = [&]() {
+            if (stats.total_ram_bytes + needed_bytes > cfg.max_ram_bytes) {
+                return true;
+            }
+            if (check_ledger && cfg.ledger != nullptr && needed_bytes > 0) {
+                return cfg.ledger->available_bytes() < page_align(needed_bytes);
+            }
+            return false;
+        };
+        while (needs_eviction()) {
             if (stats.historical_checkpoints_ram_bytes > 0 && evict_one_lru_historical_checkpoint()) {
                 continue;
             }
@@ -512,7 +521,7 @@ struct PrefixCache::Impl {
             demote_prior_branch_tips(node, cp_data.branch_id);
         }
 
-        evict_if_needed(bytes);
+        evict_if_needed(bytes, /*check_ledger=*/true);
 
         for (RadixNode* cur = node; cur != nullptr && cur != root.get(); cur = cur->parent) {
             if (cur->pin_count > 0) {
