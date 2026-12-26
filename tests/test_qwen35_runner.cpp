@@ -931,9 +931,12 @@ TEST_CASE("Fix Pass D: exact-match PrefixStore restore (res.prompt_n == 0) resto
             CHECK(r2.restored_from_prefix_store);
             CHECK(r2.cache_n == N);
             CHECK(r2.prompt_n == 0);
-            const auto m_prev =
-                pool2.cache().lookup(std::span<const std::int32_t>(tokens.data(), tokens.size() - 1));
-            CHECK(m_prev.cache_n >= S);
+            // #281 intentionally spills only active branch tips (TurnTip at N)
+            // for opaque-state models, so covered SystemBoundary(S) is not
+            // duplicated on disk. Verify exact-match TurnTip(N) restoration.
+            const auto m_full =
+                pool2.cache().lookup(std::span<const std::int32_t>(tokens.data(), tokens.size()));
+            CHECK(m_full.cache_n == N);
             CHECK(cosine_similarity(cold_logits, warm_logits) >= 0.9999);
             CHECK(argmax(cold_logits) == argmax(warm_logits));
             pool2.release();
