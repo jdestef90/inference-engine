@@ -441,4 +441,42 @@ kernel void dir_kernel(device float* out [[buffer(0)]],
             CHECK(runtime.pipeline_compile_count() == 1);
         }
     }
+
+    TEST_CASE("half-MMA 64x32x32 GEMM uses at most 6 KiB static threadgroup memory") {
+        @autoreleasepool {
+            id<MTLDevice> device = make_device();
+
+            m1infer::metal::ShaderLibraryOptions options;
+            options.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
+            options.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
+            options.no_shader_cache = true;
+
+            m1infer::metal::ShaderRuntime runtime((__bridge void*)device, options);
+            const m1infer::metal::FunctionConstant constants[] = {
+                {0u, 0u},
+                {1u, 0u},
+                {2u, 0xFFFFFFFFu},
+            };
+            const char* kHalfMmaKernels[] = {
+                "gemm_f32_half_mma",
+                "gemm_f16_half_mma",
+                "gemm_q5_0_half_mma",
+                "gemm_q8_0_half_mma",
+                "gemm_q4_k_half_mma",
+                "gemm_q5_k_half_mma",
+                "gemm_q6_k_half_mma",
+                "gemm_iq4_xs_half_mma",
+                "gemm_iq4_nl_half_mma",
+                "gemm_iq3_s_half_mma",
+            };
+            for (const char* name : kHalfMmaKernels) {
+                void* pso_handle = runtime.compute_pipeline(name, constants);
+                REQUIRE(pso_handle != nullptr);
+                id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)pso_handle;
+                const NSUInteger smem_bytes = pso.staticThreadgroupMemoryLength;
+                INFO(name << " staticThreadgroupMemoryLength = " << smem_bytes);
+                CHECK(smem_bytes <= 6144u);
+            }
+        }
+    }
 }
