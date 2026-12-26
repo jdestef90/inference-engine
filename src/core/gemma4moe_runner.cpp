@@ -324,9 +324,9 @@ void Gemma4MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
     const std::uint32_t kv_len = act.start_pos + M;
     paged_attn_.append_kv_offset(cmd_buf, attn_cfg, sb, off_k_, sb, off_v_, kv.k_buf(), kv.v_buf(),
                                  state.page_table_buf.native_buffer(), act.start_pos, M);
-    paged_attn_.forward_offset(cmd_buf, attn_cfg, sb, off_q_, kv.k_buf(), kv.v_buf(),
-                               state.page_table_buf.native_buffer(), sb, off_attn_out_,
-                               act.start_pos, M, kv_len, prefill_math);
+    paged_attn_.forward_offset_split_auto(cmd_buf, attn_cfg, sb, off_q_, kv.k_buf(), kv.v_buf(),
+                                          state.page_table_buf.native_buffer(), sb, off_attn_out_,
+                                          act.start_pos, M, kv_len, prefill_math);
 
     // 6. Output projection + post-attention sandwich RMSNorm + residual.
     encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M, true,

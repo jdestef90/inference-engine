@@ -109,6 +109,32 @@ public:
                         void* split_partials = nullptr,
                         std::uint32_t n_splits = 1);
 
+    // Recommended split count for single-token Q8_0 decode FlashAttention.
+    // Returns 1 when split-K does not apply (multi-token, non-Q8_0,
+    // force_tiled, effective KV span < 256, or disabled via
+    // M1INFER_ATTN_SPLITS=1 / M1INFER_Q4_ATTN_SPLITS=1).
+    static std::uint32_t recommended_decode_splits(const PagedAttentionConfig& cfg,
+                                                   std::uint32_t n_q_tokens,
+                                                   std::uint32_t kv_len,
+                                                   bool force_tiled = false);
+
+    // Same as forward_offset(), except it automatically selects
+    // recommended_decode_splits() and reuses a lazily-grown internal partials
+    // buffer owned by this instance. Safe for sequential dispatches on a
+    // single command buffer (fa_combine_q8_0 consumes partials immediately
+    // behind a buffer barrier in the same encoder).
+    void forward_offset_split_auto(void* cmd_buf,
+                                   const PagedAttentionConfig& cfg,
+                                   void* q_in_f16, std::size_t q_in_offset,
+                                   void* k_pages_buf,
+                                   void* v_pages_buf,
+                                   void* page_table_buf,
+                                   void* out_f16, std::size_t out_offset,
+                                   std::uint32_t q_start_pos,
+                                   std::uint32_t n_q_tokens,
+                                   std::uint32_t kv_len,
+                                   bool force_tiled = false);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

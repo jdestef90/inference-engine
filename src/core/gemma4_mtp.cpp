@@ -400,10 +400,10 @@ std::vector<std::int32_t> Gemma4AssistantRunner::draft_chain(
             const std::uint32_t source = cfg_.shared_kv_source_layer(l, target_cfg_);
             const auto attn_cfg = target_cfg_.padded_attn_config(source, target_state.kv_type);
             const auto& kv = target_state.attn_kv[target_state.layer_state_index[source]];
-            paged_attn_.forward_offset(enc, attn_cfg, sb, off_q_,
-                                       kv.k_buf(), kv.v_buf(),
-                                       target_state.page_table_buf.native_buffer(),
-                                       sb, off_attn_out_, draft_pos, 1u, kv_len);
+            paged_attn_.forward_offset_split_auto(enc, attn_cfg, sb, off_q_,
+                                                  kv.k_buf(), kv.v_buf(),
+                                                  target_state.page_table_buf.native_buffer(),
+                                                  sb, off_attn_out_, draft_pos, 1u, kv_len);
             encode_linear_mtp(kernels_, enc, lw.attn_output, sb, off_attn_out_, sb, off_norm_);
             rms(enc, sb, off_norm_, lw.post_attention_norm, sb, off_norm_, 1u, cfg_.d_model);
             kernels_.encode_residual_add(enc, sb, off_hidden_, sb, off_norm_, sb, off_hidden_,
