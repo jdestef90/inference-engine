@@ -168,7 +168,6 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
 
     const std::uint32_t M = n_tokens;
     const std::size_t f16 = sizeof(std::uint16_t);
-    const std::size_t H = static_cast<std::size_t>(s.n_streams) * s.d;
     void* sb = s.gpu();
     auto* streams = static_cast<std::uint8_t*>(streams_f16);
 
@@ -189,11 +188,7 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     if (prof.enabled()) prof.start();
 
     // ----- Phase 1: HC(attn) -> GDN -> HC update -> HC(ffn) -> router -----
-    for (std::uint32_t t = 0; t < M; ++t) {
-        const std::size_t tok = static_cast<std::size_t>(t);
-        s.hc->mix_fused(enc, s.hc_cfg, weights.hc_attn, streams, sb,
-                        tok * H * f16, s.off_x_attn + tok * s.d * f16);
-    }
+    s.hc->mix_batch(enc, s.hc_cfg, weights.hc_attn, streams, sb, M, 0, s.off_x_attn);
     barrier("hc_mix_attn");
 
     const TensorSlice ssm_projs[4] = {weights.attn_qkv_gate, weights.attn_gate,
@@ -227,23 +222,14 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
 
     // For one token the streams are unchanged since the mix above, so the
     // update reuses its normalized input and inject instead of recomputing them.
-    for (std::uint32_t t = 0; t < M; ++t) {
-        const std::size_t tok = static_cast<std::size_t>(t);
-        if (M == 1) {
-            s.hc->update_from_mix(enc, s.hc_cfg, weights.hc_attn, streams, sb,
-                                  tok * H * f16, s.off_attn_proj + tok * s.d * f16);
-        } else {
-            s.hc->update_fused(enc, s.hc_cfg, weights.hc_attn, streams, sb,
-                               tok * H * f16, s.off_attn_proj + tok * s.d * f16);
-        }
+    if (M == 1) {
+        s.hc->update_from_mix(enc, s.hc_cfg, weights.hc_attn, streams, sb, 0, s.off_attn_proj);
+    } else {
+        s.hc->update_batch(enc, s.hc_cfg, weights.hc_attn, streams, sb, M, 0, s.off_attn_proj);
     }
     barrier("hc_update_attn");
 
-    for (std::uint32_t t = 0; t < M; ++t) {
-        const std::size_t tok = static_cast<std::size_t>(t);
-        s.hc->mix_fused(enc, s.hc_cfg, weights.hc_ffn, streams, sb,
-                        tok * H * f16, s.off_x_ffn + tok * s.d * f16);
-    }
+    s.hc->mix_batch(enc, s.hc_cfg, weights.hc_ffn, streams, sb, M, 0, s.off_x_ffn);
     barrier("hc_mix_ffn");
 
     encode_linear(*s.kernels, enc, weights.router, sb, s.off_x_ffn, sb, s.off_router, M,
@@ -345,15 +331,10 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
                                   s.off_moe_out, M * s.d, 1.0f, /*io_is_f16=*/true);
     barrier("residual");
 
-    for (std::uint32_t t = 0; t < M; ++t) {
-        const std::size_t tok = static_cast<std::size_t>(t);
-        if (M == 1) {
-            s.hc->update_from_mix(enc, s.hc_cfg, weights.hc_ffn, streams, sb,
-                                  tok * H * f16, s.off_moe_out + tok * s.d * f16);
-        } else {
-            s.hc->update_fused(enc, s.hc_cfg, weights.hc_ffn, streams, sb,
-                               tok * H * f16, s.off_moe_out + tok * s.d * f16);
-        }
+    if (M == 1) {
+        s.hc->update_from_mix(enc, s.hc_cfg, weights.hc_ffn, streams, sb, 0, s.off_moe_out);
+    } else {
+        s.hc->update_batch(enc, s.hc_cfg, weights.hc_ffn, streams, sb, M, 0, s.off_moe_out);
     }
     if (prof.enabled()) prof.lap(mode + "ssm.hc_update_ffn_encode");
     s.kernels->end_compute_encoder(enc);

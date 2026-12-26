@@ -131,6 +131,35 @@ public:
                          std::size_t streams_offset = 0,
                          std::size_t sublayer_out_offset = 0);
 
+    // Batched Phase 1 for prefill (`n_tokens >= 1`): computes the mixed sublayer
+    // input for `n_tokens` contiguous tokens:
+    //   streams_f16        [n_tokens, n_streams * d_model]
+    //   sublayer_input_f16 [n_tokens, d_model]
+    // For n_tokens == 1 delegates to mix_fused(). For n_tokens > 1 tiles in
+    // bounded scratch and routes `down` / `up` through tiled GEMM (Q8_0 or F32).
+    void mix_batch(void* cmd_buf,
+                   const HyperConnectionConfig& cfg,
+                   const HyperConnectionWeights& weights,
+                   const void* streams_f16,
+                   void* sublayer_input_f16,
+                   std::uint32_t n_tokens,
+                   std::size_t streams_offset = 0,
+                   std::size_t sublayer_input_offset = 0);
+
+    // Batched Phase 2 for prefill (`n_tokens >= 1`): recomputes the normalized
+    // input and injects `sublayer_out_f16` into `streams_f16` in place for
+    // `n_tokens` contiguous tokens. For n_tokens == 1 delegates to
+    // update_fused(). For n_tokens > 1 tiles in bounded scratch and routes
+    // `down` through tiled GEMM (Q8_0 or F32).
+    void update_batch(void* cmd_buf,
+                      const HyperConnectionConfig& cfg,
+                      const HyperConnectionWeights& weights,
+                      void* streams_f16,
+                      const void* sublayer_out_f16,
+                      std::uint32_t n_tokens,
+                      std::size_t streams_offset = 0,
+                      std::size_t sublayer_out_offset = 0);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -488,3 +488,126 @@ kernel void hc_update_fused_q8_0(
         streams[i] = half(float(streams[i]) + float(sublayer_out[d]) * coeff);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Batched prefill Hyper-Connection kernels (ticket #289).
+//
+// `down` and `up` projections are routed through the tiled GEMM kernels
+// (`gemm_q8_0` / `gemm_f32`) in 20_gemm.metal. These kernels handle the
+// elementwise and per-stream reduction stages across `n_tokens` tokens in one
+// dispatch each.
+// ---------------------------------------------------------------------------
+
+struct hc_BatchParams {
+    uint n_streams;
+    uint d_model;
+    uint low_rank;
+    float norm_eps;
+    uint n_tokens;
+};
+
+// Grouped RMSNorm over [n_tokens, n_streams, d_model].
+// Grid: (n_streams, n_tokens, 1), threadgroup: (256, 1, 1).
+kernel void hc_norm_streams_batch(
+    device const half* streams [[buffer(0)]],
+    device const float* norm_weight [[buffer(1)]],
+    device float* xn [[buffer(2)]],
+    constant hc_BatchParams& p [[buffer(3)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint n_sg [[simdgroups_per_threadgroup]]) {
+    const uint s = tgpig.x;
+    const uint t = tgpig.y;
+    if (s >= p.n_streams || t >= p.n_tokens) {
+        return;
+    }
+    threadgroup float partial[32];
+    const ulong tok_base = ulong(t) * ulong(p.n_streams) * ulong(p.d_model);
+    const ulong stream_off = ulong(s) * ulong(p.d_model);
+    const device half* src = streams + tok_base + stream_off;
+    float ss = 0.0f;
+    for (uint d = tid; d < p.d_model; d += 256u) {
+        const float v = float(src[d]);
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) partial[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint i = 0; i < n_sg; ++i) total += partial[i];
+        partial[0] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = rsqrt(partial[0] / float(p.d_model) + p.norm_eps);
+    device float* dst = xn + tok_base + stream_off;
+    const device float* nw = norm_weight + stream_off;
+    for (uint d = tid; d < p.d_model; d += 256u) {
+        dst[d] = float(src[d]) * inv * nw[d];
+    }
+}
+
+// Packs the first `low_rank` columns of lo_inject [n_tokens, low_rank + n_streams]
+// into tightly packed lo [n_tokens, low_rank] while applying silu(x / n_streams),
+// so the tiled GEMM `up` projection reads contiguous [M, K=low_rank] rows.
+kernel void hc_silu_scale_batch(
+    device const float* lo_inject [[buffer(0)]],
+    device float* lo_packed [[buffer(1)]],
+    constant hc_BatchParams& p [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]) {
+    const uint total = p.n_tokens * p.low_rank;
+    if (tid >= total) {
+        return;
+    }
+    const uint t = tid / p.low_rank;
+    const uint k = tid - t * p.low_rank;
+    const uint stride = p.low_rank + p.n_streams;
+    lo_packed[tid] = hc_silu(lo_inject[ulong(t) * stride + k] / float(p.n_streams));
+}
+
+// out[t][d] = mean_s xn[t][s][d] * sigmoid(gate[t][s][d]).
+kernel void hc_mix_batch(
+    device const float* xn [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    device half* out [[buffer(2)]],
+    constant hc_BatchParams& p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]) {
+    const uint total = p.n_tokens * p.d_model;
+    if (tid >= total) {
+        return;
+    }
+    const uint t = tid / p.d_model;
+    const uint d = tid - t * p.d_model;
+    const ulong tok_base = ulong(t) * ulong(p.n_streams) * ulong(p.d_model);
+    float acc = 0.0f;
+    for (uint s = 0; s < p.n_streams; ++s) {
+        const ulong i = tok_base + ulong(s) * ulong(p.d_model) + d;
+        acc += xn[i] * hc_sigmoid(gate[i]);
+    }
+    out[tid] = half(acc / float(p.n_streams));
+}
+
+// streams[t][s][d] += sublayer_out[t][d] * (2 * sigmoid(inject[t][s])).
+kernel void hc_update_batch(
+    device half* streams [[buffer(0)]],
+    device const half* sublayer_out [[buffer(1)]],
+    device const float* lo_inject [[buffer(2)]],
+    constant hc_BatchParams& p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]) {
+    const uint H = p.n_streams * p.d_model;
+    const ulong total = ulong(p.n_tokens) * ulong(H);
+    if (ulong(tid) >= total) {
+        return;
+    }
+    const uint t = tid / H;
+    const uint rem = tid - t * H;
+    const uint s = rem / p.d_model;
+    const uint d = rem - s * p.d_model;
+    const uint stride = p.low_rank + p.n_streams;
+    const float inject = lo_inject[ulong(t) * stride + p.low_rank + s] / float(p.n_streams);
+    const float coeff = 2.0f * hc_sigmoid(inject);
+    const float y = float(sublayer_out[ulong(t) * p.d_model + d]);
+    streams[tid] = half(float(streams[tid]) + y * coeff);
+}
