@@ -125,6 +125,69 @@ TEST_SUITE("ExpertCache SLRU/TinyLFU") {
         CHECK(cache.stats().misses == before.misses);
     }
 
+    TEST_CASE("hot_protected_entries returns MRU-first protected experts capped to max_entries") {
+        // 10 slots: 2 probation, 8 protected.
+        ExpertCache cache(10ULL * MiB, MiB);
+        // One probation entry (never promoted).
+        REQUIRE(cache.insert(expert_key(0, 99)).has_value());
+        CHECK(cache.hot_protected_entries(10).empty());
+
+        // Promote 4 experts into protected segment in order: (0,1), (1,2), (2,3), (3,4).
+        const std::vector<ExpertRef> refs = {{0, 1}, {1, 2}, {2, 3}, {3, 4}};
+        for (const auto& r : refs) {
+            const auto key = expert_key(r.layer, r.expert_id);
+            REQUIRE(cache.insert(key).has_value());
+            REQUIRE(cache.lookup(key).has_value());
+            REQUIRE(cache.lookup(key).has_value());
+        }
+        // Re-touch (1,2) so it becomes the MRU protected entry.
+        REQUIRE(cache.lookup(expert_key(1, 2)).has_value());
+
+        const auto full = cache.hot_protected_entries(10);
+        REQUIRE(full.size() == 4);
+        CHECK(full[0] == ExpertRef{1, 2});
+        CHECK(full[1] == ExpertRef{3, 4});
+        CHECK(full[2] == ExpertRef{2, 3});
+        CHECK(full[3] == ExpertRef{0, 1});
+
+        const auto capped = cache.hot_protected_entries(2);
+        REQUIRE(capped.size() == 2);
+        CHECK(capped[0] == ExpertRef{1, 2});
+        CHECK(capped[1] == ExpertRef{3, 4});
+    }
+
+    TEST_CASE("insert_warm admits directly to protected segment without touching hit/miss stats") {
+        std::int64_t ledger_delta = 0;
+        ExpertCache cache(10ULL * MiB, MiB);
+        cache.set_ledger_hooks(
+            [&]() {
+                ledger_delta += static_cast<std::int64_t>(MiB);
+                return true;
+            },
+            [&]() { ledger_delta -= static_cast<std::int64_t>(MiB); });
+
+        const auto slot = cache.insert_warm(expert_key(2, 7));
+        REQUIRE(slot.has_value());
+        CHECK(cache.contains(expert_key(2, 7)));
+        CHECK(cache.stats().hits == 0);
+        CHECK(cache.stats().misses == 0);
+        CHECK(cache.stats().inserts == 1);
+        CHECK(ledger_delta == static_cast<std::int64_t>(MiB));
+
+        const auto hot = cache.hot_protected_entries(10);
+        REQUIRE(hot.size() == 1);
+        CHECK(hot[0] == ExpertRef{2, 7});
+
+        // Duplicate insert_warm returns existing slot without extra ledger reservation.
+        const auto dup = cache.insert_warm(expert_key(2, 7));
+        REQUIRE(dup.has_value());
+        CHECK(*dup == *slot);
+        CHECK(ledger_delta == static_cast<std::int64_t>(MiB));
+
+        cache.clear();
+        CHECK(ledger_delta == 0);
+    }
+
     TEST_CASE("ledger hooks reserve on insert and release on trim") {
         std::int64_t ledger_delta = 0;
         ExpertCache cache(4ULL * MiB, MiB);
@@ -670,6 +733,184 @@ void write_minimal_moe_gguf(const std::filesystem::path& path) {
     }
 }
 
+void write_two_layer_moe_gguf(const std::filesystem::path& path,
+                              std::string_view arch,
+                              std::uint32_t nextn_predict_layers,
+                              m1infer::weights::GgmlType trunk_type,
+                              std::size_t trunk_tensor_bytes,
+                              m1infer::weights::GgmlType last_type,
+                              std::size_t last_tensor_bytes) {
+    using m1infer::weights::GgufKvType;
+    using m1infer::weights::GgmlType;
+
+    auto push_u32 = [](std::vector<std::uint8_t>& b, std::uint32_t v) {
+        const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+        b.insert(b.end(), p, p + 4);
+    };
+    auto push_u64 = [](std::vector<std::uint8_t>& b, std::uint64_t v) {
+        const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+        b.insert(b.end(), p, p + 8);
+    };
+    auto push_str = [&](std::vector<std::uint8_t>& b, std::string_view s) {
+        push_u64(b, s.size());
+        b.insert(b.end(), s.begin(), s.end());
+    };
+    auto push_kv_str = [&](std::vector<std::uint8_t>& b, std::string_view k, std::string_view v) {
+        push_str(b, k);
+        push_u32(b, static_cast<std::uint32_t>(GgufKvType::String));
+        push_str(b, v);
+    };
+    auto push_kv_u32 = [&](std::vector<std::uint8_t>& b, std::string_view k, std::uint32_t v) {
+        push_str(b, k);
+        push_u32(b, static_cast<std::uint32_t>(GgufKvType::Uint32));
+        push_u32(b, v);
+    };
+
+    struct MiniTensor {
+        std::string name;
+        std::vector<std::uint64_t> dims;
+        GgmlType type;
+        std::vector<std::uint8_t> data;
+        std::uint64_t offset = 0;
+    };
+
+    constexpr std::uint32_t kD = 64;
+    constexpr std::uint32_t kFF = 64;
+    constexpr std::uint32_t kExps = 2;
+    std::vector<MiniTensor> tensors;
+    tensors.push_back({"token_embd.weight", {kD, kD}, GgmlType::F32,
+                       std::vector<std::uint8_t>(kD * kD * 4, 0x11), 0});
+    // Layer 0 (trunk).
+    tensors.push_back({"blk.0.ffn_gate_exps.weight", {kD, kFF, kExps}, trunk_type,
+                       std::vector<std::uint8_t>(trunk_tensor_bytes, 0x21), 0});
+    tensors.push_back({"blk.0.ffn_up_exps.weight", {kD, kFF, kExps}, trunk_type,
+                       std::vector<std::uint8_t>(trunk_tensor_bytes, 0x22), 0});
+    tensors.push_back({"blk.0.ffn_down_exps.weight", {kFF, kD, kExps}, trunk_type,
+                       std::vector<std::uint8_t>(trunk_tensor_bytes, 0x23), 0});
+    // Layer 1 (trailing layer: nextn MTP when nextn_predict_layers == 1, trunk otherwise).
+    tensors.push_back({"blk.1.ffn_gate_exps.weight", {kD, kFF, kExps}, last_type,
+                       std::vector<std::uint8_t>(last_tensor_bytes, 0x31), 0});
+    tensors.push_back({"blk.1.ffn_up_exps.weight", {kD, kFF, kExps}, last_type,
+                       std::vector<std::uint8_t>(last_tensor_bytes, 0x32), 0});
+    tensors.push_back({"blk.1.ffn_down_exps.weight", {kFF, kD, kExps}, last_type,
+                       std::vector<std::uint8_t>(last_tensor_bytes, 0x33), 0});
+
+    const std::string p = std::string(arch) + ".";
+    std::vector<std::uint8_t> hdr;
+    push_u32(hdr, 0x46554747u); // GGUF
+    push_u32(hdr, 3u);          // version
+    push_u64(hdr, tensors.size());
+    push_u64(hdr, nextn_predict_layers > 0 ? 6u : 5u);
+    push_kv_str(hdr, "general.architecture", arch);
+    push_kv_u32(hdr, p + "block_count", 2);
+    push_kv_u32(hdr, p + "embedding_length", kD);
+    push_kv_u32(hdr, p + "expert_count", kExps);
+    push_kv_u32(hdr, p + "expert_feed_forward_length", kFF);
+    if (nextn_predict_layers > 0) {
+        push_kv_u32(hdr, p + "nextn_predict_layers", nextn_predict_layers);
+    }
+
+    std::uint64_t data_cursor = 0;
+    for (auto& t : tensors) {
+        data_cursor = (data_cursor + 31u) & ~std::uint64_t{31};
+        t.offset = data_cursor;
+        data_cursor += t.data.size();
+        push_str(hdr, t.name);
+        push_u32(hdr, static_cast<std::uint32_t>(t.dims.size()));
+        for (auto d : t.dims) push_u64(hdr, d);
+        push_u32(hdr, static_cast<std::uint32_t>(t.type));
+        push_u64(hdr, t.offset);
+    }
+    const std::size_t aligned_hdr = (hdr.size() + 31u) & ~std::size_t{31};
+    hdr.resize(aligned_hdr, 0);
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    REQUIRE(out.is_open());
+    out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    std::uint64_t written = 0;
+    for (const auto& t : tensors) {
+        if (t.offset > written) {
+            std::vector<char> pad(t.offset - written, 0);
+            out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+            written = t.offset;
+        }
+        out.write(reinterpret_cast<const char*>(t.data.data()),
+                  static_cast<std::streamsize>(t.data.size()));
+        written += t.data.size();
+    }
+}
+
+TEST_SUITE("ExpertStreamedModelPool slot_stride") {
+    TEST_CASE("trailing nextn MTP layer does not inflate trunk slot_stride") {
+        using m1infer::weights::GgmlType;
+        // 64 * 64 * 2 elems = 8192 elems = 256 blocks of 32.
+        // Q8_0: 34 bytes/block -> 8704 bytes/tensor -> 4352 bytes/expert/proj -> 13056 bytes/expert.
+        // F32:  4 bytes/elem   -> 32768 bytes/tensor -> 16384 bytes/expert/proj -> 49152 bytes/expert.
+        constexpr std::size_t kQ8Tensor = 256 * 34;
+        constexpr std::size_t kF32Tensor = 64 * 64 * 2 * 4;
+        constexpr std::uint64_t kExpectedTrunkStride = ((3 * (kQ8Tensor / 2)) + 255u) / 256u * 256u;
+        constexpr std::uint64_t kInflatedStride = ((3 * (kF32Tensor / 2)) + 255u) / 256u * 256u;
+        REQUIRE(kExpectedTrunkStride < kInflatedStride);
+
+        MlockTempFile tmp{std::filesystem::temp_directory_path() / "m1infer_q4_nextn_stride.gguf"};
+        write_two_layer_moe_gguf(tmp.path, "qwen4exp", /*nextn_predict_layers=*/1,
+                                 GgmlType::Q8_0, kQ8Tensor, GgmlType::F32, kF32Tensor);
+        const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.scratch_bytes = 1ULL * MiB;
+        lopts.prefix_state_cap_bytes = 1ULL * MiB;
+        lopts.expert_cache_capacity_bytes_override = 1ULL * MiB;
+
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        REQUIRE(pool.is_loaded());
+        CHECK(pool.slot_stride_bytes() == kExpectedTrunkStride);
+        CHECK(pool.expert_cache().capacity_slots() > (1ULL * MiB) / kInflatedStride);
+        // The nextn layer layout is still validated and inspectable.
+        const auto nextn_layout = pool.expert_layout(1);
+        CHECK(nextn_layout.gate_type == GgmlType::F32);
+        CHECK(nextn_layout.down_type == GgmlType::F32);
+        CHECK(nextn_layout.down_offset == 2 * (kF32Tensor / 2));
+
+        // Memory Ledger accounting matches the trunk slot stride exactly.
+        const std::uint64_t caches_before = ledger.reserved_bytes(LedgerCategory::Caches);
+        REQUIRE(pool.expert_cache().insert(expert_key(0, 0)).has_value());
+        CHECK(ledger.reserved_bytes(LedgerCategory::Caches) ==
+              caches_before + page_align(kExpectedTrunkStride));
+        CHECK(pool.resident_bytes() ==
+              pool.budget().pinned_bytes + pool.budget().staging_ring_bytes +
+                  page_align(pool.expert_cache().resident_bytes()));
+
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+    }
+
+    TEST_CASE("last trunk layer still sizes slot_stride when nextn_predict_layers is 0") {
+        using m1infer::weights::GgmlType;
+        constexpr std::size_t kQ8Tensor = 256 * 34;
+        constexpr std::size_t kF32Tensor = 64 * 64 * 2 * 4;
+        constexpr std::uint64_t kExpectedStride = ((3 * (kF32Tensor / 2)) + 255u) / 256u * 256u;
+
+        MlockTempFile tmp{std::filesystem::temp_directory_path() / "m1infer_trunk_last_stride.gguf"};
+        write_two_layer_moe_gguf(tmp.path, "qwen35moe", /*nextn_predict_layers=*/0,
+                                 GgmlType::Q8_0, kQ8Tensor, GgmlType::F32, kF32Tensor);
+        const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.scratch_bytes = 1ULL * MiB;
+        lopts.prefix_state_cap_bytes = 1ULL * MiB;
+        lopts.expert_cache_capacity_bytes_override = 1ULL * MiB;
+
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        REQUIRE(pool.is_loaded());
+        CHECK(pool.slot_stride_bytes() == kExpectedStride);
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+    }
+}
+
 TEST_SUITE("ExpertStreamedModelPool mlock") {
     TEST_CASE("locks pinned dense weights after Memory Ledger reservation and unlocks on unload") {
         MlockTempFile tmp{std::filesystem::temp_directory_path() / "m1infer_mlock_ok.gguf"};
@@ -803,6 +1044,215 @@ TEST_SUITE("ExpertStreamedModelPool mlock") {
         CHECK(ledger.reserved_bytes() <= ledger.ceiling_bytes());
         pool.unload();
         CHECK(ledger.reserved_bytes(LedgerCategory::Weights) == 0);
+    }
+}
+
+void write_multi_expert_moe_gguf(const std::filesystem::path& path, std::uint32_t layers,
+                                 std::uint32_t experts_per_layer) {
+    using m1infer::weights::GgmlType;
+    constexpr std::uint32_t kD = 16;
+    constexpr std::uint32_t kFF = 32;
+    const std::size_t gate_bytes = kD * kFF * 4;
+    const std::size_t up_bytes = kD * kFF * 4;
+    const std::size_t down_bytes = kFF * kD * 4;
+
+    auto push_u32 = [](std::vector<std::uint8_t>& b, std::uint32_t v) {
+        const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+        b.insert(b.end(), p, p + sizeof(v));
+    };
+    auto push_u64 = [](std::vector<std::uint8_t>& b, std::uint64_t v) {
+        const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+        b.insert(b.end(), p, p + sizeof(v));
+    };
+    auto push_str = [&](std::vector<std::uint8_t>& b, const std::string& s) {
+        push_u64(b, s.size());
+        b.insert(b.end(), s.begin(), s.end());
+    };
+    auto push_kv_str = [&](std::vector<std::uint8_t>& b, const std::string& k,
+                           const std::string& v) {
+        push_str(b, k);
+        push_u32(b, 8u);
+        push_str(b, v);
+    };
+    auto push_kv_u32 = [&](std::vector<std::uint8_t>& b, const std::string& k, std::uint32_t v) {
+        push_str(b, k);
+        push_u32(b, 4u);
+        push_u32(b, v);
+    };
+
+    struct MiniTensor {
+        std::string name;
+        std::vector<std::uint64_t> dims;
+        GgmlType type;
+        std::vector<std::uint8_t> data;
+        std::uint64_t offset;
+    };
+
+    std::vector<MiniTensor> tensors;
+    tensors.push_back({"token_embd.weight", {kD, kD}, GgmlType::F32,
+                       std::vector<std::uint8_t>(kD * kD * 4, 0x05), 0});
+    for (std::uint32_t l = 0; l < layers; ++l) {
+        std::vector<std::uint8_t> gate(gate_bytes * experts_per_layer);
+        std::vector<std::uint8_t> up(up_bytes * experts_per_layer);
+        std::vector<std::uint8_t> down(down_bytes * experts_per_layer);
+        for (std::uint32_t e = 0; e < experts_per_layer; ++e) {
+            const auto tag = static_cast<std::uint8_t>(0x10 + l * 16 + e);
+            std::memset(gate.data() + e * gate_bytes, tag, gate_bytes);
+            std::memset(up.data() + e * up_bytes, static_cast<std::uint8_t>(tag ^ 0x55), up_bytes);
+            std::memset(down.data() + e * down_bytes, static_cast<std::uint8_t>(tag ^ 0xAA),
+                        down_bytes);
+        }
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        tensors.push_back({pfx + "ffn_gate_exps.weight", {kD, kFF, experts_per_layer},
+                           GgmlType::F32, std::move(gate), 0});
+        tensors.push_back({pfx + "ffn_up_exps.weight", {kD, kFF, experts_per_layer}, GgmlType::F32,
+                           std::move(up), 0});
+        tensors.push_back({pfx + "ffn_down_exps.weight", {kFF, kD, experts_per_layer},
+                           GgmlType::F32, std::move(down), 0});
+    }
+
+    std::vector<std::uint8_t> hdr;
+    push_u32(hdr, 0x46554747u);
+    push_u32(hdr, 3u);
+    push_u64(hdr, tensors.size());
+    push_u64(hdr, 5u);
+    push_kv_str(hdr, "general.architecture", "qwen35moe");
+    push_kv_u32(hdr, "qwen35moe.block_count", layers);
+    push_kv_u32(hdr, "qwen35moe.embedding_length", kD);
+    push_kv_u32(hdr, "qwen35moe.expert_count", experts_per_layer);
+    push_kv_u32(hdr, "qwen35moe.expert_feed_forward_length", kFF);
+
+    std::uint64_t data_cursor = 0;
+    for (auto& t : tensors) {
+        data_cursor = (data_cursor + 31u) & ~std::uint64_t{31};
+        t.offset = data_cursor;
+        data_cursor += t.data.size();
+        push_str(hdr, t.name);
+        push_u32(hdr, static_cast<std::uint32_t>(t.dims.size()));
+        for (auto d : t.dims) push_u64(hdr, d);
+        push_u32(hdr, static_cast<std::uint32_t>(t.type));
+        push_u64(hdr, t.offset);
+    }
+    const std::size_t aligned_hdr = (hdr.size() + 31u) & ~std::size_t{31};
+    hdr.resize(aligned_hdr, 0);
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    REQUIRE(out.is_open());
+    out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    std::uint64_t written = 0;
+    for (const auto& t : tensors) {
+        if (t.offset > written) {
+            std::vector<char> pad(t.offset - written, 0);
+            out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+            written = t.offset;
+        }
+        out.write(reinterpret_cast<const char*>(t.data.data()),
+                  static_cast<std::streamsize>(t.data.size()));
+        written += t.data.size();
+    }
+}
+
+TEST_SUITE("ExpertStreamedModelPool warm restore") {
+    TEST_CASE("retains hot protected experts across unload/reload and ignores invalid entries") {
+        MlockTempFile tmp{std::filesystem::temp_directory_path() / "m1infer_warm_restore.gguf"};
+        write_multi_expert_moe_gguf(tmp.path, /*layers=*/2, /*experts_per_layer=*/4);
+        const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.scratch_bytes = 1ULL * MiB;
+        lopts.prefix_state_cap_bytes = 1ULL * MiB;
+        lopts.expert_cache_capacity_bytes_override = 1ULL * MiB;
+        lopts.io_workers = 4;
+
+        std::vector<ExpertRef> retained;
+        {
+            auto pool1 = ExpertStreamedModelPool::load(pack, ledger, lopts);
+            REQUIRE(pool1.is_loaded());
+            for (const ExpertRef r : {ExpertRef{0, 1}, ExpertRef{1, 2}, ExpertRef{0, 3}}) {
+                const auto k = expert_key(r.layer, r.expert_id);
+                REQUIRE(pool1.expert_cache().insert(k).has_value());
+                REQUIRE(pool1.expert_cache().lookup(k).has_value());
+                REQUIRE(pool1.expert_cache().lookup(k).has_value());
+            }
+            retained = pool1.hot_protected_entries();
+            REQUIRE(retained.size() == 3);
+            CHECK(retained[0] == ExpertRef{0, 3});
+            CHECK(retained[1] == ExpertRef{1, 2});
+            CHECK(retained[2] == ExpertRef{0, 1});
+            pool1.unload();
+        }
+        CHECK(ledger.reserved_bytes() == 0);
+
+        auto pool2 = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        REQUIRE(pool2.is_loaded());
+
+        // Mix valid retained entries with invalid/out-of-range and duplicate entries.
+        std::vector<ExpertRef> to_warm = retained;
+        to_warm.push_back(ExpertRef{99, 0});
+        to_warm.push_back(ExpertRef{0, 999});
+        to_warm.push_back(retained[0]);
+
+        const std::size_t warmed = pool2.warm_experts(to_warm);
+        CHECK(warmed == 3);
+        CHECK(pool2.streamer().stats().jobs_completed > 0);
+
+        const std::uint64_t expected_cache_ledger =
+            3ULL * static_cast<std::uint64_t>(page_align(pool2.slot_stride_bytes()));
+        CHECK(ledger.reserved_bytes(LedgerCategory::Caches) == expected_cache_ledger);
+
+        // Verify hot ordering survived reload and exact expert payloads landed in each slot.
+        CHECK(pool2.hot_protected_entries() == retained);
+        const auto* cache_base = static_cast<const std::uint8_t*>(
+            pool2.expert_cache_buffer().contents());
+        for (const auto& r : retained) {
+            const auto slot = pool2.expert_cache().peek(expert_key(r.layer, r.expert_id));
+            REQUIRE(slot.has_value());
+            const auto* ext = pack.find_expert(r.layer, r.expert_id);
+            REQUIRE(ext != nullptr);
+            const auto* slot_ptr = cache_base + static_cast<std::size_t>(*slot) *
+                                                    pool2.slot_stride_bytes();
+            const auto tag = static_cast<std::uint8_t>(0x10 + r.layer * 16 + r.expert_id);
+            CHECK(slot_ptr[ext->gate_offset] == tag);
+            CHECK(slot_ptr[ext->up_offset] == static_cast<std::uint8_t>(tag ^ 0x55));
+            CHECK(slot_ptr[ext->down_offset] == static_cast<std::uint8_t>(tag ^ 0xAA));
+        }
+
+        pool2.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+    }
+
+    TEST_CASE("warm_experts bounds admissions to Expert Cache capacity") {
+        MlockTempFile tmp{std::filesystem::temp_directory_path() / "m1infer_warm_bounded.gguf"};
+        write_multi_expert_moe_gguf(tmp.path, /*layers=*/2, /*experts_per_layer=*/4);
+        const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+
+        // Compute stride from a temporary open so we can cap cache to exactly 2 slots.
+        const auto* first_ext = pack.find_expert(0, 0);
+        REQUIRE(first_ext != nullptr);
+        const std::uint64_t slot_stride = (first_ext->payload_size + 255ULL) & ~255ULL;
+
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.scratch_bytes = 1ULL * MiB;
+        lopts.prefix_state_cap_bytes = 1ULL * MiB;
+        lopts.expert_cache_capacity_bytes_override = 2ULL * slot_stride;
+        lopts.io_workers = 4;
+
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        REQUIRE(pool.expert_cache().capacity_slots() == 2);
+
+        const std::vector<ExpertRef> candidates = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};
+        const std::size_t warmed = pool.warm_experts(candidates);
+        CHECK(warmed == 2);
+        CHECK(pool.expert_cache().contains(expert_key(0, 0)));
+        CHECK(pool.expert_cache().contains(expert_key(0, 1)));
+        CHECK_FALSE(pool.expert_cache().contains(expert_key(1, 0)));
+        CHECK(ledger.reserved_bytes(LedgerCategory::Caches) ==
+              2ULL * static_cast<std::uint64_t>(page_align(pool.slot_stride_bytes())));
+
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
     }
 }
 

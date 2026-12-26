@@ -705,14 +705,23 @@ public:
 
     void unload() override {
         if (prefix_pool_) {
-            (void)prefix_pool_->flush_to_prefix_store();
+            if (prefix_flushed_for_unload_) {
+                prefix_pool_->attach_prefix_store(nullptr, 0);
+            }
             prefix_pool_->release();
             prefix_pool_.reset();
         }
+        prefix_flushed_for_unload_ = false;
         extra_.unload();
         runner_.reset();
         moe_runner_.reset();
         if (moe_pool_) {
+            if (!loaded_path_.empty()) {
+                auto hot = moe_pool_->hot_protected_entries(core::kDefaultHotExpertRetainCount);
+                if (!hot.empty()) {
+                    retained_hot_experts_[loaded_path_.string()] = std::move(hot);
+                }
+            }
             moe_pool_->unload();
             moe_pool_.reset();
         }
@@ -766,13 +775,16 @@ public:
 
     std::size_t flush_prefix_state_on_shutdown() override {
         if (!prefix_pool_) return 0;
-        return prefix_pool_->flush_to_prefix_store();
+        const std::size_t flushed = prefix_pool_->flush_to_prefix_store();
+        prefix_flushed_for_unload_ = true;
+        return flushed;
     }
 
     std::size_t shed_cold_prefix_state() override {
         if (!prefix_pool_) return 0;
         const std::size_t flushed = prefix_pool_->flush_to_prefix_store();
         prefix_pool_->cache().clear(); // cold Prefix State shed after flushing
+        prefix_flushed_for_unload_ = true;
         return flushed;
     }
 
@@ -809,6 +821,7 @@ public:
         const std::uint32_t seq_cap =
             static_cast<std::uint32_t>(ids.size()) + gen_cap + 256u;
         ensure_pool_capacity(seq_cap, ids);
+        prefix_flushed_for_unload_ = false;
         return std::make_unique<Session>(*this, ids, seq_cap, callbacks);
     }
 
@@ -896,6 +909,10 @@ private:
             Traits::load_moe_extra(cfg_, entry, ledger_, extra_, shared_rt);
             moe_pool_ = std::make_unique<core::ExpertStreamedModelPool>(
                 core::ExpertStreamedModelPool::load(pack, ledger_));
+            if (const auto it = retained_hot_experts_.find(canonical.string());
+                it != retained_hot_experts_.end() && !it->second.empty()) {
+                (void)moe_pool_->warm_experts(it->second);
+            }
             MoeRunnerOptions ropts;
             ropts.shader_dir = cfg_.shader_dir;
             ropts.no_shader_cache = cfg_.no_shader_cache;
@@ -1243,8 +1260,10 @@ private:
     typename Traits::ExtraState extra_;
     std::unique_ptr<PrefixPool> prefix_pool_;
     std::unique_ptr<core::PrefixStore> prefix_store_;
+    bool prefix_flushed_for_unload_ = false;
     std::filesystem::path loaded_path_;
     std::string loaded_id_;
+    std::map<std::string, std::vector<core::ExpertRef>> retained_hot_experts_;
     std::uint32_t desired_chunk_tokens_ = core::kDefaultRamResidentPrefillChunkTokens;
     bool chunk_override_set_ = false;
     std::uint32_t pool_pages_ = 0;
@@ -1321,11 +1340,12 @@ public:
 
     std::uint32_t max_context_tokens() override {
         if (runner_) {
-            // The runner owns a fixed Prefix State pool; a sequence can never
-            // address more KV Pages than that pool holds.
+            // The runner owns a lazy Prefix State pool that grows on demand up
+            // to cap_pages() (ADR-0006 1.75 GiB cap / 2 for KV Pages).
             const auto& pool = runner_->prefix_pool();
-            return std::min(meta_context_,
-                            pool.max_pool_pages() * pool.kv_pages().page_tokens);
+            const std::uint32_t pages =
+                pool.cap_pages() > 0 ? pool.cap_pages() : pool.max_pool_pages();
+            return std::min(meta_context_, pages * pool.kv_pages().page_tokens);
         }
         // Pre-load estimate: half the Prefix State cap is what ensure_loaded
         // gives to KV Pages (the other half is checkpoint headroom), so this
@@ -1383,11 +1403,22 @@ public:
 
     void unload() override {
         // The runner owns the Prefix State pool: destroying it flushes to the
-        // attached Prefix Store and releases its ledger reservation. Release
-        // the runner before the store it points at.
+        // attached Prefix Store (unless flush_prefix_state_on_shutdown()
+        // already did) and releases its ledger reservation. Release the runner
+        // before the store it points at.
+        if (runner_ && prefix_flushed_for_unload_) {
+            runner_->prefix_pool().attach_prefix_store(nullptr, 0);
+        }
+        prefix_flushed_for_unload_ = false;
         runner_.reset();
         prefix_store_.reset();
         if (moe_pool_) {
+            if (!loaded_path_.empty()) {
+                auto hot = moe_pool_->hot_protected_entries(core::kDefaultHotExpertRetainCount);
+                if (!hot.empty()) {
+                    retained_hot_experts_[loaded_path_.string()] = std::move(hot);
+                }
+            }
             moe_pool_->unload();
             moe_pool_.reset();
         }
@@ -1443,7 +1474,9 @@ public:
 
     std::size_t flush_prefix_state_on_shutdown() override {
         if (!runner_) return 0;
-        return runner_->prefix_pool().flush_to_prefix_store();
+        const std::size_t flushed = runner_->prefix_pool().flush_to_prefix_store();
+        prefix_flushed_for_unload_ = true;
+        return flushed;
     }
 
     std::size_t shed_cold_prefix_state() override {
@@ -1451,6 +1484,7 @@ public:
         auto& pool = runner_->prefix_pool();
         const std::size_t flushed = pool.flush_to_prefix_store();
         pool.cache().clear(); // cold Prefix State shed after flushing
+        prefix_flushed_for_unload_ = true;
         return flushed;
     }
 
@@ -1488,6 +1522,7 @@ public:
         const GenerationCallbacks& callbacks) override {
         const std::uint32_t seq_cap =
             std::max<std::uint32_t>(1, static_cast<std::uint32_t>(ids.size()) + gen_cap);
+        prefix_flushed_for_unload_ = false;
         return std::make_unique<Session>(*this, ids, seq_cap, callbacks);
     }
 
@@ -1524,6 +1559,10 @@ private:
             };
             moe_pool_ = std::make_unique<core::ExpertStreamedModelPool>(
                 core::ExpertStreamedModelPool::load(pack, ledger_, lopts));
+            if (const auto it = retained_hot_experts_.find(canonical.string());
+                it != retained_hot_experts_.end() && !it->second.empty()) {
+                (void)moe_pool_->warm_experts(it->second);
+            }
 
             core::Qwen4ExpMetalRunnerOptions ropts;
             ropts.shader_dir = cfg_.shader_dir;
@@ -1537,16 +1576,18 @@ private:
             const std::uint64_t kv_page_bytes = model_cfg.kv_bytes_per_page();
             const std::uint64_t prefix_cap = moe_pool_->budget().prefix_state_cap_bytes;
             const std::uint64_t kv_budget = prefix_cap / 2;
-            std::uint32_t pages = 64;
+            std::uint32_t cap_pages = 64;
             if (kv_page_bytes > 0) {
-                pages = static_cast<std::uint32_t>(
+                cap_pages = static_cast<std::uint32_t>(
                     std::max<std::uint64_t>(1, kv_budget / kv_page_bytes));
             }
             const std::uint32_t context_pages =
                 (meta_context_ + core::kDefaultKvPageTokens - 1u) /
                 core::kDefaultKvPageTokens;
-            pages = std::max<std::uint32_t>(1, std::min(pages, context_pages));
-            ropts.prefix_pool_pages = pages;
+            cap_pages = std::max<std::uint32_t>(1, std::min(cap_pages, context_pages));
+            // Match paged families' lazy 64-page initial allocation; the pool
+            // grows on demand within the ADR-0006 1.75 GiB Prefix State cap.
+            ropts.prefix_pool_pages = std::min<std::uint32_t>(64, cap_pages);
             // The cache cap covers KV page references plus opaque
             // checkpoints; the KV pool itself reserved only half above, so
             // the two together stay within the ADR-0006 Prefix State cap.
@@ -1731,11 +1772,13 @@ private:
     std::unique_ptr<core::ExpertStreamedModelPool> moe_pool_;
     std::unique_ptr<core::Qwen4ExpMetalRunner> runner_;
     std::unique_ptr<core::PrefixStore> prefix_store_;
+    bool prefix_flushed_for_unload_ = false;
     std::uint64_t next_branch_ = 1;
     std::vector<std::uint8_t> ple_backing_;
     std::unique_ptr<core::PleTableCache> ple_cache_;
     std::filesystem::path loaded_path_;
     std::string loaded_id_;
+    std::map<std::string, std::vector<core::ExpertRef>> retained_hot_experts_;
     std::uint32_t desired_chunk_tokens_ = core::kDefaultRamResidentPrefillChunkTokens;
     bool chunk_override_set_ = false;
     std::function<bool(std::size_t)> trim_callback_;

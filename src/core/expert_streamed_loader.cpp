@@ -13,6 +13,7 @@
 #include <new>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 namespace m1infer::core {
@@ -100,11 +101,27 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
             "ExpertStreamedModelPool: weight pack has no MoE expert extents");
     }
     const auto& first = pack.expert_extents().front();
-    // Slot stride fits the largest expert payload: layers may differ in quant
-    // types/sizes (Gemma-4-26B-A4B last layer), resolved per layer below.
-    std::uint64_t max_payload = first.payload_size;
+    // Exclude trailing nextn/MTP layers (e.g. Qwen4 blk.40, Q5_K at 2.0625 MiB)
+    // from trunk slot_stride sizing so they do not inflate the trunk Expert
+    // Cache slot size. Trunk layers that differ in quant types/sizes
+    // (e.g. Gemma-4-26B-A4B last layer) are still included, and all layers are
+    // validated and recorded in layer_layouts_ below.
+    std::uint32_t trunk_layers = pack.layer_count();
+    const std::string arch = pack.get_string_or("general.architecture", "");
+    if (!arch.empty()) {
+        const std::string nextn_key = arch + ".nextn_predict_layers";
+        const std::string block_key = arch + ".block_count";
+        if (pack.has_kv(nextn_key)) {
+            const std::uint32_t nextn = pack.get_u32(nextn_key);
+            const std::uint32_t total =
+                pack.has_kv(block_key) ? pack.get_u32(block_key) : pack.layer_count();
+            if (nextn > 0 && nextn < total) {
+                trunk_layers = total - nextn;
+            }
+        }
+    }
+    std::uint64_t max_payload = 0;
     for (const auto& e : pack.expert_extents()) {
-        max_payload = std::max(max_payload, e.payload_size);
         if (e.gate_offset + e.gate_size > e.payload_size ||
             e.down_offset + e.down_size > e.payload_size ||
             (!e.is_fused_gate_up && e.up_offset + e.up_size > e.payload_size)) {
@@ -114,6 +131,14 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
         if (e.is_fused_gate_up && (e.gate_size % 2u) != 0) {
             throw std::runtime_error(
                 "ExpertStreamedModelPool: fused gate_up extent is not evenly splittable");
+        }
+        if (e.layer < trunk_layers) {
+            max_payload = std::max(max_payload, e.payload_size);
+        }
+    }
+    if (max_payload == 0) {
+        for (const auto& e : pack.expert_extents()) {
+            max_payload = std::max(max_payload, e.payload_size);
         }
     }
     const std::uint64_t slot_stride = align_up_u64(max_payload, kSlotAlign);
@@ -388,6 +413,83 @@ bool ExpertStreamedModelPool::trim_expert_cache(std::size_t bytes) {
         return false;
     }
     return cache_->trim_bytes(bytes) > 0;
+}
+
+std::vector<ExpertRef> ExpertStreamedModelPool::hot_protected_entries(
+    std::size_t max_entries) const {
+    if (!is_loaded_ || !cache_) {
+        return {};
+    }
+    return cache_->hot_protected_entries(max_entries);
+}
+
+std::size_t ExpertStreamedModelPool::warm_experts(std::span<const ExpertRef> experts) {
+    if (!is_loaded_ || !cache_ || !streamer_ || experts.empty()) {
+        return 0;
+    }
+    const std::size_t max_warm = cache_->capacity_slots();
+    if (max_warm == 0) {
+        return 0;
+    }
+
+    struct Candidate {
+        std::uint64_t key = 0;
+        const weights::ExpertExtent* ext = nullptr;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(std::min(experts.size(), max_warm));
+    std::unordered_set<std::uint64_t> seen;
+    seen.reserve(std::min(experts.size(), max_warm));
+    for (const auto& ref : experts) {
+        if (candidates.size() >= max_warm) {
+            break;
+        }
+        const auto* ext = pack_.find_expert(ref.layer, ref.expert_id);
+        if (!ext) {
+            continue;
+        }
+        const std::uint64_t key = expert_key(ref.layer, ref.expert_id);
+        if (cache_->contains(key) || !seen.insert(key).second) {
+            continue;
+        }
+        candidates.push_back(Candidate{key, ext});
+    }
+    if (candidates.empty()) {
+        return 0;
+    }
+
+    auto* cache_base = static_cast<std::uint8_t*>(cache_buffer_.contents());
+    const bool is_m1pack = pack_.is_m1pack();
+    std::vector<std::uint64_t> admitted_keys;
+    admitted_keys.reserve(candidates.size());
+    std::vector<ExpertStreamer::Job> jobs;
+    jobs.reserve(candidates.size() * (is_m1pack ? 1u : 3u));
+
+    // Insert in reverse so candidates.front() (formerly MRU) ends up at MRU.
+    for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
+        const auto slot = cache_->insert_warm(it->key);
+        if (!slot.has_value()) {
+            continue;
+        }
+        void* dst = cache_base + static_cast<std::size_t>(*slot) * slot_stride_;
+        auto expert_jobs = expert_stream_jobs(*it->ext, is_m1pack, dst);
+        jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
+        admitted_keys.push_back(it->key);
+    }
+    if (admitted_keys.empty()) {
+        return 0;
+    }
+
+    try {
+        auto batch = streamer_->submit(std::move(jobs));
+        batch.wait();
+    } catch (...) {
+        for (const std::uint64_t key : admitted_keys) {
+            (void)cache_->evict_key(key);
+        }
+        return 0;
+    }
+    return admitted_keys.size();
 }
 
 std::uint64_t ExpertStreamedModelPool::resident_bytes() const {

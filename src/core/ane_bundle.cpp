@@ -627,7 +627,8 @@ std::uint64_t emit_compile_and_cleanup_gdn_layer(const AneGdnLayerSpec& spec,
 
 AnePackResult pack_ane_prefill_bundle(const std::filesystem::path& gguf_path,
                                       const AnePackOptions& options,
-                                      const AneCompileFn& compile_fn) {
+                                      const AneCompileFn& compile_fn,
+                                      const AneWarmupFn& warmup_fn) {
     if (!compile_fn) {
         throw std::invalid_argument("ane pack: compile_fn must not be empty");
     }
@@ -679,8 +680,15 @@ AnePackResult pack_ane_prefill_bundle(const std::filesystem::path& gguf_path,
                     hit.total_bytes = existing.total_bytes;
                     hit.cache_hit = true;
                     for (const auto& l : existing.layers) {
-                        if (l.compiled) ++hit.compiled_layer_count;
-                        else ++hit.skipped_layer_count;
+                        if (l.compiled) {
+                            ++hit.compiled_layer_count;
+                            if (warmup_fn && !l.mlmodelc_path.empty()) {
+                                warmup_fn(bundle_dir / l.mlmodelc_path);
+                                ++hit.warmed_layer_count;
+                            }
+                        } else {
+                            ++hit.skipped_layer_count;
+                        }
                     }
                     return hit;
                 }
@@ -761,6 +769,11 @@ AnePackResult pack_ane_prefill_bundle(const std::filesystem::path& gguf_path,
 
             const std::uint64_t bytes =
                 emit_compile_and_cleanup_gdn_layer(spec, pkg_dir, dst_modelc, compile_fn);
+
+            if (warmup_fn) {
+                warmup_fn(dst_modelc);
+                ++result.warmed_layer_count;
+            }
 
             AneBundleLayerEntry entry;
             entry.layer_index = layer_idx;

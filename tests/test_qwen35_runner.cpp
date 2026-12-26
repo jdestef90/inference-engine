@@ -1276,6 +1276,121 @@ TEST_CASE("Qwen35PrefillRunner retains multiple buckets for the same ANE layer a
     std::filesystem::remove_all(bundle_dir, ec);
 }
 
+TEST_CASE("Ticket 283: Qwen35AneExecutor pools AneSharedSurface buffers across sequential layers") {
+    const std::filesystem::path bundle_dir =
+        std::filesystem::temp_directory_path() / "m1infer_ane_fixture_pool_283";
+    std::error_code ec;
+    std::filesystem::remove_all(bundle_dir, ec);
+
+    auto make_manifest = [&](std::uint32_t gdn_layers,
+                             const std::vector<std::uint32_t>& buckets) {
+        m1infer::core::AneBundleManifest manifest;
+        manifest.schema_version = m1infer::core::kAneBundleManifestSchemaVersion;
+        manifest.cache_key = "11223344556677881122334455667788";
+        manifest.quant_scheme = std::string(m1infer::core::kAneQuantSchemeU8PerChannel);
+        manifest.bucket_shapes = buckets;
+        std::uint64_t total = 0;
+        for (std::uint32_t layer = 0; layer < gdn_layers; ++layer) {
+            for (const std::uint32_t bucket : buckets) {
+                m1infer::core::AneBundleLayerEntry entry;
+                entry.layer_index = layer;
+                entry.kind = "gdn";
+                entry.bucket_tokens = bucket;
+                entry.compiled = true;
+                entry.mlmodelc_path =
+                    "layers/blk_" + std::to_string(layer) + "_m" + std::to_string(bucket) + ".mlmodelc";
+                entry.bytes = 64000u;
+                total += entry.bytes;
+                std::filesystem::create_directories(bundle_dir / entry.mlmodelc_path);
+                manifest.layers.push_back(std::move(entry));
+            }
+        }
+        manifest.total_bytes = total;
+        return manifest;
+    };
+
+    m1infer::core::Qwen35Config qwen35_4b_cfg;
+    qwen35_4b_cfg.d_model = 2560;
+    qwen35_4b_cfg.ssm_group_count = 16;
+    qwen35_4b_cfg.ssm_time_step_rank = 32;
+    qwen35_4b_cfg.ssm_state_size = 128;
+
+    MemoryLedger ledger(13.5);
+    std::string err;
+
+    // 1. Measure single-layer surface reservation at M=1024 (8 surfaces).
+    std::uint64_t one_layer_1024_bytes = 0;
+    {
+        auto manifest = make_manifest(/*gdn_layers=*/1, {1024});
+        m1infer::core::Qwen35AneExecutor executor(
+            qwen35_4b_cfg, &ledger,
+            [](std::uint32_t, std::uint32_t, const std::string&) {});
+        REQUIRE(executor.load_bundle(manifest, bundle_dir, &err));
+        one_layer_1024_bytes = executor.surface_reserved_bytes();
+        CHECK(one_layer_1024_bytes > 0u);
+        CHECK(one_layer_1024_bytes <= 120u * 1024u * 1024u);
+    }
+    CHECK(ledger.reserved_bytes() == 0u);
+
+    // 2. 24 sequential GDN layers at M=1024 must reuse the single 8-surface pool
+    //    (keeping Qwen3.5-4B ANE Scratch well under the 120 MiB budget).
+    {
+        auto manifest = make_manifest(/*gdn_layers=*/24, {1024});
+        m1infer::core::Qwen35AneExecutor executor(
+            qwen35_4b_cfg, &ledger,
+            [](std::uint32_t, std::uint32_t, const std::string&) {});
+        REQUIRE(executor.load_bundle(manifest, bundle_dir, &err));
+        CHECK(executor.layer_count() == 24u);
+        CHECK(executor.surface_pool_count() == 1u);
+        CHECK(executor.surface_count() == 8u);
+        CHECK(executor.surface_reserved_bytes() == one_layer_1024_bytes);
+        CHECK(executor.surface_reserved_bytes() <= 120u * 1024u * 1024u);
+        CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) ==
+              executor.surface_reserved_bytes());
+        executor.clear();
+        CHECK(executor.surface_pool_count() == 0u);
+        CHECK(executor.surface_count() == 0u);
+        CHECK(executor.surface_reserved_bytes() == 0u);
+        CHECK(ledger.reserved_bytes() == 0u);
+    }
+
+    // 3. Multiple buckets share one pool per distinct bucket_tokens (not per layer).
+    std::uint64_t one_layer_64_bytes = 0;
+    std::uint64_t one_layer_128_bytes = 0;
+    {
+        auto m64 = make_manifest(/*gdn_layers=*/1, {64});
+        m1infer::core::Qwen35AneExecutor exec64(
+            qwen35_4b_cfg, &ledger,
+            [](std::uint32_t, std::uint32_t, const std::string&) {});
+        REQUIRE(exec64.load_bundle(m64, bundle_dir, &err));
+        one_layer_64_bytes = exec64.surface_reserved_bytes();
+    }
+    {
+        auto m128 = make_manifest(/*gdn_layers=*/1, {128});
+        m1infer::core::Qwen35AneExecutor exec128(
+            qwen35_4b_cfg, &ledger,
+            [](std::uint32_t, std::uint32_t, const std::string&) {});
+        REQUIRE(exec128.load_bundle(m128, bundle_dir, &err));
+        one_layer_128_bytes = exec128.surface_reserved_bytes();
+    }
+    {
+        auto m_multi = make_manifest(/*gdn_layers=*/4, {64, 128});
+        m1infer::core::Qwen35AneExecutor executor(
+            qwen35_4b_cfg, &ledger,
+            [](std::uint32_t, std::uint32_t, const std::string&) {});
+        REQUIRE(executor.load_bundle(m_multi, bundle_dir, &err));
+        CHECK(executor.layer_count() == 8u);
+        CHECK(executor.surface_pool_count() == 2u);
+        CHECK(executor.surface_count() == 16u);
+        CHECK(executor.surface_reserved_bytes() == one_layer_64_bytes + one_layer_128_bytes);
+        CHECK(ledger.reserved_bytes(m1infer::core::LedgerCategory::Scratch) ==
+              executor.surface_reserved_bytes());
+    }
+    CHECK(ledger.reserved_bytes() == 0u);
+
+    std::filesystem::remove_all(bundle_dir, ec);
+}
+
 TEST_CASE("Ticket 276: pre_think_prefix_len reuses multi-turn <think> prefixes incrementally with parity") {
     TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_think_pin.gguf"};
     write_synthetic_qwen35_gguf(tmp.path);

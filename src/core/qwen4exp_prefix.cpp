@@ -144,6 +144,8 @@ Qwen4ExpPrefixPool::Qwen4ExpPrefixPool(const Qwen4ExpConfig& cfg,
                  std::move(spill_cb))
     , cfg_(cfg)
     , n_trunk_(q4_trunk_layers(cfg))
+    , max_ram_bytes_(pool_cfg.max_ram_bytes)
+    , max_kv_bytes_(pool_cfg.max_kv_bytes)
     , metal_backed_(pool_cfg.metal_backed) {
     const std::uint32_t kv_dim = cfg_.n_kv_heads * cfg_.d_head;
     pages_.page_tokens = q4_page_tokens(pool_cfg);
@@ -277,10 +279,27 @@ bool Qwen4ExpPrefixPool::grow(std::uint32_t new_max_pool_pages) {
     return true;
 }
 
+std::uint32_t Qwen4ExpPrefixPool::cap_pages() const {
+    const std::uint64_t kv_cap = max_kv_bytes_ > 0 ? max_kv_bytes_ : max_ram_bytes_;
+    if (kv_cap == 0) return 0;
+    const std::uint64_t n_attn = kv_layer_ids_.size();
+    const std::uint64_t per_page =
+        2ULL * pages_.page_bytes() + pages_.indexer_page_bytes();
+    const std::uint64_t bytes_per_pool_page = n_attn * per_page;
+    if (bytes_per_pool_page == 0) return 0;
+    return static_cast<std::uint32_t>(kv_cap / bytes_per_pool_page);
+}
+
 void Qwen4ExpPrefixPool::ensure_capacity(std::uint32_t required_pages) {
     if (required_pages <= max_pool_pages_) return;
-    const std::uint32_t new_max =
-        std::max(required_pages, max_pool_pages_ * 2u);
+    const std::uint32_t cap = cap_pages();
+    if (cap > 0 && required_pages > cap) {
+        throw std::bad_alloc();
+    }
+    std::uint32_t new_max = std::max(required_pages, max_pool_pages_ * 2u);
+    if (cap > 0 && new_max > cap) {
+        new_max = cap;
+    }
     const std::uint32_t n_attn = static_cast<std::uint32_t>(kv_layer_ids_.size());
     const std::uint64_t page_bytes = pages_.page_bytes();
     const std::uint64_t indexer_page_bytes = pages_.indexer_page_bytes();
@@ -357,7 +376,9 @@ void Qwen4ExpPrefixPool::ensure_capacity(std::uint32_t required_pages) {
     }
     max_pool_pages_ = new_max;
     const std::uint64_t headroom = 512ULL * kMiB;
-    cache_->expand_physical_pages(new_max, new_total + headroom);
+    const std::uint64_t new_ram_cap =
+        max_ram_bytes_ > 0 ? max_ram_bytes_ : (new_total + headroom);
+    cache_->expand_physical_pages(new_max, new_ram_cap);
 }
 
 PrefixCheckpointData Qwen4ExpPrefixPool::capture_checkpoint(

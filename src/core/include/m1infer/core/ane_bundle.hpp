@@ -80,6 +80,10 @@ std::vector<std::uint32_t> parse_bucket_shape_list(std::string_view csv);
 using AneCompileFn = std::function<std::uint64_t(const std::filesystem::path& mlpackage_dir,
                                                  const std::filesystem::path& dst_mlmodelc_dir)>;
 
+// Offline E5RT warm-up callback: loads `mlmodelc_dir` via CoreML so cold
+// first-load E5RT compilation happens during packing rather than serving.
+using AneWarmupFn = std::function<void(const std::filesystem::path& mlmodelc_dir)>;
+
 // Helper that writes a single GDN layer `.mlpackage` into `staging_dir`, invokes
 // `compile_fn` to produce `dst_mlmodelc_dir`, and unconditionally deletes the
 // intermediate `.mlpackage` immediately afterward (even if `compile_fn` throws).
@@ -103,16 +107,19 @@ struct AnePackResult {
     std::string cache_key;
     std::uint32_t compiled_layer_count = 0;
     std::uint32_t skipped_layer_count = 0;
+    std::uint32_t warmed_layer_count = 0;
     std::uint64_t total_bytes = 0;
     bool cache_hit = false;
 };
 
 // Builds (or reuses from the keyed disk cache) an ANE Prefill Bundle for a
 // raw GGUF model. Zero Python, zero third-party deps, zero CoreML calls in
-// this translation unit (compilation is injected via `compile_fn`).
+// this translation unit (compilation and optional offline E5RT warm-up are
+// injected via `compile_fn` and `warmup_fn`).
 AnePackResult pack_ane_prefill_bundle(const std::filesystem::path& gguf_path,
                                       const AnePackOptions& options,
-                                      const AneCompileFn& compile_fn);
+                                      const AneCompileFn& compile_fn,
+                                      const AneWarmupFn& warmup_fn = {});
 
 struct AneBundleLoadResult {
     bool found = false;

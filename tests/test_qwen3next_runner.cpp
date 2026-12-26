@@ -723,7 +723,8 @@ TEST_CASE("qwen3next Prefix Store persists and restores a warm prefix across res
         CHECK(r.timings.cache_n == 0);
         (void)engine->flush_prefix_state_on_shutdown();
         const auto st = engine->status();
-        CHECK(st.prefix_store_segments >= 1);
+        CHECK(st.prefix_store_segments == 1);
+        CHECK(st.prefix_store_sync_flushes == 1);
         CHECK(st.prefix_store_bytes > 0);
         engine->unload();
     }

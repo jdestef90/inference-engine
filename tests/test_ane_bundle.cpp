@@ -355,3 +355,142 @@ TEST_CASE("load_ane_bundle_manifest validates cache key, schema, quant, and .mlm
         CHECK(res.manifest.total_bytes == 24u * 1024u);
     }
 }
+
+namespace {
+
+std::filesystem::path write_tiny_gdn_gguf(const std::filesystem::path& dir) {
+    constexpr std::uint32_t D = 16;
+    constexpr std::uint32_t F = 32;
+    constexpr std::uint32_t Q = 32;
+    constexpr std::uint32_t G = 16;
+    constexpr std::uint32_t H = 4;
+
+    struct TensorDef {
+        std::string name;
+        std::vector<std::uint64_t> dims;
+    };
+    const std::vector<TensorDef> tensors = {
+        {"blk.0.attn_qkv.weight", {D, Q}},
+        {"blk.0.attn_gate.weight", {D, G}},
+        {"blk.0.ssm_alpha.weight", {D, H}},
+        {"blk.0.ssm_beta.weight", {D, H}},
+        {"blk.0.ssm_out.weight", {G, D}},
+        {"blk.0.post_attention_norm.weight", {D}},
+        {"blk.0.ffn_gate.weight", {D, F}},
+        {"blk.0.ffn_up.weight", {D, F}},
+        {"blk.0.ffn_down.weight", {F, D}},
+        // blk.1 is full_attn (no attn_qkv / ssm_out)
+        {"blk.1.attn_norm.weight", {D}},
+    };
+
+    std::vector<std::uint8_t> buf;
+    auto append = [&](const void* p, std::size_t n) {
+        const auto* b = static_cast<const std::uint8_t*>(p);
+        buf.insert(buf.end(), b, b + n);
+    };
+    auto write_u32 = [&](std::uint32_t v) { append(&v, sizeof(v)); };
+    auto write_u64 = [&](std::uint64_t v) { append(&v, sizeof(v)); };
+    auto write_str = [&](std::string_view s) {
+        write_u64(s.size());
+        append(s.data(), s.size());
+    };
+    auto write_kv_str = [&](std::string_view k, std::string_view v) {
+        write_str(k);
+        write_u32(static_cast<std::uint32_t>(m1infer::weights::GgufKvType::String));
+        write_str(v);
+    };
+    auto write_kv_u32 = [&](std::string_view k, std::uint32_t v) {
+        write_str(k);
+        write_u32(static_cast<std::uint32_t>(m1infer::weights::GgufKvType::Uint32));
+        write_u32(v);
+    };
+
+    append("GGUF", 4);
+    write_u32(3); // version
+    write_u64(tensors.size());
+    write_u64(2); // kv count
+    write_kv_str("general.architecture", "qwen35");
+    write_kv_u32("qwen35.block_count", 2);
+
+    std::uint64_t offset = 0;
+    std::uint64_t total_tensor_bytes = 0;
+    for (const auto& t : tensors) {
+        write_str(t.name);
+        write_u32(static_cast<std::uint32_t>(t.dims.size()));
+        std::uint64_t elems = 1;
+        for (std::uint64_t d : t.dims) {
+            write_u64(d);
+            elems *= d;
+        }
+        write_u32(static_cast<std::uint32_t>(m1infer::weights::GgmlType::F32));
+        write_u64(offset);
+        const std::uint64_t bytes = elems * sizeof(float);
+        offset += bytes;
+        total_tensor_bytes += bytes;
+    }
+    while (buf.size() % 32 != 0) buf.push_back(0);
+    buf.resize(buf.size() + static_cast<std::size_t>(total_tensor_bytes), 0);
+
+    const auto gguf_path = dir / "tiny_gdn.gguf";
+    std::ofstream out(gguf_path, std::ios::binary | std::ios::trunc);
+    REQUIRE(out.good());
+    out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    out.close();
+    return gguf_path;
+}
+
+} // namespace
+
+TEST_CASE("pack_ane_prefill_bundle warms each compiled layer after cleanup and on cache hit") {
+    ScopedTempDir td("m1infer_test_ane_warmup");
+    const auto gguf_path = write_tiny_gdn_gguf(td.path);
+
+    AnePackOptions opts;
+    opts.bucket_shapes = {8, 16};
+    opts.cache_root = td.path / "cache";
+    opts.os_version = "test-os";
+    opts.gpu_name = "Apple M1";
+
+    std::vector<std::string> events;
+    auto compile_fn = [&](const std::filesystem::path& pkg,
+                          const std::filesystem::path& dst) -> std::uint64_t {
+        REQUIRE(std::filesystem::exists(pkg / "Manifest.json"));
+        std::filesystem::create_directories(dst);
+        std::ofstream f(dst / "weights.bin", std::ios::binary);
+        f << "compiled";
+        f.close();
+        events.push_back("compile:" + dst.filename().string());
+        return directory_size_bytes(dst);
+    };
+
+    auto warmup_fn = [&](const std::filesystem::path& modelc) {
+        CHECK(std::filesystem::exists(modelc / "weights.bin"));
+        // Verify intermediate .mlpackage was already deleted before warming.
+        const std::string stem = modelc.stem().string();
+        CHECK(!std::filesystem::exists(modelc.parent_path().parent_path() / "staging" /
+                                       (stem + ".mlpackage")));
+        events.push_back("warmup:" + modelc.filename().string());
+    };
+
+    // Cold pack: compiles and warms blk_0_m8 and blk_0_m16, skips blk_1 full_attn.
+    const AnePackResult res = pack_ane_prefill_bundle(gguf_path, opts, compile_fn, warmup_fn);
+    CHECK_FALSE(res.cache_hit);
+    CHECK(res.compiled_layer_count == 2u);
+    CHECK(res.skipped_layer_count == 2u);
+    CHECK(res.warmed_layer_count == 2u);
+    REQUIRE(events.size() == 4u);
+    CHECK(events[0] == "compile:blk_0_m8.mlmodelc");
+    CHECK(events[1] == "warmup:blk_0_m8.mlmodelc");
+    CHECK(events[2] == "compile:blk_0_m16.mlmodelc");
+    CHECK(events[3] == "warmup:blk_0_m16.mlmodelc");
+
+    // Cache hit: skips compile, still warms compiled layers when warmup_fn is provided.
+    events.clear();
+    const AnePackResult hit = pack_ane_prefill_bundle(gguf_path, opts, compile_fn, warmup_fn);
+    CHECK(hit.cache_hit);
+    CHECK(hit.compiled_layer_count == 2u);
+    CHECK(hit.warmed_layer_count == 2u);
+    REQUIRE(events.size() == 2u);
+    CHECK(events[0] == "warmup:blk_0_m8.mlmodelc");
+    CHECK(events[1] == "warmup:blk_0_m16.mlmodelc");
+}

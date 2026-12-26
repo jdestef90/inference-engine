@@ -175,6 +175,7 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     pcfg.page_tokens = aopts.page_tokens;
     pcfg.max_pool_pages = std::max<std::uint32_t>(1, opts.prefix_pool_pages);
     pcfg.max_ram_bytes = opts.prefix_max_ram_bytes;
+    pcfg.max_kv_bytes = opts.prefix_max_ram_bytes / 2;
     pcfg.periodic_checkpoint_interval = opts.prefix_periodic_checkpoint_interval;
     pcfg.abort_checkpoint_min_new_tokens = opts.prefix_abort_checkpoint_min_new_tokens;
     // The sparse indexer K cache is needed on both F16 and Q8_0 KV Pages.
@@ -838,8 +839,9 @@ struct Qwen4MetalTurnOps {
     std::uint32_t chunk;
 
     void validate(Qwen4ExpMetalState& state, std::span<const std::int32_t> tokens) {
-        if (tokens.size() >
-            static_cast<std::uint64_t>(pool.max_pool_pages()) * state.prefix.page_tokens) {
+        const std::uint32_t cap = pool.cap_pages();
+        if (cap > 0 &&
+            tokens.size() > static_cast<std::uint64_t>(cap) * state.prefix.page_tokens) {
             throw std::invalid_argument(
                 "Qwen4ExpMetalRunner::prefill_warm: sequence exceeds capacity");
         }
