@@ -278,6 +278,7 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
             const NSUInteger j_tiles = (cfg.d_head + kSgsPerTg - 1) / kSgsPerTg;
             [enc dispatchThreadgroups:MTLSizeMake(cfg.n_v_heads, j_tiles, 1)
                 threadsPerThreadgroup:MTLSizeMake(32 * kSgsPerTg, 1, 1)];
+            se.barrier_if_concurrent();
         }
 
         // RMSNorm + gate activation -> out_f16
