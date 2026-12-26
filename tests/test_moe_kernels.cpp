@@ -958,6 +958,29 @@ TEST_SUITE("MoEKernels") {
                           37, 128, 8, 2816, 704, 2302);
     }
 
+    TEST_CASE("Qwen3.6 / Qwen4 IQ4_XS decode GEMV parity across shapes and top_k values") {
+        TestEnv env;
+        // Typical Qwen3.6-35B-A3B / Qwen4-35B-A3B expert geometry (d_model=2048, d_ff_exp=512)
+        // exercising top_k below, equal to, and above the parallel down-proj simdgroup count (4).
+        for (const std::uint32_t top_k : {1u, 2u, 4u, 8u, 10u}) {
+            run_moe_case_impl(env, QuantType::IQ4_XS, QuantType::IQ4_XS, MoEActivation::SwiGLU, false,
+                              1, 32, top_k, 2048, 512, 2400u + top_k,
+                              /*use_shared_encoder=*/false, /*identical_rows=*/false,
+                              /*out_f32=*/nullptr, /*ref_f32=*/nullptr, /*out_f16=*/false);
+        }
+        // Mixed quant matching Qwen4-35B-A3B (IQ4_XS gate/up + Q4_K / Q5_K down) at M=1 and M=2.
+        run_moe_case_impl(env, QuantType::IQ4_XS, QuantType::Q4_K, MoEActivation::SwiGLU, false,
+                          1, 32, 8, 2048, 512, 2450u);
+        run_moe_case_impl(env, QuantType::IQ4_XS, QuantType::Q5_K, MoEActivation::SwiGLU, true,
+                          2, 32, 8, 2048, 512, 2451u);
+        // Non-multiple-of-4 row tails with parallel top_k down-proj (d_model=259 is N for down_wtype=IQ4_XS)
+        // and odd nb (d_ff_exp=768 -> nb=3).
+        run_moe_case_impl(env, QuantType::F16, QuantType::IQ4_XS, MoEActivation::SwiGLU, true,
+                          1, 16, 8, 259, 512, 2452u);
+        run_moe_case_impl(env, QuantType::IQ4_XS, QuantType::IQ4_XS, MoEActivation::GeGLU, true,
+                          1, 16, 10, 512, 768, 2453u);
+    }
+
     TEST_CASE("MoE decode GEMV agrees with prefill gather-GEMM on identical rows") {
         // One token through the fused decode GEMV vs. the same token repeated
         // through the prefill gather-GEMM: identical rows must produce

@@ -53,6 +53,10 @@ inline float sigmoid(float x) {
     return 1.0f / (1.0f + std::exp(-x));
 }
 
+inline float gate_act(float x, GdnGateActivation mode) {
+    return (mode == GdnGateActivation::Sigmoid) ? sigmoid(x) : silu(x);
+}
+
 struct CpuGdnState {
     std::vector<float> conv_state; // [conv_history_len, qkv_dim]
     std::vector<float> ssm_state;  // [n_v_heads, d_head, d_head]
@@ -180,11 +184,30 @@ std::vector<float> cpu_gdn_step_by_step(const GatedDeltaNetConfig& cfg,
             const float* g_ptr = &gate_f32[(static_cast<std::size_t>(t) * cfg.n_v_heads + vh) * cfg.d_head];
             float* out_ptr = &out[(static_cast<std::size_t>(t) * cfg.n_v_heads + vh) * cfg.d_head];
             for (std::uint32_t j = 0; j < cfg.d_head; ++j) {
-                out_ptr[j] = (o_vec[j] * rms_inv * ssm_norm_weight_f32[j]) * silu(g_ptr[j]);
+                out_ptr[j] = (o_vec[j] * rms_inv * ssm_norm_weight_f32[j]) * gate_act(g_ptr[j], cfg.gate_activation);
             }
         }
     }
     return out;
+}
+
+// GPU stores ssm_state transposed as S^T[vh, j, i]; CPU reference stores S[vh, i, j].
+float max_ssm_state_error(const GatedDeltaNetConfig& cfg,
+                          const float* gpu_ssm_transposed,
+                          const std::vector<float>& cpu_ssm_row_major) {
+    float max_err = 0.0f;
+    const std::size_t D = cfg.d_head;
+    for (std::size_t vh = 0; vh < cfg.n_v_heads; ++vh) {
+        const std::size_t base = vh * D * D;
+        for (std::size_t i = 0; i < D; ++i) {
+            for (std::size_t j = 0; j < D; ++j) {
+                max_err = std::max(max_err,
+                                   std::abs(gpu_ssm_transposed[base + j * D + i] -
+                                            cpu_ssm_row_major[base + i * D + j]));
+            }
+        }
+    }
+    return max_err;
 }
 
 struct MetalEnv {
@@ -329,10 +352,7 @@ TEST_CASE("GatedDeltaNet multi-chunk prefill + decode matches CPU FP32 step-by-s
     }
     CHECK(max_conv_err < 1.0e-5f);
 
-    float max_ssm_err = 0.0f;
-    for (std::size_t i = 0; i < cpu_state.ssm_state.size(); ++i) {
-        max_ssm_err = std::max(max_ssm_err, std::abs(gpu_state.ssm_ptr()[i] - cpu_state.ssm_state[i]));
-    }
+    float max_ssm_err = max_ssm_state_error(cfg, gpu_state.ssm_ptr(), cpu_state.ssm_state);
     CHECK(max_ssm_err < 1.0e-4f);
 }
 
@@ -417,10 +437,7 @@ TEST_CASE("GatedDeltaNet chunkwise WY prefill across exact, partial, and multi-c
                 }
                 CHECK(max_conv_err < 1.0e-5f);
 
-                float max_ssm_err = 0.0f;
-                for (std::size_t i = 0; i < cpu_state.ssm_state.size(); ++i) {
-                    max_ssm_err = std::max(max_ssm_err, std::abs(gpu_state.ssm_ptr()[i] - cpu_state.ssm_state[i]));
-                }
+                float max_ssm_err = max_ssm_state_error(cfg, gpu_state.ssm_ptr(), cpu_state.ssm_state);
                 CHECK(max_ssm_err < 2.0e-4f);
             }
         }
@@ -735,10 +752,7 @@ TEST_CASE("GatedDeltaNet Qwen3.5-4B shape (16K/32V d=128) 256-tok parity and 204
         }
         CHECK(max_err < 3.0e-3f);
 
-        float max_ssm_err = 0.0f;
-        for (std::size_t i = 0; i < cpu_state.ssm_state.size(); ++i) {
-            max_ssm_err = std::max(max_ssm_err, std::abs(gpu_state.ssm_ptr()[i] - cpu_state.ssm_state[i]));
-        }
+        float max_ssm_err = max_ssm_state_error(cfg, gpu_state.ssm_ptr(), cpu_state.ssm_state);
         CHECK(max_ssm_err < 2.0e-4f);
     }
 
@@ -789,5 +803,133 @@ TEST_CASE("GatedDeltaNet Qwen3.5-4B shape (16K/32V d=128) 256-tok parity and 204
             }
         }
         CHECK(all_finite);
+    }
+}
+
+TEST_CASE("GatedDeltaNet decode parity (M=1..4, multi-step, SiLU and Sigmoid) and latency") {
+    MetalEnv env;
+    GatedDeltaNet gdn((__bridge void*)env.device, *env.runtime);
+
+    // Cover both Qwen3.5/3.6 (SiLU) and Qwen4 (Sigmoid) with real 16K/32V d=128 geometry.
+    for (GdnGateActivation gate_mode : {GdnGateActivation::Silu, GdnGateActivation::Sigmoid}) {
+        GatedDeltaNetConfig cfg;
+        cfg.n_k_heads = 16;
+        cfg.n_v_heads = 32;
+        cfg.d_head = 128;
+        cfg.conv_kernel = 4;
+        cfg.ssm_a_is_log = false;
+        cfg.gate_activation = gate_mode;
+
+        std::mt19937 rng(gate_mode == GdnGateActivation::Silu ? 3504 : 4035);
+        std::normal_distribution<float> w_dist(0.0f, 0.25f);
+        std::uniform_real_distribution<float> a_dist(-1.5f, -0.05f);
+
+        std::vector<float> conv_w(static_cast<std::size_t>(cfg.qkv_dim()) * cfg.conv_kernel);
+        for (float& x : conv_w) x = w_dist(rng);
+        std::vector<float> ssm_a(cfg.n_v_heads);
+        for (float& x : ssm_a) x = a_dist(rng);
+        std::vector<float> ssm_dt_bias(cfg.n_v_heads);
+        for (float& x : ssm_dt_bias) x = w_dist(rng);
+        std::vector<float> ssm_norm_w(cfg.d_head);
+        for (float& x : ssm_norm_w) x = 1.0f + 0.1f * w_dist(rng);
+
+        ZeroCopyBuffer conv_w_buf(conv_w.size() * sizeof(float));
+        ZeroCopyBuffer ssm_a_buf(ssm_a.size() * sizeof(float));
+        ZeroCopyBuffer ssm_dt_buf(ssm_dt_bias.size() * sizeof(float));
+        ZeroCopyBuffer ssm_norm_buf(ssm_norm_w.size() * sizeof(float));
+        std::memcpy(conv_w_buf.contents(), conv_w.data(), conv_w.size() * sizeof(float));
+        std::memcpy(ssm_a_buf.contents(), ssm_a.data(), ssm_a.size() * sizeof(float));
+        std::memcpy(ssm_dt_buf.contents(), ssm_dt_bias.data(), ssm_dt_bias.size() * sizeof(float));
+        std::memcpy(ssm_norm_buf.contents(), ssm_norm_w.data(), ssm_norm_w.size() * sizeof(float));
+
+        GatedDeltaNetState gpu_state(cfg);
+        CpuGdnState cpu_state(cfg);
+
+        // Multi-step single-token decode (16 steps) + small-batch verify (M=2, 3, 4).
+        std::vector<std::uint32_t> steps(16, 1u);
+        steps.push_back(2u);
+        steps.push_back(3u);
+        steps.push_back(4u);
+
+        float worst_out_err = 0.0f;
+        for (std::uint32_t n_tok : steps) {
+            auto inp = GdnInputs::make_random(cfg, n_tok, rng);
+            auto expected = cpu_gdn_step_by_step(
+                cfg, inp.qkv_f32, inp.alpha_f32, inp.beta_f32, inp.gate_f32,
+                conv_w, ssm_a, ssm_dt_bias, ssm_norm_w, cpu_state, n_tok);
+
+            id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+            gdn.forward((__bridge void*)cb,
+                        cfg,
+                        inp.qkv_buf.native_buffer(),
+                        inp.alpha_buf.native_buffer(),
+                        inp.beta_buf.native_buffer(),
+                        inp.gate_buf.native_buffer(),
+                        conv_w_buf.native_buffer(),
+                        ssm_a_buf.native_buffer(),
+                        ssm_dt_buf.native_buffer(),
+                        ssm_norm_buf.native_buffer(),
+                        gpu_state,
+                        inp.out_buf.native_buffer(),
+                        n_tok);
+            [cb commit];
+            [cb waitUntilCompleted];
+            REQUIRE([cb status] == MTLCommandBufferStatusCompleted);
+
+            auto actual = from_f16(static_cast<const std::uint16_t*>(inp.out_buf.contents()), expected.size());
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                worst_out_err = std::max(worst_out_err, std::abs(actual[i] - expected[i]));
+            }
+        }
+        CHECK(worst_out_err < 2.0e-3f);
+
+        float max_conv_err = 0.0f;
+        for (std::size_t i = 0; i < cpu_state.conv_state.size(); ++i) {
+            max_conv_err = std::max(max_conv_err, std::abs(gpu_state.conv_ptr()[i] - cpu_state.conv_state[i]));
+        }
+        CHECK(max_conv_err < 1.0e-5f);
+
+        float max_ssm_err = max_ssm_state_error(cfg, gpu_state.ssm_ptr(), cpu_state.ssm_state);
+        CHECK(max_ssm_err < 1.0e-5f);
+
+        // Latency benchmark (single-token decode, 100 iterations in one command buffer).
+        if (gate_mode == GdnGateActivation::Silu) {
+            auto inp = GdnInputs::make_random(cfg, 1u, rng);
+            const int iters = 100;
+            // Warmup
+            {
+                id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+                for (int it = 0; it < 10; ++it) {
+                    gdn.forward((__bridge void*)cb, cfg,
+                                inp.qkv_buf.native_buffer(), inp.alpha_buf.native_buffer(),
+                                inp.beta_buf.native_buffer(), inp.gate_buf.native_buffer(),
+                                conv_w_buf.native_buffer(), ssm_a_buf.native_buffer(),
+                                ssm_dt_buf.native_buffer(), ssm_norm_buf.native_buffer(),
+                                gpu_state, inp.out_buf.native_buffer(), 1u);
+                }
+                [cb commit];
+                [cb waitUntilCompleted];
+                REQUIRE([cb status] == MTLCommandBufferStatusCompleted);
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+            for (int it = 0; it < iters; ++it) {
+                gdn.forward((__bridge void*)cb, cfg,
+                            inp.qkv_buf.native_buffer(), inp.alpha_buf.native_buffer(),
+                            inp.beta_buf.native_buffer(), inp.gate_buf.native_buffer(),
+                            conv_w_buf.native_buffer(), ssm_a_buf.native_buffer(),
+                            ssm_dt_buf.native_buffer(), ssm_norm_buf.native_buffer(),
+                            gpu_state, inp.out_buf.native_buffer(), 1u);
+            }
+            [cb commit];
+            [cb waitUntilCompleted];
+            const auto t1 = std::chrono::steady_clock::now();
+            REQUIRE([cb status] == MTLCommandBufferStatusCompleted);
+
+            const double ms_per_layer = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+            MESSAGE("GatedDeltaNet M=1 decode (16K/32V d=128): " << ms_per_layer << " ms/layer ("
+                    << (ms_per_layer * 24.0) << " ms/tok @ 24L, "
+                    << (ms_per_layer * 30.0) << " ms/tok @ 30L)");
+        }
     }
 }
