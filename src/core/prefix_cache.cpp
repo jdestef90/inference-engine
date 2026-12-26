@@ -5,6 +5,7 @@
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace m1infer::core {
 
@@ -914,9 +915,13 @@ std::vector<PrefixSpillRecord> PrefixCache::snapshot_flushable_prefixes(
     impl_->collect_nodes(impl_->root.get(), nodes);
 
     if (impl_->has_opaque_state) {
+        // Track nodes covered by an eligible checkpoint on themselves or a
+        // descendant so historical trunk checkpoints (SystemBoundary, Periodic,
+        // demoted TurnTips) are not duplicated alongside the active branch tip.
+        std::unordered_set<const RadixNode*> covered;
         for (const RadixNode* n : nodes) {
             for (const auto& cp : n->checkpoints) {
-                if (cp.data->token_pos < min_tokens) {
+                if (!cp.is_branch_tip || cp.data->token_pos < min_tokens) {
                     continue;
                 }
                 PrefixSpillRecord rec = impl_->make_checkpoint_spill_record(n, cp);
@@ -924,6 +929,41 @@ std::vector<PrefixSpillRecord> PrefixCache::snapshot_flushable_prefixes(
                     continue;
                 }
                 out.push_back(std::move(rec));
+                for (const RadixNode* cur = n; cur != nullptr; cur = cur->parent) {
+                    covered.insert(cur);
+                }
+            }
+        }
+        // Fallback for branches without an active TurnTip (e.g. AbortBoundary
+        // or SystemBoundary-only): emit the deepest eligible checkpoint per
+        // leaf branch not already covered by an active branch tip.
+        std::vector<const RadixNode*> ordered(nodes.begin(), nodes.end());
+        std::sort(ordered.begin(), ordered.end(),
+                  [](const RadixNode* a, const RadixNode* b) {
+                      return a->end_pos() > b->end_pos();
+                  });
+        for (const RadixNode* n : ordered) {
+            if (covered.count(n) != 0) {
+                continue;
+            }
+            const StoredCheckpoint* best = nullptr;
+            for (const auto& cp : n->checkpoints) {
+                if (cp.data->token_pos < min_tokens) {
+                    continue;
+                }
+                if (best == nullptr || cp.data->token_pos > best->data->token_pos) {
+                    best = &cp;
+                }
+            }
+            if (best == nullptr) {
+                continue;
+            }
+            PrefixSpillRecord rec = impl_->make_checkpoint_spill_record(n, *best);
+            if (rec.tokens.size() >= min_tokens) {
+                out.push_back(std::move(rec));
+                for (const RadixNode* cur = n; cur != nullptr; cur = cur->parent) {
+                    covered.insert(cur);
+                }
             }
         }
     } else {

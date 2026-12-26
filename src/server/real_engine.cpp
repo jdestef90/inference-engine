@@ -684,10 +684,13 @@ public:
 
     void unload() override {
         if (prefix_pool_) {
-            (void)prefix_pool_->flush_to_prefix_store();
+            if (prefix_flushed_for_unload_) {
+                prefix_pool_->attach_prefix_store(nullptr, 0);
+            }
             prefix_pool_->release();
             prefix_pool_.reset();
         }
+        prefix_flushed_for_unload_ = false;
         extra_.unload();
         runner_.reset();
         moe_runner_.reset();
@@ -755,13 +758,16 @@ public:
 
     std::size_t flush_prefix_state_on_shutdown() override {
         if (!prefix_pool_) return 0;
-        return prefix_pool_->flush_to_prefix_store();
+        const std::size_t flushed = prefix_pool_->flush_to_prefix_store();
+        prefix_flushed_for_unload_ = true;
+        return flushed;
     }
 
     std::size_t shed_cold_prefix_state() override {
         if (!prefix_pool_) return 0;
         const std::size_t flushed = prefix_pool_->flush_to_prefix_store();
         prefix_pool_->cache().clear(); // cold Prefix State shed after flushing
+        prefix_flushed_for_unload_ = true;
         return flushed;
     }
 
@@ -793,6 +799,7 @@ public:
         const std::uint32_t seq_cap =
             static_cast<std::uint32_t>(ids.size()) + gen_cap + 256u;
         ensure_pool_capacity(seq_cap, ids);
+        prefix_flushed_for_unload_ = false;
         return std::make_unique<Session>(*this, ids, seq_cap, callbacks);
     }
 
@@ -1186,6 +1193,7 @@ private:
     typename Traits::ExtraState extra_;
     std::unique_ptr<PrefixPool> prefix_pool_;
     std::unique_ptr<core::PrefixStore> prefix_store_;
+    bool prefix_flushed_for_unload_ = false;
     std::filesystem::path loaded_path_;
     std::string loaded_id_;
     std::uint32_t desired_chunk_tokens_ = core::kDefaultRamResidentPrefillChunkTokens;
@@ -1313,8 +1321,13 @@ public:
 
     void unload() override {
         // The runner owns the Prefix State pool: destroying it flushes to the
-        // attached Prefix Store and releases its ledger reservation. Release
-        // the runner before the store it points at.
+        // attached Prefix Store (unless flush_prefix_state_on_shutdown()
+        // already did) and releases its ledger reservation. Release the runner
+        // before the store it points at.
+        if (runner_ && prefix_flushed_for_unload_) {
+            runner_->prefix_pool().attach_prefix_store(nullptr, 0);
+        }
+        prefix_flushed_for_unload_ = false;
         runner_.reset();
         prefix_store_.reset();
         if (moe_pool_) {
@@ -1379,7 +1392,9 @@ public:
 
     std::size_t flush_prefix_state_on_shutdown() override {
         if (!runner_) return 0;
-        return runner_->prefix_pool().flush_to_prefix_store();
+        const std::size_t flushed = runner_->prefix_pool().flush_to_prefix_store();
+        prefix_flushed_for_unload_ = true;
+        return flushed;
     }
 
     std::size_t shed_cold_prefix_state() override {
@@ -1387,6 +1402,7 @@ public:
         auto& pool = runner_->prefix_pool();
         const std::size_t flushed = pool.flush_to_prefix_store();
         pool.cache().clear(); // cold Prefix State shed after flushing
+        prefix_flushed_for_unload_ = true;
         return flushed;
     }
 
@@ -1419,6 +1435,7 @@ public:
         const GenerationCallbacks& callbacks) override {
         const std::uint32_t seq_cap =
             std::max<std::uint32_t>(1, static_cast<std::uint32_t>(ids.size()) + gen_cap);
+        prefix_flushed_for_unload_ = false;
         return std::make_unique<Session>(*this, ids, seq_cap, callbacks);
     }
 
@@ -1629,6 +1646,7 @@ private:
     std::unique_ptr<core::ExpertStreamedModelPool> moe_pool_;
     std::unique_ptr<core::Qwen4ExpMetalRunner> runner_;
     std::unique_ptr<core::PrefixStore> prefix_store_;
+    bool prefix_flushed_for_unload_ = false;
     std::uint64_t next_branch_ = 1;
     std::vector<std::uint8_t> ple_backing_;
     std::unique_ptr<core::PleTableCache> ple_cache_;

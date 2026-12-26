@@ -524,6 +524,89 @@ TEST_CASE("Slice 1 (Ticket 22): Streaming XxHash64 parity and PrefixCache max_ph
     }
 }
 
+TEST_CASE("Ticket #281: snapshot_flushable_prefixes spills only active branch tips for hybrid models") {
+    PrefixCacheConfig cfg;
+    cfg.page_tokens = 256;
+    cfg.max_physical_pages = 32;
+    cfg.max_ram_bytes = 64ULL << 20;
+    cfg.layers.push_back({0, LayerStateKind::PagedGlobalKV, 4096, 0, 0});
+    cfg.layers.push_back({1, LayerStateKind::OpaqueCheckpointState, 0, 0, 1024});
+    PrefixCache cache(std::move(cfg));
+
+    auto make_cp = [](CheckpointKind kind, std::uint32_t pos, std::uint64_t bid) {
+        PrefixCheckpointData cp;
+        cp.kind = kind;
+        cp.token_pos = pos;
+        cp.branch_id = bid;
+        cp.accounted_bytes = 1024;
+        cp.layer_blobs = {{static_cast<std::uint8_t>(pos & 0xFFu)}};
+        return cp;
+    };
+
+    // Main branch: 2048 tokens with SystemBoundary (512), Periodic (1024, 1536),
+    // and active TurnTip (2048). Only the active TurnTip should be flushed.
+    auto main_tokens = make_tokens(2048, 100);
+    {
+        auto m = cache.lookup(main_tokens);
+        auto p = cache.begin_branch_write(main_tokens, m);
+        cache.commit_branch_write(
+            p.pin_handle, main_tokens, p, /*branch_id=*/1,
+            {make_cp(CheckpointKind::SystemBoundary, 512, 1),
+             make_cp(CheckpointKind::Periodic, 1024, 1),
+             make_cp(CheckpointKind::Periodic, 1536, 1),
+             make_cp(CheckpointKind::TurnTip, 2048, 1)});
+    }
+    const auto single_snaps = cache.snapshot_flushable_prefixes(512);
+    REQUIRE(single_snaps.size() == 1);
+    CHECK(single_snaps[0].tokens.size() == 2048);
+    CHECK(single_snaps[0].is_branch_tip);
+    CHECK(single_snaps[0].checkpoint.kind == CheckpointKind::TurnTip);
+
+    // Extend main branch to 2560 tokens: prior TurnTip at 2048 is demoted.
+    // Still only the single active tip (2560) should be flushed.
+    auto main_ext = make_tokens(2560, 100);
+    {
+        auto m = cache.lookup(main_ext);
+        auto p = cache.begin_branch_write(main_ext, m);
+        cache.commit_branch_write(
+            p.pin_handle, main_ext, p, /*branch_id=*/1,
+            {make_cp(CheckpointKind::TurnTip, 2560, 1)});
+    }
+    const auto ext_snaps = cache.snapshot_flushable_prefixes(512);
+    REQUIRE(ext_snaps.size() == 1);
+    CHECK(ext_snaps[0].tokens.size() == 2560);
+    CHECK(ext_snaps[0].is_branch_tip);
+
+    // Fork a second branch from token 1024 that aborts with only an AbortBoundary
+    // at 1792 (and an intermediate Periodic at 1280). Both the main TurnTip (2560)
+    // and the forked branch's deepest AbortBoundary (1792) should be flushed,
+    // without any historical trunk or intermediate checkpoints.
+    auto fork_tokens = make_tokens(1024, 100);
+    auto fork_tail = make_tokens(768, 9000);
+    fork_tokens.insert(fork_tokens.end(), fork_tail.begin(), fork_tail.end());
+    {
+        auto m = cache.lookup(fork_tokens);
+        auto p = cache.begin_branch_write(fork_tokens, m);
+        cache.commit_branch_write(
+            p.pin_handle, fork_tokens, p, /*branch_id=*/2,
+            {make_cp(CheckpointKind::Periodic, 1280, 2),
+             make_cp(CheckpointKind::AbortBoundary, 1792, 2)});
+    }
+    const auto fork_snaps = cache.snapshot_flushable_prefixes(512);
+    REQUIRE(fork_snaps.size() == 2);
+    bool saw_main = false;
+    bool saw_fork = false;
+    for (const auto& s : fork_snaps) {
+        if (s.tokens.size() == 2560 && s.is_branch_tip) saw_main = true;
+        if (s.tokens.size() == 1792 && !s.is_branch_tip &&
+            s.checkpoint.kind == CheckpointKind::AbortBoundary) {
+            saw_fork = true;
+        }
+    }
+    CHECK(saw_main);
+    CHECK(saw_fork);
+}
+
 TEST_CASE("Ticket #37: Dynamic decode KV Page allocation, TurnTip commit/abort, and pool expansion") {
     PrefixCacheConfig cfg;
     cfg.page_tokens = 256;
