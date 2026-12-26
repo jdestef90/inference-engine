@@ -445,7 +445,7 @@ std::size_t ExpertStreamedModelPool::warm_experts(std::span<const ExpertRef> exp
             break;
         }
         const auto* ext = pack_.find_expert(ref.layer, ref.expert_id);
-        if (!ext) {
+        if (!ext || ext->payload_size > slot_stride_) {
             continue;
         }
         const std::uint64_t key = expert_key(ref.layer, ref.expert_id);
