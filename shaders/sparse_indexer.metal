@@ -55,24 +55,34 @@ struct si_MatmulParams {
 // C[M, N] (F32) = A[M, K] (BF16) * W[N, K]^T, W row-major [N, K] (BF16).
 // W is the GGUF linear layout ([out, in] rows of contiguous inputs), so this is
 // a plain transposed-weight matmul rather than bf16_matmul's [K, N] operand.
+// One simdgroup (32 lanes) cooperates on each output element (m, n) with
+// coalesced reads along K so decode shapes (M=1, N=128/512) saturate the GPU.
 kernel void si_matmul_bf16_nt(device const ushort* a [[buffer(0)]],
                              device const ushort* w [[buffer(1)]],
                              device float* c [[buffer(2)]],
                              constant si_MatmulParams& p [[buffer(3)]],
-                             uint tid [[thread_position_in_grid]]) {
+                             uint3 tgid [[threadgroup_position_in_grid]],
+                             uint3 tid_in_tg [[thread_position_in_threadgroup]],
+                             uint3 tg_size [[threads_per_threadgroup]]) {
+    const uint lane = tid_in_tg.x;
+    const uint sg = tid_in_tg.y;
+    const ulong idx = ulong(tgid.x) * tg_size.y + sg;
     const ulong total = ulong(p.M) * p.N;
-    if (ulong(tid) >= total) {
+    if (idx >= total) {
         return;
     }
-    const uint m = uint(ulong(tid) / p.N);
-    const uint n = uint(ulong(tid) % p.N);
+    const uint m = uint(idx / p.N);
+    const uint n = uint(idx % p.N);
     const ulong a_row = ulong(m) * p.K;
     const ulong w_row = ulong(n) * p.K;
     float acc = 0.0f;
-    for (uint k = 0; k < p.K; ++k) {
+    for (uint k = lane; k < p.K; k += 32u) {
         acc += si_f32_from_bf16(a[a_row + k]) * si_f32_from_bf16(w[w_row + k]);
     }
-    c[tid] = acc;
+    const float sum = simd_sum(acc);
+    if (lane == 0u) {
+        c[idx] = sum;
+    }
 }
 
 struct si_ScoreParams {
@@ -237,6 +247,13 @@ struct si_GatherParams {
     uint compress_ratio;
     uint top_k;
     float attn_scale;
+    uint n_splits;
+};
+
+struct si_GatherCombineParams {
+    uint n_q_heads;
+    uint d_head;
+    uint n_splits;
 };
 
 // Sparse gather attention: the F16 paged-attention online-softmax loop, but the
@@ -319,6 +336,8 @@ kernel void si_gather_attention(
 // Sparse gather attention over Q8_0 KV pages with inline dequantization.
 // Each 32-element block is stored as 34 bytes: half scale `d` followed by
 // 32 signed int8 quants (identical layout to fa_paged_q8_0).
+// When p.n_splits > 1, partitions [0, p.sel_count) across tgid.z and writes
+// online-softmax partials (o, m, l) for si_gather_combine.
 kernel void si_gather_attention_q8_0(
     device const half* q_in [[buffer(0)]],
     device const uchar* k_pages [[buffer(1)]],
@@ -327,6 +346,7 @@ kernel void si_gather_attention_q8_0(
     device const uint* selection [[buffer(4)]],
     device half* out [[buffer(5)]],
     constant si_GatherParams& p [[buffer(6)]],
+    device float* partials [[buffer(7)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint3 tid_in_tg [[thread_position_in_threadgroup]],
     uint3 tg_size [[threads_per_threadgroup]]) {
@@ -351,6 +371,15 @@ kernel void si_gather_attention_q8_0(
         o_reg[b] = 0.0f;
     }
 
+    uint s_begin = 0u;
+    uint s_end = p.sel_count;
+    const uint split = tgid.z;
+    if (p.n_splits > 1u) {
+        const uint per = (p.sel_count + p.n_splits - 1u) / p.n_splits;
+        s_begin = min(p.sel_count, split * per);
+        s_end = min(p.sel_count, s_begin + per);
+    }
+
     const ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * n_blocks * 34;
     const ulong head_stride = ulong(p.page_tokens) * n_blocks * 34;
     const ulong tok_stride = ulong(n_blocks) * 34;
@@ -359,7 +388,7 @@ kernel void si_gather_attention_q8_0(
     float l_prev = 0.0f;
 
     const ulong sel_row = ulong(q_idx) * p.top_k;
-    for (uint s = 0; s < p.sel_count; ++s) {
+    for (uint s = s_begin; s < s_end; ++s) {
         const uint block = selection[sel_row + s];
         const uint pos_begin = block * p.compress_ratio;
         const uint pos_end = min(pos_begin + p.compress_ratio, min(p.kv_len, q_pos + 1u));
@@ -392,8 +421,52 @@ kernel void si_gather_attention_q8_0(
         }
     }
 
+    if (p.n_splits > 1u) {
+        device float* part = partials + (ulong(split) * p.n_q_heads + qh) * (p.d_head + 2u);
+        for (uint b = 0; b < n_blocks; ++b) {
+            part[(b << 5) + lane] = o_reg[b];
+        }
+        if (lane == 0u) {
+            part[p.d_head] = m_prev;
+            part[p.d_head + 1u] = l_prev;
+        }
+        return;
+    }
+
     const float inv_l = (l_prev > 0.0f) ? (1.0f / l_prev) : 0.0f;
     for (uint b = 0; b < n_blocks; ++b) {
         out[q_base + (b << 5) + lane] = half(o_reg[b] * inv_l);
     }
+}
+
+// Split-K combine for si_gather_attention_q8_0 (M == 1). One threadgroup per
+// query head, one thread per head-dim element.
+kernel void si_gather_combine(
+    device const float* partials [[buffer(0)]],
+    device half* out [[buffer(1)]],
+    constant si_GatherCombineParams& p [[buffer(2)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]]) {
+    const uint qh = tgid.x;
+    const uint d = tid.x;
+    if (d >= p.d_head) {
+        return;
+    }
+    float m = -INFINITY;
+    for (uint s = 0u; s < p.n_splits; ++s) {
+        m = max(m, partials[(ulong(s) * p.n_q_heads + qh) * (p.d_head + 2u) + p.d_head]);
+    }
+    if (m == -INFINITY) {
+        out[ulong(qh) * p.d_head + d] = half(0.0f);
+        return;
+    }
+    float l = 0.0f;
+    float o = 0.0f;
+    for (uint s = 0u; s < p.n_splits; ++s) {
+        const ulong base = (ulong(s) * p.n_q_heads + qh) * (p.d_head + 2u);
+        const float w = exp(partials[base + p.d_head] - m);
+        l += partials[base + p.d_head + 1u] * w;
+        o += partials[base + d] * w;
+    }
+    out[ulong(qh) * p.d_head + d] = half(o / max(l, 1e-30f));
 }

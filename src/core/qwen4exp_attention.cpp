@@ -328,7 +328,7 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
                                 sizeof(std::uint16_t),
                             M * idx_k_dim);
 
-        if (kv_len > top_k) {
+        if (n_blocks > top_k) {
             const std::size_t scores_bytes =
                 static_cast<std::size_t>(kIndexerQueryTile) * n_blocks * sizeof(float);
             const std::size_t selection_bytes =
@@ -372,15 +372,32 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
                                          ? attn_cfg_.attn_scale
                                          : 1.0f / std::sqrt(static_cast<float>(cfg_.d_head));
             if (attn_cfg_.kv_type == metal::KvQuantType::Q8_0) {
-                ix.encode_gather_attention_q8_0(cmd_buf,
-                                                sb, off_q_,
-                                                kv.k_pages, kv.v_pages, kv.page_table,
-                                                idx_selection_.native_buffer(), 0,
-                                                sb, off_attn_out_,
-                                                chunk.start_pos, M, kv_len,
-                                                std::min(top_k, n_blocks), cr, top_k,
-                                                cfg_.n_q_heads, cfg_.n_kv_heads, cfg_.d_head,
-                                                attn_cfg_.page_tokens, attn_scale);
+                std::uint32_t max_splits = 8;
+                if (const char* e = std::getenv("M1INFER_Q4_ATTN_SPLITS")) {
+                    max_splits = static_cast<std::uint32_t>(std::max(1, std::atoi(e)));
+                }
+                const std::uint32_t sel_count = std::min(top_k, n_blocks);
+                std::uint32_t n_splits = 1;
+                if (M == 1 && sel_count >= 64 && max_splits > 1) {
+                    n_splits = std::min<std::uint32_t>(max_splits, 8u);
+                    const std::size_t need = static_cast<std::size_t>(n_splits) *
+                                             cfg_.n_q_heads * (cfg_.d_head + 2u) * sizeof(float);
+                    if (!split_partials_.valid() || split_partials_.size() < need) {
+                        split_partials_ = metal::ZeroCopyBuffer(need);
+                    }
+                }
+                ix.encode_gather_attention_q8_0(
+                    cmd_buf,
+                    sb, off_q_,
+                    kv.k_pages, kv.v_pages, kv.page_table,
+                    idx_selection_.native_buffer(), 0,
+                    sb, off_attn_out_,
+                    chunk.start_pos, M, kv_len,
+                    sel_count, cr, top_k,
+                    cfg_.n_q_heads, cfg_.n_kv_heads, cfg_.d_head,
+                    attn_cfg_.page_tokens, attn_scale,
+                    n_splits > 1 ? split_partials_.native_buffer() : nullptr,
+                    n_splits);
             } else {
                 ix.encode_gather_attention(cmd_buf,
                                            sb, off_q_,

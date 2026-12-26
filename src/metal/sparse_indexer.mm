@@ -52,6 +52,13 @@ struct si_GatherParams {
     std::uint32_t compress_ratio;
     std::uint32_t top_k;
     float attn_scale;
+    std::uint32_t n_splits;
+};
+
+struct si_GatherCombineParams {
+    std::uint32_t n_q_heads;
+    std::uint32_t d_head;
+    std::uint32_t n_splits;
 };
 
 constexpr NSUInteger kThreads = 256;
@@ -63,6 +70,7 @@ NSUInteger group_count(NSUInteger total, NSUInteger tg) {
 
 void encode_gather_attention_impl(const char* op_name,
                                   id<MTLComputePipelineState> pipeline,
+                                  id<MTLComputePipelineState> combine_pipeline,
                                   void* cmd_buf,
                                   const void* q_f16,
                                   std::size_t q_offset,
@@ -83,7 +91,9 @@ void encode_gather_attention_impl(const char* op_name,
                                   std::uint32_t n_kv_heads,
                                   std::uint32_t d_head,
                                   std::uint32_t page_tokens,
-                                  float attn_scale) {
+                                  float attn_scale,
+                                  void* split_partials,
+                                  std::uint32_t n_splits) {
     if (q_f16 == nullptr || k_pages == nullptr || v_pages == nullptr ||
         page_table == nullptr || selection_u32 == nullptr || out_f16 == nullptr) {
         throw std::invalid_argument(std::string(op_name) + ": buffers cannot be null");
@@ -100,9 +110,12 @@ void encode_gather_attention_impl(const char* op_name,
         throw std::invalid_argument(std::string(op_name) +
                                     ": n_q_heads must be a multiple of n_kv_heads");
     }
+    const bool use_split = (combine_pipeline != nil) && n_q_tokens == 1u &&
+                           n_splits > 1u && split_partials != nullptr;
+    const std::uint32_t eff_splits = use_split ? n_splits : 1u;
     const si_GatherParams params{n_q_heads, n_kv_heads, d_head, page_tokens, q_start_pos,
                                  n_q_tokens, kv_len, sel_count, compress_ratio, top_k,
-                                 attn_scale};
+                                 attn_scale, eff_splits};
     detail::ScopedComputeEncoder se(cmd_buf);
     id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pipeline];
@@ -113,11 +126,26 @@ void encode_gather_attention_impl(const char* op_name,
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(selection_u32) offset:selection_offset atIndex:4];
     [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:5];
     [enc setBytes:&params length:sizeof(params) atIndex:6];
+    if (combine_pipeline != nil) {
+        void* partials = use_split ? split_partials : out_f16;
+        [enc setBuffer:(__bridge id<MTLBuffer>)partials offset:use_split ? 0 : out_offset
+                atIndex:7];
+    }
 
     const NSUInteger sg_per_tg = (n_q_tokens >= 4) ? 4 : n_q_tokens;
     const NSUInteger n_q_tiles = (n_q_tokens + sg_per_tg - 1) / sg_per_tg;
-    [enc dispatchThreadgroups:MTLSizeMake(n_q_tiles, n_q_heads, 1)
+    [enc dispatchThreadgroups:MTLSizeMake(n_q_tiles, n_q_heads, eff_splits)
         threadsPerThreadgroup:MTLSizeMake(32, sg_per_tg, 1)];
+    if (use_split) {
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        const si_GatherCombineParams cp{n_q_heads, d_head, eff_splits};
+        [enc setComputePipelineState:combine_pipeline];
+        [enc setBuffer:(__bridge id<MTLBuffer>)split_partials offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:1];
+        [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(n_q_heads, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(d_head, 1, 1)];
+    }
 }
 
 } // namespace
@@ -131,6 +159,7 @@ struct SparseIndexer::Impl {
     id<MTLComputePipelineState> topk = nil;
     id<MTLComputePipelineState> gather = nil;
     id<MTLComputePipelineState> gather_q8_0 = nil;
+    id<MTLComputePipelineState> gather_combine = nil;
 };
 
 SparseIndexer::SparseIndexer(void* device, ShaderRuntime& runtime)
@@ -146,6 +175,7 @@ SparseIndexer::SparseIndexer(void* device, ShaderRuntime& runtime)
     impl_->topk = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_topk");
     impl_->gather = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_gather_attention");
     impl_->gather_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_gather_attention_q8_0");
+    impl_->gather_combine = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_gather_combine");
 }
 
 SparseIndexer::~SparseIndexer() = default;
@@ -221,8 +251,9 @@ void SparseIndexer::encode_matmul_bf16_nt(void* cmd_buf,
     [enc setBuffer:(__bridge id<MTLBuffer>)c_f32 offset:c_offset atIndex:2];
     [enc setBytes:&params length:sizeof(params) atIndex:3];
     const NSUInteger total = static_cast<NSUInteger>(M) * N;
-    [enc dispatchThreadgroups:MTLSizeMake(group_count(total, kThreads), 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(kThreads, 1, 1)];
+    const NSUInteger sg_per_tg = (total <= 64) ? 1 : ((total <= 128) ? 2 : 4);
+    [enc dispatchThreadgroups:MTLSizeMake(group_count(total, sg_per_tg), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, sg_per_tg, 1)];
 }
 
 void SparseIndexer::encode_scores(void* cmd_buf,
@@ -313,10 +344,12 @@ void SparseIndexer::encode_gather_attention(void* cmd_buf,
                                             float attn_scale) {
     encode_gather_attention_impl("SparseIndexer::encode_gather_attention",
                                  impl_->gather,
+                                 nil,
                                  cmd_buf, q_f16, q_offset, k_pages, v_pages, page_table,
                                  selection_u32, selection_offset, out_f16, out_offset,
                                  q_start_pos, n_q_tokens, kv_len, sel_count, compress_ratio,
-                                 top_k, n_q_heads, n_kv_heads, d_head, page_tokens, attn_scale);
+                                 top_k, n_q_heads, n_kv_heads, d_head, page_tokens, attn_scale,
+                                 nullptr, 1);
 }
 
 void SparseIndexer::encode_gather_attention_q8_0(void* cmd_buf,
@@ -339,13 +372,17 @@ void SparseIndexer::encode_gather_attention_q8_0(void* cmd_buf,
                                                  std::uint32_t n_kv_heads,
                                                  std::uint32_t d_head,
                                                  std::uint32_t page_tokens,
-                                                 float attn_scale) {
+                                                 float attn_scale,
+                                                 void* split_partials,
+                                                 std::uint32_t n_splits) {
     encode_gather_attention_impl("SparseIndexer::encode_gather_attention_q8_0",
                                  impl_->gather_q8_0,
+                                 impl_->gather_combine,
                                  cmd_buf, q_f16, q_offset, k_pages, v_pages, page_table,
                                  selection_u32, selection_offset, out_f16, out_offset,
                                  q_start_pos, n_q_tokens, kv_len, sel_count, compress_ratio,
-                                 top_k, n_q_heads, n_kv_heads, d_head, page_tokens, attn_scale);
+                                 top_k, n_q_heads, n_kv_heads, d_head, page_tokens, attn_scale,
+                                 split_partials, n_splits);
 }
 
 } // namespace m1infer::metal
