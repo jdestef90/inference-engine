@@ -164,6 +164,8 @@ std::string gemv_kernel_name(QuantType t) { return "gemv_" + std::string(quant_s
 
 std::string gemv_batch_kernel_name(QuantType t) { return "gemv_batch_" + std::string(quant_suffix(t)); }
 
+std::string mul_mv_mma_kernel_name(QuantType t) { return "kernel_mul_mv_mma_" + std::string(quant_suffix(t)); }
+
 std::string gemm_kernel_name(QuantType t) { return "gemm_" + std::string(quant_suffix(t)); }
 
 std::string embed_kernel_name(QuantType t) {
@@ -242,6 +244,7 @@ struct DenseKernels::Impl {
     // std::string name and hashing it on every dispatch.
     id<MTLComputePipelineState> gemv_pso[kQuantTypeCount] = {};
     id<MTLComputePipelineState> gemv_batch_pso[kQuantTypeCount] = {};
+    id<MTLComputePipelineState> mul_mv_mma_pso[kQuantTypeCount] = {};
     std::unordered_map<GemmPsoKey, id<MTLComputePipelineState>, GemmPsoKeyHash> gemm_pso;
     // Flagged half-operand MMA Q8_0 GEMM (#116); resolved only when asked for.
     id<MTLComputePipelineState> gemm_q8_half_mma_pso = nil;
@@ -268,6 +271,11 @@ struct DenseKernels::Impl {
     id<MTLComputePipelineState> gemv_batch(QuantType t) {
         auto& slot = gemv_batch_pso[static_cast<unsigned>(t)];
         if (slot == nil) slot = pso(gemv_batch_kernel_name(t).c_str());
+        return slot;
+    }
+    id<MTLComputePipelineState> mul_mv_mma(QuantType t) {
+        auto& slot = mul_mv_mma_pso[static_cast<unsigned>(t)];
+        if (slot == nil) slot = pso(mul_mv_mma_kernel_name(t).c_str());
         return slot;
     }
     id<MTLComputePipelineState> gemm(QuantType t, std::uint32_t K, std::uint32_t N,
@@ -692,9 +700,20 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
     if (M == 0 || N == 0 || K == 0) {
         return;
     }
-    if (M > 8u) {
+    if (M > 16u) {
         encode_gemm(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset, y_buf, y_offset,
                     M, N, K, x_is_f16, y_is_f16);
+        return;
+    }
+    if (M > 8u) {
+        if (wtype != QuantType::IQ4_NL && wtype != QuantType::IQ3_S &&
+            wtype != QuantType::Q5_0) {
+            encode_mul_mv_mma(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset,
+                              y_buf, y_offset, M, N, K, x_is_f16, y_is_f16, add_to_y);
+        } else {
+            encode_gemm(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset,
+                        y_buf, y_offset, M, N, K, x_is_f16, y_is_f16);
+        }
         return;
     }
     id<MTLBuffer> w = (__bridge id<MTLBuffer>)const_cast<void*>(w_buf);
@@ -761,6 +780,51 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
         threadsPerThreadgroup:MTLSizeMake(kThreadsPerTG, 1, 1)];
 }
 
+void DenseKernels::encode_mul_mv_mma(void* command_buffer,
+                                     QuantType wtype,
+                                     const void* w_buf,
+                                     std::size_t w_offset,
+                                     const void* x_buf,
+                                     std::size_t x_offset,
+                                     void* y_buf,
+                                     std::size_t y_offset,
+                                     std::uint32_t M,
+                                     std::uint32_t N,
+                                     std::uint32_t K,
+                                     bool x_is_f16,
+                                     bool y_is_f16,
+                                     bool add_to_y) {
+    if (M == 0 || N == 0 || K == 0) {
+        return;
+    }
+    id<MTLBuffer> w = (__bridge id<MTLBuffer>)const_cast<void*>(w_buf);
+    id<MTLBuffer> x = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
+    id<MTLBuffer> y = (__bridge id<MTLBuffer>)y_buf;
+
+    id<MTLComputePipelineState> pso = impl_->mul_mv_mma(wtype);
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:w offset:w_offset atIndex:0];
+    [enc setBuffer:x offset:x_offset atIndex:1];
+    [enc setBuffer:y offset:y_offset atIndex:2];
+
+    GemmParams params{
+        M,
+        N,
+        K,
+        (x_is_f16 ? 1u : 0u) | (y_is_f16 ? 2u : 0u) | (add_to_y ? 4u : 0u),
+    };
+    [enc setBytes:&params length:sizeof(params) atIndex:3];
+
+    // 4 simdgroups per threadgroup, 8 output rows per simdgroup = 32 rows/TG,
+    // zero shared memory.
+    constexpr std::uint32_t kRowsPerTG = 32u;
+    constexpr std::uint32_t kThreadsPerTG = 128u;
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kRowsPerTG), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(kThreadsPerTG, 1, 1)];
+}
+
 void DenseKernels::encode_linear(void* command_buffer,
                                  QuantType wtype,
                                  const void* w_buf,
@@ -775,16 +839,16 @@ void DenseKernels::encode_linear(void* command_buffer,
                                  bool x_is_f16,
                                  bool y_is_f16,
                                  bool force_gemm) {
-    // M=1 shares the batch kernel with MTP verification: a row is computed
-    // by the same code for any M, so a verified row is bit-identical to the
-    // same row decoded one token at a time. At M=1 the batch kernels with an
-    // R=4 mapping recover the dedicated GEMV's row sharing.
+    // M=1..8 share the batch kernel with MTP verification: a row is computed
+    // by the same code for any M <= 8, so a verified row is bit-identical to
+    // the same row decoded one token at a time. M=9..16 route through the
+    // zero-smem kernel_mul_mv_mma_* kernels inside encode_gemv_batch.
     //
     // force_gemm (prefill only) keeps a chunk's arithmetic independent of its
     // size: the tiled GEMM computes every row in the same K order regardless
     // of M, so chunk=1 and chunk=2048 produce identical rows. Decode and MTP
     // verification never set it.
-    if (M <= 8u && !force_gemm) {
+    if (M <= 16u && !force_gemm) {
         encode_gemv_batch(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset,
                           y_buf, y_offset, M, N, K, x_is_f16, y_is_f16);
     } else {
@@ -815,7 +879,7 @@ void DenseKernels::encode_linear_add(void* command_buffer,
     const bool fused_supported =
         wtype == QuantType::Q8_0 || wtype == QuantType::Q4_K ||
         wtype == QuantType::Q5_K || wtype == QuantType::Q6_K;
-    if (M <= 8u && !force_gemm && fused_supported) {
+    if (M <= 16u && !force_gemm && fused_supported) {
         encode_gemv_batch(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset,
                           y_buf, y_offset, M, N, K, x_is_f16, y_is_f16, /*add_to_y=*/true);
         return;

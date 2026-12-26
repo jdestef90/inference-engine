@@ -1589,3 +1589,624 @@ kernel void gemv_multi_iq4_xs(device const block_iq4_xs* W0 [[buffer(0)]],
         store_act_f32(y, row, a0, y_f16);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Zero-shared-memory simdgroup_matrix MMA kernels for small M (2 <= M <= 16).
+//
+// Each threadgroup runs 4 simdgroups (128 threads); each simdgroup computes
+// an M x 8 output tile (M <= 16, split into two 8x8 FP32 accumulators when
+// M > 8), giving 32 output rows per threadgroup with ZERO threadgroup memory
+// and ZERO threadgroup barriers.
+//
+// All operands are populated directly in registers via thread_elements()
+// using the Apple Silicon 8x8 simdgroup_matrix lane mapping:
+//   r = ((tiisg >> 2) & 6u) | ((tiisg >> 1) & 1u)   in 0..7
+//   c = (tiisg & 4u) | ((tiisg & 1u) << 1)          in {0, 2, 4, 6}
+//   thread_elements()[0] -> (r, c), thread_elements()[1] -> (r, c + 1)
+//
+// For A = X[m_base..m_base+7, k0..k0+7]: (r, c..c+1) = (m_in, k_in..k_in+1).
+// For B = W[row0..row0+7, k0..k0+7]^T:   (r, c..c+1) = (k_in, n_in..n_in+1).
+// ---------------------------------------------------------------------------
+
+#define MMA_NSG 4u
+#define MMA_ROWS_PER_TG (MMA_NSG * 8u)
+
+inline void mma_sg_rc(uint tiisg, thread uint& r, thread uint& c) {
+    const uint qid = tiisg >> 2;
+    r = (qid & 4u) | ((tiisg >> 1) & 3u);
+    c = ((qid & 2u) << 1) | ((tiisg & 1u) << 1);
+}
+
+inline simdgroup_half8x8 mma_load_a_h(device const void* x, uint m_base, uint k0,
+                                      uint M, uint K, uint r, uint c, bool x_f16) {
+    simdgroup_half8x8 A;
+    const uint gm = m_base + r;
+    const uint gk = k0 + c;
+    half e0 = 0.0h;
+    half e1 = 0.0h;
+    if (gm < M) {
+        const size_t base = size_t(gm) * K + gk;
+        if (x_f16) {
+            device const half* xh = reinterpret_cast<device const half*>(x);
+            if (gk + 1u < K) {
+                const half2 v = *reinterpret_cast<device const half2*>(xh + base);
+                e0 = v.x;
+                e1 = v.y;
+            } else if (gk < K) {
+                e0 = xh[base];
+            }
+        } else {
+            device const float* xf = reinterpret_cast<device const float*>(x);
+            if (gk + 1u < K) {
+                e0 = half(xf[base]);
+                e1 = half(xf[base + 1u]);
+            } else if (gk < K) {
+                e0 = half(xf[base]);
+            }
+        }
+    }
+    A.thread_elements()[0] = e0;
+    A.thread_elements()[1] = e1;
+    return A;
+}
+
+inline simdgroup_float8x8 mma_load_a_f(device const void* x, uint m_base, uint k0,
+                                       uint M, uint K, uint r, uint c, bool x_f16) {
+    simdgroup_float8x8 A;
+    const uint gm = m_base + r;
+    const uint gk = k0 + c;
+    float e0 = 0.0f;
+    float e1 = 0.0f;
+    if (gm < M) {
+        const size_t base = size_t(gm) * K + gk;
+        if (x_f16) {
+            device const half* xh = reinterpret_cast<device const half*>(x);
+            if (gk + 1u < K) {
+                const half2 v = *reinterpret_cast<device const half2*>(xh + base);
+                e0 = float(v.x);
+                e1 = float(v.y);
+            } else if (gk < K) {
+                e0 = float(xh[base]);
+            }
+        } else {
+            device const float* xf = reinterpret_cast<device const float*>(x);
+            if (gk + 1u < K) {
+                e0 = xf[base];
+                e1 = xf[base + 1u];
+            } else if (gk < K) {
+                e0 = xf[base];
+            }
+        }
+    }
+    A.thread_elements()[0] = e0;
+    A.thread_elements()[1] = e1;
+    return A;
+}
+
+inline void mma_store_8x8(device void* y, thread const simdgroup_float8x8& C,
+                          uint m_base, uint M, uint N, uint row0,
+                          uint r, uint c, bool y_f16, bool add_to_y) {
+    const uint gm = m_base + r;
+    if (gm >= M) {
+        return;
+    }
+    const uint gn0 = row0 + c;
+    const uint gn1 = gn0 + 1u;
+    const size_t row_off = size_t(gm) * N;
+    if (gn0 < N) {
+        gemv_store_or_add_f32(y, row_off + gn0, C.thread_elements()[0], y_f16, add_to_y);
+    }
+    if (gn1 < N) {
+        gemv_store_or_add_f32(y, row_off + gn1, C.thread_elements()[1], y_f16, add_to_y);
+    }
+}
+
+kernel void kernel_mul_mv_mma_f32(device const float* W [[buffer(0)]],
+                                  device const void* x [[buffer(1)]],
+                                  device void* y [[buffer(2)]],
+                                  constant GemmParams& p [[buffer(3)]],
+                                  uint tgpig [[threadgroup_position_in_grid]],
+                                  uint tiisg [[thread_index_in_simdgroup]],
+                                  uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgpig * MMA_NSG + sgitg) * 8u;
+    if (row0 >= p.N) {
+        return;
+    }
+    const uint M = min(p.M, 16u);
+    const uint N = p.N;
+    const uint K = p.K;
+    const bool x_f16 = (p.flags & 1u) != 0u;
+    const bool y_f16 = (p.flags & 2u) != 0u;
+    const bool add_to_y = (p.flags & 4u) != 0u;
+    const bool has_m1 = (M > 8u);
+
+    uint r, c;
+    mma_sg_rc(tiisg, r, c);
+
+    const uint gn0 = row0 + c;
+    const uint gn1 = gn0 + 1u;
+    const bool v0 = (gn0 < N);
+    const bool v1 = (gn1 < N);
+    device const float* w0 = W + size_t(gn0) * K;
+    device const float* w1 = W + size_t(gn1) * K;
+
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < K; k0 += 8u) {
+        const uint gk = k0 + r;
+        simdgroup_float8x8 B;
+        if (gk < K) {
+            B.thread_elements()[0] = v0 ? w0[gk] : 0.0f;
+            B.thread_elements()[1] = v1 ? w1[gk] : 0.0f;
+        } else {
+            B.thread_elements()[0] = 0.0f;
+            B.thread_elements()[1] = 0.0f;
+        }
+        const simdgroup_float8x8 A0 = mma_load_a_f(x, 0u, k0, M, K, r, c, x_f16);
+        simdgroup_multiply_accumulate(acc0, A0, B, acc0);
+        if (has_m1) {
+            const simdgroup_float8x8 A1 = mma_load_a_f(x, 8u, k0, M, K, r, c, x_f16);
+            simdgroup_multiply_accumulate(acc1, A1, B, acc1);
+        }
+    }
+
+    mma_store_8x8(y, acc0, 0u, M, N, row0, r, c, y_f16, add_to_y);
+    if (has_m1) {
+        mma_store_8x8(y, acc1, 8u, M, N, row0, r, c, y_f16, add_to_y);
+    }
+}
+
+kernel void kernel_mul_mv_mma_f16(device const half* W [[buffer(0)]],
+                                  device const void* x [[buffer(1)]],
+                                  device void* y [[buffer(2)]],
+                                  constant GemmParams& p [[buffer(3)]],
+                                  uint tgpig [[threadgroup_position_in_grid]],
+                                  uint tiisg [[thread_index_in_simdgroup]],
+                                  uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgpig * MMA_NSG + sgitg) * 8u;
+    if (row0 >= p.N) {
+        return;
+    }
+    const uint M = min(p.M, 16u);
+    const uint N = p.N;
+    const uint K = p.K;
+    const bool x_f16 = (p.flags & 1u) != 0u;
+    const bool y_f16 = (p.flags & 2u) != 0u;
+    const bool add_to_y = (p.flags & 4u) != 0u;
+    const bool has_m1 = (M > 8u);
+
+    uint r, c;
+    mma_sg_rc(tiisg, r, c);
+
+    const uint gn0 = row0 + c;
+    const uint gn1 = gn0 + 1u;
+    const bool v0 = (gn0 < N);
+    const bool v1 = (gn1 < N);
+    device const half* w0 = W + size_t(gn0) * K;
+    device const half* w1 = W + size_t(gn1) * K;
+
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < K; k0 += 8u) {
+        const uint gk = k0 + r;
+        simdgroup_half8x8 B;
+        if (gk < K) {
+            B.thread_elements()[0] = v0 ? w0[gk] : 0.0h;
+            B.thread_elements()[1] = v1 ? w1[gk] : 0.0h;
+        } else {
+            B.thread_elements()[0] = 0.0h;
+            B.thread_elements()[1] = 0.0h;
+        }
+        const simdgroup_half8x8 A0 = mma_load_a_h(x, 0u, k0, M, K, r, c, x_f16);
+        simdgroup_multiply_accumulate(acc0, A0, B, acc0);
+        if (has_m1) {
+            const simdgroup_half8x8 A1 = mma_load_a_h(x, 8u, k0, M, K, r, c, x_f16);
+            simdgroup_multiply_accumulate(acc1, A1, B, acc1);
+        }
+    }
+
+    mma_store_8x8(y, acc0, 0u, M, N, row0, r, c, y_f16, add_to_y);
+    if (has_m1) {
+        mma_store_8x8(y, acc1, 8u, M, N, row0, r, c, y_f16, add_to_y);
+    }
+}
+
+kernel void kernel_mul_mv_mma_q8_0(device const block_q8_0* W [[buffer(0)]],
+                                   device const void* x [[buffer(1)]],
+                                   device void* y [[buffer(2)]],
+                                   constant GemmParams& p [[buffer(3)]],
+                                   uint tgpig [[threadgroup_position_in_grid]],
+                                   uint tiisg [[thread_index_in_simdgroup]],
+                                   uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgpig * MMA_NSG + sgitg) * 8u;
+    if (row0 >= p.N) {
+        return;
+    }
+    const uint M = min(p.M, 16u);
+    const uint N = p.N;
+    const uint K = p.K;
+    const uint nb = K / QK8_0;
+    const bool x_f16 = (p.flags & 1u) != 0u;
+    const bool y_f16 = (p.flags & 2u) != 0u;
+    const bool add_to_y = (p.flags & 4u) != 0u;
+    const bool has_m1 = (M > 8u);
+
+    uint r, c;
+    mma_sg_rc(tiisg, r, c);
+
+    const uint gn0 = row0 + c;
+    const uint gn1 = gn0 + 1u;
+    const bool v0 = (gn0 < N);
+    const bool v1 = (gn1 < N);
+    device const block_q8_0* w0 = W + size_t(gn0) * nb;
+    device const block_q8_0* w1 = W + size_t(gn1) * nb;
+
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint ib = 0u; ib < nb; ++ib) {
+        const float d0 = v0 ? float(w0[ib].d) : 0.0f;
+        const float d1 = v1 ? float(w1[ib].d) : 0.0f;
+        const uint k_blk = ib * QK8_0;
+
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            const uint k0 = k_blk + ks;
+            const uint q_idx = ks + r;
+            simdgroup_float8x8 B;
+            B.thread_elements()[0] = v0 ? (d0 * float(w0[ib].qs[q_idx])) : 0.0f;
+            B.thread_elements()[1] = v1 ? (d1 * float(w1[ib].qs[q_idx])) : 0.0f;
+
+            const simdgroup_float8x8 A0 = mma_load_a_f(x, 0u, k0, M, K, r, c, x_f16);
+            simdgroup_multiply_accumulate(acc0, A0, B, acc0);
+            if (has_m1) {
+                const simdgroup_float8x8 A1 = mma_load_a_f(x, 8u, k0, M, K, r, c, x_f16);
+                simdgroup_multiply_accumulate(acc1, A1, B, acc1);
+            }
+        }
+    }
+
+    mma_store_8x8(y, acc0, 0u, M, N, row0, r, c, y_f16, add_to_y);
+    if (has_m1) {
+        mma_store_8x8(y, acc1, 8u, M, N, row0, r, c, y_f16, add_to_y);
+    }
+}
+
+inline void q4k_sub_scale_min(device const block_q4_k* b, uint j,
+                              thread float& sc, thread float& mn) {
+    const float d = float(b->d);
+    const float dmin = float(b->dmin);
+    uint8_t s, m;
+    if (j < 4u) {
+        s = b->scales[j] & 63u;
+        m = b->scales[j + 4u] & 63u;
+    } else {
+        s = (b->scales[j + 4u] & 0x0Fu) | ((b->scales[j - 4u] >> 6) << 4);
+        m = (b->scales[j + 4u] >> 4) | ((b->scales[j] >> 6) << 4);
+    }
+    sc = d * float(s);
+    mn = dmin * float(m);
+}
+
+inline float q4k_dequant_elem(device const block_q4_k* b, uint k_in_blk, float sc, float mn) {
+    const uint j = k_in_blk >> 5;           // 0..7
+    const uint pair = j >> 1;               // 0..3 (64-element group)
+    const bool is_hi = (j & 1u) != 0u;
+    const uint byte_idx = pair * 32u + (k_in_blk & 31u);
+    const uint qbyte = uint(b->qs[byte_idx]);
+    const uint q4 = is_hi ? (qbyte >> 4) : (qbyte & 0x0Fu);
+    return sc * float(q4) - mn;
+}
+
+kernel void kernel_mul_mv_mma_q4_k(device const block_q4_k* W [[buffer(0)]],
+                                   device const void* x [[buffer(1)]],
+                                   device void* y [[buffer(2)]],
+                                   constant GemmParams& p [[buffer(3)]],
+                                   uint tgpig [[threadgroup_position_in_grid]],
+                                   uint tiisg [[thread_index_in_simdgroup]],
+                                   uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgpig * MMA_NSG + sgitg) * 8u;
+    if (row0 >= p.N) {
+        return;
+    }
+    const uint M = min(p.M, 16u);
+    const uint N = p.N;
+    const uint K = p.K;
+    const uint nb = K / QK_K;
+    const bool x_f16 = (p.flags & 1u) != 0u;
+    const bool y_f16 = (p.flags & 2u) != 0u;
+    const bool add_to_y = (p.flags & 4u) != 0u;
+    const bool has_m1 = (M > 8u);
+
+    uint r, c;
+    mma_sg_rc(tiisg, r, c);
+
+    const uint gn0 = row0 + c;
+    const uint gn1 = gn0 + 1u;
+    const bool v0 = (gn0 < N);
+    const bool v1 = (gn1 < N);
+    device const block_q4_k* w0 = W + size_t(gn0) * nb;
+    device const block_q4_k* w1 = W + size_t(gn1) * nb;
+
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint ib = 0u; ib < nb; ++ib) {
+        device const block_q4_k* b0 = w0 + ib;
+        device const block_q4_k* b1 = w1 + ib;
+        const uint k_blk = ib * QK_K;
+        for (uint j = 0u; j < 8u; ++j) {
+            float sc0 = 0.0f, mn0 = 0.0f, sc1 = 0.0f, mn1 = 0.0f;
+            if (v0) q4k_sub_scale_min(b0, j, sc0, mn0);
+            if (v1) q4k_sub_scale_min(b1, j, sc1, mn1);
+            const uint k_sub = j * 32u;
+            for (uint ks = 0u; ks < 32u; ks += 8u) {
+                const uint k_in = k_sub + ks + r;
+                const uint k0 = k_blk + k_sub + ks;
+                simdgroup_float8x8 B;
+                B.thread_elements()[0] = v0 ? q4k_dequant_elem(b0, k_in, sc0, mn0) : 0.0f;
+                B.thread_elements()[1] = v1 ? q4k_dequant_elem(b1, k_in, sc1, mn1) : 0.0f;
+                const simdgroup_float8x8 A0 = mma_load_a_f(x, 0u, k0, M, K, r, c, x_f16);
+                simdgroup_multiply_accumulate(acc0, A0, B, acc0);
+                if (has_m1) {
+                    const simdgroup_float8x8 A1 = mma_load_a_f(x, 8u, k0, M, K, r, c, x_f16);
+                    simdgroup_multiply_accumulate(acc1, A1, B, acc1);
+                }
+            }
+        }
+    }
+
+    mma_store_8x8(y, acc0, 0u, M, N, row0, r, c, y_f16, add_to_y);
+    if (has_m1) {
+        mma_store_8x8(y, acc1, 8u, M, N, row0, r, c, y_f16, add_to_y);
+    }
+}
+
+inline void q5k_sub_scale_min(device const block_q5_k* b, uint j,
+                              thread float& sc, thread float& mn) {
+    const float d = float(b->d);
+    const float dmin = float(b->dmin);
+    uint8_t s, m;
+    if (j < 4u) {
+        s = b->scales[j] & 63u;
+        m = b->scales[j + 4u] & 63u;
+    } else {
+        s = (b->scales[j + 4u] & 0x0Fu) | ((b->scales[j - 4u] >> 6) << 4);
+        m = (b->scales[j + 4u] >> 4) | ((b->scales[j] >> 6) << 4);
+    }
+    sc = d * float(s);
+    mn = dmin * float(m);
+}
+
+inline float q5k_dequant_elem(device const block_q5_k* b, uint k_in_blk, float sc, float mn) {
+    const uint j = k_in_blk >> 5;           // 0..7
+    const uint pair = j >> 1;               // 0..3
+    const bool is_hi = (j & 1u) != 0u;
+    const uint l = k_in_blk & 31u;
+    const uint qbyte = uint(b->qs[pair * 32u + l]);
+    const uint q4 = is_hi ? (qbyte >> 4) : (qbyte & 0x0Fu);
+    const uint qh = ((uint(b->qh[l]) >> j) & 1u) << 4;
+    return sc * float(q4 | qh) - mn;
+}
+
+kernel void kernel_mul_mv_mma_q5_k(device const block_q5_k* W [[buffer(0)]],
+                                   device const void* x [[buffer(1)]],
+                                   device void* y [[buffer(2)]],
+                                   constant GemmParams& p [[buffer(3)]],
+                                   uint tgpig [[threadgroup_position_in_grid]],
+                                   uint tiisg [[thread_index_in_simdgroup]],
+                                   uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgpig * MMA_NSG + sgitg) * 8u;
+    if (row0 >= p.N) {
+        return;
+    }
+    const uint M = min(p.M, 16u);
+    const uint N = p.N;
+    const uint K = p.K;
+    const uint nb = K / QK_K;
+    const bool x_f16 = (p.flags & 1u) != 0u;
+    const bool y_f16 = (p.flags & 2u) != 0u;
+    const bool add_to_y = (p.flags & 4u) != 0u;
+    const bool has_m1 = (M > 8u);
+
+    uint r, c;
+    mma_sg_rc(tiisg, r, c);
+
+    const uint gn0 = row0 + c;
+    const uint gn1 = gn0 + 1u;
+    const bool v0 = (gn0 < N);
+    const bool v1 = (gn1 < N);
+    device const block_q5_k* w0 = W + size_t(gn0) * nb;
+    device const block_q5_k* w1 = W + size_t(gn1) * nb;
+
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint ib = 0u; ib < nb; ++ib) {
+        device const block_q5_k* b0 = w0 + ib;
+        device const block_q5_k* b1 = w1 + ib;
+        const uint k_blk = ib * QK_K;
+        for (uint j = 0u; j < 8u; ++j) {
+            float sc0 = 0.0f, mn0 = 0.0f, sc1 = 0.0f, mn1 = 0.0f;
+            if (v0) q5k_sub_scale_min(b0, j, sc0, mn0);
+            if (v1) q5k_sub_scale_min(b1, j, sc1, mn1);
+            const uint k_sub = j * 32u;
+            for (uint ks = 0u; ks < 32u; ks += 8u) {
+                const uint k_in = k_sub + ks + r;
+                const uint k0 = k_blk + k_sub + ks;
+                simdgroup_float8x8 B;
+                B.thread_elements()[0] = v0 ? q5k_dequant_elem(b0, k_in, sc0, mn0) : 0.0f;
+                B.thread_elements()[1] = v1 ? q5k_dequant_elem(b1, k_in, sc1, mn1) : 0.0f;
+                const simdgroup_float8x8 A0 = mma_load_a_f(x, 0u, k0, M, K, r, c, x_f16);
+                simdgroup_multiply_accumulate(acc0, A0, B, acc0);
+                if (has_m1) {
+                    const simdgroup_float8x8 A1 = mma_load_a_f(x, 8u, k0, M, K, r, c, x_f16);
+                    simdgroup_multiply_accumulate(acc1, A1, B, acc1);
+                }
+            }
+        }
+    }
+
+    mma_store_8x8(y, acc0, 0u, M, N, row0, r, c, y_f16, add_to_y);
+    if (has_m1) {
+        mma_store_8x8(y, acc1, 8u, M, N, row0, r, c, y_f16, add_to_y);
+    }
+}
+
+inline float q6k_dequant_elem(device const block_q6_k* b, uint k_in_blk, float d) {
+    const uint half_idx = k_in_blk >> 7;    // 0..1
+    const uint rem = k_in_blk & 127u;       // 0..127
+    const uint q = rem >> 5;                // 0..3
+    const uint l = rem & 31u;               // 0..31
+    const uint ql_off = 64u * half_idx + ((q & 1u) ? 32u : 0u) + l;
+    const uint qh_off = 32u * half_idx + l;
+    const uint ql_byte = uint(b->ql[ql_off]);
+    const uint qh_byte = uint(b->qh[qh_off]);
+    const uint low4 = (q >= 2u) ? (ql_byte >> 4) : (ql_byte & 0x0Fu);
+    const uint hi2 = (qh_byte >> (2u * q)) & 0x03u;
+    const int q6 = int(low4 | (hi2 << 4)) - 32;
+    const uint is = 8u * half_idx + (l >> 4) + 2u * q;
+    return d * float(b->scales[is]) * float(q6);
+}
+
+kernel void kernel_mul_mv_mma_q6_k(device const block_q6_k* W [[buffer(0)]],
+                                   device const void* x [[buffer(1)]],
+                                   device void* y [[buffer(2)]],
+                                   constant GemmParams& p [[buffer(3)]],
+                                   uint tgpig [[threadgroup_position_in_grid]],
+                                   uint tiisg [[thread_index_in_simdgroup]],
+                                   uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgpig * MMA_NSG + sgitg) * 8u;
+    if (row0 >= p.N) {
+        return;
+    }
+    const uint M = min(p.M, 16u);
+    const uint N = p.N;
+    const uint K = p.K;
+    const uint nb = K / QK_K;
+    const bool x_f16 = (p.flags & 1u) != 0u;
+    const bool y_f16 = (p.flags & 2u) != 0u;
+    const bool add_to_y = (p.flags & 4u) != 0u;
+    const bool has_m1 = (M > 8u);
+
+    uint r, c;
+    mma_sg_rc(tiisg, r, c);
+
+    const uint gn0 = row0 + c;
+    const uint gn1 = gn0 + 1u;
+    const bool v0 = (gn0 < N);
+    const bool v1 = (gn1 < N);
+    device const block_q6_k* w0 = W + size_t(gn0) * nb;
+    device const block_q6_k* w1 = W + size_t(gn1) * nb;
+
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint ib = 0u; ib < nb; ++ib) {
+        device const block_q6_k* b0 = w0 + ib;
+        device const block_q6_k* b1 = w1 + ib;
+        const float d0 = v0 ? float(b0->d) : 0.0f;
+        const float d1 = v1 ? float(b1->d) : 0.0f;
+        const uint k_blk = ib * QK_K;
+        for (uint ks = 0u; ks < QK_K; ks += 8u) {
+            const uint k_in = ks + r;
+            const uint k0 = k_blk + ks;
+            simdgroup_float8x8 B;
+            B.thread_elements()[0] = v0 ? q6k_dequant_elem(b0, k_in, d0) : 0.0f;
+            B.thread_elements()[1] = v1 ? q6k_dequant_elem(b1, k_in, d1) : 0.0f;
+            const simdgroup_float8x8 A0 = mma_load_a_f(x, 0u, k0, M, K, r, c, x_f16);
+            simdgroup_multiply_accumulate(acc0, A0, B, acc0);
+            if (has_m1) {
+                const simdgroup_float8x8 A1 = mma_load_a_f(x, 8u, k0, M, K, r, c, x_f16);
+                simdgroup_multiply_accumulate(acc1, A1, B, acc1);
+            }
+        }
+    }
+
+    mma_store_8x8(y, acc0, 0u, M, N, row0, r, c, y_f16, add_to_y);
+    if (has_m1) {
+        mma_store_8x8(y, acc1, 8u, M, N, row0, r, c, y_f16, add_to_y);
+    }
+}
+
+inline float iq4xs_sub_scale(device const block_iq4_xs* b, uint j, float d) {
+    const uint low4 = (uint(b->scales_l[j >> 1]) >> (4u * (j & 1u))) & 0x0Fu;
+    const uint high2 = (uint(b->scales_h) >> (2u * j)) & 0x03u;
+    const int ls = int(low4 | (high2 << 4)) - 32;
+    return d * float(ls);
+}
+
+inline float iq4xs_dequant_elem(device const block_iq4_xs* b, uint k_in_blk, float dl) {
+    const uint j = k_in_blk >> 5;
+    const uint l = k_in_blk & 31u;
+    const bool is_hi = l >= 16u;
+    const uint qbyte = uint(b->qs[16u * j + (l & 15u)]);
+    const uint idx = is_hi ? (qbyte >> 4) : (qbyte & 0x0Fu);
+    return dl * float(kvalues_iq4nl[idx]);
+}
+
+kernel void kernel_mul_mv_mma_iq4_xs(device const block_iq4_xs* W [[buffer(0)]],
+                                     device const void* x [[buffer(1)]],
+                                     device void* y [[buffer(2)]],
+                                     constant GemmParams& p [[buffer(3)]],
+                                     uint tgpig [[threadgroup_position_in_grid]],
+                                     uint tiisg [[thread_index_in_simdgroup]],
+                                     uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgpig * MMA_NSG + sgitg) * 8u;
+    if (row0 >= p.N) {
+        return;
+    }
+    const uint M = min(p.M, 16u);
+    const uint N = p.N;
+    const uint K = p.K;
+    const uint nb = K / QK_K;
+    const bool x_f16 = (p.flags & 1u) != 0u;
+    const bool y_f16 = (p.flags & 2u) != 0u;
+    const bool add_to_y = (p.flags & 4u) != 0u;
+    const bool has_m1 = (M > 8u);
+
+    uint r, c;
+    mma_sg_rc(tiisg, r, c);
+
+    const uint gn0 = row0 + c;
+    const uint gn1 = gn0 + 1u;
+    const bool v0 = (gn0 < N);
+    const bool v1 = (gn1 < N);
+    device const block_iq4_xs* w0 = W + size_t(gn0) * nb;
+    device const block_iq4_xs* w1 = W + size_t(gn1) * nb;
+
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint ib = 0u; ib < nb; ++ib) {
+        device const block_iq4_xs* b0 = w0 + ib;
+        device const block_iq4_xs* b1 = w1 + ib;
+        const float d0 = v0 ? float(b0->d) : 0.0f;
+        const float d1 = v1 ? float(b1->d) : 0.0f;
+        const uint k_blk = ib * QK_K;
+        for (uint j = 0u; j < 8u; ++j) {
+            const float dl0 = v0 ? iq4xs_sub_scale(b0, j, d0) : 0.0f;
+            const float dl1 = v1 ? iq4xs_sub_scale(b1, j, d1) : 0.0f;
+            const uint k_sub = j * 32u;
+            for (uint ks = 0u; ks < 32u; ks += 8u) {
+                const uint k_in = k_sub + ks + r;
+                const uint k0 = k_blk + k_sub + ks;
+                simdgroup_float8x8 B;
+                B.thread_elements()[0] = v0 ? iq4xs_dequant_elem(b0, k_in, dl0) : 0.0f;
+                B.thread_elements()[1] = v1 ? iq4xs_dequant_elem(b1, k_in, dl1) : 0.0f;
+                const simdgroup_float8x8 A0 = mma_load_a_f(x, 0u, k0, M, K, r, c, x_f16);
+                simdgroup_multiply_accumulate(acc0, A0, B, acc0);
+                if (has_m1) {
+                    const simdgroup_float8x8 A1 = mma_load_a_f(x, 8u, k0, M, K, r, c, x_f16);
+                    simdgroup_multiply_accumulate(acc1, A1, B, acc1);
+                }
+            }
+        }
+    }
+
+    mma_store_8x8(y, acc0, 0u, M, N, row0, r, c, y_f16, add_to_y);
+    if (has_m1) {
+        mma_store_8x8(y, acc1, 8u, M, N, row0, r, c, y_f16, add_to_y);
+    }
+}

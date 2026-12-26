@@ -2141,3 +2141,253 @@ TEST_CASE("concurrent compute encoder matches serial across repeated stress runs
         }
     }
 }
+
+TEST_CASE("kernel_mul_mv_mma zero-smem matches CPU reference for M=2..16 across active quants and add_to_y") {
+    TestEnv env;
+
+    const std::vector<std::uint32_t> ms = {2u, 3u, 4u, 7u, 8u, 12u, 16u};
+    const std::vector<QuantType> qtypes = {
+        QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K,
+        QuantType::IQ4_XS,
+    };
+
+    struct Shape {
+        std::uint32_t N;
+        std::uint32_t K;
+    };
+    const Shape q_shapes[] = {
+        {1, 256},
+        {7, 256},
+        {33, 512},
+        {65, 256},
+        {129, 768},
+    };
+
+    for (QuantType qt : qtypes) {
+        CAPTURE(std::string(quant_type_name(qt)));
+        for (const auto& s : q_shapes) {
+            CAPTURE(s.N);
+            CAPTURE(s.K);
+            const auto qdata = make_random_quant(qt, s.N, s.K, 9100 + int(qt) * 31 + s.N);
+            ZeroCopyBuffer w_buf(qdata.bytes.size());
+            std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+
+            for (std::uint32_t M : ms) {
+                CAPTURE(M);
+                const auto x_f32 = make_random_f32(static_cast<std::size_t>(M) * s.K, 9200 + M, 0.5f);
+                const auto init_f32 = make_random_f32(static_cast<std::size_t>(M) * s.N, 9300 + M, 0.5f);
+                std::vector<std::uint16_t> x_f16(x_f32.size()), init_f16(init_f32.size());
+                std::vector<float> x_f16_f32(x_f32.size()), init_f16_f32(init_f32.size());
+                for (std::size_t i = 0; i < x_f32.size(); ++i) {
+                    x_f16[i] = f32_to_f16(x_f32[i]);
+                    x_f16_f32[i] = f16_to_f32(x_f16[i]);
+                }
+                for (std::size_t i = 0; i < init_f32.size(); ++i) {
+                    init_f16[i] = f32_to_f16(init_f32[i]);
+                    init_f16_f32[i] = f16_to_f32(init_f16[i]);
+                }
+
+                std::vector<float> y_ref(static_cast<std::size_t>(M) * s.N, 0.0f);
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            static_cast<int>(M), static_cast<int>(s.N), static_cast<int>(s.K),
+                            1.0f, x_f16_f32.data(), static_cast<int>(s.K),
+                            qdata.ref_f32.data(), static_cast<int>(s.K),
+                            0.0f, y_ref.data(), static_cast<int>(s.N));
+
+                ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+                ZeroCopyBuffer y_buf(y_ref.size() * sizeof(std::uint16_t));
+                std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+
+                // Plain store (add_to_y = false), y_f16 = true
+                {
+                    void* cmd = env.kernels.new_command_buffer();
+                    env.kernels.encode_mul_mv_mma(cmd, qt, w_buf.native_buffer(), 0,
+                                                  x_buf.native_buffer(), 0,
+                                                  y_buf.native_buffer(), 0,
+                                                  M, s.N, s.K, true, true, false);
+                    env.kernels.commit_and_wait(cmd);
+
+                    const auto* y_gpu = static_cast<const std::uint16_t*>(y_buf.contents());
+                    for (std::size_t i = 0; i < y_ref.size(); ++i) {
+                        const float got = f16_to_f32(y_gpu[i]);
+                        const float tol = 3e-2f + 3e-3f * std::abs(y_ref[i]);
+                        CAPTURE(i);
+                        CAPTURE(got);
+                        CAPTURE(y_ref[i]);
+                        CHECK(std::abs(got - y_ref[i]) <= tol);
+                    }
+                }
+
+                // Fused epilogue (add_to_y = true), y_f16 = true
+                {
+                    std::memcpy(y_buf.contents(), init_f16.data(), init_f16.size() * sizeof(std::uint16_t));
+                    void* cmd = env.kernels.new_command_buffer();
+                    env.kernels.encode_mul_mv_mma(cmd, qt, w_buf.native_buffer(), 0,
+                                                  x_buf.native_buffer(), 0,
+                                                  y_buf.native_buffer(), 0,
+                                                  M, s.N, s.K, true, true, true);
+                    env.kernels.commit_and_wait(cmd);
+
+                    const auto* y_gpu = static_cast<const std::uint16_t*>(y_buf.contents());
+                    for (std::size_t i = 0; i < y_ref.size(); ++i) {
+                        const float expected = y_ref[i] + init_f16_f32[i];
+                        const float got = f16_to_f32(y_gpu[i]);
+                        const float tol = 3e-2f + 3e-3f * std::abs(expected);
+                        CHECK(std::abs(got - expected) <= tol);
+                    }
+                }
+            }
+        }
+    }
+
+    // F32 and F16 with non-multiple K and N
+    const Shape f_shapes[] = {{1, 1}, {7, 13}, {33, 129}, {65, 257}};
+    for (const auto& s : f_shapes) {
+        CAPTURE(s.N);
+        CAPTURE(s.K);
+        const auto w_f32 = make_random_f32(static_cast<std::size_t>(s.N) * s.K, 9400 + s.N, 0.5f);
+        for (std::uint32_t M : ms) {
+            CAPTURE(M);
+            const auto x_f32 = make_random_f32(static_cast<std::size_t>(M) * s.K, 9500 + M, 0.5f);
+            std::vector<float> y_ref(static_cast<std::size_t>(M) * s.N, 0.0f);
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                        static_cast<int>(M), static_cast<int>(s.N), static_cast<int>(s.K),
+                        1.0f, x_f32.data(), static_cast<int>(s.K),
+                        w_f32.data(), static_cast<int>(s.K),
+                        0.0f, y_ref.data(), static_cast<int>(s.N));
+
+            ZeroCopyBuffer w_buf(w_f32.size() * sizeof(float));
+            ZeroCopyBuffer x_buf(x_f32.size() * sizeof(float));
+            ZeroCopyBuffer y_buf(y_ref.size() * sizeof(float));
+            std::memcpy(w_buf.contents(), w_f32.data(), w_f32.size() * sizeof(float));
+            std::memcpy(x_buf.contents(), x_f32.data(), x_f32.size() * sizeof(float));
+
+            void* cmd = env.kernels.new_command_buffer();
+            env.kernels.encode_mul_mv_mma(cmd, QuantType::F32, w_buf.native_buffer(), 0,
+                                          x_buf.native_buffer(), 0,
+                                          y_buf.native_buffer(), 0,
+                                          M, s.N, s.K, false, false, false);
+            env.kernels.commit_and_wait(cmd);
+
+            const auto* y_gpu = static_cast<const float*>(y_buf.contents());
+            for (std::size_t i = 0; i < y_ref.size(); ++i) {
+                const float tol = 1e-3f + 1e-4f * std::abs(y_ref[i]);
+                CHECK(std::abs(y_gpu[i] - y_ref[i]) <= tol);
+            }
+
+            // F16
+            std::vector<std::uint16_t> w_f16(w_f32.size()), x_f16(x_f32.size());
+            std::vector<float> w_f16_f32(w_f32.size()), x_f16_f32(x_f32.size());
+            for (std::size_t i = 0; i < w_f32.size(); ++i) {
+                w_f16[i] = f32_to_f16(w_f32[i]);
+                w_f16_f32[i] = f16_to_f32(w_f16[i]);
+            }
+            for (std::size_t i = 0; i < x_f32.size(); ++i) {
+                x_f16[i] = f32_to_f16(x_f32[i]);
+                x_f16_f32[i] = f16_to_f32(x_f16[i]);
+            }
+            std::vector<float> y_f16_ref(y_ref.size(), 0.0f);
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                        static_cast<int>(M), static_cast<int>(s.N), static_cast<int>(s.K),
+                        1.0f, x_f16_f32.data(), static_cast<int>(s.K),
+                        w_f16_f32.data(), static_cast<int>(s.K),
+                        0.0f, y_f16_ref.data(), static_cast<int>(s.N));
+
+            ZeroCopyBuffer wf_buf(w_f16.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer xf_buf(x_f16.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer yf_buf(y_f16_ref.size() * sizeof(std::uint16_t));
+            std::memcpy(wf_buf.contents(), w_f16.data(), w_f16.size() * sizeof(std::uint16_t));
+            std::memcpy(xf_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+
+            void* cmd2 = env.kernels.new_command_buffer();
+            env.kernels.encode_mul_mv_mma(cmd2, QuantType::F16, wf_buf.native_buffer(), 0,
+                                          xf_buf.native_buffer(), 0,
+                                          yf_buf.native_buffer(), 0,
+                                          M, s.N, s.K, true, true, false);
+            env.kernels.commit_and_wait(cmd2);
+
+            const auto* yf_gpu = static_cast<const std::uint16_t*>(yf_buf.contents());
+            for (std::size_t i = 0; i < y_f16_ref.size(); ++i) {
+                const float got = f16_to_f32(yf_gpu[i]);
+                const float tol = 1e-2f + 2e-3f * std::abs(y_f16_ref[i]);
+                CHECK(std::abs(got - y_f16_ref[i]) <= tol);
+            }
+        }
+    }
+}
+
+TEST_CASE("kernel_mul_mv_mma microbenchmark vs M=1 loop, gemv_batch, and wide GEMM [perf]") {
+    TestEnv env;
+    const std::uint32_t N = 4096;
+    const std::uint32_t K = 2048;
+    const int kWarmup = 3;
+    const int kIters = 10;
+
+    const QuantType qtypes[] = {
+        QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K,
+        QuantType::Q6_K, QuantType::IQ4_XS,
+    };
+    const std::uint32_t ms[] = {2u, 4u, 7u, 8u, 12u, 16u};
+
+    auto bench_ms = [&](auto&& fn) -> double {
+        for (int i = 0; i < kWarmup; ++i) {
+            void* cmd = env.kernels.new_command_buffer();
+            fn(cmd);
+            env.kernels.commit_and_wait(cmd);
+        }
+        std::vector<double> times;
+        times.reserve(kIters);
+        for (int i = 0; i < kIters; ++i) {
+            void* cmd = env.kernels.new_command_buffer();
+            fn(cmd);
+            times.push_back(env.kernels.commit_and_wait_gpu_ms(cmd));
+        }
+        std::sort(times.begin(), times.end());
+        return times[times.size() / 2];
+    };
+
+    std::cout << "\n[mul_mv_mma bench] N=" << N << " K=" << K << " (median GPU ms)\n";
+    for (QuantType qt : qtypes) {
+        const auto qdata = make_random_quant(qt, N, K, 12000 + int(qt));
+        ZeroCopyBuffer w_buf(qdata.bytes.size());
+        std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+        for (std::uint32_t M : ms) {
+            const auto x_f32 = make_random_f32(static_cast<std::size_t>(M) * K, 12100 + M, 0.5f);
+            std::vector<std::uint16_t> x_f16(x_f32.size());
+            for (std::size_t i = 0; i < x_f32.size(); ++i) x_f16[i] = f32_to_f16(x_f32[i]);
+            ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer y_buf(static_cast<std::size_t>(M) * N * sizeof(std::uint16_t));
+            std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+
+            const double t_m1_loop = bench_ms([&](void* cmd) {
+                for (std::uint32_t r = 0; r < M; ++r) {
+                    env.kernels.encode_gemv_batch(
+                        cmd, qt, w_buf.native_buffer(), 0,
+                        x_buf.native_buffer(), std::size_t(r) * K * sizeof(std::uint16_t),
+                        y_buf.native_buffer(), std::size_t(r) * N * sizeof(std::uint16_t),
+                        1u, N, K, true, true, false);
+                }
+            });
+            const double t_mma = bench_ms([&](void* cmd) {
+                env.kernels.encode_mul_mv_mma(
+                    cmd, qt, w_buf.native_buffer(), 0,
+                    x_buf.native_buffer(), 0,
+                    y_buf.native_buffer(), 0,
+                    M, N, K, true, true, false);
+            });
+            const double t_gemm = bench_ms([&](void* cmd) {
+                env.kernels.encode_gemm(
+                    cmd, qt, w_buf.native_buffer(), 0,
+                    x_buf.native_buffer(), 0,
+                    y_buf.native_buffer(), 0,
+                    M, N, K, true, true, false);
+            });
+            std::cout << "  " << quant_type_name(qt) << " M=" << M
+                      << "  m1_loop=" << t_m1_loop
+                      << "ms  mma=" << t_mma
+                      << "ms  gemm=" << t_gemm
+                      << "ms  (vs m1=" << (t_m1_loop / t_mma)
+                      << "x, vs gemm=" << (t_gemm / t_mma) << "x)\n";
+        }
+    }
+}

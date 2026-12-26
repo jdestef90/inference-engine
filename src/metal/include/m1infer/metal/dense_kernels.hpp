@@ -191,9 +191,28 @@ public:
                      bool y_is_f16 = true);
 
     // Weight-reusing small-batch GEMV: Y = X * W^T, where W is [N, K] row-major
-    // in `wtype`, X is [M, K] row-major, Y is [M, N] row-major (1 <= M <= 8).
-    // M=1 is included so decode and MTP verification run the same per-row code.
+    // in `wtype`, X is [M, K] row-major, Y is [M, N] row-major (1 <= M <= 16).
+    // M=1..8 run gemv_batch_* (keeping every row bit-identical to M=1);
+    // M=9..16 run the zero-smem kernel_mul_mv_mma_* kernels for supported types.
     void encode_gemv_batch(void* command_buffer,
+                           QuantType wtype,
+                           const void* w_buf,
+                           std::size_t w_offset,
+                           const void* x_buf,
+                           std::size_t x_offset,
+                           void* y_buf,
+                           std::size_t y_offset,
+                           std::uint32_t M,
+                           std::uint32_t N,
+                           std::uint32_t K,
+                           bool x_is_f16 = true,
+                           bool y_is_f16 = true,
+                           bool add_to_y = false);
+
+    // Zero-shared-memory simdgroup_matrix MMA kernel for small batch widths
+    // (2 <= M <= 16): Y = X * W^T (or Y += X * W^T when add_to_y is true).
+    // Supports Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, F32, and F16.
+    void encode_mul_mv_mma(void* command_buffer,
                            QuantType wtype,
                            const void* w_buf,
                            std::size_t w_offset,
@@ -271,11 +290,10 @@ public:
                      bool c_is_f16 = true,
                      bool half_mma = false);
 
-    // Unified linear dispatch: 1 <= M <= 8 -> encode_gemv_batch (M=1 included so
-    // decode and MTP verification share one kernel), M > 8 -> encode_gemm.
-    // force_gemm runs the tiled GEMM for any M (including M<=8) so a prefill
-    // chunk's arithmetic does not depend on its size; decode/verify keep the
-    // default small-M GEMV for latency and MTP greedy identity.
+    // Unified linear dispatch: 1 <= M <= 16 -> encode_gemv_batch (M=1..8 keep
+    // bit-identical GEMV; M=9..16 use zero-smem kernel_mul_mv_mma), M > 16 ->
+    // encode_gemm. force_gemm runs the tiled GEMM for any M (including M<=16)
+    // so a prefill chunk's arithmetic does not depend on its size.
     void encode_linear(void* command_buffer,
                        QuantType wtype,
                        const void* w_buf,
@@ -292,8 +310,8 @@ public:
                        bool force_gemm = false);
 
     // Fused linear + residual accumulate: y = y + W * x (in-place on y).
-    // Uses the fused gemv_batch add epilogue (flags bit 2) on active quant
-    // types (Q8_0, Q4_K, Q5_K, Q6_K) for M <= 8 && !force_gemm; falls back to
+    // Uses the fused add epilogue (flags bit 2) on active quant types
+    // (Q8_0, Q4_K, Q5_K, Q6_K) for M <= 16 && !force_gemm; falls back to
     // encode_linear(tmp) + barrier + encode_residual_add(y, tmp, y) otherwise.
     void encode_linear_add(void* command_buffer,
                            QuantType wtype,
