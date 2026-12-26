@@ -527,6 +527,74 @@ TEST_SUITE("Mode planning") {
         CHECK(part.misses[0] == 9);
         CHECK(part.misses[1] == 12);
     }
+
+    TEST_CASE("plan_mode_a no_admit streams misses through ring without mutating cache or hit rate") {
+        // Fill a 4-slot cache with hot experts and promote them to protected.
+        ExpertCache cache(4ULL * MiB, MiB);
+        for (std::uint32_t e = 0; e < 4; ++e) {
+            REQUIRE(cache.insert(expert_key(1, e)).has_value());
+            for (int r = 0; r < 3; ++r) {
+                CHECK(cache.lookup(expert_key(1, e)).has_value());
+            }
+        }
+        const auto stats_before = cache.stats();
+        const double hit_rate_before = stats_before.hit_rate();
+        REQUIRE(hit_rate_before == doctest::Approx(1.0));
+
+        // High-rejection synthetic draft sweeps: 100 rounds of mostly-cold draft experts.
+        for (std::uint32_t round = 0; round < 100; ++round) {
+            const std::uint32_t draft_experts[6] = {
+                0, 1, 10 + round * 4, 11 + round * 4, 12 + round * 4, 13 + round * 4};
+            const auto plan = plan_mode_a(cache, 1, std::span<const std::uint32_t>(draft_experts),
+                                          /*ring_slots=*/8, /*no_admit=*/true);
+            REQUIRE(plan.placements.size() == 6);
+            CHECK(plan.placements[0].pool_id == 0u);
+            CHECK(plan.placements[1].pool_id == 0u);
+            CHECK(plan.placements[2].pool_id == 1u);
+            CHECK(plan.placements[3].pool_id == 1u);
+            CHECK(plan.placements[4].pool_id == 1u);
+            CHECK(plan.placements[5].pool_id == 1u);
+            CHECK(plan.experts_to_stream.size() == 4);
+        }
+
+        // Cache state and hit rate are completely untouched by rejected draft misses.
+        const auto stats_after = cache.stats();
+        CHECK(stats_after.hits == stats_before.hits);
+        CHECK(stats_after.misses == stats_before.misses);
+        CHECK(stats_after.inserts == stats_before.inserts);
+        CHECK(stats_after.evictions == stats_before.evictions);
+        CHECK(stats_after.hit_rate() == doctest::Approx(hit_rate_before));
+        for (std::uint32_t e = 0; e < 4; ++e) {
+            CHECK(cache.contains(expert_key(1, e)));
+        }
+        CHECK_FALSE(cache.contains(expert_key(1, 10)));
+    }
+
+    TEST_CASE("admit_accepted_experts admits accepted prefix while leaving rejected drafts uncached") {
+        ExpertCache cache(4ULL * MiB, MiB);
+        REQUIRE(cache.insert(expert_key(2, 0)).has_value());
+        REQUIRE(cache.insert(expert_key(2, 1)).has_value());
+        const auto inserts_before = cache.stats().inserts;
+
+        // Verify pass with no_admit sees hits for {0,1} and streams {20,21,30,31} on ring.
+        const std::uint32_t verify_experts[6] = {0, 1, 20, 21, 30, 31};
+        const auto plan = plan_mode_a(cache, 2, std::span<const std::uint32_t>(verify_experts),
+                                      /*ring_slots=*/8, /*no_admit=*/true);
+        CHECK(plan.experts_to_stream.size() == 4);
+        CHECK(cache.stats().inserts == inserts_before);
+
+        // Only {0, 20, 21} were routed by accepted tokens; {30, 31} were rejected.
+        const std::uint32_t accepted_experts[4] = {0, 20, 21, 20};
+        const std::size_t admitted =
+            admit_accepted_experts(cache, 2, std::span<const std::uint32_t>(accepted_experts));
+        CHECK(admitted == 2);
+        CHECK(cache.contains(expert_key(2, 0)));
+        CHECK(cache.contains(expert_key(2, 1)));
+        CHECK(cache.contains(expert_key(2, 20)));
+        CHECK(cache.contains(expert_key(2, 21)));
+        CHECK_FALSE(cache.contains(expert_key(2, 30)));
+        CHECK_FALSE(cache.contains(expert_key(2, 31)));
+    }
 }
 
 TEST_SUITE("ExpertStreamer") {

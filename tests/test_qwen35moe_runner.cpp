@@ -1081,4 +1081,85 @@ TEST_CASE("Qwen35MoeRunner forward_verify_batch matches sequential decode_step l
     }
 }
 
+TEST_CASE("Qwen35MoeRunner forward_verify_batch no_admit streams misses through ring without mutating cache") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_verify_noadmit.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path, /*mixed_expert_types=*/false, /*near_tied_router=*/true);
+    auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    auto cfg = Qwen35Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    // Small cache so a normal verify batch must evict/insert.
+    lopts.expert_cache_capacity_bytes_override = 4ULL * slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen35MoeRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 64;
+    ropts.deferred_miss_decode = false;
+    ropts.pipeline_expert_io = false;
+    auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+
+    const std::vector<std::int32_t> prompt = {11, 22, 33, 44, 55};
+    const std::vector<std::int32_t> batch = {66, 77, 88, 99};
+    const std::uint32_t start_pos = static_cast<std::uint32_t>(prompt.size());
+
+    auto state_noadmit = runner->create_prefix_state(256);
+    runner->prefill(prompt, state_noadmit, 0);
+    // Warm up cache with a couple of decode steps so entries are resident.
+    runner->decode_step(60, start_pos, state_noadmit, 1);
+    const std::uint32_t verify_pos = start_pos + 1u;
+
+    const auto stats_before = pool.expert_cache().stats();
+    std::vector<std::uint64_t> resident_before;
+    for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+        for (std::uint32_t e = 0; e < cfg.n_experts; ++e) {
+            const auto key = expert_key(l, e);
+            if (pool.expert_cache().contains(key)) {
+                resident_before.push_back(key);
+            }
+        }
+    }
+    REQUIRE(!resident_before.empty());
+
+    // no_admit verify must NOT change cache stats or evict any resident entry.
+    runner->forward_verify_batch(batch, verify_pos, state_noadmit, /*no_admit=*/true);
+    const auto stats_after = pool.expert_cache().stats();
+    CHECK(stats_after.hits == stats_before.hits);
+    CHECK(stats_after.misses == stats_before.misses);
+    CHECK(stats_after.inserts == stats_before.inserts);
+    CHECK(stats_after.evictions == stats_before.evictions);
+    for (const std::uint64_t key : resident_before) {
+        CHECK(pool.expert_cache().contains(key));
+    }
+    std::vector<std::vector<float>> noadmit_logits;
+    for (std::uint32_t r = 0; r < batch.size(); ++r) {
+        runner->run_lm_head_wait(r);
+        const float* lp = runner->logits_ptr();
+        noadmit_logits.emplace_back(lp, lp + cfg.vocab_size);
+    }
+
+    // Normal verify must produce bitwise-identical logits.
+    auto state_normal = runner->create_prefix_state(256);
+    runner->prefill(prompt, state_normal, 0);
+    runner->decode_step(60, start_pos, state_normal, 1);
+    runner->forward_verify_batch(batch, verify_pos, state_normal, /*no_admit=*/false);
+    std::size_t diffs = 0;
+    for (std::uint32_t r = 0; r < batch.size(); ++r) {
+        runner->run_lm_head_wait(r);
+        const float* lp = runner->logits_ptr();
+        for (std::uint32_t v = 0; v < cfg.vocab_size; ++v) {
+            if (lp[v] != noadmit_logits[r][v]) {
+                ++diffs;
+            }
+        }
+    }
+    CHECK(diffs == 0);
+
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
 } // namespace

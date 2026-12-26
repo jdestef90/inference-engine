@@ -274,10 +274,20 @@ struct LayerPlan {
 // Mode A (chunks >= 256 tokens): cache hits stay in the Expert Cache, every
 // other needed expert streams into the Prefill Staging Ring. Nothing is
 // inserted into the Expert Cache, so a large prefill sweep cannot evict hot
-// decode experts. Throws std::invalid_argument when the misses exceed the
-// staging slots available for this wave.
+// decode experts. When `no_admit` is true (speculative draft-verify isolation,
+// #302), residency checks use peek() so rejected draft misses do not touch the
+// frequency sketch, LRU order, or hit/miss stats. Throws std::invalid_argument
+// when the misses exceed the staging slots available for this wave.
 LayerPlan plan_mode_a(ExpertCache& cache, std::uint32_t layer,
-                      std::span<const std::uint32_t> needed_experts, std::uint32_t ring_slots);
+                      std::span<const std::uint32_t> needed_experts, std::uint32_t ring_slots,
+                      bool no_admit = false);
+
+// Admits experts routed by accepted tokens into the Expert Cache using normal
+// residency semantics after a no-admit verify pass (#302). Already-resident
+// entries record a hit and promote; missing entries attempt insert(). Returns
+// the number of newly inserted slots.
+std::size_t admit_accepted_experts(ExpertCache& cache, std::uint32_t layer,
+                                   std::span<const std::uint32_t> expert_ids);
 
 struct DecodePartition {
     std::vector<ExpertPlacement> cached; // pool_id 0 placements (deduped)
