@@ -15,10 +15,9 @@
 
 namespace m1infer::core {
 
-struct Qwen35AneExecutor::AneLayerState {
-    std::uint32_t bucket_tokens = 0;
-    std::optional<metal::AneLayerModel> pre_gdn;
-    std::optional<metal::AneLayerModel> post_gdn;
+struct Qwen35AneExecutor::AneSurfaceSet {
+    static constexpr std::uint32_t kSurfaceCount = 8u;
+
     metal::AneSharedSurface x_norm;
     metal::AneSharedSurface qkv;
     metal::AneSharedSurface gate;
@@ -27,25 +26,16 @@ struct Qwen35AneExecutor::AneLayerState {
     metal::AneSharedSurface gdn_out;
     metal::AneSharedSurface x_in;
     metal::AneSharedSurface x_out;
-    std::uint64_t reserved_surface_bytes = 0;
 
-    AneLayerState(const Qwen35Config& cfg,
-                  std::uint32_t M,
-                  const std::string& model_path)
-        : bucket_tokens(M)
-        , x_norm({1, M, cfg.d_model}, 2)
+    AneSurfaceSet(const Qwen35Config& cfg, std::uint32_t M)
+        : x_norm({1, M, cfg.d_model}, 2)
         , qkv({1, M, (2u * cfg.ssm_group_count + cfg.ssm_time_step_rank) * cfg.ssm_state_size}, 2)
         , gate({1, M, cfg.ssm_time_step_rank * cfg.ssm_state_size}, 2)
         , alpha({1, M, cfg.ssm_time_step_rank}, 2)
         , beta({1, M, cfg.ssm_time_step_rank}, 2)
         , gdn_out({1, M, cfg.ssm_time_step_rank * cfg.ssm_state_size}, 2)
         , x_in({1, M, cfg.d_model}, 2)
-        , x_out({1, M, cfg.d_model}, 2) {
-        if (!model_path.empty()) {
-            pre_gdn.emplace(model_path, "pre_gdn");
-            post_gdn.emplace(model_path, "post_gdn");
-        }
-    }
+        , x_out({1, M, cfg.d_model}, 2) {}
 
     std::uint64_t surface_bytes() const {
         return static_cast<std::uint64_t>(x_norm.size_bytes()) +
@@ -56,6 +46,21 @@ struct Qwen35AneExecutor::AneLayerState {
                gdn_out.size_bytes() +
                x_in.size_bytes() +
                x_out.size_bytes();
+    }
+};
+
+struct Qwen35AneExecutor::AneLayerState {
+    std::uint32_t bucket_tokens = 0;
+    std::optional<metal::AneLayerModel> pre_gdn;
+    std::optional<metal::AneLayerModel> post_gdn;
+    AneSurfaceSet* surfaces = nullptr;
+
+    AneLayerState(std::uint32_t M, const std::string& model_path)
+        : bucket_tokens(M) {
+        if (!model_path.empty()) {
+            pre_gdn.emplace(model_path, "pre_gdn");
+            post_gdn.emplace(model_path, "post_gdn");
+        }
     }
 };
 
@@ -84,28 +89,30 @@ void Qwen35AneExecutor::rebuild_buckets_for_layer(std::uint32_t layer_idx) {
     }
 }
 
+Qwen35AneExecutor::AneSurfaceSet* Qwen35AneExecutor::ensure_surface_pool(
+    std::uint32_t bucket_tokens) {
+    auto existing = surface_pools_.find(bucket_tokens);
+    if (existing != surface_pools_.end()) {
+        return existing->second.get();
+    }
+    auto pool = std::make_unique<AneSurfaceSet>(cfg_, bucket_tokens);
+    std::uint64_t reserved = page_align(pool->surface_bytes());
+    if (ledger_ != nullptr && reserved > 0) {
+        reserved = ledger_->reserve(reserved, LedgerCategory::Scratch);
+    } else {
+        reserved = 0;
+    }
+    surface_reserved_ += reserved;
+    auto [it, _] = surface_pools_.emplace(bucket_tokens, std::move(pool));
+    return it->second.get();
+}
+
 void Qwen35AneExecutor::insert_layer_state(std::uint32_t layer_idx,
                                            std::uint32_t bucket_tokens,
                                            std::unique_ptr<AneLayerState> state) {
-    const std::uint64_t surface_reserved = page_align(state->surface_bytes());
-    if (ledger_ != nullptr && surface_reserved > 0) {
-        state->reserved_surface_bytes =
-            ledger_->reserve(surface_reserved, LedgerCategory::Scratch);
-    }
-
+    state->surfaces = ensure_surface_pool(bucket_tokens);
     const std::uint64_t key = layer_key(layer_idx, bucket_tokens);
-    auto existing = layers_.find(key);
-    if (existing != layers_.end()) {
-        const std::uint64_t old_reserved = existing->second->reserved_surface_bytes;
-        if (ledger_ != nullptr && old_reserved > 0) {
-            ledger_->release(old_reserved, LedgerCategory::Scratch);
-        }
-        surface_reserved_ -= old_reserved;
-        layers_.erase(existing);
-    }
-
-    surface_reserved_ += state->reserved_surface_bytes;
-    layers_.emplace(key, std::move(state));
+    layers_.insert_or_assign(key, std::move(state));
     rebuild_buckets_for_layer(layer_idx);
 }
 
@@ -115,7 +122,7 @@ void Qwen35AneExecutor::attach_layer(std::uint32_t layer_idx,
     if (bucket_tokens == 0) {
         throw std::invalid_argument("Qwen35AneExecutor::attach_layer: bucket_tokens must be > 0");
     }
-    auto state = std::make_unique<AneLayerState>(cfg_, bucket_tokens, model_path);
+    auto state = std::make_unique<AneLayerState>(bucket_tokens, model_path);
     insert_layer_state(layer_idx, bucket_tokens, std::move(state));
 }
 
@@ -185,7 +192,7 @@ bool Qwen35AneExecutor::load_bundle(const AneBundleManifest& manifest,
                 // Reserve and track AneSharedSurface buffers even through the
                 // internal loader seam so layer_count() and Scratch ledger match reality.
                 auto state = std::make_unique<AneLayerState>(
-                    cfg_, entry->bucket_tokens, std::string{});
+                    entry->bucket_tokens, std::string{});
                 insert_layer_state(entry->layer_index, entry->bucket_tokens, std::move(state));
             } else {
                 attach_layer(entry->layer_index, entry->bucket_tokens, model_path.string());
@@ -208,6 +215,14 @@ bool Qwen35AneExecutor::has_layer(std::uint32_t layer_idx) const {
 
 std::uint32_t Qwen35AneExecutor::layer_count() const {
     return static_cast<std::uint32_t>(layers_.size());
+}
+
+std::uint32_t Qwen35AneExecutor::surface_pool_count() const {
+    return static_cast<std::uint32_t>(surface_pools_.size());
+}
+
+std::uint32_t Qwen35AneExecutor::surface_count() const {
+    return surface_pool_count() * AneSurfaceSet::kSurfaceCount;
 }
 
 std::uint32_t Qwen35AneExecutor::select_bucket(std::uint32_t layer_idx,
@@ -240,6 +255,7 @@ void Qwen35AneExecutor::set_sync_callbacks(SyncCallbacks callbacks) {
 void Qwen35AneExecutor::clear() {
     layers_.clear();
     layer_buckets_.clear();
+    surface_pools_.clear();
     bundle_bytes_ = 0;
     if (ledger_ != nullptr && surface_reserved_ > 0) {
         ledger_->release(surface_reserved_, LedgerCategory::Scratch);
@@ -271,11 +287,13 @@ bool Qwen35AneExecutor::try_run_layer(
     }
 
     auto it = layers_.find(layer_key(lw.layer_idx, bucket_m));
-    if (it == layers_.end() || !it->second->pre_gdn || !it->second->post_gdn) {
+    if (it == layers_.end() || !it->second->pre_gdn || !it->second->post_gdn ||
+        it->second->surfaces == nullptr) {
         return false;
     }
 
     AneLayerState& ane = *it->second;
+    AneSurfaceSet& surf = *ane.surfaces;
     const std::uint32_t pad_tokens = layer_buckets_.at(lw.layer_idx).padding_for(M);
     void* x_buf = activation_chunk.mtl_buffer;
     const std::size_t x_off = activation_chunk.offset;
@@ -288,20 +306,20 @@ bool Qwen35AneExecutor::try_run_layer(
     kernels.encode_rmsnorm(cmd_buf,
                            x_buf, x_off,
                            lw.attn_norm.mtl_buffer, lw.attn_norm.offset,
-                           ane.x_norm.metal_buffer(), 0,
+                           surf.x_norm.metal_buffer(), 0,
                            M, cfg_.d_model, cfg_.rms_norm_eps,
                            /*weight_offset=*/0.0f,
                            /*x_is_f16=*/true, /*w_is_f16=*/false, /*out_is_f16=*/true);
     sync_.flush_and_wait();
     if (pad_x_bytes > 0) {
-        std::memset(static_cast<std::uint8_t*>(ane.x_norm.base_address()) + x_bytes,
+        std::memset(static_cast<std::uint8_t*>(surf.x_norm.base_address()) + x_bytes,
                     0, pad_x_bytes);
     }
 
     // 2. pre_gdn projections on ANE over AneSharedSurface (zero-copy).
     ane.pre_gdn->predict(
-        {{"x_norm", &ane.x_norm}},
-        {{"qkv", &ane.qkv}, {"gate", &ane.gate}, {"alpha", &ane.alpha}, {"beta", &ane.beta}});
+        {{"x_norm", &surf.x_norm}},
+        {{"qkv", &surf.qkv}, {"gate", &surf.gate}, {"alpha", &surf.alpha}, {"beta", &surf.beta}});
 
     // 3. GatedDeltaNet recurrence on Metal GPU reading/writing AneSharedSurface directly.
     cmd_buf = sync_.reopen_encoder();
@@ -309,16 +327,16 @@ bool Qwen35AneExecutor::try_run_layer(
     auto& ssm_state = active_prefix_state.ssm_states[ssm_idx];
     const auto [wy_buf, wy_size] = ensure_wy_scratch(M);
     gdn.forward_offset(cmd_buf, cfg_.ssm_config(),
-                       ane.qkv.metal_buffer(), 0,
-                       ane.alpha.metal_buffer(), 0,
-                       ane.beta.metal_buffer(), 0,
-                       ane.gate.metal_buffer(), 0,
+                       surf.qkv.metal_buffer(), 0,
+                       surf.alpha.metal_buffer(), 0,
+                       surf.beta.metal_buffer(), 0,
+                       surf.gate.metal_buffer(), 0,
                        lw.ssm_conv1d.mtl_buffer, lw.ssm_conv1d.offset,
                        lw.ssm_a.mtl_buffer, lw.ssm_a.offset,
                        lw.ssm_dt_bias.mtl_buffer, lw.ssm_dt_bias.offset,
                        lw.ssm_norm.mtl_buffer, lw.ssm_norm.offset,
                        ssm_state,
-                       ane.gdn_out.metal_buffer(), 0,
+                       surf.gdn_out.metal_buffer(), 0,
                        M,
                        wy_buf, 0, wy_size);
     sync_.flush_and_wait();
@@ -331,25 +349,25 @@ bool Qwen35AneExecutor::try_run_layer(
             static_cast<std::size_t>(M) * gdn_dim * sizeof(std::uint16_t);
         const std::size_t pad_gdn_bytes =
             static_cast<std::size_t>(pad_tokens) * gdn_dim * sizeof(std::uint16_t);
-        std::memset(static_cast<std::uint8_t*>(ane.gdn_out.base_address()) + gdn_bytes,
+        std::memset(static_cast<std::uint8_t*>(surf.gdn_out.base_address()) + gdn_bytes,
                     0, pad_gdn_bytes);
     }
-    if (x_buf != ane.x_in.metal_buffer() || x_off != 0) {
+    if (x_buf != surf.x_in.metal_buffer() || x_off != 0) {
         const auto* src = static_cast<const std::uint8_t*>(
                               metal::metal_buffer_contents(x_buf)) + x_off;
-        std::memcpy(ane.x_in.base_address(), src, x_bytes);
+        std::memcpy(surf.x_in.base_address(), src, x_bytes);
     }
     if (pad_x_bytes > 0) {
-        std::memset(static_cast<std::uint8_t*>(ane.x_in.base_address()) + x_bytes,
+        std::memset(static_cast<std::uint8_t*>(surf.x_in.base_address()) + x_bytes,
                     0, pad_x_bytes);
     }
     ane.post_gdn->predict(
-        {{"gdn_out", &ane.gdn_out}, {"x_in", &ane.x_in}},
-        {{"x_out", &ane.x_out}});
-    if (x_buf != ane.x_out.metal_buffer() || x_off != 0) {
+        {{"gdn_out", &surf.gdn_out}, {"x_in", &surf.x_in}},
+        {{"x_out", &surf.x_out}});
+    if (x_buf != surf.x_out.metal_buffer() || x_off != 0) {
         auto* dst = static_cast<std::uint8_t*>(
                         metal::metal_buffer_contents(x_buf)) + x_off;
-        std::memcpy(dst, ane.x_out.base_address(), x_bytes);
+        std::memcpy(dst, surf.x_out.base_address(), x_bytes);
     }
 
     // Re-open the caller's encoder so subsequent stages proceed cleanly.
