@@ -324,10 +324,11 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     encode_linear(*s.kernels, enc, weights.ssm_out, sb, s.off_gdn_out, sb, s.off_attn_proj, M);
     barrier("out_proj");
 
-    // For one token the streams are unchanged since the mix above, so the
+    // For a single tile (M <= kMaxBatchTile, including decode and speculative
+    // verify M = 2..4) the streams are unchanged since the mix above, so the
     // update reuses its normalized input and inject instead of recomputing them.
-    if (M == 1) {
-        s.hc->update_from_mix(enc, s.hc_cfg, weights.hc_attn, streams, sb, 0, s.off_attn_proj);
+    if (M <= metal::HyperConnection::kMaxBatchTile) {
+        s.hc->update_from_mix(enc, s.hc_cfg, weights.hc_attn, streams, sb, 0, s.off_attn_proj, M);
     } else {
         s.hc->update_batch(enc, s.hc_cfg, weights.hc_attn, streams, sb, M, 0, s.off_attn_proj);
     }
@@ -435,8 +436,8 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
                                   s.off_moe_out, M * s.d, 1.0f, /*io_is_f16=*/true);
     barrier("residual");
 
-    if (M == 1) {
-        s.hc->update_from_mix(enc, s.hc_cfg, weights.hc_ffn, streams, sb, 0, s.off_moe_out);
+    if (M <= metal::HyperConnection::kMaxBatchTile) {
+        s.hc->update_from_mix(enc, s.hc_cfg, weights.hc_ffn, streams, sb, 0, s.off_moe_out, M);
     } else {
         s.hc->update_batch(enc, s.hc_cfg, weights.hc_ffn, streams, sb, M, 0, s.off_moe_out);
     }

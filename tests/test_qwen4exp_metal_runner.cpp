@@ -1150,3 +1150,49 @@ TEST_CASE("qwen4exp binds BF16 indexer and PLE weights directly from dense_buffe
     }
     CHECK(ledger.reserved_bytes() == 0u);
 }
+
+TEST_CASE("qwen4exp Metal M=2..4 batched verify passes match sequential M=1 with exact argmax parity (#307)") {
+    auto file = write_model("m1infer_qwen4exp_metal_verify_307", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    MemoryLedger ledger(13.5);
+    {
+        ExpertStreamedLoadOptions lopts;
+        lopts.skip_dense_tensor = [](std::string_view name) {
+            return name == "per_layer_token_embd.weight";
+        };
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+        Qwen4ExpMetalRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 16;
+        Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+        const std::vector<std::int32_t> prefix = {1, 2, 3, 4};
+        for (std::uint32_t M : {2u, 3u, 4u}) {
+            INFO("M=" << M);
+            const auto verify_tokens = token_seq(M, 5 + M);
+
+            auto state_bat = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+            (void)runner.eval_logits_f32(prefix, state_bat, 0);
+            const auto got_bat = runner.eval_logits_f32(
+                verify_tokens, state_bat, static_cast<std::uint32_t>(prefix.size()));
+
+            auto state_seq = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+            (void)runner.eval_logits_f32(prefix, state_seq, 0);
+            std::vector<float> got_seq;
+            for (std::uint32_t t = 0; t < M; ++t) {
+                const std::int32_t one[1] = {verify_tokens[t]};
+                got_seq = runner.eval_logits_f32(
+                    std::span<const std::int32_t>(one, 1), state_seq,
+                    static_cast<std::uint32_t>(prefix.size()) + t);
+            }
+
+            REQUIRE(got_bat.size() == got_seq.size());
+            CHECK(spread(got_bat) > 1e-4f);
+            CHECK(argmax(got_bat) == argmax(got_seq));
+            CHECK(cosine(got_bat, got_seq) >= 0.999);
+        }
+    }
+    CHECK(ledger.reserved_bytes() == 0u);
+}

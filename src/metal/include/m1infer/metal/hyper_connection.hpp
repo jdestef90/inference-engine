@@ -120,20 +120,23 @@ public:
                       std::size_t sublayer_out_offset = 0);
 
     // Same result as update(), but reuses the normalized input and low-rank
-    // inject computed by the immediately preceding mix()/mix_fused() on this
-    // connection.
-    // Valid only when the streams buffer (and offset) are unchanged since that
-    // mix(): for one token that is exactly the mix -> sublayer -> update
-    // sequence, where the sublayer writes its own output buffer and leaves the
-    // residual streams untouched. Throws if no mix is pending. The arithmetic
-    // is identical to update(): the same values are read, not recomputed.
+    // inject computed by the immediately preceding mix()/mix_fused()/mix_batch()
+    // on this connection.
+    // Valid only when the streams buffer (and offset) and n_tokens are unchanged
+    // since that mix (and n_tokens <= kMaxBatchTile, so scratch still holds the
+    // full tile). Throws if no matching mix is pending. The arithmetic is
+    // identical to update()/update_batch(): the same values are read, not
+    // recomputed.
+    static constexpr std::uint32_t kMaxBatchTile = 128;
+
     void update_from_mix(void* cmd_buf,
                          const HyperConnectionConfig& cfg,
                          const HyperConnectionWeights& weights,
                          void* streams_f16,
                          const void* sublayer_out_f16,
                          std::size_t streams_offset = 0,
-                         std::size_t sublayer_out_offset = 0);
+                         std::size_t sublayer_out_offset = 0,
+                         std::uint32_t n_tokens = 1);
 
     // Batched Phase 1 for prefill (`n_tokens >= 1`): computes the mixed sublayer
     // input for `n_tokens` contiguous tokens:

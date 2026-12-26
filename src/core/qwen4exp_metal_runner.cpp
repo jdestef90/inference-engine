@@ -1564,9 +1564,9 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     }
     kernels_.encode_barrier(enc);
 
-    if (n_tokens == 1) {
+    if (n_tokens <= metal::HyperConnection::kMaxBatchTile) {
         hyper_connection_.update_from_mix(
-            enc, hcfg, lv.hc_attn, streams_.native_buffer(), sb, 0, off_x_attn_);
+            enc, hcfg, lv.hc_attn, streams_.native_buffer(), sb, 0, off_x_attn_, n_tokens);
     } else {
         hyper_connection_.update_batch(
             enc, hcfg, lv.hc_attn, streams_.native_buffer(), sb, n_tokens, 0, off_x_attn_);
@@ -1636,9 +1636,9 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     run_moe_experts(layer, n_tokens, off_x_ffn_, lv.slot_table_offset, enc);
     kernels_.encode_barrier(enc);
 
-    if (n_tokens == 1) {
+    if (n_tokens <= metal::HyperConnection::kMaxBatchTile) {
         hyper_connection_.update_from_mix(
-            enc, hcfg, lv.hc_ffn, streams_.native_buffer(), sb, 0, off_moe_out_);
+            enc, hcfg, lv.hc_ffn, streams_.native_buffer(), sb, 0, off_moe_out_, n_tokens);
     } else {
         hyper_connection_.update_batch(
             enc, hcfg, lv.hc_ffn, streams_.native_buffer(), sb, n_tokens, 0, off_moe_out_);
