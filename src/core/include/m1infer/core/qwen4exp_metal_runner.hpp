@@ -75,6 +75,29 @@ struct Qwen4ExpMetalState {
     void reset();
 };
 
+// Ledger-accounted paged Metal KV cache for the embedded nextn MTP block (#306).
+struct Qwen4ExpNextnMetalState {
+    metal::ZeroCopyBuffer k_pages;
+    metal::ZeroCopyBuffer v_pages;
+    metal::ZeroCopyBuffer page_table_buf;
+    std::uint32_t max_seq_len = 0;
+    std::uint32_t page_tokens = 256;
+    std::uint32_t n_tokens = 0;
+    metal::KvQuantType kv_type = metal::KvQuantType::F16;
+    MemoryLedger* ledger = nullptr;
+    std::uint64_t reserved_bytes = 0;
+
+    Qwen4ExpNextnMetalState() = default;
+    ~Qwen4ExpNextnMetalState();
+    Qwen4ExpNextnMetalState(Qwen4ExpNextnMetalState&& other) noexcept;
+    Qwen4ExpNextnMetalState& operator=(Qwen4ExpNextnMetalState&& other) noexcept;
+    Qwen4ExpNextnMetalState(const Qwen4ExpNextnMetalState&) = delete;
+    Qwen4ExpNextnMetalState& operator=(const Qwen4ExpNextnMetalState&) = delete;
+
+    void reset() noexcept { n_tokens = 0; }
+    void release() noexcept;
+};
+
 // Metal Expert-Streamed Qwen4-35B-A3B trunk + Hyper-Connection LM head.
 //
 // The runner composes the existing kernels and layer classes rather than
@@ -188,6 +211,34 @@ public:
     GdnRollbackSnapshot& rollback_snapshot() { return rollback_snapshot_; }
     const GdnRollbackSnapshot& rollback_snapshot() const { return rollback_snapshot_; }
 
+    // Embedded blk.<nextn> MTP Head body on Metal with paged KV reuse (#306).
+    // Weights and expert staging scratch are loaded lazily on first use, so
+    // non-speculative runs allocate 0 extra bytes. All buffers are tracked
+    // under the runner's MemoryLedger.
+    bool has_nextn_body() const;
+    Qwen4ExpNextnMetalState create_nextn_state(std::uint32_t max_seq_len) const;
+    std::vector<float> nextn_forward_streams_metal(
+        std::span<const float> h_streams,
+        std::span<const float> token_embd,
+        std::uint32_t pos,
+        Qwen4ExpNextnMetalState& state,
+        Qwen4ExpNextnInputFormula formula = Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm);
+    std::vector<float> nextn_forward_logits_metal(
+        std::span<const float> h_streams,
+        std::span<const float> token_embd,
+        std::uint32_t pos,
+        Qwen4ExpNextnMetalState& state,
+        Qwen4ExpNextnInputFormula formula = Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm,
+        std::vector<float>* out_streams = nullptr);
+    std::int32_t nextn_predict_top1_metal(
+        std::span<const float> h_streams,
+        std::span<const float> token_embd,
+        std::uint32_t pos,
+        Qwen4ExpNextnMetalState& state,
+        Qwen4ExpNextnInputFormula formula = Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm,
+        std::vector<float>* out_streams = nullptr,
+        std::vector<float>* out_logits = nullptr);
+
 private:
     friend class Qwen4ExpSpeculativeSession;
 
@@ -283,6 +334,46 @@ private:
     metal::ZeroCopyBuffer spec_head_buf_{16};
     metal::ZeroCopyBuffer spec_logits_buf_{16};
     std::uint32_t spec_logits_rows_ = 0;
+
+    // Lazy Metal bindings & scratch for the embedded blk.<nextn> MTP body (#306).
+    struct NextnMetalState {
+        bool initialized = false;
+        bool has_body = false;
+        std::uint32_t layer_idx = 0;
+        TensorSlice eh_proj;
+        std::vector<float> enorm;
+        std::vector<float> hnorm;
+        metal::HyperConnectionWeights hc_head;
+        metal::HyperConnectionWeights hc_attn;
+        metal::HyperConnectionWeights hc_ffn;
+        LayerWeightsView attn_view;
+        TensorSlice router;
+        TensorSlice shexp_gate_inp;
+        TensorSlice shexp_gate;
+        TensorSlice shexp_up;
+        TensorSlice shexp_down;
+        ExpertLayerLayout expert_layout{};
+        std::uint64_t slot_stride_bytes = 0;
+        metal::ZeroCopyBuffer expert_buf;
+        metal::ZeroCopyBuffer slot_table_buf;
+        metal::ZeroCopyBuffer streams_buf;
+        metal::ZeroCopyBuffer eh_cat_buf;
+        std::vector<std::int32_t> slot_expert_ids; // cached expert id per slot, -1 if empty
+        std::vector<metal::ZeroCopyBuffer> owned_weight_buffers;
+        std::uint64_t weights_reserved = 0;
+        std::uint64_t scratch_reserved = 0;
+    };
+    mutable NextnMetalState nextn_;
+    void ensure_nextn_loaded() const;
+    void run_nextn_body_metal_on_device(
+        std::span<const float> h_streams,
+        std::span<const float> token_embd,
+        std::uint32_t pos,
+        Qwen4ExpNextnMetalState& state,
+        Qwen4ExpNextnInputFormula formula,
+        bool run_lm_head,
+        std::vector<float>* out_streams,
+        std::vector<float>* out_logits);
 
     // Host-side PLE helpers. Rows come through the attached PleTableCache when
     // present, otherwise straight from the model file; the table is never
@@ -435,6 +526,9 @@ public:
     void prefill_nextn(std::span<const std::int32_t> prompt_tokens,
                        std::span<const float> prompt_streams,
                        Qwen4ExpNextnState& mtp_state);
+    void prefill_nextn(std::span<const std::int32_t> prompt_tokens,
+                       std::span<const float> prompt_streams,
+                       Qwen4ExpNextnMetalState& mtp_state);
 
     // Executes one greedy (temperature = 0) speculative draft + verify + rollback
     // step for pending input token `pending_token`. Returns 1..K+1 emitted tokens
@@ -442,6 +536,9 @@ public:
     GreedyVerifyOutcome step_greedy(std::int32_t pending_token,
                                     Qwen4ExpMetalState& trunk_state,
                                     Qwen4ExpNextnState& mtp_state);
+    GreedyVerifyOutcome step_greedy(std::int32_t pending_token,
+                                    Qwen4ExpMetalState& trunk_state,
+                                    Qwen4ExpNextnMetalState& mtp_state);
 
     const SpecDecodeStats& stats() const noexcept { return stats_; }
     const AdaptiveDraftController& controller() const noexcept { return controller_; }

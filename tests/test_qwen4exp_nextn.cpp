@@ -997,6 +997,286 @@ TEST_CASE("Qwen4ExpSpeculativeSession step_greedy parity and nextn KV alignment 
     CHECK(spec.stats().drafted > 0);
 }
 
+TEST_CASE("Qwen4ExpMetalRunner nextn body matches CPU reference with KV reuse and ledger release (#306)") {
+    constexpr std::uint32_t kMD = 64;
+    constexpr std::uint32_t kMHc = 4;
+    constexpr std::uint32_t kMLowRank = 8;
+    constexpr std::uint32_t kMHeads = 4;
+    constexpr std::uint32_t kMKvHeads = 2;
+    constexpr std::uint32_t kMHeadDim = 32;
+    constexpr std::uint32_t kMInner = kMHeads * kMHeadDim;
+    constexpr std::uint32_t kMQkv = (2 * 2 + kMHeads) * kMHeadDim;
+    constexpr std::uint32_t kMExperts = 4;
+    constexpr std::uint32_t kMExpertFF = 64;
+    constexpr std::uint32_t kMSharedFF = 64;
+    constexpr std::uint32_t kMH = kMHc * kMD;
+    constexpr std::uint32_t kMVocab = 12;
+
+    std::vector<SynTensor> tensors;
+    std::uint64_t salt = 1;
+    auto add = [&](std::string name, std::vector<std::uint64_t> dims, float scale = 0.08f) {
+        auto t = make_tensor(std::move(name), std::move(dims), GgmlType::F32, scale);
+        auto* p = reinterpret_cast<float*>(t.data.data());
+        const std::size_t elems = t.data.size() / sizeof(float);
+        for (std::size_t i = 0; i < elems; ++i) {
+            p[i] = synth_value(salt * 99991u + i, scale);
+        }
+        ++salt;
+        tensors.push_back(std::move(t));
+    };
+
+    add("token_embd.weight", {kMD, kMVocab});
+    add("output.weight", {kMD, kMVocab});
+    add("output_hc_norm.weight", {kMH}, 0.5f);
+    add("output_hc_down.weight", {kMH, kMLowRank});
+    add("output_hc_up.weight", {kMLowRank, kMH});
+
+    {
+        const std::string p = "blk.0.";
+        add(p + "hc_attn_norm.weight", {kMH}, 0.5f);
+        add(p + "hc_attn_down_inject.weight", {kMH, kMLowRank + kMHc});
+        add(p + "hc_attn_up.weight", {kMLowRank, kMH});
+        add(p + "hc_ffn_norm.weight", {kMH}, 0.5f);
+        add(p + "hc_ffn_down_inject.weight", {kMH, kMLowRank + kMHc});
+        add(p + "hc_ffn_up.weight", {kMLowRank, kMH});
+        add(p + "ffn_gate_inp.weight", {kMD, kMExperts});
+        add(p + "ffn_gate_inp_shexp.weight", {kMD});
+        add(p + "ffn_gate_exps.weight", {kMD, kMExpertFF, kMExperts});
+        add(p + "ffn_up_exps.weight", {kMD, kMExpertFF, kMExperts});
+        add(p + "ffn_down_exps.weight", {kMExpertFF, kMD, kMExperts});
+        add(p + "ffn_gate_shexp.weight", {kMD, kMSharedFF});
+        add(p + "ffn_up_shexp.weight", {kMD, kMSharedFF});
+        add(p + "ffn_down_shexp.weight", {kMSharedFF, kMD});
+        add(p + "attn_qkv_gate.weight", {kMD, kMQkv + kMInner});
+        add(p + "ssm_a", {kMHeads}, 0.02f);
+        add(p + "ssm_beta_alpha.weight", {kMD, 2 * kMHeads});
+        add(p + "ssm_conv1d.weight", {4, kMQkv});
+        add(p + "ssm_dt.bias", {kMHeads});
+        add(p + "ssm_norm.weight", {kMHeadDim}, 0.5f);
+        add(p + "ssm_out.weight", {kMInner, kMD});
+    }
+    {
+        const std::string p = "blk.1.";
+        add(p + "nextn.eh_proj.weight", {2 * kMD, kMD});
+        add(p + "nextn.enorm.weight", {kMD}, 0.5f);
+        add(p + "nextn.hnorm.weight", {kMH}, 0.5f);
+        add(p + "nextn.hc_head_down.weight", {kMH, kMLowRank});
+        add(p + "nextn.hc_head_norm.weight", {kMH}, 0.5f);
+        add(p + "nextn.hc_head_up.weight", {kMLowRank, kMH});
+        add(p + "hc_attn_norm.weight", {kMH}, 0.5f);
+        add(p + "hc_attn_down_inject.weight", {kMH, kMLowRank + kMHc});
+        add(p + "hc_attn_up.weight", {kMLowRank, kMH});
+        add(p + "hc_ffn_norm.weight", {kMH}, 0.5f);
+        add(p + "hc_ffn_down_inject.weight", {kMH, kMLowRank + kMHc});
+        add(p + "hc_ffn_up.weight", {kMLowRank, kMH});
+        add(p + "attn_q.weight", {kMD, 2 * kMHeads * kMHeadDim});
+        add(p + "attn_k.weight", {kMD, kMKvHeads * kMHeadDim});
+        add(p + "attn_v.weight", {kMD, kMKvHeads * kMHeadDim});
+        add(p + "attn_output.weight", {kMHeads * kMHeadDim, kMD});
+        add(p + "attn_q_norm.weight", {kMHeadDim}, 0.5f);
+        add(p + "attn_k_norm.weight", {kMHeadDim}, 0.5f);
+        add(p + "ffn_gate_inp.weight", {kMD, kMExperts});
+        add(p + "ffn_gate_inp_shexp.weight", {kMD});
+        add(p + "ffn_gate_exps.weight", {kMD, kMExpertFF, kMExperts});
+        add(p + "ffn_up_exps.weight", {kMD, kMExpertFF, kMExperts});
+        add(p + "ffn_down_exps.weight", {kMExpertFF, kMD, kMExperts});
+        add(p + "ffn_gate_shexp.weight", {kMD, kMSharedFF});
+        add(p + "ffn_up_shexp.weight", {kMD, kMSharedFF});
+        add(p + "ffn_down_shexp.weight", {kMSharedFF, kMD});
+    }
+
+    SingleModelFile file;
+    file.path = std::filesystem::temp_directory_path() / "m1infer_qwen4exp_nextn_metal_306.gguf";
+    {
+        GgufBuilder meta;
+        meta.write_kv_string("general.architecture", "qwen4exp");
+        meta.write_kv_u32("qwen4exp.block_count", 2);
+        meta.write_kv_u32("qwen4exp.nextn_predict_layers", 1);
+        meta.write_kv_u32("qwen4exp.embedding_length", kMD);
+        meta.write_kv_u32("qwen4exp.attention.head_count", kMHeads);
+        meta.write_kv_u32("qwen4exp.attention.head_count_kv", kMKvHeads);
+        meta.write_kv_u32("qwen4exp.attention.key_length", kMHeadDim);
+        meta.write_kv_u32("qwen4exp.full_attention_interval", 4);
+        meta.write_kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+        meta.write_kv_f32("qwen4exp.rope.freq_base", 10000.0f);
+        meta.write_kv_u32("qwen4exp.rope.dimension_count", 8);
+        meta.write_kv_i32_array("qwen4exp.rope.dimension_sections", {2, 2, 2, 2});
+        meta.write_kv_u32("qwen4exp.context_length", 128);
+        meta.write_kv_u32("qwen4exp.ssm.conv_kernel", 4);
+        meta.write_kv_u32("qwen4exp.ssm.state_size", kMHeadDim);
+        meta.write_kv_u32("qwen4exp.ssm.group_count", 2);
+        meta.write_kv_u32("qwen4exp.ssm.time_step_rank", kMHeads);
+        meta.write_kv_u32("qwen4exp.ssm.inner_size", kMInner);
+        meta.write_kv_u32("qwen4exp.expert_count", kMExperts);
+        meta.write_kv_u32("qwen4exp.expert_used_count", 2);
+        meta.write_kv_u32("qwen4exp.expert_feed_forward_length", kMExpertFF);
+        meta.write_kv_u32("qwen4exp.expert_shared_feed_forward_length", kMSharedFF);
+        meta.write_kv_u32("qwen4exp.hyper_connection.count", kMHc);
+        meta.write_kv_u32("qwen4exp.hyper_connection.low_rank", kMLowRank);
+        meta.write_kv_u32("qwen4exp.attention.indexer.head_count", 2);
+        meta.write_kv_u32("qwen4exp.attention.indexer.key_length", 8);
+        meta.write_kv_u32("qwen4exp.attention.indexer.top_k", 8);
+        meta.write_kv_u32("qwen4exp.ple.ngram_size", 3);
+        meta.write_kv_u32("qwen4exp.ple.heads_per_ngram", 2);
+        meta.write_kv_u32("qwen4exp.ple.conv_kernel", 4);
+        meta.write_kv_u32("qwen4exp.embedding_length_per_layer_input", 8);
+        meta.write_kv_u32("qwen4exp.ple.eos_token_id", 100);
+        meta.write_kv_u32("qwen4exp.ple.image_token_id", 101);
+        meta.write_kv_u32("tokenizer.ggml.eos_token_id", 9);
+        meta.write_kv_i32_array("qwen4exp.ple.layers", {});
+        meta.write_kv_u64_array("qwen4exp.ple.head_offsets", {0, 16, 32, 48});
+        meta.write_kv_u64_array("qwen4exp.ple.head_vocab_sizes", {16, 16, 16, 16});
+        meta.write_kv_u64_array("qwen4exp.ple.layer_multipliers", {3, 5, 7});
+        meta.write_kv_bool_array("qwen4exp.attention.recurrent_layers", {1, 0});
+        meta.write_kv_i32_array("qwen4exp.attention.compress_ratios", {0, 0});
+
+        GgufBuilder b;
+        b.write_header(tensors.size(), meta.kv_count);
+        b.buf.insert(b.buf.end(), meta.buf.begin(), meta.buf.end());
+        std::vector<std::uint64_t> offsets;
+        std::uint64_t cursor = 0;
+        for (const auto& t : tensors) {
+            offsets.push_back(cursor);
+            cursor += t.data.size();
+            cursor = (cursor + 31u) & ~std::uint64_t(31u);
+        }
+        for (std::size_t i = 0; i < tensors.size(); ++i) {
+            b.write_tensor_info(tensors[i].name, tensors[i].dims, tensors[i].type, offsets[i]);
+        }
+        b.pad_to(32);
+        const std::uint64_t data_start = b.buf.size();
+        for (std::size_t i = 0; i < tensors.size(); ++i) {
+            while (b.buf.size() - data_start < offsets[i]) b.buf.push_back(0);
+            b.buf.insert(b.buf.end(), tensors[i].data.begin(), tensors[i].data.end());
+        }
+        std::ofstream out(file.path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(b.buf.data()),
+                  static_cast<std::streamsize>(b.buf.size()));
+    }
+
+    MemoryLedger ledger(1.0);
+    {
+        auto pack = m1infer::weights::WeightPack::open(file.path);
+        ExpertStreamedLoadOptions lopts;
+        lopts.scratch_bytes = 32ULL * 1024 * 1024;
+        lopts.prefix_state_cap_bytes = 32ULL * 1024 * 1024;
+        lopts.expert_cache_capacity_bytes_override = 16ULL * 1024 * 1024;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+        Qwen4ExpMetalRunnerOptions ropts;
+        ropts.max_chunk_tokens = 4;
+        ropts.kv_type = m1infer::metal::KvQuantType::F16;
+        Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+        CHECK(runner.has_nextn_body());
+
+        Qwen4ExpNextnHead cpu_head(runner.weights());
+        auto cpu_state = cpu_head.create_state(32);
+        auto metal_state = runner.create_nextn_state(32);
+        const std::uint64_t reserved_with_state = ledger.reserved_bytes();
+        CHECK(reserved_with_state > 0);
+
+        // Multi-step parity: Metal nextn vs CPU reference nextn with KV reuse.
+        std::vector<std::vector<float>> h_seq(4);
+        std::vector<std::vector<float>> e_seq(4);
+        for (std::uint32_t pos = 0; pos < 4; ++pos) {
+            h_seq[pos] = det_vec(kMH, 500 + pos, 0.3f);
+            e_seq[pos] = det_vec(kMD, 900 + pos, 0.3f);
+            std::vector<float> ref_streams;
+            const auto ref_logits = reference_nextn_forward_logits(
+                runner.weights(), h_seq[pos], e_seq[pos], pos, cpu_state,
+                Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm, &ref_streams);
+            std::vector<float> metal_streams;
+            const auto metal_logits = runner.nextn_forward_logits_metal(
+                h_seq[pos], e_seq[pos], pos, metal_state,
+                Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm, &metal_streams);
+            CHECK(metal_state.n_tokens == pos + 1u);
+            REQUIRE(metal_streams.size() == ref_streams.size());
+            REQUIRE(metal_logits.size() == ref_logits.size());
+            float max_s_err = 0.0f;
+            for (std::size_t i = 0; i < ref_streams.size(); ++i) {
+                max_s_err = std::max(max_s_err, std::fabs(metal_streams[i] - ref_streams[i]));
+            }
+            float max_l_err = 0.0f;
+            for (std::size_t i = 0; i < ref_logits.size(); ++i) {
+                max_l_err = std::max(max_l_err, std::fabs(metal_logits[i] - ref_logits[i]));
+            }
+            CHECK(max_s_err < 1e-2f);
+            CHECK(max_l_err < 1e-2f);
+            CHECK(spec_argmax(metal_logits) == spec_argmax(ref_logits));
+        }
+
+        // KV reuse check: truncate back to pos=2 and re-evaluate pos=2..3 from cached KV[0..1].
+        metal_state.n_tokens = 2;
+        const auto reused_logits_2 = runner.nextn_forward_logits_metal(
+            h_seq[2], e_seq[2], 2, metal_state);
+        const auto reused_logits_3 = runner.nextn_forward_logits_metal(
+            h_seq[3], e_seq[3], 3, metal_state);
+        auto fresh_state = runner.create_nextn_state(32);
+        std::vector<float> fresh_logits_3;
+        for (std::uint32_t pos = 0; pos < 4; ++pos) {
+            fresh_logits_3 = runner.nextn_forward_logits_metal(
+                h_seq[pos], e_seq[pos], pos, fresh_state);
+        }
+        REQUIRE(reused_logits_3.size() == fresh_logits_3.size());
+        float max_reuse_err = 0.0f;
+        for (std::size_t i = 0; i < fresh_logits_3.size(); ++i) {
+            max_reuse_err = std::max(max_reuse_err,
+                                     std::fabs(reused_logits_3[i] - fresh_logits_3[i]));
+        }
+        CHECK(max_reuse_err == doctest::Approx(0.0f).epsilon(1e-5f));
+        (void)reused_logits_2;
+
+        // End-to-end speculative decode with Metal nextn state matches greedy baseline.
+        AdaptiveSpecConfig acfg;
+        acfg.max_k = 2;
+        acfg.min_hit_rate_for_k2 = 0.0;
+        acfg.min_hit_rate_for_k1 = 0.0;
+        acfg.min_accept_for_k2 = 0.0;
+        acfg.min_accept_for_k1 = 0.0;
+        Qwen4ExpSpeculativeSession spec(runner, cpu_head, acfg);
+        const std::vector<std::int32_t> prompt = {1, 2, 3};
+        constexpr std::uint32_t kGen = 8;
+
+        auto ref_st = runner.create_state(32, m1infer::metal::KvQuantType::F16);
+        std::vector<std::int32_t> ref_gen;
+        {
+            std::int32_t tok = spec_argmax(runner.eval_logits_f32(prompt, ref_st, 0));
+            ref_gen.push_back(tok);
+            while (ref_gen.size() < kGen) {
+                const std::int32_t one[1] = {tok};
+                tok = spec_argmax(
+                    runner.eval_logits_f32(one, ref_st, ref_st.prefix.current_seq_len));
+                ref_gen.push_back(tok);
+            }
+        }
+
+        auto spec_st = runner.create_state(32, m1infer::metal::KvQuantType::F16);
+        auto mtp_st = runner.create_nextn_state(32);
+        std::vector<float> prompt_streams;
+        std::vector<std::int32_t> spec_gen;
+        {
+            std::int32_t tok = spec_argmax(
+                runner.eval_logits_and_streams_f32(prompt, spec_st, 0, prompt_streams));
+            spec.prefill_nextn(prompt, prompt_streams, mtp_st);
+            CHECK(mtp_st.n_tokens == prompt.size() - 1u);
+            spec_gen.push_back(tok);
+            while (spec_gen.size() < kGen) {
+                const auto pre_p = spec_st.prefix.current_seq_len;
+                const auto outcome = spec.step_greedy(tok, spec_st, mtp_st);
+                CHECK(mtp_st.n_tokens == pre_p + outcome.accepted);
+                for (std::int32_t t : outcome.emitted) {
+                    if (spec_gen.size() < kGen) spec_gen.push_back(t);
+                }
+                tok = outcome.bonus_token;
+            }
+        }
+        CHECK(spec_gen == ref_gen);
+        CHECK(spec.stats().drafted > 0);
+    }
+    // Every ledger reservation (weights, scratch, expert staging, nextn KV pages) must be released.
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
 
 
 
