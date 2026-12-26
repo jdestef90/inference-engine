@@ -669,6 +669,18 @@ GdnUndoLogSlice GdnReplayRollback::layer_undo_slice(std::uint32_t layer_idx) con
     return GdnUndoLogSlice{buffer_.native_buffer(), k_off, d_off, g_off, layout_.max_verify_tokens};
 }
 
+GdnQkvExtraSlice GdnReplayRollback::layer_qkv_extra_slice(std::uint32_t layer_idx) const {
+    if (!buffer_.valid()) {
+        throw std::logic_error("GdnReplayRollback::layer_qkv_extra_slice: buffer not allocated");
+    }
+    if (layer_idx >= layout_.n_ssm_layers) {
+        throw std::out_of_range("GdnReplayRollback::layer_qkv_extra_slice: layer index out of range");
+    }
+    const std::size_t bytes = layout_.qkv_extra_bytes_per_layer();
+    return GdnQkvExtraSlice{bytes > 0 ? buffer_.native_buffer() : nullptr,
+                            qkv_extra_offsets_[layer_idx], bytes};
+}
+
 void GdnReplayRollback::restore_conv_and_trim(ActivePrefixState& state,
                                               std::uint32_t accepted,
                                               std::span<std::vector<float>> ple_conv,

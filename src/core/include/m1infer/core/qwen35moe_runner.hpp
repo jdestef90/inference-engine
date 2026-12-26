@@ -130,8 +130,20 @@ public:
     // When `no_admit` is true (#302), expert misses stream through the Prefill
     // Staging Ring without mutating the Expert Cache (no inserts, evictions,
     // LRU/frequency updates, or hit/miss stat pollution).
+    // When `record_replay` is true (#303/#304), records per-token GDN undo logs
+    // and extra FP16 qkv rows into `replay_rollback_` plus routed expert IDs for
+    // `admit_accepted_verify_experts(...)`.
     void forward_verify_batch(std::span<const std::int32_t> tokens, std::uint32_t start_pos,
-                              ActivePrefixState& state, bool no_admit = false);
+                              ActivePrefixState& state, bool no_admit = false,
+                              bool record_replay = false);
+
+    // Executes GdnReplayRollback GPU unwind back to `accepted_tokens` (<= verify_tokens)
+    // and trims `state.current_seq_len` in a single command buffer (#303/#304).
+    void rollback_replay_to(ActivePrefixState& state, std::uint32_t accepted_tokens);
+
+    // Admits experts routed only by the first `accepted_tokens` rows of the last
+    // `forward_verify_batch(..., record_replay=true)` pass (#302/#304).
+    std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens);
 
     // Admits experts routed by accepted tokens into the Expert Cache using
     // normal residency semantics after a no-admit verify pass (#302).
@@ -220,7 +232,8 @@ private:
                                                                     std::uint32_t top_k,
                                                                     bool provably_warm);
     void run_chunk(std::uint32_t chunk_tokens, std::uint32_t start_pos, ActivePrefixState& state,
-                   bool flush_tail = true, bool prefill_math = false, bool no_admit = false);
+                   bool flush_tail = true, bool prefill_math = false, bool no_admit = false,
+                   bool record_replay = false);
     struct ExpertLoadItem {
         std::uint32_t expert_id = 0;
         std::uint32_t pool_id = 0; // 0 = Expert Cache, 1 = Prefill Staging Ring
@@ -254,6 +267,9 @@ private:
     ModeAPrefetch cur_prefetch_;
     bool pipeline_warm_cb_ = false;
     bool no_admit_ = false;
+    bool record_replay_ = false;
+    std::uint32_t verify_routed_tokens_ = 0;
+    std::vector<std::vector<std::uint32_t>> verify_routed_ids_;
     void* pending_warm_cmd_ = nullptr;
     // #163: pins for the command buffer left open in pending_warm_cmd_. They
     // stay held until that buffer completes, so admission cannot recycle a slot

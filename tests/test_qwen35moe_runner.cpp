@@ -8,6 +8,8 @@
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/metal/dispatch_counters.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
+#include <m1infer/core/spec_policy.hpp>
+#include <m1infer/core/suffix_drafter.hpp>
 #include <m1infer/weights/gguf.hpp>
 #include <m1infer/weights/weight_pack.hpp>
 
@@ -1156,6 +1158,182 @@ TEST_CASE("Qwen35MoeRunner forward_verify_batch no_admit streams misses through 
         }
     }
     CHECK(diffs == 0);
+
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Qwen35SuffixSpeculator matches sequential greedy decode_step with K=0 fallback and ReplaySSM rollback") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_suffix_spec.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path, /*mixed_expert_types=*/false, /*near_tied_router=*/false);
+    auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    auto cfg = Qwen35Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.expert_cache_capacity_bytes_override = 16ULL * slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen35MoeRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 64;
+    ropts.deferred_miss_decode = false;
+    ropts.pipeline_expert_io = false;
+    auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+
+    constexpr std::uint32_t kGenLen = 12;
+    const std::vector<std::int32_t> prompt = {11, 22, 33, 44, 55};
+
+    // 1. Reference: non-speculative sequential decode_step.
+    auto ref_state = runner->create_prefix_state(256);
+    runner->prefill(prompt, ref_state, 0);
+    runner->run_lm_head_wait(static_cast<std::uint32_t>(prompt.size() - 1));
+    std::int32_t first_tok = spec_argmax(std::span<const float>(runner->logits_ptr(), cfg.vocab_size));
+
+    std::vector<std::int32_t> ref_tokens;
+    {
+        std::int32_t cur = first_tok;
+        std::uint32_t pos = static_cast<std::uint32_t>(prompt.size());
+        for (std::uint32_t i = 0; i < kGenLen; ++i) {
+            const auto cands = runner->decode_step(cur, pos, ref_state, 1);
+            REQUIRE(!cands.empty());
+            const std::int32_t nxt = static_cast<std::int32_t>(cands[0].token_id);
+            ref_tokens.push_back(nxt);
+            cur = nxt;
+            ++pos;
+        }
+    }
+
+    // 2. Unmatched prompt: K=0 fallback pays zero verify/rollback overhead and matches exactly.
+    {
+        auto spec_state = runner->create_prefix_state(256);
+        runner->prefill(prompt, spec_state, 0);
+
+        SuffixDrafterConfig dcfg;
+        dcfg.min_n = 2;
+        dcfg.max_n = 5;
+        dcfg.max_k = 4;
+        Qwen35SuffixSpeculator spec(*runner, spec_state, dcfg);
+        CHECK(spec.drafter_memory_bytes() < 8ULL * 1024ULL * 1024ULL);
+
+        spec.reset(prompt, first_tok);
+        std::vector<std::int32_t> spec_tokens;
+        while (spec_tokens.size() < kGenLen) {
+            const auto r = spec.step(static_cast<std::uint32_t>(kGenLen - spec_tokens.size()));
+            spec_tokens.insert(spec_tokens.end(), r.emitted.begin(), r.emitted.end());
+        }
+        CHECK(spec_tokens == ref_tokens);
+        CHECK(spec.stats().fallback_rounds == kGenLen);
+        CHECK(spec.stats().verify_rounds == 0);
+        CHECK(spec.stats().rollbacks == 0);
+    }
+
+    // 3. Repeated/matched pattern: exercises M=K+1 verify, no-admit ring, and ReplaySSM rollback.
+    {
+        // Build a synthetic prompt containing a slightly edited copy of the
+        // first few tokens so SuffixDrafter proposes real drafts (both hits
+        // and rejections) during generation.
+        std::vector<std::int32_t> edit_prompt = prompt;
+        edit_prompt.push_back(first_tok);
+        edit_prompt.push_back(ref_tokens[0]);
+        edit_prompt.push_back(ref_tokens[1]);
+        edit_prompt.push_back(ref_tokens[2]);
+        // Corrupt the 4th continuation token so rejection + ReplaySSM rollback fires.
+        edit_prompt.push_back((ref_tokens[3] + 7) % static_cast<std::int32_t>(cfg.vocab_size));
+        edit_prompt.push_back((ref_tokens[4] + 13) % static_cast<std::int32_t>(cfg.vocab_size));
+        // Also seed a matching pair for later in generation.
+        edit_prompt.insert(edit_prompt.end(), {101, 102});
+        edit_prompt.push_back(ref_tokens[5]);
+        edit_prompt.push_back(ref_tokens[6]);
+        edit_prompt.push_back(ref_tokens[7]);
+        edit_prompt.push_back(ref_tokens[8]);
+
+        // Reference from edit_prompt.
+        auto ref2_state = runner->create_prefix_state(256);
+        runner->prefill(edit_prompt, ref2_state, 0);
+        runner->run_lm_head_wait(static_cast<std::uint32_t>(edit_prompt.size() - 1));
+        const std::int32_t edit_first =
+            spec_argmax(std::span<const float>(runner->logits_ptr(), cfg.vocab_size));
+
+        std::vector<std::int32_t> ref2_tokens;
+        {
+            std::int32_t cur = edit_first;
+            std::uint32_t pos = static_cast<std::uint32_t>(edit_prompt.size());
+            for (std::uint32_t i = 0; i < kGenLen; ++i) {
+                const auto cands = runner->decode_step(cur, pos, ref2_state, 1);
+                REQUIRE(!cands.empty());
+                const std::int32_t nxt = static_cast<std::int32_t>(cands[0].token_id);
+                ref2_tokens.push_back(nxt);
+                cur = nxt;
+                ++pos;
+            }
+        }
+
+        // Seed drafter with an exact prefix that ends with the real prefill
+        // token `edit_first` and has a matching 2-gram earlier in the prompt
+        // with 2 matching tokens followed by a mismatch (triggers rollback).
+        auto spec2_state = runner->create_prefix_state(256);
+        runner->prefill(edit_prompt, spec2_state, 0);
+
+        SuffixDrafterConfig dcfg;
+        dcfg.min_n = 2;
+        dcfg.max_n = 5;
+        dcfg.max_k = 3;
+        Qwen35SuffixSpeculator spec(*runner, spec2_state, dcfg);
+        spec.reset(edit_prompt, edit_first);
+
+        std::vector<std::int32_t> spec2_tokens;
+        while (spec2_tokens.size() < kGenLen) {
+            const auto r = spec.step(static_cast<std::uint32_t>(kGenLen - spec2_tokens.size()));
+            spec2_tokens.insert(spec2_tokens.end(), r.emitted.begin(), r.emitted.end());
+        }
+
+        CHECK(spec2_tokens == ref2_tokens);
+        CHECK(spec.drafter_memory_bytes() < 8ULL * 1024ULL * 1024ULL);
+        // Also verify an explicit matched-suffix round with partial acceptance + rollback:
+        {
+            auto spec3_state = runner->create_prefix_state(256);
+            runner->prefill(edit_prompt, spec3_state, 0);
+            const std::uint32_t pos = static_cast<std::uint32_t>(edit_prompt.size());
+            const std::vector<std::int32_t> verify_batch = {
+                edit_first,
+                ref2_tokens[0],
+                ref2_tokens[1],
+                (ref2_tokens[2] + 5) % static_cast<std::int32_t>(cfg.vocab_size),
+            };
+            runner->replay_rollback().ensure_for_state(spec3_state, 4u);
+            runner->replay_rollback().begin_verify(spec3_state, 4u);
+            runner->forward_verify_batch(verify_batch, pos, spec3_state, /*no_admit=*/true,
+                                         /*record_replay=*/true);
+            const auto drafts = std::span<const std::int32_t>(verify_batch.data() + 1, 3);
+            const auto outcome = verify_greedy_speculative_lazy(
+                drafts, [&](std::uint32_t row) -> std::int32_t {
+                    runner->run_lm_head_wait(row);
+                    return spec_argmax(std::span<const float>(runner->logits_ptr(), cfg.vocab_size));
+                });
+            CHECK(outcome.accepted == 2);
+            CHECK(outcome.emitted[0] == ref2_tokens[0]);
+            CHECK(outcome.emitted[1] == ref2_tokens[1]);
+            CHECK(outcome.bonus_token == ref2_tokens[2]);
+            runner->admit_accepted_verify_experts(outcome.accepted + 1u);
+            runner->rollback_replay_to(spec3_state, outcome.accepted + 1u);
+            CHECK(spec3_state.current_seq_len == pos + outcome.accepted + 1u);
+            CHECK(runner->replay_rollback().reserved_bytes() <= 6ULL * 1024ULL * 1024ULL);
+
+            // Continue decoding sequentially from rolled-back ReplaySSM state:
+            // must match ref2_tokens[3..] exactly!
+            std::int32_t cur = outcome.bonus_token;
+            for (std::uint32_t i = 3; i < kGenLen; ++i) {
+                const auto cands = runner->decode_step(cur, pos + i, spec3_state, 1);
+                REQUIRE(!cands.empty());
+                const std::int32_t nxt = static_cast<std::int32_t>(cands[0].token_id);
+                CHECK(nxt == ref2_tokens[i]);
+                cur = nxt;
+            }
+        }
+    }
 
     runner.reset();
     pool.unload();

@@ -157,6 +157,11 @@ m1infer_add_test(test_spec_policy
 target_include_directories(test_spec_policy
   PRIVATE ${CMAKE_SOURCE_DIR}/src/core/include)
 
+# Zero-RAM suffix/n-gram lookup drafter (#304).
+m1infer_add_test(test_suffix_drafter
+  SOURCES test_suffix_drafter.cpp
+  LIBS m1infer::core)
+
 # Bench driver (#151): the shared sampling/decode loop with a fake family,
 # so the bench path is testable without loading a model.
 m1infer_add_test(test_bench_driver
