@@ -226,6 +226,134 @@ kernel void gdn_chunk_scan(
     }
 }
 
+// Transposed, coalesced, zero-barrier GatedDeltaNet decode (M = 1..4).
+//
+// Recurrent state is stored transposed as S^T[vh, j, i] so each simdgroup
+// (32 threads) owns one contiguous value row j of length d_head:
+//   - d_head == 128: single coalesced float4 load/store per thread (ls[4], 512 B/SG).
+//   - d_head in {32, 64, 96}: coalesced strided-32 load/store per thread (ls[4]).
+// Zero threadgroup memory and zero threadgroup barriers.
+// For M = 2..4 speculative verify, ls stays in registers across all tokens and
+// S^T is read once and written back once (fused state writeback).
+//
+// Dispatched as (n_v_heads, d_head / SG_PER_TG, 1) TGs x (32 * SG_PER_TG, 1, 1) threads.
+// Writes unnormalized outputs to o_out[t, vh, j]; followed by gdn_rmsnorm_gate.
+kernel void gdn_decode_coalesced(
+    device const float* conv_out [[buffer(0)]],
+    device const half* alpha_in [[buffer(1)]],
+    device const half* beta_in [[buffer(2)]],
+    device const float* ssm_a [[buffer(3)]],
+    device const float* ssm_dt_bias [[buffer(4)]],
+    device float* ssm_state [[buffer(5)]],
+    device float* o_out [[buffer(6)]],
+    constant gdn_Params& p [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint sgs_per_tg [[simdgroups_per_threadgroup]])
+{
+    const uint vh = tgid.x;
+    const uint j = tgid.y * sgs_per_tg + sg;
+    if (j >= p.d_head) {
+        return;
+    }
+
+    const uint kh = gdn_k_head(p, vh);
+    const ulong k_offset = ulong(p.n_k_heads) * p.d_head;
+    const ulong v_offset = 2 * k_offset;
+    const ulong ssm_row_off = (ulong(vh) * p.d_head + j) * p.d_head;
+    const float a_exp = (p.ssm_a_is_log != 0) ? -exp(ssm_a[vh]) : ssm_a[vh];
+    const float dt_bias = ssm_dt_bias[vh];
+
+    if (p.d_head == 128u) {
+        device float4* s_row = reinterpret_cast<device float4*>(ssm_state + ssm_row_off);
+        float4 ls = s_row[lane];
+
+        for (uint t = 0; t < p.n_tokens; ++t) {
+            const ulong t_qkv_base = ulong(t) * p.qkv_dim;
+            const float4 q_raw = reinterpret_cast<device const float4*>(
+                conv_out + t_qkv_base + ulong(kh) * 128u)[lane];
+            const float4 k_raw = reinterpret_cast<device const float4*>(
+                conv_out + t_qkv_base + k_offset + ulong(kh) * 128u)[lane];
+
+            const float q_ss = simd_sum(dot(q_raw, q_raw));
+            const float k_ss = simd_sum(dot(k_raw, k_raw));
+            const float4 q_n = q_raw * (p.q_scale * rsqrt(q_ss + p.l2_eps));
+            const float4 k_n = k_raw * rsqrt(k_ss + p.l2_eps);
+
+            const float a_val = float(alpha_in[ulong(t) * p.n_v_heads + vh]);
+            const float b_val = float(beta_in[ulong(t) * p.n_v_heads + vh]);
+            const float exp_g = exp(a_exp * gdn_softplus(a_val + dt_bias));
+            const float beta = 1.0f / (1.0f + exp(-b_val));
+
+            ls *= exp_g;
+            const float sk = simd_sum(dot(ls, k_n));
+            const float v_j = conv_out[t_qkv_base + v_offset + ulong(vh) * 128u + j];
+            const float delta = beta * (v_j - sk);
+            ls += k_n * delta;
+
+            const float o_j = simd_sum(dot(ls, q_n));
+            if (lane == 0u) {
+                o_out[(ulong(t) * p.n_v_heads + vh) * 128u + j] = o_j;
+            }
+        }
+
+        // Fused state writeback (single coalesced float4 store per thread).
+        s_row[lane] = ls;
+    } else {
+        const uint n_elems = p.d_head >> 5; // 1, 2, or 3
+        float ls[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint e = 0; e < n_elems; ++e) {
+            ls[e] = ssm_state[ssm_row_off + lane + e * 32u];
+        }
+
+        for (uint t = 0; t < p.n_tokens; ++t) {
+            const ulong t_qkv_base = ulong(t) * p.qkv_dim;
+            float q_raw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float k_raw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float q_ss = 0.0f;
+            float k_ss = 0.0f;
+            for (uint e = 0; e < n_elems; ++e) {
+                const uint dd = lane + e * 32u;
+                q_raw[e] = conv_out[t_qkv_base + ulong(kh) * p.d_head + dd];
+                k_raw[e] = conv_out[t_qkv_base + k_offset + ulong(kh) * p.d_head + dd];
+                q_ss += q_raw[e] * q_raw[e];
+                k_ss += k_raw[e] * k_raw[e];
+            }
+            const float q_inv = p.q_scale * rsqrt(simd_sum(q_ss) + p.l2_eps);
+            const float k_inv = rsqrt(simd_sum(k_ss) + p.l2_eps);
+
+            const float a_val = float(alpha_in[ulong(t) * p.n_v_heads + vh]);
+            const float b_val = float(beta_in[ulong(t) * p.n_v_heads + vh]);
+            const float exp_g = exp(a_exp * gdn_softplus(a_val + dt_bias));
+            const float beta = 1.0f / (1.0f + exp(-b_val));
+
+            float sk = 0.0f;
+            for (uint e = 0; e < n_elems; ++e) {
+                ls[e] *= exp_g;
+                sk += ls[e] * (k_raw[e] * k_inv);
+            }
+            sk = simd_sum(sk);
+            const float v_j = conv_out[t_qkv_base + v_offset + ulong(vh) * p.d_head + j];
+            const float delta = beta * (v_j - sk);
+
+            float o_j = 0.0f;
+            for (uint e = 0; e < n_elems; ++e) {
+                ls[e] += (k_raw[e] * k_inv) * delta;
+                o_j += ls[e] * (q_raw[e] * q_inv);
+            }
+            o_j = simd_sum(o_j);
+            if (lane == 0u) {
+                o_out[(ulong(t) * p.n_v_heads + vh) * p.d_head + j] = o_j;
+            }
+        }
+
+        for (uint e = 0; e < n_elems; ++e) {
+            ssm_state[ssm_row_off + lane + e * 32u] = ls[e];
+        }
+    }
+}
+
 // ============================================================================
 // Chunkwise parallel WY GatedDeltaNet prefill kernels (CHUNK_SIZE = 64)
 // ============================================================================
@@ -688,7 +816,8 @@ kernel void gdn_chunk_scan_wy(
     const ulong ssm_base = ulong(vh) * p.d_head * p.d_head;
     simdgroup_float8x8 s_mat[16];
     for (uint ii = 0; ii < n_d_blocks; ++ii) {
-        simdgroup_load(s_mat[ii], ssm_state + ssm_base + ulong(ii * 8u) * p.d_head + col_sg, p.d_head);
+        // ssm_state is stored transposed as S^T[vh, j, i]; load transposed into S[i, j].
+        simdgroup_load(s_mat[ii], ssm_state + ssm_base + ulong(col_sg) * p.d_head + ii * 8u, p.d_head, ulong2(0, 0), true);
     }
 
     threadgroup float tg_mat[64 * 32];   // 8 KiB: A is consumed in two 32-column halves
@@ -851,8 +980,20 @@ kernel void gdn_chunk_scan_wy(
         }
     }
 
-    for (uint ii = 0; ii < n_d_blocks; ++ii) {
-        simdgroup_store(s_mat[ii], ssm_state + ssm_base + ulong(ii * 8u) * p.d_head + col_sg, p.d_head);
+    // Store s_mat[ii] (S[i, j]) transposed back into S^T[vh, j, i] via tg_mat
+    // with coalesced global writes.
+    for (uint i0 = 0; i0 < p.d_head; i0 += 32u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = 0; r < 4u; ++r) {
+            const uint ii = (i0 >> 3) + r;
+            simdgroup_store(s_mat[ii], tg_mat + (r * 8u) * 32u + sg * 8u, 32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < 32u * 32u; idx += 128u) {
+            const uint j_loc = idx >> 5;
+            const uint i_loc = idx & 31u;
+            ssm_state[ssm_base + ulong(col_base + j_loc) * p.d_head + i0 + i_loc] = tg_mat[i_loc * 32u + j_loc];
+        }
     }
 }
 
