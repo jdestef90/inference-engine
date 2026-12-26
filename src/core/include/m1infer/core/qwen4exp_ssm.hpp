@@ -1,5 +1,6 @@
 #pragma once
 
+#include <m1infer/core/gdn_rollback.hpp>
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/metal/dense_kernels.hpp>
@@ -95,6 +96,12 @@ struct Qwen4ExpExpertResidency {
     // caller must reap it after a later wait on the same command queue. This
     // removes one CPU<->GPU round trip per layer; the math is unchanged.
     std::function<void(void*, std::string_view)> defer_ffn_commit;
+
+    // Optional ReplaySSM undo-log recording slices for speculative verify (#308).
+    // When `replay_undo.buffer != nullptr`, the SSM layer invokes
+    // `GatedDeltaNet::forward_verify_record` instead of `forward_offset`.
+    GdnUndoLogSlice replay_undo;
+    GdnQkvExtraSlice replay_qkv_extra;
 };
 
 // Executes one qwen4exp SSM layer on Metal, reusing the existing kernels:

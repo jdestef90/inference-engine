@@ -1277,6 +1277,316 @@ TEST_CASE("Qwen4ExpMetalRunner nextn body matches CPU reference with KV reuse an
     CHECK(ledger.reserved_bytes() == 0);
 }
 
+TEST_CASE("qwen4exp hybrid speculation: suffix hit/miss, ReplaySSM rollback, no_admit isolation, exact parity (#308)") {
+    constexpr std::uint32_t kMD = 64;
+    constexpr std::uint32_t kMHc = 4;
+    constexpr std::uint32_t kMLowRank = 8;
+    constexpr std::uint32_t kMHeads = 4;
+    constexpr std::uint32_t kMKvHeads = 2;
+    constexpr std::uint32_t kMHeadDim = 32;
+    constexpr std::uint32_t kMInner = kMHeads * kMHeadDim;
+    constexpr std::uint32_t kMQkv = (2 * 2 + kMHeads) * kMHeadDim;
+    constexpr std::uint32_t kMExperts = 4;
+    constexpr std::uint32_t kMExpertFF = 64;
+    constexpr std::uint32_t kMSharedFF = 64;
+    constexpr std::uint32_t kMH = kMHc * kMD;
+    constexpr std::uint32_t kMVocab = 12;
+
+    std::vector<SynTensor> tensors;
+    std::uint64_t salt = 1;
+    auto add = [&](std::string name, std::vector<std::uint64_t> dims, float scale = 0.08f) {
+        auto t = make_tensor(std::move(name), std::move(dims), GgmlType::F32, scale);
+        auto* p = reinterpret_cast<float*>(t.data.data());
+        const std::size_t elems = t.data.size() / sizeof(float);
+        for (std::size_t i = 0; i < elems; ++i) {
+            p[i] = synth_value(salt * 99991u + i, scale);
+        }
+        ++salt;
+        tensors.push_back(std::move(t));
+    };
+
+    add("token_embd.weight", {kMD, kMVocab});
+    add("output.weight", {kMD, kMVocab});
+    add("output_hc_norm.weight", {kMH}, 0.5f);
+    add("output_hc_down.weight", {kMH, kMLowRank});
+    add("output_hc_up.weight", {kMLowRank, kMH});
+
+    {
+        const std::string p = "blk.0.";
+        add(p + "hc_attn_norm.weight", {kMH}, 0.5f);
+        add(p + "hc_attn_down_inject.weight", {kMH, kMLowRank + kMHc});
+        add(p + "hc_attn_up.weight", {kMLowRank, kMH});
+        add(p + "hc_ffn_norm.weight", {kMH}, 0.5f);
+        add(p + "hc_ffn_down_inject.weight", {kMH, kMLowRank + kMHc});
+        add(p + "hc_ffn_up.weight", {kMLowRank, kMH});
+        add(p + "ffn_gate_inp.weight", {kMD, kMExperts});
+        add(p + "ffn_gate_inp_shexp.weight", {kMD});
+        add(p + "ffn_gate_exps.weight", {kMD, kMExpertFF, kMExperts});
+        add(p + "ffn_up_exps.weight", {kMD, kMExpertFF, kMExperts});
+        add(p + "ffn_down_exps.weight", {kMExpertFF, kMD, kMExperts});
+        add(p + "ffn_gate_shexp.weight", {kMD, kMSharedFF});
+        add(p + "ffn_up_shexp.weight", {kMD, kMSharedFF});
+        add(p + "ffn_down_shexp.weight", {kMSharedFF, kMD});
+        add(p + "attn_qkv_gate.weight", {kMD, kMQkv + kMInner});
+        add(p + "ssm_a", {kMHeads}, 0.02f);
+        add(p + "ssm_beta_alpha.weight", {kMD, 2 * kMHeads});
+        add(p + "ssm_conv1d.weight", {4, kMQkv});
+        add(p + "ssm_dt.bias", {kMHeads});
+        add(p + "ssm_norm.weight", {kMHeadDim}, 0.5f);
+        add(p + "ssm_out.weight", {kMInner, kMD});
+    }
+    {
+        const std::string p = "blk.1.";
+        add(p + "nextn.eh_proj.weight", {2 * kMD, kMD});
+        add(p + "nextn.enorm.weight", {kMD}, 0.5f);
+        add(p + "nextn.hnorm.weight", {kMH}, 0.5f);
+        add(p + "nextn.hc_head_down.weight", {kMH, kMLowRank});
+        add(p + "nextn.hc_head_norm.weight", {kMH}, 0.5f);
+        add(p + "nextn.hc_head_up.weight", {kMLowRank, kMH});
+        add(p + "hc_attn_norm.weight", {kMH}, 0.5f);
+        add(p + "hc_attn_down_inject.weight", {kMH, kMLowRank + kMHc});
+        add(p + "hc_attn_up.weight", {kMLowRank, kMH});
+        add(p + "hc_ffn_norm.weight", {kMH}, 0.5f);
+        add(p + "hc_ffn_down_inject.weight", {kMH, kMLowRank + kMHc});
+        add(p + "hc_ffn_up.weight", {kMLowRank, kMH});
+        add(p + "attn_q.weight", {kMD, 2 * kMHeads * kMHeadDim});
+        add(p + "attn_k.weight", {kMD, kMKvHeads * kMHeadDim});
+        add(p + "attn_v.weight", {kMD, kMKvHeads * kMHeadDim});
+        add(p + "attn_output.weight", {kMHeads * kMHeadDim, kMD});
+        add(p + "attn_q_norm.weight", {kMHeadDim}, 0.5f);
+        add(p + "attn_k_norm.weight", {kMHeadDim}, 0.5f);
+        add(p + "ffn_gate_inp.weight", {kMD, kMExperts});
+        add(p + "ffn_gate_inp_shexp.weight", {kMD});
+        add(p + "ffn_gate_exps.weight", {kMD, kMExpertFF, kMExperts});
+        add(p + "ffn_up_exps.weight", {kMD, kMExpertFF, kMExperts});
+        add(p + "ffn_down_exps.weight", {kMExpertFF, kMD, kMExperts});
+        add(p + "ffn_gate_shexp.weight", {kMD, kMSharedFF});
+        add(p + "ffn_up_shexp.weight", {kMD, kMSharedFF});
+        add(p + "ffn_down_shexp.weight", {kMSharedFF, kMD});
+    }
+
+    SingleModelFile file;
+    file.path = std::filesystem::temp_directory_path() / "m1infer_qwen4exp_hybrid_spec_308.gguf";
+    {
+        GgufBuilder meta;
+        meta.write_kv_string("general.architecture", "qwen4exp");
+        meta.write_kv_u32("qwen4exp.block_count", 2);
+        meta.write_kv_u32("qwen4exp.nextn_predict_layers", 1);
+        meta.write_kv_u32("qwen4exp.embedding_length", kMD);
+        meta.write_kv_u32("qwen4exp.attention.head_count", kMHeads);
+        meta.write_kv_u32("qwen4exp.attention.head_count_kv", kMKvHeads);
+        meta.write_kv_u32("qwen4exp.attention.key_length", kMHeadDim);
+        meta.write_kv_u32("qwen4exp.full_attention_interval", 4);
+        meta.write_kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+        meta.write_kv_f32("qwen4exp.rope.freq_base", 10000.0f);
+        meta.write_kv_u32("qwen4exp.rope.dimension_count", 8);
+        meta.write_kv_i32_array("qwen4exp.rope.dimension_sections", {2, 2, 2, 2});
+        meta.write_kv_u32("qwen4exp.context_length", 128);
+        meta.write_kv_u32("qwen4exp.ssm.conv_kernel", 4);
+        meta.write_kv_u32("qwen4exp.ssm.state_size", kMHeadDim);
+        meta.write_kv_u32("qwen4exp.ssm.group_count", 2);
+        meta.write_kv_u32("qwen4exp.ssm.time_step_rank", kMHeads);
+        meta.write_kv_u32("qwen4exp.ssm.inner_size", kMInner);
+        meta.write_kv_u32("qwen4exp.expert_count", kMExperts);
+        meta.write_kv_u32("qwen4exp.expert_used_count", 2);
+        meta.write_kv_u32("qwen4exp.expert_feed_forward_length", kMExpertFF);
+        meta.write_kv_u32("qwen4exp.expert_shared_feed_forward_length", kMSharedFF);
+        meta.write_kv_u32("qwen4exp.hyper_connection.count", kMHc);
+        meta.write_kv_u32("qwen4exp.hyper_connection.low_rank", kMLowRank);
+        meta.write_kv_u32("qwen4exp.attention.indexer.head_count", 2);
+        meta.write_kv_u32("qwen4exp.attention.indexer.key_length", 8);
+        meta.write_kv_u32("qwen4exp.attention.indexer.top_k", 8);
+        meta.write_kv_u32("qwen4exp.ple.ngram_size", 3);
+        meta.write_kv_u32("qwen4exp.ple.heads_per_ngram", 2);
+        meta.write_kv_u32("qwen4exp.ple.conv_kernel", 4);
+        meta.write_kv_u32("qwen4exp.embedding_length_per_layer_input", 8);
+        meta.write_kv_u32("qwen4exp.ple.eos_token_id", 100);
+        meta.write_kv_u32("qwen4exp.ple.image_token_id", 101);
+        meta.write_kv_u32("tokenizer.ggml.eos_token_id", 9);
+        meta.write_kv_i32_array("qwen4exp.ple.layers", {});
+        meta.write_kv_u64_array("qwen4exp.ple.head_offsets", {0, 16, 32, 48});
+        meta.write_kv_u64_array("qwen4exp.ple.head_vocab_sizes", {16, 16, 16, 16});
+        meta.write_kv_u64_array("qwen4exp.ple.layer_multipliers", {3, 5, 7});
+        meta.write_kv_bool_array("qwen4exp.attention.recurrent_layers", {1, 0});
+        meta.write_kv_i32_array("qwen4exp.attention.compress_ratios", {0, 0});
+
+        GgufBuilder b;
+        b.write_header(tensors.size(), meta.kv_count);
+        b.buf.insert(b.buf.end(), meta.buf.begin(), meta.buf.end());
+        std::vector<std::uint64_t> offsets;
+        std::uint64_t cursor = 0;
+        for (const auto& t : tensors) {
+            offsets.push_back(cursor);
+            cursor += t.data.size();
+            cursor = (cursor + 31u) & ~std::uint64_t(31u);
+        }
+        for (std::size_t i = 0; i < tensors.size(); ++i) {
+            b.write_tensor_info(tensors[i].name, tensors[i].dims, tensors[i].type, offsets[i]);
+        }
+        b.pad_to(32);
+        const std::uint64_t data_start = b.buf.size();
+        for (std::size_t i = 0; i < tensors.size(); ++i) {
+            while (b.buf.size() - data_start < offsets[i]) b.buf.push_back(0);
+            b.buf.insert(b.buf.end(), tensors[i].data.begin(), tensors[i].data.end());
+        }
+        std::ofstream out(file.path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(b.buf.data()),
+                  static_cast<std::streamsize>(b.buf.size()));
+    }
+
+    MemoryLedger ledger(1.0);
+    {
+        auto pack = m1infer::weights::WeightPack::open(file.path);
+        ExpertStreamedLoadOptions lopts;
+        lopts.scratch_bytes = 32ULL * 1024 * 1024;
+        lopts.prefix_state_cap_bytes = 32ULL * 1024 * 1024;
+        lopts.expert_cache_capacity_bytes_override = 16ULL * 1024 * 1024;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+        Qwen4ExpMetalRunnerOptions ropts;
+        ropts.max_chunk_tokens = 8;
+        ropts.kv_type = m1infer::metal::KvQuantType::F16;
+        Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+        REQUIRE(runner.has_nextn_body());
+        Qwen4ExpNextnHead cpu_head(runner.weights());
+
+        // 1. Non-speculative single-token greedy reference over a prompt with a repeated pattern.
+        const std::vector<std::int32_t> prompt = {1, 2, 3, 4, 1, 2, 3};
+        constexpr std::uint32_t kGen = 10;
+
+        auto ref_st = runner.create_state(32, m1infer::metal::KvQuantType::F16);
+        std::vector<std::int32_t> ref_gen;
+        {
+            std::int32_t tok = spec_argmax(runner.eval_logits_f32(prompt, ref_st, 0));
+            ref_gen.push_back(tok);
+            while (ref_gen.size() < kGen) {
+                const std::int32_t one[1] = {tok};
+                tok = spec_argmax(
+                    runner.eval_logits_f32(one, ref_st, ref_st.prefix.current_seq_len));
+                ref_gen.push_back(tok);
+            }
+        }
+
+        // 2. Hybrid speculative session: suffix hit bypasses nextn, suffix miss drafts via Metal nextn.
+        Qwen4ExpHybridSpecConfig hcfg;
+        hcfg.suffix.min_n = 2;
+        hcfg.suffix.max_n = 4;
+        hcfg.suffix.max_k = 3;
+        hcfg.max_draft_k = 3;
+        hcfg.adaptive.max_k = 2;
+        hcfg.adaptive.min_hit_rate_for_k2 = 0.0;
+        hcfg.adaptive.min_hit_rate_for_k1 = 0.0;
+        hcfg.adaptive.min_accept_for_k2 = 0.0;
+        hcfg.adaptive.min_accept_for_k1 = 0.0;
+        Qwen4ExpHybridSpecSession hybrid(runner, cpu_head, hcfg);
+
+        auto hybrid_st = runner.create_state(32, m1infer::metal::KvQuantType::F16);
+        auto mtp_st = runner.create_nextn_state(32);
+        std::vector<float> prompt_streams;
+        std::vector<std::int32_t> hybrid_gen;
+        {
+            std::int32_t tok = spec_argmax(
+                runner.eval_logits_and_streams_f32(prompt, hybrid_st, 0, prompt_streams));
+            hybrid.prefill(prompt, prompt_streams, mtp_st);
+            CHECK(mtp_st.n_tokens == prompt.size() - 1u);
+            hybrid_gen.push_back(tok);
+
+            // Force a deterministic suffix hit on the first step if the pending token
+            // matches a repeated n-gram in the prompt; otherwise test both paths explicitly below.
+            while (hybrid_gen.size() < kGen) {
+                const auto pre_p = hybrid_st.prefix.current_seq_len;
+                const auto pre_nextn_steps = hybrid.stats().nextn_draft_steps;
+                const auto pre_suffix_hits = hybrid.stats().suffix_hit_rounds;
+                const auto outcome = hybrid.step_greedy(tok, hybrid_st, mtp_st);
+                CHECK(mtp_st.n_tokens == pre_p + outcome.accepted);
+                if (hybrid.stats().suffix_hit_rounds > pre_suffix_hits) {
+                    // Suffix hit must bypass Metal nextn drafting completely.
+                    CHECK(hybrid.stats().nextn_draft_steps == pre_nextn_steps);
+                }
+                for (std::int32_t t : outcome.emitted) {
+                    if (hybrid_gen.size() < kGen) hybrid_gen.push_back(t);
+                }
+                tok = outcome.bonus_token;
+            }
+        }
+        CHECK(hybrid_gen == ref_gen);
+        CHECK(hybrid.stats().rollbacks > 0);
+        CHECK(hybrid.drafter_memory_bytes() > 0);
+        CHECK(hybrid.drafter_memory_bytes() < 8u * 1024u * 1024u);
+        CHECK(runner.replay_rollback().storage_bytes() > 0);
+        CHECK(runner.replay_rollback().storage_bytes() <= 6u * 1024u * 1024u);
+
+        // 3. Explicit suffix-hit test: seed a prompt ending in [5, 6, 7, 8, 5, 6]
+        //    and pass pending_token = 7 so suffix drafter unambiguously hits [8].
+        {
+            auto s_st = runner.create_state(32, m1infer::metal::KvQuantType::F16);
+            auto s_mtp = runner.create_nextn_state(32);
+            const std::vector<std::int32_t> rep_prompt = {5, 6, 7, 8, 9, 5, 6};
+            std::vector<float> rep_streams;
+            (void)runner.eval_logits_and_streams_f32(rep_prompt, s_st, 0, rep_streams);
+
+            Qwen4ExpHybridSpecSession hit_sess(runner, cpu_head, hcfg);
+            hit_sess.prefill(rep_prompt, rep_streams, s_mtp);
+
+            // Check no_admit isolation: snapshot currently cached hot keys loaded
+            // with real weights by prefill, and verify that running a suffix-hit
+            // verify pass with no_admit=true never evicts them (before admission).
+            auto& cache = pool.expert_cache();
+            std::vector<std::uint64_t> hot_keys;
+            for (std::uint32_t e = 0; e < kMExperts; ++e) {
+                const std::uint64_t k = expert_key(0, e);
+                if (cache.contains(k)) hot_keys.push_back(k);
+            }
+            const auto evictions_before = cache.stats().evictions;
+
+            const auto outcome = hit_sess.step_greedy(/*pending_token=*/7, s_st, s_mtp);
+            CHECK(hit_sess.stats().suffix_hit_rounds == 1u);
+            CHECK(hit_sess.stats().nextn_draft_rounds == 0u);
+            CHECK(hit_sess.stats().nextn_draft_steps == 0u);
+            CHECK(outcome.emitted.size() >= 1u);
+            // Only the accepted prefix may admit experts; a rejected suffix
+            // never adds extra evictions during verify.
+            if (outcome.accepted == 0u) {
+                for (std::uint64_t k : hot_keys) {
+                    CHECK(cache.contains(k));
+                }
+                CHECK(cache.stats().evictions == evictions_before);
+            }
+
+            // Compare token sequence against single-token decode of the same prefix + 7.
+            auto r_st = runner.create_state(32, m1infer::metal::KvQuantType::F16);
+            (void)runner.eval_logits_f32(rep_prompt, r_st, 0);
+            const std::int32_t seven[1] = {7};
+            const std::int32_t expected_tok =
+                spec_argmax(runner.eval_logits_f32(seven, r_st, r_st.prefix.current_seq_len));
+            CHECK(outcome.emitted[0] == expected_tok);
+        }
+
+        // 4. Explicit suffix-miss test: unique prompt with no repeated n-grams
+        //    must draft via Metal nextn MTP Head.
+        {
+            auto m_st = runner.create_state(32, m1infer::metal::KvQuantType::F16);
+            auto m_mtp = runner.create_nextn_state(32);
+            const std::vector<std::int32_t> uniq_prompt = {1, 3, 5, 7, 9, 11};
+            std::vector<float> uniq_streams;
+            const std::int32_t pending =
+                spec_argmax(runner.eval_logits_and_streams_f32(uniq_prompt, m_st, 0, uniq_streams));
+
+            Qwen4ExpHybridSpecSession miss_sess(runner, cpu_head, hcfg);
+            miss_sess.prefill(uniq_prompt, uniq_streams, m_mtp);
+            const auto outcome = miss_sess.step_greedy(pending, m_st, m_mtp);
+            CHECK(miss_sess.stats().suffix_hit_rounds == 0u);
+            CHECK(miss_sess.stats().nextn_draft_rounds == 1u);
+            CHECK(miss_sess.stats().nextn_draft_steps > 0u);
+            CHECK(outcome.emitted.size() >= 1u);
+        }
+    }
+    // Every ledger reservation (weights, scratch, expert staging, nextn KV pages,
+    // ReplaySSM rollback buffer) must be released cleanly.
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
 
 
 

@@ -11,6 +11,7 @@
 #include <m1infer/core/qwen4exp_prefix.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/core/qwen4exp_ssm.hpp>
+#include <m1infer/core/suffix_drafter.hpp>
 #include <m1infer/metal/dense_kernels.hpp>
 #include <m1infer/metal/gated_delta_net.hpp>
 #include <m1infer/metal/hyper_connection.hpp>
@@ -211,6 +212,11 @@ public:
     GdnRollbackSnapshot& rollback_snapshot() { return rollback_snapshot_; }
     const GdnRollbackSnapshot& rollback_snapshot() const { return rollback_snapshot_; }
 
+    // Bounded ReplaySSM-style GDN rollback seam (#303/#308).
+    // Lazily allocated: 0 bytes and 0 decode overhead when inactive.
+    GdnReplayRollback& replay_rollback() { return replay_rollback_; }
+    const GdnReplayRollback& replay_rollback() const { return replay_rollback_; }
+
     // Embedded blk.<nextn> MTP Head body on Metal with paged KV reuse (#306).
     // Weights and expert staging scratch are loaded lazily on first use, so
     // non-speculative runs allocate 0 extra bytes. All buffers are tracked
@@ -241,19 +247,26 @@ public:
 
 private:
     friend class Qwen4ExpSpeculativeSession;
+    friend class Qwen4ExpHybridSpecSession;
 
-    // Speculative-only hooks used exclusively by Qwen4ExpSpeculativeSession:
-    // batched verify + stream capture, rollback advance without LM head,
-    // direct LM head projection for post-hc_head hidden states, and decode
-    // page pre-allocation for batched verify.
+    // Speculative-only hooks used by Qwen4ExpSpeculativeSession /
+    // Qwen4ExpHybridSpecSession:
+    // batched verify + stream capture (optionally with no_admit ring isolation
+    // and ReplaySSM undo recording), rollback advance/unwind, direct LM head
+    // projection for post-hc_head hidden states, accepted-prefix expert
+    // admission with real weight streaming, and decode page pre-allocation.
     void eval_logits_and_streams_batch_f32(std::span<const std::int32_t> tokens,
                                            Qwen4ExpMetalState& state,
                                            std::uint32_t start_pos,
                                            std::vector<float>& out_token_streams,
-                                           std::vector<float>& out_logits);
+                                           std::vector<float>& out_logits,
+                                           bool no_admit = false,
+                                           bool record_replay = false);
     void eval_chunk_only_f32(std::span<const std::int32_t> tokens,
                              Qwen4ExpMetalState& state,
                              std::uint32_t start_pos);
+    void rollback_replay_to(Qwen4ExpMetalState& state, std::uint32_t accepted_tokens);
+    std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens);
     std::vector<float> project_lm_head_from_hidden_f32(
         std::span<const float> hidden_f32);
     void ensure_decode_pages(Qwen4ExpMetalState& state, std::uint32_t end_pos);
@@ -456,6 +469,11 @@ private:
     metal::ScratchHeap scratch_;
     std::uint64_t scratch_reserved_ = 0;
     GdnRollbackSnapshot rollback_snapshot_;
+    GdnReplayRollback replay_rollback_;
+    bool verify_no_admit_ = false;
+    bool verify_record_replay_ = false;
+    std::vector<std::vector<std::uint32_t>> verify_routed_ids_;
+    std::uint32_t verify_routed_tokens_ = 0;
     std::size_t off_x_attn_ = 0;
     std::size_t off_proj_ = 0;
     std::size_t off_x_ffn_ = 0;
@@ -552,6 +570,83 @@ private:
     std::uint64_t prev_cache_hits_ = 0;
     std::uint64_t prev_cache_misses_ = 0;
     std::vector<float> prev_streams_;
+    std::vector<std::int32_t> batch_;
+    std::vector<float> batch_streams_;
+    std::vector<float> batch_logits_;
+};
+
+struct Qwen4ExpHybridSpecConfig {
+    SuffixDrafterConfig suffix{};
+    AdaptiveSpecConfig adaptive{};
+    // Default max_k=3 keeps M = K + 1 <= 4 within the bounded ReplaySSM budget (#303/#308).
+    std::uint32_t max_draft_k = 3;
+};
+
+struct Qwen4ExpHybridSpecStats {
+    std::uint64_t rounds = 0;
+    std::uint64_t suffix_hit_rounds = 0;
+    std::uint64_t nextn_draft_rounds = 0;
+    std::uint64_t nextn_draft_steps = 0;
+    std::uint64_t fallback_rounds = 0;
+    std::uint64_t drafted_tokens = 0;
+    std::uint64_t accepted_tokens = 0;
+    std::uint64_t emitted_tokens = 0;
+    std::uint64_t rollbacks = 0;
+    std::uint64_t admitted_experts = 0;
+    double draft_ms = 0.0;
+    double verify_ms = 0.0;
+    double rollback_ms = 0.0;
+
+    double acceptance_rate() const noexcept {
+        return drafted_tokens > 0
+                   ? static_cast<double>(accepted_tokens) / static_cast<double>(drafted_tokens)
+                   : 0.0;
+    }
+    double tokens_per_round() const noexcept {
+        return rounds > 0
+                   ? static_cast<double>(emitted_tokens) / static_cast<double>(rounds)
+                   : 0.0;
+    }
+};
+
+// Hybrid speculative decode session for Qwen4-35B-A3B (#308):
+//   * Suffix hits use zero-RAM SuffixDrafter (0 ms draft cost, bypasses Metal
+//     nextn drafting completely: nextn_draft_steps == 0).
+//   * Suffix misses fall back to the Metal blk.40 nextn MTP Head with paged KV reuse.
+//   * Batched small-M verify runs with no_admit=true (Prefill Staging Ring
+//     isolation so rejected drafts never evict hot Expert Cache entries) and
+//     record_replay=true (bounded <= 6 MiB ReplaySSM undo log).
+//   * Partial/full rejection unwinds GDN state via GdnReplayRollback; accepted
+//     prefix experts are admitted with real weight streaming into Expert Cache.
+class Qwen4ExpHybridSpecSession {
+public:
+    Qwen4ExpHybridSpecSession(Qwen4ExpMetalRunner& runner,
+                              Qwen4ExpNextnHead& head,
+                              const Qwen4ExpHybridSpecConfig& cfg = {});
+
+    void prefill(std::span<const std::int32_t> prompt_tokens,
+                 std::span<const float> prompt_streams,
+                 Qwen4ExpNextnMetalState& mtp_state);
+
+    GreedyVerifyOutcome step_greedy(std::int32_t pending_token,
+                                    Qwen4ExpMetalState& trunk_state,
+                                    Qwen4ExpNextnMetalState& mtp_state);
+
+    std::size_t drafter_memory_bytes() const noexcept { return drafter_.memory_bytes(); }
+    const Qwen4ExpHybridSpecStats& stats() const noexcept { return stats_; }
+    const SuffixDrafter& drafter() const noexcept { return drafter_; }
+    const AdaptiveDraftController& controller() const noexcept { return controller_; }
+    void reset_stats() noexcept;
+
+private:
+    Qwen4ExpMetalRunner& runner_;
+    Qwen4ExpNextnHead& head_;
+    Qwen4ExpHybridSpecConfig cfg_;
+    SuffixDrafter drafter_;
+    AdaptiveDraftController controller_;
+    Qwen4ExpHybridSpecStats stats_;
+    std::vector<float> prev_streams_;
+    std::vector<std::int32_t> draft_scratch_;
     std::vector<std::int32_t> batch_;
     std::vector<float> batch_streams_;
     std::vector<float> batch_logits_;

@@ -13,6 +13,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -149,7 +150,8 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , kv_type_(opts.kv_type)
-    , rollback_snapshot_(ledger) {
+    , rollback_snapshot_(ledger)
+    , replay_rollback_(ledger) {
     if (ledger_ != nullptr) {
         hyper_connection_.set_ledger_hooks(
             [this](std::size_t bytes) {
@@ -256,6 +258,7 @@ Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
     ssm_layer_.reset();
     attn_layer_.reset();
     rollback_snapshot_.release();
+    replay_rollback_.release();
     spec_head_buf_.release();
     spec_logits_buf_.release();
     nextn_.expert_buf.release();
@@ -639,10 +642,16 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
         return;
     }
 
+    if (verify_record_replay_ && layer < verify_routed_ids_.size()) {
+        verify_routed_ids_[layer].assign(routed.begin(), routed.end());
+    }
+
     std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
     std::vector<std::uint32_t> misses;
     for (const std::uint32_t e : distinct) {
-        if (const auto slot = cache.lookup(expert_key(layer, e)); slot.has_value()) {
+        const std::uint64_t key = expert_key(layer, e);
+        const auto slot = verify_no_admit_ ? cache.peek(key) : cache.lookup(key);
+        if (slot.has_value()) {
             by_expert[e] = {e, 0u, *slot};
         } else {
             misses.push_back(e);
@@ -652,7 +661,9 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
     // Admitting a miss can evict. Only allow that when the cache can hold this
     // layer's whole distinct set: admissions are MRU/protected, so the victim
     // is then never a slot this same MoE dispatch still reads.
-    const bool can_admit = distinct.size() <= cache.capacity_slots();
+    // Under verify_no_admit_ (speculative draft-verify isolation), misses NEVER
+    // admit into ExpertCache — they stream exclusively into the Prefill Staging Ring.
+    const bool can_admit = !verify_no_admit_ && distinct.size() <= cache.capacity_slots();
     std::uint32_t next_ring = 0;
     for (const std::uint32_t e : misses) {
         bool placed = false;
@@ -672,7 +683,11 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
                 placed = true;
             }
         };
-        if (mode_a) {
+        if (verify_no_admit_) {
+            // Speculative verify isolation (#302/#308): always route misses to
+            // the Prefill Staging Ring so rejected drafts cannot evict hot entries.
+            place_in_ring();
+        } else if (mode_a) {
             // Prefill prefers the ring so a long sweep cannot pollute the
             // Expert Cache; only overflow is admitted.
             place_in_ring();
@@ -1415,8 +1430,13 @@ void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tok
         defer_command(cmd, stage);
     };
 
-    auto& ssm_state =
-        state.prefix.ssm_states[state.prefix.layer_state_index[layer]];
+    const std::uint32_t ssm_idx = state.prefix.layer_state_index[layer];
+    if (verify_record_replay_ && replay_rollback_.has_record()) {
+        res.replay_undo = replay_rollback_.layer_undo_slice(ssm_idx);
+        res.replay_qkv_extra = replay_rollback_.layer_qkv_extra_slice(ssm_idx);
+    }
+
+    auto& ssm_state = state.prefix.ssm_states[ssm_idx];
     ssm_layer_->run(layers_[layer].ssm, ssm_state, streams_.native_buffer(), n_tokens, res,
                     layer, start_pos);
 }
@@ -1930,7 +1950,9 @@ void Qwen4ExpMetalRunner::eval_logits_and_streams_batch_f32(
     Qwen4ExpMetalState& state,
     std::uint32_t start_pos,
     std::vector<float>& out_token_streams,
-    std::vector<float>& out_logits) {
+    std::vector<float>& out_logits,
+    bool no_admit,
+    bool record_replay) {
     const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());
     if (T == 0) {
         throw std::invalid_argument(
@@ -1948,6 +1970,30 @@ void Qwen4ExpMetalRunner::eval_logits_and_streams_batch_f32(
     if (start_pos + T > state.prefix.max_seq_len()) {
         throw std::invalid_argument(
             "Qwen4ExpMetalRunner::eval_logits_and_streams_batch_f32: exceeds state capacity");
+    }
+
+    const bool prev_no_admit = std::exchange(verify_no_admit_, no_admit);
+    const bool prev_record_replay = std::exchange(verify_record_replay_, record_replay);
+    struct VerifyFlagGuard {
+        bool& no_admit_flag;
+        bool prev_na;
+        bool& record_flag;
+        bool prev_rr;
+        ~VerifyFlagGuard() {
+            no_admit_flag = prev_na;
+            record_flag = prev_rr;
+        }
+    } flag_guard{verify_no_admit_, prev_no_admit, verify_record_replay_, prev_record_replay};
+
+    if (record_replay) {
+        const std::uint32_t max_verify = std::max<std::uint32_t>(4u, T);
+        replay_rollback_.ensure_for_state(state.prefix, max_verify, state.ple_conv);
+        replay_rollback_.begin_verify(state.prefix, T, state.ple_conv);
+        verify_routed_tokens_ = T;
+        verify_routed_ids_.resize(n_trunk_);
+        for (auto& v : verify_routed_ids_) v.clear();
+    } else {
+        verify_routed_tokens_ = 0;
     }
 
     const std::size_t H = static_cast<std::size_t>(cfg_.hyper_connection_count) * cfg_.d_model;
@@ -1969,6 +2015,52 @@ void Qwen4ExpMetalRunner::eval_logits_and_streams_batch_f32(
     state.last_streams.assign(
         out_token_streams.end() - static_cast<std::ptrdiff_t>(H),
         out_token_streams.end());
+}
+
+void Qwen4ExpMetalRunner::rollback_replay_to(Qwen4ExpMetalState& state,
+                                             std::uint32_t accepted_tokens) {
+    void* cmd = kernels_.new_command_buffer();
+    replay_rollback_.rollback_to(cmd, gdn_, state.prefix, accepted_tokens,
+                                 state.ple_conv, &state.tokens);
+    kernels_.commit_and_wait(cmd);
+}
+
+std::size_t Qwen4ExpMetalRunner::admit_accepted_verify_experts(std::uint32_t accepted_tokens) {
+    const std::uint32_t rows = std::min(accepted_tokens, verify_routed_tokens_);
+    if (rows == 0 || verify_routed_ids_.empty()) {
+        return 0;
+    }
+    std::size_t admitted = 0;
+    ExpertCache& cache = pool_->expert_cache();
+    const std::size_t count = static_cast<std::size_t>(rows) * cfg_.top_k_experts;
+    for (std::uint32_t l = 0; l < verify_routed_ids_.size(); ++l) {
+        if (verify_routed_ids_[l].size() < count) {
+            continue;
+        }
+        std::vector<ExpertLoadItem> items;
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::uint32_t expert_id = verify_routed_ids_[l][i];
+            if (expert_id >= cfg_.n_experts) {
+                continue;
+            }
+            const std::uint64_t key = expert_key(l, expert_id);
+            if (cache.contains(key)) {
+                (void)cache.lookup(key);
+                continue;
+            }
+            if (const auto slot = cache.insert(key); slot.has_value()) {
+                items.push_back({expert_id, 0u, *slot});
+            }
+        }
+        if (!items.empty()) {
+            // Stream real expert weights into every newly assigned cache slot
+            // so subsequent lookups never read stale victim weights.
+            auto batch = submit_expert_loads(l, items, /*ring_side=*/0u);
+            batch.wait();
+            admitted += items.size();
+        }
+    }
+    return admitted;
 }
 
 void Qwen4ExpMetalRunner::eval_chunk_only_f32(std::span<const std::int32_t> tokens,
@@ -3026,6 +3118,223 @@ GreedyVerifyOutcome Qwen4ExpSpeculativeSession::step_greedy(
     stats_.record_round(used_k, outcome.accepted,
                         static_cast<std::uint32_t>(outcome.emitted.size()),
                         /*is_fallback=*/used_k == 0, next_k);
+
+    return outcome;
+}
+
+Qwen4ExpHybridSpecSession::Qwen4ExpHybridSpecSession(Qwen4ExpMetalRunner& runner,
+                                                     Qwen4ExpNextnHead& head,
+                                                     const Qwen4ExpHybridSpecConfig& cfg)
+    : runner_(runner)
+    , head_(head)
+    , cfg_(cfg)
+    , drafter_(cfg.suffix)
+    , controller_(cfg.adaptive) {
+    draft_scratch_.resize(std::max<std::uint32_t>(1u, cfg_.max_draft_k));
+}
+
+void Qwen4ExpHybridSpecSession::reset_stats() noexcept {
+    stats_ = {};
+    controller_.reset();
+}
+
+void Qwen4ExpHybridSpecSession::prefill(std::span<const std::int32_t> prompt_tokens,
+                                        std::span<const float> prompt_streams,
+                                        Qwen4ExpNextnMetalState& mtp_state) {
+    drafter_.reset();
+    drafter_.append(prompt_tokens);
+
+    const std::size_t H = static_cast<std::size_t>(runner_.config().hyper_connection_count) *
+                          runner_.config().d_model;
+    mtp_state.reset();
+    if (prompt_tokens.size() < 2) return;
+    if (prompt_streams.size() < prompt_tokens.size() * H) {
+        throw std::invalid_argument(
+            "Qwen4ExpHybridSpecSession::prefill: prompt_streams too small");
+    }
+    const auto& weights = runner_.weights();
+    const auto formula = head_.formula();
+    for (std::uint32_t pos = 0; pos + 1u < prompt_tokens.size(); ++pos) {
+        const auto h_row = prompt_streams.subspan(static_cast<std::size_t>(pos) * H, H);
+        const auto emb = weights.read_rows(
+            "token_embd.weight",
+            static_cast<std::uint64_t>(prompt_tokens[pos + 1u]), 1);
+        (void)runner_.nextn_forward_streams_metal(h_row, emb, pos, mtp_state, formula);
+    }
+}
+
+GreedyVerifyOutcome Qwen4ExpHybridSpecSession::step_greedy(
+    std::int32_t pending_token,
+    Qwen4ExpMetalState& trunk_state,
+    Qwen4ExpNextnMetalState& mtp_state) {
+    using Clock = std::chrono::steady_clock;
+    auto elapsed_ms = [](Clock::time_point a, Clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+
+    const auto& cfg = runner_.config();
+    const auto& weights = runner_.weights();
+    const auto formula = head_.formula();
+    const std::size_t H = static_cast<std::size_t>(cfg.hyper_connection_count) * cfg.d_model;
+    const std::uint32_t P = trunk_state.prefix.current_seq_len;
+    const std::uint32_t avail = trunk_state.prefix.max_seq_len() > P
+                                    ? (trunk_state.prefix.max_seq_len() - P)
+                                    : 0u;
+    if (avail == 0u) {
+        throw std::invalid_argument(
+            "Qwen4ExpHybridSpecSession::step_greedy: trunk state at capacity");
+    }
+
+    const std::uint32_t max_k = std::min<std::uint32_t>(
+        cfg_.max_draft_k,
+        std::min<std::uint32_t>(avail - 1u, runner_.max_chunk_tokens() - 1u));
+    const std::uint32_t K = std::min<std::uint32_t>(controller_.current_k(), max_k);
+
+    const auto& cs_before = runner_.expert_cache_stats();
+    const std::uint64_t hits_before = cs_before.hits;
+    const std::uint64_t misses_before = cs_before.misses;
+
+    prev_streams_.assign(trunk_state.last_streams.begin(), trunk_state.last_streams.end());
+    drafter_.append(pending_token);
+
+    // 1. Draft: try zero-RAM SuffixDrafter first (0 ms draft cost, bypasses
+    //    Metal nextn completely on suffix hits). Fall back to Metal nextn MTP
+    //    Head only on suffix misses.
+    const auto draft_t0 = Clock::now();
+    std::vector<std::int32_t> drafted;
+    bool suffix_hit = false;
+    bool step0_mtp_done = false;
+
+    if (max_k > 0) {
+        if (draft_scratch_.size() < max_k) draft_scratch_.resize(max_k);
+        const std::size_t n_suffix = drafter_.draft(
+            max_k, std::span<std::int32_t>(draft_scratch_.data(), max_k));
+        if (n_suffix > 0) {
+            suffix_hit = true;
+            drafted.assign(draft_scratch_.begin(), draft_scratch_.begin() + n_suffix);
+        }
+    }
+
+    if (!suffix_hit && K > 0 && P > 0 && prev_streams_.size() == H && runner_.has_nextn_body()) {
+        drafted.reserve(K);
+        std::vector<float> cur_h = prev_streams_;
+        std::int32_t cur_tok = pending_token;
+        const std::uint32_t mtp_base = P - 1u;
+        mtp_state.n_tokens = mtp_base;
+        for (std::uint32_t i = 0; i < K; ++i) {
+            const auto emb = weights.read_rows(
+                "token_embd.weight", static_cast<std::uint64_t>(cur_tok), 1);
+            std::vector<float> next_h;
+            const std::int32_t d_tok = runner_.nextn_predict_top1_metal(
+                cur_h, emb, mtp_base + i, mtp_state, formula,
+                (i + 1u < K) ? &next_h : nullptr, nullptr);
+            if (i == 0u) step0_mtp_done = true;
+            ++stats_.nextn_draft_steps;
+            drafted.push_back(d_tok);
+            cur_tok = d_tok;
+            if (i + 1u < K) cur_h = std::move(next_h);
+        }
+    }
+    const auto draft_t1 = Clock::now();
+    stats_.draft_ms += elapsed_ms(draft_t0, draft_t1);
+
+    GreedyVerifyOutcome outcome;
+    const std::uint32_t used_k = static_cast<std::uint32_t>(drafted.size());
+    if (used_k == 0) {
+        const auto ver_t0 = Clock::now();
+        runner_.ensure_decode_pages(trunk_state, P + 1u);
+        const std::int32_t one[1] = {pending_token};
+        const auto logits = runner_.eval_logits_f32(one, trunk_state, P);
+        outcome.accepted = 0;
+        outcome.bonus_token = spec_argmax(logits);
+        outcome.emitted.push_back(outcome.bonus_token);
+        const auto ver_t1 = Clock::now();
+        stats_.verify_ms += elapsed_ms(ver_t0, ver_t1);
+        ++stats_.fallback_rounds;
+
+        if (P > 0 && prev_streams_.size() == H && !step0_mtp_done && runner_.has_nextn_body()) {
+            mtp_state.n_tokens = P - 1u;
+            const auto emb = weights.read_rows(
+                "token_embd.weight", static_cast<std::uint64_t>(pending_token), 1);
+            (void)runner_.nextn_forward_streams_metal(prev_streams_, emb, P - 1u, mtp_state,
+                                                      formula);
+        }
+    } else {
+        if (suffix_hit) {
+            ++stats_.suffix_hit_rounds;
+        } else {
+            ++stats_.nextn_draft_rounds;
+        }
+
+        batch_.clear();
+        batch_.reserve(used_k + 1u);
+        batch_.push_back(pending_token);
+        batch_.insert(batch_.end(), drafted.begin(), drafted.end());
+
+        // 2. Verify with no_admit=true (Prefill Staging Ring isolation) and
+        //    record_replay=true (bounded <= 6 MiB ReplaySSM undo log).
+        const auto ver_t0 = Clock::now();
+        runner_.ensure_decode_pages(trunk_state, P + used_k + 1u);
+        runner_.eval_logits_and_streams_batch_f32(
+            batch_, trunk_state, P, batch_streams_, batch_logits_,
+            /*no_admit=*/true, /*record_replay=*/true);
+        outcome = verify_greedy_speculative_logits(drafted, batch_logits_, cfg.vocab_size);
+        const auto ver_t1 = Clock::now();
+        stats_.verify_ms += elapsed_ms(ver_t0, ver_t1);
+
+        // 3. Roll back rejected suffix via GdnReplayRollback (no trunk replay).
+        if (outcome.accepted < used_k) {
+            const auto rb_t0 = Clock::now();
+            runner_.rollback_replay_to(trunk_state, outcome.accepted + 1u);
+            const auto* srow = batch_streams_.data() +
+                               static_cast<std::size_t>(outcome.accepted) * H;
+            trunk_state.last_streams.assign(srow, srow + H);
+            const auto rb_t1 = Clock::now();
+            stats_.rollback_ms += elapsed_ms(rb_t0, rb_t1);
+            ++stats_.rollbacks;
+        } else {
+            runner_.replay_rollback().commit();
+        }
+
+        // 4. Admit ONLY accepted-prefix experts into Expert Cache with real
+        //    weight streaming from storage.
+        stats_.admitted_experts += runner_.admit_accepted_verify_experts(outcome.accepted + 1u);
+
+        // 5. Commit accepted drafted tokens (not bonus; next call appends bonus).
+        if (outcome.accepted > 0) {
+            drafter_.append(std::span<const std::int32_t>(drafted.data(), outcome.accepted));
+        }
+
+        // 6. Keep Metal nextn KV state aligned for future suffix misses.
+        if (P > 0 && prev_streams_.size() == H && runner_.has_nextn_body()) {
+            mtp_state.n_tokens = step0_mtp_done ? P : (P - 1u);
+            const std::uint32_t start_i = step0_mtp_done ? 1u : 0u;
+            for (std::uint32_t i = start_i; i <= outcome.accepted; ++i) {
+                const float* h_ptr = (i == 0)
+                                         ? prev_streams_.data()
+                                         : (batch_streams_.data() +
+                                            static_cast<std::size_t>(i - 1u) * H);
+                const auto emb = weights.read_rows(
+                    "token_embd.weight", static_cast<std::uint64_t>(batch_[i]), 1);
+                (void)runner_.nextn_forward_streams_metal(
+                    std::span<const float>(h_ptr, H), emb, P - 1u + i, mtp_state, formula);
+            }
+        }
+    }
+
+    const auto& cs_after = runner_.expert_cache_stats();
+    const std::uint64_t d_hits = cs_after.hits - hits_before;
+    const std::uint64_t d_misses = cs_after.misses - misses_before;
+    const double hit_rate =
+        (d_hits + d_misses > 0)
+            ? static_cast<double>(d_hits) / static_cast<double>(d_hits + d_misses)
+            : -1.0;
+
+    (void)controller_.observe(used_k, outcome.accepted, hit_rate);
+    ++stats_.rounds;
+    stats_.drafted_tokens += used_k;
+    stats_.accepted_tokens += outcome.accepted;
+    stats_.emitted_tokens += static_cast<std::uint64_t>(outcome.emitted.size());
 
     return outcome;
 }
