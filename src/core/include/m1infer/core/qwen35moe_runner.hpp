@@ -224,6 +224,10 @@ private:
     metal::GatedDeltaNet gdn_;
     metal::MoEKernels moe_kernels_;
     metal::SharedEventSync shared_event_;
+    // GPU-to-GPU ordering between Wave 1 (cmd1) and Wave 2 (cmd2) without a
+    // blocking CPU wait; scratch_ is backed by an MTLHeap (untracked across
+    // command buffers) (#277).
+    metal::SharedEventSync wave_sync_event_;
 
     std::vector<LayerView> layers_;
     TensorSlice token_embd_;
@@ -269,9 +273,11 @@ private:
         off_topk_scratch_ = 0, off_token_ids_ = 0, off_router_logits_ = 0, off_shexp_scalar_ = 0,
         off_ffn_gate_ = 0, off_ffn_up_ = 0, off_shared_out_ = 0, off_moe_out_ = 0,
         off_moe_out2_ = 0, off_moe_scratch_ = 0, off_topk_ids_ = 0, off_topk_weights_ = 0,
-        off_slot_table_ = 0, off_wave_ids_ = 0, off_wave_weights_ = 0, off_prefill_wave_ids_ = 0,
+        off_slot_table_ = 0, off_wave2_slot_table_ = 0, off_prefill_wave_ids_ = 0,
         off_router_candidates_ = 0,
         off_topk_slots_ = 0, off_miss_flag_ = 0;
+    std::size_t off_wave_ids_[2] = {0, 0};
+    std::size_t off_wave_weights_[2] = {0, 0};
     // Deferred-miss decode per-layer buffers (#123).
     std::size_t off_layer_slot_tables_ = 0, off_layer_topk_ids_ = 0, off_layer_topk_weights_ = 0,
                 off_layer_miss_flags_ = 0;

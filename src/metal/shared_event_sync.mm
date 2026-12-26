@@ -29,6 +29,11 @@ void SharedEventSync::signal(std::uint64_t value) {
     impl_->event.signaledValue = value;
 }
 
+void SharedEventSync::encode_signal(void* command_buffer, std::uint64_t value) {
+    id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)command_buffer;
+    [cmd encodeSignalEvent:impl_->event value:value];
+}
+
 void SharedEventSync::encode_wait(void* command_buffer, std::uint64_t value) {
     id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)command_buffer;
     [cmd encodeWaitForEvent:impl_->event value:value];

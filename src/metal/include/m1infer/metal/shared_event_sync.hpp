@@ -20,6 +20,8 @@ public:
     std::uint64_t next_value();
     // Signals (CPU side) that streaming work for `value` is complete.
     void signal(std::uint64_t value);
+    // Encodes [MTLCommandBuffer encodeSignalEvent:value:] on `command_buffer`.
+    void encode_signal(void* command_buffer, std::uint64_t value);
     // Encodes [MTLCommandBuffer waitForEvent:value:] on `command_buffer`.
     void encode_wait(void* command_buffer, std::uint64_t value);
     std::uint64_t signalled_value() const;

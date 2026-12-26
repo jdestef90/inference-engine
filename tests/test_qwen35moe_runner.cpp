@@ -862,6 +862,75 @@ TEST_CASE("Qwen35MoeRunner decode I/O pipeline is bitwise identical to blocking"
     }
 }
 
+// #277: double-buffering Wave 1 and Wave 2 metadata eliminates the second
+// blocking GPU wait (wait_completed_gpu_ms(cmd1)) on miss layers while
+// preserving bitwise parity with the blocking path.
+TEST_CASE("Qwen35MoeRunner double-buffered miss waves skip extra blocking wait and match blocking") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_wave_db.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen35Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+    // Small cache capacity so decode produces a mix of hits (Wave 1) and misses
+    // (Wave 2), exercising decode_wave_split == true on miss layers.
+    const std::uint64_t cap_bytes = 6ULL * slot_bytes;
+    const std::vector<std::int32_t> tokens = {20, 33, 46, 59, 72, 85, 98, 111};
+
+    auto run = [&](bool pipeline, std::uint64_t& waits_out, std::uint64_t& misses_out) {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.expert_cache_capacity_bytes_override = cap_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        Qwen35MoeRunnerOptions ropts;
+        ropts.max_chunk_tokens = 64;
+        ropts.no_shader_cache = true;
+        ropts.deferred_miss_decode = false;
+        ropts.pipeline_expert_io = pipeline;
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+        auto state = runner->create_prefix_state(256);
+        std::vector<std::vector<m1infer::metal::TopKCandidate>> out;
+        misses_out = 0;
+        m1infer::metal::set_dispatch_counting(true);
+        m1infer::metal::reset_dispatch_counts();
+        for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+            const auto m0 = pool.expert_cache().stats().misses;
+            const auto cands = runner->decode_step(tokens[i], i, state);
+            misses_out += pool.expert_cache().stats().misses - m0;
+            out.emplace_back(cands.begin(), cands.end());
+        }
+        waits_out = m1infer::metal::dispatch_counts().waits;
+        m1infer::metal::set_dispatch_counting(false);
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+        return out;
+    };
+
+    std::uint64_t pipe_waits = 0, pipe_misses = 0;
+    std::uint64_t block_waits = 0, block_misses = 0;
+    const auto pipelined = run(/*pipeline=*/true, pipe_waits, pipe_misses);
+    const auto blocking = run(/*pipeline=*/false, block_waits, block_misses);
+    CHECK(pipe_misses > 0);
+    // Pipelined decode with double-buffered wave metadata waits at most once
+    // per layer boundary plus moe.tail and lm_head (no per-miss-layer cmd1 wait).
+    const std::uint64_t max_expected_waits =
+        static_cast<std::uint64_t>(tokens.size()) * (cfg.n_layers + 2u);
+    CHECK_MESSAGE(pipe_waits <= max_expected_waits,
+                  "pipe_waits=" << pipe_waits << " max_expected=" << max_expected_waits
+                                << " block_waits=" << block_waits);
+    CHECK(pipe_waits < block_waits);
+
+    REQUIRE(pipelined.size() == blocking.size());
+    for (std::size_t t = 0; t < pipelined.size(); ++t) {
+        REQUIRE(pipelined[t].size() == blocking[t].size());
+        for (std::size_t j = 0; j < pipelined[t].size(); ++j) {
+            CHECK(pipelined[t][j].token_id == blocking[t][j].token_id);
+            CHECK(pipelined[t][j].logit == blocking[t][j].logit);
+        }
+    }
+}
+
 TEST_CASE("Qwen35MoeRunner synthetic: mixed expert quant types across layers dispatch per-layer") {
     TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_mixed.gguf"};
     write_synthetic_qwen35moe_gguf(tmp.path, /*mixed_expert_types=*/true);

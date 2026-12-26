@@ -38,6 +38,7 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     , gdn_(device_.handle(), shader_runtime_)
     , moe_kernels_(device_.handle(), shader_runtime_)
     , shared_event_(device_.handle())
+    , wave_sync_event_(device_.handle())
     , phase_sampler_(kernels_)
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
@@ -137,13 +138,23 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     off_topk_slots_ = cur;
     cur = align256(cur + M * cfg_.top_k_experts * sizeof(metal::MoEExpertSlot));
     off_miss_flag_ = cur; cur = align256(cur + 16u);
-    off_wave_ids_ = cur; cur = align256(cur + cfg_.top_k_experts * sizeof(std::uint32_t));
-    off_wave_weights_ = cur; cur = align256(cur + cfg_.top_k_experts * sizeof(float));
+    // Double-buffered wave metadata so Wave 1 and Wave 2 can both be encoded
+    // on the CPU without waiting for Wave 1's GPU read to finish (#277).
+    for (int w = 0; w < 2; ++w) {
+        off_wave_ids_[w] = cur;
+        cur = align256(cur + cfg_.top_k_experts * sizeof(std::uint32_t));
+        off_wave_weights_[w] = cur;
+        cur = align256(cur + cfg_.top_k_experts * sizeof(float));
+    }
     off_prefill_wave_ids_ = cur; cur = align256(cur + M * cfg_.top_k_experts * sizeof(std::uint32_t));
     off_slot_table_ = cur;
     // Ping-pong: layer l+1 prepares its table while layer l's deferred MoE
     // encoder may still be reading the other one.
     cur = align256(cur + 2u * cfg_.n_experts * sizeof(metal::MoEExpertSlot));
+    // Separate slot table for Wave 2 miss-layer decode so Wave 2 never
+    // overwrites the slot table Wave 1 is still reading (#277).
+    off_wave2_slot_table_ = cur;
+    cur = align256(cur + cfg_.n_experts * sizeof(metal::MoEExpertSlot));
     // Deferred-miss decode (#123): one slot table, id/weight row and miss flag
     // per layer, so a single command buffer can carry the whole token and the
     // host reads them all after one wait.
@@ -1290,9 +1301,9 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 const bool decode_wave_split = chunk_n == 1 && has_cached && !act.prefill_math;
                 if (decode_wave_split) {
                     auto* wave_ids = reinterpret_cast<std::uint32_t*>(
-                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_[0]);
                     auto* wave_ws = reinterpret_cast<float*>(
-                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_[0]);
                     std::uint32_t n_cached_wave = 0;
                     if (small_decode_route) {
                         for (std::uint32_t i = 0; i < n_small_cached; ++i) {
@@ -1316,37 +1327,39 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                             }
                         }
                     }
-                    encode_layer_moe(enc1, lw, 0, 1, n_cached_wave, off_wave_ids_,
-                                     off_wave_weights_, off_moe_out_, 0, slot_off,
+                    encode_layer_moe(enc1, lw, 0, 1, n_cached_wave, off_wave_ids_[0],
+                                     off_wave_weights_[0], off_moe_out_, 0, slot_off,
                                      kNoTopkSlots, act.prefill_math);
                 }
                 kernels_.end_compute_encoder(enc1);
+                const std::uint64_t w1_ev = wave_sync_event_.next_value();
+                wave_sync_event_.encode_signal(cmd1, w1_ev);
                 kernels_.commit_async(cmd1);
 
                 void* cmd2 = kernels_.new_command_buffer();
                 shared_event_.encode_wait(cmd2, ev);
+                wave_sync_event_.encode_wait(cmd2, w1_ev);
                 const bool sample =
                     pipeline_warm_cb_ && pipeline_expert_io_ && l + 1 < cfg_.n_layers;
                 void* enc2 = phase_sampler_.begin(cmd2, JoinedPhase::Moe, sample);
                 if (chunk_n == 1 && !act.prefill_math) {
-                    // Wave-1 reads the wave/slot-table buffers being rewritten
-                    // below; it must be complete first (streaming above already
-                    // overlapped its GPU execution).
-                    prof.lap_gpu("moe.L" + std::to_string(l) + ".wave1",
-                                 kernels_.wait_completed_gpu_ms(cmd1));
-                    cmd1 = nullptr;
+                    // Wave 2 writes into its own double-buffered wave IDs,
+                    // weights, and slot table (#277), so it never overwrites
+                    // metadata Wave 1 is still reading on the GPU.
                     auto* wave_ids = reinterpret_cast<std::uint32_t*>(
-                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_[1]);
                     auto* wave_ws = reinterpret_cast<float*>(
-                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_[1]);
+                    auto* wave2_slot_table_ptr = reinterpret_cast<metal::MoEExpertSlot*>(
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave2_slot_table_);
                     std::uint32_t n_miss_wave = 0;
                     if (small_decode_route) {
                         for (std::uint32_t i = 0; i < n_small_miss; ++i) {
                             const std::uint32_t e = small_miss_ids[i];
                             wave_ids[n_miss_wave] = e;
                             wave_ws[n_miss_wave] = small_miss_ws[i];
-                            slot_table_ptr[e] = {small_miss_placements[i].pool_id,
-                                                 small_miss_placements[i].slot_index};
+                            wave2_slot_table_ptr[e] = {small_miss_placements[i].pool_id,
+                                                       small_miss_placements[i].slot_index};
                             ++n_miss_wave;
                         }
                     } else {
@@ -1357,14 +1370,14 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                                 wave_ids[n_miss_wave] = e;
                                 wave_ws[n_miss_wave] = routes[0].weights[k];
                                 const auto& p = by_expert[e];
-                                slot_table_ptr[e] = {p.pool_id, p.slot_index};
+                                wave2_slot_table_ptr[e] = {p.pool_id, p.slot_index};
                                 ++n_miss_wave;
                             }
                         }
                     }
-                    encode_layer_moe(enc2, lw, 0, 1, n_miss_wave, off_wave_ids_,
-                                     off_wave_weights_, off_moe_out2_, 0, slot_off,
-                                     kNoTopkSlots, act.prefill_math);
+                    encode_layer_moe(enc2, lw, 0, 1, n_miss_wave, off_wave_ids_[1],
+                                     off_wave_weights_[1], off_moe_out2_, 0,
+                                     off_wave2_slot_table_, kNoTopkSlots, act.prefill_math);
                     encode_residual_adds(enc2, chunk_n, decode_wave_split, true);
                 } else {
                     build_slot_table(by_expert);
@@ -1376,6 +1389,13 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 pending_io_batch_ = std::move(batch);
                 pending_io_ = true;
                 if (pipeline_warm_cb_ && pipeline_expert_io_) {
+                    // cmd1 was already committed ahead of cmd2 on the same
+                    // serial command queue and uses separate wave metadata
+                    // buffers (#277); release our CPU handle without blocking.
+                    if (cmd1 != nullptr) {
+                        kernels_.release_command_buffer(cmd1);
+                        cmd1 = nullptr;
+                    }
                     // Keep the miss encoder open: the next layer's attention is
                     // appended after a same-encoder barrier, so the host never
                     // blocks on the expert loads - the GPU waits on the shared
