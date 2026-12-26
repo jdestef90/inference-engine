@@ -306,19 +306,40 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     encode_linear_multi(*s.kernels, enc, ssm_projs, ssm_y, 4, sb, sb, s.off_x_attn, M);
     barrier("qkv_proj");
 
-    s.gdn->forward_offset(
-        enc, s.gdn_cfg,
-        sb, s.off_qkv_gate,
-        sb, s.off_beta_alpha + static_cast<std::size_t>(M) * s.n_v_heads * f16, // alpha
-        sb, s.off_beta_alpha,                                              // beta
-        sb, s.off_qkv_gate + static_cast<std::size_t>(M) * s.qkv_dim * f16,    // gate
-        weights.ssm_conv1d.mtl_buffer, weights.ssm_conv1d.offset,
-        weights.ssm_a.mtl_buffer, weights.ssm_a.offset,
-        weights.ssm_dt_bias.mtl_buffer, weights.ssm_dt_bias.offset,
-        weights.ssm_norm.mtl_buffer, weights.ssm_norm.offset,
-        ssm_state, sb, s.off_gdn_out, M,
-        sb, s.off_wy_scratch, s.off_wy_scratch + s.wy_scratch_bytes,
-        sb, s.off_conv_scratch, s.off_conv_scratch + s.conv_scratch_bytes);
+    if (residency.replay_undo.buffer != nullptr) {
+        s.gdn->forward_verify_record(
+            enc, s.gdn_cfg,
+            sb, s.off_qkv_gate,
+            sb, s.off_beta_alpha + static_cast<std::size_t>(M) * s.n_v_heads * f16, // alpha
+            sb, s.off_beta_alpha,                                              // beta
+            sb, s.off_qkv_gate + static_cast<std::size_t>(M) * s.qkv_dim * f16,    // gate
+            weights.ssm_conv1d.mtl_buffer, weights.ssm_conv1d.offset,
+            weights.ssm_a.mtl_buffer, weights.ssm_a.offset,
+            weights.ssm_dt_bias.mtl_buffer, weights.ssm_dt_bias.offset,
+            weights.ssm_norm.mtl_buffer, weights.ssm_norm.offset,
+            ssm_state, sb, s.off_gdn_out, M,
+            residency.replay_undo.buffer,
+            residency.replay_undo.k_offset,
+            residency.replay_undo.delta_offset,
+            residency.replay_undo.g_offset,
+            sb, s.off_conv_scratch, s.conv_scratch_bytes,
+            residency.replay_qkv_extra.buffer,
+            residency.replay_qkv_extra.offset);
+    } else {
+        s.gdn->forward_offset(
+            enc, s.gdn_cfg,
+            sb, s.off_qkv_gate,
+            sb, s.off_beta_alpha + static_cast<std::size_t>(M) * s.n_v_heads * f16, // alpha
+            sb, s.off_beta_alpha,                                              // beta
+            sb, s.off_qkv_gate + static_cast<std::size_t>(M) * s.qkv_dim * f16,    // gate
+            weights.ssm_conv1d.mtl_buffer, weights.ssm_conv1d.offset,
+            weights.ssm_a.mtl_buffer, weights.ssm_a.offset,
+            weights.ssm_dt_bias.mtl_buffer, weights.ssm_dt_bias.offset,
+            weights.ssm_norm.mtl_buffer, weights.ssm_norm.offset,
+            ssm_state, sb, s.off_gdn_out, M,
+            sb, s.off_wy_scratch, s.off_wy_scratch + s.wy_scratch_bytes,
+            sb, s.off_conv_scratch, s.off_conv_scratch + s.conv_scratch_bytes);
+    }
     barrier("gdn");
 
     encode_linear(*s.kernels, enc, weights.ssm_out, sb, s.off_gdn_out, sb, s.off_attn_proj, M);
