@@ -67,4 +67,29 @@ std::uint64_t ane_compile_mlpackage_offline(const std::filesystem::path& mlpacka
     }
 }
 
+void ane_warmup_mlmodelc_offline(const std::filesystem::path& mlmodelc_dir) {
+    @autoreleasepool {
+        NSString* ns_path = [NSString stringWithUTF8String:mlmodelc_dir.c_str()];
+        NSURL* model_url = [NSURL fileURLWithPath:ns_path];
+        if (model_url == nil) {
+            throw std::invalid_argument("ane pack: invalid .mlmodelc path: " +
+                                        mlmodelc_dir.string());
+        }
+
+        MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
+        cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+        NSError* err = nil;
+        MLModel* model = [MLModel modelWithContentsOfURL:model_url
+                                           configuration:cfg
+                                                   error:&err];
+        if (model == nil) {
+            throw std::runtime_error(
+                "ane pack: CoreML warmup modelWithContentsOfURL failed for " +
+                mlmodelc_dir.string() + ": " +
+                ns_error_message(err, "unknown CoreML error"));
+        }
+        (void)model;
+    }
+}
+
 } // namespace m1infer::cli

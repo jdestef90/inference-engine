@@ -25,7 +25,8 @@ namespace m1infer::core {
 //
 // Encapsulates:
 // - ANE Prefill Bundle manifest validation and strict pre-compiled loading
-// - AneLayerModel & 8 zero-copy AneSharedSurface buffers per (layer, bucket)
+// - AneLayerModel per (layer, bucket) sharing a pooled set of 8 zero-copy
+//   AneSharedSurface buffers per distinct bucket across sequential layers
 // - Dual MemoryLedger accounting (Weights for bundle residency, Scratch for surfaces)
 // - Bucket lookup & padding via AneShapeBuckets (exact match or >=50% util for M>=64)
 // - pre_gdn / post_gdn dispatch around the runner's Metal encoder sync callbacks
@@ -61,6 +62,8 @@ public:
 
     bool has_layer(std::uint32_t layer_idx) const;
     std::uint32_t layer_count() const;
+    std::uint32_t surface_pool_count() const;
+    std::uint32_t surface_count() const;
     std::uint64_t bundle_bytes() const { return bundle_bytes_; }
     std::uint64_t bundle_reserved_bytes() const { return bundle_reserved_; }
     std::uint64_t surface_reserved_bytes() const { return surface_reserved_; }
@@ -85,6 +88,7 @@ public:
         const std::function<std::pair<void*, std::size_t>(std::uint32_t)>& ensure_wy_scratch);
 
 private:
+    struct AneSurfaceSet;
     struct AneLayerState;
 
     static constexpr std::uint64_t layer_key(std::uint32_t layer_idx,
@@ -93,6 +97,7 @@ private:
                static_cast<std::uint64_t>(bucket_tokens);
     }
 
+    AneSurfaceSet* ensure_surface_pool(std::uint32_t bucket_tokens);
     void insert_layer_state(std::uint32_t layer_idx,
                             std::uint32_t bucket_tokens,
                             std::unique_ptr<AneLayerState> state);
@@ -101,6 +106,7 @@ private:
     Qwen35Config cfg_;
     MemoryLedger* ledger_ = nullptr;
     ModelLoaderFn model_loader_{};
+    std::unordered_map<std::uint32_t, std::unique_ptr<AneSurfaceSet>> surface_pools_;
     std::unordered_map<std::uint64_t, std::unique_ptr<AneLayerState>> layers_;
     std::unordered_map<std::uint32_t, AneShapeBuckets> layer_buckets_;
     std::uint64_t bundle_bytes_ = 0;
