@@ -5,6 +5,7 @@
 #include <m1infer/core/gdn_rollback.hpp>
 #include <m1infer/core/joined_phase_sampler.hpp>
 #include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/moe_topk_pruning.hpp>
 #include <m1infer/core/prefix_cache.hpp>
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
@@ -51,6 +52,9 @@ struct Qwen35MoeRunnerOptions {
     // the host's batch wait to the next ring-side reuse. Disabling it restores
     // the blocking per-layer miss path (used by the bitwise A/B test).
     bool pipeline_expert_io = true;
+    // Opt-in decode-only MoE active-expert pruning (Spec #274 / #311).
+    // Default keeps full k_train (lossless, zero output change).
+    MoeTopKConfig moe_topk;
 };
 
 // End-to-end Expert-Streamed Qwen3.6-35B-A3B (qwen35moe) runner: pinned
@@ -326,6 +330,7 @@ private:
     std::uint64_t slot_mirror_hook_id_ = 0;
 
     bool deferred_miss_decode_ = true;
+    MoeTopKConfig moe_topk_;
     std::uint32_t min_miss_free_tokens_ = 3;
     // Consecutive decode tokens that ran without a routed-expert miss. The
     // optimistic pass is only attempted once this reaches the threshold (or

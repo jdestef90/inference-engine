@@ -120,6 +120,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     bool prefix_store_64k_bench = false;
     std::string ps_dir = globals.prefix_store_dir;
     double ps_gib = globals.prefix_store_gib;
+    m1infer::core::MoeTopKConfig moe_topk = globals.moe_topk;
     std::uint32_t system_tokens = 6000;
     std::string draft_model_path;
     m1infer::core::AdaptiveSpecConfig spec_k_cfg =
@@ -211,6 +212,20 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             spec_k_cfg.max_k = static_cast<std::uint32_t>(std::stoul(need_val("--spec-max-k")));
         } else if (a == "--no-adaptive-k") {
             spec_k_cfg.enabled = false;
+        } else if (a == "--moe-top-k") {
+            const long long v = std::stoll(need_val("--moe-top-k"));
+            if (v < 0) {
+                std::cerr << "m1infer bench: --moe-top-k must be >= 0\n";
+                return 2;
+            }
+            moe_topk.top_k = static_cast<std::uint32_t>(v);
+        } else if (a == "--moe-top-p") {
+            const float v = std::stof(need_val("--moe-top-p"));
+            if (std::isnan(v) || std::isinf(v) || v <= 0.0f || v > 1.0f) {
+                std::cerr << "m1infer bench: --moe-top-p must be in (0, 1]\n";
+                return 2;
+            }
+            moe_topk.top_p = v;
         } else {
             std::cerr << "m1infer bench: unknown option '" << a << "'\n";
             return 2;
@@ -260,6 +275,11 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             std::cout << "m1infer bench: --tier only sets the plain decode budget; "
                          "keeping max_tokens=" << max_tokens << " for this mode\n";
         }
+    }
+
+    if (const auto err = m1infer::core::validate_moe_topk_config(moe_topk)) {
+        std::cerr << "m1infer bench: " << *err << "\n";
+        return 2;
     }
 
     if (model_path.empty()) {
@@ -931,6 +951,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             ropts.no_shader_cache = globals.no_shader_cache;
             ropts.max_chunk_tokens =
                 resolve_chunk_size(m1infer::core::ResidencyMode::ExpertStreamed);
+            ropts.moe_topk = moe_topk;
             auto moe_runner = [&]() -> std::unique_ptr<m1infer::core::Qwen35MoeRunner> {
                 if (bench_pack.architecture() == "qwen3next") {
                     return std::make_unique<m1infer::core::Qwen3NextRunner>(moe_pool, moe_cfg,

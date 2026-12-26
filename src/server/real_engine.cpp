@@ -917,6 +917,9 @@ private:
             ropts.shader_dir = cfg_.shader_dir;
             ropts.no_shader_cache = cfg_.no_shader_cache;
             ropts.shared_shader_runtime = shared_rt;
+            if constexpr (std::is_same_v<MoeRunnerOptions, core::Qwen35MoeRunnerOptions>) {
+                ropts.moe_topk = cfg_.moe_topk;
+            }
             moe_runner_ = make_runner_with_chunk_fallback<MoeRunner>(
                 ropts, [this](const MoeRunnerOptions& opts) {
                     return std::make_unique<MoeRunner>(*moe_pool_, moe_cfg_, &ledger_, opts);

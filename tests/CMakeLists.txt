@@ -368,6 +368,11 @@ m1infer_add_test(test_expert_streamed
   SOURCES test_expert_streamed.cpp
   LIBS m1infer::core)
 
+# Decode-only MoE active-expert (top-k / top-p) pruning (ticket #311).
+m1infer_add_test(test_moe_topk_pruning
+  SOURCES test_moe_topk_pruning.cpp
+  LIBS m1infer::core)
+
 # Bounded NVMe PLE table cache (scan-resistant eviction + Memory Ledger).
 m1infer_add_test(test_ple_cache
   SOURCES test_ple_cache.cpp

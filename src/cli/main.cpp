@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -100,6 +101,12 @@ Global options:
   --prefix-store-dir <dir> Persistent NVMe Prefix Store directory
                            (default ~/Library/Caches/m1infer/prefix-store/)
   --prefix-store-gib <GiB> Prefix Store disk quota in GiB (default 16.0)
+  --moe-top-k <n>          Opt-in decode-only MoE active experts (0 = off,
+                           default: full k_train; 2 protected edge layers,
+                           decoupled renormalization)
+  --moe-top-p <p>          Opt-in decode-only MoE cumulative routing mass in
+                           (0, 1] (default: off; mutually exclusive with
+                           --moe-top-k)
   -h, --help               Show this help
   --version                Show version information
 )";
@@ -177,6 +184,42 @@ std::string parse_globals(const std::vector<std::string>& args, GlobalOptions& o
             }
             continue;
         }
+        if (arg == "--moe-top-k") {
+            if (i + 1 >= args.size()) {
+                error = "--moe-top-k requires a value";
+                return {};
+            }
+            try {
+                const long long v = std::stoll(args[++i]);
+                if (v < 0) {
+                    error = "--moe-top-k must be >= 0";
+                    return {};
+                }
+                opts.moe_topk.top_k = static_cast<std::uint32_t>(v);
+            } catch (const std::exception&) {
+                error = "--moe-top-k expects an integer, got '" + args[i] + "'";
+                return {};
+            }
+            continue;
+        }
+        if (arg == "--moe-top-p") {
+            if (i + 1 >= args.size()) {
+                error = "--moe-top-p requires a value";
+                return {};
+            }
+            try {
+                const float v = std::stof(args[++i]);
+                if (std::isnan(v) || std::isinf(v) || v <= 0.0f || v > 1.0f) {
+                    error = "--moe-top-p must be in (0, 1]";
+                    return {};
+                }
+                opts.moe_topk.top_p = v;
+            } catch (const std::exception&) {
+                error = "--moe-top-p expects a number, got '" + args[i] + "'";
+                return {};
+            }
+            continue;
+        }
         if (!arg.empty() && arg[0] == '-') {
             error = "unknown option '" + arg + "'";
             return {};
@@ -228,6 +271,12 @@ Options:
   --spec-min-k <n>       Minimum adaptive speculative draft length K
   --spec-max-k <n>       Maximum adaptive speculative draft length K
   --no-adaptive-k        Disable adaptive draft-length control (fixed --spec-k)
+  --moe-top-k <n>        Opt-in decode-only MoE active experts (0 = off,
+                         default: full k_train; 2 protected edge layers,
+                         decoupled renormalization)
+  --moe-top-p <p>        Opt-in decode-only MoE cumulative routing mass in
+                         (0, 1] (default: off; mutually exclusive with
+                         --moe-top-k)
   --log-level <level>    debug|info|warn|error (default info)
   -h, --help             Show this help
 )";
@@ -245,6 +294,7 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
     std::string draft_model_path;
     std::string prefix_store_dir = globals.prefix_store_dir;
     double prefix_store_gib = globals.prefix_store_gib;
+    m1infer::core::MoeTopKConfig moe_topk = globals.moe_topk;
     std::optional<m1infer::core::AdaptiveSpecConfig> spec_config;
     auto ensure_spec_cfg = [&]() -> m1infer::core::AdaptiveSpecConfig& {
         if (!spec_config.has_value()) {
@@ -298,6 +348,20 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
                 prefix_store_dir = need_val("--prefix-store-dir");
             } else if (a == "--prefix-store-gib") {
                 prefix_store_gib = std::stod(need_val("--prefix-store-gib"));
+            } else if (a == "--moe-top-k") {
+                const long long v = std::stoll(need_val("--moe-top-k"));
+                if (v < 0) {
+                    std::cerr << "m1infer serve: --moe-top-k must be >= 0\n";
+                    return 2;
+                }
+                moe_topk.top_k = static_cast<std::uint32_t>(v);
+            } else if (a == "--moe-top-p") {
+                const float v = std::stof(need_val("--moe-top-p"));
+                if (std::isnan(v) || std::isinf(v) || v <= 0.0f || v > 1.0f) {
+                    std::cerr << "m1infer serve: --moe-top-p must be in (0, 1]\n";
+                    return 2;
+                }
+                moe_topk.top_p = v;
             } else if (a == "--log-level") {
                 const std::string v = need_val("--log-level");
                 auto parsed = parse_log_level(v);
@@ -357,6 +421,11 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
         }
     }
 
+    if (const auto err = m1infer::core::validate_moe_topk_config(moe_topk)) {
+        std::cerr << "m1infer serve: " << *err << "\n";
+        return 2;
+    }
+
     RealEngineConfig engine_cfg;
     engine_cfg.shader_dir = globals.shader_dir;
     engine_cfg.no_shader_cache = globals.no_shader_cache;
@@ -365,6 +434,7 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
     engine_cfg.prefix_store_dir = prefix_store_dir;
     engine_cfg.prefix_store_gib = prefix_store_gib;
     engine_cfg.spec_config = spec_config;
+    engine_cfg.moe_topk = moe_topk;
 
     HttpServer server(std::move(cfg), make_unified_engine(std::move(engine_cfg)));
     server.install_signal_handlers();
