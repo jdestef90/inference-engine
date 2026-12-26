@@ -6,8 +6,10 @@
 #include <m1infer/metal/zero_copy_buffer.hpp>
 #include "scoped_encoder.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace m1infer::metal {
 
@@ -19,6 +21,46 @@ struct alignas(16) HcParams {
     std::uint32_t low_rank;
     float norm_eps;
 };
+
+struct alignas(16) HcBatchParams {
+    std::uint32_t n_streams;
+    std::uint32_t d_model;
+    std::uint32_t low_rank;
+    float norm_eps;
+    std::uint32_t n_tokens;
+    std::uint32_t _pad0;
+    std::uint32_t _pad1;
+    std::uint32_t _pad2;
+};
+
+struct alignas(16) HcGemmParams {
+    std::uint32_t M;
+    std::uint32_t N;
+    std::uint32_t K;
+    std::uint32_t flags; // bit 0: a_is_f16, bit 1: c_is_f16
+};
+
+struct HcGemmPsoKey {
+    bool q8_0;
+    std::uint32_t K;
+    std::uint32_t N;
+    std::uint32_t bm;
+    bool operator==(const HcGemmPsoKey& o) const = default;
+};
+
+struct HcGemmPsoKeyHash {
+    std::size_t operator()(const HcGemmPsoKey& k) const {
+        std::size_t h = std::hash<bool>{}(k.q8_0);
+        h ^= std::hash<std::uint32_t>{}(k.K) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<std::uint32_t>{}(k.N) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<std::uint32_t>{}(k.bm) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+std::uint32_t ceil_div_u32(std::uint32_t a, std::uint32_t b) {
+    return (a + b - 1u) / b;
+}
 
 std::size_t align_up(std::size_t v, std::size_t align) {
     return (v + align - 1) & ~(align - 1);
@@ -58,6 +100,7 @@ HcParams make_params(const HyperConnectionConfig& cfg) {
 
 struct HyperConnection::Impl {
     id<MTLDevice> device = nil;
+    ShaderRuntime* runtime = nullptr;
     id<MTLComputePipelineState> norm_streams = nil;
     id<MTLComputePipelineState> down = nil;
     id<MTLComputePipelineState> down_q8_0 = nil;
@@ -70,18 +113,27 @@ struct HyperConnection::Impl {
     id<MTLComputePipelineState> up_mix_q8_0 = nil;
     id<MTLComputePipelineState> update_fused = nil;
     id<MTLComputePipelineState> update_fused_q8_0 = nil;
+    id<MTLComputePipelineState> norm_streams_batch = nil;
+    id<MTLComputePipelineState> silu_scale_batch = nil;
+    id<MTLComputePipelineState> mix_batch = nil;
+    id<MTLComputePipelineState> update_batch = nil;
+    std::unordered_map<HcGemmPsoKey, id<MTLComputePipelineState>, HcGemmPsoKeyHash> gemm_pso;
 
     // Limits shared with the fused kernels in shaders/hyper_connection.metal.
     static constexpr std::uint32_t kFusedThreads = 1024;
     static constexpr std::uint32_t kMaxFusedStreams = 4;
     static constexpr std::uint32_t kMaxFusedLowRank = 2048;
+    // Token tile size for batched prefill HC: matches GEMM_BM=128 while keeping
+    // scratch bounded at ~8.2 MiB for Qwen4-35B geometry regardless of chunk size.
+    static constexpr std::uint32_t kMaxBatchTile = 128;
 
-    // xn [n_streams * d_model] F32, gate [n_streams * d_model] F32,
-    // lo_inject [low_rank + n_streams] F32.
+    // xn [T * n_streams * d_model] F32, gate [T * n_streams * d_model] F32,
+    // lo_inject [T * (low_rank + n_streams)] F32, lo_packed [T * low_rank] F32.
     ZeroCopyBuffer scratch{16};
     std::size_t scratch_bytes = 16;
     std::size_t gate_offset = 0;
     std::size_t lo_offset = 0;
+    std::size_t lo_packed_offset = 0;
 
     // Set by mix()/mix_fused(), consumed by update_from_mix(): the normalized
     // input and lo_inject are still in `scratch` and the residual streams have
@@ -93,19 +145,56 @@ struct HyperConnection::Impl {
     std::size_t pending_streams_offset = 0;
 
     void ensure_scratch(std::uint32_t n_streams, std::uint32_t d_model,
-                       std::uint32_t low_rank) {
-        const std::size_t xn_bytes = static_cast<std::size_t>(n_streams) * d_model * sizeof(float);
+                        std::uint32_t low_rank, std::uint32_t n_tokens = 1) {
+        const std::size_t t = std::max<std::uint32_t>(1u, n_tokens);
+        const std::size_t xn_bytes = t * static_cast<std::size_t>(n_streams) * d_model * sizeof(float);
         const std::size_t gate_off = align_up(xn_bytes, 16);
-        const std::size_t lo_off =
-            align_up(gate_off + xn_bytes, 16);
+        const std::size_t lo_off = align_up(gate_off + xn_bytes, 16);
+        const std::size_t lo_packed_off =
+            align_up(lo_off + t * (static_cast<std::size_t>(low_rank) + n_streams) * sizeof(float), 16);
         const std::size_t needed =
-            lo_off + (static_cast<std::size_t>(low_rank) + n_streams) * sizeof(float);
+            t > 1 ? (lo_packed_off + t * static_cast<std::size_t>(low_rank) * sizeof(float))
+                  : lo_packed_off;
         if (needed > scratch_bytes) {
             scratch = ZeroCopyBuffer(needed);
             scratch_bytes = scratch.size();
         }
         gate_offset = gate_off;
         lo_offset = lo_off;
+        lo_packed_offset = lo_packed_off;
+    }
+
+    id<MTLComputePipelineState> get_gemm_pso(bool q8_0, std::uint32_t K,
+                                             std::uint32_t N, std::uint32_t bm) {
+        const HcGemmPsoKey key{q8_0, K, N, bm};
+        auto it = gemm_pso.find(key);
+        if (it != gemm_pso.end()) {
+            return it->second;
+        }
+        const FunctionConstant constants[] = {{0u, K}, {1u, N}, {2u, 0u}, {3u, bm}};
+        id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)
+            runtime->compute_pipeline(q8_0 ? "gemm_q8_0" : "gemm_f32", constants);
+        gemm_pso.emplace(key, pso);
+        return pso;
+    }
+
+    void encode_gemm_f32_io(void* cmd, bool q8_0, const void* w_buf,
+                            const void* a_buf, std::size_t a_offset,
+                            void* c_buf, std::size_t c_offset,
+                            std::uint32_t M, std::uint32_t N, std::uint32_t K) {
+        const std::uint32_t bm = (M <= 64u) ? 64u : 128u;
+        id<MTLComputePipelineState> pso = get_gemm_pso(q8_0, K, N, bm);
+        detail::ScopedComputeEncoder se(cmd);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(w_buf) offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(a_buf) offset:a_offset atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)c_buf offset:c_offset atIndex:2];
+        const HcGemmParams params{M, N, K, /*flags=*/0u};
+        [enc setBytes:&params length:sizeof(params) atIndex:3];
+        count_dispatch();
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(N, 64u), ceil_div_u32(M, bm), 1)
+            threadsPerThreadgroup:MTLSizeMake(4u * bm, 1, 1)];
     }
 
     // The fused kernels only cover the geometry the shaders were written for
@@ -310,6 +399,7 @@ HyperConnection::HyperConnection(void* device, ShaderRuntime& runtime)
         throw std::invalid_argument("HyperConnection: device cannot be null");
     }
     impl_->device = (__bridge id<MTLDevice>)device;
+    impl_->runtime = &runtime;
     impl_->norm_streams = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_norm_streams");
     impl_->down = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_down");
     impl_->down_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_down_q8_0");
@@ -325,6 +415,14 @@ HyperConnection::HyperConnection(void* device, ShaderRuntime& runtime)
         (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_update_fused");
     impl_->update_fused_q8_0 =
         (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_update_fused_q8_0");
+    impl_->norm_streams_batch =
+        (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_norm_streams_batch");
+    impl_->silu_scale_batch =
+        (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_silu_scale_batch");
+    impl_->mix_batch =
+        (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_mix_batch");
+    impl_->update_batch =
+        (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_update_batch");
 }
 
 HyperConnection::~HyperConnection() = default;
@@ -423,6 +521,171 @@ void HyperConnection::update_from_mix(void* cmd_buf,
         count_dispatch();
         [enc dispatchThreadgroups:MTLSizeMake((stream_elems + tg - 1) / tg, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+}
+
+void HyperConnection::mix_batch(void* cmd_buf,
+                                const HyperConnectionConfig& cfg,
+                                const HyperConnectionWeights& weights,
+                                const void* streams_f16,
+                                void* sublayer_input_f16,
+                                std::uint32_t n_tokens,
+                                std::size_t streams_offset,
+                                std::size_t sublayer_input_offset) {
+    if (n_tokens == 0u) {
+        return;
+    }
+    if (n_tokens == 1u) {
+        mix_fused(cmd_buf, cfg, weights, streams_f16, sublayer_input_f16,
+                  streams_offset, sublayer_input_offset);
+        return;
+    }
+    validate(cfg, weights);
+    const std::uint32_t tile_cap = std::min(n_tokens, Impl::kMaxBatchTile);
+    impl_->ensure_scratch(cfg.n_streams, cfg.d_model, cfg.low_rank, tile_cap);
+    impl_->mix_pending = false;
+
+    const bool q8 = weights.weight_type == HyperConnectionWeightType::Q8_0;
+    const std::uint32_t H = cfg.stream_elems();
+    const std::uint32_t R = cfg.low_rank;
+    const std::uint32_t S = cfg.n_streams;
+    const std::uint32_t D = cfg.d_model;
+    constexpr std::size_t f16 = sizeof(std::uint16_t);
+
+    for (std::uint32_t t0 = 0; t0 < n_tokens; t0 += Impl::kMaxBatchTile) {
+        const std::uint32_t tn = std::min(Impl::kMaxBatchTile, n_tokens - t0);
+        const std::size_t s_off = streams_offset + static_cast<std::size_t>(t0) * H * f16;
+        const std::size_t in_off = sublayer_input_offset + static_cast<std::size_t>(t0) * D * f16;
+        const HcBatchParams bp{S, D, R, cfg.norm_eps, tn, 0u, 0u, 0u};
+
+        // 1. xn [tn, H] = grouped RMSNorm(streams) * norm
+        {
+            detail::ScopedComputeEncoder se(cmd_buf);
+            id<MTLComputeCommandEncoder> enc = se.enc;
+            [enc setComputePipelineState:impl_->norm_streams_batch];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(streams_f16) offset:s_off atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)impl_->scratch.native_buffer() offset:0 atIndex:2];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:3];
+            count_dispatch();
+            [enc dispatchThreadgroups:MTLSizeMake(S, tn, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        // 2. lo_inject [tn, R + S] = xn [tn, H] * down^T [R + S, H]
+        impl_->encode_gemm_f32_io(cmd_buf, q8, weights.down_inject_weight,
+                                  impl_->scratch.native_buffer(), 0,
+                                  impl_->scratch.native_buffer(), impl_->lo_offset,
+                                  tn, R + S, H);
+
+        // 3. lo_packed [tn, R] = silu(lo_inject[:, :R] / S)
+        {
+            detail::ScopedComputeEncoder se(cmd_buf);
+            id<MTLComputeCommandEncoder> enc = se.enc;
+            [enc setComputePipelineState:impl_->silu_scale_batch];
+            [enc setBuffer:(__bridge id<MTLBuffer>)impl_->scratch.native_buffer() offset:impl_->lo_offset atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)impl_->scratch.native_buffer() offset:impl_->lo_packed_offset atIndex:1];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+            const NSUInteger tg = 256;
+            const NSUInteger total = static_cast<NSUInteger>(tn) * R;
+            count_dispatch();
+            [enc dispatchThreadgroups:MTLSizeMake((total + tg - 1) / tg, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        }
+
+        // 4. gate [tn, H] = lo_packed [tn, R] * up^T [H, R]
+        impl_->encode_gemm_f32_io(cmd_buf, q8, weights.up_weight,
+                                  impl_->scratch.native_buffer(), impl_->lo_packed_offset,
+                                  impl_->scratch.native_buffer(), impl_->gate_offset,
+                                  tn, H, R);
+
+        // 5. sublayer_input [tn, D] = mean_s xn * sigmoid(gate)
+        {
+            detail::ScopedComputeEncoder se(cmd_buf);
+            id<MTLComputeCommandEncoder> enc = se.enc;
+            [enc setComputePipelineState:impl_->mix_batch];
+            [enc setBuffer:(__bridge id<MTLBuffer>)impl_->scratch.native_buffer() offset:0 atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)impl_->scratch.native_buffer() offset:impl_->gate_offset atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)sublayer_input_f16 offset:in_off atIndex:2];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:3];
+            const NSUInteger tg = 256;
+            const NSUInteger total = static_cast<NSUInteger>(tn) * D;
+            count_dispatch();
+            [enc dispatchThreadgroups:MTLSizeMake((total + tg - 1) / tg, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        }
+    }
+}
+
+void HyperConnection::update_batch(void* cmd_buf,
+                                   const HyperConnectionConfig& cfg,
+                                   const HyperConnectionWeights& weights,
+                                   void* streams_f16,
+                                   const void* sublayer_out_f16,
+                                   std::uint32_t n_tokens,
+                                   std::size_t streams_offset,
+                                   std::size_t sublayer_out_offset) {
+    if (n_tokens == 0u) {
+        return;
+    }
+    if (n_tokens == 1u) {
+        update_fused(cmd_buf, cfg, weights, streams_f16, sublayer_out_f16,
+                     streams_offset, sublayer_out_offset);
+        return;
+    }
+    validate(cfg, weights);
+    const std::uint32_t tile_cap = std::min(n_tokens, Impl::kMaxBatchTile);
+    impl_->ensure_scratch(cfg.n_streams, cfg.d_model, cfg.low_rank, tile_cap);
+    impl_->mix_pending = false;
+
+    const bool q8 = weights.weight_type == HyperConnectionWeightType::Q8_0;
+    const std::uint32_t H = cfg.stream_elems();
+    const std::uint32_t R = cfg.low_rank;
+    const std::uint32_t S = cfg.n_streams;
+    const std::uint32_t D = cfg.d_model;
+    constexpr std::size_t f16 = sizeof(std::uint16_t);
+
+    for (std::uint32_t t0 = 0; t0 < n_tokens; t0 += Impl::kMaxBatchTile) {
+        const std::uint32_t tn = std::min(Impl::kMaxBatchTile, n_tokens - t0);
+        const std::size_t s_off = streams_offset + static_cast<std::size_t>(t0) * H * f16;
+        const std::size_t out_off = sublayer_out_offset + static_cast<std::size_t>(t0) * D * f16;
+        const HcBatchParams bp{S, D, R, cfg.norm_eps, tn, 0u, 0u, 0u};
+
+        // 1. xn [tn, H] = grouped RMSNorm(streams) * norm
+        {
+            detail::ScopedComputeEncoder se(cmd_buf);
+            id<MTLComputeCommandEncoder> enc = se.enc;
+            [enc setComputePipelineState:impl_->norm_streams_batch];
+            [enc setBuffer:(__bridge id<MTLBuffer>)streams_f16 offset:s_off atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)impl_->scratch.native_buffer() offset:0 atIndex:2];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:3];
+            count_dispatch();
+            [enc dispatchThreadgroups:MTLSizeMake(S, tn, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        // 2. lo_inject [tn, R + S] = xn [tn, H] * down^T [R + S, H]
+        impl_->encode_gemm_f32_io(cmd_buf, q8, weights.down_inject_weight,
+                                  impl_->scratch.native_buffer(), 0,
+                                  impl_->scratch.native_buffer(), impl_->lo_offset,
+                                  tn, R + S, H);
+
+        // 3. streams[t][s][d] += sublayer_out[t][d] * (2 * sigmoid(inject[t][s]))
+        {
+            detail::ScopedComputeEncoder se(cmd_buf);
+            id<MTLComputeCommandEncoder> enc = se.enc;
+            [enc setComputePipelineState:impl_->update_batch];
+            [enc setBuffer:(__bridge id<MTLBuffer>)streams_f16 offset:s_off atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(sublayer_out_f16) offset:out_off atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)impl_->scratch.native_buffer() offset:impl_->lo_offset atIndex:2];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:3];
+            const NSUInteger tg = 256;
+            const NSUInteger total = static_cast<NSUInteger>(tn) * H;
+            count_dispatch();
+            [enc dispatchThreadgroups:MTLSizeMake((total + tg - 1) / tg, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        }
     }
 }
 

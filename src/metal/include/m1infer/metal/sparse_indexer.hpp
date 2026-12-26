@@ -111,6 +111,10 @@ public:
     // Sparse Q8_0 paged attention with inline dequantization: same layout and
     // contract as encode_gather_attention, except k_pages / v_pages hold Q8_0
     // blocks (34 bytes per 32 elements: half scale + 32 int8 quants).
+    // When n_q_tokens == 1, n_splits > 1, and split_partials != nullptr,
+    // selected blocks are partitioned across n_splits threadgroups and merged
+    // via si_gather_combine. split_partials must hold
+    // n_splits * n_q_heads * (d_head + 2) floats.
     void encode_gather_attention_q8_0(void* cmd_buf,
                                       const void* q_f16,
                                       std::size_t q_offset,
@@ -131,7 +135,9 @@ public:
                                       std::uint32_t n_kv_heads,
                                       std::uint32_t d_head,
                                       std::uint32_t page_tokens,
-                                      float attn_scale);
+                                      float attn_scale,
+                                      void* split_partials = nullptr,
+                                      std::uint32_t n_splits = 1);
 
 private:
     struct Impl;
