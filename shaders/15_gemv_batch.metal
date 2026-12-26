@@ -816,10 +816,11 @@ kernel void gemv_batch_q4_k_m1(device const block_q4_k* W [[buffer(0)]],
     a2 = simd_sum(a2);
     a3 = simd_sum(a3);
     if (tiisg == 0u) {
-        if (row0 + 0u < p.N) store_act_f32(y, row0 + 0u, a0, y_f16);
-        if (row0 + 1u < p.N) store_act_f32(y, row0 + 1u, a1, y_f16);
-        if (row0 + 2u < p.N) store_act_f32(y, row0 + 2u, a2, y_f16);
-        if (row0 + 3u < p.N) store_act_f32(y, row0 + 3u, a3, y_f16);
+        const bool add_to_y = (p.flags & 4u) != 0;
+        if (row0 + 0u < p.N) gemv_store_or_add_f32(y, row0 + 0u, a0, y_f16, add_to_y);
+        if (row0 + 1u < p.N) gemv_store_or_add_f32(y, row0 + 1u, a1, y_f16, add_to_y);
+        if (row0 + 2u < p.N) gemv_store_or_add_f32(y, row0 + 2u, a2, y_f16, add_to_y);
+        if (row0 + 3u < p.N) gemv_store_or_add_f32(y, row0 + 3u, a3, y_f16, add_to_y);
     }
 }
 
