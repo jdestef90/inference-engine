@@ -64,6 +64,24 @@ inline std::uint64_t expert_key(std::uint32_t layer, std::uint32_t expert_id) {
     return (static_cast<std::uint64_t>(layer) << 32) | expert_id;
 }
 
+inline std::uint32_t expert_key_layer(std::uint64_t key) {
+    return static_cast<std::uint32_t>(key >> 32);
+}
+
+inline std::uint32_t expert_key_id(std::uint64_t key) {
+    return static_cast<std::uint32_t>(key & 0xffffffffu);
+}
+
+// Host-side identifier for a hot MoE expert retained across model swaps (#285).
+struct ExpertRef {
+    std::uint32_t layer = 0;
+    std::uint32_t expert_id = 0;
+    bool operator==(const ExpertRef&) const = default;
+};
+
+// Default cap on protected_lru_ entries retained per model across swaps (~2 KiB).
+inline constexpr std::size_t kDefaultHotExpertRetainCount = 256;
+
 // Scan-resistant bounded cache of individual MoE experts across layers.
 // Segmented LRU: one-hit wonders live in a small probation segment and are
 // evicted first; repeated hits (TinyLFU sketch frequency >= threshold)
@@ -100,6 +118,19 @@ public:
     // Admits `key` into a (possibly evicted) slot. Returns nullopt when the
     // ledger hook refuses a new reservation under pressure.
     std::optional<std::uint32_t> insert(std::uint64_t key);
+
+    // Warm-restore admission (#285): admits `key` directly into the protected
+    // segment (when capacity allows) without touching hit/miss stats so a
+    // pre-warmed hot set survives cold prefill scans and subsequent swaps.
+    std::optional<std::uint32_t> insert_warm(std::uint64_t key);
+
+    // Evicts `key` if resident and unpinned (used to roll back failed warm I/O).
+    bool evict_key(std::uint64_t key);
+
+    // Returns up to `max_entries` entries from the protected LRU segment,
+    // ordered MRU-first.
+    std::vector<ExpertRef> hot_protected_entries(
+        std::size_t max_entries = kDefaultHotExpertRetainCount) const;
 
     // Evicts coldest-first (probation LRU, then protected LRU) until at
     // least `bytes` were evicted or the cache is empty. Returns evicted bytes.
@@ -151,6 +182,7 @@ public:
 
     std::uint64_t capacity_bytes() const { return capacity_slots_ * slot_bytes_; }
     std::uint32_t capacity_slots() const { return capacity_slots_; }
+    std::uint32_t protected_cap_slots() const { return protected_cap_slots_; }
     std::uint64_t slot_bytes() const { return slot_bytes_; }
     std::uint32_t resident_count() const { return static_cast<std::uint32_t>(index_.size()); }
     std::uint64_t resident_bytes() const { return resident_count() * slot_bytes_; }

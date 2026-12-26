@@ -13,6 +13,7 @@
 #include <new>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 namespace m1infer::core {
@@ -388,6 +389,83 @@ bool ExpertStreamedModelPool::trim_expert_cache(std::size_t bytes) {
         return false;
     }
     return cache_->trim_bytes(bytes) > 0;
+}
+
+std::vector<ExpertRef> ExpertStreamedModelPool::hot_protected_entries(
+    std::size_t max_entries) const {
+    if (!is_loaded_ || !cache_) {
+        return {};
+    }
+    return cache_->hot_protected_entries(max_entries);
+}
+
+std::size_t ExpertStreamedModelPool::warm_experts(std::span<const ExpertRef> experts) {
+    if (!is_loaded_ || !cache_ || !streamer_ || experts.empty()) {
+        return 0;
+    }
+    const std::size_t max_warm = cache_->capacity_slots();
+    if (max_warm == 0) {
+        return 0;
+    }
+
+    struct Candidate {
+        std::uint64_t key = 0;
+        const weights::ExpertExtent* ext = nullptr;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(std::min(experts.size(), max_warm));
+    std::unordered_set<std::uint64_t> seen;
+    seen.reserve(std::min(experts.size(), max_warm));
+    for (const auto& ref : experts) {
+        if (candidates.size() >= max_warm) {
+            break;
+        }
+        const auto* ext = pack_.find_expert(ref.layer, ref.expert_id);
+        if (!ext) {
+            continue;
+        }
+        const std::uint64_t key = expert_key(ref.layer, ref.expert_id);
+        if (cache_->contains(key) || !seen.insert(key).second) {
+            continue;
+        }
+        candidates.push_back(Candidate{key, ext});
+    }
+    if (candidates.empty()) {
+        return 0;
+    }
+
+    auto* cache_base = static_cast<std::uint8_t*>(cache_buffer_.contents());
+    const bool is_m1pack = pack_.is_m1pack();
+    std::vector<std::uint64_t> admitted_keys;
+    admitted_keys.reserve(candidates.size());
+    std::vector<ExpertStreamer::Job> jobs;
+    jobs.reserve(candidates.size() * (is_m1pack ? 1u : 3u));
+
+    // Insert in reverse so candidates.front() (formerly MRU) ends up at MRU.
+    for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
+        const auto slot = cache_->insert_warm(it->key);
+        if (!slot.has_value()) {
+            continue;
+        }
+        void* dst = cache_base + static_cast<std::size_t>(*slot) * slot_stride_;
+        auto expert_jobs = expert_stream_jobs(*it->ext, is_m1pack, dst);
+        jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
+        admitted_keys.push_back(it->key);
+    }
+    if (admitted_keys.empty()) {
+        return 0;
+    }
+
+    try {
+        auto batch = streamer_->submit(std::move(jobs));
+        batch.wait();
+    } catch (...) {
+        for (const std::uint64_t key : admitted_keys) {
+            (void)cache_->evict_key(key);
+        }
+        return 0;
+    }
+    return admitted_keys.size();
 }
 
 std::uint64_t ExpertStreamedModelPool::resident_bytes() const {

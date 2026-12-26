@@ -294,6 +294,64 @@ std::optional<std::uint32_t> ExpertCache::insert(std::uint64_t key) {
     return slot;
 }
 
+std::optional<std::uint32_t> ExpertCache::insert_warm(std::uint64_t key) {
+    if (const auto it = index_.find(key); it != index_.end()) {
+        return it->second;
+    }
+    if (free_slots_.empty()) {
+        return std::nullopt;
+    }
+    if (acquire_hook_ && !acquire_hook_()) {
+        return std::nullopt;
+    }
+    const std::uint32_t slot = free_slots_.back();
+    free_slots_.pop_back();
+    std::uint32_t& f = freq_sketch_[key];
+    if (f < 3u) {
+        f = 3u;
+    }
+    Entry& e = entries_[slot];
+    e.key = key;
+    e.freq = f;
+    index_.emplace(key, slot);
+    const int seg = protected_cap_slots_ > 0 ? 1 : 0;
+    push_mru(seg, slot);
+    ++stats_.inserts;
+    notify_slot_change(key, slot, true);
+    rebalance();
+    if (!contains(key)) {
+        return std::nullopt;
+    }
+    return slot;
+}
+
+bool ExpertCache::evict_key(std::uint64_t key) {
+    const auto it = index_.find(key);
+    if (it == index_.end()) {
+        return false;
+    }
+    const std::uint32_t slot = it->second;
+    if (entries_[slot].pins != 0) {
+        return false;
+    }
+    evict_slot(slot);
+    return true;
+}
+
+std::vector<ExpertRef> ExpertCache::hot_protected_entries(std::size_t max_entries) const {
+    std::vector<ExpertRef> out;
+    if (max_entries == 0 || protected_lru_.empty()) {
+        return out;
+    }
+    out.reserve(std::min(max_entries, protected_lru_.size()));
+    for (auto it = protected_lru_.rbegin(); it != protected_lru_.rend() && out.size() < max_entries;
+         ++it) {
+        const std::uint64_t key = entries_[*it].key;
+        out.push_back(ExpertRef{expert_key_layer(key), expert_key_id(key)});
+    }
+    return out;
+}
+
 std::uint64_t ExpertCache::trim_bytes(std::uint64_t bytes) {
     ++stats_.trims;
     std::uint64_t evicted = 0;
