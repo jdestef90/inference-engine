@@ -701,6 +701,49 @@ TEST_CASE("qwen4exp Metal SSM layer chunk matches token-by-token over a sequence
     }
 }
 
+TEST_CASE("qwen4exp Metal SSM layer M=2..4 verify passes match sequential M=1 (#307)") {
+    MetalEnv env;
+    auto file = write_model("m1infer_qwen4exp_ssm_verify_307", make_model());
+    const auto gguf = GgufFile::open(file.path);
+    const Qwen4ExpRunner runner(gguf);
+    const auto& cfg = runner.config();
+    LayerGpu gpu(runner.weights(), 0);
+    Qwen4ExpSsmLayer metal_layer(cfg, env.dense, env.gdn, env.moe, env.hc,
+                                 {.max_chunk_tokens = 8});
+
+    for (std::uint32_t M : {2u, 3u, 4u}) {
+        INFO("M=", M);
+        std::vector<std::vector<float>> in(M);
+        for (std::uint32_t t = 0; t < M; ++t) in[t] = random_streams(3070 + M * 10 + t);
+
+        ZeroCopyBuffer chunk(static_cast<std::size_t>(M) * kStreamElems * 2);
+        auto* cp = static_cast<std::uint16_t*>(chunk.contents());
+        for (std::uint32_t t = 0; t < M; ++t) {
+            for (std::uint32_t i = 0; i < kStreamElems; ++i) {
+                cp[static_cast<std::size_t>(t) * kStreamElems + i] = f32_to_f16(in[t][i]);
+            }
+        }
+        GatedDeltaNetState s_batch(cfg.ssm_config());
+        metal_layer.run(gpu.lw, s_batch, chunk.native_buffer(), M, gpu.residency);
+        const auto batch_out = read_f16(chunk, static_cast<std::size_t>(M) * kStreamElems);
+
+        GatedDeltaNetState s_seq(cfg.ssm_config());
+        for (std::uint32_t t = 0; t < M; ++t) {
+            ZeroCopyBuffer one(static_cast<std::size_t>(kStreamElems) * 2);
+            auto* op = static_cast<std::uint16_t*>(one.contents());
+            for (std::uint32_t i = 0; i < kStreamElems; ++i) op[i] = f32_to_f16(in[t][i]);
+            metal_layer.run(gpu.lw, s_seq, one.native_buffer(), 1, gpu.residency);
+            const auto seq_out = read_f16(one, kStreamElems);
+            INFO("token ", t);
+            check_streams(
+                std::vector<float>(
+                    batch_out.begin() + static_cast<std::ptrdiff_t>(t) * kStreamElems,
+                    batch_out.begin() + static_cast<std::ptrdiff_t>(t + 1) * kStreamElems),
+                seq_out);
+        }
+    }
+}
+
 // The batched dense linear (M > 1) selects a different kernel from the
 // single-token GEMV. At the real trunk dimensions every row must still match
 // the GEMV result for that row.

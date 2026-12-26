@@ -774,6 +774,171 @@ TEST_CASE("Hyper-Connection batched mix/update matches per-token reference and c
     reset_dispatch_counts();
 }
 
+TEST_CASE("Hyper-Connection update_from_mix supports M >= 2 with parity and 1 dispatch (#307)") {
+    MetalEnv env;
+    HyperConnection hc((__bridge void*)env.device, *env.runtime);
+
+    HyperConnectionConfig cfg;
+    cfg.n_streams = 4;
+    cfg.d_model = 2048;
+    cfg.low_rank = 256;
+    cfg.norm_eps = 1e-6f;
+
+    std::mt19937 rng(307);
+    std::normal_distribution<float> act_dist(0.0f, 0.5f);
+    std::normal_distribution<float> w_dist(0.0f, 0.05f);
+    std::normal_distribution<float> norm_dist(0.0f, 0.1f);
+
+    const std::size_t H = cfg.stream_elems();
+    const std::size_t D = cfg.d_model;
+    const std::size_t R = cfg.low_rank;
+
+    HcHostWeights hw;
+    hw.norm.resize(H);
+    for (float& v : hw.norm) v = 1.0f + norm_dist(rng);
+    hw.down_inject.resize((R + cfg.n_streams) * H);
+    for (float& v : hw.down_inject) v = w_dist(rng);
+    hw.up.resize(H * R);
+    for (float& v : hw.up) v = w_dist(rng);
+
+    ZeroCopyBuffer norm_buf(hw.norm.size() * sizeof(float));
+    ZeroCopyBuffer down_f32_buf(hw.down_inject.size() * sizeof(float));
+    ZeroCopyBuffer up_f32_buf(hw.up.size() * sizeof(float));
+    std::memcpy(norm_buf.contents(), hw.norm.data(), norm_buf.size());
+    std::memcpy(down_f32_buf.contents(), hw.down_inject.data(), down_f32_buf.size());
+    std::memcpy(up_f32_buf.contents(), hw.up.data(), up_f32_buf.size());
+
+    std::vector<std::uint8_t> q_down, q_up;
+    std::vector<float> deq_down, deq_up;
+    quantize_q8(hw.down_inject, cfg.low_rank + cfg.n_streams, static_cast<std::uint32_t>(H),
+                q_down, deq_down);
+    quantize_q8(hw.up, static_cast<std::uint32_t>(H), cfg.low_rank, q_up, deq_up);
+
+    ZeroCopyBuffer down_q8_buf(q_down.size());
+    ZeroCopyBuffer up_q8_buf(q_up.size());
+    std::memcpy(down_q8_buf.contents(), q_down.data(), q_down.size());
+    std::memcpy(up_q8_buf.contents(), q_up.data(), q_up.size());
+
+    HyperConnectionWeights w_f32{};
+    w_f32.norm_weight = norm_buf.native_buffer();
+    w_f32.down_inject_weight = down_f32_buf.native_buffer();
+    w_f32.up_weight = up_f32_buf.native_buffer();
+    w_f32.weight_type = HyperConnectionWeightType::F32;
+
+    HyperConnectionWeights w_q8{};
+    w_q8.norm_weight = norm_buf.native_buffer();
+    w_q8.down_inject_weight = down_q8_buf.native_buffer();
+    w_q8.up_weight = up_q8_buf.native_buffer();
+    w_q8.weight_type = HyperConnectionWeightType::Q8_0;
+
+    auto commit_wait = [&](id<MTLCommandBuffer> cb) {
+        [cb commit];
+        [cb waitUntilCompleted];
+        REQUIRE([cb status] == MTLCommandBufferStatusCompleted);
+    };
+
+    set_dispatch_counting(true);
+    const HyperConnectionWeights weight_sets[] = {w_f32, w_q8};
+    const std::uint32_t batch_sizes[] = {2u, 3u, 4u};
+    for (const HyperConnectionWeights& weights : weight_sets) {
+        const char* kind = weights.weight_type == HyperConnectionWeightType::Q8_0 ? "q8" : "f32";
+        for (std::uint32_t M : batch_sizes) {
+            INFO("M=" << M << " weights=" << kind);
+
+            std::vector<float> streams_f32(static_cast<std::size_t>(M) * H);
+            std::vector<float> sub_out_f32(static_cast<std::size_t>(M) * D);
+            for (float& v : streams_f32) v = act_dist(rng);
+            for (float& v : sub_out_f32) v = act_dist(rng);
+            const auto streams_init = to_f16(streams_f32);
+            const auto sub_out_f16 = to_f16(sub_out_f32);
+
+            ZeroCopyBuffer streams_seq(streams_init.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer streams_bat(streams_init.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer streams_reuse(streams_init.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer sub_out(sub_out_f16.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer sub_in_seq(static_cast<std::size_t>(M) * D * sizeof(std::uint16_t));
+            ZeroCopyBuffer sub_in_bat(static_cast<std::size_t>(M) * D * sizeof(std::uint16_t));
+            ZeroCopyBuffer sub_in_reuse(static_cast<std::size_t>(M) * D * sizeof(std::uint16_t));
+
+            write_f16(streams_seq, streams_init);
+            write_f16(streams_bat, streams_init);
+            write_f16(streams_reuse, streams_init);
+            write_f16(sub_out, sub_out_f16);
+
+            // Sequential M = 1 reference
+            {
+                id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                for (std::uint32_t t = 0; t < M; ++t) {
+                    hc.mix_fused((__bridge void*)enc, cfg, weights,
+                                 streams_seq.native_buffer(), sub_in_seq.native_buffer(),
+                                 static_cast<std::size_t>(t) * H * sizeof(std::uint16_t),
+                                 static_cast<std::size_t>(t) * D * sizeof(std::uint16_t));
+                    hc.update_from_mix((__bridge void*)enc, cfg, weights,
+                                       streams_seq.native_buffer(), sub_out.native_buffer(),
+                                       static_cast<std::size_t>(t) * H * sizeof(std::uint16_t),
+                                       static_cast<std::size_t>(t) * D * sizeof(std::uint16_t));
+                }
+                [enc endEncoding];
+                commit_wait(cb);
+            }
+
+            // Batched recomputing update_batch reference
+            {
+                id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                hc.mix_batch((__bridge void*)enc, cfg, weights,
+                             streams_bat.native_buffer(), sub_in_bat.native_buffer(), M);
+                hc.update_batch((__bridge void*)enc, cfg, weights,
+                                streams_bat.native_buffer(), sub_out.native_buffer(), M);
+                [enc endEncoding];
+                commit_wait(cb);
+            }
+
+            // Batched mix_batch + update_from_mix (1 dispatch)
+            std::uint64_t reuse_dispatches = 0;
+            {
+                id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                hc.mix_batch((__bridge void*)enc, cfg, weights,
+                             streams_reuse.native_buffer(), sub_in_reuse.native_buffer(), M);
+                reset_dispatch_counts();
+                hc.update_from_mix((__bridge void*)enc, cfg, weights,
+                                   streams_reuse.native_buffer(), sub_out.native_buffer(),
+                                   0, 0, M);
+                reuse_dispatches = dispatch_counts().dispatches;
+                [enc endEncoding];
+                commit_wait(cb);
+            }
+
+            CHECK(reuse_dispatches == 1u);
+
+            const auto st_seq = from_f16(read_f16(streams_seq, static_cast<std::size_t>(M) * H));
+            const auto st_bat = read_f16(streams_bat, static_cast<std::size_t>(M) * H);
+            const auto st_reuse = read_f16(streams_reuse, static_cast<std::size_t>(M) * H);
+            CHECK(first_mismatch(st_bat, st_reuse) == st_bat.size());
+            CHECK(max_scaled_err(from_f16(st_reuse), st_seq) < 2.0e-3f);
+
+            // Mismatched n_tokens must throw.
+            {
+                id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                hc.mix_batch((__bridge void*)enc, cfg, weights,
+                             streams_reuse.native_buffer(), sub_in_reuse.native_buffer(), M);
+                CHECK_THROWS_AS(
+                    hc.update_from_mix((__bridge void*)enc, cfg, weights,
+                                       streams_reuse.native_buffer(), sub_out.native_buffer(),
+                                       0, 0, M + 1u),
+                    std::logic_error);
+                [enc endEncoding];
+                commit_wait(cb);
+            }
+        }
+    }
+    set_dispatch_counting(false);
+    reset_dispatch_counts();
+}
+
 // Dispatch-count reduction is only worth it if the fused stage is not slower.
 // Timings are indicative: this host runs other builds, so the case prints the
 // load average and never gates.

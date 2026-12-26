@@ -125,7 +125,7 @@ struct HyperConnection::Impl {
     static constexpr std::uint32_t kMaxFusedLowRank = 2048;
     // Token tile size for batched prefill HC: matches GEMM_BM=128 while keeping
     // scratch bounded at ~8.2 MiB for Qwen4-35B geometry regardless of chunk size.
-    static constexpr std::uint32_t kMaxBatchTile = 128;
+    static constexpr std::uint32_t kMaxBatchTile = HyperConnection::kMaxBatchTile;
 
     // xn [T * n_streams * d_model] F32, gate [T * n_streams * d_model] F32,
     // lo_inject [T * (low_rank + n_streams)] F32, lo_packed [T * low_rank] F32.
@@ -152,14 +152,16 @@ struct HyperConnection::Impl {
         ledger_reserved_bytes = 0;
     }
 
-    // Set by mix()/mix_fused(), consumed by update_from_mix(): the normalized
-    // input and lo_inject are still in `scratch` and the residual streams have
-    // not been touched since, so update() can skip its norm + down dispatches.
+    // Set by mix()/mix_fused()/single-tile mix_batch(), consumed by
+    // update_from_mix(): the normalized input and lo_inject are still in
+    // `scratch` and the residual streams have not been touched since, so
+    // update() can skip its norm + down dispatches.
     bool mix_pending = false;
     HyperConnectionConfig pending_cfg{};
     HyperConnectionWeights pending_weights{};
     const void* pending_streams = nullptr;
     std::size_t pending_streams_offset = 0;
+    std::uint32_t pending_n_tokens = 0;
 
     void ensure_scratch(std::uint32_t n_streams, std::uint32_t d_model,
                         std::uint32_t low_rank, std::uint32_t n_tokens = 1) {
@@ -424,12 +426,14 @@ struct HyperConnection::Impl {
 
     void mark_mix_pending(const HyperConnectionConfig& cfg,
                           const HyperConnectionWeights& weights,
-                          const void* streams_f16, std::size_t streams_offset) {
+                          const void* streams_f16, std::size_t streams_offset,
+                          std::uint32_t n_tokens = 1) {
         mix_pending = true;
         pending_cfg = cfg;
         pending_weights = weights;
         pending_streams = streams_f16;
         pending_streams_offset = streams_offset;
+        pending_n_tokens = n_tokens;
     }
 };
 
@@ -529,10 +533,15 @@ void HyperConnection::update_from_mix(void* cmd_buf,
                                       void* streams_f16,
                                       const void* sublayer_out_f16,
                                       std::size_t streams_offset,
-                                      std::size_t sublayer_out_offset) {
+                                      std::size_t sublayer_out_offset,
+                                      std::uint32_t n_tokens) {
+    if (n_tokens == 0u) {
+        return;
+    }
     validate(cfg, weights);
     if (!impl_->mix_pending || impl_->pending_streams != streams_f16 ||
         impl_->pending_streams_offset != streams_offset ||
+        impl_->pending_n_tokens != n_tokens ||
         impl_->pending_cfg.n_streams != cfg.n_streams ||
         impl_->pending_cfg.d_model != cfg.d_model ||
         impl_->pending_cfg.low_rank != cfg.low_rank ||
@@ -543,13 +552,13 @@ void HyperConnection::update_from_mix(void* cmd_buf,
             "on the same streams");
     }
     impl_->mix_pending = false;
-    const HcParams params = make_params(cfg);
-    const NSUInteger stream_elems = cfg.stream_elems();
     ZeroCopyBuffer& scratch = impl_->scratch;
 
-    // streams[s][d] += sublayer_out[d] * (2 * sigmoid(lo_inject[R + s] / S)).
-    // lo_inject comes from the preceding mix(); the streams are unchanged since.
-    {
+    if (n_tokens == 1u) {
+        const HcParams params = make_params(cfg);
+        const NSUInteger stream_elems = cfg.stream_elems();
+        // streams[s][d] += sublayer_out[d] * (2 * sigmoid(lo_inject[R + s] / S)).
+        // lo_inject comes from the preceding mix(); the streams are unchanged since.
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
         [enc setComputePipelineState:impl_->update];
@@ -560,6 +569,26 @@ void HyperConnection::update_from_mix(void* cmd_buf,
         const NSUInteger tg = 256;
         count_dispatch();
         [enc dispatchThreadgroups:MTLSizeMake((stream_elems + tg - 1) / tg, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        return;
+    }
+
+    // Batched reuse (2 <= n_tokens <= kMaxBatchTile): scratch still holds the
+    // full tile's lo_inject [n_tokens, R + S] from the preceding mix_batch().
+    const HcBatchParams bp{cfg.n_streams, cfg.d_model, cfg.low_rank, cfg.norm_eps,
+                           n_tokens, 0u, 0u, 0u};
+    const NSUInteger total = static_cast<NSUInteger>(n_tokens) * cfg.stream_elems();
+    {
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->update_batch];
+        [enc setBuffer:(__bridge id<MTLBuffer>)streams_f16 offset:streams_offset atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(sublayer_out_f16) offset:sublayer_out_offset atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:impl_->lo_offset atIndex:2];
+        [enc setBytes:&bp length:sizeof(bp) atIndex:3];
+        const NSUInteger tg = 256;
+        count_dispatch();
+        [enc dispatchThreadgroups:MTLSizeMake((total + tg - 1) / tg, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     }
 }
@@ -666,6 +695,9 @@ void HyperConnection::mix_batch(void* cmd_buf,
             [enc dispatchThreadgroups:MTLSizeMake((total + tg - 1) / tg, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
         }
+    }
+    if (n_tokens <= Impl::kMaxBatchTile) {
+        impl_->mark_mix_pending(cfg, weights, streams_f16, streams_offset, n_tokens);
     }
 }
 
