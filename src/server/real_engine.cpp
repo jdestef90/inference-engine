@@ -19,7 +19,10 @@
 #include <m1infer/core/qwen4exp_prefix.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
+#include <m1infer/core/runner_common.hpp>
 #include <m1infer/core/sampler.hpp>
+#include <m1infer/metal/dense_kernels.hpp>
+#include <m1infer/metal/shader_runtime.hpp>
 #include <m1infer/weights/gguf.hpp>
 #include <m1infer/weights/ple_table.hpp>
 #include <m1infer/weights/weight_pack.hpp>
@@ -183,6 +186,7 @@ public:
         std::function<bool(std::size_t)> callback) = 0;
     virtual void set_prefill_chunk_tokens(std::uint32_t tokens) = 0;
     virtual std::uint32_t prefill_chunk_tokens() const = 0;
+    virtual std::uint64_t tokenizer_parses() const = 0;
 
     virtual std::unique_ptr<GenerationSession> begin_turn(
         std::span<const std::int32_t> ids, std::uint32_t gen_cap,
@@ -225,9 +229,9 @@ struct Qwen35Traits {
     }
     static void load_extra(const RealEngineConfig&, const core::ModelDescriptor&,
                            core::MemoryLedger&, const core::RamResidentModelPool&,
-                           const DenseRunner&, ExtraState&) {}
+                           const DenseRunner&, ExtraState&, metal::ShaderRuntime*) {}
     static void load_moe_extra(const RealEngineConfig&, const core::ModelDescriptor&,
-                               core::MemoryLedger&, ExtraState&) {}
+                               core::MemoryLedger&, ExtraState&, metal::ShaderRuntime*) {}
     template <typename EmitFn, typename EnsurePagesFn>
     static bool run_mtp_decode(ExtraState&, DenseRunner&, PrefixPool&,
                                core::ActivePrefixState&,
@@ -281,7 +285,7 @@ struct Qwen3NextTraits : Qwen35Traits {
 
     static void load_extra(const RealEngineConfig&, const core::ModelDescriptor&,
                            core::MemoryLedger&, const core::RamResidentModelPool&,
-                           const DenseRunner&, ExtraState&) {}
+                           const DenseRunner&, ExtraState&, metal::ShaderRuntime*) {}
     template <typename EmitFn, typename EnsurePagesFn>
     static bool run_mtp_decode(ExtraState&, DenseRunner&, PrefixPool&,
                                core::ActivePrefixState&,
@@ -297,7 +301,8 @@ struct Qwen3NextTraits : Qwen35Traits {
     static void load_moe_extra(const RealEngineConfig& cfg,
                                const core::ModelDescriptor& entry,
                                core::MemoryLedger& ledger,
-                               ExtraState& extra) {
+                               ExtraState& extra,
+                               metal::ShaderRuntime* shared_shader_runtime) {
         // Opt-in external draft (ticket #243): models.json `draft_model` wins
         // over the serve --draft-model override. Loaded into the shared
         // MemoryLedger BEFORE ExpertStreamedModelPool::load so the ~600 MiB
@@ -310,6 +315,7 @@ struct Qwen3NextTraits : Qwen35Traits {
         core::Qwen2DraftRunnerOptions dopts;
         dopts.shader_dir = cfg.shader_dir;
         dopts.no_shader_cache = cfg.no_shader_cache;
+        dopts.shared_shader_runtime = shared_shader_runtime;
         extra.draft_runner = core::Qwen2DraftRunner::load(draft_gguf, ledger, dopts);
         extra.draft_sync.clear();
     }
@@ -407,7 +413,8 @@ struct Gemma4Traits {
                            const core::ModelDescriptor& entry,
                            core::MemoryLedger& ledger,
                            const core::RamResidentModelPool& target_pool,
-                           const DenseRunner& target_runner, ExtraState& extra) {
+                           const DenseRunner& target_runner, ExtraState& extra,
+                           metal::ShaderRuntime* shared_shader_runtime) {
         // Optional gemma4-assistant MTP draft (ticket #27): models.json
         // `draft_model` wins over the serve --draft-model override. The
         // pair must fit the 8.45 GiB pinned budget inside the same ledger.
@@ -427,6 +434,7 @@ struct Gemma4Traits {
         core::Gemma4AssistantRunnerOptions dopts;
         dopts.shader_dir = cfg.shader_dir;
         dopts.no_shader_cache = cfg.no_shader_cache;
+        dopts.shared_shader_runtime = shared_shader_runtime;
         extra.draft_runner = std::make_unique<core::Gemma4AssistantRunner>(
             draft_gguf, *extra.draft_pool, target_runner.target_embedding(),
             target_runner.config(), dopts, &ledger);
@@ -492,7 +500,7 @@ struct Gemma4Traits {
             pos, hit_length, budget_cut);
     }
     static void load_moe_extra(const RealEngineConfig&, const core::ModelDescriptor&,
-                               core::MemoryLedger&, ExtraState&) {}
+                               core::MemoryLedger&, ExtraState&, metal::ShaderRuntime*) {}
     template <typename EmitFn, typename EnsurePagesFn>
     static bool run_moe_speculative(ExtraState&, MoeRunner&, PrefixPool&,
                                     core::ActivePrefixState&,
@@ -531,8 +539,12 @@ struct Qwen4ExpTraits {
 template <typename Traits>
 class PagedFamilyStrategy final : public FamilyStrategy {
 public:
-    explicit PagedFamilyStrategy(RealEngineConfig cfg, core::MemoryLedger& ledger)
-        : cfg_(std::move(cfg)), ledger_(ledger) {}
+    explicit PagedFamilyStrategy(
+        RealEngineConfig cfg, core::MemoryLedger& ledger,
+        std::function<metal::ShaderRuntime*()> get_shader_runtime = {})
+        : cfg_(std::move(cfg)),
+          ledger_(ledger),
+          get_shader_runtime_(std::move(get_shader_runtime)) {}
 
     ~PagedFamilyStrategy() override { unload(); }
 
@@ -542,9 +554,13 @@ public:
     std::string_view unsupported_message() const override { return Traits::kUnsupportedMsg; }
 
     void ensure_metadata(const core::ModelDescriptor& entry) override {
+        const auto canonical = entry.canonical_path();
         {
             std::lock_guard<std::mutex> lock(meta_mutex_);
-            if (meta_loaded_ && meta_path_ == entry.canonical_path()) return;
+            if (auto it = meta_cache_.find(canonical); it != meta_cache_.end()) {
+                apply_cached_metadata(canonical, it->second);
+                return;
+            }
         }
         const auto pack = weights::WeightPack::open(entry.path);
         ensure_metadata_from(entry, pack);
@@ -554,45 +570,50 @@ public:
                               const weights::WeightPack& pack) {
         const auto canonical = entry.canonical_path();
         std::lock_guard<std::mutex> lock(meta_mutex_);
-        if (meta_loaded_ && meta_path_ == canonical) return;
-        meta_arch_ = pack.architecture();
-        const std::string ctx_key = Traits::context_key(meta_arch_);
-        meta_context_ = pack.has_kv(ctx_key) ? pack.get_u32(ctx_key) : 262144u;
+        if (auto it = meta_cache_.find(canonical); it != meta_cache_.end()) {
+            apply_cached_metadata(canonical, it->second);
+            return;
+        }
+        CachedMetadata cm;
+        cm.arch = pack.architecture();
+        const std::string ctx_key = Traits::context_key(cm.arch);
+        cm.context = pack.has_kv(ctx_key) ? pack.get_u32(ctx_key) : 262144u;
         const auto model_cfg = Config::from_weight_pack(pack);
-        meta_is_moe_ = Traits::is_moe_arch(meta_arch_, model_cfg);
-        meta_kv_bytes_per_page_ = Traits::kv_bytes_per_page(model_cfg);
-        meta_weights_bytes_ = 0;
+        cm.is_moe = Traits::is_moe_arch(cm.arch, model_cfg);
+        cm.kv_bytes_per_page = Traits::kv_bytes_per_page(model_cfg);
+        cm.weights_bytes = 0;
         for (const auto& t : pack.dense_tensors()) {
-            meta_weights_bytes_ =
-                ((meta_weights_bytes_ + 31ULL) / 32ULL) * 32ULL + t.byte_size;
+            cm.weights_bytes =
+                ((cm.weights_bytes + 31ULL) / 32ULL) * 32ULL + t.byte_size;
         }
         // Conservative runner-scratch estimate for pre-load context checks
         // (dense RAM-Resident runners reserve a ~0.5-0.7 GiB activation heap).
         // MoE runners reserve scratch from the MoE budget, not the ledger path
         // we subtract from here, so keep this at 0 for MoE.
-        meta_runner_scratch_estimate_bytes_ = 0;
-        if (!meta_is_moe_) {
+        cm.runner_scratch_estimate_bytes = 0;
+        if (!cm.is_moe) {
             // Dense runner scratch scales roughly with d_model*vocab and chunk.
             // Use a conservative fixed 768 MiB estimate (covers Qwen3.5-4B and
             // Gemma-4-12b at 2048 chunk). Over-estimating is safe (stricter).
-            meta_runner_scratch_estimate_bytes_ = 768ULL * 1024ULL * 1024ULL;
+            cm.runner_scratch_estimate_bytes = 768ULL * 1024ULL * 1024ULL;
         }
-        meta_draft_weights_bytes_ = 0;
+        cm.draft_weights_bytes = 0;
         if (!entry.draft_model.empty()) {
             try {
                 const auto draft = weights::WeightPack::open(entry.draft_model);
                 for (const auto& t : draft.dense_tensors()) {
-                    meta_draft_weights_bytes_ =
-                        ((meta_draft_weights_bytes_ + 31ULL) / 32ULL) * 32ULL + t.byte_size;
+                    cm.draft_weights_bytes =
+                        ((cm.draft_weights_bytes + 31ULL) / 32ULL) * 32ULL + t.byte_size;
                 }
             } catch (...) {
                 // If draft can't be read, leave at 0; actual load will fail loudly.
             }
         }
-        meta_chat_template_ = pack.get_string_or("tokenizer.chat_template", "");
-        meta_tokenizer_ = Tokenizer::from_weight_pack(pack);
-        meta_path_ = canonical;
-        meta_loaded_ = true;
+        cm.chat_template = pack.get_string_or("tokenizer.chat_template", "");
+        cm.tokenizer = Tokenizer::from_weight_pack(pack);
+        ++tokenizer_parses_;
+        auto [it, _] = meta_cache_.emplace(canonical, std::move(cm));
+        apply_cached_metadata(canonical, it->second);
     }
 
     std::string architecture() const override { return meta_arch_; }
@@ -636,16 +657,16 @@ public:
     }
 
     std::uint32_t prompt_token_count(std::string_view rendered_prompt) override {
-        if (!meta_tokenizer_) return static_cast<std::uint32_t>(rendered_prompt.size() / 4 + 1);
+        if (!active_tokenizer()) return static_cast<std::uint32_t>(rendered_prompt.size() / 4 + 1);
         return static_cast<std::uint32_t>(
-            meta_tokenizer_->encode(rendered_prompt, /*parse_special=*/true).size());
+            active_tokenizer()->encode(rendered_prompt, /*parse_special=*/true).size());
     }
 
     std::string chat_template() const override { return meta_chat_template_; }
 
     std::vector<std::int32_t> tokenize_prompt(std::string_view rendered_prompt) override {
-        if (!meta_tokenizer_) return {};
-        return meta_tokenizer_->encode(rendered_prompt, /*parse_special=*/true);
+        if (!active_tokenizer()) return {};
+        return active_tokenizer()->encode(rendered_prompt, /*parse_special=*/true);
     }
 
     std::string_view system_marker() const override { return Traits::kSystemMarker; }
@@ -654,19 +675,19 @@ public:
         return Traits::kReasoningCloseTag;
     }
     std::vector<std::int32_t> encode(std::string_view text, bool parse_special) override {
-        if (!meta_tokenizer_) return {};
-        return meta_tokenizer_->encode(text, parse_special);
+        if (!active_tokenizer()) return {};
+        return active_tokenizer()->encode(text, parse_special);
     }
     std::string decode(std::span<const std::int32_t> ids,
                        bool skip_special_tokens) override {
-        if (!meta_tokenizer_) return {};
-        return meta_tokenizer_->decode(ids, skip_special_tokens);
+        if (!active_tokenizer()) return {};
+        return active_tokenizer()->decode(ids, skip_special_tokens);
     }
     std::int32_t bos_token_id() const override {
-        return meta_tokenizer_ ? meta_tokenizer_->bos_token_id() : -1;
+        return active_tokenizer() ? active_tokenizer()->bos_token_id() : -1;
     }
     std::int32_t token_to_id(std::string_view token) const override {
-        return meta_tokenizer_ ? meta_tokenizer_->token_to_id(token) : -1;
+        return active_tokenizer() ? active_tokenizer()->token_to_id(token) : -1;
     }
     std::int32_t end_turn_token_id() const override {
         return token_to_id(Traits::kEndTurnToken);
@@ -703,18 +724,8 @@ public:
         loaded_id_.clear();
         loaded_path_.clear();
         pool_pages_ = 0;
-        {
-            std::lock_guard<std::mutex> lock(meta_mutex_);
-            meta_loaded_ = false;
-            meta_path_.clear();
-            meta_arch_.clear();
-            meta_context_ = 262144;
-            meta_is_moe_ = false;
-            meta_kv_bytes_per_page_ = 0;
-            meta_weights_bytes_ = 0;
-            meta_chat_template_.clear();
-            meta_tokenizer_.reset();
-        }
+        // Keep parsed model metadata and tokenizer alive in meta_cache_ across
+        // unload() so Model-Swap Turns avoid re-parsing the vocab (#282).
         // libmalloc's unpurgeable large cache is disabled for `serve` at
         // startup (see maybe_reexec_without_large_cache in main.cpp); this
         // still releases whatever free pages the allocator will give back.
@@ -785,6 +796,11 @@ public:
     std::uint32_t prefill_chunk_tokens() const override {
         if (moe_runner_) return moe_runner_->max_chunk_tokens();
         return runner_ ? runner_->prefill_runner().max_chunk_tokens() : desired_chunk_tokens_;
+    }
+
+    std::uint64_t tokenizer_parses() const override {
+        std::lock_guard<std::mutex> lock(meta_mutex_);
+        return tokenizer_parses_;
     }
 
     std::unique_ptr<GenerationSession> begin_turn(
@@ -873,14 +889,17 @@ private:
         const auto model_cfg = Config::from_weight_pack(pack);
         const auto ps_cfg = make_prefix_store_config();
 
+        metal::ShaderRuntime* shared_rt =
+            get_shader_runtime_ ? get_shader_runtime_() : nullptr;
         if (Traits::is_moe_arch(meta_arch_, model_cfg)) {
             moe_cfg_ = model_cfg;
-            Traits::load_moe_extra(cfg_, entry, ledger_, extra_);
+            Traits::load_moe_extra(cfg_, entry, ledger_, extra_, shared_rt);
             moe_pool_ = std::make_unique<core::ExpertStreamedModelPool>(
                 core::ExpertStreamedModelPool::load(pack, ledger_));
             MoeRunnerOptions ropts;
             ropts.shader_dir = cfg_.shader_dir;
             ropts.no_shader_cache = cfg_.no_shader_cache;
+            ropts.shared_shader_runtime = shared_rt;
             moe_runner_ = make_runner_with_chunk_fallback<MoeRunner>(
                 ropts, [this](const MoeRunnerOptions& opts) {
                     return std::make_unique<MoeRunner>(*moe_pool_, moe_cfg_, &ledger_, opts);
@@ -906,6 +925,7 @@ private:
         DenseRunnerOptions ropts;
         ropts.shader_dir = cfg_.shader_dir;
         ropts.no_shader_cache = cfg_.no_shader_cache;
+        ropts.shared_shader_runtime = shared_rt;
         // Always allocate scratch at the 2048 ceiling so a memory-pressure
         // step-down can later be restored; apply the desired chunk after.
         ropts.max_chunk_tokens =
@@ -914,7 +934,7 @@ private:
         if (chunk_override_set_ && desired_chunk_tokens_ != ropts.max_chunk_tokens) {
             runner_->prefill_runner().set_max_chunk_tokens(desired_chunk_tokens_);
         }
-        Traits::load_extra(cfg_, entry, ledger_, *pool_, *runner_, extra_);
+        Traits::load_extra(cfg_, entry, ledger_, *pool_, *runner_, extra_, shared_rt);
 
         prefix_store_ = std::make_unique<core::PrefixStore>(ps_cfg);
         loaded_path_ = canonical;
@@ -1162,8 +1182,43 @@ private:
         StreamingBusyGuard busy_guard_;
     };
 
+    struct CachedMetadata {
+        std::string arch;
+        std::uint32_t context = 262144;
+        bool is_moe = false;
+        std::uint64_t kv_bytes_per_page = 0;
+        std::uint64_t weights_bytes = 0;
+        std::uint64_t runner_scratch_estimate_bytes = 0;
+        std::uint64_t draft_weights_bytes = 0;
+        std::string chat_template;
+        std::optional<Tokenizer> tokenizer;
+    };
+
+    void apply_cached_metadata(const std::filesystem::path& canonical,
+                               CachedMetadata& cm) {
+        meta_path_ = canonical;
+        meta_arch_ = cm.arch;
+        meta_context_ = cm.context;
+        meta_is_moe_ = cm.is_moe;
+        meta_kv_bytes_per_page_ = cm.kv_bytes_per_page;
+        meta_weights_bytes_ = cm.weights_bytes;
+        meta_runner_scratch_estimate_bytes_ = cm.runner_scratch_estimate_bytes;
+        meta_draft_weights_bytes_ = cm.draft_weights_bytes;
+        meta_chat_template_ = cm.chat_template;
+        active_meta_ = &cm;
+        meta_loaded_ = true;
+    }
+
+    Tokenizer* active_tokenizer() {
+        return (active_meta_ && active_meta_->tokenizer) ? &*active_meta_->tokenizer : nullptr;
+    }
+    const Tokenizer* active_tokenizer() const {
+        return (active_meta_ && active_meta_->tokenizer) ? &*active_meta_->tokenizer : nullptr;
+    }
+
     RealEngineConfig cfg_;
     core::MemoryLedger& ledger_;
+    std::function<metal::ShaderRuntime*()> get_shader_runtime_;
 
     mutable std::mutex meta_mutex_;
     bool meta_loaded_ = false;
@@ -1176,7 +1231,9 @@ private:
     std::uint64_t meta_runner_scratch_estimate_bytes_ = 0;
     std::uint64_t meta_draft_weights_bytes_ = 0;
     std::string meta_chat_template_;
-    std::optional<Tokenizer> meta_tokenizer_;
+    std::map<std::filesystem::path, CachedMetadata> meta_cache_;
+    CachedMetadata* active_meta_ = nullptr;
+    std::uint64_t tokenizer_parses_ = 0;
 
     std::unique_ptr<core::RamResidentModelPool> pool_;
     std::unique_ptr<DenseRunner> runner_;
@@ -1200,8 +1257,12 @@ private:
 // rather than a caller-managed branch write plan.
 class Qwen4ExpFamilyStrategy final : public FamilyStrategy {
 public:
-    explicit Qwen4ExpFamilyStrategy(RealEngineConfig cfg, core::MemoryLedger& ledger)
-        : cfg_(std::move(cfg)), ledger_(ledger) {}
+    explicit Qwen4ExpFamilyStrategy(
+        RealEngineConfig cfg, core::MemoryLedger& ledger,
+        std::function<metal::ShaderRuntime*()> get_shader_runtime = {})
+        : cfg_(std::move(cfg)),
+          ledger_(ledger),
+          get_shader_runtime_(std::move(get_shader_runtime)) {}
 
     ~Qwen4ExpFamilyStrategy() override { unload(); }
 
@@ -1213,9 +1274,13 @@ public:
     }
 
     void ensure_metadata(const core::ModelDescriptor& entry) override {
+        const auto canonical = entry.canonical_path();
         {
             std::lock_guard<std::mutex> lock(meta_mutex_);
-            if (meta_loaded_ && meta_path_ == entry.canonical_path()) return;
+            if (auto it = meta_cache_.find(canonical); it != meta_cache_.end()) {
+                apply_cached_metadata(canonical, it->second);
+                return;
+            }
         }
         const auto pack = weights::WeightPack::open(entry.path);
         ensure_metadata_from(entry, pack);
@@ -1225,26 +1290,31 @@ public:
                               const weights::WeightPack& pack) {
         const auto canonical = entry.canonical_path();
         std::lock_guard<std::mutex> lock(meta_mutex_);
-        if (meta_loaded_ && meta_path_ == canonical) return;
-        meta_arch_ = pack.architecture();
-        if (!Qwen4ExpTraits::supports_arch(meta_arch_)) {
+        if (auto it = meta_cache_.find(canonical); it != meta_cache_.end()) {
+            apply_cached_metadata(canonical, it->second);
+            return;
+        }
+        CachedMetadata cm;
+        cm.arch = pack.architecture();
+        if (!Qwen4ExpTraits::supports_arch(cm.arch)) {
             throw std::runtime_error(Qwen4ExpTraits::kUnsupportedMsg);
         }
-        const std::string ctx_key = Qwen4ExpTraits::context_key(meta_arch_);
-        meta_context_ = pack.has_kv(ctx_key) ? pack.get_u32(ctx_key) : 1048576u;
-        meta_cfg_ = core::Qwen4ExpConfig::from_weight_pack(pack);
+        const std::string ctx_key = Qwen4ExpTraits::context_key(cm.arch);
+        cm.context = pack.has_kv(ctx_key) ? pack.get_u32(ctx_key) : 1048576u;
+        cm.cfg = core::Qwen4ExpConfig::from_weight_pack(pack);
         try {
-            meta_kv_bytes_per_page_ = meta_cfg_.kv_bytes_per_page();
+            cm.kv_bytes_per_page = cm.cfg.kv_bytes_per_page();
         } catch (const std::exception&) {
             // Tiny synthetic configs may have a head width the paged KV
             // layout does not accept; context is then bounded by the model
             // metadata only.
-            meta_kv_bytes_per_page_ = 0;
+            cm.kv_bytes_per_page = 0;
         }
-        meta_chat_template_ = pack.get_string_or("tokenizer.chat_template", "");
-        meta_tokenizer_.emplace(Qwen4ExpTraits::Tokenizer::from_weight_pack(pack));
-        meta_path_ = canonical;
-        meta_loaded_ = true;
+        cm.chat_template = pack.get_string_or("tokenizer.chat_template", "");
+        cm.tokenizer.emplace(Qwen4ExpTraits::Tokenizer::from_weight_pack(pack));
+        ++tokenizer_parses_;
+        auto [it, _] = meta_cache_.emplace(canonical, std::move(cm));
+        apply_cached_metadata(canonical, it->second);
     }
 
     std::string architecture() const override { return meta_arch_; }
@@ -1268,16 +1338,16 @@ public:
     }
 
     std::uint32_t prompt_token_count(std::string_view rendered_prompt) override {
-        if (!meta_tokenizer_) return static_cast<std::uint32_t>(rendered_prompt.size() / 4 + 1);
+        if (!active_tokenizer()) return static_cast<std::uint32_t>(rendered_prompt.size() / 4 + 1);
         return static_cast<std::uint32_t>(
-            meta_tokenizer_->encode(rendered_prompt, /*parse_special=*/true).size());
+            active_tokenizer()->encode(rendered_prompt, /*parse_special=*/true).size());
     }
 
     std::string chat_template() const override { return meta_chat_template_; }
 
     std::vector<std::int32_t> tokenize_prompt(std::string_view rendered_prompt) override {
-        if (!meta_tokenizer_) return {};
-        return meta_tokenizer_->encode(rendered_prompt, /*parse_special=*/true);
+        if (!active_tokenizer()) return {};
+        return active_tokenizer()->encode(rendered_prompt, /*parse_special=*/true);
     }
 
     std::string_view system_marker() const override { return Qwen4ExpTraits::kSystemMarker; }
@@ -1286,19 +1356,19 @@ public:
         return Qwen4ExpTraits::kReasoningCloseTag;
     }
     std::vector<std::int32_t> encode(std::string_view text, bool parse_special) override {
-        if (!meta_tokenizer_) return {};
-        return meta_tokenizer_->encode(text, parse_special);
+        if (!active_tokenizer()) return {};
+        return active_tokenizer()->encode(text, parse_special);
     }
     std::string decode(std::span<const std::int32_t> ids,
                        bool skip_special_tokens) override {
-        if (!meta_tokenizer_) return {};
-        return meta_tokenizer_->decode(ids, skip_special_tokens);
+        if (!active_tokenizer()) return {};
+        return active_tokenizer()->decode(ids, skip_special_tokens);
     }
     std::int32_t bos_token_id() const override {
-        return meta_tokenizer_ ? meta_tokenizer_->bos_token_id() : -1;
+        return active_tokenizer() ? active_tokenizer()->bos_token_id() : -1;
     }
     std::int32_t token_to_id(std::string_view token) const override {
-        return meta_tokenizer_ ? meta_tokenizer_->token_to_id(token) : -1;
+        return active_tokenizer() ? active_tokenizer()->token_to_id(token) : -1;
     }
     std::int32_t end_turn_token_id() const override {
         return token_to_id(Qwen4ExpTraits::kEndTurnToken);
@@ -1328,14 +1398,8 @@ public:
         ple_backing_.shrink_to_fit();
         loaded_id_.clear();
         loaded_path_.clear();
-        std::lock_guard<std::mutex> lock(meta_mutex_);
-        meta_loaded_ = false;
-        meta_path_.clear();
-        meta_arch_.clear();
-        meta_context_ = 1048576;
-        meta_kv_bytes_per_page_ = 0;
-        meta_chat_template_.clear();
-        meta_tokenizer_.reset();
+        // Keep parsed model metadata and tokenizer alive in meta_cache_ across
+        // unload() so Model-Swap Turns avoid re-parsing the vocab (#282).
     }
 
     bool loaded() const override { return runner_ != nullptr; }
@@ -1414,6 +1478,11 @@ public:
         return core::kDefaultRamResidentPrefillChunkTokens;
     }
 
+    std::uint64_t tokenizer_parses() const override {
+        std::lock_guard<std::mutex> lock(meta_mutex_);
+        return tokenizer_parses_;
+    }
+
     std::unique_ptr<GenerationSession> begin_turn(
         std::span<const std::int32_t> ids, std::uint32_t gen_cap,
         const GenerationCallbacks& callbacks) override {
@@ -1459,6 +1528,8 @@ private:
             core::Qwen4ExpMetalRunnerOptions ropts;
             ropts.shader_dir = cfg_.shader_dir;
             ropts.no_shader_cache = cfg_.no_shader_cache;
+            ropts.shared_shader_runtime =
+                get_shader_runtime_ ? get_shader_runtime_() : nullptr;
             ropts.kv_type = metal::KvQuantType::Q8_0;
             // ADR-0006 partition: split the fixed Prefix State cap between KV
             // Pages and opaque SSM/PLE checkpoints, and never size the pool
@@ -1613,8 +1684,37 @@ private:
             layout, ple_backing_.data(), capacity, ledger_);
     }
 
+    struct CachedMetadata {
+        std::string arch;
+        std::uint32_t context = 1048576;
+        std::uint64_t kv_bytes_per_page = 0;
+        core::Qwen4ExpConfig cfg{};
+        std::string chat_template;
+        std::optional<core::Qwen35Tokenizer> tokenizer;
+    };
+
+    void apply_cached_metadata(const std::filesystem::path& canonical,
+                               CachedMetadata& cm) {
+        meta_path_ = canonical;
+        meta_arch_ = cm.arch;
+        meta_context_ = cm.context;
+        meta_kv_bytes_per_page_ = cm.kv_bytes_per_page;
+        meta_cfg_ = cm.cfg;
+        meta_chat_template_ = cm.chat_template;
+        active_meta_ = &cm;
+        meta_loaded_ = true;
+    }
+
+    core::Qwen35Tokenizer* active_tokenizer() {
+        return (active_meta_ && active_meta_->tokenizer) ? &*active_meta_->tokenizer : nullptr;
+    }
+    const core::Qwen35Tokenizer* active_tokenizer() const {
+        return (active_meta_ && active_meta_->tokenizer) ? &*active_meta_->tokenizer : nullptr;
+    }
+
     RealEngineConfig cfg_;
     core::MemoryLedger& ledger_;
+    std::function<metal::ShaderRuntime*()> get_shader_runtime_;
 
     mutable std::mutex meta_mutex_;
     bool meta_loaded_ = false;
@@ -1624,7 +1724,9 @@ private:
     std::uint64_t meta_kv_bytes_per_page_ = 0;
     core::Qwen4ExpConfig meta_cfg_{};
     std::string meta_chat_template_;
-    std::optional<core::Qwen35Tokenizer> meta_tokenizer_;
+    std::map<std::filesystem::path, CachedMetadata> meta_cache_;
+    CachedMetadata* active_meta_ = nullptr;
+    std::uint64_t tokenizer_parses_ = 0;
 
     std::unique_ptr<core::ExpertStreamedModelPool> moe_pool_;
     std::unique_ptr<core::Qwen4ExpMetalRunner> runner_;
@@ -1874,20 +1976,37 @@ public:
     }
 
     EngineStatus status() const override {
-        if (qwen35_ && qwen35_->loaded()) return qwen35_->status();
-        if (qwen3next_ && qwen3next_->loaded()) return qwen3next_->status();
-        if (gemma4_ && gemma4_->loaded()) return gemma4_->status();
-        if (qwen4_ && qwen4_->loaded()) return qwen4_->status();
         EngineStatus st;
-        st.ledger_ceiling_bytes = ledger_.ceiling_bytes();
-        st.ledger_reserved_bytes = ledger_.reserved_bytes();
-        st.ledger_weights_bytes =
-            ledger_.usage(core::LedgerCategory::Weights).reserved_bytes;
-        st.ledger_caches_bytes = ledger_.usage(core::LedgerCategory::Caches).reserved_bytes;
-        st.ledger_scratch_bytes = ledger_.usage(core::LedgerCategory::Scratch).reserved_bytes;
-        st.ledger_prefix_state_bytes =
-            ledger_.usage(core::LedgerCategory::PrefixState).reserved_bytes;
-        st.prefill_chunk_tokens = prefill_chunk_tokens();
+        if (qwen35_ && qwen35_->loaded()) {
+            st = qwen35_->status();
+        } else if (qwen3next_ && qwen3next_->loaded()) {
+            st = qwen3next_->status();
+        } else if (gemma4_ && gemma4_->loaded()) {
+            st = gemma4_->status();
+        } else if (qwen4_ && qwen4_->loaded()) {
+            st = qwen4_->status();
+        } else {
+            st.ledger_ceiling_bytes = ledger_.ceiling_bytes();
+            st.ledger_reserved_bytes = ledger_.reserved_bytes();
+            st.ledger_weights_bytes =
+                ledger_.usage(core::LedgerCategory::Weights).reserved_bytes;
+            st.ledger_caches_bytes = ledger_.usage(core::LedgerCategory::Caches).reserved_bytes;
+            st.ledger_scratch_bytes = ledger_.usage(core::LedgerCategory::Scratch).reserved_bytes;
+            st.ledger_prefix_state_bytes =
+                ledger_.usage(core::LedgerCategory::PrefixState).reserved_bytes;
+            st.prefill_chunk_tokens = prefill_chunk_tokens();
+        }
+        {
+            std::lock_guard<std::mutex> lock(shader_mutex_);
+            if (shader_runtime_) {
+                st.shader_library_compiles = shader_runtime_->library_compile_count();
+                st.shader_pipeline_compiles = shader_runtime_->pipeline_compile_count();
+            }
+        }
+        if (qwen35_) st.tokenizer_parses += qwen35_->tokenizer_parses();
+        if (qwen3next_) st.tokenizer_parses += qwen3next_->tokenizer_parses();
+        if (gemma4_) st.tokenizer_parses += gemma4_->tokenizer_parses();
+        if (qwen4_) st.tokenizer_parses += qwen4_->tokenizer_parses();
         return st;
     }
 
@@ -1980,31 +2099,45 @@ private:
         return arch;
     }
 
+    metal::ShaderRuntime* get_shader_runtime() {
+        std::lock_guard<std::mutex> lock(shader_mutex_);
+        if (!shader_runtime_) {
+            metal_device_ = std::make_unique<metal::MetalDevice>();
+            shader_runtime_ = std::make_unique<metal::ShaderRuntime>(
+                metal_device_->handle(), core::make_shader_options(cfg_));
+        }
+        return shader_runtime_.get();
+    }
+
     FamilyStrategy& make(Family family) {
+        auto provider = [this]() { return get_shader_runtime(); };
         switch (family) {
             case Family::Gemma4:
                 if (!gemma4_) {
-                    gemma4_ = std::make_unique<PagedFamilyStrategy<Gemma4Traits>>(cfg_, ledger_);
+                    gemma4_ = std::make_unique<PagedFamilyStrategy<Gemma4Traits>>(
+                        cfg_, ledger_, provider);
                     configure(*gemma4_);
                 }
                 return *gemma4_;
             case Family::Qwen4Exp:
                 if (!qwen4_) {
-                    qwen4_ = std::make_unique<Qwen4ExpFamilyStrategy>(cfg_, ledger_);
+                    qwen4_ = std::make_unique<Qwen4ExpFamilyStrategy>(
+                        cfg_, ledger_, provider);
                     configure(*qwen4_);
                 }
                 return *qwen4_;
             case Family::Qwen3Next:
                 if (!qwen3next_) {
-                    qwen3next_ =
-                        std::make_unique<PagedFamilyStrategy<Qwen3NextTraits>>(cfg_, ledger_);
+                    qwen3next_ = std::make_unique<PagedFamilyStrategy<Qwen3NextTraits>>(
+                        cfg_, ledger_, provider);
                     configure(*qwen3next_);
                 }
                 return *qwen3next_;
             case Family::Qwen35:
             default:
                 if (!qwen35_) {
-                    qwen35_ = std::make_unique<PagedFamilyStrategy<Qwen35Traits>>(cfg_, ledger_);
+                    qwen35_ = std::make_unique<PagedFamilyStrategy<Qwen35Traits>>(
+                        cfg_, ledger_, provider);
                     configure(*qwen35_);
                 }
                 return *qwen35_;
@@ -2033,6 +2166,12 @@ private:
 
     RealEngineConfig cfg_;
     core::MemoryLedger ledger_;
+    // Owned for the lifetime of RealGenerationEngine so compiled Metal shaders
+    // and PSOs persist across unload()/reload() Model-Swap Turns (#282).
+    // Declared before the family strategies so runners are destroyed first.
+    mutable std::mutex shader_mutex_;
+    std::unique_ptr<metal::MetalDevice> metal_device_;
+    std::unique_ptr<metal::ShaderRuntime> shader_runtime_;
     std::unique_ptr<PagedFamilyStrategy<Qwen35Traits>> qwen35_;
     std::unique_ptr<PagedFamilyStrategy<Qwen3NextTraits>> qwen3next_;
     std::unique_ptr<PagedFamilyStrategy<Gemma4Traits>> gemma4_;

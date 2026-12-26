@@ -217,7 +217,12 @@ Gemma4AssistantRunner::Gemma4AssistantRunner(const weights::GgufFile& draft_gguf
     : cfg_(Gemma4AssistantConfig::from_gguf(draft_gguf))
     , target_cfg_(target_cfg)
     , target_embedding_(target_embedding)
-    , shader_runtime_(device_.handle(), make_shader_options(opts))
+    , owned_shader_runtime_(opts.shared_shader_runtime
+                                ? nullptr
+                                : std::make_unique<metal::ShaderRuntime>(
+                                      device_.handle(), make_shader_options(opts)))
+    , shader_runtime_(opts.shared_shader_runtime ? *opts.shared_shader_runtime
+                                                 : *owned_shader_runtime_)
     , kernels_(device_.handle(), shader_runtime_)
     , paged_attn_(device_.handle(), shader_runtime_)
     , ledger_(ledger) {

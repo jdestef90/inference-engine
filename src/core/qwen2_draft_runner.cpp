@@ -230,7 +230,12 @@ Qwen2DraftRunner::Qwen2DraftRunner(const Qwen2DraftConfig& cfg,
     , ledger_(ledger)
     , weights_reserved_bytes_(pool.budget().weights_bytes)
     , max_chunk_tokens_(std::max<std::uint32_t>(1u, opts.max_chunk_tokens))
-    , shader_runtime_(device_.handle(), make_shader_options(opts))
+    , owned_shader_runtime_(opts.shared_shader_runtime
+                                ? nullptr
+                                : std::make_unique<metal::ShaderRuntime>(
+                                      device_.handle(), make_shader_options(opts)))
+    , shader_runtime_(opts.shared_shader_runtime ? *opts.shared_shader_runtime
+                                                 : *owned_shader_runtime_)
     , kernels_(device_.handle(), shader_runtime_)
     , paged_attn_(device_.handle(), shader_runtime_) {
     cfg_.kv_type = opts.kv_type;

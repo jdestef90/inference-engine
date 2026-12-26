@@ -451,6 +451,56 @@ TEST_CASE("qwen4exp engine owns the bounded PLE cache and unload releases it") {
     CHECK(engine->resident_model_bytes() == 0);
 }
 
+TEST_CASE("qwen4exp engine persists ShaderRuntime and tokenizer metadata across unload") {
+    auto file = write_model("m1infer_qwen4exp_srv_persist");
+    const auto entry = make_entry(file.path);
+
+    m1infer::server::RealEngineConfig cfg;
+    cfg.no_shader_cache = true;
+    cfg.max_memory_gib = 3.0;
+    auto engine = m1infer::server::make_unified_engine(cfg);
+
+    m1infer::server::ResolvedSampling greedy;
+    greedy.temperature = 0.0f;
+    m1infer::server::GenerationCallbacks cbs;
+
+    const auto r1 = engine->generate(entry, "hello", greedy, /*max_tokens=*/2, /*seed=*/0, cbs);
+    REQUIRE(r1.timings.predicted_n == 2);
+    const auto st1 = engine->status();
+    REQUIRE(st1.loaded);
+    CHECK(st1.ledger_reserved_bytes > 0);
+    CHECK(st1.shader_library_compiles == 1);
+    CHECK(st1.shader_pipeline_compiles > 0);
+    CHECK(st1.tokenizer_parses == 1);
+
+    engine->unload();
+    const auto st_unloaded = engine->status();
+    CHECK_FALSE(st_unloaded.loaded);
+    CHECK(st_unloaded.ledger_reserved_bytes == 0);
+    CHECK(st_unloaded.ledger_weights_bytes == 0);
+    CHECK(st_unloaded.ledger_caches_bytes == 0);
+    CHECK(st_unloaded.ledger_scratch_bytes == 0);
+    CHECK(st_unloaded.ledger_prefix_state_bytes == 0);
+    CHECK(engine->resident_model_bytes() == 0);
+
+    // Reloading the same model must reuse the compiled MTLLibrary, PSO cache,
+    // and parsed tokenizer metadata without recompiling or re-parsing.
+    const auto r2 = engine->generate(entry, "hello", greedy, /*max_tokens=*/2, /*seed=*/0, cbs);
+    REQUIRE(r2.timings.predicted_n == 2);
+    const auto st2 = engine->status();
+    REQUIRE(st2.loaded);
+    CHECK(st2.ledger_reserved_bytes > 0);
+    CHECK(st2.shader_library_compiles == st1.shader_library_compiles);
+    CHECK(st2.shader_pipeline_compiles == st1.shader_pipeline_compiles);
+    CHECK(st2.tokenizer_parses == st1.tokenizer_parses);
+
+    // Unloading again still releases 100% of ledger-tracked memory.
+    engine->unload();
+    CHECK_FALSE(engine->status().loaded);
+    CHECK(engine->status().ledger_reserved_bytes == 0);
+    CHECK(engine->resident_model_bytes() == 0);
+}
+
 TEST_CASE("qwen4exp engine owns a Prefix State pool and releases it on unload") {
     auto file = write_model("m1infer_qwen4exp_srv_prefix");
     const auto entry = make_entry(file.path);

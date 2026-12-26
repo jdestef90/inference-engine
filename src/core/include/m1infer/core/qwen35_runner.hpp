@@ -230,6 +230,8 @@ struct Qwen35RunnerOptions {
     std::string shader_dir;
     bool no_shader_cache = false;
     std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
+    // Optional engine-owned runtime reused across model unloads/reloads (#282).
+    metal::ShaderRuntime* shared_shader_runtime = nullptr;
     // ANE heterogeneous prefill prototype (ticket #214). Default-off: only
     // M1INFER_ANE_PREFILL=1 selects it. When enabled, full prefill chunks are
     // sized to a compiled ANE shape bucket; padded tail rows are masked in the
@@ -382,7 +384,8 @@ private:
 
     Qwen35Config cfg_;
     metal::MetalDevice device_;
-    metal::ShaderRuntime shader_runtime_;
+    std::unique_ptr<metal::ShaderRuntime> owned_shader_runtime_;
+    metal::ShaderRuntime& shader_runtime_;
     metal::DenseKernels kernels_;
     metal::PagedAttention paged_attn_;
     metal::GatedDeltaNet gdn_;

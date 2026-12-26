@@ -92,6 +92,8 @@ Qwen2KvTailRollback rollback_qwen2_kv_tail(const Qwen2DraftConfig& cfg,
 struct Qwen2DraftRunnerOptions {
     std::string shader_dir;
     bool no_shader_cache = false;
+    // Optional engine-owned runtime reused across model unloads/reloads (#282).
+    metal::ShaderRuntime* shared_shader_runtime = nullptr;
     std::uint32_t max_chunk_tokens = 256;
     std::uint32_t max_context_tokens = 4096;
     metal::KvQuantType kv_type = metal::KvQuantType::Q8_0;
@@ -208,7 +210,8 @@ private:
     bool loaded_ = false;
 
     metal::MetalDevice device_;
-    metal::ShaderRuntime shader_runtime_;
+    std::unique_ptr<metal::ShaderRuntime> owned_shader_runtime_;
+    metal::ShaderRuntime& shader_runtime_;
     metal::DenseKernels kernels_;
     metal::PagedAttention paged_attn_;
 

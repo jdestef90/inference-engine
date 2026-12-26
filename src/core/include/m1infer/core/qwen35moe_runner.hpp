@@ -29,6 +29,8 @@ struct Qwen35MoeRunnerOptions {
     std::string shader_dir;
     bool no_shader_cache = false;
     std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
+    // Optional engine-owned runtime reused across model unloads/reloads (#282).
+    metal::ShaderRuntime* shared_shader_runtime = nullptr;
     // Deferred-miss decode (#123): encode a whole decode token into one
     // command buffer, resolving routed experts on the GPU. It is only worth
     // attempting while the Expert Cache is predicted to hold every routed
@@ -218,7 +220,8 @@ private:
     const ExpertStreamedModelPool* pool_ = nullptr;
     MemoryLedger* ledger_ = nullptr;
     metal::MetalDevice device_;
-    metal::ShaderRuntime shader_runtime_;
+    std::unique_ptr<metal::ShaderRuntime> owned_shader_runtime_;
+    metal::ShaderRuntime& shader_runtime_;
     metal::DenseKernels kernels_;
     metal::PagedAttention paged_attn_;
     metal::GatedDeltaNet gdn_;

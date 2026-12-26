@@ -83,6 +83,10 @@ struct EngineStatus {
     bool has_sparse_indexer = false;
     bool sparse_indexer_enabled = false;
     std::string sparse_indexer_reason;
+    // Cross-swap persistence counters (ticket #282).
+    std::uint64_t shader_library_compiles = 0;
+    std::uint64_t shader_pipeline_compiles = 0;
+    std::uint64_t tokenizer_parses = 0;
 };
 
 // Generation seam between the HTTP layer and a concrete model runner.

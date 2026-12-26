@@ -28,6 +28,8 @@ struct Gemma4MoeRunnerOptions {
     std::string shader_dir;
     bool no_shader_cache = false;
     std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
+    // Optional engine-owned runtime reused across model unloads/reloads (#282).
+    metal::ShaderRuntime* shared_shader_runtime = nullptr;
     // Deferred-miss decode (#123): one command buffer per decode token, with
     // the miss path replayed only when the GPU-written miss flags say so. It
     // is only attempted while the Expert Cache is predicted to hold every
@@ -185,7 +187,8 @@ private:
     const ExpertStreamedModelPool* pool_ = nullptr;
     MemoryLedger* ledger_ = nullptr;
     metal::MetalDevice device_;
-    metal::ShaderRuntime shader_runtime_;
+    std::unique_ptr<metal::ShaderRuntime> owned_shader_runtime_;
+    metal::ShaderRuntime& shader_runtime_;
     metal::DenseKernels kernels_;
     metal::PagedAttention paged_attn_;
     metal::MoEKernels moe_kernels_;

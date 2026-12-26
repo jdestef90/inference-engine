@@ -100,6 +100,12 @@ public:
     // True when a stale cache file was detected and the library was rebuilt.
     bool rebuilt_after_mismatch() const;
 
+    // Number of times library() compiled or loaded an MTLLibrary from disk.
+    std::uint64_t library_compile_count() const;
+
+    // Number of times compute_pipeline() created a new PSO on a cache miss.
+    std::uint64_t pipeline_compile_count() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

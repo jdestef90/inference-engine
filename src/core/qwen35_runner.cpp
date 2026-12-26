@@ -496,7 +496,12 @@ Qwen35Runner::Qwen35Runner(const Qwen35Config& cfg,
                            MemoryLedger* ledger,
                            std::string ane_model_fingerprint)
     : cfg_(cfg)
-    , shader_runtime_(device_.handle(), make_shader_options(opts))
+    , owned_shader_runtime_(opts.shared_shader_runtime
+                                ? nullptr
+                                : std::make_unique<metal::ShaderRuntime>(
+                                      device_.handle(), make_shader_options(opts)))
+    , shader_runtime_(opts.shared_shader_runtime ? *opts.shared_shader_runtime
+                                                 : *owned_shader_runtime_)
     , kernels_(device_.handle(), shader_runtime_)
     , paged_attn_(device_.handle(), shader_runtime_)
     , gdn_(device_.handle(), shader_runtime_) {

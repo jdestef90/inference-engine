@@ -32,7 +32,12 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
     : cfg_(cfg)
     , pool_(&pool)
     , ledger_(ledger)
-    , shader_runtime_(device_.handle(), make_shader_options(opts))
+    , owned_shader_runtime_(opts.shared_shader_runtime
+                                ? nullptr
+                                : std::make_unique<metal::ShaderRuntime>(
+                                      device_.handle(), make_shader_options(opts)))
+    , shader_runtime_(opts.shared_shader_runtime ? *opts.shared_shader_runtime
+                                                 : *owned_shader_runtime_)
     , kernels_(device_.handle(), shader_runtime_)
     , paged_attn_(device_.handle(), shader_runtime_)
     , moe_kernels_(device_.handle(), shader_runtime_)

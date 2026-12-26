@@ -32,6 +32,8 @@ namespace m1infer::core {
 struct Qwen4ExpMetalRunnerOptions {
     std::string shader_dir;
     bool no_shader_cache = false;
+    // Optional engine-owned runtime reused across model unloads/reloads (#282).
+    metal::ShaderRuntime* shared_shader_runtime = nullptr;
     // Tokens per trunk call; activation scratch is sized for this once.
     std::uint32_t max_chunk_tokens = 32;
     metal::KvQuantType kv_type = metal::KvQuantType::F16;
@@ -288,7 +290,8 @@ private:
     MemoryLedger* ledger_ = nullptr;
 
     metal::MetalDevice device_;
-    metal::ShaderRuntime shader_runtime_;
+    std::unique_ptr<metal::ShaderRuntime> owned_shader_runtime_;
+    metal::ShaderRuntime& shader_runtime_;
     metal::DenseKernels kernels_;
     metal::PagedAttention paged_attn_;
     metal::GatedDeltaNet gdn_;

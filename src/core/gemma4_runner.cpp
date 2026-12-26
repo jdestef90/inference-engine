@@ -596,7 +596,12 @@ Gemma4Runner::Gemma4Runner(const Gemma4Config& cfg,
                            const Gemma4RunnerOptions& opts,
                            MemoryLedger* ledger)
     : cfg_(cfg)
-    , shader_runtime_(device_.handle(), make_shader_options(opts))
+    , owned_shader_runtime_(opts.shared_shader_runtime
+                                ? nullptr
+                                : std::make_unique<metal::ShaderRuntime>(
+                                      device_.handle(), make_shader_options(opts)))
+    , shader_runtime_(opts.shared_shader_runtime ? *opts.shared_shader_runtime
+                                                 : *owned_shader_runtime_)
     , kernels_(device_.handle(), shader_runtime_)
     , paged_attn_(device_.handle(), shader_runtime_) {
     if (cfg_.is_moe) {

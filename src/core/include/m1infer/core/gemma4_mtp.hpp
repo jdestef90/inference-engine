@@ -140,6 +140,8 @@ Gemma4KvTailRollback rollback_gemma4_kv_tail_bases(const Gemma4Config& cfg,
 struct Gemma4AssistantRunnerOptions {
     std::string shader_dir;
     bool no_shader_cache = false;
+    // Optional engine-owned runtime reused across model unloads/reloads (#282).
+    metal::ShaderRuntime* shared_shader_runtime = nullptr;
 };
 // GPU-chained gemma4-assistant draft runner (ticket #27). One draft_chain()
 // call encodes up to K draft steps in a single Metal command buffer: each
@@ -198,7 +200,8 @@ private:
     Gemma4Config target_cfg_;
     TensorSlice target_embedding_;
     metal::MetalDevice device_;
-    metal::ShaderRuntime shader_runtime_;
+    std::unique_ptr<metal::ShaderRuntime> owned_shader_runtime_;
+    metal::ShaderRuntime& shader_runtime_;
     metal::DenseKernels kernels_;
     metal::PagedAttention paged_attn_;
 

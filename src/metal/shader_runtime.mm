@@ -107,6 +107,8 @@ struct ShaderRuntime::Impl {
     std::string cache_path;
     bool loaded_from_cache = false;
     bool rebuilt_after_mismatch = false;
+    std::uint64_t library_compile_count = 0;
+    std::uint64_t pipeline_compile_count = 0;
 };
 
 ShaderRuntime::ShaderRuntime(void* device_handle, ShaderLibraryOptions options)
@@ -310,6 +312,7 @@ void* ShaderRuntime::library() {
         }
     }
 
+    ++impl_->library_compile_count;
     return (__bridge void*)impl_->library;
 }
 
@@ -363,6 +366,7 @@ void* ShaderRuntime::compute_pipeline(std::string_view name) {
                 (error ? [[error localizedDescription] UTF8String] : "unknown error"));
         }
         impl_->pipelines.emplace(key, pso);
+        ++impl_->pipeline_compile_count;
         return (__bridge void*)pso;
     }
 }
@@ -413,6 +417,7 @@ void* ShaderRuntime::compute_pipeline(std::string_view name,
                 (error ? [[error localizedDescription] UTF8String] : "unknown error"));
         }
         impl_->pipelines.emplace(key, pso);
+        ++impl_->pipeline_compile_count;
         return (__bridge void*)pso;
     }
 }
@@ -431,6 +436,14 @@ bool ShaderRuntime::loaded_from_cache() const {
 
 bool ShaderRuntime::rebuilt_after_mismatch() const {
     return impl_->rebuilt_after_mismatch;
+}
+
+std::uint64_t ShaderRuntime::library_compile_count() const {
+    return impl_->library_compile_count;
+}
+
+std::uint64_t ShaderRuntime::pipeline_compile_count() const {
+    return impl_->pipeline_compile_count;
 }
 
 } // namespace m1infer::metal

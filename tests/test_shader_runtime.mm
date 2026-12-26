@@ -414,4 +414,31 @@ kernel void dir_kernel(device float* out [[buffer(0)]],
             std::filesystem::remove_all(cache_dir);
         }
     }
+
+    TEST_CASE("compile counters track library and PSO cache hits") {
+        @autoreleasepool {
+            id<MTLDevice> device = make_device();
+
+            m1infer::metal::ShaderLibraryOptions options;
+            options.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
+            options.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
+            options.no_shader_cache = true;
+
+            m1infer::metal::ShaderRuntime runtime((__bridge void*)device, options);
+            CHECK(runtime.library_compile_count() == 0);
+            CHECK(runtime.pipeline_compile_count() == 0);
+
+            void* lib1 = runtime.library();
+            void* lib2 = runtime.library();
+            CHECK(lib1 != nullptr);
+            CHECK(lib1 == lib2);
+            CHECK(runtime.library_compile_count() == 1);
+
+            void* pso1 = runtime.compute_pipeline("smoke_scale_bias");
+            void* pso2 = runtime.compute_pipeline("smoke_scale_bias");
+            CHECK(pso1 != nullptr);
+            CHECK(pso1 == pso2);
+            CHECK(runtime.pipeline_compile_count() == 1);
+        }
+    }
 }
