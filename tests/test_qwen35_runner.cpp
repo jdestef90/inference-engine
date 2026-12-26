@@ -1275,3 +1275,120 @@ TEST_CASE("Qwen35PrefillRunner retains multiple buckets for the same ANE layer a
     CHECK(ledger.reserved_bytes() == 0u);
     std::filesystem::remove_all(bundle_dir, ec);
 }
+
+TEST_CASE("Ticket 276: pre_think_prefix_len reuses multi-turn <think> prefixes incrementally with parity") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_think_pin.gguf"};
+    write_synthetic_qwen35_gguf(tmp.path);
+
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto model_pool = RamResidentModelPool::load(gguf, ledger);
+        Qwen35RunnerOptions opts;
+        opts.max_chunk_tokens = 64;
+        Qwen35Runner runner(gguf, model_pool, opts);
+
+        // Simulate a hybrid opaque-state model with:
+        //   system prefix = 200 tokens
+        //   turn1 prompt  = sys(200) + user1(98) + <think>\n(2) = 300 tokens (pre_think = 298)
+        //   turn2 stripped= sys(200) + user1(98) + answer1_user2(50) + <think>\n(2) = 350 tokens (pre_think = 348)
+        //   turn3 stripped= sys(200) + user1(98) + answer1_user2(50) + answer2_user3(50) + <think>\n(2) = 400 tokens
+        std::vector<std::int32_t> sys(200);
+        for (std::size_t i = 0; i < sys.size(); ++i) {
+            sys[i] = static_cast<std::int32_t>((i * 7 + 3) % 256);
+        }
+        auto pre_think_1 = sys;
+        for (int i = 0; i < 98; ++i) pre_think_1.push_back((i * 11 + 5) % 256);
+        auto turn1 = pre_think_1;
+        turn1.push_back(240); // synthetic <think>
+        turn1.push_back(241); // synthetic \n
+
+        auto pre_think_2 = pre_think_1;
+        for (int i = 0; i < 50; ++i) pre_think_2.push_back((i * 13 + 17) % 256);
+        auto turn2_stripped = pre_think_2;
+        turn2_stripped.push_back(240);
+        turn2_stripped.push_back(241);
+
+        auto pre_think_3 = pre_think_2;
+        for (int i = 0; i < 50; ++i) pre_think_3.push_back((i * 17 + 29) % 256);
+        auto turn3_stripped = pre_think_3;
+        turn3_stripped.push_back(240);
+        turn3_stripped.push_back(241);
+
+        // Preserved thinking mode: turn2 extends directly past turn1's TurnTip (300)
+        // (simulating client sending reasoning_content so <think>...</think> stays in prompt).
+        auto turn2_preserved = turn1;
+        for (int i = 0; i < 48; ++i) turn2_preserved.push_back((i * 19 + 41) % 256);
+        turn2_preserved.push_back(240);
+        turn2_preserved.push_back(241);
+
+        auto argmax = [](const std::vector<float>& v) -> std::int32_t {
+            return static_cast<std::int32_t>(
+                std::distance(v.begin(), std::max_element(v.begin(), v.end())));
+        };
+
+        auto cold_st2 = runner.create_prefix_state(512, KvQuantType::F16);
+        const auto cold_logits2 = runner.eval_logits_f32(turn2_stripped, cold_st2);
+        auto cold_st3 = runner.create_prefix_state(512, KvQuantType::F16);
+        const auto cold_logits3 = runner.eval_logits_f32(turn3_stripped, cold_st3);
+        auto cold_st_pres = runner.create_prefix_state(512, KvQuantType::F16);
+        const auto cold_logits_pres = runner.eval_logits_f32(turn2_preserved, cold_st_pres);
+
+        m1infer::core::Qwen35PrefixPool prefix_pool(
+            runner.config(), ledger, /*max_pool_pages=*/16, /*max_ram_bytes=*/0, KvQuantType::F16);
+        auto warm_st = prefix_pool.create_active_state(512);
+
+        // Turn 1: captures SystemBoundary(200), pre-think Periodic(298), TurnTip(300).
+        m1infer::core::WarmPrefillOptions w1;
+        w1.branch_id = 1;
+        w1.system_prefix_len = 200;
+        w1.pre_think_prefix_len = 298;
+        m1infer::core::WarmPrefillResult r1;
+        (void)runner.eval_logits_f32_warm(turn1, prefix_pool, warm_st, w1, &r1);
+        CHECK(r1.cache_n == 0);
+        CHECK(r1.prompt_n == 300);
+        CHECK(r1.checkpoints_captured == 3);
+
+        // Turn 2 (stripped reasoning_content): must reuse through pre-think checkpoint 298
+        // instead of snapping back to SystemBoundary(200).
+        m1infer::core::WarmPrefillOptions w2;
+        w2.branch_id = 1;
+        w2.system_prefix_len = 200;
+        w2.pre_think_prefix_len = 348;
+        m1infer::core::WarmPrefillResult r2;
+        const auto warm_logits2 = runner.eval_logits_f32_warm(turn2_stripped, prefix_pool, warm_st, w2, &r2);
+        CHECK(r2.cache_n == 298);
+        CHECK(r2.prompt_n == 52);
+        CHECK(cosine_similarity(cold_logits2, warm_logits2) >= 0.9999);
+        CHECK(argmax(cold_logits2) == argmax(warm_logits2));
+
+        // Turn 3 (stripped reasoning_content): must reuse incrementally through 348.
+        m1infer::core::WarmPrefillOptions w3;
+        w3.branch_id = 1;
+        w3.system_prefix_len = 200;
+        w3.pre_think_prefix_len = 398;
+        m1infer::core::WarmPrefillResult r3;
+        const auto warm_logits3 = runner.eval_logits_f32_warm(turn3_stripped, prefix_pool, warm_st, w3, &r3);
+        CHECK(r3.cache_n == 348);
+        CHECK(r3.prompt_n == 52);
+        CHECK(cosine_similarity(cold_logits3, warm_logits3) >= 0.9999);
+        CHECK(argmax(cold_logits3) == argmax(warm_logits3));
+
+        // Preserved thinking mode: reuses straight through turn1's TurnTip(300).
+        m1infer::core::WarmPrefillOptions wp;
+        wp.branch_id = 2;
+        wp.system_prefix_len = 200;
+        wp.pre_think_prefix_len = 348;
+        m1infer::core::WarmPrefillResult rp;
+        const auto warm_logits_pres =
+            runner.eval_logits_f32_warm(turn2_preserved, prefix_pool, warm_st, wp, &rp);
+        CHECK(rp.cache_n == 300);
+        CHECK(rp.prompt_n == 50);
+        CHECK(cosine_similarity(cold_logits_pres, warm_logits_pres) >= 0.9999);
+        CHECK(argmax(cold_logits_pres) == argmax(warm_logits_pres));
+
+        prefix_pool.release();
+        model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}

@@ -108,6 +108,9 @@ inline std::uint32_t scheduled_chunk(std::span<const std::int32_t> tokens,
     if (opts.system_prefix_len > pos && opts.system_prefix_len < next_stop) {
         next_stop = opts.system_prefix_len;
     }
+    if (opts.pre_think_prefix_len > pos && opts.pre_think_prefix_len < next_stop) {
+        next_stop = opts.pre_think_prefix_len;
+    }
     if (periodic > 0) {
         const std::uint32_t next_periodic = ((pos / periodic) + 1u) * periodic;
         if (next_periodic > pos && next_periodic < next_stop) {
@@ -232,6 +235,10 @@ WarmTurnOutcome run_warm_turn_core(State& state,
         if (opts.system_prefix_len > 0 && pos == opts.system_prefix_len && pos > cache_n) {
             captured.push_back(pool.capture_checkpoint(
                 state, CheckpointKind::SystemBoundary, pos, opts.branch_id));
+        } else if (opts.pre_think_prefix_len > 0 && pos == opts.pre_think_prefix_len &&
+                   pos > cache_n && pos < total) {
+            captured.push_back(
+                pool.capture_checkpoint(state, CheckpointKind::Periodic, pos, opts.branch_id));
         } else if (periodic > 0 && (pos % periodic) == 0 && pos < total) {
             captured.push_back(
                 pool.capture_checkpoint(state, CheckpointKind::Periodic, pos, opts.branch_id));

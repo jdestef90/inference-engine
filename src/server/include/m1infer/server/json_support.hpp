@@ -42,6 +42,9 @@ struct ParsedRequest {
     std::uint64_t seed = 0;
     std::string tool_choice; // "", "auto", "none"
     bool parse_tool_calls = true;
+    // True when any incoming assistant message carries a non-empty
+    // `reasoning_content` string, enabling `preserve_thinking: true`.
+    bool has_assistant_reasoning = false;
 };
 
 struct ParseResult {

@@ -203,6 +203,35 @@ inline std::uint32_t system_prefix_token_len(std::string_view rendered,
     return common_token_prefix_len(full_ids, prefix_ids);
 }
 
+// --- Pre-think prefix boundary (ticket #276) -------------------------------
+// When a generation prompt ends with a thinking open-tag (`<think>\n` or
+// `<|channel>thought\n`), clients that strip `reasoning_content` diverge
+// right before that tag on the next turn. Returning its byte offset lets the
+// engine capture a Prefix Checkpoint right before the open-tag so multi-turn
+// opaque-state sessions keep reusing prior turns incrementally.
+inline std::size_t trailing_think_open_tag_pos(std::string_view rendered) {
+    std::string_view trimmed = rendered;
+    while (!trimmed.empty() &&
+           (trimmed.back() == ' ' || trimmed.back() == '\n' ||
+            trimmed.back() == '\r' || trimmed.back() == '\t')) {
+        trimmed.remove_suffix(1);
+    }
+    for (std::string_view tag : {std::string_view("<think>"),
+                                 std::string_view("<|channel>thought")}) {
+        if (trimmed.ends_with(tag)) {
+            return trimmed.size() - tag.size();
+        }
+    }
+    return 0;
+}
+
+inline std::uint32_t pre_think_prefix_token_len(std::string_view rendered,
+                                                std::span<const std::int32_t> full_ids,
+                                                std::span<const std::int32_t> prefix_ids) {
+    if (trailing_think_open_tag_pos(rendered) == 0) return 0;
+    return common_token_prefix_len(full_ids, prefix_ids);
+}
+
 struct RealEngineConfig {
     std::string shader_dir;
     bool no_shader_cache = false;

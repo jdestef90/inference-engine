@@ -3,9 +3,11 @@
 
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_cache.hpp>
+#include <m1infer/core/warm_turn.hpp>
 #include <m1infer/weights/xxhash64.hpp>
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -680,4 +682,120 @@ TEST_CASE("PrefixCache tracks PrefixCheckpoint memory in MemoryLedger across com
         CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == 0);
     }
     CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Ticket 276: run_warm_turn_core reuses pre-think checkpoint incrementally past 4,570 tokens") {
+    PrefixCacheConfig cfg;
+    cfg.page_tokens = 256;
+    cfg.max_ram_bytes = 64ULL << 20;
+    cfg.periodic_checkpoint_interval = 0;
+    cfg.layers.push_back({0, LayerStateKind::PagedGlobalKV, 4096, 0, 0});
+    cfg.layers.push_back({1, LayerStateKind::OpaqueCheckpointState, 0, 0, 1024});
+
+    struct FakeState {
+        std::uint32_t pos = 0;
+        std::uint64_t hash = 14695981039346656037ULL;
+        void reset() {
+            pos = 0;
+            hash = 14695981039346656037ULL;
+        }
+    };
+    struct FakePool {
+        PrefixCache cache_obj;
+        PrefixCache& cache() { return cache_obj; }
+        bool try_restore_from_prefix_store(std::span<const std::int32_t>, std::uint64_t, double*) {
+            return false;
+        }
+        PrefixCheckpointData capture_checkpoint(const FakeState& st, CheckpointKind kind,
+                                                std::uint32_t token_pos, std::uint64_t branch_id) {
+            PrefixCheckpointData cp;
+            cp.kind = kind;
+            cp.token_pos = token_pos;
+            cp.branch_id = branch_id;
+            cp.accounted_bytes = 1024;
+            cp.layer_blobs.resize(1);
+            cp.layer_blobs[0].resize(sizeof(st.hash));
+            std::memcpy(cp.layer_blobs[0].data(), &st.hash, sizeof(st.hash));
+            return cp;
+        }
+        void restore_checkpoint(FakeState& st, const PrefixCheckpointData& cp) {
+            st.pos = cp.token_pos;
+            REQUIRE(!cp.layer_blobs.empty());
+            std::memcpy(&st.hash, cp.layer_blobs[0].data(), sizeof(st.hash));
+        }
+    };
+    struct FakeOps {
+        void validate(FakeState&, std::span<const std::int32_t>) {}
+        std::uint32_t max_chunk_tokens() { return 2048; }
+        bool plan_fits(FakeState&, const PrefixCache::BranchWritePlan&) { return true; }
+        void bind_plan(FakeState&, const PrefixCache::BranchWritePlan&,
+                       std::span<const std::int32_t>, std::uint32_t) {}
+        void reset(FakeState& st) { st.reset(); }
+        std::vector<float> evaluate(FakeState& st, std::span<const std::int32_t> chunk,
+                                    std::uint32_t, bool) {
+            for (std::int32_t tok : chunk) {
+                st.hash ^= static_cast<std::uint64_t>(tok);
+                st.hash *= 1099511628211ULL;
+                ++st.pos;
+            }
+            return {};
+        }
+        void set_position(FakeState& st, std::uint32_t pos) { st.pos = pos; }
+    };
+
+    auto hash_tokens = [](std::span<const std::int32_t> toks) {
+        std::uint64_t h = 14695981039346656037ULL;
+        for (std::int32_t t : toks) {
+            h ^= static_cast<std::uint64_t>(t);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
+
+    FakePool pool{PrefixCache(std::move(cfg))};
+    FakeOps ops;
+    FakeState st;
+
+    // System prefix = 4,570 (exact Qwen3.6 baseline stall point from #259/#267).
+    constexpr std::uint32_t kSysLen = 4570;
+    auto turn1_pre = make_tokens(4900, 100);
+    auto turn1 = turn1_pre;
+    turn1.push_back(248068); // <think>
+    turn1.push_back(198);    // \n
+
+    auto turn2_pre = turn1_pre;
+    auto t2_delta = make_tokens(300, 50000);
+    turn2_pre.insert(turn2_pre.end(), t2_delta.begin(), t2_delta.end());
+    auto turn2 = turn2_pre;
+    turn2.push_back(248068);
+    turn2.push_back(198);
+
+    auto turn3_pre = turn2_pre;
+    auto t3_delta = make_tokens(350, 90000);
+    turn3_pre.insert(turn3_pre.end(), t3_delta.begin(), t3_delta.end());
+    auto turn3 = turn3_pre;
+    turn3.push_back(248068);
+    turn3.push_back(198);
+
+    WarmPrefillOptions o1{.branch_id = 1, .system_prefix_len = kSysLen, .pre_think_prefix_len = 4900};
+    const auto r1 = run_warm_turn_core(st, pool, turn1, o1, ops, WarmTurnPolicy{});
+    CHECK(r1.cache_n == 0);
+    CHECK(r1.prompt_n == 4902);
+    CHECK(r1.checkpoints_captured == 3); // SystemBoundary(4570), Periodic(4900), TurnTip(4902)
+    CHECK(st.hash == hash_tokens(turn1));
+
+    // Stripped reasoning_content: diverges at 4900 (right before <think>\n), must NOT stall at 4570.
+    WarmPrefillOptions o2{.branch_id = 1, .system_prefix_len = kSysLen, .pre_think_prefix_len = 5200};
+    const auto r2 = run_warm_turn_core(st, pool, turn2, o2, ops, WarmTurnPolicy{});
+    CHECK(r2.cache_n == 4900);
+    CHECK(r2.cache_n > kSysLen);
+    CHECK(r2.prompt_n == 302);
+    CHECK(st.hash == hash_tokens(turn2));
+
+    // Next turn increments again past 4900 -> 5200.
+    WarmPrefillOptions o3{.branch_id = 1, .system_prefix_len = kSysLen, .pre_think_prefix_len = 5550};
+    const auto r3 = run_warm_turn_core(st, pool, turn3, o3, ops, WarmTurnPolicy{});
+    CHECK(r3.cache_n == 5200);
+    CHECK(r3.prompt_n == 352);
+    CHECK(st.hash == hash_tokens(turn3));
 }
