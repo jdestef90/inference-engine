@@ -1173,12 +1173,11 @@ inline void iq4xs_load_x(device const void* x, uint idx, bool x_f16,
     }
 }
 
-// Four rows per simdgroup, 16 threads per block, two blocks in flight, two
-// simdgroups per threadgroup: the same partition as the dedicated M=1 IQ4_XS
-// kernel. Sharing each x slice across four rows is what lifts the decode path
-// from ~36 GB/s (one row per simdgroup) toward that kernel's ~62 GB/s (#40).
-// A previous 4-row attempt regressed to ~18 GB/s; this one keeps the dedicated
-// kernel's exact per-lane mapping and scalar M=1 accumulators.
+// IQ4_XS small-batch GEMV (1 <= M <= 8).
+// M=1 uses 2 simdgroups x 4 rows/simdgroup (64 threads, 8 rows/TG) to share
+// each x slice across 4 rows (~61 GB/s). M=2..8 uses 4 simdgroups x 1 row/
+// simdgroup (128 threads, 4 rows/TG) to avoid holding 4xM accumulators in
+// registers while keeping exact per-row arithmetic identical to M=1.
 kernel void gemv_batch_iq4_xs(device const block_iq4_xs* W [[buffer(0)]],
                               device const void* x [[buffer(1)]],
                               device void* y [[buffer(2)]],
@@ -1186,13 +1185,10 @@ kernel void gemv_batch_iq4_xs(device const block_iq4_xs* W [[buffer(0)]],
                               uint tgpig [[threadgroup_position_in_grid]],
                               uint tiisg [[thread_index_in_simdgroup]],
                               uint sgitg [[simdgroup_index_in_threadgroup]]) {
-    const uint row0 = (tgpig * 2u + sgitg) * 4u;
-    if (row0 >= p.N) {
-        return;
-    }
-
+#pragma clang fp contract(off)
     const bool x_f16 = (p.flags & 1u) != 0;
     const bool y_f16 = (p.flags & 2u) != 0;
+    const bool add_to_y = (p.flags & 4u) != 0;
     const uint M = min(p.M, 8u);
     const uint K = p.K;
     const uint nb = K / QK_K;
@@ -1202,9 +1198,12 @@ kernel void gemv_batch_iq4_xs(device const block_iq4_xs* W [[buffer(0)]],
     const uint ib_sub = t16 >> 1;
     const uint il = (t16 & 1u) * 8u;
 
-    device const block_iq4_xs* w_row0 = W + size_t(row0) * nb;
-
     if (M == 1u) {
+        const uint row0 = (tgpig * 2u + sgitg) * 4u;
+        if (row0 >= p.N) {
+            return;
+        }
+        device const block_iq4_xs* w_row0 = W + size_t(row0) * nb;
         // Mirrors the dedicated kernel: x loaded once per block, four rows
         // streamed through the same block dot. The full-row path has no
         // per-row bounds checks, exactly like the dedicated kernel's
@@ -1247,65 +1246,54 @@ kernel void gemv_batch_iq4_xs(device const block_iq4_xs* W [[buffer(0)]],
         a2 = simd_sum(a2);
         a3 = simd_sum(a3);
         if (tiisg == 0u) {
-            if (row0 + 0u < p.N) store_act_f32(y, row0 + 0u, a0, y_f16);
-            if (row0 + 1u < p.N) store_act_f32(y, row0 + 1u, a1, y_f16);
-            if (row0 + 2u < p.N) store_act_f32(y, row0 + 2u, a2, y_f16);
-            if (row0 + 3u < p.N) store_act_f32(y, row0 + 3u, a3, y_f16);
+            if (row0 + 0u < p.N) gemv_store_or_add_f32(y, row0 + 0u, a0, y_f16, add_to_y);
+            if (row0 + 1u < p.N) gemv_store_or_add_f32(y, row0 + 1u, a1, y_f16, add_to_y);
+            if (row0 + 2u < p.N) gemv_store_or_add_f32(y, row0 + 2u, a2, y_f16, add_to_y);
+            if (row0 + 3u < p.N) gemv_store_or_add_f32(y, row0 + 3u, a3, y_f16, add_to_y);
         }
         return;
     }
 
-    // M > 1: load each row's packed weights once, then reuse them across all M
-    // tokens. Per-row arithmetic and block order are identical to the M=1 path.
-    float acc[4][8] = {};
-    for (uint ib = ib_local; ib < nb; ib += 2u) {
-        uint2 hdr0 = 0, hdr1 = 0, hdr2 = 0, hdr3 = 0;
-        uint2 q0 = 0, q1 = 0, q2 = 0, q3 = 0;
-        if (row0 + 0u < p.N) { device const block_iq4_xs* b = w_row0 + ib; hdr0 = *reinterpret_cast<device const uint2*>(b); q0 = *reinterpret_cast<device const uint2*>(b->qs + 16u * ib_sub + il); }
-        if (row0 + 1u < p.N) { device const block_iq4_xs* b = w_row0 + nb + ib; hdr1 = *reinterpret_cast<device const uint2*>(b); q1 = *reinterpret_cast<device const uint2*>(b->qs + 16u * ib_sub + il); }
-        if (row0 + 2u < p.N) { device const block_iq4_xs* b = w_row0 + 2u * nb + ib; hdr2 = *reinterpret_cast<device const uint2*>(b); q2 = *reinterpret_cast<device const uint2*>(b->qs + 16u * ib_sub + il); }
-        if (row0 + 3u < p.N) { device const block_iq4_xs* b = w_row0 + 3u * nb + ib; hdr3 = *reinterpret_cast<device const uint2*>(b); q3 = *reinterpret_cast<device const uint2*>(b->qs + 16u * ib_sub + il); }
+    // M > 1: 1 row per simdgroup, 4 simdgroups per threadgroup (128 threads).
+    const uint row = tgpig * GEMV_BATCH_NSG + sgitg;
+    if (row >= p.N) {
+        return;
+    }
+    device const block_iq4_xs* w_row = W + size_t(row) * nb;
 
+    float acc[8] = {};
+    for (uint ib = ib_local; ib < nb; ib += 2u) {
+        device const block_iq4_xs* b = w_row + ib;
+        const uint2 hdr = *reinterpret_cast<device const uint2*>(b);
+        const uint2 q = *reinterpret_cast<device const uint2*>(b->qs + 16u * ib_sub + il);
         const uint base_x = ib * QK_K + ib_sub * 32u + il;
-#define IQ4XS_BATCH_TOKEN(MIDX) \
+#define IQ4XS_R1_TOKEN(MIDX) \
         if (M > (MIDX)) { \
             half4 x_lo0, x_lo1, x_hi0, x_hi1; \
             iq4xs_load_x(x, size_t(MIDX) * K + base_x, x_f16, x_lo0, x_lo1, x_hi0, x_hi1); \
-            acc[0][MIDX] += iq4xs_batch_block_dot(hdr0, q0, ib_sub, x_lo0, x_lo1, x_hi0, x_hi1); \
-            acc[1][MIDX] += iq4xs_batch_block_dot(hdr1, q1, ib_sub, x_lo0, x_lo1, x_hi0, x_hi1); \
-            acc[2][MIDX] += iq4xs_batch_block_dot(hdr2, q2, ib_sub, x_lo0, x_lo1, x_hi0, x_hi1); \
-            acc[3][MIDX] += iq4xs_batch_block_dot(hdr3, q3, ib_sub, x_lo0, x_lo1, x_hi0, x_hi1); \
+            acc[MIDX] += iq4xs_batch_block_dot(hdr, q, ib_sub, x_lo0, x_lo1, x_hi0, x_hi1); \
         }
-        IQ4XS_BATCH_TOKEN(0)
-        IQ4XS_BATCH_TOKEN(1)
-        IQ4XS_BATCH_TOKEN(2)
-        IQ4XS_BATCH_TOKEN(3)
-        IQ4XS_BATCH_TOKEN(4)
-        IQ4XS_BATCH_TOKEN(5)
-        IQ4XS_BATCH_TOKEN(6)
-        IQ4XS_BATCH_TOKEN(7)
-#undef IQ4XS_BATCH_TOKEN
+        IQ4XS_R1_TOKEN(0)
+        IQ4XS_R1_TOKEN(1)
+        IQ4XS_R1_TOKEN(2)
+        IQ4XS_R1_TOKEN(3)
+        IQ4XS_R1_TOKEN(4)
+        IQ4XS_R1_TOKEN(5)
+        IQ4XS_R1_TOKEN(6)
+        IQ4XS_R1_TOKEN(7)
+#undef IQ4XS_R1_TOKEN
     }
 
-#define IQ4XS_BATCH_STORE_ROW(R) \
-    { \
-        float4 sa = float4(acc[R][0], acc[R][1], acc[R][2], acc[R][3]); \
-        float4 sb = float4(acc[R][4], acc[R][5], acc[R][6], acc[R][7]); \
-        sa = simd_sum(sa); \
-        sb = simd_sum(sb); \
-        if (tiisg == 0u && row0 + (R) < p.N) { \
-            const bool add_to_y = (p.flags & 4u) != 0; \
-            for (uint m = 0u; m < M; ++m) { \
-                gemv_store_or_add_f32(y, size_t(m) * p.N + row0 + (R), \
-                                      (m < 4u) ? sa[m] : sb[m - 4u], y_f16, add_to_y); \
-            } \
-        } \
+    float4 sa = float4(acc[0], acc[1], acc[2], acc[3]);
+    float4 sb = float4(acc[4], acc[5], acc[6], acc[7]);
+    sa = simd_sum(sa);
+    sb = simd_sum(sb);
+    if (tiisg == 0u) {
+        for (uint m = 0u; m < M; ++m) {
+            gemv_store_or_add_f32(y, size_t(m) * p.N + row,
+                                  (m < 4u) ? sa[m] : sb[m - 4u], y_f16, add_to_y);
+        }
     }
-    IQ4XS_BATCH_STORE_ROW(0)
-    IQ4XS_BATCH_STORE_ROW(1)
-    IQ4XS_BATCH_STORE_ROW(2)
-    IQ4XS_BATCH_STORE_ROW(3)
-#undef IQ4XS_BATCH_STORE_ROW
 }
 
 kernel void gemv_batch_iq4_nl(device const block_iq4_nl* W [[buffer(0)]],
@@ -1545,6 +1533,7 @@ kernel void gemv_multi_iq4_xs(device const block_iq4_xs* W0 [[buffer(0)]],
                              uint tgpig [[threadgroup_position_in_grid]],
                              uint tiisg [[thread_index_in_simdgroup]],
                              uint sgitg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
     const uint gr = tgpig * GEMV_BATCH_NSG + sgitg;  // one row per simdgroup
     const uint proj = gemv_multi_proj(gr, p);
     if (proj >= p.n_proj) {

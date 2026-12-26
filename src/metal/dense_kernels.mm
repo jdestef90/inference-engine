@@ -765,22 +765,20 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
     // runs one row per simdgroup because the 4-row mapping cannot amortize
     // across tokens (#194). M = 6..8 keep the 4-row mapping: at M = 8 the
     // 1-row codegen does not stay bit-identical to M = 1, and the bit-exact
-    // guarantee is a hard requirement. IQ4_XS always uses its 4-row mapping;
-    // Q6_K/Q8_0/Q5_K use 4-row only at M == 1. Q5_K stays R=1 at M > 1:
-    // porting the Q4_K R=4 structure to it was measured at 2.0 GB/s for M=5
-    // (6.0 -> 21.7 ms, 2x slower than the GEMM) from register spilling, #54.
+    // Q4_K uses the 4-row mapping at M == 1 and M > 5; for M = 2..5 it runs
+    // 1 row per simdgroup (#194). IQ4_XS/Q5_K/Q6_K/Q8_0 use 4-row at M == 1
+    // and 1 row per simdgroup for M = 2..8 (#301).
     // Keep in sync with the R mappings in shaders/15_gemv_batch.metal; the
     // shader and this dispatch cannot share a constant across languages.
-    const bool r4 = (wtype == QuantType::IQ4_XS) ||
+    const bool r4 = (M == 1u && wtype == QuantType::IQ4_XS) ||
         ((M == 1u || M > 5u) && wtype == QuantType::Q4_K) ||
         (M == 1u && (wtype == QuantType::Q5_K || wtype == QuantType::Q6_K ||
                      wtype == QuantType::Q8_0));
-    // IQ4_XS and the M=1 K-quant kernels (Q4_K/Q5_K/Q6_K) run two simdgroups
-    // (8 rows, 64 threads); the others run four simdgroups (16 rows for R=4,
-    // 4 rows otherwise).
-    const bool use_nsg2 = (wtype == QuantType::IQ4_XS) ||
-        (M == 1u && (wtype == QuantType::Q4_K || wtype == QuantType::Q5_K ||
-                     wtype == QuantType::Q6_K));
+    // M=1 K-quant kernels and M=1 IQ4_XS run two simdgroups (8 rows, 64 threads);
+    // the others run four simdgroups (16 rows for R=4, 4 rows otherwise).
+    const bool use_nsg2 = (M == 1u && (wtype == QuantType::IQ4_XS ||
+        wtype == QuantType::Q4_K || wtype == QuantType::Q5_K ||
+        wtype == QuantType::Q6_K));
     const std::uint32_t kRowsPerTG =
         use_nsg2 ? 8u : (r4 ? 16u : 4u);
     const std::uint32_t kThreadsPerTG =
