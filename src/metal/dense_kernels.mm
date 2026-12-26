@@ -246,8 +246,6 @@ struct DenseKernels::Impl {
     id<MTLComputePipelineState> gemv_batch_pso[kQuantTypeCount] = {};
     id<MTLComputePipelineState> mul_mv_mma_pso[kQuantTypeCount] = {};
     std::unordered_map<GemmPsoKey, id<MTLComputePipelineState>, GemmPsoKeyHash> gemm_pso;
-    // Flagged half-operand MMA Q8_0 GEMM (#116); resolved only when asked for.
-    id<MTLComputePipelineState> gemm_q8_half_mma_pso = nil;
     id<MTLComputePipelineState> gemv_multi_pso[kQuantTypeCount] = {};
 
     Impl(id<MTLDevice> d, ShaderRuntime& rt)
@@ -289,9 +287,17 @@ struct DenseKernels::Impl {
         gemm_pso.emplace(key, pso);
         return pso;
     }
-    id<MTLComputePipelineState> gemm_q8_half_mma() {
-        if (gemm_q8_half_mma_pso == nil) gemm_q8_half_mma_pso = pso("gemm_q8_0_half_mma");
-        return gemm_q8_half_mma_pso;
+    id<MTLComputePipelineState> gemm_half_mma(QuantType t, std::uint32_t K, std::uint32_t N,
+                                              std::uint32_t flags) {
+        // Use bm=0 in GemmPsoKey to distinguish half-MMA pipelines from default (bm=64/128).
+        const GemmPsoKey key{static_cast<std::uint8_t>(t), K, N, flags, 0u};
+        auto it = gemm_pso.find(key);
+        if (it != gemm_pso.end()) return it->second;
+        const FunctionConstant constants[] = {{0u, K}, {1u, N}, {2u, flags}};
+        auto* pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline(
+            gemm_kernel_name(t) + "_half_mma", constants);
+        gemm_pso.emplace(key, pso);
+        return pso;
     }
     id<MTLComputePipelineState> gemv_multi(QuantType t) {
         auto& slot = gemv_multi_pso[static_cast<unsigned>(t)];
@@ -650,15 +656,17 @@ void DenseKernels::encode_gemm(void* command_buffer,
     id<MTLBuffer> a = (__bridge id<MTLBuffer>)const_cast<void*>(a_buf);
     id<MTLBuffer> c = (__bridge id<MTLBuffer>)c_buf;
 
-    // The flagged path only exists for Q8_0; every other format (and the
-    // default) keeps the original kernel.
-    const bool half_mma_path = half_mma && wtype == QuantType::Q8_0;
+    // Use the 64x32x32 half-MMA kernel (#298, 6 KiB smem -> 4 TGs/core on M1)
+    // when explicitly requested, or for wide prefill GEMMs (M > 64) with FP16
+    // activations and non-FP32 weights.
+    const bool half_mma_path =
+        half_mma || (M > 64u && a_is_f16 && wtype != QuantType::F32);
     const std::uint32_t flags = (a_is_f16 ? 1u : 0u) | (c_is_f16 ? 2u : 0u);
     // Small-M keeps the 64-row tile (the 128-row tile doubles the wasted rows at
     // M=8); prefill-sized M uses the wider tile to amortize weight dequant.
     const std::uint32_t bm = (M <= 64u) ? 64u : 128u;
     id<MTLComputePipelineState> pso =
-        half_mma_path ? impl_->gemm_q8_half_mma() : impl_->gemm(wtype, K, N, flags, bm);
+        half_mma_path ? impl_->gemm_half_mma(wtype, K, N, flags) : impl_->gemm(wtype, K, N, flags, bm);
     detail::ScopedComputeEncoder se(command_buffer);
     id<MTLComputeCommandEncoder> enc = se.enc;
     [enc setComputePipelineState:pso];
@@ -674,9 +682,10 @@ void DenseKernels::encode_gemm(void* command_buffer,
     };
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
-    constexpr std::uint32_t kTileN = 64;
-    // The half-MMA experiment keeps its original 64-row tile and 256 threads
-    // (#116); the default 128-row tile runs 16 simdgroups (512 threads).
+    const std::uint32_t kTileN = half_mma_path ? 32u : 64u;
+    // The 64x32x32 half-MMA kernel uses 8 simdgroups (256 threads) and 6 KiB
+    // aliased shared memory (#298); the default 128-row tile runs 16
+    // simdgroups (512 threads).
     const std::uint32_t kTileM = half_mma_path ? 64u : bm;
     const std::uint32_t threads = half_mma_path ? 256u : 4u * bm;
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kTileN), ceil_div(M, kTileM), 1)

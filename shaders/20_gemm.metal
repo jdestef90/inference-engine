@@ -814,25 +814,33 @@ kernel void gemm_mma_peak(device float* out [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------
-// Half-operand MMA variant of Q8_0 (#116), behind a flag. It is a negative
-// result on M1 (~10% slower than the default), so it keeps its original
-// 64x64x32 tile and 2x4 simdgroup layout and is not built on by #118.
+// 64x32x32 half-operand MMA prefill GEMM (#298, fixing #116's un-aliased
+// sc[4096] bug).
+//
+// Threadgroup: 256 threads = 8 simdgroups laid out 4x2 over the 64x32 tile
+// (4 along M, 2 along N). Each simdgroup owns a 16x16 output patch (2x2
+// float8x8 accumulators).
+//
+// Shared memory: sa (64x32 half) + sb (32x32 half) = 3072 halfs = 6144 B
+// (6 KiB exact). The epilogue scratch (32x32 float = 4096 B, drained in two
+// 32-row M halves) aliases the same buffer so static threadgroup memory stays
+// at 6 KiB (4 TGs/core = 32 simdgroups/core on Apple M1).
 // ---------------------------------------------------------------------------
 
-#define GEMM64_BM 64
-#define GEMM64_BN 64
-#define GEMM64_BK 32
+#define GEMM_H_BM 64
+#define GEMM_H_BN 32
+#define GEMM_H_BK 32
 
-#define GEMM_H_SA_STRIDE 40
-#define GEMM_H_SB_STRIDE 72
-#define GEMM_H_SMEM_HALFS (GEMM64_BM * GEMM_H_SA_STRIDE + GEMM64_BK * GEMM_H_SB_STRIDE)
+#define GEMM_H_SA_STRIDE 32
+#define GEMM_H_SB_STRIDE 32
+#define GEMM_H_SMEM_HALFS (GEMM_H_BM * GEMM_H_SA_STRIDE + GEMM_H_BK * GEMM_H_SB_STRIDE)
 
-inline void gemm64_load_a_tile_half(device const void* A,
-                                    uint M, uint K,
-                                    uint m0, uint k0,
-                                    bool a_f16,
-                                    uint tid,
-                                    threadgroup half* sa) {
+inline void gemm_h_load_a_tile(device const void* A,
+                               uint M, uint K,
+                               uint m0, uint k0,
+                               bool a_f16,
+                               uint tid,
+                               threadgroup half* sa) {
     const uint m_local = tid >> 2;          // 0..63
     const uint k_local = (tid & 3u) * 8u;   // 0, 8, 16, 24
     const uint gm = m0 + m_local;
@@ -866,125 +874,142 @@ inline void gemm64_load_a_tile_half(device const void* A,
     }
 }
 
-inline void gemm64_compute_half(uint sgitg,
-                                threadgroup half* sa,
-                                threadgroup half* sb,
-                                thread simdgroup_float8x8 acc[4][2]) {
-    const uint sg_m = (sgitg >> 2) * 32u;
-    const uint sg_n = (sgitg & 3u) * 16u;
+inline void gemm_h_write_b(threadgroup half* sb, uint tid, const thread BRegs& r) {
+    if (tid >= 128u) return;
+    const uint n_local = tid >> 2;          // 0..31
+    const uint k_local = (tid & 3u) * 8u;   // 0, 8, 16, 24
+    const half4 h0 = half4(r.v0);
+    const half4 h1 = half4(r.v1);
+    sb[(k_local + 0u) * GEMM_H_SB_STRIDE + n_local] = h0.x;
+    sb[(k_local + 1u) * GEMM_H_SB_STRIDE + n_local] = h0.y;
+    sb[(k_local + 2u) * GEMM_H_SB_STRIDE + n_local] = h0.z;
+    sb[(k_local + 3u) * GEMM_H_SB_STRIDE + n_local] = h0.w;
+    sb[(k_local + 4u) * GEMM_H_SB_STRIDE + n_local] = h1.x;
+    sb[(k_local + 5u) * GEMM_H_SB_STRIDE + n_local] = h1.y;
+    sb[(k_local + 6u) * GEMM_H_SB_STRIDE + n_local] = h1.z;
+    sb[(k_local + 7u) * GEMM_H_SB_STRIDE + n_local] = h1.w;
+}
 
-    for (uint kk = 0; kk < GEMM64_BK; kk += 8u) {
-        simdgroup_half8x8 ma[4];
+inline void gemm_h_compute(uint sgitg,
+                           threadgroup half* sa,
+                           threadgroup half* sb,
+                           thread simdgroup_float8x8 acc[2][2]) {
+    const uint sg_m = (sgitg >> 1) * 16u;   // 0, 16, 32, 48
+    const uint sg_n = (sgitg & 1u) * 16u;   // 0, 16
+
+    for (uint kk = 0; kk < GEMM_H_BK; kk += 8u) {
+        simdgroup_half8x8 ma0, ma1;
         simdgroup_half8x8 mb0, mb1;
         simdgroup_load(mb0, sb + kk * GEMM_H_SB_STRIDE + (sg_n + 0u), GEMM_H_SB_STRIDE);
         simdgroup_load(mb1, sb + kk * GEMM_H_SB_STRIDE + (sg_n + 8u), GEMM_H_SB_STRIDE);
-        for (uint i = 0; i < 4u; ++i) {
-            simdgroup_load(ma[i], sa + (sg_m + i * 8u) * GEMM_H_SA_STRIDE + kk, GEMM_H_SA_STRIDE);
-        }
-        for (uint i = 0; i < 4u; ++i) {
-            simdgroup_multiply_accumulate(acc[i][0], ma[i], mb0, acc[i][0]);
-            simdgroup_multiply_accumulate(acc[i][1], ma[i], mb1, acc[i][1]);
-        }
+        simdgroup_load(ma0, sa + (sg_m + 0u) * GEMM_H_SA_STRIDE + kk, GEMM_H_SA_STRIDE);
+        simdgroup_load(ma1, sa + (sg_m + 8u) * GEMM_H_SA_STRIDE + kk, GEMM_H_SA_STRIDE);
+        simdgroup_multiply_accumulate(acc[0][0], ma0, mb0, acc[0][0]);
+        simdgroup_multiply_accumulate(acc[0][1], ma0, mb1, acc[0][1]);
+        simdgroup_multiply_accumulate(acc[1][0], ma1, mb0, acc[1][0]);
+        simdgroup_multiply_accumulate(acc[1][1], ma1, mb1, acc[1][1]);
     }
 }
 
-inline void gemm64_epilogue(device void* C,
+inline void gemm_h_epilogue(device void* C,
                             uint M, uint N,
                             uint m0, uint n0,
                             bool c_f16,
                             uint tid,
                             uint sgitg,
                             threadgroup float* sc,
-                            thread simdgroup_float8x8 acc[4][2]) {
-    const uint sg_m = (sgitg >> 2) * 32u;
-    const uint sg_n = (sgitg & 3u) * 16u;
-    for (uint i = 0; i < 4u; ++i) {
-        simdgroup_store(acc[i][0], sc + (sg_m + i * 8u) * GEMM64_BN + (sg_n + 0u), GEMM64_BN);
-        simdgroup_store(acc[i][1], sc + (sg_m + i * 8u) * GEMM64_BN + (sg_n + 8u), GEMM64_BN);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+                            thread simdgroup_float8x8 acc[2][2]) {
+    const uint sg_m = (sgitg >> 1) * 16u;   // 0, 16, 32, 48
+    const uint sg_n = (sgitg & 1u) * 16u;   // 0, 16
 
-    const uint m_local = tid >> 2;
-    const uint n_local = (tid & 3u) * 16u;
-    const uint gm = m0 + m_local;
-    if (gm >= M) return;
-
-    if (c_f16 && (n0 + n_local + 16u <= N)) {
-        const size_t base = size_t(gm) * N + n0 + n_local;
-        if ((base & 3u) == 0u) {
-            device half4* out4 = reinterpret_cast<device half4*>(reinterpret_cast<device half*>(C) + base);
-            threadgroup const float4* src4 = reinterpret_cast<threadgroup const float4*>(sc + m_local * GEMM64_BN + n_local);
-            out4[0] = half4(src4[0]);
-            out4[1] = half4(src4[1]);
-            out4[2] = half4(src4[2]);
-            out4[3] = half4(src4[3]);
-            return;
+    for (uint half_m = 0; half_m < 2u; ++half_m) {
+        const uint m_lo = half_m * 32u;
+        if (sg_m >= m_lo && sg_m < m_lo + 32u) {
+            const uint row = sg_m - m_lo;
+            simdgroup_store(acc[0][0], sc + (row + 0u) * GEMM_H_BN + (sg_n + 0u), GEMM_H_BN);
+            simdgroup_store(acc[0][1], sc + (row + 0u) * GEMM_H_BN + (sg_n + 8u), GEMM_H_BN);
+            simdgroup_store(acc[1][0], sc + (row + 8u) * GEMM_H_BN + (sg_n + 0u), GEMM_H_BN);
+            simdgroup_store(acc[1][1], sc + (row + 8u) * GEMM_H_BN + (sg_n + 8u), GEMM_H_BN);
         }
-    }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint i = 0; i < 16u; ++i) {
-        const uint gn = n0 + n_local + i;
-        if (gn < N) {
-            store_act_f32(C, size_t(gm) * N + gn, sc[m_local * GEMM64_BN + n_local + i], c_f16);
-        }
-    }
-}
-
-kernel void gemm_q8_0_half_mma(device const block_q8_0* W [[buffer(0)]],
-                              device const void* A [[buffer(1)]],
-                              device void* C [[buffer(2)]],
-                              constant GemmParams& p [[buffer(3)]],
-                              uint2 tgpig [[threadgroup_position_in_grid]],
-                              uint tid [[thread_index_in_threadgroup]],
-                              uint sgitg [[simdgroup_index_in_threadgroup]]) {
-    const uint m0 = tgpig.y * GEMM64_BM;
-    const uint n0 = tgpig.x * GEMM64_BN;
-    if (m0 >= p.M || n0 >= p.N) return;
-
-    const bool a_f16 = (p.flags & 1u) != 0;
-    const bool c_f16 = (p.flags & 2u) != 0;
-    const uint nb = p.K / QK8_0;
-
-    threadgroup half smem_h[GEMM_H_SMEM_HALFS];
-    threadgroup half* sa = smem_h;
-    threadgroup half* sb = smem_h + GEMM64_BM * GEMM_H_SA_STRIDE;
-    threadgroup float sc[GEMM64_BM * GEMM64_BN];
-
-    simdgroup_float8x8 acc[4][2];
-    for (int i = 0; i < 4; ++i)
-        for (int j = 0; j < 2; ++j)
-            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-    const uint n_local = tid >> 2;
-    const uint k_local = (tid & 3u) * 8u;
-    const uint gn = n0 + n_local;
-
-    for (uint k0 = 0; k0 < p.K; k0 += GEMM64_BK) {
-        gemm64_load_a_tile_half(A, p.M, p.K, m0, k0, a_f16, tid, sa);
-        if (gn < p.N) {
-            const uint ib = k0 >> 5;
-            device const block_q8_0* b = W + size_t(gn) * nb + ib;
-            const float d = float(b->d);
-            device const packed_char4* qs4 = reinterpret_cast<device const packed_char4*>(b->qs + k_local);
-            const float4 v0 = float4(qs4[0]) * d;
-            const float4 v1 = float4(qs4[1]) * d;
-            sb[(k_local + 0u) * GEMM_H_SB_STRIDE + n_local] = half(v0.x);
-            sb[(k_local + 1u) * GEMM_H_SB_STRIDE + n_local] = half(v0.y);
-            sb[(k_local + 2u) * GEMM_H_SB_STRIDE + n_local] = half(v0.z);
-            sb[(k_local + 3u) * GEMM_H_SB_STRIDE + n_local] = half(v0.w);
-            sb[(k_local + 4u) * GEMM_H_SB_STRIDE + n_local] = half(v1.x);
-            sb[(k_local + 5u) * GEMM_H_SB_STRIDE + n_local] = half(v1.y);
-            sb[(k_local + 6u) * GEMM_H_SB_STRIDE + n_local] = half(v1.z);
-            sb[(k_local + 7u) * GEMM_H_SB_STRIDE + n_local] = half(v1.w);
-        } else {
-            for (uint i = 0; i < 8u; ++i) {
-                sb[(k_local + i) * GEMM_H_SB_STRIDE + n_local] = half(0.0h);
+        const uint m_local = tid >> 3;          // 0..31
+        const uint n_local = (tid & 7u) * 4u;   // 0, 4, ..., 28
+        const uint gm = m0 + m_lo + m_local;
+        if (gm < M) {
+            threadgroup const float* src = sc + m_local * GEMM_H_BN + n_local;
+            const uint gn0 = n0 + n_local;
+            bool wrote_vec = false;
+            if (c_f16 && (gn0 + 4u <= N)) {
+                const size_t base = size_t(gm) * N + gn0;
+                if ((base & 3u) == 0u) {
+                    device half4* out4 = reinterpret_cast<device half4*>(
+                        reinterpret_cast<device half*>(C) + base);
+                    threadgroup const float4* src4 =
+                        reinterpret_cast<threadgroup const float4*>(src);
+                    out4[0] = half4(src4[0]);
+                    wrote_vec = true;
+                }
+            }
+            if (!wrote_vec) {
+                for (uint i = 0; i < 4u; ++i) {
+                    const uint gn = gn0 + i;
+                    if (gn < N) {
+                        store_act_f32(C, size_t(gm) * N + gn, src[i], c_f16);
+                    }
+                }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        gemm64_compute_half(sgitg, sa, sb, acc);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (half_m == 0u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+#define GEMM_H_MAIN_LOOP(STAGE_B)                                               \
+    BRegs br;                                                                   \
+    for (uint k0 = 0; k0 < K; k0 += GEMM_H_BK) {                                \
+        gemm_h_load_a_tile(A, p.M, K, m0, k0, a_f16, tid, sa);                  \
+        if (tid < 128u) {                                                       \
+            STAGE_B(k0);                                                        \
+            gemm_h_write_b(sb, tid, br);                                        \
+        }                                                                       \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                        \
+        gemm_h_compute(sgitg, sa, sb, acc);                                     \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                        \
     }
 
-    gemm64_epilogue(C, p.M, p.N, m0, n0, c_f16, tid, sgitg, sc, acc);
+#define GEMM_H_KERNEL(NAME, WTYPE, STAGE_B)                                     \
+kernel void NAME(device const WTYPE* W [[buffer(0)]],                           \
+                 device const void* A [[buffer(1)]],                            \
+                 device void* C [[buffer(2)]],                                  \
+                 constant GemmParams& p [[buffer(3)]],                          \
+                 uint2 tgpig [[threadgroup_position_in_grid]],                  \
+                 uint tid [[thread_index_in_threadgroup]],                      \
+                 uint sgitg [[simdgroup_index_in_threadgroup]]) {               \
+    const uint m0 = tgpig.y * GEMM_H_BM;                                        \
+    const uint n0 = tgpig.x * GEMM_H_BN;                                        \
+    GEMM_PROLOGUE                                                               \
+    if (m0 >= p.M || n0 >= N) return;                                           \
+    threadgroup float smem_raw[GEMM_H_SMEM_HALFS / 2];                          \
+    threadgroup half* sa = reinterpret_cast<threadgroup half*>(smem_raw);       \
+    threadgroup half* sb = sa + GEMM_H_BM * GEMM_H_SA_STRIDE;                   \
+    threadgroup float* sc = smem_raw;                                           \
+    simdgroup_float8x8 acc[2][2];                                               \
+    for (int i = 0; i < 2; ++i)                                                 \
+        for (int j = 0; j < 2; ++j)                                             \
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);        \
+    GEMM_H_MAIN_LOOP(STAGE_B)                                                   \
+    gemm_h_epilogue(C, p.M, N, m0, n0, c_f16, tid, sgitg, sc, acc);             \
 }
+
+GEMM_H_KERNEL(gemm_f32_half_mma, float, GEMM_STAGE_B_F32)
+GEMM_H_KERNEL(gemm_f16_half_mma, half, GEMM_STAGE_B_F16)
+GEMM_H_KERNEL(gemm_q5_0_half_mma, block_q5_0, GEMM_STAGE_B_Q5_0)
+GEMM_H_KERNEL(gemm_q8_0_half_mma, block_q8_0, GEMM_STAGE_B_Q8_0)
+GEMM_H_KERNEL(gemm_q4_k_half_mma, block_q4_k, GEMM_STAGE_B_Q4_K)
+GEMM_H_KERNEL(gemm_q5_k_half_mma, block_q5_k, GEMM_STAGE_B_Q5_K)
+GEMM_H_KERNEL(gemm_q6_k_half_mma, block_q6_k, GEMM_STAGE_B_Q6_K)
+GEMM_H_KERNEL(gemm_iq4_xs_half_mma, block_iq4_xs, GEMM_STAGE_B_IQ4_XS)
+GEMM_H_KERNEL(gemm_iq4_nl_half_mma, block_iq4_nl, GEMM_STAGE_B_IQ4_NL)
+GEMM_H_KERNEL(gemm_iq3_s_half_mma, block_iq3_s, GEMM_STAGE_B_IQ3_S)
