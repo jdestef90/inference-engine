@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -74,6 +75,13 @@ public:
 
     void unload() noexcept;
     bool trim_expert_cache(std::size_t bytes);
+
+    // Hot-set retention & warm-restore (#285): captures up to `max_entries`
+    // MRU-first protected LRU entries, and pre-warms retained entries on
+    // reload via bounded parallel F_NOCACHE preads through `streamer_`.
+    std::vector<ExpertRef> hot_protected_entries(
+        std::size_t max_entries = kDefaultHotExpertRetainCount) const;
+    std::size_t warm_experts(std::span<const ExpertRef> experts);
 
     bool is_loaded() const { return is_loaded_; }
     const ExpertStreamedBudget& budget() const { return budget_; }

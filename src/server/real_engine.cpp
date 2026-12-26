@@ -695,6 +695,12 @@ public:
         runner_.reset();
         moe_runner_.reset();
         if (moe_pool_) {
+            if (!loaded_path_.empty()) {
+                auto hot = moe_pool_->hot_protected_entries(core::kDefaultHotExpertRetainCount);
+                if (!hot.empty()) {
+                    retained_hot_experts_[loaded_path_.string()] = std::move(hot);
+                }
+            }
             moe_pool_->unload();
             moe_pool_.reset();
         }
@@ -885,6 +891,10 @@ private:
             Traits::load_moe_extra(cfg_, entry, ledger_, extra_);
             moe_pool_ = std::make_unique<core::ExpertStreamedModelPool>(
                 core::ExpertStreamedModelPool::load(pack, ledger_));
+            if (const auto it = retained_hot_experts_.find(canonical.string());
+                it != retained_hot_experts_.end() && !it->second.empty()) {
+                (void)moe_pool_->warm_experts(it->second);
+            }
             MoeRunnerOptions ropts;
             ropts.shader_dir = cfg_.shader_dir;
             ropts.no_shader_cache = cfg_.no_shader_cache;
@@ -1196,6 +1206,7 @@ private:
     bool prefix_flushed_for_unload_ = false;
     std::filesystem::path loaded_path_;
     std::string loaded_id_;
+    std::map<std::string, std::vector<core::ExpertRef>> retained_hot_experts_;
     std::uint32_t desired_chunk_tokens_ = core::kDefaultRamResidentPrefillChunkTokens;
     bool chunk_override_set_ = false;
     std::uint32_t pool_pages_ = 0;
@@ -1332,6 +1343,12 @@ public:
         runner_.reset();
         prefix_store_.reset();
         if (moe_pool_) {
+            if (!loaded_path_.empty()) {
+                auto hot = moe_pool_->hot_protected_entries(core::kDefaultHotExpertRetainCount);
+                if (!hot.empty()) {
+                    retained_hot_experts_[loaded_path_.string()] = std::move(hot);
+                }
+            }
             moe_pool_->unload();
             moe_pool_.reset();
         }
@@ -1473,6 +1490,10 @@ private:
             };
             moe_pool_ = std::make_unique<core::ExpertStreamedModelPool>(
                 core::ExpertStreamedModelPool::load(pack, ledger_, lopts));
+            if (const auto it = retained_hot_experts_.find(canonical.string());
+                it != retained_hot_experts_.end() && !it->second.empty()) {
+                (void)moe_pool_->warm_experts(it->second);
+            }
 
             core::Qwen4ExpMetalRunnerOptions ropts;
             ropts.shader_dir = cfg_.shader_dir;
@@ -1655,6 +1676,7 @@ private:
     std::unique_ptr<core::PleTableCache> ple_cache_;
     std::filesystem::path loaded_path_;
     std::string loaded_id_;
+    std::map<std::string, std::vector<core::ExpertRef>> retained_hot_experts_;
     std::uint32_t desired_chunk_tokens_ = core::kDefaultRamResidentPrefillChunkTokens;
     bool chunk_override_set_ = false;
     std::function<bool(std::size_t)> trim_callback_;
