@@ -55,56 +55,56 @@ inline std::optional<std::string> validate_moe_topk_config(const MoeTopKConfig& 
 
 // Applies decode-only pruning in place on a descending-sorted RouterTopK whose
 // weights are already normalized over k_train (Decoupled Renormalization).
-// Returns the active expert count r in [0, min(k_train, route.ids.size())].
+// Returns the active expert count kept_k in [0, min(k_train, route.ids.size())].
 inline std::uint32_t apply_moe_topk_pruning(RouterTopK& route,
                                             std::uint32_t layer,
                                             std::uint32_t n_layers,
                                             std::uint32_t k_train,
                                             std::uint32_t chunk_n,
                                             const MoeTopKConfig& cfg) {
-    const std::uint32_t n = static_cast<std::uint32_t>(
+    const std::uint32_t max_k = static_cast<std::uint32_t>(
         std::min<std::size_t>({k_train, route.ids.size(), route.weights.size()}));
-    if (chunk_n != 1 || !cfg.enabled() || n <= 1) {
-        return n;
+    if (chunk_n != 1 || !cfg.enabled() || max_k <= 1) {
+        return max_k;
     }
     if (cfg.is_edge_layer(layer, n_layers)) {
-        return n;
+        return max_k;
     }
 
-    std::uint32_t r = n;
+    std::uint32_t kept_k = max_k;
     if (cfg.top_k > 0) {
-        if (cfg.top_k < n) {
-            r = std::max<std::uint32_t>(1, cfg.top_k);
+        if (cfg.top_k < max_k) {
+            kept_k = std::max<std::uint32_t>(1, cfg.top_k);
         }
     } else if (cfg.top_p > 0.0f) {
         const std::uint32_t floor_k =
-            std::min(std::max<std::uint32_t>(1, cfg.k_min), n);
+            std::min(std::max<std::uint32_t>(1, cfg.k_min), max_k);
         float total = 0.0f;
-        for (std::uint32_t i = 0; i < n; ++i) {
+        for (std::uint32_t i = 0; i < max_k; ++i) {
             total += route.weights[i];
         }
         if (total <= 0.0f) {
-            return n;
+            return max_k;
         }
         const float target = total * cfg.top_p;
         float acc = 0.0f;
-        r = n;
-        for (std::uint32_t i = 0; i < n; ++i) {
+        kept_k = max_k;
+        for (std::uint32_t i = 0; i < max_k; ++i) {
             acc += route.weights[i];
             if (i + 1 >= floor_k && acc >= target) {
-                r = i + 1;
+                kept_k = i + 1;
                 break;
             }
         }
     }
 
-    if (r < n) {
-        // Decoupled Renormalization: truncate to the surviving r experts
+    if (kept_k < max_k) {
+        // Decoupled Renormalization: truncate to the surviving kept_k experts
         // without rescaling their weights up to 1.0.
-        route.ids.resize(r);
-        route.weights.resize(r);
+        route.ids.resize(kept_k);
+        route.weights.resize(kept_k);
     }
-    return r;
+    return kept_k;
 }
 
 } // namespace m1infer::core

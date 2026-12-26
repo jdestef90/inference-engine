@@ -1048,98 +1048,92 @@ def evaluate_suite(
             return tasks
         return tasks[: max(0, int(limit))]
 
-    if "coding" in selected:
+    def _run_suite(
+        suite_name: str,
+        tasks: list[dict[str, Any]],
+        build_payload: Callable[[dict[str, Any]], dict[str, Any]],
+        score_fn: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]],
+        extra_summary: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
+    ) -> None:
+        nonlocal total_loops
         items = []
-        for task in _slice(CODING_TASKS):
-            payload = build_chat_request(
-                model=model,
-                messages=[{"role": "user", "content": task["prompt"]}],
-                enable_thinking=cfg["enable_thinking"],
-                max_tokens=cfg["max_tokens"],
-            )
-            msg = _extract_message(complete_fn(payload))
-            res = score_coding_task(task, msg.get("content") or "", timeout_s=code_timeout_s)
+        for task in _slice(tasks):
+            msg = _extract_message(complete_fn(build_payload(task)))
+            res = score_fn(task, msg)
             total_loops += 1 if res.get("loop_detected") else 0
             items.append(res)
-        results_by_suite["coding"] = items
+        results_by_suite[suite_name] = items
         passed = sum(1 for r in items if r["passed"])
-        summary["coding"] = {
+        entry: dict[str, Any] = {
             "passed": passed,
             "total": len(items),
             "pass_rate": _rate(passed, len(items)),
             "loops": sum(1 for r in items if r.get("loop_detected")),
         }
+        if extra_summary is not None:
+            entry.update(extra_summary(items))
+        summary[suite_name] = entry
+
+    if "coding" in selected:
+        _run_suite(
+            "coding",
+            CODING_TASKS,
+            lambda task: build_chat_request(
+                model=model,
+                messages=[{"role": "user", "content": task["prompt"]}],
+                enable_thinking=cfg["enable_thinking"],
+                max_tokens=cfg["max_tokens"],
+            ),
+            lambda task, msg: score_coding_task(
+                task, msg.get("content") or "", timeout_s=code_timeout_s
+            ),
+        )
 
     if "tool_call" in selected:
-        items = []
-        for task in _slice(TOOL_CALL_TASKS):
-            payload = build_chat_request(
+        _run_suite(
+            "tool_call",
+            TOOL_CALL_TASKS,
+            lambda task: build_chat_request(
                 model=model,
                 messages=task["messages"],
                 enable_thinking=cfg["enable_thinking"],
                 max_tokens=cfg["max_tokens"],
                 tools=task["tools"],
-            )
-            msg = _extract_message(complete_fn(payload))
-            res = score_tool_call_task(task, msg)
-            total_loops += 1 if res.get("loop_detected") else 0
-            items.append(res)
-        results_by_suite["tool_call"] = items
-        passed = sum(1 for r in items if r["passed"])
-        schema_ok = sum(1 for r in items if r.get("schema_valid"))
-        summary["tool_call"] = {
-            "passed": passed,
-            "schema_valid": schema_ok,
-            "total": len(items),
-            "pass_rate": _rate(passed, len(items)),
-            "schema_valid_rate": _rate(schema_ok, len(items)),
-            "loops": sum(1 for r in items if r.get("loop_detected")),
-        }
+            ),
+            score_tool_call_task,
+            extra_summary=lambda items: {
+                "schema_valid": sum(1 for r in items if r.get("schema_valid")),
+                "schema_valid_rate": _rate(
+                    sum(1 for r in items if r.get("schema_valid")), len(items)
+                ),
+            },
+        )
 
     if "math" in selected:
-        items = []
-        for task in _slice(MATH_TASKS):
-            payload = build_chat_request(
+        _run_suite(
+            "math",
+            MATH_TASKS,
+            lambda task: build_chat_request(
                 model=model,
                 messages=[{"role": "user", "content": task["prompt"]}],
                 enable_thinking=cfg["enable_thinking"],
                 max_tokens=cfg["max_tokens"],
-            )
-            msg = _extract_message(complete_fn(payload))
-            res = score_math_task(task, msg.get("content") or "")
-            total_loops += 1 if res.get("loop_detected") else 0
-            items.append(res)
-        results_by_suite["math"] = items
-        passed = sum(1 for r in items if r["passed"])
-        summary["math"] = {
-            "passed": passed,
-            "total": len(items),
-            "pass_rate": _rate(passed, len(items)),
-            "loops": sum(1 for r in items if r.get("loop_detected")),
-        }
+            ),
+            lambda task, msg: score_math_task(task, msg.get("content") or ""),
+        )
 
     if "retrieval" in selected:
-        items = []
-        for task in _slice(RETRIEVAL_TASKS):
-            prompt = build_retrieval_prompt(task)
-            payload = build_chat_request(
+        _run_suite(
+            "retrieval",
+            RETRIEVAL_TASKS,
+            lambda task: build_chat_request(
                 model=model,
-                messages=[{"role": "user", "content": prompt}],
+                messages=[{"role": "user", "content": build_retrieval_prompt(task)}],
                 enable_thinking=cfg["enable_thinking"],
                 max_tokens=cfg["max_tokens"],
-            )
-            msg = _extract_message(complete_fn(payload))
-            res = score_retrieval_task(task, msg.get("content") or "")
-            total_loops += 1 if res.get("loop_detected") else 0
-            items.append(res)
-        results_by_suite["retrieval"] = items
-        passed = sum(1 for r in items if r["passed"])
-        summary["retrieval"] = {
-            "passed": passed,
-            "total": len(items),
-            "pass_rate": _rate(passed, len(items)),
-            "loops": sum(1 for r in items if r.get("loop_detected")),
-        }
+            ),
+            lambda task, msg: score_retrieval_task(task, msg.get("content") or ""),
+        )
 
     # Combined math + 4K-context metric for Spec #274 gate.
     mr_passed = (summary.get("math", {}).get("passed", 0) + summary.get("retrieval", {}).get("passed", 0))

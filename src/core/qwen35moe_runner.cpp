@@ -934,6 +934,23 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
         }
 
         if (mode_a) {
+            const bool pruned_decode =
+                moe_topk_.enabled() && chunk_n == 1 && active_k < cfg_.top_k_experts;
+            const std::uint32_t layer_k = pruned_decode ? active_k : cfg_.top_k_experts;
+            std::size_t layer_topk_ids_off = off_topk_ids_;
+            std::size_t layer_topk_weights_off = off_topk_weights_;
+            if (pruned_decode) {
+                auto* wave_ids = reinterpret_cast<std::uint32_t*>(
+                    static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_[0]);
+                auto* wave_ws = reinterpret_cast<float*>(
+                    static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_[0]);
+                for (std::uint32_t k = 0; k < active_k; ++k) {
+                    wave_ids[k] = routes[0].ids[k];
+                    wave_ws[k] = routes[0].weights[k];
+                }
+                layer_topk_ids_off = off_wave_ids_[0];
+                layer_topk_weights_off = off_wave_weights_[0];
+            }
             if (cur_prefetch.active && !cur_prefetch.is_partial) {
                 // Full-layer prefetch path (untouched when whole layer fits).
                 // I/O may still be in flight; the worker signals
@@ -955,8 +972,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 shared_event_.encode_wait(cmd2, cur_prefetch.event_value);
                 void* enc2 = kernels_.begin_compute_encoder(cmd2);
                 run_shared_expert(enc2, lw, chunk_n, act.prefill_math);
-                encode_layer_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
-                                 off_topk_weights_, off_moe_out_, cur_prefetch.side, slot_off,
+                encode_layer_moe(enc2, lw, 0, chunk_n, layer_k, layer_topk_ids_off,
+                                 layer_topk_weights_off, off_moe_out_, cur_prefetch.side, slot_off,
                                  kNoTopkSlots, act.prefill_math);
                 encode_residual_adds(enc2, chunk_n, true, false);
                 kernels_.end_compute_encoder(enc2);
@@ -977,9 +994,9 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 // cur_prefetch.side ^ 1u stays untouched for next_prefetch) do
                 // we stream the remaining tail experts into cur_prefetch.side.
                 const std::size_t n_pairs =
-                    static_cast<std::size_t>(chunk_n) * cfg_.top_k_experts;
+                    static_cast<std::size_t>(chunk_n) * layer_k;
                 const auto* routed_ptr = reinterpret_cast<const std::uint32_t*>(
-                    static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_ids_);
+                    static_cast<const std::uint8_t*>(scratch_.contents()) + layer_topk_ids_off);
                 const PartialModeAWavePlan wave_plan = plan_partial_mode_a_waves(
                     cache, l, std::span<const std::uint32_t>(routed_ptr, n_pairs),
                     cur_prefetch.ring_slot_of, slots_per_side);
@@ -1012,8 +1029,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     shared_event_.encode_wait(cmd2, cur_prefetch.event_value);
                     void* enc2 = kernels_.begin_compute_encoder(cmd2);
                     run_shared_expert(enc2, lw, chunk_n, act.prefill_math);
-                    encode_layer_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts,
-                                     off_prefill_wave_ids_, off_topk_weights_, off_moe_out_,
+                    encode_layer_moe(enc2, lw, 0, chunk_n, layer_k,
+                                     off_prefill_wave_ids_, layer_topk_weights_off, off_moe_out_,
                                      cur_prefetch.side, slot_off, kNoTopkSlots,
                                      act.prefill_math);
                     // Defer adding into FP16 off_hidden_ until all tail waves
@@ -1074,8 +1091,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     shared_event_.encode_wait(cmd_tw, ev);
                     void* enc_tw = kernels_.begin_compute_encoder(cmd_tw);
                     const std::size_t dst_moe_off = has_moe_out ? off_moe_out2_ : off_moe_out_;
-                    encode_layer_moe(enc_tw, lw, 0, chunk_n, cfg_.top_k_experts,
-                                     off_prefill_wave_ids_, off_topk_weights_, dst_moe_off,
+                    encode_layer_moe(enc_tw, lw, 0, chunk_n, layer_k,
+                                     off_prefill_wave_ids_, layer_topk_weights_off, dst_moe_off,
                                      cur_prefetch.side, slot_off, kNoTopkSlots,
                                      act.prefill_math);
                     if (has_moe_out) {
@@ -1165,10 +1182,10 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         first_wave = false;
                     }
                     encode_layer_moe(
-                        enc2, lw, w0, w1 - w0, cfg_.top_k_experts,
-                        off_topk_ids_ + static_cast<std::size_t>(w0) * cfg_.top_k_experts * 4,
-                        off_topk_weights_ +
-                            static_cast<std::size_t>(w0) * cfg_.top_k_experts * 4,
+                        enc2, lw, w0, w1 - w0, layer_k,
+                        layer_topk_ids_off + static_cast<std::size_t>(w0) * layer_k * 4,
+                        layer_topk_weights_off +
+                            static_cast<std::size_t>(w0) * layer_k * 4,
                         off_moe_out_ + static_cast<std::size_t>(w0) * cfg_.d_model * 2,
                         cur_prefetch.side, slot_off, kNoTopkSlots, act.prefill_math);
                     const bool last_wave = w1 == chunk_n;

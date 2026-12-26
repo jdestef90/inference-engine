@@ -919,6 +919,10 @@ private:
             ropts.shared_shader_runtime = shared_rt;
             if constexpr (std::is_same_v<MoeRunnerOptions, core::Qwen35MoeRunnerOptions>) {
                 ropts.moe_topk = cfg_.moe_topk;
+            } else if (cfg_.moe_topk.enabled()) {
+                throw std::runtime_error(
+                    "--moe-top-k/--moe-top-p is currently only supported on "
+                    "Qwen3.5/3.6/Qwen3Next MoE runners");
             }
             moe_runner_ = make_runner_with_chunk_fallback<MoeRunner>(
                 ropts, [this](const MoeRunnerOptions& opts) {
@@ -940,6 +944,11 @@ private:
             return;
         }
 
+        if (cfg_.moe_topk.enabled()) {
+            throw std::runtime_error(
+                "--moe-top-k/--moe-top-p is currently only supported on "
+                "Qwen3.5/3.6/Qwen3Next MoE runners");
+        }
         pool_ = std::make_unique<core::RamResidentModelPool>(
             core::RamResidentModelPool::load(pack, ledger_, /*scratch_bytes=*/0));
         DenseRunnerOptions ropts;
@@ -1548,6 +1557,11 @@ private:
         ensure_metadata_from(entry, pack);
         if (!Qwen4ExpTraits::supports_arch(meta_arch_)) {
             throw std::runtime_error(Qwen4ExpTraits::kUnsupportedMsg);
+        }
+        if (cfg_.moe_topk.enabled()) {
+            throw std::runtime_error(
+                "--moe-top-k/--moe-top-p is currently only supported on "
+                "Qwen3.5/3.6/Qwen3Next MoE runners");
         }
         if (on_keepalive) on_keepalive();
         const auto t0 = std::chrono::steady_clock::now();

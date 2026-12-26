@@ -212,20 +212,12 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             spec_k_cfg.max_k = static_cast<std::uint32_t>(std::stoul(need_val("--spec-max-k")));
         } else if (a == "--no-adaptive-k") {
             spec_k_cfg.enabled = false;
-        } else if (a == "--moe-top-k") {
-            const long long v = std::stoll(need_val("--moe-top-k"));
-            if (v < 0) {
-                std::cerr << "m1infer bench: --moe-top-k must be >= 0\n";
+        } else if (std::string moe_err;
+                   m1infer::cli::parse_moe_topk_option(a, args, i, moe_topk, moe_err)) {
+            if (!moe_err.empty()) {
+                std::cerr << "m1infer bench: " << moe_err << "\n";
                 return 2;
             }
-            moe_topk.top_k = static_cast<std::uint32_t>(v);
-        } else if (a == "--moe-top-p") {
-            const float v = std::stof(need_val("--moe-top-p"));
-            if (std::isnan(v) || std::isinf(v) || v <= 0.0f || v > 1.0f) {
-                std::cerr << "m1infer bench: --moe-top-p must be in (0, 1]\n";
-                return 2;
-            }
-            moe_topk.top_p = v;
         } else {
             std::cerr << "m1infer bench: unknown option '" << a << "'\n";
             return 2;
@@ -307,6 +299,13 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             std::cerr << "m1infer bench: --subagent-handoff is not wired for "
                       << bench_pack.architecture()
                       << " (wired for the qwen35 dense and qwen4exp bench paths)\n";
+            return 2;
+        }
+        if (moe_topk.enabled() && bench_pack.architecture() != "qwen35moe" &&
+            bench_pack.architecture() != "qwen3next") {
+            std::cerr << "m1infer bench: --moe-top-k/--moe-top-p is currently only "
+                         "supported on Qwen3.5/3.6/Qwen3Next MoE runners (got "
+                      << bench_pack.architecture() << ")\n";
             return 2;
         }
         if (bench_pack.architecture() == "qwen4exp") {
