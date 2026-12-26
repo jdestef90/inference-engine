@@ -369,6 +369,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
                 params, slots_mtl, slots_off_t);
         }
 
+        se.barrier_if_concurrent();
+
         for (std::uint32_t t = 0; t < num_tokens; ++t) {
             const NSUInteger out_off_t = out_offset + static_cast<std::size_t>(t) * out_stride;
             const NSUInteger ids_off_t = topk_ids_offset + static_cast<std::size_t>(t) * ids_stride;
@@ -401,6 +403,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+        se.barrier_if_concurrent();
+
         // 2. Indirect Tiled Gather-GEMM (Gate + Up + Activation)
         [enc setComputePipelineState:impl_->gemm_pipeline("moe_gate_up_gemm", d_model)];
         [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
@@ -414,6 +418,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         [enc dispatchThreadgroupsWithIndirectBuffer:scratch_mtl
                                indirectBufferOffset:scratch_offset + lay.indirect_gate_up_off
                               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        se.barrier_if_concurrent();
 
         // 3. Indirect Tiled Gather-GEMM (Down)
         [enc setComputePipelineState:impl_->gemm_pipeline("moe_down_gemm", d_ff_exp)];
@@ -430,6 +436,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         [enc dispatchThreadgroupsWithIndirectBuffer:scratch_mtl
                                indirectBufferOffset:scratch_offset + lay.indirect_down_off
                               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        se.barrier_if_concurrent();
 
         // 4. Deterministic FP32 top-k weighted reduction
         [enc setComputePipelineState:impl_->pipeline("moe_reduce_tokens")];

@@ -79,6 +79,26 @@ inline void encode_linear(metal::DenseKernels& kernels,
                           y_offset, M, N, K, x_is_f16, y_is_f16, force_gemm);
 }
 
+inline void encode_linear_add(metal::DenseKernels& kernels,
+                              void* cmd_buf,
+                              const TensorSlice& w,
+                              const void* x_buf,
+                              std::size_t x_offset,
+                              void* y_buf,
+                              std::size_t y_offset,
+                              void* tmp_buf,
+                              std::size_t tmp_offset,
+                              std::uint32_t M,
+                              bool x_is_f16 = true,
+                              bool y_is_f16 = true,
+                              bool force_gemm = false) {
+    const std::uint32_t K = static_cast<std::uint32_t>(w.ne[0]);
+    const std::uint32_t N = static_cast<std::uint32_t>(w.ne[1]);
+    kernels.encode_linear_add(cmd_buf, w.qtype, w.mtl_buffer, w.offset, x_buf, x_offset, y_buf,
+                              y_offset, tmp_buf, tmp_offset, M, N, K, x_is_f16, y_is_f16,
+                              force_gemm);
+}
+
 // Fuse several projections that read the same x into one dispatch (M == 1
 // decode only; the kernel falls back to sequential dispatches otherwise).
 // force_gemm keeps a prefill chunk on the tiled GEMM for every M, so a

@@ -30,6 +30,24 @@ struct GemvMultiParams {
     if ((M_VAL) > 6u) { const uint m = 6u; (SUM_B).z += (EXPR_FOR_M); } \
     if ((M_VAL) > 7u) { const uint m = 7u; (SUM_B).w += (EXPR_FOR_M); }
 
+inline void gemv_store_or_add_f32(device void* y, size_t idx, float val,
+                                  bool y_f16, bool add_to_y) {
+    if (add_to_y) {
+        val += load_act_f32(y, idx, y_f16);
+    }
+    store_act_f32(y, idx, val, y_f16);
+}
+
+#define GEMV_BATCH_STORE_8_ADD(Y_BUF, M_VAL, N_VAL, ROW_IDX, SUM_A, SUM_B, Y_F16, ADD_TO_Y) \
+    (SUM_A) = simd_sum(SUM_A); \
+    (SUM_B) = simd_sum(SUM_B); \
+    if (tiisg == 0u) { \
+        for (uint m = 0u; m < (M_VAL); ++m) { \
+            gemv_store_or_add_f32((Y_BUF), size_t(m) * (N_VAL) + (ROW_IDX), \
+                                  (m < 4u) ? (SUM_A)[m] : (SUM_B)[m - 4u], (Y_F16), (ADD_TO_Y)); \
+        } \
+    }
+
 #define GEMV_BATCH_STORE_8(Y_BUF, M_VAL, N_VAL, ROW_IDX, SUM_A, SUM_B, Y_F16) \
     (SUM_A) = simd_sum(SUM_A); \
     (SUM_B) = simd_sum(SUM_B); \
@@ -283,10 +301,11 @@ kernel void gemv_batch_q8_0(device const block_q8_0* W [[buffer(0)]],
         a2 = simd_sum(a2);
         a3 = simd_sum(a3);
         if (tiisg == 0u) {
-            if (row0 + 0u < p.N) store_act_f32(y, row0 + 0u, a0, y_f16);
-            if (row0 + 1u < p.N) store_act_f32(y, row0 + 1u, a1, y_f16);
-            if (row0 + 2u < p.N) store_act_f32(y, row0 + 2u, a2, y_f16);
-            if (row0 + 3u < p.N) store_act_f32(y, row0 + 3u, a3, y_f16);
+            const bool add_to_y = (p.flags & 4u) != 0;
+            if (row0 + 0u < p.N) gemv_store_or_add_f32(y, row0 + 0u, a0, y_f16, add_to_y);
+            if (row0 + 1u < p.N) gemv_store_or_add_f32(y, row0 + 1u, a1, y_f16, add_to_y);
+            if (row0 + 2u < p.N) gemv_store_or_add_f32(y, row0 + 2u, a2, y_f16, add_to_y);
+            if (row0 + 3u < p.N) gemv_store_or_add_f32(y, row0 + 3u, a3, y_f16, add_to_y);
         }
         return;
     }
@@ -308,7 +327,7 @@ kernel void gemv_batch_q8_0(device const block_q8_0* W [[buffer(0)]],
             gemv_batch_q8_0_exact(x, uint(m) * K, xk, x_f16, q0, q1, d));
     }
 
-    GEMV_BATCH_STORE_8(y, M, p.N, row, sum_a, sum_b, y_f16);
+    GEMV_BATCH_STORE_8_ADD(y, M, p.N, row, sum_a, sum_b, y_f16, (p.flags & 4u) != 0);
 }
 
 kernel void gemv_batch_q4_k(device const block_q4_k* W [[buffer(0)]],
@@ -387,9 +406,10 @@ kernel void gemv_batch_q4_k(device const block_q4_k* W [[buffer(0)]],
         sa = simd_sum(sa);
         sb = simd_sum(sb);
         if (tiisg == 0u) {
+            const bool add_to_y = (p.flags & 4u) != 0;
             for (uint m = 0u; m < M; ++m) {
-                store_act_f32(y, size_t(m) * p.N + row,
-                              (m < 4u) ? sa[m] : sb[m - 4u], y_f16);
+                gemv_store_or_add_f32(y, size_t(m) * p.N + row,
+                                      (m < 4u) ? sa[m] : sb[m - 4u], y_f16, add_to_y);
             }
         }
         return;
@@ -502,9 +522,10 @@ kernel void gemv_batch_q4_k(device const block_q4_k* W [[buffer(0)]],
         sa = simd_sum(sa); \
         sb = simd_sum(sb); \
         if (tiisg == 0u && row0 + (R) < p.N) { \
+            const bool add_to_y = (p.flags & 4u) != 0; \
             for (uint m = 0u; m < M; ++m) { \
-                store_act_f32(y, size_t(m) * p.N + row0 + (R), \
-                              (m < 4u) ? sa[m] : sb[m - 4u], y_f16); \
+                gemv_store_or_add_f32(y, size_t(m) * p.N + row0 + (R), \
+                                      (m < 4u) ? sa[m] : sb[m - 4u], y_f16, add_to_y); \
             } \
         } \
     }
@@ -726,10 +747,11 @@ kernel void gemv_batch_q5_k_m1(device const block_q5_k* W [[buffer(0)]],
     a2 = simd_sum(a2);
     a3 = simd_sum(a3);
     if (tiisg == 0u) {
-        if (row0 + 0u < p.N) store_act_f32(y, row0 + 0u, a0, y_f16);
-        if (row0 + 1u < p.N) store_act_f32(y, row0 + 1u, a1, y_f16);
-        if (row0 + 2u < p.N) store_act_f32(y, row0 + 2u, a2, y_f16);
-        if (row0 + 3u < p.N) store_act_f32(y, row0 + 3u, a3, y_f16);
+        const bool add_to_y = (p.flags & 4u) != 0;
+        if (row0 + 0u < p.N) gemv_store_or_add_f32(y, row0 + 0u, a0, y_f16, add_to_y);
+        if (row0 + 1u < p.N) gemv_store_or_add_f32(y, row0 + 1u, a1, y_f16, add_to_y);
+        if (row0 + 2u < p.N) gemv_store_or_add_f32(y, row0 + 2u, a2, y_f16, add_to_y);
+        if (row0 + 3u < p.N) gemv_store_or_add_f32(y, row0 + 3u, a3, y_f16, add_to_y);
     }
 }
 
@@ -768,11 +790,12 @@ kernel void gemv_batch_q5_k_m5(device const block_q5_k* W [[buffer(0)]],
     sa = simd_sum(sa);
     a4 = simd_sum(a4);
     if (tiisg == 0u) {
-        store_act_f32(y, size_t(0u) * p.N + row, sa.x, y_f16);
-        store_act_f32(y, size_t(1u) * p.N + row, sa.y, y_f16);
-        if (M > 2u) store_act_f32(y, size_t(2u) * p.N + row, sa.z, y_f16);
-        if (M > 3u) store_act_f32(y, size_t(3u) * p.N + row, sa.w, y_f16);
-        if (M > 4u) store_act_f32(y, size_t(4u) * p.N + row, a4, y_f16);
+        const bool add_to_y = (p.flags & 4u) != 0;
+        gemv_store_or_add_f32(y, size_t(0u) * p.N + row, sa.x, y_f16, add_to_y);
+        gemv_store_or_add_f32(y, size_t(1u) * p.N + row, sa.y, y_f16, add_to_y);
+        if (M > 2u) gemv_store_or_add_f32(y, size_t(2u) * p.N + row, sa.z, y_f16, add_to_y);
+        if (M > 3u) gemv_store_or_add_f32(y, size_t(3u) * p.N + row, sa.w, y_f16, add_to_y);
+        if (M > 4u) gemv_store_or_add_f32(y, size_t(4u) * p.N + row, a4, y_f16, add_to_y);
     }
 }
 
@@ -821,8 +844,10 @@ kernel void gemv_batch_q5_k(device const block_q5_k* W [[buffer(0)]],
     sa = simd_sum(sa);
     sb = simd_sum(sb);
     if (tiisg == 0u) {
+        const bool add_to_y = (p.flags & 4u) != 0;
         for (uint m = 0u; m < M; ++m) {
-            store_act_f32(y, size_t(m) * p.N + row, (m < 4u) ? sa[m] : sb[m - 4u], y_f16);
+            gemv_store_or_add_f32(y, size_t(m) * p.N + row,
+                                  (m < 4u) ? sa[m] : sb[m - 4u], y_f16, add_to_y);
         }
     }
 }
@@ -872,10 +897,11 @@ kernel void gemv_batch_q6_k_m1(device const block_q6_k* W [[buffer(0)]],
     a2 = simd_sum(a2);
     a3 = simd_sum(a3);
     if (tiisg == 0u) {
-        if (row0 + 0u < p.N) store_act_f32(y, row0 + 0u, a0, y_f16);
-        if (row0 + 1u < p.N) store_act_f32(y, row0 + 1u, a1, y_f16);
-        if (row0 + 2u < p.N) store_act_f32(y, row0 + 2u, a2, y_f16);
-        if (row0 + 3u < p.N) store_act_f32(y, row0 + 3u, a3, y_f16);
+        const bool add_to_y = (p.flags & 4u) != 0;
+        if (row0 + 0u < p.N) gemv_store_or_add_f32(y, row0 + 0u, a0, y_f16, add_to_y);
+        if (row0 + 1u < p.N) gemv_store_or_add_f32(y, row0 + 1u, a1, y_f16, add_to_y);
+        if (row0 + 2u < p.N) gemv_store_or_add_f32(y, row0 + 2u, a2, y_f16, add_to_y);
+        if (row0 + 3u < p.N) gemv_store_or_add_f32(y, row0 + 3u, a3, y_f16, add_to_y);
     }
 }
 
@@ -915,11 +941,12 @@ kernel void gemv_batch_q6_k_m5(device const block_q6_k* W [[buffer(0)]],
     sa = simd_sum(sa);
     a4 = simd_sum(a4);
     if (tiisg == 0u) {
-        store_act_f32(y, size_t(0u) * p.N + row, sa.x, y_f16);
-        store_act_f32(y, size_t(1u) * p.N + row, sa.y, y_f16);
-        if (M > 2u) store_act_f32(y, size_t(2u) * p.N + row, sa.z, y_f16);
-        if (M > 3u) store_act_f32(y, size_t(3u) * p.N + row, sa.w, y_f16);
-        if (M > 4u) store_act_f32(y, size_t(4u) * p.N + row, a4, y_f16);
+        const bool add_to_y = (p.flags & 4u) != 0;
+        gemv_store_or_add_f32(y, size_t(0u) * p.N + row, sa.x, y_f16, add_to_y);
+        gemv_store_or_add_f32(y, size_t(1u) * p.N + row, sa.y, y_f16, add_to_y);
+        if (M > 2u) gemv_store_or_add_f32(y, size_t(2u) * p.N + row, sa.z, y_f16, add_to_y);
+        if (M > 3u) gemv_store_or_add_f32(y, size_t(3u) * p.N + row, sa.w, y_f16, add_to_y);
+        if (M > 4u) gemv_store_or_add_f32(y, size_t(4u) * p.N + row, a4, y_f16, add_to_y);
     }
 }
 
@@ -969,8 +996,10 @@ kernel void gemv_batch_q6_k(device const block_q6_k* W [[buffer(0)]],
     sa = simd_sum(sa);
     sb = simd_sum(sb);
     if (tiisg == 0u) {
+        const bool add_to_y = (p.flags & 4u) != 0;
         for (uint m = 0u; m < M; ++m) {
-            store_act_f32(y, size_t(m) * p.N + row, (m < 4u) ? sa[m] : sb[m - 4u], y_f16);
+            gemv_store_or_add_f32(y, size_t(m) * p.N + row,
+                                  (m < 4u) ? sa[m] : sb[m - 4u], y_f16, add_to_y);
         }
     }
 }
@@ -1140,9 +1169,10 @@ kernel void gemv_batch_iq4_xs(device const block_iq4_xs* W [[buffer(0)]],
         sa = simd_sum(sa); \
         sb = simd_sum(sb); \
         if (tiisg == 0u && row0 + (R) < p.N) { \
+            const bool add_to_y = (p.flags & 4u) != 0; \
             for (uint m = 0u; m < M; ++m) { \
-                store_act_f32(y, size_t(m) * p.N + row0 + (R), \
-                              (m < 4u) ? sa[m] : sb[m - 4u], y_f16); \
+                gemv_store_or_add_f32(y, size_t(m) * p.N + row0 + (R), \
+                                      (m < 4u) ? sa[m] : sb[m - 4u], y_f16, add_to_y); \
             } \
         } \
     }

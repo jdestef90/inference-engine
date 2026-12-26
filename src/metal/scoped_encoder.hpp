@@ -27,6 +27,15 @@ struct ScopedComputeEncoder {
         }
     }
 
+    // Emits a buffer memory barrier only when reusing an already-open
+    // MTLDispatchTypeConcurrent encoder. Serial encoders and freshly-owned
+    // per-op encoders pay zero extra barrier overhead.
+    void barrier_if_concurrent() const {
+        if (!owns && enc != nil && enc.dispatchType == MTLDispatchTypeConcurrent) {
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+    }
+
     ScopedComputeEncoder(const ScopedComputeEncoder&) = delete;
     ScopedComputeEncoder& operator=(const ScopedComputeEncoder&) = delete;
 };

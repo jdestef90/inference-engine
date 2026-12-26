@@ -238,6 +238,7 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
         const NSUInteger tg_count = (qkv_dim + threads_per_tg - 1) / threads_per_tg;
         [enc dispatchThreadgroups:MTLSizeMake(tg_count, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(threads_per_tg, 1, 1)];
+        se.barrier_if_concurrent();
     }
 
     if (n_tokens <= 4u) {
@@ -313,6 +314,7 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
 
         [enc dispatchThreadgroups:MTLSizeMake(n_chunks, cfg.n_v_heads, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        se.barrier_if_concurrent();
     }
 
     // Pass 3: inter-chunk FP32 state carry + output (n_v_heads * (d_head / 32) TGs)
@@ -333,6 +335,7 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
         const NSUInteger n_d_tiles = cfg.d_head / 32u;
         [enc dispatchThreadgroups:MTLSizeMake(cfg.n_v_heads, n_d_tiles, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        se.barrier_if_concurrent();
     }
 
     // Pass 4: RMSNorm + SiLU(gate) -> out_f16

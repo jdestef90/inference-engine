@@ -291,6 +291,7 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
                                 /*out_is_f16=*/true);
         norm_buf = sb;
         norm_off = off_norm_;
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
     }
 
     // 2. Q(+gate) / K / V projections.
@@ -299,6 +300,7 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
     const TensorSlice qkv_projs[3] = {weights.attn_q, weights.attn_k, weights.attn_v};
     const std::size_t qkv_y[3] = {off_q_gate_, off_k_, off_v_};
     encode_linear_multi(kernels_, cmd_buf, qkv_projs, qkv_y, 3, sb, norm_buf, norm_off, M);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
 
     // 3. Split the interleaved per-head [q, gate] rows.
     kernels_.encode_deinterleave_q_gate(cmd_buf,
@@ -307,8 +309,9 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
                                        sb, off_gate_,
                                        M, cfg_.n_q_heads, cfg_.d_head,
                                        /*io_is_f16=*/true);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
 
-    // 4. Per-head Q and K RMSNorm.
+    // 4. Per-head Q and K RMSNorm (disjoint buffers; overlap concurrently).
     kernels_.encode_rmsnorm(cmd_buf,
                             sb, off_q_,
                             weights.attn_q_norm.mtl_buffer, weights.attn_q_norm.offset,
@@ -325,8 +328,9 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
                             /*weight_offset=*/0.0f,
                             /*x_is_f16=*/true, /*weight_is_f16=*/false,
                             /*out_is_f16=*/true);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
 
-    // 5. Partial NeoX RoPE.
+    // 5. Partial NeoX RoPE (disjoint buffers; overlap concurrently).
     kernels_.encode_rope(cmd_buf,
                          sb, off_q_, sb, off_q_,
                          nullptr, 0,
@@ -339,6 +343,7 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
                          M, cfg_.n_kv_heads, cfg_.d_head, cfg_.rope_rot_dim,
                          chunk.start_pos, cfg_.rope_freq_base, 1.0f,
                          /*is_neox=*/true, /*io_is_f16=*/true);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
 
     // 6. KV append.
     paged_attn_.append_kv_offset(cmd_buf, attn_cfg_,
@@ -346,6 +351,7 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
                                 sb, off_v_,
                                 kv.k_pages, kv.v_pages, kv.page_table,
                                 chunk.start_pos, M);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
 
     // 7. Indexer K projection + cache append (every chunk: a later chunk that
     // crosses the top-k threshold still needs the full history), then selection
@@ -357,9 +363,11 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
 
         ix.encode_f16_to_bf16(cmd_buf, norm_buf, norm_off, sb, off_idx_bf16_,
                               M * cfg_.d_model);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
         ix.encode_matmul_bf16_nt(cmd_buf, sb, off_idx_bf16_,
                                 iw.k_proj.mtl_buffer, iw.k_proj.offset,
                                 sb, off_idx_k_, M, idx_k_dim, cfg_.d_model);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
         kernels_.encode_rmsnorm(cmd_buf,
                                 sb, off_idx_k_,
                                 iw.k_norm.mtl_buffer, iw.k_norm.offset,
@@ -368,11 +376,13 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
                                 /*weight_offset=*/0.0f,
                                 /*x_is_f16=*/false, /*weight_is_f16=*/false,
                                 /*out_is_f16=*/false);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
         ix.encode_f32_to_f16(cmd_buf, sb, off_idx_k_,
                             indexer->cache->k_cache,
                             static_cast<std::size_t>(chunk.start_pos) * idx_k_dim *
                                 sizeof(std::uint16_t),
                             M * idx_k_dim);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
 
         if (n_blocks > top_k) {
             const std::size_t scores_bytes =
@@ -389,6 +399,7 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
             ix.encode_matmul_bf16_nt(cmd_buf, sb, off_idx_bf16_,
                                     iw.q_proj.mtl_buffer, iw.q_proj.offset,
                                     sb, off_idx_q_, M, idx_dim, cfg_.d_model);
+            kernels_.encode_barrier_if_concurrent(cmd_buf);
             kernels_.encode_rmsnorm(cmd_buf,
                                     sb, off_idx_q_,
                                     iw.q_norm.mtl_buffer, iw.q_norm.offset,
@@ -397,6 +408,7 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
                                     /*weight_offset=*/0.0f,
                                     /*x_is_f16=*/false, /*weight_is_f16=*/false,
                                     /*out_is_f16=*/false);
+            kernels_.encode_barrier_if_concurrent(cmd_buf);
 
             const float indexer_scale = 1.0f / std::sqrt(static_cast<float>(D));
             for (std::uint32_t t0 = 0; t0 < M; t0 += kIndexerQueryTile) {
@@ -407,11 +419,13 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
                                  idx_scores_.native_buffer(), 0,
                                  tn, kv_len, n_blocks, cr, H, D,
                                  chunk.start_pos + t0, indexer_scale);
+                kernels_.encode_barrier_if_concurrent(cmd_buf);
                 ix.encode_topk(cmd_buf,
                                idx_scores_.native_buffer(), 0,
                                idx_selection_.native_buffer(),
                                static_cast<std::size_t>(t0) * top_k * sizeof(std::uint32_t),
                                tn, n_blocks, top_k);
+                kernels_.encode_barrier_if_concurrent(cmd_buf);
             }
 
             const float attn_scale = attn_cfg_.attn_scale != 0.0f
@@ -493,24 +507,22 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
     }
 
     // 9. Sigmoid gate, output projection, residual.
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
     kernels_.encode_sigmoid_mul(cmd_buf,
                                 sb, off_attn_out_,
                                 sb, off_gate_,
                                 sb, off_attn_out_,
                                 M * q_dim,
                                 /*io_is_f16=*/true);
-
-    encode_linear(kernels_, cmd_buf, weights.attn_output,
-                  sb, off_attn_out_, sb, off_proj_, M);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
 
     if (residual_add_) {
-        kernels_.encode_residual_add(cmd_buf,
-                                     x_buf, x_off,
-                                     sb, off_proj_,
-                                     x_buf, x_off,
-                                     M * cfg_.d_model, 1.0f,
-                                     /*io_is_f16=*/true);
+        encode_linear_add(kernels_, cmd_buf, weights.attn_output,
+                          sb, off_attn_out_, x_buf, x_off, sb, off_proj_, M);
     } else {
+        encode_linear(kernels_, cmd_buf, weights.attn_output,
+                      sb, off_attn_out_, sb, off_proj_, M);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
         // Sublayer contract: hand back the projection alone. residual_add_op
         // with a = b = src and scale 0 is an exact F16 copy.
         kernels_.encode_residual_add(cmd_buf,

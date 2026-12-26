@@ -309,6 +309,7 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
     kernels_.encode_rmsnorm(cmd_buf, x_buf, x_off, lw.attn_norm.mtl_buffer, lw.attn_norm.offset,
                             sb, off_norm_, M, cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false,
                             true);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
 
     if (!lw.is_full_attention) {
         {
@@ -323,6 +324,7 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
             // is a safe staging area: it is only written by the GDN op below.
             encode_linear(kernels_, cmd_buf, lw.ssm_ba, sb, off_norm_, sb, off_attn_out_, M, true,
                           true, prefill_math);
+            kernels_.encode_barrier_if_concurrent(cmd_buf);
             const auto ssm = cfg_.ssm_config();
             kernels_.encode_deinterleave_q_gate(cmd_buf, sb, off_attn_out_, sb, off_beta_, sb,
                                                off_alpha_, M, ssm.n_k_heads, 2, true);
@@ -332,6 +334,7 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
             encode_linear(kernels_, cmd_buf, lw.ssm_beta, sb, off_norm_, sb, off_beta_, M, true,
                           true, prefill_math);
         }
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
         const std::size_t ssm_idx = state.layer_state_index[lw.layer_idx];
         auto& ssm_state = state.ssm_states[ssm_idx];
         if (M > 1) {
@@ -362,8 +365,9 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                             lw.ssm_dt_bias.offset, lw.ssm_norm.mtl_buffer, lw.ssm_norm.offset,
                             ssm_state, sb, off_attn_out_, M,
                             wy_scratch_.native_buffer(), 0, wy_scratch_.size());
-        encode_linear(kernels_, cmd_buf, lw.ssm_out, sb, off_attn_out_, sb, off_norm_, M, true,
-                      true, prefill_math);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
+        encode_linear_add(kernels_, cmd_buf, lw.ssm_out, sb, off_attn_out_, x_buf, x_off,
+                          sb, off_norm_, M, true, true, prefill_math);
     } else {
         encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_qkv_, M, true, true,
                       prefill_math);
@@ -371,42 +375,49 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                       prefill_math);
         encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M, true, true,
                       prefill_math);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
         kernels_.encode_deinterleave_q_gate(cmd_buf, sb, off_qkv_, sb, off_q_, sb, off_gate_, M,
                                             cfg_.n_q_heads, cfg_.d_head, true);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
         kernels_.encode_rmsnorm(cmd_buf, sb, off_q_, lw.attn_q_norm.mtl_buffer,
                                 lw.attn_q_norm.offset, sb, off_q_, M * cfg_.n_q_heads, cfg_.d_head,
                                 cfg_.rms_norm_eps, 0.0f, true, false, true);
         kernels_.encode_rmsnorm(cmd_buf, sb, off_k_, lw.attn_k_norm.mtl_buffer,
                                 lw.attn_k_norm.offset, sb, off_k_, M * cfg_.n_kv_heads, cfg_.d_head,
                                 cfg_.rms_norm_eps, 0.0f, true, false, true);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
         kernels_.encode_rope(cmd_buf, sb, off_q_, sb, off_q_, nullptr, 0, M, cfg_.n_q_heads,
                              cfg_.d_head, cfg_.rope_rot_dim, act.start_pos, cfg_.rope_freq_base,
                              1.0f, true, true);
         kernels_.encode_rope(cmd_buf, sb, off_k_, sb, off_k_, nullptr, 0, M, cfg_.n_kv_heads,
                              cfg_.d_head, cfg_.rope_rot_dim, act.start_pos, cfg_.rope_freq_base,
                              1.0f, true, true);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
         const std::size_t kv_idx = state.layer_state_index[lw.layer_idx];
         auto& kv = state.attn_kv[kv_idx];
         const std::uint32_t kv_len = act.start_pos + M;
         paged_attn_.append_kv_offset(cmd_buf, state.attn_cfg, sb, off_k_, sb, off_v_, kv.k_buf(),
                                      kv.v_buf(), state.page_table_buf.native_buffer(),
                                      act.start_pos, M);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
         paged_attn_.forward_offset_split_auto(
             cmd_buf, state.attn_cfg, sb, off_q_, kv.k_buf(), kv.v_buf(),
             state.page_table_buf.native_buffer(), sb, off_attn_out_, act.start_pos, M, kv_len,
             prefill_math);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
         kernels_.encode_sigmoid_mul(cmd_buf, sb, off_attn_out_, sb, off_gate_, sb, off_attn_out_,
                                     M * cfg_.n_q_heads * cfg_.d_head, true);
-        encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M, true,
-                      true, prefill_math);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
+        encode_linear_add(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, x_buf, x_off,
+                          sb, off_norm_, M, true, true, prefill_math);
     }
 
-    // Residual + post-attention norm + router logits.
-    kernels_.encode_residual_add(cmd_buf, x_buf, x_off, sb, off_norm_, x_buf, x_off,
-                                 M * cfg_.d_model, 1.0f, true);
+    // Post-attention norm + router logits (residual already fused above).
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
     kernels_.encode_rmsnorm(cmd_buf, x_buf, x_off, lw.post_attention_norm.mtl_buffer,
                             lw.post_attention_norm.offset, sb, off_norm_, M, cfg_.d_model,
                             cfg_.rms_norm_eps, 0.0f, true, false, true);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
     encode_linear(kernels_, cmd_buf, lw.router, sb, off_norm_, sb, off_router_logits_, M, true,
                   false, prefill_math);
     encode_linear(kernels_, cmd_buf, lw.shexp_gate_inp, sb, off_norm_, sb, off_shexp_scalar_, M,
@@ -426,6 +437,7 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                 off_router_logits_ + static_cast<std::size_t>(t) * n_exp * sizeof(float);
             kernels_.encode_topk(cmd_buf, sb, logits_off_t, sb, off_router_candidates_, sb,
                                  off_topk_scratch_, cfg_.n_experts, cfg_.top_k_experts, false);
+            kernels_.encode_barrier_if_concurrent(cmd_buf);
             moe_kernels_.encode_router_finalize(
                 cmd_buf, sb, off_router_candidates_, sb, logits_off_t, sb, rb.slot_table,
                 sb, rb.topk_ids + static_cast<std::size_t>(t) * top_k * sizeof(std::uint32_t),
@@ -445,10 +457,13 @@ void Qwen35MoeRunner::run_shared_expert(void* cmd_buf, const LayerView& lw, std:
         encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, tokens, true, true,
                             prefill_math);
     }
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
     kernels_.encode_swiglu(cmd_buf, sb, off_ffn_gate_, sb, off_ffn_up_, sb, off_ffn_gate_,
                            tokens * cfg_.shared_ff, true);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
     encode_linear(kernels_, cmd_buf, lw.shexp_down, sb, off_ffn_gate_, sb, off_shared_out_,
                   tokens, true, true, prefill_math);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
     kernels_.encode_row_sigmoid_scale_mul(cmd_buf, sb, off_shared_out_, sb, off_shexp_scalar_, sb,
                                           off_shared_out_, tokens, cfg_.d_model, true);
 }
@@ -483,10 +498,12 @@ void Qwen35MoeRunner::encode_residual_adds(void* cmd, std::uint32_t chunk_n, boo
     if (add_moe_out) {
         kernels_.encode_residual_add(cmd, sb, off_hidden_, sb, off_moe_out_, sb, off_hidden_,
                                      count, 1.0f, true);
+        kernels_.encode_barrier_if_concurrent(cmd);
     }
     if (add_moe_out2) {
         kernels_.encode_residual_add(cmd, sb, off_hidden_, sb, off_moe_out2_, sb, off_hidden_,
                                      count, 1.0f, true);
+        kernels_.encode_barrier_if_concurrent(cmd);
     }
     kernels_.encode_residual_add(cmd, sb, off_hidden_, sb, off_shared_out_, sb, off_hidden_,
                                  count, 1.0f, true);
@@ -1525,12 +1542,13 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step_deferred_miss
         // One encoder per layer: the encoder boundary orders layer l against
         // l-1, and the explicit barrier orders the attention phase's writes
         // from the MoE reads that used to live in a separate command buffer.
-        void* enc = kernels_.begin_compute_encoder(cmd);
+        void* enc = kernels_.begin_concurrent_compute_encoder(cmd);
         run_attn_phase(enc, lw, state, act, /*gpu_router=*/true, rb);
         kernels_.encode_barrier(enc);
         run_shared_expert(enc, lw, 1);
         encode_layer_moe(enc, lw, 0, 1, cfg_.top_k_experts, rb.topk_ids, rb.topk_weights,
                          off_moe_out_, 0, rb.slot_table, rb.topk_slots);
+        kernels_.encode_barrier(enc);
         encode_residual_adds(enc, 1, true, false);
         kernels_.end_compute_encoder(enc);
     }

@@ -1959,3 +1959,184 @@ TEST_CASE("Embed lookup, deinterleave_q_gate, and sigmoid_mul ops") {
         }
     }
 }
+
+TEST_CASE("encode_rmsnorm_mul matches CPU reference for raw and sigmoid mul") {
+    TestEnv env;
+    const std::uint32_t rows = 4;
+    const std::uint32_t dim = 256;
+    const std::uint32_t total = rows * dim;
+    const float eps = 1e-5f;
+
+    const auto x_f32 = make_random_f32(total, 3001, 2.0f);
+    const auto w_f32 = make_random_f32(dim, 3002, 1.5f);
+    const auto m_f32 = make_random_f32(total, 3003, 2.0f);
+    std::vector<std::uint16_t> x_f16(total), m_f16(total);
+    for (std::size_t i = 0; i < total; ++i) {
+        x_f16[i] = f32_to_f16(x_f32[i]);
+        m_f16[i] = f32_to_f16(m_f32[i]);
+    }
+
+    ZeroCopyBuffer x_buf(total * sizeof(std::uint16_t));
+    ZeroCopyBuffer w_buf(dim * sizeof(float));
+    ZeroCopyBuffer m_buf(total * sizeof(std::uint16_t));
+    ZeroCopyBuffer out_buf(total * sizeof(std::uint16_t));
+    std::memcpy(x_buf.contents(), x_f16.data(), total * sizeof(std::uint16_t));
+    std::memcpy(w_buf.contents(), w_f32.data(), dim * sizeof(float));
+    std::memcpy(m_buf.contents(), m_f16.data(), total * sizeof(std::uint16_t));
+
+    for (bool sigmoid_mul : {false, true}) {
+        void* cmd = env.kernels.new_command_buffer();
+        env.kernels.encode_rmsnorm_mul(
+            cmd, x_buf.native_buffer(), 0, w_buf.native_buffer(), 0,
+            m_buf.native_buffer(), 0, out_buf.native_buffer(), 0,
+            rows, dim, eps, /*weight_offset=*/0.0f,
+            /*x_is_f16=*/true, /*weight_is_f16=*/false,
+            /*mul_is_f16=*/true, /*out_is_f16=*/true,
+            /*has_weight=*/true, /*sigmoid_mul=*/sigmoid_mul);
+        env.kernels.commit_and_wait(cmd);
+
+        const auto* got = static_cast<const std::uint16_t*>(out_buf.contents());
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            double ss = 0.0;
+            for (std::uint32_t d = 0; d < dim; ++d) {
+                const float v = f16_to_f32(x_f16[r * dim + d]);
+                ss += double(v) * double(v);
+            }
+            const float inv_rms = 1.0f / std::sqrt(float(ss / dim) + eps);
+            for (std::uint32_t d = 0; d < dim; ++d) {
+                const std::uint32_t idx = r * dim + d;
+                const float v = f16_to_f32(x_f16[idx]);
+                const float m = f16_to_f32(m_f16[idx]);
+                const float g = sigmoid_mul ? (1.0f / (1.0f + std::exp(-m))) : m;
+                const float ref = v * inv_rms * w_f32[d] * g;
+                CHECK(std::abs(f16_to_f32(got[idx]) - ref) <= 2e-2f);
+            }
+        }
+    }
+}
+
+TEST_CASE("encode_linear_add matches encode_linear + encode_residual_add") {
+    TestEnv env;
+    const std::uint32_t N = 64;
+    const std::uint32_t K = 256;
+
+    const std::vector<QuantType> types = {
+        QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K};
+    for (QuantType wt : types) {
+        CAPTURE(quant_type_name(wt));
+        const auto qdata = make_random_quant(wt, N, K, 4100 + int(wt));
+        ZeroCopyBuffer w_buf(qdata.bytes.size());
+        std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+
+        for (std::uint32_t M : {1u, 3u, 6u, 16u}) {
+            CAPTURE(M);
+            const auto x_f32 = make_random_f32(static_cast<std::size_t>(M) * K, 4200 + M, 0.5f);
+            const auto acc_f32 = make_random_f32(static_cast<std::size_t>(M) * N, 4300 + M, 0.5f);
+            std::vector<std::uint16_t> x_f16(x_f32.size()), acc_f16(acc_f32.size());
+            for (std::size_t i = 0; i < x_f32.size(); ++i) x_f16[i] = f32_to_f16(x_f32[i]);
+            for (std::size_t i = 0; i < acc_f32.size(); ++i) acc_f16[i] = f32_to_f16(acc_f32[i]);
+
+            ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer y_ref(acc_f16.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer y_fused(acc_f16.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer tmp(acc_f16.size() * sizeof(std::uint16_t));
+            std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+            std::memcpy(y_ref.contents(), acc_f16.data(), acc_f16.size() * sizeof(std::uint16_t));
+            std::memcpy(y_fused.contents(), acc_f16.data(), acc_f16.size() * sizeof(std::uint16_t));
+
+            // Reference: linear -> tmp -> residual_add
+            {
+                void* cmd = env.kernels.new_command_buffer();
+                env.kernels.encode_linear(cmd, wt, w_buf.native_buffer(), 0,
+                                          x_buf.native_buffer(), 0,
+                                          tmp.native_buffer(), 0, M, N, K, true, true);
+                env.kernels.encode_residual_add(cmd, y_ref.native_buffer(), 0,
+                                                tmp.native_buffer(), 0,
+                                                y_ref.native_buffer(), 0, M * N, 1.0f, true);
+                env.kernels.commit_and_wait(cmd);
+            }
+            // Fused: linear_add directly into y_fused
+            {
+                void* cmd = env.kernels.new_command_buffer();
+                env.kernels.encode_linear_add(cmd, wt, w_buf.native_buffer(), 0,
+                                              x_buf.native_buffer(), 0,
+                                              y_fused.native_buffer(), 0,
+                                              tmp.native_buffer(), 0, M, N, K, true, true);
+                env.kernels.commit_and_wait(cmd);
+            }
+
+            const auto* ref = static_cast<const std::uint16_t*>(y_ref.contents());
+            const auto* got = static_cast<const std::uint16_t*>(y_fused.contents());
+            for (std::size_t i = 0; i < acc_f16.size(); ++i) {
+                // Fused epilogue adds in FP32 before a single F16 round, so it
+                // avoids double-rounding dot to F16 before residual add.
+                const float r = f16_to_f32(ref[i]);
+                const float g = f16_to_f32(got[i]);
+                const float tol = std::max(1e-2f, 2e-3f * std::abs(r));
+                CHECK(std::abs(g - r) <= tol);
+            }
+        }
+    }
+}
+
+TEST_CASE("concurrent compute encoder matches serial across repeated stress runs") {
+    TestEnv env;
+    const std::uint32_t M = 1;
+    const std::uint32_t dim = 256;
+    const float eps = 1e-5f;
+
+    const auto x_f32 = make_random_f32(dim, 5001, 1.0f);
+    const auto w_norm = make_random_f32(dim, 5002, 1.0f);
+    const auto qdata = make_random_quant(QuantType::Q8_0, dim, dim, 5003);
+
+    std::vector<std::uint16_t> x_f16(dim);
+    for (std::uint32_t i = 0; i < dim; ++i) x_f16[i] = f32_to_f16(x_f32[i]);
+
+    ZeroCopyBuffer x_serial(dim * sizeof(std::uint16_t));
+    ZeroCopyBuffer x_conc(dim * sizeof(std::uint16_t));
+    ZeroCopyBuffer norm_buf(dim * sizeof(std::uint16_t));
+    ZeroCopyBuffer tmp_buf(dim * sizeof(std::uint16_t));
+    ZeroCopyBuffer w_norm_buf(dim * sizeof(float));
+    ZeroCopyBuffer w_mat_buf(qdata.bytes.size());
+    std::memcpy(x_serial.contents(), x_f16.data(), dim * sizeof(std::uint16_t));
+    std::memcpy(x_conc.contents(), x_f16.data(), dim * sizeof(std::uint16_t));
+    std::memcpy(w_norm_buf.contents(), w_norm.data(), dim * sizeof(float));
+    std::memcpy(w_mat_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+
+    auto run_once = [&](bool concurrent, ZeroCopyBuffer& x_buf) {
+        void* cmd = env.kernels.new_command_buffer();
+        void* enc = concurrent ? env.kernels.begin_concurrent_compute_encoder(cmd)
+                               : env.kernels.begin_compute_encoder(cmd);
+        env.kernels.encode_rmsnorm(enc, x_buf.native_buffer(), 0,
+                                   w_norm_buf.native_buffer(), 0,
+                                   norm_buf.native_buffer(), 0, M, dim, eps);
+        env.kernels.encode_barrier_if_concurrent(enc);
+        env.kernels.encode_linear_add(enc, QuantType::Q8_0, w_mat_buf.native_buffer(), 0,
+                                      norm_buf.native_buffer(), 0,
+                                      x_buf.native_buffer(), 0,
+                                      tmp_buf.native_buffer(), 0, M, dim, dim, true, true);
+        env.kernels.encode_barrier_if_concurrent(enc);
+        env.kernels.encode_rmsnorm_mul(enc, x_buf.native_buffer(), 0,
+                                       w_norm_buf.native_buffer(), 0,
+                                       norm_buf.native_buffer(), 0,
+                                       norm_buf.native_buffer(), 0, M, dim, eps,
+                                       0.0f, true, false, true, true, true, true);
+        env.kernels.encode_barrier_if_concurrent(enc);
+        env.kernels.encode_linear_add(enc, QuantType::Q8_0, w_mat_buf.native_buffer(), 0,
+                                      norm_buf.native_buffer(), 0,
+                                      x_buf.native_buffer(), 0,
+                                      tmp_buf.native_buffer(), 0, M, dim, dim, true, true);
+        env.kernels.end_compute_encoder(enc);
+        env.kernels.commit_and_wait(cmd);
+    };
+
+    for (int iter = 0; iter < 64; ++iter) {
+        run_once(false, x_serial);
+        run_once(true, x_conc);
+        const auto* ref = static_cast<const std::uint16_t*>(x_serial.contents());
+        const auto* got = static_cast<const std::uint16_t*>(x_conc.contents());
+        for (std::uint32_t i = 0; i < dim; ++i) {
+            REQUIRE(got[i] == ref[i]);
+        }
+    }
+}

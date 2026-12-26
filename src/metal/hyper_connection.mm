@@ -261,6 +261,7 @@ struct HyperConnection::Impl {
             count_dispatch();
             [enc dispatchThreadgroups:MTLSizeMake(cfg.n_streams, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            se.barrier_if_concurrent();
         }
 
         // 2. lo_inject = down * xn
@@ -279,6 +280,7 @@ struct HyperConnection::Impl {
             count_dispatch();
             [enc dispatchThreadgroups:MTLSizeMake((threads + tg - 1) / tg, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+            se.barrier_if_concurrent();
         }
 
         // 3. The mix tail: silu -> up -> mix, either fused into one wide
@@ -310,6 +312,7 @@ struct HyperConnection::Impl {
             count_dispatch();
             [enc dispatchThreadgroups:MTLSizeMake((cfg.low_rank + tg - 1) / tg, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+            se.barrier_if_concurrent();
         }
 
         // 3b. gate = up * lo
@@ -325,6 +328,7 @@ struct HyperConnection::Impl {
             count_dispatch();
             [enc dispatchThreadgroups:MTLSizeMake((stream_elems + tg - 1) / tg, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+            se.barrier_if_concurrent();
         }
 
         // 3c. mixed = mean_s xn * sigmoid(gate)
@@ -380,6 +384,7 @@ struct HyperConnection::Impl {
             count_dispatch();
             [enc dispatchThreadgroups:MTLSizeMake(cfg.n_streams, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            se.barrier_if_concurrent();
         }
 
         // 2. lo_inject = down * xn (only the inject rows are consumed here)
@@ -398,6 +403,7 @@ struct HyperConnection::Impl {
             count_dispatch();
             [enc dispatchThreadgroups:MTLSizeMake((threads + tg - 1) / tg, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+            se.barrier_if_concurrent();
         }
 
         // 3. streams[s][d] += sublayer_out[d] * (2 * sigmoid(inject[s]))
@@ -604,6 +610,7 @@ void HyperConnection::mix_batch(void* cmd_buf,
             count_dispatch();
             [enc dispatchThreadgroups:MTLSizeMake(S, tn, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            se.barrier_if_concurrent();
         }
 
         // 2. lo_inject [tn, R + S] = xn [tn, H] * down^T [R + S, H]
@@ -612,6 +619,10 @@ void HyperConnection::mix_batch(void* cmd_buf,
                                   impl_->scratch.native_buffer(), 0,
                                   impl_->scratch.native_buffer(), impl_->lo_offset,
                                   tn, R + S, H);
+        {
+            detail::ScopedComputeEncoder se(cmd_buf);
+            se.barrier_if_concurrent();
+        }
 
         // 3. lo_packed [tn, R] = silu(lo_inject[:, :R] / S)
         {
@@ -626,6 +637,7 @@ void HyperConnection::mix_batch(void* cmd_buf,
             count_dispatch();
             [enc dispatchThreadgroups:MTLSizeMake((total + tg - 1) / tg, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+            se.barrier_if_concurrent();
         }
 
         // 4. gate [tn, H] = lo_packed [tn, R] * up^T [H, R]
@@ -634,6 +646,10 @@ void HyperConnection::mix_batch(void* cmd_buf,
                                   impl_->scratch.native_buffer(), impl_->lo_packed_offset,
                                   impl_->scratch.native_buffer(), impl_->gate_offset,
                                   tn, H, R);
+        {
+            detail::ScopedComputeEncoder se(cmd_buf);
+            se.barrier_if_concurrent();
+        }
 
         // 5. sublayer_input [tn, D] = mean_s xn * sigmoid(gate)
         {
@@ -699,6 +715,7 @@ void HyperConnection::update_batch(void* cmd_buf,
             count_dispatch();
             [enc dispatchThreadgroups:MTLSizeMake(S, tn, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            se.barrier_if_concurrent();
         }
 
         // 2. lo_inject [tn, R + S] = xn [tn, H] * down^T [R + S, H]
@@ -707,6 +724,10 @@ void HyperConnection::update_batch(void* cmd_buf,
                                   impl_->scratch.native_buffer(), 0,
                                   impl_->scratch.native_buffer(), impl_->lo_offset,
                                   tn, R + S, H);
+        {
+            detail::ScopedComputeEncoder se(cmd_buf);
+            se.barrier_if_concurrent();
+        }
 
         // 3. streams[t][s][d] += sublayer_out[t][d] * (2 * sigmoid(inject[t][s]))
         {

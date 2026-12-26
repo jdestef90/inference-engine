@@ -283,7 +283,7 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     const std::string mode = M == 1 ? "decode." : "prefill.";
 
     void* cmd = s.kernels->new_command_buffer();
-    void* enc = s.kernels->begin_compute_encoder(cmd);
+    void* enc = s.kernels->begin_concurrent_compute_encoder(cmd);
     auto barrier = [&](const char* stage) {
         if (prof.enabled()) prof.lap(mode + "ssm." + stage + "_encode");
         s.kernels->encode_barrier(enc);
@@ -395,7 +395,7 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
 
     // ----- Phase 2: shared expert + routed MoE -> HC update(ffn) -----
     cmd = s.kernels->new_command_buffer();
-    enc = s.kernels->begin_compute_encoder(cmd);
+    enc = s.kernels->begin_concurrent_compute_encoder(cmd);
 
     const TensorSlice shexp_projs[2] = {weights.shexp_gate, weights.shexp_up};
     const std::size_t shexp_y[2] = {s.off_shexp_gate, s.off_shexp_up};

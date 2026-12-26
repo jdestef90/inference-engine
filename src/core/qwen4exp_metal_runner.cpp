@@ -1498,7 +1498,7 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     // router. The CPU router top-k reads the router logits, so that is the one
     // hard boundary; everything else is a barrier inside one encoder.
     void* cmd = kernels_.new_command_buffer();
-    void* enc = kernels_.begin_compute_encoder(cmd);
+    void* enc = kernels_.begin_concurrent_compute_encoder(cmd);
     if (prof.enabled()) prof.start();
 
     hyper_connection_.mix_batch(enc, hcfg, lv.hc_attn, streams_.native_buffer(),
@@ -1618,7 +1618,7 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
 
     // Second command buffer: shared expert + routed MoE -> HC update (FFN).
     cmd = kernels_.new_command_buffer();
-    enc = kernels_.begin_compute_encoder(cmd);
+    enc = kernels_.begin_concurrent_compute_encoder(cmd);
 
     run_moe_experts(layer, n_tokens, off_x_ffn_, lv.slot_table_offset, enc);
     kernels_.encode_barrier(enc);
@@ -1897,7 +1897,7 @@ void Qwen4ExpMetalRunner::run_output_head_batch(std::uint32_t n_rows,
     // encoder barrier to eliminate a synchronous CPU<->GPU round trip per verify step.
     {
         void* cmd = kernels_.new_command_buffer();
-        void* enc = kernels_.begin_compute_encoder(cmd);
+        void* enc = kernels_.begin_concurrent_compute_encoder(cmd);
         hyper_connection_.mix_batch(enc, hcfg, output_hc_, streams_.native_buffer(),
                                     spec_head_buf_.native_buffer(), n_rows, 0, 0);
         kernels_.encode_barrier(enc);

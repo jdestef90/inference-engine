@@ -316,16 +316,18 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
                             M, cfg_.d_model, cfg_.rms_norm_eps,
                             /*weight_offset=*/0.0f,
                             /*x_is_f16=*/true, /*w_is_f16=*/false, /*out_is_f16=*/true);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
 
     PrefillStageResult result;
     result.updated_activations = activation_chunk;
 
     if (!lw.is_full_attention) {
-        // GatedDeltaNet SSM layer
+        // GatedDeltaNet SSM layer (4 independent projections overlap concurrently).
         encode_linear(kernels_, cmd_buf, lw.attn_qkv, sb, off_norm_, sb, off_qkv_, M, true, true, prefill_math);
         encode_linear(kernels_, cmd_buf, lw.attn_gate, sb, off_norm_, sb, off_gate_, M, true, true, prefill_math);
         encode_linear(kernels_, cmd_buf, lw.ssm_alpha, sb, off_norm_, sb, off_alpha_, M, true, true, prefill_math);
         encode_linear(kernels_, cmd_buf, lw.ssm_beta, sb, off_norm_, sb, off_beta_, M, true, true, prefill_math);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
 
         const std::size_t ssm_idx = active_prefix_state.layer_state_index[lw.layer_idx];
         auto& ssm_state = active_prefix_state.ssm_states[ssm_idx];
@@ -346,21 +348,26 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
                             sb, off_attn_out_,
                             M,
                             wy_scratch_.native_buffer(), 0, wy_scratch_.size());
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
 
-        encode_linear(kernels_, cmd_buf, lw.ssm_out, sb, off_attn_out_, sb, off_norm_, M, true, true, prefill_math);
+        // 2. Fused MatMul+Add: x = x + ssm_out(attn_out)
+        encode_linear_add(kernels_, cmd_buf, lw.ssm_out, sb, off_attn_out_,
+                          x_buf, x_off, sb, off_norm_, M, true, true, prefill_math);
     } else {
-        // Full-attention layer (Q+gate interleaved, QK norm, partial NeoX RoPE, PagedAttention, sigmoid gate)
+        // Full-attention layer (Q, K, V overlap concurrently).
         encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_qkv_, M, true, true, prefill_math);
         encode_linear(kernels_, cmd_buf, lw.attn_k, sb, off_norm_, sb, off_k_, M, true, true, prefill_math);
         encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M, true, true, prefill_math);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
 
         kernels_.encode_deinterleave_q_gate(cmd_buf,
                                             sb, off_qkv_,
                                             sb, off_q_,
                                             sb, off_gate_,
                                             M, cfg_.n_q_heads, cfg_.d_head, true);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
 
-        // Per-head Q and K RMSNorm
+        // Per-head Q and K RMSNorm (disjoint buffers; overlap concurrently).
         kernels_.encode_rmsnorm(cmd_buf,
                                 sb, off_q_,
                                 lw.attn_q_norm.mtl_buffer, lw.attn_q_norm.offset,
@@ -373,8 +380,9 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
                                 sb, off_k_,
                                 M * cfg_.n_kv_heads, cfg_.d_head, cfg_.rms_norm_eps,
                                 0.0f, true, false, true);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
 
-        // Partial NeoX RoPE
+        // Partial NeoX RoPE (disjoint buffers; overlap concurrently).
         kernels_.encode_rope(cmd_buf,
                              sb, off_q_, sb, off_q_,
                              nullptr, 0,
@@ -387,6 +395,7 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
                              M, cfg_.n_kv_heads, cfg_.d_head, cfg_.rope_rot_dim,
                              activation_chunk.start_pos, cfg_.rope_freq_base, 1.0f,
                              /*is_neox=*/true, /*io_is_f16=*/true);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
 
         const std::size_t kv_idx = active_prefix_state.layer_state_index[lw.layer_idx];
         auto& kv = active_prefix_state.attn_kv[kv_idx];
@@ -399,6 +408,7 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
                                      kv.v_buf(),
                                      active_prefix_state.page_table_buf.native_buffer(),
                                      activation_chunk.start_pos, M);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
 
         paged_attn_.forward_offset_split_auto(cmd_buf, active_prefix_state.attn_cfg,
                                               sb, off_q_,
@@ -407,14 +417,18 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
                                               active_prefix_state.page_table_buf.native_buffer(),
                                               sb, off_attn_out_,
                                               activation_chunk.start_pos, M, kv_len, prefill_math);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
 
         kernels_.encode_sigmoid_mul(cmd_buf,
                                     sb, off_attn_out_,
                                     sb, off_gate_,
                                     sb, off_attn_out_,
                                     M * cfg_.n_q_heads * cfg_.d_head, true);
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
 
-        encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M, true, true, prefill_math);
+        // 2. Fused MatMul+Add: x = x + attn_output(attn_out)
+        encode_linear_add(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_,
+                          x_buf, x_off, sb, off_norm_, M, true, true, prefill_math);
 
         const std::uint32_t p0 = activation_chunk.start_pos / active_prefix_state.page_tokens;
         const std::uint32_t p1 = (kv_len - 1u) / active_prefix_state.page_tokens;
@@ -422,13 +436,7 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
             result.written_kv_pages.push_back(p);
         }
     }
-
-    // 2. Residual add: x = x + attn_or_ssm_proj
-    kernels_.encode_residual_add(cmd_buf,
-                                 x_buf, x_off,
-                                 sb, off_norm_,
-                                 x_buf, x_off,
-                                 M * cfg_.d_model, 1.0f, true);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
 
     // 3. Post-attention RMSNorm -> SwiGLU FFN (aliased over off_qkv_)
     kernels_.encode_rmsnorm(cmd_buf,
@@ -437,25 +445,26 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
                             sb, off_norm_,
                             M, cfg_.d_model, cfg_.rms_norm_eps,
                             0.0f, true, false, true);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
 
     const std::size_t off_ffn_gate = off_qkv_;
     const std::size_t off_ffn_up = align256(off_ffn_gate + static_cast<std::size_t>(M) * cfg_.d_ff * sizeof(std::uint16_t));
 
+    // Gate & Up overlap concurrently.
     encode_linear(kernels_, cmd_buf, lw.ffn_gate, sb, off_norm_, sb, off_ffn_gate, M, true, true, prefill_math);
     encode_linear(kernels_, cmd_buf, lw.ffn_up, sb, off_norm_, sb, off_ffn_up, M, true, true, prefill_math);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
     kernels_.encode_swiglu(cmd_buf,
                            sb, off_ffn_gate,
                            sb, off_ffn_up,
                            sb, off_ffn_gate,
                            M * cfg_.d_ff, true);
-    encode_linear(kernels_, cmd_buf, lw.ffn_down, sb, off_ffn_gate, sb, off_norm_, M, true, true, prefill_math);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
 
-    // 4. Residual add: x = x + ffn_down
-    kernels_.encode_residual_add(cmd_buf,
-                                 x_buf, x_off,
-                                 sb, off_norm_,
-                                 x_buf, x_off,
-                                 M * cfg_.d_model, 1.0f, true);
+    // 4. Fused MatMul+Add: x = x + ffn_down(ffn_gate)
+    encode_linear_add(kernels_, cmd_buf, lw.ffn_down, sb, off_ffn_gate,
+                      x_buf, x_off, sb, off_norm_, M, true, true, prefill_math);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
 
     return result;
 }
@@ -669,6 +678,7 @@ void Qwen35Runner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
                             sb, prefill_runner_->norm_offset(),
                             /*rows=*/1, cfg_.d_model, cfg_.rms_norm_eps,
                             0.0f, /*x_is_f16=*/true, /*w_is_f16=*/false, /*out_is_f16=*/true);
+    kernels_.encode_barrier_if_concurrent(cmd_buf);
 
     // The LM head is a pure M=1 GEMV whose output is immediately reduced to
     // top-k, so it uses the dedicated decode GEMV rather than the small-batch
@@ -708,7 +718,7 @@ PrefillStats Qwen35Runner::prefill(std::span<const std::int32_t> tokens,
         }
 
         void* cmd = kernels_.new_command_buffer();
-        void* enc = kernels_.begin_compute_encoder(cmd);
+        void* enc = kernels_.begin_concurrent_compute_encoder(cmd);
         kernels_.encode_embed_lookup(enc, token_embd_.qtype,
                                      token_embd_.mtl_buffer, token_embd_.offset,
                                      prefill_runner_->token_ids_buffer(),
@@ -716,6 +726,7 @@ PrefillStats Qwen35Runner::prefill(std::span<const std::int32_t> tokens,
                                      prefill_runner_->hidden_buffer(),
                                      prefill_runner_->hidden_offset(),
                                      chunk_n, cfg_.d_model, /*out_is_f16=*/true);
+        kernels_.encode_barrier_if_concurrent(enc);
 
         ActivationChunk act{
             prefill_runner_->hidden_buffer(),
@@ -801,7 +812,7 @@ std::span<const metal::TopKCandidate> Qwen35Runner::decode_step(std::int32_t tok
     } else {
         pending_decode_cmd_[slot] = nullptr;
     }
-    void* enc = kernels_.begin_compute_encoder(cmd);
+    void* enc = kernels_.begin_concurrent_compute_encoder(cmd);
     kernels_.encode_embed_lookup(enc, token_embd_.qtype,
                                  token_embd_.mtl_buffer, token_embd_.offset,
                                  prefill_runner_->token_ids_buffer(),
@@ -809,6 +820,7 @@ std::span<const metal::TopKCandidate> Qwen35Runner::decode_step(std::int32_t tok
                                  prefill_runner_->hidden_buffer(),
                                  prefill_runner_->hidden_offset(),
                                  1u, cfg_.d_model, /*out_is_f16=*/true);
+    kernels_.encode_barrier_if_concurrent(enc);
 
     ActivationChunk act{
         prefill_runner_->hidden_buffer(),
@@ -834,6 +846,7 @@ std::span<const metal::TopKCandidate> Qwen35Runner::decode_step(std::int32_t tok
     }
 
     run_lm_head(enc, 0u);
+    kernels_.encode_barrier_if_concurrent(enc);
     const std::uint32_t k = std::clamp<std::uint32_t>(top_k, 1u, std::min<std::uint32_t>(256u, cfg_.vocab_size));
     kernels_.encode_topk(enc,
                          prefill_runner_->logits_buffer(), prefill_runner_->logits_offset(),

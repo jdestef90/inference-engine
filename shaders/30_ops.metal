@@ -47,6 +47,62 @@ kernel void rmsnorm_f32(device const void* x [[buffer(0)]],
     }
 }
 
+// Fused RMSNorm + elementwise multiply:
+// out[r, i] = (x[r, i] * rsqrt(mean(x[r, :]^2) + eps)) * (w[i] + weight_offset) * g
+// where g = sigmoid(mul[r, i]) if (flags & 32) else mul[r, i].
+// flags: bit0=x_f16, bit1=w_f16, bit2=out_f16, bit3=no_weight, bit4=mul_f16, bit5=sigmoid_mul.
+kernel void rmsnorm_mul_f32(device const void* x [[buffer(0)]],
+                            device const void* weight [[buffer(1)]],
+                            device const void* mul [[buffer(2)]],
+                            device void* out [[buffer(3)]],
+                            constant RmsNormParams& p [[buffer(4)]],
+                            uint row [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint tiisg [[thread_index_in_simdgroup]],
+                            uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    if (row >= p.rows) {
+        return;
+    }
+
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool w_f16 = (p.flags & 2u) != 0;
+    const bool out_f16 = (p.flags & 4u) != 0;
+    const bool mul_f16 = (p.flags & 16u) != 0;
+    const bool sig_mul = (p.flags & 32u) != 0;
+
+    const uint base = row * p.dim;
+    float ss = 0.0f;
+    for (uint i = tid; i < p.dim; i += 256u) {
+        const float v = load_act_f32(x, base + i, x_f16);
+        ss += v * v;
+    }
+
+    ss = simd_sum(ss);
+    threadgroup float s_sg[8];
+    if (tiisg == 0) {
+        s_sg[sgitg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        float total = 0.0f;
+        for (uint g = 0; g < 8u; ++g) {
+            total += s_sg[g];
+        }
+        s_sg[0] = rsqrt(total / float(p.dim) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv_rms = s_sg[0];
+    for (uint i = tid; i < p.dim; i += 256u) {
+        const float v = load_act_f32(x, base + i, x_f16);
+        const float w = (p.flags & 8u) ? 1.0f : load_act_f32(weight, i, w_f16) + p.weight_offset;
+        const float m = load_act_f32(mul, base + i, mul_f16);
+        const float g = sig_mul ? (1.0f / (1.0f + exp(-m))) : m;
+        store_act_f32(out, base + i, v * inv_rms * w * g, out_f16);
+    }
+}
+
 kernel void rope_f32(device const void* x [[buffer(0)]],
                      device void* out [[buffer(1)]],
                      device const uint* positions [[buffer(2)]],

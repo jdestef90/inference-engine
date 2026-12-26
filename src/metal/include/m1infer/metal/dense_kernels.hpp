@@ -131,6 +131,9 @@ public:
     // Optional shared compute encoder for batching all layer dispatches
     // without per-op encoder barriers.
     void* begin_compute_encoder(void* command_buffer);
+    // Concurrent compute encoder (MTLDispatchTypeConcurrent). Callers MUST
+    // emit encode_barrier() between dependent dispatches (RAW/WAR/WAW hazards).
+    void* begin_concurrent_compute_encoder(void* command_buffer);
     void end_compute_encoder(void* encoder);
 
     // Per-encoder GPU timestamps (ticket #221). This GPU samples counter
@@ -155,6 +158,9 @@ public:
     // when sample_buffer is null.
     void* begin_sampled_compute_encoder(void* command_buffer, void* sample_buffer,
                                         std::uint32_t start_index, std::uint32_t end_index);
+    void* begin_sampled_concurrent_compute_encoder(void* command_buffer, void* sample_buffer,
+                                                   std::uint32_t start_index,
+                                                   std::uint32_t end_index);
 
     // Resolves `sample_count` timestamps (nanoseconds on the GPU clock) after
     // the command buffer completed. Entries the GPU did not write are 0.
@@ -199,7 +205,8 @@ public:
                            std::uint32_t N,
                            std::uint32_t K,
                            bool x_is_f16 = true,
-                           bool y_is_f16 = true);
+                           bool y_is_f16 = true,
+                           bool add_to_y = false);
 
     // One projection of a same-input multi-GEMV batch.
     struct LinearProjectionSpec {
@@ -284,6 +291,27 @@ public:
                        bool y_is_f16 = true,
                        bool force_gemm = false);
 
+    // Fused linear + residual accumulate: y = y + W * x (in-place on y).
+    // Uses the fused gemv_batch add epilogue (flags bit 2) on active quant
+    // types (Q8_0, Q4_K, Q5_K, Q6_K) for M <= 8 && !force_gemm; falls back to
+    // encode_linear(tmp) + barrier + encode_residual_add(y, tmp, y) otherwise.
+    void encode_linear_add(void* command_buffer,
+                           QuantType wtype,
+                           const void* w_buf,
+                           std::size_t w_offset,
+                           const void* x_buf,
+                           std::size_t x_offset,
+                           void* y_buf,
+                           std::size_t y_offset,
+                           void* tmp_buf,
+                           std::size_t tmp_offset,
+                           std::uint32_t M,
+                           std::uint32_t N,
+                           std::uint32_t K,
+                           bool x_is_f16 = true,
+                           bool y_is_f16 = true,
+                           bool force_gemm = false);
+
     // FP32-precision RMSNorm over [rows, dim]:
     // out[r, i] = (x[r, i] * rsqrt(mean(x[r, :]^2) + eps)) * (weight[i] + weight_offset)
     // Handles standard RMSNorm (weight_offset = 0.0f), Gemma4 (1 + weight)
@@ -303,6 +331,29 @@ public:
                         bool weight_is_f16 = false,
                         bool out_is_f16 = true,
                         bool has_weight = true);
+
+    // Fused RMSNorm + elementwise multiply (or sigmoid gate multiply):
+    // out[r, i] = (x[r, i] * rsqrt(mean(x[r, :]^2) + eps)) * (weight[i] + weight_offset) * g
+    // where g = sigmoid(mul[r, i]) if sigmoid_mul else mul[r, i].
+    void encode_rmsnorm_mul(void* command_buffer,
+                            const void* x_buf,
+                            std::size_t x_offset,
+                            const void* weight_buf,
+                            std::size_t weight_offset_bytes,
+                            const void* mul_buf,
+                            std::size_t mul_offset,
+                            void* out_buf,
+                            std::size_t out_offset,
+                            std::uint32_t rows,
+                            std::uint32_t dim,
+                            float eps,
+                            float weight_offset = 0.0f,
+                            bool x_is_f16 = true,
+                            bool weight_is_f16 = false,
+                            bool mul_is_f16 = true,
+                            bool out_is_f16 = true,
+                            bool has_weight = true,
+                            bool sigmoid_mul = false);
 
     // Encodes a GPU blit of `bytes` from `src_buffer` at `src_offset` into a
     // fresh host-visible staging buffer on `command_buffer`, then commits and
@@ -363,6 +414,9 @@ public:
     // compute encoder (e.g. an in-place elementwise op reading a buffer a
     // preceding dispatch just wrote).
     void encode_barrier(void* command_buffer);
+    // Like encode_barrier(), but a no-op unless `command_buffer` is an
+    // already-open MTLDispatchTypeConcurrent compute encoder.
+    void encode_barrier_if_concurrent(void* command_buffer);
 
     // Final-logit softcapping (Gemma): out[i] = cap * tanh(x[i] / cap), in place.
     void encode_softcap(void* command_buffer,
