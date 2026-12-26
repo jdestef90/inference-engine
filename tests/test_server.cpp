@@ -2028,4 +2028,16 @@ TEST_CASE("Ticket 276: HTTP chat/completions passes preserve_thinking when assis
     CHECK(fake->seen_prompts.back().find("<|im_start|>assistant\na1<|im_end|>") != std::string::npos);
 }
 
+TEST_CASE("JSON response serializers replace invalid UTF-8 bytes instead of throwing") {
+    const std::string bad_utf8 = "a\xCCz";
+    const std::string chat =
+        chat_completion_json("id1", "m1", bad_utf8, bad_utf8, {}, "stop", "", "");
+    CHECK(chat.find("\xEF\xBF\xBD") != std::string::npos);
+    const std::string comp = completion_json("id2", "m1", bad_utf8, "stop", "", "");
+    CHECK(comp.find("\xEF\xBF\xBD") != std::string::npos);
+    const std::string chunk =
+        stream_chunk_json("id3", "m1", true, bad_utf8, bad_utf8, {}, "", "", "");
+    CHECK(chunk.find("\xEF\xBF\xBD") != std::string::npos);
+}
+
 } // namespace

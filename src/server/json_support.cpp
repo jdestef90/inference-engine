@@ -175,7 +175,9 @@ bool normalize_content(const json& content, std::string& out_text, ApiError& err
     return false;
 }
 
-std::string dump(const json& j) { return j.dump(); }
+std::string dump(const json& j) {
+    return j.dump(-1, ' ', false, json::error_handler_t::replace);
+}
 
 } // namespace
 
@@ -186,7 +188,7 @@ std::string error_envelope_json(const ApiError& error) {
     if (error.prompt_tokens) err["prompt_tokens"] = *error.prompt_tokens;
     if (error.max_context_tokens) err["max_context_tokens"] = *error.max_context_tokens;
     json root{{"error", err}};
-    return root.dump();
+    return dump(root);
 }
 
 ParseResult parse_chat_request(std::string_view body) {
@@ -338,7 +340,7 @@ std::string chat_completion_json(std::string_view id, std::string_view model,
                                                                      : json(std::string(finish_reason))}}})}};
     if (!usage_json_text.empty()) root["usage"] = json::parse(usage_json_text);
     if (!timings_json_text.empty()) root["timings"] = json::parse(timings_json_text);
-    return root.dump();
+    return dump(root);
 }
 
 std::string completion_json(std::string_view id, std::string_view model, std::string_view text,
@@ -356,7 +358,7 @@ std::string completion_json(std::string_view id, std::string_view model, std::st
                                                                      : json(std::string(finish_reason))}}})}};
     if (!usage_json_text.empty()) root["usage"] = json::parse(usage_json_text);
     if (!timings_json_text.empty()) root["timings"] = json::parse(timings_json_text);
-    return root.dump();
+    return dump(root);
 }
 
 std::string stream_chunk_json(std::string_view id, std::string_view model, bool is_chat,
@@ -394,7 +396,7 @@ std::string stream_chunk_json(std::string_view id, std::string_view model, bool 
               {"choices", json::array({choice})}};
     if (!usage_json_text.empty()) root["usage"] = json::parse(usage_json_text);
     if (!timings_json_text.empty()) root["timings"] = json::parse(timings_json_text);
-    return root.dump();
+    return dump(root);
 }
 
 std::string model_object_json(const ModelEntry& entry) {
