@@ -853,7 +853,7 @@ TEST_CASE("short KV falls back to dense attention with identical output") {
     }
 }
 
-TEST_CASE("sparse attention equals dense attention when every block is selected") {
+TEST_CASE("kv_len > top_k with n_blocks <= top_k stays on dense attention") {
     MetalEnv env;
     const Qwen4ExpConfig cfg = make_test_config(/*top_k=*/8);
     LayerPack pack = make_layer_pack(env, cfg, 0, /*total_tokens=*/24);
@@ -871,24 +871,54 @@ TEST_CASE("sparse attention equals dense attention when every block is selected"
     const auto sparse_out = run_tokens(env, pack, layer, chunks, /*sparse=*/true, &results);
     const auto dense_out = run_tokens(env, pack, layer, chunks, /*sparse=*/false);
 
-    bool any_sparse = false;
+    REQUIRE(results.size() == chunks.size());
     for (const auto& r : results) {
-        // kv_len > top_k but n_blocks <= top_k, so the sparse path runs with
-        // every block selected.
-        CHECK(r.used_sparse);
-        any_sparse = any_sparse || r.used_sparse;
-        if (r.used_sparse) {
-            CHECK(r.selected == r.n_blocks);
-        }
+        // With compress_ratio=4, n_blocks is {3, 5, 5, 6} <= top_k=8 even
+        // though kv_len reaches 24 > top_k, so dense attention must stay active.
+        CHECK_FALSE(r.used_sparse);
+        CHECK(r.selected == 0);
+        CHECK(r.indices == nullptr);
     }
-    CHECK(any_sparse);
 
-    CHECK(cosine_similarity(sparse_out, dense_out) >= 0.9999);
-    float max_err = 0.0f;
+    REQUIRE(sparse_out.size() == dense_out.size());
     for (std::size_t i = 0; i < sparse_out.size(); ++i) {
-        max_err = std::max(max_err, std::abs(sparse_out[i] - dense_out[i]));
+        CHECK(sparse_out[i] == dense_out[i]);
     }
-    CHECK(max_err < 2e-3f);
+}
+
+TEST_CASE("sparse indexer threshold switches at n_blocks == top_k vs top_k + 1") {
+    MetalEnv env;
+    // cr = 4, top_k = 4: boundary is 16 tokens (4 blocks) vs 17 tokens (5 blocks).
+    const Qwen4ExpConfig cfg = make_test_config(/*top_k=*/4);
+    LayerPack pack = make_layer_pack(env, cfg, 0, /*total_tokens=*/20);
+
+    DenseKernels kernels((__bridge void*)env.device, *env.runtime);
+    PagedAttention paged_attn((__bridge void*)env.device, *env.runtime);
+    Qwen4ExpAttentionOptions opts;
+    opts.max_chunk_tokens = 16;
+    opts.page_tokens = 8;
+    opts.kv_type = KvQuantType::Q8_0;
+    Qwen4ExpFullAttentionLayer layer(cfg, kernels, paged_attn, opts);
+
+    // Chunk 0: kv_len=16 -> n_blocks=4 == top_k -> dense.
+    // Chunk 1: kv_len=17 -> n_blocks=5 == top_k + 1 -> sparse.
+    // Chunk 2: kv_len=20 -> n_blocks=5 == top_k + 1 -> sparse.
+    const std::vector<std::uint32_t> chunks = {16, 1, 3};
+    std::vector<Qwen4ExpIndexerResult> results;
+    (void)run_tokens(env, pack, layer, chunks, /*sparse=*/true, &results);
+
+    REQUIRE(results.size() == 3);
+    CHECK(results[0].n_blocks == 4);
+    CHECK_FALSE(results[0].used_sparse);
+    CHECK(results[0].selected == 0);
+
+    CHECK(results[1].n_blocks == 5);
+    CHECK(results[1].used_sparse);
+    CHECK(results[1].selected == 4);
+
+    CHECK(results[2].n_blocks == 5);
+    CHECK(results[2].used_sparse);
+    CHECK(results[2].selected == 4);
 }
 
 TEST_CASE("per-layer compression ratio decides block granularity and selection") {
@@ -915,16 +945,22 @@ TEST_CASE("per-layer compression ratio decides block granularity and selection")
         std::uint32_t pos = 0;
         for (std::size_t c = 0; c < chunks.size(); ++c) {
             const std::uint32_t kv_len = pos + chunks[c];
-            CHECK(results[c].used_sparse);
-            CHECK(results[c].n_blocks == (kv_len + cr - 1) / cr);
-            CHECK(results[c].selected == std::min(cfg.indexer_top_k, results[c].n_blocks));
+            const std::uint32_t expected_blocks = (kv_len + cr - 1) / cr;
+            const bool expect_sparse = expected_blocks > cfg.indexer_top_k;
+            CHECK(results[c].n_blocks == expected_blocks);
+            CHECK(results[c].used_sparse == expect_sparse);
+            CHECK(results[c].selected == (expect_sparse ? cfg.indexer_top_k : 0u));
             pos = kv_len;
         }
 
-        // The last chunk's selection is readable and in range.
-        REQUIRE(results.back().indices != nullptr);
-        for (std::uint32_t i = 0; i < results.back().selected; ++i) {
-            CHECK(results.back().indices[i] < results.back().n_blocks);
+        // When sparse ran (layer 1, cr=1), the last chunk's selection is readable and in range.
+        if (results.back().used_sparse) {
+            REQUIRE(results.back().indices != nullptr);
+            for (std::uint32_t i = 0; i < results.back().selected; ++i) {
+                CHECK(results.back().indices[i] < results.back().n_blocks);
+            }
+        } else {
+            CHECK(results.back().indices == nullptr);
         }
     }
 }
@@ -1127,33 +1163,30 @@ TEST_CASE("Q8_0 sparse attention falls back below top-k and matches dense Q8_0 a
         }
     }
 
-    // Above top_k with all blocks selected: matches dense Q8_0 and F16 gather.
+    // kv_len > top_k but n_blocks <= top_k: Q8_0 stays on dense Q8_0 bit-identically.
     {
         const Qwen4ExpConfig cfg = make_test_config(/*top_k=*/8);
         LayerPack pack_q8 = make_layer_pack(env, cfg, 0, /*total_tokens=*/24);
-        LayerPack pack_f16 = make_layer_pack(env, cfg, 0, /*total_tokens=*/24);
         Qwen4ExpAttentionOptions opts_q8;
         opts_q8.max_chunk_tokens = 16;
         opts_q8.page_tokens = 8;
         opts_q8.kv_type = KvQuantType::Q8_0;
         Qwen4ExpFullAttentionLayer layer_q8(cfg, kernels, paged_attn, opts_q8);
 
-        Qwen4ExpAttentionOptions opts_f16 = opts_q8;
-        opts_f16.kv_type = KvQuantType::F16;
-        Qwen4ExpFullAttentionLayer layer_f16(cfg, kernels, paged_attn, opts_f16);
-
         const std::vector<std::uint32_t> chunks = {12, 5, 1, 6};
         std::vector<Qwen4ExpIndexerResult> results_q8;
         const auto sparse_q8 = run_tokens(env, pack_q8, layer_q8, chunks, /*sparse=*/true, &results_q8);
         const auto dense_q8 = run_tokens(env, pack_q8, layer_q8, chunks, /*sparse=*/false);
-        const auto sparse_f16 = run_tokens(env, pack_f16, layer_f16, chunks, /*sparse=*/true);
 
         for (const auto& r : results_q8) {
-            CHECK(r.used_sparse);
-            CHECK(r.selected == r.n_blocks);
+            CHECK_FALSE(r.used_sparse);
+            CHECK(r.selected == 0);
+            CHECK(r.indices == nullptr);
         }
-        CHECK(cosine_similarity(sparse_q8, dense_q8) >= 0.9999);
-        CHECK(cosine_similarity(sparse_q8, sparse_f16) >= 0.999);
+        REQUIRE(sparse_q8.size() == dense_q8.size());
+        for (std::size_t i = 0; i < sparse_q8.size(); ++i) {
+            CHECK(sparse_q8[i] == dense_q8[i]);
+        }
     }
 
     // Above top_k with partial block selection: Q8_0 gather matches F16 gather.
@@ -1215,4 +1248,187 @@ TEST_CASE("sparse indexer rejects undersized K caches") {
     void* enc = kernels.begin_compute_encoder((__bridge void*)cb);
     CHECK_THROWS_AS(layer.run(enc, chunk, pack.lw, kv16.kv, ctx), std::invalid_argument);
     kernels.end_compute_encoder(enc);
+}
+
+TEST_CASE("sparse gather attention Q8_0 split-K matches single-split") {
+    MetalEnv env;
+    SparseIndexer indexer((__bridge void*)env.device, *env.runtime);
+
+    constexpr std::uint32_t P = 8;
+    constexpr std::uint32_t HKV = 2;
+    constexpr std::uint32_t HQ = 16;
+    constexpr std::uint32_t DH = 128;
+    constexpr std::uint32_t kv_len = 260;
+    constexpr std::uint32_t cr = 4;
+    constexpr std::uint32_t n_blocks = (kv_len + cr - 1) / cr;
+    constexpr std::uint32_t sel_count = 19; // intentionally non-divisible by 4 and 8
+    constexpr std::uint32_t top_k = 32;
+    constexpr std::uint32_t q_start = kv_len - 1;
+    const std::uint32_t n_pages = (kv_len + P - 1) / P;
+    const std::uint32_t q8_blocks_per_tok = DH / 32;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
+
+    std::mt19937 rng(291);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+
+    std::vector<float> q(static_cast<std::size_t>(HQ) * DH);
+    for (auto& x : q) x = round_f16(dist(rng));
+    const std::size_t page_elems = static_cast<std::size_t>(HKV) * P * DH;
+    std::vector<float> k(page_elems * n_pages), v(page_elems * n_pages);
+    for (auto& x : k) x = round_f16(dist(rng));
+    for (auto& x : v) x = round_f16(dist(rng));
+
+    const std::size_t page_q8_bytes = static_cast<std::size_t>(HKV) * P * q8_blocks_per_tok * 34;
+    auto pack_q8_0 = [&](const std::vector<float>& src) {
+        ZeroCopyBuffer buf(page_q8_bytes * n_pages);
+        auto* dst = static_cast<std::uint8_t*>(buf.contents());
+        for (std::size_t blk = 0; blk < src.size() / 32; ++blk) {
+            float amax = 0.0f;
+            for (std::size_t i = 0; i < 32; ++i) {
+                amax = std::max(amax, std::abs(src[blk * 32 + i]));
+            }
+            const float d = amax / 127.0f;
+            const std::uint16_t d_bits = f32_to_f16_bits(d);
+            const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            std::uint8_t* out_blk = dst + blk * 34;
+            std::memcpy(out_blk, &d_bits, sizeof(d_bits));
+            for (std::size_t i = 0; i < 32; ++i) {
+                const int qi = std::clamp(static_cast<int>(std::rint(src[blk * 32 + i] * inv_d)),
+                                          -127, 127);
+                const auto q_char = static_cast<std::int8_t>(qi);
+                std::memcpy(out_blk + 2 + i, &q_char, 1);
+            }
+        }
+        return buf;
+    };
+
+    ZeroCopyBuffer k_q8 = pack_q8_0(k);
+    ZeroCopyBuffer v_q8 = pack_q8_0(v);
+    ZeroCopyBuffer q_buf(q.size() * sizeof(std::uint16_t));
+    const auto q_h = to_f16(q);
+    std::memcpy(q_buf.contents(), q_h.data(), q_h.size() * sizeof(std::uint16_t));
+
+    std::vector<std::uint32_t> pt(n_pages);
+    for (std::uint32_t p = 0; p < n_pages; ++p) pt[p] = (p + 3) % n_pages;
+    ZeroCopyBuffer pt_buf(pt.size() * sizeof(std::uint32_t));
+    std::memcpy(pt_buf.contents(), pt.data(), pt.size() * sizeof(std::uint32_t));
+
+    // Include partial last block and non-monotonic block ids.
+    std::vector<std::uint32_t> sel(top_k, 0);
+    for (std::uint32_t i = 0; i < sel_count; ++i) {
+        sel[i] = (i * 3 + 1) % n_blocks;
+    }
+    ZeroCopyBuffer sel_buf(sel.size() * sizeof(std::uint32_t));
+    std::memcpy(sel_buf.contents(), sel.data(), sel.size() * sizeof(std::uint32_t));
+
+    auto run_with_splits = [&](std::uint32_t sc, std::uint32_t n_splits) {
+        ZeroCopyBuffer out_buf(static_cast<std::size_t>(HQ) * DH * sizeof(std::uint16_t));
+        std::memset(out_buf.contents(), 0, out_buf.size());
+        ZeroCopyBuffer partials(static_cast<std::size_t>(std::max(1u, n_splits)) * HQ *
+                                (DH + 2u) * sizeof(float));
+        id<MTLCommandBuffer> cb = env.command_buffer();
+        indexer.encode_gather_attention_q8_0(
+            (__bridge void*)cb,
+            q_buf.native_buffer(), 0,
+            k_q8.native_buffer(), v_q8.native_buffer(),
+            pt_buf.native_buffer(),
+            sel_buf.native_buffer(), 0,
+            out_buf.native_buffer(), 0,
+            q_start, /*n_q_tokens=*/1, kv_len, sc, cr, top_k,
+            HQ, HKV, DH, P, scale,
+            n_splits > 1 ? partials.native_buffer() : nullptr,
+            n_splits);
+        finish(cb);
+        const auto* h = static_cast<const std::uint16_t*>(out_buf.contents());
+        std::vector<float> out(static_cast<std::size_t>(HQ) * DH);
+        for (std::size_t i = 0; i < out.size(); ++i) out[i] = f16_bits_to_f32(h[i]);
+        return out;
+    };
+
+    const auto ref = run_with_splits(sel_count, 1);
+    for (const std::uint32_t splits : {2u, 4u, 8u}) {
+        const auto got = run_with_splits(sel_count, splits);
+        CHECK(cosine_similarity(got, ref) >= 0.999999);
+        float max_err = 0.0f;
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+            max_err = std::max(max_err, std::abs(got[i] - ref[i]));
+        }
+        CHECK(max_err <= 2e-3f);
+    }
+
+    // Edge case: n_splits > sel_count leaves trailing splits empty (m == -INFINITY).
+    const auto ref_small = run_with_splits(3, 1);
+    const auto got_small = run_with_splits(3, 8);
+    CHECK(cosine_similarity(got_small, ref_small) >= 0.999999);
+    float max_small_err = 0.0f;
+    for (std::size_t i = 0; i < ref_small.size(); ++i) {
+        max_small_err = std::max(max_small_err, std::abs(got_small[i] - ref_small[i]));
+    }
+    CHECK(max_small_err <= 2e-3f);
+}
+
+TEST_CASE("si_matmul_bf16_nt matches CPU FP32 reference across decode and prefill shapes") {
+    MetalEnv env;
+    SparseIndexer indexer((__bridge void*)env.device, *env.runtime);
+
+    struct Shape {
+        std::uint32_t M;
+        std::uint32_t N;
+        std::uint32_t K;
+    };
+    const std::vector<Shape> shapes = {
+        {1, 128, 2048},
+        {1, 512, 2048},
+        {3, 64, 129}, // non-multiple-of-32 K
+    };
+
+    std::mt19937 rng(292);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+    for (const auto& s : shapes) {
+        CAPTURE(s.M);
+        CAPTURE(s.N);
+        CAPTURE(s.K);
+
+        std::vector<float> a_f32(static_cast<std::size_t>(s.M) * s.K);
+        std::vector<float> w_f32(static_cast<std::size_t>(s.N) * s.K);
+        ZeroCopyBuffer a_buf(a_f32.size() * sizeof(std::uint16_t));
+        ZeroCopyBuffer w_buf(w_f32.size() * sizeof(std::uint16_t));
+        ZeroCopyBuffer c_buf(static_cast<std::size_t>(s.M) * s.N * sizeof(float));
+
+        auto* a_bf16 = static_cast<std::uint16_t*>(a_buf.contents());
+        auto* w_bf16 = static_cast<std::uint16_t*>(w_buf.contents());
+        for (std::size_t i = 0; i < a_f32.size(); ++i) {
+            a_bf16[i] = f32_to_bf16(dist(rng));
+            a_f32[i] = bf16_to_f32(a_bf16[i]);
+        }
+        for (std::size_t i = 0; i < w_f32.size(); ++i) {
+            w_bf16[i] = f32_to_bf16(dist(rng));
+            w_f32[i] = bf16_to_f32(w_bf16[i]);
+        }
+
+        id<MTLCommandBuffer> cb = env.command_buffer();
+        indexer.encode_matmul_bf16_nt((__bridge void*)cb,
+                                      a_buf.native_buffer(), 0,
+                                      w_buf.native_buffer(), 0,
+                                      c_buf.native_buffer(), 0,
+                                      s.M, s.N, s.K);
+        finish(cb);
+
+        const auto* got = static_cast<const float*>(c_buf.contents());
+        float max_err = 0.0f;
+        for (std::uint32_t m = 0; m < s.M; ++m) {
+            for (std::uint32_t n = 0; n < s.N; ++n) {
+                double acc = 0.0;
+                for (std::uint32_t k = 0; k < s.K; ++k) {
+                    acc += static_cast<double>(a_f32[static_cast<std::size_t>(m) * s.K + k]) *
+                           static_cast<double>(w_f32[static_cast<std::size_t>(n) * s.K + k]);
+                }
+                const float err = std::abs(got[static_cast<std::size_t>(m) * s.N + n] -
+                                           static_cast<float>(acc));
+                max_err = std::max(max_err, err);
+            }
+        }
+        CHECK(max_err <= 1e-4f);
+    }
 }
