@@ -565,6 +565,20 @@ kernel void gdn_rollback_inverse(
     }
 }
 
+// Copies `count` half-precision elements from `src` to `dst` inside the active
+// compute encoder (used to capture ReplaySSM qkv extra rows without breaking
+// joined command buffers).
+kernel void gdn_copy_qkv_extra(
+    device const half* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid < count) {
+        dst[tid] = src[tid];
+    }
+}
+
 // ============================================================================
 // Chunkwise parallel WY GatedDeltaNet prefill kernels (CHUNK_SIZE = 64)
 // ============================================================================

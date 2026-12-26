@@ -251,6 +251,12 @@ struct GdnUndoLogSlice {
     std::uint32_t max_verify_tokens = 0;
 };
 
+struct GdnQkvExtraSlice {
+    void* buffer = nullptr;
+    std::size_t offset = 0;
+    std::size_t bytes = 0;
+};
+
 // Reusable, Memory-Ledger-budgeted ReplaySSM-style GDN rollback seam (#303).
 // Zero bytes allocated and zero decode overhead when inactive.
 class GdnReplayRollback {
@@ -290,6 +296,9 @@ public:
 
     // Returns the Metal buffer + offsets for layer `layer_idx`'s undo log.
     GdnUndoLogSlice layer_undo_slice(std::uint32_t layer_idx) const;
+
+    // Returns the Metal buffer + offset for layer `layer_idx`'s extra FP16 qkv rows.
+    GdnQkvExtraSlice layer_qkv_extra_slice(std::uint32_t layer_idx) const;
 
     // Restores exact conv_state for accepted length `accepted` in [0..verify_tokens_],
     // restores optional PLE conv history to base_seq_len_, and trims

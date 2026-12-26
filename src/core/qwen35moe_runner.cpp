@@ -361,12 +361,24 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                 }
             }
         }
-        gdn_.forward_offset(cmd_buf, cfg_.ssm_config(), sb, off_qkv_, sb, off_alpha_, sb,
-                            off_beta_, sb, off_gate_, lw.ssm_conv1d.mtl_buffer, lw.ssm_conv1d.offset,
-                            lw.ssm_a.mtl_buffer, lw.ssm_a.offset, lw.ssm_dt_bias.mtl_buffer,
-                            lw.ssm_dt_bias.offset, lw.ssm_norm.mtl_buffer, lw.ssm_norm.offset,
-                            ssm_state, sb, off_attn_out_, M,
-                            wy_scratch_.native_buffer(), 0, wy_scratch_.size());
+        if (record_replay_ && replay_rollback_.has_record()) {
+            const auto undo = replay_rollback_.layer_undo_slice(static_cast<std::uint32_t>(ssm_idx));
+            const auto extra = replay_rollback_.layer_qkv_extra_slice(static_cast<std::uint32_t>(ssm_idx));
+            gdn_.forward_verify_record(
+                cmd_buf, cfg_.ssm_config(), sb, off_qkv_, sb, off_alpha_, sb, off_beta_, sb,
+                off_gate_, lw.ssm_conv1d.mtl_buffer, lw.ssm_conv1d.offset, lw.ssm_a.mtl_buffer,
+                lw.ssm_a.offset, lw.ssm_dt_bias.mtl_buffer, lw.ssm_dt_bias.offset,
+                lw.ssm_norm.mtl_buffer, lw.ssm_norm.offset, ssm_state, sb, off_attn_out_, M,
+                undo.buffer, undo.k_offset, undo.delta_offset, undo.g_offset,
+                nullptr, 0, 0, extra.buffer, extra.offset);
+        } else {
+            gdn_.forward_offset(cmd_buf, cfg_.ssm_config(), sb, off_qkv_, sb, off_alpha_, sb,
+                                off_beta_, sb, off_gate_, lw.ssm_conv1d.mtl_buffer, lw.ssm_conv1d.offset,
+                                lw.ssm_a.mtl_buffer, lw.ssm_a.offset, lw.ssm_dt_bias.mtl_buffer,
+                                lw.ssm_dt_bias.offset, lw.ssm_norm.mtl_buffer, lw.ssm_norm.offset,
+                                ssm_state, sb, off_attn_out_, M,
+                                wy_scratch_.native_buffer(), 0, wy_scratch_.size());
+        }
         kernels_.encode_barrier_if_concurrent(cmd_buf);
         encode_linear_add(kernels_, cmd_buf, lw.ssm_out, sb, off_attn_out_, x_buf, x_off,
                           sb, off_norm_, M, true, true, prefill_math);
@@ -657,16 +669,28 @@ Qwen35MoeRunner::ModeAPrefetch Qwen35MoeRunner::maybe_prefetch(std::uint32_t lay
 
 void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                                 ActivePrefixState& state, bool flush_tail, bool prefill_math,
-                                bool no_admit) {
+                                bool no_admit, bool record_replay) {
     void* sb = scratch_.native_buffer();
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     pipeline_warm_cb_ = !mode_a;
     const bool prev_no_admit = std::exchange(no_admit_, no_admit);
-    struct NoAdmitGuard {
-        bool& flag;
-        bool prev;
-        ~NoAdmitGuard() { flag = prev; }
-    } no_admit_guard{no_admit_, prev_no_admit};
+    const bool prev_record_replay = std::exchange(record_replay_, record_replay);
+    if (record_replay) {
+        if (verify_routed_ids_.size() != cfg_.n_layers) {
+            verify_routed_ids_.resize(cfg_.n_layers);
+        }
+        verify_routed_tokens_ = chunk_n;
+    }
+    struct FlagGuard {
+        bool& no_admit_flag;
+        bool prev_na;
+        bool& replay_flag;
+        bool prev_rp;
+        ~FlagGuard() {
+            no_admit_flag = prev_na;
+            replay_flag = prev_rp;
+        }
+    } flag_guard{no_admit_, prev_no_admit, record_replay_, prev_record_replay};
     pending_warm_cmd_ = nullptr;
     pending_warm_enc_ = nullptr;
     phase_sampler_.forget();
@@ -887,6 +911,16 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
         } else {
             routes = compute_routes();
             prof.lap("moe.router");
+        }
+
+        if (record_replay_ && l < verify_routed_ids_.size()) {
+            auto& dst = verify_routed_ids_[l];
+            dst.resize(static_cast<std::size_t>(chunk_n) * cfg_.top_k_experts);
+            for (std::uint32_t t = 0; t < chunk_n; ++t) {
+                std::memcpy(dst.data() + static_cast<std::size_t>(t) * cfg_.top_k_experts,
+                            routes[t].ids.data(),
+                            cfg_.top_k_experts * sizeof(std::uint32_t));
+            }
         }
 
         if (mode_a) {
@@ -1771,7 +1805,8 @@ std::vector<float> Qwen35MoeRunner::eval_logits_f32_warm(std::span<const std::in
 void Qwen35MoeRunner::forward_verify_batch(std::span<const std::int32_t> tokens,
                                            std::uint32_t start_pos,
                                            ActivePrefixState& state,
-                                           bool no_admit) {
+                                           bool no_admit,
+                                           bool record_replay) {
     if (tokens.empty()) {
         return;
     }
@@ -1787,8 +1822,32 @@ void Qwen35MoeRunner::forward_verify_batch(std::span<const std::int32_t> tokens,
     for (std::uint32_t i = 0; i < m; ++i) {
         ids[i] = static_cast<std::uint32_t>(tokens[i]);
     }
-    run_chunk(m, start_pos, state, /*flush_tail=*/true, /*prefill_math=*/false, no_admit);
+    run_chunk(m, start_pos, state, /*flush_tail=*/true, /*prefill_math=*/false, no_admit,
+              record_replay);
     state.current_seq_len = start_pos + m;
+}
+
+void Qwen35MoeRunner::rollback_replay_to(ActivePrefixState& state, std::uint32_t accepted_tokens) {
+    void* cmd = kernels_.new_command_buffer();
+    replay_rollback_.rollback_to(cmd, gdn_, state, accepted_tokens);
+    kernels_.commit_and_wait(cmd);
+}
+
+std::size_t Qwen35MoeRunner::admit_accepted_verify_experts(std::uint32_t accepted_tokens) {
+    const std::uint32_t rows = std::min(accepted_tokens, verify_routed_tokens_);
+    if (rows == 0 || verify_routed_ids_.empty()) {
+        return 0;
+    }
+    std::size_t admitted = 0;
+    const std::size_t count = static_cast<std::size_t>(rows) * cfg_.top_k_experts;
+    for (std::uint32_t l = 0; l < verify_routed_ids_.size(); ++l) {
+        if (verify_routed_ids_[l].size() >= count) {
+            admitted += m1infer::core::admit_accepted_experts(
+                pool_->expert_cache(), l,
+                std::span<const std::uint32_t>(verify_routed_ids_[l].data(), count));
+        }
+    }
+    return admitted;
 }
 
 void Qwen35MoeRunner::run_lm_head_wait(std::uint32_t token_row_idx) {

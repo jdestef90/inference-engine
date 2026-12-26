@@ -22,6 +22,7 @@ target_sources(m1infer_core
     gemma4_mtp.cpp
     sampler.cpp
     spec_policy.cpp
+    suffix_drafter.cpp
     stage_profiler.cpp
     joined_phase_sampler.cpp
     expert_streamed.cpp

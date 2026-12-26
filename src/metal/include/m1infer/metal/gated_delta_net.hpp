@@ -165,7 +165,9 @@ public:
                                std::size_t g_log_offset,
                                void* conv_scratch_buf = nullptr,
                                std::size_t conv_scratch_offset = 0,
-                               std::size_t conv_scratch_capacity = 0);
+                               std::size_t conv_scratch_capacity = 0,
+                               void* qkv_extra_buf = nullptr,
+                               std::size_t qkv_extra_offset = 0);
 
     // Unwinds `state.ssm_buffer()` from `n_verify` back to `accepted`
     // (0 <= accepted <= n_verify) in a single coalesced pass using the undo

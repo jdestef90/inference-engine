@@ -92,6 +92,7 @@ struct GatedDeltaNet::Impl {
     id<MTLComputePipelineState> decode_coalesced_pso = nil;
     id<MTLComputePipelineState> decode_record_pso = nil;
     id<MTLComputePipelineState> rollback_inverse_pso = nil;
+    id<MTLComputePipelineState> copy_qkv_extra_pso = nil;
     id<MTLComputePipelineState> scan_pso = nil;
     id<MTLComputePipelineState> prep_pso = nil;
     id<MTLComputePipelineState> wy_scan_pso = nil;
@@ -126,6 +127,7 @@ GatedDeltaNet::GatedDeltaNet(void* device, ShaderRuntime& runtime)
     impl_->decode_coalesced_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_decode_coalesced");
     impl_->decode_record_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_decode_coalesced_record");
     impl_->rollback_inverse_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_rollback_inverse");
+    impl_->copy_qkv_extra_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_copy_qkv_extra");
     impl_->scan_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_chunk_scan");
     impl_->prep_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_chunk_prep");
     impl_->wy_scan_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gdn_chunk_scan_wy");
@@ -410,7 +412,9 @@ void GatedDeltaNet::forward_verify_record(void* cmd_buf,
                                           std::size_t g_log_offset,
                                           void* conv_scratch_buf,
                                           std::size_t conv_scratch_offset,
-                                          std::size_t conv_scratch_capacity) {
+                                          std::size_t conv_scratch_capacity,
+                                          void* qkv_extra_buf,
+                                          std::size_t qkv_extra_offset) {
     if (n_tokens == 0) {
         return;
     }
@@ -453,6 +457,25 @@ void GatedDeltaNet::forward_verify_record(void* cmd_buf,
         static_cast<std::uint32_t>(cfg.gate_activation),
         cfg.kv_head_repeat_interleave ? 1u : 0u,
     };
+
+    // Optional Pass 0: capture oldest `max(0, n_tokens - (conv_kernel - 1))`
+    // FP16 qkv rows for ReplaySSM conv_state reconstruction without breaking
+    // the active compute encoder / joined command buffer.
+    const std::uint32_t conv_hist = cfg.conv_kernel > 0 ? (cfg.conv_kernel - 1u) : 0u;
+    if (qkv_extra_buf != nullptr && n_tokens > conv_hist) {
+        const std::uint32_t extra_elems = (n_tokens - conv_hist) * qkv_dim;
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->copy_qkv_extra_pso];
+        [enc setBuffer:(__bridge id<MTLBuffer>)qkv_f16 offset:qkv_offset atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)qkv_extra_buf offset:qkv_extra_offset atIndex:1];
+        [enc setBytes:&extra_elems length:sizeof(extra_elems) atIndex:2];
+        const NSUInteger threads_per_tg = 256;
+        const NSUInteger tg_count = (extra_elems + threads_per_tg - 1u) / threads_per_tg;
+        [enc dispatchThreadgroups:MTLSizeMake(tg_count, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(threads_per_tg, 1, 1)];
+        se.barrier_if_concurrent();
+    }
 
     // Pass 1: causal conv1d + SiLU + conv_state update
     {
