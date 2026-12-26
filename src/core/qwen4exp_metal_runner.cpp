@@ -258,6 +258,11 @@ Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
     rollback_snapshot_.release();
     spec_head_buf_.release();
     spec_logits_buf_.release();
+    nextn_.expert_buf.release();
+    nextn_.slot_table_buf.release();
+    nextn_.streams_buf.release();
+    nextn_.eh_cat_buf.release();
+    nextn_.owned_weight_buffers.clear();
     scratch_.release();
     streams_.release();
     ple_layer_weights_.clear();
@@ -265,6 +270,14 @@ Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
     indexer_weight_buffers_.clear();
     hyper_connection_.set_ledger_hooks({}, {});
     if (ledger_ != nullptr) {
+        if (nextn_.scratch_reserved > 0) {
+            ledger_->release(nextn_.scratch_reserved, LedgerCategory::Scratch);
+            nextn_.scratch_reserved = 0;
+        }
+        if (nextn_.weights_reserved > 0) {
+            ledger_->release(nextn_.weights_reserved, LedgerCategory::Weights);
+            nextn_.weights_reserved = 0;
+        }
         if (scratch_reserved_ > 0) {
             ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
             scratch_reserved_ = 0;
@@ -2015,6 +2028,665 @@ std::vector<float> Qwen4ExpMetalRunner::project_lm_head_from_hidden_f32(
     return std::vector<float>(ptr, ptr + cfg_.vocab_size);
 }
 
+// ---------------------------------------------------------------------------
+// Metal nextn MTP Head body with paged KV reuse (#306)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+inline float host_sigmoid_f32(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+inline float host_silu_f32(float x) { return x * host_sigmoid_f32(x); }
+
+std::vector<float> host_rmsnorm_f32(std::span<const float> x,
+                                    std::span<const float> w,
+                                    float eps) {
+    const std::size_t n = x.size();
+    double ss = 0.0;
+    for (std::size_t i = 0; i < n; ++i) ss += static_cast<double>(x[i]) * x[i];
+    const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(n) + eps));
+    std::vector<float> out(n);
+    for (std::size_t i = 0; i < n; ++i) out[i] = x[i] * inv * w[i];
+    return out;
+}
+
+std::vector<float> host_grouped_rmsnorm_f32(std::span<const float> x,
+                                            std::span<const float> w,
+                                            std::uint32_t hc,
+                                            std::uint32_t d,
+                                            float eps) {
+    std::vector<float> out(static_cast<std::size_t>(hc) * d);
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        double ss = 0.0;
+        for (std::uint32_t i = 0; i < d; ++i) {
+            const double v = x[static_cast<std::size_t>(s) * d + i];
+            ss += v * v;
+        }
+        const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(d) + eps));
+        for (std::uint32_t i = 0; i < d; ++i) {
+            out[static_cast<std::size_t>(s) * d + i] =
+                x[static_cast<std::size_t>(s) * d + i] * inv *
+                w[static_cast<std::size_t>(s) * d + i];
+        }
+    }
+    return out;
+}
+
+std::vector<float> host_hc_head_mix_f32(const Qwen4ExpWeights& weights,
+                                        std::uint32_t layer_idx,
+                                        std::span<const float> x,
+                                        std::uint32_t hc,
+                                        std::uint32_t d,
+                                        std::uint32_t low_rank,
+                                        float eps) {
+    const std::string p = "blk." + std::to_string(layer_idx) + ".nextn.";
+    const auto norm = weights.read_f32(p + "hc_head_norm.weight");
+    const auto down = weights.read_f32(p + "hc_head_down.weight");
+    const auto up = weights.read_f32(p + "hc_head_up.weight");
+    const std::uint32_t H = hc * d;
+    const auto xn = host_grouped_rmsnorm_f32(x, norm, hc, d, eps);
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    std::vector<float> lo(low_rank, 0.0f);
+    for (std::uint32_t r = 0; r < low_rank; ++r) {
+        double acc = 0.0;
+        for (std::uint32_t c = 0; c < H; ++c) {
+            acc += static_cast<double>(down[static_cast<std::size_t>(r) * H + c]) * xn[c];
+        }
+        lo[r] = host_silu_f32(static_cast<float>(acc) * inv_hc);
+    }
+    std::vector<float> mixed(d, 0.0f);
+    for (std::uint32_t s = 0; s < hc; ++s) {
+        for (std::uint32_t i = 0; i < d; ++i) {
+            const std::uint32_t row = s * d + i;
+            double acc = 0.0;
+            for (std::uint32_t c = 0; c < low_rank; ++c) {
+                acc += static_cast<double>(up[static_cast<std::size_t>(row) * low_rank + c]) *
+                       lo[c];
+            }
+            mixed[i] += xn[row] * host_sigmoid_f32(static_cast<float>(acc)) * inv_hc;
+        }
+    }
+    return mixed;
+}
+
+} // namespace
+
+Qwen4ExpNextnMetalState::~Qwen4ExpNextnMetalState() { release(); }
+
+Qwen4ExpNextnMetalState::Qwen4ExpNextnMetalState(Qwen4ExpNextnMetalState&& other) noexcept
+    : k_pages(std::move(other.k_pages))
+    , v_pages(std::move(other.v_pages))
+    , page_table_buf(std::move(other.page_table_buf))
+    , max_seq_len(std::exchange(other.max_seq_len, 0))
+    , page_tokens(other.page_tokens)
+    , n_tokens(std::exchange(other.n_tokens, 0))
+    , kv_type(other.kv_type)
+    , ledger(std::exchange(other.ledger, nullptr))
+    , reserved_bytes(std::exchange(other.reserved_bytes, 0)) {}
+
+Qwen4ExpNextnMetalState& Qwen4ExpNextnMetalState::operator=(
+    Qwen4ExpNextnMetalState&& other) noexcept {
+    if (this != &other) {
+        release();
+        k_pages = std::move(other.k_pages);
+        v_pages = std::move(other.v_pages);
+        page_table_buf = std::move(other.page_table_buf);
+        max_seq_len = std::exchange(other.max_seq_len, 0);
+        page_tokens = other.page_tokens;
+        n_tokens = std::exchange(other.n_tokens, 0);
+        kv_type = other.kv_type;
+        ledger = std::exchange(other.ledger, nullptr);
+        reserved_bytes = std::exchange(other.reserved_bytes, 0);
+    }
+    return *this;
+}
+
+void Qwen4ExpNextnMetalState::release() noexcept {
+    k_pages.release();
+    v_pages.release();
+    page_table_buf.release();
+    if (ledger != nullptr && reserved_bytes > 0) {
+        ledger->release(reserved_bytes, LedgerCategory::PrefixState);
+        reserved_bytes = 0;
+    }
+    ledger = nullptr;
+    max_seq_len = 0;
+    n_tokens = 0;
+}
+
+void Qwen4ExpMetalRunner::ensure_nextn_loaded() const {
+    if (nextn_.initialized) return;
+    nextn_.initialized = true;
+    nextn_.has_body = false;
+
+    if (cfg_.nextn_predict_layers == 0) return;
+    const std::uint32_t layer_idx = cfg_.trunk_layer_count();
+    const std::string p = layer_prefix(layer_idx);
+    const char* required_names[] = {
+        "nextn.enorm.weight",         "nextn.hnorm.weight",         "nextn.eh_proj.weight",
+        "nextn.hc_head_norm.weight",  "nextn.hc_head_down.weight",  "nextn.hc_head_up.weight",
+        "hc_attn_norm.weight",        "hc_attn_down_inject.weight", "hc_attn_up.weight",
+        "hc_ffn_norm.weight",         "hc_ffn_down_inject.weight",  "hc_ffn_up.weight",
+        "attn_q.weight",              "attn_k.weight",              "attn_v.weight",
+        "attn_output.weight",         "attn_q_norm.weight",         "attn_k_norm.weight",
+        "ffn_gate_inp.weight",        "ffn_gate_inp_shexp.weight",  "ffn_gate_shexp.weight",
+        "ffn_up_shexp.weight",        "ffn_down_shexp.weight",
+    };
+    for (const char* name : required_names) {
+        if (pool_->find_tensor(p + name) == nullptr) return;
+    }
+    if (qwen4exp_layer_kind(cfg_, layer_idx) != Qwen4ExpLayerKind::FullAttention) return;
+
+    const auto& pack = pool_->weight_pack();
+    const auto* exp0 = pack.find_expert(layer_idx, 0);
+    if (exp0 == nullptr) return;
+
+    std::uint64_t max_payload = 0;
+    for (const auto& e : pack.expert_extents()) {
+        if (e.layer == layer_idx) {
+            max_payload = std::max(max_payload, e.payload_size);
+        }
+    }
+    if (max_payload == 0) return;
+    const std::uint64_t slot_stride = (max_payload + 4095ULL) & ~4095ULL;
+
+    nextn_.layer_idx = layer_idx;
+    nextn_.expert_layout.gate_offset = exp0->gate_offset;
+    nextn_.expert_layout.up_offset =
+        exp0->is_fused_gate_up ? (exp0->gate_offset + exp0->gate_size / 2u) : exp0->up_offset;
+    nextn_.expert_layout.down_offset = exp0->down_offset;
+    nextn_.expert_layout.gate_type = exp0->gate_type;
+    nextn_.expert_layout.up_type = exp0->up_type;
+    nextn_.expert_layout.down_type = exp0->down_type;
+    nextn_.expert_layout.fused_gate_up = exp0->is_fused_gate_up;
+    nextn_.slot_stride_bytes = slot_stride;
+
+    auto reserve_w = [this](std::size_t bytes) {
+        if (ledger_ != nullptr && bytes > 0) {
+            nextn_.weights_reserved +=
+                ledger_->reserve(page_align(bytes), LedgerCategory::Weights);
+        }
+    };
+    auto reserve_s = [this](std::size_t bytes) {
+        if (ledger_ != nullptr && bytes > 0) {
+            nextn_.scratch_reserved +=
+                ledger_->reserve(page_align(bytes), LedgerCategory::Scratch);
+        }
+    };
+
+    void* dense_buf = pool_->dense_buffer().native_buffer();
+    auto bind_hc_norm = [this, dense_buf, &reserve_w](
+                            const std::string& name, const void*& dst,
+                            std::size_t& dst_offset) {
+        const auto* tv = pool_->find_tensor(name);
+        if (tv != nullptr && tv->descriptor.type == weights::GgmlType::F32 &&
+            dense_buf != nullptr) {
+            dst = dense_buf;
+            dst_offset = tv->buffer_offset;
+            return;
+        }
+        const auto vals = weights_.read_f32(name);
+        metal::ZeroCopyBuffer buf(vals.size() * sizeof(float));
+        std::memcpy(buf.contents(), vals.data(), vals.size() * sizeof(float));
+        reserve_w(buf.size());
+        nextn_.owned_weight_buffers.push_back(std::move(buf));
+        dst = nextn_.owned_weight_buffers.back().native_buffer();
+        dst_offset = 0;
+    };
+    auto bind_hc_mat = [this, dense_buf, &reserve_w](
+                           const std::string& name, const void*& dst,
+                           std::size_t& dst_offset,
+                           metal::HyperConnectionWeightType& type) {
+        const auto* tv = pool_->find_tensor(name);
+        if (tv != nullptr && dense_buf != nullptr) {
+            if (tv->descriptor.type == weights::GgmlType::Q8_0) {
+                dst = dense_buf;
+                dst_offset = tv->buffer_offset;
+                type = metal::HyperConnectionWeightType::Q8_0;
+                return;
+            }
+            if (tv->descriptor.type == weights::GgmlType::F32) {
+                dst = dense_buf;
+                dst_offset = tv->buffer_offset;
+                type = metal::HyperConnectionWeightType::F32;
+                return;
+            }
+        }
+        const auto vals = weights_.read_f32(name);
+        metal::ZeroCopyBuffer buf(vals.size() * sizeof(float));
+        std::memcpy(buf.contents(), vals.data(), vals.size() * sizeof(float));
+        reserve_w(buf.size());
+        nextn_.owned_weight_buffers.push_back(std::move(buf));
+        dst = nextn_.owned_weight_buffers.back().native_buffer();
+        dst_offset = 0;
+        type = metal::HyperConnectionWeightType::F32;
+    };
+    auto bind_hc_pair = [&](const std::string& down_name, const std::string& up_name,
+                            metal::HyperConnectionWeights& w) {
+        metal::HyperConnectionWeightType dt;
+        metal::HyperConnectionWeightType ut;
+        bind_hc_mat(down_name, w.down_inject_weight, w.down_inject_weight_offset, dt);
+        bind_hc_mat(up_name, w.up_weight, w.up_weight_offset, ut);
+        if (dt != ut) {
+            throw std::runtime_error(
+                "Qwen4ExpMetalRunner: nextn HC down/up weight types differ: " + down_name);
+        }
+        w.weight_type = dt;
+    };
+
+    nextn_.enorm = weights_.read_f32(p + "nextn.enorm.weight");
+    nextn_.hnorm = weights_.read_f32(p + "nextn.hnorm.weight");
+    nextn_.eh_proj = require_tensor(*pool_, p + "nextn.eh_proj.weight");
+
+    bind_hc_norm(p + "nextn.hc_head_norm.weight", nextn_.hc_head.norm_weight,
+                 nextn_.hc_head.norm_weight_offset);
+    bind_hc_pair(p + "nextn.hc_head_down.weight", p + "nextn.hc_head_up.weight",
+                 nextn_.hc_head);
+
+    bind_hc_norm(p + "hc_attn_norm.weight", nextn_.hc_attn.norm_weight,
+                 nextn_.hc_attn.norm_weight_offset);
+    bind_hc_pair(p + "hc_attn_down_inject.weight", p + "hc_attn_up.weight",
+                 nextn_.hc_attn);
+
+    bind_hc_norm(p + "hc_ffn_norm.weight", nextn_.hc_ffn.norm_weight,
+                 nextn_.hc_ffn.norm_weight_offset);
+    bind_hc_pair(p + "hc_ffn_down_inject.weight", p + "hc_ffn_up.weight",
+                 nextn_.hc_ffn);
+
+    nextn_.attn_view.layer_idx = layer_idx;
+    nextn_.attn_view.is_full_attention = true;
+    nextn_.attn_view.attn_q = require_tensor(*pool_, p + "attn_q.weight");
+    nextn_.attn_view.attn_k = require_tensor(*pool_, p + "attn_k.weight");
+    nextn_.attn_view.attn_v = require_tensor(*pool_, p + "attn_v.weight");
+    nextn_.attn_view.attn_output = require_tensor(*pool_, p + "attn_output.weight");
+    nextn_.attn_view.attn_q_norm = require_tensor(*pool_, p + "attn_q_norm.weight");
+    nextn_.attn_view.attn_k_norm = require_tensor(*pool_, p + "attn_k_norm.weight");
+
+    nextn_.router = require_tensor(*pool_, p + "ffn_gate_inp.weight");
+    nextn_.shexp_gate_inp = require_tensor(*pool_, p + "ffn_gate_inp_shexp.weight");
+    nextn_.shexp_gate = require_tensor(*pool_, p + "ffn_gate_shexp.weight");
+    nextn_.shexp_up = require_tensor(*pool_, p + "ffn_up_shexp.weight");
+    nextn_.shexp_down = require_tensor(*pool_, p + "ffn_down_shexp.weight");
+
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::size_t H = static_cast<std::size_t>(hc) * d;
+    const std::size_t expert_buf_bytes =
+        static_cast<std::size_t>(std::max<std::uint32_t>(1u, cfg_.top_k_experts)) * slot_stride;
+    const std::size_t slot_table_bytes =
+        static_cast<std::size_t>(cfg_.n_experts) * sizeof(metal::MoEExpertSlot);
+    const std::size_t streams_bytes = H * sizeof(std::uint16_t);
+    const std::size_t eh_cat_bytes =
+        static_cast<std::size_t>(hc) * 2u * d * sizeof(std::uint16_t);
+
+    nextn_.expert_buf = metal::ZeroCopyBuffer(expert_buf_bytes);
+    nextn_.slot_table_buf = metal::ZeroCopyBuffer(slot_table_bytes);
+    nextn_.streams_buf = metal::ZeroCopyBuffer(streams_bytes);
+    nextn_.eh_cat_buf = metal::ZeroCopyBuffer(eh_cat_bytes);
+    reserve_s(nextn_.expert_buf.size());
+    reserve_s(nextn_.slot_table_buf.size());
+    reserve_s(nextn_.streams_buf.size());
+    reserve_s(nextn_.eh_cat_buf.size());
+
+    nextn_.slot_expert_ids.assign(std::max<std::uint32_t>(1u, cfg_.top_k_experts), -1);
+    nextn_.has_body = true;
+}
+
+bool Qwen4ExpMetalRunner::has_nextn_body() const {
+    ensure_nextn_loaded();
+    return nextn_.has_body;
+}
+
+Qwen4ExpNextnMetalState Qwen4ExpMetalRunner::create_nextn_state(
+    std::uint32_t max_seq_len) const {
+    ensure_nextn_loaded();
+    if (!nextn_.has_body) {
+        throw std::runtime_error("Qwen4ExpMetalRunner::create_nextn_state: nextn body absent");
+    }
+    const auto& acfg = attn_layer_->attn_config();
+    const std::uint32_t page_tokens = acfg.page_tokens;
+    const std::uint32_t n_pages =
+        std::max<std::uint32_t>(1u, (max_seq_len + page_tokens - 1u) / page_tokens);
+    const std::size_t page_bytes = metal::PagedAttention::kv_page_bytes(acfg);
+
+    Qwen4ExpNextnMetalState st;
+    st.max_seq_len = n_pages * page_tokens;
+    st.page_tokens = page_tokens;
+    st.n_tokens = 0;
+    st.kv_type = acfg.kv_type;
+    st.k_pages = metal::ZeroCopyBuffer(static_cast<std::size_t>(n_pages) * page_bytes);
+    st.v_pages = metal::ZeroCopyBuffer(static_cast<std::size_t>(n_pages) * page_bytes);
+    st.page_table_buf =
+        metal::ZeroCopyBuffer(static_cast<std::size_t>(n_pages) * sizeof(std::uint32_t));
+    auto* table = static_cast<std::uint32_t*>(st.page_table_buf.contents());
+    for (std::uint32_t i = 0; i < n_pages; ++i) table[i] = i;
+
+    if (ledger_ != nullptr) {
+        st.ledger = ledger_;
+        st.reserved_bytes +=
+            ledger_->reserve(page_align(st.k_pages.size()), LedgerCategory::PrefixState);
+        st.reserved_bytes +=
+            ledger_->reserve(page_align(st.v_pages.size()), LedgerCategory::PrefixState);
+        st.reserved_bytes +=
+            ledger_->reserve(page_align(st.page_table_buf.size()), LedgerCategory::PrefixState);
+    }
+    return st;
+}
+
+void Qwen4ExpMetalRunner::run_nextn_body_metal_on_device(
+    std::span<const float> h_streams,
+    std::span<const float> token_embd,
+    std::uint32_t pos,
+    Qwen4ExpNextnMetalState& state,
+    Qwen4ExpNextnInputFormula formula,
+    bool run_lm_head,
+    std::vector<float>* out_streams,
+    std::vector<float>* out_logits) {
+    ensure_nextn_loaded();
+    if (!nextn_.has_body) {
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner::nextn_forward_metal: nextn body absent");
+    }
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::size_t H = static_cast<std::size_t>(hc) * d;
+    if (h_streams.size() != H || token_embd.size() != d) {
+        throw std::invalid_argument(
+            "Qwen4ExpMetalRunner::nextn_forward_metal: input shape mismatch");
+    }
+    if (pos >= state.max_seq_len) {
+        throw std::out_of_range(
+            "Qwen4ExpMetalRunner::nextn_forward_metal: pos exceeds KV cache");
+    }
+
+    // Drain any deferred trunk FFN command buffer before reusing shared scratch.
+    reap_deferred();
+
+    // 1. Prepare fused [e, h] or [h, e] input buffer (F16 [hc, 2*d]) for eh_proj.
+    const auto e_n = host_rmsnorm_f32(token_embd, nextn_.enorm, cfg_.rms_norm_eps);
+    auto* eh_dst = static_cast<std::uint16_t*>(nextn_.eh_cat_buf.contents());
+    auto write_eh_row = [&](std::uint32_t row, std::span<const float> h_d, bool e_first) {
+        std::uint16_t* dst = eh_dst + static_cast<std::size_t>(row) * 2u * d;
+        if (e_first) {
+            for (std::uint32_t i = 0; i < d; ++i) dst[i] = f32_to_f16_bits(e_n[i]);
+            for (std::uint32_t i = 0; i < d; ++i) dst[d + i] = f32_to_f16_bits(h_d[i]);
+        } else {
+            for (std::uint32_t i = 0; i < d; ++i) dst[i] = f32_to_f16_bits(h_d[i]);
+            for (std::uint32_t i = 0; i < d; ++i) dst[d + i] = f32_to_f16_bits(e_n[i]);
+        }
+    };
+
+    switch (formula) {
+        case Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm:
+        case Qwen4ExpNextnInputFormula::PerStream_HE_GroupedNorm:
+        case Qwen4ExpNextnInputFormula::PerStream_EH_GlobalNorm:
+        case Qwen4ExpNextnInputFormula::PerStream_HE_GlobalNorm: {
+            const bool global_norm =
+                formula == Qwen4ExpNextnInputFormula::PerStream_EH_GlobalNorm ||
+                formula == Qwen4ExpNextnInputFormula::PerStream_HE_GlobalNorm;
+            const bool e_first =
+                formula == Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm ||
+                formula == Qwen4ExpNextnInputFormula::PerStream_EH_GlobalNorm;
+            const auto h_n =
+                global_norm
+                    ? host_rmsnorm_f32(h_streams, nextn_.hnorm, cfg_.rms_norm_eps)
+                    : host_grouped_rmsnorm_f32(h_streams, nextn_.hnorm, hc, d, cfg_.rms_norm_eps);
+            for (std::uint32_t s = 0; s < hc; ++s) {
+                write_eh_row(
+                    s, std::span<const float>(h_n.data() + static_cast<std::size_t>(s) * d, d),
+                    e_first);
+            }
+            break;
+        }
+        default: {
+            std::vector<float> h_vec(d, 0.0f);
+            bool e_first = true;
+            if (formula == Qwen4ExpNextnInputFormula::HcHeadMix_EH ||
+                formula == Qwen4ExpNextnInputFormula::HcHeadMix_HE) {
+                h_vec = host_hc_head_mix_f32(weights_, nextn_.layer_idx, h_streams, hc, d,
+                                             cfg_.hyper_connection_low_rank, cfg_.rms_norm_eps);
+                e_first = (formula == Qwen4ExpNextnInputFormula::HcHeadMix_EH);
+            } else {
+                const bool global_norm =
+                    formula == Qwen4ExpNextnInputFormula::MeanStreams_EH_GlobalNorm ||
+                    formula == Qwen4ExpNextnInputFormula::MeanStreams_HE_GlobalNorm;
+                const bool sum_streams =
+                    formula == Qwen4ExpNextnInputFormula::SumStreams_EH_GroupedNorm ||
+                    formula == Qwen4ExpNextnInputFormula::SumStreams_HE_GroupedNorm;
+                e_first =
+                    formula == Qwen4ExpNextnInputFormula::MeanStreams_EH_GroupedNorm ||
+                    formula == Qwen4ExpNextnInputFormula::SumStreams_EH_GroupedNorm ||
+                    formula == Qwen4ExpNextnInputFormula::MeanStreams_EH_GlobalNorm;
+                const auto h_n =
+                    global_norm
+                        ? host_rmsnorm_f32(h_streams, nextn_.hnorm, cfg_.rms_norm_eps)
+                        : host_grouped_rmsnorm_f32(h_streams, nextn_.hnorm, hc, d,
+                                                   cfg_.rms_norm_eps);
+                const float scale = sum_streams ? 1.0f : (1.0f / static_cast<float>(hc));
+                for (std::uint32_t s = 0; s < hc; ++s) {
+                    for (std::uint32_t i = 0; i < d; ++i) {
+                        h_vec[i] += h_n[static_cast<std::size_t>(s) * d + i] * scale;
+                    }
+                }
+            }
+            for (std::uint32_t s = 0; s < hc; ++s) {
+                write_eh_row(s, h_vec, e_first);
+            }
+            break;
+        }
+    }
+
+    metal::HyperConnectionConfig hcfg;
+    hcfg.n_streams = hc;
+    hcfg.d_model = d;
+    hcfg.low_rank = cfg_.hyper_connection_low_rank;
+    hcfg.norm_eps = cfg_.rms_norm_eps;
+
+    void* sb = scratch_.native_buffer();
+    void* n_streams_buf = nextn_.streams_buf.native_buffer();
+    StageProfiler& prof = StageProfiler::instance();
+
+    // 2. Command buffer 1: eh_proj -> HC mix -> paged attention -> HC update
+    //    -> FFN HC mix -> router + shexp gate.
+    void* cmd = kernels_.new_command_buffer();
+    void* enc = kernels_.begin_concurrent_compute_encoder(cmd);
+
+    encode_linear(kernels_, enc, nextn_.eh_proj, nextn_.eh_cat_buf.native_buffer(), 0,
+                  n_streams_buf, 0, hc, /*x_is_f16=*/true, /*y_is_f16=*/true);
+    kernels_.encode_barrier(enc);
+
+    hyper_connection_.mix_fused(enc, hcfg, nextn_.hc_attn, n_streams_buf, sb, 0, off_x_attn_);
+    kernels_.encode_barrier(enc);
+
+    {
+        ActivationChunk chunk{sb, off_x_attn_, 1, pos, d};
+        Qwen4ExpKvPages pages;
+        pages.k_pages = state.k_pages.native_buffer();
+        pages.v_pages = state.v_pages.native_buffer();
+        pages.page_table = state.page_table_buf.native_buffer();
+        attn_layer_->run(enc, chunk, nextn_.attn_view, pages);
+    }
+    kernels_.encode_barrier(enc);
+
+    hyper_connection_.update_from_mix(enc, hcfg, nextn_.hc_attn, n_streams_buf, sb, 0,
+                                      off_x_attn_);
+    kernels_.encode_barrier(enc);
+
+    hyper_connection_.mix_fused(enc, hcfg, nextn_.hc_ffn, n_streams_buf, sb, 0, off_x_ffn_);
+    kernels_.encode_barrier(enc);
+
+    encode_linear(kernels_, enc, nextn_.router, sb, off_x_ffn_, sb, off_router_, 1,
+                  /*x_is_f16=*/true, /*y_is_f16=*/false);
+    encode_linear(kernels_, enc, nextn_.shexp_gate_inp, sb, off_x_ffn_, sb, off_shexp_scalar_, 1,
+                  /*x_is_f16=*/true, /*y_is_f16=*/false);
+    kernels_.end_compute_encoder(enc);
+    commit_wait_profiled(kernels_, cmd, prof, "nextn.layer1_gpu");
+
+    // 3. CPU router top-k + dedicated nextn expert staging (reusing resident slots).
+    const auto* router_logits = reinterpret_cast<const float*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_router_);
+    const auto topk = compute_router_topk(
+        std::span<const float>(router_logits, cfg_.n_experts), cfg_.top_k_experts,
+        /*renormalize=*/true);
+
+    auto* ids = reinterpret_cast<std::uint32_t*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_ids_);
+    auto* ws = reinterpret_cast<float*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_weights_);
+    for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+        ids[k] = topk.ids[k];
+        ws[k] = topk.weights[k];
+    }
+
+    const auto& pack = pool_->weight_pack();
+    const std::uint32_t n_slots = static_cast<std::uint32_t>(nextn_.slot_expert_ids.size());
+    std::vector<std::uint8_t> slot_pinned(n_slots, 0);
+    auto* slot_table = static_cast<metal::MoEExpertSlot*>(nextn_.slot_table_buf.contents());
+    for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
+        slot_table[e].pool_id = 2u; // non-resident sentinel
+        slot_table[e].slot_index = 0u;
+    }
+
+    // First pass: pin any requested expert already resident in our staging buffer.
+    for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+        const std::int32_t eid = static_cast<std::int32_t>(topk.ids[k]);
+        for (std::uint32_t s = 0; s < n_slots; ++s) {
+            if (nextn_.slot_expert_ids[s] == eid) {
+                slot_pinned[s] = 1u;
+                slot_table[eid].pool_id = 0u;
+                slot_table[eid].slot_index = s;
+                break;
+            }
+        }
+    }
+    // Second pass: read any missing requested expert into an unpinned slot.
+    auto* expert_base = static_cast<std::uint8_t*>(nextn_.expert_buf.contents());
+    std::uint32_t next_victim = 0;
+    for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+        const std::uint32_t eid = topk.ids[k];
+        if (slot_table[eid].pool_id == 0u) continue;
+        while (next_victim < n_slots && slot_pinned[next_victim]) ++next_victim;
+        const std::uint32_t s = next_victim;
+        slot_pinned[s] = 1u;
+        nextn_.slot_expert_ids[s] = static_cast<std::int32_t>(eid);
+        const weights::ExpertExtent* ext = pack.find_expert(nextn_.layer_idx, eid);
+        if (ext == nullptr) {
+            throw std::runtime_error(
+                "Qwen4ExpMetalRunner: nextn expert extent missing for id " + std::to_string(eid));
+        }
+        pack.read_expert(nextn_.layer_idx, eid,
+                         expert_base + static_cast<std::size_t>(s) * nextn_.slot_stride_bytes,
+                         static_cast<std::size_t>(ext->aligned_size));
+        slot_table[eid].pool_id = 0u;
+        slot_table[eid].slot_index = s;
+    }
+
+    // 4. Command buffer 2: shared expert + native-quant MoE + HC update (+ optional LM head).
+    cmd = kernels_.new_command_buffer();
+    enc = kernels_.begin_concurrent_compute_encoder(cmd);
+
+    const TensorSlice shexp_projs[2] = {nextn_.shexp_gate, nextn_.shexp_up};
+    const std::size_t shexp_y[2] = {off_shexp_gate_, off_shexp_up_};
+    encode_linear_multi(kernels_, enc, shexp_projs, shexp_y, 2, sb, sb, off_x_ffn_, 1);
+    kernels_.encode_barrier(enc);
+
+    kernels_.encode_swiglu(enc, sb, off_shexp_gate_, sb, off_shexp_up_, sb, off_shexp_gate_,
+                           cfg_.shared_ff, /*io_is_f16=*/true);
+    kernels_.encode_barrier(enc);
+
+    encode_linear(kernels_, enc, nextn_.shexp_down, sb, off_shexp_gate_, sb, off_shared_out_, 1);
+    kernels_.encode_barrier(enc);
+
+    kernels_.encode_row_sigmoid_scale_mul(enc, sb, off_shared_out_, sb, off_shexp_scalar_,
+                                          sb, off_shared_out_, 1, d, /*io_is_f16=*/true);
+    kernels_.encode_barrier(enc);
+
+    moe_kernels_.encode_moe_forward(
+        enc, to_metal_quant(nextn_.expert_layout.gate_type),
+        to_metal_quant(nextn_.expert_layout.down_type), metal::MoEActivation::SwiGLU,
+        nextn_.expert_buf.native_buffer(), 0,
+        nextn_.expert_buf.native_buffer(), 0,
+        nextn_.slot_table_buf.native_buffer(), 0, nextn_.slot_stride_bytes,
+        nextn_.expert_layout.gate_offset, nextn_.expert_layout.up_offset,
+        nextn_.expert_layout.down_offset, nullptr, 0, sb, off_x_ffn_, sb, off_topk_ids_,
+        sb, off_topk_weights_, sb, off_moe_out_, sb, off_moe_scratch_, 1,
+        cfg_.n_experts, cfg_.top_k_experts, d, cfg_.expert_ff,
+        /*x_is_f16=*/true, /*out_is_f16=*/true);
+    kernels_.encode_barrier(enc);
+
+    kernels_.encode_residual_add(enc, sb, off_moe_out_, sb, off_shared_out_, sb, off_moe_out_,
+                                 d, 1.0f, /*io_is_f16=*/true);
+    kernels_.encode_barrier(enc);
+
+    hyper_connection_.update_from_mix(enc, hcfg, nextn_.hc_ffn, n_streams_buf, sb, 0,
+                                      off_moe_out_);
+
+    if (run_lm_head) {
+        kernels_.encode_barrier(enc);
+        hyper_connection_.mix_fused(enc, hcfg, nextn_.hc_head, n_streams_buf, sb, 0, off_head_);
+        kernels_.encode_barrier(enc);
+        encode_linear(kernels_, enc, output_weight_, sb, off_head_, sb, off_logits_, 1,
+                      /*x_is_f16=*/true, /*y_is_f16=*/false);
+    }
+
+    kernels_.end_compute_encoder(enc);
+    commit_wait_profiled(kernels_, cmd, prof, run_lm_head ? "nextn.layer2_head_gpu"
+                                                          : "nextn.layer2_gpu");
+
+    if (pos + 1u > state.n_tokens) state.n_tokens = pos + 1u;
+
+    if (out_streams != nullptr) {
+        out_streams->resize(H);
+        const auto* src = static_cast<const std::uint16_t*>(nextn_.streams_buf.contents());
+        for (std::size_t i = 0; i < H; ++i) (*out_streams)[i] = f16_bits_to_f32(src[i]);
+    }
+    if (run_lm_head && out_logits != nullptr) {
+        const auto* ptr = reinterpret_cast<const float*>(
+            static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);
+        out_logits->assign(ptr, ptr + cfg_.vocab_size);
+    }
+}
+
+std::vector<float> Qwen4ExpMetalRunner::nextn_forward_streams_metal(
+    std::span<const float> h_streams,
+    std::span<const float> token_embd,
+    std::uint32_t pos,
+    Qwen4ExpNextnMetalState& state,
+    Qwen4ExpNextnInputFormula formula) {
+    std::vector<float> streams;
+    run_nextn_body_metal_on_device(h_streams, token_embd, pos, state, formula,
+                                   /*run_lm_head=*/false, &streams, nullptr);
+    return streams;
+}
+
+std::vector<float> Qwen4ExpMetalRunner::nextn_forward_logits_metal(
+    std::span<const float> h_streams,
+    std::span<const float> token_embd,
+    std::uint32_t pos,
+    Qwen4ExpNextnMetalState& state,
+    Qwen4ExpNextnInputFormula formula,
+    std::vector<float>* out_streams) {
+    std::vector<float> logits;
+    run_nextn_body_metal_on_device(h_streams, token_embd, pos, state, formula,
+                                   /*run_lm_head=*/true, out_streams, &logits);
+    return logits;
+}
+
+std::int32_t Qwen4ExpMetalRunner::nextn_predict_top1_metal(
+    std::span<const float> h_streams,
+    std::span<const float> token_embd,
+    std::uint32_t pos,
+    Qwen4ExpNextnMetalState& state,
+    Qwen4ExpNextnInputFormula formula,
+    std::vector<float>* out_streams,
+    std::vector<float>* out_logits) {
+    std::vector<float> logits;
+    run_nextn_body_metal_on_device(h_streams, token_embd, pos, state, formula,
+                                   /*run_lm_head=*/true, out_streams, &logits);
+    const std::int32_t best = spec_argmax(logits);
+    if (out_logits != nullptr) *out_logits = std::move(logits);
+    return best;
+}
+
 Qwen4ExpSpeculativeSession::Qwen4ExpSpeculativeSession(Qwen4ExpMetalRunner& runner,
                                                        Qwen4ExpNextnHead& head,
                                                        const AdaptiveSpecConfig& cfg)
@@ -2180,6 +2852,166 @@ GreedyVerifyOutcome Qwen4ExpSpeculativeSession::step_greedy(
     }
 
     // 6. Update Expert Cache delta hit rate and adaptive K controller.
+    const auto& cs_after = runner_.expert_cache_stats();
+    const std::uint64_t d_hits = cs_after.hits - hits_before;
+    const std::uint64_t d_misses = cs_after.misses - misses_before;
+    const double hit_rate =
+        (d_hits + d_misses > 0)
+            ? static_cast<double>(d_hits) / static_cast<double>(d_hits + d_misses)
+            : -1.0;
+    prev_cache_hits_ = cs_after.hits;
+    prev_cache_misses_ = cs_after.misses;
+
+    const std::uint32_t next_k = controller_.observe(used_k, outcome.accepted, hit_rate);
+    stats_.record_round(used_k, outcome.accepted,
+                        static_cast<std::uint32_t>(outcome.emitted.size()),
+                        /*is_fallback=*/used_k == 0, next_k);
+
+    return outcome;
+}
+
+void Qwen4ExpSpeculativeSession::prefill_nextn(
+    std::span<const std::int32_t> prompt_tokens,
+    std::span<const float> prompt_streams,
+    Qwen4ExpNextnMetalState& mtp_state) {
+    const std::size_t H = static_cast<std::size_t>(runner_.config().hyper_connection_count) *
+                          runner_.config().d_model;
+    mtp_state.reset();
+    if (prompt_tokens.size() < 2) return;
+    if (prompt_streams.size() < prompt_tokens.size() * H) {
+        throw std::invalid_argument(
+            "Qwen4ExpSpeculativeSession::prefill_nextn: prompt_streams too small");
+    }
+    const auto& weights = runner_.weights();
+    const auto formula = head_.formula();
+    for (std::uint32_t pos = 0; pos + 1u < prompt_tokens.size(); ++pos) {
+        const auto h_row = prompt_streams.subspan(static_cast<std::size_t>(pos) * H, H);
+        const auto emb = weights.read_rows(
+            "token_embd.weight",
+            static_cast<std::uint64_t>(prompt_tokens[pos + 1u]), 1);
+        (void)runner_.nextn_forward_streams_metal(h_row, emb, pos, mtp_state, formula);
+    }
+}
+
+GreedyVerifyOutcome Qwen4ExpSpeculativeSession::step_greedy(
+    std::int32_t pending_token,
+    Qwen4ExpMetalState& trunk_state,
+    Qwen4ExpNextnMetalState& mtp_state) {
+    const auto& cfg = runner_.config();
+    const auto& weights = runner_.weights();
+    const auto formula = head_.formula();
+    const std::size_t H = static_cast<std::size_t>(cfg.hyper_connection_count) * cfg.d_model;
+    const std::uint32_t P = trunk_state.prefix.current_seq_len;
+    const std::uint32_t avail = trunk_state.prefix.max_seq_len() > P
+                                    ? (trunk_state.prefix.max_seq_len() - P)
+                                    : 0u;
+    if (avail == 0u) {
+        throw std::invalid_argument(
+            "Qwen4ExpSpeculativeSession::step_greedy: trunk state at capacity");
+    }
+
+    const std::uint32_t K = std::min<std::uint32_t>(
+        controller_.current_k(),
+        std::min<std::uint32_t>(avail - 1u, runner_.max_chunk_tokens() - 1u));
+
+    const auto& cs_before = runner_.expert_cache_stats();
+    const std::uint64_t hits_before = cs_before.hits;
+    const std::uint64_t misses_before = cs_before.misses;
+
+    prev_streams_.assign(trunk_state.last_streams.begin(), trunk_state.last_streams.end());
+
+    // 1. Draft K tokens with Metal nextn body + fused hc_head + output.weight.
+    //    Iteration i=0 writes mtp_state[P-1] with exact trunk streams prev_streams_
+    //    and pending_token, so Step 5 reuses it without recomputing.
+    std::vector<std::int32_t> drafted;
+    drafted.reserve(K);
+    bool step0_mtp_done = false;
+    if (K > 0 && P > 0 && prev_streams_.size() == H) {
+        std::vector<float> cur_h = prev_streams_;
+        std::int32_t cur_tok = pending_token;
+        const std::uint32_t mtp_base = P - 1u;
+        mtp_state.n_tokens = mtp_base;
+        for (std::uint32_t i = 0; i < K; ++i) {
+            const auto emb = weights.read_rows(
+                "token_embd.weight", static_cast<std::uint64_t>(cur_tok), 1);
+            std::vector<float> next_h;
+            const std::int32_t d_tok = runner_.nextn_predict_top1_metal(
+                cur_h, emb, mtp_base + i, mtp_state, formula,
+                (i + 1u < K) ? &next_h : nullptr, nullptr);
+            if (i == 0u) step0_mtp_done = true;
+            drafted.push_back(d_tok);
+            cur_tok = d_tok;
+            if (i + 1u < K) cur_h = std::move(next_h);
+        }
+    }
+
+    GreedyVerifyOutcome outcome;
+    const std::uint32_t used_k = static_cast<std::uint32_t>(drafted.size());
+    if (used_k == 0) {
+        runner_.ensure_decode_pages(trunk_state, P + 1u);
+        const std::int32_t one[1] = {pending_token};
+        const auto logits = runner_.eval_logits_f32(one, trunk_state, P);
+        outcome.accepted = 0;
+        outcome.bonus_token = spec_argmax(logits);
+        outcome.emitted.push_back(outcome.bonus_token);
+
+        if (P > 0 && prev_streams_.size() == H && !step0_mtp_done) {
+            mtp_state.n_tokens = P - 1u;
+            const auto emb = weights.read_rows(
+                "token_embd.weight", static_cast<std::uint64_t>(pending_token), 1);
+            (void)runner_.nextn_forward_streams_metal(prev_streams_, emb, P - 1u, mtp_state,
+                                                      formula);
+        }
+    } else {
+        auto& snap = runner_.rollback_snapshot();
+        snap.ensure_for_state(trunk_state.prefix, trunk_state.ple_conv);
+        snap.snapshot(trunk_state.prefix, trunk_state.ple_conv);
+
+        batch_.clear();
+        batch_.reserve(used_k + 1u);
+        batch_.push_back(pending_token);
+        batch_.insert(batch_.end(), drafted.begin(), drafted.end());
+
+        runner_.ensure_decode_pages(trunk_state, P + used_k + 1u);
+        runner_.eval_logits_and_streams_batch_f32(
+            batch_, trunk_state, P, batch_streams_, batch_logits_);
+
+        outcome = verify_greedy_speculative_logits(drafted, batch_logits_, cfg.vocab_size);
+
+        if (outcome.accepted < used_k) {
+            const std::uint32_t advance_n = outcome.accepted + 1u;
+            snap.rollback_state_to(
+                trunk_state, advance_n,
+                [&](std::uint32_t adv) {
+                    runner_.eval_chunk_only_f32(
+                        std::span<const std::int32_t>(batch_.data(), adv),
+                        trunk_state, P);
+                });
+            const auto* srow = batch_streams_.data() +
+                               static_cast<std::size_t>(outcome.accepted) * H;
+            trunk_state.last_streams.assign(srow, srow + H);
+        } else {
+            snap.discard();
+        }
+
+        // Reuse mtp_state[P-1] when Step 1 already computed it with exact trunk streams;
+        // align only positions P .. P+accepted-1 once each.
+        if (P > 0 && prev_streams_.size() == H) {
+            mtp_state.n_tokens = step0_mtp_done ? P : (P - 1u);
+            const std::uint32_t start_i = step0_mtp_done ? 1u : 0u;
+            for (std::uint32_t i = start_i; i <= outcome.accepted; ++i) {
+                const float* h_ptr = (i == 0)
+                                         ? prev_streams_.data()
+                                         : (batch_streams_.data() +
+                                            static_cast<std::size_t>(i - 1u) * H);
+                const auto emb = weights.read_rows(
+                    "token_embd.weight", static_cast<std::uint64_t>(batch_[i]), 1);
+                (void)runner_.nextn_forward_streams_metal(
+                    std::span<const float>(h_ptr, H), emb, P - 1u + i, mtp_state, formula);
+            }
+        }
+    }
+
     const auto& cs_after = runner_.expert_cache_stats();
     const std::uint64_t d_hits = cs_after.hits - hits_before;
     const std::uint64_t d_misses = cs_after.misses - misses_before;
