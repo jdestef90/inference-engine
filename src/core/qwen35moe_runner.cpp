@@ -1,3 +1,4 @@
+#include <m1infer/core/proto_topk.hpp>
 #include <m1infer/core/quant_utils.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/core/runner_common.hpp>
@@ -846,6 +847,45 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             prof.lap("moe.router");
         }
 
+        std::uint32_t active_k = cfg_.top_k_experts;
+        if (!mode_a && chunk_n == 1 && !act.prefill_math && !routes.empty()) {
+            static const proto_topk::Config kProtoTopKCfg = proto_topk::load_config();
+            if (kProtoTopKCfg.mode != proto_topk::Mode::Off) {
+                active_k = proto_topk::apply(routes[0], l, cfg_.n_layers, cfg_.top_k_experts,
+                                             kProtoTopKCfg);
+                static const bool kProtoStats = []() {
+                    const char* s = std::getenv("M1INFER_PROTO_TOPK_STATS");
+                    return s && std::atoi(s) != 0;
+                }();
+                if (kProtoStats) {
+                    static proto_topk::Stats g_stats;
+                    static const bool g_reg = []() {
+                        std::atexit([]() {
+                            std::fprintf(stderr,
+                                         "[proto_topk] layers=%llu avg_k=%.3f full_k=%u "
+                                         "reduction=%.1f%%\n",
+                                         static_cast<unsigned long long>(g_stats.total_layers),
+                                         g_stats.avg_k(),
+                                         static_cast<unsigned>(
+                                             g_stats.total_layers
+                                                 ? g_stats.total_full_experts / g_stats.total_layers
+                                                 : 0),
+                                         g_stats.total_full_experts
+                                             ? 100.0 *
+                                                   (1.0 - static_cast<double>(
+                                                              g_stats.total_active_experts) /
+                                                              static_cast<double>(
+                                                                  g_stats.total_full_experts))
+                                             : 0.0);
+                        });
+                        return true;
+                    }();
+                    (void)g_reg;
+                    g_stats.record(active_k, cfg_.top_k_experts);
+                }
+            }
+        }
+
         if (mode_a) {
             if (cur_prefetch.active && !cur_prefetch.is_partial) {
                 // Full-layer prefetch path (untouched when whole layer fits).
@@ -1130,7 +1170,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             if (small_decode_route) {
                 // Fast path for M=1 decode: avoid per-miss-layer heap/hash
                 // allocations for the tiny (top_k <= 32) routed expert set (#218).
-                for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+                for (std::uint32_t k = 0; k < active_k; ++k) {
                     const std::uint32_t e = routes[0].ids[k];
                     const float w = routes[0].weights[k];
                     bool seen = false;
@@ -1211,9 +1251,23 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 void* enc1 = phase_sampler_.begin(cmd1, JoinedPhase::Shared, sample);
                 run_shared_expert(enc1, lw, chunk_n, act.prefill_math);
                 enc1 = phase_sampler_.next(cmd1, JoinedPhase::Moe);
-                encode_layer_moe(enc1, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
-                                 off_topk_weights_, off_moe_out_, 0, slot_off,
-                                 gpu_router ? off_topk_slots_ : kNoTopkSlots, act.prefill_math);
+                if (active_k < cfg_.top_k_experts && chunk_n == 1) {
+                    auto* wave_ids = reinterpret_cast<std::uint32_t*>(
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
+                    auto* wave_ws = reinterpret_cast<float*>(
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
+                    for (std::uint32_t k = 0; k < active_k; ++k) {
+                        wave_ids[k] = routes[0].ids[k];
+                        wave_ws[k] = routes[0].weights[k];
+                    }
+                    encode_layer_moe(enc1, lw, 0, chunk_n, active_k, off_wave_ids_,
+                                     off_wave_weights_, off_moe_out_, 0, slot_off,
+                                     kNoTopkSlots, act.prefill_math);
+                } else {
+                    encode_layer_moe(enc1, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
+                                     off_topk_weights_, off_moe_out_, 0, slot_off,
+                                     gpu_router ? off_topk_slots_ : kNoTopkSlots, act.prefill_math);
+                }
                 encode_residual_adds(enc1, chunk_n, true, false);
                 if (pipeline_warm_cb_) {
                     // Leave the encoder open: the next layer appends its
