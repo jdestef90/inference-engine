@@ -139,7 +139,10 @@ void encode_down_reduce_gemv(id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:out_mtl offset:out_off atIndex:7];
     [enc setBytes:&params length:sizeof(params) atIndex:8];
     [enc setBuffer:slots_mtl offset:slots_off atIndex:9];
-    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(params.d_model, 16u), 1, 1)
+    const NSUInteger tg_x = (params.down_wtype == static_cast<std::uint32_t>(QuantType::IQ4_XS))
+        ? ceil_div(params.d_model, 4u)
+        : ceil_div(params.d_model, 16u);
+    [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 }
 
@@ -193,6 +196,20 @@ struct MoEKernels::Impl {
         const FunctionConstant constants[] = {{4u, wtype}};
         return (__bridge id<MTLComputePipelineState>)
             runtime.compute_pipeline(name, constants);
+    }
+
+    id<MTLComputePipelineState> gemv_gate_up_pipeline(QuantType wtype) {
+        if (wtype == QuantType::IQ4_XS) {
+            return pipeline("moe_gate_up_gemv_iq4_xs");
+        }
+        return gemv_pipeline("moe_gate_up_gemv", static_cast<std::uint32_t>(wtype));
+    }
+
+    id<MTLComputePipelineState> gemv_down_pipeline(QuantType down_wtype) {
+        if (down_wtype == QuantType::IQ4_XS) {
+            return pipeline("moe_down_reduce_gemv_iq4_xs");
+        }
+        return gemv_pipeline("moe_down_reduce_gemv", static_cast<std::uint32_t>(down_wtype));
     }
 
     // Specialized gather-GEMM pipeline: K is a function constant (#118), so the
@@ -345,10 +362,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         const std::size_t slots_stride = static_cast<std::size_t>(top_k) * 8u;
         const std::size_t h_stride = align16(static_cast<std::size_t>(top_k) * d_ff_exp * sizeof(float));
 
-        id<MTLComputePipelineState> gate_up_pso =
-            impl_->gemv_pipeline("moe_gate_up_gemv", static_cast<std::uint32_t>(wtype));
-        id<MTLComputePipelineState> down_pso =
-            impl_->gemv_pipeline("moe_down_reduce_gemv", static_cast<std::uint32_t>(down_wtype));
+        id<MTLComputePipelineState> gate_up_pso = impl_->gemv_gate_up_pipeline(wtype);
+        id<MTLComputePipelineState> down_pso = impl_->gemv_down_pipeline(down_wtype);
 
         // Group all gate+up dispatches before all down+reduce dispatches so
         // each pipeline state is bound once per layer instead of M times.
@@ -519,7 +534,7 @@ void MoEKernels::encode_moe_gemv_bench(void* command_buffer,
 
     if (kernel == GemvBenchKernel::GateUp) {
         encode_gate_up_gemv(
-            enc, impl_->gemv_pipeline("moe_gate_up_gemv", static_cast<std::uint32_t>(wtype)),
+            enc, impl_->gemv_gate_up_pipeline(wtype),
             cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
             x_mtl, x_offset, ids_mtl, topk_ids_offset, h_mtl, h_offset,
             params, slots_mtl, slots_off);
@@ -527,7 +542,7 @@ void MoEKernels::encode_moe_gemv_bench(void* command_buffer,
     }
 
     encode_down_reduce_gemv(
-        enc, impl_->gemv_pipeline("moe_down_reduce_gemv", static_cast<std::uint32_t>(down_wtype)),
+        enc, impl_->gemv_down_pipeline(down_wtype),
         cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
         scale_mtl, scale_off, h_mtl, h_offset, ids_mtl, topk_ids_offset,
         w_mtl, topk_weights_offset, out_mtl, out_offset, params, slots_mtl, slots_off);

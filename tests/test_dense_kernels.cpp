@@ -425,7 +425,8 @@ TEST_SUITE("DenseKernels") {
         };
 
         std::vector<Entry> entries;
-        for (QuantType qt : {QuantType::Q4_K, QuantType::Q8_0, QuantType::IQ4_XS}) {
+        for (QuantType qt : {QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K,
+                             QuantType::Q8_0, QuantType::IQ4_XS}) {
             const auto qdata = make_random_quant(qt, N, K, 777 + static_cast<int>(qt));
             Entry e{qt,
                     qdata.bytes.size(),
