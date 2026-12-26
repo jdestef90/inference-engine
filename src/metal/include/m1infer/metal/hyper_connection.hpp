@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 namespace m1infer::metal {
@@ -162,6 +163,13 @@ public:
                       std::uint32_t n_tokens,
                       std::size_t streams_offset = 0,
                       std::size_t sublayer_out_offset = 0);
+
+    // Optional Memory Ledger hooks tracking `scratch` buffer growth/release.
+    // Replacing or clearing hooks releases any previously accounted bytes
+    // through the old release hook first.
+    void set_ledger_hooks(std::function<void(std::size_t)> on_reserve,
+                          std::function<void(std::size_t)> on_release);
+    std::size_t scratch_bytes() const;
 
 private:
     struct Impl;

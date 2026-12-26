@@ -131,9 +131,26 @@ struct HyperConnection::Impl {
     // lo_inject [T * (low_rank + n_streams)] F32, lo_packed [T * low_rank] F32.
     ZeroCopyBuffer scratch{16};
     std::size_t scratch_bytes = 16;
+    std::size_t ledger_reserved_bytes = 0;
+    std::function<void(std::size_t)> on_reserve;
+    std::function<void(std::size_t)> on_release;
     std::size_t gate_offset = 0;
     std::size_t lo_offset = 0;
     std::size_t lo_packed_offset = 0;
+
+    ~Impl() {
+        release_ledger_bytes();
+    }
+
+    void release_ledger_bytes() noexcept {
+        if (ledger_reserved_bytes > 0 && on_release) {
+            try {
+                on_release(ledger_reserved_bytes);
+            } catch (...) {
+            }
+        }
+        ledger_reserved_bytes = 0;
+    }
 
     // Set by mix()/mix_fused(), consumed by update_from_mix(): the normalized
     // input and lo_inject are still in `scratch` and the residual streams have
@@ -156,8 +173,25 @@ struct HyperConnection::Impl {
             t > 1 ? (lo_packed_off + t * static_cast<std::size_t>(low_rank) * sizeof(float))
                   : lo_packed_off;
         if (needed > scratch_bytes) {
-            scratch = ZeroCopyBuffer(needed);
+            if (on_reserve) {
+                on_reserve(needed);
+            }
+            ZeroCopyBuffer next;
+            try {
+                next = ZeroCopyBuffer(needed);
+            } catch (...) {
+                if (on_reserve && on_release) {
+                    on_release(needed);
+                }
+                throw;
+            }
+            const std::size_t old_reserved = ledger_reserved_bytes;
+            scratch = std::move(next);
             scratch_bytes = scratch.size();
+            ledger_reserved_bytes = on_reserve ? needed : 0;
+            if (old_reserved > 0 && on_release) {
+                on_release(old_reserved);
+            }
         }
         gate_offset = gate_off;
         lo_offset = lo_off;
@@ -690,6 +724,17 @@ void HyperConnection::update_batch(void* cmd_buf,
                 threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
         }
     }
+}
+
+void HyperConnection::set_ledger_hooks(std::function<void(std::size_t)> on_reserve,
+                                     std::function<void(std::size_t)> on_release) {
+    impl_->release_ledger_bytes();
+    impl_->on_reserve = std::move(on_reserve);
+    impl_->on_release = std::move(on_release);
+}
+
+std::size_t HyperConnection::scratch_bytes() const {
+    return impl_->scratch_bytes;
 }
 
 } // namespace m1infer::metal

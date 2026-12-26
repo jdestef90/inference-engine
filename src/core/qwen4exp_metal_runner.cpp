@@ -150,6 +150,15 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , kv_type_(opts.kv_type)
     , rollback_snapshot_(ledger) {
+    if (ledger_ != nullptr) {
+        hyper_connection_.set_ledger_hooks(
+            [this](std::size_t bytes) {
+                ledger_->reserve(static_cast<std::uint64_t>(bytes), LedgerCategory::Scratch);
+            },
+            [this](std::size_t bytes) {
+                ledger_->release(static_cast<std::uint64_t>(bytes), LedgerCategory::Scratch);
+            });
+    }
     cfg_ = weights_.config();
     n_trunk_ = cfg_.trunk_layer_count();
     if (n_trunk_ == 0) {
@@ -254,6 +263,7 @@ Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
     ple_layer_weights_.clear();
     hc_buffers_.clear();
     indexer_weight_buffers_.clear();
+    hyper_connection_.set_ledger_hooks({}, {});
     if (ledger_ != nullptr) {
         if (scratch_reserved_ > 0) {
             ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
