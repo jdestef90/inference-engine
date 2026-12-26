@@ -373,4 +373,120 @@ TEST_CASE("PagedAttention Q8_0 decode split-K matches the single-pass kernel") {
     }
 }
 
+TEST_CASE("PagedAttention recommended_decode_splits selects split-K only for eligible Q8_0 decode") {
+    PagedAttentionConfig cfg;
+    cfg.n_q_heads = 16;
+    cfg.n_kv_heads = 2;
+    cfg.d_head = 256;
+    cfg.page_tokens = 256;
+    cfg.kv_type = KvQuantType::Q8_0;
+
+    // Default env (unset or > 1) picks 8 splits for kv_len >= 256.
+    CHECK(PagedAttention::recommended_decode_splits(cfg, 1u, 255u, false) == 1u);
+    CHECK(PagedAttention::recommended_decode_splits(cfg, 1u, 256u, false) == 8u);
+    CHECK(PagedAttention::recommended_decode_splits(cfg, 1u, 4608u, false) == 8u);
+    // Multi-token, force_tiled, and F16 KV stay single-pass.
+    CHECK(PagedAttention::recommended_decode_splits(cfg, 2u, 4608u, false) == 1u);
+    CHECK(PagedAttention::recommended_decode_splits(cfg, 1u, 4608u, true) == 1u);
+    PagedAttentionConfig f16_cfg = cfg;
+    f16_cfg.kv_type = KvQuantType::F16;
+    CHECK(PagedAttention::recommended_decode_splits(f16_cfg, 1u, 4608u, false) == 1u);
+    // Sliding window smaller than threshold stays single-pass; large window splits.
+    PagedAttentionConfig small_swa = cfg;
+    small_swa.window_size = 128;
+    CHECK(PagedAttention::recommended_decode_splits(small_swa, 1u, 1024u, false) == 1u);
+    PagedAttentionConfig large_swa = cfg;
+    large_swa.window_size = 1024;
+    CHECK(PagedAttention::recommended_decode_splits(large_swa, 1u, 1024u, false) == 8u);
+}
+
+TEST_CASE("PagedAttention forward_offset_split_auto matches single-pass across short, long, and heterogeneous layers") {
+    MetalEnv env;
+    PagedAttention pa((__bridge void*)env.device, *env.runtime);
+
+    auto fill_q8_pages = [](ZeroCopyBuffer& buf, std::mt19937& rng) {
+        std::uniform_real_distribution<float> scale_dist(0.01f, 0.05f);
+        std::uniform_int_distribution<int> q_dist(-127, 127);
+        auto* bytes = static_cast<std::uint8_t*>(buf.contents());
+        const std::size_t n_blocks = buf.size() / 34u;
+        for (std::size_t b = 0; b < n_blocks; ++b) {
+            __fp16 s = static_cast<__fp16>(scale_dist(rng));
+            std::memcpy(bytes + b * 34u, &s, 2u);
+            for (std::size_t i = 0; i < 32u; ++i) {
+                bytes[b * 34u + 2u + i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q_dist(rng)));
+            }
+        }
+    };
+
+    auto check_case = [&](const PagedAttentionConfig& cfg, std::uint32_t kv_len, std::uint32_t seed) {
+        const std::uint32_t n_pages = (kv_len + cfg.page_tokens - 1u) / cfg.page_tokens;
+        const std::size_t page_bytes = PagedAttention::kv_page_bytes(cfg);
+        ZeroCopyBuffer k_pages(n_pages * page_bytes);
+        ZeroCopyBuffer v_pages(n_pages * page_bytes);
+        std::mt19937 rng(seed);
+        fill_q8_pages(k_pages, rng);
+        fill_q8_pages(v_pages, rng);
+        ZeroCopyBuffer pt(n_pages * sizeof(std::uint32_t));
+        auto* ptp = static_cast<std::uint32_t*>(pt.contents());
+        for (std::uint32_t i = 0; i < n_pages; ++i) ptp[i] = i;
+
+        std::normal_distribution<float> q_dist(0.0f, 0.5f);
+        const std::size_t q_elems = static_cast<std::size_t>(cfg.n_q_heads) * cfg.d_head;
+        ZeroCopyBuffer q(q_elems * sizeof(std::uint16_t));
+        auto* qp = static_cast<std::uint16_t*>(q.contents());
+        for (std::size_t i = 0; i < q_elems; ++i) {
+            __fp16 h = static_cast<__fp16>(q_dist(rng));
+            std::memcpy(&qp[i], &h, 2u);
+        }
+
+        ZeroCopyBuffer out_ref(q_elems * sizeof(std::uint16_t));
+        ZeroCopyBuffer out_auto(q_elems * sizeof(std::uint16_t));
+
+        {
+            id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+            pa.forward_offset((__bridge void*)cb, cfg, q.native_buffer(), 0,
+                              k_pages.native_buffer(), v_pages.native_buffer(),
+                              pt.native_buffer(), out_ref.native_buffer(), 0,
+                              kv_len - 1u, 1u, kv_len, false, nullptr, 1u);
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+        {
+            id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+            pa.forward_offset_split_auto((__bridge void*)cb, cfg, q.native_buffer(), 0,
+                                         k_pages.native_buffer(), v_pages.native_buffer(),
+                                         pt.native_buffer(), out_auto.native_buffer(), 0,
+                                         kv_len - 1u, 1u, kv_len, false);
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+
+        auto* a = static_cast<const std::uint16_t*>(out_auto.contents());
+        auto* r = static_cast<const std::uint16_t*>(out_ref.contents());
+        float max_err = 0.0f;
+        for (std::size_t i = 0; i < q_elems; ++i) {
+            __fp16 ha, hr;
+            std::memcpy(&ha, &a[i], 2u);
+            std::memcpy(&hr, &r[i], 2u);
+            max_err = std::max(max_err, std::abs(static_cast<float>(ha) - static_cast<float>(hr)));
+        }
+        CHECK(max_err < 1.5e-2f);
+    };
+
+    // Short context (stays single-pass).
+    PagedAttentionConfig qwen_cfg{16, 2, 256, 256, 0, 0.0f, KvQuantType::Q8_0, 0};
+    check_case(qwen_cfg, 128u, 11u);
+    // Long contexts matching acceptance bars (2K and 4.6K).
+    check_case(qwen_cfg, 2048u, 13u);
+    check_case(qwen_cfg, 4608u, 17u);
+    // Heterogeneous Gemma4-like layers sharing the same PagedAttention instance:
+    // SWA d_head=256 followed by global d_head=512 (triggers lazy buffer growth).
+    PagedAttentionConfig swa_cfg{16, 2, 256, 256, 1024, 1.0f, KvQuantType::Q8_0, 0};
+    PagedAttentionConfig global_cfg{16, 2, 512, 256, 0, 1.0f, KvQuantType::Q8_0, 0};
+    check_case(swa_cfg, 2048u, 19u);
+    check_case(global_cfg, 2048u, 23u);
+}
+
+
+
 

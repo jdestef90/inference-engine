@@ -4,7 +4,9 @@
 #include <m1infer/metal/shader_runtime.hpp>
 #include "scoped_encoder.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace m1infer::metal {
@@ -85,6 +87,8 @@ struct PagedAttention::Impl {
     id<MTLComputePipelineState> combine_q8_0 = nil;
     id<MTLComputePipelineState> prefill_q8_0 = nil;
     id<MTLComputePipelineState> prefill_f16 = nil;
+    id<MTLBuffer> split_partials = nil;
+    std::size_t split_partials_bytes = 0;
 };
 
 PagedAttention::PagedAttention(void* device, ShaderRuntime& runtime)
@@ -270,6 +274,61 @@ void PagedAttention::forward_offset(void* cmd_buf,
             [enc dispatchThreadgroups:combine_count threadsPerThreadgroup:combine_size];
         }
     }
+}
+
+std::uint32_t PagedAttention::recommended_decode_splits(const PagedAttentionConfig& cfg,
+                                                        std::uint32_t n_q_tokens,
+                                                        std::uint32_t kv_len,
+                                                        bool force_tiled) {
+    if (force_tiled || cfg.kv_type != KvQuantType::Q8_0 || n_q_tokens != 1u) {
+        return 1u;
+    }
+    const std::uint32_t eff_kv =
+        (cfg.window_size > 0u) ? std::min(kv_len, cfg.window_size) : kv_len;
+    if (eff_kv < 256u) {
+        return 1u;
+    }
+    std::uint32_t max_splits = 8u;
+    const char* env = std::getenv("M1INFER_ATTN_SPLITS");
+    if (!env) {
+        env = std::getenv("M1INFER_Q4_ATTN_SPLITS");
+    }
+    if (env) {
+        max_splits = static_cast<std::uint32_t>(std::max(1, std::atoi(env)));
+    }
+    if (max_splits <= 1u) {
+        return 1u;
+    }
+    return std::min<std::uint32_t>(max_splits, 8u);
+}
+
+void PagedAttention::forward_offset_split_auto(void* cmd_buf,
+                                               const PagedAttentionConfig& cfg,
+                                               void* q_in_f16, std::size_t q_in_offset,
+                                               void* k_pages_buf,
+                                               void* v_pages_buf,
+                                               void* page_table_buf,
+                                               void* out_f16, std::size_t out_offset,
+                                               std::uint32_t q_start_pos,
+                                               std::uint32_t n_q_tokens,
+                                               std::uint32_t kv_len,
+                                               bool force_tiled) {
+    const std::uint32_t n_splits =
+        recommended_decode_splits(cfg, n_q_tokens, kv_len, force_tiled);
+    void* partials = nullptr;
+    if (n_splits > 1u) {
+        const std::size_t need = static_cast<std::size_t>(n_splits) * cfg.n_q_heads *
+                                 (cfg.d_head + 2u) * sizeof(float);
+        if (impl_->split_partials == nil || impl_->split_partials_bytes < need) {
+            impl_->split_partials =
+                [impl_->device newBufferWithLength:need options:MTLResourceStorageModeShared];
+            impl_->split_partials_bytes = need;
+        }
+        partials = (__bridge void*)impl_->split_partials;
+    }
+    forward_offset(cmd_buf, cfg, q_in_f16, q_in_offset, k_pages_buf, v_pages_buf, page_table_buf,
+                   out_f16, out_offset, q_start_pos, n_q_tokens, kv_len, force_tiled, partials,
+                   n_splits);
 }
 
 } // namespace m1infer::metal

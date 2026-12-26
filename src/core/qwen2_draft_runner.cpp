@@ -489,11 +489,12 @@ void Qwen2DraftRunner::forward_logits(std::span<const std::int32_t> tokens,
                                              lkv.v_pages.native_buffer(),
                                              kv_state_.page_table_buf.native_buffer(), start_pos,
                                              M);
-                paged_attn_.forward_offset(cmd_buf, acfg, sbuf, off_q_,
-                                           lkv.k_pages.native_buffer(),
-                                           lkv.v_pages.native_buffer(),
-                                           kv_state_.page_table_buf.native_buffer(), sbuf,
-                                           off_attn_out_, start_pos, M, start_pos + M);
+                paged_attn_.forward_offset_split_auto(cmd_buf, acfg, sbuf, off_q_,
+                                                      lkv.k_pages.native_buffer(),
+                                                      lkv.v_pages.native_buffer(),
+                                                      kv_state_.page_table_buf.native_buffer(),
+                                                      sbuf, off_attn_out_, start_pos, M,
+                                                      start_pos + M);
 
                 // 5. O projection & residual add
                 encode_linear(kernels_, cmd_buf, lw.attn_output, sbuf, off_attn_out_, sbuf,
