@@ -1145,6 +1145,163 @@ TEST_SUITE("MoEKernels") {
         CHECK(max_abs < 1e-5f);
     }
 
+    TEST_CASE("Small-M (M = 2..4) deduplicated MoE GEMV matches sequential M = 1 across active quants") {
+        TestEnv env;
+        const QuantType qtypes[] = {
+            QuantType::IQ4_XS,
+            QuantType::Q8_0,
+            QuantType::Q4_K,
+            QuantType::Q5_K,
+            QuantType::Q6_K,
+        };
+        const std::uint32_t num_experts = 16;
+        const std::uint32_t top_k = 4;
+        const std::uint32_t d_model = 512;
+        const std::uint32_t d_ff_exp = 256;
+
+        for (const QuantType qt : qtypes) {
+            for (const std::uint32_t M : {2u, 3u, 4u}) {
+                for (const bool out_f16 : {false, true}) {
+                    INFO("qt=" << quant_name(qt) << " M=" << M << " out_f16=" << out_f16);
+                    const std::uint32_t seed = 9100u + static_cast<std::uint32_t>(qt) * 31u + M;
+
+                    const std::size_t gate_bytes = static_cast<std::size_t>(d_ff_exp) * quant_row_bytes(qt, d_model);
+                    const std::size_t down_bytes = static_cast<std::size_t>(d_model) * quant_row_bytes(qt, d_ff_exp);
+                    const std::size_t slot_stride = ((gate_bytes * 2u + down_bytes + 255u) / 256u) * 256u;
+
+                    std::vector<MoEExpertSlot> slot_table(num_experts);
+                    const std::uint32_t cache_slots = num_experts / 2u;
+                    const std::uint32_t ring_slots = num_experts - cache_slots;
+                    for (std::uint32_t e = 0; e < num_experts; ++e) {
+                        if (e % 2u == 0u) {
+                            slot_table[e] = {0u, e / 2u};
+                        } else {
+                            slot_table[e] = {1u, e / 2u};
+                        }
+                    }
+
+                    ZeroCopyBuffer cache_buf(cache_slots * slot_stride);
+                    ZeroCopyBuffer ring_buf(ring_slots * slot_stride);
+                    ZeroCopyBuffer slot_buf(num_experts * sizeof(MoEExpertSlot));
+                    std::memcpy(slot_buf.contents(), slot_table.data(), num_experts * sizeof(MoEExpertSlot));
+
+                    for (std::uint32_t e = 0; e < num_experts; ++e) {
+                        auto mg = make_random_quant_matrix(qt, d_ff_exp, d_model, seed + e * 3u + 0u);
+                        auto mu = make_random_quant_matrix(qt, d_ff_exp, d_model, seed + e * 3u + 1u);
+                        auto md = make_random_quant_matrix(qt, d_model, d_ff_exp, seed + e * 3u + 2u);
+                        std::uint8_t* pool = (slot_table[e].pool_id == 0u)
+                            ? static_cast<std::uint8_t*>(cache_buf.contents())
+                            : static_cast<std::uint8_t*>(ring_buf.contents());
+                        std::uint8_t* slot = pool + static_cast<std::size_t>(slot_table[e].slot_index) * slot_stride;
+                        std::memcpy(slot, mg.bytes.data(), mg.bytes.size());
+                        std::memcpy(slot + gate_bytes, mu.bytes.data(), mu.bytes.size());
+                        std::memcpy(slot + gate_bytes * 2u, md.bytes.data(), md.bytes.size());
+                    }
+
+                    std::mt19937 rng(seed + 55u);
+                    std::uniform_real_distribution<float> x_dist(-0.5f, 0.5f);
+                    std::uniform_real_distribution<float> w_dist(0.2f, 1.0f);
+
+                    std::vector<std::uint16_t> x_f16(static_cast<std::size_t>(M) * d_model);
+                    for (std::size_t i = 0; i < x_f16.size(); ++i) x_f16[i] = f32_to_f16(x_dist(rng));
+
+                    // Heavy cross-token expert sharing (experts 0, 1, 2 shared across all tokens)
+                    // plus per-token unique experts, so dedup is thoroughly exercised.
+                    std::vector<std::uint32_t> topk_ids(static_cast<std::size_t>(M) * top_k);
+                    std::vector<float> topk_weights(static_cast<std::size_t>(M) * top_k);
+                    std::vector<MoEExpertSlot> topk_slots(static_cast<std::size_t>(M) * top_k);
+                    for (std::uint32_t t = 0; t < M; ++t) {
+                        topk_ids[t * top_k + 0u] = 0u;
+                        topk_ids[t * top_k + 1u] = 1u;
+                        topk_ids[t * top_k + 2u] = (t % 2u == 0u) ? 2u : 3u;
+                        topk_ids[t * top_k + 3u] = 4u + t;
+                        float wsum = 0.0f;
+                        for (std::uint32_t k = 0; k < top_k; ++k) {
+                            const float w = w_dist(rng);
+                            topk_weights[t * top_k + k] = w;
+                            wsum += w;
+                            topk_slots[t * top_k + k] = slot_table[topk_ids[t * top_k + k]];
+                        }
+                        for (std::uint32_t k = 0; k < top_k; ++k) {
+                            topk_weights[t * top_k + k] /= wsum;
+                        }
+                    }
+
+                    const std::size_t out_elem = out_f16 ? sizeof(std::uint16_t) : sizeof(float);
+                    ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+                    ZeroCopyBuffer ids_buf(topk_ids.size() * sizeof(std::uint32_t));
+                    ZeroCopyBuffer w_buf(topk_weights.size() * sizeof(float));
+                    ZeroCopyBuffer tslots_buf(topk_slots.size() * sizeof(MoEExpertSlot));
+                    ZeroCopyBuffer out_batch(static_cast<std::size_t>(M) * d_model * out_elem);
+                    ZeroCopyBuffer out_seq(static_cast<std::size_t>(M) * d_model * out_elem);
+                    const std::size_t sb = MoEKernels::scratch_bytes(M, num_experts, top_k, d_model, d_ff_exp);
+                    ZeroCopyBuffer scratch_batch(std::max<std::size_t>(sb, 256u));
+                    ZeroCopyBuffer scratch_seq(std::max<std::size_t>(
+                        MoEKernels::scratch_bytes(1u, num_experts, top_k, d_model, d_ff_exp), 256u));
+                    std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+                    std::memcpy(ids_buf.contents(), topk_ids.data(), topk_ids.size() * sizeof(std::uint32_t));
+                    std::memcpy(w_buf.contents(), topk_weights.data(), topk_weights.size() * sizeof(float));
+                    std::memcpy(tslots_buf.contents(), topk_slots.data(), topk_slots.size() * sizeof(MoEExpertSlot));
+
+                    // Batched M = 2..4 (with resolved topk_slots)
+                    {
+                        void* cmd = env.dense.new_command_buffer();
+                        env.moe.encode_moe_forward(
+                            cmd, qt, qt, MoEActivation::SwiGLU,
+                            cache_buf.native_buffer(), 0,
+                            ring_buf.native_buffer(), 0,
+                            slot_buf.native_buffer(), 0,
+                            slot_stride, 0, gate_bytes, gate_bytes * 2u,
+                            nullptr, 0,
+                            x_buf.native_buffer(), 0,
+                            ids_buf.native_buffer(), 0,
+                            w_buf.native_buffer(), 0,
+                            out_batch.native_buffer(), 0,
+                            scratch_batch.native_buffer(), 0,
+                            M, num_experts, top_k, d_model, d_ff_exp,
+                            true, out_f16, tslots_buf.native_buffer(), 0);
+                        env.dense.commit_and_wait(cmd);
+                    }
+
+                    // Sequential M = 1
+                    for (std::uint32_t t = 0; t < M; ++t) {
+                        void* cmd = env.dense.new_command_buffer();
+                        env.moe.encode_moe_forward(
+                            cmd, qt, qt, MoEActivation::SwiGLU,
+                            cache_buf.native_buffer(), 0,
+                            ring_buf.native_buffer(), 0,
+                            slot_buf.native_buffer(), 0,
+                            slot_stride, 0, gate_bytes, gate_bytes * 2u,
+                            nullptr, 0,
+                            x_buf.native_buffer(), static_cast<std::size_t>(t) * d_model * sizeof(std::uint16_t),
+                            ids_buf.native_buffer(), static_cast<std::size_t>(t) * top_k * sizeof(std::uint32_t),
+                            w_buf.native_buffer(), static_cast<std::size_t>(t) * top_k * sizeof(float),
+                            out_seq.native_buffer(), static_cast<std::size_t>(t) * d_model * out_elem,
+                            scratch_seq.native_buffer(), 0,
+                            1u, num_experts, top_k, d_model, d_ff_exp,
+                            true, out_f16,
+                            tslots_buf.native_buffer(), static_cast<std::size_t>(t) * top_k * sizeof(MoEExpertSlot));
+                        env.dense.commit_and_wait(cmd);
+                    }
+
+                    float max_diff = 0.0f;
+                    for (std::size_t i = 0; i < static_cast<std::size_t>(M) * d_model; ++i) {
+                        const float a = out_f16
+                            ? f16_to_f32(static_cast<const std::uint16_t*>(out_batch.contents())[i])
+                            : static_cast<const float*>(out_batch.contents())[i];
+                        const float b = out_f16
+                            ? f16_to_f32(static_cast<const std::uint16_t*>(out_seq.contents())[i])
+                            : static_cast<const float*>(out_seq.contents())[i];
+                        const float tol = out_f16 ? (1e-3f + 1e-3f * std::abs(b)) : (1e-4f + 1e-4f * std::abs(b));
+                        max_diff = std::max(max_diff, std::abs(a - b));
+                        CHECK(std::abs(a - b) <= tol);
+                    }
+                    INFO("max_diff=" << max_diff);
+                }
+            }
+        }
+    }
+
     TEST_CASE("MoE gather-GEMM prefill throughput microbenchmark [perf]") {
         // Real expert geometry, 2048-token chunk, median of 3 GPU-timestamped
         // trials per model. The host load is printed with every trial; a run

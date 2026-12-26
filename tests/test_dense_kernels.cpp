@@ -852,6 +852,80 @@ TEST_SUITE("DenseKernels") {
         }
     }
 
+    TEST_CASE("IQ4_XS small-M (M = 1..8) honors add_to_y including 1-row tails") {
+        TestEnv env;
+        struct Shape { std::uint32_t N; std::uint32_t K; bool y_f16; };
+        const Shape shapes[] = {
+            {1, 256, true},
+            {1, 256, false},
+            {5, 512, true},
+            {17, 512, false},
+            {65, 1024, true},
+        };
+        for (std::uint32_t M : {1u, 2u, 3u, 4u, 5u, 8u}) {
+            for (const auto& s : shapes) {
+                INFO("IQ4_XS add_to_y M=" << M << " N=" << s.N << " K=" << s.K
+                                          << " y_f16=" << s.y_f16);
+                const auto qdata = make_random_quant(QuantType::IQ4_XS, s.N, s.K, 7300 + s.N);
+                const auto x_f32 = make_random_f32(static_cast<std::size_t>(M) * s.K, 7400 + M, 0.5f);
+                const auto bias_f32 = make_random_f32(static_cast<std::size_t>(M) * s.N, 7500 + s.N, 0.25f);
+                std::vector<std::uint16_t> x_f16(x_f32.size());
+                for (std::size_t i = 0; i < x_f32.size(); ++i) x_f16[i] = f32_to_f16(x_f32[i]);
+
+                const std::size_t y_elem = s.y_f16 ? sizeof(std::uint16_t) : sizeof(float);
+                const std::size_t y_elems = static_cast<std::size_t>(M) * s.N;
+                ZeroCopyBuffer w_buf(qdata.bytes.size());
+                ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+                ZeroCopyBuffer y_batch(y_elems * y_elem);
+                ZeroCopyBuffer y_ref_buf(y_elems * y_elem);
+                std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+                std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+
+                if (s.y_f16) {
+                    std::vector<std::uint16_t> b16(y_elems);
+                    for (std::size_t i = 0; i < y_elems; ++i) b16[i] = f32_to_f16(bias_f32[i]);
+                    std::memcpy(y_batch.contents(), b16.data(), y_elems * y_elem);
+                } else {
+                    std::memcpy(y_batch.contents(), bias_f32.data(), y_elems * y_elem);
+                }
+
+                void* cmd = env.kernels.new_command_buffer();
+                env.kernels.encode_gemv_batch(cmd, QuantType::IQ4_XS,
+                                              w_buf.native_buffer(), 0,
+                                              x_buf.native_buffer(), 0,
+                                              y_batch.native_buffer(), 0,
+                                              M, s.N, s.K, true, s.y_f16, /*add_to_y=*/true);
+                for (std::uint32_t r = 0; r < M; ++r) {
+                    env.kernels.encode_gemv_batch(cmd, QuantType::IQ4_XS,
+                                                  w_buf.native_buffer(), 0,
+                                                  x_buf.native_buffer(),
+                                                  static_cast<std::size_t>(r) * s.K * sizeof(std::uint16_t),
+                                                  y_ref_buf.native_buffer(),
+                                                  static_cast<std::size_t>(r) * s.N * y_elem,
+                                                  1, s.N, s.K, true, s.y_f16, /*add_to_y=*/false);
+                }
+                env.kernels.commit_and_wait(cmd);
+
+                std::size_t mismatches = 0;
+                for (std::size_t i = 0; i < y_elems; ++i) {
+                    if (s.y_f16) {
+                        const float bias = f16_to_f32(f32_to_f16(bias_f32[i]));
+                        const float m1 = f16_to_f32(static_cast<const std::uint16_t*>(y_ref_buf.contents())[i]);
+                        const float expected = f16_to_f32(f32_to_f16(m1 + bias));
+                        const float got = f16_to_f32(static_cast<const std::uint16_t*>(y_batch.contents())[i]);
+                        if (std::abs(got - expected) > 1e-2f + 2e-3f * std::abs(expected)) ++mismatches;
+                    } else {
+                        const float m1 = static_cast<const float*>(y_ref_buf.contents())[i];
+                        const float expected = m1 + bias_f32[i];
+                        const float got = static_cast<const float*>(y_batch.contents())[i];
+                        if (got != expected) ++mismatches;
+                    }
+                }
+                CHECK(mismatches == 0);
+            }
+        }
+    }
+
     TEST_CASE("Same-input multi-projection GEMV matches separate projections") {
         // gate+up (and Q/K/V) fusion: encode_linear_multi must compute the
         // same result as encoding each projection on its own. The fused
