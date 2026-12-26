@@ -178,7 +178,7 @@ struct HyperConnection::Impl {
         return pso;
     }
 
-    void encode_gemm_f32_io(void* cmd, bool q8_0, const void* w_buf,
+    void encode_gemm_f32_io(void* cmd, bool q8_0, const void* w_buf, std::size_t w_offset,
                             const void* a_buf, std::size_t a_offset,
                             void* c_buf, std::size_t c_offset,
                             std::uint32_t M, std::uint32_t N, std::uint32_t K) {
@@ -187,7 +187,7 @@ struct HyperConnection::Impl {
         detail::ScopedComputeEncoder se(cmd);
         id<MTLComputeCommandEncoder> enc = se.enc;
         [enc setComputePipelineState:pso];
-        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(w_buf) offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(w_buf) offset:w_offset atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(a_buf) offset:a_offset atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)c_buf offset:c_offset atIndex:2];
         const HcGemmParams params{M, N, K, /*flags=*/0u};
@@ -564,7 +564,7 @@ void HyperConnection::mix_batch(void* cmd_buf,
             id<MTLComputeCommandEncoder> enc = se.enc;
             [enc setComputePipelineState:impl_->norm_streams_batch];
             [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(streams_f16) offset:s_off atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:weights.norm_weight_offset atIndex:1];
             [enc setBuffer:(__bridge id<MTLBuffer>)impl_->scratch.native_buffer() offset:0 atIndex:2];
             [enc setBytes:&bp length:sizeof(bp) atIndex:3];
             count_dispatch();
@@ -574,6 +574,7 @@ void HyperConnection::mix_batch(void* cmd_buf,
 
         // 2. lo_inject [tn, R + S] = xn [tn, H] * down^T [R + S, H]
         impl_->encode_gemm_f32_io(cmd_buf, q8, weights.down_inject_weight,
+                                  weights.down_inject_weight_offset,
                                   impl_->scratch.native_buffer(), 0,
                                   impl_->scratch.native_buffer(), impl_->lo_offset,
                                   tn, R + S, H);
@@ -595,6 +596,7 @@ void HyperConnection::mix_batch(void* cmd_buf,
 
         // 4. gate [tn, H] = lo_packed [tn, R] * up^T [H, R]
         impl_->encode_gemm_f32_io(cmd_buf, q8, weights.up_weight,
+                                  weights.up_weight_offset,
                                   impl_->scratch.native_buffer(), impl_->lo_packed_offset,
                                   impl_->scratch.native_buffer(), impl_->gate_offset,
                                   tn, H, R);
@@ -657,7 +659,7 @@ void HyperConnection::update_batch(void* cmd_buf,
             id<MTLComputeCommandEncoder> enc = se.enc;
             [enc setComputePipelineState:impl_->norm_streams_batch];
             [enc setBuffer:(__bridge id<MTLBuffer>)streams_f16 offset:s_off atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:weights.norm_weight_offset atIndex:1];
             [enc setBuffer:(__bridge id<MTLBuffer>)impl_->scratch.native_buffer() offset:0 atIndex:2];
             [enc setBytes:&bp length:sizeof(bp) atIndex:3];
             count_dispatch();
@@ -667,6 +669,7 @@ void HyperConnection::update_batch(void* cmd_buf,
 
         // 2. lo_inject [tn, R + S] = xn [tn, H] * down^T [R + S, H]
         impl_->encode_gemm_f32_io(cmd_buf, q8, weights.down_inject_weight,
+                                  weights.down_inject_weight_offset,
                                   impl_->scratch.native_buffer(), 0,
                                   impl_->scratch.native_buffer(), impl_->lo_offset,
                                   tn, R + S, H);
