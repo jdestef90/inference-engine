@@ -1,15 +1,18 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <m1infer/weights/file_io.hpp>
 #include <m1infer/weights/gguf.hpp>
 #include <m1infer/weights/weight_pack.hpp>
 #include <m1infer/weights/xxhash64.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -899,6 +902,135 @@ TEST_CASE("GgufFile and WeightPack expose one tensor descriptor type") {
     using PackTensor = std::decay_t<decltype(std::declval<const WeightPack&>().dense_tensors()[0])>;
     static_assert(std::is_same_v<GgufTensor, PackTensor>);
     static_assert(std::is_same_v<GgufTensor, TensorDescriptor>);
+}
+
+TEST_CASE("pread_exact_with chunks reads at max_chunk, retries EINTR and short reads") {
+    CHECK(kMaxPreadChunkBytes == static_cast<std::uint64_t>(std::numeric_limits<int>::max()));
+
+    constexpr std::uint64_t kBaseOffset = 1000;
+    constexpr std::size_t kTotalBytes = 40;
+    constexpr std::uint64_t kMaxChunk = 13;
+
+    std::vector<std::uint8_t> source(kTotalBytes);
+    for (std::size_t i = 0; i < kTotalBytes; ++i) {
+        source[i] = static_cast<std::uint8_t>(i * 7 + 3);
+    }
+
+    struct Call {
+        off_t offset;
+        std::size_t count;
+    };
+    std::vector<Call> calls;
+    std::size_t call_idx = 0;
+    std::vector<std::uint8_t> dst(kTotalBytes, 0);
+
+    const bool ok = pread_exact_with(
+        [&](void* buf, std::size_t count, off_t offset) -> ssize_t {
+            calls.push_back({offset, count});
+            const std::size_t step = call_idx++;
+            // Simulate EINTR on the second call (retry same offset & count).
+            if (step == 1) {
+                errno = EINTR;
+                return -1;
+            }
+            // Verify offset is in bounds and count never exceeds max_chunk.
+            REQUIRE(count <= kMaxChunk);
+            REQUIRE(offset >= static_cast<off_t>(kBaseOffset));
+            const std::size_t src_off = static_cast<std::size_t>(offset - static_cast<off_t>(kBaseOffset));
+            REQUIRE(src_off + count <= kTotalBytes);
+            // Simulate short read on calls 0 and 2.
+            const std::size_t deliver = (step == 0) ? 5 : (step == 2) ? 3 : count;
+            std::memcpy(buf, source.data() + src_off, deliver);
+            return static_cast<ssize_t>(deliver);
+        },
+        dst.data(), kTotalBytes, kBaseOffset, kMaxChunk);
+
+    REQUIRE(ok);
+    CHECK(dst == source);
+    // Expected call sequence (offset, count):
+    // 0: (1000, 13) -> short read 5
+    // 1: (1005, 13) -> EINTR
+    // 2: (1005, 13) -> short read 3
+    // 3: (1008, 13) -> 13
+    // 4: (1021, 13) -> 13
+    // 5: (1034,  6) -> 6
+    REQUIRE(calls.size() == 6);
+    CHECK(calls[0].offset == 1000);
+    CHECK(calls[0].count == 13);
+    CHECK(calls[1].offset == 1005);
+    CHECK(calls[1].count == 13);
+    CHECK(calls[2].offset == 1005);
+    CHECK(calls[2].count == 13);
+    CHECK(calls[3].offset == 1008);
+    CHECK(calls[3].count == 13);
+    CHECK(calls[4].offset == 1021);
+    CHECK(calls[4].count == 13);
+    CHECK(calls[5].offset == 1034);
+    CHECK(calls[5].count == 6);
+
+    // Unexpected EOF returns false.
+    CHECK_FALSE(pread_exact_with(
+        [](void*, std::size_t, off_t) -> ssize_t { return 0; },
+        dst.data(), 8, 0, 4));
+
+    // Non-EINTR error returns false and preserves errno.
+    errno = 0;
+    CHECK_FALSE(pread_exact_with(
+        [](void*, std::size_t, off_t) -> ssize_t {
+            errno = EIO;
+            return -1;
+        },
+        dst.data(), 8, 0, 4));
+    CHECK(errno == EIO);
+}
+
+TEST_CASE("verify_pack_bit_parity streams multi-chunk PLE extents across 4 MiB boundary") {
+    TempDir tmp("verify_ple_stream");
+    const auto shard0_path = tmp.path / "verify-stream-00001-of-00002.gguf";
+    const auto shard1_path = tmp.path / "verify-stream-00002-of-00002.gguf";
+    const auto m1pack_path = tmp.path / "verify-stream.m1pack";
+
+    // IQ4_NL has 18 bytes per 32-element block; 240000 * 18 = 4,320,000 bytes (> 4 MiB).
+    write_split_shard(shard0_path, 0,
+                      {{"token_embd.weight", {256, 4}, GgmlType::IQ4_XS, 1},
+                       {"blk.0.ffn_gate_exps.weight", {256, 32, 4}, GgmlType::IQ4_XS, 2},
+                       {"blk.0.ffn_up_exps.weight", {256, 32, 4}, GgmlType::IQ4_XS, 3},
+                       {"blk.0.ffn_down_exps.weight", {256, 32, 4}, GgmlType::IQ4_XS, 4}},
+                      6, true, "qwen4exp");
+    write_split_shard(shard1_path, 1,
+                      {{"output_norm.weight", {256}, GgmlType::F32, 9},
+                       {"per_layer_token_embd.weight", {32, 240000}, GgmlType::IQ4_NL, 10}},
+                      6, false);
+    (void)pack_gguf_to_m1pack(shard0_path, m1pack_path);
+
+    const WeightPack wp = WeightPack::open(m1pack_path);
+    const auto* ext = wp.find_ple("per_layer_token_embd.weight");
+    REQUIRE(ext != nullptr);
+    REQUIRE(ext->payload_size > 4ULL * 1024 * 1024);
+    REQUIRE(ext->aligned_size > ext->payload_size);
+
+    CHECK(verify_pack_bit_parity(shard0_path, m1pack_path));
+
+    auto patch_byte = [&](std::uint64_t offset, std::uint8_t value) {
+        std::fstream f(m1pack_path, std::ios::in | std::ios::out | std::ios::binary);
+        REQUIRE(f.good());
+        f.seekp(static_cast<std::streamoff>(offset));
+        f.write(reinterpret_cast<const char*>(&value), 1);
+        REQUIRE(f.good());
+    };
+
+    // Flip a byte in the second 4 MiB chunk.
+    const std::uint64_t second_chunk_off = ext->file_offset + 4ULL * 1024 * 1024 + 17;
+    const std::uint8_t orig = read_file_slice(m1pack_path, second_chunk_off, 1)[0];
+    patch_byte(second_chunk_off, static_cast<std::uint8_t>(orig ^ 0xA5));
+    CHECK_FALSE(verify_pack_bit_parity(shard0_path, m1pack_path));
+
+    patch_byte(second_chunk_off, orig);
+    CHECK(verify_pack_bit_parity(shard0_path, m1pack_path));
+
+    // Flip a byte in the alignment padding past the second chunk.
+    patch_byte(ext->file_offset + ext->payload_size + 7, 0x5A);
+    CHECK_FALSE(verify_pack_bit_parity(shard0_path, m1pack_path));
 }
 
 } // namespace
