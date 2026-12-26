@@ -1,6 +1,7 @@
 #pragma once
 
 #include <m1infer/core/model_coordinator.hpp>
+#include <m1infer/core/moe_topk_pruning.hpp>
 #include <m1infer/core/ple_table_cache.hpp>
 #include <m1infer/core/spec_policy.hpp>
 #include <m1infer/server/model_registry.hpp>
@@ -249,6 +250,9 @@ struct RealEngineConfig {
     // When unset, family strategies select their explicit family default
     // (qwen3next_default() or gemma4_mtp_default()).
     std::optional<core::AdaptiveSpecConfig> spec_config;
+    // Opt-in decode-only MoE active-expert pruning (Spec #274 / #311).
+    // Default keeps full k_train (lossless, zero output change).
+    core::MoeTopKConfig moe_topk;
 };
 
 // Real engine dispatching on GGUF architecture through per-family traits:

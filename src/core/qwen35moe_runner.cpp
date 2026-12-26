@@ -52,6 +52,10 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     deferred_miss_decode_ = opts.deferred_miss_decode;
     pipeline_expert_io_ = opts.pipeline_expert_io;
     min_miss_free_tokens_ = opts.min_miss_free_tokens;
+    if (const auto err = validate_moe_topk_config(opts.moe_topk)) {
+        throw std::invalid_argument("Qwen35MoeRunner: " + *err);
+    }
+    moe_topk_ = opts.moe_topk;
     if (!cfg_.is_moe) {
         throw std::runtime_error("Qwen35MoeRunner: config is not qwen35moe");
     }
@@ -923,6 +927,12 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             }
         }
 
+        std::uint32_t active_k = cfg_.top_k_experts;
+        if (moe_topk_.enabled() && chunk_n == 1 && !routes.empty()) {
+            active_k = apply_moe_topk_pruning(routes[0], l, cfg_.n_layers, cfg_.top_k_experts,
+                                              chunk_n, moe_topk_);
+        }
+
         if (mode_a) {
             if (cur_prefetch.active && !cur_prefetch.is_partial) {
                 // Full-layer prefetch path (untouched when whole layer fits).
@@ -1207,7 +1217,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             if (small_decode_route) {
                 // Fast path for M=1 decode: avoid per-miss-layer heap/hash
                 // allocations for the tiny (top_k <= 32) routed expert set (#218).
-                for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+                for (std::uint32_t k = 0; k < active_k; ++k) {
                     const std::uint32_t e = routes[0].ids[k];
                     const float w = routes[0].weights[k];
                     bool seen = false;
@@ -1292,9 +1302,23 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 void* enc1 = phase_sampler_.begin(cmd1, JoinedPhase::Shared, sample);
                 run_shared_expert(enc1, lw, chunk_n, act.prefill_math);
                 enc1 = phase_sampler_.next(cmd1, JoinedPhase::Moe);
-                encode_layer_moe(enc1, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
-                                 off_topk_weights_, off_moe_out_, 0, slot_off,
-                                 gpu_router ? off_topk_slots_ : kNoTopkSlots, act.prefill_math);
+                if (active_k < cfg_.top_k_experts && chunk_n == 1) {
+                    auto* wave_ids = reinterpret_cast<std::uint32_t*>(
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_[0]);
+                    auto* wave_ws = reinterpret_cast<float*>(
+                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_[0]);
+                    for (std::uint32_t k = 0; k < active_k; ++k) {
+                        wave_ids[k] = routes[0].ids[k];
+                        wave_ws[k] = routes[0].weights[k];
+                    }
+                    encode_layer_moe(enc1, lw, 0, chunk_n, active_k, off_wave_ids_[0],
+                                     off_wave_weights_[0], off_moe_out_, 0, slot_off,
+                                     kNoTopkSlots, act.prefill_math);
+                } else {
+                    encode_layer_moe(enc1, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
+                                     off_topk_weights_, off_moe_out_, 0, slot_off,
+                                     gpu_router ? off_topk_slots_ : kNoTopkSlots, act.prefill_math);
+                }
                 encode_residual_adds(enc1, chunk_n, true, false);
                 if (pipeline_warm_cb_) {
                     // Leave the encoder open: the next layer appends its
@@ -1696,7 +1720,7 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
     // experts instead of replaying the whole token (#127).
     bool provably_warm = false;
     bool use_deferred = false;
-    if (deferred_miss_decode_) {
+    if (deferred_miss_decode_ && !moe_topk_.enabled()) {
         use_deferred = miss_free_streak_ >= min_miss_free_tokens_;
         if (!use_deferred) {
             provably_warm = all_experts_resident();
