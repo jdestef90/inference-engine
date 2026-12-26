@@ -1251,11 +1251,12 @@ public:
 
     std::uint32_t max_context_tokens() override {
         if (runner_) {
-            // The runner owns a fixed Prefix State pool; a sequence can never
-            // address more KV Pages than that pool holds.
+            // The runner owns a lazy Prefix State pool that grows on demand up
+            // to cap_pages() (ADR-0006 1.75 GiB cap / 2 for KV Pages).
             const auto& pool = runner_->prefix_pool();
-            return std::min(meta_context_,
-                            pool.max_pool_pages() * pool.kv_pages().page_tokens);
+            const std::uint32_t pages =
+                pool.cap_pages() > 0 ? pool.cap_pages() : pool.max_pool_pages();
+            return std::min(meta_context_, pages * pool.kv_pages().page_tokens);
         }
         // Pre-load estimate: half the Prefix State cap is what ensure_loaded
         // gives to KV Pages (the other half is checkpoint headroom), so this
@@ -1466,16 +1467,18 @@ private:
             const std::uint64_t kv_page_bytes = model_cfg.kv_bytes_per_page();
             const std::uint64_t prefix_cap = moe_pool_->budget().prefix_state_cap_bytes;
             const std::uint64_t kv_budget = prefix_cap / 2;
-            std::uint32_t pages = 64;
+            std::uint32_t cap_pages = 64;
             if (kv_page_bytes > 0) {
-                pages = static_cast<std::uint32_t>(
+                cap_pages = static_cast<std::uint32_t>(
                     std::max<std::uint64_t>(1, kv_budget / kv_page_bytes));
             }
             const std::uint32_t context_pages =
                 (meta_context_ + core::kDefaultKvPageTokens - 1u) /
                 core::kDefaultKvPageTokens;
-            pages = std::max<std::uint32_t>(1, std::min(pages, context_pages));
-            ropts.prefix_pool_pages = pages;
+            cap_pages = std::max<std::uint32_t>(1, std::min(cap_pages, context_pages));
+            // Match paged families' lazy 64-page initial allocation; the pool
+            // grows on demand within the ADR-0006 1.75 GiB Prefix State cap.
+            ropts.prefix_pool_pages = std::min<std::uint32_t>(64, cap_pages);
             // The cache cap covers KV page references plus opaque
             // checkpoints; the KV pool itself reserved only half above, so
             // the two together stay within the ADR-0006 Prefix State cap.

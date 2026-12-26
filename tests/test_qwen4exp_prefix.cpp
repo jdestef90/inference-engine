@@ -293,3 +293,53 @@ TEST_CASE("Aborting mid-prefill preserves completed KV Pages and an abort-bounda
     CHECK(res2.cache_n == 576);
     CHECK(res2.prompt_n == retry.size() - 576);
 }
+
+TEST_CASE("Qwen4ExpPrefixPool grows lazily from 64 pages within its RAM cap and exact ledger") {
+    Fixture f("m1infer_q4_prefix_lazy_cap");
+    const auto& runner = *f.runner;
+    const auto& mcfg = runner.config();
+
+    std::uint32_t n_attn = 0;
+    for (std::uint32_t l = 0; l < mcfg.trunk_layer_count(); ++l) {
+        if (mcfg.is_full_attention(l)) ++n_attn;
+    }
+    REQUIRE(n_attn > 0);
+
+    Qwen4ExpPrefixPoolConfig cfg;
+    cfg.page_tokens = 256;
+    cfg.max_pool_pages = 64; // lazy initial allocation
+    const std::uint64_t kv_per_page =
+        static_cast<std::uint64_t>(n_attn) *
+        (2ULL * cfg.page_tokens * q8_0_row_bytes(mcfg.n_kv_heads * mcfg.d_head) +
+         ((cfg.indexer_k_pages && mcfg.indexer_head_count > 0 && mcfg.indexer_key_length > 0)
+              ? static_cast<std::uint64_t>(cfg.page_tokens) * mcfg.indexer_key_length *
+                    sizeof(std::uint16_t)
+              : 0ULL));
+    const std::uint64_t initial_kv = kv_per_page * 64ULL;
+    // Cap allows 80 pages (less than 2x doubling to 128).
+    const std::uint64_t cap_bytes = kv_per_page * 80ULL;
+    cfg.max_ram_bytes = cap_bytes;
+
+    MemoryLedger ledger(1.0);
+    {
+        Qwen4ExpPrefixPool pool(mcfg, cfg, &ledger);
+        CHECK(pool.max_pool_pages() == 64);
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == page_align(initial_kv));
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) < cap_bytes);
+
+        // Growing to 70 must clamp doubling (128) to the 80-page cap, not overshoot.
+        pool.ensure_capacity(70);
+        CHECK(pool.max_pool_pages() == 80);
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) ==
+              page_align(initial_kv) + page_align(kv_per_page * 16ULL));
+        CHECK(pool.reserved_ledger_bytes() == ledger.reserved_bytes(LedgerCategory::PrefixState));
+        CHECK(pool.cache().config().max_ram_bytes <= cap_bytes);
+
+        // Growing past the cap throws std::bad_alloc without mutating pool or ledger.
+        const std::uint64_t reserved_before = ledger.reserved_bytes(LedgerCategory::PrefixState);
+        CHECK_THROWS_AS(pool.ensure_capacity(81), std::bad_alloc);
+        CHECK(pool.max_pool_pages() == 80);
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == reserved_before);
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}

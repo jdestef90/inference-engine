@@ -24,6 +24,10 @@ struct Qwen4ExpPrefixPoolConfig {
     std::uint32_t max_pool_pages = 64;
     // 0 derives a cap from the KV pool size plus headroom.
     std::uint64_t max_ram_bytes = 0;
+    // Hard cap on KV Page backing bytes alone (0 = use max_ram_bytes if set,
+    // else uncapped). Lets runners keep KV Pages within half of ADR-0006's
+    // 1.75 GiB Prefix State cap while leaving the other half for checkpoints.
+    std::uint64_t max_kv_bytes = 0;
     std::uint32_t periodic_checkpoint_interval = 4096;
     std::uint32_t abort_checkpoint_min_new_tokens = 1024;
     // Back the Sparse Attention Indexer K cache with KV Pages. Only useful
@@ -54,6 +58,10 @@ public:
     Qwen4ExpKvPagePool& kv_pages() { return pages_; }
     const Qwen4ExpKvPagePool& kv_pages() const { return pages_; }
     std::uint64_t page_bytes() const { return pages_.page_bytes(); }
+
+    // Maximum KV Page capacity allowed by max_kv_bytes / max_ram_bytes
+    // (0 = uncapped).
+    std::uint32_t cap_pages() const;
 
     // Grows the KV Page pool (and the Prefix Cache's physical page budget) to
     // hold at least `required_pages`, preserving live pages and reserving the
@@ -94,6 +102,8 @@ private:
     Qwen4ExpConfig cfg_;
     std::uint32_t n_trunk_ = 0;
     std::uint32_t n_opaque_ = 0;
+    std::uint64_t max_ram_bytes_ = 0;
+    std::uint64_t max_kv_bytes_ = 0;
     bool metal_backed_ = false;
     Qwen4ExpKvPagePool pages_;
     std::vector<std::uint32_t> kv_layer_ids_;
