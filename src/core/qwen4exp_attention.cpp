@@ -61,6 +61,32 @@ Qwen4ExpLayerKind qwen4exp_layer_kind(const Qwen4ExpConfig& cfg, std::uint32_t l
                                             : Qwen4ExpLayerKind::Ssm;
 }
 
+std::size_t Qwen4ExpFullAttentionLayer::required_scratch_bytes(
+    const Qwen4ExpConfig& cfg,
+    std::uint32_t max_chunk_tokens) {
+    const std::size_t M = std::max<std::uint32_t>(1, max_chunk_tokens);
+    constexpr std::size_t f16 = sizeof(std::uint16_t);
+    const std::size_t q_dim = static_cast<std::size_t>(cfg.n_q_heads) * cfg.d_head;
+    const std::size_t kv_dim = static_cast<std::size_t>(cfg.n_kv_heads) * cfg.d_head;
+    const std::size_t idx_dim =
+        static_cast<std::size_t>(cfg.indexer_head_count) * cfg.indexer_key_length;
+    const std::size_t idx_k_dim = cfg.indexer_key_length;
+
+    std::size_t cur = 0;
+    cur = align256(cur + M * cfg.d_model * f16);
+    cur = align256(cur + M * 2u * q_dim * f16);
+    cur = align256(cur + M * q_dim * f16);
+    cur = align256(cur + M * q_dim * f16);
+    cur = align256(cur + M * kv_dim * f16);
+    cur = align256(cur + M * kv_dim * f16);
+    cur = align256(cur + M * q_dim * f16);
+    cur = align256(cur + M * cfg.d_model * f16);
+    cur = align256(cur + M * cfg.d_model * f16);
+    cur = align256(cur + M * idx_dim * sizeof(float));
+    cur = align256(cur + M * idx_k_dim * sizeof(float));
+    return std::max<std::size_t>(cur, 256);
+}
+
 Qwen4ExpFullAttentionLayer::Qwen4ExpFullAttentionLayer(const Qwen4ExpConfig& cfg,
                                                        metal::DenseKernels& kernels,
                                                        metal::PagedAttention& paged_attn,
@@ -101,29 +127,49 @@ Qwen4ExpFullAttentionLayer::Qwen4ExpFullAttentionLayer(const Qwen4ExpConfig& cfg
     const std::size_t idx_k_dim = cfg_.indexer_key_length;
 
     std::size_t cur = 0;
-    off_norm_ = cur;
-    cur = align256(cur + M * cfg_.d_model * f16);
-    off_q_gate_ = cur;
-    cur = align256(cur + M * 2u * q_dim * f16);
-    off_q_ = cur;
-    cur = align256(cur + M * q_dim * f16);
-    off_gate_ = cur;
-    cur = align256(cur + M * q_dim * f16);
-    off_k_ = cur;
-    cur = align256(cur + M * kv_dim * f16);
-    off_v_ = cur;
-    cur = align256(cur + M * kv_dim * f16);
-    off_attn_out_ = cur;
-    cur = align256(cur + M * q_dim * f16);
-    off_proj_ = cur;
-    cur = align256(cur + M * cfg_.d_model * f16);
-    off_idx_bf16_ = cur;
-    cur = align256(cur + M * cfg_.d_model * f16);
-    off_idx_q_ = cur;
-    cur = align256(cur + M * idx_dim * sizeof(float));
-    off_idx_k_ = cur;
-    cur = align256(cur + M * idx_k_dim * sizeof(float));
-    scratch_ = metal::ZeroCopyBuffer(cur);
+    auto take = [&](std::size_t n) {
+        const std::size_t at = cur;
+        cur = align256(cur + n);
+        return at;
+    };
+    const std::size_t l_norm = take(M * cfg_.d_model * f16);
+    const std::size_t l_q_gate = take(M * 2u * q_dim * f16);
+    const std::size_t l_q = take(M * q_dim * f16);
+    const std::size_t l_gate = take(M * q_dim * f16);
+    const std::size_t l_k = take(M * kv_dim * f16);
+    const std::size_t l_v = take(M * kv_dim * f16);
+    const std::size_t l_attn_out = take(M * q_dim * f16);
+    const std::size_t l_proj = take(M * cfg_.d_model * f16);
+    const std::size_t l_idx_bf16 = take(M * cfg_.d_model * f16);
+    const std::size_t l_idx_q = take(M * idx_dim * sizeof(float));
+    const std::size_t l_idx_k = take(M * idx_k_dim * sizeof(float));
+    const std::size_t total_bytes = std::max<std::size_t>(cur, 256);
+
+    if (opts.external_scratch != nullptr) {
+        if (opts.external_scratch_bytes < total_bytes) {
+            throw std::invalid_argument(
+                "Qwen4ExpFullAttentionLayer: external_scratch_bytes is smaller than required");
+        }
+        scratch_buf_ = opts.external_scratch;
+        scratch_base_ = opts.external_scratch_offset;
+        owned_scratch_bytes_ = 0;
+    } else {
+        scratch_ = metal::ZeroCopyBuffer(total_bytes);
+        scratch_buf_ = scratch_.native_buffer();
+        scratch_base_ = 0;
+        owned_scratch_bytes_ = scratch_.size();
+    }
+    off_norm_ = scratch_base_ + l_norm;
+    off_q_gate_ = scratch_base_ + l_q_gate;
+    off_q_ = scratch_base_ + l_q;
+    off_gate_ = scratch_base_ + l_gate;
+    off_k_ = scratch_base_ + l_k;
+    off_v_ = scratch_base_ + l_v;
+    off_attn_out_ = scratch_base_ + l_attn_out;
+    off_proj_ = scratch_base_ + l_proj;
+    off_idx_bf16_ = scratch_base_ + l_idx_bf16;
+    off_idx_q_ = scratch_base_ + l_idx_q;
+    off_idx_k_ = scratch_base_ + l_idx_k;
 }
 
 Qwen4ExpFullAttentionLayer::~Qwen4ExpFullAttentionLayer() = default;
@@ -226,7 +272,7 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
         }
     }
 
-    void* sb = scratch_.native_buffer();
+    void* sb = scratch_buf_;
     void* x_buf = chunk.mtl_buffer;
     const std::size_t x_off = chunk.offset;
 

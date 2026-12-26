@@ -138,6 +138,31 @@ void GatedDeltaNet::forward(void* cmd_buf,
                    ssm_norm_weight_f32, 0, state, out_f16, 0, n_tokens);
 }
 
+std::size_t GatedDeltaNet::conv_scratch_bytes(const GatedDeltaNetConfig& cfg,
+                                             std::uint32_t n_tokens) {
+    return static_cast<std::size_t>(n_tokens) * cfg.qkv_dim() * sizeof(float);
+}
+
+std::size_t GatedDeltaNet::wy_scratch_bytes(const GatedDeltaNetConfig& cfg,
+                                           std::uint32_t n_tokens) {
+    const std::uint32_t n_chunks = (n_tokens + kGdnChunkSize - 1u) / kGdnChunkSize;
+    const std::size_t qk_bytes = align_up(
+        static_cast<std::size_t>(n_tokens) * cfg.n_k_heads * cfg.d_head * sizeof(float), 256);
+    const std::size_t uw_bytes = align_up(
+        static_cast<std::size_t>(n_tokens) * cfg.n_v_heads * cfg.d_head * sizeof(float), 256);
+    const std::size_t a_bytes = align_up(
+        static_cast<std::size_t>(n_chunks) * cfg.n_v_heads * kGdnChunkSize * kGdnChunkSize * sizeof(float), 256);
+    const std::size_t gamma_bytes = align_up(
+        static_cast<std::size_t>(n_tokens) * cfg.n_v_heads * sizeof(float), 256);
+    const std::size_t gamma_tot_bytes = align_up(
+        static_cast<std::size_t>(n_chunks) * cfg.n_v_heads * sizeof(float), 256);
+    return qk_bytes * 2u + uw_bytes * 2u + a_bytes + gamma_bytes + gamma_tot_bytes;
+}
+
+std::size_t GatedDeltaNet::owned_conv_scratch_bytes() const {
+    return impl_->conv_scratch_bytes;
+}
+
 void GatedDeltaNet::forward_offset(void* cmd_buf,
                                    const GatedDeltaNetConfig& cfg,
                                    void* qkv_f16, std::size_t qkv_offset,
@@ -153,7 +178,10 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
                                    std::uint32_t n_tokens,
                                    void* wy_scratch_buf,
                                    std::size_t wy_scratch_offset,
-                                   std::size_t wy_scratch_capacity) {
+                                   std::size_t wy_scratch_capacity,
+                                   void* conv_scratch_buf,
+                                   std::size_t conv_scratch_offset,
+                                   std::size_t conv_scratch_capacity) {
     if (n_tokens == 0) {
         return;
     }
@@ -166,8 +194,17 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
                               ? (1.0f / std::sqrt(static_cast<float>(cfg.d_head)))
                               : cfg.q_scale;
 
-    const std::size_t scratch_bytes = static_cast<std::size_t>(n_tokens) * qkv_dim * sizeof(float);
-    impl_->ensure_scratch(scratch_bytes);
+    const std::size_t scratch_bytes = conv_scratch_bytes(cfg, n_tokens);
+    id<MTLBuffer> conv_buf = nil;
+    std::size_t conv_base = 0;
+    if (conv_scratch_buf != nullptr && conv_scratch_capacity >= conv_scratch_offset + scratch_bytes) {
+        conv_buf = (__bridge id<MTLBuffer>)conv_scratch_buf;
+        conv_base = conv_scratch_offset;
+    } else {
+        impl_->ensure_scratch(scratch_bytes);
+        conv_buf = (__bridge id<MTLBuffer>)impl_->conv_scratch.native_buffer();
+        conv_base = 0;
+    }
 
     GdnParams params{
         cfg.n_k_heads,
@@ -194,7 +231,7 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
         [enc setBuffer:(__bridge id<MTLBuffer>)qkv_f16 offset:qkv_offset atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(conv_weight_f32) offset:conv_weight_offset atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)state.conv_buffer() offset:0 atIndex:2];
-        [enc setBuffer:(__bridge id<MTLBuffer>)impl_->conv_scratch.native_buffer() offset:0 atIndex:3];
+        [enc setBuffer:conv_buf offset:conv_base atIndex:3];
         [enc setBytes:&params length:sizeof(params) atIndex:4];
 
         const NSUInteger threads_per_tg = 256;
@@ -210,7 +247,7 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
         [enc setComputePipelineState:impl_->scan_pso];
-        [enc setBuffer:(__bridge id<MTLBuffer>)impl_->conv_scratch.native_buffer() offset:0 atIndex:0];
+        [enc setBuffer:conv_buf offset:conv_base atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)alpha_f16 offset:alpha_offset atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)beta_f16 offset:beta_offset atIndex:2];
         [enc setBuffer:(__bridge id<MTLBuffer>)gate_f16 offset:gate_offset atIndex:3];
@@ -260,7 +297,7 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
         detail::ScopedComputeEncoder se(cmd_buf);
         id<MTLComputeCommandEncoder> enc = se.enc;
         [enc setComputePipelineState:impl_->prep_pso];
-        [enc setBuffer:(__bridge id<MTLBuffer>)impl_->conv_scratch.native_buffer() offset:0 atIndex:0];
+        [enc setBuffer:conv_buf offset:conv_base atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)alpha_f16 offset:alpha_offset atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)beta_f16 offset:beta_offset atIndex:2];
         [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(ssm_a_f32) offset:ssm_a_offset atIndex:3];

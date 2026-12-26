@@ -105,6 +105,15 @@ public:
     std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
     metal::KvQuantType kv_type() const { return kv_type_; }
 
+    // Memory Ledger accounting introspection (#288).
+    std::size_t scratch_heap_bytes() const { return scratch_.size(); }
+    std::size_t hc_buffer_count() const { return hc_buffers_.size(); }
+    std::size_t indexer_buffer_count() const { return indexer_weight_buffers_.size(); }
+    std::size_t ple_owned_weight_bytes() const;
+    std::size_t ssm_owned_scratch_bytes() const;
+    std::size_t attn_owned_scratch_bytes() const;
+    std::size_t gdn_owned_conv_scratch_bytes() const { return gdn_.owned_conv_scratch_bytes(); }
+
     // The Sparse Attention Indexer's gather-attention kernel supports both F16
     // and Q8_0 (inline dequantization) KV Pages.
     bool sparse_indexer_supported() const {
@@ -313,9 +322,23 @@ private:
 
     std::vector<LayerView> layers_;
     std::vector<LayerWeightsView> attn_views_;
-    // PLE sublayer weights, uploaded once at load and consumed by the Metal
-    // kernels. Indexed by trunk layer; empty when the layer has no PLE.
+    // PLE sublayer weights, bound from dense_buffer_ when possible (BF16 for
+    // key/value, F32 for norms) or converted once at load into owned BF16/F32
+    // buffers tracked under the Memory Ledger. Indexed by trunk layer.
     struct PleLayerWeights {
+        const void* key_buf = nullptr;
+        std::size_t key_offset = 0;
+        metal::PleWeightType key_type = metal::PleWeightType::BF16;
+        const void* value_buf = nullptr;
+        std::size_t value_offset = 0;
+        metal::PleWeightType value_type = metal::PleWeightType::BF16;
+        const void* norm_key_buf = nullptr;
+        std::size_t norm_key_offset = 0;
+        const void* norm_query_buf = nullptr;
+        std::size_t norm_query_offset = 0;
+        const void* norm_conv_buf = nullptr;
+        std::size_t norm_conv_offset = 0;
+
         metal::ZeroCopyBuffer key_gpu;
         metal::ZeroCopyBuffer value_gpu;
         metal::ZeroCopyBuffer norm_key_gpu;
@@ -325,11 +348,12 @@ private:
         metal::ZeroCopyBuffer conv_gpu;
     };
     std::vector<PleLayerWeights> ple_layer_weights_;
-    // Hyper-Connection weights are addressed as bare buffer handles by the Metal
-    // kernels, so each gets its own small buffer instead of a dense-pool slice.
+    // Fallback Hyper-Connection / indexer buffers used only when a tensor is
+    // not already resident in the expected format inside dense_buffer_.
     std::vector<metal::ZeroCopyBuffer> hc_buffers_;
-    // BF16 copies of indexer projections whose GGUF storage is F32/F16.
     std::vector<metal::ZeroCopyBuffer> indexer_weight_buffers_;
+    std::uint64_t weights_reserved_ = 0;
+    std::uint64_t streams_reserved_ = 0;
     metal::HyperConnectionWeights output_hc_;
     TensorSlice output_weight_;
 

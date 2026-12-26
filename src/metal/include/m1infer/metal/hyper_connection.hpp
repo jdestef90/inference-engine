@@ -48,6 +48,9 @@ struct HyperConnectionWeights {
     const void* down_inject_weight = nullptr;
     const void* up_weight = nullptr;
     HyperConnectionWeightType weight_type = HyperConnectionWeightType::F32;
+    std::size_t norm_weight_offset = 0;
+    std::size_t down_inject_weight_offset = 0;
+    std::size_t up_weight_offset = 0;
 };
 
 // Fused M1 Metal Hyper-Connection mixing (half-precision streams).

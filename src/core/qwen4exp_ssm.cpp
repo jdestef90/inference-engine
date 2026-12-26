@@ -35,13 +35,21 @@ struct Qwen4ExpSsmLayer::Impl {
     std::uint32_t expert_ff = 0;
     std::uint32_t shared_ff = 0;
 
-    metal::ZeroCopyBuffer scratch{16};
-    metal::ZeroCopyBuffer wy_scratch{16};
+    metal::ZeroCopyBuffer owned_scratch{16};
+    void* scratch_buf = nullptr;
+    void* scratch_contents = nullptr;
+    std::size_t scratch_base = 0;
+    std::size_t owned_bytes = 0;
+    std::size_t conv_scratch_bytes = 0;
+    std::size_t wy_scratch_bytes = 0;
+
     std::size_t off_x_attn = 0;
     std::size_t off_qkv_gate = 0;
     std::size_t off_beta_alpha = 0;
     std::size_t off_gdn_out = 0;
     std::size_t off_attn_proj = 0;
+    std::size_t off_conv_scratch = 0;
+    std::size_t off_wy_scratch = 0;
     std::size_t off_x_ffn = 0;
     std::size_t off_router = 0;
     std::size_t off_shexp_scalar = 0;
@@ -53,46 +61,132 @@ struct Qwen4ExpSsmLayer::Impl {
     std::size_t off_topk_weights = 0;
     std::size_t off_moe_scratch = 0;
 
-    void* gpu() { return scratch.native_buffer(); }
-    std::uint8_t* host() { return static_cast<std::uint8_t*>(scratch.contents()); }
+    void* gpu() { return scratch_buf; }
+    std::uint8_t* host() {
+        return static_cast<std::uint8_t*>(scratch_contents) + scratch_base;
+    }
 
-    void plan_scratch() {
-        const std::uint32_t M = max_chunk_tokens;
+    struct ScratchLayout {
+        std::size_t off_x_ffn = 0;
+        std::size_t off_shexp_scalar = 0;
+        std::size_t off_topk_ids = 0;
+        std::size_t off_topk_weights = 0;
+        std::size_t off_x_attn = 0;
+        std::size_t off_qkv_gate = 0;
+        std::size_t off_beta_alpha = 0;
+        std::size_t off_gdn_out = 0;
+        std::size_t off_attn_proj = 0;
+        std::size_t off_router = 0;
+        std::size_t off_conv_scratch = 0;
+        std::size_t off_wy_scratch = 0;
+        std::size_t conv_bytes = 0;
+        std::size_t wy_bytes = 0;
+        std::size_t off_shexp_gate = 0;
+        std::size_t off_shexp_up = 0;
+        std::size_t off_shared_out = 0;
+        std::size_t off_moe_out = 0;
+        std::size_t off_moe_scratch = 0;
+        std::size_t total_bytes = 0;
+    };
+
+    static ScratchLayout compute_layout(const Qwen4ExpConfig& c, std::uint32_t max_tokens) {
+        const std::uint32_t M = std::max<std::uint32_t>(1, max_tokens);
+        const std::uint32_t d = c.d_model;
+        const std::uint32_t n_k = c.ssm_group_count;
+        const std::uint32_t n_v = c.ssm_time_step_rank;
+        const std::uint32_t d_h = c.ssm_state_size;
+        const std::uint32_t qkv_dim = (2u * n_k + n_v) * d_h;
+        const std::uint32_t inner = n_v * d_h;
+        const std::uint32_t n_experts = c.n_experts;
+        const std::uint32_t top_k = c.top_k_experts;
+        const std::uint32_t expert_ff = c.expert_ff;
+        const std::uint32_t shared_ff = c.shared_ff;
         const std::size_t f16 = sizeof(std::uint16_t);
         const std::size_t f32 = sizeof(float);
+        const metal::GatedDeltaNetConfig gcfg = c.ssm_config();
+
+        ScratchLayout l;
+        // Persistent across Phase 1 and Phase 2 (which are separated by commit_and_wait).
         std::size_t cur = 0;
-        auto take = [&](std::size_t n) {
-            const std::size_t at = cur;
-            cur = align256(cur + n);
+        auto take = [&](std::size_t& cptr, std::size_t n) {
+            const std::size_t at = cptr;
+            cptr = align256(cptr + n);
             return at;
         };
-        off_x_attn = take(static_cast<std::size_t>(M) * d * f16);
-        off_qkv_gate = take(static_cast<std::size_t>(M) * (qkv_dim + inner) * f16);
-        off_beta_alpha = take(static_cast<std::size_t>(M) * 2u * n_v_heads * f16);
-        off_gdn_out = take(static_cast<std::size_t>(M) * inner * f16);
-        off_attn_proj = take(static_cast<std::size_t>(M) * d * f16);
-        off_x_ffn = take(static_cast<std::size_t>(M) * d * f16);
-        off_router = take(static_cast<std::size_t>(M) * n_experts * f32);
-        off_shexp_scalar = take(static_cast<std::size_t>(M) * f32);
-        off_shexp_gate = take(static_cast<std::size_t>(M) * shared_ff * f16);
-        off_shexp_up = take(static_cast<std::size_t>(M) * shared_ff * f16);
-        off_shared_out = take(static_cast<std::size_t>(M) * d * f16);
-        off_moe_out = take(static_cast<std::size_t>(M) * d * f16);
-        off_topk_ids = take(static_cast<std::size_t>(M) * top_k * sizeof(std::uint32_t));
-        off_topk_weights = take(static_cast<std::size_t>(M) * top_k * f32);
-        off_moe_scratch = take(metal::MoEKernels::scratch_bytes(M, n_experts, top_k, d, expert_ff));
-        scratch = metal::ZeroCopyBuffer(std::max<std::size_t>(cur, 256));
+        l.off_x_ffn = take(cur, static_cast<std::size_t>(M) * d * f16);
+        l.off_shexp_scalar = take(cur, static_cast<std::size_t>(M) * f32);
+        l.off_topk_ids = take(cur, static_cast<std::size_t>(M) * top_k * sizeof(std::uint32_t));
+        l.off_topk_weights = take(cur, static_cast<std::size_t>(M) * top_k * f32);
+        const std::size_t phase_base = cur;
 
-        // GatedDeltaNet's prefill scan borrows a WY matrix scratch. It must
-        // outlive the command buffer, so the layer owns it across the run.
-        const std::uint32_t n_chunks = (M + 63u) / 64u;
-        const std::size_t qk = align256(static_cast<std::size_t>(M) * n_k_heads * d_head * f32);
-        const std::size_t uw = align256(static_cast<std::size_t>(M) * n_v_heads * d_head * f32);
-        const std::size_t a = align256(static_cast<std::size_t>(n_chunks) * n_v_heads * 64u * 64u * f32);
-        const std::size_t gamma = align256(static_cast<std::size_t>(M) * n_v_heads * f32);
-        const std::size_t gamma_tot = align256(static_cast<std::size_t>(n_chunks) * n_v_heads * f32);
-        const std::size_t wy_bytes = qk * 2 + uw * 2 + a + gamma + gamma_tot;
-        wy_scratch = metal::ZeroCopyBuffer(std::max<std::size_t>(wy_bytes, 256));
+        // Phase 1 arena: HC(attn) -> qkv_proj -> GDN (conv + WY) -> out_proj -> router.
+        std::size_t p1 = phase_base;
+        l.off_x_attn = take(p1, static_cast<std::size_t>(M) * d * f16);
+        l.off_qkv_gate = take(p1, static_cast<std::size_t>(M) * (qkv_dim + inner) * f16);
+        l.off_beta_alpha = take(p1, static_cast<std::size_t>(M) * 2u * n_v * f16);
+        l.off_gdn_out = take(p1, static_cast<std::size_t>(M) * inner * f16);
+        l.off_attn_proj = take(p1, static_cast<std::size_t>(M) * d * f16);
+        l.off_router = take(p1, static_cast<std::size_t>(M) * n_experts * f32);
+        l.conv_bytes = metal::GatedDeltaNet::conv_scratch_bytes(gcfg, M);
+        l.wy_bytes = metal::GatedDeltaNet::wy_scratch_bytes(gcfg, M);
+        l.off_conv_scratch = take(p1, l.conv_bytes);
+        l.off_wy_scratch = take(p1, l.wy_bytes);
+
+        // Phase 2 arena (aliases Phase 1): shared expert + routed MoE.
+        std::size_t p2 = phase_base;
+        l.off_shexp_gate = take(p2, static_cast<std::size_t>(M) * shared_ff * f16);
+        l.off_shexp_up = take(p2, static_cast<std::size_t>(M) * shared_ff * f16);
+        l.off_shared_out = take(p2, static_cast<std::size_t>(M) * d * f16);
+        l.off_moe_out = take(p2, static_cast<std::size_t>(M) * d * f16);
+        l.off_moe_scratch = take(
+            p2, metal::MoEKernels::scratch_bytes(M, n_experts, top_k, d, expert_ff));
+
+        l.total_bytes = std::max<std::size_t>(std::max(p1, p2), 256);
+        return l;
+    }
+
+    void plan_scratch(const Qwen4ExpSsmLayerOptions& opts) {
+        const ScratchLayout l = compute_layout(cfg, max_chunk_tokens);
+        if (opts.external_scratch != nullptr) {
+            if (opts.external_scratch_contents == nullptr) {
+                throw std::invalid_argument(
+                    "Qwen4ExpSsmLayer: external_scratch_contents is required");
+            }
+            if (opts.external_scratch_bytes < l.total_bytes) {
+                throw std::invalid_argument(
+                    "Qwen4ExpSsmLayer: external_scratch_bytes is smaller than required");
+            }
+            scratch_buf = opts.external_scratch;
+            scratch_contents = opts.external_scratch_contents;
+            scratch_base = opts.external_scratch_offset;
+            owned_bytes = 0;
+        } else {
+            owned_scratch = metal::ZeroCopyBuffer(l.total_bytes);
+            scratch_buf = owned_scratch.native_buffer();
+            scratch_contents = owned_scratch.contents();
+            scratch_base = 0;
+            owned_bytes = owned_scratch.size();
+        }
+        const std::size_t b = scratch_base;
+        off_x_ffn = b + l.off_x_ffn;
+        off_shexp_scalar = b + l.off_shexp_scalar;
+        off_topk_ids = b + l.off_topk_ids;
+        off_topk_weights = b + l.off_topk_weights;
+        off_x_attn = b + l.off_x_attn;
+        off_qkv_gate = b + l.off_qkv_gate;
+        off_beta_alpha = b + l.off_beta_alpha;
+        off_gdn_out = b + l.off_gdn_out;
+        off_attn_proj = b + l.off_attn_proj;
+        off_router = b + l.off_router;
+        off_conv_scratch = b + l.off_conv_scratch;
+        off_wy_scratch = b + l.off_wy_scratch;
+        conv_scratch_bytes = l.conv_bytes;
+        wy_scratch_bytes = l.wy_bytes;
+        off_shexp_gate = b + l.off_shexp_gate;
+        off_shexp_up = b + l.off_shexp_up;
+        off_shared_out = b + l.off_shared_out;
+        off_moe_out = b + l.off_moe_out;
+        off_moe_scratch = b + l.off_moe_scratch;
     }
 };
 
@@ -133,13 +227,22 @@ Qwen4ExpSsmLayer::Qwen4ExpSsmLayer(const Qwen4ExpConfig& cfg,
     s.hc_cfg.d_model = s.d;
     s.hc_cfg.low_rank = cfg.hyper_connection_low_rank;
     s.hc_cfg.norm_eps = cfg.rms_norm_eps;
-    s.plan_scratch();
+    s.plan_scratch(opts);
 }
 
 Qwen4ExpSsmLayer::~Qwen4ExpSsmLayer() = default;
 
 std::uint32_t Qwen4ExpSsmLayer::max_chunk_tokens() const {
     return impl_->max_chunk_tokens;
+}
+
+std::size_t Qwen4ExpSsmLayer::required_scratch_bytes(const Qwen4ExpConfig& cfg,
+                                                     std::uint32_t max_chunk_tokens) {
+    return Impl::compute_layout(cfg, max_chunk_tokens).total_bytes;
+}
+
+std::size_t Qwen4ExpSsmLayer::owned_scratch_bytes() const {
+    return impl_->owned_bytes;
 }
 
 void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
@@ -219,7 +322,8 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
         weights.ssm_dt_bias.mtl_buffer, weights.ssm_dt_bias.offset,
         weights.ssm_norm.mtl_buffer, weights.ssm_norm.offset,
         ssm_state, sb, s.off_gdn_out, M,
-        s.wy_scratch.native_buffer(), 0, s.wy_scratch.size());
+        sb, s.off_wy_scratch, s.off_wy_scratch + s.wy_scratch_bytes,
+        sb, s.off_conv_scratch, s.off_conv_scratch + s.conv_scratch_bytes);
     barrier("gdn");
 
     encode_linear(*s.kernels, enc, weights.ssm_out, sb, s.off_gdn_out, sb, s.off_attn_proj, M);
@@ -260,7 +364,7 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
 
     // CPU final routing stage (ADR-0004): the GPU produced the logits.
     if (prof.enabled()) prof.start();
-    auto* host = s.host();
+    auto* host = static_cast<std::uint8_t*>(s.scratch_contents);
     const auto* router_logits = reinterpret_cast<const float*>(host + s.off_router);
     auto* ids = reinterpret_cast<std::uint32_t*>(host + s.off_topk_ids);
     auto* ws = reinterpret_cast<float*>(host + s.off_topk_weights);

@@ -132,7 +132,7 @@ struct HyperConnection::Impl {
             id<MTLComputeCommandEncoder> enc = se.enc;
             [enc setComputePipelineState:norm_streams];
             [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(streams_f16) offset:streams_offset atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:weights.norm_weight_offset atIndex:1];
             [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:2];
             [enc setBytes:&params length:sizeof(params) atIndex:3];
             count_dispatch();
@@ -146,7 +146,7 @@ struct HyperConnection::Impl {
             id<MTLComputeCommandEncoder> enc = se.enc;
             [enc setComputePipelineState:q8 ? down_q8_0 : down];
             [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.down_inject_weight) offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.down_inject_weight) offset:weights.down_inject_weight_offset atIndex:1];
             [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:lo_offset atIndex:2];
             [enc setBytes:&params length:sizeof(params) atIndex:3];
             const NSUInteger tg = 32;
@@ -165,7 +165,7 @@ struct HyperConnection::Impl {
             id<MTLComputeCommandEncoder> enc = se.enc;
             [enc setComputePipelineState:(q8 ? up_mix_q8_0 : up_mix)];
             [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:lo_offset atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.up_weight) offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.up_weight) offset:weights.up_weight_offset atIndex:1];
             [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:2];
             [enc setBuffer:(__bridge id<MTLBuffer>)sublayer_input_f16 offset:sublayer_input_offset atIndex:3];
             [enc setBytes:&params length:sizeof(params) atIndex:4];
@@ -195,7 +195,7 @@ struct HyperConnection::Impl {
             id<MTLComputeCommandEncoder> enc = se.enc;
             [enc setComputePipelineState:q8 ? up_q8_0 : up];
             [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:lo_offset atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.up_weight) offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.up_weight) offset:weights.up_weight_offset atIndex:1];
             [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:gate_offset atIndex:2];
             [enc setBytes:&params length:sizeof(params) atIndex:3];
             const NSUInteger tg = 256;
@@ -233,8 +233,8 @@ struct HyperConnection::Impl {
             id<MTLComputeCommandEncoder> enc = se.enc;
             [enc setComputePipelineState:(q8 ? update_fused_q8_0 : update_fused)];
             [enc setBuffer:(__bridge id<MTLBuffer>)streams_f16 offset:streams_offset atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:0 atIndex:1];
-            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.down_inject_weight) offset:0 atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:weights.norm_weight_offset atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.down_inject_weight) offset:weights.down_inject_weight_offset atIndex:2];
             [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(sublayer_out_f16) offset:sublayer_out_offset atIndex:3];
             [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:4];
             [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:lo_offset atIndex:5];
@@ -251,7 +251,7 @@ struct HyperConnection::Impl {
             id<MTLComputeCommandEncoder> enc = se.enc;
             [enc setComputePipelineState:norm_streams];
             [enc setBuffer:(__bridge id<MTLBuffer>)streams_f16 offset:streams_offset atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.norm_weight) offset:weights.norm_weight_offset atIndex:1];
             [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:2];
             [enc setBytes:&params length:sizeof(params) atIndex:3];
             count_dispatch();
@@ -265,7 +265,7 @@ struct HyperConnection::Impl {
             id<MTLComputeCommandEncoder> enc = se.enc;
             [enc setComputePipelineState:q8 ? down_q8_0 : down];
             [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.down_inject_weight) offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.down_inject_weight) offset:weights.down_inject_weight_offset atIndex:1];
             [enc setBuffer:(__bridge id<MTLBuffer>)scratch.native_buffer() offset:lo_offset atIndex:2];
             [enc setBytes:&params length:sizeof(params) atIndex:3];
             const NSUInteger tg = 32;
@@ -398,7 +398,8 @@ void HyperConnection::update_from_mix(void* cmd_buf,
         impl_->pending_cfg.n_streams != cfg.n_streams ||
         impl_->pending_cfg.d_model != cfg.d_model ||
         impl_->pending_cfg.low_rank != cfg.low_rank ||
-        impl_->pending_weights.down_inject_weight != weights.down_inject_weight) {
+        impl_->pending_weights.down_inject_weight != weights.down_inject_weight ||
+        impl_->pending_weights.down_inject_weight_offset != weights.down_inject_weight_offset) {
         throw std::logic_error(
             "HyperConnection: update_from_mix requires an immediately preceding mix "
             "on the same streams");

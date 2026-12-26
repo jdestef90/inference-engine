@@ -1023,3 +1023,130 @@ TEST_CASE("prefill streams through the staging ring without evicting the warm Ex
     CHECK(cache.resident_count() == resident_before);
     CHECK(ledger.reserved_bytes() <= ledger.ceiling_bytes());
 }
+
+TEST_CASE("qwen4exp shares single ledger-tracked ScratchHeap, binds HC from dense pool, keeps PLE BF16, and releases cleanly") {
+    auto file = write_model("m1infer_qwen4exp_metal_ledger_288", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    MemoryLedger ledger(13.5);
+    {
+        ExpertStreamedLoadOptions lopts;
+        lopts.skip_dense_tensor = [](std::string_view name) {
+            return name == "per_layer_token_embd.weight";
+        };
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+        Qwen4ExpMetalRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 256;
+        Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+        // 1. All non-concurrent scratch buffers share the runner's single ScratchHeap.
+        CHECK(runner.ssm_owned_scratch_bytes() == 0u);
+        CHECK(runner.attn_owned_scratch_bytes() == 0u);
+        CHECK(runner.gdn_owned_conv_scratch_bytes() == 16u);
+        CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) >=
+              page_align(runner.scratch_heap_bytes()));
+
+        // 2. HC weights are F32 in dense_buffer_: zero duplicate HC buffer allocations.
+        CHECK(runner.hc_buffer_count() == 0u);
+
+        // 3. PLE key/value converted to BF16 (half of F32), norms bound from dense_buffer_.
+        const std::size_t key_elems = static_cast<std::size_t>(kPleDim) * kH;
+        const std::size_t val_elems = static_cast<std::size_t>(kPleDim) * kD;
+        const std::size_t conv_elems = static_cast<std::size_t>(4u) * kH;
+        const std::size_t expected_ple_bytes =
+            page_align(key_elems * sizeof(std::uint16_t)) +
+            page_align(val_elems * sizeof(std::uint16_t)) +
+            page_align(conv_elems * sizeof(float));
+        const std::size_t f32_ple_bytes =
+            page_align(key_elems * sizeof(float)) +
+            page_align(val_elems * sizeof(float)) +
+            page_align(conv_elems * sizeof(float));
+        CHECK(runner.ple_owned_weight_bytes() == expected_ple_bytes);
+        CHECK(runner.ple_owned_weight_bytes() < f32_ple_bytes);
+
+        // Run a full 256-token prefill: GDN conv_scratch must remain at 16 bytes (never grow).
+        auto state = runner.create_state(512, m1infer::metal::KvQuantType::F16);
+        std::vector<std::int32_t> prompt(256);
+        for (std::size_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = static_cast<std::int32_t>(i % 12);
+        }
+        const auto got = runner.eval_logits_f32(prompt, state, 0);
+        CHECK(got.size() == kVocab);
+        CHECK(runner.gdn_owned_conv_scratch_bytes() == 16u);
+        CHECK(ledger.reserved_bytes() <= ledger.ceiling_bytes());
+
+        // Destroy runner while pool is still live, then unload pool.
+    }
+    CHECK(ledger.reserved_bytes(LedgerCategory::Weights) == 0u);
+    CHECK(ledger.reserved_bytes(LedgerCategory::Caches) == 0u);
+    CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0u);
+    CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == 0u);
+    CHECK(ledger.reserved_bytes() == 0u);
+}
+
+TEST_CASE("qwen4exp binds BF16 indexer and PLE weights directly from dense_buffer_ with zero duplicates") {
+    auto ts = make_model();
+    auto to_bf16_tensor = [](q4test::SynTensor& t) {
+        const std::size_t n = t.data.size() / sizeof(float);
+        std::vector<std::uint8_t> out(n * sizeof(std::uint16_t));
+        for (std::size_t i = 0; i < n; ++i) {
+            float v = 0.0f;
+            std::memcpy(&v, t.data.data() + i * sizeof(float), sizeof(float));
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            if ((bits & 0x7f800000u) != 0x7f800000u) {
+                bits += 0x7fffu + ((bits >> 16) & 1u);
+            }
+            const std::uint16_t bf16 = static_cast<std::uint16_t>(bits >> 16);
+            std::memcpy(out.data() + i * sizeof(std::uint16_t), &bf16, sizeof(bf16));
+        }
+        t.type = GgmlType::BF16;
+        t.data = std::move(out);
+    };
+    for (auto& t : ts) {
+        if (t.name == "blk.1.indexer.q_proj.weight" ||
+            t.name == "blk.1.indexer.k_proj.weight" ||
+            t.name == "blk.0.ple_key.weight" ||
+            t.name == "blk.0.ple_value.weight") {
+            to_bf16_tensor(t);
+        }
+    }
+
+    auto file = write_model("m1infer_qwen4exp_metal_bf16_bind_288", ts);
+    const auto pack = WeightPack::open(file.path);
+
+    MemoryLedger ledger(13.5);
+    {
+        ExpertStreamedLoadOptions lopts;
+        lopts.skip_dense_tensor = [](std::string_view name) {
+            return name == "per_layer_token_embd.weight";
+        };
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+        Qwen4ExpMetalRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 32;
+        Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+        // Zero duplicate allocations for HC, indexer, and PLE key/value.
+        CHECK(runner.hc_buffer_count() == 0u);
+        CHECK(runner.indexer_buffer_count() == 0u);
+        const std::size_t conv_elems = static_cast<std::size_t>(4u) * kH;
+        CHECK(runner.ple_owned_weight_bytes() == page_align(conv_elems * sizeof(float)));
+
+        Qwen4ExpRunner oracle(pack);
+        auto oracle_state = oracle.create_forward_state(64);
+        auto state = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+        const std::vector<std::int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8};
+        const auto want = oracle.eval_logits_f32(prompt, oracle_state, 0);
+        const auto got = runner.eval_logits_f32(prompt, state, 0);
+
+        REQUIRE(got.size() == want.size());
+        CHECK(spread(got) > 1e-4f);
+        CHECK(argmax(got) == argmax(want));
+        CHECK(cosine(got, want) >= 0.999);
+    }
+    CHECK(ledger.reserved_bytes() == 0u);
+}

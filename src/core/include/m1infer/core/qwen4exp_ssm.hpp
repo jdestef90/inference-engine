@@ -20,6 +20,13 @@ namespace m1infer::core {
 struct Qwen4ExpSsmLayerOptions {
     // Tokens per run; scratch is sized for this once at construction.
     std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
+    // Optional caller-owned ledger-tracked scratch buffer (e.g. a shared
+    // ScratchHeap). When non-null, the layer allocates no internal scratch
+    // buffers; `external_scratch_bytes` must be >= required_scratch_bytes().
+    void* external_scratch = nullptr;
+    void* external_scratch_contents = nullptr;
+    std::size_t external_scratch_offset = 0;
+    std::size_t external_scratch_bytes = 0;
 };
 
 // One SSM layer's resident Metal weight views. Every slice points into a
@@ -119,6 +126,12 @@ public:
     Qwen4ExpSsmLayer& operator=(const Qwen4ExpSsmLayer&) = delete;
 
     std::uint32_t max_chunk_tokens() const;
+    // Bytes required in an external shared scratch buffer (includes GDN conv + WY
+    // scratch and MoE scratch, aliased across Phase 1 and Phase 2).
+    static std::size_t required_scratch_bytes(const Qwen4ExpConfig& cfg,
+                                              std::uint32_t max_chunk_tokens);
+    // Bytes of internal scratch owned by this layer (0 when using external scratch).
+    std::size_t owned_scratch_bytes() const;
 
     // Runs the layer over `n_tokens` tokens in place on `streams_f16`.
     // `ssm_state` carries the strict FP32 conv/recurrent state across calls,

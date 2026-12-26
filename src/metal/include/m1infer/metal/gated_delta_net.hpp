@@ -112,6 +112,16 @@ public:
                  void* out_f16,
                  std::uint32_t n_tokens);
 
+    // Size helpers for callers supplying external scratch buffers.
+    static std::size_t conv_scratch_bytes(const GatedDeltaNetConfig& cfg,
+                                          std::uint32_t n_tokens);
+    static std::size_t wy_scratch_bytes(const GatedDeltaNetConfig& cfg,
+                                        std::uint32_t n_tokens);
+
+    // Current size of the internal fallback conv scratch buffer (stays 16 bytes
+    // when callers supply external conv scratch).
+    std::size_t owned_conv_scratch_bytes() const;
+
     void forward_offset(void* cmd_buf,
                         const GatedDeltaNetConfig& cfg,
                         void* qkv_f16, std::size_t qkv_offset,
@@ -127,7 +137,10 @@ public:
                         std::uint32_t n_tokens,
                         void* wy_scratch_buf = nullptr,
                         std::size_t wy_scratch_offset = 0,
-                        std::size_t wy_scratch_capacity = 0);
+                        std::size_t wy_scratch_capacity = 0,
+                        void* conv_scratch_buf = nullptr,
+                        std::size_t conv_scratch_offset = 0,
+                        std::size_t conv_scratch_capacity = 0);
 
 private:
     struct Impl;

@@ -159,20 +159,8 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
         throw std::runtime_error("Qwen4ExpMetalRunner: expert count mismatch with weight pack");
     }
 
-    ssm_layer_ = std::make_unique<Qwen4ExpSsmLayer>(
-        cfg_, kernels_, gdn_, moe_kernels_, hyper_connection_,
-        Qwen4ExpSsmLayerOptions{allocated_max_chunk_tokens_});
-    Qwen4ExpAttentionOptions aopts;
-    aopts.max_chunk_tokens = allocated_max_chunk_tokens_;
-    aopts.page_tokens = 256;
-    aopts.kv_type = kv_type_;
-    aopts.pre_norm = false;
-    aopts.residual_add = false;
-    attn_layer_ = std::make_unique<Qwen4ExpFullAttentionLayer>(cfg_, kernels_, paged_attn_,
-                                                              aopts);
-
     Qwen4ExpPrefixPoolConfig pcfg;
-    pcfg.page_tokens = aopts.page_tokens;
+    pcfg.page_tokens = 256;
     pcfg.max_pool_pages = std::max<std::uint32_t>(1, opts.prefix_pool_pages);
     pcfg.max_ram_bytes = opts.prefix_max_ram_bytes;
     pcfg.max_kv_bytes = opts.prefix_max_ram_bytes / 2;
@@ -186,9 +174,41 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     streams_ = metal::ZeroCopyBuffer(static_cast<std::size_t>(allocated_max_chunk_tokens_) *
                                     cfg_.hyper_connection_count * cfg_.d_model *
                                     sizeof(std::uint16_t));
+    if (ledger_ != nullptr) {
+        streams_reserved_ =
+            ledger_->reserve(page_align(streams_.size()), LedgerCategory::Scratch);
+    }
 
     load_weights();
     plan_scratch();
+
+    // Construct layers backed by the shared ledger-tracked ScratchHeap arena.
+    const std::size_t arena_offset =
+        static_cast<std::size_t>(scratch_.size()) > off_slot_table_ ? off_proj_ : 0;
+    const std::size_t ssm_arena_bytes =
+        Qwen4ExpSsmLayer::required_scratch_bytes(cfg_, allocated_max_chunk_tokens_);
+    const std::size_t attn_arena_bytes =
+        Qwen4ExpFullAttentionLayer::required_scratch_bytes(cfg_, allocated_max_chunk_tokens_);
+    Qwen4ExpSsmLayerOptions sopts;
+    sopts.max_chunk_tokens = allocated_max_chunk_tokens_;
+    sopts.external_scratch = scratch_.native_buffer();
+    sopts.external_scratch_contents = scratch_.contents();
+    sopts.external_scratch_offset = arena_offset;
+    sopts.external_scratch_bytes = ssm_arena_bytes;
+    ssm_layer_ = std::make_unique<Qwen4ExpSsmLayer>(
+        cfg_, kernels_, gdn_, moe_kernels_, hyper_connection_, sopts);
+
+    Qwen4ExpAttentionOptions aopts;
+    aopts.max_chunk_tokens = allocated_max_chunk_tokens_;
+    aopts.page_tokens = 256;
+    aopts.kv_type = kv_type_;
+    aopts.pre_norm = false;
+    aopts.residual_add = false;
+    aopts.external_scratch = scratch_.native_buffer();
+    aopts.external_scratch_offset = arena_offset;
+    aopts.external_scratch_bytes = attn_arena_bytes;
+    attn_layer_ = std::make_unique<Qwen4ExpFullAttentionLayer>(cfg_, kernels_, paged_attn_,
+                                                              aopts);
 
     if (!cfg_.ple_layers.empty()) {
         metal::PleConfig pc = ple_config(
@@ -224,61 +244,124 @@ Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
         }
     }
     prefix_pool_.reset();
+    ssm_layer_.reset();
+    attn_layer_.reset();
     rollback_snapshot_.release();
     spec_head_buf_.release();
     spec_logits_buf_.release();
     scratch_.release();
     streams_.release();
-    if (ledger_ != nullptr && scratch_reserved_ > 0) {
-        ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
-        scratch_reserved_ = 0;
+    ple_layer_weights_.clear();
+    hc_buffers_.clear();
+    indexer_weight_buffers_.clear();
+    if (ledger_ != nullptr) {
+        if (scratch_reserved_ > 0) {
+            ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
+            scratch_reserved_ = 0;
+        }
+        if (streams_reserved_ > 0) {
+            ledger_->release(streams_reserved_, LedgerCategory::Scratch);
+            streams_reserved_ = 0;
+        }
+        if (weights_reserved_ > 0) {
+            ledger_->release(weights_reserved_, LedgerCategory::Weights);
+            weights_reserved_ = 0;
+        }
     }
+}
+
+std::size_t Qwen4ExpMetalRunner::ple_owned_weight_bytes() const {
+    std::size_t total = 0;
+    for (const auto& pw : ple_layer_weights_) {
+        total += pw.key_gpu.size() + pw.value_gpu.size() + pw.norm_key_gpu.size() +
+                 pw.norm_query_gpu.size() + pw.norm_conv_gpu.size() + pw.conv_gpu.size();
+    }
+    return total;
+}
+
+std::size_t Qwen4ExpMetalRunner::ssm_owned_scratch_bytes() const {
+    return ssm_layer_ ? ssm_layer_->owned_scratch_bytes() : 0;
+}
+
+std::size_t Qwen4ExpMetalRunner::attn_owned_scratch_bytes() const {
+    return attn_layer_ ? attn_layer_->owned_scratch_bytes() : 0;
 }
 
 void Qwen4ExpMetalRunner::load_weights() {
     output_weight_ = require_tensor(*pool_, "output.weight");
 
-    // Hyper-Connection weights live in their own buffers: the Metal kernels
-    // address them as bare handles with no byte offset.
-    auto upload_hc = [this](const std::string& name) -> const void* {
+    auto reserve_weight = [this](std::size_t bytes) {
+        if (ledger_ != nullptr && bytes > 0) {
+            weights_reserved_ += ledger_->reserve(page_align(bytes), LedgerCategory::Weights);
+        }
+    };
+
+    // Bind Hyper-Connection weights directly from pool_->dense_buffer() when
+    // already stored in a kernel-native format (F32 for norms, Q8_0/F32 for
+    // down/up). Fall back to an owned ledger-tracked buffer only for other types.
+    void* dense_buf = pool_->dense_buffer().native_buffer();
+    auto bind_or_upload_hc_norm = [this, dense_buf, &reserve_weight](
+                                      const std::string& name, const void*& dst,
+                                      std::size_t& dst_offset) {
+        const auto* tv = pool_->find_tensor(name);
+        if (tv != nullptr && tv->descriptor.type == weights::GgmlType::F32 &&
+            dense_buf != nullptr) {
+            dst = dense_buf;
+            dst_offset = tv->buffer_offset;
+            return;
+        }
         const auto vals = weights_.read_f32(name);
         metal::ZeroCopyBuffer buf(vals.size() * sizeof(float));
         std::memcpy(buf.contents(), vals.data(), vals.size() * sizeof(float));
+        reserve_weight(buf.size());
         hc_buffers_.push_back(std::move(buf));
-        return hc_buffers_.back().native_buffer();
+        dst = hc_buffers_.back().native_buffer();
+        dst_offset = 0;
     };
-    // The down/up matrices are Q8_0 in the checkpoint; keep them quantized so
-    // the kernel streams 4x fewer bytes and dequantizes exactly as the host
-    // would. Anything else (norm weights, the Q5_K PLE layer) stays FP32.
-    auto upload_hc_matrix = [this, &upload_hc](const std::string& name, const void*& dst,
-                                   metal::HyperConnectionWeightType& type) {
-        const Qwen4ExpTensorRef* t = weights_.find(name);
-        if (t != nullptr && t->type == weights::GgmlType::Q8_0) {
-            const auto raw = weights_.read_raw(name);
-            metal::ZeroCopyBuffer buf(raw.size());
-            std::memcpy(buf.contents(), raw.data(), raw.size());
-            hc_buffers_.push_back(std::move(buf));
-            dst = hc_buffers_.back().native_buffer();
-            type = metal::HyperConnectionWeightType::Q8_0;
-            return;
+    auto bind_or_upload_hc_matrix = [this, dense_buf, &reserve_weight](
+                                        const std::string& name, const void*& dst,
+                                        std::size_t& dst_offset,
+                                        metal::HyperConnectionWeightType& type) {
+        const auto* tv = pool_->find_tensor(name);
+        if (tv != nullptr && dense_buf != nullptr) {
+            if (tv->descriptor.type == weights::GgmlType::Q8_0) {
+                dst = dense_buf;
+                dst_offset = tv->buffer_offset;
+                type = metal::HyperConnectionWeightType::Q8_0;
+                return;
+            }
+            if (tv->descriptor.type == weights::GgmlType::F32) {
+                dst = dense_buf;
+                dst_offset = tv->buffer_offset;
+                type = metal::HyperConnectionWeightType::F32;
+                return;
+            }
         }
-        dst = upload_hc(name);
+        const auto vals = weights_.read_f32(name);
+        metal::ZeroCopyBuffer buf(vals.size() * sizeof(float));
+        std::memcpy(buf.contents(), vals.data(), vals.size() * sizeof(float));
+        reserve_weight(buf.size());
+        hc_buffers_.push_back(std::move(buf));
+        dst = hc_buffers_.back().native_buffer();
+        dst_offset = 0;
         type = metal::HyperConnectionWeightType::F32;
     };
-    auto upload_hc_pair = [&](const std::string& down_name, const std::string& up_name,
-                              metal::HyperConnectionWeights& w) {
+    auto bind_hc_pair = [&](const std::string& down_name, const std::string& up_name,
+                            metal::HyperConnectionWeights& w) {
         metal::HyperConnectionWeightType down_type;
         metal::HyperConnectionWeightType up_type;
-        upload_hc_matrix(down_name, w.down_inject_weight, down_type);
-        upload_hc_matrix(up_name, w.up_weight, up_type);
+        bind_or_upload_hc_matrix(down_name, w.down_inject_weight,
+                                 w.down_inject_weight_offset, down_type);
+        bind_or_upload_hc_matrix(up_name, w.up_weight, w.up_weight_offset, up_type);
         if (down_type != up_type) {
             throw std::runtime_error(
                 "Qwen4ExpMetalRunner: HC down/up weight types differ: " + down_name);
         }
         w.weight_type = down_type;
     };
-    output_hc_.norm_weight = upload_hc("output_hc_norm.weight");
-    upload_hc_pair("output_hc_down.weight", "output_hc_up.weight", output_hc_);
+    bind_or_upload_hc_norm("output_hc_norm.weight", output_hc_.norm_weight,
+                           output_hc_.norm_weight_offset);
+    bind_hc_pair("output_hc_down.weight", "output_hc_up.weight", output_hc_);
 
     layers_.resize(n_trunk_);
     attn_views_.resize(n_trunk_);
@@ -288,12 +371,14 @@ void Qwen4ExpMetalRunner::load_weights() {
         lv.is_full_attention = cfg_.is_full_attention(l);
         lv.has_ple = cfg_.has_ple(l);
         const std::string p = layer_prefix(l);
-        lv.hc_attn.norm_weight = upload_hc(p + "hc_attn_norm.weight");
-        upload_hc_pair(p + "hc_attn_down_inject.weight", p + "hc_attn_up.weight",
-                       lv.hc_attn);
-        lv.hc_ffn.norm_weight = upload_hc(p + "hc_ffn_norm.weight");
-        upload_hc_pair(p + "hc_ffn_down_inject.weight", p + "hc_ffn_up.weight",
-                       lv.hc_ffn);
+        bind_or_upload_hc_norm(p + "hc_attn_norm.weight", lv.hc_attn.norm_weight,
+                               lv.hc_attn.norm_weight_offset);
+        bind_hc_pair(p + "hc_attn_down_inject.weight", p + "hc_attn_up.weight",
+                     lv.hc_attn);
+        bind_or_upload_hc_norm(p + "hc_ffn_norm.weight", lv.hc_ffn.norm_weight,
+                               lv.hc_ffn.norm_weight_offset);
+        bind_hc_pair(p + "hc_ffn_down_inject.weight", p + "hc_ffn_up.weight",
+                     lv.hc_ffn);
 
         lv.router = require_tensor(*pool_, p + "ffn_gate_inp.weight");
         lv.shexp_gate_inp = require_tensor(*pool_, p + "ffn_gate_inp_shexp.weight");
@@ -311,20 +396,62 @@ void Qwen4ExpMetalRunner::load_weights() {
         lv.ssm.expert_layout = weights_.expert_layout(l);
 
         if (lv.has_ple) {
-            // Upload once: the kernels read them from device buffers on every
-            // token instead of the host re-reading the shard.
+            // Keep ple_key / ple_value in BF16 (80 MiB -> 40 MiB): bind directly
+            // from dense_buffer_ when already BF16, otherwise convert once into a
+            // ledger-tracked BF16 buffer. Norms bind directly when F32.
             PleLayerWeights& pw = ple_layer_weights_[l];
-            auto upload = [this, &p](const std::string& name,
-                                     metal::ZeroCopyBuffer& dst) {
-                const auto vals = weights_.read_f32(p + name);
-                dst = metal::ZeroCopyBuffer(vals.size() * sizeof(float));
-                std::memcpy(dst.contents(), vals.data(), vals.size() * sizeof(float));
+            auto bind_or_bf16 = [this, dense_buf, &p, &reserve_weight](
+                                    const std::string& name, const void*& out_buf,
+                                    std::size_t& out_offset, metal::PleWeightType& out_type,
+                                    metal::ZeroCopyBuffer& owned) {
+                const std::string full = p + name;
+                const auto* tv = pool_->find_tensor(full);
+                if (tv != nullptr && tv->descriptor.type == weights::GgmlType::BF16 &&
+                    dense_buf != nullptr) {
+                    out_buf = dense_buf;
+                    out_offset = tv->buffer_offset;
+                    out_type = metal::PleWeightType::BF16;
+                    return;
+                }
+                const auto vals = weights_.read_f32(full);
+                owned = metal::ZeroCopyBuffer(vals.size() * sizeof(std::uint16_t));
+                auto* dst = static_cast<std::uint16_t*>(owned.contents());
+                for (std::size_t i = 0; i < vals.size(); ++i) {
+                    dst[i] = f32_to_bf16_bits(vals[i]);
+                }
+                reserve_weight(owned.size());
+                out_buf = owned.native_buffer();
+                out_offset = 0;
+                out_type = metal::PleWeightType::BF16;
             };
-            upload("ple_key.weight", pw.key_gpu);
-            upload("ple_value.weight", pw.value_gpu);
-            upload("ple_norm_key.weight", pw.norm_key_gpu);
-            upload("ple_norm_query.weight", pw.norm_query_gpu);
-            upload("ple_norm_conv.weight", pw.norm_conv_gpu);
+            auto bind_or_f32 = [this, dense_buf, &p, &reserve_weight](
+                                   const std::string& name, const void*& out_buf,
+                                   std::size_t& out_offset,
+                                   metal::ZeroCopyBuffer& owned) {
+                const std::string full = p + name;
+                const auto* tv = pool_->find_tensor(full);
+                if (tv != nullptr && tv->descriptor.type == weights::GgmlType::F32 &&
+                    dense_buf != nullptr) {
+                    out_buf = dense_buf;
+                    out_offset = tv->buffer_offset;
+                    return;
+                }
+                const auto vals = weights_.read_f32(full);
+                owned = metal::ZeroCopyBuffer(vals.size() * sizeof(float));
+                std::memcpy(owned.contents(), vals.data(), vals.size() * sizeof(float));
+                reserve_weight(owned.size());
+                out_buf = owned.native_buffer();
+                out_offset = 0;
+            };
+            bind_or_bf16("ple_key.weight", pw.key_buf, pw.key_offset, pw.key_type, pw.key_gpu);
+            bind_or_bf16("ple_value.weight", pw.value_buf, pw.value_offset, pw.value_type,
+                         pw.value_gpu);
+            bind_or_f32("ple_norm_key.weight", pw.norm_key_buf, pw.norm_key_offset,
+                        pw.norm_key_gpu);
+            bind_or_f32("ple_norm_query.weight", pw.norm_query_buf, pw.norm_query_offset,
+                        pw.norm_query_gpu);
+            bind_or_f32("ple_norm_conv.weight", pw.norm_conv_buf, pw.norm_conv_offset,
+                        pw.norm_conv_gpu);
 
             // The GGUF stores the conv as [channel][kernel]; the kernel walks
             // [kernel][channel], so transpose once here.
@@ -338,6 +465,7 @@ void Qwen4ExpMetalRunner::load_weights() {
                     std::to_string(static_cast<std::size_t>(kern) * channels));
             }
             pw.conv_gpu = metal::ZeroCopyBuffer(conv.size() * sizeof(float));
+            reserve_weight(pw.conv_gpu.size());
             auto* dst = static_cast<float*>(pw.conv_gpu.contents());
             for (std::uint32_t c = 0; c < channels; ++c) {
                 for (std::uint32_t k = 0; k < kern; ++k) {
@@ -358,11 +486,21 @@ void Qwen4ExpMetalRunner::load_weights() {
             av.attn_q_norm = require_tensor(*pool_, p + "attn_q_norm.weight");
             av.attn_k_norm = require_tensor(*pool_, p + "attn_k_norm.weight");
 
-            // The indexer projections are consumed as raw BF16 words by the
-            // Metal kernels regardless of how the model stores them, so
-            // convert once at load into a private buffer.
-            auto load_bf16 = [this](const std::string& name,
-                                    std::uint32_t rows) -> Qwen4ExpBf16Matrix {
+            // Bind BF16 indexer projections directly from dense_buffer_ when
+            // possible; otherwise convert once into a ledger-tracked BF16 buffer.
+            auto load_bf16 = [this, dense_buf, &reserve_weight](
+                                 const std::string& name,
+                                 std::uint32_t rows) -> Qwen4ExpBf16Matrix {
+                const auto* tv = pool_->find_tensor(name);
+                if (tv != nullptr && tv->descriptor.type == weights::GgmlType::BF16 &&
+                    dense_buf != nullptr) {
+                    Qwen4ExpBf16Matrix m;
+                    m.mtl_buffer = dense_buf;
+                    m.offset = tv->buffer_offset;
+                    m.rows = rows;
+                    m.cols = cfg_.d_model;
+                    return m;
+                }
                 const auto vals = weights_.read_f32(name);
                 if (vals.size() != static_cast<std::size_t>(rows) * cfg_.d_model) {
                     throw std::runtime_error(
@@ -373,6 +511,7 @@ void Qwen4ExpMetalRunner::load_weights() {
                 metal::ZeroCopyBuffer buf(vals.size() * sizeof(std::uint16_t));
                 auto* dst = static_cast<std::uint16_t*>(buf.contents());
                 for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16_bits(vals[i]);
+                reserve_weight(buf.size());
                 indexer_weight_buffers_.push_back(std::move(buf));
                 Qwen4ExpBf16Matrix m;
                 m.mtl_buffer = indexer_weight_buffers_.back().native_buffer();
@@ -649,44 +788,63 @@ void Qwen4ExpMetalRunner::plan_scratch() {
     constexpr std::size_t f32 = sizeof(float);
 
     std::size_t cur = 0;
-    auto take = [&](std::size_t n) {
-        const std::size_t at = cur;
-        cur = align256(cur + n);
+    auto take = [&](std::size_t& cptr, std::size_t n) {
+        const std::size_t at = cptr;
+        cptr = align256(cptr + n);
         return at;
     };
-    off_x_attn_ = take(static_cast<std::size_t>(M) * d * f16);
-    off_proj_ = take(static_cast<std::size_t>(M) * d * f16);
-    off_x_ffn_ = take(static_cast<std::size_t>(M) * d * f16);
-    off_moe_out_ = take(static_cast<std::size_t>(M) * d * f16);
-    off_shared_out_ = take(static_cast<std::size_t>(M) * d * f16);
-    off_router_ = take(static_cast<std::size_t>(M) * n_experts * f32);
-    off_shexp_scalar_ = take(static_cast<std::size_t>(M) * f32);
-    off_shexp_gate_ = take(static_cast<std::size_t>(M) * shared_ff * f16);
-    off_shexp_up_ = take(static_cast<std::size_t>(M) * shared_ff * f16);
-    off_topk_ids_ = take(static_cast<std::size_t>(M) * top_k * sizeof(std::uint32_t));
-    off_topk_weights_ = take(static_cast<std::size_t>(M) * top_k * f32);
-    off_moe_scratch_ = take(metal::MoEKernels::scratch_bytes(M, n_experts, top_k, d, expert_ff));
-    off_slot_table_ = take(static_cast<std::size_t>(n_trunk_) * n_experts *
-                          sizeof(metal::MoEExpertSlot));
-    off_head_ = take(static_cast<std::size_t>(d) * f16);
-    off_logits_ = take(static_cast<std::size_t>(vocab) * f32);
-    off_token_ids_ = take(static_cast<std::size_t>(M) * sizeof(std::uint32_t));
+    // Persistent across layers / sublayers within a chunk.
+    off_slot_table_ = take(cur, static_cast<std::size_t>(n_trunk_) * n_experts *
+                                    sizeof(metal::MoEExpertSlot));
+    off_head_ = take(cur, static_cast<std::size_t>(d) * f16);
+    off_logits_ = take(cur, static_cast<std::size_t>(vocab) * f32);
+    off_token_ids_ = take(cur, static_cast<std::size_t>(M) * sizeof(std::uint32_t));
+    off_x_attn_ = take(cur, static_cast<std::size_t>(M) * d * f16);
+    off_x_ffn_ = take(cur, static_cast<std::size_t>(M) * d * f16);
+    off_shexp_scalar_ = take(cur, static_cast<std::size_t>(M) * f32);
+    off_topk_ids_ = take(cur, static_cast<std::size_t>(M) * top_k * sizeof(std::uint32_t));
+    off_topk_weights_ = take(cur, static_cast<std::size_t>(M) * top_k * f32);
+
+    // Shared non-concurrent arena (stored in off_proj_ so layers bind here).
+    const std::size_t arena_base = cur;
+    off_proj_ = arena_base;
+
+    // Branch A: SSM layer (Phase 1 GDN conv + WY aliased with Phase 2 MoE).
+    const std::size_t ssm_arena = Qwen4ExpSsmLayer::required_scratch_bytes(cfg_, M);
+
+    // Branch B: Full-attention layer core + sparse indexer activations.
+    const std::size_t attn_arena = Qwen4ExpFullAttentionLayer::required_scratch_bytes(cfg_, M);
+
+    // Branch C: Runner MoE (used by full-attention layers after attn_layer_ finishes).
+    std::size_t mc = arena_base;
+    off_router_ = take(mc, static_cast<std::size_t>(M) * n_experts * f32);
+    off_shexp_gate_ = take(mc, static_cast<std::size_t>(M) * shared_ff * f16);
+    off_shexp_up_ = take(mc, static_cast<std::size_t>(M) * shared_ff * f16);
+    off_shared_out_ = take(mc, static_cast<std::size_t>(M) * d * f16);
+    off_moe_out_ = take(mc, static_cast<std::size_t>(M) * d * f16);
+    off_moe_scratch_ = take(mc, metal::MoEKernels::scratch_bytes(M, n_experts, top_k, d, expert_ff));
+    const std::size_t moe_arena = mc - arena_base;
+
+    // Branch D: PLE sublayer (batched by kPleBatchTokens).
+    std::size_t pc = arena_base;
     if (ple_dim > 0) {
-        // PLE kernels run in kPleBatchTokens batches, so their scratch is
-        // bounded by the batch and not by the full prefill chunk.
         const std::uint32_t PB = std::min(M, kPleBatchTokens);
         const std::uint32_t hc = cfg_.hyper_connection_count;
         const std::uint32_t H = hc * d;
-        off_ple_emb_ = take(static_cast<std::size_t>(PB) * ple_dim * f32);
-        off_ple_key_ = take(static_cast<std::size_t>(PB) * H * f32);
-        off_ple_hidden_ = take(static_cast<std::size_t>(PB) * H * f32);
-        off_ple_value_ = take(static_cast<std::size_t>(PB) * d * f32);
-        off_ple_gate_ = take(static_cast<std::size_t>(PB) * hc * f32);
-        off_ple_gated_ = take(static_cast<std::size_t>(PB) * H * f32);
-        off_ple_conv_in_ = take(static_cast<std::size_t>(PB) * H * f32);
-        off_ple_conv_out_ = take(static_cast<std::size_t>(PB) * H * f32);
-        off_ple_streams_ = take(static_cast<std::size_t>(PB) * H * f32);
+        off_ple_emb_ = take(pc, static_cast<std::size_t>(PB) * ple_dim * f32);
+        off_ple_key_ = take(pc, static_cast<std::size_t>(PB) * H * f32);
+        off_ple_hidden_ = take(pc, static_cast<std::size_t>(PB) * H * f32);
+        off_ple_value_ = take(pc, static_cast<std::size_t>(PB) * d * f32);
+        off_ple_gate_ = take(pc, static_cast<std::size_t>(PB) * hc * f32);
+        off_ple_gated_ = take(pc, static_cast<std::size_t>(PB) * H * f32);
+        off_ple_conv_in_ = take(pc, static_cast<std::size_t>(PB) * H * f32);
+        off_ple_conv_out_ = take(pc, static_cast<std::size_t>(PB) * H * f32);
+        off_ple_streams_ = take(pc, static_cast<std::size_t>(PB) * H * f32);
     }
+    const std::size_t ple_arena = pc - arena_base;
+
+    cur = arena_base + std::max({ssm_arena, attn_arena, moe_arena, ple_arena});
+
     // Each layer addresses its own row of the slot-indirection table.
     for (std::uint32_t l = 0; l < n_trunk_; ++l) {
         layers_[l].slot_table_offset =
@@ -1179,16 +1337,16 @@ void Qwen4ExpMetalRunner::run_ple_sublayer(std::uint32_t layer, std::uint32_t n_
         if (prof.enabled()) prof.lap(prep_stage);
 
         void* cmd = kernels_.new_command_buffer();
-        ple_.encode_matvec(cmd, metal::PleWeightType::F32, pw.key_gpu.native_buffer(), 0,
+        ple_.encode_matvec(cmd, pw.key_type, pw.key_buf, pw.key_offset,
                            sb, off_ple_emb_, sb, off_ple_key_, ple_dim, H, b);
-        ple_.encode_matvec(cmd, metal::PleWeightType::F32, pw.value_gpu.native_buffer(), 0,
+        ple_.encode_matvec(cmd, pw.value_type, pw.value_buf, pw.value_offset,
                            sb, off_ple_emb_, sb, off_ple_value_, ple_dim, d, b);
         ple_.encode_gate(cmd, sb, off_ple_key_, sb, off_ple_hidden_,
-                         pw.norm_key_gpu.native_buffer(), 0,
-                         pw.norm_query_gpu.native_buffer(), 0,
+                         pw.norm_key_buf, pw.norm_key_offset,
+                         pw.norm_query_buf, pw.norm_query_offset,
                          sb, off_ple_gate_, pcfg, b);
         ple_.encode_gated_norm(cmd, sb, off_ple_value_, sb, off_ple_gate_,
-                               pw.norm_conv_gpu.native_buffer(), 0,
+                               pw.norm_conv_buf, pw.norm_conv_offset,
                                sb, off_ple_gated_, sb, off_ple_conv_in_, pcfg, b);
         ple_.encode_conv1d(cmd, sb, off_ple_conv_in_, metal::PleWeightType::F32,
                            pw.conv_gpu.native_buffer(), 0, *ple_conv_scratch_,

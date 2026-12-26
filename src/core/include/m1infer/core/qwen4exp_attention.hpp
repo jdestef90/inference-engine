@@ -43,6 +43,13 @@ struct Qwen4ExpAttentionOptions {
     // so it sets both to false. In sublayer mode `attn_norm` is not required.
     bool pre_norm = true;
     bool residual_add = true;
+
+    // Optional caller-owned ledger-tracked scratch buffer (e.g. a shared
+    // ScratchHeap). When non-null, the layer allocates no internal scratch_;
+    // `external_scratch_bytes` must be >= required_scratch_bytes().
+    void* external_scratch = nullptr;
+    std::size_t external_scratch_offset = 0;
+    std::size_t external_scratch_bytes = 0;
 };
 
 // KV page views for one full-attention layer. Prefix State owns the storage
@@ -143,6 +150,11 @@ public:
 
     const metal::PagedAttentionConfig& attn_config() const { return attn_cfg_; }
     std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
+    // Bytes required in an external shared scratch buffer.
+    static std::size_t required_scratch_bytes(const Qwen4ExpConfig& cfg,
+                                              std::uint32_t max_chunk_tokens);
+    // Bytes of internal scratch owned by this layer (0 when using external scratch).
+    std::size_t owned_scratch_bytes() const { return owned_scratch_bytes_; }
 
     // Runs one full-attention layer over `chunk` (in place on its hidden
     // buffer) and returns the KV pages written. `cmd_buf` is an
@@ -183,6 +195,9 @@ private:
     bool residual_add_ = true;
 
     metal::ZeroCopyBuffer scratch_;
+    void* scratch_buf_ = nullptr;
+    std::size_t scratch_base_ = 0;
+    std::size_t owned_scratch_bytes_ = 0;
     std::size_t off_norm_ = 0;
     std::size_t off_q_gate_ = 0;
     std::size_t off_q_ = 0;
