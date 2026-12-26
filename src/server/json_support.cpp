@@ -234,6 +234,10 @@ ParseResult parse_chat_request(std::string_view body) {
         }
         if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string()) {
             out["reasoning_content"] = msg["reasoning_content"];
+            if (out["role"] == "assistant" &&
+                !msg["reasoning_content"].get_ref<const std::string&>().empty()) {
+                req.has_assistant_reasoning = true;
+            }
         }
         normalized.push_back(std::move(out));
     }

@@ -128,6 +128,7 @@ public:
 
     virtual std::vector<float> prefill(std::span<const std::int32_t> ids,
                                       std::uint32_t system_prefix_len,
+                                      std::uint32_t pre_think_prefix_len,
                                       const GenerationCallbacks& callbacks,
                                       PrefillStats& stats) = 0;
     virtual std::vector<metal::TopKCandidate> decode_step(std::int32_t token) = 0;
@@ -1005,6 +1006,7 @@ private:
 
         std::vector<float> prefill(std::span<const std::int32_t> ids,
                                   std::uint32_t system_prefix_len,
+                                  std::uint32_t pre_think_prefix_len,
                                   const GenerationCallbacks& callbacks,
                                   PrefillStats& stats) override {
             core::WarmPrefillOptions wopts;
@@ -1013,6 +1015,7 @@ private:
             // per turn sequence; divergence is resolved by cache lookup within it.
             wopts.branch_id = branch_id_;
             wopts.system_prefix_len = system_prefix_len;
+            wopts.pre_think_prefix_len = pre_think_prefix_len;
             wopts.should_abort = [&]() {
                 if (callbacks.should_abort && callbacks.should_abort()) return true;
                 if (callbacks.on_keepalive) callbacks.on_keepalive();
@@ -1524,6 +1527,7 @@ private:
 
         std::vector<float> prefill(std::span<const std::int32_t> ids,
                                   std::uint32_t system_prefix_len,
+                                  std::uint32_t pre_think_prefix_len,
                                   const GenerationCallbacks& callbacks,
                                   PrefillStats& stats) override {
             // Prefill in the coordinator's current chunk size so a memory-pressure
@@ -1539,6 +1543,7 @@ private:
             // the branch; the decode finish captures the new tip after generation.
             wopts.capture_turn_tip = true;
             wopts.system_prefix_len = system_prefix_len;
+            wopts.pre_think_prefix_len = pre_think_prefix_len;
             core::Qwen4ExpWarmResult warm;
             const auto t_prefill0 = std::chrono::steady_clock::now();
             auto logits = owner_.runner_->eval_logits_f32_warm(ids, state_, wopts, &warm);
@@ -1734,8 +1739,17 @@ public:
                 prefix_ids);
         }
 
+        std::uint32_t pre_think_prefix_len = 0;
+        if (const std::size_t think_pos = trailing_think_open_tag_pos(rendered_prompt);
+            think_pos > 0) {
+            const auto prefix_ids = strategy.encode(rendered_prompt.substr(0, think_pos),
+                                                    /*parse_special=*/true);
+            pre_think_prefix_len = pre_think_prefix_token_len(rendered_prompt, ids, prefix_ids);
+        }
+
         PrefillStats stats;
-        auto logits = session->prefill(ids, system_prefix_len, callbacks, stats);
+        auto logits =
+            session->prefill(ids, system_prefix_len, pre_think_prefix_len, callbacks, stats);
         result.timings.prompt_ms = stats.prompt_ms;
         result.timings.cache_n = stats.cache_n;
         result.timings.prompt_n = stats.prompt_n;

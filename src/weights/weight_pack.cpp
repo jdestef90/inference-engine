@@ -648,17 +648,6 @@ bool verify_pack_bit_parity(const std::filesystem::path& gguf_path,
         return false;
     };
 
-    auto read_all = [](int fd, void* dst, std::size_t n, std::uint64_t off) -> bool {
-        auto* p = static_cast<std::uint8_t*>(dst);
-        std::size_t done = 0;
-        while (done < n) {
-            const ssize_t r = ::pread(fd, p + done, n - done, static_cast<off_t>(off + done));
-            if (r <= 0) return false;
-            done += static_cast<std::size_t>(r);
-        }
-        return true;
-    };
-
     std::vector<std::uint8_t> buf_a;
     std::vector<std::uint8_t> buf_b;
     constexpr std::size_t kChunk = 4ULL * 1024 * 1024;
@@ -674,8 +663,8 @@ bool verify_pack_bit_parity(const std::filesystem::path& gguf_path,
         std::uint64_t off = 0;
         while (rem > 0) {
             const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(rem, kChunk));
-            if (!read_all(src_fds[st->shard], buf_a.data(), take, st->file_offset + off) ||
-                !read_all(dst_fd, buf_b.data(), take, dt.file_offset + off) ||
+            if (!pread_exact(src_fds[st->shard], buf_a.data(), take, st->file_offset + off) ||
+                !pread_exact(dst_fd, buf_b.data(), take, dt.file_offset + off) ||
                 std::memcmp(buf_a.data(), buf_b.data(), take) != 0) {
                 return fail();
             }
@@ -686,10 +675,12 @@ bool verify_pack_bit_parity(const std::filesystem::path& gguf_path,
 
     // PLE extents must tile the streamed region exactly, and every byte of an
     // extent (payload plus zero alignment padding) must match the source.
+    // Stream in bounded chunks so >10 GiB PLE tables never allocate full copies.
     std::uint64_t ple_cursor = wp.ple_region_offset();
     for (const auto& ple : wp.ple_extents()) {
         const auto* st = src.find_tensor(ple.name);
         if (!st || st->byte_size != ple.payload_size || st->type != ple.type ||
+            ple.aligned_size < ple.payload_size ||
             ple.file_offset != ple_cursor ||
             ple.file_offset + ple.aligned_size >
                 wp.ple_region_offset() + wp.ple_region_size()) {
@@ -697,14 +688,30 @@ bool verify_pack_bit_parity(const std::filesystem::path& gguf_path,
         }
         ple_cursor += ple.aligned_size;
 
-        std::vector<std::uint8_t> packed(static_cast<std::size_t>(ple.aligned_size));
-        wp.read_ple(ple.name, packed.data(), packed.size());
-        std::vector<std::uint8_t> raw(static_cast<std::size_t>(ple.payload_size));
-        if (!read_all(src_fds[st->shard], raw.data(), raw.size(), st->file_offset) ||
-            std::memcmp(packed.data(), raw.data(), raw.size()) != 0 ||
-            !std::all_of(packed.begin() + static_cast<std::ptrdiff_t>(raw.size()),
-                         packed.end(), [](std::uint8_t v) { return v == 0; })) {
-            return fail();
+        std::uint64_t rem = ple.payload_size;
+        std::uint64_t off = 0;
+        while (rem > 0) {
+            const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(rem, kChunk));
+            if (!pread_exact(src_fds[st->shard], buf_a.data(), take, st->file_offset + off) ||
+                !pread_exact(dst_fd, buf_b.data(), take, ple.file_offset + off) ||
+                std::memcmp(buf_a.data(), buf_b.data(), take) != 0) {
+                return fail();
+            }
+            off += take;
+            rem -= take;
+        }
+
+        std::uint64_t pad_rem = ple.aligned_size - ple.payload_size;
+        std::uint64_t pad_off = ple.file_offset + ple.payload_size;
+        while (pad_rem > 0) {
+            const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(pad_rem, kChunk));
+            if (!pread_exact(dst_fd, buf_b.data(), take, pad_off) ||
+                !std::all_of(buf_b.begin(), buf_b.begin() + static_cast<std::ptrdiff_t>(take),
+                             [](std::uint8_t v) { return v == 0; })) {
+                return fail();
+            }
+            pad_off += take;
+            pad_rem -= take;
         }
     }
     if (ple_cursor != wp.ple_region_offset() + wp.ple_region_size()) {
@@ -723,8 +730,8 @@ bool verify_pack_bit_parity(const std::filesystem::path& gguf_path,
             return fail();
         }
         std::vector<std::uint8_t> raw_g(ext.gate_size);
-        if (!read_all(src_fds[g_t->shard], raw_g.data(), ext.gate_size,
-                      g_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.gate_size) ||
+        if (!pread_exact(src_fds[g_t->shard], raw_g.data(), ext.gate_size,
+                         g_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.gate_size) ||
             std::memcmp(packed.data() + ext.gate_offset, raw_g.data(), ext.gate_size) != 0) {
             return fail();
         }
@@ -732,15 +739,15 @@ bool verify_pack_bit_parity(const std::filesystem::path& gguf_path,
             const auto* u_t = src.find_tensor(prefix + "ffn_up_exps.weight");
             std::vector<std::uint8_t> raw_u(ext.up_size);
             if (!u_t ||
-                !read_all(src_fds[u_t->shard], raw_u.data(), ext.up_size,
-                          u_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.up_size) ||
+                !pread_exact(src_fds[u_t->shard], raw_u.data(), ext.up_size,
+                             u_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.up_size) ||
                 std::memcmp(packed.data() + ext.up_offset, raw_u.data(), ext.up_size) != 0) {
                 return fail();
             }
         }
         std::vector<std::uint8_t> raw_d(ext.down_size);
-        if (!read_all(src_fds[d_t->shard], raw_d.data(), ext.down_size,
-                      d_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.down_size) ||
+        if (!pread_exact(src_fds[d_t->shard], raw_d.data(), ext.down_size,
+                         d_t->file_offset + static_cast<std::uint64_t>(ext.expert_id) * ext.down_size) ||
             std::memcmp(packed.data() + ext.down_offset, raw_d.data(), ext.down_size) != 0) {
             return fail();
         }

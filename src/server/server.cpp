@@ -347,8 +347,14 @@ bool HttpServer::prepare_generation(const httplib::Request& req, httplib::Respon
         if (is_chat) {
             const std::string tmpl = engine_->chat_template(*prep.entry);
             std::string extra = "{}";
-            if (prep.sampling.reasoning_budget != 0) {
+            const bool enable_thinking = prep.sampling.reasoning_budget != 0;
+            const bool preserve_thinking = prep.request.has_assistant_reasoning;
+            if (enable_thinking && preserve_thinking) {
+                extra = R"({"enable_thinking": true, "preserve_thinking": true})";
+            } else if (enable_thinking) {
                 extra = R"({"enable_thinking": true})";
+            } else if (preserve_thinking) {
+                extra = R"({"preserve_thinking": true})";
             }
             prep.rendered_prompt = render_chat_template_or_fallback(
                 tmpl, prep.request.messages_json, prep.request.tools_json, true, extra);

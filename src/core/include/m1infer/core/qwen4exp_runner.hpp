@@ -308,6 +308,10 @@ struct Qwen4ExpKvPagePool {
 struct Qwen4ExpWarmOptions {
     std::uint64_t branch_id = 1;
     std::uint32_t system_prefix_len = 0;
+    // Optional checkpoint right before the generation prompt's trailing
+    // thinking open-tag (e.g. `<|im_start|>assistant\n` ahead of `<think>\n`)
+    // so stripped-reasoning multi-turn clients reuse prior turns incrementally.
+    std::uint32_t pre_think_prefix_len = 0;
     // Tokens evaluated per chunk (the coordinator's prefill chunk size).
     std::uint32_t chunk_tokens = 64;
     bool capture_turn_tip = true;

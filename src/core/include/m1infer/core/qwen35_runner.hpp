@@ -240,6 +240,10 @@ struct Qwen35RunnerOptions {
 struct WarmPrefillOptions {
     std::uint64_t branch_id = 1;
     std::uint32_t system_prefix_len = 0;
+    // Optional checkpoint right before the generation prompt's trailing
+    // thinking open-tag (e.g. `<|im_start|>assistant\n` ahead of `<think>\n`)
+    // so stripped-reasoning multi-turn clients reuse prior turns incrementally.
+    std::uint32_t pre_think_prefix_len = 0;
     bool capture_turn_tip = true;
     std::function<bool()> should_abort;
 };

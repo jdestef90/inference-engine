@@ -729,6 +729,7 @@ public:
     std::string loaded_id_str;
     std::string loaded_path_str;
     std::string arch_str;
+    std::string chat_template_str;
     std::atomic<int> inject_close_calls{0};
     std::vector<std::string> post_inject_pieces;
 
@@ -763,6 +764,7 @@ public:
         return words;
     }
     std::string chat_template(const ModelEntry&) override {
+        if (!chat_template_str.empty()) return chat_template_str;
         return "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
                "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
     }
@@ -1961,6 +1963,69 @@ TEST_CASE("spec turn driver: explicit AdaptiveSpecConfig propagates over family 
     CHECK(resolved.initial_k == 2);
     CHECK(resolved.min_k == 1);
     CHECK(resolved.max_k == 3);
+}
+
+TEST_CASE("Ticket 276: trailing_think_open_tag_pos and pre_think_prefix_token_len") {
+    const std::string qwen_prompt =
+        "<|im_start|>system\nSys<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n";
+    const std::size_t qpos = trailing_think_open_tag_pos(qwen_prompt);
+    CHECK(qpos > 0);
+    CHECK(qwen_prompt.substr(0, qpos).ends_with("<|im_start|>assistant\n"));
+    CHECK(qwen_prompt.substr(qpos) == "<think>\n");
+
+    const std::string bare_think = "<|im_start|>assistant\n<think>";
+    const std::size_t bpos = trailing_think_open_tag_pos(bare_think);
+    CHECK(bare_think.substr(bpos) == "<think>");
+
+    const std::string gemma_prompt = "<|turn>model\n<|channel>thought\n";
+    const std::size_t gpos = trailing_think_open_tag_pos(gemma_prompt);
+    CHECK(gemma_prompt.substr(gpos) == "<|channel>thought\n");
+
+    CHECK(trailing_think_open_tag_pos("<|im_start|>assistant\n") == 0);
+    CHECK(trailing_think_open_tag_pos("<|im_start|>assistant\n<think>done</think>hi") == 0);
+
+    const std::vector<std::int32_t> full_ids = {1, 2, 3, 4, 248068, 198};
+    const std::vector<std::int32_t> prefix_ids = {1, 2, 3, 4};
+    CHECK(pre_think_prefix_token_len(qwen_prompt, full_ids, prefix_ids) == 4);
+    CHECK(pre_think_prefix_token_len("<|im_start|>assistant\n", full_ids, prefix_ids) == 0);
+}
+
+TEST_CASE("Ticket 276: HTTP chat/completions passes preserve_thinking when assistant has reasoning_content") {
+    auto engine = std::make_unique<FakeEngine>();
+    FakeEngine* fake = engine.get();
+    fake->chat_template_str =
+        "{% for m in messages %}"
+        "<|im_start|>{{ m.role }}\n"
+        "{% if m.role == 'assistant' and preserve_thinking is defined and preserve_thinking and m.reasoning_content is defined %}"
+        "<think>{{ m.reasoning_content }}</think>"
+        "{% endif %}"
+        "{{ m.content }}<|im_end|>\n"
+        "{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n<think>\n{% endif %}";
+    TestServer ts(std::move(engine));
+    auto cli = ts.client();
+
+    // Preserved reasoning_content -> server must pass preserve_thinking: true.
+    auto res_pres = cli.Post(
+        "/v1/chat/completions",
+        R"({"model":"fake-model","messages":[{"role":"user","content":"q1"},{"role":"assistant","reasoning_content":"step1","content":"a1"},{"role":"user","content":"q2"}]})",
+        "application/json");
+    REQUIRE(res_pres);
+    CHECK(res_pres->status == 200);
+    REQUIRE(!fake->seen_prompts.empty());
+    CHECK(fake->seen_prompts.back().find("<think>step1</think>a1") != std::string::npos);
+
+    // Stripped reasoning_content -> preserve_thinking must not be set.
+    auto res_strip = cli.Post(
+        "/v1/chat/completions",
+        R"({"model":"fake-model","messages":[{"role":"user","content":"q1"},{"role":"assistant","content":"a1"},{"role":"user","content":"q2"}]})",
+        "application/json");
+    REQUIRE(res_strip);
+    CHECK(res_strip->status == 200);
+    REQUIRE(fake->seen_prompts.size() == 2);
+    CHECK(fake->seen_prompts.back().find("<think>step1</think>") == std::string::npos);
+    CHECK(fake->seen_prompts.back().find("<|im_start|>assistant\na1<|im_end|>") != std::string::npos);
 }
 
 } // namespace
