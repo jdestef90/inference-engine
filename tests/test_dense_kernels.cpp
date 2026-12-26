@@ -1176,11 +1176,23 @@ TEST_SUITE("DenseKernels") {
                     a_f16_f32[i] = f16_to_f32(a_f16[i]);
                 }
 
+                // Wide prefill (M > 64) dispatches the 64x32x32 half-MMA kernel
+                // (#298), so compare against half-rounded dequantized weights
+                // when M > 64 and full FP32 weights for M <= 64.
+                const std::vector<float>* w_ref_ptr = &qdata.ref_f32;
+                std::vector<float> w_half_f32;
+                if (s.M > 64u) {
+                    w_half_f32.resize(qdata.ref_f32.size());
+                    for (std::size_t i = 0; i < qdata.ref_f32.size(); ++i) {
+                        w_half_f32[i] = f16_to_f32(f32_to_f16(qdata.ref_f32[i]));
+                    }
+                    w_ref_ptr = &w_half_f32;
+                }
                 std::vector<float> c_ref(static_cast<std::size_t>(s.M) * s.N, 0.0f);
                 cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
                             static_cast<int>(s.M), static_cast<int>(s.N), static_cast<int>(s.K),
                             1.0f, a_f16_f32.data(), static_cast<int>(s.K),
-                            qdata.ref_f32.data(), static_cast<int>(s.K),
+                            w_ref_ptr->data(), static_cast<int>(s.K),
                             0.0f, c_ref.data(), static_cast<int>(s.N));
 
                 ZeroCopyBuffer w_buf(qdata.bytes.size());
@@ -1290,6 +1302,77 @@ TEST_SUITE("DenseKernels") {
             for (std::size_t i = 0; i < c_ref.size(); ++i) {
                 const float tol = 1e-2f + 2e-3f * std::abs(c_ref[i]);
                 CHECK(std::abs(c_gpu[i] - c_ref[i]) <= tol);
+            }
+        }
+    }
+
+    TEST_CASE("GEMM 64x32x32 half-MMA matches reference across all active quants and non-multiple shapes") {
+        TestEnv env;
+
+        struct GemmShape {
+            std::uint32_t M;
+            std::uint32_t N;
+            std::uint32_t K;
+        };
+        const QuantType qtypes[] = {
+            QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K,
+            QuantType::IQ4_XS, QuantType::IQ4_NL, QuantType::IQ3_S,
+        };
+        const GemmShape q_shapes[] = {
+            {1, 17, 256},
+            {19, 33, 512},
+            {64, 96, 512},
+            {67, 131, 512},
+            {128, 192, 1024},
+        };
+        for (QuantType qt : qtypes) {
+            INFO("half-MMA GEMM QuantType=" << static_cast<int>(qt));
+            for (const auto& s : q_shapes) {
+                INFO("Shape M=" << s.M << " N=" << s.N << " K=" << s.K);
+                const auto qdata = make_random_quant(qt, s.N, s.K,
+                                                     3500 + static_cast<int>(qt) * 31 + s.M);
+                const auto a_f32 = make_random_f32(static_cast<std::size_t>(s.M) * s.K,
+                                                   4500 + s.M, 0.5f);
+                std::vector<std::uint16_t> a_f16(a_f32.size());
+                std::vector<float> a_f16_f32(a_f32.size());
+                for (std::size_t i = 0; i < a_f32.size(); ++i) {
+                    a_f16[i] = f32_to_f16(a_f32[i]);
+                    a_f16_f32[i] = f16_to_f32(a_f16[i]);
+                }
+
+                // Round dequantized reference weights to half to mirror the
+                // half-operand MMA arithmetic (same contract as #116).
+                std::vector<float> w_half_f32(qdata.ref_f32.size());
+                for (std::size_t i = 0; i < qdata.ref_f32.size(); ++i) {
+                    w_half_f32[i] = f16_to_f32(f32_to_f16(qdata.ref_f32[i]));
+                }
+                std::vector<float> c_ref(static_cast<std::size_t>(s.M) * s.N, 0.0f);
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            static_cast<int>(s.M), static_cast<int>(s.N), static_cast<int>(s.K),
+                            1.0f, a_f16_f32.data(), static_cast<int>(s.K),
+                            w_half_f32.data(), static_cast<int>(s.K),
+                            0.0f, c_ref.data(), static_cast<int>(s.N));
+
+                ZeroCopyBuffer w_buf(qdata.bytes.size());
+                ZeroCopyBuffer a_buf(a_f16.size() * sizeof(std::uint16_t));
+                ZeroCopyBuffer c_buf(c_ref.size() * sizeof(std::uint16_t));
+                std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+                std::memcpy(a_buf.contents(), a_f16.data(), a_f16.size() * sizeof(std::uint16_t));
+
+                void* cmd = env.kernels.new_command_buffer();
+                env.kernels.encode_gemm(cmd, qt,
+                                        w_buf.native_buffer(), 0,
+                                        a_buf.native_buffer(), 0,
+                                        c_buf.native_buffer(), 0,
+                                        s.M, s.N, s.K, true, true, /*half_mma=*/true);
+                env.kernels.commit_and_wait(cmd);
+
+                const std::uint16_t* c_gpu = static_cast<const std::uint16_t*>(c_buf.contents());
+                for (std::size_t i = 0; i < c_ref.size(); ++i) {
+                    const float got = f16_to_f32(c_gpu[i]);
+                    const float tol = 2.5e-2f + 3e-3f * std::abs(c_ref[i]);
+                    CHECK(std::abs(got - c_ref[i]) <= tol);
+                }
             }
         }
     }
