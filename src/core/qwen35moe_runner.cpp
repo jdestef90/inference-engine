@@ -654,10 +654,17 @@ Qwen35MoeRunner::ModeAPrefetch Qwen35MoeRunner::maybe_prefetch(std::uint32_t lay
 }
 
 void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
-                                ActivePrefixState& state, bool flush_tail, bool prefill_math) {
+                                ActivePrefixState& state, bool flush_tail, bool prefill_math,
+                                bool no_admit) {
     void* sb = scratch_.native_buffer();
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     pipeline_warm_cb_ = !mode_a;
+    const bool prev_no_admit = std::exchange(no_admit_, no_admit);
+    struct NoAdmitGuard {
+        bool& flag;
+        bool prev;
+        ~NoAdmitGuard() { flag = prev; }
+    } no_admit_guard{no_admit_, prev_no_admit};
     pending_warm_cmd_ = nullptr;
     pending_warm_enc_ = nullptr;
     phase_sampler_.forget();
@@ -1176,7 +1183,9 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     }
                     if (!seen) {
                         small_distinct[n_small_distinct++] = e;
-                        if (const auto slot = cache.lookup(expert_key(l, e)); slot.has_value()) {
+                        const auto key = expert_key(l, e);
+                        const auto slot = no_admit_ ? cache.peek(key) : cache.lookup(key);
+                        if (slot.has_value()) {
                             small_cached_ids[n_small_cached] = e;
                             small_cached_ws[n_small_cached] = w;
                             small_cached_slots[n_small_cached] = *slot;
@@ -1215,7 +1224,9 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     }
                 }
                 for (const std::uint32_t e : distinct) {
-                    if (const auto slot = cache.lookup(expert_key(l, e)); slot.has_value()) {
+                    const auto key = expert_key(l, e);
+                    const auto slot = no_admit_ ? cache.peek(key) : cache.lookup(key);
+                    if (slot.has_value()) {
                         by_expert[e] = {e, 0u, *slot};
                         cached_list.push_back(e);
                     } else {
@@ -1284,10 +1295,15 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                             }
                         }
                         if (dup) continue;
-                        if (const auto slot = cache.insert(expert_key(l, e)); slot.has_value()) {
+                        const auto slot = no_admit_ ? std::nullopt : cache.insert(expert_key(l, e));
+                        if (slot.has_value()) {
                             small_miss_placements[i] = {e, 0u, *slot};
                             items.push_back({e, 0u, *slot});
                         } else {
+                            if (next_ring_slot >= slots_per_side) {
+                                throw std::runtime_error(
+                                    "Qwen35MoeRunner: staging ring too small for miss wave");
+                            }
                             small_miss_placements[i] = {e, 1u, next_ring_slot};
                             items.push_back({e, 1u, next_ring_slot});
                             ++next_ring_slot;
@@ -1296,10 +1312,15 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 } else {
                     items.reserve(miss_list.size());
                     for (const std::uint32_t e : miss_list) {
-                        if (const auto slot = cache.insert(expert_key(l, e)); slot.has_value()) {
+                        const auto slot = no_admit_ ? std::nullopt : cache.insert(expert_key(l, e));
+                        if (slot.has_value()) {
                             by_expert[e] = {e, 0u, *slot};
                             items.push_back({e, 0u, *slot});
                         } else {
+                            if (next_ring_slot >= slots_per_side) {
+                                throw std::runtime_error(
+                                    "Qwen35MoeRunner: staging ring too small for miss wave");
+                            }
                             by_expert[e] = {e, 1u, next_ring_slot};
                             items.push_back({e, 1u, next_ring_slot});
                             ++next_ring_slot;
@@ -1747,7 +1768,8 @@ std::vector<float> Qwen35MoeRunner::eval_logits_f32_warm(std::span<const std::in
 
 void Qwen35MoeRunner::forward_verify_batch(std::span<const std::int32_t> tokens,
                                            std::uint32_t start_pos,
-                                           ActivePrefixState& state) {
+                                           ActivePrefixState& state,
+                                           bool no_admit) {
     if (tokens.empty()) {
         return;
     }
@@ -1763,7 +1785,7 @@ void Qwen35MoeRunner::forward_verify_batch(std::span<const std::int32_t> tokens,
     for (std::uint32_t i = 0; i < m; ++i) {
         ids[i] = static_cast<std::uint32_t>(tokens[i]);
     }
-    run_chunk(m, start_pos, state, /*flush_tail=*/true, /*prefill_math=*/false);
+    run_chunk(m, start_pos, state, /*flush_tail=*/true, /*prefill_math=*/false, no_admit);
     state.current_seq_len = start_pos + m;
 }
 

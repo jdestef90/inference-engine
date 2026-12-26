@@ -429,12 +429,15 @@ RouterTopK compute_router_topk(std::span<const float> logits, std::uint32_t top_
 // ---------------------------------------------------------------------------
 
 LayerPlan plan_mode_a(ExpertCache& cache, std::uint32_t layer,
-                      std::span<const std::uint32_t> needed_experts, std::uint32_t ring_slots) {
+                      std::span<const std::uint32_t> needed_experts, std::uint32_t ring_slots,
+                      bool no_admit) {
     LayerPlan plan;
     plan.placements.reserve(needed_experts.size());
     std::uint32_t next_ring_slot = 0;
     for (const std::uint32_t expert_id : needed_experts) {
-        if (const auto slot = cache.lookup(expert_key(layer, expert_id)); slot.has_value()) {
+        const auto key = expert_key(layer, expert_id);
+        const auto slot = no_admit ? cache.peek(key) : cache.lookup(key);
+        if (slot.has_value()) {
             plan.placements.push_back({expert_id, 0u, *slot});
         } else {
             if (next_ring_slot >= ring_slots) {
@@ -448,6 +451,19 @@ LayerPlan plan_mode_a(ExpertCache& cache, std::uint32_t layer,
         }
     }
     return plan;
+}
+
+std::size_t admit_accepted_experts(ExpertCache& cache, std::uint32_t layer,
+                                   std::span<const std::uint32_t> expert_ids) {
+    std::size_t inserted = 0;
+    for (const std::uint32_t expert_id : expert_ids) {
+        const std::uint64_t key = expert_key(layer, expert_id);
+        const bool was_resident = cache.contains(key);
+        if (cache.insert(key).has_value() && !was_resident) {
+            ++inserted;
+        }
+    }
+    return inserted;
 }
 
 std::optional<LayerPrefetchPlan> plan_layer_prefetch(const ExpertCache& cache,

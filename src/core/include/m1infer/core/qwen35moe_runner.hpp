@@ -122,8 +122,18 @@ public:
     // `start_pos` using Mode B decode math (prefill_math=false). Leaves hidden
     // states [0..M-1] in scratch so callers can invoke run_lm_head_wait(row)
     // and logits_ptr() per row with early exit on first rejection.
+    // When `no_admit` is true (#302), expert misses stream through the Prefill
+    // Staging Ring without mutating the Expert Cache (no inserts, evictions,
+    // LRU/frequency updates, or hit/miss stat pollution).
     void forward_verify_batch(std::span<const std::int32_t> tokens, std::uint32_t start_pos,
-                              ActivePrefixState& state);
+                              ActivePrefixState& state, bool no_admit = false);
+
+    // Admits experts routed by accepted tokens into the Expert Cache using
+    // normal residency semantics after a no-admit verify pass (#302).
+    std::size_t admit_accepted_experts(std::uint32_t layer,
+                                       std::span<const std::uint32_t> expert_ids) {
+        return m1infer::core::admit_accepted_experts(pool_->expert_cache(), layer, expert_ids);
+    }
 
     std::vector<float> eval_logits_f32(std::span<const std::int32_t> tokens,
                                        ActivePrefixState& state, std::uint32_t start_pos = 0);
@@ -205,7 +215,7 @@ private:
                                                                     std::uint32_t top_k,
                                                                     bool provably_warm);
     void run_chunk(std::uint32_t chunk_tokens, std::uint32_t start_pos, ActivePrefixState& state,
-                   bool flush_tail = true, bool prefill_math = false);
+                   bool flush_tail = true, bool prefill_math = false, bool no_admit = false);
     struct ExpertLoadItem {
         std::uint32_t expert_id = 0;
         std::uint32_t pool_id = 0; // 0 = Expert Cache, 1 = Prefill Staging Ring
@@ -238,6 +248,7 @@ private:
     TensorSlice output_weight_;
     ModeAPrefetch cur_prefetch_;
     bool pipeline_warm_cb_ = false;
+    bool no_admit_ = false;
     void* pending_warm_cmd_ = nullptr;
     // #163: pins for the command buffer left open in pending_warm_cmd_. They
     // stay held until that buffer completes, so admission cannot recycle a slot
