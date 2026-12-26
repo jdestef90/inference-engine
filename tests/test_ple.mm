@@ -441,6 +441,108 @@ TEST_CASE("PLE matvec matches a scalar reference for F32, F16 and BF16 weights")
     }
 }
 
+TEST_CASE("PLE tiled GEMM matches scalar reference across tile boundaries and weight types") {
+    TestEnv env;
+    REQUIRE_NOTHROW(env.runtime.compute_pipeline("ple_gemm"));
+
+    struct Shape {
+        std::uint32_t n_in;
+        std::uint32_t n_out;
+        std::uint32_t n_tokens;
+    };
+    const std::vector<Shape> shapes = {
+        {1, 1, 2},      // minimal M > 1
+        {40, 5, 3},     // small non-multiple
+        {64, 64, 64},   // exact tile multiple (kPleBatchTokens)
+        {133, 131, 67}, // non-multiple across all 3 tile axes (BM=64, BN=64, BK=32)
+    };
+
+    auto reference = [](const std::vector<float>& w_eff, const std::vector<float>& x,
+                        std::uint32_t n_in, std::uint32_t n_out, std::uint32_t n_tokens) {
+        std::vector<float> y(static_cast<std::size_t>(n_out) * n_tokens, 0.0f);
+        for (std::uint32_t o = 0; o < n_out; ++o) {
+            for (std::uint32_t t = 0; t < n_tokens; ++t) {
+                float acc = 0.0f;
+                for (std::uint32_t i = 0; i < n_in; ++i) {
+                    acc += w_eff[static_cast<std::size_t>(o) * n_in + i] *
+                           x[static_cast<std::size_t>(i) * n_tokens + t];
+                }
+                y[static_cast<std::size_t>(o) * n_tokens + t] = acc;
+            }
+        }
+        return y;
+    };
+
+    for (const Shape& s : shapes) {
+        CAPTURE(s.n_in);
+        CAPTURE(s.n_out);
+        CAPTURE(s.n_tokens);
+        const auto x = random_f32(static_cast<std::size_t>(s.n_in) * s.n_tokens,
+                                  100u + s.n_in + s.n_tokens, 0.5f);
+        const auto w = random_f32(static_cast<std::size_t>(s.n_out) * s.n_in,
+                                  200u + s.n_out + s.n_in, 0.5f);
+        auto x_buf = make_buffer(x);
+        ZeroCopyBuffer y_buf(static_cast<std::size_t>(s.n_out) * s.n_tokens * sizeof(float));
+
+        // F32
+        {
+            auto w_buf = make_buffer(w);
+            env.run([&](void* cb) {
+                env.ple.encode_matvec(cb, PleWeightType::F32, w_buf.native_buffer(), 0,
+                                      x_buf.native_buffer(), 0, y_buf.native_buffer(), 0,
+                                      s.n_in, s.n_out, s.n_tokens);
+            });
+            const auto got = read_f32(y_buf, static_cast<std::size_t>(s.n_out) * s.n_tokens);
+            const auto want = reference(w, x, s.n_in, s.n_out, s.n_tokens);
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                CHECK(got[i] == doctest::Approx(want[i]).epsilon(1e-5));
+            }
+        }
+
+        // F16
+        {
+            std::vector<std::uint16_t> w_f16(w.size());
+            std::vector<float> w_eff(w.size());
+            for (std::size_t i = 0; i < w.size(); ++i) {
+                w_f16[i] = f32_to_f16(w[i]);
+                w_eff[i] = f16_to_f32(w_f16[i]);
+            }
+            auto w_buf = make_buffer(w_f16);
+            env.run([&](void* cb) {
+                env.ple.encode_matvec(cb, PleWeightType::F16, w_buf.native_buffer(), 0,
+                                      x_buf.native_buffer(), 0, y_buf.native_buffer(), 0,
+                                      s.n_in, s.n_out, s.n_tokens);
+            });
+            const auto got = read_f32(y_buf, static_cast<std::size_t>(s.n_out) * s.n_tokens);
+            const auto want = reference(w_eff, x, s.n_in, s.n_out, s.n_tokens);
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                CHECK(got[i] == doctest::Approx(want[i]).epsilon(1e-5));
+            }
+        }
+
+        // BF16
+        {
+            std::vector<std::uint16_t> w_bf(w.size());
+            std::vector<float> w_eff(w.size());
+            for (std::size_t i = 0; i < w.size(); ++i) {
+                w_bf[i] = f32_to_bf16_bits(w[i]);
+                w_eff[i] = bf16_bits_to_f32(w_bf[i]);
+            }
+            auto w_buf = make_buffer(w_bf);
+            env.run([&](void* cb) {
+                env.ple.encode_matvec(cb, PleWeightType::BF16, w_buf.native_buffer(), 0,
+                                      x_buf.native_buffer(), 0, y_buf.native_buffer(), 0,
+                                      s.n_in, s.n_out, s.n_tokens);
+            });
+            const auto got = read_f32(y_buf, static_cast<std::size_t>(s.n_out) * s.n_tokens);
+            const auto want = reference(w_eff, x, s.n_in, s.n_out, s.n_tokens);
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                CHECK(got[i] == doctest::Approx(want[i]).epsilon(1e-4));
+            }
+        }
+    }
+}
+
 TEST_CASE("PLE gate matches a per-stream RMSNorm dot reference") {
     TestEnv env;
     const PleConfig cfg = make_config(2, 2, 2, 32, 2, 4, 99, 8);
