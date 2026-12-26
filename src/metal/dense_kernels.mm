@@ -563,8 +563,9 @@ void DenseKernels::encode_gemv(void* command_buffer,
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
     // 4 simdgroups * 4 rows/simdgroup = 16 rows per threadgroup (128 threads),
-    // except Q4_K / IQ4_XS which use 2 simdgroups * 4 rows/simdgroup = 8 rows (64 threads).
-    const bool use_64 = (wtype == QuantType::Q4_K || wtype == QuantType::IQ4_XS);
+    // except Q4_K / Q5_K / Q6_K / IQ4_XS which use 2 simdgroups * 4 rows/simdgroup = 8 rows (64 threads).
+    const bool use_64 = (wtype == QuantType::Q4_K || wtype == QuantType::Q5_K ||
+                         wtype == QuantType::Q6_K || wtype == QuantType::IQ4_XS);
     const std::uint32_t kRowsPerTG = use_64 ? 8u : 16u;
     const std::uint32_t num_tgs = ceil_div(N, kRowsPerTG);
     const std::uint32_t threads_per_tg = use_64 ? 64u : 128u;
@@ -670,7 +671,10 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
     id<MTLBuffer> y = (__bridge id<MTLBuffer>)y_buf;
 
     id<MTLComputePipelineState> pso = nil;
-    if (wtype == QuantType::Q5_K) {
+    if (wtype == QuantType::Q4_K) {
+        pso = (M == 1u) ? impl_->pso("gemv_batch_q4_k_m1")
+                        : impl_->gemv_batch(wtype);
+    } else if (wtype == QuantType::Q5_K) {
         pso = (M == 1u) ? impl_->pso("gemv_batch_q5_k_m1")
             : (M <= 5u) ? impl_->pso("gemv_batch_q5_k_m5")
                         : impl_->gemv_batch(wtype);
@@ -712,12 +716,16 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
         ((M == 1u || M > 5u) && wtype == QuantType::Q4_K) ||
         (M == 1u && (wtype == QuantType::Q5_K || wtype == QuantType::Q6_K ||
                      wtype == QuantType::Q8_0));
-    // IQ4_XS runs two simdgroups (8 rows) like its dedicated M=1 kernel; the
-    // others run four simdgroups (16 rows for R=4, 4 rows otherwise).
+    // IQ4_XS and the M=1 K-quant kernels (Q4_K/Q5_K/Q6_K) run two simdgroups
+    // (8 rows, 64 threads); the others run four simdgroups (16 rows for R=4,
+    // 4 rows otherwise).
+    const bool use_nsg2 = (wtype == QuantType::IQ4_XS) ||
+        (M == 1u && (wtype == QuantType::Q4_K || wtype == QuantType::Q5_K ||
+                     wtype == QuantType::Q6_K));
     const std::uint32_t kRowsPerTG =
-        (wtype == QuantType::IQ4_XS) ? 8u : (r4 ? 16u : 4u);
+        use_nsg2 ? 8u : (r4 ? 16u : 4u);
     const std::uint32_t kThreadsPerTG =
-        (wtype == QuantType::IQ4_XS) ? 64u : 128u;
+        use_nsg2 ? 64u : 128u;
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kRowsPerTG), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(kThreadsPerTG, 1, 1)];
 }
