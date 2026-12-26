@@ -3,11 +3,15 @@
 #include <m1infer/weights/file_io.hpp>
 
 #include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <new>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -25,6 +29,10 @@ struct LedgerHookState {
     MemoryLedger* ledger = nullptr;
     std::uint64_t slot_bytes = 0;
 };
+
+std::string format_rlim(rlim_t v) {
+    return v == RLIM_INFINITY ? "unlimited" : std::to_string(v);
+}
 
 } // namespace
 
@@ -50,6 +58,9 @@ ExpertStreamedModelPool::ExpertStreamedModelPool(ExpertStreamedModelPool&& other
       down_offset_(std::exchange(other.down_offset_, 0)),
       pinned_reserved_(std::exchange(other.pinned_reserved_, 0)),
       staging_reserved_(std::exchange(other.staging_reserved_, 0)),
+      munlock_fn_(std::exchange(other.munlock_fn_, {})),
+      dense_mlocked_(std::exchange(other.dense_mlocked_, false)),
+      dense_mlocked_bytes_(std::exchange(other.dense_mlocked_bytes_, 0)),
       is_loaded_(std::exchange(other.is_loaded_, false)) {}
 
 ExpertStreamedModelPool& ExpertStreamedModelPool::operator=(
@@ -73,6 +84,9 @@ ExpertStreamedModelPool& ExpertStreamedModelPool::operator=(
         down_offset_ = std::exchange(other.down_offset_, 0);
         pinned_reserved_ = std::exchange(other.pinned_reserved_, 0);
         staging_reserved_ = std::exchange(other.staging_reserved_, 0);
+        munlock_fn_ = std::exchange(other.munlock_fn_, {});
+        dense_mlocked_ = std::exchange(other.dense_mlocked_, false);
+        dense_mlocked_bytes_ = std::exchange(other.dense_mlocked_bytes_, 0);
         is_loaded_ = std::exchange(other.is_loaded_, false);
     }
     return *this;
@@ -240,6 +254,38 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
             pool.tensors_.push_back(std::move(view));
         }
 
+        // Best-effort mlock strictly after Memory Ledger accounting and after
+        // dense pages are populated. Failure is non-fatal (e.g. RLIMIT_MEMLOCK).
+        if (pool.dense_buffer_.valid() && pool.dense_buffer_.size() > 0) {
+            const void* lock_addr = pool.dense_buffer_.contents();
+            const std::size_t lock_bytes = pool.dense_buffer_.size();
+            errno = 0;
+            const int rc = opts.mlock_fn ? opts.mlock_fn(lock_addr, lock_bytes)
+                                         : ::mlock(lock_addr, lock_bytes);
+            if (rc == 0) {
+                pool.dense_mlocked_ = true;
+                pool.dense_mlocked_bytes_ = lock_bytes;
+                pool.munlock_fn_ = opts.munlock_fn;
+            } else {
+                const int err = errno;
+                std::string rlim_info = "unknown";
+                struct rlimit rl{};
+                if (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0) {
+                    rlim_info = format_rlim(rl.rlim_cur) + "/" + format_rlim(rl.rlim_max);
+                }
+                std::ostringstream oss;
+                oss << "m1infer: warning: best-effort mlock failed for pinned dense weights ("
+                    << lock_bytes << " bytes, errno=" << err << " (" << std::strerror(err)
+                    << "), RLIMIT_MEMLOCK=" << rlim_info << "); continuing unlocked";
+                const std::string msg = oss.str();
+                if (opts.log_fn) {
+                    opts.log_fn(msg);
+                } else {
+                    std::fprintf(stderr, "%s\n", msg.c_str());
+                }
+            }
+        }
+
         pool.cache_ = std::make_unique<ExpertCache>(capacity_slots * slot_stride, slot_stride);
         auto hook_state = std::make_shared<LedgerHookState>();
         hook_state->ledger = &ledger;
@@ -278,6 +324,7 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
         pool.streamer_.reset();
         pool.cache_buffer_.release();
         pool.ring_buffer_.release();
+        pool.unlock_dense();
         pool.dense_buffer_.release();
         if (reserved_staging) {
             ledger.release(budget.staging_ring_bytes, LedgerCategory::Scratch);
@@ -287,6 +334,21 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
         }
         throw;
     }
+}
+
+void ExpertStreamedModelPool::unlock_dense() noexcept {
+    if (!dense_mlocked_) {
+        return;
+    }
+    if (dense_buffer_.valid() && dense_mlocked_bytes_ > 0) {
+        const void* addr = dense_buffer_.contents();
+        const std::size_t bytes = dense_mlocked_bytes_;
+        const int rc = munlock_fn_ ? munlock_fn_(addr, bytes) : ::munlock(addr, bytes);
+        (void)rc;
+    }
+    dense_mlocked_ = false;
+    dense_mlocked_bytes_ = 0;
+    munlock_fn_ = {};
 }
 
 void ExpertStreamedModelPool::unload() noexcept {
@@ -301,6 +363,7 @@ void ExpertStreamedModelPool::unload() noexcept {
     }
     cache_buffer_.release();
     ring_buffer_.release();
+    unlock_dense();
     dense_buffer_.release();
     tensors_.clear();
     tensor_index_.clear();

@@ -49,6 +49,13 @@ struct ExpertStreamedLoadOptions {
     // reserved in the Memory Ledger nor loaded into the dense buffer. Empty
     // keeps every dense tensor, as before.
     std::function<bool(std::string_view)> skip_dense_tensor;
+    // Best-effort mlock/munlock hooks for pinned dense weights (empty uses
+    // ::mlock / ::munlock). Non-fatal fallback on failure: emits a clear
+    // diagnostic log without throwing.
+    std::function<int(const void*, std::size_t)> mlock_fn;
+    std::function<int(const void*, std::size_t)> munlock_fn;
+    // Optional sink for mlock diagnostic messages (empty writes to stderr).
+    std::function<void(std::string_view)> log_fn;
 };
 
 // Owns an Expert-Streamed model's pinned dense weights, Expert Cache pool,
@@ -92,8 +99,12 @@ public:
     std::uint32_t down_offset_in_slot() const { return down_offset_; }
     std::uint32_t expert_count() const { return pack_.expert_count(); }
     std::uint64_t resident_bytes() const;
+    bool dense_mlocked() const { return dense_mlocked_; }
+    std::size_t dense_mlocked_bytes() const { return dense_mlocked_bytes_; }
 
 private:
+    void unlock_dense() noexcept;
+
     MemoryLedger* ledger_ = nullptr;
     ExpertStreamedBudget budget_{};
     weights::WeightPack pack_;
@@ -111,6 +122,9 @@ private:
     std::uint32_t down_offset_ = 0;
     std::uint64_t pinned_reserved_ = 0;
     std::uint64_t staging_reserved_ = 0;
+    std::function<int(const void*, std::size_t)> munlock_fn_;
+    bool dense_mlocked_ = false;
+    std::size_t dense_mlocked_bytes_ = 0;
     bool is_loaded_ = false;
 };
 
