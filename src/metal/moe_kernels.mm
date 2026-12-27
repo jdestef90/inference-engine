@@ -193,8 +193,8 @@ SmallMScratchLayout compute_small_m_layout(std::uint32_t num_tokens,
                                            std::uint32_t d_model,
                                            std::uint32_t d_ff_exp) {
     const std::size_t total_pairs = static_cast<std::size_t>(num_tokens) * top_k;
-    // sizeof(MoESmallMUnique) == 32 bytes in shaders/50_moe_gemm.metal.
-    constexpr std::size_t kSmallMUniqueBytes = 32u;
+    // sizeof(MoESmallMUnique) == 48 bytes in shaders/50_moe_gemm.metal.
+    constexpr std::size_t kSmallMUniqueBytes = 48u;
     SmallMScratchLayout l{};
     std::size_t cur = 0;
     l.indirect_gate_up_off = cur; cur += 16u;
@@ -278,7 +278,7 @@ std::size_t MoEKernels::scratch_bytes(std::uint32_t num_tokens,
     }
     const std::size_t prefill_bytes =
         compute_prefill_layout(num_tokens, num_experts, top_k, d_model, d_ff_exp).total_bytes;
-    if (num_tokens <= 4u) {
+    if (num_tokens <= 8u) {
         const std::size_t small_m_bytes =
             compute_small_m_layout(num_tokens, top_k, d_model, d_ff_exp).total_bytes;
         return small_m_bytes > prefill_bytes ? small_m_bytes : prefill_bytes;
@@ -418,8 +418,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
             scale_mtl, scale_off, scratch_mtl, scratch_offset, ids_mtl, topk_ids_offset,
             w_mtl, topk_weights_offset, out_mtl, out_offset, params, slots_mtl,
             topk_slots_buf != nullptr ? topk_slots_offset : topk_ids_offset);
-    } else if (num_tokens <= 4u && !force_prefill) {
-        // Small-M speculative verify (M = 2..4, #301): deduplicate shared
+    } else if (num_tokens <= 8u && !force_prefill) {
+        // Small-M speculative verify (M = 2..8, #301, #319): deduplicate shared
         // experts across batch rows on the GPU so each unique expert's gate,
         // up, and down weights are read and dequantized once per layer.
         const auto lay = compute_small_m_layout(num_tokens, top_k, d_model, d_ff_exp);

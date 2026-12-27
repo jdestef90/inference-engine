@@ -289,9 +289,9 @@ void run_moe_case_impl(TestEnv& env,
     };
     for (std::size_t i = 0; i < out_ref.size(); ++i) {
         const float got = read_out(i);
-        // Prefill (> 4 tokens) uses 32x64x32 half8x8 MMA (#313) with FP32 accumulation
+        // Prefill (> 8 tokens) uses 32x64x32 half8x8 MMA (#313) with FP32 accumulation
         // for quantized/F16 weights (F32 keeps full FP32-MMA precision).
-        const float tol = (num_tokens > 4 && wtype != QuantType::F32)
+        const float tol = (num_tokens > 8 && wtype != QuantType::F32)
                               ? ((wtype == QuantType::IQ4_XS ? 2.0e-1f : 6e-2f) +
                                  (wtype == QuantType::IQ4_XS ? 4.0e-2f : 2e-2f) * std::abs(out_ref[i]))
                               : (2e-2f + 3e-3f * std::abs(out_ref[i]));
@@ -1145,7 +1145,7 @@ TEST_SUITE("MoEKernels") {
         CHECK(max_abs < 1e-5f);
     }
 
-    TEST_CASE("Small-M (M = 2..4) deduplicated MoE GEMV matches sequential M = 1 across active quants") {
+    TEST_CASE("Small-M (M = 2..8) deduplicated MoE GEMV matches sequential M = 1 across active quants") {
         TestEnv env;
         const QuantType qtypes[] = {
             QuantType::IQ4_XS,
@@ -1160,7 +1160,7 @@ TEST_SUITE("MoEKernels") {
         const std::uint32_t d_ff_exp = 256;
 
         for (const QuantType qt : qtypes) {
-            for (const std::uint32_t M : {2u, 3u, 4u}) {
+            for (const std::uint32_t M : {2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
                 for (const bool out_f16 : {false, true}) {
                     INFO("qt=" << quant_name(qt) << " M=" << M << " out_f16=" << out_f16);
                     const std::uint32_t seed = 9100u + static_cast<std::uint32_t>(qt) * 31u + M;
@@ -1243,8 +1243,9 @@ TEST_SUITE("MoEKernels") {
                     std::memcpy(w_buf.contents(), topk_weights.data(), topk_weights.size() * sizeof(float));
                     std::memcpy(tslots_buf.contents(), topk_slots.data(), topk_slots.size() * sizeof(MoEExpertSlot));
 
-                    // Batched M = 2..4 (with resolved topk_slots)
+                    // Batched M = 2..8 (with resolved topk_slots)
                     {
+                        std::memset(scratch_batch.contents(), 0, std::min<std::size_t>(sb, 64u));
                         void* cmd = env.dense.new_command_buffer();
                         env.moe.encode_moe_forward(
                             cmd, qt, qt, MoEActivation::SwiGLU,
@@ -1261,6 +1262,14 @@ TEST_SUITE("MoEKernels") {
                             M, num_experts, top_k, d_model, d_ff_exp,
                             true, out_f16, tslots_buf.native_buffer(), 0);
                         env.dense.commit_and_wait(cmd);
+
+                        // Verify zero fallback to 64-row prefill GEMM:
+                        // moe_small_m_dedup writes grid_x = ceil_div(dim, 16),
+                        // whereas moe_count_and_bin writes grid_x = ceil_div(dim, 64).
+                        const auto* indirect_gu = static_cast<const std::uint32_t*>(scratch_batch.contents());
+                        const auto* indirect_dn = indirect_gu + 4;
+                        CHECK(indirect_gu[0] == (d_ff_exp + 15u) / 16u);
+                        CHECK(indirect_dn[0] == (d_model + 15u) / 16u);
                     }
 
                     // Sequential M = 1
