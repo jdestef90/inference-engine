@@ -30,6 +30,8 @@
 
 namespace m1infer::core {
 
+class HiddenStateTap;
+
 struct Qwen4ExpMetalRunnerOptions {
     std::string shader_dir;
     bool no_shader_cache = false;
@@ -217,6 +219,17 @@ public:
     GdnReplayRollback& replay_rollback() { return replay_rollback_; }
     const GdnReplayRollback& replay_rollback() const { return replay_rollback_; }
 
+    // Optional DFlash 2 target hidden-state tap (#325). When unset (nullptr),
+    // there is zero allocation, zero extra Metal dispatch, and identical output.
+    void set_hidden_state_tap(HiddenStateTap* tap) noexcept { hidden_tap_ = tap; }
+    HiddenStateTap* hidden_state_tap() const noexcept { return hidden_tap_; }
+
+    // Controls whether the embedded blk.<nextn> MTP Head may be queried or
+    // lazily loaded. Automatically disabled when DFlash 2 is attached (#325)
+    // to avoid duplicate draft compute and memory allocations.
+    bool nextn_enabled() const noexcept { return nextn_enabled_; }
+    void set_nextn_enabled(bool enabled) noexcept { nextn_enabled_ = enabled; }
+
     // Embedded blk.<nextn> MTP Head body on Metal with paged KV reuse (#306).
     // Weights and expert staging scratch are loaded lazily on first use, so
     // non-speculative runs allocate 0 extra bytes. All buffers are tracked
@@ -248,6 +261,7 @@ public:
 private:
     friend class Qwen4ExpSpeculativeSession;
     friend class Qwen4ExpHybridSpecSession;
+    friend class Qwen4ExpDFlash2TargetAdapter;
 
     // Speculative-only hooks used by Qwen4ExpSpeculativeSession /
     // Qwen4ExpHybridSpecSession:
@@ -342,6 +356,7 @@ private:
                          std::size_t x_ffn_offset, std::size_t slot_table_offset, void* enc);
     void run_output_head(std::uint32_t token_row, std::vector<float>& logits);
     void run_output_head_batch(std::uint32_t n_rows, std::vector<float>& out_logits);
+    void capture_hidden_tap(std::uint32_t layer_idx, std::uint32_t n_tokens);
 
     // Lazy scratch for batched speculative verify LM head (0 bytes when inactive).
     metal::ZeroCopyBuffer spec_head_buf_{16};
@@ -377,6 +392,8 @@ private:
         std::uint64_t scratch_reserved = 0;
     };
     mutable NextnMetalState nextn_;
+    bool nextn_enabled_ = true;
+    HiddenStateTap* hidden_tap_ = nullptr;
     void ensure_nextn_loaded() const;
     void run_nextn_body_metal_on_device(
         std::span<const float> h_streams,

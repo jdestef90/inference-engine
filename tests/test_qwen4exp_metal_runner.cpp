@@ -10,9 +10,11 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <m1infer/core/dflash2_speculator.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/ple_table_cache.hpp>
+#include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/core/qwen4exp_metal_runner.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/metal/paged_attention.hpp>
@@ -1193,6 +1195,248 @@ TEST_CASE("qwen4exp Metal M=2..4 batched verify passes match sequential M=1 with
             CHECK(argmax(got_bat) == argmax(got_seq));
             CHECK(cosine(got_bat, got_seq) >= 0.999);
         }
+    }
+    CHECK(ledger.reserved_bytes() == 0u);
+}
+
+TEST_CASE("qwen4exp Metal M=5..8 deferred-FFN wait guard matches sequential M=1 (#325)") {
+    auto file = write_model("m1infer_qwen4exp_metal_verify_325", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    MemoryLedger ledger(13.5);
+    {
+        ExpertStreamedLoadOptions lopts;
+        lopts.skip_dense_tensor = [](std::string_view name) {
+            return name == "per_layer_token_embd.weight";
+        };
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+        Qwen4ExpMetalRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 16;
+        Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+        const std::vector<std::int32_t> prefix = {1, 2, 3, 4};
+        for (std::uint32_t M : {5u, 6u, 7u, 8u}) {
+            INFO("M=" << M);
+            const auto verify_tokens = token_seq(M, 5 + M);
+
+            auto state_bat = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+            (void)runner.eval_logits_f32(prefix, state_bat, 0);
+            const auto got_bat = runner.eval_logits_f32(
+                verify_tokens, state_bat, static_cast<std::uint32_t>(prefix.size()));
+
+            auto state_seq = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+            (void)runner.eval_logits_f32(prefix, state_seq, 0);
+            std::vector<float> got_seq;
+            for (std::uint32_t t = 0; t < M; ++t) {
+                const std::int32_t one[1] = {verify_tokens[t]};
+                got_seq = runner.eval_logits_f32(
+                    std::span<const std::int32_t>(one, 1), state_seq,
+                    static_cast<std::uint32_t>(prefix.size()) + t);
+            }
+
+            REQUIRE(got_bat.size() == got_seq.size());
+            CHECK(spread(got_bat) > 1e-4f);
+            CHECK(argmax(got_bat) == argmax(got_seq));
+            CHECK(cosine(got_bat, got_seq) >= 0.999);
+        }
+    }
+    CHECK(ledger.reserved_bytes() == 0u);
+}
+
+TEST_CASE("qwen4exp Metal HiddenStateTap captures HC-mixed layer outputs and has zero overhead when unset (#325)") {
+    auto file = write_model("m1infer_qwen4exp_metal_tap_325", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    MemoryLedger ledger(13.5);
+    {
+        ExpertStreamedLoadOptions lopts;
+        lopts.skip_dense_tensor = [](std::string_view name) {
+            return name == "per_layer_token_embd.weight";
+        };
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+        Qwen4ExpMetalRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 16;
+        Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+        // Default unset state: zero allocation and null pointer.
+        CHECK(runner.hidden_state_tap() == nullptr);
+
+        const std::vector<std::int32_t> tokens = {1, 2, 3, 4, 5};
+        auto state_unset = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+        const auto logits_unset = runner.eval_logits_f32(tokens, state_unset, 0);
+        // Steady-state unset tap allocates 0 additional ledger bytes.
+        const std::uint64_t baseline_reserved = ledger.reserved_bytes();
+        auto state_unset2 = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+        const std::uint64_t with_state_reserved = ledger.reserved_bytes();
+        (void)runner.eval_logits_f32(tokens, state_unset2, 0);
+        CHECK(ledger.reserved_bytes() == with_state_reserved);
+        CHECK(with_state_reserved >= baseline_reserved);
+
+        // Attach HiddenStateTap for both trunk layers [0, 1].
+        HiddenStateTap tap;
+        const std::vector<std::uint32_t> target_layers = {0u, 1u};
+        tap.allocate(&ledger, target_layers, /*max_tokens=*/8u, kD);
+        CHECK(tap.reserved_bytes() > 0u);
+        runner.set_hidden_state_tap(&tap);
+        CHECK(runner.hidden_state_tap() == &tap);
+
+        auto state_tap = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+        const auto logits_tap = runner.eval_logits_f32(tokens, state_tap, 0);
+
+        // Attaching the tap must not perturb logits.
+        REQUIRE(logits_tap.size() == logits_unset.size());
+        CHECK(argmax(logits_tap) == argmax(logits_unset));
+        CHECK(cosine(logits_tap, logits_unset) >= 0.999999);
+
+        // Captured all 5 tokens across both configured layers with [M, d_model] FP16 shape.
+        CHECK(tap.captured_tokens() == 5u);
+        CHECK(tap.num_taps() == 2u);
+        for (std::uint32_t ti = 0; ti < 2u; ++ti) {
+            for (std::uint32_t row = 0; row < 5u; ++row) {
+                const auto v = tap.row_f32(ti, row);
+                REQUIRE(v.size() == kD);
+                float max_abs = 0.0f;
+                for (float x : v) {
+                    REQUIRE(std::isfinite(x));
+                    max_abs = std::max(max_abs, std::fabs(x));
+                }
+                CHECK(max_abs > 1e-4f);
+            }
+        }
+
+        // Single-token decode path (mix_fused) also captures properly.
+        const std::int32_t next_tok[1] = {6};
+        (void)runner.eval_logits_f32(std::span<const std::int32_t>(next_tok, 1), state_tap, 5u);
+        CHECK(tap.captured_tokens() == 1u);
+        const auto single_row = tap.row_f32(1u, 0u);
+        REQUIRE(single_row.size() == kD);
+        float max_abs = 0.0f;
+        for (float x : single_row) {
+            REQUIRE(std::isfinite(x));
+            max_abs = std::max(max_abs, std::fabs(x));
+        }
+        CHECK(max_abs > 1e-4f);
+
+        // Detaching cleanly restores null state and releases ledger bytes.
+        runner.set_hidden_state_tap(nullptr);
+        CHECK(runner.hidden_state_tap() == nullptr);
+        tap.release();
+        CHECK(tap.reserved_bytes() == 0u);
+    }
+    CHECK(ledger.reserved_bytes() == 0u);
+}
+
+TEST_CASE("qwen4exp Qwen4ExpDFlash2TargetAdapter disables nextn and keeps greedy parity with M=1 (#325)") {
+    auto file = write_model("m1infer_qwen4exp_dflash2_adapter_325", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    class ScriptedDraftBackend final : public DFlash2DraftBackend {
+    public:
+        explicit ScriptedDraftBackend(std::uint32_t max_k = 5) : max_k_(max_k) {}
+        std::uint32_t max_draft_tokens() const noexcept override { return max_k_; }
+        std::vector<std::int32_t> draft_block(std::int32_t /*anchor_token*/,
+                                              std::uint32_t /*anchor_pos*/,
+                                              std::uint32_t draft_k) override {
+            ++calls;
+            if (queue.empty()) return {};
+            auto block = std::move(queue.front());
+            queue.erase(queue.begin());
+            if (block.size() > draft_k) block.resize(draft_k);
+            return block;
+        }
+        void reset() noexcept override { ++resets; }
+
+        std::uint32_t max_k_ = 5;
+        std::vector<std::vector<std::int32_t>> queue;
+        std::uint64_t calls = 0;
+        std::uint64_t resets = 0;
+    };
+
+    MemoryLedger ledger(13.5);
+    {
+        ExpertStreamedLoadOptions lopts;
+        lopts.skip_dense_tensor = [](std::string_view name) {
+            return name == "per_layer_token_embd.weight";
+        };
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+        Qwen4ExpMetalRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 16;
+        Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+        const std::vector<std::int32_t> prefix = {1, 2, 3, 4};
+
+        // Ground-truth M=1 greedy stream of 10 tokens.
+        auto ref_state = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+        auto ref_logits = runner.eval_logits_f32(prefix, ref_state, 0);
+        const std::int32_t first_tok = static_cast<std::int32_t>(argmax(ref_logits));
+        std::vector<std::int32_t> expected;
+        std::int32_t pending = first_tok;
+        for (std::uint32_t step = 0; step < 10u; ++step) {
+            const std::int32_t one[1] = {pending};
+            const auto l = runner.eval_logits_f32(
+                std::span<const std::int32_t>(one, 1), ref_state,
+                static_cast<std::uint32_t>(prefix.size()) + step);
+            const std::int32_t nxt = static_cast<std::int32_t>(argmax(l));
+            expected.push_back(nxt);
+            pending = nxt;
+        }
+
+        // Speculative run via Qwen4ExpDFlash2TargetAdapter + DFlash2Speculator.
+        auto spec_state = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+        (void)runner.eval_logits_f32(prefix, spec_state, 0);
+
+        CHECK(runner.nextn_enabled());
+        Qwen4ExpDFlash2TargetAdapter adapter(runner, spec_state, /*max_verify_tokens=*/6u,
+                                             &pool.expert_cache());
+        // Attaching DFlash 2 must disable nextn MTP Head.
+        CHECK_FALSE(runner.nextn_enabled());
+        CHECK_FALSE(runner.has_nextn_body());
+
+        ScriptedDraftBackend draft(/*max_k=*/5u);
+        // Round 1: full accept of 5 tokens.
+        draft.queue.push_back({expected[0], expected[1], expected[2], expected[3], expected[4]});
+        // Round 2: partial accept (first 2 match, 3rd wrong) -> triggers ReplaySSM rollback.
+        // Round 3+: empty draft -> fallback M=1.
+        AdaptiveSpecConfig acfg = AdaptiveSpecConfig::dflash2_default();
+        acfg.enabled = false;
+        acfg.initial_k = 5;
+        acfg.min_k = 5;
+        acfg.max_k = 5;
+
+        SuffixDrafterConfig scfg;
+        scfg.max_k = 0; // force DFlash 2 rounds cleanly without accidental suffix match
+        DFlash2Speculator spec(adapter, draft, acfg, scfg);
+        spec.reset(prefix, first_tok);
+
+        std::vector<std::int32_t> got;
+        // Inject partial accept queue right before round 2 using exact expected tokens.
+        auto r1 = spec.step(10u);
+        got.insert(got.end(), r1.emitted.begin(), r1.emitted.end());
+        CHECK(r1.used_dflash2);
+        CHECK(r1.accepted == 5u);
+        CHECK_FALSE(r1.rolled_back);
+
+        // After round 1, pending token is expected[5].
+        const std::int32_t wrong_tok = (expected[8] + 1) % static_cast<std::int32_t>(kVocab);
+        draft.queue.push_back({expected[6], expected[7], wrong_tok});
+
+        while (got.size() < expected.size()) {
+            const std::uint32_t rem = static_cast<std::uint32_t>(expected.size() - got.size());
+            auto r = spec.step(rem);
+            REQUIRE_FALSE(r.emitted.empty());
+            got.insert(got.end(), r.emitted.begin(), r.emitted.end());
+        }
+
+        REQUIRE(got.size() == expected.size());
+        CHECK(got == expected);
+        CHECK(spec.dflash2_rounds() >= 2u);
+        CHECK(spec.fallback_rounds() >= 1u);
     }
     CHECK(ledger.reserved_bytes() == 0u);
 }
