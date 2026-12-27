@@ -636,7 +636,8 @@ TEST_CASE("GdnReplayRollback matches sequential M=1 decode for every a in [0..K]
 
         MemoryLedger ledger(1.0);
         GdnReplayRollback replay(&ledger);
-        replay.ensure_for_state(base_state.prefix, kVerifyLen, base_state.ple_conv);
+        const std::uint32_t ple_hist = spec.is_qwen4 ? static_cast<std::uint32_t>(kPleElems) : 0u;
+        replay.ensure_for_state(base_state.prefix, kVerifyLen, base_state.ple_conv, ple_hist);
         REQUIRE(replay.is_allocated());
         REQUIRE(ledger.reserved_bytes(LedgerCategory::Scratch) == replay.reserved_bytes());
 
@@ -656,6 +657,10 @@ TEST_CASE("GdnReplayRollback matches sequential M=1 decode for every a in [0..K]
                 for (std::uint32_t l = 0; l < kLayers; ++l) {
                     run_layer_tokens(env, gdn, cfg, weights[l], verify_bufs,
                                      ref.prefix.ssm_states[l], t, 1);
+                    if (spec.is_qwen4) {
+                        step_ple_conv(ref.ple_conv[l],
+                                      static_cast<std::uint32_t>(verify_tokens[t]), l);
+                    }
                 }
                 ref.prefix.current_seq_len += 1;
                 ref.tokens.push_back(verify_tokens[t]);
@@ -733,7 +738,7 @@ TEST_CASE("GdnReplayRollback matches sequential M=1 decode for every a in [0..K]
             CHECK(spec_st.prefix.current_seq_len == kPrefixLen + a);
             CHECK(spec_st.tokens == ref.tokens);
             if (spec.is_qwen4) {
-                CHECK(spec_st.ple_conv == base_state.ple_conv);
+                CHECK(spec_st.ple_conv == ref.ple_conv);
             }
 
             // conv_state MUST be 100% bit-exact for every a in [0..M].
@@ -862,4 +867,78 @@ TEST_CASE("GdnReplayRollback 30-layer Qwen3.6 rollback latency is sub-10ms withi
 
     replay.release();
     CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0);
+}
+
+TEST_CASE("GdnReplayRollback::restore_conv_and_trim rewinds multi-row ple_conv for 0 <= accepted <= M") {
+    constexpr std::uint32_t kPleHist = 9; // Qwen4-35B-A3B: (ple_conv_kernel - 1) * ple_ngram_size
+    constexpr std::uint32_t kRowDim = 4;
+    constexpr std::uint32_t kVerifyLen = 4;
+    constexpr std::uint32_t kBaseSeq = 6;
+    constexpr std::uint32_t kLayers = 2;
+
+    GatedDeltaNetConfig cfg;
+    cfg.n_k_heads = 2;
+    cfg.n_v_heads = 4;
+    cfg.d_head = 64;
+    cfg.conv_kernel = 4;
+    cfg.ssm_a_is_log = true;
+    cfg.gate_activation = GdnGateActivation::Sigmoid;
+
+    auto make_row = [](std::uint32_t tok, std::uint32_t layer) {
+        std::vector<float> r(kRowDim);
+        for (std::uint32_t c = 0; c < kRowDim; ++c) {
+            r[c] = static_cast<float>(tok * 10u + layer) + static_cast<float>(c) * 0.25f;
+        }
+        return r;
+    };
+    auto push_row = [](std::vector<float>& hist, const std::vector<float>& row) {
+        const std::size_t row_w = row.size();
+        const std::size_t n_rows = hist.size() / row_w;
+        for (std::size_t h = 0; h + 1 < n_rows; ++h) {
+            std::copy_n(hist.data() + (h + 1) * row_w, row_w, hist.data() + h * row_w);
+        }
+        std::copy_n(row.data(), row_w, hist.data() + (n_rows - 1) * row_w);
+    };
+
+    CompositeState base = make_synthetic_state(cfg, kLayers, /*with_ple=*/true, kPleHist * kRowDim);
+    base.prefix.current_seq_len = kBaseSeq;
+    for (std::uint32_t t = 0; t < kBaseSeq; ++t) {
+        base.tokens.push_back(static_cast<std::int32_t>(100 + t));
+        push_row(base.ple_conv[0], make_row(100 + t, 0));
+    }
+
+    MemoryLedger ledger(1.0);
+    GdnReplayRollback replay(&ledger);
+    replay.ensure_for_state(base.prefix, kVerifyLen, base.ple_conv, kPleHist);
+
+    // Build verify batch rows for tokens 200..203.
+    for (std::uint32_t a = 0; a <= kVerifyLen; ++a) {
+        CAPTURE(a);
+        CompositeState st = make_synthetic_state(cfg, kLayers, /*with_ple=*/true, kPleHist * kRowDim);
+        st.ple_conv = base.ple_conv;
+        st.prefix.current_seq_len = kBaseSeq;
+        st.tokens = base.tokens;
+
+        replay.begin_verify(st.prefix, kVerifyLen, st.ple_conv);
+
+        // Simulate M=4 verify steps advancing ple_conv.
+        for (std::uint32_t t = 0; t < kVerifyLen; ++t) {
+            push_row(st.ple_conv[0], make_row(200 + t, 0));
+            st.tokens.push_back(static_cast<std::int32_t>(200 + t));
+        }
+        st.prefix.current_seq_len = kBaseSeq + kVerifyLen;
+
+        // Expected ple_conv after accepting exactly `a` tokens from base.
+        std::vector<float> expected = base.ple_conv[0];
+        for (std::uint32_t t = 0; t < a; ++t) {
+            push_row(expected, make_row(200 + t, 0));
+        }
+
+        replay.restore_conv_and_trim(st.prefix, a, st.ple_conv, &st.tokens);
+        CHECK(st.prefix.current_seq_len == kBaseSeq + a);
+        CHECK(st.tokens.size() == kBaseSeq + a);
+        CHECK(st.ple_conv[0] == expected);
+        CHECK(st.ple_conv[1].empty());
+        replay.commit();
+    }
 }
