@@ -1367,6 +1367,104 @@ TEST_CASE("sparse gather attention Q8_0 split-K matches single-split") {
     CHECK(max_small_err <= 2e-3f);
 }
 
+TEST_CASE("si_gather_attention_q8_0 enforces n_splits=1 for M=5..8 even when non-null split_partials is passed") {
+    constexpr std::uint32_t HQ = 16;
+    constexpr std::uint32_t HKV = 2;
+    constexpr std::uint32_t DH = 256;
+    constexpr std::uint32_t P = 256;
+    constexpr std::uint32_t kv_len = 512;
+    constexpr std::uint32_t cr = 4;
+    constexpr std::uint32_t n_blocks = kv_len / cr;
+    constexpr std::uint32_t top_k = 32;
+    constexpr std::uint32_t sel_count = 32;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
+
+    MetalEnv env;
+    SparseIndexer indexer((__bridge void*)env.device, *env.runtime);
+
+    std::mt19937 rng(3220u);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    const std::uint32_t n_pages = (kv_len + P - 1) / P;
+    const std::size_t page_elems = static_cast<std::size_t>(P) * HKV * DH;
+    std::vector<float> k_f32(n_pages * page_elems), v_f32(n_pages * page_elems);
+    for (auto& x : k_f32) x = dist(rng);
+    for (auto& x : v_f32) x = dist(rng);
+    const std::size_t page_q8_bytes = static_cast<std::size_t>(HKV) * P * (DH / 32) * 34;
+    auto pack_q8_0 = [&](const std::vector<float>& src) {
+        ZeroCopyBuffer buf(page_q8_bytes * n_pages);
+        auto* dst = static_cast<std::uint8_t*>(buf.contents());
+        for (std::size_t blk = 0; blk < src.size() / 32; ++blk) {
+            float amax = 0.0f;
+            for (std::size_t i = 0; i < 32; ++i) {
+                amax = std::max(amax, std::abs(src[blk * 32 + i]));
+            }
+            const float d = amax / 127.0f;
+            const std::uint16_t d_bits = f32_to_f16_bits(d);
+            const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            std::uint8_t* out_blk = dst + blk * 34;
+            std::memcpy(out_blk, &d_bits, sizeof(d_bits));
+            for (std::size_t i = 0; i < 32; ++i) {
+                const int qi = std::clamp(static_cast<int>(std::rint(src[blk * 32 + i] * inv_d)),
+                                          -127, 127);
+                const auto q_char = static_cast<std::int8_t>(qi);
+                std::memcpy(out_blk + 2 + i, &q_char, 1);
+            }
+        }
+        return buf;
+    };
+    ZeroCopyBuffer k_q8 = pack_q8_0(k_f32);
+    ZeroCopyBuffer v_q8 = pack_q8_0(v_f32);
+
+    std::vector<std::uint32_t> pt(n_pages);
+    for (std::uint32_t i = 0; i < n_pages; ++i) pt[i] = i;
+    ZeroCopyBuffer pt_buf(pt.size() * sizeof(std::uint32_t));
+    std::memcpy(pt_buf.contents(), pt.data(), pt_buf.size());
+
+    const std::size_t q_max_elems = 8u * HQ * DH;
+    ZeroCopyBuffer q_buf(q_max_elems * sizeof(std::uint16_t));
+    auto* qp = static_cast<std::uint16_t*>(q_buf.contents());
+    for (std::size_t i = 0; i < q_max_elems; ++i) qp[i] = f32_to_f16_bits(dist(rng));
+
+    std::vector<std::uint32_t> sel(8u * top_k, 0u);
+    for (std::uint32_t r = 0; r < 8u; ++r) {
+        for (std::uint32_t j = 0; j < sel_count; ++j) {
+            sel[r * top_k + j] = (r + j) % n_blocks;
+        }
+    }
+    ZeroCopyBuffer sel_buf(sel.size() * sizeof(std::uint32_t));
+    std::memcpy(sel_buf.contents(), sel.data(), sel_buf.size());
+
+    ZeroCopyBuffer out_ref(q_max_elems * sizeof(std::uint16_t));
+    ZeroCopyBuffer out_split(q_max_elems * sizeof(std::uint16_t));
+    ZeroCopyBuffer partials(8u * HQ * (DH + 2u) * sizeof(float));
+
+    for (const std::uint32_t m : {5u, 6u, 7u, 8u}) {
+        CAPTURE(m);
+        const std::size_t out_bytes = static_cast<std::size_t>(m) * HQ * DH * sizeof(std::uint16_t);
+        std::memset(out_ref.contents(), 0, out_bytes);
+        std::memset(out_split.contents(), 0, out_bytes);
+        std::memset(partials.contents(), 0xAA, partials.size());
+
+        auto run = [&](void* dst, std::uint32_t splits, void* part) {
+            id<MTLCommandBuffer> cb = env.command_buffer();
+            indexer.encode_gather_attention_q8_0(
+                (__bridge void*)cb,
+                q_buf.native_buffer(), 0,
+                k_q8.native_buffer(), v_q8.native_buffer(),
+                pt_buf.native_buffer(),
+                sel_buf.native_buffer(), 0,
+                dst, 0,
+                kv_len - m, m, kv_len, sel_count, cr, top_k,
+                HQ, HKV, DH, P, scale,
+                part, splits);
+            finish(cb);
+        };
+        run(out_ref.native_buffer(), 1u, nullptr);
+        run(out_split.native_buffer(), 8u, partials.native_buffer());
+        CHECK(std::memcmp(out_split.contents(), out_ref.contents(), out_bytes) == 0);
+    }
+}
+
 TEST_CASE("si_matmul_bf16_nt matches CPU FP32 reference across decode and prefill shapes") {
     MetalEnv env;
     SparseIndexer indexer((__bridge void*)env.device, *env.runtime);

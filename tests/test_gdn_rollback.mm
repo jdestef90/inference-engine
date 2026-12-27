@@ -942,3 +942,274 @@ TEST_CASE("GdnReplayRollback::restore_conv_and_trim rewinds multi-row ple_conv f
         replay.commit();
     }
 }
+
+TEST_CASE("GdnReplayLayout defaults to max_verify_tokens=8, allocates 0 bytes inactive, and stays <= 10 MiB at M=8") {
+    constexpr std::uint64_t kMaxM8Bytes = 10ULL * 1024ULL * 1024ULL; // 10 MiB ceiling at M=8
+
+    GdnReplayLayout default_layout;
+    CHECK(default_layout.max_verify_tokens == 8u);
+
+    MemoryLedger ledger(1.0);
+    {
+        GdnReplayRollback inactive(&ledger);
+        CHECK(!inactive.is_allocated());
+        CHECK(!inactive.has_record());
+        CHECK(inactive.reserved_bytes() == 0);
+        CHECK(inactive.storage_bytes() == 0);
+        CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0);
+    }
+
+    // Qwen3.6-35B-A3B (qwen35moe): 30 GDN layers, 16K/32V, d_head=128, conv_kernel=4.
+    GatedDeltaNetConfig q36_cfg;
+    q36_cfg.n_k_heads = 16;
+    q36_cfg.n_v_heads = 32;
+    q36_cfg.d_head = 128;
+    q36_cfg.conv_kernel = 4;
+    q36_cfg.ssm_a_is_log = true;
+    q36_cfg.gate_activation = GdnGateActivation::Silu;
+
+    const auto q36_m8 = GdnReplayLayout::from_config(30, q36_cfg);
+    CHECK(q36_m8.max_verify_tokens == 8u);
+    CHECK(q36_m8.raw_bytes() <= kMaxM8Bytes);
+    CHECK(q36_m8.reserved_bytes() <= kMaxM8Bytes);
+
+    // Qwen4-35B-A3B (qwen4exp): 30 GDN layers + 10 PLE conv layers (32 KiB each), M=8.
+    std::vector<std::size_t> qwen4_ple(40, 0);
+    for (std::uint32_t l : {2u, 6u, 10u, 14u, 18u, 22u, 26u, 30u, 34u, 38u}) {
+        qwen4_ple[l] = 32768u;
+    }
+    const auto q4_m8 = GdnReplayLayout::from_config(30, q36_cfg, 8u, qwen4_ple, 9u);
+    CHECK(q4_m8.max_verify_tokens == 8u);
+    CHECK(q4_m8.raw_bytes() <= kMaxM8Bytes);
+    CHECK(q4_m8.reserved_bytes() <= kMaxM8Bytes);
+
+    // Verify from_state and ensure_for_state default to max_verify_tokens=8.
+    CompositeState st = make_synthetic_state(q36_cfg, 2, /*with_ple=*/false, 0);
+    const auto from_st = GdnReplayLayout::from_state(st.prefix);
+    CHECK(from_st.max_verify_tokens == 8u);
+
+    GdnReplayRollback replay(&ledger);
+    replay.ensure_for_state(st.prefix);
+    CHECK(replay.is_allocated());
+    CHECK(replay.layout().max_verify_tokens == 8u);
+    replay.release();
+    CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0);
+
+    MESSAGE("GdnReplayLayout M=8 qwen36 raw_bytes=" << q36_m8.raw_bytes()
+            << " reserved_bytes=" << q36_m8.reserved_bytes()
+            << " qwen4 raw_bytes=" << q4_m8.raw_bytes()
+            << " reserved_bytes=" << q4_m8.reserved_bytes());
+}
+
+TEST_CASE("GdnReplayRollback matches sequential M=1 decode for M=5..8 across partial and full accepts") {
+    MetalEnv env;
+    GatedDeltaNet gdn((__bridge void*)env.device, *env.runtime);
+
+    constexpr std::uint32_t kPrefixLen = 5;
+    constexpr std::uint32_t kLayers = 2;
+    constexpr std::uint32_t kPleHist = 9; // Qwen4-35B-A3B: (ple_conv_kernel - 1) * ple_ngram_size
+    constexpr std::uint32_t kPleRowDim = 4;
+
+    auto make_ple_row = [](std::uint32_t tok, std::uint32_t layer) {
+        std::vector<float> r(kPleRowDim);
+        for (std::uint32_t c = 0; c < kPleRowDim; ++c) {
+            r[c] = static_cast<float>(tok * 10u + layer) + static_cast<float>(c) * 0.25f;
+        }
+        return r;
+    };
+    auto push_ple_row = [](std::vector<float>& hist, const std::vector<float>& row) {
+        if (hist.empty()) return;
+        const std::size_t row_w = row.size();
+        const std::size_t n_rows = hist.size() / row_w;
+        for (std::size_t h = 0; h + 1 < n_rows; ++h) {
+            std::copy_n(hist.data() + (h + 1) * row_w, row_w, hist.data() + h * row_w);
+        }
+        std::copy_n(row.data(), row_w, hist.data() + (n_rows - 1) * row_w);
+    };
+
+    struct CaseSpec {
+        const char* name;
+        bool is_qwen4;
+    };
+
+    for (const CaseSpec& spec : {
+             CaseSpec{"qwen35moe_m5_8", false},
+             CaseSpec{"qwen4exp_m5_8", true},
+         }) {
+        CAPTURE(spec.name);
+
+        GatedDeltaNetConfig cfg;
+        cfg.n_k_heads = 2;
+        cfg.n_v_heads = 4;
+        cfg.d_head = 128;
+        cfg.conv_kernel = 4;
+        cfg.ssm_a_is_log = spec.is_qwen4;
+        cfg.kv_head_repeat_interleave = !spec.is_qwen4;
+        cfg.gate_activation = spec.is_qwen4 ? GdnGateActivation::Sigmoid : GdnGateActivation::Silu;
+
+        std::mt19937 rng(spec.is_qwen4 ? 9191u : 9090u);
+        std::vector<LayerWeights> weights;
+        weights.reserve(kLayers);
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+            weights.emplace_back(cfg, rng);
+        }
+
+        GdnTokenBufs prefix_bufs(cfg, kPrefixLen, rng);
+        GdnTokenBufs verify_bufs(cfg, 8u, rng);
+
+        std::vector<std::int32_t> prefix_tokens = {10, 11, 12, 13, 14};
+        std::vector<std::int32_t> all_verify_tokens = {20, 21, 22, 23, 24, 25, 26, 27};
+
+        CompositeState base_state =
+            make_synthetic_state(cfg, kLayers, spec.is_qwen4, kPleHist * kPleRowDim);
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+            run_layer_tokens(env, gdn, cfg, weights[l], prefix_bufs,
+                             base_state.prefix.ssm_states[l], 0, kPrefixLen);
+        }
+        if (spec.is_qwen4) {
+            for (std::uint32_t t = 0; t < kPrefixLen; ++t) {
+                for (std::uint32_t l = 0; l < kLayers; ++l) {
+                    push_ple_row(base_state.ple_conv[l],
+                                 make_ple_row(static_cast<std::uint32_t>(prefix_tokens[t]), l));
+                }
+            }
+        }
+        base_state.prefix.current_seq_len = kPrefixLen;
+        base_state.tokens = prefix_tokens;
+
+        MemoryLedger ledger(1.0);
+        GdnReplayRollback replay(&ledger);
+        const std::uint32_t ple_hist = spec.is_qwen4 ? kPleHist : 0u;
+        replay.ensure_for_state(base_state.prefix, /*max_verify_tokens=*/8u,
+                                base_state.ple_conv, ple_hist);
+        REQUIRE(replay.is_allocated());
+
+        double m8_rollback_ms_sum = 0.0;
+        int m8_rollback_count = 0;
+
+        for (std::uint32_t m : {5u, 6u, 7u, 8u}) {
+            CAPTURE(m);
+            for (std::uint32_t a = 0; a <= m; ++a) {
+                CAPTURE(a);
+
+                CompositeState ref =
+                    make_synthetic_state(cfg, kLayers, spec.is_qwen4, kPleHist * kPleRowDim);
+                for (std::uint32_t l = 0; l < kLayers; ++l) {
+                    ref.prefix.ssm_states[l].copy_from(base_state.prefix.ssm_states[l]);
+                }
+                ref.ple_conv = base_state.ple_conv;
+                ref.prefix.current_seq_len = kPrefixLen;
+                ref.tokens = prefix_tokens;
+                for (std::uint32_t t = 0; t < a; ++t) {
+                    for (std::uint32_t l = 0; l < kLayers; ++l) {
+                        run_layer_tokens(env, gdn, cfg, weights[l], verify_bufs,
+                                         ref.prefix.ssm_states[l], t, 1);
+                        if (spec.is_qwen4) {
+                            push_ple_row(ref.ple_conv[l],
+                                         make_ple_row(static_cast<std::uint32_t>(all_verify_tokens[t]), l));
+                        }
+                    }
+                    ref.prefix.current_seq_len += 1;
+                    ref.tokens.push_back(all_verify_tokens[t]);
+                }
+
+                CompositeState spec_st =
+                    make_synthetic_state(cfg, kLayers, spec.is_qwen4, kPleHist * kPleRowDim);
+                for (std::uint32_t l = 0; l < kLayers; ++l) {
+                    spec_st.prefix.ssm_states[l].copy_from(base_state.prefix.ssm_states[l]);
+                }
+                spec_st.ple_conv = base_state.ple_conv;
+                spec_st.prefix.current_seq_len = kPrefixLen;
+                spec_st.tokens = prefix_tokens;
+                spec_st.tokens.reserve(64);
+
+                replay.begin_verify(spec_st.prefix, m, spec_st.ple_conv);
+                for (std::uint32_t l = 0; l < kLayers; ++l) {
+                    replay.record_layer_qkv(l, verify_bufs.qkv.contents());
+                }
+
+                id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+                for (std::uint32_t l = 0; l < kLayers; ++l) {
+                    const auto slice = replay.layer_undo_slice(l);
+                    gdn.forward_verify_record(
+                        (__bridge void*)cb,
+                        cfg,
+                        verify_bufs.qkv.native_buffer(), 0,
+                        verify_bufs.alpha.native_buffer(), 0,
+                        verify_bufs.beta.native_buffer(), 0,
+                        verify_bufs.gate.native_buffer(), 0,
+                        weights[l].conv_w.native_buffer(), 0,
+                        weights[l].ssm_a.native_buffer(), 0,
+                        weights[l].ssm_dt.native_buffer(), 0,
+                        weights[l].ssm_norm.native_buffer(), 0,
+                        spec_st.prefix.ssm_states[l],
+                        verify_bufs.out.native_buffer(), 0,
+                        m,
+                        slice.buffer,
+                        slice.k_offset,
+                        slice.delta_offset,
+                        slice.g_offset);
+                }
+                [cb commit];
+                [cb waitUntilCompleted];
+                REQUIRE([cb status] == MTLCommandBufferStatusCompleted);
+
+                if (spec.is_qwen4) {
+                    for (std::uint32_t t = 0; t < m; ++t) {
+                        for (std::uint32_t l = 0; l < kLayers; ++l) {
+                            push_ple_row(spec_st.ple_conv[l],
+                                         make_ple_row(static_cast<std::uint32_t>(all_verify_tokens[t]), l));
+                        }
+                    }
+                }
+                spec_st.prefix.current_seq_len = kPrefixLen + m;
+                spec_st.tokens.insert(spec_st.tokens.end(),
+                                      all_verify_tokens.begin(),
+                                      all_verify_tokens.begin() + m);
+
+                const auto t0 = std::chrono::steady_clock::now();
+                id<MTLCommandBuffer> rb_cb = [env.queue commandBuffer];
+                replay.rollback_to((__bridge void*)rb_cb, gdn, spec_st.prefix, a,
+                                   spec_st.ple_conv, &spec_st.tokens);
+                [rb_cb commit];
+                [rb_cb waitUntilCompleted];
+                const auto t1 = std::chrono::steady_clock::now();
+                REQUIRE([rb_cb status] == MTLCommandBufferStatusCompleted);
+                if (m == 8u && a < m) {
+                    m8_rollback_ms_sum +=
+                        std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    m8_rollback_count += 1;
+                }
+
+                CHECK(!replay.has_record());
+                CHECK(spec_st.prefix.current_seq_len == kPrefixLen + a);
+                CHECK(spec_st.tokens == ref.tokens);
+                if (spec.is_qwen4) {
+                    CHECK(spec_st.ple_conv == ref.ple_conv);
+                }
+                for (std::uint32_t l = 0; l < kLayers; ++l) {
+                    CHECK(std::memcmp(spec_st.prefix.ssm_states[l].conv_ptr(),
+                                      ref.prefix.ssm_states[l].conv_ptr(),
+                                      ref.prefix.ssm_states[l].conv_bytes()) == 0);
+                    const float* s_got = spec_st.prefix.ssm_states[l].ssm_ptr();
+                    const float* s_ref = ref.prefix.ssm_states[l].ssm_ptr();
+                    const std::size_t n = ref.prefix.ssm_states[l].ssm_bytes() / sizeof(float);
+                    float max_abs = 0.0f;
+                    for (std::size_t e = 0; e < n; ++e) {
+                        max_abs = std::max(max_abs, std::abs(s_got[e] - s_ref[e]));
+                    }
+                    CHECK(max_abs <= 1e-4f);
+                }
+            }
+        }
+
+        if (m8_rollback_count > 0) {
+            MESSAGE("GdnReplayRollback " << spec.name
+                    << " M=8 storage_bytes=" << replay.storage_bytes()
+                    << " avg_rollback_ms=" << (m8_rollback_ms_sum / m8_rollback_count));
+        }
+
+        replay.release();
+        CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0);
+    }
+}
