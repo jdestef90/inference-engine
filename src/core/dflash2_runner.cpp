@@ -189,6 +189,9 @@ DFlash2Config DFlash2Config::from_weight_pack(const weights::WeightPack& pack) {
     if (pack.has_kv("dflash2.rope.freq_base")) {
         cfg.rope_freq_base = pack.get_f32("dflash2.rope.freq_base");
     }
+    if (pack.has_kv("dflash2.is_causal")) {
+        cfg.is_causal = pack.get_u32("dflash2.is_causal") != 0u;
+    }
     if (pack.has_kv("dflash2.quantization")) {
         cfg.quantization = pack.get_string("dflash2.quantization");
     }

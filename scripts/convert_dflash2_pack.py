@@ -440,8 +440,14 @@ def build_metadata_kv(cfg: Dict[str, Any], arch: str, quant: str) -> List[Tuple[
     ]
     for src_key, dst_key in f32_keys:
         val = _lookup_meta(cfg, src_key, None)
+        if val is None and src_key == "rope_theta" and isinstance(cfg.get("rope_parameters"), dict):
+            val = cfg["rope_parameters"].get("rope_theta")
         if val is not None:
             kv.append((dst_key, GGUF_TYPE_FLOAT32, float(val)))
+
+    is_causal = _lookup_meta(cfg, "is_causal", None)
+    if is_causal is not None:
+        kv.append(("dflash2.is_causal", GGUF_TYPE_UINT32, 1 if bool(is_causal) else 0))
 
     return kv
 
