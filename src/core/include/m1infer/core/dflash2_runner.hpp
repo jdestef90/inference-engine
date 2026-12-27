@@ -286,6 +286,13 @@ public:
                                    std::uint32_t anchor_pos,
                                    std::uint32_t draft_k);
 
+    // Prefill-only fast path for HF DFlash 2 checkpoints: projects target hidden-state taps
+    // and writes K/V into the bounded SWA ring without running draft layers, lm_head, or top-k.
+    // Falls back to no-op on synthetic/legacy packs that do not use target-hidden K/V injection.
+    void ingest_context(const HiddenStateTap& target_taps,
+                        std::uint32_t tap_tokens,
+                        std::uint32_t start_pos);
+
 private:
     struct TensorRef {
         void* buf = nullptr;

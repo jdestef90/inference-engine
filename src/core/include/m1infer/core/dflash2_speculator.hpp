@@ -19,9 +19,9 @@ struct ActivePrefixState;
 struct Qwen4ExpMetalState;
 
 // Conservative page-aligned scratch estimate for DFlash 2 draft activations +
-// selector workspace (M <= 8) when carving out MemoryLedger before target
-// compute_expert_streamed_budget(...).
-inline constexpr std::uint64_t kDFlash2DefaultScratchBytes = 32ULL * 1024ULL * 1024ULL;
+// selector workspace (M <= 8) + target batched verify LM head buffer when
+// carving out MemoryLedger before target compute_expert_streamed_budget(...).
+inline constexpr std::uint64_t kDFlash2DefaultScratchBytes = 40ULL * 1024ULL * 1024ULL;
 
 struct DFlash2BudgetEstimate {
     std::uint64_t weights_bytes = 0;

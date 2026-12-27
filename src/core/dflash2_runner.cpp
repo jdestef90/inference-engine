@@ -874,6 +874,67 @@ DFlash2DraftResult DFlash2Runner::draft_block(std::int32_t anchor_token,
                             draft_k);
 }
 
+void DFlash2Runner::ingest_context(const HiddenStateTap& target_taps,
+                                   std::uint32_t tap_tokens,
+                                   std::uint32_t start_pos) {
+    if (!target_taps.configured() || tap_tokens == 0u) {
+        return;
+    }
+    const bool is_hf_dflash2 = !layers_.empty() && layers_[0].pre_attn_conv.base_per_channel;
+    if (!is_hf_dflash2 || fc_weight_.buf == nullptr) {
+        return;
+    }
+    const std::uint32_t src_m = std::min(tap_tokens, target_taps.captured_tokens());
+    const std::uint32_t num_taps = static_cast<std::uint32_t>(cfg_.num_taps());
+    if (src_m == 0u || num_taps == 0u) {
+        return;
+    }
+
+    void* sb = scratch_buf_.native_buffer();
+    void* kvb = kv_ring_buf_.native_buffer();
+    const std::uint32_t ctx_write_pos = kv_ring_.advance(src_m);
+
+    void* cb = dense_->new_command_buffer();
+    void* enc = dense_->begin_compute_encoder(cb);
+
+    df_kernels_->encode_concat_taps_f16(enc, target_taps.mtl_buffer(), target_taps.byte_offset(),
+                                        sb, off_taps_concat_,
+                                        num_taps, src_m, cfg_.d_model,
+                                        target_taps.max_tokens());
+    const std::uint32_t fc_in = num_taps * cfg_.d_model;
+    encode_proj(enc, fc_weight_, sb, off_taps_concat_, sb, off_fc_out_, src_m, cfg_.d_model, fc_in,
+                /*x_is_f16=*/true, /*y_is_f16=*/true);
+    if (fc_norm_.buf != nullptr) {
+        dense_->encode_rmsnorm(enc, sb, off_fc_out_, fc_norm_.buf, fc_norm_.offset,
+                               sb, off_taps_concat_, src_m, cfg_.d_model, cfg_.rms_norm_eps,
+                               0.0f, /*x_is_f16=*/true, fc_norm_.qtype == metal::QuantType::F16,
+                               /*out_is_f16=*/true, true);
+    } else {
+        dense_->encode_residual_add(enc, sb, off_fc_out_, sb, off_fc_out_, sb, off_taps_concat_,
+                                    src_m * cfg_.d_model, 0.0f, /*io_is_f16=*/true);
+    }
+
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        const auto& lr = layers_[l];
+        encode_proj(enc, lr.attn_k, sb, off_taps_concat_, sb, off_k_, src_m, cfg_.kv_dim(), cfg_.d_model);
+        encode_proj(enc, lr.attn_v, sb, off_taps_concat_, sb, off_v_, src_m, cfg_.kv_dim(), cfg_.d_model);
+        if (lr.k_norm.buf != nullptr) {
+            dense_->encode_rmsnorm(enc, sb, off_k_, lr.k_norm.buf, lr.k_norm.offset,
+                                   sb, off_k_, src_m * cfg_.n_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps,
+                                   0.0f, true, lr.k_norm.qtype == metal::QuantType::F16, true, true);
+        }
+        dense_->encode_rope(enc, sb, off_k_, sb, off_k_, nullptr, 0,
+                            src_m, cfg_.n_kv_heads, cfg_.head_dim, cfg_.head_dim,
+                            start_pos, cfg_.rope_freq_base, 1.0f, true, true);
+        df_kernels_->encode_swa_kv_write_f16(enc, sb, off_k_, sb, off_v_,
+                                             kvb, lr.k_ring_offset, kvb, lr.v_ring_offset,
+                                             src_m, cfg_.kv_dim(), cfg_.swa_window, ctx_write_pos);
+    }
+
+    dense_->end_compute_encoder(enc);
+    (void)dense_->commit_and_wait_gpu_ms(cb);
+}
+
 DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
                                                    const void* taps_buf,
                                                    std::size_t taps_offset,
