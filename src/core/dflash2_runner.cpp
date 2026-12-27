@@ -12,6 +12,9 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <string>
 #include <vector>
 
@@ -1163,7 +1166,19 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
             for (std::uint32_t r = 0; r < rank; ++r) {
                 const _Float16* w_row = w_ptr + static_cast<std::size_t>(r) * cfg_.d_model;
                 float acc = 0.0f;
-                for (std::uint32_t d = 0; d < cfg_.d_model; ++d) {
+                std::uint32_t d = 0u;
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+                float32x4_t acc0 = vdupq_n_f32(0.0f);
+                float32x4_t acc1 = vdupq_n_f32(0.0f);
+                for (; d + 8u <= cfg_.d_model; d += 8u) {
+                    const float16x8_t hv = vld1q_f16(reinterpret_cast<const __fp16*>(h_row + d));
+                    const float16x8_t wv = vld1q_f16(reinterpret_cast<const __fp16*>(w_row + d));
+                    acc0 = vfmaq_f32(acc0, vcvt_f32_f16(vget_low_f16(hv)), vcvt_f32_f16(vget_low_f16(wv)));
+                    acc1 = vfmaq_f32(acc1, vcvt_f32_f16(vget_high_f16(hv)), vcvt_f32_f16(vget_high_f16(wv)));
+                }
+                acc = vaddvq_f32(vaddq_f32(acc0, acc1));
+#endif
+                for (; d < cfg_.d_model; ++d) {
                     acc += static_cast<float>(h_row[d]) * static_cast<float>(w_row[d]);
                 }
                 g_row[r] = acc;
