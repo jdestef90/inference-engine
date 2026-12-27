@@ -458,3 +458,161 @@ TEST_CASE("DFlash2Runner synthetic Q4_0 projection path") {
         CHECK(static_cast<std::uint32_t>(tok) < cfg.vocab_size);
     }
 }
+
+TEST_CASE("DFlash2Runner replicates last tap row when tap_tokens < M") {
+    DFlash2Config cfg;
+    cfg.block_size = 6; // M = 6 for draft_k = 5
+    cfg.mask_token_id = 1;
+    cfg.target_layer_ids = {0, 1};
+    cfg.conv_kernel_size = 2;
+    cfg.conv_groups = 2;
+    cfg.selector_top_k = 8;
+    cfg.selector_rank = 16;
+    cfg.n_layers = 1;
+    cfg.d_model = 64;
+    cfg.n_q_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.head_dim = 16;
+    cfg.d_ff = 64;
+    cfg.vocab_size = 32;
+    cfg.swa_window = 16;
+
+    const auto embd_f16 = to_f16_vec(make_random_vec(cfg.vocab_size * cfg.d_model, 0.2f, 500u));
+    const auto out_f16 = to_f16_vec(make_random_vec(cfg.vocab_size * cfg.d_model, 0.2f, 501u));
+    ZeroCopyBuffer target_embd_buf(embd_f16.size() * 2);
+    ZeroCopyBuffer target_out_buf(out_f16.size() * 2);
+    std::memcpy(target_embd_buf.contents(), embd_f16.data(), embd_f16.size() * 2);
+    std::memcpy(target_out_buf.contents(), out_f16.data(), out_f16.size() * 2);
+
+    SharedTargetViews views;
+    views.token_embd_buf = target_embd_buf.native_buffer();
+    views.token_embd_type = QuantType::F16;
+    views.output_buf = target_out_buf.native_buffer();
+    views.output_type = QuantType::F16;
+    views.vocab_size = cfg.vocab_size;
+    views.d_model = cfg.d_model;
+
+    constexpr std::uint32_t tap_tokens = 2u;
+    constexpr std::uint32_t draft_k = 5u;
+    constexpr std::uint32_t M = draft_k + 1u;
+    const std::size_t num_taps = cfg.num_taps();
+
+    // Short taps: [num_taps, tap_tokens, d_model]
+    const auto short_taps = to_f16_vec(make_random_vec(num_taps * tap_tokens * cfg.d_model, 0.5f, 502u));
+    // Manually replicated taps: [num_taps, M, d_model] where rows tap_tokens..M-1 repeat row tap_tokens-1.
+    std::vector<std::uint16_t> full_taps(num_taps * M * cfg.d_model, 0u);
+    for (std::size_t t = 0; t < num_taps; ++t) {
+        for (std::uint32_t m = 0; m < M; ++m) {
+            const std::uint32_t src_m = std::min(m, tap_tokens - 1u);
+            const std::size_t src_off = (t * tap_tokens + src_m) * cfg.d_model;
+            const std::size_t dst_off = (t * M + m) * cfg.d_model;
+            std::memcpy(full_taps.data() + dst_off, short_taps.data() + src_off,
+                        cfg.d_model * sizeof(std::uint16_t));
+        }
+    }
+
+    MemoryLedger ledger(1.0);
+    const auto weights = make_synthetic_weights(cfg, false);
+    DFlash2RunnerOptions opts;
+    opts.no_shader_cache = true;
+    DFlash2Runner runner(cfg, weights, views, &ledger, opts);
+
+    const auto r_short = runner.draft_block(3, short_taps, tap_tokens, 0, draft_k);
+    runner.reset();
+    const auto r_full = runner.draft_block(3, full_taps, M, 0, draft_k);
+
+    REQUIRE(r_short.tokens == r_full.tokens);
+    REQUIRE(r_short.unary_top_logits.size() == r_full.unary_top_logits.size());
+    for (std::size_t i = 0; i < r_short.unary_top_logits.size(); ++i) {
+        CHECK(r_short.unary_top_logits[i] == doctest::Approx(r_full.unary_top_logits[i]).epsilon(1e-4f));
+    }
+}
+
+TEST_CASE("DFlash2Runner ledgers selector codebooks and leaks nothing on throw") {
+    DFlash2Config cfg;
+    cfg.block_size = 4;
+    cfg.mask_token_id = 1;
+    cfg.target_layer_ids = {0};
+    cfg.conv_kernel_size = 2;
+    cfg.conv_groups = 1;
+    cfg.selector_top_k = 4;
+    cfg.selector_rank = 64;
+    cfg.n_layers = 1;
+    cfg.d_model = 64;
+    cfg.n_q_heads = 2;
+    cfg.n_kv_heads = 2;
+    cfg.head_dim = 32;
+    cfg.d_ff = 64;
+    cfg.vocab_size = 128;
+    cfg.swa_window = 16;
+
+    const auto embd_f16 = to_f16_vec(make_random_vec(cfg.vocab_size * cfg.d_model, 0.2f, 600u));
+    ZeroCopyBuffer target_buf(embd_f16.size() * 2);
+    std::memcpy(target_buf.contents(), embd_f16.data(), embd_f16.size() * 2);
+
+    SharedTargetViews views;
+    views.token_embd_buf = target_buf.native_buffer();
+    views.token_embd_type = QuantType::F16;
+    views.output_buf = target_buf.native_buffer();
+    views.output_type = QuantType::F16;
+    views.vocab_size = cfg.vocab_size;
+    views.d_model = cfg.d_model;
+
+    const auto weights = make_synthetic_weights(cfg, false);
+    const std::uint64_t expected_sel_bytes = page_align(
+        (weights.selector_a.size() + weights.selector_b.size() + weights.selector_h.size()) *
+        sizeof(float));
+
+    // 1. Verify selector codebooks are counted in Weights category.
+    MemoryLedger ledger(1.0);
+    std::uint64_t total_weights_with_sel = 0;
+    {
+        DFlash2RunnerOptions opts;
+        opts.no_shader_cache = true;
+        DFlash2Runner runner(cfg, weights, views, &ledger, opts);
+        total_weights_with_sel = runner.weights_bytes();
+        CHECK(total_weights_with_sel >= expected_sel_bytes);
+        CHECK(ledger.reserved_bytes(LedgerCategory::Weights) == total_weights_with_sel);
+    }
+    CHECK(ledger.reserved_bytes() == 0u);
+
+    // 2. Verify a tiny ledger ceiling triggers throw with zero leaked bytes.
+    const double tiny_gib = static_cast<double>(total_weights_with_sel - kPageSize) /
+                            static_cast<double>(MemoryLedger::kBytesPerGiB);
+    MemoryLedger tiny_ledger(tiny_gib);
+    DFlash2RunnerOptions opts;
+    opts.no_shader_cache = true;
+    CHECK_THROWS_AS(DFlash2Runner(cfg, weights, views, &tiny_ledger, opts), std::bad_alloc);
+    CHECK(tiny_ledger.reserved_bytes() == 0u);
+    CHECK(tiny_ledger.reserved_bytes(LedgerCategory::Weights) == 0u);
+    CHECK(tiny_ledger.reserved_bytes(LedgerCategory::PrefixState) == 0u);
+    CHECK(tiny_ledger.reserved_bytes(LedgerCategory::Scratch) == 0u);
+}
+
+TEST_CASE("DFlash2Kernels validates bounds on SWA and Q4_0 GEMV encoders") {
+    MetalDevice dev;
+    ShaderLibraryOptions s_opts;
+    s_opts.no_shader_cache = true;
+#ifdef M1INFER_EMBEDDED_SHADER_HEADER
+    s_opts.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
+    s_opts.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
+#endif
+    ShaderRuntime rt(dev.handle(), s_opts);
+    DenseKernels dense(dev.handle(), rt);
+    DFlash2Kernels dfk(dev.handle(), rt);
+
+    ZeroCopyBuffer buf(256);
+    void* b = buf.native_buffer();
+    void* cb = dense.new_command_buffer();
+
+    CHECK_THROWS_AS(dfk.encode_swa_kv_write_f16(cb, b, 0, b, 0, b, 0, b, 0, 4, 32, 0, 0),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(dfk.encode_swa_gqa_attn_f16(cb, b, 0, b, 0, b, 0, b, 0, 4, 4, 0, 16, 16, 8, 0, 0.25f),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(dfk.encode_swa_gqa_attn_f16(cb, b, 0, b, 0, b, 0, b, 0, 4, 4, 2, 16, 0, 8, 0, 0.25f),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(dfk.encode_swa_gqa_attn_f16(cb, b, 0, b, 0, b, 0, b, 0, 4, 4, 2, 16, 16, 3, 0, 0.25f),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(dfk.encode_gemv_batch_q4_0(cb, b, 0, b, 0, b, 0, 9, 32, 32, false),
+                    std::invalid_argument);
+}
