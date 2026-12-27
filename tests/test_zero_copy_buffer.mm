@@ -6,6 +6,8 @@
 //
 // The test is a .mm file because ZeroCopyBuffer wraps an MTLBuffer.
 
+#import <Metal/Metal.h>
+
 #include <m1infer/metal/zero_copy_buffer.hpp>
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
@@ -149,6 +151,11 @@ TEST_CASE("ScratchHeap backs activation scratch with a single MTLHeap and releas
     bytes[size - 1] = 0xA5u;
     CHECK(bytes[0] == 0x5Au);
     CHECK(bytes[size - 1] == 0xA5u);
+
+    id<MTLHeap> mtl_heap = (__bridge id<MTLHeap>)heap.native_heap();
+    id<MTLBuffer> mtl_buf = (__bridge id<MTLBuffer>)heap.native_buffer();
+    CHECK(mtl_heap.hazardTrackingMode == MTLHazardTrackingModeTracked);
+    CHECK(mtl_buf.hazardTrackingMode == MTLHazardTrackingModeTracked);
 
     heap.release();
     CHECK_FALSE(heap.valid());

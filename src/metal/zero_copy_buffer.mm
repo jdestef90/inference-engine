@@ -175,6 +175,11 @@ ScratchHeap::ScratchHeap(std::size_t bytes, const void* device)
         desc.size = req_heap_size;
         desc.storageMode = MTLStorageModeShared;
         desc.type = MTLHeapTypeAutomatic;
+        // Metal defaults heap-allocated resources to MTLHazardTrackingModeUntracked
+        // (unlike device buffers). Serial compute encoders on the same command
+        // buffer (e.g., PLE sublayer) rely on automatic read-after-write hazards
+        // across this shared scratch buffer.
+        desc.hazardTrackingMode = MTLHazardTrackingModeTracked;
 
         impl_->heap = [dev newHeapWithDescriptor:desc];
         if (impl_->heap == nil) {
