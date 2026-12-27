@@ -1132,6 +1132,17 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
                     M, cfg_.d_model, groups, /*site=*/1u);
             } else if (use_f32_res) {
                 df_kernels_->encode_add_f16_to_f32(enc, sb, off_x_, sb, off_proj_, M * cfg_.d_model);
+            } else if (lr.post_attn_conv.base_w.buf != nullptr) {
+                const std::uint32_t groups = (lr.post_attn_conv.groups > 0u) ? lr.post_attn_conv.groups : cfg_.conv_groups;
+                df_kernels_->encode_dynamic_causal_conv2_f16(
+                    enc, sb, off_proj_,
+                    lr.post_attn_conv.base_w.buf, lr.post_attn_conv.base_w.offset,
+                    sb, off_conv_mod_,
+                    sb, off_conv_out_,
+                    M, cfg_.d_model, groups,
+                    /*base_per_channel=*/true, /*site=*/1u);
+                dense_->encode_residual_add(enc, sb, off_x_, sb, off_conv_out_, sb, off_x_,
+                                            M * cfg_.d_model, 1.0f, /*io_is_f16=*/true);
             } else {
                 dense_->encode_residual_add(enc, sb, off_x_, sb, off_proj_, sb, off_x_,
                                             M * cfg_.d_model, 1.0f, /*io_is_f16=*/true);
@@ -1159,11 +1170,12 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
 
         // SwiGLU MLP + (`finish` reusing cached `off_conv_mod_` on HF DFlash 2).
         if (is_hf_dflash2) {
-            // F32 MLP intermediates + fused FP32 conv finish prevent BF16->FP16 overflow (Qwen4 down_proj norm up to 32.05).
-            encode_proj(enc, lr.ffn_gate, sb, mlp_in_off, sb, off_gate_, M, cfg_.d_ff, cfg_.d_model, true, false);
-            encode_proj(enc, lr.ffn_up, sb, mlp_in_off, sb, off_up_, M, cfg_.d_ff, cfg_.d_model, true, false);
-            dense_->encode_swiglu(enc, sb, off_gate_, sb, off_up_, sb, off_mlp_act_, M * cfg_.d_ff, false);
-            encode_proj(enc, lr.ffn_down, sb, off_mlp_act_, sb, off_proj_, M, cfg_.d_model, cfg_.d_ff, false, true);
+            // dflash2_gemv_batch_q4_0 only supports FP16 I/O; keep FP32 for Q8_0/F16 to avoid BF16->FP16 overflow.
+            const bool mlp_f16 = lr.ffn_gate.is_q4_0 || lr.ffn_up.is_q4_0 || lr.ffn_down.is_q4_0;
+            encode_proj(enc, lr.ffn_gate, sb, mlp_in_off, sb, off_gate_, M, cfg_.d_ff, cfg_.d_model, true, mlp_f16);
+            encode_proj(enc, lr.ffn_up, sb, mlp_in_off, sb, off_up_, M, cfg_.d_ff, cfg_.d_model, true, mlp_f16);
+            dense_->encode_swiglu(enc, sb, off_gate_, sb, off_up_, sb, off_mlp_act_, M * cfg_.d_ff, mlp_f16);
+            encode_proj(enc, lr.ffn_down, sb, off_mlp_act_, sb, off_proj_, M, cfg_.d_model, cfg_.d_ff, mlp_f16, true);
             if (lr.post_mlp_conv.base_w.buf != nullptr && use_f32_res) {
                 const std::uint32_t groups = (lr.post_mlp_conv.groups > 0u) ? lr.post_mlp_conv.groups : cfg_.conv_groups;
                 df_kernels_->encode_conv2_finish_add_f32(
@@ -1174,6 +1186,17 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
                     M, cfg_.d_model, groups, /*site=*/1u);
             } else if (use_f32_res) {
                 df_kernels_->encode_add_f16_to_f32(enc, sb, off_x_, sb, off_proj_, M * cfg_.d_model);
+            } else if (lr.post_mlp_conv.base_w.buf != nullptr) {
+                const std::uint32_t groups = (lr.post_mlp_conv.groups > 0u) ? lr.post_mlp_conv.groups : cfg_.conv_groups;
+                df_kernels_->encode_dynamic_causal_conv2_f16(
+                    enc, sb, off_proj_,
+                    lr.post_mlp_conv.base_w.buf, lr.post_mlp_conv.base_w.offset,
+                    sb, off_conv_mod_,
+                    sb, off_conv_out_,
+                    M, cfg_.d_model, groups,
+                    /*base_per_channel=*/true, /*site=*/1u);
+                dense_->encode_residual_add(enc, sb, off_x_, sb, off_conv_out_, sb, off_x_,
+                                            M * cfg_.d_model, 1.0f, /*io_is_f16=*/true);
             } else {
                 dense_->encode_residual_add(enc, sb, off_x_, sb, off_proj_, sb, off_x_,
                                             M * cfg_.d_model, 1.0f, /*io_is_f16=*/true);
