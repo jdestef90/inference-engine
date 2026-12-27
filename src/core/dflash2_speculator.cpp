@@ -2,6 +2,7 @@
 
 #include <m1infer/core/expert_streamed.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
+#include <m1infer/core/qwen4exp_metal_runner.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -397,6 +398,85 @@ double Qwen35DFlash2TargetAdapter::expert_cache_hit_rate() const noexcept {
         return -1.0;
     }
     const auto st = expert_cache_->stats();
+    const std::uint64_t total = st.hits + st.misses;
+    return total > 0u ? st.hit_rate() : -1.0;
+}
+
+// --- Qwen4ExpDFlash2TargetAdapter -------------------------------------------
+
+Qwen4ExpDFlash2TargetAdapter::Qwen4ExpDFlash2TargetAdapter(
+    Qwen4ExpMetalRunner& runner,
+    Qwen4ExpMetalState& state,
+    std::uint32_t max_verify_tokens,
+    const ExpertCache* expert_cache) noexcept
+    : runner_(runner),
+      state_(state),
+      max_verify_tokens_(max_verify_tokens),
+      expert_cache_(expert_cache) {
+    // Disable embedded nextn MTP Head whenever DFlash 2 is attached (#325).
+    runner_.set_nextn_enabled(false);
+}
+
+std::uint32_t Qwen4ExpDFlash2TargetAdapter::current_seq_len() const noexcept {
+    return state_.prefix.current_seq_len;
+}
+
+void Qwen4ExpDFlash2TargetAdapter::forward_verify_batch(std::span<const std::int32_t> tokens,
+                                                         std::uint32_t start_pos) {
+    const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
+    if (max_verify_tokens_ > 0u && n > max_verify_tokens_) {
+        throw std::invalid_argument(
+            "Qwen4ExpDFlash2TargetAdapter::forward_verify_batch: batch exceeds max_verify_tokens");
+    }
+    runner_.ensure_decode_pages(state_, start_pos + n);
+    runner_.eval_logits_and_streams_batch_f32(
+        tokens, state_, start_pos, batch_streams_, batch_logits_,
+        /*no_admit=*/true, /*record_replay=*/true);
+}
+
+std::int32_t Qwen4ExpDFlash2TargetAdapter::greedy_at_row(std::uint32_t row) {
+    const std::size_t vocab = runner_.config().vocab_size;
+    const std::size_t off = static_cast<std::size_t>(row) * vocab;
+    if (off + vocab > batch_logits_.size()) {
+        throw std::out_of_range("Qwen4ExpDFlash2TargetAdapter::greedy_at_row: row out of range");
+    }
+    return spec_argmax(std::span<const float>(batch_logits_.data() + off, vocab));
+}
+
+std::size_t Qwen4ExpDFlash2TargetAdapter::admit_accepted_verify_experts(
+    std::uint32_t accepted_tokens) {
+    return runner_.admit_accepted_verify_experts(accepted_tokens);
+}
+
+void Qwen4ExpDFlash2TargetAdapter::rollback_replay_to(std::uint32_t accepted_tokens) {
+    runner_.rollback_replay_to(state_, accepted_tokens);
+    const std::size_t H =
+        static_cast<std::size_t>(runner_.config().hyper_connection_count) *
+        runner_.config().d_model;
+    if (accepted_tokens > 0u) {
+        const std::size_t row_off = static_cast<std::size_t>(accepted_tokens - 1u) * H;
+        if (row_off + H <= batch_streams_.size()) {
+            state_.last_streams.assign(batch_streams_.data() + row_off,
+                                       batch_streams_.data() + row_off + H);
+        }
+    }
+}
+
+void Qwen4ExpDFlash2TargetAdapter::commit_replay() {
+    runner_.replay_rollback().commit();
+}
+
+std::int32_t Qwen4ExpDFlash2TargetAdapter::decode_greedy_single(std::int32_t token,
+                                                                  std::uint32_t pos) {
+    runner_.ensure_decode_pages(state_, pos + 1u);
+    const std::int32_t one[1] = {token};
+    const auto logits = runner_.eval_logits_f32(std::span<const std::int32_t>(one, 1), state_, pos);
+    return spec_argmax(logits);
+}
+
+double Qwen4ExpDFlash2TargetAdapter::expert_cache_hit_rate() const noexcept {
+    const auto st = expert_cache_ != nullptr ? expert_cache_->stats()
+                                             : runner_.expert_cache_stats();
     const std::uint64_t total = st.hits + st.misses;
     return total > 0u ? st.hit_rate() : -1.0;
 }

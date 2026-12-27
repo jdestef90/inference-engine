@@ -1,5 +1,7 @@
 #include <m1infer/core/qwen4exp_metal_runner.hpp>
 
+#include <m1infer/core/qwen35moe_runner.hpp>
+
 #include "qwen4exp_internal.hpp"
 
 #include <m1infer/core/ple_table_cache.hpp>
@@ -1665,8 +1667,8 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     }
     if (prof.enabled()) prof.lap(mode + "ffn.hc_update_encode");
     kernels_.end_compute_encoder(enc);
-    if (n_tokens <= 4) {
-        // Defer the wait for decode and small-batch speculative verify (M <= 4):
+    if (n_tokens <= 8) {
+        // Defer the wait for decode and small-batch speculative verify (M <= 8):
         // the next layer's attention buffer is committed after this one on the
         // same queue, so its wait covers this buffer too.
         kernels_.commit_async(cmd);
@@ -1757,6 +1759,9 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
         } else {
             run_ssm_layer(l, T, start_pos, state);
         }
+        if (hidden_tap_ != nullptr && hidden_tap_->configured()) {
+            capture_hidden_tap(l, T);
+        }
         // Per-layer hidden dump for parity localization: the Hyper-Connection
         // residual streams after layer `l`, as [tokens, hc*d_model] F16. The
         // layer's command buffers have completed here, so the read is
@@ -1800,6 +1805,9 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32(
         last_chunk = chunk;
     }
     state.prefix.current_seq_len = start_pos + T;
+    if (hidden_tap_ != nullptr && hidden_tap_->configured()) {
+        hidden_tap_->set_captured_tokens(std::min(last_chunk, hidden_tap_->max_tokens()));
+    }
 
     std::vector<float> logits;
     run_output_head(last_chunk - 1u, logits);
@@ -1855,6 +1863,9 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_and_streams_f32(
         last_chunk = chunk;
     }
     state.prefix.current_seq_len = start_pos + T;
+    if (hidden_tap_ != nullptr && hidden_tap_->configured()) {
+        hidden_tap_->set_captured_tokens(std::min(last_chunk, hidden_tap_->max_tokens()));
+    }
 
     std::vector<float> logits;
     run_output_head(last_chunk - 1u, logits);
@@ -1945,6 +1956,43 @@ void Qwen4ExpMetalRunner::run_output_head_batch(std::uint32_t n_rows,
     out_logits.assign(ptr, ptr + static_cast<std::size_t>(n_rows) * vocab);
 }
 
+void Qwen4ExpMetalRunner::capture_hidden_tap(std::uint32_t layer_idx, std::uint32_t n_tokens) {
+    if (hidden_tap_ == nullptr || !hidden_tap_->configured()) {
+        return;
+    }
+    const std::int32_t tap_idx = hidden_tap_->tap_index(layer_idx);
+    if (tap_idx < 0) {
+        return;
+    }
+    const std::uint32_t keep = std::min(n_tokens, hidden_tap_->max_tokens());
+    if (keep == 0u) {
+        return;
+    }
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::size_t H = static_cast<std::size_t>(hc) * d;
+    const std::uint32_t src_row = n_tokens - keep;
+    const std::size_t src_off = static_cast<std::size_t>(src_row) * H * sizeof(std::uint16_t);
+    const std::size_t dst_off = hidden_tap_->tap_byte_offset(static_cast<std::uint32_t>(tap_idx));
+
+    metal::HyperConnectionConfig hcfg;
+    hcfg.n_streams = hc;
+    hcfg.d_model = d;
+    hcfg.low_rank = cfg_.hyper_connection_low_rank;
+    hcfg.norm_eps = cfg_.rms_norm_eps;
+
+    void* cmd = kernels_.new_command_buffer();
+    if (keep == 1u) {
+        hyper_connection_.mix_fused(cmd, hcfg, output_hc_, streams_.native_buffer(),
+                                    hidden_tap_->mtl_buffer(), src_off, dst_off);
+    } else {
+        hyper_connection_.mix_batch(cmd, hcfg, output_hc_, streams_.native_buffer(),
+                                    hidden_tap_->mtl_buffer(), keep, src_off, dst_off);
+    }
+    kernels_.commit_and_wait(cmd);
+    reap_deferred();
+}
+
 void Qwen4ExpMetalRunner::eval_logits_and_streams_batch_f32(
     std::span<const std::int32_t> tokens,
     Qwen4ExpMetalState& state,
@@ -2011,6 +2059,9 @@ void Qwen4ExpMetalRunner::eval_logits_and_streams_batch_f32(
     }
     state.tokens.insert(state.tokens.end(), tokens.begin(), tokens.end());
     state.prefix.current_seq_len = start_pos + T;
+    if (hidden_tap_ != nullptr && hidden_tap_->configured()) {
+        hidden_tap_->set_captured_tokens(std::min(T, hidden_tap_->max_tokens()));
+    }
 
     run_output_head_batch(T, out_logits);
 
@@ -2426,12 +2477,19 @@ void Qwen4ExpMetalRunner::ensure_nextn_loaded() const {
 }
 
 bool Qwen4ExpMetalRunner::has_nextn_body() const {
+    if (!nextn_enabled_) {
+        return false;
+    }
     ensure_nextn_loaded();
     return nextn_.has_body;
 }
 
 Qwen4ExpNextnMetalState Qwen4ExpMetalRunner::create_nextn_state(
     std::uint32_t max_seq_len) const {
+    if (!nextn_enabled_) {
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner::create_nextn_state: nextn disabled (DFlash 2 active)");
+    }
     ensure_nextn_loaded();
     if (!nextn_.has_body) {
         throw std::runtime_error("Qwen4ExpMetalRunner::create_nextn_state: nextn body absent");

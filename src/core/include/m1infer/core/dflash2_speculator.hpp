@@ -14,7 +14,9 @@ namespace m1infer::core {
 
 class ExpertCache;
 class Qwen35MoeRunner;
+class Qwen4ExpMetalRunner;
 struct ActivePrefixState;
+struct Qwen4ExpMetalState;
 
 // Conservative page-aligned scratch estimate for DFlash 2 draft activations +
 // selector workspace (M <= 8) when carving out MemoryLedger before target
@@ -231,6 +233,35 @@ private:
     ActivePrefixState& state_;
     std::uint32_t max_verify_tokens_ = 6;
     const ExpertCache* expert_cache_ = nullptr;
+};
+
+// Concrete target adapter wrapping Qwen4ExpMetalRunner + Qwen4ExpMetalState (#325).
+// Reuses Qwen4ExpHybridSpecSession's no_admit + ReplaySSM verify/rollback seam
+// and disables the embedded nextn MTP Head on attachment.
+class Qwen4ExpDFlash2TargetAdapter final : public DFlash2TargetBackend {
+public:
+    Qwen4ExpDFlash2TargetAdapter(Qwen4ExpMetalRunner& runner,
+                                 Qwen4ExpMetalState& state,
+                                 std::uint32_t max_verify_tokens = 6,
+                                 const ExpertCache* expert_cache = nullptr) noexcept;
+
+    std::uint32_t current_seq_len() const noexcept override;
+    void forward_verify_batch(std::span<const std::int32_t> tokens,
+                              std::uint32_t start_pos) override;
+    std::int32_t greedy_at_row(std::uint32_t row) override;
+    std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens) override;
+    void rollback_replay_to(std::uint32_t accepted_tokens) override;
+    void commit_replay() override;
+    std::int32_t decode_greedy_single(std::int32_t token, std::uint32_t pos) override;
+    double expert_cache_hit_rate() const noexcept override;
+
+private:
+    Qwen4ExpMetalRunner& runner_;
+    Qwen4ExpMetalState& state_;
+    std::uint32_t max_verify_tokens_ = 6;
+    const ExpertCache* expert_cache_ = nullptr;
+    std::vector<float> batch_streams_;
+    std::vector<float> batch_logits_;
 };
 
 } // namespace m1infer::core
