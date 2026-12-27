@@ -913,3 +913,33 @@ TEST_CASE("PrefixCache evicts checkpoints when MemoryLedger available bytes are 
     }
     CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) <= ledger.ceiling_bytes());
 }
+
+TEST_CASE("PrefixCache skips optional checkpoint when ledger remains full after eviction (#312)") {
+    constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+    // Ceiling is 128 MiB; hold 112 MiB in another category so only 16 MiB remain.
+    MemoryLedger ledger(0.125);
+    const std::uint64_t held = ledger.reserve(112ULL * kMiB, LedgerCategory::Weights);
+
+    PrefixCacheConfig cfg;
+    cfg.page_tokens = 64;
+    cfg.max_ram_bytes = 256ULL * kMiB;
+    cfg.ledger = &ledger;
+    cfg.layers.push_back({1, LayerStateKind::OpaqueCheckpointState, 0, 0, 32ULL * kMiB});
+    PrefixCache cache(std::move(cfg));
+
+    auto tok = make_tokens(64, 4242);
+    auto match = cache.lookup(tok);
+    auto plan = cache.begin_branch_write(tok, match);
+    PrefixCheckpointData cp;
+    cp.kind = CheckpointKind::TurnTip;
+    cp.token_pos = static_cast<std::uint32_t>(tok.size());
+    cp.branch_id = 1;
+    cp.accounted_bytes = 32ULL * kMiB;
+    std::vector<PrefixCheckpointData> cps;
+    cps.push_back(std::move(cp));
+
+    // Must not throw std::bad_alloc when eviction cannot free enough ledger headroom.
+    REQUIRE_NOTHROW(cache.commit_branch_write(plan.pin_handle, tok, plan, 1, std::move(cps)));
+    CHECK(ledger.reserved_bytes() <= ledger.ceiling_bytes());
+    ledger.release(held, LedgerCategory::Weights);
+}

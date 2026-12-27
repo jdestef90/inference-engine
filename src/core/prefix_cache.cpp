@@ -105,7 +105,7 @@ struct PrefixCache::Impl {
     }
 
     std::uint32_t allocate_page() {
-        evict_if_needed(bytes_per_kv_page);
+        evict_if_needed(bytes_per_kv_page, /*check_ledger=*/true);
         if (cfg.max_physical_pages > 0 &&
             free_page_ids.empty() &&
             page_ref_counts.size() >= cfg.max_physical_pages) {
@@ -544,6 +544,10 @@ struct PrefixCache::Impl {
             }
         }
 
+        if (cfg.ledger != nullptr && bytes > 0 &&
+            cfg.ledger->available_bytes() < page_align(bytes)) {
+            return;
+        }
         StoredCheckpoint stored;
         stored.data = std::make_shared<PrefixCheckpointData>(std::move(cp_data));
         stored.bytes = bytes;
