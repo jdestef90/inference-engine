@@ -490,6 +490,8 @@ DFlash2Runner::DFlash2Runner(const weights::WeightPack& pack,
     }
     if (opts.swa_window_override > 0u) {
         cfg_.swa_window = opts.swa_window_override;
+    } else if (cfg_.swa_window > 512u) {
+        cfg_.swa_window = 512u; // Cap SWA KV ring at 512 tokens (12 MiB vs 48 MiB) on 16 GiB M1.
     }
     try {
         init_runtime(opts);
@@ -592,7 +594,7 @@ DFlash2Runner::DFlash2Runner(const weights::WeightPack& pack,
             bind_conv(lr.post_mlp_conv, "post_mlp_conv", "mlp_conv", 1u);
         }
 
-        // Load optional CPU selector codebooks (A, B, H) and account them in MemoryLedger.
+        // Load optional CPU selector codebooks (A, B, H) in FP16 and account them in MemoryLedger.
         const auto* desc_a = find_first_tensor(pack, {
             "candidate_selector.predecessor_codebook", "selector.A.weight", "selector.a", "selector_a.weight"});
         const auto* desc_b = find_first_tensor(pack, {
@@ -602,18 +604,18 @@ DFlash2Runner::DFlash2Runner(const weights::WeightPack& pack,
         const std::uint64_t sel_bytes =
             ((desc_a ? tensor_elem_count(*desc_a) : 0u) +
              (desc_b ? tensor_elem_count(*desc_b) : 0u) +
-             (desc_h ? tensor_elem_count(*desc_h) : 0u)) * sizeof(float);
+             (desc_h ? tensor_elem_count(*desc_h) : 0u)) * sizeof(std::uint16_t);
         if (sel_bytes > 0u && ledger_) {
             selector_reserved_ = ledger_->reserve(sel_bytes, LedgerCategory::Weights);
         }
-        auto load_f32_desc = [&](const weights::TensorDescriptor* desc) -> std::vector<float> {
+        auto load_f16_desc = [&](const weights::TensorDescriptor* desc) -> std::vector<std::uint16_t> {
             if (!desc) return {};
             auto raw = read_dense_tensor_bytes(pack, *desc);
-            return decode_tensor_to_f32(raw.data(), desc->type, tensor_elem_count(*desc));
+            return decode_tensor_to_f16(raw.data(), desc->type, tensor_elem_count(*desc));
         };
-        selector_a_ = load_f32_desc(desc_a);
-        selector_b_ = load_f32_desc(desc_b);
-        selector_h_ = load_f32_desc(desc_h);
+        selector_a_ = load_f16_desc(desc_a);
+        selector_b_ = load_f16_desc(desc_b);
+        selector_h_ = load_f16_desc(desc_h);
 
         if (total_w > 0u) {
             if (ledger_) {
@@ -648,6 +650,8 @@ DFlash2Runner::DFlash2Runner(const DFlash2Config& cfg,
     }
     if (opts.swa_window_override > 0u) {
         cfg_.swa_window = opts.swa_window_override;
+    } else if (cfg_.swa_window > 512u) {
+        cfg_.swa_window = 512u; // Cap SWA KV ring at 512 tokens (12 MiB vs 48 MiB) on 16 GiB M1.
     }
     try {
         init_runtime(opts);
@@ -748,13 +752,18 @@ DFlash2Runner::DFlash2Runner(const DFlash2Config& cfg,
 
         const std::uint64_t sel_bytes =
             (weights.selector_a.size() + weights.selector_b.size() + weights.selector_h.size()) *
-            sizeof(float);
+            sizeof(std::uint16_t);
         if (sel_bytes > 0u && ledger_) {
             selector_reserved_ = ledger_->reserve(sel_bytes, LedgerCategory::Weights);
         }
-        selector_a_ = weights.selector_a;
-        selector_b_ = weights.selector_b;
-        selector_h_ = weights.selector_h;
+        auto f32_to_f16_vec = [](const std::vector<float>& src) {
+            std::vector<std::uint16_t> dst(src.size());
+            for (std::size_t i = 0; i < src.size(); ++i) dst[i] = f32_to_f16(src[i]);
+            return dst;
+        };
+        selector_a_ = f32_to_f16_vec(weights.selector_a);
+        selector_b_ = f32_to_f16_vec(weights.selector_b);
+        selector_h_ = f32_to_f16_vec(weights.selector_h);
 
         allocate_kv_and_scratch();
     } catch (...) {
@@ -1043,31 +1052,82 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
     const std::span<const metal::TopKCandidate> cand_span(cand_ptr, static_cast<std::size_t>(K) * top_k);
 
     std::vector<float> ctx_gates;
-    if (!selector_h_.empty() && cfg_.selector_rank > 0u &&
-        selector_h_.size() >= static_cast<std::size_t>(cfg_.d_model) * cfg_.selector_rank) {
-        ctx_gates.resize(static_cast<std::size_t>(K) * cfg_.selector_rank, 0.0f);
-        const auto* h_ptr = reinterpret_cast<const std::uint16_t*>(
+    const std::uint32_t rank = cfg_.selector_rank;
+    if (!selector_h_.empty() && rank > 0u &&
+        selector_h_.size() >= static_cast<std::size_t>(cfg_.d_model) * rank) {
+        ctx_gates.assign(static_cast<std::size_t>(K) * rank, 0.0f);
+        const auto* h_ptr = reinterpret_cast<const _Float16*>(
             static_cast<const std::uint8_t*>(scratch_buf_.contents()) + lm_in_off);
+        const auto* w_ptr = reinterpret_cast<const _Float16*>(selector_h_.data());
         for (std::uint32_t s = 0; s < K; ++s) {
-            const std::uint16_t* h_row = h_ptr + static_cast<std::size_t>(s) * cfg_.d_model;
-            for (std::uint32_t r = 0; r < cfg_.selector_rank; ++r) {
-                float acc = 0.0f;
-                for (std::uint32_t d = 0; d < cfg_.d_model; ++d) {
-                    acc += f16_to_f32(h_row[d]) * selector_h_[static_cast<std::size_t>(d) * cfg_.selector_rank + r];
+            const _Float16* h_row = h_ptr + static_cast<std::size_t>(s) * cfg_.d_model;
+            float* g_row = ctx_gates.data() + static_cast<std::size_t>(s) * rank;
+            // Cache-friendly d-outer, r-inner loop (auto-vectorizes cleanly with NEON on M1).
+            for (std::uint32_t d = 0; d < cfg_.d_model; ++d) {
+                const float hv = static_cast<float>(h_row[d]);
+                const _Float16* w_row = w_ptr + static_cast<std::size_t>(d) * rank;
+                for (std::uint32_t r = 0; r < rank; ++r) {
+                    g_row[r] += hv * static_cast<float>(w_row[r]);
                 }
-                ctx_gates[static_cast<std::size_t>(s) * cfg_.selector_rank + r] = acc;
             }
         }
     }
 
-    const auto sel = dflash2_select_path_cpu(anchor_token, cand_span, K, top_k, cfg_.selector_rank,
-                                             selector_a_, selector_b_, ctx_gates, cfg_.vocab_size);
+    // Inline FP16->F32 pairwise transition walk (touches only K * top_k rows of A/B).
+    DFlash2DraftResult out;
+    out.tokens.resize(K);
+    out.unary_top_logits.resize(K);
+    const bool has_pairwise = (rank > 0u &&
+                               selector_a_.size() >= static_cast<std::size_t>(cfg_.vocab_size) * rank &&
+                               selector_b_.size() >= static_cast<std::size_t>(cfg_.vocab_size) * rank);
+    const bool has_gate = (ctx_gates.size() >= static_cast<std::size_t>(K) * rank);
+    const auto* a_f16 = reinterpret_cast<const _Float16*>(selector_a_.data());
+    const auto* b_f16 = reinterpret_cast<const _Float16*>(selector_b_.data());
+    std::vector<float> gated_a(has_pairwise ? rank : 0u);
+    std::uint32_t prev_id = static_cast<std::uint32_t>(std::max<std::int32_t>(0, anchor_token));
+    for (std::uint32_t slot = 0; slot < K; ++slot) {
+        const metal::TopKCandidate* slot_cands = cand_span.data() + static_cast<std::size_t>(slot) * top_k;
+        if (!has_pairwise || prev_id >= cfg_.vocab_size) {
+            out.tokens[slot] = static_cast<std::int32_t>(slot_cands[0].token_id);
+            out.unary_top_logits[slot] = slot_cands[0].logit;
+            prev_id = slot_cands[0].token_id;
+            continue;
+        }
+        const _Float16* a_row = a_f16 + static_cast<std::size_t>(prev_id) * rank;
+        if (has_gate) {
+            const float* g_row = ctx_gates.data() + static_cast<std::size_t>(slot) * rank;
+            for (std::uint32_t r = 0; r < rank; ++r) {
+                gated_a[r] = static_cast<float>(a_row[r]) * g_row[r];
+            }
+        } else {
+            for (std::uint32_t r = 0; r < rank; ++r) {
+                gated_a[r] = static_cast<float>(a_row[r]);
+            }
+        }
+        float best_score = -std::numeric_limits<float>::infinity();
+        std::uint32_t best_idx = 0u;
+        for (std::uint32_t c = 0; c < top_k; ++c) {
+            const std::uint32_t cid = slot_cands[c].token_id;
+            float trans = 0.0f;
+            if (cid < cfg_.vocab_size) {
+                const _Float16* b_row = b_f16 + static_cast<std::size_t>(cid) * rank;
+                for (std::uint32_t r = 0; r < rank; ++r) {
+                    trans += gated_a[r] * static_cast<float>(b_row[r]);
+                }
+            }
+            const float total = slot_cands[c].logit + trans;
+            if (total > best_score || (total == best_score && cid < slot_cands[best_idx].token_id)) {
+                best_score = total;
+                best_idx = c;
+            }
+        }
+        out.tokens[slot] = static_cast<std::int32_t>(slot_cands[best_idx].token_id);
+        out.unary_top_logits[slot] = slot_cands[best_idx].logit;
+        prev_id = slot_cands[best_idx].token_id;
+    }
     const auto t1 = std::chrono::steady_clock::now();
     const double sel_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-    DFlash2DraftResult out;
-    out.tokens = sel.tokens;
-    out.unary_top_logits = sel.unary_logits;
     out.draft_gpu_ms = gpu_ms;
     out.selector_cpu_ms = sel_ms;
     return out;

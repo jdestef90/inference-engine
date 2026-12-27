@@ -358,10 +358,10 @@ private:
     TensorRef final_norm_;
     std::vector<LayerRefs> layers_;
 
-    // CPU-side low-rank selector codebooks (FP32 for fast dot products; tiny or optional).
-    std::vector<float> selector_a_; // [vocab_size, selector_rank]
-    std::vector<float> selector_b_; // [vocab_size, selector_rank]
-    std::vector<float> selector_h_; // [d_model, selector_rank]
+    // CPU-side low-rank selector codebooks stored in FP16 (halves RAM vs FP32; ~255 MiB saved at vocab=248k).
+    std::vector<std::uint16_t> selector_a_; // [vocab_size, selector_rank] F16
+    std::vector<std::uint16_t> selector_b_; // [vocab_size, selector_rank] F16
+    std::vector<std::uint16_t> selector_h_; // [d_model, selector_rank] F16
 
     std::uint32_t max_conv_mod_out_ = 0; // Max mod_proj output width across loaded layers
     // Scratch offsets inside scratch_buf_.
