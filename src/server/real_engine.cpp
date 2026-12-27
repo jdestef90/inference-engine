@@ -1549,6 +1549,13 @@ public:
         // attached Prefix Store (unless flush_prefix_state_on_shutdown()
         // already did) and releases its ledger reservation. Release the runner
         // before the store it points at.
+        if (runner_) {
+            runner_->set_hidden_state_tap(nullptr);
+        }
+        dflash2_runner_.reset();
+        hidden_tap_.release();
+        dflash2_reservation_.release();
+        dflash2_pack_.reset();
         if (runner_ && prefix_flushed_for_unload_) {
             runner_->prefix_pool().attach_prefix_store(nullptr, 0);
         }
@@ -1699,6 +1706,19 @@ private:
         try {
             const auto model_cfg = core::Qwen4ExpConfig::from_weight_pack(pack);
 
+            // Carve out DFlash 2 companion budget BEFORE sizing ExpertCache (#325).
+            if (!entry.draft_model.empty()) {
+                auto dpack = weights::WeightPack::open(entry.draft_model);
+                if (dpack.has_kv("dflash2.block_size")) {
+                    auto dcfg = core::DFlash2Config::from_weight_pack(dpack);
+                    if (dcfg.swa_window > 512u) dcfg.swa_window = 512u;
+                    const auto est = core::estimate_dflash2_companion_bytes(dcfg, dpack.file_size());
+                    dflash2_reservation_.reserve(ledger_, est);
+                    dflash2_cfg_ = std::move(dcfg);
+                    dflash2_pack_.emplace(std::move(dpack));
+                }
+            }
+
             core::ExpertStreamedLoadOptions lopts;
             // The PLE table is the second NVMe stream: it must never be pinned
             // in the dense pool, or the ~11 GiB table would blow the ledger.
@@ -1752,6 +1772,52 @@ private:
 
             open_ple_cache(pack);
             if (ple_cache_) runner_->attach_ple_cache(ple_cache_.get());
+
+            // Attach DFlash 2 companion drafter and disable nextn MTP Head (#325).
+            if (dflash2_pack_.has_value()) {
+                runner_->set_nextn_enabled(false);
+                const auto* emb_tv = moe_pool_->find_tensor("token_embd.weight");
+                const auto* out_tv = moe_pool_->find_tensor("output.weight");
+                if (emb_tv == nullptr || out_tv == nullptr) {
+                    throw std::runtime_error(
+                        "m1infer serve: qwen4exp pool missing token_embd.weight or output.weight for DFlash 2");
+                }
+                auto to_qt = [](weights::GgmlType t) -> metal::QuantType {
+                    switch (t) {
+                        case weights::GgmlType::F32: return metal::QuantType::F32;
+                        case weights::GgmlType::F16: return metal::QuantType::F16;
+                        case weights::GgmlType::Q5_0: return metal::QuantType::Q5_0;
+                        case weights::GgmlType::Q8_0: return metal::QuantType::Q8_0;
+                        case weights::GgmlType::Q4_K: return metal::QuantType::Q4_K;
+                        case weights::GgmlType::Q5_K: return metal::QuantType::Q5_K;
+                        case weights::GgmlType::Q6_K: return metal::QuantType::Q6_K;
+                        case weights::GgmlType::IQ4_XS: return metal::QuantType::IQ4_XS;
+                        case weights::GgmlType::IQ4_NL: return metal::QuantType::IQ4_NL;
+                        default: return metal::QuantType::Q8_0;
+                    }
+                };
+                dflash2_reservation_.release();
+                hidden_tap_.allocate(&ledger_, dflash2_cfg_.target_layer_ids,
+                                     dflash2_cfg_.block_size, dflash2_cfg_.d_model);
+                core::SharedTargetViews views;
+                views.token_embd_buf = moe_pool_->dense_buffer().native_buffer();
+                views.token_embd_offset = emb_tv->buffer_offset;
+                views.token_embd_type = to_qt(emb_tv->descriptor.type);
+                views.output_buf = moe_pool_->dense_buffer().native_buffer();
+                views.output_offset = out_tv->buffer_offset;
+                views.output_type = to_qt(out_tv->descriptor.type);
+                views.vocab_size = dflash2_cfg_.vocab_size;
+                views.d_model = dflash2_cfg_.d_model;
+                core::DFlash2RunnerOptions dopts;
+                dopts.shader_dir = cfg_.shader_dir;
+                dopts.no_shader_cache = cfg_.no_shader_cache;
+                dopts.shared_shader_runtime =
+                    get_shader_runtime_ ? get_shader_runtime_() : nullptr;
+                dflash2_runner_ = std::make_unique<core::DFlash2Runner>(
+                    *dflash2_pack_, views, &ledger_, dopts);
+                runner_->set_hidden_state_tap(&hidden_tap_);
+                dflash2_pack_.reset();
+            }
 
             if (!cfg_.prefix_store_dir.empty()) {
                 core::PrefixStoreConfig ps_cfg;
@@ -1919,6 +1985,11 @@ private:
 
     std::unique_ptr<core::ExpertStreamedModelPool> moe_pool_;
     std::unique_ptr<core::Qwen4ExpMetalRunner> runner_;
+    std::optional<weights::WeightPack> dflash2_pack_;
+    core::DFlash2Config dflash2_cfg_{};
+    core::DFlash2CompanionBudgetReservation dflash2_reservation_;
+    core::HiddenStateTap hidden_tap_;
+    std::unique_ptr<core::DFlash2Runner> dflash2_runner_;
     std::unique_ptr<core::PrefixStore> prefix_store_;
     bool prefix_flushed_for_unload_ = false;
     std::uint64_t next_branch_ = 1;
