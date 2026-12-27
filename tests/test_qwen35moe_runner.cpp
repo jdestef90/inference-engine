@@ -166,7 +166,9 @@ void add_layer_common(std::vector<TensorSpec>& tensors, std::mt19937& rng, std::
 
 void write_synthetic_qwen35moe_gguf(const std::filesystem::path& path,
                                     bool mixed_expert_types = false,
-                                    bool near_tied_router = false) {
+                                    bool near_tied_router = false,
+                                    float ssm_a_val = -0.05f,
+                                    float ssm_dt_bias_val = 0.1f) {
     constexpr std::uint32_t n_q = 4, n_kv = 2, d_head = 128;
     constexpr std::uint32_t ssm_k = 2, ssm_v = 4, ssm_d = 128;
     constexpr std::uint32_t ssm_inner = ssm_v * ssm_d;
@@ -182,8 +184,8 @@ void write_synthetic_qwen35moe_gguf(const std::filesystem::path& path,
     add_layer_common(tensors, rng, 0, mixed_expert_types, near_tied_router);
     tensors.push_back(make_f16_tensor("blk.0.attn_qkv.weight", {kDModel, ssm_qkv}, rng, 0.04f));
     tensors.push_back(make_f16_tensor("blk.0.attn_gate.weight", {kDModel, ssm_inner}, rng, 0.04f));
-    tensors.push_back(make_f32_tensor("blk.0.ssm_a", {ssm_v}, -0.05f));
-    tensors.push_back(make_f32_tensor("blk.0.ssm_dt.bias", {ssm_v}, 0.1f));
+    tensors.push_back(make_f32_tensor("blk.0.ssm_a", {ssm_v}, ssm_a_val));
+    tensors.push_back(make_f32_tensor("blk.0.ssm_dt.bias", {ssm_v}, ssm_dt_bias_val));
     tensors.push_back(make_f32_random("blk.0.ssm_alpha.weight", {kDModel, ssm_v}, rng, 0.1f));
     tensors.push_back(make_f32_random("blk.0.ssm_beta.weight", {kDModel, ssm_v}, rng, 0.1f));
     tensors.push_back(make_f32_tensor("blk.0.ssm_conv1d.weight", {4, ssm_qkv}, 0.25f));
@@ -1334,6 +1336,69 @@ TEST_CASE("Qwen35SuffixSpeculator matches sequential greedy decode_step with K=0
             }
         }
     }
+
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Qwen35MoeRunner verify -> rollback -> chunk_n=1 decode stays finite with fast-forgetting GDN head (#316)") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_fast_forget_316.gguf"};
+    // Strong negative decay (a_exp * softplus(dt_bias) ~ -40) produces tiny
+    // exp_g (~1e-18) where naive inverse division (ls - k*delta)/exp_g amplifies
+    // FP32 rounding error into Inf -> NaN router logits -> 0xFFFFFFFFu expert_id.
+    write_synthetic_qwen35moe_gguf(tmp.path, false, false, /*ssm_a_val=*/-40.0f,
+                                   /*ssm_dt_bias_val=*/1.0f);
+    auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    auto cfg = Qwen35Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.expert_cache_capacity_bytes_override = 16ULL * slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Qwen35MoeRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 64;
+    ropts.deferred_miss_decode = false;
+    ropts.pipeline_expert_io = false;
+    auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+
+    auto state = runner->create_prefix_state(128);
+    const std::vector<std::int32_t> prompt = {1, 2, 3, 4, 5, 6};
+    runner->prefill(prompt, state, 0);
+    const std::uint32_t pos = static_cast<std::uint32_t>(prompt.size());
+    const std::vector<std::int32_t> verify_batch = {7, 8, 9, 10};
+
+    runner->replay_rollback().ensure_for_state(state, 4u);
+    runner->replay_rollback().begin_verify(state, 4u);
+    runner->forward_verify_batch(verify_batch, pos, state, /*no_admit=*/true,
+                                 /*record_replay=*/true);
+    // Roll back 3 rejected draft tokens (t = 3, 2, 1).
+    runner->rollback_replay_to(state, /*accepted_tokens=*/1u);
+    CHECK(state.current_seq_len == pos + 1u);
+
+    // Every SSM state value must remain finite after rollback.
+    for (std::size_t i = 0; i < state.ssm_states.size(); ++i) {
+        const float* ssm = state.ssm_states[i].ssm_ptr();
+        const std::size_t n = state.ssm_states[i].ssm_bytes() / sizeof(float);
+        bool all_finite = true;
+        for (std::size_t j = 0; j < n; ++j) {
+            if (!std::isfinite(ssm[j])) {
+                all_finite = false;
+                break;
+            }
+        }
+        CHECK(all_finite);
+    }
+
+    // Subsequent chunk_n = 1 decode step must succeed without throwing
+    // "expert extent not found (... expert_id=4294967295 ...)".
+    const auto cands = runner->decode_step(11, pos + 1u, state, /*top_k=*/1);
+    REQUIRE(!cands.empty());
+    CHECK(cands[0].token_id < cfg.vocab_size);
+    CHECK(std::isfinite(cands[0].logit));
 
     runner.reset();
     pool.unload();

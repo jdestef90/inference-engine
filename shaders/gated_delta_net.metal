@@ -524,6 +524,11 @@ kernel void gdn_rollback_inverse(
 
     const uint kh = gdn_k_head(p, vh);
     const ulong ssm_row_off = (ulong(vh) * p.d_head + j) * p.d_head;
+    // Fast-forgetting GDN heads (small exp_g) make (S - k*delta)/exp_g
+    // ill-conditioned in FP32: rounding residue is amplified by 1/exp_g per
+    // unwound step, overflowing to Inf -> NaN router logits -> 0xFFFFFFFFu
+    // expert_id on the next chunk_n=1 decode step (#305/#316).
+    const float kMinStableExpG = 1e-2f;
 
     if (p.d_head == 128u) {
         device float4* s_row = reinterpret_cast<device float4*>(ssm_state + ssm_row_off);
@@ -534,8 +539,11 @@ kernel void gdn_rollback_inverse(
                 k_log + (ulong(t) * p.n_k_heads + kh) * 128u)[lane];
             const float delta = delta_log[(ulong(t) * p.n_v_heads + vh) * 128u + j];
             const float exp_g = g_log[ulong(t) * p.n_v_heads + vh];
-            if (exp_g > 0.0f) {
+            if (exp_g >= kMinStableExpG) {
                 ls = (ls - k_n * delta) / exp_g;
+                ls = select(float4(0.0f), ls, isfinite(ls));
+            } else {
+                ls = float4(0.0f);
             }
         }
 
@@ -551,10 +559,15 @@ kernel void gdn_rollback_inverse(
             const ulong k_base = (ulong(t) * p.n_k_heads + kh) * p.d_head;
             const float delta = delta_log[(ulong(t) * p.n_v_heads + vh) * p.d_head + j];
             const float exp_g = g_log[ulong(t) * p.n_v_heads + vh];
-            if (exp_g > 0.0f) {
+            if (exp_g >= kMinStableExpG) {
                 for (uint e = 0; e < n_elems; ++e) {
                     const float k_val = k_log[k_base + lane + e * 32u];
-                    ls[e] = (ls[e] - k_val * delta) / exp_g;
+                    const float val = (ls[e] - k_val * delta) / exp_g;
+                    ls[e] = isfinite(val) ? val : 0.0f;
+                }
+            } else {
+                for (uint e = 0; e < n_elems; ++e) {
+                    ls[e] = 0.0f;
                 }
             }
         }
