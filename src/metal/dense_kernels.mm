@@ -169,7 +169,7 @@ std::string mul_mv_mma_kernel_name(QuantType t) { return "kernel_mul_mv_mma_" + 
 std::string gemm_kernel_name(QuantType t) { return "gemm_" + std::string(quant_suffix(t)); }
 
 std::string embed_kernel_name(QuantType t) {
-    if (t == QuantType::IQ4_NL || t == QuantType::IQ3_S) {
+    if (t == QuantType::IQ3_S) {
         throw std::invalid_argument("unsupported QuantType in embed_kernel_name");
     }
     return "embed_lookup_" + std::string(quant_suffix(t));

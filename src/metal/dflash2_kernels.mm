@@ -91,6 +91,8 @@ struct DFlash2Kernels::Impl {
     id<MTLComputePipelineState> swa_kv_write = nil;
     id<MTLComputePipelineState> swa_gqa_attn = nil;
     id<MTLComputePipelineState> gemv_batch_q4_0 = nil;
+    id<MTLComputePipelineState> add_f16_to_f32 = nil;
+    id<MTLComputePipelineState> conv2_finish_add_f32 = nil;
 
     Impl(void* dev, ShaderRuntime& rt) {
         device = (__bridge id<MTLDevice>)dev;
@@ -99,6 +101,8 @@ struct DFlash2Kernels::Impl {
         swa_kv_write = (__bridge id<MTLComputePipelineState>)rt.compute_pipeline("dflash2_swa_kv_write_f16");
         swa_gqa_attn = (__bridge id<MTLComputePipelineState>)rt.compute_pipeline("dflash2_swa_gqa_attn_f16");
         gemv_batch_q4_0 = (__bridge id<MTLComputePipelineState>)rt.compute_pipeline("dflash2_gemv_batch_q4_0");
+        add_f16_to_f32 = (__bridge id<MTLComputePipelineState>)rt.compute_pipeline("dflash2_add_f16_to_f32");
+        conv2_finish_add_f32 = (__bridge id<MTLComputePipelineState>)rt.compute_pipeline("dflash2_conv2_finish_add_f32");
     }
 };
 
@@ -255,6 +259,50 @@ void DFlash2Kernels::encode_gemv_batch_q4_0(void* encoder_or_cb,
     [enc setBytes:&p length:sizeof(p) atIndex:3];
     const NSUInteger tg = std::min<NSUInteger>(256, impl_->gemv_batch_q4_0.maxTotalThreadsPerThreadgroup);
     [enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    finish_encoder(enc, owns);
+}
+
+void DFlash2Kernels::encode_conv2_finish_add_f32(void* encoder_or_cb,
+                                                 const void* x_buf, std::size_t x_offset,
+                                                 const void* base_w_buf, std::size_t base_w_offset,
+                                                 const void* mod_delta_buf, std::size_t mod_delta_offset,
+                                                 void* dst_f32_buf, std::size_t dst_f32_offset,
+                                                 std::uint32_t M,
+                                                 std::uint32_t dim,
+                                                 std::uint32_t groups,
+                                                 std::uint32_t site) {
+    const std::uint32_t total = M * dim;
+    if (total == 0u) return;
+    if (groups == 0u || dim % groups != 0u) {
+        throw std::invalid_argument("dflash2_conv2_finish_add_f32: dim must be divisible by groups");
+    }
+    bool owns = false;
+    id<MTLComputeCommandEncoder> enc = acquire_encoder(encoder_or_cb, owns);
+    DFlash2DynamicConv2Params p{M, dim, groups, dim / groups, 1u, site};
+    [enc setComputePipelineState:impl_->conv2_finish_add_f32];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(x_buf) offset:x_offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(base_w_buf) offset:base_w_offset atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(mod_delta_buf) offset:mod_delta_offset atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)dst_f32_buf offset:dst_f32_offset atIndex:3];
+    [enc setBytes:&p length:sizeof(p) atIndex:4];
+    const NSUInteger tg = std::min<NSUInteger>(256, impl_->conv2_finish_add_f32.maxTotalThreadsPerThreadgroup);
+    [enc dispatchThreads:MTLSizeMake(total, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    finish_encoder(enc, owns);
+}
+
+void DFlash2Kernels::encode_add_f16_to_f32(void* encoder_or_cb,
+                                            void* dst_f32_buf, std::size_t dst_f32_offset,
+                                            const void* src_f16_buf, std::size_t src_f16_offset,
+                                            std::uint32_t count) {
+    if (count == 0u) return;
+    bool owns = false;
+    id<MTLComputeCommandEncoder> enc = acquire_encoder(encoder_or_cb, owns);
+    [enc setComputePipelineState:impl_->add_f16_to_f32];
+    [enc setBuffer:(__bridge id<MTLBuffer>)dst_f32_buf offset:dst_f32_offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(src_f16_buf) offset:src_f16_offset atIndex:1];
+    [enc setBytes:&count length:sizeof(count) atIndex:2];
+    const NSUInteger tg = std::min<NSUInteger>(256, impl_->add_f16_to_f32.maxTotalThreadsPerThreadgroup);
+    [enc dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     finish_encoder(enc, owns);
 }
 

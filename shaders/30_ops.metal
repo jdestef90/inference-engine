@@ -468,3 +468,22 @@ kernel void embed_lookup_iq4_xs(device const block_iq4_xs* embd [[buffer(0)]],
     const float v = float(b->d) * float(ls) * float(kvalues_iq4nl[q]);
     store_act_f32(out, gid, v, (p.flags & 1u) != 0);
 }
+
+kernel void embed_lookup_iq4_nl(device const block_iq4_nl* embd [[buffer(0)]],
+                                device const uint* token_ids [[buffer(1)]],
+                                device void* out [[buffer(2)]],
+                                constant EmbedParams& p [[buffer(3)]],
+                                uint gid [[thread_position_in_grid]]) {
+    const uint total = p.n_tokens * p.n_embd;
+    if (gid >= total) return;
+    const uint tok = gid / p.n_embd;
+    const uint col = gid % p.n_embd;
+    const uint row = token_ids[tok];
+    const uint nb = p.n_embd / QK8_0;
+    device const block_iq4_nl* b = embd + size_t(row) * nb + (col / QK8_0);
+    const uint l = col & 31u;
+    const uint qb = b->qs[l & 15u];
+    const uint q = (l >= 16u) ? (qb >> 4) : (qb & 0x0Fu);
+    const float v = float(b->d) * float(kvalues_iq4nl[q]);
+    store_act_f32(out, gid, v, (p.flags & 1u) != 0);
+}

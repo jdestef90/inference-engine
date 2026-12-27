@@ -914,7 +914,7 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
     void* enc = dense_->begin_compute_encoder(cb);
 
     const bool is_hf_dflash2 = !layers_.empty() && layers_[0].pre_attn_conv.base_per_channel;
-    const bool use_f32_res = !is_hf_dflash2 && !(layers_.size() > 0 && (layers_[0].attn_o.is_q4_0 || layers_[0].ffn_down.is_q4_0));
+    const bool use_f32_res = !(layers_.size() > 0 && (layers_[0].attn_o.is_q4_0 || layers_[0].ffn_down.is_q4_0));
 
     // 1. Borrowed target token embedding lookup: [M, d_model] -> off_x_.
     dense_->encode_embed_lookup(enc, target_views_.token_embd_type,
@@ -1061,20 +1061,20 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
         // Output projection + (`finish` reusing cached `off_conv_mod_`) + residual add.
         if (is_hf_dflash2) {
             encode_proj(enc, lr.attn_o, sb, off_attn_, sb, off_proj_, M, cfg_.d_model, cfg_.q_dim(), true, true);
-            std::size_t attn_res_off = off_proj_;
-            if (lr.post_attn_conv.base_w.buf != nullptr) {
+            if (lr.post_attn_conv.base_w.buf != nullptr && use_f32_res) {
                 const std::uint32_t groups = (lr.post_attn_conv.groups > 0u) ? lr.post_attn_conv.groups : cfg_.conv_groups;
-                df_kernels_->encode_dynamic_causal_conv2_f16(
+                df_kernels_->encode_conv2_finish_add_f32(
                     enc, sb, off_proj_,
                     lr.post_attn_conv.base_w.buf, lr.post_attn_conv.base_w.offset,
                     sb, off_conv_mod_,
-                    sb, off_conv_out_,
-                    M, cfg_.d_model, groups,
-                    /*base_per_channel=*/true, /*site=*/1u);
-                attn_res_off = off_conv_out_;
+                    sb, off_x_,
+                    M, cfg_.d_model, groups, /*site=*/1u);
+            } else if (use_f32_res) {
+                df_kernels_->encode_add_f16_to_f32(enc, sb, off_x_, sb, off_proj_, M * cfg_.d_model);
+            } else {
+                dense_->encode_residual_add(enc, sb, off_x_, sb, off_proj_, sb, off_x_,
+                                            M * cfg_.d_model, 1.0f, /*io_is_f16=*/true);
             }
-            dense_->encode_residual_add(enc, sb, off_x_, sb, attn_res_off, sb, off_x_,
-                                        M * cfg_.d_model, 1.0f, /*io_is_f16=*/true);
         } else if (lr.attn_o.is_q4_0) {
             encode_proj(enc, lr.attn_o, sb, off_attn_, sb, off_proj_, M, cfg_.d_model, cfg_.q_dim(), true, true);
             dense_->encode_residual_add(enc, sb, off_x_, sb, off_proj_, sb, off_x_,
@@ -1098,24 +1098,25 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
 
         // SwiGLU MLP + (`finish` reusing cached `off_conv_mod_` on HF DFlash 2).
         if (is_hf_dflash2) {
-            encode_proj(enc, lr.ffn_gate, sb, mlp_in_off, sb, off_gate_, M, cfg_.d_ff, cfg_.d_model, true, true);
-            encode_proj(enc, lr.ffn_up, sb, mlp_in_off, sb, off_up_, M, cfg_.d_ff, cfg_.d_model, true, true);
-            dense_->encode_swiglu(enc, sb, off_gate_, sb, off_up_, sb, off_mlp_act_, M * cfg_.d_ff, true);
-            encode_proj(enc, lr.ffn_down, sb, off_mlp_act_, sb, off_proj_, M, cfg_.d_model, cfg_.d_ff, true, true);
-            std::size_t mlp_res_off = off_proj_;
-            if (lr.post_mlp_conv.base_w.buf != nullptr) {
+            // F32 MLP intermediates + fused FP32 conv finish prevent BF16->FP16 overflow (Qwen4 down_proj norm up to 32.05).
+            encode_proj(enc, lr.ffn_gate, sb, mlp_in_off, sb, off_gate_, M, cfg_.d_ff, cfg_.d_model, true, false);
+            encode_proj(enc, lr.ffn_up, sb, mlp_in_off, sb, off_up_, M, cfg_.d_ff, cfg_.d_model, true, false);
+            dense_->encode_swiglu(enc, sb, off_gate_, sb, off_up_, sb, off_mlp_act_, M * cfg_.d_ff, false);
+            encode_proj(enc, lr.ffn_down, sb, off_mlp_act_, sb, off_proj_, M, cfg_.d_model, cfg_.d_ff, false, true);
+            if (lr.post_mlp_conv.base_w.buf != nullptr && use_f32_res) {
                 const std::uint32_t groups = (lr.post_mlp_conv.groups > 0u) ? lr.post_mlp_conv.groups : cfg_.conv_groups;
-                df_kernels_->encode_dynamic_causal_conv2_f16(
+                df_kernels_->encode_conv2_finish_add_f32(
                     enc, sb, off_proj_,
                     lr.post_mlp_conv.base_w.buf, lr.post_mlp_conv.base_w.offset,
                     sb, off_conv_mod_,
-                    sb, off_conv_out_,
-                    M, cfg_.d_model, groups,
-                    /*base_per_channel=*/true, /*site=*/1u);
-                mlp_res_off = off_conv_out_;
+                    sb, off_x_,
+                    M, cfg_.d_model, groups, /*site=*/1u);
+            } else if (use_f32_res) {
+                df_kernels_->encode_add_f16_to_f32(enc, sb, off_x_, sb, off_proj_, M * cfg_.d_model);
+            } else {
+                dense_->encode_residual_add(enc, sb, off_x_, sb, off_proj_, sb, off_x_,
+                                            M * cfg_.d_model, 1.0f, /*io_is_f16=*/true);
             }
-            dense_->encode_residual_add(enc, sb, off_x_, sb, mlp_res_off, sb, off_x_,
-                                        M * cfg_.d_model, 1.0f, /*io_is_f16=*/true);
         } else if (lr.ffn_gate.is_q4_0 || lr.ffn_up.is_q4_0 || lr.ffn_down.is_q4_0) {
             encode_proj(enc, lr.ffn_gate, sb, mlp_in_off, sb, off_gate_, M, cfg_.d_ff, cfg_.d_model, true, true);
             encode_proj(enc, lr.ffn_up, sb, mlp_in_off, sb, off_up_, M, cfg_.d_ff, cfg_.d_model, true, true);

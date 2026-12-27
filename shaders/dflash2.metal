@@ -104,6 +104,44 @@ kernel void dflash2_dynamic_causal_conv2_f16(
     out[tid] = half(k0 * x_curr + k1 * x_prev);
 }
 
+// Fused output-side two-tap dynamic causal conv + residual add directly into FP32 `dst_f32`:
+//   dst_f32[m, d] += k0 * float(x[m, d]) + k1 * (m > 0 ? float(x[m-1, d]) : 0)
+// Eliminates BF16->FP16 overflow on Qwen4 L4 (proj * mod can exceed 65504) and fuses 2 dispatches into 1.
+kernel void dflash2_conv2_finish_add_f32(
+    device const half* x [[buffer(0)]],
+    device const half* base_w [[buffer(1)]],
+    device const half* mod_delta [[buffer(2)]],
+    device float* dst_f32 [[buffer(3)]],
+    constant DFlash2DynamicConv2Params& p [[buffer(4)]],
+    uint tid [[thread_position_in_grid]]) {
+    const uint total = p.M * p.dim;
+    if (tid >= total) {
+        return;
+    }
+    const uint m = tid / p.dim;
+    const uint d = tid - m * p.dim;
+    const uint g = d / p.group_size;
+    const ulong base_site = ulong(p.site) * 2ul * p.dim;
+    const ulong mod_row = ulong(m) * 4ul * p.groups + ulong(p.site) * 2ul * p.groups;
+    const float k0 = float(base_w[base_site + d]) + float(mod_delta[mod_row + g]);
+    const float k1 = float(base_w[base_site + p.dim + d]) + float(mod_delta[mod_row + p.groups + g]);
+    const float x_curr = float(x[tid]);
+    const float x_prev = (m > 0u) ? float(x[(m - 1u) * p.dim + d]) : 0.0f;
+    dst_f32[tid] += k0 * x_curr + k1 * x_prev;
+}
+
+// Residual accumulation from FP16 sublayer output into FP32 residual stream:
+//   dst_f32[i] += float(src_f16[i])
+// Prevents BF16->FP16 overflow (max 65504) on Qwen4/Qwen3.6 DFlash 2 residual streams.
+kernel void dflash2_add_f16_to_f32(
+    device float* dst_f32 [[buffer(0)]],
+    device const half* src_f16 [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]) {
+    if (tid >= count) return;
+    dst_f32[tid] += float(src_f16[tid]);
+}
+
 // Writes M rows of K and V into the bounded circular SWA KV ring buffer.
 kernel void dflash2_swa_kv_write_f16(
     device const half* k_in [[buffer(0)]],

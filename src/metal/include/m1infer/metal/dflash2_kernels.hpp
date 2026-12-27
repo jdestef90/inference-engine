@@ -79,6 +79,23 @@ public:
                                 std::uint32_t K,
                                 bool add_to_y = false);
 
+    // Fused output-side dynamic causal conv (site=1) + residual add straight into FP32 dst_f32.
+    void encode_conv2_finish_add_f32(void* encoder_or_cb,
+                                     const void* x_buf, std::size_t x_offset,
+                                     const void* base_w_buf, std::size_t base_w_offset,
+                                     const void* mod_delta_buf, std::size_t mod_delta_offset,
+                                     void* dst_f32_buf, std::size_t dst_f32_offset,
+                                     std::uint32_t M,
+                                     std::uint32_t dim,
+                                     std::uint32_t groups,
+                                     std::uint32_t site = 1u);
+
+    // Residual add: dst_f32[i] += float(src_f16[i]).
+    void encode_add_f16_to_f32(void* encoder_or_cb,
+                               void* dst_f32_buf, std::size_t dst_f32_offset,
+                               const void* src_f16_buf, std::size_t src_f16_offset,
+                               std::uint32_t count);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
