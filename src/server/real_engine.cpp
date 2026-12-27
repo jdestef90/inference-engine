@@ -1707,8 +1707,11 @@ private:
             const auto model_cfg = core::Qwen4ExpConfig::from_weight_pack(pack);
 
             // Carve out DFlash 2 companion budget BEFORE sizing ExpertCache (#325).
-            if (!entry.draft_model.empty()) {
-                auto dpack = weights::WeightPack::open(entry.draft_model);
+            const std::filesystem::path draft_path =
+                entry.draft_model.empty() ? cfg_.draft_model_path
+                                          : std::filesystem::path(entry.draft_model);
+            if (!draft_path.empty()) {
+                auto dpack = weights::WeightPack::open(draft_path);
                 if (dpack.has_kv("dflash2.block_size")) {
                     auto dcfg = core::DFlash2Config::from_weight_pack(dpack);
                     if (dcfg.swa_window > 512u) dcfg.swa_window = 512u;
