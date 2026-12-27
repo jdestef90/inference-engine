@@ -21,6 +21,7 @@ target_sources(m1infer_core
     gemma4moe_runner.cpp
     gemma4_mtp.cpp
     dflash2_runner.cpp
+    dflash2_speculator.cpp
     sampler.cpp
     spec_policy.cpp
     suffix_drafter.cpp

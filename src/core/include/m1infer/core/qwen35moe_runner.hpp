@@ -200,6 +200,10 @@ public:
     void set_hidden_state_tap(HiddenStateTap* tap) noexcept { hidden_tap_ = tap; }
     HiddenStateTap* hidden_state_tap() const noexcept { return hidden_tap_; }
 
+    // Borrowed read-only slices for zero-duplicate-VRAM companion drafters (#324).
+    const TensorSlice& token_embd_slice() const noexcept { return token_embd_; }
+    const TensorSlice& output_weight_slice() const noexcept { return output_weight_; }
+
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
         metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) const;
