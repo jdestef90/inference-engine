@@ -60,10 +60,11 @@ ExpertStreamedBudget compute_expert_streamed_budget(const MemoryLedger& ledger,
 
     const std::uint64_t fixed = b.pinned_bytes + b.staging_ring_bytes + b.scratch_bytes +
                                 b.prefix_state_cap_bytes;
-    if (fixed > b.ceiling_bytes) {
+    const std::uint64_t available = ledger.available_bytes();
+    if (fixed > available) {
         throw std::bad_alloc();
     }
-    b.expert_cache_capacity_bytes = b.ceiling_bytes - fixed;
+    b.expert_cache_capacity_bytes = available - fixed;
     return b;
 }
 

@@ -1,6 +1,7 @@
 #include <m1infer/server/generation_engine.hpp>
 #include <m1infer/server/spec_turn_driver.hpp>
 
+#include <m1infer/core/dflash2_speculator.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/gemma4_mtp.hpp>
 #include <m1infer/core/gemma4_runner.hpp>
@@ -205,7 +206,23 @@ struct Qwen35Traits {
     using PrefixPool = core::Qwen35PrefixPool;
 
     struct ExtraState {
-        void unload() {}
+        std::optional<weights::WeightPack> dflash2_pack;
+        core::DFlash2Config dflash2_cfg;
+        core::DFlash2CompanionBudgetReservation dflash2_reservation;
+        core::HiddenStateTap hidden_tap;
+        std::unique_ptr<core::DFlash2Runner> dflash2_runner;
+        core::Qwen35MoeRunner* attached_target = nullptr;
+
+        void unload() {
+            if (attached_target != nullptr) {
+                attached_target->set_hidden_state_tap(nullptr);
+                attached_target = nullptr;
+            }
+            dflash2_runner.reset();
+            hidden_tap.release();
+            dflash2_reservation.release();
+            dflash2_pack.reset();
+        }
     };
 
     static constexpr const char* kSystemMarker = "<|im_start|>system";
@@ -230,8 +247,69 @@ struct Qwen35Traits {
     static void load_extra(const RealEngineConfig&, const core::ModelDescriptor&,
                            core::MemoryLedger&, const core::RamResidentModelPool&,
                            const DenseRunner&, ExtraState&, metal::ShaderRuntime*) {}
-    static void load_moe_extra(const RealEngineConfig&, const core::ModelDescriptor&,
-                               core::MemoryLedger&, ExtraState&, metal::ShaderRuntime*) {}
+    static void load_moe_extra(const RealEngineConfig& cfg,
+                               const core::ModelDescriptor& entry,
+                               core::MemoryLedger& ledger,
+                               ExtraState& extra,
+                               metal::ShaderRuntime*) {
+        // Opt-in DFlash 2 companion drafter (Spec #315 / Ticket #324):
+        // models.json `draft_model` wins over --draft-model. Carve out
+        // draft weights + SWA KV ring + hidden-state tap + scratch from the
+        // shared MemoryLedger BEFORE ExpertStreamedModelPool::load runs
+        // compute_expert_streamed_budget(...), mirroring qwen2 / gemma4-assistant.
+        const std::filesystem::path draft_path =
+            entry.draft_model.empty() ? cfg.draft_model_path
+                                      : std::filesystem::path(entry.draft_model);
+        if (draft_path.empty()) return;
+        auto pack = weights::WeightPack::open(draft_path);
+        if (!pack.has_kv("dflash2.block_size")) return;
+
+        core::DFlash2Config dcfg = core::DFlash2Config::from_weight_pack(pack);
+        std::uint64_t draft_weights_bytes = 0;
+        for (const auto& t : pack.dense_tensors()) {
+            draft_weights_bytes =
+                ((draft_weights_bytes + 31ULL) / 32ULL) * 32ULL + t.byte_size;
+        }
+        const auto est = core::estimate_dflash2_companion_bytes(dcfg, draft_weights_bytes);
+        extra.dflash2_reservation.reserve(ledger, est);
+        extra.dflash2_cfg = std::move(dcfg);
+        extra.dflash2_pack.emplace(std::move(pack));
+    }
+    static void attach_moe_extra(const RealEngineConfig& cfg,
+                                 core::MemoryLedger& ledger,
+                                 const core::ExpertStreamedModelPool&,
+                                 MoeRunner& moe_runner,
+                                 ExtraState& extra,
+                                 metal::ShaderRuntime* shared_shader_runtime) {
+        if (!extra.dflash2_pack.has_value()) return;
+        core::SharedTargetViews views;
+        const auto& embd = moe_runner.token_embd_slice();
+        const auto& out_w = moe_runner.output_weight_slice();
+        views.token_embd_buf = embd.mtl_buffer;
+        views.token_embd_offset = embd.offset;
+        views.token_embd_type = embd.qtype;
+        views.output_buf = out_w.mtl_buffer;
+        views.output_offset = out_w.offset;
+        views.output_type = out_w.qtype;
+        views.vocab_size = moe_runner.vocab_size();
+        views.d_model = moe_runner.config().d_model;
+
+        // Release pre-reservation right before exact runner + tap allocations
+        // so bytes are never double-counted in MemoryLedger.
+        extra.dflash2_reservation.release();
+        extra.hidden_tap.allocate(&ledger, extra.dflash2_cfg.target_layer_ids,
+                                  extra.dflash2_cfg.block_size,
+                                  extra.dflash2_cfg.d_model);
+        core::DFlash2RunnerOptions dopts;
+        dopts.shader_dir = cfg.shader_dir;
+        dopts.no_shader_cache = cfg.no_shader_cache;
+        dopts.shared_shader_runtime = shared_shader_runtime;
+        extra.dflash2_runner = std::make_unique<core::DFlash2Runner>(
+            *extra.dflash2_pack, views, &ledger, dopts);
+        moe_runner.set_hidden_state_tap(&extra.hidden_tap);
+        extra.attached_target = &moe_runner;
+        extra.dflash2_pack.reset();
+    }
     template <typename EmitFn, typename EnsurePagesFn>
     static bool run_mtp_decode(ExtraState&, DenseRunner&, PrefixPool&,
                                core::ActivePrefixState&,
@@ -244,16 +322,59 @@ struct Qwen35Traits {
         return false;
     }
     template <typename EmitFn, typename EnsurePagesFn>
-    static bool run_moe_speculative(ExtraState&, MoeRunner&, PrefixPool&,
-                                    core::ActivePrefixState&,
-                                    std::span<const std::int32_t>,
-                                    const std::optional<core::AdaptiveSpecConfig>&,
-                                    const ResolvedSampling&, const core::SamplingParams&,
-                                    std::uint32_t, std::uint32_t,
-                                    std::vector<std::int32_t>&,
-                                    const GenerationCallbacks&, GenerationResult&,
-                                    EmitFn&&, EnsurePagesFn&&, std::uint32_t&, bool&, bool&) {
-        return false;
+    static bool run_moe_speculative(ExtraState& extra, MoeRunner& runner, PrefixPool&,
+                                    core::ActivePrefixState& state,
+                                    std::span<const std::int32_t> prompt_ids,
+                                    const std::optional<core::AdaptiveSpecConfig>& spec_config,
+                                    const ResolvedSampling& sampling,
+                                    const core::SamplingParams& params,
+                                    std::uint32_t, std::uint32_t gen_cap,
+                                    std::vector<std::int32_t>& generated,
+                                    const GenerationCallbacks& callbacks,
+                                    GenerationResult& result,
+                                    EmitFn&& emit_token, EnsurePagesFn&& ensure_pages,
+                                    std::uint32_t& pos, bool& hit_length, bool& budget_cut) {
+        if (!extra.dflash2_runner || sampling.temperature != 0.0f || generated.empty()) {
+            return false;
+        }
+        core::AdaptiveSpecConfig k_cfg = resolve_spec_config(
+            spec_config, core::AdaptiveSpecConfig::dflash2_default());
+        const std::uint32_t runner_max_k = extra.dflash2_runner->config().max_draft_tokens();
+        if (runner_max_k > 0u && k_cfg.max_k > runner_max_k) {
+            k_cfg.max_k = runner_max_k;
+        }
+        if (k_cfg.initial_k != core::kAdaptiveSpecInitialKUnset &&
+            k_cfg.initial_k > k_cfg.max_k) {
+            k_cfg.initial_k = k_cfg.max_k;
+        }
+        core::SuffixDrafterConfig scfg = core::DFlash2Speculator::default_suffix_config();
+        scfg.max_k = k_cfg.max_k;
+
+        core::DFlash2RunnerAdapter draft_adapter(*extra.dflash2_runner, extra.hidden_tap);
+        core::Qwen35DFlash2TargetAdapter target_adapter(runner, state, k_cfg.max_k + 1u);
+        core::DFlash2Speculator spec(target_adapter, draft_adapter, k_cfg, scfg);
+        spec.reset(prompt_ids, generated.back());
+
+        SpecTurnHooks hooks;
+        hooks.current_seq_len = [&state]() -> std::uint32_t {
+            return state.current_seq_len;
+        };
+        hooks.step_round = [&spec](std::uint32_t remaining) -> std::vector<std::int32_t> {
+            return spec.step(remaining).emitted;
+        };
+        hooks.rollback_to_index = [&spec](std::uint32_t keep_emitted) -> std::uint32_t {
+            return spec.rollback_emitted_tail(keep_emitted);
+        };
+        hooks.stats = [&spec]() -> const core::SpecDecodeStats& {
+            return spec.stats();
+        };
+        hooks.max_draft_k = spec.adaptive_k().config().max_k;
+        hooks.log_opts = SpecTurnLogOptions{"dflash2-spec", "M1INFER_STAGE_PROFILE", nullptr};
+
+        return drive_speculative_turn(
+            hooks, params.stop_tokens, gen_cap, generated, callbacks, result,
+            std::forward<EmitFn>(emit_token), std::forward<EnsurePagesFn>(ensure_pages),
+            pos, hit_length, budget_cut);
     }
 };
 
@@ -319,6 +440,12 @@ struct Qwen3NextTraits : Qwen35Traits {
         extra.draft_runner = core::Qwen2DraftRunner::load(draft_gguf, ledger, dopts);
         extra.draft_sync.clear();
     }
+    static void attach_moe_extra(const RealEngineConfig&,
+                                 core::MemoryLedger&,
+                                 const core::ExpertStreamedModelPool&,
+                                 MoeRunner&,
+                                 ExtraState&,
+                                 metal::ShaderRuntime*) {}
 
     template <typename EmitFn, typename EnsurePagesFn>
     static bool run_moe_speculative(ExtraState& extra, MoeRunner& runner, PrefixPool& prefix_pool,
@@ -501,6 +628,9 @@ struct Gemma4Traits {
     }
     static void load_moe_extra(const RealEngineConfig&, const core::ModelDescriptor&,
                                core::MemoryLedger&, ExtraState&, metal::ShaderRuntime*) {}
+    static void attach_moe_extra(const RealEngineConfig&, core::MemoryLedger&,
+                                 const core::ExpertStreamedModelPool&, MoeRunner&,
+                                 ExtraState&, metal::ShaderRuntime*) {}
     template <typename EmitFn, typename EnsurePagesFn>
     static bool run_moe_speculative(ExtraState&, MoeRunner&, PrefixPool&,
                                     core::ActivePrefixState&,
@@ -928,6 +1058,7 @@ private:
                 ropts, [this](const MoeRunnerOptions& opts) {
                     return std::make_unique<MoeRunner>(*moe_pool_, moe_cfg_, &ledger_, opts);
                 });
+            Traits::attach_moe_extra(cfg_, ledger_, *moe_pool_, *moe_runner_, extra_, shared_rt);
             if (chunk_override_set_ && desired_chunk_tokens_ != ropts.max_chunk_tokens) {
                 moe_runner_->set_max_chunk_tokens(
                     std::min(desired_chunk_tokens_, ropts.max_chunk_tokens));

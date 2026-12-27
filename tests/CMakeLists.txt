@@ -400,6 +400,11 @@ m1infer_add_test(test_qwen2_draft_runner
   SOURCES test_qwen2_draft_runner.cpp
   LIBS m1infer::core)
 
+# DFlash 2 coexistence speculator & companion MemoryLedger carve-out (#324).
+m1infer_add_test(test_dflash2_speculator
+  SOURCES test_dflash2_speculator.cpp
+  LIBS m1infer::core)
+
 m1infer_add_test(test_gemma4moe_runner
   SOURCES test_gemma4moe_runner.cpp
   LIBS m1infer::core m1infer::server)

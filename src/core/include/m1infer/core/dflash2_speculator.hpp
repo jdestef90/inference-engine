@@ -1,0 +1,236 @@
+#pragma once
+
+#include <m1infer/core/dflash2_runner.hpp>
+#include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/spec_policy.hpp>
+#include <m1infer/core/suffix_drafter.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace m1infer::core {
+
+class ExpertCache;
+class Qwen35MoeRunner;
+struct ActivePrefixState;
+
+// Conservative page-aligned scratch estimate for DFlash 2 draft activations +
+// selector workspace (M <= 8) when carving out MemoryLedger before target
+// compute_expert_streamed_budget(...).
+inline constexpr std::uint64_t kDFlash2DefaultScratchBytes = 16ULL * 1024ULL * 1024ULL;
+
+struct DFlash2BudgetEstimate {
+    std::uint64_t weights_bytes = 0;
+    std::uint64_t swa_kv_ring_bytes = 0;
+    std::uint64_t tap_bytes = 0;
+    std::uint64_t scratch_bytes = 0;
+
+    std::uint64_t total_bytes() const noexcept {
+        return weights_bytes + swa_kv_ring_bytes + tap_bytes + scratch_bytes;
+    }
+};
+
+// Computes the page-aligned companion-model MemoryLedger footprint for DFlash 2
+// (weights + SWA KV ring + hidden-state tap buffer + draft/selector scratch).
+DFlash2BudgetEstimate estimate_dflash2_companion_bytes(
+    const DFlash2Config& cfg,
+    std::uint64_t weights_bytes,
+    std::uint64_t scratch_bytes = kDFlash2DefaultScratchBytes) noexcept;
+
+// RAII pre-reservation that carves DFlash 2 companion bytes out of the shared
+// MemoryLedger BEFORE compute_expert_streamed_budget(...) runs, mirroring the
+// qwen2 draft / gemma4-assistant lifecycle in real_engine.cpp.
+// Released either right before DFlash2Runner + HiddenStateTap perform their exact
+// reservations (no double-counting) or automatically on error / unload (0 leaks).
+class DFlash2CompanionBudgetReservation {
+public:
+    DFlash2CompanionBudgetReservation() = default;
+    ~DFlash2CompanionBudgetReservation() noexcept;
+
+    DFlash2CompanionBudgetReservation(const DFlash2CompanionBudgetReservation&) = delete;
+    DFlash2CompanionBudgetReservation& operator=(const DFlash2CompanionBudgetReservation&) = delete;
+    DFlash2CompanionBudgetReservation(DFlash2CompanionBudgetReservation&& other) noexcept;
+    DFlash2CompanionBudgetReservation& operator=(DFlash2CompanionBudgetReservation&& other) noexcept;
+
+    void reserve(MemoryLedger& ledger, const DFlash2BudgetEstimate& estimate);
+    void release() noexcept;
+
+    bool active() const noexcept { return ledger_ != nullptr && total_reserved_bytes() > 0u; }
+    std::uint64_t weights_reserved_bytes() const noexcept { return weights_reserved_; }
+    std::uint64_t kv_reserved_bytes() const noexcept { return kv_reserved_; }
+    std::uint64_t scratch_reserved_bytes() const noexcept { return scratch_reserved_; }
+    std::uint64_t total_reserved_bytes() const noexcept {
+        return weights_reserved_ + kv_reserved_ + scratch_reserved_;
+    }
+
+private:
+    MemoryLedger* ledger_ = nullptr;
+    std::uint64_t weights_reserved_ = 0;
+    std::uint64_t kv_reserved_ = 0;
+    std::uint64_t scratch_reserved_ = 0;
+};
+
+// Abstract draft-side interface for DFlash2Speculator so coexistence policy and
+// rollback can be unit-tested deterministically without a 35B checkpoint.
+class DFlash2DraftBackend {
+public:
+    virtual ~DFlash2DraftBackend() = default;
+    virtual std::uint32_t max_draft_tokens() const noexcept = 0;
+    virtual std::vector<std::int32_t> draft_block(std::int32_t anchor_token,
+                                                  std::uint32_t anchor_pos,
+                                                  std::uint32_t draft_k) = 0;
+    virtual void reset() noexcept = 0;
+};
+
+// Abstract target-side interface matching Qwen35MoeRunner's ReplaySSM verify
+// and rollback seam.
+class DFlash2TargetBackend {
+public:
+    virtual ~DFlash2TargetBackend() = default;
+    virtual std::uint32_t current_seq_len() const noexcept = 0;
+    virtual void forward_verify_batch(std::span<const std::int32_t> tokens,
+                                      std::uint32_t start_pos) = 0;
+    virtual std::int32_t greedy_at_row(std::uint32_t row) = 0;
+    virtual std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens) = 0;
+    virtual void rollback_replay_to(std::uint32_t accepted_tokens) = 0;
+    virtual void commit_replay() = 0;
+    virtual std::int32_t decode_greedy_single(std::int32_t token, std::uint32_t pos) = 0;
+    virtual double expert_cache_hit_rate() const noexcept { return -1.0; }
+};
+
+struct DFlash2SpecRoundResult {
+    std::vector<std::int32_t> emitted;
+    std::uint32_t drafted = 0;
+    std::uint32_t accepted = 0;
+    std::uint32_t k_used = 0;
+    bool used_suffix = false;
+    bool used_dflash2 = false;
+    bool used_fallback = false;
+    bool rolled_back = false;
+};
+
+// Coexistence speculator combining:
+//   1. SuffixDrafter (0 ms, 0 GPU cost for copy/repetition spans)
+//   2. DFlash2Runner (single-CB parallel block-diffusion draft on suffix miss)
+//   3. M=1 target decode fallback when AdaptiveDraftController drops to K = 0
+//
+// Defaults to max_k = 5 (M <= 6 verify batch).
+class DFlash2Speculator {
+public:
+    DFlash2Speculator(DFlash2TargetBackend& target,
+                      DFlash2DraftBackend& draft,
+                      const AdaptiveSpecConfig& adaptive_cfg = AdaptiveSpecConfig::dflash2_default(),
+                      const SuffixDrafterConfig& suffix_cfg = default_suffix_config());
+
+    static SuffixDrafterConfig default_suffix_config() noexcept {
+        SuffixDrafterConfig cfg;
+        cfg.max_k = 5;
+        return cfg;
+    }
+
+    void reset(std::span<const std::int32_t> prefilled_prefix, std::int32_t pending_token);
+
+    DFlash2SpecRoundResult step(std::uint32_t max_new_tokens);
+
+    // Mid-round rollback contract matching SpecTurnHooks::rollback_to_index.
+    // Keeps the first `keep_emitted` tokens (0-based index of the stop/budget-cut
+    // token in the most recent round's emitted vector) and cleanly trims/resets
+    // target replay, suffix drafter history, and draft KV ring state.
+    std::uint32_t rollback_emitted_tail(std::uint32_t keep_emitted);
+
+    std::uint32_t position() const noexcept { return pos_; }
+    std::int32_t pending_token() const noexcept { return pending_token_; }
+    const SpecDecodeStats& stats() const noexcept { return stats_; }
+    const AdaptiveDraftController& adaptive_k() const noexcept { return adaptive_k_; }
+    const SuffixDrafter& suffix_drafter() const noexcept { return suffix_drafter_; }
+
+    std::uint64_t suffix_hit_rounds() const noexcept { return suffix_hit_rounds_; }
+    std::uint64_t dflash2_rounds() const noexcept { return dflash2_rounds_; }
+    std::uint64_t fallback_rounds() const noexcept { return fallback_rounds_; }
+
+private:
+    void rebuild_suffix_drafter_to_kept_history(std::size_t kept_len);
+
+    DFlash2TargetBackend& target_;
+    DFlash2DraftBackend& draft_;
+    AdaptiveDraftController adaptive_k_;
+    SuffixDrafter suffix_drafter_;
+
+    std::uint32_t pos_ = 0;
+    std::int32_t pending_token_ = 0;
+    bool initialized_ = false;
+
+    SpecDecodeStats stats_;
+    std::uint64_t suffix_hit_rounds_ = 0;
+    std::uint64_t dflash2_rounds_ = 0;
+    std::uint64_t fallback_rounds_ = 0;
+
+    std::vector<std::int32_t> suffix_scratch_;
+    std::vector<std::int32_t> batch_scratch_;
+
+    // Committed token history (prefix + accepted emitted tokens + pending) for
+    // exact suffix reconstruction on mid-round stop/budget-cut rollback.
+    std::vector<std::int32_t> committed_history_;
+
+    // Metadata for mid-round rollback_emitted_tail().
+    bool last_round_valid_ = false;
+    bool last_round_used_replay_ = false;
+    std::uint32_t last_round_start_pos_ = 0;
+    std::uint32_t last_round_accepted_ = 0;
+    std::size_t last_round_history_len_before_ = 0;
+    std::vector<std::int32_t> last_round_batch_;
+};
+
+// Concrete draft adapter wrapping DFlash2Runner + HiddenStateTap.
+class DFlash2RunnerAdapter final : public DFlash2DraftBackend {
+public:
+    DFlash2RunnerAdapter(DFlash2Runner& runner, const HiddenStateTap& tap) noexcept
+        : runner_(runner), tap_(tap) {}
+
+    std::uint32_t max_draft_tokens() const noexcept override {
+        return runner_.config().max_draft_tokens();
+    }
+
+    std::vector<std::int32_t> draft_block(std::int32_t anchor_token,
+                                          std::uint32_t anchor_pos,
+                                          std::uint32_t draft_k) override;
+
+    void reset() noexcept override { runner_.reset(); }
+
+private:
+    DFlash2Runner& runner_;
+    const HiddenStateTap& tap_;
+};
+
+// Concrete target adapter wrapping Qwen35MoeRunner + ActivePrefixState.
+class Qwen35DFlash2TargetAdapter final : public DFlash2TargetBackend {
+public:
+    Qwen35DFlash2TargetAdapter(Qwen35MoeRunner& runner,
+                               ActivePrefixState& state,
+                               std::uint32_t max_verify_tokens = 6,
+                               const ExpertCache* expert_cache = nullptr) noexcept
+        : runner_(runner),
+          state_(state),
+          max_verify_tokens_(max_verify_tokens),
+          expert_cache_(expert_cache) {}
+
+    std::uint32_t current_seq_len() const noexcept override;
+    void forward_verify_batch(std::span<const std::int32_t> tokens,
+                              std::uint32_t start_pos) override;
+    std::int32_t greedy_at_row(std::uint32_t row) override;
+    std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens) override;
+    void rollback_replay_to(std::uint32_t accepted_tokens) override;
+    void commit_replay() override;
+    std::int32_t decode_greedy_single(std::int32_t token, std::uint32_t pos) override;
+    double expert_cache_hit_rate() const noexcept override;
+
+private:
+    Qwen35MoeRunner& runner_;
+    ActivePrefixState& state_;
+    std::uint32_t max_verify_tokens_ = 6;
+    const ExpertCache* expert_cache_ = nullptr;
+};
+
+} // namespace m1infer::core

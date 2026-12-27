@@ -69,6 +69,23 @@ struct AdaptiveSpecConfig {
         return cfg;
     }
 
+    static AdaptiveSpecConfig dflash2_default() noexcept {
+        AdaptiveSpecConfig cfg;
+        cfg.mode = AdaptiveKMode::ThresholdGated;
+        cfg.enabled = true;
+        cfg.initial_k = 5;
+        cfg.min_k = 0;
+        cfg.max_k = 5; // M <= 6 default for DFlash 2 (Spec #315 / Ticket #324)
+        cfg.ema_alpha = 0.25;
+        cfg.min_accept_for_k2 = 0.35;
+        cfg.min_accept_for_k1 = 0.35;
+        cfg.high_accept_threshold = 0.65;
+        cfg.warmup_steps = 4;
+        cfg.probe_interval = 32;
+        cfg.step_by_one = true;
+        return cfg;
+    }
+
     static AdaptiveSpecConfig gemma4_mtp_default(std::uint32_t tuned_cap,
                                                  std::uint32_t hard_cap) noexcept {
         AdaptiveSpecConfig cfg;
