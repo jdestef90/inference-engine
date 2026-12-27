@@ -1987,7 +1987,9 @@ void Qwen4ExpMetalRunner::eval_logits_and_streams_batch_f32(
 
     if (record_replay) {
         const std::uint32_t max_verify = std::max<std::uint32_t>(4u, T);
-        replay_rollback_.ensure_for_state(state.prefix, max_verify, state.ple_conv);
+        const std::uint32_t ple_hist =
+            (cfg_.ple_conv_kernel > 0 ? (cfg_.ple_conv_kernel - 1u) : 0u) * cfg_.ple_ngram_size;
+        replay_rollback_.ensure_for_state(state.prefix, max_verify, state.ple_conv, ple_hist);
         replay_rollback_.begin_verify(state.prefix, T, state.ple_conv);
         verify_routed_tokens_ = T;
         verify_routed_ids_.resize(n_trunk_);

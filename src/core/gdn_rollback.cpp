@@ -351,7 +351,8 @@ GdnReplayLayout GdnReplayLayout::from_config(
     std::uint32_t n_ssm_layers,
     const metal::GatedDeltaNetConfig& ssm_cfg,
     std::uint32_t max_verify_tokens,
-    std::vector<std::size_t> ple_conv_bytes) {
+    std::vector<std::size_t> ple_conv_bytes,
+    std::uint32_t ple_conv_history_len) {
     GdnReplayLayout layout;
     layout.n_ssm_layers = n_ssm_layers;
     layout.n_k_heads = ssm_cfg.n_k_heads;
@@ -359,6 +360,7 @@ GdnReplayLayout GdnReplayLayout::from_config(
     layout.d_head = ssm_cfg.d_head;
     layout.conv_kernel = ssm_cfg.conv_kernel;
     layout.max_verify_tokens = max_verify_tokens;
+    layout.ple_conv_history_len = ple_conv_history_len;
     layout.ple_conv_bytes_per_layer = std::move(ple_conv_bytes);
     return layout;
 }
@@ -366,10 +368,12 @@ GdnReplayLayout GdnReplayLayout::from_config(
 GdnReplayLayout GdnReplayLayout::from_state(
     const ActivePrefixState& state,
     std::uint32_t max_verify_tokens,
-    std::span<const std::vector<float>> ple_conv) {
+    std::span<const std::vector<float>> ple_conv,
+    std::uint32_t ple_conv_history_len) {
     GdnReplayLayout layout;
     layout.n_ssm_layers = static_cast<std::uint32_t>(state.ssm_states.size());
     layout.max_verify_tokens = max_verify_tokens;
+    layout.ple_conv_history_len = ple_conv_history_len;
     if (!state.ssm_states.empty()) {
         const auto& cfg0 = state.ssm_states[0].config();
         layout.n_k_heads = cfg0.n_k_heads;
@@ -534,8 +538,10 @@ void GdnReplayRollback::reserve(const GdnReplayLayout& layout) {
 
 void GdnReplayRollback::ensure_for_state(const ActivePrefixState& state,
                                          std::uint32_t max_verify_tokens,
-                                         std::span<const std::vector<float>> ple_conv) {
-    const auto needed = GdnReplayLayout::from_state(state, max_verify_tokens, ple_conv);
+                                         std::span<const std::vector<float>> ple_conv,
+                                         std::uint32_t ple_conv_history_len) {
+    const auto needed =
+        GdnReplayLayout::from_state(state, max_verify_tokens, ple_conv, ple_conv_history_len);
     if (buffer_.valid() &&
         layout_.n_ssm_layers == needed.n_ssm_layers &&
         layout_.n_k_heads == needed.n_k_heads &&
@@ -543,6 +549,7 @@ void GdnReplayRollback::ensure_for_state(const ActivePrefixState& state,
         layout_.d_head == needed.d_head &&
         layout_.conv_kernel == needed.conv_kernel &&
         layout_.max_verify_tokens >= needed.max_verify_tokens &&
+        layout_.ple_conv_history_len == needed.ple_conv_history_len &&
         layout_.ple_conv_bytes_per_layer == needed.ple_conv_bytes_per_layer) {
         return;
     }
@@ -596,9 +603,16 @@ void GdnReplayRollback::validate_state(const ActivePrefixState& state,
                 "GdnReplayRollback: PLE conv layer count mismatch");
         }
         for (std::size_t i = 0; i < ple_conv.size(); ++i) {
-            if (ple_conv[i].size() * sizeof(float) != layout_.ple_conv_bytes_per_layer[i]) {
+            const std::size_t bytes = ple_conv[i].size() * sizeof(float);
+            if (bytes != layout_.ple_conv_bytes_per_layer[i]) {
                 throw std::invalid_argument(
                     "GdnReplayRollback: PLE conv size mismatch at layer " + std::to_string(i));
+            }
+            if (bytes > 0 && layout_.ple_conv_history_len > 0 &&
+                (bytes % layout_.ple_conv_history_len) != 0) {
+                throw std::invalid_argument(
+                    "GdnReplayRollback: PLE conv bytes not divisible by ple_conv_history_len at layer " +
+                    std::to_string(i));
             }
         }
     }
@@ -732,10 +746,45 @@ void GdnReplayRollback::restore_conv_and_trim(ActivePrefixState& state,
         }
     }
 
-    for (std::size_t i = 0; i < layout_.ple_conv_bytes_per_layer.size(); ++i) {
-        const std::size_t bytes = layout_.ple_conv_bytes_per_layer[i];
-        if (bytes > 0) {
-            std::memcpy(ple_conv[i].data(), src + ple_offsets_[i], bytes);
+    // Rewind PLE conv history to base_seq_len_ + accepted in-place.
+    // On full accept (accepted == verify_tokens_), leave ple_conv untouched.
+    if (accepted < verify_tokens_) {
+        const std::int32_t p_hist = static_cast<std::int32_t>(layout_.ple_conv_history_len);
+        for (std::size_t i = 0; i < layout_.ple_conv_bytes_per_layer.size(); ++i) {
+            const std::size_t bytes = layout_.ple_conv_bytes_per_layer[i];
+            if (bytes == 0) {
+                continue;
+            }
+            const std::uint8_t* anchor_bytes = src + ple_offsets_[i];
+            auto* dst_bytes = reinterpret_cast<std::uint8_t*>(ple_conv[i].data());
+            if (accepted == 0) {
+                std::memcpy(dst_bytes, anchor_bytes, bytes);
+                continue;
+            }
+            if (p_hist <= 0 || m > p_hist) {
+                throw std::logic_error(
+                    "GdnReplayRollback::restore_conv_and_trim: partial-accept PLE conv rewind "
+                    "requires 0 < verify_tokens <= ple_conv_history_len");
+            }
+            const std::size_t row_bytes = bytes / static_cast<std::size_t>(p_hist);
+            // Iterating h from p_hist-1 down to 0 is overwrite-safe because for
+            // any slot copied from C_M, src_h = a + h - m <= h since a <= m.
+            for (std::int32_t h = p_hist - 1; h >= 0; --h) {
+                std::uint8_t* dst_row = dst_bytes + static_cast<std::size_t>(h) * row_bytes;
+                const std::int32_t combined = a + h;
+                if (combined < p_hist) {
+                    std::memcpy(dst_row,
+                                anchor_bytes + static_cast<std::size_t>(combined) * row_bytes,
+                                row_bytes);
+                } else {
+                    const std::int32_t src_h = combined - m;
+                    if (src_h != h) {
+                        std::memcpy(dst_row,
+                                    dst_bytes + static_cast<std::size_t>(src_h) * row_bytes,
+                                    row_bytes);
+                    }
+                }
+            }
         }
     }
 

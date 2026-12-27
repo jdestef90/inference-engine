@@ -187,6 +187,7 @@ struct GdnReplayLayout {
     std::uint32_t d_head = 0;
     std::uint32_t conv_kernel = 0;
     std::uint32_t max_verify_tokens = 4; // K + 1 (default K=3 -> M=4)
+    std::uint32_t ple_conv_history_len = 0; // rows per non-empty PLE conv buffer
     std::vector<std::size_t> ple_conv_bytes_per_layer;
 
     std::uint32_t qkv_dim() const noexcept {
@@ -235,12 +236,14 @@ struct GdnReplayLayout {
         std::uint32_t n_ssm_layers,
         const metal::GatedDeltaNetConfig& ssm_cfg,
         std::uint32_t max_verify_tokens = 4,
-        std::vector<std::size_t> ple_conv_bytes = {});
+        std::vector<std::size_t> ple_conv_bytes = {},
+        std::uint32_t ple_conv_history_len = 0);
 
     static GdnReplayLayout from_state(
         const ActivePrefixState& state,
         std::uint32_t max_verify_tokens = 4,
-        std::span<const std::vector<float>> ple_conv = {});
+        std::span<const std::vector<float>> ple_conv = {},
+        std::uint32_t ple_conv_history_len = 0);
 };
 
 struct GdnUndoLogSlice {
@@ -272,7 +275,8 @@ public:
     void reserve(const GdnReplayLayout& layout);
     void ensure_for_state(const ActivePrefixState& state,
                           std::uint32_t max_verify_tokens = 4,
-                          std::span<const std::vector<float>> ple_conv = {});
+                          std::span<const std::vector<float>> ple_conv = {},
+                          std::uint32_t ple_conv_history_len = 0);
     void release() noexcept;
 
     bool is_allocated() const noexcept { return buffer_.valid(); }
@@ -301,7 +305,7 @@ public:
     GdnQkvExtraSlice layer_qkv_extra_slice(std::uint32_t layer_idx) const;
 
     // Restores exact conv_state for accepted length `accepted` in [0..verify_tokens_],
-    // restores optional PLE conv history to base_seq_len_, and trims
+    // rewinds optional PLE conv history to base_seq_len_ + accepted, and trims
     // state.current_seq_len (and optional tokens) to base_seq_len_ + accepted.
     void restore_conv_and_trim(ActivePrefixState& state,
                                std::uint32_t accepted,
@@ -310,7 +314,7 @@ public:
 
     // Encodes GPU inverse-step unwind (S_M -> S_a) onto `cmd_buf` for all SSM
     // layers when accepted < verify_tokens_, restores exact conv_state for `accepted`,
-    // restores optional PLE conv history to base_seq_len_, trims seq_len/tokens,
+    // rewinds optional PLE conv history to base_seq_len_ + accepted, trims seq_len/tokens,
     // and clears the active record.
     void rollback_to(void* cmd_buf,
                      metal::GatedDeltaNet& gdn,
