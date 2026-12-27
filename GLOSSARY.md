@@ -56,6 +56,18 @@ _Avoid_: Block selector, QSA (when referring to the whole indexer)
 The embedded multi-token-prediction block at the end of the qwen4exp stack (`nextn.*` tensors) that drafts future tokens from trunk hidden states.
 _Avoid_: Draft head, speculative head
 
+**DFlash 2 Drafter**:
+A lightweight companion block-diffusion draft model that proposes multiple future tokens in one parallel pass conditioned on tapped target hidden states, using a bounded sliding-window KV ring buffer.
+_Avoid_: Diffusion head, parallel draft head
+
+**Replay Undo Log**:
+A bounded per-verify undo log storing only the delta needed to unwind recurrent SSM and convolution state on partial speculative rejection, distinct from a full Prefix Checkpoint.
+_Avoid_: Rollback snapshot (when referring to the delta log), SSM undo buffer
+
+**Decoupled Renormalization**:
+MoE active-expert pruning that drops tail experts without rescaling surviving expert weights up to sum to one.
+_Avoid_: Unscaled pruning, raw top-k drop
+
 **Prefix Store**:
 The bounded, persistent on-disk store of Prefix State retained across model swaps and engine restarts.
 _Avoid_: KV disk cache, swap file
