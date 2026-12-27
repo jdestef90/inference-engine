@@ -89,8 +89,8 @@ kernel void dflash2_dynamic_causal_conv2_f16(
     if (p.base_per_channel != 0u) {
         const ulong base_site = ulong(p.site) * 2ul * p.dim;
         const ulong mod_row = ulong(m) * 4ul * p.groups + ulong(p.site) * 2ul * p.groups;
-        k0 = float(base_w[base_site + d]) + tanh(float(mod_delta[mod_row + g]));
-        k1 = float(base_w[base_site + p.dim + d]) + tanh(float(mod_delta[mod_row + p.groups + g]));
+        k0 = float(base_w[base_site + d]) + float(mod_delta[mod_row + g]);
+        k1 = float(base_w[base_site + p.dim + d]) + float(mod_delta[mod_row + p.groups + g]);
     } else {
         const uint base_idx = g * 2u;
         const uint mod_idx = (m * p.groups + g) * 2u;

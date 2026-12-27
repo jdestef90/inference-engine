@@ -875,6 +875,8 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
     void* sb = scratch_buf_.native_buffer();
     void* kvb = kv_ring_buf_.native_buffer();
 
+    const std::uint32_t pre_write_pos = kv_ring_.write_pos;
+    const std::uint32_t pre_kv_len = kv_ring_.len;
     const std::uint32_t write_pos = kv_ring_.advance(M);
     const std::uint32_t kv_len = kv_ring_.len;
     const std::uint32_t ring_start = kv_ring_.ring_start();
@@ -884,7 +886,8 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
     void* cb = dense_->new_command_buffer();
     void* enc = dense_->begin_compute_encoder(cb);
 
-    const bool use_f32_res = !(layers_.size() > 0 && (layers_[0].attn_o.is_q4_0 || layers_[0].ffn_down.is_q4_0));
+    const bool is_hf_dflash2 = !layers_.empty() && layers_[0].pre_attn_conv.base_per_channel;
+    const bool use_f32_res = !is_hf_dflash2 && !(layers_.size() > 0 && (layers_[0].attn_o.is_q4_0 || layers_[0].ffn_down.is_q4_0));
 
     // 1. Borrowed target token embedding lookup: [M, d_model] -> off_x_.
     dense_->encode_embed_lookup(enc, target_views_.token_embd_type,
@@ -893,32 +896,67 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
                                 sb, off_x_,
                                 M, cfg_.d_model, /*out_is_f16=*/!use_f32_res);
 
-    // 2. Concatenate target hidden-state taps + fc projection + RMSNorm -> add into off_x_.
+    // 2. Concatenate target hidden-state taps + fc projection + RMSNorm.
+    //    - On real HF DFlash 2 checkpoints (`is_hf_dflash2`): store normalized target hidden states
+    //      into `off_taps_concat_` (FP16) and inject them as K/V into every draft layer's attention
+    //      (per DFlash arXiv:2602.06036). Never add into `off_x_`.
+    //    - On legacy/synthetic packs: add projected taps into `off_x_`.
+    const std::uint32_t src_m = std::min(tap_tokens, M);
+    const std::size_t off_target_h = off_taps_concat_;
     if (fc_weight_.buf != nullptr && num_taps > 0u) {
-        const std::uint32_t src_m = std::min(tap_tokens, M);
         df_kernels_->encode_concat_taps_f16(enc, taps_buf, taps_offset,
                                             sb, off_taps_concat_,
                                             num_taps, src_m, cfg_.d_model);
         const std::uint32_t fc_in = num_taps * cfg_.d_model;
-        encode_proj(enc, fc_weight_, sb, off_taps_concat_, sb, off_fc_out_, src_m, cfg_.d_model, fc_in,
-                    /*x_is_f16=*/true, /*y_is_f16=*/!use_f32_res);
-        if (fc_norm_.buf != nullptr) {
-            dense_->encode_rmsnorm(enc, sb, off_fc_out_, fc_norm_.buf, fc_norm_.offset,
-                                   sb, off_fc_out_, src_m, cfg_.d_model, cfg_.rms_norm_eps,
-                                   0.0f, /*x_is_f16=*/!use_f32_res, fc_norm_.qtype == metal::QuantType::F16,
-                                   /*out_is_f16=*/!use_f32_res, true);
-        }
-        dense_->encode_residual_add(enc, sb, off_x_, sb, off_fc_out_, sb, off_x_,
-                                    src_m * cfg_.d_model, 1.0f, /*io_is_f16=*/!use_f32_res);
-        if (src_m < M) {
-            const std::size_t row_bytes = static_cast<std::size_t>(cfg_.d_model) * (use_f32_res ? sizeof(float) : sizeof(std::uint16_t));
-            const std::size_t last_fc_off = off_fc_out_ + static_cast<std::size_t>(src_m - 1u) * row_bytes;
-            for (std::uint32_t m = src_m; m < M; ++m) {
-                const std::size_t dst_x_off = off_x_ + static_cast<std::size_t>(m) * row_bytes;
-                dense_->encode_residual_add(enc, sb, dst_x_off, sb, last_fc_off, sb, dst_x_off,
-                                            cfg_.d_model, 1.0f, /*io_is_f16=*/!use_f32_res);
+        if (is_hf_dflash2) {
+            encode_proj(enc, fc_weight_, sb, off_taps_concat_, sb, off_fc_out_, src_m, cfg_.d_model, fc_in,
+                        /*x_is_f16=*/true, /*y_is_f16=*/true);
+            if (fc_norm_.buf != nullptr) {
+                dense_->encode_rmsnorm(enc, sb, off_fc_out_, fc_norm_.buf, fc_norm_.offset,
+                                       sb, off_target_h, src_m, cfg_.d_model, cfg_.rms_norm_eps,
+                                       0.0f, /*x_is_f16=*/true, fc_norm_.qtype == metal::QuantType::F16,
+                                       /*out_is_f16=*/true, true);
+            } else {
+                dense_->encode_residual_add(enc, sb, off_fc_out_, sb, off_fc_out_, sb, off_target_h,
+                                            src_m * cfg_.d_model, 0.0f, /*io_is_f16=*/true);
+            }
+        } else {
+            encode_proj(enc, fc_weight_, sb, off_taps_concat_, sb, off_fc_out_, src_m, cfg_.d_model, fc_in,
+                        /*x_is_f16=*/true, /*y_is_f16=*/!use_f32_res);
+            if (fc_norm_.buf != nullptr) {
+                dense_->encode_rmsnorm(enc, sb, off_fc_out_, fc_norm_.buf, fc_norm_.offset,
+                                       sb, off_fc_out_, src_m, cfg_.d_model, cfg_.rms_norm_eps,
+                                       0.0f, /*x_is_f16=*/!use_f32_res, fc_norm_.qtype == metal::QuantType::F16,
+                                       /*out_is_f16=*/!use_f32_res, true);
+            }
+            dense_->encode_residual_add(enc, sb, off_x_, sb, off_fc_out_, sb, off_x_,
+                                        src_m * cfg_.d_model, 1.0f, /*io_is_f16=*/!use_f32_res);
+            if (src_m < M) {
+                const std::size_t row_bytes = static_cast<std::size_t>(cfg_.d_model) * (use_f32_res ? sizeof(float) : sizeof(std::uint16_t));
+                const std::size_t last_fc_off = off_fc_out_ + static_cast<std::size_t>(src_m - 1u) * row_bytes;
+                for (std::uint32_t m = src_m; m < M; ++m) {
+                    const std::size_t dst_x_off = off_x_ + static_cast<std::size_t>(m) * row_bytes;
+                    dense_->encode_residual_add(enc, sb, dst_x_off, sb, last_fc_off, sb, dst_x_off,
+                                                cfg_.d_model, 1.0f, /*io_is_f16=*/!use_f32_res);
+                }
             }
         }
+    }
+
+    // SWA ring write positions for HF target-hidden KV injection (ephemeral draft block does not advance ring).
+    std::uint32_t ctx_write_pos = write_pos;
+    std::uint32_t blk_write_pos = write_pos;
+    std::uint32_t attn_kv_len = kv_len;
+    std::uint32_t attn_ring_start = ring_start;
+    if (is_hf_dflash2) {
+        kv_ring_.write_pos = pre_write_pos;
+        kv_ring_.len = pre_kv_len;
+        ctx_write_pos = kv_ring_.advance(src_m);
+        blk_write_pos = kv_ring_.write_pos;
+        attn_kv_len = std::min(cfg_.swa_window, kv_ring_.len + M);
+        attn_ring_start = (kv_ring_.len + M > cfg_.swa_window)
+            ? ((blk_write_pos + M) % cfg_.swa_window)
+            : kv_ring_.ring_start();
     }
 
     // 3. Causal / block-bidirectional GQA transformer layers with dynamic causal conv & bounded SWA KV ring.
@@ -931,14 +969,32 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
                                0.0f, /*x_is_f16=*/!use_f32_res, lr.attn_norm.qtype == metal::QuantType::F16,
                                /*out_is_f16=*/true, true);
 
-        // Pre-attention two-tap dynamic causal conv.
+        // Pre-attention two-tap dynamic causal conv (`prepare` caches `off_conv_mod_` for `finish`).
         std::size_t attn_in_off = off_norm_;
         if (lr.pre_attn_conv.base_w.buf != nullptr) {
             encode_conv2(enc, lr.pre_attn_conv, sb, off_norm_, sb, off_conv_out_, M);
             attn_in_off = off_conv_out_;
         }
 
-        // Q, K, V projections.
+        // On real HF DFlash 2 checkpoints, inject target hidden-state K/V into the SWA ring BEFORE the block K/V.
+        if (is_hf_dflash2 && fc_weight_.buf != nullptr && src_m > 0u) {
+            encode_proj(enc, lr.attn_k, sb, off_target_h, sb, off_k_, src_m, cfg_.kv_dim(), cfg_.d_model);
+            encode_proj(enc, lr.attn_v, sb, off_target_h, sb, off_v_, src_m, cfg_.kv_dim(), cfg_.d_model);
+            if (lr.k_norm.buf != nullptr) {
+                dense_->encode_rmsnorm(enc, sb, off_k_, lr.k_norm.buf, lr.k_norm.offset,
+                                       sb, off_k_, src_m * cfg_.n_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps,
+                                       0.0f, true, lr.k_norm.qtype == metal::QuantType::F16, true, true);
+            }
+            const std::uint32_t ctx_pos_start = (anchor_pos >= src_m) ? (anchor_pos - src_m) : 0u;
+            dense_->encode_rope(enc, sb, off_k_, sb, off_k_, nullptr, 0,
+                                src_m, cfg_.n_kv_heads, cfg_.head_dim, cfg_.head_dim,
+                                ctx_pos_start, cfg_.rope_freq_base, 1.0f, true, true);
+            df_kernels_->encode_swa_kv_write_f16(enc, sb, off_k_, sb, off_v_,
+                                                 kvb, lr.k_ring_offset, kvb, lr.v_ring_offset,
+                                                 src_m, cfg_.kv_dim(), cfg_.swa_window, ctx_write_pos);
+        }
+
+        // Q, K, V projections for the current draft block [anchor, mask, ...].
         encode_proj(enc, lr.attn_q, sb, attn_in_off, sb, off_q_, M, cfg_.q_dim(), cfg_.d_model);
         encode_proj(enc, lr.attn_k, sb, attn_in_off, sb, off_k_, M, cfg_.kv_dim(), cfg_.d_model);
         encode_proj(enc, lr.attn_v, sb, attn_in_off, sb, off_v_, M, cfg_.kv_dim(), cfg_.d_model);
@@ -963,19 +1019,35 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
                             M, cfg_.n_kv_heads, cfg_.head_dim, cfg_.head_dim,
                             anchor_pos, cfg_.rope_freq_base, 1.0f, true, true);
 
-        // Write K/V into bounded circular SWA ring + causal GQA attention.
+        // Write draft block K/V (ephemeral on HF DFlash 2) + GQA attention over SWA ring.
         df_kernels_->encode_swa_kv_write_f16(enc, sb, off_k_, sb, off_v_,
                                              kvb, lr.k_ring_offset, kvb, lr.v_ring_offset,
-                                             M, cfg_.kv_dim(), cfg_.swa_window, write_pos);
+                                             M, cfg_.kv_dim(), cfg_.swa_window, blk_write_pos);
         df_kernels_->encode_swa_gqa_attn_f16(enc, sb, off_q_,
                                              kvb, lr.k_ring_offset, kvb, lr.v_ring_offset,
                                              sb, off_attn_,
                                              M, cfg_.n_q_heads, cfg_.n_kv_heads, cfg_.head_dim,
-                                             cfg_.swa_window, kv_len, ring_start, attn_scale,
+                                             cfg_.swa_window, attn_kv_len, attn_ring_start, attn_scale,
                                              cfg_.is_causal);
 
-        // Output projection + residual add.
-        if (lr.attn_o.is_q4_0) {
+        // Output projection + (`finish` reusing cached `off_conv_mod_`) + residual add.
+        if (is_hf_dflash2) {
+            encode_proj(enc, lr.attn_o, sb, off_attn_, sb, off_proj_, M, cfg_.d_model, cfg_.q_dim(), true, true);
+            std::size_t attn_res_off = off_proj_;
+            if (lr.post_attn_conv.base_w.buf != nullptr) {
+                const std::uint32_t groups = (lr.post_attn_conv.groups > 0u) ? lr.post_attn_conv.groups : cfg_.conv_groups;
+                df_kernels_->encode_dynamic_causal_conv2_f16(
+                    enc, sb, off_proj_,
+                    lr.post_attn_conv.base_w.buf, lr.post_attn_conv.base_w.offset,
+                    sb, off_conv_mod_,
+                    sb, off_conv_out_,
+                    M, cfg_.d_model, groups,
+                    /*base_per_channel=*/true, /*site=*/1u);
+                attn_res_off = off_conv_out_;
+            }
+            dense_->encode_residual_add(enc, sb, off_x_, sb, attn_res_off, sb, off_x_,
+                                        M * cfg_.d_model, 1.0f, /*io_is_f16=*/true);
+        } else if (lr.attn_o.is_q4_0) {
             encode_proj(enc, lr.attn_o, sb, off_attn_, sb, off_proj_, M, cfg_.d_model, cfg_.q_dim(), true, true);
             dense_->encode_residual_add(enc, sb, off_x_, sb, off_proj_, sb, off_x_,
                                         M * cfg_.d_model, 1.0f, /*io_is_f16=*/true);
@@ -985,7 +1057,7 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
                                         M * cfg_.d_model, 1.0f, /*io_is_f16=*/false);
         }
 
-        // MLP RMSNorm + pre-MLP dynamic causal conv.
+        // MLP RMSNorm + pre-MLP dynamic causal conv (`prepare` caches `off_conv_mod_`).
         dense_->encode_rmsnorm(enc, sb, off_x_, lr.ffn_norm.buf, lr.ffn_norm.offset,
                                sb, off_norm_, M, cfg_.d_model, cfg_.rms_norm_eps,
                                0.0f, /*x_is_f16=*/!use_f32_res, lr.ffn_norm.qtype == metal::QuantType::F16,
@@ -996,8 +1068,27 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
             mlp_in_off = off_conv_out_;
         }
 
-        // SwiGLU MLP.
-        if (lr.ffn_gate.is_q4_0 || lr.ffn_up.is_q4_0 || lr.ffn_down.is_q4_0) {
+        // SwiGLU MLP + (`finish` reusing cached `off_conv_mod_` on HF DFlash 2).
+        if (is_hf_dflash2) {
+            encode_proj(enc, lr.ffn_gate, sb, mlp_in_off, sb, off_gate_, M, cfg_.d_ff, cfg_.d_model, true, true);
+            encode_proj(enc, lr.ffn_up, sb, mlp_in_off, sb, off_up_, M, cfg_.d_ff, cfg_.d_model, true, true);
+            dense_->encode_swiglu(enc, sb, off_gate_, sb, off_up_, sb, off_mlp_act_, M * cfg_.d_ff, true);
+            encode_proj(enc, lr.ffn_down, sb, off_mlp_act_, sb, off_proj_, M, cfg_.d_model, cfg_.d_ff, true, true);
+            std::size_t mlp_res_off = off_proj_;
+            if (lr.post_mlp_conv.base_w.buf != nullptr) {
+                const std::uint32_t groups = (lr.post_mlp_conv.groups > 0u) ? lr.post_mlp_conv.groups : cfg_.conv_groups;
+                df_kernels_->encode_dynamic_causal_conv2_f16(
+                    enc, sb, off_proj_,
+                    lr.post_mlp_conv.base_w.buf, lr.post_mlp_conv.base_w.offset,
+                    sb, off_conv_mod_,
+                    sb, off_conv_out_,
+                    M, cfg_.d_model, groups,
+                    /*base_per_channel=*/true, /*site=*/1u);
+                mlp_res_off = off_conv_out_;
+            }
+            dense_->encode_residual_add(enc, sb, off_x_, sb, mlp_res_off, sb, off_x_,
+                                        M * cfg_.d_model, 1.0f, /*io_is_f16=*/true);
+        } else if (lr.ffn_gate.is_q4_0 || lr.ffn_up.is_q4_0 || lr.ffn_down.is_q4_0) {
             encode_proj(enc, lr.ffn_gate, sb, mlp_in_off, sb, off_gate_, M, cfg_.d_ff, cfg_.d_model, true, true);
             encode_proj(enc, lr.ffn_up, sb, mlp_in_off, sb, off_up_, M, cfg_.d_ff, cfg_.d_model, true, true);
             dense_->encode_swiglu(enc, sb, off_gate_, sb, off_up_, sb, off_mlp_act_, M * cfg_.d_ff, true);
@@ -1005,7 +1096,6 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
             dense_->encode_residual_add(enc, sb, off_x_, sb, off_proj_, sb, off_x_,
                                         M * cfg_.d_model, 1.0f, /*io_is_f16=*/true);
         } else {
-            // F32 intermediates avoid BF16->FP16 overflow on real HF DFlash 2 checkpoints.
             encode_proj(enc, lr.ffn_gate, sb, mlp_in_off, sb, off_gate_, M, cfg_.d_ff, cfg_.d_model, true, false);
             encode_proj(enc, lr.ffn_up, sb, mlp_in_off, sb, off_up_, M, cfg_.d_ff, cfg_.d_model, true, false);
             dense_->encode_swiglu(enc, sb, off_gate_, sb, off_up_, sb, off_mlp_act_, M * cfg_.d_ff, false);
