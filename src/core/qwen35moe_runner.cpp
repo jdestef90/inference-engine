@@ -437,6 +437,11 @@ Qwen35MoeRunner::~Qwen35MoeRunner() {
     replay_rollback_.release();
     scratch_.release();
     wy_scratch_.release();
+    verify_lm_buf_.release();
+    if (ledger_ != nullptr && verify_lm_reserved_ > 0) {
+        ledger_->release(verify_lm_reserved_, LedgerCategory::Scratch);
+        verify_lm_reserved_ = 0;
+    }
     if (ledger_ != nullptr && wy_scratch_reserved_ > 0) {
         ledger_->release(wy_scratch_reserved_, LedgerCategory::Scratch);
         wy_scratch_reserved_ = 0;
@@ -2175,6 +2180,71 @@ void Qwen35MoeRunner::run_lm_head_wait(std::uint32_t token_row_idx) {
     run_lm_head(enc, token_row_idx);
     kernels_.end_compute_encoder(enc);
     kernels_.commit_and_wait(cmd);
+}
+
+std::vector<std::int32_t> Qwen35MoeRunner::greedy_verify_rows(std::uint32_t n_rows) {
+    if (n_rows == 0u) {
+        return {};
+    }
+    if (n_rows > allocated_max_chunk_tokens_ || n_rows > 8u) {
+        throw std::invalid_argument(
+            "Qwen35MoeRunner::greedy_verify_rows: n_rows must be in [1, min(8, max_chunk_tokens)]");
+    }
+    const std::size_t vocab = cfg_.vocab_size;
+    const std::size_t logits_bytes =
+        ((static_cast<std::size_t>(n_rows) * vocab * sizeof(float)) + 255u) & ~std::size_t(255u);
+    const std::size_t topk_out_bytes =
+        ((static_cast<std::size_t>(n_rows) * sizeof(metal::TopKCandidate)) + 255u) & ~std::size_t(255u);
+    if (verify_lm_cap_rows_ < n_rows) {
+        const std::uint32_t alloc_rows = std::max(n_rows, 8u);
+        const std::size_t alloc_logits =
+            ((static_cast<std::size_t>(alloc_rows) * vocab * sizeof(float)) + 255u) & ~std::size_t(255u);
+        const std::size_t alloc_topk =
+            ((static_cast<std::size_t>(alloc_rows) * sizeof(metal::TopKCandidate)) + 255u) & ~std::size_t(255u);
+        const std::uint64_t need = page_align(alloc_logits + alloc_topk);
+        verify_lm_buf_.release();
+        if (ledger_ != nullptr && verify_lm_reserved_ > 0u) {
+            ledger_->release(verify_lm_reserved_, LedgerCategory::Scratch);
+            verify_lm_reserved_ = 0u;
+        }
+        if (ledger_ != nullptr) {
+            verify_lm_reserved_ = ledger_->reserve(need, LedgerCategory::Scratch);
+        }
+        verify_lm_buf_ = metal::ZeroCopyBuffer(need);
+        verify_lm_cap_rows_ = alloc_rows;
+    }
+
+    const std::size_t off_v_logits = 0u;
+    const std::size_t off_v_topk =
+        ((static_cast<std::size_t>(verify_lm_cap_rows_) * vocab * sizeof(float)) + 255u) & ~std::size_t(255u);
+    void* sb = scratch_.native_buffer();
+    void* vb = verify_lm_buf_.native_buffer();
+
+    void* cmd = kernels_.new_command_buffer();
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    kernels_.encode_rmsnorm(enc, sb, off_hidden_, output_norm_.mtl_buffer, output_norm_.offset,
+                            sb, off_norm_, n_rows, cfg_.d_model, cfg_.rms_norm_eps,
+                            0.0f, true, false, true);
+    encode_linear(kernels_, enc, output_weight_, sb, off_norm_, vb, off_v_logits,
+                  n_rows, true, false);
+    for (std::uint32_t r = 0; r < n_rows; ++r) {
+        const std::size_t row_logits_off = off_v_logits + static_cast<std::size_t>(r) * vocab * sizeof(float);
+        const std::size_t row_topk_off = off_v_topk + static_cast<std::size_t>(r) * sizeof(metal::TopKCandidate);
+        kernels_.encode_topk(enc, vb, row_logits_off, vb, row_topk_off, sb, off_topk_scratch_,
+                             cfg_.vocab_size, 1u, false);
+    }
+    kernels_.end_compute_encoder(enc);
+    kernels_.commit_and_wait(cmd);
+
+    const auto* cands = reinterpret_cast<const metal::TopKCandidate*>(
+        static_cast<const std::uint8_t*>(verify_lm_buf_.contents()) + off_v_topk);
+    std::vector<std::int32_t> out(n_rows);
+    for (std::uint32_t r = 0; r < n_rows; ++r) {
+        out[r] = static_cast<std::int32_t>(cands[r].token_id);
+    }
+    (void)logits_bytes;
+    (void)topk_out_bytes;
+    return out;
 }
 
 const float* Qwen35MoeRunner::logits_ptr() const {

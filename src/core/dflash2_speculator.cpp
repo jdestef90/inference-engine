@@ -241,10 +241,16 @@ DFlash2SpecRoundResult DFlash2Speculator::step(std::uint32_t max_new_tokens) {
 
     const auto t_ver0 = std::chrono::steady_clock::now();
     target_.forward_verify_batch(batch_scratch_, pos_);
-    auto outcome = verify_greedy_speculative_lazy(
-        drafts, [&](std::uint32_t row) -> std::int32_t {
-            return target_.greedy_at_row(row);
-        });
+    const auto batched_argmax = target_.greedy_rows(actual_k + 1u);
+    GreedyVerifyOutcome outcome;
+    if (batched_argmax.size() >= static_cast<std::size_t>(actual_k) + 1u) {
+        outcome = verify_greedy_speculative_tokens(drafts, batched_argmax);
+    } else {
+        outcome = verify_greedy_speculative_lazy(
+            drafts, [&](std::uint32_t row) -> std::int32_t {
+                return target_.greedy_at_row(row);
+            });
+    }
     const auto t_ver1 = std::chrono::steady_clock::now();
     const double verify_ms =
         std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
@@ -376,6 +382,10 @@ std::int32_t Qwen35DFlash2TargetAdapter::greedy_at_row(std::uint32_t row) {
     return spec_argmax(std::span<const float>(runner_.logits_ptr(), runner_.vocab_size()));
 }
 
+std::vector<std::int32_t> Qwen35DFlash2TargetAdapter::greedy_rows(std::uint32_t n_rows) {
+    return runner_.greedy_verify_rows(n_rows);
+}
+
 std::size_t Qwen35DFlash2TargetAdapter::admit_accepted_verify_experts(
     std::uint32_t accepted_tokens) {
     return runner_.admit_accepted_verify_experts(accepted_tokens);
@@ -448,6 +458,19 @@ std::int32_t Qwen4ExpDFlash2TargetAdapter::greedy_at_row(std::uint32_t row) {
     return spec_argmax(std::span<const float>(batch_logits_.data() + off, vocab));
 }
 
+std::vector<std::int32_t> Qwen4ExpDFlash2TargetAdapter::greedy_rows(std::uint32_t n_rows) {
+    const std::size_t vocab = runner_.config().vocab_size;
+    std::vector<std::int32_t> out(n_rows);
+    for (std::uint32_t r = 0; r < n_rows; ++r) {
+        const std::size_t off = static_cast<std::size_t>(r) * vocab;
+        if (off + vocab > batch_logits_.size()) {
+            throw std::out_of_range("Qwen4ExpDFlash2TargetAdapter::greedy_rows: row out of range");
+        }
+        out[r] = spec_argmax(std::span<const float>(batch_logits_.data() + off, vocab));
+    }
+    return out;
+}
+
 std::size_t Qwen4ExpDFlash2TargetAdapter::admit_accepted_verify_experts(
     std::uint32_t accepted_tokens) {
     return runner_.admit_accepted_verify_experts(accepted_tokens);
@@ -480,8 +503,10 @@ std::int32_t Qwen4ExpDFlash2TargetAdapter::decode_greedy_single(std::int32_t tok
 }
 
 double Qwen4ExpDFlash2TargetAdapter::expert_cache_hit_rate() const noexcept {
-    const auto st = expert_cache_ != nullptr ? expert_cache_->stats()
-                                             : runner_.expert_cache_stats();
+    if (expert_cache_ == nullptr) {
+        return -1.0;
+    }
+    const auto st = expert_cache_->stats();
     const std::uint64_t total = st.hits + st.misses;
     return total > 0u ? st.hit_rate() : -1.0;
 }

@@ -1849,6 +1849,7 @@ private:
                 std::uint32_t seq_cap, const GenerationCallbacks&)
             : owner_(owner),
               state_(owner.runner_->create_state(seq_cap, metal::KvQuantType::Q8_0)),
+              prompt_ids_(ids.begin(), ids.end()),
               pos_(static_cast<std::uint32_t>(ids.size())) {}
 
         std::vector<float> prefill(std::span<const std::int32_t> ids,
@@ -1893,6 +1894,59 @@ private:
             return topk_from_full_logits(logits);
         }
 
+        bool run_speculative(DecodeLoop& dl) override {
+            if (!owner_.dflash2_runner_ || dl.sampling.temperature != 0.0f ||
+                dl.generated.empty()) {
+                return false;
+            }
+            ensure_decode();
+            core::AdaptiveSpecConfig k_cfg = resolve_spec_config(
+                owner_.cfg_.spec_config, core::AdaptiveSpecConfig::dflash2_default());
+            const std::uint32_t runner_max_k =
+                owner_.dflash2_runner_->config().max_draft_tokens();
+            if (runner_max_k > 0u && k_cfg.max_k > runner_max_k) {
+                k_cfg.max_k = runner_max_k;
+            }
+            if (k_cfg.initial_k != core::kAdaptiveSpecInitialKUnset &&
+                k_cfg.initial_k > k_cfg.max_k) {
+                k_cfg.initial_k = k_cfg.max_k;
+            }
+            core::SuffixDrafterConfig scfg =
+                core::DFlash2Speculator::default_suffix_config();
+            scfg.max_k = k_cfg.max_k;
+
+            // Do not pass cumulative ExpertCache* to AdaptiveDraftController: cold prefill
+            // misses would immediately cap K=5 -> K=1 on round 1 (matching Qwen35Traits).
+            core::DFlash2RunnerAdapter draft_adapter(
+                *owner_.dflash2_runner_, owner_.hidden_tap_);
+            core::Qwen4ExpDFlash2TargetAdapter target_adapter(
+                *owner_.runner_, state_, k_cfg.max_k + 1u, nullptr);
+            core::DFlash2Speculator spec(target_adapter, draft_adapter, k_cfg, scfg);
+            spec.reset(prompt_ids_, dl.generated.back());
+
+            SpecTurnHooks hooks;
+            hooks.current_seq_len = [this]() -> std::uint32_t {
+                return state_.prefix.current_seq_len;
+            };
+            hooks.step_round = [&spec](std::uint32_t remaining) -> std::vector<std::int32_t> {
+                return spec.step(remaining).emitted;
+            };
+            hooks.rollback_to_index = [&spec](std::uint32_t keep_emitted) -> std::uint32_t {
+                return spec.rollback_emitted_tail(keep_emitted);
+            };
+            hooks.stats = [&spec]() -> const core::SpecDecodeStats& {
+                return spec.stats();
+            };
+            hooks.max_draft_k = spec.adaptive_k().config().max_k;
+            hooks.log_opts =
+                SpecTurnLogOptions{"qwen4-dflash2-spec", "M1INFER_STAGE_PROFILE", nullptr};
+
+            return drive_speculative_turn(
+                hooks, dl.params.stop_tokens, dl.gen_cap, dl.generated, dl.callbacks,
+                dl.result, dl.emit_token, [](std::uint32_t) {}, pos_, dl.hit_length,
+                dl.budget_cut);
+        }
+
         void finish(bool aborted, std::span<const std::int32_t>) override {
             if (!decode_started_) return;
             if (aborted) {
@@ -1914,6 +1968,7 @@ private:
 
         Qwen4ExpFamilyStrategy& owner_;
         core::Qwen4ExpMetalState state_;
+        std::vector<std::int32_t> prompt_ids_;
         std::uint32_t pos_ = 0;
         std::uint64_t branch_id_ = 1;
         bool decode_started_ = false;

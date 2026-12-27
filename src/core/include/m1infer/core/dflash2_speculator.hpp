@@ -21,7 +21,7 @@ struct Qwen4ExpMetalState;
 // Conservative page-aligned scratch estimate for DFlash 2 draft activations +
 // selector workspace (M <= 8) when carving out MemoryLedger before target
 // compute_expert_streamed_budget(...).
-inline constexpr std::uint64_t kDFlash2DefaultScratchBytes = 16ULL * 1024ULL * 1024ULL;
+inline constexpr std::uint64_t kDFlash2DefaultScratchBytes = 32ULL * 1024ULL * 1024ULL;
 
 struct DFlash2BudgetEstimate {
     std::uint64_t weights_bytes = 0;
@@ -98,6 +98,9 @@ public:
     virtual void forward_verify_batch(std::span<const std::int32_t> tokens,
                                       std::uint32_t start_pos) = 0;
     virtual std::int32_t greedy_at_row(std::uint32_t row) = 0;
+    // Optional batched greedy argmax across rows [0..n_rows-1]. Returning empty
+    // falls back to lazy per-row greedy_at_row().
+    virtual std::vector<std::int32_t> greedy_rows(std::uint32_t /*n_rows*/) { return {}; }
     virtual std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens) = 0;
     virtual void rollback_replay_to(std::uint32_t accepted_tokens) = 0;
     virtual void commit_replay() = 0;
@@ -233,6 +236,7 @@ public:
     void forward_verify_batch(std::span<const std::int32_t> tokens,
                               std::uint32_t start_pos) override;
     std::int32_t greedy_at_row(std::uint32_t row) override;
+    std::vector<std::int32_t> greedy_rows(std::uint32_t n_rows) override;
     std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens) override;
     void rollback_replay_to(std::uint32_t accepted_tokens) override;
     void commit_replay() override;
@@ -260,6 +264,7 @@ public:
     void forward_verify_batch(std::span<const std::int32_t> tokens,
                               std::uint32_t start_pos) override;
     std::int32_t greedy_at_row(std::uint32_t row) override;
+    std::vector<std::int32_t> greedy_rows(std::uint32_t n_rows) override;
     std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens) override;
     void rollback_replay_to(std::uint32_t accepted_tokens) override;
     void commit_replay() override;
