@@ -616,7 +616,11 @@ ExpertStreamer::Batch Qwen35MoeRunner::submit_expert_loads(std::uint32_t layer,
     for (const auto& item : items) {
         const auto* ext = pack.find_expert(layer, item.expert_id);
         if (ext == nullptr) {
-            throw std::runtime_error("Qwen35MoeRunner: expert extent not found");
+            throw std::runtime_error(
+                "Qwen35MoeRunner: expert extent not found (layer=" + std::to_string(layer) +
+                " expert_id=" + std::to_string(item.expert_id) +
+                " n_experts=" + std::to_string(cfg_.n_experts) +
+                " pool_id=" + std::to_string(item.pool_id) + ")");
         }
         std::uint8_t* dst = item.pool_id == 0
                                 ? cache_base + static_cast<std::uint64_t>(item.slot_index) *

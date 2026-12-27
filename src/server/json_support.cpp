@@ -118,6 +118,14 @@ bool parse_common(const json& root, ParsedRequest& out, ApiError& err) {
     if (root.contains("reasoning_budget") && root["reasoning_budget"].is_number()) {
         out.sampling.reasoning_budget = root["reasoning_budget"].get<std::int64_t>();
     }
+    if (!out.sampling.reasoning_budget.has_value() &&
+        root.contains("chat_template_kwargs") && root["chat_template_kwargs"].is_object()) {
+        const auto& ctk = root["chat_template_kwargs"];
+        if (ctk.contains("enable_thinking") && ctk["enable_thinking"].is_boolean() &&
+            !ctk["enable_thinking"].get<bool>()) {
+            out.sampling.reasoning_budget = 0;
+        }
+    }
     if (root.contains("seed") && root["seed"].is_number()) {
         out.seed = static_cast<std::uint64_t>(root["seed"].get<std::int64_t>());
     }

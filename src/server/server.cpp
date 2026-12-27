@@ -354,7 +354,9 @@ bool HttpServer::prepare_generation(const httplib::Request& req, httplib::Respon
             } else if (enable_thinking) {
                 extra = R"({"enable_thinking": true})";
             } else if (preserve_thinking) {
-                extra = R"({"preserve_thinking": true})";
+                extra = R"({"enable_thinking": false, "preserve_thinking": true})";
+            } else {
+                extra = R"({"enable_thinking": false})";
             }
             prep.rendered_prompt = render_chat_template_or_fallback(
                 tmpl, prep.request.messages_json, prep.request.tools_json, true, extra);
