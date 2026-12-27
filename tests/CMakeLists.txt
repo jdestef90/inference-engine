@@ -162,6 +162,12 @@ m1infer_add_test(test_suffix_drafter
   SOURCES test_suffix_drafter.cpp
   LIBS m1infer::core)
 
+# DFlash 2 draft runner (#323): fc + norm, SWA KV ring wrap-around, dynamic
+# causal conv, low-rank pairwise selector, and synthetic end-to-end draft_block.
+m1infer_add_test(test_dflash2_runner
+  SOURCES test_dflash2_runner.cpp
+  LIBS m1infer::core)
+
 # Bench driver (#151): the shared sampling/decode loop with a fake family,
 # so the bench path is testable without loading a model.
 m1infer_add_test(test_bench_driver

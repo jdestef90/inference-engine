@@ -1,0 +1,255 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// DFlash 2 speculative drafting kernels (Ticket #323, Spec #315).
+// All kernels operate on FP16 activations with FP32 internal accumulation.
+
+struct DFlash2ConcatTapsParams {
+    uint num_taps;
+    uint M;
+    uint d_model;
+};
+
+struct DFlash2DynamicConv2Params {
+    uint M;
+    uint dim;
+    uint groups;
+    uint group_size;
+};
+
+struct DFlash2SwaWriteParams {
+    uint M;
+    uint kv_dim;
+    uint swa_window;
+    uint write_pos;
+};
+
+struct DFlash2SwaAttnParams {
+    uint M;
+    uint n_q_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint swa_window;
+    uint kv_len;     // total valid tokens in ring (including current M)
+    uint ring_start; // physical ring index of oldest valid token
+    float scale;
+};
+
+struct DFlash2GemvQ40Params {
+    uint M;
+    uint N;
+    uint K;
+    uint add_to_y;
+};
+
+// Packs [num_taps, M, d_model] FP16 taps (from HiddenStateTap) into
+// [M, num_taps * d_model] row-major FP16 for the fc projection.
+kernel void dflash2_concat_taps_f16(
+    device const half* taps [[buffer(0)]],
+    device half* out [[buffer(1)]],
+    constant DFlash2ConcatTapsParams& p [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]) {
+    const uint total = p.M * p.num_taps * p.d_model;
+    if (tid >= total) {
+        return;
+    }
+    const uint out_cols = p.num_taps * p.d_model;
+    const uint m = tid / out_cols;
+    const uint col = tid - m * out_cols;
+    const uint tap = col / p.d_model;
+    const uint d = col - tap * p.d_model;
+    const ulong src_idx = (ulong(tap) * p.M + m) * p.d_model + d;
+    out[tid] = taps[src_idx];
+}
+
+// Two-tap grouped dynamic causal convolution (conv_kernel_size = 2):
+//   k0 = base_w[g, 0] + mod_delta[m, g, 0]
+//   k1 = base_w[g, 1] + mod_delta[m, g, 1]
+//   out[m, d] = k0 * x[m, d] + k1 * (m > 0 ? x[m - 1, d] : 0)
+// Strictly causal within the draft block (does not cross block boundaries).
+kernel void dflash2_dynamic_causal_conv2_f16(
+    device const half* x [[buffer(0)]],
+    device const half* base_w [[buffer(1)]],
+    device const half* mod_delta [[buffer(2)]],
+    device half* out [[buffer(3)]],
+    constant DFlash2DynamicConv2Params& p [[buffer(4)]],
+    uint tid [[thread_position_in_grid]]) {
+    const uint total = p.M * p.dim;
+    if (tid >= total) {
+        return;
+    }
+    const uint m = tid / p.dim;
+    const uint d = tid - m * p.dim;
+    const uint g = d / p.group_size;
+
+    const uint base_idx = g * 2u;
+    const uint mod_idx = (m * p.groups + g) * 2u;
+
+    const float k0 = float(base_w[base_idx + 0u]) + float(mod_delta[mod_idx + 0u]);
+    const float k1 = float(base_w[base_idx + 1u]) + float(mod_delta[mod_idx + 1u]);
+
+    const float x_curr = float(x[tid]);
+    const float x_prev = (m > 0u) ? float(x[(m - 1u) * p.dim + d]) : 0.0f;
+    out[tid] = half(k0 * x_curr + k1 * x_prev);
+}
+
+// Writes M rows of K and V into the bounded circular SWA KV ring buffer.
+kernel void dflash2_swa_kv_write_f16(
+    device const half* k_in [[buffer(0)]],
+    device const half* v_in [[buffer(1)]],
+    device half* k_ring [[buffer(2)]],
+    device half* v_ring [[buffer(3)]],
+    constant DFlash2SwaWriteParams& p [[buffer(4)]],
+    uint tid [[thread_position_in_grid]]) {
+    const uint total = p.M * p.kv_dim;
+    if (tid >= total) {
+        return;
+    }
+    const uint m = tid / p.kv_dim;
+    const uint d = tid - m * p.kv_dim;
+    const uint slot = (p.write_pos + m) % p.swa_window;
+    const ulong dst_idx = ulong(slot) * p.kv_dim + d;
+    k_ring[dst_idx] = k_in[tid];
+    v_ring[dst_idx] = v_in[tid];
+}
+
+// Causal GQA attention over the bounded SWA KV ring buffer.
+// One threadgroup per (m, q_head). Supports head_dim <= 256.
+kernel void dflash2_swa_gqa_attn_f16(
+    device const half* q [[buffer(0)]],
+    device const half* k_ring [[buffer(1)]],
+    device const half* v_ring [[buffer(2)]],
+    device half* out [[buffer(3)]],
+    constant DFlash2SwaAttnParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 tg_size2 [[threads_per_threadgroup]]) {
+    const uint tid = tid2.x;
+    const uint tg_size = tg_size2.x;
+    const uint m = tgid.x;
+    const uint qh = tgid.y;
+    if (m >= p.M || qh >= p.n_q_heads) {
+        return;
+    }
+
+    const uint group = p.n_q_heads / p.n_kv_heads;
+    const uint kvh = qh / group;
+    const uint q_row_stride = p.n_q_heads * p.head_dim;
+    const uint kv_row_stride = p.n_kv_heads * p.head_dim;
+
+    const device half* q_ptr = q + (ulong(m) * q_row_stride + qh * p.head_dim);
+    device half* o_ptr = out + (ulong(m) * q_row_stride + qh * p.head_dim);
+
+    // Logical query position within the current valid ring [0, kv_len).
+    const uint q_logical = (p.kv_len - p.M) + m;
+    const uint k_end = min(p.kv_len, q_logical + 1u);
+
+    // Shared memory for dot-product reduction and online softmax broadcast.
+    threadgroup float red[256];
+    threadgroup float shared_score;
+
+    // Accumulate output vector in registers (each thread owns strided dims).
+    float acc[8];
+    uint n_owned = 0u;
+    for (uint d = tid; d < p.head_dim && n_owned < 8u; d += tg_size, ++n_owned) {
+        acc[n_owned] = 0.0f;
+    }
+
+    float max_score = -INFINITY;
+    float sum_exp = 0.0f;
+
+    for (uint lk = 0u; lk < k_end; ++lk) {
+        const uint slot = (p.ring_start + lk) % p.swa_window;
+        const device half* k_ptr = k_ring + (ulong(slot) * kv_row_stride + kvh * p.head_dim);
+
+        float partial = 0.0f;
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            partial += float(q_ptr[d]) * float(k_ptr[d]);
+        }
+        red[tid] = partial;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint stride = tg_size >> 1u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                red[tid] += red[tid + stride];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (tid == 0u) {
+            shared_score = red[0] * p.scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float score = shared_score;
+        const float new_max = max(max_score, score);
+        const float alpha = (lk == 0u) ? 0.0f : exp(max_score - new_max);
+        const float beta = exp(score - new_max);
+        max_score = new_max;
+        sum_exp = sum_exp * alpha + beta;
+
+        const device half* v_ptr = v_ring + (ulong(slot) * kv_row_stride + kvh * p.head_dim);
+        uint oi = 0u;
+        for (uint d = tid; d < p.head_dim && oi < 8u; d += tg_size, ++oi) {
+            acc[oi] = acc[oi] * alpha + beta * float(v_ptr[d]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    uint oi = 0u;
+    for (uint d = tid; d < p.head_dim && oi < 8u; d += tg_size, ++oi) {
+        o_ptr[d] = half(acc[oi] * inv_sum);
+    }
+}
+
+// Small-batch Q4_0 GEMV: Y[M, N] = X[M, K] * W[N, K]^T (FP16 activations, FP32 acc).
+// GGML block_q4_0 layout (18 bytes per 32 elements):
+//   half scale (2 bytes) + 16 packed bytes where low nibble = q[i]+8, high = q[i+16]+8.
+// One thread per output row n; handles M <= 8 in a single weight pass.
+kernel void dflash2_gemv_batch_q4_0(
+    device const uchar* w_bytes [[buffer(0)]],
+    device const half* x [[buffer(1)]],
+    device half* y [[buffer(2)]],
+    constant DFlash2GemvQ40Params& p [[buffer(3)]],
+    uint n [[thread_position_in_grid]]) {
+    if (n >= p.N) {
+        return;
+    }
+    const uint n_blocks = p.K / 32u;
+    const ulong row_bytes = ulong(n_blocks) * 18ul;
+    const device uchar* row_ptr = w_bytes + ulong(n) * row_bytes;
+
+    float acc[8];
+    const uint M = min(p.M, 8u);
+    for (uint m = 0u; m < M; ++m) {
+        acc[m] = 0.0f;
+    }
+
+    for (uint b = 0u; b < n_blocks; ++b) {
+        const device uchar* blk = row_ptr + ulong(b) * 18ul;
+        const ushort d_bits = ushort(blk[0]) | (ushort(blk[1]) << 8u);
+        const float d = float(as_type<half>(d_bits));
+        const uint k_base = b * 32u;
+
+        for (uint i = 0u; i < 16u; ++i) {
+            const uchar packed = blk[2u + i];
+            const float w_lo = float(int(packed & 0x0Fu) - 8) * d;
+            const float w_hi = float(int((packed >> 4u) & 0x0Fu) - 8) * d;
+            for (uint m = 0u; m < M; ++m) {
+                const ulong x_row = ulong(m) * p.K + k_base;
+                acc[m] += w_lo * float(x[x_row + i]);
+                acc[m] += w_hi * float(x[x_row + i + 16u]);
+            }
+        }
+    }
+
+    for (uint m = 0u; m < M; ++m) {
+        const ulong y_idx = ulong(m) * p.N + n;
+        if (p.add_to_y != 0u) {
+            y[y_idx] = half(float(y[y_idx]) + acc[m]);
+        } else {
+            y[y_idx] = half(acc[m]);
+        }
+    }
+}

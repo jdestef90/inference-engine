@@ -1,0 +1,978 @@
+#include <m1infer/core/dflash2_runner.hpp>
+#include <m1infer/core/quant_utils.hpp>
+
+#ifdef M1INFER_EMBEDDED_SHADER_HEADER
+#include M1INFER_EMBEDDED_SHADER_HEADER
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace m1infer::core {
+
+namespace {
+
+inline std::size_t align_up(std::size_t val, std::size_t alignment) {
+    return (val + alignment - 1u) / alignment * alignment;
+}
+
+inline float f16_to_f32(std::uint16_t bits) {
+    _Float16 h;
+    std::memcpy(&h, &bits, sizeof(h));
+    return static_cast<float>(h);
+}
+
+inline std::uint16_t f32_to_f16(float v) {
+    _Float16 h = static_cast<_Float16>(v);
+    std::uint16_t bits = 0;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+inline float bf16_to_f32(std::uint16_t bits) {
+    const std::uint32_t u = static_cast<std::uint32_t>(bits) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+std::vector<std::uint8_t> quantize_f32_to_q4_0(std::span<const float> src) {
+    if (src.size() % 32u != 0u) {
+        throw std::invalid_argument("quantize_f32_to_q4_0: element count must be divisible by 32");
+    }
+    const std::size_t n_blocks = src.size() / 32u;
+    std::vector<std::uint8_t> out(n_blocks * 18u, 0u);
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        const float* blk = src.data() + b * 32u;
+        float max_signed = blk[0];
+        float max_abs = std::fabs(blk[0]);
+        for (std::size_t i = 1; i < 32u; ++i) {
+            const float a = std::fabs(blk[i]);
+            if (a > max_abs) {
+                max_abs = a;
+                max_signed = blk[i];
+            }
+        }
+        const float d_f32 = max_signed / -8.0f;
+        const std::uint16_t d_f16 = f32_to_f16(d_f32);
+        const float d = f16_to_f32(d_f16);
+        const float inv_d = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        std::uint8_t* dst = out.data() + b * 18u;
+        std::memcpy(dst, &d_f16, sizeof(d_f16));
+        for (std::size_t i = 0; i < 16u; ++i) {
+            int q0 = static_cast<int>(std::floor(blk[i] * inv_d + 8.5f));
+            int q1 = static_cast<int>(std::floor(blk[i + 16u] * inv_d + 8.5f));
+            q0 = std::clamp(q0, 0, 15);
+            q1 = std::clamp(q1, 0, 15);
+            dst[2u + i] = static_cast<std::uint8_t>(q0 | (q1 << 4u));
+        }
+    }
+    return out;
+}
+
+std::vector<float> decode_tensor_to_f32(const std::uint8_t* data,
+                                        weights::GgmlType type,
+                                        std::size_t n_elem) {
+    std::vector<float> out(n_elem);
+    if (type == weights::GgmlType::F32) {
+        std::memcpy(out.data(), data, n_elem * sizeof(float));
+    } else if (type == weights::GgmlType::F16) {
+        const auto* p = reinterpret_cast<const std::uint16_t*>(data);
+        for (std::size_t i = 0; i < n_elem; ++i) {
+            out[i] = f16_to_f32(p[i]);
+        }
+    } else if (type == weights::GgmlType::BF16) {
+        const auto* p = reinterpret_cast<const std::uint16_t*>(data);
+        for (std::size_t i = 0; i < n_elem; ++i) {
+            out[i] = bf16_to_f32(p[i]);
+        }
+    } else {
+        throw std::runtime_error(std::string("DFlash2Runner: unsupported float decode type ") +
+                                 std::string(weights::to_string(type)));
+    }
+    return out;
+}
+
+std::vector<std::uint16_t> decode_tensor_to_f16(const std::uint8_t* data,
+                                                weights::GgmlType type,
+                                                std::size_t n_elem) {
+    std::vector<std::uint16_t> out(n_elem);
+    if (type == weights::GgmlType::F16) {
+        std::memcpy(out.data(), data, n_elem * sizeof(std::uint16_t));
+    } else if (type == weights::GgmlType::BF16) {
+        const auto* p = reinterpret_cast<const std::uint16_t*>(data);
+        for (std::size_t i = 0; i < n_elem; ++i) {
+            out[i] = f32_to_f16(bf16_to_f32(p[i]));
+        }
+    } else if (type == weights::GgmlType::F32) {
+        const auto* p = reinterpret_cast<const float*>(data);
+        for (std::size_t i = 0; i < n_elem; ++i) {
+            out[i] = f32_to_f16(p[i]);
+        }
+    } else {
+        throw std::runtime_error(std::string("DFlash2Runner: unsupported f16 convert type ") +
+                                 std::string(weights::to_string(type)));
+    }
+    return out;
+}
+
+const weights::TensorDescriptor* find_first_tensor(const weights::WeightPack& pack,
+                                                   std::initializer_list<std::string> names) {
+    for (const auto& name : names) {
+        if (const auto* t = pack.find_dense_tensor(name)) {
+            return t;
+        }
+    }
+    return nullptr;
+}
+
+inline std::size_t tensor_elem_count(const weights::TensorDescriptor& desc) {
+    std::size_t n = 1u;
+    for (std::uint32_t i = 0; i < desc.n_dims; ++i) {
+        n *= static_cast<std::size_t>(desc.dims[i]);
+    }
+    return n;
+}
+
+std::vector<std::uint8_t> read_dense_tensor_bytes(const weights::WeightPack& pack,
+                                                  const weights::TensorDescriptor& desc) {
+    std::ifstream f(pack.shard_path(desc.shard), std::ios::binary);
+    if (!f) {
+        throw std::runtime_error("DFlash2Runner: cannot open weight pack file");
+    }
+    f.seekg(static_cast<std::streamoff>(desc.file_offset));
+    std::vector<std::uint8_t> buf(desc.byte_size);
+    if (!f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(desc.byte_size))) {
+        throw std::runtime_error("DFlash2Runner: short read for tensor " + desc.name);
+    }
+    return buf;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// DFlash2Config
+// ---------------------------------------------------------------------------
+
+DFlash2Config DFlash2Config::from_weight_pack(const weights::WeightPack& pack) {
+    DFlash2Config cfg;
+    if (pack.has_kv("dflash2.block_size")) cfg.block_size = pack.get_u32("dflash2.block_size");
+    if (pack.has_kv("dflash2.mask_token_id")) cfg.mask_token_id = pack.get_u32("dflash2.mask_token_id");
+    if (pack.has_kv("dflash2.conv_kernel_size")) cfg.conv_kernel_size = pack.get_u32("dflash2.conv_kernel_size");
+    if (pack.has_kv("dflash2.conv_groups")) cfg.conv_groups = pack.get_u32("dflash2.conv_groups");
+    if (pack.has_kv("dflash2.selector_top_k")) cfg.selector_top_k = pack.get_u32("dflash2.selector_top_k");
+    if (pack.has_kv("dflash2.selector_rank")) cfg.selector_rank = pack.get_u32("dflash2.selector_rank");
+    if (pack.has_kv("dflash2.block_count")) cfg.n_layers = pack.get_u32("dflash2.block_count");
+    if (pack.has_kv("dflash2.embedding_length")) cfg.d_model = pack.get_u32("dflash2.embedding_length");
+    if (pack.has_kv("dflash2.attention.head_count")) cfg.n_q_heads = pack.get_u32("dflash2.attention.head_count");
+    if (pack.has_kv("dflash2.attention.head_count_kv")) cfg.n_kv_heads = pack.get_u32("dflash2.attention.head_count_kv");
+    if (pack.has_kv("dflash2.attention.key_length")) {
+        cfg.head_dim = pack.get_u32("dflash2.attention.key_length");
+    } else if (cfg.n_q_heads > 0) {
+        cfg.head_dim = cfg.d_model / cfg.n_q_heads;
+    }
+    if (pack.has_kv("dflash2.feed_forward_length")) cfg.d_ff = pack.get_u32("dflash2.feed_forward_length");
+    if (pack.has_kv("dflash2.vocab_size")) cfg.vocab_size = pack.get_u32("dflash2.vocab_size");
+    if (pack.has_kv("dflash2.sliding_window")) {
+        cfg.swa_window = std::max(256u, pack.get_u32("dflash2.sliding_window"));
+    }
+    if (pack.has_kv("dflash2.attention.layer_norm_rms_epsilon")) {
+        cfg.rms_norm_eps = pack.get_f32("dflash2.attention.layer_norm_rms_epsilon");
+    }
+    if (pack.has_kv("dflash2.rope.freq_base")) {
+        cfg.rope_freq_base = pack.get_f32("dflash2.rope.freq_base");
+    }
+    if (pack.has_kv("dflash2.quantization")) {
+        cfg.quantization = pack.get_string("dflash2.quantization");
+    }
+    if (const auto* kv = pack.find_kv("dflash2.target_layer_ids")) {
+        cfg.target_layer_ids.clear();
+        if (const auto* u32s = std::get_if<std::vector<std::uint32_t>>(&kv->data)) {
+            cfg.target_layer_ids = *u32s;
+        } else if (const auto* i32s = std::get_if<std::vector<std::int32_t>>(&kv->data)) {
+            for (const auto v : *i32s) {
+                cfg.target_layer_ids.push_back(static_cast<std::uint32_t>(v));
+            }
+        }
+    }
+    return cfg;
+}
+
+// ---------------------------------------------------------------------------
+// Independent CPU reference helpers
+// ---------------------------------------------------------------------------
+
+std::vector<float> dflash2_fc_and_norm_cpu(
+    std::span<const float> taps,
+    std::span<const float> fc_weight,
+    std::span<const float> fc_norm,
+    std::uint32_t num_taps,
+    std::uint32_t M,
+    std::uint32_t d_model,
+    float eps) {
+    const std::uint32_t in_dim = num_taps * d_model;
+    std::vector<float> out(static_cast<std::size_t>(M) * d_model, 0.0f);
+    std::vector<float> row(d_model, 0.0f);
+
+    for (std::uint32_t m = 0; m < M; ++m) {
+        // Projection: row = W * concat_taps[m]
+        double sum_sq = 0.0;
+        for (std::uint32_t o = 0; o < d_model; ++o) {
+            double acc = 0.0;
+            const std::size_t w_row = static_cast<std::size_t>(o) * in_dim;
+            for (std::uint32_t t = 0; t < num_taps; ++t) {
+                const std::size_t tap_base = (static_cast<std::size_t>(t) * M + m) * d_model;
+                const std::size_t col_base = static_cast<std::size_t>(t) * d_model;
+                for (std::uint32_t d = 0; d < d_model; ++d) {
+                    acc += static_cast<double>(fc_weight[w_row + col_base + d]) *
+                           static_cast<double>(taps[tap_base + d]);
+                }
+            }
+            const float val = static_cast<float>(acc);
+            row[o] = val;
+            sum_sq += static_cast<double>(val) * static_cast<double>(val);
+        }
+        const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sum_sq / d_model) + eps);
+        const std::size_t out_base = static_cast<std::size_t>(m) * d_model;
+        for (std::uint32_t o = 0; o < d_model; ++o) {
+            out[out_base + o] = row[o] * inv_rms * fc_norm[o];
+        }
+    }
+    return out;
+}
+
+std::vector<float> dflash2_dynamic_causal_conv2_cpu(
+    std::span<const float> x,
+    std::span<const float> base_w,
+    std::span<const float> mod_delta,
+    std::uint32_t M,
+    std::uint32_t dim,
+    std::uint32_t groups) {
+    if (groups == 0 || dim % groups != 0) {
+        throw std::invalid_argument("dflash2_dynamic_causal_conv2_cpu: dim must be divisible by groups");
+    }
+    const std::uint32_t group_size = dim / groups;
+    std::vector<float> out(static_cast<std::size_t>(M) * dim, 0.0f);
+    for (std::uint32_t m = 0; m < M; ++m) {
+        for (std::uint32_t d = 0; d < dim; ++d) {
+            const std::uint32_t g = d / group_size;
+            const std::size_t base_idx = static_cast<std::size_t>(g) * 2u;
+            const std::size_t mod_idx = (static_cast<std::size_t>(m) * groups + g) * 2u;
+            const float k0 = base_w[base_idx + 0u] + mod_delta[mod_idx + 0u];
+            const float k1 = base_w[base_idx + 1u] + mod_delta[mod_idx + 1u];
+            const float x_curr = x[static_cast<std::size_t>(m) * dim + d];
+            const float x_prev = (m > 0u) ? x[static_cast<std::size_t>(m - 1u) * dim + d] : 0.0f;
+            out[static_cast<std::size_t>(m) * dim + d] = k0 * x_curr + k1 * x_prev;
+        }
+    }
+    return out;
+}
+
+DFlash2SelectorResult dflash2_select_path_cpu(
+    std::int32_t anchor_token,
+    std::span<const metal::TopKCandidate> candidates,
+    std::uint32_t K,
+    std::uint32_t top_k,
+    std::uint32_t rank,
+    std::span<const float> selector_a,
+    std::span<const float> selector_b,
+    std::span<const float> ctx_gates,
+    std::uint32_t vocab_size) {
+    DFlash2SelectorResult res;
+    res.tokens.resize(K);
+    res.unary_logits.resize(K);
+    res.transition_scores.resize(K);
+
+    const bool has_pairwise = (rank > 0u &&
+                               !selector_a.empty() &&
+                               !selector_b.empty() &&
+                               selector_a.size() >= static_cast<std::size_t>(vocab_size) * rank &&
+                               selector_b.size() >= static_cast<std::size_t>(vocab_size) * rank);
+    const bool has_gate = (ctx_gates.size() >= static_cast<std::size_t>(K) * rank);
+
+    std::uint32_t prev_id = static_cast<std::uint32_t>(std::max<std::int32_t>(0, anchor_token));
+    std::vector<float> gated_a(has_pairwise ? rank : 0u);
+
+    for (std::uint32_t slot = 0; slot < K; ++slot) {
+        const metal::TopKCandidate* slot_cands = candidates.data() + static_cast<std::size_t>(slot) * top_k;
+        if (!has_pairwise || prev_id >= vocab_size) {
+            res.tokens[slot] = static_cast<std::int32_t>(slot_cands[0].token_id);
+            res.unary_logits[slot] = slot_cands[0].logit;
+            res.transition_scores[slot] = slot_cands[0].logit;
+            prev_id = slot_cands[0].token_id;
+            continue;
+        }
+
+        const float* a_row = selector_a.data() + static_cast<std::size_t>(prev_id) * rank;
+        if (has_gate) {
+            const float* g_row = ctx_gates.data() + static_cast<std::size_t>(slot) * rank;
+            for (std::uint32_t r = 0; r < rank; ++r) {
+                gated_a[r] = a_row[r] * g_row[r];
+            }
+        } else {
+            std::memcpy(gated_a.data(), a_row, rank * sizeof(float));
+        }
+
+        float best_score = -std::numeric_limits<float>::infinity();
+        std::uint32_t best_idx = 0u;
+        for (std::uint32_t c = 0; c < top_k; ++c) {
+            const std::uint32_t cid = slot_cands[c].token_id;
+            float trans = 0.0f;
+            if (cid < vocab_size) {
+                const float* b_row = selector_b.data() + static_cast<std::size_t>(cid) * rank;
+                for (std::uint32_t r = 0; r < rank; ++r) {
+                    trans += gated_a[r] * b_row[r];
+                }
+            }
+            const float total = slot_cands[c].logit + trans;
+            if (total > best_score ||
+                (total == best_score && cid < slot_cands[best_idx].token_id)) {
+                best_score = total;
+                best_idx = c;
+            }
+        }
+
+        res.tokens[slot] = static_cast<std::int32_t>(slot_cands[best_idx].token_id);
+        res.unary_logits[slot] = slot_cands[best_idx].logit;
+        res.transition_scores[slot] = best_score;
+        prev_id = slot_cands[best_idx].token_id;
+    }
+
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// DFlash2Runner
+// ---------------------------------------------------------------------------
+
+void DFlash2Runner::init_runtime(const DFlash2RunnerOptions& opts) {
+    if (opts.shared_shader_runtime != nullptr) {
+        runtime_ = opts.shared_shader_runtime;
+    } else {
+        metal::ShaderLibraryOptions s_opts;
+        s_opts.shader_dir = opts.shader_dir;
+        s_opts.no_shader_cache = opts.no_shader_cache;
+#ifdef M1INFER_EMBEDDED_SHADER_HEADER
+        if (s_opts.shader_dir.empty()) {
+            s_opts.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
+            s_opts.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
+        }
+#endif
+        owned_runtime_ = std::make_unique<metal::ShaderRuntime>(device_.handle(), s_opts);
+        runtime_ = owned_runtime_.get();
+    }
+    dense_ = std::make_unique<metal::DenseKernels>(device_.handle(), *runtime_);
+    df_kernels_ = std::make_unique<metal::DFlash2Kernels>(device_.handle(), *runtime_);
+}
+
+void DFlash2Runner::allocate_kv_and_scratch() {
+    kv_ring_.capacity = cfg_.swa_window;
+    kv_ring_.reset();
+
+    // 1. SWA KV ring buffer (LedgerCategory::PrefixState).
+    const std::size_t per_layer_kv = static_cast<std::size_t>(cfg_.swa_window) *
+                                     cfg_.kv_dim() * sizeof(std::uint16_t);
+    const std::size_t total_kv = static_cast<std::size_t>(cfg_.n_layers) * 2u * per_layer_kv;
+    if (ledger_) {
+        kv_reserved_ = ledger_->reserve(total_kv, LedgerCategory::PrefixState);
+    }
+    kv_ring_buf_ = metal::ZeroCopyBuffer(total_kv);
+    std::memset(kv_ring_buf_.contents(), 0, total_kv);
+
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        layers_[l].k_ring_offset = static_cast<std::size_t>(l) * 2u * per_layer_kv;
+        layers_[l].v_ring_offset = layers_[l].k_ring_offset + per_layer_kv;
+    }
+
+    // 2. Activations + selector scratch (LedgerCategory::Scratch).
+    const std::uint32_t M = std::max<std::uint32_t>(1u, cfg_.block_size);
+    const std::uint32_t K = std::max<std::uint32_t>(1u, cfg_.max_draft_tokens());
+    const std::uint32_t num_taps = static_cast<std::uint32_t>(std::max<std::size_t>(1u, cfg_.num_taps()));
+    const std::size_t f16 = sizeof(std::uint16_t);
+
+    std::size_t cur = 0;
+    auto take = [&cur](std::size_t bytes) -> std::size_t {
+        const std::size_t off = align_up(cur, 256u);
+        cur = off + bytes;
+        return off;
+    };
+
+    off_tokens_ = take(M * sizeof(std::uint32_t));
+    off_taps_stage_ = take(static_cast<std::size_t>(num_taps) * M * cfg_.d_model * f16);
+    off_taps_concat_ = take(static_cast<std::size_t>(M) * num_taps * cfg_.d_model * f16);
+    off_fc_out_ = take(static_cast<std::size_t>(M) * cfg_.d_model * f16);
+    off_x_ = take(static_cast<std::size_t>(M) * cfg_.d_model * f16);
+    off_norm_ = take(static_cast<std::size_t>(M) * cfg_.d_model * f16);
+    off_conv_mod_ = take(static_cast<std::size_t>(M) * cfg_.conv_groups * 2u * f16);
+    off_conv_out_ = take(static_cast<std::size_t>(M) * cfg_.d_model * f16);
+    off_q_ = take(static_cast<std::size_t>(M) * cfg_.q_dim() * f16);
+    off_k_ = take(static_cast<std::size_t>(M) * cfg_.kv_dim() * f16);
+    off_v_ = take(static_cast<std::size_t>(M) * cfg_.kv_dim() * f16);
+    off_attn_ = take(static_cast<std::size_t>(M) * cfg_.q_dim() * f16);
+    off_proj_ = take(static_cast<std::size_t>(M) * cfg_.d_model * f16);
+    off_gate_ = take(static_cast<std::size_t>(M) * cfg_.d_ff * f16);
+    off_up_ = take(static_cast<std::size_t>(M) * cfg_.d_ff * f16);
+    off_mlp_act_ = take(static_cast<std::size_t>(M) * cfg_.d_ff * f16);
+    off_logits_ = take(static_cast<std::size_t>(K) * cfg_.vocab_size * sizeof(float));
+    off_topk_cand_ = take(static_cast<std::size_t>(K) * cfg_.selector_top_k * sizeof(metal::TopKCandidate));
+    const std::size_t topk_s = metal::DenseKernels::topk_scratch_bytes(cfg_.vocab_size, cfg_.selector_top_k);
+    off_topk_scratch_ = take(std::max<std::size_t>(256u, topk_s));
+
+    if (ledger_) {
+        scratch_reserved_ = ledger_->reserve(cur, LedgerCategory::Scratch);
+    }
+    scratch_buf_ = metal::ZeroCopyBuffer(cur);
+}
+
+DFlash2Runner::DFlash2Runner(const weights::WeightPack& pack,
+                             const SharedTargetViews& target_views,
+                             MemoryLedger* ledger,
+                             const DFlash2RunnerOptions& opts)
+    : cfg_(DFlash2Config::from_weight_pack(pack)),
+      target_views_(target_views),
+      ledger_(ledger) {
+    if (!target_views_.valid()) {
+        throw std::invalid_argument("DFlash2Runner: invalid SharedTargetViews");
+    }
+    if (opts.swa_window_override > 0u) {
+        cfg_.swa_window = opts.swa_window_override;
+    }
+    init_runtime(opts);
+
+    // Stage all converted dense weights into a single ZeroCopyBuffer.
+    struct StagedTensor {
+        std::vector<std::uint8_t> bytes;
+        metal::QuantType qtype = metal::QuantType::F16;
+        bool is_q4_0 = false;
+        std::size_t offset = 0;
+    };
+    std::vector<StagedTensor> staged;
+    std::size_t total_w = 0;
+
+    auto add_tensor = [&](const weights::TensorDescriptor* desc, bool prefer_f32_norm = false) -> TensorRef {
+        if (!desc) return {};
+        auto raw = read_dense_tensor_bytes(pack, *desc);
+        StagedTensor st;
+        if (desc->type == weights::GgmlType::Q4_0) {
+            st.bytes = std::move(raw);
+            st.is_q4_0 = true;
+            st.qtype = metal::QuantType::F16;
+        } else if (desc->type == weights::GgmlType::Q8_0) {
+            st.bytes = std::move(raw);
+            st.qtype = metal::QuantType::Q8_0;
+        } else if (prefer_f32_norm) {
+            auto f32 = decode_tensor_to_f32(raw.data(), desc->type, tensor_elem_count(*desc));
+            st.bytes.resize(f32.size() * sizeof(float));
+            std::memcpy(st.bytes.data(), f32.data(), st.bytes.size());
+            st.qtype = metal::QuantType::F32;
+        } else {
+            auto f16 = decode_tensor_to_f16(raw.data(), desc->type, tensor_elem_count(*desc));
+            st.bytes.resize(f16.size() * sizeof(std::uint16_t));
+            std::memcpy(st.bytes.data(), f16.data(), st.bytes.size());
+            st.qtype = metal::QuantType::F16;
+        }
+        st.offset = align_up(total_w, 256u);
+        total_w = st.offset + st.bytes.size();
+        TensorRef ref;
+        ref.offset = st.offset;
+        ref.qtype = st.qtype;
+        ref.is_q4_0 = st.is_q4_0;
+        staged.push_back(std::move(st));
+        return ref;
+    };
+
+    fc_weight_ = add_tensor(find_first_tensor(pack, {"fc.weight", "model.fc.weight", "hidden_proj.weight"}));
+    fc_norm_ = add_tensor(find_first_tensor(pack, {"fc_norm.weight", "model.fc_norm.weight", "hidden_norm.weight"}), true);
+    final_norm_ = add_tensor(find_first_tensor(pack, {"norm.weight", "model.norm.weight", "output_norm.weight"}), true);
+
+    layers_.resize(cfg_.n_layers);
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        const std::string p_hf = "model.layers." + std::to_string(l) + ".";
+        const std::string p_gg = "blk." + std::to_string(l) + ".";
+        auto& lr = layers_[l];
+        lr.attn_norm = add_tensor(find_first_tensor(pack, {p_hf + "input_layernorm.weight", p_gg + "attn_norm.weight"}), true);
+        lr.ffn_norm = add_tensor(find_first_tensor(pack, {p_hf + "post_attention_layernorm.weight", p_gg + "ffn_norm.weight"}), true);
+        lr.q_norm = add_tensor(find_first_tensor(pack, {p_hf + "self_attn.q_norm.weight", p_gg + "attn_q_norm.weight"}), true);
+        lr.k_norm = add_tensor(find_first_tensor(pack, {p_hf + "self_attn.k_norm.weight", p_gg + "attn_k_norm.weight"}), true);
+        lr.attn_q = add_tensor(find_first_tensor(pack, {p_hf + "self_attn.q_proj.weight", p_gg + "attn_q.weight"}));
+        lr.attn_k = add_tensor(find_first_tensor(pack, {p_hf + "self_attn.k_proj.weight", p_gg + "attn_k.weight"}));
+        lr.attn_v = add_tensor(find_first_tensor(pack, {p_hf + "self_attn.v_proj.weight", p_gg + "attn_v.weight"}));
+        lr.attn_o = add_tensor(find_first_tensor(pack, {p_hf + "self_attn.o_proj.weight", p_gg + "attn_output.weight"}));
+        lr.ffn_gate = add_tensor(find_first_tensor(pack, {p_hf + "mlp.gate_proj.weight", p_gg + "ffn_gate.weight"}));
+        lr.ffn_up = add_tensor(find_first_tensor(pack, {p_hf + "mlp.up_proj.weight", p_gg + "ffn_up.weight"}));
+        lr.ffn_down = add_tensor(find_first_tensor(pack, {p_hf + "mlp.down_proj.weight", p_gg + "ffn_down.weight"}));
+
+        auto bind_conv = [&](ConvRefs& c, const std::string& tag) {
+            c.base_w = add_tensor(find_first_tensor(pack, {p_hf + tag + ".base_kernel", p_hf + tag + ".kernel", p_gg + tag + ".weight"}));
+            c.mod_proj = add_tensor(find_first_tensor(pack, {p_hf + tag + ".mod_proj.weight", p_hf + tag + ".proj.weight", p_gg + tag + "_proj.weight"}));
+        };
+        bind_conv(lr.pre_attn_conv, "pre_attn_conv");
+        bind_conv(lr.post_attn_conv, "post_attn_conv");
+        bind_conv(lr.pre_mlp_conv, "pre_mlp_conv");
+        bind_conv(lr.post_mlp_conv, "post_mlp_conv");
+    }
+
+    // Load optional CPU selector codebooks (A, B, H).
+    auto load_f32_opt = [&](std::initializer_list<std::string> names) -> std::vector<float> {
+        const auto* desc = find_first_tensor(pack, names);
+        if (!desc) return {};
+        auto raw = read_dense_tensor_bytes(pack, *desc);
+        return decode_tensor_to_f32(raw.data(), desc->type, tensor_elem_count(*desc));
+    };
+    selector_a_ = load_f32_opt({"selector.A.weight", "selector.a", "selector_a.weight"});
+    selector_b_ = load_f32_opt({"selector.B.weight", "selector.b", "selector_b.weight"});
+    selector_h_ = load_f32_opt({"selector.H.weight", "selector.h", "selector_h.weight"});
+
+    if (total_w > 0u) {
+        if (ledger_) {
+            weights_reserved_ = ledger_->reserve(total_w, LedgerCategory::Weights);
+        }
+        weights_buf_ = metal::ZeroCopyBuffer(total_w);
+        auto* base = static_cast<std::uint8_t*>(weights_buf_.contents());
+        for (const auto& st : staged) {
+            std::memcpy(base + st.offset, st.bytes.data(), st.bytes.size());
+        }
+        void* wbuf = weights_buf_.native_buffer();
+        auto set_buf = [wbuf](TensorRef& r) {
+            if (r.buf == nullptr && r.offset != 0u) r.buf = wbuf;
+        };
+        if (!staged.empty()) {
+            fc_weight_.buf = wbuf;
+        }
+        set_buf(fc_norm_);
+        set_buf(final_norm_);
+        for (auto& lr : layers_) {
+            for (TensorRef* p : {&lr.attn_norm, &lr.ffn_norm, &lr.q_norm, &lr.k_norm,
+                                 &lr.attn_q, &lr.attn_k, &lr.attn_v, &lr.attn_o,
+                                 &lr.ffn_gate, &lr.ffn_up, &lr.ffn_down,
+                                 &lr.pre_attn_conv.base_w, &lr.pre_attn_conv.mod_proj,
+                                 &lr.post_attn_conv.base_w, &lr.post_attn_conv.mod_proj,
+                                 &lr.pre_mlp_conv.base_w, &lr.pre_mlp_conv.mod_proj,
+                                 &lr.post_mlp_conv.base_w, &lr.post_mlp_conv.mod_proj}) {
+                set_buf(*p);
+            }
+        }
+    }
+
+    allocate_kv_and_scratch();
+}
+
+DFlash2Runner::DFlash2Runner(const DFlash2Config& cfg,
+                             const DFlash2SyntheticWeights& weights,
+                             const SharedTargetViews& target_views,
+                             MemoryLedger* ledger,
+                             const DFlash2RunnerOptions& opts)
+    : cfg_(cfg),
+      target_views_(target_views),
+      ledger_(ledger) {
+    if (!target_views_.valid()) {
+        throw std::invalid_argument("DFlash2Runner: invalid SharedTargetViews");
+    }
+    if (opts.swa_window_override > 0u) {
+        cfg_.swa_window = opts.swa_window_override;
+    }
+    init_runtime(opts);
+
+    struct Staged {
+        std::vector<std::uint8_t> bytes;
+        metal::QuantType qtype = metal::QuantType::F16;
+        bool is_q4_0 = false;
+        std::size_t offset = 0;
+        TensorRef* target = nullptr;
+    };
+    std::vector<Staged> staged;
+    std::size_t total_w = 0;
+
+    auto add_f16 = [&](const std::vector<float>& src, TensorRef* target) {
+        if (src.empty()) return;
+        Staged st;
+        st.qtype = metal::QuantType::F16;
+        st.bytes.resize(src.size() * sizeof(std::uint16_t));
+        auto* dst = reinterpret_cast<std::uint16_t*>(st.bytes.data());
+        for (std::size_t i = 0; i < src.size(); ++i) dst[i] = f32_to_f16(src[i]);
+        st.offset = align_up(total_w, 256u);
+        total_w = st.offset + st.bytes.size();
+        st.target = target;
+        staged.push_back(std::move(st));
+    };
+    auto add_f32 = [&](const std::vector<float>& src, TensorRef* target) {
+        if (src.empty()) return;
+        Staged st;
+        st.qtype = metal::QuantType::F32;
+        st.bytes.resize(src.size() * sizeof(float));
+        std::memcpy(st.bytes.data(), src.data(), st.bytes.size());
+        st.offset = align_up(total_w, 256u);
+        total_w = st.offset + st.bytes.size();
+        st.target = target;
+        staged.push_back(std::move(st));
+    };
+    auto add_proj = [&](const std::vector<float>& src, TensorRef* target) {
+        if (src.empty()) return;
+        if (weights.quantize_q4_0 && (src.size() % 32u == 0u)) {
+            Staged st;
+            st.is_q4_0 = true;
+            st.qtype = metal::QuantType::F16;
+            st.bytes = quantize_f32_to_q4_0(src);
+            st.offset = align_up(total_w, 256u);
+            total_w = st.offset + st.bytes.size();
+            st.target = target;
+            staged.push_back(std::move(st));
+        } else {
+            add_f16(src, target);
+        }
+    };
+
+    layers_.resize(cfg_.n_layers);
+    add_f16(weights.fc_weight, &fc_weight_);
+    add_f32(weights.fc_norm, &fc_norm_);
+    add_f32(weights.final_norm, &final_norm_);
+
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        const auto& lw = weights.layers.at(l);
+        auto& lr = layers_[l];
+        add_f32(lw.attn_norm, &lr.attn_norm);
+        add_f32(lw.ffn_norm, &lr.ffn_norm);
+        add_f32(lw.q_norm, &lr.q_norm);
+        add_f32(lw.k_norm, &lr.k_norm);
+        add_proj(lw.attn_q, &lr.attn_q);
+        add_proj(lw.attn_k, &lr.attn_k);
+        add_proj(lw.attn_v, &lr.attn_v);
+        add_proj(lw.attn_o, &lr.attn_o);
+        add_proj(lw.ffn_gate, &lr.ffn_gate);
+        add_proj(lw.ffn_up, &lr.ffn_up);
+        add_proj(lw.ffn_down, &lr.ffn_down);
+        add_f16(lw.pre_attn_conv.base_kernel, &lr.pre_attn_conv.base_w);
+        add_f16(lw.pre_attn_conv.mod_proj, &lr.pre_attn_conv.mod_proj);
+        add_f16(lw.post_attn_conv.base_kernel, &lr.post_attn_conv.base_w);
+        add_f16(lw.post_attn_conv.mod_proj, &lr.post_attn_conv.mod_proj);
+        add_f16(lw.pre_mlp_conv.base_kernel, &lr.pre_mlp_conv.base_w);
+        add_f16(lw.pre_mlp_conv.mod_proj, &lr.pre_mlp_conv.mod_proj);
+        add_f16(lw.post_mlp_conv.base_kernel, &lr.post_mlp_conv.base_w);
+        add_f16(lw.post_mlp_conv.mod_proj, &lr.post_mlp_conv.mod_proj);
+    }
+
+    if (total_w > 0u) {
+        if (ledger_) {
+            weights_reserved_ = ledger_->reserve(total_w, LedgerCategory::Weights);
+        }
+        weights_buf_ = metal::ZeroCopyBuffer(total_w);
+        auto* base = static_cast<std::uint8_t*>(weights_buf_.contents());
+        void* wbuf = weights_buf_.native_buffer();
+        for (const auto& st : staged) {
+            std::memcpy(base + st.offset, st.bytes.data(), st.bytes.size());
+            st.target->buf = wbuf;
+            st.target->offset = st.offset;
+            st.target->qtype = st.qtype;
+            st.target->is_q4_0 = st.is_q4_0;
+        }
+    }
+
+    selector_a_ = weights.selector_a;
+    selector_b_ = weights.selector_b;
+    selector_h_ = weights.selector_h;
+
+    allocate_kv_and_scratch();
+}
+
+DFlash2Runner::~DFlash2Runner() {
+    scratch_buf_.release();
+    kv_ring_buf_.release();
+    weights_buf_.release();
+    if (ledger_) {
+        if (scratch_reserved_ > 0u) ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
+        if (kv_reserved_ > 0u) ledger_->release(kv_reserved_, LedgerCategory::PrefixState);
+        if (weights_reserved_ > 0u) ledger_->release(weights_reserved_, LedgerCategory::Weights);
+    }
+}
+
+void DFlash2Runner::reset() noexcept {
+    kv_ring_.reset();
+}
+
+void DFlash2Runner::encode_proj(void* enc, const TensorRef& w,
+                                const void* x_buf, std::size_t x_off,
+                                void* y_buf, std::size_t y_off,
+                                std::uint32_t M, std::uint32_t N, std::uint32_t K) {
+    if (w.is_q4_0) {
+        df_kernels_->encode_gemv_batch_q4_0(enc, w.buf, w.offset, x_buf, x_off, y_buf, y_off, M, N, K, false);
+    } else {
+        dense_->encode_linear(enc, w.qtype, w.buf, w.offset, x_buf, x_off, y_buf, y_off, M, N, K, true, true);
+    }
+}
+
+void DFlash2Runner::encode_conv2(void* enc, const ConvRefs& conv,
+                                 const void* x_buf, std::size_t x_off,
+                                 void* y_buf, std::size_t y_off,
+                                 std::uint32_t M) {
+    if (conv.base_w.buf == nullptr || conv.mod_proj.buf == nullptr) {
+        return;
+    }
+    void* sb = scratch_buf_.native_buffer();
+    const std::uint32_t mod_out = cfg_.conv_groups * 2u;
+    dense_->encode_linear(enc, conv.mod_proj.qtype, conv.mod_proj.buf, conv.mod_proj.offset,
+                          x_buf, x_off, sb, off_conv_mod_, M, mod_out, cfg_.d_model, true, true);
+    df_kernels_->encode_dynamic_causal_conv2_f16(
+        enc, x_buf, x_off,
+        conv.base_w.buf, conv.base_w.offset,
+        sb, off_conv_mod_,
+        y_buf, y_off,
+        M, cfg_.d_model, cfg_.conv_groups);
+}
+
+DFlash2DraftResult DFlash2Runner::draft_block(std::int32_t anchor_token,
+                                              const HiddenStateTap& target_taps,
+                                              std::uint32_t anchor_pos,
+                                              std::uint32_t draft_k) {
+    if (!target_taps.configured()) {
+        throw std::invalid_argument("DFlash2Runner::draft_block: target_taps is not configured");
+    }
+    return draft_block_impl(anchor_token,
+                            target_taps.mtl_buffer(),
+                            target_taps.byte_offset(),
+                            target_taps.captured_tokens(),
+                            anchor_pos,
+                            draft_k);
+}
+
+DFlash2DraftResult DFlash2Runner::draft_block(std::int32_t anchor_token,
+                                              std::span<const std::uint16_t> target_taps_f16,
+                                              std::uint32_t tap_tokens,
+                                              std::uint32_t anchor_pos,
+                                              std::uint32_t draft_k) {
+    const std::size_t need = static_cast<std::size_t>(cfg_.num_taps()) * tap_tokens * cfg_.d_model;
+    if (target_taps_f16.size() < need) {
+        throw std::invalid_argument("DFlash2Runner::draft_block: target_taps_f16 span too small");
+    }
+    auto* dst = reinterpret_cast<std::uint16_t*>(
+        static_cast<std::uint8_t*>(scratch_buf_.contents()) + off_taps_stage_);
+    std::memcpy(dst, target_taps_f16.data(), need * sizeof(std::uint16_t));
+    return draft_block_impl(anchor_token,
+                            scratch_buf_.native_buffer(),
+                            off_taps_stage_,
+                            tap_tokens,
+                            anchor_pos,
+                            draft_k);
+}
+
+DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
+                                                   const void* taps_buf,
+                                                   std::size_t taps_offset,
+                                                   std::uint32_t tap_tokens,
+                                                   std::uint32_t anchor_pos,
+                                                   std::uint32_t draft_k) {
+    if (draft_k == 0u || draft_k > cfg_.max_draft_tokens()) {
+        throw std::invalid_argument("DFlash2Runner::draft_block: draft_k out of range [1, block_size-1]");
+    }
+    const std::uint32_t M = draft_k + 1u;
+    const std::uint32_t K = draft_k;
+    const std::uint32_t num_taps = static_cast<std::uint32_t>(cfg_.num_taps());
+    if (tap_tokens == 0u) {
+        throw std::invalid_argument("DFlash2Runner::draft_block: tap_tokens must be >= 1");
+    }
+
+    // Populate [anchor_token, mask_token_id, ..., mask_token_id].
+    auto* tok_ptr = reinterpret_cast<std::uint32_t*>(
+        static_cast<std::uint8_t*>(scratch_buf_.contents()) + off_tokens_);
+    tok_ptr[0] = static_cast<std::uint32_t>(anchor_token);
+    for (std::uint32_t i = 1; i < M; ++i) {
+        tok_ptr[i] = cfg_.mask_token_id;
+    }
+
+    void* sb = scratch_buf_.native_buffer();
+    void* kvb = kv_ring_buf_.native_buffer();
+
+    const std::uint32_t write_pos = kv_ring_.advance(M);
+    const std::uint32_t kv_len = kv_ring_.len;
+    const std::uint32_t ring_start = kv_ring_.ring_start();
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
+
+    // Single command buffer for the entire parallel draft pass.
+    void* cb = dense_->new_command_buffer();
+    void* enc = dense_->begin_compute_encoder(cb);
+
+    // 1. Borrowed target token embedding lookup: [M, d_model] F16 -> off_x_.
+    dense_->encode_embed_lookup(enc, target_views_.token_embd_type,
+                                target_views_.token_embd_buf, target_views_.token_embd_offset,
+                                sb, off_tokens_,
+                                sb, off_x_,
+                                M, cfg_.d_model, true);
+
+    // 2. Concatenate target hidden-state taps + fc projection + RMSNorm -> add into off_x_.
+    if (fc_weight_.buf != nullptr && num_taps > 0u) {
+        // Use the most recent tap row replicated across block positions if tap_tokens < M,
+        // or the first M tap rows directly when tap_tokens >= M.
+        const std::uint32_t src_m = std::min(tap_tokens, M);
+        df_kernels_->encode_concat_taps_f16(enc, taps_buf, taps_offset,
+                                            sb, off_taps_concat_,
+                                            num_taps, src_m, cfg_.d_model);
+        const std::uint32_t fc_in = num_taps * cfg_.d_model;
+        encode_proj(enc, fc_weight_, sb, off_taps_concat_, sb, off_fc_out_, src_m, cfg_.d_model, fc_in);
+        if (fc_norm_.buf != nullptr) {
+            dense_->encode_rmsnorm(enc, sb, off_fc_out_, fc_norm_.buf, fc_norm_.offset,
+                                   sb, off_fc_out_, src_m, cfg_.d_model, cfg_.rms_norm_eps,
+                                   0.0f, true, fc_norm_.qtype == metal::QuantType::F16, true, true);
+        }
+        dense_->encode_residual_add(enc, sb, off_x_, sb, off_fc_out_, sb, off_x_,
+                                    src_m * cfg_.d_model, 1.0f, true);
+    }
+
+    // 3. Causal GQA transformer layers with dynamic causal conv & bounded SWA KV ring.
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        const auto& lr = layers_[l];
+
+        // Attention RMSNorm.
+        dense_->encode_rmsnorm(enc, sb, off_x_, lr.attn_norm.buf, lr.attn_norm.offset,
+                               sb, off_norm_, M, cfg_.d_model, cfg_.rms_norm_eps,
+                               0.0f, true, lr.attn_norm.qtype == metal::QuantType::F16, true, true);
+
+        // Pre-attention two-tap dynamic causal conv.
+        std::size_t attn_in_off = off_norm_;
+        if (lr.pre_attn_conv.base_w.buf != nullptr) {
+            encode_conv2(enc, lr.pre_attn_conv, sb, off_norm_, sb, off_conv_out_, M);
+            attn_in_off = off_conv_out_;
+        }
+
+        // Q, K, V projections.
+        encode_proj(enc, lr.attn_q, sb, attn_in_off, sb, off_q_, M, cfg_.q_dim(), cfg_.d_model);
+        encode_proj(enc, lr.attn_k, sb, attn_in_off, sb, off_k_, M, cfg_.kv_dim(), cfg_.d_model);
+        encode_proj(enc, lr.attn_v, sb, attn_in_off, sb, off_v_, M, cfg_.kv_dim(), cfg_.d_model);
+
+        // Optional Q/K per-head RMSNorm.
+        if (lr.q_norm.buf != nullptr) {
+            dense_->encode_rmsnorm(enc, sb, off_q_, lr.q_norm.buf, lr.q_norm.offset,
+                                   sb, off_q_, M * cfg_.n_q_heads, cfg_.head_dim, cfg_.rms_norm_eps,
+                                   0.0f, true, lr.q_norm.qtype == metal::QuantType::F16, true, true);
+        }
+        if (lr.k_norm.buf != nullptr) {
+            dense_->encode_rmsnorm(enc, sb, off_k_, lr.k_norm.buf, lr.k_norm.offset,
+                                   sb, off_k_, M * cfg_.n_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps,
+                                   0.0f, true, lr.k_norm.qtype == metal::QuantType::F16, true, true);
+        }
+
+        // RoPE on Q and K.
+        dense_->encode_rope(enc, sb, off_q_, sb, off_q_, nullptr, 0,
+                            M, cfg_.n_q_heads, cfg_.head_dim, cfg_.head_dim,
+                            anchor_pos, cfg_.rope_freq_base, 1.0f, true, true);
+        dense_->encode_rope(enc, sb, off_k_, sb, off_k_, nullptr, 0,
+                            M, cfg_.n_kv_heads, cfg_.head_dim, cfg_.head_dim,
+                            anchor_pos, cfg_.rope_freq_base, 1.0f, true, true);
+
+        // Write K/V into bounded circular SWA ring + causal GQA attention.
+        df_kernels_->encode_swa_kv_write_f16(enc, sb, off_k_, sb, off_v_,
+                                             kvb, lr.k_ring_offset, kvb, lr.v_ring_offset,
+                                             M, cfg_.kv_dim(), cfg_.swa_window, write_pos);
+        df_kernels_->encode_swa_gqa_attn_f16(enc, sb, off_q_,
+                                             kvb, lr.k_ring_offset, kvb, lr.v_ring_offset,
+                                             sb, off_attn_,
+                                             M, cfg_.n_q_heads, cfg_.n_kv_heads, cfg_.head_dim,
+                                             cfg_.swa_window, kv_len, ring_start, attn_scale);
+
+        // Output projection + post-attention dynamic causal conv + residual add.
+        encode_proj(enc, lr.attn_o, sb, off_attn_, sb, off_proj_, M, cfg_.d_model, cfg_.q_dim());
+        std::size_t attn_res_off = off_proj_;
+        if (lr.post_attn_conv.base_w.buf != nullptr) {
+            encode_conv2(enc, lr.post_attn_conv, sb, off_proj_, sb, off_conv_out_, M);
+            attn_res_off = off_conv_out_;
+        }
+        dense_->encode_residual_add(enc, sb, off_x_, sb, attn_res_off, sb, off_x_,
+                                    M * cfg_.d_model, 1.0f, true);
+
+        // MLP RMSNorm + pre-MLP dynamic causal conv.
+        dense_->encode_rmsnorm(enc, sb, off_x_, lr.ffn_norm.buf, lr.ffn_norm.offset,
+                               sb, off_norm_, M, cfg_.d_model, cfg_.rms_norm_eps,
+                               0.0f, true, lr.ffn_norm.qtype == metal::QuantType::F16, true, true);
+        std::size_t mlp_in_off = off_norm_;
+        if (lr.pre_mlp_conv.base_w.buf != nullptr) {
+            encode_conv2(enc, lr.pre_mlp_conv, sb, off_norm_, sb, off_conv_out_, M);
+            mlp_in_off = off_conv_out_;
+        }
+
+        // SwiGLU MLP.
+        encode_proj(enc, lr.ffn_gate, sb, mlp_in_off, sb, off_gate_, M, cfg_.d_ff, cfg_.d_model);
+        encode_proj(enc, lr.ffn_up, sb, mlp_in_off, sb, off_up_, M, cfg_.d_ff, cfg_.d_model);
+        dense_->encode_swiglu(enc, sb, off_gate_, sb, off_up_, sb, off_mlp_act_, M * cfg_.d_ff, true);
+        encode_proj(enc, lr.ffn_down, sb, off_mlp_act_, sb, off_proj_, M, cfg_.d_model, cfg_.d_ff);
+
+        std::size_t mlp_res_off = off_proj_;
+        if (lr.post_mlp_conv.base_w.buf != nullptr) {
+            encode_conv2(enc, lr.post_mlp_conv, sb, off_proj_, sb, off_conv_out_, M);
+            mlp_res_off = off_conv_out_;
+        }
+        dense_->encode_residual_add(enc, sb, off_x_, sb, mlp_res_off, sb, off_x_,
+                                    M * cfg_.d_model, 1.0f, true);
+    }
+
+    // 4. Final RMSNorm on draft rows 1..K (skip row 0 anchor).
+    const std::size_t draft_x_off = off_x_ + static_cast<std::size_t>(cfg_.d_model) * sizeof(std::uint16_t);
+    const std::size_t draft_norm_off = off_norm_ + static_cast<std::size_t>(cfg_.d_model) * sizeof(std::uint16_t);
+    if (final_norm_.buf != nullptr) {
+        dense_->encode_rmsnorm(enc, sb, draft_x_off, final_norm_.buf, final_norm_.offset,
+                               sb, draft_norm_off, K, cfg_.d_model, cfg_.rms_norm_eps,
+                               0.0f, true, final_norm_.qtype == metal::QuantType::F16, true, true);
+    }
+
+    // 5. Borrowed target LM head projection -> F32 logits [K, vocab_size].
+    const std::size_t lm_in_off = (final_norm_.buf != nullptr) ? draft_norm_off : draft_x_off;
+    dense_->encode_linear(enc, target_views_.output_type,
+                          target_views_.output_buf, target_views_.output_offset,
+                          sb, lm_in_off,
+                          sb, off_logits_,
+                          K, cfg_.vocab_size, cfg_.d_model, true, false);
+
+    // 6. GPU unary top-k candidates per draft slot via 40_topk.metal.
+    const std::uint32_t top_k = std::min(cfg_.selector_top_k, cfg_.vocab_size);
+    for (std::uint32_t s = 0; s < K; ++s) {
+        const std::size_t logit_off = off_logits_ + static_cast<std::size_t>(s) * cfg_.vocab_size * sizeof(float);
+        const std::size_t cand_off = off_topk_cand_ + static_cast<std::size_t>(s) * top_k * sizeof(metal::TopKCandidate);
+        dense_->encode_topk(enc, sb, logit_off, sb, cand_off, sb, off_topk_scratch_,
+                            cfg_.vocab_size, top_k, false);
+    }
+
+    dense_->end_compute_encoder(enc);
+    const double gpu_ms = dense_->commit_and_wait_gpu_ms(cb);
+
+    // 7. CPU low-rank pairwise path selector (< 0.1 ms for K <= 7).
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto* cand_ptr = reinterpret_cast<const metal::TopKCandidate*>(
+        static_cast<const std::uint8_t*>(scratch_buf_.contents()) + off_topk_cand_);
+    const std::span<const metal::TopKCandidate> cand_span(cand_ptr, static_cast<std::size_t>(K) * top_k);
+
+    std::vector<float> ctx_gates;
+    if (!selector_h_.empty() && cfg_.selector_rank > 0u &&
+        selector_h_.size() >= static_cast<std::size_t>(cfg_.d_model) * cfg_.selector_rank) {
+        ctx_gates.resize(static_cast<std::size_t>(K) * cfg_.selector_rank, 0.0f);
+        const auto* h_ptr = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(scratch_buf_.contents()) + lm_in_off);
+        for (std::uint32_t s = 0; s < K; ++s) {
+            const std::uint16_t* h_row = h_ptr + static_cast<std::size_t>(s) * cfg_.d_model;
+            for (std::uint32_t r = 0; r < cfg_.selector_rank; ++r) {
+                float acc = 0.0f;
+                for (std::uint32_t d = 0; d < cfg_.d_model; ++d) {
+                    acc += f16_to_f32(h_row[d]) * selector_h_[static_cast<std::size_t>(d) * cfg_.selector_rank + r];
+                }
+                ctx_gates[static_cast<std::size_t>(s) * cfg_.selector_rank + r] = acc;
+            }
+        }
+    }
+
+    const auto sel = dflash2_select_path_cpu(anchor_token, cand_span, K, top_k, cfg_.selector_rank,
+                                             selector_a_, selector_b_, ctx_gates, cfg_.vocab_size);
+    const auto t1 = std::chrono::steady_clock::now();
+    const double sel_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    DFlash2DraftResult out;
+    out.tokens = sel.tokens;
+    out.unary_top_logits = sel.unary_logits;
+    out.draft_gpu_ms = gpu_ms;
+    out.selector_cpu_ms = sel_ms;
+    return out;
+}
+
+} // namespace m1infer::core
