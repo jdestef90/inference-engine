@@ -22,6 +22,8 @@ struct DFlash2DynamicConv2Params {
     std::uint32_t dim;
     std::uint32_t groups;
     std::uint32_t group_size;
+    std::uint32_t base_per_channel;
+    std::uint32_t site;
 };
 
 struct DFlash2SwaWriteParams {
@@ -40,6 +42,7 @@ struct DFlash2SwaAttnParams {
     std::uint32_t kv_len;
     std::uint32_t ring_start;
     float scale;
+    std::uint32_t is_causal;
 };
 
 struct DFlash2GemvQ40Params {
@@ -131,7 +134,9 @@ void DFlash2Kernels::encode_dynamic_causal_conv2_f16(void* encoder_or_cb,
                                                      void* out_buf, std::size_t out_offset,
                                                      std::uint32_t M,
                                                      std::uint32_t dim,
-                                                     std::uint32_t groups) {
+                                                     std::uint32_t groups,
+                                                     bool base_per_channel,
+                                                     std::uint32_t site) {
     const std::uint32_t total = M * dim;
     if (total == 0u) return;
     if (groups == 0u || dim % groups != 0u) {
@@ -140,7 +145,7 @@ void DFlash2Kernels::encode_dynamic_causal_conv2_f16(void* encoder_or_cb,
 
     bool owns = false;
     id<MTLComputeCommandEncoder> enc = acquire_encoder(encoder_or_cb, owns);
-    DFlash2DynamicConv2Params p{M, dim, groups, dim / groups};
+    DFlash2DynamicConv2Params p{M, dim, groups, dim / groups, base_per_channel ? 1u : 0u, site};
     [enc setComputePipelineState:impl_->dynamic_conv2];
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(x_buf) offset:x_offset atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(base_w_buf) offset:base_w_offset atIndex:1];
@@ -193,7 +198,8 @@ void DFlash2Kernels::encode_swa_gqa_attn_f16(void* encoder_or_cb,
                                              std::uint32_t swa_window,
                                              std::uint32_t kv_len,
                                              std::uint32_t ring_start,
-                                             float scale) {
+                                             float scale,
+                                             bool is_causal) {
     if (n_kv_heads == 0u) {
         throw std::invalid_argument("dflash2_swa_gqa_attn_f16: n_kv_heads must be > 0");
     }
@@ -207,7 +213,7 @@ void DFlash2Kernels::encode_swa_gqa_attn_f16(void* encoder_or_cb,
 
     bool owns = false;
     id<MTLComputeCommandEncoder> enc = acquire_encoder(encoder_or_cb, owns);
-    DFlash2SwaAttnParams p{M, n_q_heads, n_kv_heads, head_dim, swa_window, kv_len, ring_start, scale};
+    DFlash2SwaAttnParams p{M, n_q_heads, n_kv_heads, head_dim, swa_window, kv_len, ring_start, scale, is_causal ? 1u : 0u};
     [enc setComputePipelineState:impl_->swa_gqa_attn];
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(q_buf) offset:q_offset atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(k_ring_buf) offset:k_ring_offset atIndex:1];

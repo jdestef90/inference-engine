@@ -15,6 +15,8 @@ struct DFlash2DynamicConv2Params {
     uint dim;
     uint groups;
     uint group_size;
+    uint base_per_channel; // 0: base_w is [groups, 2]; 1: base_w is [2_sites, 2_taps, dim]
+    uint site;             // 0 = pre, 1 = post (used when base_per_channel != 0)
 };
 
 struct DFlash2SwaWriteParams {
@@ -33,6 +35,7 @@ struct DFlash2SwaAttnParams {
     uint kv_len;     // total valid tokens in ring (including current M)
     uint ring_start; // physical ring index of oldest valid token
     float scale;
+    uint is_causal;  // 1 = causal within block, 0 = bidirectional within current block
 };
 
 struct DFlash2GemvQ40Params {
@@ -82,11 +85,18 @@ kernel void dflash2_dynamic_causal_conv2_f16(
     const uint d = tid - m * p.dim;
     const uint g = d / p.group_size;
 
-    const uint base_idx = g * 2u;
-    const uint mod_idx = (m * p.groups + g) * 2u;
-
-    const float k0 = float(base_w[base_idx + 0u]) + float(mod_delta[mod_idx + 0u]);
-    const float k1 = float(base_w[base_idx + 1u]) + float(mod_delta[mod_idx + 1u]);
+    float k0, k1;
+    if (p.base_per_channel != 0u) {
+        const ulong base_site = ulong(p.site) * 2ul * p.dim;
+        const ulong mod_row = ulong(m) * 4ul * p.groups + ulong(p.site) * 2ul * p.groups;
+        k0 = float(base_w[base_site + d]) + tanh(float(mod_delta[mod_row + g]));
+        k1 = float(base_w[base_site + p.dim + d]) + tanh(float(mod_delta[mod_row + p.groups + g]));
+    } else {
+        const uint base_idx = g * 2u;
+        const uint mod_idx = (m * p.groups + g) * 2u;
+        k0 = float(base_w[base_idx + 0u]) + float(mod_delta[mod_idx + 0u]);
+        k1 = float(base_w[base_idx + 1u]) + float(mod_delta[mod_idx + 1u]);
+    }
 
     const float x_curr = float(x[tid]);
     const float x_prev = (m > 0u) ? float(x[(m - 1u) * p.dim + d]) : 0.0f;
@@ -142,7 +152,7 @@ kernel void dflash2_swa_gqa_attn_f16(
 
     // Logical query position within the current valid ring [0, kv_len).
     const uint q_logical = (p.kv_len - p.M) + m;
-    const uint k_end = min(p.kv_len, q_logical + 1u);
+    const uint k_end = (p.is_causal != 0u) ? min(p.kv_len, q_logical + 1u) : p.kv_len;
 
     // Shared memory for dot-product reduction and online softmax broadcast.
     threadgroup float red[256];

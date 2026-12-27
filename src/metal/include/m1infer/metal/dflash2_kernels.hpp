@@ -37,7 +37,9 @@ public:
                                          void* out_buf, std::size_t out_offset,
                                          std::uint32_t M,
                                          std::uint32_t dim,
-                                         std::uint32_t groups);
+                                         std::uint32_t groups,
+                                         bool base_per_channel = false,
+                                         std::uint32_t site = 0u);
 
     // Writes M rows of K and V into bounded circular SWA KV ring buffers.
     void encode_swa_kv_write_f16(void* encoder_or_cb,
@@ -63,7 +65,8 @@ public:
                                  std::uint32_t swa_window,
                                  std::uint32_t kv_len,
                                  std::uint32_t ring_start,
-                                 float scale);
+                                 float scale,
+                                 bool is_causal = true);
 
     // Small-batch Q4_0 GEMV: Y[M, N] = X[M, K] * W[N, K]^T (M <= 8).
     void encode_gemv_batch_q4_0(void* encoder_or_cb,

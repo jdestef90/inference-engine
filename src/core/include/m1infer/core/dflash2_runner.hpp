@@ -35,6 +35,7 @@ struct DFlash2Config {
     std::uint32_t d_ff = 6144;
     std::uint32_t vocab_size = 248320;
     std::uint32_t swa_window = 512;      // Bounded SWA KV ring capacity (256..512 recommended)
+    bool is_causal = true;               // True for causal draft attn (Qwen4); false for block-bidirectional (Qwen3.6)
     float rms_norm_eps = 1e-6f;
     float rope_freq_base = 1000000.0f;
     std::string quantization = "q8_0";
@@ -286,8 +287,12 @@ private:
     };
 
     struct ConvRefs {
-        TensorRef base_w;   // [conv_groups, 2] F16
-        TensorRef mod_proj; // [conv_groups * 2, d_model] F16
+        TensorRef base_w;   // [conv_groups, 2] or HF [2_sites, 2_taps, d_model] F16
+        TensorRef mod_proj; // [conv_groups * 2, d_model] or HF [4 * n_groups, d_model] F16
+        bool base_per_channel = false;
+        std::uint32_t site = 0;    // 0 = pre, 1 = post (when base_per_channel is true)
+        std::uint32_t mod_out = 0; // actual output width of mod_proj
+        std::uint32_t groups = 0;  // actual number of conv groups
     };
 
     struct LayerRefs {
@@ -315,7 +320,8 @@ private:
     void release_resources() noexcept;
     void encode_proj(void* enc, const TensorRef& w, const void* x_buf, std::size_t x_off,
                      void* y_buf, std::size_t y_off,
-                     std::uint32_t M, std::uint32_t N, std::uint32_t K);
+                     std::uint32_t M, std::uint32_t N, std::uint32_t K,
+                     bool x_is_f16 = true, bool y_is_f16 = true);
     void encode_conv2(void* enc, const ConvRefs& conv, const void* x_buf, std::size_t x_off,
                       void* y_buf, std::size_t y_off, std::uint32_t M);
     DFlash2DraftResult draft_block_impl(std::int32_t anchor_token,
@@ -357,6 +363,7 @@ private:
     std::vector<float> selector_b_; // [vocab_size, selector_rank]
     std::vector<float> selector_h_; // [d_model, selector_rank]
 
+    std::uint32_t max_conv_mod_out_ = 0; // Max mod_proj output width across loaded layers
     // Scratch offsets inside scratch_buf_.
     std::size_t off_tokens_ = 0;      // [M] uint32
     std::size_t off_taps_stage_ = 0;  // [num_taps * M * d_model] F16 (used by span overload)
