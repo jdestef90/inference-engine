@@ -161,6 +161,9 @@ void DFlash2Kernels::encode_swa_kv_write_f16(void* encoder_or_cb,
                                              std::uint32_t kv_dim,
                                              std::uint32_t swa_window,
                                              std::uint32_t write_pos) {
+    if (swa_window == 0u) {
+        throw std::invalid_argument("dflash2_swa_kv_write_f16: swa_window must be > 0");
+    }
     const std::uint32_t total = M * kv_dim;
     if (total == 0u) return;
 
@@ -191,6 +194,15 @@ void DFlash2Kernels::encode_swa_gqa_attn_f16(void* encoder_or_cb,
                                              std::uint32_t kv_len,
                                              std::uint32_t ring_start,
                                              float scale) {
+    if (n_kv_heads == 0u) {
+        throw std::invalid_argument("dflash2_swa_gqa_attn_f16: n_kv_heads must be > 0");
+    }
+    if (swa_window == 0u) {
+        throw std::invalid_argument("dflash2_swa_gqa_attn_f16: swa_window must be > 0");
+    }
+    if (kv_len < M) {
+        throw std::invalid_argument("dflash2_swa_gqa_attn_f16: kv_len must be >= M");
+    }
     if (M == 0u || n_q_heads == 0u || head_dim == 0u) return;
 
     bool owns = false;
@@ -217,6 +229,9 @@ void DFlash2Kernels::encode_gemv_batch_q4_0(void* encoder_or_cb,
                                             std::uint32_t K,
                                             bool add_to_y) {
     if (M == 0u || N == 0u || K == 0u) return;
+    if (M > 8u) {
+        throw std::invalid_argument("dflash2_gemv_batch_q4_0: M must be <= 8");
+    }
     if (K % 32u != 0u) {
         throw std::invalid_argument("dflash2_gemv_batch_q4_0: K must be a multiple of 32");
     }

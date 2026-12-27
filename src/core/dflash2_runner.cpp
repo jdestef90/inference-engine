@@ -372,63 +372,109 @@ void DFlash2Runner::init_runtime(const DFlash2RunnerOptions& opts) {
     df_kernels_ = std::make_unique<metal::DFlash2Kernels>(device_.handle(), *runtime_);
 }
 
+void DFlash2Runner::release_resources() noexcept {
+    scratch_buf_.release();
+    kv_ring_buf_.release();
+    weights_buf_.release();
+    selector_a_.clear();
+    selector_a_.shrink_to_fit();
+    selector_b_.clear();
+    selector_b_.shrink_to_fit();
+    selector_h_.clear();
+    selector_h_.shrink_to_fit();
+    if (ledger_) {
+        if (scratch_reserved_ > 0u) {
+            ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
+            scratch_reserved_ = 0u;
+        }
+        if (kv_reserved_ > 0u) {
+            ledger_->release(kv_reserved_, LedgerCategory::PrefixState);
+            kv_reserved_ = 0u;
+        }
+        if (weights_reserved_ > 0u) {
+            ledger_->release(weights_reserved_, LedgerCategory::Weights);
+            weights_reserved_ = 0u;
+        }
+        if (selector_reserved_ > 0u) {
+            ledger_->release(selector_reserved_, LedgerCategory::Weights);
+            selector_reserved_ = 0u;
+        }
+    }
+}
+
 void DFlash2Runner::allocate_kv_and_scratch() {
     kv_ring_.capacity = cfg_.swa_window;
     kv_ring_.reset();
 
-    // 1. SWA KV ring buffer (LedgerCategory::PrefixState).
-    const std::size_t per_layer_kv = static_cast<std::size_t>(cfg_.swa_window) *
-                                     cfg_.kv_dim() * sizeof(std::uint16_t);
-    const std::size_t total_kv = static_cast<std::size_t>(cfg_.n_layers) * 2u * per_layer_kv;
-    if (ledger_) {
-        kv_reserved_ = ledger_->reserve(total_kv, LedgerCategory::PrefixState);
+    try {
+        // 1. SWA KV ring buffer (LedgerCategory::PrefixState).
+        const std::size_t per_layer_kv = static_cast<std::size_t>(cfg_.swa_window) *
+                                         cfg_.kv_dim() * sizeof(std::uint16_t);
+        const std::size_t total_kv = static_cast<std::size_t>(cfg_.n_layers) * 2u * per_layer_kv;
+        if (ledger_) {
+            kv_reserved_ = ledger_->reserve(total_kv, LedgerCategory::PrefixState);
+        }
+        kv_ring_buf_ = metal::ZeroCopyBuffer(total_kv);
+        std::memset(kv_ring_buf_.contents(), 0, total_kv);
+
+        for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+            layers_[l].k_ring_offset = static_cast<std::size_t>(l) * 2u * per_layer_kv;
+            layers_[l].v_ring_offset = layers_[l].k_ring_offset + per_layer_kv;
+        }
+
+        // 2. Activations + selector scratch (LedgerCategory::Scratch).
+        const std::uint32_t M = std::max<std::uint32_t>(1u, cfg_.block_size);
+        const std::uint32_t K = std::max<std::uint32_t>(1u, cfg_.max_draft_tokens());
+        const std::uint32_t num_taps = static_cast<std::uint32_t>(std::max<std::size_t>(1u, cfg_.num_taps()));
+        const std::size_t f16 = sizeof(std::uint16_t);
+
+        std::size_t cur = 0;
+        auto take = [&cur](std::size_t bytes) -> std::size_t {
+            const std::size_t off = align_up(cur, 256u);
+            cur = off + bytes;
+            return off;
+        };
+
+        off_tokens_ = take(M * sizeof(std::uint32_t));
+        off_taps_stage_ = take(static_cast<std::size_t>(num_taps) * M * cfg_.d_model * f16);
+        off_taps_concat_ = take(static_cast<std::size_t>(M) * num_taps * cfg_.d_model * f16);
+        off_fc_out_ = take(static_cast<std::size_t>(M) * cfg_.d_model * f16);
+        off_x_ = take(static_cast<std::size_t>(M) * cfg_.d_model * f16);
+        off_norm_ = take(static_cast<std::size_t>(M) * cfg_.d_model * f16);
+        off_conv_mod_ = take(static_cast<std::size_t>(M) * cfg_.conv_groups * 2u * f16);
+        off_conv_out_ = take(static_cast<std::size_t>(M) * cfg_.d_model * f16);
+        off_q_ = take(static_cast<std::size_t>(M) * cfg_.q_dim() * f16);
+        off_k_ = take(static_cast<std::size_t>(M) * cfg_.kv_dim() * f16);
+        off_v_ = take(static_cast<std::size_t>(M) * cfg_.kv_dim() * f16);
+        off_attn_ = take(static_cast<std::size_t>(M) * cfg_.q_dim() * f16);
+        off_proj_ = take(static_cast<std::size_t>(M) * cfg_.d_model * f16);
+        off_gate_ = take(static_cast<std::size_t>(M) * cfg_.d_ff * f16);
+        off_up_ = take(static_cast<std::size_t>(M) * cfg_.d_ff * f16);
+        off_mlp_act_ = take(static_cast<std::size_t>(M) * cfg_.d_ff * f16);
+        off_logits_ = take(static_cast<std::size_t>(K) * cfg_.vocab_size * sizeof(float));
+        off_topk_cand_ = take(static_cast<std::size_t>(K) * cfg_.selector_top_k * sizeof(metal::TopKCandidate));
+        const std::size_t topk_s = metal::DenseKernels::topk_scratch_bytes(cfg_.vocab_size, cfg_.selector_top_k);
+        off_topk_scratch_ = take(std::max<std::size_t>(256u, topk_s));
+
+        if (ledger_) {
+            scratch_reserved_ = ledger_->reserve(cur, LedgerCategory::Scratch);
+        }
+        scratch_buf_ = metal::ZeroCopyBuffer(cur);
+    } catch (...) {
+        scratch_buf_.release();
+        kv_ring_buf_.release();
+        if (ledger_) {
+            if (scratch_reserved_ > 0u) {
+                ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
+                scratch_reserved_ = 0u;
+            }
+            if (kv_reserved_ > 0u) {
+                ledger_->release(kv_reserved_, LedgerCategory::PrefixState);
+                kv_reserved_ = 0u;
+            }
+        }
+        throw;
     }
-    kv_ring_buf_ = metal::ZeroCopyBuffer(total_kv);
-    std::memset(kv_ring_buf_.contents(), 0, total_kv);
-
-    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
-        layers_[l].k_ring_offset = static_cast<std::size_t>(l) * 2u * per_layer_kv;
-        layers_[l].v_ring_offset = layers_[l].k_ring_offset + per_layer_kv;
-    }
-
-    // 2. Activations + selector scratch (LedgerCategory::Scratch).
-    const std::uint32_t M = std::max<std::uint32_t>(1u, cfg_.block_size);
-    const std::uint32_t K = std::max<std::uint32_t>(1u, cfg_.max_draft_tokens());
-    const std::uint32_t num_taps = static_cast<std::uint32_t>(std::max<std::size_t>(1u, cfg_.num_taps()));
-    const std::size_t f16 = sizeof(std::uint16_t);
-
-    std::size_t cur = 0;
-    auto take = [&cur](std::size_t bytes) -> std::size_t {
-        const std::size_t off = align_up(cur, 256u);
-        cur = off + bytes;
-        return off;
-    };
-
-    off_tokens_ = take(M * sizeof(std::uint32_t));
-    off_taps_stage_ = take(static_cast<std::size_t>(num_taps) * M * cfg_.d_model * f16);
-    off_taps_concat_ = take(static_cast<std::size_t>(M) * num_taps * cfg_.d_model * f16);
-    off_fc_out_ = take(static_cast<std::size_t>(M) * cfg_.d_model * f16);
-    off_x_ = take(static_cast<std::size_t>(M) * cfg_.d_model * f16);
-    off_norm_ = take(static_cast<std::size_t>(M) * cfg_.d_model * f16);
-    off_conv_mod_ = take(static_cast<std::size_t>(M) * cfg_.conv_groups * 2u * f16);
-    off_conv_out_ = take(static_cast<std::size_t>(M) * cfg_.d_model * f16);
-    off_q_ = take(static_cast<std::size_t>(M) * cfg_.q_dim() * f16);
-    off_k_ = take(static_cast<std::size_t>(M) * cfg_.kv_dim() * f16);
-    off_v_ = take(static_cast<std::size_t>(M) * cfg_.kv_dim() * f16);
-    off_attn_ = take(static_cast<std::size_t>(M) * cfg_.q_dim() * f16);
-    off_proj_ = take(static_cast<std::size_t>(M) * cfg_.d_model * f16);
-    off_gate_ = take(static_cast<std::size_t>(M) * cfg_.d_ff * f16);
-    off_up_ = take(static_cast<std::size_t>(M) * cfg_.d_ff * f16);
-    off_mlp_act_ = take(static_cast<std::size_t>(M) * cfg_.d_ff * f16);
-    off_logits_ = take(static_cast<std::size_t>(K) * cfg_.vocab_size * sizeof(float));
-    off_topk_cand_ = take(static_cast<std::size_t>(K) * cfg_.selector_top_k * sizeof(metal::TopKCandidate));
-    const std::size_t topk_s = metal::DenseKernels::topk_scratch_bytes(cfg_.vocab_size, cfg_.selector_top_k);
-    off_topk_scratch_ = take(std::max<std::size_t>(256u, topk_s));
-
-    if (ledger_) {
-        scratch_reserved_ = ledger_->reserve(cur, LedgerCategory::Scratch);
-    }
-    scratch_buf_ = metal::ZeroCopyBuffer(cur);
 }
 
 DFlash2Runner::DFlash2Runner(const weights::WeightPack& pack,
@@ -444,124 +490,122 @@ DFlash2Runner::DFlash2Runner(const weights::WeightPack& pack,
     if (opts.swa_window_override > 0u) {
         cfg_.swa_window = opts.swa_window_override;
     }
-    init_runtime(opts);
+    try {
+        init_runtime(opts);
 
-    // Stage all converted dense weights into a single ZeroCopyBuffer.
-    struct StagedTensor {
-        std::vector<std::uint8_t> bytes;
-        metal::QuantType qtype = metal::QuantType::F16;
-        bool is_q4_0 = false;
-        std::size_t offset = 0;
-    };
-    std::vector<StagedTensor> staged;
-    std::size_t total_w = 0;
-
-    auto add_tensor = [&](const weights::TensorDescriptor* desc, bool prefer_f32_norm = false) -> TensorRef {
-        if (!desc) return {};
-        auto raw = read_dense_tensor_bytes(pack, *desc);
-        StagedTensor st;
-        if (desc->type == weights::GgmlType::Q4_0) {
-            st.bytes = std::move(raw);
-            st.is_q4_0 = true;
-            st.qtype = metal::QuantType::F16;
-        } else if (desc->type == weights::GgmlType::Q8_0) {
-            st.bytes = std::move(raw);
-            st.qtype = metal::QuantType::Q8_0;
-        } else if (prefer_f32_norm) {
-            auto f32 = decode_tensor_to_f32(raw.data(), desc->type, tensor_elem_count(*desc));
-            st.bytes.resize(f32.size() * sizeof(float));
-            std::memcpy(st.bytes.data(), f32.data(), st.bytes.size());
-            st.qtype = metal::QuantType::F32;
-        } else {
-            auto f16 = decode_tensor_to_f16(raw.data(), desc->type, tensor_elem_count(*desc));
-            st.bytes.resize(f16.size() * sizeof(std::uint16_t));
-            std::memcpy(st.bytes.data(), f16.data(), st.bytes.size());
-            st.qtype = metal::QuantType::F16;
-        }
-        st.offset = align_up(total_w, 256u);
-        total_w = st.offset + st.bytes.size();
-        TensorRef ref;
-        ref.offset = st.offset;
-        ref.qtype = st.qtype;
-        ref.is_q4_0 = st.is_q4_0;
-        staged.push_back(std::move(st));
-        return ref;
-    };
-
-    fc_weight_ = add_tensor(find_first_tensor(pack, {"fc.weight", "model.fc.weight", "hidden_proj.weight"}));
-    fc_norm_ = add_tensor(find_first_tensor(pack, {"fc_norm.weight", "model.fc_norm.weight", "hidden_norm.weight"}), true);
-    final_norm_ = add_tensor(find_first_tensor(pack, {"norm.weight", "model.norm.weight", "output_norm.weight"}), true);
-
-    layers_.resize(cfg_.n_layers);
-    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
-        const std::string p_hf = "model.layers." + std::to_string(l) + ".";
-        const std::string p_gg = "blk." + std::to_string(l) + ".";
-        auto& lr = layers_[l];
-        lr.attn_norm = add_tensor(find_first_tensor(pack, {p_hf + "input_layernorm.weight", p_gg + "attn_norm.weight"}), true);
-        lr.ffn_norm = add_tensor(find_first_tensor(pack, {p_hf + "post_attention_layernorm.weight", p_gg + "ffn_norm.weight"}), true);
-        lr.q_norm = add_tensor(find_first_tensor(pack, {p_hf + "self_attn.q_norm.weight", p_gg + "attn_q_norm.weight"}), true);
-        lr.k_norm = add_tensor(find_first_tensor(pack, {p_hf + "self_attn.k_norm.weight", p_gg + "attn_k_norm.weight"}), true);
-        lr.attn_q = add_tensor(find_first_tensor(pack, {p_hf + "self_attn.q_proj.weight", p_gg + "attn_q.weight"}));
-        lr.attn_k = add_tensor(find_first_tensor(pack, {p_hf + "self_attn.k_proj.weight", p_gg + "attn_k.weight"}));
-        lr.attn_v = add_tensor(find_first_tensor(pack, {p_hf + "self_attn.v_proj.weight", p_gg + "attn_v.weight"}));
-        lr.attn_o = add_tensor(find_first_tensor(pack, {p_hf + "self_attn.o_proj.weight", p_gg + "attn_output.weight"}));
-        lr.ffn_gate = add_tensor(find_first_tensor(pack, {p_hf + "mlp.gate_proj.weight", p_gg + "ffn_gate.weight"}));
-        lr.ffn_up = add_tensor(find_first_tensor(pack, {p_hf + "mlp.up_proj.weight", p_gg + "ffn_up.weight"}));
-        lr.ffn_down = add_tensor(find_first_tensor(pack, {p_hf + "mlp.down_proj.weight", p_gg + "ffn_down.weight"}));
-
-        auto bind_conv = [&](ConvRefs& c, const std::string& tag) {
-            c.base_w = add_tensor(find_first_tensor(pack, {p_hf + tag + ".base_kernel", p_hf + tag + ".kernel", p_gg + tag + ".weight"}));
-            c.mod_proj = add_tensor(find_first_tensor(pack, {p_hf + tag + ".mod_proj.weight", p_hf + tag + ".proj.weight", p_gg + tag + "_proj.weight"}));
+        // Stage all converted dense weights into a single ZeroCopyBuffer.
+        struct StagedTensor {
+            std::vector<std::uint8_t> bytes;
+            metal::QuantType qtype = metal::QuantType::F16;
+            bool is_q4_0 = false;
+            std::size_t offset = 0;
+            TensorRef* target = nullptr;
         };
-        bind_conv(lr.pre_attn_conv, "pre_attn_conv");
-        bind_conv(lr.post_attn_conv, "post_attn_conv");
-        bind_conv(lr.pre_mlp_conv, "pre_mlp_conv");
-        bind_conv(lr.post_mlp_conv, "post_mlp_conv");
-    }
+        std::vector<StagedTensor> staged;
+        std::size_t total_w = 0;
 
-    // Load optional CPU selector codebooks (A, B, H).
-    auto load_f32_opt = [&](std::initializer_list<std::string> names) -> std::vector<float> {
-        const auto* desc = find_first_tensor(pack, names);
-        if (!desc) return {};
-        auto raw = read_dense_tensor_bytes(pack, *desc);
-        return decode_tensor_to_f32(raw.data(), desc->type, tensor_elem_count(*desc));
-    };
-    selector_a_ = load_f32_opt({"selector.A.weight", "selector.a", "selector_a.weight"});
-    selector_b_ = load_f32_opt({"selector.B.weight", "selector.b", "selector_b.weight"});
-    selector_h_ = load_f32_opt({"selector.H.weight", "selector.h", "selector_h.weight"});
-
-    if (total_w > 0u) {
-        if (ledger_) {
-            weights_reserved_ = ledger_->reserve(total_w, LedgerCategory::Weights);
-        }
-        weights_buf_ = metal::ZeroCopyBuffer(total_w);
-        auto* base = static_cast<std::uint8_t*>(weights_buf_.contents());
-        for (const auto& st : staged) {
-            std::memcpy(base + st.offset, st.bytes.data(), st.bytes.size());
-        }
-        void* wbuf = weights_buf_.native_buffer();
-        auto set_buf = [wbuf](TensorRef& r) {
-            if (r.buf == nullptr && r.offset != 0u) r.buf = wbuf;
+        auto add_tensor = [&](const weights::TensorDescriptor* desc,
+                              TensorRef* target,
+                              bool prefer_f32_norm = false) {
+            if (!desc) return;
+            auto raw = read_dense_tensor_bytes(pack, *desc);
+            StagedTensor st;
+            if (desc->type == weights::GgmlType::Q4_0) {
+                st.bytes = std::move(raw);
+                st.is_q4_0 = true;
+                st.qtype = metal::QuantType::F16;
+            } else if (desc->type == weights::GgmlType::Q8_0) {
+                st.bytes = std::move(raw);
+                st.qtype = metal::QuantType::Q8_0;
+            } else if (prefer_f32_norm) {
+                auto f32 = decode_tensor_to_f32(raw.data(), desc->type, tensor_elem_count(*desc));
+                st.bytes.resize(f32.size() * sizeof(float));
+                std::memcpy(st.bytes.data(), f32.data(), st.bytes.size());
+                st.qtype = metal::QuantType::F32;
+            } else {
+                auto f16 = decode_tensor_to_f16(raw.data(), desc->type, tensor_elem_count(*desc));
+                st.bytes.resize(f16.size() * sizeof(std::uint16_t));
+                std::memcpy(st.bytes.data(), f16.data(), st.bytes.size());
+                st.qtype = metal::QuantType::F16;
+            }
+            st.offset = align_up(total_w, 256u);
+            total_w = st.offset + st.bytes.size();
+            target->offset = st.offset;
+            target->qtype = st.qtype;
+            target->is_q4_0 = st.is_q4_0;
+            st.target = target;
+            staged.push_back(std::move(st));
         };
-        if (!staged.empty()) {
-            fc_weight_.buf = wbuf;
+
+        layers_.resize(cfg_.n_layers);
+        add_tensor(find_first_tensor(pack, {"fc.weight", "model.fc.weight", "hidden_proj.weight"}), &fc_weight_);
+        add_tensor(find_first_tensor(pack, {"fc_norm.weight", "model.fc_norm.weight", "hidden_norm.weight"}), &fc_norm_, true);
+        add_tensor(find_first_tensor(pack, {"norm.weight", "model.norm.weight", "output_norm.weight"}), &final_norm_, true);
+
+        for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+            const std::string p_hf = "model.layers." + std::to_string(l) + ".";
+            const std::string p_gg = "blk." + std::to_string(l) + ".";
+            auto& lr = layers_[l];
+            add_tensor(find_first_tensor(pack, {p_hf + "input_layernorm.weight", p_gg + "attn_norm.weight"}), &lr.attn_norm, true);
+            add_tensor(find_first_tensor(pack, {p_hf + "post_attention_layernorm.weight", p_gg + "ffn_norm.weight"}), &lr.ffn_norm, true);
+            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.q_norm.weight", p_gg + "attn_q_norm.weight"}), &lr.q_norm, true);
+            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.k_norm.weight", p_gg + "attn_k_norm.weight"}), &lr.k_norm, true);
+            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.q_proj.weight", p_gg + "attn_q.weight"}), &lr.attn_q);
+            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.k_proj.weight", p_gg + "attn_k.weight"}), &lr.attn_k);
+            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.v_proj.weight", p_gg + "attn_v.weight"}), &lr.attn_v);
+            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.o_proj.weight", p_gg + "attn_output.weight"}), &lr.attn_o);
+            add_tensor(find_first_tensor(pack, {p_hf + "mlp.gate_proj.weight", p_gg + "ffn_gate.weight"}), &lr.ffn_gate);
+            add_tensor(find_first_tensor(pack, {p_hf + "mlp.up_proj.weight", p_gg + "ffn_up.weight"}), &lr.ffn_up);
+            add_tensor(find_first_tensor(pack, {p_hf + "mlp.down_proj.weight", p_gg + "ffn_down.weight"}), &lr.ffn_down);
+
+            auto bind_conv = [&](ConvRefs& c, const std::string& tag) {
+                add_tensor(find_first_tensor(pack, {p_hf + tag + ".base_kernel", p_hf + tag + ".kernel", p_gg + tag + ".weight"}), &c.base_w);
+                add_tensor(find_first_tensor(pack, {p_hf + tag + ".mod_proj.weight", p_hf + tag + ".proj.weight", p_gg + tag + "_proj.weight"}), &c.mod_proj);
+            };
+            bind_conv(lr.pre_attn_conv, "pre_attn_conv");
+            bind_conv(lr.post_attn_conv, "post_attn_conv");
+            bind_conv(lr.pre_mlp_conv, "pre_mlp_conv");
+            bind_conv(lr.post_mlp_conv, "post_mlp_conv");
         }
-        set_buf(fc_norm_);
-        set_buf(final_norm_);
-        for (auto& lr : layers_) {
-            for (TensorRef* p : {&lr.attn_norm, &lr.ffn_norm, &lr.q_norm, &lr.k_norm,
-                                 &lr.attn_q, &lr.attn_k, &lr.attn_v, &lr.attn_o,
-                                 &lr.ffn_gate, &lr.ffn_up, &lr.ffn_down,
-                                 &lr.pre_attn_conv.base_w, &lr.pre_attn_conv.mod_proj,
-                                 &lr.post_attn_conv.base_w, &lr.post_attn_conv.mod_proj,
-                                 &lr.pre_mlp_conv.base_w, &lr.pre_mlp_conv.mod_proj,
-                                 &lr.post_mlp_conv.base_w, &lr.post_mlp_conv.mod_proj}) {
-                set_buf(*p);
+
+        // Load optional CPU selector codebooks (A, B, H) and account them in MemoryLedger.
+        const auto* desc_a = find_first_tensor(pack, {"selector.A.weight", "selector.a", "selector_a.weight"});
+        const auto* desc_b = find_first_tensor(pack, {"selector.B.weight", "selector.b", "selector_b.weight"});
+        const auto* desc_h = find_first_tensor(pack, {"selector.H.weight", "selector.h", "selector_h.weight"});
+        const std::uint64_t sel_bytes =
+            ((desc_a ? tensor_elem_count(*desc_a) : 0u) +
+             (desc_b ? tensor_elem_count(*desc_b) : 0u) +
+             (desc_h ? tensor_elem_count(*desc_h) : 0u)) * sizeof(float);
+        if (sel_bytes > 0u && ledger_) {
+            selector_reserved_ = ledger_->reserve(sel_bytes, LedgerCategory::Weights);
+        }
+        auto load_f32_desc = [&](const weights::TensorDescriptor* desc) -> std::vector<float> {
+            if (!desc) return {};
+            auto raw = read_dense_tensor_bytes(pack, *desc);
+            return decode_tensor_to_f32(raw.data(), desc->type, tensor_elem_count(*desc));
+        };
+        selector_a_ = load_f32_desc(desc_a);
+        selector_b_ = load_f32_desc(desc_b);
+        selector_h_ = load_f32_desc(desc_h);
+
+        if (total_w > 0u) {
+            if (ledger_) {
+                weights_reserved_ = ledger_->reserve(total_w, LedgerCategory::Weights);
+            }
+            weights_buf_ = metal::ZeroCopyBuffer(total_w);
+            auto* base = static_cast<std::uint8_t*>(weights_buf_.contents());
+            void* wbuf = weights_buf_.native_buffer();
+            for (const auto& st : staged) {
+                std::memcpy(base + st.offset, st.bytes.data(), st.bytes.size());
+                st.target->buf = wbuf;
             }
         }
-    }
 
-    allocate_kv_and_scratch();
+        allocate_kv_and_scratch();
+    } catch (...) {
+        release_resources();
+        throw;
+    }
 }
 
 DFlash2Runner::DFlash2Runner(const DFlash2Config& cfg,
@@ -578,118 +622,122 @@ DFlash2Runner::DFlash2Runner(const DFlash2Config& cfg,
     if (opts.swa_window_override > 0u) {
         cfg_.swa_window = opts.swa_window_override;
     }
-    init_runtime(opts);
+    try {
+        init_runtime(opts);
 
-    struct Staged {
-        std::vector<std::uint8_t> bytes;
-        metal::QuantType qtype = metal::QuantType::F16;
-        bool is_q4_0 = false;
-        std::size_t offset = 0;
-        TensorRef* target = nullptr;
-    };
-    std::vector<Staged> staged;
-    std::size_t total_w = 0;
+        struct Staged {
+            std::vector<std::uint8_t> bytes;
+            metal::QuantType qtype = metal::QuantType::F16;
+            bool is_q4_0 = false;
+            std::size_t offset = 0;
+            TensorRef* target = nullptr;
+        };
+        std::vector<Staged> staged;
+        std::size_t total_w = 0;
 
-    auto add_f16 = [&](const std::vector<float>& src, TensorRef* target) {
-        if (src.empty()) return;
-        Staged st;
-        st.qtype = metal::QuantType::F16;
-        st.bytes.resize(src.size() * sizeof(std::uint16_t));
-        auto* dst = reinterpret_cast<std::uint16_t*>(st.bytes.data());
-        for (std::size_t i = 0; i < src.size(); ++i) dst[i] = f32_to_f16(src[i]);
-        st.offset = align_up(total_w, 256u);
-        total_w = st.offset + st.bytes.size();
-        st.target = target;
-        staged.push_back(std::move(st));
-    };
-    auto add_f32 = [&](const std::vector<float>& src, TensorRef* target) {
-        if (src.empty()) return;
-        Staged st;
-        st.qtype = metal::QuantType::F32;
-        st.bytes.resize(src.size() * sizeof(float));
-        std::memcpy(st.bytes.data(), src.data(), st.bytes.size());
-        st.offset = align_up(total_w, 256u);
-        total_w = st.offset + st.bytes.size();
-        st.target = target;
-        staged.push_back(std::move(st));
-    };
-    auto add_proj = [&](const std::vector<float>& src, TensorRef* target) {
-        if (src.empty()) return;
-        if (weights.quantize_q4_0 && (src.size() % 32u == 0u)) {
+        auto add_f16 = [&](const std::vector<float>& src, TensorRef* target) {
+            if (src.empty()) return;
             Staged st;
-            st.is_q4_0 = true;
             st.qtype = metal::QuantType::F16;
-            st.bytes = quantize_f32_to_q4_0(src);
+            st.bytes.resize(src.size() * sizeof(std::uint16_t));
+            auto* dst = reinterpret_cast<std::uint16_t*>(st.bytes.data());
+            for (std::size_t i = 0; i < src.size(); ++i) dst[i] = f32_to_f16(src[i]);
             st.offset = align_up(total_w, 256u);
             total_w = st.offset + st.bytes.size();
             st.target = target;
             staged.push_back(std::move(st));
-        } else {
-            add_f16(src, target);
+        };
+        auto add_f32 = [&](const std::vector<float>& src, TensorRef* target) {
+            if (src.empty()) return;
+            Staged st;
+            st.qtype = metal::QuantType::F32;
+            st.bytes.resize(src.size() * sizeof(float));
+            std::memcpy(st.bytes.data(), src.data(), st.bytes.size());
+            st.offset = align_up(total_w, 256u);
+            total_w = st.offset + st.bytes.size();
+            st.target = target;
+            staged.push_back(std::move(st));
+        };
+        auto add_proj = [&](const std::vector<float>& src, TensorRef* target) {
+            if (src.empty()) return;
+            if (weights.quantize_q4_0 && (src.size() % 32u == 0u)) {
+                Staged st;
+                st.is_q4_0 = true;
+                st.qtype = metal::QuantType::F16;
+                st.bytes = quantize_f32_to_q4_0(src);
+                st.offset = align_up(total_w, 256u);
+                total_w = st.offset + st.bytes.size();
+                st.target = target;
+                staged.push_back(std::move(st));
+            } else {
+                add_f16(src, target);
+            }
+        };
+
+        layers_.resize(cfg_.n_layers);
+        add_f16(weights.fc_weight, &fc_weight_);
+        add_f32(weights.fc_norm, &fc_norm_);
+        add_f32(weights.final_norm, &final_norm_);
+
+        for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+            const auto& lw = weights.layers.at(l);
+            auto& lr = layers_[l];
+            add_f32(lw.attn_norm, &lr.attn_norm);
+            add_f32(lw.ffn_norm, &lr.ffn_norm);
+            add_f32(lw.q_norm, &lr.q_norm);
+            add_f32(lw.k_norm, &lr.k_norm);
+            add_proj(lw.attn_q, &lr.attn_q);
+            add_proj(lw.attn_k, &lr.attn_k);
+            add_proj(lw.attn_v, &lr.attn_v);
+            add_proj(lw.attn_o, &lr.attn_o);
+            add_proj(lw.ffn_gate, &lr.ffn_gate);
+            add_proj(lw.ffn_up, &lr.ffn_up);
+            add_proj(lw.ffn_down, &lr.ffn_down);
+            add_f16(lw.pre_attn_conv.base_kernel, &lr.pre_attn_conv.base_w);
+            add_f16(lw.pre_attn_conv.mod_proj, &lr.pre_attn_conv.mod_proj);
+            add_f16(lw.post_attn_conv.base_kernel, &lr.post_attn_conv.base_w);
+            add_f16(lw.post_attn_conv.mod_proj, &lr.post_attn_conv.mod_proj);
+            add_f16(lw.pre_mlp_conv.base_kernel, &lr.pre_mlp_conv.base_w);
+            add_f16(lw.pre_mlp_conv.mod_proj, &lr.pre_mlp_conv.mod_proj);
+            add_f16(lw.post_mlp_conv.base_kernel, &lr.post_mlp_conv.base_w);
+            add_f16(lw.post_mlp_conv.mod_proj, &lr.post_mlp_conv.mod_proj);
         }
-    };
 
-    layers_.resize(cfg_.n_layers);
-    add_f16(weights.fc_weight, &fc_weight_);
-    add_f32(weights.fc_norm, &fc_norm_);
-    add_f32(weights.final_norm, &final_norm_);
+        if (total_w > 0u) {
+            if (ledger_) {
+                weights_reserved_ = ledger_->reserve(total_w, LedgerCategory::Weights);
+            }
+            weights_buf_ = metal::ZeroCopyBuffer(total_w);
+            auto* base = static_cast<std::uint8_t*>(weights_buf_.contents());
+            void* wbuf = weights_buf_.native_buffer();
+            for (const auto& st : staged) {
+                std::memcpy(base + st.offset, st.bytes.data(), st.bytes.size());
+                st.target->buf = wbuf;
+                st.target->offset = st.offset;
+                st.target->qtype = st.qtype;
+                st.target->is_q4_0 = st.is_q4_0;
+            }
+        }
 
-    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
-        const auto& lw = weights.layers.at(l);
-        auto& lr = layers_[l];
-        add_f32(lw.attn_norm, &lr.attn_norm);
-        add_f32(lw.ffn_norm, &lr.ffn_norm);
-        add_f32(lw.q_norm, &lr.q_norm);
-        add_f32(lw.k_norm, &lr.k_norm);
-        add_proj(lw.attn_q, &lr.attn_q);
-        add_proj(lw.attn_k, &lr.attn_k);
-        add_proj(lw.attn_v, &lr.attn_v);
-        add_proj(lw.attn_o, &lr.attn_o);
-        add_proj(lw.ffn_gate, &lr.ffn_gate);
-        add_proj(lw.ffn_up, &lr.ffn_up);
-        add_proj(lw.ffn_down, &lr.ffn_down);
-        add_f16(lw.pre_attn_conv.base_kernel, &lr.pre_attn_conv.base_w);
-        add_f16(lw.pre_attn_conv.mod_proj, &lr.pre_attn_conv.mod_proj);
-        add_f16(lw.post_attn_conv.base_kernel, &lr.post_attn_conv.base_w);
-        add_f16(lw.post_attn_conv.mod_proj, &lr.post_attn_conv.mod_proj);
-        add_f16(lw.pre_mlp_conv.base_kernel, &lr.pre_mlp_conv.base_w);
-        add_f16(lw.pre_mlp_conv.mod_proj, &lr.pre_mlp_conv.mod_proj);
-        add_f16(lw.post_mlp_conv.base_kernel, &lr.post_mlp_conv.base_w);
-        add_f16(lw.post_mlp_conv.mod_proj, &lr.post_mlp_conv.mod_proj);
+        const std::uint64_t sel_bytes =
+            (weights.selector_a.size() + weights.selector_b.size() + weights.selector_h.size()) *
+            sizeof(float);
+        if (sel_bytes > 0u && ledger_) {
+            selector_reserved_ = ledger_->reserve(sel_bytes, LedgerCategory::Weights);
+        }
+        selector_a_ = weights.selector_a;
+        selector_b_ = weights.selector_b;
+        selector_h_ = weights.selector_h;
+
+        allocate_kv_and_scratch();
+    } catch (...) {
+        release_resources();
+        throw;
     }
-
-    if (total_w > 0u) {
-        if (ledger_) {
-            weights_reserved_ = ledger_->reserve(total_w, LedgerCategory::Weights);
-        }
-        weights_buf_ = metal::ZeroCopyBuffer(total_w);
-        auto* base = static_cast<std::uint8_t*>(weights_buf_.contents());
-        void* wbuf = weights_buf_.native_buffer();
-        for (const auto& st : staged) {
-            std::memcpy(base + st.offset, st.bytes.data(), st.bytes.size());
-            st.target->buf = wbuf;
-            st.target->offset = st.offset;
-            st.target->qtype = st.qtype;
-            st.target->is_q4_0 = st.is_q4_0;
-        }
-    }
-
-    selector_a_ = weights.selector_a;
-    selector_b_ = weights.selector_b;
-    selector_h_ = weights.selector_h;
-
-    allocate_kv_and_scratch();
 }
 
 DFlash2Runner::~DFlash2Runner() {
-    scratch_buf_.release();
-    kv_ring_buf_.release();
-    weights_buf_.release();
-    if (ledger_) {
-        if (scratch_reserved_ > 0u) ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
-        if (kv_reserved_ > 0u) ledger_->release(kv_reserved_, LedgerCategory::PrefixState);
-        if (weights_reserved_ > 0u) ledger_->release(weights_reserved_, LedgerCategory::Weights);
-    }
+    release_resources();
 }
 
 void DFlash2Runner::reset() noexcept {
@@ -821,6 +869,15 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
         }
         dense_->encode_residual_add(enc, sb, off_x_, sb, off_fc_out_, sb, off_x_,
                                     src_m * cfg_.d_model, 1.0f, true);
+        if (src_m < M) {
+            const std::size_t row_bytes = static_cast<std::size_t>(cfg_.d_model) * sizeof(std::uint16_t);
+            const std::size_t last_fc_off = off_fc_out_ + static_cast<std::size_t>(src_m - 1u) * row_bytes;
+            for (std::uint32_t m = src_m; m < M; ++m) {
+                const std::size_t dst_x_off = off_x_ + static_cast<std::size_t>(m) * row_bytes;
+                dense_->encode_residual_add(enc, sb, dst_x_off, sb, last_fc_off, sb, dst_x_off,
+                                            cfg_.d_model, 1.0f, true);
+            }
+        }
     }
 
     // 3. Causal GQA transformer layers with dynamic causal conv & bounded SWA KV ring.

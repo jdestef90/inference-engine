@@ -249,9 +249,11 @@ public:
 
     const DFlash2Config& config() const noexcept { return cfg_; }
     std::uint64_t memory_bytes() const noexcept {
-        return weights_reserved_ + kv_reserved_ + scratch_reserved_;
+        return weights_reserved_ + selector_reserved_ + kv_reserved_ + scratch_reserved_;
     }
-    std::uint64_t weights_bytes() const noexcept { return weights_reserved_; }
+    std::uint64_t weights_bytes() const noexcept {
+        return weights_reserved_ + selector_reserved_;
+    }
     std::uint64_t kv_ring_bytes() const noexcept { return kv_reserved_; }
     std::uint64_t scratch_bytes() const noexcept { return scratch_reserved_; }
     std::uint32_t kv_ring_len() const noexcept { return kv_ring_.len; }
@@ -310,6 +312,7 @@ private:
 
     void init_runtime(const DFlash2RunnerOptions& opts);
     void allocate_kv_and_scratch();
+    void release_resources() noexcept;
     void encode_proj(void* enc, const TensorRef& w, const void* x_buf, std::size_t x_off,
                      void* y_buf, std::size_t y_off,
                      std::uint32_t M, std::uint32_t N, std::uint32_t K);
@@ -337,6 +340,7 @@ private:
     metal::ZeroCopyBuffer scratch_buf_;
 
     std::uint64_t weights_reserved_ = 0;
+    std::uint64_t selector_reserved_ = 0;
     std::uint64_t kv_reserved_ = 0;
     std::uint64_t scratch_reserved_ = 0;
 

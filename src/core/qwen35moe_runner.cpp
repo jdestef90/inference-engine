@@ -115,11 +115,22 @@ void HiddenStateTap::allocate(MemoryLedger* ledger,
     }
     set_layer_ids(target_layer_ids);
     const std::size_t bytes = required_bytes(layer_ids_.size(), max_tokens, d_model);
-    owned_buf_ = metal::ZeroCopyBuffer(bytes);
-    ledger_ = ledger;
-    if (ledger_ != nullptr) {
-        reserved_bytes_ = ledger_->reserve(page_align(owned_buf_.size()), LedgerCategory::Scratch);
+    std::uint64_t reserved = 0;
+    if (ledger != nullptr) {
+        reserved = ledger->reserve(page_align(bytes), LedgerCategory::Scratch);
     }
+    try {
+        owned_buf_ = metal::ZeroCopyBuffer(bytes);
+    } catch (...) {
+        if (ledger != nullptr && reserved > 0) {
+            ledger->release(reserved, LedgerCategory::Scratch);
+        }
+        layer_ids_.clear();
+        layer_to_tap_.clear();
+        throw;
+    }
+    ledger_ = ledger;
+    reserved_bytes_ = reserved;
     mtl_buffer_ = owned_buf_.native_buffer();
     host_ptr_ = static_cast<std::uint16_t*>(owned_buf_.contents());
     byte_offset_ = 0;
