@@ -529,17 +529,22 @@ kernel void gdn_rollback_inverse(
     // unwound step, overflowing to Inf -> NaN router logits -> 0xFFFFFFFFu
     // expert_id on the next chunk_n=1 decode step (#305/#316).
     const float kMinStableExpG = 1e-2f;
+    // Cap cumulative inverse amplification across all unwound steps (1/cum_exp_g <= 100x)
+    // so multi-step rollbacks (M = 6..8) cannot blow up finite FP32 rounding residue (#324).
+    const float kMinStableCumExpG = 1e-4f;
 
     if (p.d_head == 128u) {
         device float4* s_row = reinterpret_cast<device float4*>(ssm_state + ssm_row_off);
         float4 ls = s_row[lane];
+        float cum_exp_g = 1.0f;
 
         for (int t = int(p.n_tokens) - 1; t >= int(accepted); --t) {
             const float4 k_n = reinterpret_cast<device const float4*>(
                 k_log + (ulong(t) * p.n_k_heads + kh) * 128u)[lane];
             const float delta = delta_log[(ulong(t) * p.n_v_heads + vh) * 128u + j];
             const float exp_g = g_log[ulong(t) * p.n_v_heads + vh];
-            if (exp_g >= kMinStableExpG) {
+            cum_exp_g *= exp_g;
+            if (exp_g >= kMinStableExpG && cum_exp_g >= kMinStableCumExpG) {
                 ls = (ls - k_n * delta) / exp_g;
                 ls = select(float4(0.0f), ls, isfinite(ls));
             } else {
@@ -555,11 +560,13 @@ kernel void gdn_rollback_inverse(
             ls[e] = ssm_state[ssm_row_off + lane + e * 32u];
         }
 
+        float cum_exp_g = 1.0f;
         for (int t = int(p.n_tokens) - 1; t >= int(accepted); --t) {
             const ulong k_base = (ulong(t) * p.n_k_heads + kh) * p.d_head;
             const float delta = delta_log[(ulong(t) * p.n_v_heads + vh) * p.d_head + j];
             const float exp_g = g_log[ulong(t) * p.n_v_heads + vh];
-            if (exp_g >= kMinStableExpG) {
+            cum_exp_g *= exp_g;
+            if (exp_g >= kMinStableExpG && cum_exp_g >= kMinStableCumExpG) {
                 for (uint e = 0; e < n_elems; ++e) {
                     const float k_val = k_log[k_base + lane + e * 32u];
                     const float val = (ls[e] - k_val * delta) / exp_g;
