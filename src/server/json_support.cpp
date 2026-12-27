@@ -802,11 +802,25 @@ std::string json_object_from_kv_pairs(
         if (v.empty()) {
             args[k] = "";
         } else {
-            auto parsed = json::parse(v, nullptr, /*allow_exceptions=*/false);
-            if (!parsed.is_discarded()) {
-                args[k] = std::move(parsed);
+            auto eq_ascii_ci = [](std::string_view a, std::string_view b) {
+                if (a.size() != b.size()) return false;
+                for (std::size_t i = 0; i < a.size(); ++i) {
+                    const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + 32) : a[i];
+                    if (ca != b[i]) return false;
+                }
+                return true;
+            };
+            if (eq_ascii_ci(v, "true")) {
+                args[k] = true;
+            } else if (eq_ascii_ci(v, "false")) {
+                args[k] = false;
             } else {
-                args[k] = v;
+                auto parsed = json::parse(v, nullptr, /*allow_exceptions=*/false);
+                if (!parsed.is_discarded()) {
+                    args[k] = std::move(parsed);
+                } else {
+                    args[k] = v;
+                }
             }
         }
     }

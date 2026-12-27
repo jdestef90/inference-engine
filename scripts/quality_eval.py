@@ -129,11 +129,13 @@ def detect_repetition_loop(
     if not text:
         return {"loop_detected": False, "reason": None, "detail": ""}
 
-    # 1. Repeated non-empty lines
+    # 1. Repeated non-empty lines (ignore pure delimiter lines like '$$', '---', '```')
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if len(lines) >= min_line_repeats:
         counts: dict[str, int] = {}
         for ln in lines:
+            if not re.search(r"[A-Za-z0-9]", ln):
+                continue
             counts[ln] = counts.get(ln, 0) + 1
             if counts[ln] >= min_line_repeats:
                 return {
@@ -142,12 +144,15 @@ def detect_repetition_loop(
                     "detail": f"line repeated {counts[ln]}x: {ln[:80]!r}",
                 }
 
-    # 2. Repeated word n-grams
+    # 2. Repeated word n-grams (require >=3 distinct tokens so math chains like
+    #    '2 \times 2 \times 2 \times 2 ...' are not falsely flagged as loops)
     words = text.split()
     if len(words) >= ngram_size * min_ngram_repeats:
         gram_counts: dict[tuple[str, ...], int] = {}
         for i in range(len(words) - ngram_size + 1):
             gram = tuple(words[i : i + ngram_size])
+            if len(set(gram)) < 3:
+                continue
             c = gram_counts.get(gram, 0) + 1
             gram_counts[gram] = c
             if c >= min_ngram_repeats:

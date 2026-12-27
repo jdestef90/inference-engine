@@ -84,6 +84,22 @@ TEST_CASE("stream parser: single and parallel tool calls") {
     CHECK(p.finish_reason(false) == "tool_calls");
 }
 
+TEST_CASE("stream parser: qwen35 XML boolean parameter coercion (#312)") {
+    StreamParser p(qwen35_stream_grammar());
+    p.push(tool_block("run_tests",
+                      "<parameter=target>all</parameter>\n"
+                      "<parameter=verbose>True</parameter>\n"
+                      "<parameter=stat_only>False</parameter>\n"
+                      "<parameter=case_sensitive>TRUE</parameter>\n"
+                      "<parameter=decode_only>FALSE</parameter>\n"
+                      "<parameter=read_only>true</parameter>\n"
+                      "<parameter=dry_run>false</parameter>\n"));
+    p.flush();
+    REQUIRE(p.tool_calls().size() == 1);
+    CHECK(p.tool_calls()[0].arguments ==
+          R"({"target":"all","verbose":true,"stat_only":false,"case_sensitive":true,"decode_only":false,"read_only":true,"dry_run":false})");
+}
+
 TEST_CASE("stream parser: qwen3next reasoning and JSON tool calls") {
     StreamParser p(qwen3next_stream_grammar());
     p.push("<think>");

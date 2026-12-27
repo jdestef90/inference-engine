@@ -87,6 +87,21 @@ class TestRepetitionLoopDetection(unittest.TestCase):
         self.assertFalse(qe.detect_repetition_loop("")["loop_detected"])
         self.assertFalse(qe.detect_repetition_loop("42")["loop_detected"])
 
+    def test_math_multiplication_and_latex_delimiters_are_not_loops(self):
+        math_text = (
+            "Compute $2^8$:\n"
+            "$$\n"
+            "2 \\times 2 \\times 2 \\times 2 \\times 2 \\times 2 \\times 2 \\times 2 = 256\n"
+            "$$\n"
+            "$$\n"
+            "2^8 = 256\n"
+            "$$\n"
+            "$$\n"
+            "\\text{Answer: } 256\n"
+            "$$\n"
+        )
+        self.assertFalse(qe.detect_repetition_loop(math_text)["loop_detected"])
+
 
 class TestJsonSchemaAndToolCalls(unittest.TestCase):
     SCHEMA = {
