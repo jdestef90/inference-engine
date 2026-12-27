@@ -178,7 +178,9 @@ private:
 // Sizes for target geometries:
 //   * Qwen3.6-35B-A3B (30L, M=4): 4.70 MiB (13.4x smaller than 62.81 MiB)
 //   * Qwen3.6-35B-A3B (30L, M=5): 5.88 MiB (10.7x smaller than 62.81 MiB)
+//   * Qwen3.6-35B-A3B (30L, M=8): 9.40 MiB (6.7x smaller than 62.81 MiB)
 //   * Qwen4-35B-A3B   (30L + PLE, M=4): 5.01 MiB (12.6x smaller than 63.13 MiB)
+//   * Qwen4-35B-A3B   (30L + PLE, M=8): 9.72 MiB (6.5x smaller than 63.13 MiB)
 //   * Qwen3-Next      (36L, M=4): 5.64 MiB (13.4x smaller than 75.38 MiB)
 struct GdnReplayLayout {
     std::uint32_t n_ssm_layers = 0;
@@ -186,7 +188,7 @@ struct GdnReplayLayout {
     std::uint32_t n_v_heads = 0;
     std::uint32_t d_head = 0;
     std::uint32_t conv_kernel = 0;
-    std::uint32_t max_verify_tokens = 4; // K + 1 (default K=3 -> M=4)
+    std::uint32_t max_verify_tokens = 8; // K + 1 (default K=7 -> M=8)
     std::uint32_t ple_conv_history_len = 0; // rows per non-empty PLE conv buffer
     std::vector<std::size_t> ple_conv_bytes_per_layer;
 
@@ -235,13 +237,13 @@ struct GdnReplayLayout {
     static GdnReplayLayout from_config(
         std::uint32_t n_ssm_layers,
         const metal::GatedDeltaNetConfig& ssm_cfg,
-        std::uint32_t max_verify_tokens = 4,
+        std::uint32_t max_verify_tokens = 8,
         std::vector<std::size_t> ple_conv_bytes = {},
         std::uint32_t ple_conv_history_len = 0);
 
     static GdnReplayLayout from_state(
         const ActivePrefixState& state,
-        std::uint32_t max_verify_tokens = 4,
+        std::uint32_t max_verify_tokens = 8,
         std::span<const std::vector<float>> ple_conv = {},
         std::uint32_t ple_conv_history_len = 0);
 };
@@ -274,7 +276,7 @@ public:
 
     void reserve(const GdnReplayLayout& layout);
     void ensure_for_state(const ActivePrefixState& state,
-                          std::uint32_t max_verify_tokens = 4,
+                          std::uint32_t max_verify_tokens = 8,
                           std::span<const std::vector<float>> ple_conv = {},
                           std::uint32_t ple_conv_history_len = 0);
     void release() noexcept;

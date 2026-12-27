@@ -487,6 +487,77 @@ TEST_CASE("PagedAttention forward_offset_split_auto matches single-pass across s
     check_case(global_cfg, 2048u, 23u);
 }
 
+TEST_CASE("PagedAttention enforces n_splits=1 for M=5..8 even when non-null split_partials is passed") {
+    MetalEnv env;
+    PagedAttention pa((__bridge void*)env.device, *env.runtime);
+
+    PagedAttentionConfig cfg;
+    cfg.n_q_heads = 16;
+    cfg.n_kv_heads = 2;
+    cfg.d_head = 256;
+    cfg.page_tokens = 256;
+    cfg.kv_type = KvQuantType::Q8_0;
+
+    constexpr std::uint32_t kv_len = 512;
+    const std::uint32_t n_pages = (kv_len + cfg.page_tokens - 1u) / cfg.page_tokens;
+    const std::size_t page_bytes = PagedAttention::kv_page_bytes(cfg);
+    ZeroCopyBuffer k_pages(n_pages * page_bytes);
+    ZeroCopyBuffer v_pages(n_pages * page_bytes);
+    std::mt19937 rng(322u);
+    std::uniform_real_distribution<float> scale_dist(0.01f, 0.05f);
+    std::uniform_int_distribution<int> q_dist(-127, 127);
+    auto fill_q8 = [&](ZeroCopyBuffer& buf) {
+        auto* bytes = static_cast<std::uint8_t*>(buf.contents());
+        for (std::size_t b = 0; b < buf.size() / 34u; ++b) {
+            __fp16 s = static_cast<__fp16>(scale_dist(rng));
+            std::memcpy(bytes + b * 34u, &s, 2u);
+            for (std::size_t i = 0; i < 32u; ++i) {
+                bytes[b * 34u + 2u + i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q_dist(rng)));
+            }
+        }
+    };
+    fill_q8(k_pages);
+    fill_q8(v_pages);
+
+    ZeroCopyBuffer pt(n_pages * sizeof(std::uint32_t));
+    auto* ptp = static_cast<std::uint32_t*>(pt.contents());
+    for (std::uint32_t i = 0; i < n_pages; ++i) ptp[i] = i;
+
+    std::normal_distribution<float> qf_dist(0.0f, 0.5f);
+    const std::size_t q_max_elems = 8u * cfg.n_q_heads * cfg.d_head;
+    ZeroCopyBuffer q(q_max_elems * sizeof(std::uint16_t));
+    auto* qp = static_cast<std::uint16_t*>(q.contents());
+    for (std::size_t i = 0; i < q_max_elems; ++i) {
+        __fp16 h = static_cast<__fp16>(qf_dist(rng));
+        std::memcpy(&qp[i], &h, 2u);
+    }
+    ZeroCopyBuffer out_ref(q_max_elems * sizeof(std::uint16_t));
+    ZeroCopyBuffer out_split(q_max_elems * sizeof(std::uint16_t));
+    ZeroCopyBuffer partials(8u * cfg.n_q_heads * (cfg.d_head + 2u) * sizeof(float));
+
+    for (const std::uint32_t m : {5u, 6u, 7u, 8u}) {
+        CAPTURE(m);
+        CHECK(PagedAttention::recommended_decode_splits(cfg, m, kv_len, false) == 1u);
+        const std::size_t out_bytes = std::size_t(m) * cfg.n_q_heads * cfg.d_head * sizeof(std::uint16_t);
+        std::memset(out_ref.contents(), 0, out_bytes);
+        std::memset(out_split.contents(), 0, out_bytes);
+        std::memset(partials.contents(), 0xAA, partials.size());
+
+        auto run = [&](void* dst, std::uint32_t splits, void* part) {
+            id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+            pa.forward_offset((__bridge void*)cb, cfg, q.native_buffer(), 0,
+                              k_pages.native_buffer(), v_pages.native_buffer(),
+                              pt.native_buffer(), dst, 0, kv_len - m, m, kv_len,
+                              /*force_tiled=*/false, part, splits);
+            [cb commit];
+            [cb waitUntilCompleted];
+        };
+        run(out_ref.native_buffer(), 1u, nullptr);
+        run(out_split.native_buffer(), 8u, partials.native_buffer());
+        CHECK(std::memcmp(out_split.contents(), out_ref.contents(), out_bytes) == 0);
+    }
+}
+
 
 
 
