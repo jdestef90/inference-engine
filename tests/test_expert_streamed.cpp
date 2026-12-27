@@ -37,13 +37,13 @@ TEST_SUITE("ExpertStreamed budget") {
         CHECK(b.ceiling_bytes == ledger.ceiling_bytes());
         CHECK(b.pinned_bytes == page_align(pinned));
         CHECK(b.prefix_state_cap_bytes == (175ULL * GiB / 100ULL)); // fixed 1.75 GiB
-        CHECK(b.scratch_bytes >= 340ULL * MiB);
-        CHECK(b.scratch_bytes <= 370ULL * MiB);
+        CHECK(b.scratch_bytes >= 790ULL * MiB);
+        CHECK(b.scratch_bytes <= 830ULL * MiB);
         CHECK(b.staging_ring_bytes >= 700ULL * MiB);
         CHECK(b.staging_ring_bytes <= 832ULL * MiB);
         CHECK(b.staging_slots_per_side == 256);
         CHECK(b.staging_ring_bytes == 2ULL * 256ULL * slot);
-        CHECK(b.expert_cache_capacity_bytes >= 8300ULL * MiB);
+        CHECK(b.expert_cache_capacity_bytes >= 8000ULL * MiB);
         CHECK(b.expert_cache_capacity_bytes <= 9100ULL * MiB);
         const std::uint64_t sum = b.pinned_bytes + b.staging_ring_bytes + b.scratch_bytes +
                                   b.prefix_state_cap_bytes + b.expert_cache_capacity_bytes;

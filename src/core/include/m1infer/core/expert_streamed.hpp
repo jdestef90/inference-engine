@@ -25,7 +25,10 @@ namespace m1infer::core {
 // Expert-Streamed Memory Ledger partition (ADR-0006)
 // ---------------------------------------------------------------------------
 
-inline constexpr std::uint64_t kExpertStreamedScratchBytes = (35ULL << 30) / 100ULL; // ~0.35 GiB
+// Sized to cover Qwen3.6 runner activation scratch (~0.56 GiB at M=2048) +
+// lazy GDN WY chunk scratch (~0.17 GiB) + verify/rollback headroom (~0.07 GiB)
+// without tripping MemoryLedger OOM after PrefixCache fills its budget (#312).
+inline constexpr std::uint64_t kExpertStreamedScratchBytes = (80ULL << 30) / 100ULL; // ~0.80 GiB
 inline constexpr std::uint64_t kExpertStreamedPrefixCapBytes = (175ULL << 30) / 100ULL; // 1.75 GiB
 // Cap on the double-buffered Prefill Staging Ring. Sized so a whole layer of
 // experts fits per side on the 16 GB MoE packs (Gemma-4-26B-A4B's full ring is

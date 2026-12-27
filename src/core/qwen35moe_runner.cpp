@@ -567,10 +567,19 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                     ledger_->release(wy_scratch_reserved_, LedgerCategory::Scratch);
                     wy_scratch_reserved_ = 0;
                 }
-                wy_scratch_ = metal::ZeroCopyBuffer(wy_bytes);
+                std::uint64_t new_reserved = 0;
                 if (ledger_ != nullptr) {
-                    wy_scratch_reserved_ = ledger_->reserve(page_align(wy_scratch_.size()), LedgerCategory::Scratch);
+                    new_reserved = ledger_->reserve(page_align(wy_bytes), LedgerCategory::Scratch);
                 }
+                try {
+                    wy_scratch_ = metal::ZeroCopyBuffer(wy_bytes);
+                } catch (...) {
+                    if (ledger_ != nullptr && new_reserved > 0) {
+                        ledger_->release(new_reserved, LedgerCategory::Scratch);
+                    }
+                    throw;
+                }
+                wy_scratch_reserved_ = new_reserved;
             }
         }
         if (record_replay_ && replay_rollback_.has_record()) {
