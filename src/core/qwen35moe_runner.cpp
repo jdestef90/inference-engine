@@ -27,6 +27,198 @@ constexpr std::size_t kNoTopkSlots = static_cast<std::size_t>(-1);
 
 } // namespace
 
+HiddenStateTap::~HiddenStateTap() {
+    release();
+}
+
+HiddenStateTap::HiddenStateTap(HiddenStateTap&& other) noexcept
+    : ledger_(other.ledger_)
+    , owned_buf_(std::move(other.owned_buf_))
+    , reserved_bytes_(other.reserved_bytes_)
+    , mtl_buffer_(other.mtl_buffer_)
+    , host_ptr_(other.host_ptr_)
+    , byte_offset_(other.byte_offset_)
+    , max_tokens_(other.max_tokens_)
+    , d_model_(other.d_model_)
+    , captured_tokens_(other.captured_tokens_)
+    , layer_ids_(std::move(other.layer_ids_))
+    , layer_to_tap_(std::move(other.layer_to_tap_)) {
+    other.ledger_ = nullptr;
+    other.reserved_bytes_ = 0;
+    other.mtl_buffer_ = nullptr;
+    other.host_ptr_ = nullptr;
+    other.byte_offset_ = 0;
+    other.max_tokens_ = 0;
+    other.d_model_ = 0;
+    other.captured_tokens_ = 0;
+}
+
+HiddenStateTap& HiddenStateTap::operator=(HiddenStateTap&& other) noexcept {
+    if (this != &other) {
+        release();
+        ledger_ = other.ledger_;
+        owned_buf_ = std::move(other.owned_buf_);
+        reserved_bytes_ = other.reserved_bytes_;
+        mtl_buffer_ = other.mtl_buffer_;
+        host_ptr_ = other.host_ptr_;
+        byte_offset_ = other.byte_offset_;
+        max_tokens_ = other.max_tokens_;
+        d_model_ = other.d_model_;
+        captured_tokens_ = other.captured_tokens_;
+        layer_ids_ = std::move(other.layer_ids_);
+        layer_to_tap_ = std::move(other.layer_to_tap_);
+        other.ledger_ = nullptr;
+        other.reserved_bytes_ = 0;
+        other.mtl_buffer_ = nullptr;
+        other.host_ptr_ = nullptr;
+        other.byte_offset_ = 0;
+        other.max_tokens_ = 0;
+        other.d_model_ = 0;
+        other.captured_tokens_ = 0;
+    }
+    return *this;
+}
+
+std::size_t HiddenStateTap::required_bytes(std::size_t num_taps, std::uint32_t max_tokens,
+                                           std::uint32_t d_model) {
+    return num_taps * static_cast<std::size_t>(max_tokens) * static_cast<std::size_t>(d_model) *
+           sizeof(std::uint16_t);
+}
+
+void HiddenStateTap::set_layer_ids(std::span<const std::uint32_t> target_layer_ids) {
+    if (target_layer_ids.empty()) {
+        throw std::invalid_argument("HiddenStateTap: target_layer_ids must not be empty");
+    }
+    std::uint32_t max_layer = 0;
+    for (const std::uint32_t id : target_layer_ids) {
+        max_layer = std::max(max_layer, id);
+    }
+    std::vector<std::int32_t> mapping(static_cast<std::size_t>(max_layer) + 1u, -1);
+    for (std::size_t i = 0; i < target_layer_ids.size(); ++i) {
+        const std::uint32_t id = target_layer_ids[i];
+        if (mapping[id] >= 0) {
+            throw std::invalid_argument("HiddenStateTap: duplicate target layer id " +
+                                        std::to_string(id));
+        }
+        mapping[id] = static_cast<std::int32_t>(i);
+    }
+    layer_ids_.assign(target_layer_ids.begin(), target_layer_ids.end());
+    layer_to_tap_ = std::move(mapping);
+}
+
+void HiddenStateTap::allocate(MemoryLedger* ledger,
+                              std::span<const std::uint32_t> target_layer_ids,
+                              std::uint32_t max_tokens, std::uint32_t d_model) {
+    release();
+    if (max_tokens == 0 || d_model == 0) {
+        throw std::invalid_argument("HiddenStateTap::allocate: max_tokens and d_model must be > 0");
+    }
+    set_layer_ids(target_layer_ids);
+    const std::size_t bytes = required_bytes(layer_ids_.size(), max_tokens, d_model);
+    owned_buf_ = metal::ZeroCopyBuffer(bytes);
+    ledger_ = ledger;
+    if (ledger_ != nullptr) {
+        reserved_bytes_ = ledger_->reserve(page_align(owned_buf_.size()), LedgerCategory::Scratch);
+    }
+    mtl_buffer_ = owned_buf_.native_buffer();
+    host_ptr_ = static_cast<std::uint16_t*>(owned_buf_.contents());
+    byte_offset_ = 0;
+    max_tokens_ = max_tokens;
+    d_model_ = d_model;
+    captured_tokens_ = 0;
+}
+
+void HiddenStateTap::attach_external(std::span<const std::uint32_t> target_layer_ids,
+                                     std::uint32_t max_tokens, std::uint32_t d_model,
+                                     void* mtl_buffer, std::uint16_t* host_ptr,
+                                     std::size_t byte_offset, std::size_t byte_capacity) {
+    release();
+    if (max_tokens == 0 || d_model == 0) {
+        throw std::invalid_argument(
+            "HiddenStateTap::attach_external: max_tokens and d_model must be > 0");
+    }
+    if (mtl_buffer == nullptr || host_ptr == nullptr) {
+        throw std::invalid_argument(
+            "HiddenStateTap::attach_external: buffer pointers must not be null");
+    }
+    const std::size_t need = required_bytes(target_layer_ids.size(), max_tokens, d_model);
+    if (byte_capacity < need) {
+        throw std::invalid_argument(
+            "HiddenStateTap::attach_external: buffer capacity smaller than required bytes");
+    }
+    set_layer_ids(target_layer_ids);
+    mtl_buffer_ = mtl_buffer;
+    host_ptr_ = host_ptr;
+    byte_offset_ = byte_offset;
+    max_tokens_ = max_tokens;
+    d_model_ = d_model;
+    captured_tokens_ = 0;
+}
+
+void HiddenStateTap::release() {
+    owned_buf_.release();
+    if (ledger_ != nullptr && reserved_bytes_ > 0) {
+        ledger_->release(reserved_bytes_, LedgerCategory::Scratch);
+    }
+    ledger_ = nullptr;
+    reserved_bytes_ = 0;
+    mtl_buffer_ = nullptr;
+    host_ptr_ = nullptr;
+    byte_offset_ = 0;
+    max_tokens_ = 0;
+    d_model_ = 0;
+    captured_tokens_ = 0;
+    layer_ids_.clear();
+    layer_to_tap_.clear();
+}
+
+std::int32_t HiddenStateTap::tap_index(std::uint32_t layer_idx) const noexcept {
+    if (layer_idx >= layer_to_tap_.size()) {
+        return -1;
+    }
+    return layer_to_tap_[layer_idx];
+}
+
+std::size_t HiddenStateTap::tap_byte_offset(std::uint32_t tap_idx) const noexcept {
+    return byte_offset_ + static_cast<std::size_t>(tap_idx) * max_tokens_ * d_model_ *
+                              sizeof(std::uint16_t);
+}
+
+const std::uint16_t* HiddenStateTap::layer_ptr_f16(std::uint32_t tap_idx) const {
+    if (!configured() || tap_idx >= layer_ids_.size()) {
+        throw std::out_of_range("HiddenStateTap::layer_ptr_f16: tap_idx out of range");
+    }
+    return host_ptr_ + static_cast<std::size_t>(tap_idx) * max_tokens_ * d_model_;
+}
+
+std::uint16_t* HiddenStateTap::mutable_layer_ptr_f16(std::uint32_t tap_idx) {
+    if (!configured() || tap_idx >= layer_ids_.size()) {
+        throw std::out_of_range("HiddenStateTap::mutable_layer_ptr_f16: tap_idx out of range");
+    }
+    return host_ptr_ + static_cast<std::size_t>(tap_idx) * max_tokens_ * d_model_;
+}
+
+std::span<const std::uint16_t> HiddenStateTap::row_f16(std::uint32_t tap_idx,
+                                                       std::uint32_t token_row) const {
+    if (!configured() || tap_idx >= layer_ids_.size() || token_row >= captured_tokens_) {
+        throw std::out_of_range("HiddenStateTap::row_f16: index out of range");
+    }
+    const std::uint16_t* ptr = layer_ptr_f16(tap_idx) +
+                               static_cast<std::size_t>(token_row) * d_model_;
+    return std::span<const std::uint16_t>(ptr, d_model_);
+}
+
+std::vector<float> HiddenStateTap::row_f32(std::uint32_t tap_idx, std::uint32_t token_row) const {
+    const auto src = row_f16(tap_idx, token_row);
+    std::vector<float> out(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        __fp16 h;
+        std::memcpy(&h, &src[i], sizeof(h));
+        out[i] = static_cast<float>(h);
+    }
+    return out;
+}
+
 Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen35Config& cfg,
                                  MemoryLedger* ledger, const Qwen35MoeRunnerOptions& opts)
     : cfg_(cfg)
@@ -527,6 +719,26 @@ void Qwen35MoeRunner::encode_residual_adds(void* cmd, std::uint32_t chunk_n, boo
                                  count, 1.0f, true);
 }
 
+void Qwen35MoeRunner::encode_hidden_tap_copy(void* enc, std::uint32_t layer_idx,
+                                             std::uint32_t chunk_n) {
+    if (!capture_tap_ || hidden_tap_ == nullptr || !hidden_tap_->configured()) {
+        return;
+    }
+    const std::int32_t tap_idx = hidden_tap_->tap_index(layer_idx);
+    if (tap_idx < 0) {
+        return;
+    }
+    const std::uint32_t keep = std::min(chunk_n, hidden_tap_->max_tokens());
+    const std::uint32_t src_row = chunk_n - keep;
+    const std::size_t src_off =
+        off_hidden_ + static_cast<std::size_t>(src_row) * cfg_.d_model * sizeof(std::uint16_t);
+    const std::size_t dst_off = hidden_tap_->tap_byte_offset(static_cast<std::uint32_t>(tap_idx));
+    void* sb = scratch_.native_buffer();
+    kernels_.encode_barrier(enc);
+    kernels_.encode_residual_add(enc, sb, src_off, sb, src_off, hidden_tap_->mtl_buffer(), dst_off,
+                                 keep * cfg_.d_model, 0.0f, /*io_is_f16=*/true);
+}
+
 void Qwen35MoeRunner::build_slot_table_from_cache(std::uint32_t layer, std::size_t table_off) {
     auto* table = reinterpret_cast<metal::MoEExpertSlot*>(
         static_cast<std::uint8_t*>(scratch_.contents()) + table_off);
@@ -677,12 +889,13 @@ Qwen35MoeRunner::ModeAPrefetch Qwen35MoeRunner::maybe_prefetch(std::uint32_t lay
 
 void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                                 ActivePrefixState& state, bool flush_tail, bool prefill_math,
-                                bool no_admit, bool record_replay) {
+                                bool no_admit, bool record_replay, bool capture_tap) {
     void* sb = scratch_.native_buffer();
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     pipeline_warm_cb_ = !mode_a;
     const bool prev_no_admit = std::exchange(no_admit_, no_admit);
     const bool prev_record_replay = std::exchange(record_replay_, record_replay);
+    const bool prev_capture_tap = std::exchange(capture_tap_, capture_tap);
     if (record_replay) {
         if (verify_routed_ids_.size() != cfg_.n_layers) {
             verify_routed_ids_.resize(cfg_.n_layers);
@@ -694,11 +907,15 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         bool prev_na;
         bool& replay_flag;
         bool prev_rp;
+        bool& tap_flag;
+        bool prev_tap;
         ~FlagGuard() {
             no_admit_flag = prev_na;
             replay_flag = prev_rp;
+            tap_flag = prev_tap;
         }
-    } flag_guard{no_admit_, prev_no_admit, record_replay_, prev_record_replay};
+    } flag_guard{no_admit_, prev_no_admit, record_replay_, prev_record_replay, capture_tap_,
+                 prev_capture_tap};
     pending_warm_cmd_ = nullptr;
     pending_warm_enc_ = nullptr;
     phase_sampler_.forget();
@@ -756,6 +973,9 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         }
         prof.lap_gpu("moe.tail", kernels_.commit_and_wait_gpu_ms(cmd));
         pending_dispatch_scope_.reset();
+    }
+    if (capture_tap && hidden_tap_ != nullptr && hidden_tap_->configured()) {
+        hidden_tap_->set_captured_tokens(std::min(chunk_n, hidden_tap_->max_tokens()));
     }
     guard.active = false;
 }
@@ -1210,6 +1430,22 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 }
             }
             cur_prefetch = std::move(next_prefetch);
+            if (capture_tap_ && hidden_tap_ != nullptr && hidden_tap_->configured()) {
+                const std::int32_t tap_idx = hidden_tap_->tap_index(l);
+                if (tap_idx >= 0) {
+                    const std::uint32_t keep = std::min(chunk_n, hidden_tap_->max_tokens());
+                    const std::uint32_t src_row = chunk_n - keep;
+                    const auto* src = reinterpret_cast<const std::uint16_t*>(
+                                          static_cast<const std::uint8_t*>(scratch_.contents()) +
+                                          off_hidden_) +
+                                      static_cast<std::size_t>(src_row) * cfg_.d_model;
+                    std::uint16_t* dst =
+                        hidden_tap_->mutable_layer_ptr_f16(static_cast<std::uint32_t>(tap_idx));
+                    std::memcpy(dst, src,
+                                static_cast<std::size_t>(keep) * cfg_.d_model *
+                                    sizeof(std::uint16_t));
+                }
+            }
         } else {
             // #163: the host admission policy runs ahead of the GPU. Pin every
             // slot this layer's dispatches resolve or admit so an insert for the
@@ -1341,6 +1577,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                                      gpu_router ? off_topk_slots_ : kNoTopkSlots, act.prefill_math);
                 }
                 encode_residual_adds(enc1, chunk_n, true, false);
+                encode_hidden_tap_copy(enc1, l, chunk_n);
                 if (pipeline_warm_cb_) {
                     // Leave the encoder open: the next layer appends its
                     // attention after a same-encoder barrier.
@@ -1504,12 +1741,14 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                                      off_wave_weights_[1], off_moe_out2_, 0,
                                      off_wave2_slot_table_, kNoTopkSlots, act.prefill_math);
                     encode_residual_adds(enc2, chunk_n, decode_wave_split, true);
+                    encode_hidden_tap_copy(enc2, l, chunk_n);
                 } else {
                     build_slot_table(by_expert);
                     encode_layer_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
                                      off_topk_weights_, off_moe_out_, 0, slot_off,
                                      kNoTopkSlots, act.prefill_math);
                     encode_residual_adds(enc2, chunk_n, true, false);
+                    encode_hidden_tap_copy(enc2, l, chunk_n);
                 }
                 pending_io_batch_ = std::move(batch);
                 pending_io_ = true;
@@ -1576,8 +1815,10 @@ PrefillStats Qwen35MoeRunner::prefill(std::span<const std::int32_t> tokens,
         for (std::uint32_t i = 0; i < chunk_n; ++i) {
             ids[i] = static_cast<std::uint32_t>(tokens[offset + i]);
         }
+        const bool is_last_chunk = (offset + chunk_n == total);
         run_chunk(chunk_n, start_pos + offset, state, /*flush_tail=*/true,
-                  /*prefill_math=*/true);
+                  /*prefill_math=*/true, /*no_admit=*/false, /*record_replay=*/false,
+                  /*capture_tap=*/is_last_chunk);
         offset += chunk_n;
     }
     state.current_seq_len = start_pos + total;
@@ -1652,6 +1893,7 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step_deferred_miss
                          off_moe_out_, 0, rb.slot_table, rb.topk_slots);
         kernels_.encode_barrier(enc);
         encode_residual_adds(enc, 1, true, false);
+        encode_hidden_tap_copy(enc, l, 1);
         kernels_.end_compute_encoder(enc);
     }
     {
@@ -1718,6 +1960,9 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step_deferred_miss
                 (void)cache.lookup(expert_key(l, gid[kk]));
             }
         }
+    }
+    if (hidden_tap_ != nullptr && hidden_tap_->configured()) {
+        hidden_tap_->set_captured_tokens(1u);
     }
     state.current_seq_len = pos + 1u;
     const auto* ptr = reinterpret_cast<const metal::TopKCandidate*>(

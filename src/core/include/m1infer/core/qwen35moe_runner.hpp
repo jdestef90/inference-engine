@@ -26,6 +26,88 @@
 
 namespace m1infer::core {
 
+// Optional target hidden-state tap buffer for DFlash 2 drafting (#321).
+// Stores FP16 layer outputs laid out contiguously as:
+//   [num_taps, max_tokens, d_model]
+// (row-major; tap index follows the order of `target_layer_ids`).
+//
+// Either caller-supplied (attach_external) or optionally allocated as a
+// MemoryLedger-tracked ZeroCopyBuffer (allocate). When unset (nullptr) on
+// Qwen35MoeRunner, there is zero allocation, zero extra Metal dispatch, and
+// identical runner output.
+class HiddenStateTap {
+public:
+    HiddenStateTap() = default;
+    ~HiddenStateTap();
+
+    HiddenStateTap(const HiddenStateTap&) = delete;
+    HiddenStateTap& operator=(const HiddenStateTap&) = delete;
+    HiddenStateTap(HiddenStateTap&& other) noexcept;
+    HiddenStateTap& operator=(HiddenStateTap&& other) noexcept;
+
+    // Configures and allocates a MemoryLedger-tracked ZeroCopyBuffer under
+    // LedgerCategory::Scratch sized for [target_layer_ids.size(), max_tokens, d_model] FP16.
+    void allocate(MemoryLedger* ledger, std::span<const std::uint32_t> target_layer_ids,
+                  std::uint32_t max_tokens, std::uint32_t d_model);
+
+    // Configures using a caller-supplied FP16 unified-memory buffer (e.g. owned
+    // by DFlash2Runner). `byte_capacity` must be >= required_bytes().
+    void attach_external(std::span<const std::uint32_t> target_layer_ids,
+                         std::uint32_t max_tokens, std::uint32_t d_model,
+                         void* mtl_buffer, std::uint16_t* host_ptr,
+                         std::size_t byte_offset, std::size_t byte_capacity);
+
+    void release();
+
+    static std::size_t required_bytes(std::size_t num_taps, std::uint32_t max_tokens,
+                                      std::uint32_t d_model);
+
+    bool configured() const noexcept { return mtl_buffer_ != nullptr && !layer_ids_.empty(); }
+    std::span<const std::uint32_t> layer_ids() const noexcept { return layer_ids_; }
+    std::size_t num_taps() const noexcept { return layer_ids_.size(); }
+    std::uint32_t max_tokens() const noexcept { return max_tokens_; }
+    std::uint32_t d_model() const noexcept { return d_model_; }
+    std::uint32_t captured_tokens() const noexcept { return captured_tokens_; }
+    std::uint64_t reserved_bytes() const noexcept { return reserved_bytes_; }
+    std::size_t total_bytes() const noexcept {
+        return required_bytes(layer_ids_.size(), max_tokens_, d_model_);
+    }
+
+    // Returns tap index [0, num_taps()) if `layer_idx` is configured, else -1.
+    std::int32_t tap_index(std::uint32_t layer_idx) const noexcept;
+
+    // Backing buffer access for direct GPU consumption (e.g. DFlash2Runner fc).
+    void* mtl_buffer() const noexcept { return mtl_buffer_; }
+    std::size_t byte_offset() const noexcept { return byte_offset_; }
+    std::size_t tap_byte_offset(std::uint32_t tap_idx) const noexcept;
+
+    // Host readback helpers (valid after runner wait completes).
+    const std::uint16_t* layer_ptr_f16(std::uint32_t tap_idx) const;
+    std::uint16_t* mutable_layer_ptr_f16(std::uint32_t tap_idx);
+    std::span<const std::uint16_t> row_f16(std::uint32_t tap_idx, std::uint32_t token_row) const;
+    std::vector<float> row_f32(std::uint32_t tap_idx, std::uint32_t token_row) const;
+
+    // Updated by Qwen35MoeRunner at the end of a captured forward pass.
+    void set_captured_tokens(std::uint32_t n) noexcept { captured_tokens_ = n; }
+
+private:
+    void set_layer_ids(std::span<const std::uint32_t> target_layer_ids);
+
+    MemoryLedger* ledger_ = nullptr;
+    metal::ZeroCopyBuffer owned_buf_;
+    std::uint64_t reserved_bytes_ = 0;
+
+    void* mtl_buffer_ = nullptr;
+    std::uint16_t* host_ptr_ = nullptr;
+    std::size_t byte_offset_ = 0;
+    std::uint32_t max_tokens_ = 0;
+    std::uint32_t d_model_ = 0;
+    std::uint32_t captured_tokens_ = 0;
+
+    std::vector<std::uint32_t> layer_ids_;
+    std::vector<std::int32_t> layer_to_tap_;
+};
+
 struct Qwen35MoeRunnerOptions {
     std::string shader_dir;
     bool no_shader_cache = false;
@@ -112,6 +194,11 @@ public:
     // Lazily allocated: 0 bytes and 0 decode overhead when inactive.
     GdnReplayRollback& replay_rollback() { return replay_rollback_; }
     const GdnReplayRollback& replay_rollback() const { return replay_rollback_; }
+
+    // Optional hidden-state tap hook for DFlash 2 drafting (#321).
+    // Pass nullptr to detach (zero overhead, zero allocation).
+    void set_hidden_state_tap(HiddenStateTap* tap) noexcept { hidden_tap_ = tap; }
+    HiddenStateTap* hidden_state_tap() const noexcept { return hidden_tap_; }
 
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
@@ -224,6 +311,7 @@ private:
                           std::size_t slots_off, bool force_prefill = false);
     void encode_residual_adds(void* cmd, std::uint32_t chunk_n, bool add_moe_out,
                               bool add_moe_out2);
+    void encode_hidden_tap_copy(void* enc, std::uint32_t layer_idx, std::uint32_t chunk_n);
     void build_slot_table_from_cache(std::uint32_t layer, std::size_t table_off);
     bool all_experts_resident() const;
     RouterBuffers classic_router_buffers(std::uint32_t layer) const;
@@ -237,7 +325,7 @@ private:
                                                                     bool provably_warm);
     void run_chunk(std::uint32_t chunk_tokens, std::uint32_t start_pos, ActivePrefixState& state,
                    bool flush_tail = true, bool prefill_math = false, bool no_admit = false,
-                   bool record_replay = false);
+                   bool record_replay = false, bool capture_tap = true);
     struct ExpertLoadItem {
         std::uint32_t expert_id = 0;
         std::uint32_t pool_id = 0; // 0 = Expert Cache, 1 = Prefill Staging Ring
@@ -272,6 +360,8 @@ private:
     bool pipeline_warm_cb_ = false;
     bool no_admit_ = false;
     bool record_replay_ = false;
+    bool capture_tap_ = true;
+    HiddenStateTap* hidden_tap_ = nullptr;
     std::uint32_t verify_routed_tokens_ = 0;
     std::vector<std::vector<std::uint32_t>> verify_routed_ids_;
     void* pending_warm_cmd_ = nullptr;
