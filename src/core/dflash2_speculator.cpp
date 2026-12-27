@@ -170,6 +170,7 @@ DFlash2SpecRoundResult DFlash2Speculator::step(std::uint32_t max_new_tokens) {
 
         pos_ += 1u;
         pending_token_ = next_tok;
+        draft_.set_pending_tap_tokens(1u);
         suffix_drafter_.append(next_tok);
         committed_history_.push_back(next_tok);
 
@@ -258,6 +259,7 @@ DFlash2SpecRoundResult DFlash2Speculator::step(std::uint32_t max_new_tokens) {
     result.used_dflash2 = used_dflash2;
 
     target_.admit_accepted_verify_experts(accepted + 1u);
+    draft_.set_pending_tap_tokens(accepted + 1u);
 
     double rollback_ms = 0.0;
     if (accepted < actual_k) {
@@ -348,7 +350,10 @@ std::vector<std::int32_t> DFlash2RunnerAdapter::draft_block(std::int32_t anchor_
     if (k == 0u) {
         return {};
     }
-    auto res = runner_.draft_block(anchor_token, tap_, anchor_pos, k);
+    const std::uint32_t avail = tap_.captured_tokens();
+    const std::uint32_t keep = (pending_tap_tokens_ > 0u) ? std::min(pending_tap_tokens_, avail) : avail;
+    auto res = runner_.draft_block(anchor_token, tap_, keep, anchor_pos, k);
+    pending_tap_tokens_ = 0u;
     return std::move(res.tokens);
 }
 

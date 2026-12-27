@@ -271,6 +271,14 @@ public:
                                    std::uint32_t anchor_pos,
                                    std::uint32_t draft_k);
 
+    // Overload allowing caller to restrict ingestion to the first `tap_tokens` accepted rows
+    // (<= target_taps.captured_tokens()) so rejected draft tokens never pollute the SWA ring.
+    DFlash2DraftResult draft_block(std::int32_t anchor_token,
+                                   const HiddenStateTap& target_taps,
+                                   std::uint32_t tap_tokens,
+                                   std::uint32_t anchor_pos,
+                                   std::uint32_t draft_k);
+
     // Overload accepting raw FP16 target taps laid out as [num_taps, tap_tokens, d_model].
     DFlash2DraftResult draft_block(std::int32_t anchor_token,
                                    std::span<const std::uint16_t> target_taps_f16,

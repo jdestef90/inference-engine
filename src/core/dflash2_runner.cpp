@@ -836,6 +836,24 @@ DFlash2DraftResult DFlash2Runner::draft_block(std::int32_t anchor_token,
 }
 
 DFlash2DraftResult DFlash2Runner::draft_block(std::int32_t anchor_token,
+                                              const HiddenStateTap& target_taps,
+                                              std::uint32_t tap_tokens,
+                                              std::uint32_t anchor_pos,
+                                              std::uint32_t draft_k) {
+    if (!target_taps.configured()) {
+        throw std::invalid_argument("DFlash2Runner::draft_block: target_taps is not configured");
+    }
+    const std::uint32_t n = std::min(tap_tokens, target_taps.captured_tokens());
+    return draft_block_impl(anchor_token,
+                            target_taps.mtl_buffer(),
+                            target_taps.byte_offset(),
+                            n,
+                            target_taps.max_tokens(),
+                            anchor_pos,
+                            draft_k);
+}
+
+DFlash2DraftResult DFlash2Runner::draft_block(std::int32_t anchor_token,
                                               std::span<const std::uint16_t> target_taps_f16,
                                               std::uint32_t tap_tokens,
                                               std::uint32_t anchor_pos,

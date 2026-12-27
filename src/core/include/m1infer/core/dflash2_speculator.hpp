@@ -83,6 +83,9 @@ public:
     virtual std::vector<std::int32_t> draft_block(std::int32_t anchor_token,
                                                   std::uint32_t anchor_pos,
                                                   std::uint32_t draft_k) = 0;
+    // Notify the draft backend how many leading rows of the latest target HiddenStateTap
+    // were accepted (`accepted + 1`) so rejected draft tokens never enter the SWA KV ring.
+    virtual void set_pending_tap_tokens(std::uint32_t /*tap_tokens*/) noexcept {}
     virtual void reset() noexcept = 0;
 };
 
@@ -199,11 +202,19 @@ public:
                                           std::uint32_t anchor_pos,
                                           std::uint32_t draft_k) override;
 
-    void reset() noexcept override { runner_.reset(); }
+    void set_pending_tap_tokens(std::uint32_t tap_tokens) noexcept override {
+        pending_tap_tokens_ = tap_tokens;
+    }
+
+    void reset() noexcept override {
+        pending_tap_tokens_ = 0;
+        runner_.reset();
+    }
 
 private:
     DFlash2Runner& runner_;
     const HiddenStateTap& tap_;
+    std::uint32_t pending_tap_tokens_ = 0;
 };
 
 // Concrete target adapter wrapping Qwen35MoeRunner + ActivePrefixState.
