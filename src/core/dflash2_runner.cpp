@@ -544,34 +544,44 @@ DFlash2Runner::DFlash2Runner(const weights::WeightPack& pack,
 
         for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
             const std::string p_hf = "model.layers." + std::to_string(l) + ".";
+            const std::string p_raw = "layers." + std::to_string(l) + ".";
             const std::string p_gg = "blk." + std::to_string(l) + ".";
             auto& lr = layers_[l];
-            add_tensor(find_first_tensor(pack, {p_hf + "input_layernorm.weight", p_gg + "attn_norm.weight"}), &lr.attn_norm, true);
-            add_tensor(find_first_tensor(pack, {p_hf + "post_attention_layernorm.weight", p_gg + "ffn_norm.weight"}), &lr.ffn_norm, true);
-            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.q_norm.weight", p_gg + "attn_q_norm.weight"}), &lr.q_norm, true);
-            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.k_norm.weight", p_gg + "attn_k_norm.weight"}), &lr.k_norm, true);
-            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.q_proj.weight", p_gg + "attn_q.weight"}), &lr.attn_q);
-            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.k_proj.weight", p_gg + "attn_k.weight"}), &lr.attn_k);
-            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.v_proj.weight", p_gg + "attn_v.weight"}), &lr.attn_v);
-            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.o_proj.weight", p_gg + "attn_output.weight"}), &lr.attn_o);
-            add_tensor(find_first_tensor(pack, {p_hf + "mlp.gate_proj.weight", p_gg + "ffn_gate.weight"}), &lr.ffn_gate);
-            add_tensor(find_first_tensor(pack, {p_hf + "mlp.up_proj.weight", p_gg + "ffn_up.weight"}), &lr.ffn_up);
-            add_tensor(find_first_tensor(pack, {p_hf + "mlp.down_proj.weight", p_gg + "ffn_down.weight"}), &lr.ffn_down);
+            add_tensor(find_first_tensor(pack, {p_hf + "input_layernorm.weight", p_raw + "input_layernorm.weight", p_gg + "attn_norm.weight"}), &lr.attn_norm, true);
+            add_tensor(find_first_tensor(pack, {p_hf + "post_attention_layernorm.weight", p_raw + "post_attention_layernorm.weight", p_gg + "ffn_norm.weight"}), &lr.ffn_norm, true);
+            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.q_norm.weight", p_raw + "self_attn.q_norm.weight", p_gg + "attn_q_norm.weight"}), &lr.q_norm, true);
+            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.k_norm.weight", p_raw + "self_attn.k_norm.weight", p_gg + "attn_k_norm.weight"}), &lr.k_norm, true);
+            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.q_proj.weight", p_raw + "self_attn.q_proj.weight", p_gg + "attn_q.weight"}), &lr.attn_q);
+            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.k_proj.weight", p_raw + "self_attn.k_proj.weight", p_gg + "attn_k.weight"}), &lr.attn_k);
+            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.v_proj.weight", p_raw + "self_attn.v_proj.weight", p_gg + "attn_v.weight"}), &lr.attn_v);
+            add_tensor(find_first_tensor(pack, {p_hf + "self_attn.o_proj.weight", p_raw + "self_attn.o_proj.weight", p_gg + "attn_output.weight"}), &lr.attn_o);
+            add_tensor(find_first_tensor(pack, {p_hf + "mlp.gate_proj.weight", p_raw + "mlp.gate_proj.weight", p_gg + "ffn_gate.weight"}), &lr.ffn_gate);
+            add_tensor(find_first_tensor(pack, {p_hf + "mlp.up_proj.weight", p_raw + "mlp.up_proj.weight", p_gg + "ffn_up.weight"}), &lr.ffn_up);
+            add_tensor(find_first_tensor(pack, {p_hf + "mlp.down_proj.weight", p_raw + "mlp.down_proj.weight", p_gg + "ffn_down.weight"}), &lr.ffn_down);
 
-            auto bind_conv = [&](ConvRefs& c, const std::string& tag) {
-                add_tensor(find_first_tensor(pack, {p_hf + tag + ".base_kernel", p_hf + tag + ".kernel", p_gg + tag + ".weight"}), &c.base_w);
-                add_tensor(find_first_tensor(pack, {p_hf + tag + ".mod_proj.weight", p_hf + tag + ".proj.weight", p_gg + tag + "_proj.weight"}), &c.mod_proj);
+            auto bind_conv = [&](ConvRefs& c, const std::string& tag, const std::string& alt_tag) {
+                add_tensor(find_first_tensor(pack, {
+                    p_hf + tag + ".base_kernel", p_raw + tag + ".base_kernel",
+                    p_hf + alt_tag + ".base_kernel", p_raw + alt_tag + ".base_kernel",
+                    p_hf + tag + ".kernel", p_gg + tag + ".weight"}), &c.base_w);
+                add_tensor(find_first_tensor(pack, {
+                    p_hf + tag + ".mod_proj.weight", p_raw + tag + ".mod_proj.weight",
+                    p_hf + alt_tag + ".kernel_projection.weight", p_raw + alt_tag + ".kernel_projection.weight",
+                    p_hf + tag + ".proj.weight", p_gg + tag + "_proj.weight"}), &c.mod_proj);
             };
-            bind_conv(lr.pre_attn_conv, "pre_attn_conv");
-            bind_conv(lr.post_attn_conv, "post_attn_conv");
-            bind_conv(lr.pre_mlp_conv, "pre_mlp_conv");
-            bind_conv(lr.post_mlp_conv, "post_mlp_conv");
+            bind_conv(lr.pre_attn_conv, "pre_attn_conv", "attention_conv");
+            bind_conv(lr.post_attn_conv, "post_attn_conv", "attention_conv");
+            bind_conv(lr.pre_mlp_conv, "pre_mlp_conv", "mlp_conv");
+            bind_conv(lr.post_mlp_conv, "post_mlp_conv", "mlp_conv");
         }
 
         // Load optional CPU selector codebooks (A, B, H) and account them in MemoryLedger.
-        const auto* desc_a = find_first_tensor(pack, {"selector.A.weight", "selector.a", "selector_a.weight"});
-        const auto* desc_b = find_first_tensor(pack, {"selector.B.weight", "selector.b", "selector_b.weight"});
-        const auto* desc_h = find_first_tensor(pack, {"selector.H.weight", "selector.h", "selector_h.weight"});
+        const auto* desc_a = find_first_tensor(pack, {
+            "candidate_selector.predecessor_codebook", "selector.A.weight", "selector.a", "selector_a.weight"});
+        const auto* desc_b = find_first_tensor(pack, {
+            "candidate_selector.successor_codebook", "selector.B.weight", "selector.b", "selector_b.weight"});
+        const auto* desc_h = find_first_tensor(pack, {
+            "candidate_selector.hidden_projection.weight", "selector.H.weight", "selector.h", "selector_h.weight"});
         const std::uint64_t sel_bytes =
             ((desc_a ? tensor_elem_count(*desc_a) : 0u) +
              (desc_b ? tensor_elem_count(*desc_b) : 0u) +
