@@ -15,6 +15,7 @@ struct DFlash2ConcatTapsParams {
     std::uint32_t num_taps;
     std::uint32_t M;
     std::uint32_t d_model;
+    std::uint32_t src_stride_tokens;
 };
 
 struct DFlash2DynamicConv2Params {
@@ -111,13 +112,15 @@ void DFlash2Kernels::encode_concat_taps_f16(void* encoder_or_cb,
                                             void* out_buf, std::size_t out_offset,
                                             std::uint32_t num_taps,
                                             std::uint32_t M,
-                                            std::uint32_t d_model) {
+                                            std::uint32_t d_model,
+                                            std::uint32_t src_stride_tokens) {
     const std::uint32_t total = M * num_taps * d_model;
     if (total == 0u) return;
 
+    const std::uint32_t stride = (src_stride_tokens > 0u) ? src_stride_tokens : M;
     bool owns = false;
     id<MTLComputeCommandEncoder> enc = acquire_encoder(encoder_or_cb, owns);
-    DFlash2ConcatTapsParams p{num_taps, M, d_model};
+    DFlash2ConcatTapsParams p{num_taps, M, d_model, stride};
     [enc setComputePipelineState:impl_->concat_taps];
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(taps_buf) offset:taps_offset atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)out_buf offset:out_offset atIndex:1];

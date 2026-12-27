@@ -827,6 +827,7 @@ DFlash2DraftResult DFlash2Runner::draft_block(std::int32_t anchor_token,
                             target_taps.mtl_buffer(),
                             target_taps.byte_offset(),
                             target_taps.captured_tokens(),
+                            target_taps.max_tokens(),
                             anchor_pos,
                             draft_k);
 }
@@ -847,6 +848,7 @@ DFlash2DraftResult DFlash2Runner::draft_block(std::int32_t anchor_token,
                             scratch_buf_.native_buffer(),
                             off_taps_stage_,
                             tap_tokens,
+                            tap_tokens,
                             anchor_pos,
                             draft_k);
 }
@@ -855,6 +857,7 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
                                                    const void* taps_buf,
                                                    std::size_t taps_offset,
                                                    std::uint32_t tap_tokens,
+                                                   std::uint32_t tap_stride_tokens,
                                                    std::uint32_t anchor_pos,
                                                    std::uint32_t draft_k) {
     if (draft_k == 0u || draft_k > cfg_.max_draft_tokens()) {
@@ -909,7 +912,8 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
     if (fc_weight_.buf != nullptr && num_taps > 0u) {
         df_kernels_->encode_concat_taps_f16(enc, taps_buf, taps_offset,
                                             sb, off_taps_concat_,
-                                            num_taps, src_m, cfg_.d_model);
+                                            num_taps, src_m, cfg_.d_model,
+                                            tap_stride_tokens);
         const std::uint32_t fc_in = num_taps * cfg_.d_model;
         if (is_hf_dflash2) {
             encode_proj(enc, fc_weight_, sb, off_taps_concat_, sb, off_fc_out_, src_m, cfg_.d_model, fc_in,

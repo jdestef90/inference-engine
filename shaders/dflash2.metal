@@ -8,6 +8,7 @@ struct DFlash2ConcatTapsParams {
     uint num_taps;
     uint M;
     uint d_model;
+    uint src_stride_tokens; // Row stride of each tap slab in `taps` (HiddenStateTap::max_tokens())
 };
 
 struct DFlash2DynamicConv2Params {
@@ -61,7 +62,7 @@ kernel void dflash2_concat_taps_f16(
     const uint col = tid - m * out_cols;
     const uint tap = col / p.d_model;
     const uint d = col - tap * p.d_model;
-    const ulong src_idx = (ulong(tap) * p.M + m) * p.d_model + d;
+    const ulong src_idx = (ulong(tap) * p.src_stride_tokens + m) * p.d_model + d;
     out[tid] = taps[src_idx];
 }
 

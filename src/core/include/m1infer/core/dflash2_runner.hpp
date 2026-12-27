@@ -328,6 +328,7 @@ private:
                                         const void* taps_buf,
                                         std::size_t taps_offset,
                                         std::uint32_t tap_tokens,
+                                        std::uint32_t tap_stride_tokens,
                                         std::uint32_t anchor_pos,
                                         std::uint32_t draft_k);
 

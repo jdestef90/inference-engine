@@ -24,7 +24,8 @@ public:
                                 void* out_buf, std::size_t out_offset,
                                 std::uint32_t num_taps,
                                 std::uint32_t M,
-                                std::uint32_t d_model);
+                                std::uint32_t d_model,
+                                std::uint32_t src_stride_tokens = 0u);
 
     // Two-tap grouped dynamic causal convolution (conv_kernel_size = 2).
     // x, out: [M, dim] FP16
