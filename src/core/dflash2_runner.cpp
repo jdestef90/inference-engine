@@ -1152,13 +1152,14 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
         for (std::uint32_t s = 0; s < K; ++s) {
             const _Float16* h_row = h_ptr + static_cast<std::size_t>(s) * cfg_.d_model;
             float* g_row = ctx_gates.data() + static_cast<std::size_t>(s) * rank;
-            // Cache-friendly d-outer, r-inner loop (auto-vectorizes cleanly with NEON on M1).
-            for (std::uint32_t d = 0; d < cfg_.d_model; ++d) {
-                const float hv = static_cast<float>(h_row[d]);
-                const _Float16* w_row = w_ptr + static_cast<std::size_t>(d) * rank;
-                for (std::uint32_t r = 0; r < rank; ++r) {
-                    g_row[r] += hv * static_cast<float>(w_row[r]);
+            // HF layout: candidate_selector.hidden_projection.weight is [rank, d_model] row-major.
+            for (std::uint32_t r = 0; r < rank; ++r) {
+                const _Float16* w_row = w_ptr + static_cast<std::size_t>(r) * cfg_.d_model;
+                float acc = 0.0f;
+                for (std::uint32_t d = 0; d < cfg_.d_model; ++d) {
+                    acc += static_cast<float>(h_row[d]) * static_cast<float>(w_row[d]);
                 }
+                g_row[r] = acc;
             }
         }
     }
