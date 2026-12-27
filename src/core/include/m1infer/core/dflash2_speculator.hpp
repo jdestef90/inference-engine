@@ -119,6 +119,31 @@ struct DFlash2SpecRoundResult {
     bool rolled_back = false;
 };
 
+// Cumulative per-round telemetry for DFlash 2 coexistence speculation (#329),
+// matching SuffixSpecStats / Qwen4ExpHybridSpecStats for profiling.
+struct DFlash2SpecStats {
+    std::uint64_t rounds = 0;
+    std::uint64_t fallback_rounds = 0;
+    std::uint64_t drafted_tokens = 0;
+    std::uint64_t accepted_tokens = 0;
+    std::uint64_t emitted_tokens = 0;
+    std::uint64_t rollbacks = 0;
+    double draft_ms = 0.0;
+    double verify_ms = 0.0;
+    double rollback_ms = 0.0;
+
+    double acceptance_rate() const noexcept {
+        return drafted_tokens > 0
+                   ? static_cast<double>(accepted_tokens) / static_cast<double>(drafted_tokens)
+                   : 0.0;
+    }
+    double tokens_per_round() const noexcept {
+        return rounds > 0
+                   ? static_cast<double>(emitted_tokens) / static_cast<double>(rounds)
+                   : 0.0;
+    }
+};
+
 // Coexistence speculator combining:
 //   1. SuffixDrafter (0 ms, 0 GPU cost for copy/repetition spans)
 //   2. DFlash2Runner (single-CB parallel block-diffusion draft on suffix miss)
@@ -151,6 +176,8 @@ public:
     std::uint32_t position() const noexcept { return pos_; }
     std::int32_t pending_token() const noexcept { return pending_token_; }
     const SpecDecodeStats& stats() const noexcept { return stats_; }
+    const DFlash2SpecStats& telemetry() const noexcept { return round_stats_; }
+    const DFlash2SpecStats& round_stats() const noexcept { return round_stats_; }
     const AdaptiveDraftController& adaptive_k() const noexcept { return adaptive_k_; }
     const SuffixDrafter& suffix_drafter() const noexcept { return suffix_drafter_; }
 
@@ -171,6 +198,7 @@ private:
     bool initialized_ = false;
 
     SpecDecodeStats stats_;
+    DFlash2SpecStats round_stats_;
     std::uint64_t suffix_hit_rounds_ = 0;
     std::uint64_t dflash2_rounds_ = 0;
     std::uint64_t fallback_rounds_ = 0;

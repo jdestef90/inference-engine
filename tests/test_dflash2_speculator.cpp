@@ -6,7 +6,10 @@
 #include <m1infer/core/memory_ledger.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <thread>
 #include <vector>
 
 using namespace m1infer::core;
@@ -24,6 +27,9 @@ public:
                                           std::uint32_t draft_k) override {
         ++draft_calls;
         last_draft_k = draft_k;
+        if (draft_delay.count() > 0) {
+            std::this_thread::sleep_for(draft_delay);
+        }
         std::vector<std::int32_t> out;
         for (std::uint32_t i = 0; i < draft_k && i < next_drafts.size(); ++i) {
             out.push_back(next_drafts[i]);
@@ -38,6 +44,7 @@ public:
     std::uint64_t draft_calls = 0;
     std::uint64_t reset_calls = 0;
     std::uint32_t last_draft_k = 0;
+    std::chrono::microseconds draft_delay{0};
 };
 
 class MockTargetBackend final : public DFlash2TargetBackend {
@@ -50,6 +57,9 @@ public:
     void forward_verify_batch(std::span<const std::int32_t> tokens,
                               std::uint32_t start_pos) override {
         ++verify_calls;
+        if (verify_delay.count() > 0) {
+            std::this_thread::sleep_for(verify_delay);
+        }
         last_batch.assign(tokens.begin(), tokens.end());
         last_start_pos = start_pos;
         seq_len = start_pos + static_cast<std::uint32_t>(tokens.size());
@@ -70,6 +80,9 @@ public:
 
     void rollback_replay_to(std::uint32_t accepted_tokens) override {
         ++rollback_calls;
+        if (rollback_delay.count() > 0) {
+            std::this_thread::sleep_for(rollback_delay);
+        }
         last_rollback_accepted = accepted_tokens;
         seq_len = last_start_pos + accepted_tokens;
     }
@@ -78,6 +91,9 @@ public:
 
     std::int32_t decode_greedy_single(std::int32_t /*token*/, std::uint32_t pos) override {
         ++fallback_calls;
+        if (verify_delay.count() > 0) {
+            std::this_thread::sleep_for(verify_delay);
+        }
         seq_len = pos + 1u;
         return pos < oracle_.size() ? oracle_[pos] : 999;
     }
@@ -92,6 +108,8 @@ public:
     std::uint64_t rollback_calls = 0;
     std::uint64_t commit_calls = 0;
     std::uint64_t fallback_calls = 0;
+    std::chrono::microseconds verify_delay{0};
+    std::chrono::microseconds rollback_delay{0};
 };
 
 } // namespace
@@ -215,6 +233,118 @@ TEST_CASE("DFlash2Speculator drops to K=0 and falls back to M=1 decode without c
     CHECK(draft.draft_calls == 1);
     CHECK(target.fallback_calls == 1);
     CHECK(spec.fallback_rounds() == 1);
+}
+
+TEST_CASE("DFlash2Speculator telemetry accumulates timing and acceptance across full-accept, partial-accept, and K=0 fallback rounds") {
+    std::vector<std::int32_t> prefix = {1, 2, 3, 4};
+    std::int32_t pending = 5;
+    std::vector<std::int32_t> oracle(20, -1);
+    // Round 1 (pos 4): full accept of 5 drafts + bonus 15.
+    oracle[4] = 10;
+    oracle[5] = 11;
+    oracle[6] = 12;
+    oracle[7] = 13;
+    oracle[8] = 14;
+    oracle[9] = 15;
+    // Round 2 (pos 10): partial accept of 2 drafts, then corrected token 300.
+    oracle[10] = 20;
+    oracle[11] = 21;
+    oracle[12] = 300;
+    // Round 3 (pos 13): K=0 fallback emits 400.
+    oracle[13] = 400;
+
+    MockTargetBackend target(oracle);
+    target.seq_len = static_cast<std::uint32_t>(prefix.size());
+    target.verify_delay = std::chrono::microseconds(150);
+    target.rollback_delay = std::chrono::microseconds(100);
+    MockDraftBackend draft(5);
+    draft.draft_delay = std::chrono::microseconds(200);
+    draft.next_drafts = {10, 11, 12, 13, 14};
+
+    AdaptiveSpecConfig acfg = AdaptiveSpecConfig::dflash2_default();
+    acfg.ema_alpha = 1.0;
+    acfg.warmup_steps = 1;
+    acfg.step_by_one = false;
+    acfg.min_accept_for_k2 = 0.6;
+    acfg.min_accept_for_k1 = 0.5;
+    acfg.probe_interval = 1000;
+    SuffixDrafterConfig scfg = DFlash2Speculator::default_suffix_config();
+    scfg.max_k = 0; // isolate DFlash 2 rounds from suffix hits
+
+    DFlash2Speculator spec(target, draft, acfg, scfg);
+    spec.reset(prefix, pending);
+
+    const auto& tel = spec.telemetry();
+    CHECK(tel.rounds == 0);
+    CHECK(tel.drafted_tokens == 0);
+    CHECK(tel.accepted_tokens == 0);
+    CHECK(tel.emitted_tokens == 0);
+    CHECK(tel.acceptance_rate() == 0.0);
+    CHECK(tel.tokens_per_round() == 0.0);
+
+    // Round 1: full acceptance (5/5 drafted + 1 bonus).
+    const auto r1 = spec.step(10);
+    CHECK(r1.used_dflash2);
+    CHECK(r1.drafted == 5);
+    CHECK(r1.accepted == 5);
+    CHECK(r1.emitted == std::vector<std::int32_t>{10, 11, 12, 13, 14, 15});
+    CHECK_FALSE(r1.rolled_back);
+    CHECK(tel.rounds == 1);
+    CHECK(tel.drafted_tokens == 5);
+    CHECK(tel.accepted_tokens == 5);
+    CHECK(tel.emitted_tokens == 6);
+    CHECK(tel.rollback_ms == 0.0);
+
+    // Round 2: partial acceptance (2/5 drafted) with ReplaySSM rollback.
+    draft.next_drafts = {20, 21, 22, 23, 24};
+    const auto r2 = spec.step(10);
+    CHECK(r2.used_dflash2);
+    CHECK(r2.drafted == 5);
+    CHECK(r2.accepted == 2);
+    CHECK(r2.emitted == std::vector<std::int32_t>{20, 21, 300});
+    CHECK(r2.rolled_back);
+    CHECK(spec.adaptive_k().current_k() == 0);
+
+    // Round 3: K=0 fallback (no draft call).
+    const auto r3 = spec.step(10);
+    CHECK(r3.used_fallback);
+    CHECK(r3.k_used == 0);
+    CHECK(r3.drafted == 0);
+    CHECK(r3.accepted == 0);
+    CHECK(r3.emitted == std::vector<std::int32_t>{400});
+    CHECK(draft.draft_calls == 2);
+    CHECK(target.fallback_calls == 1);
+
+    CHECK(tel.rounds == 3);
+    CHECK(tel.fallback_rounds == 1);
+    CHECK(tel.rollbacks == 1);
+    CHECK(tel.drafted_tokens == 10);
+    CHECK(tel.accepted_tokens == 7);
+    CHECK(tel.emitted_tokens == 10);
+    CHECK(tel.acceptance_rate() == doctest::Approx(0.7));
+    CHECK(tel.tokens_per_round() == doctest::Approx(10.0 / 3.0));
+    CHECK(std::isfinite(tel.draft_ms));
+    CHECK(std::isfinite(tel.verify_ms));
+    CHECK(std::isfinite(tel.rollback_ms));
+    CHECK(tel.draft_ms > 0.0);
+    CHECK(tel.verify_ms > 0.0);
+    CHECK(tel.rollback_ms > 0.0);
+    CHECK(spec.stats().steps == 3);
+    CHECK(spec.stats().drafted == 10);
+    CHECK(spec.stats().accepted == 7);
+    CHECK(spec.stats().emitted == 10);
+
+    // reset() clears telemetry for the next turn.
+    spec.reset(prefix, pending);
+    CHECK(tel.rounds == 0);
+    CHECK(tel.drafted_tokens == 0);
+    CHECK(tel.accepted_tokens == 0);
+    CHECK(tel.emitted_tokens == 0);
+    CHECK(tel.draft_ms == 0.0);
+    CHECK(tel.verify_ms == 0.0);
+    CHECK(tel.rollback_ms == 0.0);
+    CHECK(tel.acceptance_rate() == 0.0);
+    CHECK(tel.tokens_per_round() == 0.0);
 }
 
 TEST_CASE("DFlash2Speculator rollback_emitted_tail resets draft and trims replay & suffix cleanly") {

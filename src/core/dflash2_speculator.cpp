@@ -129,6 +129,7 @@ void DFlash2Speculator::reset(std::span<const std::int32_t> prefilled_prefix,
     pos_ = static_cast<std::uint32_t>(prefilled_prefix.size());
     pending_token_ = pending_token;
     stats_ = {};
+    round_stats_ = {};
     suffix_hit_rounds_ = 0;
     dflash2_rounds_ = 0;
     fallback_rounds_ = 0;
@@ -187,6 +188,12 @@ DFlash2SpecRoundResult DFlash2Speculator::step(std::uint32_t max_new_tokens) {
         stats_.record_round(/*offered=*/0u, /*accepted_in_round=*/0u,
                             /*emitted_in_round=*/1u, /*is_fallback=*/true,
                             next_k, draft_ms, verify_ms, 0.0);
+
+        round_stats_.rounds += 1u;
+        round_stats_.fallback_rounds += 1u;
+        round_stats_.emitted_tokens += 1u;
+        round_stats_.draft_ms += draft_ms;
+        round_stats_.verify_ms += verify_ms;
         return result;
     };
 
@@ -309,6 +316,17 @@ DFlash2SpecRoundResult DFlash2Speculator::step(std::uint32_t max_new_tokens) {
                         static_cast<std::uint32_t>(result.emitted.size()),
                         /*is_fallback=*/false, next_k,
                         draft_ms, verify_ms, rollback_ms);
+
+    round_stats_.rounds += 1u;
+    round_stats_.drafted_tokens += actual_k;
+    round_stats_.accepted_tokens += accepted;
+    round_stats_.emitted_tokens += result.emitted.size();
+    round_stats_.draft_ms += draft_ms;
+    round_stats_.verify_ms += verify_ms;
+    round_stats_.rollback_ms += rollback_ms;
+    if (result.rolled_back) {
+        round_stats_.rollbacks += 1u;
+    }
     return result;
 }
 
