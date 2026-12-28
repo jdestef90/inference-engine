@@ -7,7 +7,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iomanip>
+#include <sstream>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace m1infer::core {
@@ -34,12 +37,55 @@ struct DFlash2BudgetEstimate {
     }
 };
 
+// Minimum Expert Cache slots a DFlash 2 companion carve-out must leave on the
+// target model. Below this floor, M = K+1 verify batches thrash the Expert Cache
+// and decode collapses into NVMe expert misses.
+inline constexpr std::uint32_t kDFlash2MinExpertCacheSlots = 32;
+
 // Computes the page-aligned companion-model MemoryLedger footprint for DFlash 2
 // (weights + SWA KV ring + hidden-state tap buffer + draft/selector scratch).
 DFlash2BudgetEstimate estimate_dflash2_companion_bytes(
     const DFlash2Config& cfg,
     std::uint64_t weights_bytes,
     std::uint64_t scratch_bytes = kDFlash2DefaultScratchBytes) noexcept;
+
+// True when the remaining Expert Cache capacity after the companion carve-out
+// cannot hold kDFlash2MinExpertCacheSlots of `slot_bytes` experts.
+inline bool dflash2_companion_starves_expert_cache(
+    std::uint64_t expert_cache_capacity_bytes,
+    std::uint64_t slot_bytes) noexcept {
+    if (slot_bytes == 0u) return expert_cache_capacity_bytes == 0u;
+    return expert_cache_capacity_bytes / slot_bytes <
+           static_cast<std::uint64_t>(kDFlash2MinExpertCacheSlots);
+}
+
+// Single-line, log-ready breakdown of the DFlash 2 companion reservation and
+// the remaining Expert Cache capacity (MiB) from ExpertStreamedModelPool::load.
+// Exact byte counts are included so MemoryLedger accounting is verifiable.
+inline std::string format_dflash2_companion_budget(
+    const DFlash2BudgetEstimate& estimate,
+    std::uint64_t expert_cache_capacity_bytes,
+    std::uint64_t slot_bytes = 0u) {
+    constexpr double kMib = 1024.0 * 1024.0;
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(2);
+    os << "dflash2 companion budget:"
+       << " weights=" << estimate.weights_bytes << "B (" << estimate.weights_bytes / kMib << "MiB)"
+       << " swa_kv_ring=" << estimate.swa_kv_ring_bytes << "B ("
+       << estimate.swa_kv_ring_bytes / kMib << "MiB)"
+       << " tap=" << estimate.tap_bytes << "B (" << estimate.tap_bytes / kMib << "MiB)"
+       << " scratch=" << estimate.scratch_bytes << "B (" << estimate.scratch_bytes / kMib << "MiB)"
+       << " total=" << estimate.total_bytes() << "B (" << estimate.total_bytes() / kMib << "MiB)"
+       << " ExpertCache remaining=" << expert_cache_capacity_bytes / kMib << "MiB";
+    if (slot_bytes > 0u) {
+        os << " (" << expert_cache_capacity_bytes / slot_bytes << " slots)";
+    }
+    os << " status="
+       << (dflash2_companion_starves_expert_cache(expert_cache_capacity_bytes, slot_bytes)
+               ? "starved"
+               : "ok");
+    return os.str();
+}
 
 // RAII pre-reservation that carves DFlash 2 companion bytes out of the shared
 // MemoryLedger BEFORE compute_expert_streamed_budget(...) runs, mirroring the

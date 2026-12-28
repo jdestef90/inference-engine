@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 using namespace m1infer::core;
@@ -304,4 +305,77 @@ TEST_CASE("DFlash2CompanionBudgetReservation carves budget before ExpertCache si
     CHECK(ledger.usage(LedgerCategory::Weights).reserved_bytes == 0);
     CHECK(ledger.usage(LedgerCategory::PrefixState).reserved_bytes == 0);
     CHECK(ledger.usage(LedgerCategory::Scratch).reserved_bytes == 0);
+}
+
+TEST_CASE("DFlash2 companion budget report logs exact reserved bytes and remaining ExpertCache MiB") {
+    DFlash2Config cfg;
+    cfg.n_layers = 6;
+    cfg.d_model = 2048;
+    cfg.n_kv_heads = 2;
+    cfg.head_dim = 128;
+    cfg.swa_window = 512;
+    cfg.block_size = 8;
+    cfg.target_layer_ids = {1, 6, 11, 16, 22, 27, 32, 37};
+
+    constexpr std::uint64_t kDraftWeights = 267ULL * 1024ULL * 1024ULL;
+    const auto est = estimate_dflash2_companion_bytes(cfg, kDraftWeights);
+    // Independent expectations from the documented layout (research plan §3):
+    //   267 MiB draft weights, 6*2*512*2*128*2 = 3 MiB SWA KV ring,
+    //   8*8*2048*2 = 0.25 MiB hidden-state tap, 40 MiB scratch reserve.
+    CHECK(est.weights_bytes == 279969792ULL);
+    CHECK(est.swa_kv_ring_bytes == 3145728ULL);
+    CHECK(est.tap_bytes == 262144ULL);
+    CHECK(est.scratch_bytes == 41943040ULL);
+    CHECK(est.total_bytes() == 325320704ULL);
+
+    constexpr std::uint64_t kSlot = 2ULL * 1024ULL * 1024ULL;
+    const std::string line =
+        format_dflash2_companion_budget(est, 6ULL * 1024ULL * 1024ULL * 1024ULL, kSlot);
+    CHECK(line.find("weights=279969792B") != std::string::npos);
+    CHECK(line.find("swa_kv_ring=3145728B") != std::string::npos);
+    CHECK(line.find("tap=262144B") != std::string::npos);
+    CHECK(line.find("scratch=41943040B") != std::string::npos);
+    CHECK(line.find("total=325320704B") != std::string::npos);
+    CHECK(line.find("ExpertCache remaining=6144.00MiB") != std::string::npos);
+    CHECK(line.find("3072 slots") != std::string::npos);
+    CHECK(line.find("status=ok") != std::string::npos);
+    CHECK(line.find('\n') == std::string::npos);
+    CHECK(line.find('"') == std::string::npos);
+}
+
+TEST_CASE("DFlash2 companion budget report flags ExpertCache starvation and matches ledger budget") {
+    constexpr std::uint64_t kPinned = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    constexpr std::uint64_t kSlot = 2ULL * 1024ULL * 1024ULL;
+    constexpr std::uint32_t kExperts = 256;
+
+    DFlash2Config cfg;
+    cfg.n_layers = 6;
+    cfg.d_model = 2048;
+    cfg.n_kv_heads = 2;
+    cfg.head_dim = 128;
+    cfg.swa_window = 512;
+    cfg.block_size = 8;
+    cfg.target_layer_ids = {1, 6, 11, 16, 22, 27, 32, 37};
+    const auto est = estimate_dflash2_companion_bytes(cfg, 267ULL * 1024ULL * 1024ULL);
+
+    CHECK_FALSE(dflash2_companion_starves_expert_cache(64ULL * 1024ULL * 1024ULL, kSlot));
+    CHECK(dflash2_companion_starves_expert_cache(2ULL * 1024ULL * 1024ULL, kSlot));
+    CHECK(dflash2_companion_starves_expert_cache(0, kSlot));
+    CHECK(format_dflash2_companion_budget(est, kSlot, kSlot).find("status=starved") !=
+          std::string::npos);
+
+    MemoryLedger ledger(13.5);
+    DFlash2CompanionBudgetReservation reservation;
+    reservation.reserve(ledger, est);
+    const auto budget = compute_expert_streamed_budget(ledger, kPinned, kSlot, kExperts);
+    const std::string line = format_dflash2_companion_budget(
+        est, budget.expert_cache_capacity_bytes, budget.slot_bytes);
+    const std::string marker = "ExpertCache remaining=";
+    const auto pos = line.find(marker);
+    REQUIRE(pos != std::string::npos);
+    const double logged_mib = std::stod(line.substr(pos + marker.size()));
+    const double expected_mib =
+        static_cast<double>(budget.expert_cache_capacity_bytes) / (1024.0 * 1024.0);
+    CHECK(logged_mib == doctest::Approx(expected_mib).epsilon(0.0001));
+    CHECK(line.find("status=ok") != std::string::npos);
 }

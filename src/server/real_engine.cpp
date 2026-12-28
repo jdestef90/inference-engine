@@ -53,6 +53,19 @@ struct StreamingBusyGuard {
     }
 };
 
+// Logs the exact DFlash 2 companion MemoryLedger carve-out and the remaining
+// Expert Cache capacity after ExpertStreamedModelPool::load (#333). Starvation
+// of the cache is logged at warn level so --draft-model's cost is visible.
+void log_dflash2_companion_budget(const core::DFlash2BudgetEstimate& estimate,
+                                  const core::ExpertStreamedBudget& budget) {
+    const bool starved = core::dflash2_companion_starves_expert_cache(
+        budget.expert_cache_capacity_bytes, budget.slot_bytes);
+    const std::string msg = core::format_dflash2_companion_budget(
+        estimate, budget.expert_cache_capacity_bytes, budget.slot_bytes);
+    std::fprintf(stderr, "level=%s msg=\"%s\"\n", starved ? "warn" : "info", msg.c_str());
+    std::fflush(stderr);
+}
+
 // ADR-0011: Expert-Streamed defaults to 4,096-token chunks when the Memory
 // Ledger has headroom for the larger activation scratch, falling back to 2,048
 // on std::bad_alloc.
@@ -208,6 +221,7 @@ struct Qwen35Traits {
     struct ExtraState {
         std::optional<weights::WeightPack> dflash2_pack;
         core::DFlash2Config dflash2_cfg;
+        core::DFlash2BudgetEstimate dflash2_estimate;
         core::DFlash2CompanionBudgetReservation dflash2_reservation;
         core::HiddenStateTap hidden_tap;
         std::unique_ptr<core::DFlash2Runner> dflash2_runner;
@@ -222,6 +236,7 @@ struct Qwen35Traits {
             hidden_tap.release();
             dflash2_reservation.release();
             dflash2_pack.reset();
+            dflash2_estimate = {};
         }
     };
 
@@ -272,6 +287,7 @@ struct Qwen35Traits {
         }
         const auto est = core::estimate_dflash2_companion_bytes(dcfg, draft_weights_bytes);
         extra.dflash2_reservation.reserve(ledger, est);
+        extra.dflash2_estimate = est;
         extra.dflash2_cfg = std::move(dcfg);
         extra.dflash2_pack.emplace(std::move(pack));
     }
@@ -1039,6 +1055,11 @@ private:
             Traits::load_moe_extra(cfg_, entry, ledger_, extra_, shared_rt);
             moe_pool_ = std::make_unique<core::ExpertStreamedModelPool>(
                 core::ExpertStreamedModelPool::load(pack, ledger_));
+            if constexpr (std::is_same_v<MoeRunner, core::Qwen35MoeRunner>) {
+                if (extra_.dflash2_estimate.total_bytes() > 0) {
+                    log_dflash2_companion_budget(extra_.dflash2_estimate, moe_pool_->budget());
+                }
+            }
             if (const auto it = retained_hot_experts_.find(canonical.string());
                 it != retained_hot_experts_.end() && !it->second.empty()) {
                 (void)moe_pool_->warm_experts(it->second);
@@ -1556,6 +1577,7 @@ public:
         hidden_tap_.release();
         dflash2_reservation_.release();
         dflash2_pack_.reset();
+        dflash2_estimate_ = {};
         if (runner_ && prefix_flushed_for_unload_) {
             runner_->prefix_pool().attach_prefix_store(nullptr, 0);
         }
@@ -1717,6 +1739,7 @@ private:
                     if (dcfg.swa_window > 512u) dcfg.swa_window = 512u;
                     const auto est = core::estimate_dflash2_companion_bytes(dcfg, dpack.file_size());
                     dflash2_reservation_.reserve(ledger_, est);
+                    dflash2_estimate_ = est;
                     dflash2_cfg_ = std::move(dcfg);
                     dflash2_pack_.emplace(std::move(dpack));
                 }
@@ -1730,6 +1753,9 @@ private:
             };
             moe_pool_ = std::make_unique<core::ExpertStreamedModelPool>(
                 core::ExpertStreamedModelPool::load(pack, ledger_, lopts));
+            if (dflash2_estimate_.total_bytes() > 0) {
+                log_dflash2_companion_budget(dflash2_estimate_, moe_pool_->budget());
+            }
             if (const auto it = retained_hot_experts_.find(canonical.string());
                 it != retained_hot_experts_.end() && !it->second.empty()) {
                 (void)moe_pool_->warm_experts(it->second);
@@ -2045,6 +2071,7 @@ private:
     std::unique_ptr<core::Qwen4ExpMetalRunner> runner_;
     std::optional<weights::WeightPack> dflash2_pack_;
     core::DFlash2Config dflash2_cfg_{};
+    core::DFlash2BudgetEstimate dflash2_estimate_{};
     core::DFlash2CompanionBudgetReservation dflash2_reservation_;
     core::HiddenStateTap hidden_tap_;
     std::unique_ptr<core::DFlash2Runner> dflash2_runner_;
