@@ -33,6 +33,7 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -740,6 +741,62 @@ TEST_CASE("qwen4exp Metal SSM layer M=2..4 verify passes match sequential M=1 (#
                     batch_out.begin() + static_cast<std::ptrdiff_t>(t) * kStreamElems,
                     batch_out.begin() + static_cast<std::ptrdiff_t>(t + 1) * kStreamElems),
                 seq_out);
+        }
+    }
+}
+
+TEST_CASE("qwen4exp Metal SSM layer M=5..8 verify defers FFN commit (#331)") {
+    MetalEnv env;
+    auto file = write_model("m1infer_qwen4exp_ssm_defer_331", make_model());
+    const auto gguf = GgufFile::open(file.path);
+    const Qwen4ExpRunner runner(gguf);
+    const auto& cfg = runner.config();
+    LayerGpu gpu(runner.weights(), 0);
+    Qwen4ExpSsmLayer metal_layer(cfg, env.dense, env.gdn, env.moe, env.hc,
+                                 {.max_chunk_tokens = 8});
+
+    for (std::uint32_t M = 1; M <= 8; ++M) {
+        INFO("M=", M);
+        std::vector<std::vector<float>> in(M);
+        for (std::uint32_t t = 0; t < M; ++t) in[t] = random_streams(3310 + M * 10 + t);
+
+        ZeroCopyBuffer chunk(static_cast<std::size_t>(M) * kStreamElems * 2);
+        auto* cp = static_cast<std::uint16_t*>(chunk.contents());
+        for (std::uint32_t t = 0; t < M; ++t) {
+            for (std::uint32_t i = 0; i < kStreamElems; ++i) {
+                cp[static_cast<std::size_t>(t) * kStreamElems + i] = f32_to_f16(in[t][i]);
+            }
+        }
+
+        Qwen4ExpExpertResidency deferred = gpu.residency;
+        std::uint32_t defer_calls = 0;
+        void* deferred_cmd = nullptr;
+        deferred.defer_ffn_commit = [&](void* cmd, std::string_view) {
+            ++defer_calls;
+            deferred_cmd = cmd;
+        };
+        GatedDeltaNetState s_batch(cfg.ssm_config());
+        metal_layer.run(gpu.lw, s_batch, chunk.native_buffer(), M, deferred);
+        CHECK(defer_calls == 1u);
+        REQUIRE(deferred_cmd != nullptr);
+        env.dense.wait_completed(deferred_cmd);
+        const auto batch_out = read_f16(chunk, static_cast<std::size_t>(M) * kStreamElems);
+
+        if (M >= 5u) {
+            GatedDeltaNetState s_seq(cfg.ssm_config());
+            for (std::uint32_t t = 0; t < M; ++t) {
+                ZeroCopyBuffer one(static_cast<std::size_t>(kStreamElems) * 2);
+                auto* op = static_cast<std::uint16_t*>(one.contents());
+                for (std::uint32_t i = 0; i < kStreamElems; ++i) op[i] = f32_to_f16(in[t][i]);
+                metal_layer.run(gpu.lw, s_seq, one.native_buffer(), 1, gpu.residency);
+                const auto seq_out = read_f16(one, kStreamElems);
+                INFO("token ", t);
+                check_streams(
+                    std::vector<float>(
+                        batch_out.begin() + static_cast<std::ptrdiff_t>(t) * kStreamElems,
+                        batch_out.begin() + static_cast<std::ptrdiff_t>(t + 1) * kStreamElems),
+                    seq_out);
+            }
         }
     }
 }

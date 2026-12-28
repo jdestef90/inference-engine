@@ -464,8 +464,8 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     }
     if (prof.enabled()) prof.lap(mode + "ssm.hc_update_ffn_encode");
     s.kernels->end_compute_encoder(enc);
-    if (M <= 4 && residency.defer_ffn_commit) {
-        // Decode & small-batch speculative verify (M <= 4): commit without waiting
+    if (M <= 8 && residency.defer_ffn_commit) {
+        // Decode & small-batch speculative verify (M <= 8): commit without waiting
         // and hand the buffer to the caller, which reaps it once a later command
         // buffer on the same queue has completed. One CPU<->GPU round trip saved per layer.
         s.kernels->commit_async(cmd);
