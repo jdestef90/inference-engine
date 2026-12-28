@@ -165,6 +165,28 @@ struct DFlash2SpecRoundResult {
     bool rolled_back = false;
 };
 
+// Per-round telemetry accumulated by DFlash2Speculator.
+struct DFlash2SpecStats {
+    std::uint64_t rounds = 0;
+    std::uint64_t drafted_tokens = 0;
+    std::uint64_t accepted_tokens = 0;
+    std::uint64_t emitted_tokens = 0;
+    double draft_ms = 0.0;
+    double verify_ms = 0.0;
+    double rollback_ms = 0.0;
+
+    double acceptance_rate() const noexcept {
+        return drafted_tokens > 0
+                   ? static_cast<double>(accepted_tokens) / static_cast<double>(drafted_tokens)
+                   : 0.0;
+    }
+    double tokens_per_round() const noexcept {
+        return rounds > 0
+                   ? static_cast<double>(emitted_tokens) / static_cast<double>(rounds)
+                   : 0.0;
+    }
+};
+
 // Coexistence speculator combining:
 //   1. SuffixDrafter (0 ms, 0 GPU cost for copy/repetition spans)
 //   2. DFlash2Runner (single-CB parallel block-diffusion draft on suffix miss)
@@ -204,6 +226,8 @@ public:
     std::uint64_t dflash2_rounds() const noexcept { return dflash2_rounds_; }
     std::uint64_t fallback_rounds() const noexcept { return fallback_rounds_; }
 
+    const DFlash2SpecStats& dflash2_stats() const noexcept { return dflash2_stats_; }
+
 private:
     void rebuild_suffix_drafter_to_kept_history(std::size_t kept_len);
 
@@ -220,6 +244,8 @@ private:
     std::uint64_t suffix_hit_rounds_ = 0;
     std::uint64_t dflash2_rounds_ = 0;
     std::uint64_t fallback_rounds_ = 0;
+
+    DFlash2SpecStats dflash2_stats_;
 
     std::vector<std::int32_t> suffix_scratch_;
     std::vector<std::int32_t> batch_scratch_;
