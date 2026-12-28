@@ -305,3 +305,115 @@ TEST_CASE("DFlash2CompanionBudgetReservation carves budget before ExpertCache si
     CHECK(ledger.usage(LedgerCategory::PrefixState).reserved_bytes == 0);
     CHECK(ledger.usage(LedgerCategory::Scratch).reserved_bytes == 0);
 }
+
+TEST_CASE("DFlash2Speculator dflash2_stats accumulates full-accept round") {
+    std::vector<std::int32_t> prefix = {1, 2, 3, 4};
+    std::int32_t pending = 5;
+    std::vector<std::int32_t> oracle(prefix.size() + 8, 99);
+    // All 5 drafts accepted, bonus = oracle[9]
+    oracle[prefix.size() + 0] = 10;
+    oracle[prefix.size() + 1] = 11;
+    oracle[prefix.size() + 2] = 12;
+    oracle[prefix.size() + 3] = 13;
+    oracle[prefix.size() + 4] = 14;
+    oracle[prefix.size() + 5] = 999; // bonus
+
+    MockTargetBackend target(oracle);
+    target.seq_len = static_cast<std::uint32_t>(prefix.size());
+    MockDraftBackend draft(5);
+    draft.next_drafts = {10, 11, 12, 13, 14};
+
+    DFlash2Speculator spec(target, draft);
+    spec.reset(prefix, pending);
+
+    const auto r = spec.step(10);
+    CHECK(r.drafted == 5);
+    CHECK(r.accepted == 5);
+    CHECK(r.emitted.size() == 6);
+
+    const auto& s = spec.dflash2_stats();
+    CHECK(s.rounds == 1);
+    CHECK(s.drafted_tokens == 5);
+    CHECK(s.accepted_tokens == 5);
+    CHECK(s.emitted_tokens == 6);
+    CHECK(s.draft_ms >= 0.0);
+    CHECK(s.verify_ms >= 0.0);
+    CHECK(s.rollback_ms == 0.0);
+    CHECK(s.acceptance_rate() == doctest::Approx(1.0));
+    CHECK(s.tokens_per_round() == doctest::Approx(6.0));
+}
+
+TEST_CASE("DFlash2Speculator dflash2_stats accumulates partial-accept round") {
+    std::vector<std::int32_t> prefix = {1, 2, 3, 4};
+    std::int32_t pending = 5;
+    std::vector<std::int32_t> oracle(prefix.size() + 8, 99);
+    // Accept first 2 drafts, reject 3rd (oracle says 200 vs draft 102).
+    oracle[prefix.size() + 0] = 100;
+    oracle[prefix.size() + 1] = 101;
+    oracle[prefix.size() + 2] = 200;
+
+    MockTargetBackend target(oracle);
+    target.seq_len = static_cast<std::uint32_t>(prefix.size());
+    MockDraftBackend draft(5);
+    draft.next_drafts = {100, 101, 102, 103, 104};
+
+    DFlash2Speculator spec(target, draft);
+    spec.reset(prefix, pending);
+
+    const auto r = spec.step(10);
+    CHECK(r.drafted == 5);
+    CHECK(r.accepted == 2);
+    CHECK(r.emitted == std::vector<std::int32_t>{100, 101, 200});
+
+    const auto& s = spec.dflash2_stats();
+    CHECK(s.rounds == 1);
+    CHECK(s.drafted_tokens == 5);
+    CHECK(s.accepted_tokens == 2);
+    CHECK(s.emitted_tokens == 3);
+    CHECK(s.draft_ms >= 0.0);
+    CHECK(s.verify_ms >= 0.0);
+    CHECK(s.rollback_ms >= 0.0);
+    CHECK(s.acceptance_rate() == doctest::Approx(0.4));
+    CHECK(s.tokens_per_round() == doctest::Approx(3.0));
+}
+
+TEST_CASE("DFlash2Speculator dflash2_stats accumulates K=0 fallback round") {
+    std::vector<std::int32_t> prefix = {1, 2, 3};
+    std::int32_t pending = 4;
+    std::vector<std::int32_t> oracle(64, 500);
+
+    MockTargetBackend target(oracle);
+    target.seq_len = static_cast<std::uint32_t>(prefix.size());
+    MockDraftBackend draft(5);
+    draft.next_drafts = {10, 11, 12, 13, 14};
+
+    AdaptiveSpecConfig acfg = AdaptiveSpecConfig::dflash2_default();
+    acfg.initial_k = 1;
+    acfg.max_k = 1;
+    acfg.min_k = 0;
+    acfg.warmup_steps = 1;
+    acfg.ema_alpha = 1.0;
+    acfg.min_accept_for_k1 = 0.5;
+    acfg.probe_interval = 100;
+
+    DFlash2Speculator spec(target, draft, acfg);
+    spec.reset(prefix, pending);
+
+    // Round 1: K=1, rejected -> controller drops K to 0.
+    const auto r1 = spec.step(10);
+    CHECK(r1.used_dflash2);
+    CHECK(r1.accepted == 0);
+
+    // Round 2: K=0 -> M=1 fallback.
+    const auto r2 = spec.step(10);
+    CHECK(r2.used_fallback);
+    CHECK(r2.emitted == std::vector<std::int32_t>{500});
+
+    const auto& s = spec.dflash2_stats();
+    CHECK(s.rounds == 2);
+    CHECK(s.drafted_tokens == 1); // only round 1 drafted
+    CHECK(s.accepted_tokens == 0);
+    CHECK(s.emitted_tokens == 2); // 1 from draft round + 1 fallback
+    CHECK(s.acceptance_rate() == doctest::Approx(0.0));
+    CHECK(s.tokens_per_round() == doctest::Approx(1.0));
+}
