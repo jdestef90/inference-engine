@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 using namespace m1infer::core;
@@ -304,4 +305,189 @@ TEST_CASE("DFlash2CompanionBudgetReservation carves budget before ExpertCache si
     CHECK(ledger.usage(LedgerCategory::Weights).reserved_bytes == 0);
     CHECK(ledger.usage(LedgerCategory::PrefixState).reserved_bytes == 0);
     CHECK(ledger.usage(LedgerCategory::Scratch).reserved_bytes == 0);
+}
+
+TEST_CASE("DFlash2 companion budget report logs exact reserved bytes and remaining ExpertCache MiB") {
+    DFlash2Config cfg;
+    cfg.n_layers = 6;
+    cfg.d_model = 2048;
+    cfg.n_kv_heads = 2;
+    cfg.head_dim = 128;
+    cfg.swa_window = 512;
+    cfg.block_size = 8;
+    cfg.target_layer_ids = {1, 6, 11, 16, 22, 27, 32, 37};
+
+    constexpr std::uint64_t kDraftWeights = 267ULL * 1024ULL * 1024ULL;
+    const auto est = estimate_dflash2_companion_bytes(cfg, kDraftWeights);
+    // Independent expectations from the documented layout (research plan §3):
+    //   267 MiB draft weights, 6*2*512*2*128*2 = 3 MiB SWA KV ring,
+    //   8*8*2048*2 = 0.25 MiB hidden-state tap, 40 MiB scratch reserve.
+    CHECK(est.weights_bytes == 279969792ULL);
+    CHECK(est.swa_kv_ring_bytes == 3145728ULL);
+    CHECK(est.tap_bytes == 262144ULL);
+    CHECK(est.scratch_bytes == 41943040ULL);
+    CHECK(est.total_bytes() == 325320704ULL);
+
+    constexpr std::uint64_t kSlot = 2ULL * 1024ULL * 1024ULL;
+    const std::string line =
+        format_dflash2_companion_budget(est, 6ULL * 1024ULL * 1024ULL * 1024ULL, kSlot);
+    CHECK(line.find("weights=279969792B") != std::string::npos);
+    CHECK(line.find("swa_kv_ring=3145728B") != std::string::npos);
+    CHECK(line.find("tap=262144B") != std::string::npos);
+    CHECK(line.find("scratch=41943040B") != std::string::npos);
+    CHECK(line.find("total=325320704B") != std::string::npos);
+    CHECK(line.find("ExpertCache remaining=6144.00MiB") != std::string::npos);
+    CHECK(line.find("3072 slots") != std::string::npos);
+    CHECK(line.find("status=ok") != std::string::npos);
+    CHECK(line.find('\n') == std::string::npos);
+    CHECK(line.find('"') == std::string::npos);
+}
+
+TEST_CASE("DFlash2 companion budget report flags ExpertCache starvation and matches ledger budget") {
+    constexpr std::uint64_t kPinned = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    constexpr std::uint64_t kSlot = 2ULL * 1024ULL * 1024ULL;
+    constexpr std::uint32_t kExperts = 256;
+
+    DFlash2Config cfg;
+    cfg.n_layers = 6;
+    cfg.d_model = 2048;
+    cfg.n_kv_heads = 2;
+    cfg.head_dim = 128;
+    cfg.swa_window = 512;
+    cfg.block_size = 8;
+    cfg.target_layer_ids = {1, 6, 11, 16, 22, 27, 32, 37};
+    const auto est = estimate_dflash2_companion_bytes(cfg, 267ULL * 1024ULL * 1024ULL);
+
+    CHECK_FALSE(dflash2_companion_starves_expert_cache(64ULL * 1024ULL * 1024ULL, kSlot));
+    CHECK(dflash2_companion_starves_expert_cache(2ULL * 1024ULL * 1024ULL, kSlot));
+    CHECK(dflash2_companion_starves_expert_cache(0, kSlot));
+    CHECK(format_dflash2_companion_budget(est, kSlot, kSlot).find("status=starved") !=
+          std::string::npos);
+
+    MemoryLedger ledger(13.5);
+    DFlash2CompanionBudgetReservation reservation;
+    reservation.reserve(ledger, est);
+    const auto budget = compute_expert_streamed_budget(ledger, kPinned, kSlot, kExperts);
+    const std::string line = format_dflash2_companion_budget(
+        est, budget.expert_cache_capacity_bytes, budget.slot_bytes);
+    const std::string marker = "ExpertCache remaining=";
+    const auto pos = line.find(marker);
+    REQUIRE(pos != std::string::npos);
+    const double logged_mib = std::stod(line.substr(pos + marker.size()));
+    const double expected_mib =
+        static_cast<double>(budget.expert_cache_capacity_bytes) / (1024.0 * 1024.0);
+    CHECK(logged_mib == doctest::Approx(expected_mib).epsilon(0.0001));
+    CHECK(line.find("status=ok") != std::string::npos);
+}
+
+TEST_CASE("DFlash2Speculator dflash2_stats accumulates full-accept round") {
+    std::vector<std::int32_t> prefix = {1, 2, 3, 4};
+    std::int32_t pending = 5;
+    std::vector<std::int32_t> oracle(prefix.size() + 8, 99);
+    // All 5 drafts accepted, bonus = oracle[9]
+    oracle[prefix.size() + 0] = 10;
+    oracle[prefix.size() + 1] = 11;
+    oracle[prefix.size() + 2] = 12;
+    oracle[prefix.size() + 3] = 13;
+    oracle[prefix.size() + 4] = 14;
+    oracle[prefix.size() + 5] = 999; // bonus
+
+    MockTargetBackend target(oracle);
+    target.seq_len = static_cast<std::uint32_t>(prefix.size());
+    MockDraftBackend draft(5);
+    draft.next_drafts = {10, 11, 12, 13, 14};
+
+    DFlash2Speculator spec(target, draft);
+    spec.reset(prefix, pending);
+
+    const auto r = spec.step(10);
+    CHECK(r.drafted == 5);
+    CHECK(r.accepted == 5);
+    CHECK(r.emitted.size() == 6);
+
+    const auto& s = spec.dflash2_stats();
+    CHECK(s.rounds == 1);
+    CHECK(s.drafted_tokens == 5);
+    CHECK(s.accepted_tokens == 5);
+    CHECK(s.emitted_tokens == 6);
+    CHECK(s.draft_ms >= 0.0);
+    CHECK(s.verify_ms >= 0.0);
+    CHECK(s.rollback_ms == 0.0);
+    CHECK(s.acceptance_rate() == doctest::Approx(1.0));
+    CHECK(s.tokens_per_round() == doctest::Approx(6.0));
+}
+
+TEST_CASE("DFlash2Speculator dflash2_stats accumulates partial-accept round") {
+    std::vector<std::int32_t> prefix = {1, 2, 3, 4};
+    std::int32_t pending = 5;
+    std::vector<std::int32_t> oracle(prefix.size() + 8, 99);
+    // Accept first 2 drafts, reject 3rd (oracle says 200 vs draft 102).
+    oracle[prefix.size() + 0] = 100;
+    oracle[prefix.size() + 1] = 101;
+    oracle[prefix.size() + 2] = 200;
+
+    MockTargetBackend target(oracle);
+    target.seq_len = static_cast<std::uint32_t>(prefix.size());
+    MockDraftBackend draft(5);
+    draft.next_drafts = {100, 101, 102, 103, 104};
+
+    DFlash2Speculator spec(target, draft);
+    spec.reset(prefix, pending);
+
+    const auto r = spec.step(10);
+    CHECK(r.drafted == 5);
+    CHECK(r.accepted == 2);
+    CHECK(r.emitted == std::vector<std::int32_t>{100, 101, 200});
+
+    const auto& s = spec.dflash2_stats();
+    CHECK(s.rounds == 1);
+    CHECK(s.drafted_tokens == 5);
+    CHECK(s.accepted_tokens == 2);
+    CHECK(s.emitted_tokens == 3);
+    CHECK(s.draft_ms >= 0.0);
+    CHECK(s.verify_ms >= 0.0);
+    CHECK(s.rollback_ms >= 0.0);
+    CHECK(s.acceptance_rate() == doctest::Approx(0.4));
+    CHECK(s.tokens_per_round() == doctest::Approx(3.0));
+}
+
+TEST_CASE("DFlash2Speculator dflash2_stats accumulates K=0 fallback round") {
+    std::vector<std::int32_t> prefix = {1, 2, 3};
+    std::int32_t pending = 4;
+    std::vector<std::int32_t> oracle(64, 500);
+
+    MockTargetBackend target(oracle);
+    target.seq_len = static_cast<std::uint32_t>(prefix.size());
+    MockDraftBackend draft(5);
+    draft.next_drafts = {10, 11, 12, 13, 14};
+
+    AdaptiveSpecConfig acfg = AdaptiveSpecConfig::dflash2_default();
+    acfg.initial_k = 1;
+    acfg.max_k = 1;
+    acfg.min_k = 0;
+    acfg.warmup_steps = 1;
+    acfg.ema_alpha = 1.0;
+    acfg.min_accept_for_k1 = 0.5;
+    acfg.probe_interval = 100;
+
+    DFlash2Speculator spec(target, draft, acfg);
+    spec.reset(prefix, pending);
+
+    // Round 1: K=1, rejected -> controller drops K to 0.
+    const auto r1 = spec.step(10);
+    CHECK(r1.used_dflash2);
+    CHECK(r1.accepted == 0);
+
+    // Round 2: K=0 -> M=1 fallback.
+    const auto r2 = spec.step(10);
+    CHECK(r2.used_fallback);
+    CHECK(r2.emitted == std::vector<std::int32_t>{500});
+
+    const auto& s = spec.dflash2_stats();
+    CHECK(s.rounds == 2);
+    CHECK(s.drafted_tokens == 1); // only round 1 drafted
+    CHECK(s.accepted_tokens == 0);
+    CHECK(s.emitted_tokens == 2); // 1 from draft round + 1 fallback
+    CHECK(s.acceptance_rate() == doctest::Approx(0.0));
+    CHECK(s.tokens_per_round() == doctest::Approx(1.0));
 }

@@ -966,6 +966,19 @@ kernel void moe_down_reduce_gemv(device const uint8_t* expert_cache [[buffer(0)]
 // expert_id on the GPU so each unique expert's gate, up, and down weights are
 // read and dequantized once per layer instead of M times.
 
+// The host dispatches this path only for M <= 8. Clamp defensively so
+// token_mask (8 bits), MoESmallMUnique::k_idx[8], the 8-entry x_offsets
+// array, and the two 4-token accumulator tiles can never be indexed out of
+// bounds.
+inline uint moe_small_m_tokens(uint num_tokens) {
+    return min(num_tokens, 8u);
+}
+
+inline uint moe_small_m_hi_tokens(uint num_tokens) {
+    const uint capped = moe_small_m_tokens(num_tokens);
+    return (capped > 4u) ? (capped - 4u) : 0u;
+}
+
 struct MoESmallMUnique {
     uint expert_id;
     MoEExpertSlot slot;
@@ -996,8 +1009,9 @@ kernel void moe_small_m_dedup(device const MoEExpertSlot* slot_table [[buffer(0)
     if (tid != 0u) return;
 
     const bool has_topk_slots = (p.flags & 8u) != 0u;
+    const uint num_tokens = moe_small_m_tokens(p.num_tokens);
     uint num_unique = 0u;
-    for (uint t = 0u; t < p.num_tokens; ++t) {
+    for (uint t = 0u; t < num_tokens; ++t) {
         const uint tok_bit = 1u << t;
         for (uint k = 0u; k < p.top_k; ++k) {
             const uint pair_idx = t * p.top_k + k;
@@ -1104,7 +1118,7 @@ inline void moe_gemv_iq4_xs_4rows_small_m(device const uint8_t* W,
     const uint mask_lo = token_mask & 0xFu;
     const uint mask_hi = (token_mask >> 4u) & 0xFu;
     const uint n_lo = min(num_tokens, 4u);
-    const uint n_hi = (num_tokens > 4u) ? (num_tokens - 4u) : 0u;
+    const uint n_hi = moe_small_m_hi_tokens(num_tokens);
 
     for (uint ib = ib_local; ib < nb; ib += 2u) {
         const uint2 hdr0  = *reinterpret_cast<device const uint2*>(Wq + size_t(rows[0]) * nb + ib);
@@ -1160,7 +1174,7 @@ inline void moe_gemv_4rows_small_m(device const uint8_t* W,
     const uint mask_lo = token_mask & 0xFu;
     const uint mask_hi = (token_mask >> 4u) & 0xFu;
     const uint n_lo = min(num_tokens, 4u);
-    const uint n_hi = (num_tokens > 4u) ? (num_tokens - 4u) : 0u;
+    const uint n_hi = moe_small_m_hi_tokens(num_tokens);
 
     switch (wtype) {
         case 2u: { // Q8_0 (2 threads/block -> 16 blocks/iter)
@@ -1403,7 +1417,7 @@ kernel void moe_gate_up_gemv_iq4_xs_small_m(device const uint8_t* expert_cache [
     const uint mask_lo = u.token_mask & 0xFu;
     const uint mask_hi = (u.token_mask >> 4u) & 0xFu;
     const uint n_lo = min(p.num_tokens, 4u);
-    const uint n_hi = (p.num_tokens > 4u) ? (p.num_tokens - 4u) : 0u;
+    const uint n_hi = moe_small_m_hi_tokens(p.num_tokens);
 
     // Reduce gate into threadgroup memory before running up so only one pair of
     // 4-token accumulator tiles (32 floats) is live at a time.
@@ -1499,7 +1513,7 @@ kernel void moe_down_gemv_iq4_xs_small_m(device const uint8_t* expert_cache [[bu
                                                 p.slot_stride_bytes, p.down_offset_in_slot);
 
     uint x_offsets[8] = {};
-    for (uint t = 0u; t < p.num_tokens; ++t) {
+    for (uint t = 0u; t < moe_small_m_tokens(p.num_tokens); ++t) {
         if ((u.token_mask & (1u << t)) != 0u) {
             x_offsets[t] = (t * p.top_k + u.k_idx[t]) * p.d_ff_exp;
         }
@@ -1514,7 +1528,7 @@ kernel void moe_down_gemv_iq4_xs_small_m(device const uint8_t* expert_cache [[bu
     const uint mask_lo = u.token_mask & 0xFu;
     const uint mask_hi = (u.token_mask >> 4u) & 0xFu;
     const uint n_lo = min(p.num_tokens, 4u);
-    const uint n_hi = (p.num_tokens > 4u) ? (p.num_tokens - 4u) : 0u;
+    const uint n_hi = moe_small_m_hi_tokens(p.num_tokens);
 
     if (mask_lo != 0u) {
         for (uint t = 0u; t < n_lo; ++t) {
@@ -1576,7 +1590,7 @@ kernel void moe_gate_up_gemv_small_m(device const uint8_t* expert_cache [[buffer
     const uint mask_lo = u.token_mask & 0xFu;
     const uint mask_hi = (u.token_mask >> 4u) & 0xFu;
     const uint n_lo = min(p.num_tokens, 4u);
-    const uint n_hi = (p.num_tokens > 4u) ? (p.num_tokens - 4u) : 0u;
+    const uint n_hi = moe_small_m_hi_tokens(p.num_tokens);
 
     {
         float sum_g_lo[4][4] = {};
@@ -1665,7 +1679,7 @@ kernel void moe_down_gemv_small_m(device const uint8_t* expert_cache [[buffer(0)
                                                 p.slot_stride_bytes, p.down_offset_in_slot);
 
     uint x_offsets[8] = {};
-    for (uint t = 0u; t < p.num_tokens; ++t) {
+    for (uint t = 0u; t < moe_small_m_tokens(p.num_tokens); ++t) {
         if ((u.token_mask & (1u << t)) != 0u) {
             x_offsets[t] = (t * p.top_k + u.k_idx[t]) * p.d_ff_exp;
         }
@@ -1680,7 +1694,7 @@ kernel void moe_down_gemv_small_m(device const uint8_t* expert_cache [[buffer(0)
     const uint mask_lo = u.token_mask & 0xFu;
     const uint mask_hi = (u.token_mask >> 4u) & 0xFu;
     const uint n_lo = min(p.num_tokens, 4u);
-    const uint n_hi = (p.num_tokens > 4u) ? (p.num_tokens - 4u) : 0u;
+    const uint n_hi = moe_small_m_hi_tokens(p.num_tokens);
 
     if (mask_lo != 0u) {
         for (uint t = 0u; t < n_lo; ++t) {

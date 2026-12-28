@@ -146,6 +146,11 @@ void encode_down_reduce_gemv(id<MTLComputeCommandEncoder> enc,
         threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 }
 
+// Maximum batch size for the deduplicated small-M MoE GEMV path (#319, #330):
+// M = K + 1 up to 8 keeps max_k > 3 speculative verify batches off the
+// 64-row prefill gather-GEMM fallback. Mirrors the shader's 8-token bounds.
+constexpr std::uint32_t kMaxSmallM = 8u;
+
 struct PrefillScratchLayout {
     std::size_t indirect_gate_up_off;
     std::size_t indirect_down_off;
@@ -278,7 +283,7 @@ std::size_t MoEKernels::scratch_bytes(std::uint32_t num_tokens,
     }
     const std::size_t prefill_bytes =
         compute_prefill_layout(num_tokens, num_experts, top_k, d_model, d_ff_exp).total_bytes;
-    if (num_tokens <= 8u) {
+    if (num_tokens <= kMaxSmallM) {
         const std::size_t small_m_bytes =
             compute_small_m_layout(num_tokens, top_k, d_model, d_ff_exp).total_bytes;
         return small_m_bytes > prefill_bytes ? small_m_bytes : prefill_bytes;
@@ -418,8 +423,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
             scale_mtl, scale_off, scratch_mtl, scratch_offset, ids_mtl, topk_ids_offset,
             w_mtl, topk_weights_offset, out_mtl, out_offset, params, slots_mtl,
             topk_slots_buf != nullptr ? topk_slots_offset : topk_ids_offset);
-    } else if (num_tokens <= 8u && !force_prefill) {
-        // Small-M speculative verify (M = 2..8, #301, #319): deduplicate shared
+    } else if (num_tokens <= kMaxSmallM && !force_prefill) {
+        // Small-M speculative verify (M = 2..8, #301, #319, #330): deduplicate shared
         // experts across batch rows on the GPU so each unique expert's gate,
         // up, and down weights are read and dequantized once per layer.
         const auto lay = compute_small_m_layout(num_tokens, top_k, d_model, d_ff_exp);
