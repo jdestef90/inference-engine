@@ -14,6 +14,7 @@
 #include <m1infer/core/qwen3next_runner.hpp>
 #include <m1infer/core/qwen3next_speculate.hpp>
 #include <m1infer/core/qwen35_tokenizer.hpp>
+#include <m1infer/core/suffix_drafter.hpp>
 #include <m1infer/core/qwen4exp_metal_runner.hpp>
 #include <m1infer/core/qwen4exp_nextn.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
@@ -115,6 +116,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     bool verify_parity = false;
     bool cpu_oracle = false;
     bool spec_nextn = false;
+    bool spec_suffix = false;
+    std::uint32_t spec_suffix_k = 3;
     std::uint32_t spec_k = 2;
     bool prefix_store_evict_test = false;
     bool prefix_store_64k_bench = false;
@@ -202,6 +205,10 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             draft_model_path = need_val("--draft-model");
         } else if (a == "--spec-nextn") {
             spec_nextn = true;
+        } else if (a == "--spec-suffix") {
+            spec_suffix = true;
+        } else if (a == "--spec-suffix-k") {
+            spec_suffix_k = static_cast<std::uint32_t>(std::stoul(need_val("--spec-suffix-k")));
         } else if (a == "--spec-k") {
             const auto k_val = static_cast<std::uint32_t>(std::stoul(need_val("--spec-k")));
             spec_k_cfg.initial_k = k_val;
@@ -227,6 +234,15 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     if (spec_nextn && spec_k > 3u) {
         std::cerr << "m1infer bench: --spec-k must be in 0..3 with --spec-nextn "
                      "(M = K+1 must be <= 4 for small-M verify fast path)\n";
+        return 2;
+    }
+    if (spec_suffix && spec_suffix_k > 3u) {
+        std::cerr << "m1infer bench: --spec-suffix-k must be in 0..3 "
+                     "(M = K+1 must be <= 4 for small-M verify fast path)\n";
+        return 2;
+    }
+    if (spec_suffix && spec_nextn) {
+        std::cerr << "m1infer bench: --spec-suffix and --spec-nextn are mutually exclusive\n";
         return 2;
     }
     if (!spec_nextn && spec_k_cfg.min_k > spec_k_cfg.max_k) {
@@ -1186,7 +1202,96 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             const bool use_spec =
                 draft_runner != nullptr && sampling.temperature == 0.0f &&
                 dump_logits_path.empty();
-            if (use_spec) {
+            m1infer::core::SuffixSpecStats suffix_stats{};
+            bool suffix_parity_failed = false;
+            if (spec_suffix) {
+                // Zero-RAM suffix speculation (#304/#305): first token from a
+                // single decode_step on the final prompt token, then
+                // Qwen35SuffixSpeculator rounds (M = K+1 <= 4 verify).
+                const auto is_stop = [&](std::int32_t tok) {
+                    return std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
+                                     tok) != sampling.stop_tokens.end();
+                };
+                const auto t_dec0 = std::chrono::steady_clock::now();
+                const auto first_cands = moe_runner->decode_step(
+                    prompt_ids.back(), static_cast<std::uint32_t>(prompt_ids.size() - 1), state,
+                    /*top_k=*/1);
+                if (!first_cands.empty()) {
+                    const std::int32_t first_tok =
+                        static_cast<std::int32_t>(first_cands[0].token_id);
+                    if (!is_stop(first_tok)) {
+                        generated.push_back(first_tok);
+                        m1infer::core::SuffixDrafterConfig dcfg;
+                        dcfg.max_k = spec_suffix_k;
+                        m1infer::core::Qwen35SuffixSpeculator spec(*moe_runner, state, dcfg);
+                        spec.reset(prompt_ids, first_tok);
+                        while (generated.size() < max_tokens) {
+                            const auto round = spec.step(
+                                max_tokens - static_cast<std::uint32_t>(generated.size()));
+                            if (round.emitted.empty()) break;
+                            for (std::int32_t tok : round.emitted) {
+                                if (is_stop(tok) || generated.size() >= max_tokens) break;
+                                generated.push_back(tok);
+                            }
+                            if (is_stop(round.emitted.back())) break;
+                        }
+                        suffix_stats = spec.stats();
+                        std::cout << std::fixed << std::setprecision(2)
+                                  << "mode=spec_suffix drafter_mib="
+                                  << (static_cast<double>(spec.drafter_memory_bytes()) /
+                                      (1024.0 * 1024.0))
+                                  << " suffix_rounds=" << suffix_stats.rounds
+                                  << " suffix_fallback=" << suffix_stats.fallback_rounds
+                                  << " suffix_verify=" << suffix_stats.verify_rounds
+                                  << " suffix_drafted=" << suffix_stats.drafted_tokens
+                                  << " suffix_accepted=" << suffix_stats.accepted_tokens
+                                  << " suffix_accept_rate="
+                                  << (suffix_stats.acceptance_rate() * 100.0) << "%"
+                                  << " suffix_tok_per_round="
+                                  << suffix_stats.tokens_per_round()
+                                  << " suffix_rollbacks=" << suffix_stats.rollbacks
+                                  << " suffix_draft_ms=" << suffix_stats.draft_ms
+                                  << " suffix_verify_ms=" << suffix_stats.verify_ms
+                                  << " suffix_rollback_ms=" << suffix_stats.rollback_ms << "\n";
+                    }
+                }
+                decode_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_dec0)
+                                .count();
+                if (verify_parity && !generated.empty()) {
+                    auto ref_state = moe_runner->create_prefix_state(max_seq, kv_type);
+                    if (prompt_ids.size() > 1) {
+                        (void)moe_runner->prefill(
+                            std::span<const std::int32_t>(prompt_ids.data(),
+                                                          prompt_ids.size() - 1),
+                            ref_state, 0);
+                    }
+                    std::vector<std::int32_t> ref_gen;
+                    ref_gen.reserve(generated.size());
+                    std::int32_t pending = prompt_ids.back();
+                    std::uint32_t rpos = static_cast<std::uint32_t>(prompt_ids.size() - 1);
+                    while (ref_gen.size() < generated.size()) {
+                        const auto cands = moe_runner->decode_step(pending, rpos, ref_state,
+                                                                   /*top_k=*/1);
+                        if (cands.empty()) break;
+                        pending = static_cast<std::int32_t>(cands[0].token_id);
+                        ref_gen.push_back(pending);
+                        ++rpos;
+                    }
+                    std::size_t first_mismatch = ref_gen.size();
+                    for (std::size_t i = 0; i < std::min(ref_gen.size(), generated.size()); ++i) {
+                        if (ref_gen[i] != generated[i]) {
+                            first_mismatch = i;
+                            break;
+                        }
+                    }
+                    const bool exact = (ref_gen == generated);
+                    std::cout << "spec_parity=" << (exact ? "PASS" : "FAIL")
+                              << " compared=" << generated.size()
+                              << " first_mismatch=" << first_mismatch << "\n";
+                    suffix_parity_failed = !exact;
+                }
+            } else if (use_spec) {
                 const auto is_stop = [&](std::int32_t tok) {
                     return std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
                                      tok) != sampling.stop_tokens.end();
@@ -1297,7 +1402,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             moe_runner.reset();
             moe_pool.unload();
             std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
-            return ledger.reserved_bytes() == 0 ? 0 : 1;
+            return (!suffix_parity_failed && ledger.reserved_bytes() == 0) ? 0 : 1;
         }
         if (bench_pack.architecture() == "gemma4") {
             const auto gemma_cfg = m1infer::core::Gemma4Config::from_weight_pack(bench_pack);
