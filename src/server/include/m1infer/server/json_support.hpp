@@ -106,6 +106,10 @@ struct ServerStatusPayload {
     int pressure_rung = 0;
     bool rejecting_new_turns = false;
     std::uint32_t prefill_chunk_tokens = 2048;
+    std::uint64_t soft_ceiling_bytes = 0;
+    std::uint64_t proactive_trims = 0;
+    std::uint64_t swap_delta_bytes = 0;
+    std::uint64_t phys_footprint_bytes = 0;
 };
 
 std::string server_status_json(const ServerStatusPayload& status);

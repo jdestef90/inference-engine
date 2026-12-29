@@ -34,3 +34,12 @@ TEST_CASE("platform: Darwin listener starts idempotently and stops idempotently"
     listener->stop(); // already stopped: no-op
     CHECK(calls == 0); // no real OS pressure was generated
 }
+
+TEST_CASE("platform: sample_darwin_host_memory returns valid host/process telemetry (#336)") {
+    const auto sample = m1infer::platform::sample_darwin_host_memory();
+    CHECK(sample.valid);
+    CHECK(sample.host_total_bytes > 0);
+    CHECK(sample.phys_footprint_bytes > 0);
+    CHECK(sample.host_free_bytes > 0);
+    CHECK(sample.host_free_bytes <= sample.host_total_bytes);
+}

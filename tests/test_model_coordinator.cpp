@@ -724,4 +724,51 @@ TEST_CASE("ADR-0011: swapping from 2048 to 4096 model updates the ladder base ch
     CHECK(f->chunk == 4096);
 }
 
+TEST_CASE("coordinator: proactive swap growth and low headroom trim caches (#336)") {
+    auto fake = std::make_unique<FakeEngine>();
+    FakeEngine* f = fake.get();
+    MemoryLedger ledger(13.5);
+    ModelCoordinator coord(fake.get());
+    coord.attach_memory_ledger(&ledger);
+    coord.set_min_host_headroom_bytes(1ULL << 30); // 1 GiB
+    coord.preload(entry_a());
+
+    // Baseline sample: healthy headroom, 0 swap.
+    m1infer::core::HostMemorySample s0;
+    s0.valid = true;
+    s0.swap_used_bytes = 0;
+    s0.host_total_bytes = 16ULL << 30;
+    s0.host_free_bytes = 4ULL << 30;
+    s0.phys_footprint_bytes = 6ULL << 30;
+    CHECK_FALSE(coord.evaluate_host_memory(s0));
+    CHECK(coord.proactive_trim_count() == 0);
+    CHECK(coord.soft_ceiling_bytes() == ledger.ceiling_bytes());
+    CHECK(coord.last_phys_footprint_bytes() == (6ULL << 30));
+
+    // Swap growth (+64 MiB) triggers proactive trim and lowers soft ceiling.
+    auto s1 = s0;
+    s1.swap_used_bytes = 64ULL << 20;
+    CHECK(coord.evaluate_host_memory(s1));
+    CHECK(coord.proactive_trim_count() == 1);
+    CHECK(coord.last_swap_delta_bytes() == (64ULL << 20));
+    CHECK(coord.soft_ceiling_bytes() < ledger.ceiling_bytes());
+    CHECK(f->count_event("shed") == 1);
+    CHECK(f->count_event("trim:268435456") == 1);
+
+    // Flat elevated swap without further growth does not re-trigger trim.
+    CHECK_FALSE(coord.evaluate_host_memory(s1));
+    CHECK(coord.proactive_trim_count() == 1);
+
+    // Narrow host headroom (< 1 GiB) triggers proactive trim even without swap.
+    auto s2 = s1;
+    s2.host_free_bytes = 512ULL << 20;
+    CHECK(coord.evaluate_host_memory(s2));
+    CHECK(coord.proactive_trim_count() == 2);
+    CHECK(f->count_event("shed") == 2);
+
+    // Clean unload leaves ledger reserved_bytes at 0.
+    coord.unload({});
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
 } // namespace

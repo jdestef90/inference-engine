@@ -727,7 +727,11 @@ std::string server_status_json(const ServerStatusPayload& status) {
         {"memory_pressure",
          {{"rung", status.pressure_rung},
           {"rejecting_new_turns", status.rejecting_new_turns},
-          {"prefill_chunk_tokens", status.prefill_chunk_tokens}}},
+          {"prefill_chunk_tokens", status.prefill_chunk_tokens},
+          {"soft_ceiling_bytes", status.soft_ceiling_bytes},
+          {"proactive_trims", status.proactive_trims},
+          {"swap_delta_bytes", status.swap_delta_bytes},
+          {"phys_footprint_bytes", status.phys_footprint_bytes}}},
     };
     return body.dump();
 }

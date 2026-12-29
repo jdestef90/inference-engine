@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,6 +50,9 @@ public:
     inline static constexpr double kDefaultCeilingGiB = 13.5;
     inline static constexpr double kMaxCeilingGiB = 14.0;
     inline static constexpr std::uint64_t kBytesPerGiB = 1ULL << 30;
+    // Minimum usable soft ceiling so learned host headroom margins never
+    // collapse the ledger below a functional floor (#336).
+    inline static constexpr std::uint64_t kMinSoftCeilingBytes = 2ULL * kBytesPerGiB;
 
     explicit MemoryLedger(double ceiling_gib = kDefaultCeilingGiB);
 
@@ -58,6 +62,27 @@ public:
 
     double ceiling_gib() const { return ceiling_gib_; }
     std::uint64_t ceiling_bytes() const { return ceiling_bytes_; }
+
+    // Proactive soft ceiling (#336): clamped to [min(kMinSoftCeilingBytes, ceiling), ceiling].
+    // Never overrides --max-memory-gib upward.
+    std::uint64_t soft_ceiling_bytes() const { return soft_ceiling_bytes_; }
+    double soft_ceiling_gib() const {
+        return static_cast<double>(soft_ceiling_bytes_) / static_cast<double>(kBytesPerGiB);
+    }
+    void set_soft_ceiling_bytes(std::uint64_t bytes);
+    std::uint64_t observed_headroom_margin_bytes() const { return headroom_margin_bytes_; }
+    void record_host_headroom_margin(std::uint64_t margin_bytes);
+    void reset_soft_ceiling();
+    bool exceeds_soft_ceiling() const { return reserved_bytes_ > soft_ceiling_bytes_; }
+    std::uint64_t soft_overage_bytes() const {
+        return reserved_bytes_ > soft_ceiling_bytes_ ? reserved_bytes_ - soft_ceiling_bytes_ : 0;
+    }
+    std::uint64_t proactive_trim_count() const { return proactive_trim_count_; }
+    void record_proactive_trim() { ++proactive_trim_count_; }
+
+    // Persists and reloads learned host headroom margin across swaps/restarts.
+    bool save_headroom_margin(const std::filesystem::path& path) const;
+    bool load_headroom_margin(const std::filesystem::path& path);
 
     // Reserves `bytes` (page-aligned up) in `category`.
     // Throws std::bad_alloc when the reservation would exceed the ceiling.
@@ -85,6 +110,9 @@ public:
 private:
     double ceiling_gib_;
     std::uint64_t ceiling_bytes_;
+    std::uint64_t soft_ceiling_bytes_;
+    std::uint64_t headroom_margin_bytes_ = 0;
+    std::uint64_t proactive_trim_count_ = 0;
     std::uint64_t reserved_bytes_ = 0;
     // category -> (reserved bytes, count)
     std::uint64_t reserved_by_category_[4] = {0, 0, 0, 0};

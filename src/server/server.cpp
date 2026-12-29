@@ -471,6 +471,10 @@ void HttpServer::handle_status(const httplib::Request& req, httplib::Response& r
     payload.pressure_rung = impl_->coordinator->pressure_rung();
     payload.rejecting_new_turns = impl_->coordinator->rejecting_new_turns();
     payload.prefill_chunk_tokens = impl_->coordinator->prefill_chunk_tokens();
+    payload.soft_ceiling_bytes = impl_->coordinator->soft_ceiling_bytes();
+    payload.proactive_trims = impl_->coordinator->proactive_trim_count();
+    payload.swap_delta_bytes = impl_->coordinator->last_swap_delta_bytes();
+    payload.phys_footprint_bytes = impl_->coordinator->last_phys_footprint_bytes();
     res.set_content(server_status_json(payload), "application/json");
 }
 

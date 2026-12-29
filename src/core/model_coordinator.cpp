@@ -318,6 +318,80 @@ void ModelCoordinator::cancel_memory_pressure_listener() {
     }
 }
 
+void ModelCoordinator::attach_memory_ledger(MemoryLedger* ledger,
+                                            const std::filesystem::path& margin_path) {
+    std::lock_guard<std::mutex> pressure_lock(pressure_mutex_);
+    ledger_ = ledger;
+    headroom_margin_path_ = margin_path;
+    if (ledger_ != nullptr && !headroom_margin_path_.empty()) {
+        (void)ledger_->load_headroom_margin(headroom_margin_path_);
+    }
+}
+
+bool ModelCoordinator::evaluate_host_memory(const HostMemorySample& sample) {
+    if (!sample.valid) return false;
+    std::lock_guard<std::mutex> pressure_lock(pressure_mutex_);
+    last_phys_footprint_bytes_.store(sample.phys_footprint_bytes);
+
+    if (!swap_baseline_set_) {
+        baseline_swap_used_bytes_ = sample.swap_used_bytes;
+        swap_baseline_set_ = true;
+    }
+
+    const std::uint64_t swap_delta =
+        sample.swap_used_bytes > baseline_swap_used_bytes_
+            ? sample.swap_used_bytes - baseline_swap_used_bytes_
+            : 0;
+    last_swap_delta_bytes_.store(swap_delta);
+
+    const bool swap_grew = (swap_delta > 0);
+    const bool low_headroom =
+        (sample.host_total_bytes > 0 && sample.host_free_bytes > 0 &&
+         sample.host_free_bytes < min_host_headroom_bytes_);
+
+    if (!swap_grew && !low_headroom) {
+        return false;
+    }
+
+    if (ledger_ != nullptr) {
+        const std::uint64_t margin_bump = swap_grew
+            ? std::max<std::uint64_t>(swap_delta + kExpertCacheTrimStepBytes,
+                                        kExpertCacheTrimStepBytes)
+            : (min_host_headroom_bytes_ - sample.host_free_bytes);
+        const std::uint64_t new_margin =
+            ledger_->observed_headroom_margin_bytes() + margin_bump;
+        ledger_->record_host_headroom_margin(new_margin);
+        ledger_->record_proactive_trim();
+        if (!headroom_margin_path_.empty()) {
+            (void)ledger_->save_headroom_margin(headroom_margin_path_);
+        }
+    }
+
+    if (swap_grew) {
+        // Re-baseline after reacting so a flat elevated swap level does not
+        // repeatedly trigger extra trims without new growth.
+        baseline_swap_used_bytes_ = sample.swap_used_bytes;
+    }
+
+    std::unique_lock<std::mutex> turn_lock(turn_mutex_, std::try_to_lock);
+    if (turn_lock.owns_lock() && engine_ != nullptr) {
+        (void)engine_->shed_cold_prefix_state();
+        (void)engine_->trim_expert_cache(kExpertCacheTrimStepBytes);
+    }
+    proactive_trim_count_.fetch_add(1);
+    return true;
+}
+
+bool ModelCoordinator::check_proactive_pressure() {
+    if (!pressure_listener_) return false;
+    return evaluate_host_memory(pressure_listener_->sample());
+}
+
+std::uint64_t ModelCoordinator::soft_ceiling_bytes() const {
+    std::lock_guard<std::mutex> pressure_lock(pressure_mutex_);
+    return ledger_ != nullptr ? ledger_->soft_ceiling_bytes() : 0;
+}
+
 bool ModelCoordinator::accepting_turns() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     return state_ != CoordinatorState::Unloading && !rejecting_;

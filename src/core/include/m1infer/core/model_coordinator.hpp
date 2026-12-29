@@ -169,6 +169,23 @@ public:
     bool install_memory_pressure_listener(std::unique_ptr<MemoryPressureListener> listener);
     void cancel_memory_pressure_listener();
 
+    // Proactive vm.swapusage / phys_footprint auto-trim (#336).
+    // Attaches the Memory Ledger whose soft ceiling tracks observed host
+    // headroom margins. Optional `margin_path` persists learned margins
+    // across model swaps and restarts.
+    void attach_memory_ledger(MemoryLedger* ledger,
+                              const std::filesystem::path& margin_path = {});
+    void set_min_host_headroom_bytes(std::uint64_t bytes) { min_host_headroom_bytes_ = bytes; }
+    // Evaluates a host memory sample; returns true if a proactive trim fired.
+    bool evaluate_host_memory(const HostMemorySample& sample);
+    // Samples the installed listener and evaluates proactive auto-trim.
+    bool check_proactive_pressure();
+
+    std::uint64_t soft_ceiling_bytes() const;
+    std::uint64_t proactive_trim_count() const { return proactive_trim_count_.load(); }
+    std::uint64_t last_swap_delta_bytes() const { return last_swap_delta_bytes_.load(); }
+    std::uint64_t last_phys_footprint_bytes() const { return last_phys_footprint_bytes_.load(); }
+
     bool accepting_turns() const;
     RejectReason reject_reason() const;
     CoordinatorState state() const;
@@ -208,11 +225,20 @@ private:
     bool rejecting_ = false;
 
     std::mutex turn_mutex_;
-    std::mutex pressure_mutex_;
+    mutable std::mutex pressure_mutex_;
     std::atomic<bool> cancel_active_{false};
     std::atomic<bool> turn_active_{false};
     std::atomic<double> last_swap_ms_{0.0};
     std::unique_ptr<MemoryPressureListener> pressure_listener_;
+
+    MemoryLedger* ledger_ = nullptr;
+    std::filesystem::path headroom_margin_path_;
+    std::uint64_t min_host_headroom_bytes_ = 1ULL << 30; // 1 GiB default headroom floor
+    bool swap_baseline_set_ = false;
+    std::uint64_t baseline_swap_used_bytes_ = 0;
+    std::atomic<std::uint64_t> proactive_trim_count_{0};
+    std::atomic<std::uint64_t> last_swap_delta_bytes_{0};
+    std::atomic<std::uint64_t> last_phys_footprint_bytes_{0};
 };
 
 } // namespace m1infer::core

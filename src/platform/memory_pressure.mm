@@ -7,6 +7,10 @@
 #include <m1infer/platform/memory_pressure.hpp>
 
 #include <dispatch/dispatch.h>
+#include <mach/mach.h>
+#include <mach/mach_host.h>
+#include <mach/vm_statistics.h>
+#include <sys/sysctl.h>
 
 #include <memory>
 
@@ -45,6 +49,10 @@ public:
         // ARC releases the source at scope exit, balancing the retained handle.
     }
 
+    core::HostMemorySample sample() const override {
+        return sample_darwin_host_memory();
+    }
+
 private:
     void* source_ = nullptr;
 };
@@ -55,6 +63,48 @@ core::MemoryPressureLevel memory_pressure_level(unsigned long data) {
     if ((data & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0) return core::MemoryPressureLevel::Critical;
     if ((data & DISPATCH_MEMORYPRESSURE_WARN) != 0) return core::MemoryPressureLevel::Warn;
     return core::MemoryPressureLevel::Normal;
+}
+
+core::HostMemorySample sample_darwin_host_memory() {
+    core::HostMemorySample out;
+
+    struct xsw_usage xsu{};
+    size_t xsu_len = sizeof(xsu);
+    if (sysctlbyname("vm.swapusage", &xsu, &xsu_len, nullptr, 0) == 0) {
+        out.swap_used_bytes = xsu.xsu_used;
+        out.swap_total_bytes = xsu.xsu_total;
+        out.valid = true;
+    }
+
+    task_vm_info_data_t vm_info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO,
+                  reinterpret_cast<task_info_t>(&vm_info), &count) == KERN_SUCCESS) {
+        out.phys_footprint_bytes = vm_info.phys_footprint;
+        out.valid = true;
+    }
+
+    std::uint64_t memsize = 0;
+    size_t mem_len = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &mem_len, nullptr, 0) == 0) {
+        out.host_total_bytes = memsize;
+    }
+
+    vm_size_t page_size = 0;
+    vm_statistics64_data_t vm_stat{};
+    mach_msg_type_number_t host_count = HOST_VM_INFO64_COUNT;
+    if (host_page_size(mach_host_self(), &page_size) == KERN_SUCCESS &&
+        host_statistics64(mach_host_self(), HOST_VM_INFO64,
+                          reinterpret_cast<host_info64_t>(&vm_stat),
+                          &host_count) == KERN_SUCCESS) {
+        const std::uint64_t avail_pages =
+            static_cast<std::uint64_t>(vm_stat.free_count) +
+            static_cast<std::uint64_t>(vm_stat.inactive_count) +
+            static_cast<std::uint64_t>(vm_stat.purgeable_count);
+        out.host_free_bytes = avail_pages * static_cast<std::uint64_t>(page_size);
+        out.valid = true;
+    }
+    return out;
 }
 
 std::unique_ptr<core::MemoryPressureListener> make_darwin_memory_pressure_listener() {

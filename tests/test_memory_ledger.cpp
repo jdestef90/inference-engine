@@ -117,3 +117,52 @@ TEST_CASE("compute_effective_max_context_tokens clamps to min(model_arch_max, le
     CHECK(compute_effective_max_context_tokens(262144, 4ULL * bytes_per_page + 1024,
                                                bytes_per_page, 256) == 1024);
 }
+
+TEST_CASE("MemoryLedger proactive soft ceiling clamps and persists (#336)") {
+    const auto tmp = std::filesystem::temp_directory_path() / "m1infer_test_headroom_margin.txt";
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+
+    {
+        MemoryLedger ledger(13.5);
+        CHECK(ledger.soft_ceiling_bytes() == ledger.ceiling_bytes());
+        CHECK_FALSE(ledger.exceeds_soft_ceiling());
+
+        // Cannot override --max-memory-gib upward.
+        ledger.set_soft_ceiling_bytes(20ULL * MemoryLedger::kBytesPerGiB);
+        CHECK(ledger.soft_ceiling_bytes() == ledger.ceiling_bytes());
+
+        // Cannot collapse below minimum usable floor (2 GiB).
+        ledger.record_host_headroom_margin(100ULL * MemoryLedger::kBytesPerGiB);
+        CHECK(ledger.soft_ceiling_bytes() == MemoryLedger::kMinSoftCeilingBytes);
+
+        // Reset and record a normal margin (1.5 GiB).
+        ledger.reset_soft_ceiling();
+        const std::uint64_t margin = (1536ULL) * 1024ULL * 1024ULL;
+        ledger.record_host_headroom_margin(margin);
+        CHECK(ledger.observed_headroom_margin_bytes() == page_align(margin));
+        CHECK(ledger.soft_ceiling_bytes() == ledger.ceiling_bytes() - page_align(margin));
+
+        // Exceeds soft ceiling detection.
+        const auto r = ledger.reserve(ledger.soft_ceiling_bytes() + kPageSize,
+                                      LedgerCategory::Caches);
+        CHECK(ledger.exceeds_soft_ceiling());
+        CHECK(ledger.soft_overage_bytes() == kPageSize);
+        ledger.release(r, LedgerCategory::Caches);
+        CHECK(ledger.reserved_bytes() == 0);
+
+        CHECK(ledger.save_headroom_margin(tmp));
+    }
+
+    // Reload across restart into a smaller ceiling: stays clamped.
+    {
+        MemoryLedger smaller(10.0);
+        CHECK(smaller.load_headroom_margin(tmp));
+        const std::uint64_t margin = page_align(1536ULL * 1024ULL * 1024ULL);
+        CHECK(smaller.soft_ceiling_bytes() == smaller.ceiling_bytes() - margin);
+        CHECK(smaller.soft_ceiling_bytes() <= smaller.ceiling_bytes());
+        CHECK(smaller.reserved_bytes() == 0);
+    }
+
+    std::filesystem::remove(tmp, ec);
+}
