@@ -153,6 +153,7 @@ Qwen4ExpPrefixPool::Qwen4ExpPrefixPool(const Qwen4ExpConfig& cfg,
     const std::uint32_t kv_dim = cfg_.n_kv_heads * cfg_.d_head;
     pages_.page_tokens = q4_page_tokens(pool_cfg);
     pages_.kv_dim = kv_dim;
+    pages_.kv_type = pool_cfg.kv_type;
     pages_.indexer_head_dim =
         (pool_cfg.indexer_k_pages && cfg_.indexer_head_count > 0 &&
          cfg_.indexer_key_length > 0)

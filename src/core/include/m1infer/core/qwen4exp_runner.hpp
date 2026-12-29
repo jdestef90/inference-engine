@@ -226,6 +226,7 @@ void q8_0_dequantize_row(const std::uint8_t* src, float* dst, std::uint32_t n_el
 struct Qwen4ExpKvPagePool {
     std::uint32_t page_tokens = 0;
     std::uint32_t kv_dim = 0;
+    metal::KvQuantType kv_type = metal::KvQuantType::Q8_0;
     // Host-backed pages, used by the CPU runner. Empty on Metal-backed pools.
     std::vector<std::vector<std::uint8_t>> k; // per layer
     std::vector<std::vector<std::uint8_t>> v; // per layer
@@ -240,7 +241,11 @@ struct Qwen4ExpKvPagePool {
     std::vector<metal::ZeroCopyBuffer> indexer_k_metal; // per layer
     std::vector<std::vector<std::uint8_t>> indexer_k;   // per layer (host)
 
-    std::uint64_t row_bytes() const { return q8_0_row_bytes(kv_dim); }
+    std::uint64_t row_bytes() const {
+        return (kv_type == metal::KvQuantType::Q4_0)
+                   ? ((static_cast<std::uint64_t>(kv_dim) / 32ULL) * 18ULL)
+                   : q8_0_row_bytes(kv_dim);
+    }
     std::uint64_t page_bytes() const {
         return static_cast<std::uint64_t>(page_tokens) * row_bytes();
     }
