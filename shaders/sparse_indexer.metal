@@ -440,6 +440,112 @@ kernel void si_gather_attention_q8_0(
     }
 }
 
+// Opt-in 4-bit (Q4_0) sparse gather attention (#346). Shares si_gather_combine
+// for split-K across M = 1..8.
+kernel void si_gather_attention_q4_0(
+    device const half* q_in [[buffer(0)]],
+    device const uchar* k_pages [[buffer(1)]],
+    device const uchar* v_pages [[buffer(2)]],
+    device const uint* page_table [[buffer(3)]],
+    device const uint* selection [[buffer(4)]],
+    device half* out [[buffer(5)]],
+    constant si_GatherParams& p [[buffer(6)]],
+    device float* partials [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid_in_tg [[thread_position_in_threadgroup]],
+    uint3 tg_size [[threads_per_threadgroup]]) {
+    const uint lane = tid_in_tg.x;
+    const uint sg = tid_in_tg.y;
+    const uint q_idx = tgid.x * tg_size.y + sg;
+    if (q_idx >= p.n_q_tokens) {
+        return;
+    }
+
+    const uint qh = tgid.y;
+    const uint gqa = p.n_q_heads / p.n_kv_heads;
+    const uint kvh = qh / gqa;
+    const uint q_pos = p.q_start_pos + q_idx;
+    const uint n_blocks = p.d_head >> 5;
+
+    float q_reg[16];
+    float o_reg[16];
+    const ulong q_base = (ulong(q_idx) * p.n_q_heads + qh) * p.d_head;
+    for (uint b = 0; b < n_blocks; ++b) {
+        q_reg[b] = float(q_in[q_base + (b << 5) + lane]);
+        o_reg[b] = 0.0f;
+    }
+
+    uint s_begin = 0u;
+    uint s_end = p.sel_count;
+    const uint split = tgid.z;
+    if (p.n_splits > 1u) {
+        const uint per = (p.sel_count + p.n_splits - 1u) / p.n_splits;
+        s_begin = min(p.sel_count, split * per);
+        s_end = min(p.sel_count, s_begin + per);
+    }
+
+    const ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * n_blocks * 18u;
+    const ulong head_stride = ulong(p.page_tokens) * n_blocks * 18u;
+    const ulong tok_stride = ulong(n_blocks) * 18u;
+
+    float m_prev = -INFINITY;
+    float l_prev = 0.0f;
+
+    const ulong sel_row = ulong(q_idx) * p.top_k;
+    for (uint s = s_begin; s < s_end; ++s) {
+        const uint block = selection[sel_row + s];
+        const uint pos_begin = block * p.compress_ratio;
+        const uint pos_end = min(pos_begin + p.compress_ratio, min(p.kv_len, q_pos + 1u));
+        for (uint pos = pos_begin; pos < pos_end; ++pos) {
+            const uint lp = pos / p.page_tokens;
+            const uint tok_in_page = pos % p.page_tokens;
+            const uint phys = page_table[lp];
+            const ulong tok_base = ulong(phys) * page_stride + ulong(kvh) * head_stride +
+                                   ulong(tok_in_page) * tok_stride;
+            float partial = 0.0f;
+            for (uint b = 0; b < n_blocks; ++b) {
+                device const uchar* blk = k_pages + tok_base + ulong(b) * 18u;
+                const float kd = float(*(device const half*)(blk));
+                const uchar qb = blk[2u + (lane & 15u)];
+                const int kq = int((lane < 16u) ? (qb & 0x0Fu) : (qb >> 4)) - 8;
+                partial += q_reg[b] * (kd * float(kq));
+            }
+            const float score = simd_sum(partial) * p.attn_scale;
+            const float m_new = max(m_prev, score);
+            const float alpha = exp(m_prev - m_new);
+            const float prob = exp(score - m_new);
+            l_prev = l_prev * alpha + prob;
+            m_prev = m_new;
+
+            for (uint b = 0; b < n_blocks; ++b) {
+                device const uchar* blk = v_pages + tok_base + ulong(b) * 18u;
+                const float vd = float(*(device const half*)(blk));
+                const uchar qb = blk[2u + (lane & 15u)];
+                const int vq = int((lane < 16u) ? (qb & 0x0Fu) : (qb >> 4)) - 8;
+                o_reg[b] = o_reg[b] * alpha + prob * (vd * float(vq));
+            }
+        }
+    }
+
+    if (p.n_splits > 1u) {
+        device float* part =
+            partials + ((ulong(q_idx) * p.n_splits + split) * p.n_q_heads + qh) * (p.d_head + 2u);
+        for (uint b = 0; b < n_blocks; ++b) {
+            part[(b << 5) + lane] = o_reg[b];
+        }
+        if (lane == 0u) {
+            part[p.d_head] = m_prev;
+            part[p.d_head + 1u] = l_prev;
+        }
+        return;
+    }
+
+    const float inv_l = (l_prev > 0.0f) ? (1.0f / l_prev) : 0.0f;
+    for (uint b = 0; b < n_blocks; ++b) {
+        out[q_base + (b << 5) + lane] = half(o_reg[b] * inv_l);
+    }
+}
+
 // Split-K combine for si_gather_attention_q8_0 (M = 1..8). One threadgroup per
 // (query head, query token), one thread per head-dim element.
 kernel void si_gather_combine(

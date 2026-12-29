@@ -1016,12 +1016,15 @@ private:
         if (moe_pool_) {
             pages = std::min(pages, moe_prefix_page_cap());
         }
+        const auto kv_t = cfg_.kv_q4 ? metal::KvQuantType::Q4_0 : metal::KvQuantType::Q8_0;
         prefix_pool_ = std::make_unique<PrefixPool>(
             active_config(), ledger_, pages, prefix_state_ram_cap_bytes(),
-            metal::KvQuantType::Q8_0);
+            kv_t);
         if (prefix_store_) {
-            prefix_pool_->attach_prefix_store(
-                prefix_store_.get(), core::PrefixStore::compute_model_fingerprint(loaded_path_));
+            const std::uint64_t fp =
+                core::PrefixStore::compute_model_fingerprint(loaded_path_) ^
+                (cfg_.kv_q4 ? 0x51345F30ULL : 0ULL);
+            prefix_pool_->attach_prefix_store(prefix_store_.get(), fp);
         }
         pool_pages_ = pages;
     }
@@ -1653,7 +1656,8 @@ private:
             ropts.no_shader_cache = cfg_.no_shader_cache;
             ropts.shared_shader_runtime =
                 get_shader_runtime_ ? get_shader_runtime_() : nullptr;
-            ropts.kv_type = metal::KvQuantType::Q8_0;
+            const auto kv_t = cfg_.kv_q4 ? metal::KvQuantType::Q4_0 : metal::KvQuantType::Q8_0;
+            ropts.kv_type = kv_t;
             // ADR-0006 partition: split the fixed Prefix State cap between KV
             // Pages and opaque SSM/PLE checkpoints, and never size the pool
             // past the model's declared context.
@@ -1754,9 +1758,13 @@ private:
                 ps_cfg.max_bytes = static_cast<std::uint64_t>(
                     cfg_.prefix_store_gib * 1024.0 * 1024.0 * 1024.0);
                 prefix_store_ = std::make_unique<core::PrefixStore>(ps_cfg);
+                // Mix KV quant mode into fingerprint so Q4_0 and Q8_0 Prefix Store
+                // segments can never collide (#346).
+                const std::uint64_t fp =
+                    core::PrefixStore::compute_model_fingerprint(entry.path) ^
+                    (cfg_.kv_q4 ? 0x51345F30ULL : 0ULL);
                 runner_->prefix_pool().attach_prefix_store(
-                    prefix_store_.get(),
-                    core::PrefixStore::compute_model_fingerprint(entry.path));
+                    prefix_store_.get(), fp);
             }
         } catch (const std::exception& e) {
             unload();
@@ -1777,7 +1785,9 @@ private:
         Session(Qwen4ExpFamilyStrategy& owner, std::span<const std::int32_t> ids,
                 std::uint32_t seq_cap, const GenerationCallbacks&)
             : owner_(owner),
-              state_(owner.runner_->create_state(seq_cap, metal::KvQuantType::Q8_0)),
+              state_(owner.runner_->create_state(
+                  seq_cap, owner.cfg_.kv_q4 ? metal::KvQuantType::Q4_0
+                                            : metal::KvQuantType::Q8_0)),
               prompt_ids_(ids.begin(), ids.end()),
               pos_(static_cast<std::uint32_t>(ids.size())) {}
 
@@ -2051,6 +2061,10 @@ public:
     explicit RealGenerationEngine(RealEngineConfig cfg) : cfg_(std::move(cfg)), ledger_(cfg_.max_memory_gib) {}
 
     ~RealGenerationEngine() override { unload(); }
+
+    std::string_view kv_quant_mode() const override {
+        return cfg_.kv_q4 ? "q4_0" : "q8_0";
+    }
 
     std::uint32_t max_context_tokens(const ModelEntry& entry) override {
         auto& s = strategy_for(entry);

@@ -483,6 +483,7 @@ void HttpServer::handle_status(const httplib::Request& req, httplib::Response& r
     payload.prefill_chunk_tokens = impl_->coordinator->prefill_chunk_tokens();
     payload.soft_ceiling_bytes = impl_->coordinator->soft_ceiling_bytes();
     payload.proactive_trims = impl_->coordinator->proactive_trim_count();
+    payload.kv_quant = engine_ ? engine_->kv_quant_mode() : "q8_0";
     payload.swap_delta_bytes = impl_->coordinator->last_swap_delta_bytes();
     payload.phys_footprint_bytes = impl_->coordinator->last_phys_footprint_bytes();
     res.set_content(server_status_json(payload), "application/json");

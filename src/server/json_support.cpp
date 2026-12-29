@@ -724,6 +724,7 @@ std::string server_status_json(const ServerStatusPayload& status) {
          status.coordinator_loaded ? json(std::string(status.coordinator_model)) : json(nullptr)},
         {"idle_evict_sec", status.idle_evict_sec},
         {"last_swap_ms", status.last_swap_ms},
+        {"kv_quant", std::string(status.kv_quant)},
         {"memory_pressure",
          {{"rung", status.pressure_rung},
           {"rejecting_new_turns", status.rejecting_new_turns},

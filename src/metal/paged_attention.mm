@@ -56,8 +56,8 @@ FaParams make_params(const PagedAttentionConfig& cfg,
     }
     std::uint32_t stride_override = 0;
     if (cfg.page_stride_bytes > 0) {
-        // Kernel index units: bytes for Q8_0 (uchar), elements for F16.
-        stride_override = (cfg.kv_type == KvQuantType::Q8_0)
+        // Kernel index units: bytes for Q8_0/Q4_0 (uchar), elements for F16.
+        stride_override = (cfg.kv_type == KvQuantType::Q8_0 || cfg.kv_type == KvQuantType::Q4_0)
                               ? cfg.page_stride_bytes
                               : cfg.page_stride_bytes / 2u;
     }
@@ -81,9 +81,12 @@ FaParams make_params(const PagedAttentionConfig& cfg,
 struct PagedAttention::Impl {
     id<MTLDevice> device = nil;
     id<MTLComputePipelineState> append_q8_0 = nil;
+    id<MTLComputePipelineState> append_q4_0 = nil;
     id<MTLComputePipelineState> append_f16 = nil;
     id<MTLComputePipelineState> fwd_q8_0 = nil;
     id<MTLComputePipelineState> fwd_q8_0_multi_q = nil;
+    id<MTLComputePipelineState> fwd_q4_0 = nil;
+    id<MTLComputePipelineState> fwd_q4_0_multi_q = nil;
     id<MTLComputePipelineState> fwd_f16 = nil;
     id<MTLComputePipelineState> combine_q8_0 = nil;
     id<MTLComputePipelineState> prefill_q8_0 = nil;
@@ -99,9 +102,12 @@ PagedAttention::PagedAttention(void* device, ShaderRuntime& runtime)
     }
     impl_->device = (__bridge id<MTLDevice>)device;
     impl_->append_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_append_kv_q8_0");
+    impl_->append_q4_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_append_kv_q4_0");
     impl_->append_f16 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_append_kv_f16");
     impl_->fwd_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_paged_q8_0");
     impl_->fwd_q8_0_multi_q = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_paged_q8_0_multi_q");
+    impl_->fwd_q4_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_paged_q4_0");
+    impl_->fwd_q4_0_multi_q = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_paged_q4_0_multi_q");
     impl_->fwd_f16 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_paged_f16");
     impl_->combine_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_combine_q8_0");
     impl_->prefill_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_prefill_q8_0");
@@ -115,6 +121,10 @@ std::size_t PagedAttention::kv_page_bytes(const PagedAttentionConfig& cfg) {
     if (cfg.kv_type == KvQuantType::Q8_0) {
         const std::size_t n_blocks = cfg.d_head / 32;
         return static_cast<std::size_t>(cfg.n_kv_heads) * cfg.page_tokens * n_blocks * 34;
+    }
+    if (cfg.kv_type == KvQuantType::Q4_0) {
+        const std::size_t n_blocks = cfg.d_head / 32;
+        return static_cast<std::size_t>(cfg.n_kv_heads) * cfg.page_tokens * n_blocks * 18;
     }
     return static_cast<std::size_t>(cfg.n_kv_heads) * cfg.page_tokens * cfg.d_head * sizeof(std::uint16_t);
 }
@@ -147,8 +157,14 @@ void PagedAttention::append_kv_offset(void* cmd_buf,
     validate_config(cfg);
     detail::ScopedComputeEncoder se(cmd_buf);
     id<MTLComputeCommandEncoder> enc = se.enc;
-    id<MTLComputePipelineState> pso =
-        (cfg.kv_type == KvQuantType::Q8_0) ? impl_->append_q8_0 : impl_->append_f16;
+    id<MTLComputePipelineState> pso = nil;
+    if (cfg.kv_type == KvQuantType::Q8_0) {
+        pso = impl_->append_q8_0;
+    } else if (cfg.kv_type == KvQuantType::Q4_0) {
+        pso = impl_->append_q4_0;
+    } else {
+        pso = impl_->append_f16;
+    }
     [enc setComputePipelineState:pso];
     [enc setBuffer:(__bridge id<MTLBuffer>)k_in_f16 offset:k_in_offset atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)v_in_f16 offset:v_in_offset atIndex:1];
@@ -221,23 +237,26 @@ void PagedAttention::forward_offset(void* cmd_buf,
     // force_tiled (prefill) keeps per-row results independent of chunk size:
     // the tiled kernel's per-row reduction follows the global key-tile grid,
     // so the same row is bit-identical whether it ran alone or in a big chunk.
-    const bool use_tiled_prefill = force_tiled || (n_q_tokens > 8u);
+    const bool is_q8 = (cfg.kv_type == KvQuantType::Q8_0);
+    const bool is_q4 = (cfg.kv_type == KvQuantType::Q4_0);
+    const bool is_quant = is_q8 || is_q4;
+    const bool use_tiled_prefill = !is_q4 && (force_tiled || (n_q_tokens > 8u));
     const bool use_multi_q =
-        !use_tiled_prefill && cfg.kv_type == KvQuantType::Q8_0 &&
+        !use_tiled_prefill && is_quant &&
         n_q_tokens >= 2u && n_q_tokens <= 8u;
     // Split-K applies to both single-token decode and multi-token verify (M=1..8)
-    // with Q8_0 KV and a partials buffer sized for n_q_tokens * n_splits * n_q_heads * (d_head + 2).
+    // with Q8_0/Q4_0 KV and a partials buffer sized for n_q_tokens * n_splits * n_q_heads * (d_head + 2).
     const bool use_split =
-        !use_tiled_prefill && cfg.kv_type == KvQuantType::Q8_0 &&
+        !use_tiled_prefill && is_quant &&
         n_q_tokens >= 1u && n_q_tokens <= 8u &&
         n_splits > 1u && split_partials != nullptr;
     id<MTLComputePipelineState> pso = nil;
     if (use_tiled_prefill) {
-        pso = (cfg.kv_type == KvQuantType::Q8_0) ? impl_->prefill_q8_0 : impl_->prefill_f16;
+        pso = is_q8 ? impl_->prefill_q8_0 : impl_->prefill_f16;
     } else if (use_multi_q) {
-        pso = impl_->fwd_q8_0_multi_q;
+        pso = is_q4 ? impl_->fwd_q4_0_multi_q : impl_->fwd_q8_0_multi_q;
     } else {
-        pso = (cfg.kv_type == KvQuantType::Q8_0) ? impl_->fwd_q8_0 : impl_->fwd_f16;
+        pso = is_q4 ? impl_->fwd_q4_0 : (is_q8 ? impl_->fwd_q8_0 : impl_->fwd_f16);
     }
     [enc setComputePipelineState:pso];
     [enc setBuffer:(__bridge id<MTLBuffer>)q_in_f16 offset:q_in_offset atIndex:0];
@@ -248,7 +267,8 @@ void PagedAttention::forward_offset(void* cmd_buf,
     FaParams params = make_params(cfg, q_start_pos, n_q_tokens, kv_len,
                                   use_split ? n_splits : 1u);
     [enc setBytes:&params length:sizeof(params) atIndex:5];
-    if (pso == impl_->fwd_q8_0 || pso == impl_->fwd_q8_0_multi_q) {
+    if (pso == impl_->fwd_q8_0 || pso == impl_->fwd_q8_0_multi_q ||
+        pso == impl_->fwd_q4_0 || pso == impl_->fwd_q4_0_multi_q) {
         // The scalar/multi-Q Q8_0 kernels declare the split partials at index 6
         // even when n_splits == 1; bind a valid buffer either way.
         void* partials = use_split ? split_partials : out_f16;
@@ -290,7 +310,8 @@ std::uint32_t PagedAttention::recommended_decode_splits(const PagedAttentionConf
                                                         std::uint32_t n_q_tokens,
                                                         std::uint32_t kv_len,
                                                         bool force_tiled) {
-    if (force_tiled || cfg.kv_type != KvQuantType::Q8_0 ||
+    if (force_tiled ||
+        (cfg.kv_type != KvQuantType::Q8_0 && cfg.kv_type != KvQuantType::Q4_0) ||
         n_q_tokens == 0u || n_q_tokens > 8u) {
         return 1u;
     }

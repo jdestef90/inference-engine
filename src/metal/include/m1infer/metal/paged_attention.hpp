@@ -11,6 +11,7 @@ class ShaderRuntime;
 enum class KvQuantType {
     Q8_0,
     F16,
+    Q4_0,
 };
 
 struct PagedAttentionConfig {

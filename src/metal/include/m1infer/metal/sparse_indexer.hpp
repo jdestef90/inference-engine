@@ -139,6 +139,30 @@ public:
                                       void* split_partials = nullptr,
                                       std::uint32_t n_splits = 1);
 
+    void encode_gather_attention_q4_0(void* cmd_buf,
+                                      const void* q_f16,
+                                      std::size_t q_offset,
+                                      const void* k_pages,
+                                      const void* v_pages,
+                                      const void* page_table,
+                                      const void* selection_u32,
+                                      std::size_t selection_offset,
+                                      void* out_f16,
+                                      std::size_t out_offset,
+                                      std::uint32_t q_start_pos,
+                                      std::uint32_t n_q_tokens,
+                                      std::uint32_t kv_len,
+                                      std::uint32_t sel_count,
+                                      std::uint32_t compress_ratio,
+                                      std::uint32_t top_k,
+                                      std::uint32_t n_q_heads,
+                                      std::uint32_t n_kv_heads,
+                                      std::uint32_t d_head,
+                                      std::uint32_t page_tokens,
+                                      float attn_scale,
+                                      void* split_partials = nullptr,
+                                      std::uint32_t n_splits = 1);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

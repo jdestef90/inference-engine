@@ -476,6 +476,339 @@ kernel void fa_paged_q8_0_multi_q(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Opt-in 4-bit (Q4_0) KV Page kernels (#346)
+// Layout: 18 bytes per 32-element block (half d + 16 bytes of packed 4-bit
+// unsigned values q = clamp(rint(x / d), -8, 7) + 8; lo nibble = lanes 0..15,
+// hi nibble = lanes 16..31).
+// ---------------------------------------------------------------------------
+
+inline float fa_q4_0_dequant_lane(device const uchar* blk, uint lane) {
+    const float d = float(*(device const half*)(blk));
+    const uchar qb = blk[2u + (lane & 15u)];
+    const int q = int((lane < 16u) ? (qb & 0x0Fu) : (qb >> 4)) - 8;
+    return d * float(q);
+}
+
+inline float fa_q4_0_dequant_lane_tg(threadgroup const uchar* blk, uint lane) {
+    const float d = float(*(threadgroup const half*)(blk));
+    const uchar qb = blk[2u + (lane & 15u)];
+    const int q = int((lane < 16u) ? (qb & 0x0Fu) : (qb >> 4)) - 8;
+    return d * float(q);
+}
+
+kernel void fa_append_kv_q4_0(
+    device const half* k_in [[buffer(0)]],
+    device const half* v_in [[buffer(1)]],
+    device uchar* k_pages [[buffer(2)]],
+    device uchar* v_pages [[buffer(3)]],
+    device const uint* page_table [[buffer(4)]],
+    constant fa_Params& p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid_in_tg [[thread_position_in_threadgroup]])
+{
+    const uint b = tgid.x;
+    const uint kvh = tgid.y;
+    const uint tok_idx = tgid.z;
+    const uint lane = tid_in_tg.x;
+
+    const uint n_blocks = p.d_head >> 5;
+    const uint pos = p.q_start_pos + tok_idx;
+    const uint logical_page = pos / p.page_tokens;
+    const uint tok_in_page = pos % p.page_tokens;
+    const uint phys_page = page_table[logical_page];
+
+    const ulong in_offset =
+        (ulong(tok_idx) * p.n_kv_heads + kvh) * p.d_head + (b << 5) + lane;
+
+    ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * n_blocks * 18u;
+    if (p.page_stride_override != 0u) page_stride = p.page_stride_override;
+    const ulong head_stride = ulong(p.page_tokens) * n_blocks * 18u;
+    const ulong tok_stride = ulong(n_blocks) * 18u;
+    const ulong blk_offset =
+        ulong(phys_page) * page_stride + ulong(kvh) * head_stride +
+        ulong(tok_in_page) * tok_stride + ulong(b) * 18u;
+
+    // Quantize K block
+    {
+        const float val = float(k_in[in_offset]);
+        const float amax = simd_max(abs(val));
+        const float d = amax / 7.0f;
+        const float inv_d = (amax > 0.0f) ? (7.0f / amax) : 0.0f;
+        const uint q_u = uint(clamp(int(rint(val * inv_d)), -8, 7) + 8);
+        const uint q_hi = simd_shuffle_down(q_u, 16u);
+        if (lane == 0u) {
+            *(device half*)(k_pages + blk_offset) = half(d);
+        }
+        if (lane < 16u) {
+            k_pages[blk_offset + 2u + lane] = uchar((q_u & 0x0Fu) | ((q_hi & 0x0Fu) << 4));
+        }
+    }
+
+    // Quantize V block
+    {
+        const float val = float(v_in[in_offset]);
+        const float amax = simd_max(abs(val));
+        const float d = amax / 7.0f;
+        const float inv_d = (amax > 0.0f) ? (7.0f / amax) : 0.0f;
+        const uint q_u = uint(clamp(int(rint(val * inv_d)), -8, 7) + 8);
+        const uint q_hi = simd_shuffle_down(q_u, 16u);
+        if (lane == 0u) {
+            *(device half*)(v_pages + blk_offset) = half(d);
+        }
+        if (lane < 16u) {
+            v_pages[blk_offset + 2u + lane] = uchar((q_u & 0x0Fu) | ((q_hi & 0x0Fu) << 4));
+        }
+    }
+}
+
+kernel void fa_paged_q4_0(
+    device const half* q_in [[buffer(0)]],
+    device const uchar* k_pages [[buffer(1)]],
+    device const uchar* v_pages [[buffer(2)]],
+    device const uint* page_table [[buffer(3)]],
+    device half* out [[buffer(4)]],
+    constant fa_Params& p [[buffer(5)]],
+    device float* partials [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid_in_tg [[thread_position_in_threadgroup]],
+    uint3 tg_size [[threads_per_threadgroup]])
+{
+    const uint lane = tid_in_tg.x;
+    const uint sg = tid_in_tg.y;
+    const uint q_idx = tgid.x * tg_size.y + sg;
+    if (q_idx >= p.n_q_tokens) {
+        return;
+    }
+
+    const uint qh = tgid.y;
+    const uint gqa = p.n_q_heads / p.n_kv_heads;
+    const uint kvh = qh / gqa;
+    const uint q_pos = p.q_start_pos + q_idx;
+    const uint n_blocks = p.d_head >> 5;
+
+    float q_reg[16];
+    float o_reg[16];
+    const ulong q_base = (ulong(q_idx) * p.n_q_heads + qh) * p.d_head;
+    for (uint b = 0; b < n_blocks; ++b) {
+        q_reg[b] = float(q_in[q_base + (b << 5) + lane]);
+        o_reg[b] = 0.0f;
+    }
+
+    uint k_begin = 0;
+    if (p.window_size > 0 && q_pos + 1 > p.window_size) {
+        k_begin = q_pos + 1 - p.window_size;
+    }
+    const uint k_end_full = min(p.kv_len, q_pos + 1);
+
+    uint k_end = k_end_full;
+    const uint split = tgid.z;
+    if (p.n_splits > 1) {
+        const uint span = k_end_full - k_begin;
+        const uint per = (span + p.n_splits - 1) / p.n_splits;
+        const uint lo = min(span, split * per);
+        k_begin = k_begin + lo;
+        k_end = k_begin + min(span - lo, per);
+    }
+
+    float m_prev = -INFINITY;
+    float l_prev = 0.0f;
+
+    if (k_begin < k_end) {
+        const uint p_begin = k_begin / p.page_tokens;
+        const uint p_end = (k_end + p.page_tokens - 1) / p.page_tokens;
+
+        ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * n_blocks * 18u;
+        if (p.page_stride_override != 0u) page_stride = p.page_stride_override;
+        const ulong head_stride = ulong(p.page_tokens) * n_blocks * 18u;
+        const ulong tok_stride = ulong(n_blocks) * 18u;
+
+        for (uint lp = p_begin; lp < p_end; ++lp) {
+            const uint phys_page = page_table[lp];
+            const ulong kv_head_base =
+                ulong(phys_page) * page_stride + ulong(kvh) * head_stride;
+            const uint t_start = (lp == p_begin) ? (k_begin % p.page_tokens) : 0;
+            const uint t_stop =
+                (lp + 1 == p_end) ? ((k_end - 1) % p.page_tokens + 1) : p.page_tokens;
+
+            for (uint t = t_start; t < t_stop; ++t) {
+                const ulong tok_base = kv_head_base + ulong(t) * tok_stride;
+                float partial = 0.0f;
+                for (uint b = 0; b < n_blocks; ++b) {
+                    partial += q_reg[b] * fa_q4_0_dequant_lane(k_pages + tok_base + ulong(b) * 18u, lane);
+                }
+                const float score = simd_sum(partial) * p.attn_scale;
+                const float m_new = max(m_prev, score);
+                const float alpha = exp(m_prev - m_new);
+                const float prob = exp(score - m_new);
+                l_prev = l_prev * alpha + prob;
+                m_prev = m_new;
+
+                for (uint b = 0; b < n_blocks; ++b) {
+                    o_reg[b] = o_reg[b] * alpha +
+                               prob * fa_q4_0_dequant_lane(v_pages + tok_base + ulong(b) * 18u, lane);
+                }
+            }
+        }
+    }
+
+    if (p.n_splits > 1) {
+        device float* part =
+            partials + ((ulong(q_idx) * p.n_splits + split) * p.n_q_heads + qh) * (p.d_head + 2);
+        for (uint b = 0; b < n_blocks; ++b) {
+            part[(b << 5) + lane] = o_reg[b];
+        }
+        if (lane == 0) {
+            part[p.d_head] = m_prev;
+            part[p.d_head + 1] = l_prev;
+        }
+        return;
+    }
+
+    const float inv_l = (l_prev > 0.0f) ? (1.0f / l_prev) : 0.0f;
+    for (uint b = 0; b < n_blocks; ++b) {
+        out[q_base + (b << 5) + lane] = half(o_reg[b] * inv_l);
+    }
+}
+
+kernel void fa_paged_q4_0_multi_q(
+    device const half* q_in [[buffer(0)]],
+    device const uchar* k_pages [[buffer(1)]],
+    device const uchar* v_pages [[buffer(2)]],
+    device const uint* page_table [[buffer(3)]],
+    device half* out [[buffer(4)]],
+    constant fa_Params& p [[buffer(5)]],
+    device float* partials [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid_in_tg [[thread_position_in_threadgroup]],
+    uint3 tg_size [[threads_per_threadgroup]])
+{
+    constexpr uint TILE_T = 8u;
+    constexpr uint MAX_TOK_BYTES = 16u * 18u; // d_head <= 512 -> n_blocks <= 16
+    threadgroup uchar tg_k[TILE_T * MAX_TOK_BYTES];
+    threadgroup uchar tg_v[TILE_T * MAX_TOK_BYTES];
+
+    const uint lane = tid_in_tg.x;
+    const uint sg = tid_in_tg.y;
+    const uint q_idx = sg;
+    const bool q_active = (q_idx < p.n_q_tokens);
+    const uint tid = sg * 32u + lane;
+    const uint n_threads = tg_size.y * 32u;
+
+    const uint qh = tgid.y;
+    const uint gqa = p.n_q_heads / p.n_kv_heads;
+    const uint kvh = qh / gqa;
+    const uint n_blocks = p.d_head >> 5;
+    const uint tok_stride = n_blocks * 18u;
+
+    float q_reg[16];
+    float o_reg[16];
+    const ulong q_base = (ulong(q_idx) * p.n_q_heads + qh) * p.d_head;
+    if (q_active) {
+        for (uint b = 0; b < n_blocks; ++b) {
+            q_reg[b] = float(q_in[q_base + (b << 5) + lane]);
+            o_reg[b] = 0.0f;
+        }
+    }
+
+    const uint q_pos = p.q_start_pos + q_idx;
+    const uint q_k_begin =
+        (p.window_size > 0 && q_pos + 1 > p.window_size) ? (q_pos + 1 - p.window_size) : 0u;
+    const uint q_k_end = min(p.kv_len, q_pos + 1);
+
+    uint u_begin = (p.window_size > 0 && p.q_start_pos + 1 > p.window_size)
+                       ? (p.q_start_pos + 1 - p.window_size)
+                       : 0u;
+    uint u_end = min(p.kv_len, p.q_start_pos + p.n_q_tokens);
+    const uint split = tgid.z;
+    if (p.n_splits > 1 && u_begin < u_end) {
+        const uint span = u_end - u_begin;
+        const uint per = (span + p.n_splits - 1u) / p.n_splits;
+        const uint lo = min(span, split * per);
+        u_begin = u_begin + lo;
+        u_end = u_begin + min(span - lo, per);
+    }
+
+    float m_prev = -INFINITY;
+    float l_prev = 0.0f;
+
+    if (u_begin < u_end) {
+        ulong page_stride = ulong(p.n_kv_heads) * p.page_tokens * n_blocks * 18u;
+        if (p.page_stride_override != 0u) page_stride = p.page_stride_override;
+        const ulong head_stride = ulong(p.page_tokens) * n_blocks * 18u;
+
+        for (uint tile_base = u_begin; tile_base < u_end; tile_base += TILE_T) {
+            const uint tile_count = min(TILE_T, u_end - tile_base);
+            const uint total_shorts = tile_count * (tok_stride >> 1);
+            for (uint s = tid; s < total_shorts; s += n_threads) {
+                const uint byte_off = s << 1;
+                const uint ti = byte_off / tok_stride;
+                const uint in_tok = byte_off - ti * tok_stride;
+                const uint k_pos = tile_base + ti;
+                const uint lp = k_pos / p.page_tokens;
+                const uint tp = k_pos - lp * p.page_tokens;
+                const uint phys_page = page_table[lp];
+                const ulong src_off = ulong(phys_page) * page_stride +
+                                      ulong(kvh) * head_stride +
+                                      ulong(tp) * tok_stride + in_tok;
+                *(threadgroup ushort*)(tg_k + byte_off) =
+                    *(device const ushort*)(k_pages + src_off);
+                *(threadgroup ushort*)(tg_v + byte_off) =
+                    *(device const ushort*)(v_pages + src_off);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (q_active) {
+                for (uint ti = 0; ti < tile_count; ++ti) {
+                    const uint k_pos = tile_base + ti;
+                    if (k_pos < q_k_begin || k_pos >= q_k_end) {
+                        continue;
+                    }
+                    const uint tok_base = ti * tok_stride;
+                    float partial = 0.0f;
+                    for (uint b = 0; b < n_blocks; ++b) {
+                        partial += q_reg[b] * fa_q4_0_dequant_lane_tg(tg_k + tok_base + b * 18u, lane);
+                    }
+                    const float score = simd_sum(partial) * p.attn_scale;
+                    const float m_new = max(m_prev, score);
+                    const float alpha = exp(m_prev - m_new);
+                    const float prob = exp(score - m_new);
+                    l_prev = l_prev * alpha + prob;
+                    m_prev = m_new;
+
+                    for (uint b = 0; b < n_blocks; ++b) {
+                        o_reg[b] = o_reg[b] * alpha +
+                                   prob * fa_q4_0_dequant_lane_tg(tg_v + tok_base + b * 18u, lane);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (!q_active) {
+        return;
+    }
+
+    if (p.n_splits > 1) {
+        device float* part =
+            partials + ((ulong(q_idx) * p.n_splits + split) * p.n_q_heads + qh) * (p.d_head + 2);
+        for (uint b = 0; b < n_blocks; ++b) {
+            part[(b << 5) + lane] = o_reg[b];
+        }
+        if (lane == 0) {
+            part[p.d_head] = m_prev;
+            part[p.d_head + 1] = l_prev;
+        }
+        return;
+    }
+
+    const float inv_l = (l_prev > 0.0f) ? (1.0f / l_prev) : 0.0f;
+    for (uint b = 0; b < n_blocks; ++b) {
+        out[q_base + (b << 5) + lane] = half(o_reg[b] * inv_l);
+    }
+}
+
 kernel void fa_combine_q8_0(
     device const float* partials [[buffer(0)]],
     device half* out [[buffer(1)]],

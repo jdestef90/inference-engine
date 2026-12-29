@@ -136,6 +136,7 @@ public:
     // Memory-pressure ladder step 3: prefill chunk step-down (2048->1024->512).
     void set_prefill_chunk_tokens(std::uint32_t tokens) override;
     std::uint32_t prefill_chunk_tokens() const override;
+    virtual std::string_view kv_quant_mode() const { return "q8_0"; }
     // Tokenizes a rendered prompt for the prefix-affinity queue (token-level
     // affinity, finding #7). Default {} = tokenization unavailable, in which
     // case queue selection falls back explicitly to FIFO.
@@ -255,6 +256,8 @@ struct RealEngineConfig {
     // Opt-in decode-only MoE active-expert pruning (Spec #274 / #311).
     // Default keeps full k_train (lossless, zero output change).
     core::MoeTopKConfig moe_topk;
+    // Opt-in 4-bit (Q4_0) KV Page cache mode (#346); default Q8_0.
+    bool kv_q4 = false;
 };
 
 // Real engine dispatching on GGUF architecture through per-family traits:

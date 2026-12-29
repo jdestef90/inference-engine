@@ -110,6 +110,7 @@ struct ServerStatusPayload {
     std::uint64_t proactive_trims = 0;
     std::uint64_t swap_delta_bytes = 0;
     std::uint64_t phys_footprint_bytes = 0;
+    std::string_view kv_quant = "q8_0";
 };
 
 std::string server_status_json(const ServerStatusPayload& status);

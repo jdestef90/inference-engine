@@ -604,6 +604,107 @@ TEST_CASE("PagedAttention multi-token Q8_0 KV reuse and split-K match M=1 sequen
     }
 }
 
+TEST_CASE("PagedAttention Q4_0 KV pages: footprint, multi-Q, and split-K parity (#346)") {
+    MetalEnv env;
+    PagedAttention pa((__bridge void*)env.device, *env.runtime);
+
+    PagedAttentionConfig q8_cfg;
+    q8_cfg.n_q_heads = 8;
+    q8_cfg.n_kv_heads = 2;
+    q8_cfg.d_head = 128;
+    q8_cfg.page_tokens = 256;
+    q8_cfg.kv_type = KvQuantType::Q8_0;
+
+    PagedAttentionConfig q4_cfg = q8_cfg;
+    q4_cfg.kv_type = KvQuantType::Q4_0;
+
+    const std::size_t q8_bytes = PagedAttention::kv_page_bytes(q8_cfg);
+    const std::size_t q4_bytes = PagedAttention::kv_page_bytes(q4_cfg);
+    CHECK(q4_bytes * 34u == q8_bytes * 18u); // exact 47.06% reduction
+
+    const std::uint32_t kv_len = 320;
+    const std::uint32_t n_pages = 2;
+    std::mt19937 rng(34601u);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+
+    const std::size_t kv_elems = static_cast<std::size_t>(kv_len) * q4_cfg.n_kv_heads * q4_cfg.d_head;
+    ZeroCopyBuffer k_in(kv_elems * 2u), v_in(kv_elems * 2u);
+    auto* kh = static_cast<__fp16*>(k_in.contents());
+    auto* vh = static_cast<__fp16*>(v_in.contents());
+    for (std::size_t i = 0; i < kv_elems; ++i) {
+        kh[i] = static_cast<__fp16>(nd(rng));
+        vh[i] = static_cast<__fp16>(nd(rng));
+    }
+
+    ZeroCopyBuffer k_pages_q4(n_pages * q4_bytes), v_pages_q4(n_pages * q4_bytes);
+    ZeroCopyBuffer k_pages_f16(n_pages * PagedAttention::kv_page_bytes(
+        PagedAttentionConfig{8, 2, 128, 256, 0, 0.0f, KvQuantType::F16}));
+    ZeroCopyBuffer v_pages_f16(k_pages_f16.size());
+    ZeroCopyBuffer pt(n_pages * sizeof(std::uint32_t));
+    static_cast<std::uint32_t*>(pt.contents())[0] = 1u;
+    static_cast<std::uint32_t*>(pt.contents())[1] = 0u;
+
+    PagedAttentionConfig f16_cfg = q4_cfg;
+    f16_cfg.kv_type = KvQuantType::F16;
+
+    {
+        id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+        pa.append_kv((__bridge void*)cb, q4_cfg, k_in.native_buffer(), v_in.native_buffer(),
+                     k_pages_q4.native_buffer(), v_pages_q4.native_buffer(),
+                     pt.native_buffer(), 0u, kv_len);
+        pa.append_kv((__bridge void*)cb, f16_cfg, k_in.native_buffer(), v_in.native_buffer(),
+                     k_pages_f16.native_buffer(), v_pages_f16.native_buffer(),
+                     pt.native_buffer(), 0u, kv_len);
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+
+    auto cosine_f16 = [](const std::uint16_t* a, const std::uint16_t* b, std::size_t n) {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            __fp16 ha, hb;
+            std::memcpy(&ha, &a[i], 2);
+            std::memcpy(&hb, &b[i], 2);
+            const double fa = static_cast<double>(ha);
+            const double fb = static_cast<double>(hb);
+            dot += fa * fb;
+            na += fa * fa;
+            nb += fb * fb;
+        }
+        return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+    };
+
+    for (std::uint32_t m : {1u, 4u, 8u}) {
+        const std::size_t q_elems = static_cast<std::size_t>(m) * q4_cfg.n_q_heads * q4_cfg.d_head;
+        ZeroCopyBuffer q(q_elems * 2u), out_f16(q_elems * 2u), out_q4(q_elems * 2u), out_split(q_elems * 2u);
+        auto* qh = static_cast<__fp16*>(q.contents());
+        for (std::size_t i = 0; i < q_elems; ++i) qh[i] = static_cast<__fp16>(nd(rng));
+        ZeroCopyBuffer partials(static_cast<std::size_t>(m) * 8u * q4_cfg.n_q_heads * (q4_cfg.d_head + 2u) * sizeof(float));
+
+        id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+        pa.forward_offset((__bridge void*)cb, f16_cfg, q.native_buffer(), 0,
+                          k_pages_f16.native_buffer(), v_pages_f16.native_buffer(),
+                          pt.native_buffer(), out_f16.native_buffer(), 0, kv_len - m, m, kv_len);
+        pa.forward_offset((__bridge void*)cb, q4_cfg, q.native_buffer(), 0,
+                          k_pages_q4.native_buffer(), v_pages_q4.native_buffer(),
+                          pt.native_buffer(), out_q4.native_buffer(), 0, kv_len - m, m, kv_len);
+        pa.forward_offset((__bridge void*)cb, q4_cfg, q.native_buffer(), 0,
+                          k_pages_q4.native_buffer(), v_pages_q4.native_buffer(),
+                          pt.native_buffer(), out_split.native_buffer(), 0, kv_len - m, m, kv_len,
+                          false, partials.native_buffer(), 8u);
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        const double cos_vs_f16 = cosine_f16(static_cast<const std::uint16_t*>(out_f16.contents()),
+                                             static_cast<const std::uint16_t*>(out_q4.contents()), q_elems);
+        const double cos_split = cosine_f16(static_cast<const std::uint16_t*>(out_q4.contents()),
+                                            static_cast<const std::uint16_t*>(out_split.contents()), q_elems);
+        INFO("M=" << m << " cos_vs_f16=" << cos_vs_f16 << " cos_split=" << cos_split);
+        CHECK(cos_vs_f16 >= 0.98);
+        CHECK(cos_split >= 0.9999);
+    }
+}
+
 
 
 

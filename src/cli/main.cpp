@@ -265,6 +265,7 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
     std::string draft_model_path;
     std::string prefix_store_dir = globals.prefix_store_dir;
     double prefix_store_gib = globals.prefix_store_gib;
+    bool kv_q4 = false;
     m1infer::core::MoeTopKConfig moe_topk = globals.moe_topk;
     std::optional<m1infer::core::AdaptiveSpecConfig> spec_config;
     auto ensure_spec_cfg = [&]() -> m1infer::core::AdaptiveSpecConfig& {
@@ -317,6 +318,8 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
                 ensure_spec_cfg().enabled = false;
             } else if (a == "--prefix-store-dir") {
                 prefix_store_dir = need_val("--prefix-store-dir");
+            } else if (a == "--kv-q4") {
+                kv_q4 = true;
             } else if (a == "--prefix-store-gib") {
                 prefix_store_gib = std::stod(need_val("--prefix-store-gib"));
             } else if ([&]() {
@@ -401,6 +404,7 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
     engine_cfg.max_memory_gib = globals.max_memory_gib;
     engine_cfg.prefix_store_dir = prefix_store_dir;
     engine_cfg.prefix_store_gib = prefix_store_gib;
+    engine_cfg.kv_q4 = kv_q4;
     engine_cfg.spec_config = spec_config;
     engine_cfg.moe_topk = moe_topk;
 
