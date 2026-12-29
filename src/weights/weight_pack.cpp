@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
@@ -355,6 +356,71 @@ std::uint64_t compute_index_checksum(const M1PackHeader& hdr,
 
 } // namespace
 
+bool is_eligible_for_shared_q8(const TensorDescriptor& t, std::uint64_t min_bytes) {
+    if (t.n_dims != 2) return false;
+    if (t.type != GgmlType::F16 && t.type != GgmlType::BF16) return false;
+    if (t.dims[0] == 0 || (t.dims[0] % 32ULL) != 0) return false;
+    if (t.byte_size < min_bytes) return false;
+
+    const std::string& n = t.name;
+    auto has = [&](std::string_view sub) { return n.find(sub) != std::string::npos; };
+    if (n.size() >= 5 && n.compare(n.size() - 5, 5, ".bias") == 0) return false;
+    if (n == "token_embd.weight") return false;
+    if (has("norm") || has("gate_inp") || has("router") || has("_scale") ||
+        has(".scale") || has("rope_freqs") || has("conv1d") || has("ssm_a") ||
+        has("ssm_dt") || has("exp_probs_b")) {
+        return false;
+    }
+    return true;
+}
+
+std::vector<std::uint8_t> quantize_16bit_to_q8_0(const void* src,
+                                                 std::size_t n_elements,
+                                                 GgmlType src_type) {
+    if ((n_elements % 32u) != 0u) {
+        throw WeightPackError("quantize_16bit_to_q8_0: element count must be a multiple of 32");
+    }
+    if (src_type != GgmlType::F16 && src_type != GgmlType::BF16) {
+        throw WeightPackError("quantize_16bit_to_q8_0: expected F16 or BF16 source tensor");
+    }
+    const std::size_t n_blocks = n_elements / 32u;
+    std::vector<std::uint8_t> out(n_blocks * 34u, 0);
+    const auto* raw = static_cast<const std::uint16_t*>(src);
+
+    auto decode_one = [src_type](std::uint16_t bits) -> float {
+        if (src_type == GgmlType::F16) {
+            __fp16 h;
+            std::memcpy(&h, &bits, 2);
+            return static_cast<float>(h);
+        }
+        const std::uint32_t f32_bits = static_cast<std::uint32_t>(bits) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &f32_bits, 4);
+        return f;
+    };
+
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        float vals[32];
+        float amax = 0.0f;
+        for (std::size_t i = 0; i < 32; ++i) {
+            const float v = decode_one(raw[b * 32u + i]);
+            vals[i] = v;
+            amax = std::max(amax, std::fabs(v));
+        }
+        const float d = amax / 127.0f;
+        const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        const __fp16 d_f16 = static_cast<__fp16>(d);
+        std::uint8_t* dst = out.data() + b * 34u;
+        std::memcpy(dst, &d_f16, 2);
+        auto* q = reinterpret_cast<std::int8_t*>(dst + 2);
+        for (std::size_t i = 0; i < 32; ++i) {
+            const float scaled = std::round(vals[i] * id);
+            q[i] = static_cast<std::int8_t>(std::clamp(scaled, -127.0f, 127.0f));
+        }
+    }
+    return out;
+}
+
 PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
                                const std::filesystem::path& output_m1pack,
                                const PackOptions& options) {
@@ -374,24 +440,41 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
                                                       kWeightPackPageSize);
 
     std::vector<M1PackDenseEntry> dense_entries;
+    std::vector<bool> dense_downcast;
     dense_entries.reserve(dense_src.size());
+    dense_downcast.reserve(dense_src.size());
+    std::uint64_t downcast_count = 0;
+    std::uint64_t downcast_bytes_saved = 0;
     std::uint64_t dense_cursor = 0;
     for (const TensorDescriptor* t : dense_src) {
         if (t->name.size() >= sizeof(M1PackDenseEntry::name)) {
             throw WeightPackError("tensor name exceeds 127 bytes: " + t->name);
         }
+        const bool do_q8 = options.quantize_shared_q8 &&
+                           is_eligible_for_shared_q8(*t, options.quantize_shared_min_bytes);
         dense_cursor = align_up(dense_cursor, kDenseTensorAlignment);
         M1PackDenseEntry entry{};
         std::memcpy(entry.name, t->name.data(), t->name.size());
         entry.n_dims = t->n_dims;
-        entry.type = static_cast<std::uint32_t>(t->type);
         for (std::uint32_t d = 0; d < 4; ++d) {
             entry.dims[d] = t->dims[d];
         }
         entry.region_offset = dense_cursor;
-        entry.byte_size = t->byte_size;
+        if (do_q8) {
+            const std::uint64_t q8_bytes = (t->dims[0] / 32ULL) * t->dims[1] * 34ULL;
+            entry.type = static_cast<std::uint32_t>(GgmlType::Q8_0);
+            entry.byte_size = q8_bytes;
+            ++downcast_count;
+            if (t->byte_size > q8_bytes) {
+                downcast_bytes_saved += (t->byte_size - q8_bytes);
+            }
+        } else {
+            entry.type = static_cast<std::uint32_t>(t->type);
+            entry.byte_size = t->byte_size;
+        }
         dense_entries.push_back(entry);
-        dense_cursor += t->byte_size;
+        dense_downcast.push_back(do_q8);
+        dense_cursor += entry.byte_size;
     }
     const std::uint64_t dense_region_size = align_up(dense_cursor, kWeightPackPageSize);
 
@@ -543,8 +626,26 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
                 write_zeros(out_fd.fd, entry.region_offset - written_dense, scratch);
                 written_dense = entry.region_offset;
             }
-            copy_file_range(src_fds.fd(dense_src[i]->shard), dense_src[i]->file_offset,
-                            out_fd.fd, entry.byte_size, scratch);
+            if (dense_downcast[i]) {
+                const TensorDescriptor* t = dense_src[i];
+                const std::uint64_t row_elems = t->dims[0];
+                const std::uint64_t row_src_bytes = row_elems * 2ULL;
+                const std::uint64_t rows = t->dims[1];
+                std::vector<std::uint8_t> row_buf(static_cast<std::size_t>(row_src_bytes));
+                for (std::uint64_t r = 0; r < rows; ++r) {
+                    if (!pread_exact(src_fds.fd(t->shard), row_buf.data(),
+                                     static_cast<std::size_t>(row_src_bytes),
+                                     t->file_offset + r * row_src_bytes)) {
+                        throw WeightPackError("short read while downcasting " + t->name);
+                    }
+                    const auto q8_row = quantize_16bit_to_q8_0(
+                        row_buf.data(), static_cast<std::size_t>(row_elems), t->type);
+                    write_exact(out_fd.fd, q8_row.data(), q8_row.size());
+                }
+            } else {
+                copy_file_range(src_fds.fd(dense_src[i]->shard), dense_src[i]->file_offset,
+                                out_fd.fd, entry.byte_size, scratch);
+            }
             written_dense += entry.byte_size;
         }
         if (dense_region_size > written_dense) {
@@ -611,6 +712,8 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
     result.expert_region_size = expert_region_size;
     result.ple_extent_count = ple_entries.size();
     result.ple_region_size = ple_region_size;
+    result.downcast_tensor_count = downcast_count;
+    result.downcast_bytes_saved = downcast_bytes_saved;
     result.total_file_size = total_file_size;
     result.checksum = hdr.checksum;
     return result;
@@ -656,7 +759,41 @@ bool verify_pack_bit_parity(const std::filesystem::path& gguf_path,
 
     for (const auto& dt : wp.dense_tensors()) {
         const auto* st = src.find_tensor(dt.name);
-        if (!st || st->byte_size != dt.byte_size || st->type != dt.type) {
+        if (!st) {
+            return fail();
+        }
+        const bool is_q8_downcast =
+            dt.type == GgmlType::Q8_0 &&
+            (st->type == GgmlType::F16 || st->type == GgmlType::BF16) &&
+            is_eligible_for_shared_q8(*st, 0u);
+        if (is_q8_downcast) {
+            const std::uint64_t row_elems = st->dims[0];
+            const std::uint64_t row_src_bytes = row_elems * 2ULL;
+            const std::uint64_t row_q8_bytes = (row_elems / 32ULL) * 34ULL;
+            const std::uint64_t rows = st->dims[1];
+            if (dt.byte_size != row_q8_bytes * rows) {
+                return fail();
+            }
+            std::vector<std::uint8_t> row_src(static_cast<std::size_t>(row_src_bytes));
+            std::vector<std::uint8_t> row_dst(static_cast<std::size_t>(row_q8_bytes));
+            for (std::uint64_t r = 0; r < rows; ++r) {
+                if (!pread_exact(src_fds[st->shard], row_src.data(),
+                                 static_cast<std::size_t>(row_src_bytes),
+                                 st->file_offset + r * row_src_bytes) ||
+                    !pread_exact(dst_fd, row_dst.data(),
+                                 static_cast<std::size_t>(row_q8_bytes),
+                                 dt.file_offset + r * row_q8_bytes)) {
+                    return fail();
+                }
+                const auto expected = quantize_16bit_to_q8_0(
+                    row_src.data(), static_cast<std::size_t>(row_elems), st->type);
+                if (std::memcmp(expected.data(), row_dst.data(), expected.size()) != 0) {
+                    return fail();
+                }
+            }
+            continue;
+        }
+        if (st->byte_size != dt.byte_size || st->type != dt.type) {
             return fail();
         }
         std::uint64_t rem = dt.byte_size;

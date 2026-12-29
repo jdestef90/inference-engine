@@ -1033,4 +1033,161 @@ TEST_CASE("verify_pack_bit_parity streams multi-chunk PLE extents across 4 MiB b
     CHECK_FALSE(verify_pack_bit_parity(shard0_path, m1pack_path));
 }
 
+TEST_CASE("is_eligible_for_shared_q8 filters norms, biases, routers, and embeddings (#347)") {
+    auto make_td = [](const char* name, std::uint32_t n_dims, std::uint64_t ne0,
+                      std::uint64_t ne1, GgmlType type, std::uint64_t bytes) {
+        TensorDescriptor td;
+        td.name = name;
+        td.n_dims = n_dims;
+        td.dims = {ne0, ne1, 1, 1};
+        td.type = type;
+        td.byte_size = bytes;
+        return td;
+    };
+
+    const std::uint64_t big = 512ULL * 1024ULL;
+    CHECK(is_eligible_for_shared_q8(
+        make_td("blk.0.attn_q.weight", 2, 512, 512, GgmlType::F16, big)));
+    CHECK(is_eligible_for_shared_q8(
+        make_td("blk.0.ffn_gate_shexp.weight", 2, 512, 512, GgmlType::BF16, big)));
+    CHECK(is_eligible_for_shared_q8(
+        make_td("per_layer_model_proj.weight", 2, 512, 512, GgmlType::BF16, big)));
+
+    // Excluded categories.
+    CHECK_FALSE(is_eligible_for_shared_q8(
+        make_td("blk.0.attn_norm.weight", 2, 512, 512, GgmlType::F16, big)));
+    CHECK_FALSE(is_eligible_for_shared_q8(
+        make_td("blk.0.attn_q.bias", 2, 512, 512, GgmlType::F16, big)));
+    CHECK_FALSE(is_eligible_for_shared_q8(
+        make_td("blk.0.ffn_gate_inp.weight", 2, 512, 512, GgmlType::F16, big)));
+    CHECK_FALSE(is_eligible_for_shared_q8(
+        make_td("token_embd.weight", 2, 512, 512, GgmlType::F16, big)));
+    CHECK_FALSE(is_eligible_for_shared_q8(
+        make_td("blk.0.attn_q.weight", 2, 512, 512, GgmlType::Q8_0, big)));
+    CHECK_FALSE(is_eligible_for_shared_q8(
+        make_td("blk.0.attn_q.weight", 1, 512, 1, GgmlType::F16, big)));
+    CHECK_FALSE(is_eligible_for_shared_q8(
+        make_td("blk.0.attn_q.weight", 2, 500, 512, GgmlType::F16, big)));
+    CHECK_FALSE(is_eligible_for_shared_q8(
+        make_td("blk.0.attn_q.weight", 2, 512, 512, GgmlType::F16, 1024)));
+}
+
+TEST_CASE("quantize_16bit_to_q8_0 cosine >= 0.999 for F16 and BF16 (#347)") {
+    constexpr std::size_t n = 4096;
+    auto check_type = [&](GgmlType type) {
+        std::vector<std::uint16_t> src(n);
+        std::vector<float> ref(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const float v = std::sin(static_cast<float>(i) * 0.137f) * 0.5f +
+                            std::cos(static_cast<float>(i) * 0.031f) * 0.25f;
+            if (type == GgmlType::F16) {
+                __fp16 h = static_cast<__fp16>(v);
+                std::memcpy(&src[i], &h, 2);
+                ref[i] = static_cast<float>(h);
+            } else {
+                std::uint32_t f32_bits = 0;
+                std::memcpy(&f32_bits, &v, 4);
+                src[i] = static_cast<std::uint16_t>(f32_bits >> 16);
+                const std::uint32_t round_bits = static_cast<std::uint32_t>(src[i]) << 16;
+                std::memcpy(&ref[i], &round_bits, 4);
+            }
+        }
+        const auto q8 = quantize_16bit_to_q8_0(src.data(), n, type);
+        REQUIRE(q8.size() == (n / 32u) * 34u);
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (std::size_t b = 0; b < n / 32u; ++b) {
+            __fp16 d_h;
+            std::memcpy(&d_h, q8.data() + b * 34u, 2);
+            const float d = static_cast<float>(d_h);
+            const auto* q = reinterpret_cast<const std::int8_t*>(q8.data() + b * 34u + 2u);
+            for (std::size_t i = 0; i < 32u; ++i) {
+                const float dq = d * static_cast<float>(q[i]);
+                const float r = ref[b * 32u + i];
+                dot += static_cast<double>(dq) * static_cast<double>(r);
+                na += static_cast<double>(dq) * static_cast<double>(dq);
+                nb += static_cast<double>(r) * static_cast<double>(r);
+            }
+        }
+        const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb));
+        CHECK(cos_sim >= 0.999);
+    };
+    check_type(GgmlType::F16);
+    check_type(GgmlType::BF16);
+}
+
+TEST_CASE("pack_gguf_to_m1pack opt-in --quantize-shared-q8 round-trip and verify (#347)") {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "m1infer_shared_q8_test";
+    std::error_code mk_ec;
+    std::filesystem::remove_all(tmp_dir, mk_ec);
+    std::filesystem::create_directories(tmp_dir);
+    const auto gguf_path = tmp_dir / "model.gguf";
+    const auto lossless_path = tmp_dir / "lossless.m1pack";
+    const auto q8_path = tmp_dir / "q8.m1pack";
+
+    // Build a minimal GGUF with one eligible F16 tensor, one eligible BF16 tensor,
+    // and one norm tensor (must stay F32) + one router tensor (must stay F16).
+    const std::uint64_t rows = 512, cols = 256; // 256 KiB each in F16/BF16
+    GgufBuilder b;
+    b.write_header(3, 4, 2);
+    b.write_kv_string("general.architecture", "qwen4exp");
+    b.write_kv_u32("qwen4exp.block_count", 1);
+
+    const std::uint64_t sz_big = rows * cols * 2;
+    const std::uint64_t sz_norm = cols * 4;
+    std::uint64_t off = 0;
+    b.write_tensor_info("blk.0.attn_q.weight", {cols, rows}, GgmlType::F16, off);
+    off = ((off + sz_big + 31) / 32) * 32;
+    b.write_tensor_info("blk.0.ffn_gate_shexp.weight", {cols, rows}, GgmlType::BF16, off);
+    off = ((off + sz_big + 31) / 32) * 32;
+    b.write_tensor_info("blk.0.attn_norm.weight", {cols}, GgmlType::F32, off);
+    off = ((off + sz_norm + 31) / 32) * 32;
+    b.write_tensor_info("blk.0.ffn_gate_inp.weight", {cols, rows}, GgmlType::F16, off);
+    b.pad_to(32);
+
+    auto append_pattern = [&](std::uint64_t bytes, std::uint8_t seed) {
+        for (std::uint64_t i = 0; i < bytes; ++i) {
+            b.buf.push_back(static_cast<std::uint8_t>((i * 17u + seed) & 0x7Fu));
+        }
+        b.pad_to(32);
+    };
+    append_pattern(sz_big, 3);
+    append_pattern(sz_big, 11);
+    append_pattern(sz_norm, 23);
+    append_pattern(sz_big, 37);
+    {
+        std::ofstream f(gguf_path, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(b.buf.data()),
+                static_cast<std::streamsize>(b.buf.size()));
+    }
+
+    // Default pack is lossless (ADR-0003).
+    const PackResult r_lossless = pack_gguf_to_m1pack(gguf_path, lossless_path);
+    CHECK(r_lossless.downcast_tensor_count == 0);
+    CHECK(r_lossless.downcast_bytes_saved == 0);
+    CHECK(verify_pack_bit_parity(gguf_path, lossless_path));
+
+    // Opt-in Q8_0 pack downcasts only the 2 eligible tensors.
+    PackOptions opts;
+    opts.verify_after_write = true;
+    opts.quantize_shared_q8 = true;
+    opts.quantize_shared_min_bytes = 256ULL * 1024ULL;
+    const PackResult r_q8 = pack_gguf_to_m1pack(gguf_path, q8_path, opts);
+    CHECK(r_q8.downcast_tensor_count == 2);
+    CHECK(r_q8.downcast_bytes_saved > 0);
+    CHECK(verify_pack_bit_parity(gguf_path, q8_path));
+
+    const WeightPack wp = WeightPack::open(q8_path);
+    REQUIRE(wp.find_dense_tensor("blk.0.attn_q.weight") != nullptr);
+    CHECK(wp.find_dense_tensor("blk.0.attn_q.weight")->type == GgmlType::Q8_0);
+    REQUIRE(wp.find_dense_tensor("blk.0.ffn_gate_shexp.weight") != nullptr);
+    CHECK(wp.find_dense_tensor("blk.0.ffn_gate_shexp.weight")->type == GgmlType::Q8_0);
+    REQUIRE(wp.find_dense_tensor("blk.0.attn_norm.weight") != nullptr);
+    CHECK(wp.find_dense_tensor("blk.0.attn_norm.weight")->type == GgmlType::F32);
+    REQUIRE(wp.find_dense_tensor("blk.0.ffn_gate_inp.weight") != nullptr);
+    CHECK(wp.find_dense_tensor("blk.0.ffn_gate_inp.weight")->type == GgmlType::F16);
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
 } // namespace

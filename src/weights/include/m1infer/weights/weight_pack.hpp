@@ -63,6 +63,11 @@ struct ExpertExtent {
 
 struct PackOptions {
     bool verify_after_write = false;
+    // Opt-in offline downcasting of eligible 2D F16/BF16 non-routed dense,
+    // attention, shared-expert, and PLE projection weights to Q8_0 (#347).
+    // False by default to preserve ADR-0003's lossless bit-exact Weight Pack.
+    bool quantize_shared_q8 = false;
+    std::uint64_t quantize_shared_min_bytes = 256ULL * 1024ULL;
 };
 
 struct PackResult {
@@ -76,9 +81,24 @@ struct PackResult {
     std::uint64_t expert_region_size = 0;
     std::uint64_t ple_extent_count = 0;
     std::uint64_t ple_region_size = 0;
+    std::uint64_t downcast_tensor_count = 0;
+    std::uint64_t downcast_bytes_saved = 0;
     std::uint64_t total_file_size = 0;
     std::uint64_t checksum = 0;
 };
+
+// Returns true when a dense tensor is eligible for opt-in Q8_0 downcasting
+// (#347): 2D F16/BF16 weight tensor with row width divisible by 32, size >=
+// min_bytes, and not a norm, bias, router, scale, RoPE, conv, SSM param, or
+// token embedding tensor.
+bool is_eligible_for_shared_q8(const TensorDescriptor& t,
+                               std::uint64_t min_bytes = 256ULL * 1024ULL);
+
+// Quantizes `n_elements` (multiple of 32) from F16 or BF16 into Q8_0 blocks
+// (34 bytes per 32 elements: 2-byte F16 scale + 32 int8_t quants).
+std::vector<std::uint8_t> quantize_16bit_to_q8_0(const void* src,
+                                                 std::size_t n_elements,
+                                                 GgmlType src_type);
 
 // Losslessly repacks a GGUF v3 file into a 16 KiB-aligned .m1pack v2 Weight Pack.
 // Streams tensor data using a bounded I/O buffer (safe for 20+ GiB models on 16 GiB RAM).

@@ -204,6 +204,7 @@ std::string parse_globals(const std::vector<std::string>& args, GlobalOptions& o
 void print_pack_usage(std::ostream& out) {
     out << R"(Usage:
   m1infer pack <input.gguf> [-o <output.m1pack> | <output.m1pack>] [--verify]
+               [--quantize-shared-q8] [--quantize-shared-min-bytes <n>]
   m1infer pack <input.gguf> --ane [--ane-buckets <csv>] [--ane-layers <csv>]
                             [--ane-cache-dir <dir>]
 
@@ -413,6 +414,8 @@ int run_pack(const GlobalOptions&, const std::vector<std::string>& sub_args) {
     std::filesystem::path output_path;
     bool verify = false;
     bool build_ane = false;
+    bool quantize_shared_q8 = false;
+    std::uint64_t quantize_shared_min_bytes = 256ULL * 1024ULL;
     std::string ane_buckets_csv;
     std::string ane_layers_csv;
     std::filesystem::path ane_cache_dir;
@@ -425,6 +428,18 @@ int run_pack(const GlobalOptions&, const std::vector<std::string>& sub_args) {
         }
         if (arg == "--verify") {
             verify = true;
+            continue;
+        }
+        if (arg == "--quantize-shared-q8") {
+            quantize_shared_q8 = true;
+            continue;
+        }
+        if (arg == "--quantize-shared-min-bytes") {
+            if (i + 1 >= sub_args.size()) {
+                std::cerr << "m1infer pack: --quantize-shared-min-bytes requires a value\n";
+                return 2;
+            }
+            quantize_shared_min_bytes = std::stoull(sub_args[++i]);
             continue;
         }
         if (arg == "--ane") {
@@ -523,8 +538,12 @@ int run_pack(const GlobalOptions&, const std::vector<std::string>& sub_args) {
     }
 
     try {
+        m1infer::weights::PackOptions pack_opts;
+        pack_opts.verify_after_write = verify;
+        pack_opts.quantize_shared_q8 = quantize_shared_q8;
+        pack_opts.quantize_shared_min_bytes = quantize_shared_min_bytes;
         const auto res = m1infer::weights::pack_gguf_to_m1pack(
-            input_path, output_path, {.verify_after_write = verify});
+            input_path, output_path, pack_opts);
         std::cout << "packed " << res.output_path.string()
                   << " arch=" << res.architecture
                   << " layers=" << res.layer_count
@@ -535,6 +554,8 @@ int run_pack(const GlobalOptions&, const std::vector<std::string>& sub_args) {
                   << " dense_bytes=" << res.dense_region_size
                   << " expert_bytes=" << res.expert_region_size
                   << " ple_bytes=" << res.ple_region_size
+                  << " downcast_tensors=" << res.downcast_tensor_count
+                  << " saved_bytes=" << res.downcast_bytes_saved
                   << " total_bytes=" << res.total_file_size
                   << " xxhash64=0x" << std::hex << std::setw(16) << std::setfill('0')
                   << res.checksum << std::dec << "\n";
