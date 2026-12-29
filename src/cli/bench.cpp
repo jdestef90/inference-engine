@@ -563,6 +563,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
                     if (spec_hybrid) {
                         m1infer::core::Qwen4ExpHybridSpecConfig hcfg;
+                        hcfg.adaptive.enabled = spec_k_cfg.enabled;
                         hcfg.adaptive.max_k = spec_k;
                         hcfg.max_draft_k = spec_k;
                         hcfg.suffix.max_k = spec_k;
@@ -625,6 +626,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                                   << "\n";
                     } else if (runner.has_nextn_body()) {
                         m1infer::core::AdaptiveSpecConfig acfg;
+                        acfg.enabled = spec_k_cfg.enabled;
                         acfg.max_k = spec_k;
                         m1infer::core::Qwen4ExpSpeculativeSession spec(runner, nextn_head, acfg);
                         auto mtp_state = runner.create_nextn_state(max_seq);
@@ -674,6 +676,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                                   << "\n";
                     } else {
                         m1infer::core::AdaptiveSpecConfig acfg;
+                        acfg.enabled = spec_k_cfg.enabled;
                         acfg.max_k = spec_k;
                         m1infer::core::Qwen4ExpSpeculativeSession spec(runner, nextn_head, acfg);
                         auto mtp_state = nextn_head.create_state(max_seq);
