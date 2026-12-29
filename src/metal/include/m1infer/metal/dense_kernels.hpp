@@ -373,6 +373,37 @@ public:
                             bool has_weight = true,
                             bool sigmoid_mul = false);
 
+    // True if `wtype` has a fused [residual_add +] RMSNorm + linear kernel (#338)
+    // for M = 1..8 (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL).
+    static bool supports_rmsnorm_linear(QuantType wtype);
+
+    // Fused [residual_add +] RMSNorm + small-M (1..8) quantized linear projection (#338).
+    // Computes: y = norm(x + residual_scale * res) * W^T
+    void encode_rmsnorm_linear(void* command_buffer,
+                               QuantType wtype,
+                               const void* W_buf,
+                               std::size_t W_offset,
+                               const void* x_buf,
+                               std::size_t x_offset,
+                               const void* norm_w_buf,
+                               std::size_t norm_w_offset,
+                               const void* res_buf,
+                               std::size_t res_offset,
+                               void* y_buf,
+                               std::size_t y_offset,
+                               std::uint32_t M,
+                               std::uint32_t N,
+                               std::uint32_t K,
+                               float eps,
+                               float weight_offset = 0.0f,
+                               float residual_scale = 1.0f,
+                               bool x_is_f16 = true,
+                               bool norm_w_is_f16 = false,
+                               bool res_is_f16 = true,
+                               bool y_is_f16 = true,
+                               bool has_norm_weight = true,
+                               bool has_residual = false);
+
     // Encodes a GPU blit of `bytes` from `src_buffer` at `src_offset` into a
     // fresh host-visible staging buffer on `command_buffer`, then commits and
     // waits it and returns the copied bytes. Must be encoded into the SAME

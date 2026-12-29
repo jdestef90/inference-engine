@@ -122,6 +122,17 @@ struct DeinterleaveParams {
 
 // Must match GemvMultiParams in shaders/15_gemv_batch.metal: same fields, same
 // order, all 32-bit. The static_asserts below pin the layout the shader reads.
+struct RmsNormGemvParams {
+    std::uint32_t M;
+    std::uint32_t N;
+    std::uint32_t K;
+    float eps;
+    float weight_offset;
+    float residual_scale;
+    std::uint32_t flags;
+};
+static_assert(sizeof(RmsNormGemvParams) == 28, "RmsNormGemvParams layout drifted from shader");
+
 struct GemvMultiParams {
     std::uint32_t K;
     std::uint32_t flags;
@@ -1071,6 +1082,86 @@ void DenseKernels::encode_rmsnorm_mul(void* command_buffer,
 
     [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+bool DenseKernels::supports_rmsnorm_linear(QuantType wtype) {
+    switch (wtype) {
+        case QuantType::Q8_0:
+        case QuantType::Q4_K:
+        case QuantType::Q5_K:
+        case QuantType::Q6_K:
+        case QuantType::IQ4_XS:
+        case QuantType::IQ4_NL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void DenseKernels::encode_rmsnorm_linear(void* command_buffer,
+                                         QuantType wtype,
+                                         const void* W_buf,
+                                         std::size_t W_offset,
+                                         const void* x_buf,
+                                         std::size_t x_offset,
+                                         const void* norm_w_buf,
+                                         std::size_t norm_w_offset,
+                                         const void* res_buf,
+                                         std::size_t res_offset,
+                                         void* y_buf,
+                                         std::size_t y_offset,
+                                         std::uint32_t M,
+                                         std::uint32_t N,
+                                         std::uint32_t K,
+                                         float eps,
+                                         float weight_offset,
+                                         float residual_scale,
+                                         bool x_is_f16,
+                                         bool norm_w_is_f16,
+                                         bool res_is_f16,
+                                         bool y_is_f16,
+                                         bool has_norm_weight,
+                                         bool has_residual) {
+    if (M == 0 || N == 0 || K == 0) {
+        return;
+    }
+    if (M > 8u) {
+        throw std::invalid_argument("DenseKernels::encode_rmsnorm_linear: requires M <= 8");
+    }
+    if (!supports_rmsnorm_linear(wtype)) {
+        throw std::invalid_argument("DenseKernels::encode_rmsnorm_linear: unsupported QuantType");
+    }
+    id<MTLBuffer> W = (__bridge id<MTLBuffer>)const_cast<void*>(W_buf);
+    id<MTLBuffer> x = (__bridge id<MTLBuffer>)const_cast<void*>(x_buf);
+    id<MTLBuffer> nw = has_norm_weight ? (__bridge id<MTLBuffer>)const_cast<void*>(norm_w_buf) : x;
+    id<MTLBuffer> res = has_residual ? (__bridge id<MTLBuffer>)const_cast<void*>(res_buf) : x;
+    id<MTLBuffer> y = (__bridge id<MTLBuffer>)y_buf;
+
+    const std::string kname = "gemv_rmsnorm_" + std::string(quant_suffix(wtype));
+    id<MTLComputePipelineState> pso = impl_->pso(kname.c_str());
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:W offset:W_offset atIndex:0];
+    [enc setBuffer:x offset:x_offset atIndex:1];
+    [enc setBuffer:nw offset:has_norm_weight ? norm_w_offset : 0 atIndex:2];
+    [enc setBuffer:res offset:has_residual ? res_offset : 0 atIndex:3];
+    [enc setBuffer:y offset:y_offset atIndex:4];
+
+    const RmsNormGemvParams params{
+        M,
+        N,
+        K,
+        eps,
+        weight_offset,
+        residual_scale,
+        (x_is_f16 ? 1u : 0u) | (norm_w_is_f16 ? 2u : 0u) | (res_is_f16 ? 4u : 0u) |
+            (y_is_f16 ? 8u : 0u) | (has_norm_weight ? 16u : 0u) | (has_residual ? 32u : 0u),
+    };
+    [enc setBytes:&params length:sizeof(params) atIndex:5];
+    MTLSize tg = MTLSizeMake(128, 1, 1);
+    MTLSize grid = MTLSizeMake(ceil_div(N, 4u), 1, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 }
 
 void DenseKernels::encode_rope(void* command_buffer,

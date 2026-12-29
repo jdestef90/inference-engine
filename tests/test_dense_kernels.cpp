@@ -2563,3 +2563,91 @@ TEST_CASE("kernel_mul_mv_mma microbenchmark vs M=1 loop, gemv_batch, and wide GE
         }
     }
 }
+
+TEST_CASE("fused RMSNorm + optional residual_add linear parity across quant types (#338)") {
+    TestEnv env;
+    const QuantType qtypes[] = {QuantType::Q8_0, QuantType::Q4_K,
+                                QuantType::Q5_K, QuantType::Q6_K,
+                                QuantType::IQ4_XS, QuantType::IQ4_NL};
+    const std::uint32_t N = 37;
+    const std::uint32_t K = 512;
+    const float eps = 1e-6f;
+    const float weight_offset = 0.0f;
+    const float res_scale = 0.75f;
+
+    for (QuantType qt : qtypes) {
+        CHECK(DenseKernels::supports_rmsnorm_linear(qt));
+        const auto qdata = make_random_quant(qt, N, K, 8100 + static_cast<int>(qt));
+        ZeroCopyBuffer w_buf(qdata.bytes.size());
+        std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+
+        const auto norm_w = make_random_f32(K, 8200, 0.5f);
+        ZeroCopyBuffer nw_buf(norm_w.size() * sizeof(float));
+        std::memcpy(nw_buf.contents(), norm_w.data(), norm_w.size() * sizeof(float));
+
+        for (std::uint32_t M : {1u, 4u, 8u}) {
+            const auto x_f32 = make_random_f32(static_cast<std::size_t>(M) * K, 8300 + M, 0.5f);
+            const auto res_f32 = make_random_f32(static_cast<std::size_t>(M) * K, 8400 + M, 0.5f);
+            std::vector<std::uint16_t> x_f16(x_f32.size()), res_f16(res_f32.size());
+            for (std::size_t i = 0; i < x_f32.size(); ++i) {
+                x_f16[i] = f32_to_f16(x_f32[i]);
+                res_f16[i] = f32_to_f16(res_f32[i]);
+            }
+            ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer res_buf(res_f16.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer tmp_buf(x_f16.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer norm_buf(x_f16.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer y_ref(static_cast<std::size_t>(M) * N * sizeof(float));
+            ZeroCopyBuffer y_fused(static_cast<std::size_t>(M) * N * sizeof(float));
+            std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+            std::memcpy(res_buf.contents(), res_f16.data(), res_f16.size() * sizeof(std::uint16_t));
+
+            for (bool has_res : {false, true}) {
+                INFO("qt=" << quant_type_name(qt) << " M=" << M << " has_res=" << has_res);
+                void* cmd = env.kernels.new_command_buffer();
+                if (has_res) {
+                    env.kernels.encode_residual_add(cmd, x_buf.native_buffer(), 0,
+                                                    res_buf.native_buffer(), 0,
+                                                    tmp_buf.native_buffer(), 0,
+                                                    M * K, res_scale, true);
+                    env.kernels.encode_barrier(cmd);
+                    env.kernels.encode_rmsnorm(cmd, tmp_buf.native_buffer(), 0,
+                                               nw_buf.native_buffer(), 0,
+                                               norm_buf.native_buffer(), 0,
+                                               M, K, eps, weight_offset, true, false, true);
+                } else {
+                    env.kernels.encode_rmsnorm(cmd, x_buf.native_buffer(), 0,
+                                               nw_buf.native_buffer(), 0,
+                                               norm_buf.native_buffer(), 0,
+                                               M, K, eps, weight_offset, true, false, true);
+                }
+                env.kernels.encode_barrier(cmd);
+                env.kernels.encode_linear(cmd, qt, w_buf.native_buffer(), 0,
+                                          norm_buf.native_buffer(), 0,
+                                          y_ref.native_buffer(), 0,
+                                          M, N, K, true, false);
+                env.kernels.encode_rmsnorm_linear(
+                    cmd, qt, w_buf.native_buffer(), 0,
+                    x_buf.native_buffer(), 0,
+                    nw_buf.native_buffer(), 0,
+                    res_buf.native_buffer(), 0,
+                    y_fused.native_buffer(), 0,
+                    M, N, K, eps, weight_offset, res_scale,
+                    true, false, true, false, true, has_res);
+                env.kernels.commit_and_wait(cmd);
+
+                const float* r = static_cast<const float*>(y_ref.contents());
+                const float* f = static_cast<const float*>(y_fused.contents());
+                double dot = 0.0, nr = 0.0, nf = 0.0;
+                for (std::size_t i = 0; i < static_cast<std::size_t>(M) * N; ++i) {
+                    dot += double(r[i]) * double(f[i]);
+                    nr += double(r[i]) * double(r[i]);
+                    nf += double(f[i]) * double(f[i]);
+                }
+                const double cos = dot / (std::sqrt(nr) * std::sqrt(nf) + 1e-12);
+                INFO("cosine=" << cos);
+                CHECK(cos >= 0.9999);
+            }
+        }
+    }
+}
