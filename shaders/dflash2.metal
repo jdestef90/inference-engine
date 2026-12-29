@@ -255,11 +255,9 @@ kernel void dflash2_swa_gqa_attn_f16(
 // Small-batch Q4_0 GEMV: Y[M, N] = X[M, K] * W[N, K]^T (FP16 activations, FP32 acc).
 // GGML block_q4_0 layout (18 bytes per 32 elements):
 //   half scale (2 bytes) + 16 packed bytes where low nibble = q[i]+8, high = q[i+16]+8.
-// One thread per output row n; handles M <= 8 in a single weight pass.
-// 4 simdgroups (128 threads, 4 rows) per threadgroup; 4 lanes cooperate on each
-// 18-byte Q4_0 block (8 blocks in flight per simdgroup, matching gemv_batch_q8_0).
-// Each lane reads 4 packed bytes (4 lo + 4 hi weights) as 2 aligned ushorts and
-// uses vectorized half4 loads + hardware dot(float4, float4).
+// 4 simdgroups (128 threads) per threadgroup; each simdgroup computes 4 output
+// rows (16 rows/TG) so X[M, K] is loaded ONCE and reused across 4 rows (#345).
+// 4 lanes cooperate on each 18-byte Q4_0 block (8 blocks in flight per simdgroup).
 kernel void dflash2_gemv_batch_q4_0(
     device const uchar* w_bytes [[buffer(0)]],
     device const half* x [[buffer(1)]],
@@ -268,86 +266,90 @@ kernel void dflash2_gemv_batch_q4_0(
     uint tgpig [[threadgroup_position_in_grid]],
     uint tiisg [[thread_index_in_simdgroup]],
     uint sgitg [[simdgroup_index_in_threadgroup]]) {
-    const uint n = tgpig * 4u + sgitg;
-    if (n >= p.N) {
+    const uint n_base = (tgpig * 4u + sgitg) * 4u;
+    if (n_base >= p.N) {
         return;
     }
     const uint n_blocks = p.K / 32u;
     const ulong row_bytes = ulong(n_blocks) * 18ul;
-    const device uchar* row_ptr = w_bytes + ulong(n) * row_bytes;
     const uint M = min(p.M, 8u);
 
     const uint ib_local = tiisg >> 2u;   // 0..7
     const uint t4 = tiisg & 3u;          // 0..3
     const uint il = t4 * 4u;             // 0, 4, 8, 12
 
-    float4 sum_a = 0.0f;
-    float4 sum_b = 0.0f;
+    const bool v0 = (n_base + 0u) < p.N;
+    const bool v1 = (n_base + 1u) < p.N;
+    const bool v2 = (n_base + 2u) < p.N;
+    const bool v3 = (n_base + 3u) < p.N;
+    const device uchar* rp0 = w_bytes + ulong(n_base + 0u) * row_bytes;
+    const device uchar* rp1 = w_bytes + ulong(n_base + 1u) * row_bytes;
+    const device uchar* rp2 = w_bytes + ulong(n_base + 2u) * row_bytes;
+    const device uchar* rp3 = w_bytes + ulong(n_base + 3u) * row_bytes;
+
+    float4 sa0 = 0.0f, sb0 = 0.0f;
+    float4 sa1 = 0.0f, sb1 = 0.0f;
+    float4 sa2 = 0.0f, sb2 = 0.0f;
+    float4 sa3 = 0.0f, sb3 = 0.0f;
 
     for (uint b = ib_local; b < n_blocks; b += 8u) {
-        const device ushort* blk16 = reinterpret_cast<const device ushort*>(row_ptr + ulong(b) * 18ul);
-        const float d = float(as_type<half>(blk16[0]));
-        const ushort p0 = blk16[1u + t4 * 2u];
-        const ushort p1 = blk16[2u + t4 * 2u];
-        const uint32_t u = uint32_t(p0) | (uint32_t(p1) << 16u);
-        const uchar4 q = as_type<uchar4>(u);
-        const float4 q_lo = float4(int4(q & 0x0Fu) - 8);
-        const float4 q_hi = float4(int4((q >> 4u) & 0x0Fu) - 8);
+        const ulong boff = ulong(b) * 18ul;
         const uint k_base = b * 32u + il;
 
-        if (M > 0u) {
-            const uint2 xv_lo = *reinterpret_cast<const device uint2*>(x + k_base);
-            const uint2 xv_hi = *reinterpret_cast<const device uint2*>(x + k_base + 16u);
-            sum_a.x += d * (dot(q_lo, float4(as_type<half4>(xv_lo))) + dot(q_hi, float4(as_type<half4>(xv_hi))));
+        float4 xlo[8];
+        float4 xhi[8];
+        for (uint m = 0u; m < M; ++m) {
+            const ulong xoff = ulong(m) * p.K + k_base;
+            xlo[m] = float4(as_type<half4>(*reinterpret_cast<const device uint2*>(x + xoff)));
+            xhi[m] = float4(as_type<half4>(*reinterpret_cast<const device uint2*>(x + xoff + 16u)));
         }
-        if (M > 1u) {
-            const uint2 xv_lo = *reinterpret_cast<const device uint2*>(x + ulong(p.K) + k_base);
-            const uint2 xv_hi = *reinterpret_cast<const device uint2*>(x + ulong(p.K) + k_base + 16u);
-            sum_a.y += d * (dot(q_lo, float4(as_type<half4>(xv_lo))) + dot(q_hi, float4(as_type<half4>(xv_hi))));
-        }
-        if (M > 2u) {
-            const uint2 xv_lo = *reinterpret_cast<const device uint2*>(x + 2ul * p.K + k_base);
-            const uint2 xv_hi = *reinterpret_cast<const device uint2*>(x + 2ul * p.K + k_base + 16u);
-            sum_a.z += d * (dot(q_lo, float4(as_type<half4>(xv_lo))) + dot(q_hi, float4(as_type<half4>(xv_hi))));
-        }
-        if (M > 3u) {
-            const uint2 xv_lo = *reinterpret_cast<const device uint2*>(x + 3ul * p.K + k_base);
-            const uint2 xv_hi = *reinterpret_cast<const device uint2*>(x + 3ul * p.K + k_base + 16u);
-            sum_a.w += d * (dot(q_lo, float4(as_type<half4>(xv_lo))) + dot(q_hi, float4(as_type<half4>(xv_hi))));
-        }
-        if (M > 4u) {
-            const uint2 xv_lo = *reinterpret_cast<const device uint2*>(x + 4ul * p.K + k_base);
-            const uint2 xv_hi = *reinterpret_cast<const device uint2*>(x + 4ul * p.K + k_base + 16u);
-            sum_b.x += d * (dot(q_lo, float4(as_type<half4>(xv_lo))) + dot(q_hi, float4(as_type<half4>(xv_hi))));
-        }
-        if (M > 5u) {
-            const uint2 xv_lo = *reinterpret_cast<const device uint2*>(x + 5ul * p.K + k_base);
-            const uint2 xv_hi = *reinterpret_cast<const device uint2*>(x + 5ul * p.K + k_base + 16u);
-            sum_b.y += d * (dot(q_lo, float4(as_type<half4>(xv_lo))) + dot(q_hi, float4(as_type<half4>(xv_hi))));
-        }
-        if (M > 6u) {
-            const uint2 xv_lo = *reinterpret_cast<const device uint2*>(x + 6ul * p.K + k_base);
-            const uint2 xv_hi = *reinterpret_cast<const device uint2*>(x + 6ul * p.K + k_base + 16u);
-            sum_b.z += d * (dot(q_lo, float4(as_type<half4>(xv_lo))) + dot(q_hi, float4(as_type<half4>(xv_hi))));
-        }
-        if (M > 7u) {
-            const uint2 xv_lo = *reinterpret_cast<const device uint2*>(x + 7ul * p.K + k_base);
-            const uint2 xv_hi = *reinterpret_cast<const device uint2*>(x + 7ul * p.K + k_base + 16u);
-            sum_b.w += d * (dot(q_lo, float4(as_type<half4>(xv_lo))) + dot(q_hi, float4(as_type<half4>(xv_hi))));
-        }
+
+        #define DFLASH2_Q40_ROW(VALID, RP, SA, SB)                                               \
+            if (VALID) {                                                                         \
+                const device ushort* blk16 = reinterpret_cast<const device ushort*>((RP) + boff);\
+                const float d = float(as_type<half>(blk16[0]));                                  \
+                const uint32_t u = uint32_t(blk16[1u + t4 * 2u]) |                               \
+                                   (uint32_t(blk16[2u + t4 * 2u]) << 16u);                       \
+                const uchar4 q = as_type<uchar4>(u);                                             \
+                const float4 q_lo = float4(int4(q & 0x0Fu) - 8);                                 \
+                const float4 q_hi = float4(int4((q >> 4u) & 0x0Fu) - 8);                         \
+                if (M > 0u) (SA).x += d * (dot(q_lo, xlo[0]) + dot(q_hi, xhi[0]));               \
+                if (M > 1u) (SA).y += d * (dot(q_lo, xlo[1]) + dot(q_hi, xhi[1]));               \
+                if (M > 2u) (SA).z += d * (dot(q_lo, xlo[2]) + dot(q_hi, xhi[2]));               \
+                if (M > 3u) (SA).w += d * (dot(q_lo, xlo[3]) + dot(q_hi, xhi[3]));               \
+                if (M > 4u) (SB).x += d * (dot(q_lo, xlo[4]) + dot(q_hi, xhi[4]));               \
+                if (M > 5u) (SB).y += d * (dot(q_lo, xlo[5]) + dot(q_hi, xhi[5]));               \
+                if (M > 6u) (SB).z += d * (dot(q_lo, xlo[6]) + dot(q_hi, xhi[6]));               \
+                if (M > 7u) (SB).w += d * (dot(q_lo, xlo[7]) + dot(q_hi, xhi[7]));               \
+            }
+
+        DFLASH2_Q40_ROW(v0, rp0, sa0, sb0)
+        DFLASH2_Q40_ROW(v1, rp1, sa1, sb1)
+        DFLASH2_Q40_ROW(v2, rp2, sa2, sb2)
+        DFLASH2_Q40_ROW(v3, rp3, sa3, sb3)
+        #undef DFLASH2_Q40_ROW
     }
 
-    const float4 red_a = simd_sum(sum_a);
-    const float4 red_b = simd_sum(sum_b);
-    if (tiisg == 0u) {
-        const bool add = (p.add_to_y != 0u);
-        if (M > 0u) { const ulong i = n; y[i] = add ? half(float(y[i]) + red_a.x) : half(red_a.x); }
-        if (M > 1u) { const ulong i = ulong(p.N) + n; y[i] = add ? half(float(y[i]) + red_a.y) : half(red_a.y); }
-        if (M > 2u) { const ulong i = 2ul * p.N + n; y[i] = add ? half(float(y[i]) + red_a.z) : half(red_a.z); }
-        if (M > 3u) { const ulong i = 3ul * p.N + n; y[i] = add ? half(float(y[i]) + red_a.w) : half(red_a.w); }
-        if (M > 4u) { const ulong i = 4ul * p.N + n; y[i] = add ? half(float(y[i]) + red_b.x) : half(red_b.x); }
-        if (M > 5u) { const ulong i = 5ul * p.N + n; y[i] = add ? half(float(y[i]) + red_b.y) : half(red_b.y); }
-        if (M > 6u) { const ulong i = 6ul * p.N + n; y[i] = add ? half(float(y[i]) + red_b.z) : half(red_b.z); }
-        if (M > 7u) { const ulong i = 7ul * p.N + n; y[i] = add ? half(float(y[i]) + red_b.w) : half(red_b.w); }
-    }
+    const bool add = (p.add_to_y != 0u);
+    #define DFLASH2_Q40_STORE(VALID, ROW, SA, SB)                                                \
+        if (VALID) {                                                                             \
+            const float4 ra = simd_sum(SA);                                                      \
+            const float4 rb = simd_sum(SB);                                                      \
+            if (tiisg == 0u) {                                                                   \
+                if (M > 0u) { const ulong i = (ROW); y[i] = add ? half(float(y[i]) + ra.x) : half(ra.x); } \
+                if (M > 1u) { const ulong i = ulong(p.N) + (ROW); y[i] = add ? half(float(y[i]) + ra.y) : half(ra.y); } \
+                if (M > 2u) { const ulong i = 2ul * p.N + (ROW); y[i] = add ? half(float(y[i]) + ra.z) : half(ra.z); } \
+                if (M > 3u) { const ulong i = 3ul * p.N + (ROW); y[i] = add ? half(float(y[i]) + ra.w) : half(ra.w); } \
+                if (M > 4u) { const ulong i = 4ul * p.N + (ROW); y[i] = add ? half(float(y[i]) + rb.x) : half(rb.x); } \
+                if (M > 5u) { const ulong i = 5ul * p.N + (ROW); y[i] = add ? half(float(y[i]) + rb.y) : half(rb.y); } \
+                if (M > 6u) { const ulong i = 6ul * p.N + (ROW); y[i] = add ? half(float(y[i]) + rb.z) : half(rb.z); } \
+                if (M > 7u) { const ulong i = 7ul * p.N + (ROW); y[i] = add ? half(float(y[i]) + rb.w) : half(rb.w); } \
+            }                                                                                    \
+        }
+
+    DFLASH2_Q40_STORE(v0, n_base + 0u, sa0, sb0)
+    DFLASH2_Q40_STORE(v1, n_base + 1u, sa1, sb1)
+    DFLASH2_Q40_STORE(v2, n_base + 2u, sa2, sb2)
+    DFLASH2_Q40_STORE(v3, n_base + 3u, sa3, sb3)
+    #undef DFLASH2_Q40_STORE
 }

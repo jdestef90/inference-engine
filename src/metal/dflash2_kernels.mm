@@ -257,7 +257,7 @@ void DFlash2Kernels::encode_gemv_batch_q4_0(void* encoder_or_cb,
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(x_buf) offset:x_offset atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)y_buf offset:y_offset atIndex:2];
     [enc setBytes:&p length:sizeof(p) atIndex:3];
-    constexpr std::uint32_t kRowsPerTG = 4u;
+    constexpr std::uint32_t kRowsPerTG = 16u;
     constexpr std::uint32_t kThreadsPerTG = 128u;
     [enc dispatchThreadgroups:MTLSizeMake((N + kRowsPerTG - 1u) / kRowsPerTG, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(kThreadsPerTG, 1, 1)];
