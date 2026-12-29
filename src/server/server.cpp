@@ -579,10 +579,18 @@ bool HttpServer::start() {
 
     impl_->idle_stop.store(false);
     impl_->idle_thread = std::thread([this] {
+        auto last_pressure_check = std::chrono::steady_clock::now();
         while (!impl_->idle_stop.load()) {
             try {
                 if (impl_->coordinator->tick_idle()) {
                     logger_.info("idle eviction unloaded the resident model");
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last_pressure_check >= std::chrono::seconds(5)) {
+                    last_pressure_check = now;
+                    if (impl_->coordinator->check_proactive_pressure()) {
+                        logger_.info("proactive memory trim fired (swap growth or low headroom)");
+                    }
                 }
             } catch (const std::exception&) {
             }

@@ -18,6 +18,7 @@ namespace {
 
 constexpr std::uint64_t kDenseTensorAlignment = 32;
 constexpr std::size_t kStreamBufferBytes = 8ULL * 1024 * 1024; // 8 MiB bounded copy buffer
+constexpr std::uint32_t kFlagQuantizedSharedQ8 = 1u << 0;      // #347 opt-in Q8_0 downcast
 
 #pragma pack(push, 1)
 struct M1PackHeader {
@@ -579,6 +580,9 @@ PackResult pack_gguf_to_m1pack(const std::filesystem::path& input_gguf,
     hdr.ple_extent_count = ple_entries.size();
     hdr.ple_region_offset = ple_region_offset;
     hdr.ple_region_size = ple_region_size;
+    if (downcast_count > 0) {
+        hdr.flags |= kFlagQuantizedSharedQ8;
+    }
     hdr.file_size = total_file_size;
     hdr.checksum = compute_index_checksum(hdr, dense_entries, expert_entries, ple_entries);
 
