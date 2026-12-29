@@ -242,6 +242,16 @@ HttpServer::HttpServer(ServerConfig cfg, std::unique_ptr<GenerationEngine> engin
     if (engine_ && cfg_.expert_cache_trim_callback) {
         engine_->set_expert_cache_trim_callback(cfg_.expert_cache_trim_callback);
     }
+    if (engine_) {
+        if (auto* ledger = engine_->memory_ledger(); ledger != nullptr) {
+            std::filesystem::path margin_path;
+            if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+                margin_path =
+                    std::filesystem::path(home) / ".cache" / "m1infer" / "host_headroom.txt";
+            }
+            impl_->coordinator->attach_memory_ledger(ledger, margin_path);
+        }
+    }
 }
 
 ModelCoordinator& HttpServer::coordinator() { return *impl_->coordinator; }

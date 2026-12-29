@@ -2250,6 +2250,8 @@ public:
         return ledger_.reserved_bytes();
     }
 
+    core::MemoryLedger* memory_ledger() override { return &ledger_; }
+
     std::size_t flush_prefix_state_on_shutdown() override {
         std::size_t n = 0;
         if (qwen35_) n += qwen35_->flush_prefix_state_on_shutdown();

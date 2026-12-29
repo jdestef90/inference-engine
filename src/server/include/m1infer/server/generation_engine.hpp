@@ -141,6 +141,8 @@ public:
     // case queue selection falls back explicitly to FIFO.
     virtual std::vector<std::int32_t> tokenize_prompt(const ModelEntry& entry,
                                                       std::string_view rendered_prompt);
+    // Optional Memory Ledger accessor for proactive soft-ceiling telemetry (#336).
+    virtual core::MemoryLedger* memory_ledger() { return nullptr; }
 
 protected:
     std::function<bool(std::size_t)> expert_cache_trim_callback_;
