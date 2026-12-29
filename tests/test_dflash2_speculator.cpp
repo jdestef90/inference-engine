@@ -97,13 +97,13 @@ public:
 
 } // namespace
 
-TEST_CASE("DFlash2Speculator defaults to max_k = 5 (M <= 6)") {
+TEST_CASE("DFlash2Speculator defaults to max_k = 3 (M <= 4 M1 Pareto peak)") {
     const auto cfg = AdaptiveSpecConfig::dflash2_default();
     CHECK(cfg.enabled);
     CHECK(cfg.mode == AdaptiveKMode::ThresholdGated);
-    CHECK(cfg.initial_k == 5);
+    CHECK(cfg.initial_k == 3);
     CHECK(cfg.min_k == 0);
-    CHECK(cfg.max_k == 5);
+    CHECK(cfg.max_k == 3);
     CHECK(DFlash2Speculator::default_suffix_config().max_k == 5);
 }
 
@@ -165,9 +165,9 @@ TEST_CASE("DFlash2Speculator suffix miss invokes DFlash 2 draft and handles part
     CHECK_FALSE(r.used_fallback);
     CHECK(r.rolled_back);
     CHECK(draft.draft_calls == 1);
-    CHECK(draft.last_draft_k == 5);
-    CHECK(target.last_batch.size() == 6); // M = K + 1 = 6
-    CHECK(r.drafted == 5);
+    CHECK(draft.last_draft_k == 3);
+    CHECK(target.last_batch.size() == 4); // M = K + 1 = 4
+    CHECK(r.drafted == 3);
     CHECK(r.accepted == 2);
     CHECK(r.emitted == std::vector<std::int32_t>{100, 101, 200});
     CHECK(target.last_admitted == 3); // anchor + 2 accepted drafts
@@ -238,9 +238,9 @@ TEST_CASE("DFlash2Speculator rollback_emitted_tail resets draft and trims replay
     CHECK(draft.reset_calls == 1);
 
     const auto r = spec.step(10);
-    CHECK(r.accepted == 4);
-    CHECK(r.emitted == std::vector<std::int32_t>{10, 20, 30, 40, 50});
-    CHECK(spec.position() == prefix.size() + 5);
+    CHECK(r.accepted == 3);
+    CHECK(r.emitted == std::vector<std::int32_t>{10, 20, 30, 40});
+    CHECK(spec.position() == prefix.size() + 4);
 
     // Mid-round stop token at emitted index 1 (token 20).
     const std::uint32_t rb_pos = spec.rollback_emitted_tail(1);
@@ -401,20 +401,20 @@ TEST_CASE("DFlash2Speculator dflash2_stats accumulates full-accept round") {
     spec.reset(prefix, pending);
 
     const auto r = spec.step(10);
-    CHECK(r.drafted == 5);
-    CHECK(r.accepted == 5);
-    CHECK(r.emitted.size() == 6);
+    CHECK(r.drafted == 3);
+    CHECK(r.accepted == 3);
+    CHECK(r.emitted.size() == 4);
 
     const auto& s = spec.dflash2_stats();
     CHECK(s.rounds == 1);
-    CHECK(s.drafted_tokens == 5);
-    CHECK(s.accepted_tokens == 5);
-    CHECK(s.emitted_tokens == 6);
+    CHECK(s.drafted_tokens == 3);
+    CHECK(s.accepted_tokens == 3);
+    CHECK(s.emitted_tokens == 4);
     CHECK(s.draft_ms >= 0.0);
     CHECK(s.verify_ms >= 0.0);
     CHECK(s.rollback_ms == 0.0);
     CHECK(s.acceptance_rate() == doctest::Approx(1.0));
-    CHECK(s.tokens_per_round() == doctest::Approx(6.0));
+    CHECK(s.tokens_per_round() == doctest::Approx(4.0));
 }
 
 TEST_CASE("DFlash2Speculator dflash2_stats accumulates partial-accept round") {
@@ -435,19 +435,19 @@ TEST_CASE("DFlash2Speculator dflash2_stats accumulates partial-accept round") {
     spec.reset(prefix, pending);
 
     const auto r = spec.step(10);
-    CHECK(r.drafted == 5);
+    CHECK(r.drafted == 3);
     CHECK(r.accepted == 2);
     CHECK(r.emitted == std::vector<std::int32_t>{100, 101, 200});
 
     const auto& s = spec.dflash2_stats();
     CHECK(s.rounds == 1);
-    CHECK(s.drafted_tokens == 5);
+    CHECK(s.drafted_tokens == 3);
     CHECK(s.accepted_tokens == 2);
     CHECK(s.emitted_tokens == 3);
     CHECK(s.draft_ms >= 0.0);
     CHECK(s.verify_ms >= 0.0);
     CHECK(s.rollback_ms >= 0.0);
-    CHECK(s.acceptance_rate() == doctest::Approx(0.4));
+    CHECK(s.acceptance_rate() == doctest::Approx(2.0 / 3.0));
     CHECK(s.tokens_per_round() == doctest::Approx(3.0));
 }
 

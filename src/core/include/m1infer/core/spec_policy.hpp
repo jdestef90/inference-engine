@@ -73,9 +73,9 @@ struct AdaptiveSpecConfig {
         AdaptiveSpecConfig cfg;
         cfg.mode = AdaptiveKMode::ThresholdGated;
         cfg.enabled = true;
-        cfg.initial_k = 5;
+        cfg.initial_k = 3;
         cfg.min_k = 0;
-        cfg.max_k = 5; // M <= 6 default for DFlash 2 (Spec #315 / Ticket #324)
+        cfg.max_k = 3; // Empirically optimal M <= 4 Pareto peak for DFlash 2 on M1 (#345)
         cfg.ema_alpha = 0.25;
         cfg.min_accept_for_k2 = 0.35;
         cfg.min_accept_for_k1 = 0.35;
