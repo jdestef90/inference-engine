@@ -77,6 +77,173 @@ kernel void moe_router_finalize(device const TopKCandidate* candidates [[buffer(
     miss_flag[0] = miss;
 }
 
+// Single-dispatch fused MoE router (#339): computes router logits (dot product
+// W * x with optional logit_scale), deterministic top-k selection (ties broken
+// by smaller expert ID), softmax/renormalization, optional slot-table
+// resolution + miss_flag (respecting active_k for #274 Decoupled
+// Renormalization) for E <= 512 and M = 1..8.
+struct MoERouterFusedParams {
+    uint num_tokens;
+    uint num_experts;
+    uint d_model;
+    uint top_k;
+    uint renormalize;
+    uint active_k;
+    uint x_is_f16;
+    uint w_is_f16;
+    uint write_slots;
+    uint write_logits;
+    float logit_scale;
+};
+
+kernel void moe_router_fused(device const void* w_buf [[buffer(0)]],
+                             device const void* x_buf [[buffer(1)]],
+                             device const MoEExpertSlot* slot_table [[buffer(2)]],
+                             device uint* topk_ids [[buffer(3)]],
+                             device float* topk_weights [[buffer(4)]],
+                             device MoEExpertSlot* topk_slots [[buffer(5)]],
+                             device uint* miss_flag [[buffer(6)]],
+                             device float* out_logits [[buffer(7)]],
+                             constant MoERouterFusedParams& p [[buffer(8)]],
+                             uint m [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    if (m >= p.num_tokens || p.num_experts == 0u || p.num_experts > 512u || p.top_k == 0u) {
+        return;
+    }
+
+    threadgroup float tg_logits[512];
+    const bool x_f16 = (p.x_is_f16 != 0u);
+    const bool w_f16 = (p.w_is_f16 != 0u);
+    const size_t x_row_base = size_t(m) * size_t(p.d_model);
+
+    // 1. Router projection: W[e, :] . x[m, :] * logit_scale
+    for (uint e = tid; e < p.num_experts; e += 256u) {
+        const size_t w_row_base = size_t(e) * size_t(p.d_model);
+        float acc = 0.0f;
+        uint d = 0u;
+        if (x_f16 && !w_f16) {
+            device const half* x = reinterpret_cast<device const half*>(x_buf) + x_row_base;
+            device const float* w = reinterpret_cast<device const float*>(w_buf) + w_row_base;
+            for (; d + 3u < p.d_model; d += 4u) {
+                const float4 xv = float4(*reinterpret_cast<device const half4*>(x + d));
+                const float4 wv = *reinterpret_cast<device const float4*>(w + d);
+                acc = fma(wv.x, xv.x, fma(wv.y, xv.y, fma(wv.z, xv.z, fma(wv.w, xv.w, acc))));
+            }
+            for (; d < p.d_model; ++d) {
+                acc = fma(w[d], float(x[d]), acc);
+            }
+        } else if (x_f16 && w_f16) {
+            device const half* x = reinterpret_cast<device const half*>(x_buf) + x_row_base;
+            device const half* w = reinterpret_cast<device const half*>(w_buf) + w_row_base;
+            for (; d + 3u < p.d_model; d += 4u) {
+                const float4 xv = float4(*reinterpret_cast<device const half4*>(x + d));
+                const float4 wv = float4(*reinterpret_cast<device const half4*>(w + d));
+                acc = fma(wv.x, xv.x, fma(wv.y, xv.y, fma(wv.z, xv.z, fma(wv.w, xv.w, acc))));
+            }
+            for (; d < p.d_model; ++d) {
+                acc = fma(float(w[d]), float(x[d]), acc);
+            }
+        } else if (!x_f16 && !w_f16) {
+            device const float* x = reinterpret_cast<device const float*>(x_buf) + x_row_base;
+            device const float* w = reinterpret_cast<device const float*>(w_buf) + w_row_base;
+            for (; d + 3u < p.d_model; d += 4u) {
+                const float4 xv = *reinterpret_cast<device const float4*>(x + d);
+                const float4 wv = *reinterpret_cast<device const float4*>(w + d);
+                acc = fma(wv.x, xv.x, fma(wv.y, xv.y, fma(wv.z, xv.z, fma(wv.w, xv.w, acc))));
+            }
+            for (; d < p.d_model; ++d) {
+                acc = fma(w[d], x[d], acc);
+            }
+        } else {
+            device const float* x = reinterpret_cast<device const float*>(x_buf) + x_row_base;
+            device const half* w = reinterpret_cast<device const half*>(w_buf) + w_row_base;
+            for (; d + 3u < p.d_model; d += 4u) {
+                const float4 xv = *reinterpret_cast<device const float4*>(x + d);
+                const float4 wv = float4(*reinterpret_cast<device const half4*>(w + d));
+                acc = fma(wv.x, xv.x, fma(wv.y, xv.y, fma(wv.z, xv.z, fma(wv.w, xv.w, acc))));
+            }
+            for (; d < p.d_model; ++d) {
+                acc = fma(float(w[d]), x[d], acc);
+            }
+        }
+        const float scaled = acc * p.logit_scale;
+        tg_logits[e] = scaled;
+        if (p.write_logits != 0u) {
+            out_logits[size_t(m) * size_t(p.num_experts) + e] = scaled;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. Deterministic top-k selection (ties broken by smaller expert ID) +
+    //    softmax/renormalization + optional slot resolution.
+    if (tid != 0u) return;
+
+    const uint k_count = min(p.top_k, min(p.num_experts, 16u));
+    float best_val[16];
+    uint best_id[16];
+    for (uint k = 0u; k < k_count; ++k) {
+        best_val[k] = -INFINITY;
+        best_id[k] = 0xFFFFFFFFu;
+    }
+
+    for (uint e = 0u; e < p.num_experts; ++e) {
+        const float v = tg_logits[e];
+        const float wv = best_val[k_count - 1u];
+        const uint wid = best_id[k_count - 1u];
+        if (v < wv || (v == wv && e >= wid)) {
+            continue;
+        }
+        uint pos = k_count - 1u;
+        while (pos > 0u) {
+            const float pv = best_val[pos - 1u];
+            const uint pid = best_id[pos - 1u];
+            if (v > pv || (v == pv && e < pid)) {
+                best_val[pos] = pv;
+                best_id[pos] = pid;
+                --pos;
+            } else {
+                break;
+            }
+        }
+        best_val[pos] = v;
+        best_id[pos] = e;
+    }
+
+    float max_logit = best_val[0];
+    float sum = 0.0f;
+    if (p.renormalize != 0u) {
+        for (uint k = 0u; k < k_count; ++k) {
+            sum += exp(best_val[k] - max_logit);
+        }
+    } else {
+        for (uint e = 0u; e < p.num_experts; ++e) {
+            max_logit = max(max_logit, tg_logits[e]);
+        }
+        for (uint e = 0u; e < p.num_experts; ++e) {
+            sum += exp(tg_logits[e] - max_logit);
+        }
+    }
+
+    const size_t out_base = size_t(m) * size_t(p.top_k);
+    const uint check_k = (p.active_k > 0u && p.active_k < k_count) ? p.active_k : k_count;
+    uint miss = 0u;
+    for (uint k = 0u; k < k_count; ++k) {
+        const uint expert_id = best_id[k];
+        topk_ids[out_base + k] = expert_id;
+        topk_weights[out_base + k] = exp(best_val[k] - max_logit) / sum;
+        if (p.write_slots != 0u) {
+            const MoEExpertSlot slot = slot_table[expert_id];
+            topk_slots[out_base + k] = slot;
+            if (k < check_k && slot.pool_id > 1u) {
+                miss = 1u;
+            }
+        }
+    }
+    if (p.write_slots != 0u && m == 0u) {
+        miss_flag[0] = miss;
+    }
+}
+
 inline float4 moe_load_act4_f32(device const void* buf, uint base_idx, bool is_f16) {
     if (is_f16) {
         device const half4* p = reinterpret_cast<device const half4*>(

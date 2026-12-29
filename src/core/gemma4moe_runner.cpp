@@ -726,22 +726,36 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             kernels_.encode_rmsnorm(enc, sb, off_hidden_, lw.router_scale.mtl_buffer,
                                     lw.router_scale.offset, sb, off_norm_, chunk_n, cfg_.d_model,
                                     cfg_.rms_norm_eps, 0.0f, true, false, true, true);
-            encode_linear(kernels_, enc, lw.router, sb, off_norm_, sb, off_router_logits_,
-                          chunk_n, true, false, act.prefill_math);
-            kernels_.encode_residual_add(enc, sb, off_zero_, sb, off_router_logits_, sb,
-                                         off_router_logits_, chunk_n * cfg_.n_experts,
-                                         inv_sqrt_d, false);
-            if (gpu_router) {
-                // Router top-k and expert row-offset resolution stay on the
-                // GPU, so a fully cache-hit layer never reads router logits
-                // back to the host.
-                kernels_.encode_barrier(enc);
-                kernels_.encode_topk(enc, sb, off_router_logits_, sb, off_router_candidates_, sb,
-                                     off_topk_scratch_, cfg_.n_experts, cfg_.top_k_experts, false);
-                moe_kernels_.encode_router_finalize(
-                    enc, sb, off_router_candidates_, sb, off_router_logits_, sb, rb.slot_table,
+            const bool can_fuse_router =
+                gpu_router && cfg_.n_experts <= 512u && cfg_.top_k_experts <= 16u && chunk_n <= 8u &&
+                (lw.router.qtype == metal::QuantType::F32 ||
+                 lw.router.qtype == metal::QuantType::F16);
+            if (can_fuse_router) {
+                moe_kernels_.encode_router_fused(
+                    enc, lw.router.mtl_buffer, lw.router.offset, sb, off_norm_, sb, rb.slot_table,
                     sb, rb.topk_ids, sb, rb.topk_weights, sb, rb.topk_slots, sb, rb.miss_flag,
-                    cfg_.n_experts, cfg_.top_k_experts, /*renormalize=*/true);
+                    /*out_logits_buf=*/sb, /*out_logits_offset=*/off_router_logits_,
+                    chunk_n, cfg_.n_experts, cfg_.d_model, cfg_.top_k_experts,
+                    /*renormalize=*/true, /*active_k=*/0u, /*x_is_f16=*/true,
+                    /*w_is_f16=*/lw.router.qtype == metal::QuantType::F16, inv_sqrt_d);
+            } else {
+                encode_linear(kernels_, enc, lw.router, sb, off_norm_, sb, off_router_logits_,
+                              chunk_n, true, false, act.prefill_math);
+                kernels_.encode_residual_add(enc, sb, off_zero_, sb, off_router_logits_, sb,
+                                             off_router_logits_, chunk_n * cfg_.n_experts,
+                                             inv_sqrt_d, false);
+                if (gpu_router) {
+                    // Router top-k and expert row-offset resolution stay on the
+                    // GPU, so a fully cache-hit layer never reads router logits
+                    // back to the host.
+                    kernels_.encode_barrier(enc);
+                    kernels_.encode_topk(enc, sb, off_router_logits_, sb, off_router_candidates_, sb,
+                                         off_topk_scratch_, cfg_.n_experts, cfg_.top_k_experts, false);
+                    moe_kernels_.encode_router_finalize(
+                        enc, sb, off_router_candidates_, sb, off_router_logits_, sb, rb.slot_table,
+                        sb, rb.topk_ids, sb, rb.topk_weights, sb, rb.topk_slots, sb, rb.miss_flag,
+                        cfg_.n_experts, cfg_.top_k_experts, /*renormalize=*/true);
+                }
             }
             kernels_.encode_rmsnorm(enc, sb, off_hidden_, lw.pre_ffw_norm_2.mtl_buffer,
                                     lw.pre_ffw_norm_2.offset, sb, off_moe_in_, chunk_n,

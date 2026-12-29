@@ -653,33 +653,48 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                             lw.post_attention_norm.offset, sb, off_norm_, M, cfg_.d_model,
                             cfg_.rms_norm_eps, 0.0f, true, false, true);
     kernels_.encode_barrier_if_concurrent(cmd_buf);
-    encode_linear(kernels_, cmd_buf, lw.router, sb, off_norm_, sb, off_router_logits_, M, true,
-                  false, prefill_math);
-    encode_linear(kernels_, cmd_buf, lw.shexp_gate_inp, sb, off_norm_, sb, off_shexp_scalar_, M,
-                  true, false, prefill_math);
-    if (gpu_router) {
-        // Router top-k and expert row-offset resolution stay on the GPU, so a
-        // fully cache-hit layer never reads router logits back to the host and
-        // batched verify (M = 2..8) uses bitwise-identical routing to M = 1.
-        kernels_.encode_barrier(cmd_buf);
-        const std::size_t n_exp = cfg_.n_experts;
-        const std::size_t top_k = cfg_.top_k_experts;
-        for (std::uint32_t t = 0; t < M; ++t) {
-            if (t > 0u) {
-                kernels_.encode_barrier(cmd_buf);
+    const bool can_fuse_router =
+        gpu_router && cfg_.n_experts <= 512u && cfg_.top_k_experts <= 16u && M <= 8u &&
+        (lw.router.qtype == metal::QuantType::F32 || lw.router.qtype == metal::QuantType::F16);
+    if (can_fuse_router) {
+        moe_kernels_.encode_router_fused(
+            cmd_buf, lw.router.mtl_buffer, lw.router.offset, sb, off_norm_, sb, rb.slot_table,
+            sb, rb.topk_ids, sb, rb.topk_weights, sb, rb.topk_slots, sb, rb.miss_flag,
+            /*out_logits_buf=*/sb, /*out_logits_offset=*/off_router_logits_,
+            M, cfg_.n_experts, cfg_.d_model, cfg_.top_k_experts, /*renormalize=*/true,
+            check_active_k, /*x_is_f16=*/true,
+            /*w_is_f16=*/lw.router.qtype == metal::QuantType::F16, /*logit_scale=*/1.0f);
+        encode_linear(kernels_, cmd_buf, lw.shexp_gate_inp, sb, off_norm_, sb, off_shexp_scalar_, M,
+                      true, false, prefill_math);
+    } else {
+        encode_linear(kernels_, cmd_buf, lw.router, sb, off_norm_, sb, off_router_logits_, M, true,
+                      false, prefill_math);
+        encode_linear(kernels_, cmd_buf, lw.shexp_gate_inp, sb, off_norm_, sb, off_shexp_scalar_, M,
+                      true, false, prefill_math);
+        if (gpu_router) {
+            // Router top-k and expert row-offset resolution stay on the GPU, so a
+            // fully cache-hit layer never reads router logits back to the host and
+            // batched verify (M = 2..8) uses bitwise-identical routing to M = 1.
+            kernels_.encode_barrier(cmd_buf);
+            const std::size_t n_exp = cfg_.n_experts;
+            const std::size_t top_k = cfg_.top_k_experts;
+            for (std::uint32_t t = 0; t < M; ++t) {
+                if (t > 0u) {
+                    kernels_.encode_barrier(cmd_buf);
+                }
+                const std::size_t logits_off_t =
+                    off_router_logits_ + static_cast<std::size_t>(t) * n_exp * sizeof(float);
+                kernels_.encode_topk(cmd_buf, sb, logits_off_t, sb, off_router_candidates_, sb,
+                                     off_topk_scratch_, cfg_.n_experts, cfg_.top_k_experts, false);
+                kernels_.encode_barrier_if_concurrent(cmd_buf);
+                moe_kernels_.encode_router_finalize(
+                    cmd_buf, sb, off_router_candidates_, sb, logits_off_t, sb, rb.slot_table,
+                    sb, rb.topk_ids + static_cast<std::size_t>(t) * top_k * sizeof(std::uint32_t),
+                    sb, rb.topk_weights + static_cast<std::size_t>(t) * top_k * sizeof(float),
+                    sb, rb.topk_slots + static_cast<std::size_t>(t) * top_k * sizeof(metal::MoEExpertSlot),
+                    sb, rb.miss_flag, cfg_.n_experts, cfg_.top_k_experts, /*renormalize=*/true,
+                    check_active_k);
             }
-            const std::size_t logits_off_t =
-                off_router_logits_ + static_cast<std::size_t>(t) * n_exp * sizeof(float);
-            kernels_.encode_topk(cmd_buf, sb, logits_off_t, sb, off_router_candidates_, sb,
-                                 off_topk_scratch_, cfg_.n_experts, cfg_.top_k_experts, false);
-            kernels_.encode_barrier_if_concurrent(cmd_buf);
-            moe_kernels_.encode_router_finalize(
-                cmd_buf, sb, off_router_candidates_, sb, logits_off_t, sb, rb.slot_table,
-                sb, rb.topk_ids + static_cast<std::size_t>(t) * top_k * sizeof(std::uint32_t),
-                sb, rb.topk_weights + static_cast<std::size_t>(t) * top_k * sizeof(float),
-                sb, rb.topk_slots + static_cast<std::size_t>(t) * top_k * sizeof(metal::MoEExpertSlot),
-                sb, rb.miss_flag, cfg_.n_experts, cfg_.top_k_experts, /*renormalize=*/true,
-                check_active_k);
         }
     }
 }

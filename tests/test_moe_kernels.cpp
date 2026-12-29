@@ -1516,3 +1516,120 @@ TEST_SUITE("MoEKernels") {
                                      /*iters=*/8, /*trials=*/5);
     }
 }
+
+TEST_CASE("moe_router_fused matches CPU reference across E, top_k, M, ties, and active_k (#339)") {
+    TestEnv env;
+    constexpr std::uint32_t d_model = 128;
+
+    auto run_case = [&](std::uint32_t E, std::uint32_t top_k, std::uint32_t M,
+                        bool renormalize, std::uint32_t active_k, float logit_scale,
+                        bool inject_ties, std::uint32_t seed) {
+        INFO("E=" << E << " top_k=" << top_k << " M=" << M
+                  << " renorm=" << renormalize << " active_k=" << active_k
+                  << " ties=" << inject_ties);
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+        std::vector<float> W(static_cast<std::size_t>(E) * d_model);
+        for (auto& v : W) v = dist(rng);
+        if (inject_ties && E >= 16) {
+            // Make several expert rows identical so tie-breaking by smaller ID is exercised.
+            for (std::uint32_t d = 0; d < d_model; ++d) {
+                W[7 * d_model + d] = W[2 * d_model + d];
+                W[12 * d_model + d] = W[2 * d_model + d];
+            }
+        }
+        std::vector<float> x_f32(static_cast<std::size_t>(M) * d_model);
+        std::vector<std::uint16_t> x_f16(x_f32.size());
+        for (std::size_t i = 0; i < x_f32.size(); ++i) {
+            x_f16[i] = f32_to_f16(dist(rng));
+            x_f32[i] = f16_to_f32(x_f16[i]);
+        }
+
+        // Put all experts in resident pool 0 except last expert of top-k (if testing active_k).
+        std::vector<MoEExpertSlot> slots(E, MoEExpertSlot{0u, 0u});
+
+        // Compute CPU reference per token.
+        std::vector<std::vector<std::uint32_t>> ref_ids(M, std::vector<std::uint32_t>(top_k));
+        std::vector<std::vector<float>> ref_weights(M, std::vector<float>(top_k));
+        for (std::uint32_t m = 0; m < M; ++m) {
+            std::vector<std::pair<float, std::uint32_t>> scored(E);
+            for (std::uint32_t e = 0; e < E; ++e) {
+                float acc = 0.0f;
+                for (std::uint32_t d = 0; d < d_model; ++d) {
+                    acc = std::fma(W[e * d_model + d], x_f32[m * d_model + d], acc);
+                }
+                scored[e] = {acc * logit_scale, e};
+            }
+            std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+                return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+            });
+            float max_l = scored[0].first;
+            float sum = 0.0f;
+            if (renormalize) {
+                for (std::uint32_t k = 0; k < top_k; ++k) sum += std::exp(scored[k].first - max_l);
+            } else {
+                for (std::uint32_t e = 0; e < E; ++e) max_l = std::max(max_l, scored[e].first);
+                for (std::uint32_t e = 0; e < E; ++e) sum += std::exp(scored[e].first - max_l);
+            }
+            for (std::uint32_t k = 0; k < top_k; ++k) {
+                ref_ids[m][k] = scored[k].second;
+                ref_weights[m][k] = std::exp(scored[k].first - max_l) / sum;
+            }
+        }
+
+        // For active_k < top_k, mark tail expert (rank active_k) as missing (pool_id = 2).
+        if (active_k > 0 && active_k < top_k) {
+            slots[ref_ids[0][active_k]] = MoEExpertSlot{2u, 99u};
+        }
+
+        ZeroCopyBuffer w_buf(W.size() * sizeof(float));
+        std::memcpy(w_buf.contents(), W.data(), W.size() * sizeof(float));
+        ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+        std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+        ZeroCopyBuffer slot_buf(slots.size() * sizeof(MoEExpertSlot));
+        std::memcpy(slot_buf.contents(), slots.data(), slots.size() * sizeof(MoEExpertSlot));
+        ZeroCopyBuffer ids_buf(M * top_k * sizeof(std::uint32_t));
+        ZeroCopyBuffer wts_buf(M * top_k * sizeof(float));
+        ZeroCopyBuffer out_slots_buf(M * top_k * sizeof(MoEExpertSlot));
+        ZeroCopyBuffer miss_buf(16u);
+        std::memset(miss_buf.contents(), 0xAA, 16u);
+        ZeroCopyBuffer logits_buf(M * E * sizeof(float));
+
+        void* cmd = env.dense.new_command_buffer();
+        env.moe.encode_router_fused(
+            cmd, w_buf.native_buffer(), 0, x_buf.native_buffer(), 0,
+            slot_buf.native_buffer(), 0, ids_buf.native_buffer(), 0,
+            wts_buf.native_buffer(), 0, out_slots_buf.native_buffer(), 0,
+            miss_buf.native_buffer(), 0, logits_buf.native_buffer(), 0,
+            M, E, d_model, top_k, renormalize, active_k,
+            /*x_is_f16=*/true, /*w_is_f16=*/false, logit_scale);
+        env.dense.commit_and_wait(cmd);
+
+        const auto* got_ids = static_cast<const std::uint32_t*>(ids_buf.contents());
+        const auto* got_wts = static_cast<const float*>(wts_buf.contents());
+        const auto* got_miss = static_cast<const std::uint32_t*>(miss_buf.contents());
+
+        for (std::uint32_t m = 0; m < M; ++m) {
+            for (std::uint32_t k = 0; k < top_k; ++k) {
+                CHECK(got_ids[m * top_k + k] == ref_ids[m][k]);
+                CHECK(got_wts[m * top_k + k] == doctest::Approx(ref_weights[m][k]).epsilon(1e-4f));
+            }
+        }
+        // Tail pruned expert beyond active_k must NOT trigger miss_flag (#274).
+        CHECK(got_miss[0] == 0u);
+    };
+
+    for (std::uint32_t E : {128u, 256u, 512u}) {
+        for (std::uint32_t top_k : {4u, 5u, 8u, 10u}) {
+            for (std::uint32_t M : {1u, 4u, 8u}) {
+                run_case(E, top_k, M, /*renormalize=*/true, /*active_k=*/0u, 1.0f, false,
+                         E * 100u + top_k * 10u + M);
+            }
+        }
+    }
+    // Tie breaking, non-renormalized full softmax, scaled logits, and active_k isolation.
+    run_case(128u, 8u, 1u, /*renormalize=*/true, /*active_k=*/0u, 1.0f, /*inject_ties=*/true, 777u);
+    run_case(256u, 8u, 4u, /*renormalize=*/false, /*active_k=*/0u, 0.25f, /*inject_ties=*/true, 888u);
+    run_case(512u, 10u, 1u, /*renormalize=*/true, /*active_k=*/6u, 1.0f, /*inject_ties=*/false, 999u);
+}

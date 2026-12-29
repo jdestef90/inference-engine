@@ -69,6 +69,37 @@ public:
                                 bool renormalize,
                                 std::uint32_t active_k = 0u);
 
+    // Single-dispatch fused MoE router (#339): computes router logits
+    // (W * x * logit_scale), deterministic top-k selection (ties broken by
+    // smaller expert ID), softmax/renormalization, and optional slot-table
+    // resolution + miss_flag for E <= 512, top_k <= 16, M = 1..8.
+    void encode_router_fused(void* command_buffer,
+                             const void* router_w_buf,
+                             std::size_t router_w_offset,
+                             const void* x_buf,
+                             std::size_t x_offset,
+                             const void* slot_table_buf,
+                             std::size_t slot_table_offset,
+                             void* topk_ids_buf,
+                             std::size_t topk_ids_offset,
+                             void* topk_weights_buf,
+                             std::size_t topk_weights_offset,
+                             void* topk_slots_buf,
+                             std::size_t topk_slots_offset,
+                             void* miss_flag_buf,
+                             std::size_t miss_flag_offset,
+                             void* out_logits_buf,
+                             std::size_t out_logits_offset,
+                             std::uint32_t num_tokens,
+                             std::uint32_t num_experts,
+                             std::uint32_t d_model,
+                             std::uint32_t top_k,
+                             bool renormalize = true,
+                             std::uint32_t active_k = 0u,
+                             bool x_is_f16 = true,
+                             bool w_is_f16 = false,
+                             float logit_scale = 1.0f);
+
     // Experimental gather-GEMM isolation benchmark selector (#220).
     enum class GemmBenchKernel : std::uint8_t {
         GateUpBaseline = 0,   // production moe_gate_up_gemm (two K loops)

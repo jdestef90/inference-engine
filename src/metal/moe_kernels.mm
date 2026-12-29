@@ -336,6 +336,102 @@ void MoEKernels::encode_router_finalize(void* command_buffer,
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
+namespace {
+struct MoERouterFusedParams {
+    std::uint32_t num_tokens;
+    std::uint32_t num_experts;
+    std::uint32_t d_model;
+    std::uint32_t top_k;
+    std::uint32_t renormalize;
+    std::uint32_t active_k;
+    std::uint32_t x_is_f16;
+    std::uint32_t w_is_f16;
+    std::uint32_t write_slots;
+    std::uint32_t write_logits;
+    float logit_scale;
+};
+} // namespace
+
+void MoEKernels::encode_router_fused(void* command_buffer,
+                                     const void* router_w_buf,
+                                     std::size_t router_w_offset,
+                                     const void* x_buf,
+                                     std::size_t x_offset,
+                                     const void* slot_table_buf,
+                                     std::size_t slot_table_offset,
+                                     void* topk_ids_buf,
+                                     std::size_t topk_ids_offset,
+                                     void* topk_weights_buf,
+                                     std::size_t topk_weights_offset,
+                                     void* topk_slots_buf,
+                                     std::size_t topk_slots_offset,
+                                     void* miss_flag_buf,
+                                     std::size_t miss_flag_offset,
+                                     void* out_logits_buf,
+                                     std::size_t out_logits_offset,
+                                     std::uint32_t num_tokens,
+                                     std::uint32_t num_experts,
+                                     std::uint32_t d_model,
+                                     std::uint32_t top_k,
+                                     bool renormalize,
+                                     std::uint32_t active_k,
+                                     bool x_is_f16,
+                                     bool w_is_f16,
+                                     float logit_scale) {
+    if (num_tokens == 0 || num_experts == 0 || top_k == 0) {
+        return;
+    }
+    if (num_experts > 512u || top_k > 16u || num_tokens > 8u) {
+        throw std::invalid_argument(
+            "MoEKernels::encode_router_fused: requires E <= 512, top_k <= 16, M <= 8");
+    }
+    id<MTLComputePipelineState> pso = impl_->pipeline("moe_router_fused");
+    detail::ScopedComputeEncoder se(command_buffer);
+    id<MTLComputeCommandEncoder> enc = se.enc;
+    if (enc == nil) {
+        throw std::runtime_error("failed to create MTLComputeCommandEncoder");
+    }
+    const bool write_slots =
+        (slot_table_buf != nullptr && topk_slots_buf != nullptr && miss_flag_buf != nullptr);
+    const bool write_logits = (out_logits_buf != nullptr);
+    const MoERouterFusedParams params{
+        num_tokens,
+        num_experts,
+        d_model,
+        top_k,
+        renormalize ? 1u : 0u,
+        active_k,
+        x_is_f16 ? 1u : 0u,
+        w_is_f16 ? 1u : 0u,
+        write_slots ? 1u : 0u,
+        write_logits ? 1u : 0u,
+        logit_scale,
+    };
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(router_w_buf)
+            offset:router_w_offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(x_buf)
+            offset:x_offset atIndex:1];
+    [enc setBuffer:write_slots
+                       ? (__bridge id<MTLBuffer>)const_cast<void*>(slot_table_buf)
+                       : (__bridge id<MTLBuffer>)topk_ids_buf
+            offset:write_slots ? slot_table_offset : topk_ids_offset atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)topk_ids_buf offset:topk_ids_offset atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)topk_weights_buf offset:topk_weights_offset atIndex:4];
+    [enc setBuffer:write_slots ? (__bridge id<MTLBuffer>)topk_slots_buf
+                               : (__bridge id<MTLBuffer>)topk_ids_buf
+            offset:write_slots ? topk_slots_offset : topk_ids_offset atIndex:5];
+    [enc setBuffer:write_slots ? (__bridge id<MTLBuffer>)miss_flag_buf
+                               : (__bridge id<MTLBuffer>)topk_ids_buf
+            offset:write_slots ? miss_flag_offset : topk_ids_offset atIndex:6];
+    [enc setBuffer:write_logits ? (__bridge id<MTLBuffer>)out_logits_buf
+                                : (__bridge id<MTLBuffer>)topk_ids_buf
+            offset:write_logits ? out_logits_offset : topk_ids_offset atIndex:7];
+    [enc setBytes:&params length:sizeof(params) atIndex:8];
+    [enc dispatchThreadgroups:MTLSizeMake(num_tokens, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 void MoEKernels::encode_moe_forward(void* command_buffer,
                                       QuantType wtype,
                                       QuantType down_wtype,
