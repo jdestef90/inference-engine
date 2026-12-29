@@ -252,15 +252,6 @@ add_executable(verify_live_qwen4_tokenizer verify_live_qwen4_tokenizer.cpp)
 target_link_libraries(verify_live_qwen4_tokenizer PRIVATE m1infer_flags m1infer::core)
 
 # Live Qwen3-Next tokenizer verification against llama.cpp on the real
-# Qwen3-Next GGUF. Registered with ctest but skips (exit code 77) when the
-# 42.8 GB model is absent, so it runs only where the model exists.
-add_executable(verify_live_qwen3next_tokenizer verify_live_qwen3next_tokenizer.cpp)
-target_link_libraries(verify_live_qwen3next_tokenizer PRIVATE m1infer_flags m1infer::core)
-add_test(NAME verify_live_qwen3next_tokenizer
-  COMMAND verify_live_qwen3next_tokenizer)
-set_tests_properties(verify_live_qwen3next_tokenizer
-  PROPERTIES SKIP_RETURN_CODE 77)
-
 # On-demand live qwen4exp PLE-table verification binary (not registered with ctest).
 add_executable(verify_live_qwen4exp_ple verify_live_qwen4exp_ple.cpp)
 target_link_libraries(verify_live_qwen4exp_ple PRIVATE m1infer_flags m1infer::core)
@@ -387,10 +378,6 @@ m1infer_add_test(test_ple_cache
 m1infer_add_test(test_qwen35moe_runner
   SOURCES test_qwen35moe_runner.cpp
   LIBS m1infer::core)
-
-m1infer_add_test(test_qwen3next_runner
-  SOURCES test_qwen3next_runner.cpp
-  LIBS m1infer::core m1infer::server)
 
 m1infer_add_test(test_qwen3next_speculate
   SOURCES test_qwen3next_speculate.cpp

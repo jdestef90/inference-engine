@@ -11,7 +11,6 @@
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/core/qwen2_draft_runner.hpp>
-#include <m1infer/core/qwen3next_runner.hpp>
 #include <m1infer/core/qwen3next_speculate.hpp>
 #include <m1infer/core/qwen35_tokenizer.hpp>
 #include <m1infer/core/suffix_drafter.hpp>
@@ -329,10 +328,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                       << " (wired for the qwen35 dense and qwen4exp bench paths)\n";
             return 2;
         }
-        if (moe_topk.enabled() && bench_pack.architecture() != "qwen35moe" &&
-            bench_pack.architecture() != "qwen3next") {
+        if (moe_topk.enabled() && bench_pack.architecture() != "qwen35moe") {
             std::cerr << "m1infer bench: --moe-top-k/--moe-top-p is currently only "
-                         "supported on Qwen3.5/3.6/Qwen3Next MoE runners (got "
+                         "supported on Qwen3.5/3.6 MoE runners (got "
                       << bench_pack.architecture() << ")\n";
             return 2;
         }
@@ -1057,8 +1055,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
             return rc == 0 && ledger.reserved_bytes() == 0 ? 0 : 1;
         }
-        if (bench_pack.architecture() == "qwen35moe" ||
-            bench_pack.architecture() == "qwen3next") {
+        if (bench_pack.architecture() == "qwen35moe") {
             if (prefix_store_evict_test || prefix_store_64k_bench) {
                 // Explicitly unwired sub-modes (finding #8): never run these
                 // silently cold. --warm-prefix / --prefix-store-flush /
@@ -1096,10 +1093,6 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 resolve_chunk_size(m1infer::core::ResidencyMode::ExpertStreamed);
             ropts.moe_topk = moe_topk;
             auto moe_runner = [&]() -> std::unique_ptr<m1infer::core::Qwen35MoeRunner> {
-                if (bench_pack.architecture() == "qwen3next") {
-                    return std::make_unique<m1infer::core::Qwen3NextRunner>(moe_pool, moe_cfg,
-                                                                            &ledger, ropts);
-                }
                 return std::make_unique<m1infer::core::Qwen35MoeRunner>(moe_pool, moe_cfg,
                                                                         &ledger, ropts);
             }();

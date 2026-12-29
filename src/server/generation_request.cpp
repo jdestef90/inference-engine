@@ -113,8 +113,6 @@ void GenerationRequestHandler::run_generation(
         const std::string arch = engine_.architecture(*prep.entry);
         if (arch == "gemma4") {
             grammar = &gemma4_stream_grammar();
-        } else if (arch == "qwen3next") {
-            grammar = &qwen3next_stream_grammar();
         }
     } catch (...) {
         grammar = &qwen35_stream_grammar();

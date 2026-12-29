@@ -342,7 +342,7 @@ bool is_supported_v1_quant(GgmlType type) {
 
 bool is_supported_architecture(std::string_view arch) {
     return arch == "qwen2" || arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp" ||
-           arch == "qwen3next" || arch == "gemma4" || arch == "gemma4-assistant";
+           arch == "gemma4" || arch == "gemma4-assistant";
 }
 
 bool is_supported_quant_for(std::string_view arch, GgmlType type) {

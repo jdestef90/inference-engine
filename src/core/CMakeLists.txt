@@ -33,7 +33,6 @@ target_sources(m1infer_core
     qwen35_ane_executor.hpp
     qwen35_ane_executor.cpp
     qwen35_runner.cpp
-    qwen3next_runner.cpp
     qwen3next_speculate.cpp
     qwen2_draft_runner.cpp
     qwen4exp_runner.cpp

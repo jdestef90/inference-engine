@@ -79,10 +79,6 @@ public:
 // The locked v1 family grammars (ADR-0007).
 const StreamGrammar& qwen35_stream_grammar();
 const StreamGrammar& gemma4_stream_grammar();
-// Qwen3-Next: ChatML/think markers like qwen35, but its chat template wraps a
-// JSON object (`{"name": ..., "arguments": ...}`) in <tool_call> tags.
-const StreamGrammar& qwen3next_stream_grammar();
-
 // Streaming translator for native family output:
 //   reasoning block -> delta.reasoning_content
 //   tool-call block -> delta.tool_calls (finish via caller)
