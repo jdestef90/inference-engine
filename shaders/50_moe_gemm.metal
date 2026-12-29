@@ -33,7 +33,7 @@ struct MoERouterParams {
     uint num_experts;
     uint top_k;
     uint renormalize;
-    uint pad;
+    uint active_k;
 };
 
 kernel void moe_router_finalize(device const TopKCandidate* candidates [[buffer(0)]],
@@ -65,13 +65,14 @@ kernel void moe_router_finalize(device const TopKCandidate* candidates [[buffer(
     }
 
     uint miss = 0u;
+    const uint check_k = (p.active_k > 0u && p.active_k < p.top_k) ? p.active_k : p.top_k;
     for (uint k = 0; k < p.top_k; ++k) {
         const uint expert_id = candidates[k].token_id;
         const MoEExpertSlot slot = slot_table[expert_id];
         topk_ids[k] = expert_id;
         topk_weights[k] = exp(candidates[k].logit - max_logit) / sum;
         topk_slots[k] = slot;
-        if (slot.pool_id > 1u) miss = 1u;
+        if (k < check_k && slot.pool_id > 1u) miss = 1u;
     }
     miss_flag[0] = miss;
 }

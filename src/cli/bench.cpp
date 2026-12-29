@@ -116,6 +116,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     bool verify_parity = false;
     bool cpu_oracle = false;
     bool spec_nextn = false;
+    bool spec_hybrid = false;
     bool spec_suffix = false;
     std::uint32_t spec_suffix_k = 3;
     std::uint32_t spec_k = 2;
@@ -205,6 +206,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             draft_model_path = need_val("--draft-model");
         } else if (a == "--spec-nextn") {
             spec_nextn = true;
+        } else if (a == "--spec-hybrid") {
+            spec_hybrid = true;
         } else if (a == "--spec-suffix") {
             spec_suffix = true;
         } else if (a == "--spec-suffix-k") {
@@ -243,6 +246,15 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     }
     if (spec_suffix && spec_nextn) {
         std::cerr << "m1infer bench: --spec-suffix and --spec-nextn are mutually exclusive\n";
+        return 2;
+    }
+    if (spec_hybrid && (spec_suffix || spec_nextn)) {
+        std::cerr << "m1infer bench: --spec-hybrid is mutually exclusive with --spec-suffix and --spec-nextn\n";
+        return 2;
+    }
+    if (spec_hybrid && spec_k > 3u) {
+        std::cerr << "m1infer bench: --spec-k must be in 0..3 for --spec-hybrid "
+                     "(M = K+1 must be <= 4 for small-M verify fast path)\n";
         return 2;
     }
     if (!spec_nextn && spec_k_cfg.min_k > spec_k_cfg.max_k) {
@@ -532,7 +544,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 // pool and PLE cache so the ledger really returns to zero.
                 m1infer::core::Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
                 if (ple_cache) runner.attach_ple_cache(ple_cache.get());
-                if (!q4_prefix_mode && spec_nextn) {
+                if (!q4_prefix_mode && (spec_nextn || spec_hybrid)) {
                     const auto* out_tv = pool.find_tensor("output.weight");
                     const std::uint8_t* ext_out =
                         out_tv != nullptr
@@ -543,60 +555,173 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         runner.weights(),
                         m1infer::core::Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm,
                         ext_out);
-                    m1infer::core::AdaptiveSpecConfig acfg;
-                    acfg.max_k = spec_k;
-                    m1infer::core::Qwen4ExpSpeculativeSession spec(runner, nextn_head, acfg);
-
                     auto state = runner.create_state(max_seq, ropts.kv_type);
-                    auto mtp_state = nextn_head.create_state(max_seq);
-
-                    std::vector<float> prompt_streams;
-                    const auto t_p0 = std::chrono::steady_clock::now();
-                    const auto first_logits = runner.eval_logits_and_streams_f32(
-                        prompt_ids, state, 0, prompt_streams);
-                    spec.prefill_nextn(prompt_ids, prompt_streams, mtp_state);
-                    const auto t_p1 = std::chrono::steady_clock::now();
-                    const double ttft_ms =
-                        std::chrono::duration<double, std::milli>(t_p1 - t_p0).count();
-
                     std::vector<std::int32_t> generated;
                     generated.reserve(max_tokens);
-                    std::int32_t next_tok = m1infer::core::spec_argmax(first_logits);
-                    if (max_tokens > 0) generated.push_back(next_tok);
+                    double ttft_ms = 0.0;
+                    double decode_ms = 0.0;
 
-                    const auto t_d0 = std::chrono::steady_clock::now();
-                    while (generated.size() < max_tokens) {
-                        const auto outcome = spec.step_greedy(next_tok, state, mtp_state);
-                        for (std::int32_t tok : outcome.emitted) {
-                            if (generated.size() < max_tokens) generated.push_back(tok);
+                    if (spec_hybrid) {
+                        m1infer::core::Qwen4ExpHybridSpecConfig hcfg;
+                        hcfg.adaptive.max_k = spec_k;
+                        hcfg.max_draft_k = spec_k;
+                        hcfg.suffix.max_k = spec_k;
+                        m1infer::core::Qwen4ExpHybridSpecSession spec(runner, nextn_head, hcfg);
+                        auto mtp_state = runner.create_nextn_state(max_seq);
+
+                        std::vector<float> prompt_streams;
+                        const auto t_p0 = std::chrono::steady_clock::now();
+                        const auto first_logits = runner.eval_logits_and_streams_f32(
+                            prompt_ids, state, 0, prompt_streams);
+                        spec.prefill(prompt_ids, prompt_streams, mtp_state);
+                        const auto t_p1 = std::chrono::steady_clock::now();
+                        ttft_ms = std::chrono::duration<double, std::milli>(t_p1 - t_p0).count();
+
+                        std::int32_t next_tok = m1infer::core::spec_argmax(first_logits);
+                        if (max_tokens > 0) generated.push_back(next_tok);
+
+                        const auto t_d0 = std::chrono::steady_clock::now();
+                        while (generated.size() < max_tokens) {
+                            const auto outcome = spec.step_greedy(next_tok, state, mtp_state);
+                            for (std::int32_t tok : outcome.emitted) {
+                                if (generated.size() < max_tokens) generated.push_back(tok);
+                            }
+                            next_tok = outcome.bonus_token;
                         }
-                        next_tok = outcome.bonus_token;
+                        const auto t_d1 = std::chrono::steady_clock::now();
+                        decode_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
+                        const double decode_tok_s =
+                            decode_ms > 0.0
+                                ? (static_cast<double>(generated.size() > 1 ? generated.size() - 1 : 0) /
+                                   (decode_ms / 1000.0))
+                                : 0.0;
+                        const auto& hs = spec.stats();
+                        std::cout << std::fixed << std::setprecision(2)
+                                  << "mode=spec_hybrid"
+                                  << " load_ms=" << load_ms
+                                  << " ttft_ms=" << ttft_ms
+                                  << " decode_ms=" << decode_ms
+                                  << " decode_tok_s=" << decode_tok_s
+                                  << " predicted_n=" << generated.size()
+                                  << " spec_k_max=" << spec_k
+                                  << " drafter_mib="
+                                  << (static_cast<double>(spec.drafter_memory_bytes()) /
+                                      (1024.0 * 1024.0))
+                                  << " replay_mib="
+                                  << (static_cast<double>(runner.replay_rollback().storage_bytes()) /
+                                      (1024.0 * 1024.0))
+                                  << " rounds=" << hs.rounds
+                                  << " suffix_hit_rounds=" << hs.suffix_hit_rounds
+                                  << " nextn_draft_rounds=" << hs.nextn_draft_rounds
+                                  << " fallback_rounds=" << hs.fallback_rounds
+                                  << " spec_drafted=" << hs.drafted_tokens
+                                  << " spec_accepted=" << hs.accepted_tokens
+                                  << " spec_accept_rate=" << (hs.acceptance_rate() * 100.0) << "%"
+                                  << " spec_tok_per_step=" << hs.tokens_per_round()
+                                  << " spec_rollbacks=" << hs.rollbacks
+                                  << " draft_ms=" << hs.draft_ms
+                                  << " verify_ms=" << hs.verify_ms
+                                  << " rollback_ms=" << hs.rollback_ms
+                                  << "\n";
+                    } else if (runner.has_nextn_body()) {
+                        m1infer::core::AdaptiveSpecConfig acfg;
+                        acfg.max_k = spec_k;
+                        m1infer::core::Qwen4ExpSpeculativeSession spec(runner, nextn_head, acfg);
+                        auto mtp_state = runner.create_nextn_state(max_seq);
+
+                        std::vector<float> prompt_streams;
+                        const auto t_p0 = std::chrono::steady_clock::now();
+                        const auto first_logits = runner.eval_logits_and_streams_f32(
+                            prompt_ids, state, 0, prompt_streams);
+                        spec.prefill_nextn(prompt_ids, prompt_streams, mtp_state);
+                        const auto t_p1 = std::chrono::steady_clock::now();
+                        ttft_ms = std::chrono::duration<double, std::milli>(t_p1 - t_p0).count();
+
+                        std::int32_t next_tok = m1infer::core::spec_argmax(first_logits);
+                        if (max_tokens > 0) generated.push_back(next_tok);
+
+                        const auto t_d0 = std::chrono::steady_clock::now();
+                        while (generated.size() < max_tokens) {
+                            const auto outcome = spec.step_greedy(next_tok, state, mtp_state);
+                            for (std::int32_t tok : outcome.emitted) {
+                                if (generated.size() < max_tokens) generated.push_back(tok);
+                            }
+                            next_tok = outcome.bonus_token;
+                        }
+                        const auto t_d1 = std::chrono::steady_clock::now();
+                        decode_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
+                        const double decode_tok_s =
+                            decode_ms > 0.0
+                                ? (static_cast<double>(generated.size() > 1 ? generated.size() - 1 : 0) /
+                                   (decode_ms / 1000.0))
+                                : 0.0;
+                        const auto& ss = spec.stats();
+                        std::cout << std::fixed << std::setprecision(2)
+                                  << "mode=spec_nextn_metal"
+                                  << " load_ms=" << load_ms
+                                  << " ttft_ms=" << ttft_ms
+                                  << " decode_ms=" << decode_ms
+                                  << " decode_tok_s=" << decode_tok_s
+                                  << " predicted_n=" << generated.size()
+                                  << " spec_k_max=" << spec_k
+                                  << " spec_k_final=" << ss.final_k
+                                  << " spec_steps=" << ss.steps
+                                  << " spec_drafted=" << ss.drafted
+                                  << " spec_accepted=" << ss.accepted
+                                  << " spec_accept_rate=" << (ss.accept_rate() * 100.0) << "%"
+                                  << " spec_tok_per_step=" << ss.tokens_per_step()
+                                  << " spec_rollbacks=" << ss.rollbacks
+                                  << "\n";
+                    } else {
+                        m1infer::core::AdaptiveSpecConfig acfg;
+                        acfg.max_k = spec_k;
+                        m1infer::core::Qwen4ExpSpeculativeSession spec(runner, nextn_head, acfg);
+                        auto mtp_state = nextn_head.create_state(max_seq);
+
+                        std::vector<float> prompt_streams;
+                        const auto t_p0 = std::chrono::steady_clock::now();
+                        const auto first_logits = runner.eval_logits_and_streams_f32(
+                            prompt_ids, state, 0, prompt_streams);
+                        spec.prefill_nextn(prompt_ids, prompt_streams, mtp_state);
+                        const auto t_p1 = std::chrono::steady_clock::now();
+                        ttft_ms = std::chrono::duration<double, std::milli>(t_p1 - t_p0).count();
+
+                        std::int32_t next_tok = m1infer::core::spec_argmax(first_logits);
+                        if (max_tokens > 0) generated.push_back(next_tok);
+
+                        const auto t_d0 = std::chrono::steady_clock::now();
+                        while (generated.size() < max_tokens) {
+                            const auto outcome = spec.step_greedy(next_tok, state, mtp_state);
+                            for (std::int32_t tok : outcome.emitted) {
+                                if (generated.size() < max_tokens) generated.push_back(tok);
+                            }
+                            next_tok = outcome.bonus_token;
+                        }
+                        const auto t_d1 = std::chrono::steady_clock::now();
+                        decode_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
+                        const double decode_tok_s =
+                            decode_ms > 0.0
+                                ? (static_cast<double>(generated.size() > 1 ? generated.size() - 1 : 0) /
+                                   (decode_ms / 1000.0))
+                                : 0.0;
+                        const auto& ss = spec.stats();
+                        std::cout << std::fixed << std::setprecision(2)
+                                  << "mode=spec_nextn_cpu"
+                                  << " load_ms=" << load_ms
+                                  << " ttft_ms=" << ttft_ms
+                                  << " decode_ms=" << decode_ms
+                                  << " decode_tok_s=" << decode_tok_s
+                                  << " predicted_n=" << generated.size()
+                                  << " spec_k_max=" << spec_k
+                                  << " spec_k_final=" << ss.final_k
+                                  << " spec_steps=" << ss.steps
+                                  << " spec_drafted=" << ss.drafted
+                                  << " spec_accepted=" << ss.accepted
+                                  << " spec_accept_rate=" << (ss.accept_rate() * 100.0) << "%"
+                                  << " spec_tok_per_step=" << ss.tokens_per_step()
+                                  << " spec_rollbacks=" << ss.rollbacks
+                                  << "\n";
                     }
-                    const auto t_d1 = std::chrono::steady_clock::now();
-                    const double decode_ms =
-                        std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
-                    const double decode_tok_s =
-                        decode_ms > 0.0
-                            ? (static_cast<double>(generated.size() > 1 ? generated.size() - 1 : 0) /
-                               (decode_ms / 1000.0))
-                            : 0.0;
-                    const auto& ss = spec.stats();
-                    std::cout << std::fixed << std::setprecision(2)
-                              << "mode=spec_nextn"
-                              << " load_ms=" << load_ms
-                              << " ttft_ms=" << ttft_ms
-                              << " decode_ms=" << decode_ms
-                              << " decode_tok_s=" << decode_tok_s
-                              << " predicted_n=" << generated.size()
-                              << " spec_k_max=" << spec_k
-                              << " spec_k_final=" << ss.final_k
-                              << " spec_steps=" << ss.steps
-                              << " spec_drafted=" << ss.drafted
-                              << " spec_accepted=" << ss.accepted
-                              << " spec_accept_rate=" << (ss.accept_rate() * 100.0) << "%"
-                              << " spec_tok_per_step=" << ss.tokens_per_step()
-                              << " spec_rollbacks=" << ss.rollbacks
-                              << "\n";
 
                     if (verify_parity) {
                         auto ref_state = runner.create_state(max_seq, ropts.kv_type);
@@ -1288,7 +1413,13 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     const bool exact = (ref_gen == generated);
                     std::cout << "spec_parity=" << (exact ? "PASS" : "FAIL")
                               << " compared=" << generated.size()
-                              << " first_mismatch=" << first_mismatch << "\n";
+                              << " first_mismatch=" << first_mismatch;
+                    if (!exact && first_mismatch < ref_gen.size() &&
+                        first_mismatch < generated.size()) {
+                        std::cout << " spec_tok=" << generated[first_mismatch]
+                                  << " ref_tok=" << ref_gen[first_mismatch];
+                    }
+                    std::cout << "\n";
                     suffix_parity_failed = !exact;
                 }
             } else if (use_spec) {

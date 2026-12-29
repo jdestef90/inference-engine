@@ -513,7 +513,7 @@ void Qwen35MoeRunner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
 
 void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
                                      const ActivationChunk& act, bool gpu_router,
-                                     const RouterBuffers& rb) {
+                                     const RouterBuffers& rb, std::uint32_t check_active_k) {
     const std::uint32_t M = act.n_tokens;
     const bool prefill_math = act.prefill_math;
     void* sb = scratch_.native_buffer();
@@ -678,7 +678,8 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                 sb, rb.topk_ids + static_cast<std::size_t>(t) * top_k * sizeof(std::uint32_t),
                 sb, rb.topk_weights + static_cast<std::size_t>(t) * top_k * sizeof(float),
                 sb, rb.topk_slots + static_cast<std::size_t>(t) * top_k * sizeof(metal::MoEExpertSlot),
-                sb, rb.miss_flag, cfg_.n_experts, cfg_.top_k_experts, /*renormalize=*/true);
+                sb, rb.miss_flag, cfg_.n_experts, cfg_.top_k_experts, /*renormalize=*/true,
+                check_active_k);
         }
     }
 }
@@ -1911,10 +1912,15 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step_deferred_miss
         // l-1, and the explicit barrier orders the attention phase's writes
         // from the MoE reads that used to live in a separate command buffer.
         void* enc = kernels_.begin_concurrent_compute_encoder(cmd);
-        run_attn_phase(enc, lw, state, act, /*gpu_router=*/true, rb);
+        const std::uint32_t layer_k =
+            (moe_topk_.top_k > 0 && moe_topk_.top_p == 0.0f &&
+             !moe_topk_.is_edge_layer(l, cfg_.n_layers))
+                ? std::min(moe_topk_.top_k, cfg_.top_k_experts)
+                : cfg_.top_k_experts;
+        run_attn_phase(enc, lw, state, act, /*gpu_router=*/true, rb, layer_k);
         kernels_.encode_barrier(enc);
         run_shared_expert(enc, lw, 1);
-        encode_layer_moe(enc, lw, 0, 1, cfg_.top_k_experts, rb.topk_ids, rb.topk_weights,
+        encode_layer_moe(enc, lw, 0, 1, layer_k, rb.topk_ids, rb.topk_weights,
                          off_moe_out_, 0, rb.slot_table, rb.topk_slots);
         kernels_.encode_barrier(enc);
         encode_residual_adds(enc, 1, true, false);
@@ -1981,7 +1987,12 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step_deferred_miss
             const RouterBuffers rb = deferred_router_buffers(l);
             const auto* gid = reinterpret_cast<const std::uint32_t*>(
                 static_cast<const std::uint8_t*>(scratch_.contents()) + rb.topk_ids);
-            for (std::uint32_t kk = 0; kk < cfg_.top_k_experts; ++kk) {
+            const std::uint32_t layer_k =
+                (moe_topk_.top_k > 0 && moe_topk_.top_p == 0.0f &&
+                 !moe_topk_.is_edge_layer(l, cfg_.n_layers))
+                    ? std::min(moe_topk_.top_k, cfg_.top_k_experts)
+                    : cfg_.top_k_experts;
+            for (std::uint32_t kk = 0; kk < layer_k; ++kk) {
                 (void)cache.lookup(expert_key(l, gid[kk]));
             }
         }
@@ -2011,7 +2022,9 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
     // experts instead of replaying the whole token (#127).
     bool provably_warm = false;
     bool use_deferred = false;
-    if (deferred_miss_decode_ && !moe_topk_.enabled()) {
+    const bool moe_topk_static_ok =
+        !moe_topk_.enabled() || (moe_topk_.top_k > 0 && moe_topk_.top_p == 0.0f);
+    if (deferred_miss_decode_ && moe_topk_static_ok) {
         use_deferred = miss_free_streak_ >= min_miss_free_tokens_;
         if (!use_deferred) {
             provably_warm = all_experts_resident();
@@ -2156,6 +2169,8 @@ std::size_t Qwen35MoeRunner::admit_accepted_verify_experts(std::uint32_t accepte
     std::size_t admitted = 0;
     auto& cache = pool_->expert_cache();
     const std::size_t count = static_cast<std::size_t>(rows) * cfg_.top_k_experts;
+    std::vector<ExpertStreamer::Batch> pending;
+    pending.reserve(verify_routed_ids_.size());
     for (std::uint32_t l = 0; l < verify_routed_ids_.size(); ++l) {
         if (verify_routed_ids_[l].size() < count) {
             continue;
@@ -2163,6 +2178,9 @@ std::size_t Qwen35MoeRunner::admit_accepted_verify_experts(std::uint32_t accepte
         std::vector<ExpertLoadItem> items;
         for (std::size_t i = 0; i < count; ++i) {
             const std::uint32_t expert_id = verify_routed_ids_[l][i];
+            if (expert_id >= cfg_.n_experts) {
+                continue;
+            }
             const std::uint64_t key = expert_key(l, expert_id);
             if (cache.contains(key)) {
                 (void)cache.lookup(key);
@@ -2174,11 +2192,14 @@ std::size_t Qwen35MoeRunner::admit_accepted_verify_experts(std::uint32_t accepte
         }
         if (!items.empty()) {
             // Stream real expert weights into every newly assigned cache slot
-            // so subsequent lookups never read stale victim weights.
-            auto batch = submit_expert_loads(l, items, /*ring_side=*/0u, /*high_priority=*/true);
-            batch.wait();
+            // so subsequent lookups never read stale victim weights. Submit all
+            // layers before waiting so NVMe I/O overlaps across layers.
+            pending.push_back(submit_expert_loads(l, items, /*ring_side=*/0u, /*high_priority=*/true));
             admitted += items.size();
         }
+    }
+    for (auto& batch : pending) {
+        batch.wait();
     }
     return admitted;
 }

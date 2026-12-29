@@ -31,7 +31,7 @@ struct MoERouterParams {
     std::uint32_t num_experts;
     std::uint32_t top_k;
     std::uint32_t renormalize;
-    std::uint32_t pad;
+    std::uint32_t active_k;
 };
 static_assert(sizeof(MoERouterParams) == 16, "MoERouterParams layout drifted from the shader");
 
@@ -308,7 +308,8 @@ void MoEKernels::encode_router_finalize(void* command_buffer,
                                         std::size_t miss_flag_offset,
                                         std::uint32_t num_experts,
                                         std::uint32_t top_k,
-                                        bool renormalize) {
+                                        bool renormalize,
+                                        std::uint32_t active_k) {
     if (num_experts == 0 || top_k == 0) {
         return;
     }
@@ -318,7 +319,7 @@ void MoEKernels::encode_router_finalize(void* command_buffer,
     if (enc == nil) {
         throw std::runtime_error("failed to create MTLComputeCommandEncoder");
     }
-    const MoERouterParams params{num_experts, top_k, renormalize ? 1u : 0u, 0u};
+    const MoERouterParams params{num_experts, top_k, renormalize ? 1u : 0u, active_k};
     [enc setComputePipelineState:pso];
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(candidates_buf)
             offset:candidates_offset atIndex:0];

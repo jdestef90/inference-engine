@@ -2086,6 +2086,8 @@ std::size_t Qwen4ExpMetalRunner::admit_accepted_verify_experts(std::uint32_t acc
     std::size_t admitted = 0;
     ExpertCache& cache = pool_->expert_cache();
     const std::size_t count = static_cast<std::size_t>(rows) * cfg_.top_k_experts;
+    std::vector<ExpertStreamer::Batch> pending;
+    pending.reserve(verify_routed_ids_.size());
     for (std::uint32_t l = 0; l < verify_routed_ids_.size(); ++l) {
         if (verify_routed_ids_[l].size() < count) {
             continue;
@@ -2107,11 +2109,14 @@ std::size_t Qwen4ExpMetalRunner::admit_accepted_verify_experts(std::uint32_t acc
         }
         if (!items.empty()) {
             // Stream real expert weights into every newly assigned cache slot
-            // so subsequent lookups never read stale victim weights.
-            auto batch = submit_expert_loads(l, items, /*ring_side=*/0u);
-            batch.wait();
+            // so subsequent lookups never read stale victim weights. Submit all
+            // layers before waiting so NVMe I/O overlaps across layers.
+            pending.push_back(submit_expert_loads(l, items, /*ring_side=*/0u));
             admitted += items.size();
         }
+    }
+    for (auto& batch : pending) {
+        batch.wait();
     }
     return admitted;
 }

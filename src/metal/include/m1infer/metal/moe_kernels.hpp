@@ -66,7 +66,8 @@ public:
                                 std::size_t miss_flag_offset,
                                 std::uint32_t num_experts,
                                 std::uint32_t top_k,
-                                bool renormalize);
+                                bool renormalize,
+                                std::uint32_t active_k = 0u);
 
     // Experimental gather-GEMM isolation benchmark selector (#220).
     enum class GemmBenchKernel : std::uint8_t {

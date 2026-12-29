@@ -308,7 +308,8 @@ private:
 
     void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
     void run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
-                        const ActivationChunk& act, bool gpu_router, const RouterBuffers& rb);
+                        const ActivationChunk& act, bool gpu_router, const RouterBuffers& rb,
+                        std::uint32_t check_active_k = 0u);
     void run_shared_expert(void* cmd_buf, const LayerView& lw, std::uint32_t tokens,
                            bool prefill_math = false);
     void encode_layer_moe(void* cmd, const LayerView& lw, std::uint32_t token_begin,

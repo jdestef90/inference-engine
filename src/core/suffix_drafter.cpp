@@ -273,11 +273,9 @@ SuffixSpecRoundResult Qwen35SuffixSpeculator::step(std::uint32_t max_new_tokens)
     runner_.forward_verify_batch(batch_scratch_, pos_, state_, /*no_admit=*/true,
                                  /*record_replay=*/true);
 
+    const auto target_tokens = runner_.greedy_verify_rows(m);
     auto outcome = verify_greedy_speculative_lazy(
-        draft_scratch_, [&](std::uint32_t row) -> std::int32_t {
-            runner_.run_lm_head_wait(row);
-            return spec_argmax(std::span<const float>(runner_.logits_ptr(), runner_.vocab_size()));
-        });
+        draft_scratch_, [&](std::uint32_t row) -> std::int32_t { return target_tokens[row]; });
     const auto t_ver1 = std::chrono::steady_clock::now();
     const double verify_ms =
         std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
