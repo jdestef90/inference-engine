@@ -83,6 +83,7 @@ struct PagedAttention::Impl {
     id<MTLComputePipelineState> append_q8_0 = nil;
     id<MTLComputePipelineState> append_f16 = nil;
     id<MTLComputePipelineState> fwd_q8_0 = nil;
+    id<MTLComputePipelineState> fwd_q8_0_multi_q = nil;
     id<MTLComputePipelineState> fwd_f16 = nil;
     id<MTLComputePipelineState> combine_q8_0 = nil;
     id<MTLComputePipelineState> prefill_q8_0 = nil;
@@ -100,6 +101,7 @@ PagedAttention::PagedAttention(void* device, ShaderRuntime& runtime)
     impl_->append_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_append_kv_q8_0");
     impl_->append_f16 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_append_kv_f16");
     impl_->fwd_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_paged_q8_0");
+    impl_->fwd_q8_0_multi_q = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_paged_q8_0_multi_q");
     impl_->fwd_f16 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_paged_f16");
     impl_->combine_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_combine_q8_0");
     impl_->prefill_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("fa_prefill_q8_0");
@@ -220,14 +222,20 @@ void PagedAttention::forward_offset(void* cmd_buf,
     // the tiled kernel's per-row reduction follows the global key-tile grid,
     // so the same row is bit-identical whether it ran alone or in a big chunk.
     const bool use_tiled_prefill = force_tiled || (n_q_tokens > 8u);
-    // Split-K only applies to the scalar decode path (one query row) with Q8_0
-    // KV and a partials buffer; anything else stays the single-pass kernel.
+    const bool use_multi_q =
+        !use_tiled_prefill && cfg.kv_type == KvQuantType::Q8_0 &&
+        n_q_tokens >= 2u && n_q_tokens <= 8u;
+    // Split-K applies to both single-token decode and multi-token verify (M=1..8)
+    // with Q8_0 KV and a partials buffer sized for n_q_tokens * n_splits * n_q_heads * (d_head + 2).
     const bool use_split =
-        !use_tiled_prefill && cfg.kv_type == KvQuantType::Q8_0 && n_q_tokens == 1u &&
+        !use_tiled_prefill && cfg.kv_type == KvQuantType::Q8_0 &&
+        n_q_tokens >= 1u && n_q_tokens <= 8u &&
         n_splits > 1u && split_partials != nullptr;
     id<MTLComputePipelineState> pso = nil;
     if (use_tiled_prefill) {
         pso = (cfg.kv_type == KvQuantType::Q8_0) ? impl_->prefill_q8_0 : impl_->prefill_f16;
+    } else if (use_multi_q) {
+        pso = impl_->fwd_q8_0_multi_q;
     } else {
         pso = (cfg.kv_type == KvQuantType::Q8_0) ? impl_->fwd_q8_0 : impl_->fwd_f16;
     }
@@ -240,9 +248,9 @@ void PagedAttention::forward_offset(void* cmd_buf,
     FaParams params = make_params(cfg, q_start_pos, n_q_tokens, kv_len,
                                   use_split ? n_splits : 1u);
     [enc setBytes:&params length:sizeof(params) atIndex:5];
-    if (pso == impl_->fwd_q8_0) {
-        // The scalar Q8_0 kernel declares the split partials at index 6 even
-        // when it does not split; bind a valid buffer either way.
+    if (pso == impl_->fwd_q8_0 || pso == impl_->fwd_q8_0_multi_q) {
+        // The scalar/multi-Q Q8_0 kernels declare the split partials at index 6
+        // even when n_splits == 1; bind a valid buffer either way.
         void* partials = use_split ? split_partials : out_f16;
         [enc setBuffer:(__bridge id<MTLBuffer>)partials offset:use_split ? 0 : out_offset
                 atIndex:6];
@@ -255,8 +263,10 @@ void PagedAttention::forward_offset(void* cmd_buf,
         MTLSize tg_size = MTLSizeMake(256, 1, 1);
         [enc dispatchThreadgroups:tg_count threadsPerThreadgroup:tg_size];
     } else {
-        const NSUInteger sg_per_tg = (n_q_tokens >= 4) ? 4 : n_q_tokens;
-        const NSUInteger n_q_tiles = (n_q_tokens + sg_per_tg - 1) / sg_per_tg;
+        const NSUInteger sg_per_tg =
+            use_multi_q ? n_q_tokens : ((n_q_tokens >= 4) ? 4 : n_q_tokens);
+        const NSUInteger n_q_tiles =
+            use_multi_q ? 1 : (n_q_tokens + sg_per_tg - 1) / sg_per_tg;
         MTLSize tg_count = MTLSizeMake(n_q_tiles, cfg.n_q_heads, use_split ? n_splits : 1);
         MTLSize tg_size = MTLSizeMake(32, sg_per_tg, 1);
         [enc dispatchThreadgroups:tg_count threadsPerThreadgroup:tg_size];
@@ -269,7 +279,7 @@ void PagedAttention::forward_offset(void* cmd_buf,
             [enc setBuffer:(__bridge id<MTLBuffer>)split_partials offset:0 atIndex:0];
             [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:1];
             [enc setBytes:&cp length:sizeof(cp) atIndex:2];
-            MTLSize combine_count = MTLSizeMake(cfg.n_q_heads, 1, 1);
+            MTLSize combine_count = MTLSizeMake(cfg.n_q_heads, n_q_tokens, 1);
             MTLSize combine_size = MTLSizeMake(cfg.d_head, 1, 1);
             [enc dispatchThreadgroups:combine_count threadsPerThreadgroup:combine_size];
         }
@@ -280,7 +290,8 @@ std::uint32_t PagedAttention::recommended_decode_splits(const PagedAttentionConf
                                                         std::uint32_t n_q_tokens,
                                                         std::uint32_t kv_len,
                                                         bool force_tiled) {
-    if (force_tiled || cfg.kv_type != KvQuantType::Q8_0 || n_q_tokens != 1u) {
+    if (force_tiled || cfg.kv_type != KvQuantType::Q8_0 ||
+        n_q_tokens == 0u || n_q_tokens > 8u) {
         return 1u;
     }
     const std::uint32_t eff_kv =
@@ -317,8 +328,8 @@ void PagedAttention::forward_offset_split_auto(void* cmd_buf,
         recommended_decode_splits(cfg, n_q_tokens, kv_len, force_tiled);
     void* partials = nullptr;
     if (n_splits > 1u) {
-        const std::size_t need = static_cast<std::size_t>(n_splits) * cfg.n_q_heads *
-                                 (cfg.d_head + 2u) * sizeof(float);
+        const std::size_t need = static_cast<std::size_t>(n_q_tokens) * n_splits *
+                                 cfg.n_q_heads * (cfg.d_head + 2u) * sizeof(float);
         if (impl_->split_partials == nil || impl_->split_partials_bytes < need) {
             impl_->split_partials =
                 [impl_->device newBufferWithLength:need options:MTLResourceStorageModeShared];

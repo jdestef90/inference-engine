@@ -386,7 +386,8 @@ TEST_CASE("PagedAttention recommended_decode_splits selects split-K only for eli
     CHECK(PagedAttention::recommended_decode_splits(cfg, 1u, 256u, false) == 8u);
     CHECK(PagedAttention::recommended_decode_splits(cfg, 1u, 4608u, false) == 8u);
     // Multi-token, force_tiled, and F16 KV stay single-pass.
-    CHECK(PagedAttention::recommended_decode_splits(cfg, 2u, 4608u, false) == 1u);
+    CHECK(PagedAttention::recommended_decode_splits(cfg, 2u, 4608u, false) == 8u);
+    CHECK(PagedAttention::recommended_decode_splits(cfg, 9u, 4608u, false) == 1u);
     CHECK(PagedAttention::recommended_decode_splits(cfg, 1u, 4608u, true) == 1u);
     PagedAttentionConfig f16_cfg = cfg;
     f16_cfg.kv_type = KvQuantType::F16;
@@ -487,7 +488,7 @@ TEST_CASE("PagedAttention forward_offset_split_auto matches single-pass across s
     check_case(global_cfg, 2048u, 23u);
 }
 
-TEST_CASE("PagedAttention enforces n_splits=1 for M=5..8 even when non-null split_partials is passed") {
+TEST_CASE("PagedAttention multi-token Q8_0 KV reuse and split-K match M=1 sequential (#344)") {
     MetalEnv env;
     PagedAttention pa((__bridge void*)env.device, *env.runtime);
 
@@ -532,29 +533,74 @@ TEST_CASE("PagedAttention enforces n_splits=1 for M=5..8 even when non-null spli
         std::memcpy(&qp[i], &h, 2u);
     }
     ZeroCopyBuffer out_ref(q_max_elems * sizeof(std::uint16_t));
+    ZeroCopyBuffer out_multi(q_max_elems * sizeof(std::uint16_t));
     ZeroCopyBuffer out_split(q_max_elems * sizeof(std::uint16_t));
-    ZeroCopyBuffer partials(8u * cfg.n_q_heads * (cfg.d_head + 2u) * sizeof(float));
+    ZeroCopyBuffer partials(8u * 8u * cfg.n_q_heads * (cfg.d_head + 2u) * sizeof(float));
 
-    for (const std::uint32_t m : {5u, 6u, 7u, 8u}) {
-        CAPTURE(m);
-        CHECK(PagedAttention::recommended_decode_splits(cfg, m, kv_len, false) == 1u);
-        const std::size_t out_bytes = std::size_t(m) * cfg.n_q_heads * cfg.d_head * sizeof(std::uint16_t);
-        std::memset(out_ref.contents(), 0, out_bytes);
-        std::memset(out_split.contents(), 0, out_bytes);
-        std::memset(partials.contents(), 0xAA, partials.size());
+    auto cosine_f16 = [](const std::uint16_t* a, const std::uint16_t* b, std::size_t n) {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            __fp16 ha, hb;
+            std::memcpy(&ha, &a[i], 2);
+            std::memcpy(&hb, &b[i], 2);
+            const double va = static_cast<double>(ha);
+            const double vb = static_cast<double>(hb);
+            dot += va * vb;
+            na += va * va;
+            nb += vb * vb;
+        }
+        return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 1.0;
+    };
 
-        auto run = [&](void* dst, std::uint32_t splits, void* part) {
-            id<MTLCommandBuffer> cb = [env.queue commandBuffer];
-            pa.forward_offset((__bridge void*)cb, cfg, q.native_buffer(), 0,
-                              k_pages.native_buffer(), v_pages.native_buffer(),
-                              pt.native_buffer(), dst, 0, kv_len - m, m, kv_len,
-                              /*force_tiled=*/false, part, splits);
-            [cb commit];
-            [cb waitUntilCompleted];
-        };
-        run(out_ref.native_buffer(), 1u, nullptr);
-        run(out_split.native_buffer(), 8u, partials.native_buffer());
-        CHECK(std::memcmp(out_split.contents(), out_ref.contents(), out_bytes) == 0);
+    for (const std::uint32_t win : {0u, 128u}) {
+        PagedAttentionConfig wcfg = cfg;
+        wcfg.window_size = win;
+        CAPTURE(win);
+        for (const std::uint32_t m : {2u, 4u, 5u, 6u, 8u}) {
+            CAPTURE(m);
+            const std::uint32_t expected_splits = (win == 0u) ? 8u : 1u;
+            CHECK(PagedAttention::recommended_decode_splits(wcfg, m, kv_len, false) == expected_splits);
+            const std::size_t row_elems = std::size_t(wcfg.n_q_heads) * wcfg.d_head;
+            const std::size_t row_bytes = row_elems * sizeof(std::uint16_t);
+            const std::size_t out_elems = std::size_t(m) * row_elems;
+            const std::size_t out_bytes = out_elems * sizeof(std::uint16_t);
+            std::memset(out_ref.contents(), 0, out_bytes);
+            std::memset(out_multi.contents(), 0, out_bytes);
+            std::memset(out_split.contents(), 0, out_bytes);
+            std::memset(partials.contents(), 0xAA, partials.size());
+
+            // Sequential M=1 reference.
+            for (std::uint32_t t = 0; t < m; ++t) {
+                id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+                pa.forward_offset((__bridge void*)cb, wcfg,
+                                  q.native_buffer(), std::size_t(t) * row_bytes,
+                                  k_pages.native_buffer(), v_pages.native_buffer(),
+                                  pt.native_buffer(), out_ref.native_buffer(),
+                                  std::size_t(t) * row_bytes,
+                                  kv_len - m + t, 1u, kv_len,
+                                  /*force_tiled=*/false, nullptr, 1u);
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+
+            auto run = [&](void* dst, std::uint32_t splits, void* part) {
+                id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+                pa.forward_offset((__bridge void*)cb, wcfg, q.native_buffer(), 0,
+                                  k_pages.native_buffer(), v_pages.native_buffer(),
+                                  pt.native_buffer(), dst, 0, kv_len - m, m, kv_len,
+                                  /*force_tiled=*/false, part, splits);
+                [cb commit];
+                [cb waitUntilCompleted];
+            };
+            run(out_multi.native_buffer(), 1u, nullptr);
+            run(out_split.native_buffer(), 8u, partials.native_buffer());
+            CHECK(cosine_f16(static_cast<const std::uint16_t*>(out_ref.contents()),
+                             static_cast<const std::uint16_t*>(out_multi.contents()),
+                             out_elems) >= 0.9999);
+            CHECK(cosine_f16(static_cast<const std::uint16_t*>(out_ref.contents()),
+                             static_cast<const std::uint16_t*>(out_split.contents()),
+                             out_elems) >= 0.9999);
+        }
     }
 }
 
