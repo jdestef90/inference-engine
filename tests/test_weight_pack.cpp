@@ -280,10 +280,10 @@ TEST_CASE("pack_gguf_to_m1pack and WeightPack::open preserve qwen35moe metadata,
     }
 }
 
-TEST_CASE("qwen3next packs shared experts dense and routed experts as expert extents") {
-    TempDir tmp("qwen3next_pack");
-    const auto gguf_path = tmp.path / "qwen3next.gguf";
-    const auto m1pack_path = tmp.path / "qwen3next.m1pack";
+TEST_CASE("qwen35moe packs shared experts dense and routed experts as expert extents") {
+    TempDir tmp("qwen35moe_pack");
+    const auto gguf_path = tmp.path / "qwen35moe.gguf";
+    const auto m1pack_path = tmp.path / "qwen35moe.m1pack";
 
     struct TensorSpec {
         std::string name;
@@ -319,8 +319,8 @@ TEST_CASE("qwen3next packs shared experts dense and routed experts as expert ext
 
     GgufBuilder b;
     b.write_header(3, specs.size(), 2);
-    b.write_kv_string("general.architecture", "qwen3next");
-    b.write_kv_u32("qwen3next.block_count", 1);
+    b.write_kv_string("general.architecture", "qwen35moe");
+    b.write_kv_u32("qwen35moe.block_count", 1);
 
     for (const auto& s : specs) {
         b.write_tensor_info(s.name, s.dims, s.type, s.offset);
@@ -339,7 +339,7 @@ TEST_CASE("qwen3next packs shared experts dense and routed experts as expert ext
     }
 
     const PackResult res = pack_gguf_to_m1pack(gguf_path, m1pack_path, {.verify_after_write = true});
-    CHECK(res.architecture == "qwen3next");
+    CHECK(res.architecture == "qwen35moe");
     CHECK(res.layer_count == 1);
     CHECK(res.expert_count == 2);
     CHECK(res.dense_tensor_count == 7);
@@ -348,7 +348,7 @@ TEST_CASE("qwen3next packs shared experts dense and routed experts as expert ext
 
     const WeightPack wp = WeightPack::open(m1pack_path);
     CHECK(wp.format_version() == 2);
-    CHECK(wp.architecture() == "qwen3next");
+    CHECK(wp.architecture() == "qwen35moe");
 
     // Shared experts stay in the dense region; only routed experts stream.
     for (const char* name : {"blk.0.ffn_gate_inp_shexp.weight",
