@@ -358,35 +358,59 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     s.hc->mix_batch(enc, s.hc_cfg, weights.hc_ffn, streams, sb, M, 0, s.off_x_ffn);
     barrier("hc_mix_ffn");
 
-    encode_linear(*s.kernels, enc, weights.router, sb, s.off_x_ffn, sb, s.off_router, M,
-                  /*x_is_f16=*/true, /*y_is_f16=*/false);
-    encode_linear(*s.kernels, enc, weights.shexp_gate_inp, sb, s.off_x_ffn, sb,
-                  s.off_shexp_scalar, M, /*x_is_f16=*/true, /*y_is_f16=*/false);
-    if (prof.enabled()) prof.lap(mode + "ssm.router_encode");
-    s.kernels->end_compute_encoder(enc);
+    const bool can_fuse_router =
+        s.n_experts <= 512u && s.top_k <= 16u && M <= 8u &&
+        (weights.router.qtype == metal::QuantType::F32 ||
+         weights.router.qtype == metal::QuantType::F16);
+    auto* host = static_cast<std::uint8_t*>(s.scratch_contents);
+    const auto* router_logits = reinterpret_cast<const float*>(host + s.off_router);
+    auto* ids = reinterpret_cast<std::uint32_t*>(host + s.off_topk_ids);
+    auto* ws = reinterpret_cast<float*>(host + s.off_topk_weights);
+    if (can_fuse_router) {
+        encode_linear(*s.kernels, enc, weights.shexp_gate_inp, sb, s.off_x_ffn, sb,
+                      s.off_shexp_scalar, M, /*x_is_f16=*/true, /*y_is_f16=*/false);
+        if (prof.enabled()) prof.lap(mode + "ssm.router_encode");
+        s.kernels->end_compute_encoder(enc);
+        const bool want_router_dump =
+            prof.wants_dump("router") || prof.wants_dump("router_ids") ||
+            prof.wants_dump("router_weights");
+        s.moe->encode_router_fused(
+            cmd, weights.router.mtl_buffer, weights.router.offset, sb, s.off_x_ffn,
+            /*slot_table_buf=*/nullptr, 0, sb, s.off_topk_ids, sb, s.off_topk_weights,
+            /*topk_slots_buf=*/nullptr, 0, /*miss_flag_buf=*/nullptr, 0,
+            want_router_dump ? sb : nullptr, want_router_dump ? s.off_router : 0,
+            M, s.n_experts, s.d, s.top_k, /*renormalize=*/true, /*active_k=*/0u,
+            /*x_is_f16=*/true,
+            /*w_is_f16=*/weights.router.qtype == metal::QuantType::F16, /*logit_scale=*/1.0f);
+    } else {
+        encode_linear(*s.kernels, enc, weights.router, sb, s.off_x_ffn, sb, s.off_router, M,
+                      /*x_is_f16=*/true, /*y_is_f16=*/false);
+        encode_linear(*s.kernels, enc, weights.shexp_gate_inp, sb, s.off_x_ffn, sb,
+                      s.off_shexp_scalar, M, /*x_is_f16=*/true, /*y_is_f16=*/false);
+        if (prof.enabled()) prof.lap(mode + "ssm.router_encode");
+        s.kernels->end_compute_encoder(enc);
+    }
     if (prof.enabled()) {
         prof.lap_gpu(mode + "ssm.attn_gpu", s.kernels->commit_and_wait_gpu_ms(cmd));
     } else {
         s.kernels->commit_and_wait(cmd);
     }
 
-    // CPU final routing stage (ADR-0004): the GPU produced the logits.
-    if (prof.enabled()) prof.start();
-    auto* host = static_cast<std::uint8_t*>(s.scratch_contents);
-    const auto* router_logits = reinterpret_cast<const float*>(host + s.off_router);
-    auto* ids = reinterpret_cast<std::uint32_t*>(host + s.off_topk_ids);
-    auto* ws = reinterpret_cast<float*>(host + s.off_topk_weights);
-    for (std::uint32_t t = 0; t < M; ++t) {
-        const auto topk = compute_router_topk(
-            std::span<const float>(router_logits + static_cast<std::size_t>(t) * s.n_experts,
-                                   s.n_experts),
-            s.top_k, /*renormalize=*/true);
-        for (std::uint32_t k = 0; k < s.top_k; ++k) {
-            ids[static_cast<std::size_t>(t) * s.top_k + k] = topk.ids[k];
-            ws[static_cast<std::size_t>(t) * s.top_k + k] = topk.weights[k];
+    // CPU final routing stage (ADR-0004) when fused GPU router did not run.
+    if (!can_fuse_router) {
+        if (prof.enabled()) prof.start();
+        for (std::uint32_t t = 0; t < M; ++t) {
+            const auto topk = compute_router_topk(
+                std::span<const float>(router_logits + static_cast<std::size_t>(t) * s.n_experts,
+                                       s.n_experts),
+                s.top_k, /*renormalize=*/true);
+            for (std::uint32_t k = 0; k < s.top_k; ++k) {
+                ids[static_cast<std::size_t>(t) * s.top_k + k] = topk.ids[k];
+                ws[static_cast<std::size_t>(t) * s.top_k + k] = topk.weights[k];
+            }
         }
+        if (prof.enabled()) prof.lap(mode + "ssm.router_topk");
     }
-    if (prof.enabled()) prof.lap(mode + "ssm.router_topk");
     if (prof.wants_dump("router") || prof.wants_dump("router_ids") ||
         prof.wants_dump("router_weights")) {
         for (std::uint32_t t = 0; t < M; ++t) {
