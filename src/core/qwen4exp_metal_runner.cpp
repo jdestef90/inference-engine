@@ -1607,33 +1607,57 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     if (prof.enabled()) prof.lap(mode + "ffn.hc_mix_encode");
     kernels_.encode_barrier(enc);
 
-    run_moe_router(layer, n_tokens, off_x_ffn_, enc);
-    kernels_.end_compute_encoder(enc);
+    const bool can_fuse_router =
+        cfg_.n_experts <= 512u && cfg_.top_k_experts <= 16u && n_tokens <= 8u &&
+        (lv.router.qtype == metal::QuantType::F32 || lv.router.qtype == metal::QuantType::F16);
+    if (can_fuse_router) {
+        if (prof.enabled()) prof.start();
+        encode_linear(kernels_, enc, lv.shexp_gate_inp, sb, off_x_ffn_, sb, off_shexp_scalar_,
+                      n_tokens, /*x_is_f16=*/true, /*y_is_f16=*/false);
+        if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.router_encode"));
+        kernels_.end_compute_encoder(enc);
+        const bool want_router_dump =
+            prof.wants_dump("router") || prof.wants_dump("router_ids") ||
+            prof.wants_dump("router_weights");
+        moe_kernels_.encode_router_fused(
+            cmd, lv.router.mtl_buffer, lv.router.offset, sb, off_x_ffn_,
+            /*slot_table_buf=*/nullptr, 0, sb, off_topk_ids_, sb, off_topk_weights_,
+            /*topk_slots_buf=*/nullptr, 0, /*miss_flag_buf=*/nullptr, 0,
+            want_router_dump ? sb : nullptr, want_router_dump ? off_router_ : 0,
+            n_tokens, cfg_.n_experts, cfg_.d_model, cfg_.top_k_experts, /*renormalize=*/true,
+            /*active_k=*/0u, /*x_is_f16=*/true,
+            /*w_is_f16=*/lv.router.qtype == metal::QuantType::F16, /*logit_scale=*/1.0f);
+    } else {
+        run_moe_router(layer, n_tokens, off_x_ffn_, enc);
+        kernels_.end_compute_encoder(enc);
+    }
     if (prof.enabled()) {
         prof.lap_gpu(mode + "attn.layer1_gpu", kernels_.commit_and_wait_gpu_ms(cmd));
     } else {
         kernels_.commit_and_wait(cmd);
     }
 
-    // CPU final routing stage (ADR-0004).
-    if (prof.enabled()) prof.start();
+    // CPU final routing stage (ADR-0004) when the fused GPU router did not run.
     const auto* router_logits = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_router_);
     auto* ids = reinterpret_cast<std::uint32_t*>(
         static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_ids_);
     auto* ws = reinterpret_cast<float*>(
         static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_weights_);
-    for (std::uint32_t t = 0; t < n_tokens; ++t) {
-        const auto topk = compute_router_topk(
-            std::span<const float>(router_logits + static_cast<std::size_t>(t) * cfg_.n_experts,
-                                   cfg_.n_experts),
-            cfg_.top_k_experts, /*renormalize=*/true);
-        for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
-            ids[static_cast<std::size_t>(t) * cfg_.top_k_experts + k] = topk.ids[k];
-            ws[static_cast<std::size_t>(t) * cfg_.top_k_experts + k] = topk.weights[k];
+    if (!can_fuse_router) {
+        if (prof.enabled()) prof.start();
+        for (std::uint32_t t = 0; t < n_tokens; ++t) {
+            const auto topk = compute_router_topk(
+                std::span<const float>(router_logits + static_cast<std::size_t>(t) * cfg_.n_experts,
+                                       cfg_.n_experts),
+                cfg_.top_k_experts, /*renormalize=*/true);
+            for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+                ids[static_cast<std::size_t>(t) * cfg_.top_k_experts + k] = topk.ids[k];
+                ws[static_cast<std::size_t>(t) * cfg_.top_k_experts + k] = topk.weights[k];
+            }
         }
+        if (prof.enabled()) prof.lap(mode + "moe.router_topk");
     }
-    if (prof.enabled()) prof.lap(mode + "moe.router_topk");
     if (prof.wants_dump("router") || prof.wants_dump("router_ids") ||
         prof.wants_dump("router_weights")) {
         for (std::uint32_t t = 0; t < n_tokens; ++t) {
