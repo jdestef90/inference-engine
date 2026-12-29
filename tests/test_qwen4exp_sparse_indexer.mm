@@ -1367,7 +1367,7 @@ TEST_CASE("sparse gather attention Q8_0 split-K matches single-split") {
     CHECK(max_small_err <= 2e-3f);
 }
 
-TEST_CASE("si_gather_attention_q8_0 enforces n_splits=1 for M=5..8 even when non-null split_partials is passed") {
+TEST_CASE("si_gather_attention_q8_0 split-K for M=2..8 matches single-split (#344)") {
     constexpr std::uint32_t HQ = 16;
     constexpr std::uint32_t HKV = 2;
     constexpr std::uint32_t DH = 256;
@@ -1436,9 +1436,9 @@ TEST_CASE("si_gather_attention_q8_0 enforces n_splits=1 for M=5..8 even when non
 
     ZeroCopyBuffer out_ref(q_max_elems * sizeof(std::uint16_t));
     ZeroCopyBuffer out_split(q_max_elems * sizeof(std::uint16_t));
-    ZeroCopyBuffer partials(8u * HQ * (DH + 2u) * sizeof(float));
+    ZeroCopyBuffer partials(8u * 8u * HQ * (DH + 2u) * sizeof(float));
 
-    for (const std::uint32_t m : {5u, 6u, 7u, 8u}) {
+    for (const std::uint32_t m : {2u, 4u, 5u, 6u, 8u}) {
         CAPTURE(m);
         const std::size_t out_bytes = static_cast<std::size_t>(m) * HQ * DH * sizeof(std::uint16_t);
         std::memset(out_ref.contents(), 0, out_bytes);
@@ -1461,7 +1461,15 @@ TEST_CASE("si_gather_attention_q8_0 enforces n_splits=1 for M=5..8 even when non
         };
         run(out_ref.native_buffer(), 1u, nullptr);
         run(out_split.native_buffer(), 8u, partials.native_buffer());
-        CHECK(std::memcmp(out_split.contents(), out_ref.contents(), out_bytes) == 0);
+        const std::size_t out_elems = static_cast<std::size_t>(m) * HQ * DH;
+        const auto* r_ptr = static_cast<const std::uint16_t*>(out_ref.contents());
+        const auto* s_ptr = static_cast<const std::uint16_t*>(out_split.contents());
+        std::vector<float> r_f32(out_elems), s_f32(out_elems);
+        for (std::size_t i = 0; i < out_elems; ++i) {
+            r_f32[i] = f16_bits_to_f32(r_ptr[i]);
+            s_f32[i] = f16_bits_to_f32(s_ptr[i]);
+        }
+        CHECK(cosine_similarity(s_f32, r_f32) >= 0.99999);
     }
 }
 

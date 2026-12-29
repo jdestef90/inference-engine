@@ -110,7 +110,8 @@ void encode_gather_attention_impl(const char* op_name,
         throw std::invalid_argument(std::string(op_name) +
                                     ": n_q_heads must be a multiple of n_kv_heads");
     }
-    const bool use_split = (combine_pipeline != nil) && n_q_tokens == 1u &&
+    const bool use_split = (combine_pipeline != nil) &&
+                           n_q_tokens >= 1u && n_q_tokens <= 8u &&
                            n_splits > 1u && split_partials != nullptr;
     const std::uint32_t eff_splits = use_split ? n_splits : 1u;
     const si_GatherParams params{n_q_heads, n_kv_heads, d_head, page_tokens, q_start_pos,
@@ -143,7 +144,7 @@ void encode_gather_attention_impl(const char* op_name,
         [enc setBuffer:(__bridge id<MTLBuffer>)split_partials offset:0 atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:1];
         [enc setBytes:&cp length:sizeof(cp) atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(n_q_heads, 1, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(n_q_heads, n_q_tokens, 1)
             threadsPerThreadgroup:MTLSizeMake(d_head, 1, 1)];
     }
 }

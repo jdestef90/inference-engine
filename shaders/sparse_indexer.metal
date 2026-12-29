@@ -422,7 +422,8 @@ kernel void si_gather_attention_q8_0(
     }
 
     if (p.n_splits > 1u) {
-        device float* part = partials + (ulong(split) * p.n_q_heads + qh) * (p.d_head + 2u);
+        device float* part =
+            partials + ((ulong(q_idx) * p.n_splits + split) * p.n_q_heads + qh) * (p.d_head + 2u);
         for (uint b = 0; b < n_blocks; ++b) {
             part[(b << 5) + lane] = o_reg[b];
         }
@@ -439,8 +440,8 @@ kernel void si_gather_attention_q8_0(
     }
 }
 
-// Split-K combine for si_gather_attention_q8_0 (M == 1). One threadgroup per
-// query head, one thread per head-dim element.
+// Split-K combine for si_gather_attention_q8_0 (M = 1..8). One threadgroup per
+// (query head, query token), one thread per head-dim element.
 kernel void si_gather_combine(
     device const float* partials [[buffer(0)]],
     device half* out [[buffer(1)]],
@@ -448,25 +449,28 @@ kernel void si_gather_combine(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint3 tid [[thread_position_in_threadgroup]]) {
     const uint qh = tgid.x;
+    const uint q_idx = tgid.y;
     const uint d = tid.x;
     if (d >= p.d_head) {
         return;
     }
+    const ulong q_split_base = ulong(q_idx) * p.n_splits * p.n_q_heads;
+    const ulong out_base = (ulong(q_idx) * p.n_q_heads + qh) * p.d_head;
     float m = -INFINITY;
     for (uint s = 0u; s < p.n_splits; ++s) {
-        m = max(m, partials[(ulong(s) * p.n_q_heads + qh) * (p.d_head + 2u) + p.d_head]);
+        m = max(m, partials[(q_split_base + ulong(s) * p.n_q_heads + qh) * (p.d_head + 2u) + p.d_head]);
     }
     if (m == -INFINITY) {
-        out[ulong(qh) * p.d_head + d] = half(0.0f);
+        out[out_base + d] = half(0.0f);
         return;
     }
     float l = 0.0f;
     float o = 0.0f;
     for (uint s = 0u; s < p.n_splits; ++s) {
-        const ulong base = (ulong(s) * p.n_q_heads + qh) * (p.d_head + 2u);
+        const ulong base = (q_split_base + ulong(s) * p.n_q_heads + qh) * (p.d_head + 2u);
         const float w = exp(partials[base + p.d_head] - m);
         l += partials[base + p.d_head + 1u] * w;
         o += partials[base + d] * w;
     }
-    out[ulong(qh) * p.d_head + d] = half(o / max(l, 1e-30f));
+    out[out_base + d] = half(o / max(l, 1e-30f));
 }
