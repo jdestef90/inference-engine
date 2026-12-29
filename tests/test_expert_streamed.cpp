@@ -1435,4 +1435,39 @@ TEST_CASE("ExpertStreamedModelPool elastic_staging shares cache_buffer with zero
     std::filesystem::remove(tmp_path, ec);
 }
 
+TEST_CASE("ElasticStagingScope maps double-buffered Mode-A and single-buffered Mode-B slots (#340)") {
+    ExpertCache cache(8ULL * 2ULL * MiB, 2ULL * MiB);
+
+    {
+        ExpertCache::ElasticStagingScope mode_a(cache, /*requested_per_side=*/3,
+                                                /*double_buffered=*/true);
+        CHECK(mode_a.active());
+        CHECK(mode_a.slots_per_side() == 3);
+        CHECK(mode_a.borrowed_count() == 6);
+        CHECK(cache.borrowed_slot_count() == 6);
+        CHECK(cache.effective_cache_capacity_slots() == 2);
+        // Side 0 and side 1 map to disjoint physical slots.
+        CHECK(mode_a.physical_slot(0, 0) != mode_a.physical_slot(1, 0));
+        CHECK(mode_a.physical_slot(0, 2) != mode_a.physical_slot(1, 2));
+        // Move construction transfers ownership cleanly.
+        ExpertCache::ElasticStagingScope moved(std::move(mode_a));
+        CHECK_FALSE(mode_a.active());
+        CHECK(moved.active());
+        CHECK(cache.borrowed_slot_count() == 6);
+    }
+    // Scope exit returns all 6 slots immediately.
+    CHECK(cache.borrowed_slot_count() == 0);
+    CHECK(cache.effective_cache_capacity_slots() == 8);
+
+    {
+        ExpertCache::ElasticStagingScope mode_b(cache, /*requested_per_side=*/2,
+                                                /*double_buffered=*/false);
+        CHECK(mode_b.active());
+        CHECK(mode_b.slots_per_side() == 2);
+        CHECK(mode_b.borrowed_count() == 2);
+        CHECK(mode_b.physical_slot(0, 0) == mode_b.physical_slot(1, 0));
+    }
+    CHECK(cache.borrowed_slot_count() == 0);
+}
+
 } // namespace

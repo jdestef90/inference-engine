@@ -428,9 +428,7 @@ ExpertStreamer::Batch Gemma4MoeRunner::submit_expert_loads(std::uint32_t layer,
                                                            std::uint32_t ring_side) {
     std::vector<ExpertStreamer::Job> jobs;
     const auto& pack = pool_->weight_pack();
-    const std::uint64_t side_base =
-        static_cast<std::uint64_t>(ring_side) * pool_->budget().staging_slots_per_side *
-        pool_->slot_stride_bytes();
+    const std::uint64_t side_base = active_ring_side_offset(ring_side);
     auto* cache_base = static_cast<std::uint8_t*>(pool_->expert_cache_buffer().contents());
     auto* ring_base = static_cast<std::uint8_t*>(pool_->staging_ring_buffer().contents());
     for (const auto& item : items) {
@@ -438,11 +436,13 @@ ExpertStreamer::Batch Gemma4MoeRunner::submit_expert_loads(std::uint32_t layer,
         if (ext == nullptr) {
             throw std::runtime_error("Gemma4MoeRunner: expert extent not found");
         }
+        const std::uint32_t mapped_slot =
+            item.pool_id == 0 ? item.slot_index : map_staging_slot(ring_side, item.slot_index);
         std::uint8_t* dst = item.pool_id == 0
-                                ? cache_base + static_cast<std::uint64_t>(item.slot_index) *
+                                ? cache_base + static_cast<std::uint64_t>(mapped_slot) *
                                                    pool_->slot_stride_bytes()
                                 : ring_base + side_base +
-                                      static_cast<std::uint64_t>(item.slot_index) *
+                                      static_cast<std::uint64_t>(mapped_slot) *
                                           pool_->slot_stride_bytes();
         auto expert_jobs = expert_stream_jobs(*ext, pack.is_m1pack(), dst);
         jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
@@ -472,7 +472,7 @@ Gemma4MoeRunner::ModeAPrefetch Gemma4MoeRunner::maybe_prefetch(std::uint32_t lay
     pf.side = side;
     pf.ring_slot_of.assign(cfg_.n_experts, -1);
     ExpertCache& cache = pool_->expert_cache();
-    const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+    const std::uint32_t slots_per_side = active_staging_slots_per_side();
     std::vector<ExpertLoadItem> items;
     for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
         if (!cache.contains(expert_key(layer, e))) {
@@ -575,7 +575,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
         (static_cast<std::size_t>(l) & 1u) * cfg_.n_experts * sizeof(metal::MoEExpertSlot);
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     ExpertCache& cache = pool_->expert_cache();
-    const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+    const std::uint32_t slots_per_side = active_staging_slots_per_side();
 
     StageProfiler& prof = StageProfiler::instance();
     const std::string layer_tag =
@@ -594,12 +594,15 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     auto* slot_table_ptr =
         reinterpret_cast<metal::MoEExpertSlot*>(static_cast<std::uint8_t*>(scratch_.contents()) +
                                                 slot_off);
-    auto build_slot_table = [&](const std::unordered_map<std::uint32_t, ExpertPlacement>& by_expert) {
+    auto build_slot_table = [&](const std::unordered_map<std::uint32_t, ExpertPlacement>& by_expert,
+                                std::uint32_t ring_side = 0u) {
         for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
             slot_table_ptr[e] = {kMoEInvalidPool, 0u};
         }
         for (const auto& [e, p] : by_expert) {
-            slot_table_ptr[e] = {p.pool_id, p.slot_index};
+            const std::uint32_t mapped =
+                p.pool_id == 0 ? p.slot_index : map_staging_slot(ring_side, p.slot_index);
+            slot_table_ptr[e] = {p.pool_id, mapped};
         }
     };
     // Warm decode: index every resident expert so GPU-resolved routes can read
@@ -647,7 +650,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             to_metal_quant(lw.expert_layout.down_type), metal::MoEActivation::GeGLU,
             pool_->expert_cache_buffer().native_buffer(), 0,
             pool_->staging_ring_buffer().native_buffer(),
-            static_cast<std::size_t>(ring_side) * slots_per_side * pool_->slot_stride_bytes(), sb,
+            active_ring_side_offset(ring_side), sb,
             slot_off, pool_->slot_stride_bytes(), lw.expert_layout.gate_offset,
             lw.expert_layout.up_offset, lw.expert_layout.down_offset,
             lw.has_down_scale ? pool_->dense_buffer().native_buffer() : nullptr,
@@ -902,7 +905,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                                         static_cast<std::uint32_t>(cur_prefetch.ring_slot_of[e])};
                     }
                 }
-                build_slot_table(by_expert);
+                build_slot_table(by_expert, cur_prefetch.side);
                 void* cmd2 = kernels_.new_command_buffer();
                 shared_event_.encode_wait(cmd2, cur_prefetch.event_value);
                 void* enc2 = kernels_.begin_compute_encoder(cmd2);
@@ -976,7 +979,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     for (const auto& p : plan.placements) {
                         by_expert[p.expert_id] = p;
                     }
-                    build_slot_table(by_expert);
+                    build_slot_table(by_expert, l & 1u);
                     void* cmd2 = kernels_.new_command_buffer();
                     shared_event_.encode_wait(cmd2, ev);
                     void* enc2 = kernels_.begin_compute_encoder(cmd2);
@@ -1197,6 +1200,22 @@ PrefillStats Gemma4MoeRunner::prefill(std::span<const std::int32_t> tokens,
         throw std::runtime_error("Gemma4MoeRunner::prefill: sequence exceeds capacity");
     }
     const auto t0 = std::chrono::steady_clock::now();
+    // Elastic shared staging pool (#340): borrow cold unpinned slots for the
+    // duration of this prefill and return them on scope exit so Mode-B decode
+    // immediately reclaims the full Expert Cache capacity.
+    const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
+    const bool elastic_mode_a = tokens.size() >= kModeBMaxTokens;
+    if (use_elastic) {
+        elastic_staging_ = ExpertCache::ElasticStagingScope(
+            pool_->expert_cache(),
+            elastic_mode_a ? pool_->budget().staging_slots_per_side : cfg_.top_k_experts,
+            /*double_buffered=*/elastic_mode_a);
+    }
+    struct ElasticReset {
+        ExpertCache::ElasticStagingScope& s;
+        bool own;
+        ~ElasticReset() { if (own) s.release(); }
+    } elastic_reset{elastic_staging_, use_elastic};
     std::uint32_t offset = 0;
     const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
     while (offset < total) {

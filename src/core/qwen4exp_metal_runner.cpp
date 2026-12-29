@@ -597,7 +597,7 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
                                           bool mode_a) {
     ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t n_experts = cfg_.n_experts;
-    const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+    const std::uint32_t slots_per_side = active_staging_slots_per_side();
     // Double-buffered ring: a layer's MoE reads one side while the next layer's
     // prefetch fills the other. Layer l-1 completed before layer l starts, so
     // the alternate side is free.
@@ -615,7 +615,9 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
             if (const auto slot = cache.peek(expert_key(layer, e)); slot.has_value()) {
                 table[e] = {0u, *slot};
             } else {
-                table[e] = {1u, static_cast<std::uint32_t>(cur_prefetch_.ring_slot_of[e])};
+                const std::uint32_t mapped = map_staging_slot(
+                    cur_prefetch_.side, static_cast<std::uint32_t>(cur_prefetch_.ring_slot_of[e]));
+                table[e] = {1u, mapped};
             }
         }
         pending_batch_ = cur_prefetch_.batch;
@@ -706,7 +708,9 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
     }
 
     for (const auto& [e, p] : by_expert) {
-        table[e] = {p.pool_id, p.slot_index};
+        const std::uint32_t mapped =
+            p.pool_id == 0 ? p.slot_index : map_staging_slot(mode_a ? ring_side : 0u, p.slot_index);
+        table[e] = {p.pool_id, mapped};
     }
     pending_batch_ = submit_expert_loads(layer, loads, mode_a ? ring_side : 0u);
     pending_stream_ = true;
@@ -716,13 +720,14 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
 }
 
 std::uint64_t Qwen4ExpMetalRunner::ring_side_offset(std::uint32_t side) const {
+    if (pool_->elastic_staging()) return 0u;
     return static_cast<std::uint64_t>(side) * pool_->budget().staging_slots_per_side *
            pool_->slot_stride_bytes();
 }
 
 void Qwen4ExpMetalRunner::start_prefetch(std::uint32_t layer, std::uint32_t side) {
     drain_prefetch();
-    const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+    const std::uint32_t slots_per_side = active_staging_slots_per_side();
     const auto plan = plan_layer_prefetch(pool_->expert_cache(), layer, cfg_.n_experts,
                                          slots_per_side);
     if (!plan.has_value()) {
@@ -792,8 +797,7 @@ ExpertStreamer::Batch Qwen4ExpMetalRunner::submit_expert_loads(
     std::vector<ExpertStreamer::Job> jobs;
     const auto& pack = pool_->weight_pack();
     const std::uint64_t stride = pool_->slot_stride_bytes();
-    const std::uint64_t side_base = static_cast<std::uint64_t>(ring_side) *
-                                   pool_->budget().staging_slots_per_side * stride;
+    const std::uint64_t side_base = ring_side_offset(ring_side);
     auto* cache_base = static_cast<std::uint8_t*>(pool_->expert_cache_buffer().contents());
     auto* ring_base = static_cast<std::uint8_t*>(pool_->staging_ring_buffer().contents());
     for (const auto& item : items) {
@@ -803,11 +807,13 @@ ExpertStreamer::Batch Qwen4ExpMetalRunner::submit_expert_loads(
                                      std::to_string(layer) + " expert " +
                                      std::to_string(item.expert_id));
         }
+        const std::uint32_t mapped_slot =
+            item.pool_id == 0 ? item.slot_index : map_staging_slot(ring_side, item.slot_index);
         std::uint8_t* dst = item.pool_id == 0
                                 ? cache_base +
-                                      static_cast<std::uint64_t>(item.slot_index) * stride
+                                      static_cast<std::uint64_t>(mapped_slot) * stride
                                 : ring_base + side_base +
-                                      static_cast<std::uint64_t>(item.slot_index) * stride;
+                                      static_cast<std::uint64_t>(mapped_slot) * stride;
         auto expert_jobs = expert_stream_jobs(*ext, pack.is_m1pack(), dst);
         jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
     }
@@ -1794,6 +1800,20 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32(
             "Qwen4ExpMetalRunner::eval_logits_f32: tokens exceed the state capacity");
     }
 
+    const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
+    const bool elastic_mode_a = T >= kModeBMaxTokens;
+    if (use_elastic) {
+        elastic_staging_ = ExpertCache::ElasticStagingScope(
+            pool_->expert_cache(),
+            elastic_mode_a ? pool_->budget().staging_slots_per_side : cfg_.top_k_experts,
+            /*double_buffered=*/elastic_mode_a);
+    }
+    struct ElasticReset {
+        ExpertCache::ElasticStagingScope& s;
+        bool own;
+        ~ElasticReset() { if (own) s.release(); }
+    } elastic_reset{elastic_staging_, use_elastic};
+
     std::uint32_t offset = 0;
     std::uint32_t last_chunk = 0;
     while (offset < T) {
@@ -1846,6 +1866,20 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_and_streams_f32(
 
     const std::size_t H = static_cast<std::size_t>(cfg_.hyper_connection_count) * cfg_.d_model;
     out_token_streams.resize(static_cast<std::size_t>(T) * H);
+
+    const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
+    const bool elastic_mode_a = T >= kModeBMaxTokens;
+    if (use_elastic) {
+        elastic_staging_ = ExpertCache::ElasticStagingScope(
+            pool_->expert_cache(),
+            elastic_mode_a ? pool_->budget().staging_slots_per_side : cfg_.top_k_experts,
+            /*double_buffered=*/elastic_mode_a);
+    }
+    struct ElasticReset {
+        ExpertCache::ElasticStagingScope& s;
+        bool own;
+        ~ElasticReset() { if (own) s.release(); }
+    } elastic_reset{elastic_staging_, use_elastic};
 
     std::uint32_t offset = 0;
     std::uint32_t last_chunk = 0;
@@ -2135,6 +2169,20 @@ void Qwen4ExpMetalRunner::eval_chunk_only_f32(std::span<const std::int32_t> toke
         throw std::invalid_argument(
             "Qwen4ExpMetalRunner::eval_chunk_only_f32: exceeds state capacity");
     }
+    const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
+    const bool elastic_mode_a = T >= kModeBMaxTokens;
+    if (use_elastic) {
+        elastic_staging_ = ExpertCache::ElasticStagingScope(
+            pool_->expert_cache(),
+            elastic_mode_a ? pool_->budget().staging_slots_per_side : cfg_.top_k_experts,
+            /*double_buffered=*/elastic_mode_a);
+    }
+    struct ElasticReset {
+        ExpertCache::ElasticStagingScope& s;
+        bool own;
+        ~ElasticReset() { if (own) s.release(); }
+    } elastic_reset{elastic_staging_, use_elastic};
+
     std::uint32_t offset = 0;
     std::uint32_t last_chunk = 0;
     while (offset < T) {

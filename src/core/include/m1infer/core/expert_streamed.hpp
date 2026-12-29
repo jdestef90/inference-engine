@@ -164,6 +164,41 @@ public:
                                                        : 0u;
     }
 
+    // RAII borrow/return scope for elastic staging slots (#340).
+    // Splits borrowed slots evenly across 2 ping-pong sides for double-buffered
+    // Mode-A prefill, or uses side 0 for Mode-B decode. When inactive (fixed
+    // ring mode), all operations are no-ops.
+    class ElasticStagingScope {
+    public:
+        ElasticStagingScope() = default;
+        ElasticStagingScope(ExpertCache& cache, std::uint32_t requested_per_side,
+                            bool double_buffered = true);
+        ~ElasticStagingScope();
+        ElasticStagingScope(const ElasticStagingScope&) = delete;
+        ElasticStagingScope& operator=(const ElasticStagingScope&) = delete;
+        ElasticStagingScope(ElasticStagingScope&& other) noexcept;
+        ElasticStagingScope& operator=(ElasticStagingScope&& other) noexcept;
+
+        void release() noexcept;
+        bool active() const { return cache_ != nullptr && per_side_ > 0; }
+        std::uint32_t slots_per_side() const { return per_side_; }
+        std::uint32_t borrowed_count() const {
+            return static_cast<std::uint32_t>(slots_.size());
+        }
+        std::uint32_t physical_slot(std::uint32_t side, std::uint32_t local_slot) const {
+            if (!active()) return local_slot;
+            const std::uint32_t idx =
+                (double_buffered_ ? (side & 1u) * per_side_ : 0u) + local_slot;
+            return slots_.at(idx);
+        }
+
+    private:
+        ExpertCache* cache_ = nullptr;
+        std::vector<std::uint32_t> slots_;
+        std::uint32_t per_side_ = 0;
+        bool double_buffered_ = true;
+    };
+
     // Dispatch pinning (#163): while a GPU dispatch that reads cache slots is
     // in flight, the host admission policy must not evict those slots. Open a
     // scope before resolving/encoding the dispatch; every slot touched by

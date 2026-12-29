@@ -482,6 +482,17 @@ private:
     std::uint32_t max_chunk_tokens_ = 0;
     std::uint32_t allocated_max_chunk_tokens_ = 0;
     metal::KvQuantType kv_type_ = metal::KvQuantType::F16;
+    ExpertCache::ElasticStagingScope elastic_staging_;
+    std::uint32_t map_staging_slot(std::uint32_t ring_side, std::uint32_t local_slot) const {
+        return elastic_staging_.active()
+                   ? elastic_staging_.physical_slot(ring_side, local_slot)
+                   : local_slot;
+    }
+    std::uint32_t active_staging_slots_per_side() const {
+        return elastic_staging_.active()
+                   ? elastic_staging_.slots_per_side()
+                   : pool_->budget().staging_slots_per_side;
+    }
 
     metal::ScratchHeap scratch_;
     std::uint64_t scratch_reserved_ = 0;

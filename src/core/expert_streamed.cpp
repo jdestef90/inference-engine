@@ -193,6 +193,52 @@ void ExpertCache::return_staging_slots(std::span<const std::uint32_t> slots) {
     }
 }
 
+ExpertCache::ElasticStagingScope::ElasticStagingScope(ExpertCache& cache,
+                                                      std::uint32_t requested_per_side,
+                                                      bool double_buffered)
+    : cache_(&cache), double_buffered_(double_buffered) {
+    const std::uint32_t sides = double_buffered ? 2u : 1u;
+    const std::uint32_t want = requested_per_side * sides;
+    slots_ = cache_->borrow_staging_slots(want);
+    per_side_ = static_cast<std::uint32_t>(slots_.size() / sides);
+}
+
+ExpertCache::ElasticStagingScope::~ElasticStagingScope() {
+    release();
+}
+
+ExpertCache::ElasticStagingScope::ElasticStagingScope(ElasticStagingScope&& other) noexcept
+    : cache_(other.cache_),
+      slots_(std::move(other.slots_)),
+      per_side_(other.per_side_),
+      double_buffered_(other.double_buffered_) {
+    other.cache_ = nullptr;
+    other.per_side_ = 0;
+}
+
+ExpertCache::ElasticStagingScope&
+ExpertCache::ElasticStagingScope::operator=(ElasticStagingScope&& other) noexcept {
+    if (this != &other) {
+        release();
+        cache_ = other.cache_;
+        slots_ = std::move(other.slots_);
+        per_side_ = other.per_side_;
+        double_buffered_ = other.double_buffered_;
+        other.cache_ = nullptr;
+        other.per_side_ = 0;
+    }
+    return *this;
+}
+
+void ExpertCache::ElasticStagingScope::release() noexcept {
+    if (cache_ != nullptr && !slots_.empty()) {
+        cache_->return_staging_slots(slots_);
+        slots_.clear();
+    }
+    cache_ = nullptr;
+    per_side_ = 0;
+}
+
 std::uint64_t ExpertCache::add_slot_change_hook(SlotChangeHook hook) {
     const std::uint64_t id = next_hook_id_++;
     slot_change_hooks_.emplace_back(id, std::move(hook));

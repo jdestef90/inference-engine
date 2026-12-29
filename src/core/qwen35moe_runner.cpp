@@ -726,13 +726,12 @@ void Qwen35MoeRunner::encode_layer_moe(void* cmd, const LayerView& lw, std::uint
                                        std::size_t slot_table_off, std::size_t slots_off,
                                        bool force_prefill) {
     void* sb = scratch_.native_buffer();
-    const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
     moe_kernels_.encode_moe_forward(
         cmd, to_metal_quant(lw.expert_layout.gate_type),
         to_metal_quant(lw.expert_layout.down_type), metal::MoEActivation::SwiGLU,
         pool_->expert_cache_buffer().native_buffer(), 0,
         pool_->staging_ring_buffer().native_buffer(),
-        static_cast<std::size_t>(ring_side) * slots_per_side * pool_->slot_stride_bytes(), sb,
+        active_ring_side_offset(ring_side), sb,
         slot_table_off, pool_->slot_stride_bytes(), lw.expert_layout.gate_offset,
         lw.expert_layout.up_offset, lw.expert_layout.down_offset, nullptr, 0, sb,
         off_norm_ + static_cast<std::size_t>(token_begin) * cfg_.d_model * sizeof(std::uint16_t),
@@ -861,9 +860,7 @@ ExpertStreamer::Batch Qwen35MoeRunner::submit_expert_loads(std::uint32_t layer,
                                                            bool high_priority) {
     std::vector<ExpertStreamer::Job> jobs;
     const auto& pack = pool_->weight_pack();
-    const std::uint64_t side_base =
-        static_cast<std::uint64_t>(ring_side) * pool_->budget().staging_slots_per_side *
-        pool_->slot_stride_bytes();
+    const std::uint64_t side_base = active_ring_side_offset(ring_side);
     auto* cache_base = static_cast<std::uint8_t*>(pool_->expert_cache_buffer().contents());
     auto* ring_base = static_cast<std::uint8_t*>(pool_->staging_ring_buffer().contents());
     for (const auto& item : items) {
@@ -875,11 +872,13 @@ ExpertStreamer::Batch Qwen35MoeRunner::submit_expert_loads(std::uint32_t layer,
                 " n_experts=" + std::to_string(cfg_.n_experts) +
                 " pool_id=" + std::to_string(item.pool_id) + ")");
         }
+        const std::uint32_t mapped_slot =
+            item.pool_id == 0 ? item.slot_index : map_staging_slot(ring_side, item.slot_index);
         std::uint8_t* dst = item.pool_id == 0
-                                ? cache_base + static_cast<std::uint64_t>(item.slot_index) *
+                                ? cache_base + static_cast<std::uint64_t>(mapped_slot) *
                                                    pool_->slot_stride_bytes()
                                 : ring_base + side_base +
-                                      static_cast<std::uint64_t>(item.slot_index) *
+                                      static_cast<std::uint64_t>(mapped_slot) *
                                           pool_->slot_stride_bytes();
         auto expert_jobs = expert_stream_jobs(*ext, pack.is_m1pack(), dst);
         jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
@@ -908,7 +907,7 @@ Qwen35MoeRunner::ModeAPrefetch Qwen35MoeRunner::maybe_prefetch(std::uint32_t lay
     pf.layer = layer;
     pf.side = side;
     const ExpertCache& cache = pool_->expert_cache();
-    const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+    const std::uint32_t slots_per_side = active_staging_slots_per_side();
     const LayerPrefetchPlan plan =
         plan_partial_layer_prefetch(cache, layer, cfg_.n_experts, slots_per_side);
     pf.ring_slot_of = plan.ring_slot_of;
@@ -1029,17 +1028,20 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     StageProfiler& prof = StageProfiler::instance();
     ExpertCache& cache = pool_->expert_cache();
-    const std::uint32_t slots_per_side = pool_->budget().staging_slots_per_side;
+    const std::uint32_t slots_per_side = active_staging_slots_per_side();
 
     auto* slot_table_ptr =
         reinterpret_cast<metal::MoEExpertSlot*>(static_cast<std::uint8_t*>(scratch_.contents()) +
                                                 slot_off);
-    auto build_slot_table = [&](const std::unordered_map<std::uint32_t, ExpertPlacement>& by_expert) {
+    auto build_slot_table = [&](const std::unordered_map<std::uint32_t, ExpertPlacement>& by_expert,
+                                std::uint32_t ring_side = 0u) {
         for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
             slot_table_ptr[e] = {kMoEInvalidPool, 0u};
         }
         for (const auto& [e, p] : by_expert) {
-            slot_table_ptr[e] = {p.pool_id, p.slot_index};
+            const std::uint32_t mapped =
+                p.pool_id == 0 ? p.slot_index : map_staging_slot(ring_side, p.slot_index);
+            slot_table_ptr[e] = {p.pool_id, mapped};
         }
     };
     // Warm decode: index every resident expert so GPU-resolved routes can read
@@ -1232,7 +1234,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                                         static_cast<std::uint32_t>(cur_prefetch.ring_slot_of[e])};
                     }
                 }
-                build_slot_table(by_expert);
+                build_slot_table(by_expert, cur_prefetch.side);
                 void* cmd2 = kernels_.new_command_buffer();
                 shared_event_.encode_wait(cmd2, cur_prefetch.event_value);
                 void* enc2 = kernels_.begin_compute_encoder(cmd2);
@@ -1285,7 +1287,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                                 static_cast<std::uint32_t>(cur_prefetch.ring_slot_of[e])};
                         }
                     }
-                    build_slot_table(by_expert);
+                    build_slot_table(by_expert, cur_prefetch.side);
                     auto* wave_ids_ptr = reinterpret_cast<std::uint32_t*>(
                         static_cast<std::uint8_t*>(scratch_.contents()) + off_prefill_wave_ids_);
                     std::memcpy(wave_ids_ptr, wave_plan.ready_topk_ids.data(),
@@ -1347,7 +1349,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     auto batch = submit_expert_loads(l, items, cur_prefetch.side,
                                                      /*high_priority=*/true);
                     batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
-                    build_slot_table(by_expert);
+                    build_slot_table(by_expert, cur_prefetch.side);
                     auto* wave_ids_ptr = reinterpret_cast<std::uint32_t*>(
                         static_cast<std::uint8_t*>(scratch_.contents()) + off_prefill_wave_ids_);
                     std::memcpy(wave_ids_ptr, tw.topk_ids.data(),
@@ -1438,7 +1440,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     for (const auto& p : plan.placements) {
                         by_expert[p.expert_id] = p;
                     }
-                    build_slot_table(by_expert);
+                    build_slot_table(by_expert, l & 1u);
                     void* cmd2 = kernels_.new_command_buffer();
                     shared_event_.encode_wait(cmd2, ev);
                     void* enc2 = kernels_.begin_compute_encoder(cmd2);
@@ -1847,6 +1849,22 @@ PrefillStats Qwen35MoeRunner::prefill(std::span<const std::int32_t> tokens,
         throw std::runtime_error("Qwen35MoeRunner::prefill: sequence exceeds capacity");
     }
     const auto t0 = std::chrono::steady_clock::now();
+    // Elastic shared staging pool (#340): borrow cold unpinned slots for the
+    // duration of this prefill and return them on scope exit so Mode-B decode
+    // immediately reclaims the full Expert Cache capacity.
+    const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
+    const bool elastic_mode_a = tokens.size() >= kModeBMaxTokens;
+    if (use_elastic) {
+        elastic_staging_ = ExpertCache::ElasticStagingScope(
+            pool_->expert_cache(),
+            elastic_mode_a ? pool_->budget().staging_slots_per_side : cfg_.top_k_experts,
+            /*double_buffered=*/elastic_mode_a);
+    }
+    struct ElasticReset {
+        ExpertCache::ElasticStagingScope& s;
+        bool own;
+        ~ElasticReset() { if (own) s.release(); }
+    } elastic_reset{elastic_staging_, use_elastic};
     std::uint32_t offset = 0;
     const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
     while (offset < total) {

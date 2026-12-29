@@ -387,6 +387,23 @@ private:
     std::uint64_t io_blocking_drains_ = 0;
     bool pipeline_expert_io_ = true;
     void drain_pending_io();
+    std::uint32_t map_staging_slot(std::uint32_t ring_side, std::uint32_t local_slot) const {
+        return elastic_staging_.active()
+                   ? elastic_staging_.physical_slot(ring_side, local_slot)
+                   : local_slot;
+    }
+    std::uint32_t active_staging_slots_per_side() const {
+        return elastic_staging_.active()
+                   ? elastic_staging_.slots_per_side()
+                   : pool_->budget().staging_slots_per_side;
+    }
+    std::size_t active_ring_side_offset(std::uint32_t ring_side) const {
+        return pool_->elastic_staging()
+                   ? 0u
+                   : static_cast<std::size_t>(ring_side) *
+                         pool_->budget().staging_slots_per_side * pool_->slot_stride_bytes();
+    }
+    ExpertCache::ElasticStagingScope elastic_staging_;
     // When set, pending_warm_cmd_'s compute encoder is still open: the next
     // layer continues it (after a same-encoder memory barrier) instead of
     // starting a new command buffer.
