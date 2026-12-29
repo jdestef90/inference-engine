@@ -112,7 +112,9 @@ struct Qwen4ExpConfig {
 
     metal::GatedDeltaNetConfig ssm_config() const;
     metal::PagedAttentionConfig attn_config(metal::KvQuantType kv_type) const;
-    std::uint64_t kv_bytes_per_page() const;
+    std::uint64_t kv_bytes_per_page(metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) const;
+    // Total per-page Prefix State footprint including Sparse Attention Indexer F16 K pages.
+    std::uint64_t prefix_page_bytes(metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) const;
 };
 
 // One tensor bound from the (possibly split) GGUF. `shard` and `file_offset`

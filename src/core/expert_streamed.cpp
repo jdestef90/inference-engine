@@ -70,6 +70,88 @@ ExpertStreamedBudget compute_expert_streamed_budget(const MemoryLedger& ledger,
     return b;
 }
 
+PinnedPrefixBudget plan_pinned_prefix_budget(
+    std::uint32_t requested_ctx_tokens,
+    bool explicit_ctx,
+    std::uint32_t model_arch_max_context,
+    std::uint64_t kv_bytes_per_page,
+    std::uint32_t page_tokens,
+    std::uint64_t max_prefix_budget_bytes,
+    bool kv_is_q4,
+    std::uint64_t checkpoint_slice_bytes) {
+    PinnedPrefixBudget out;
+    const std::uint32_t pt = page_tokens > 0 ? page_tokens : 256u;
+    const std::uint32_t arch_max = model_arch_max_context > 0 ? model_arch_max_context : requested_ctx_tokens;
+    const std::uint32_t desired =
+        requested_ctx_tokens > 0 ? requested_ctx_tokens : kDefaultPinnedContextTokens;
+    const std::uint32_t target_ctx =
+        arch_max > 0 ? std::min(desired, arch_max) : desired;
+
+    if (kv_bytes_per_page == 0) {
+        out.effective_context_tokens = target_ctx;
+        out.kv_pages = (target_ctx + pt - 1u) / pt;
+        out.checkpoint_slice_bytes = std::min(checkpoint_slice_bytes, max_prefix_budget_bytes);
+        out.total_prefix_cap_bytes = page_align(out.checkpoint_slice_bytes);
+        return out;
+    }
+
+    // Reserve hot checkpoint headroom first, but cap it so tiny synthetic
+    // test budgets still leave room for at least 1 KV Page.
+    const std::uint64_t cp_bytes =
+        (max_prefix_budget_bytes > kv_bytes_per_page + checkpoint_slice_bytes)
+            ? checkpoint_slice_bytes
+            : (max_prefix_budget_bytes > kv_bytes_per_page
+                   ? std::min(checkpoint_slice_bytes,
+                              max_prefix_budget_bytes - kv_bytes_per_page)
+                   : 0ULL);
+    const std::uint64_t max_kv_budget =
+        max_prefix_budget_bytes > cp_bytes ? (max_prefix_budget_bytes - cp_bytes) : 0ULL;
+    const std::uint64_t max_fit_pages = max_kv_budget / kv_bytes_per_page;
+    const std::uint32_t max_fit_ctx = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(arch_max > 0 ? arch_max : UINT32_MAX,
+                                max_fit_pages * static_cast<std::uint64_t>(pt)));
+
+    const std::uint32_t req_pages = std::max<std::uint32_t>(1u, (target_ctx + pt - 1u) / pt);
+    const std::uint64_t req_kv_bytes = static_cast<std::uint64_t>(req_pages) * kv_bytes_per_page;
+    const std::uint64_t req_total = page_align(req_kv_bytes + cp_bytes);
+
+    if (req_total > max_prefix_budget_bytes) {
+        if (explicit_ctx) {
+            std::string msg =
+                "m1infer serve: requested --ctx-size " + std::to_string(desired) +
+                " requires " + std::to_string(req_total / (1024ULL * 1024ULL)) +
+                " MiB of Prefix State (exceeding available " +
+                std::to_string(max_prefix_budget_bytes / (1024ULL * 1024ULL)) +
+                " MiB after weights/scratch/expert floor). Max context that fits is " +
+                std::to_string(max_fit_ctx) + " tokens";
+            if (!kv_is_q4) {
+                msg += " (try --kv-q4 to roughly double max context, or pass a smaller --ctx-size)";
+            } else {
+                msg += " (pass a smaller --ctx-size or raise --max-memory-gib)";
+            }
+            throw std::invalid_argument(msg);
+        }
+        // Implicit default (128K) clamps safely to what fits in the ledger.
+        const std::uint32_t clamped_pages = static_cast<std::uint32_t>(
+            std::max<std::uint64_t>(1ULL, max_fit_pages));
+        out.kv_pages = clamped_pages;
+        out.effective_context_tokens =
+            std::min<std::uint32_t>(target_ctx, clamped_pages * pt);
+        out.kv_bytes = static_cast<std::uint64_t>(clamped_pages) * kv_bytes_per_page;
+        out.checkpoint_slice_bytes = cp_bytes;
+        out.total_prefix_cap_bytes = std::min(max_prefix_budget_bytes,
+                                              page_align(out.kv_bytes + cp_bytes));
+        return out;
+    }
+
+    out.kv_pages = req_pages;
+    out.effective_context_tokens = target_ctx;
+    out.kv_bytes = req_kv_bytes;
+    out.checkpoint_slice_bytes = cp_bytes;
+    out.total_prefix_cap_bytes = req_total;
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // ExpertCache
 // ---------------------------------------------------------------------------

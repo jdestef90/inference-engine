@@ -65,6 +65,41 @@ void log_dflash2_companion_budget(const core::DFlash2BudgetEstimate& estimate,
     std::fflush(stderr);
 }
 
+struct ResolvedCtxRequest {
+    std::uint32_t tokens = core::kDefaultPinnedContextTokens;
+    bool is_explicit = false;
+};
+
+ResolvedCtxRequest resolve_ctx_request(const RealEngineConfig& cfg,
+                                       const core::ModelDescriptor& entry) {
+    if (entry.context_tokens > 0) {
+        return {entry.context_tokens, true};
+    }
+    if (cfg.ctx_size_explicit && cfg.ctx_size_tokens > 0) {
+        return {cfg.ctx_size_tokens, true};
+    }
+    return {core::kDefaultPinnedContextTokens, false};
+}
+
+std::uint64_t compute_max_prefix_budget_for_moe(std::uint64_t available_bytes,
+                                                std::uint64_t dense_bytes,
+                                                std::uint64_t extra_fixed_bytes,
+                                                std::uint64_t kv_bytes_per_page) {
+    const std::uint64_t base_fixed =
+        core::page_align(dense_bytes) + core::kExpertStreamedScratchBytes + extra_fixed_bytes;
+    if (available_bytes <= base_fixed) {
+        return 0;
+    }
+    const std::uint64_t rem = available_bytes - base_fixed;
+    // Leave at least kMinExpertCacheFloorBytes for the Expert Cache (which also
+    // backs elastic Mode-A staging under #340), unless this is a tiny synthetic
+    // ledger test where total remaining RAM is smaller than the floor.
+    if (rem > core::kMinExpertCacheFloorBytes + kv_bytes_per_page) {
+        return rem - core::kMinExpertCacheFloorBytes;
+    }
+    return rem;
+}
+
 // ADR-0011: Expert-Streamed defaults to 4,096-token chunks when the Memory
 // Ledger has headroom for the larger activation scratch, falling back to 2,048
 // on std::bad_alloc.
@@ -255,8 +290,9 @@ struct Qwen35Traits {
     static std::string context_key(std::string_view arch) {
         return std::string(arch) + ".context_length";
     }
-    static std::uint64_t kv_bytes_per_page(const Config& cfg) {
-        return cfg.kv_bytes_per_page();
+    static std::uint64_t kv_bytes_per_page(const Config& cfg,
+                                           metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) {
+        return cfg.kv_bytes_per_page(kv_type);
     }
     static void load_extra(const RealEngineConfig&, const core::ModelDescriptor&,
                            core::MemoryLedger&, const core::RamResidentModelPool&,
@@ -434,9 +470,10 @@ struct Gemma4Traits {
     static std::string context_key(std::string_view) {
         return "gemma4.context_length";
     }
-    static std::uint64_t kv_bytes_per_page(const Config& cfg) {
+    static std::uint64_t kv_bytes_per_page(const Config& cfg,
+                                           metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) {
         return static_cast<std::uint64_t>(cfg.n_layers) * 2ULL *
-               cfg.uniform_page_stride_bytes(metal::KvQuantType::Q8_0);
+               cfg.uniform_page_stride_bytes(kv_type);
     }
     static void load_extra(const RealEngineConfig& cfg,
                            const core::ModelDescriptor& entry,
@@ -586,6 +623,7 @@ public:
     std::string_view unsupported_message() const override { return Traits::kUnsupportedMsg; }
 
     void ensure_metadata(const core::ModelDescriptor& entry) override {
+        meta_ctx_req_ = resolve_ctx_request(cfg_, entry);
         const auto canonical = entry.canonical_path();
         {
             std::lock_guard<std::mutex> lock(meta_mutex_);
@@ -600,6 +638,7 @@ public:
 
     void ensure_metadata_from(const core::ModelDescriptor& entry,
                               const weights::WeightPack& pack) {
+        meta_ctx_req_ = resolve_ctx_request(cfg_, entry);
         const auto canonical = entry.canonical_path();
         std::lock_guard<std::mutex> lock(meta_mutex_);
         if (auto it = meta_cache_.find(canonical); it != meta_cache_.end()) {
@@ -612,7 +651,8 @@ public:
         cm.context = pack.has_kv(ctx_key) ? pack.get_u32(ctx_key) : 262144u;
         const auto model_cfg = Config::from_weight_pack(pack);
         cm.is_moe = Traits::is_moe_arch(cm.arch, model_cfg);
-        cm.kv_bytes_per_page = Traits::kv_bytes_per_page(model_cfg);
+        const auto kv_t = cfg_.kv_q4 ? metal::KvQuantType::Q4_0 : metal::KvQuantType::Q8_0;
+        cm.kv_bytes_per_page = Traits::kv_bytes_per_page(model_cfg, kv_t);
         cm.weights_bytes = 0;
         for (const auto& t : pack.dense_tensors()) {
             cm.weights_bytes =
@@ -652,30 +692,26 @@ public:
 
     std::uint32_t max_context_tokens() override {
         const auto canonical = meta_path_;
-        std::uint64_t prefix_budget_bytes = 0;
         if (meta_is_moe_) {
-            if (moe_pool_) {
-                prefix_budget_bytes = moe_pool_->budget().prefix_state_cap_bytes;
-            } else {
-                // Conservative pre-load estimate: reserve dense weights + staging
-                // ring + scratch + fixed prefix cap within ceiling.
-                const std::uint64_t fixed =
-                    core::page_align(meta_weights_bytes_) +
-                    core::kExpertStreamedMaxStagingBytes +
-                    core::kExpertStreamedScratchBytes;
-                const std::uint64_t cap = std::min(core::page_align(core::kExpertStreamedPrefixCapBytes),
-                                                   ledger_.ceiling_bytes());
-                const std::uint64_t avail = ledger_.ceiling_bytes() > fixed ? ledger_.ceiling_bytes() - fixed : 0;
-                prefix_budget_bytes = std::min(cap, avail);
+            if (moe_pool_ && loaded_ctx_tokens_ > 0) {
+                return loaded_ctx_tokens_;
             }
-        } else if (pool_ && loaded_path_ == canonical) {
-            // Loaded: prefix budget is whatever the ledger can still give to
-            // PrefixState after weights/scratch/draft are already reserved.
+            const std::uint64_t avail = ledger_.ceiling_bytes() > meta_draft_weights_bytes_
+                                            ? (ledger_.ceiling_bytes() - meta_draft_weights_bytes_)
+                                            : 0ULL;
+            const std::uint64_t max_prefix = compute_max_prefix_budget_for_moe(
+                avail, meta_weights_bytes_, 0ULL, meta_kv_bytes_per_page_);
+            const auto pinned = core::plan_pinned_prefix_budget(
+                meta_ctx_req_.tokens, /*explicit_ctx=*/false, meta_context_,
+                meta_kv_bytes_per_page_, core::kDefaultKvPageTokens, max_prefix, cfg_.kv_q4);
+            return pinned.effective_context_tokens;
+        }
+        std::uint64_t prefix_budget_bytes = 0;
+        if (pool_ && loaded_path_ == canonical) {
             prefix_budget_bytes =
                 ledger_.available_bytes() +
                 ledger_.reserved_bytes(core::LedgerCategory::PrefixState);
         } else {
-            // Pre-load: subtract weights + runner scratch estimate + draft weights.
             std::uint64_t fixed = core::page_align(meta_weights_bytes_);
             fixed += meta_runner_scratch_estimate_bytes_;
             fixed += meta_draft_weights_bytes_;
@@ -683,9 +719,16 @@ public:
                 ? ledger_.ceiling_bytes() - fixed
                 : 0;
         }
-        return core::compute_effective_max_context_tokens(
+        const std::uint32_t ledger_max = core::compute_effective_max_context_tokens(
             meta_context_, prefix_budget_bytes, meta_kv_bytes_per_page_,
             core::kDefaultKvPageTokens);
+        // On RAM-Resident models, --ctx-size caps single-turn max context while
+        // keeping 100% of remaining ledger RAM available to Prefix State for
+        // sibling branches and checkpoints (ADR-0006 amendment).
+        if (meta_ctx_req_.is_explicit) {
+            return std::min(ledger_max, meta_ctx_req_.tokens);
+        }
+        return std::min(ledger_max, meta_ctx_req_.tokens);
     }
 
     std::uint32_t prompt_token_count(std::string_view rendered_prompt) override {
@@ -874,8 +917,10 @@ private:
 
     std::uint32_t moe_prefix_page_cap() const {
         if (!moe_pool_) return UINT32_MAX;
-        const std::uint64_t per_page = Traits::kv_bytes_per_page(moe_cfg_);
+        const auto kv_t = cfg_.kv_q4 ? metal::KvQuantType::Q4_0 : metal::KvQuantType::Q8_0;
+        const std::uint64_t per_page = Traits::kv_bytes_per_page(moe_cfg_, kv_t);
         if (per_page == 0) return UINT32_MAX;
+        if (loaded_ctx_kv_pages_ > 0) return loaded_ctx_kv_pages_;
         const std::uint64_t cap = moe_pool_->budget().prefix_state_cap_bytes / per_page;
         return cap > 0 ? static_cast<std::uint32_t>(cap) : 1;
     }
@@ -939,8 +984,22 @@ private:
         if (Traits::is_moe_arch(meta_arch_, model_cfg)) {
             moe_cfg_ = model_cfg;
             Traits::load_moe_extra(cfg_, entry, ledger_, extra_, shared_rt);
+            const auto kv_t = cfg_.kv_q4 ? metal::KvQuantType::Q4_0 : metal::KvQuantType::Q8_0;
+            const std::uint64_t kv_per_page = Traits::kv_bytes_per_page(model_cfg, kv_t);
+            const auto ctx_req = resolve_ctx_request(cfg_, entry);
+            const std::uint64_t max_prefix = compute_max_prefix_budget_for_moe(
+                ledger_.available_bytes(), meta_weights_bytes_, 0ULL, kv_per_page);
+            const auto pinned = core::plan_pinned_prefix_budget(
+                ctx_req.tokens, ctx_req.is_explicit, meta_context_, kv_per_page,
+                core::kDefaultKvPageTokens, max_prefix, cfg_.kv_q4);
+
+            core::ExpertStreamedLoadOptions lopts;
+            lopts.elastic_staging = true; // ADR-0006 amendment (#340)
+            lopts.prefix_state_cap_bytes = pinned.total_prefix_cap_bytes;
             moe_pool_ = std::make_unique<core::ExpertStreamedModelPool>(
-                core::ExpertStreamedModelPool::load(pack, ledger_));
+                core::ExpertStreamedModelPool::load(pack, ledger_, lopts));
+            loaded_ctx_tokens_ = pinned.effective_context_tokens;
+            loaded_ctx_kv_pages_ = pinned.kv_pages;
             if constexpr (std::is_same_v<MoeRunner, core::Qwen35MoeRunner>) {
                 if (extra_.dflash2_estimate.total_bytes() > 0) {
                     log_dflash2_companion_budget(extra_.dflash2_estimate, moe_pool_->budget());
@@ -1002,6 +1061,23 @@ private:
             runner_->prefill_runner().set_max_chunk_tokens(desired_chunk_tokens_);
         }
         Traits::load_extra(cfg_, entry, ledger_, *pool_, *runner_, extra_, shared_rt);
+
+        // Validate explicit --ctx-size on RAM-Resident models against remaining
+        // ledger headroom (ADR-0006 amendment: fail loudly if it cannot fit).
+        const auto ctx_req = resolve_ctx_request(cfg_, entry);
+        if (ctx_req.is_explicit && meta_kv_bytes_per_page_ > 0) {
+            const std::uint64_t avail = ledger_.available_bytes();
+            const std::uint32_t max_fit = core::compute_effective_max_context_tokens(
+                meta_context_, avail, meta_kv_bytes_per_page_, core::kDefaultKvPageTokens);
+            if (ctx_req.tokens > max_fit) {
+                unload();
+                throw std::invalid_argument(
+                    "m1infer serve: requested --ctx-size " + std::to_string(ctx_req.tokens) +
+                    " exceeds available RAM-Resident Memory Ledger headroom; max context that fits is " +
+                    std::to_string(max_fit) + " tokens" +
+                    (cfg_.kv_q4 ? "" : " (try --kv-q4 or a smaller --ctx-size)"));
+            }
+        }
 
         prefix_store_ = std::make_unique<core::PrefixStore>(ps_cfg);
         loaded_path_ = canonical;
@@ -1308,6 +1384,9 @@ private:
     bool meta_is_moe_ = false;
     std::uint64_t meta_kv_bytes_per_page_ = 0;
     std::uint64_t meta_weights_bytes_ = 0;
+    ResolvedCtxRequest meta_ctx_req_{};
+    std::uint32_t loaded_ctx_tokens_ = 0;
+    std::uint32_t loaded_ctx_kv_pages_ = 0;
     std::uint64_t meta_runner_scratch_estimate_bytes_ = 0;
     std::uint64_t meta_draft_weights_bytes_ = 0;
     std::string meta_chat_template_;
@@ -1356,6 +1435,7 @@ public:
     }
 
     void ensure_metadata(const core::ModelDescriptor& entry) override {
+        meta_ctx_req_ = resolve_ctx_request(cfg_, entry);
         const auto canonical = entry.canonical_path();
         {
             std::lock_guard<std::mutex> lock(meta_mutex_);
@@ -1370,6 +1450,7 @@ public:
 
     void ensure_metadata_from(const core::ModelDescriptor& entry,
                               const weights::WeightPack& pack) {
+        meta_ctx_req_ = resolve_ctx_request(cfg_, entry);
         const auto canonical = entry.canonical_path();
         std::lock_guard<std::mutex> lock(meta_mutex_);
         if (auto it = meta_cache_.find(canonical); it != meta_cache_.end()) {
@@ -1384,14 +1465,23 @@ public:
         const std::string ctx_key = Qwen4ExpTraits::context_key(cm.arch);
         cm.context = pack.has_kv(ctx_key) ? pack.get_u32(ctx_key) : 1048576u;
         cm.cfg = core::Qwen4ExpConfig::from_weight_pack(pack);
+        const auto kv_t = cfg_.kv_q4 ? metal::KvQuantType::Q4_0 : metal::KvQuantType::Q8_0;
         try {
-            cm.kv_bytes_per_page = cm.cfg.kv_bytes_per_page();
+            cm.kv_bytes_per_page = cm.cfg.prefix_page_bytes(kv_t);
         } catch (const std::exception&) {
             // Tiny synthetic configs may have a head width the paged KV
             // layout does not accept; context is then bounded by the model
             // metadata only.
             cm.kv_bytes_per_page = 0;
         }
+        cm.weights_bytes = 0;
+        for (const auto& t : pack.dense_tensors()) {
+            if (t.name == "per_layer_token_embd.weight") continue;
+            cm.weights_bytes =
+                ((cm.weights_bytes + 31ULL) / 32ULL) * 32ULL + t.byte_size;
+        }
+        cm.ple_cache_bytes =
+            weights::ple_table_geometry(pack).valid() ? core::kPleCacheBytes : 0ULL;
         cm.chat_template = pack.get_string_or("tokenizer.chat_template", "");
         cm.tokenizer.emplace(Qwen4ExpTraits::Tokenizer::from_weight_pack(pack));
         ++tokenizer_parses_;
@@ -1403,21 +1493,20 @@ public:
 
     std::uint32_t max_context_tokens() override {
         if (runner_) {
-            // The runner owns a lazy Prefix State pool that grows on demand up
-            // to cap_pages() (ADR-0006 1.75 GiB cap / 2 for KV Pages).
             const auto& pool = runner_->prefix_pool();
             const std::uint32_t pages =
                 pool.cap_pages() > 0 ? pool.cap_pages() : pool.max_pool_pages();
-            return std::min(meta_context_, pages * pool.kv_pages().page_tokens);
+            const std::uint32_t pool_max =
+                std::min(meta_context_, pages * pool.kv_pages().page_tokens);
+            return loaded_ctx_tokens_ > 0 ? std::min(loaded_ctx_tokens_, pool_max) : pool_max;
         }
-        // Pre-load estimate: half the Prefix State cap is what ensure_loaded
-        // gives to KV Pages (the other half is checkpoint headroom), so this
-        // matches the pool the runner will actually own.
-        const std::uint64_t kv_budget =
-            std::min(core::kExpertStreamedPrefixCapBytes, ledger_.ceiling_bytes()) / 2;
-        return core::compute_effective_max_context_tokens(
-            meta_context_, kv_budget, meta_kv_bytes_per_page_,
-            core::kDefaultKvPageTokens);
+        const std::uint64_t max_prefix = compute_max_prefix_budget_for_moe(
+            ledger_.ceiling_bytes(), meta_weights_bytes_, meta_ple_cache_bytes_,
+            meta_kv_bytes_per_page_);
+        const auto pinned = core::plan_pinned_prefix_budget(
+            meta_ctx_req_.tokens, /*explicit_ctx=*/false, meta_context_,
+            meta_kv_bytes_per_page_, core::kDefaultKvPageTokens, max_prefix, cfg_.kv_q4);
+        return pinned.effective_context_tokens;
     }
 
     std::uint32_t prompt_token_count(std::string_view rendered_prompt) override {
@@ -1645,7 +1734,19 @@ private:
                 }
             }
 
+            const auto kv_t = cfg_.kv_q4 ? metal::KvQuantType::Q4_0 : metal::KvQuantType::Q8_0;
+            const std::uint64_t kv_page_bytes = model_cfg.prefix_page_bytes(kv_t);
+            const auto ctx_req = resolve_ctx_request(cfg_, entry);
+            const std::uint64_t max_prefix = compute_max_prefix_budget_for_moe(
+                ledger_.available_bytes(), meta_weights_bytes_, meta_ple_cache_bytes_,
+                kv_page_bytes);
+            const auto pinned = core::plan_pinned_prefix_budget(
+                ctx_req.tokens, ctx_req.is_explicit, meta_context_, kv_page_bytes,
+                core::kDefaultKvPageTokens, max_prefix, cfg_.kv_q4);
+
             core::ExpertStreamedLoadOptions lopts;
+            lopts.elastic_staging = true; // ADR-0006 amendment (#340)
+            lopts.prefix_state_cap_bytes = pinned.total_prefix_cap_bytes;
             // The PLE table is the second NVMe stream: it must never be pinned
             // in the dense pool, or the ~11 GiB table would blow the ledger.
             lopts.skip_dense_tensor = [](std::string_view name) {
@@ -1653,6 +1754,7 @@ private:
             };
             moe_pool_ = std::make_unique<core::ExpertStreamedModelPool>(
                 core::ExpertStreamedModelPool::load(pack, ledger_, lopts));
+            loaded_ctx_tokens_ = pinned.effective_context_tokens;
             if (dflash2_estimate_.total_bytes() > 0) {
                 log_dflash2_companion_budget(dflash2_estimate_, moe_pool_->budget());
             }
@@ -1666,30 +1768,14 @@ private:
             ropts.no_shader_cache = cfg_.no_shader_cache;
             ropts.shared_shader_runtime =
                 get_shader_runtime_ ? get_shader_runtime_() : nullptr;
-            const auto kv_t = cfg_.kv_q4 ? metal::KvQuantType::Q4_0 : metal::KvQuantType::Q8_0;
             ropts.kv_type = kv_t;
-            // ADR-0006 partition: split the fixed Prefix State cap between KV
-            // Pages and opaque SSM/PLE checkpoints, and never size the pool
-            // past the model's declared context.
-            const std::uint64_t kv_page_bytes = model_cfg.kv_bytes_per_page();
-            const std::uint64_t prefix_cap = moe_pool_->budget().prefix_state_cap_bytes;
-            const std::uint64_t kv_budget = prefix_cap / 2;
-            std::uint32_t cap_pages = 64;
-            if (kv_page_bytes > 0) {
-                cap_pages = static_cast<std::uint32_t>(
-                    std::max<std::uint64_t>(1, kv_budget / kv_page_bytes));
-            }
-            const std::uint32_t context_pages =
-                (meta_context_ + core::kDefaultKvPageTokens - 1u) /
-                core::kDefaultKvPageTokens;
-            cap_pages = std::max<std::uint32_t>(1, std::min(cap_pages, context_pages));
-            // Match paged families' lazy 64-page initial allocation; the pool
-            // grows on demand within the ADR-0006 1.75 GiB Prefix State cap.
-            ropts.prefix_pool_pages = std::min<std::uint32_t>(64, cap_pages);
-            // The cache cap covers KV page references plus opaque
-            // checkpoints; the KV pool itself reserved only half above, so
-            // the two together stay within the ADR-0006 Prefix State cap.
-            ropts.prefix_max_ram_bytes = prefix_cap;
+            // ADR-0006 amendment: size KV Page cap directly to 1 * pinned_ctx
+            // (with 384 MiB hot checkpoint headroom), replacing the legacy
+            // 50/50 split. Pool still grows lazily from <= 64 initial pages.
+            const std::uint32_t cap_pages = std::max<std::uint32_t>(1u, pinned.kv_pages);
+            ropts.prefix_pool_pages = std::min<std::uint32_t>(64u, cap_pages);
+            ropts.prefix_max_kv_bytes = pinned.kv_bytes;
+            ropts.prefix_max_ram_bytes = pinned.total_prefix_cap_bytes;
             runner_ = make_runner_with_chunk_fallback<core::Qwen4ExpMetalRunner>(
                 ropts, [this](const core::Qwen4ExpMetalRunnerOptions& opts) {
                     return std::make_unique<core::Qwen4ExpMetalRunner>(*moe_pool_, &ledger_, opts);
@@ -2001,6 +2087,8 @@ private:
         std::string arch;
         std::uint32_t context = 1048576;
         std::uint64_t kv_bytes_per_page = 0;
+        std::uint64_t weights_bytes = 0;
+        std::uint64_t ple_cache_bytes = 0;
         core::Qwen4ExpConfig cfg{};
         std::string chat_template;
         std::optional<core::Qwen35Tokenizer> tokenizer;
@@ -2012,6 +2100,8 @@ private:
         meta_arch_ = cm.arch;
         meta_context_ = cm.context;
         meta_kv_bytes_per_page_ = cm.kv_bytes_per_page;
+        meta_weights_bytes_ = cm.weights_bytes;
+        meta_ple_cache_bytes_ = cm.ple_cache_bytes;
         meta_cfg_ = cm.cfg;
         meta_chat_template_ = cm.chat_template;
         active_meta_ = &cm;
@@ -2035,6 +2125,10 @@ private:
     std::string meta_arch_;
     std::uint32_t meta_context_ = 1048576;
     std::uint64_t meta_kv_bytes_per_page_ = 0;
+    std::uint64_t meta_weights_bytes_ = 0;
+    std::uint64_t meta_ple_cache_bytes_ = 0;
+    ResolvedCtxRequest meta_ctx_req_{};
+    std::uint32_t loaded_ctx_tokens_ = 0;
     core::Qwen4ExpConfig meta_cfg_{};
     std::string meta_chat_template_;
     std::map<std::filesystem::path, CachedMetadata> meta_cache_;

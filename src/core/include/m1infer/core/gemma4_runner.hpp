@@ -131,9 +131,9 @@ struct Gemma4Config {
         return c;
     }
 
-    std::uint64_t kv_bytes_per_page() const {
+    std::uint64_t kv_bytes_per_page(metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) const {
         return static_cast<std::uint64_t>(n_layers) * 2ULL *
-               uniform_page_stride_bytes(metal::KvQuantType::Q8_0);
+               uniform_page_stride_bytes(kv_type);
     }
 
     std::uint32_t n_swa_layers() const {

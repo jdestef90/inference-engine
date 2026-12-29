@@ -258,6 +258,10 @@ struct RealEngineConfig {
     core::MoeTopKConfig moe_topk;
     // Opt-in 4-bit (Q4_0) KV Page cache mode (#346); default Q8_0.
     bool kv_q4 = false;
+    // Pinned context window (ADR-0006 amendment). 0 = implicit default 131072 (128K);
+    // explicit requests exceeding the Memory Ledger fail loudly at load time.
+    std::uint32_t ctx_size_tokens = 0;
+    bool ctx_size_explicit = false;
 };
 
 // Real engine dispatching on GGUF architecture through per-family traits:

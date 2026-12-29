@@ -45,6 +45,9 @@ struct ModelDescriptor {
     std::filesystem::path path;
     std::string draft_model;
     std::uint32_t idle_evict_sec = 600;
+    // Optional per-model pinned context window from models.json `context_tokens`
+    // (0 = use serve --ctx-size or default 131072; ADR-0006 amendment).
+    std::uint32_t context_tokens = 0;
 
     // Weakly-canonical absolute path: aliases sharing it switch in 0 ms.
     std::filesystem::path canonical_path() const;

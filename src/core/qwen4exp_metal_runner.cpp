@@ -176,7 +176,9 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     pcfg.page_tokens = 256;
     pcfg.max_pool_pages = std::max<std::uint32_t>(1, opts.prefix_pool_pages);
     pcfg.max_ram_bytes = opts.prefix_max_ram_bytes;
-    pcfg.max_kv_bytes = opts.prefix_max_ram_bytes / 2;
+    pcfg.max_kv_bytes = opts.prefix_max_kv_bytes > 0
+                            ? opts.prefix_max_kv_bytes
+                            : (opts.prefix_max_ram_bytes / 2);
     pcfg.periodic_checkpoint_interval = opts.prefix_periodic_checkpoint_interval;
     pcfg.abort_checkpoint_min_new_tokens = opts.prefix_abort_checkpoint_min_new_tokens;
     pcfg.kv_type = opts.kv_type;

@@ -29,7 +29,36 @@ namespace m1infer::core {
 // lazy GDN WY chunk scratch (~0.17 GiB) + verify/rollback headroom (~0.07 GiB)
 // without tripping MemoryLedger OOM after PrefixCache fills its budget (#312).
 inline constexpr std::uint64_t kExpertStreamedScratchBytes = (80ULL << 30) / 100ULL; // ~0.80 GiB
-inline constexpr std::uint64_t kExpertStreamedPrefixCapBytes = (175ULL << 30) / 100ULL; // 1.75 GiB
+inline constexpr std::uint64_t kExpertStreamedPrefixCapBytes = (175ULL << 30) / 100ULL; // 1.75 GiB (legacy fallback)
+// Pinned --ctx-size defaults (ADR-0006 amendment, 2026-12-29):
+inline constexpr std::uint32_t kDefaultPinnedContextTokens = 131072u; // 128K
+inline constexpr std::uint64_t kHotCheckpointSliceBytes = 384ULL * 1024ULL * 1024ULL; // 384 MiB
+inline constexpr std::uint64_t kMinExpertCacheFloorBytes = 512ULL * 1024ULL * 1024ULL; // 512 MiB
+
+struct PinnedPrefixBudget {
+    std::uint32_t effective_context_tokens = 0;
+    std::uint32_t kv_pages = 0;
+    std::uint64_t kv_bytes = 0;
+    std::uint64_t checkpoint_slice_bytes = 0;
+    std::uint64_t total_prefix_cap_bytes = 0;
+};
+
+// Computes the load-time Prefix State budget from a pinned context window
+// (ADR-0006 amendment):
+//   - requested_ctx_tokens == 0 uses kDefaultPinnedContextTokens (131072) as an
+//     implicit default (clamped down to max context that fits when not explicit).
+//   - explicit_ctx == true throws std::invalid_argument if the requested context
+//     exceeds `max_prefix_budget_bytes` (reporting the exact max context that
+//     fits and hinting --kv-q4 when kv_is_q4 is false).
+PinnedPrefixBudget plan_pinned_prefix_budget(
+    std::uint32_t requested_ctx_tokens,
+    bool explicit_ctx,
+    std::uint32_t model_arch_max_context,
+    std::uint64_t kv_bytes_per_page,
+    std::uint32_t page_tokens,
+    std::uint64_t max_prefix_budget_bytes,
+    bool kv_is_q4,
+    std::uint64_t checkpoint_slice_bytes = kHotCheckpointSliceBytes);
 // Cap on the double-buffered Prefill Staging Ring. Sized so a whole layer of
 // experts fits per side on the 16 GB MoE packs (Gemma-4-26B-A4B's full ring is
 // just over 1 GiB): below that the Mode-A prefetch falls back to serial waves.

@@ -236,8 +236,11 @@ Options:
   --model <path>         Single-model shorthand (ID = file stem)
   --preload <model>      Load a model (registry ID or GGUF path) at boot
                          instead of starting unloaded (ADR-0006)
-  --draft-model <path>   gemma4-assistant MTP draft GGUF for Gemma-4-12b
-                         (overridden by models.json draft_model; #27)
+  --draft-model <path>   Optional companion draft model (DFlash 2 or MTP;
+                         overridden by models.json draft_model)
+  --ctx-size <n>         Pinned context window in tokens (default: 131072;
+                         overridden by models.json context_tokens)
+  --kv-q4                Opt-in 4-bit (Q4_0) KV Pages (default: Q8_0)
   --spec-k <n>           Initial speculative draft length K
   --spec-min-k <n>       Minimum adaptive speculative draft length K
   --spec-max-k <n>       Maximum adaptive speculative draft length K
@@ -266,6 +269,8 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
     std::string prefix_store_dir = globals.prefix_store_dir;
     double prefix_store_gib = globals.prefix_store_gib;
     bool kv_q4 = false;
+    std::uint32_t ctx_size_tokens = 0;
+    bool ctx_size_explicit = false;
     m1infer::core::MoeTopKConfig moe_topk = globals.moe_topk;
     std::optional<m1infer::core::AdaptiveSpecConfig> spec_config;
     auto ensure_spec_cfg = [&]() -> m1infer::core::AdaptiveSpecConfig& {
@@ -320,6 +325,14 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
                 prefix_store_dir = need_val("--prefix-store-dir");
             } else if (a == "--kv-q4") {
                 kv_q4 = true;
+            } else if (a == "--ctx-size") {
+                const auto parsed = std::stoul(need_val("--ctx-size"));
+                if (parsed == 0) {
+                    std::cerr << "m1infer serve: --ctx-size must be > 0\n";
+                    return 2;
+                }
+                ctx_size_tokens = static_cast<std::uint32_t>(parsed);
+                ctx_size_explicit = true;
             } else if (a == "--prefix-store-gib") {
                 prefix_store_gib = std::stod(need_val("--prefix-store-gib"));
             } else if ([&]() {
@@ -405,6 +418,8 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
     engine_cfg.prefix_store_dir = prefix_store_dir;
     engine_cfg.prefix_store_gib = prefix_store_gib;
     engine_cfg.kv_q4 = kv_q4;
+    engine_cfg.ctx_size_tokens = ctx_size_tokens;
+    engine_cfg.ctx_size_explicit = ctx_size_explicit;
     engine_cfg.spec_config = spec_config;
     engine_cfg.moe_topk = moe_topk;
 

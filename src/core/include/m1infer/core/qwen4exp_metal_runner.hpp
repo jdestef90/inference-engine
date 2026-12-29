@@ -43,6 +43,8 @@ struct Qwen4ExpMetalRunnerOptions {
     // In-memory Prefix State capacity owned by the runner (KV Pages).
     std::uint32_t prefix_pool_pages = 64;
     std::uint64_t prefix_max_ram_bytes = 0;
+    // Hard cap on KV Page backing bytes alone (0 = legacy prefix_max_ram_bytes / 2).
+    std::uint64_t prefix_max_kv_bytes = 0;
     std::uint32_t prefix_periodic_checkpoint_interval = 4096;
     std::uint32_t prefix_abort_checkpoint_min_new_tokens = 1024;
 };

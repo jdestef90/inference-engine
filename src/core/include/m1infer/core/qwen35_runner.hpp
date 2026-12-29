@@ -100,13 +100,13 @@ struct Qwen35Config {
         return c;
     }
 
-    std::uint64_t kv_bytes_per_page() const {
+    std::uint64_t kv_bytes_per_page(metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) const {
         std::uint32_t n_attn = 0;
         for (std::uint32_t l = 0; l < n_layers; ++l) {
             if (is_full_attention(l)) ++n_attn;
         }
         const std::uint64_t page_bytes =
-            metal::PagedAttention::kv_page_bytes(attn_config(metal::KvQuantType::Q8_0));
+            metal::PagedAttention::kv_page_bytes(attn_config(kv_type));
         return static_cast<std::uint64_t>(n_attn) * 2ULL * page_bytes;
     }
 };

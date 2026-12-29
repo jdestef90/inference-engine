@@ -1470,4 +1470,50 @@ TEST_CASE("ElasticStagingScope maps double-buffered Mode-A and single-buffered M
     CHECK(cache.borrowed_slot_count() == 0);
 }
 
+TEST_CASE("plan_pinned_prefix_budget sizes 128K/256K Q8_0 vs Q4_0, fails loud on explicit overflow, clamps implicit") {
+    // Qwen3.6 geometry: 10 full-attn layers, 2 KV heads, d=256, 256 tok/page.
+    constexpr std::uint64_t q36_q8_page = 10ULL * 2ULL * 256ULL * (512ULL / 32ULL) * 34ULL; // 2,785,280 B
+    constexpr std::uint64_t q36_q4_page = 10ULL * 2ULL * 256ULL * (512ULL / 32ULL) * 18ULL; // 1,474,560 B
+    constexpr std::uint64_t budget_10g = 10ULL * 1024ULL * 1024ULL * 1024ULL;
+
+    // Default 128K Q8_0: 512 pages + 384 MiB hot checkpoint slice.
+    const auto b_128_q8 = plan_pinned_prefix_budget(
+        0u, false, 262144u, q36_q8_page, 256u, budget_10g, false);
+    CHECK(b_128_q8.effective_context_tokens == 131072u);
+    CHECK(b_128_q8.kv_pages == 512u);
+    CHECK(b_128_q8.kv_bytes == 512ULL * q36_q8_page);
+    CHECK(b_128_q8.checkpoint_slice_bytes == kHotCheckpointSliceBytes);
+    CHECK(b_128_q8.total_prefix_cap_bytes >= b_128_q8.kv_bytes + kHotCheckpointSliceBytes);
+
+    // 256K Q4_0 shrinks KV footprint nearly in half vs 256K Q8_0.
+    const auto b_256_q8 = plan_pinned_prefix_budget(
+        262144u, true, 262144u, q36_q8_page, 256u, budget_10g, false);
+    const auto b_256_q4 = plan_pinned_prefix_budget(
+        262144u, true, 262144u, q36_q4_page, 256u, budget_10g, true);
+    CHECK(b_256_q8.effective_context_tokens == 262144u);
+    CHECK(b_256_q4.effective_context_tokens == 262144u);
+    CHECK(b_256_q4.kv_bytes < b_256_q8.kv_bytes);
+    CHECK(b_256_q8.total_prefix_cap_bytes - b_256_q4.total_prefix_cap_bytes >
+          1024ULL * 1024ULL * 1024ULL);
+
+    // Tight budget (1.0 GiB): explicit 128K Q8_0 must throw with --kv-q4 hint.
+    constexpr std::uint64_t tight_1g = 1024ULL * 1024ULL * 1024ULL;
+    bool threw_with_hint = false;
+    try {
+        (void)plan_pinned_prefix_budget(131072u, true, 262144u, q36_q8_page, 256u, tight_1g, false);
+    } catch (const std::invalid_argument& e) {
+        const std::string msg = e.what();
+        threw_with_hint = (msg.find("--kv-q4") != std::string::npos) &&
+                          (msg.find("Max context that fits") != std::string::npos);
+    }
+    CHECK(threw_with_hint);
+
+    // Same tight budget with implicit default (explicit_ctx=false) safely clamps.
+    const auto clamped = plan_pinned_prefix_budget(
+        0u, false, 262144u, q36_q8_page, 256u, tight_1g, false);
+    CHECK(clamped.effective_context_tokens > 0u);
+    CHECK(clamped.effective_context_tokens < 131072u);
+    CHECK(clamped.total_prefix_cap_bytes <= tight_1g);
+}
+
 } // namespace

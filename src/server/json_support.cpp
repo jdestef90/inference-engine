@@ -477,6 +477,11 @@ ModelEntry parse_registry_entry(const std::string& id, const json& obj) {
     if (obj.contains("idle_evict_sec") && obj["idle_evict_sec"].is_number()) {
         entry.idle_evict_sec = obj["idle_evict_sec"].get<std::uint32_t>();
     }
+    if (obj.contains("context_tokens") && obj["context_tokens"].is_number_unsigned()) {
+        entry.context_tokens = obj["context_tokens"].get<std::uint32_t>();
+    } else if (obj.contains("ctx_size") && obj["ctx_size"].is_number_unsigned()) {
+        entry.context_tokens = obj["ctx_size"].get<std::uint32_t>();
+    }
     entry.defaults = parse_registry_sampling(obj);
     return entry;
 }

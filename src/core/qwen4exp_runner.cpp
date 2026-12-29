@@ -257,10 +257,21 @@ metal::PagedAttentionConfig Qwen4ExpConfig::attn_config(metal::KvQuantType kv_ty
     return c;
 }
 
-std::uint64_t Qwen4ExpConfig::kv_bytes_per_page() const {
+std::uint64_t Qwen4ExpConfig::kv_bytes_per_page(metal::KvQuantType kv_type) const {
     const std::uint64_t page_bytes =
-        metal::PagedAttention::kv_page_bytes(attn_config(metal::KvQuantType::Q8_0));
+        metal::PagedAttention::kv_page_bytes(attn_config(kv_type));
     return static_cast<std::uint64_t>(full_attention_count()) * 2ULL * page_bytes;
+}
+
+std::uint64_t Qwen4ExpConfig::prefix_page_bytes(metal::KvQuantType kv_type) const {
+    const auto acfg = attn_config(kv_type);
+    const std::uint64_t idx_bytes =
+        (indexer_head_count > 0 && indexer_key_length > 0)
+            ? (static_cast<std::uint64_t>(acfg.page_tokens) * indexer_key_length *
+               sizeof(std::uint16_t))
+            : 0ULL;
+    return kv_bytes_per_page(kv_type) +
+           static_cast<std::uint64_t>(full_attention_count()) * idx_bytes;
 }
 
 // ---------------------------------------------------------------------------
