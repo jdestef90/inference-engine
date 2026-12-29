@@ -914,3 +914,99 @@ TEST_CASE("Gemma4 real-geometry chunk invariance: Q8_0 and F16 KV across the SWA
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0);
 }
+
+TEST_CASE("Gemma4Runner multi-submission prefill equivalence and mid-chunk abort (#335)") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4_cb_split.gguf"};
+    write_synthetic_gemma4_gguf(tmp.path, /*sliding_window=*/128);
+
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto pool = RamResidentModelPool::load(gguf, ledger);
+        std::vector<std::int32_t> prompt(64);
+        for (std::size_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = static_cast<std::int32_t>((i * 7 + 3) % 256);
+        }
+
+        m1infer::core::Gemma4RunnerOptions single_opts;
+        single_opts.prefill_cmd_buf_budget_ms = 0.0;
+        single_opts.prefill_max_layers_per_cmd = 0;
+        Gemma4Runner single_runner(gguf, pool, single_opts);
+
+        m1infer::core::Gemma4RunnerOptions split_opts;
+        split_opts.prefill_max_layers_per_cmd = 1;
+        Gemma4Runner split_runner(gguf, pool, split_opts);
+
+        auto st_single = single_runner.create_prefix_state(512, KvQuantType::F16);
+        auto st_split = split_runner.create_prefix_state(512, KvQuantType::F16);
+        const auto single_stats = single_runner.prefill(prompt, st_single, 0);
+        const auto split_stats = split_runner.prefill(prompt, st_split, 0);
+        CHECK_FALSE(single_stats.aborted);
+        CHECK_FALSE(split_stats.aborted);
+        CHECK(single_stats.command_buffers_submitted == 1);
+        CHECK(split_stats.command_buffers_submitted == split_runner.config().n_layers);
+
+        auto st_ls = single_runner.create_prefix_state(512, KvQuantType::F16);
+        auto st_lm = split_runner.create_prefix_state(512, KvQuantType::F16);
+        const auto logits_single = single_runner.eval_logits_f32(prompt, st_ls, 0);
+        const auto logits_split = split_runner.eval_logits_f32(prompt, st_lm, 0);
+        m1infer::test::check_logits_chunk_invariant(
+            logits_single, logits_split, "Gemma4 multi-CB vs single-CB");
+
+        // Direct mid-chunk abort stops between submissions without advancing seq_len.
+        auto st_abort = split_runner.create_prefix_state(512, KvQuantType::F16);
+        int polls = 0;
+        const auto abort_stats = split_runner.prefill(
+            prompt, st_abort, 0, /*prefill_math=*/true, [&]() { return ++polls >= 1; });
+        CHECK(abort_stats.aborted);
+        CHECK(abort_stats.tokens_processed == 0);
+        CHECK(st_abort.current_seq_len == 0);
+        CHECK(abort_stats.command_buffers_submitted == 1);
+        CHECK(abort_stats.command_buffers_submitted < split_runner.config().n_layers);
+
+        // Warm mid-chunk abort on Gemma4 preserves AbortBoundary at clean `pos`
+        // (>= abort_checkpoint_min_new_tokens = 1024) without corrupting active
+        // KV pages from the aborted chunk.
+        Gemma4PrefixPool prefix_pool(
+            split_runner.config(), ledger, /*max_pool_pages=*/16, /*max_ram_bytes=*/0,
+            KvQuantType::F16);
+        auto st_warm = prefix_pool.create_active_state(1536);
+        std::vector<std::int32_t> long_prompt(1200);
+        for (std::size_t i = 0; i < long_prompt.size(); ++i) {
+            long_prompt[i] = static_cast<std::int32_t>((i * 7 + 3) % 256);
+        }
+        int warm_polls = 0;
+        m1infer::core::WarmPrefillOptions wopts;
+        wopts.branch_id = 1;
+        wopts.system_prefix_len = 1024;
+        // n_layers == 6: 1 poll before chunk 1 + 5 intra-chunk polls in chunk 1
+        // + 1 poll before chunk 2 + 2 intra-chunk polls -> aborts mid-chunk 2.
+        const int target_poll = static_cast<int>(split_runner.config().n_layers) + 3;
+        wopts.should_abort = [&]() { return ++warm_polls >= target_poll; };
+        const auto wres = split_runner.prefill_warm(long_prompt, prefix_pool, st_warm, wopts);
+        CHECK(wres.aborted);
+        CHECK(wres.prompt_n == 1024);
+        CHECK(st_warm.current_seq_len == 1024);
+        const auto lookup = prefix_pool.cache().lookup(long_prompt);
+        CHECK(lookup.cache_n == 1024);
+        CHECK(lookup.lcp_tokens == 1024);
+
+        // Retry completes cleanly and matches cold logits.
+        auto st_cold = single_runner.create_prefix_state(1536, KvQuantType::F16);
+        const auto cold_logits = single_runner.eval_logits_f32(long_prompt, st_cold, 0);
+        m1infer::core::WarmPrefillOptions wretry;
+        wretry.branch_id = 1;
+        wretry.system_prefix_len = 1024;
+        m1infer::core::WarmPrefillResult rres;
+        const auto retry_logits =
+            split_runner.eval_logits_f32_warm(long_prompt, prefix_pool, st_warm, wretry, &rres);
+        CHECK_FALSE(rres.aborted);
+        CHECK(rres.cache_n == 1024);
+        m1infer::test::check_logits_chunk_invariant(
+            cold_logits, retry_logits, "Gemma4 retry after mid-chunk abort");
+
+        prefix_pool.release();
+        pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}

@@ -114,6 +114,8 @@ struct Qwen35Config {
 struct PrefillStats {
     std::uint32_t tokens_processed = 0;
     double elapsed_ms = 0.0;
+    std::uint64_t command_buffers_submitted = 0;
+    bool aborted = false;
     double tok_per_sec() const {
         return elapsed_ms > 0.0 ? (static_cast<double>(tokens_processed) * 1000.0 / elapsed_ms) : 0.0;
     }
@@ -237,6 +239,11 @@ struct Qwen35RunnerOptions {
     // sized to a compiled ANE shape bucket; padded tail rows are masked in the
     // ANE graph. See docs/research/2026-12-23-ane-prefill-spike.md.
     AnePrefillConfig ane_prefill = AnePrefillConfig::from_env();
+    // Target GPU time budget per unprofiled prefill command buffer (#335).
+    // Set prefill_cmd_buf_budget_ms <= 0 (with override == 0) for single-CB.
+    double prefill_cmd_buf_budget_ms = kDefaultPrefillCmdBufBudgetMs;
+    // Optional hard cap on layers per command buffer (0 = adaptive budget).
+    std::uint32_t prefill_max_layers_per_cmd = 0;
 };
 
 struct WarmPrefillOptions {
@@ -342,10 +349,14 @@ public:
         metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) const;
 
     // Runs adaptive chunked Cold Prefill over `tokens` starting at `start_pos`.
+    // Splits unprofiled chunks across bounded layer-group command buffers so no
+    // submission exceeds the GPU watchdog budget, polling `should_abort` between
+    // submissions.
     PrefillStats prefill(std::span<const std::int32_t> tokens,
                          ActivePrefixState& state,
                          std::uint32_t start_pos = 0,
-                         bool prefill_math = true);
+                         bool prefill_math = true,
+                         const std::function<bool()>& should_abort = {});
 
     // Runs a Warm Prefix Turn over `tokens` using `pool`'s Radix Tree and
     // automatic Prefix Checkpoints (SystemBoundary, Periodic 4096, TurnTip, AbortBoundary).
@@ -400,6 +411,8 @@ private:
     // Double-buffered decode command buffers & top-k output staging (inside ScratchHeap)
     void* pending_decode_cmd_[2] = {nullptr, nullptr};
     std::uint32_t decode_slot_ = 0;
+
+    mutable PrefillCommandBufferBudget prefill_cmd_budget_;
 };
 
 } // namespace m1infer::core

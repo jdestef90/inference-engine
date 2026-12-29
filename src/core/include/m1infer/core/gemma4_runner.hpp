@@ -253,6 +253,11 @@ struct Gemma4RunnerOptions {
     std::uint32_t max_chunk_tokens = kDefaultPrefillChunkTokens;
     // Optional engine-owned runtime reused across model unloads/reloads (#282).
     metal::ShaderRuntime* shared_shader_runtime = nullptr;
+    // Target GPU time budget per unprofiled prefill command buffer (#335).
+    // Set prefill_cmd_buf_budget_ms <= 0 (with override == 0) for single-CB.
+    double prefill_cmd_buf_budget_ms = kDefaultPrefillCmdBufBudgetMs;
+    // Optional hard cap on layers per command buffer (0 = adaptive budget).
+    std::uint32_t prefill_max_layers_per_cmd = 0;
 };
 
 // Shared ZeroCopyBuffer KV Page pool + PrefixCache for Gemma4, accounted in
@@ -357,7 +362,8 @@ public:
     PrefillStats prefill(std::span<const std::int32_t> tokens,
                          ActivePrefixState& state,
                          std::uint32_t start_pos = 0,
-                         bool prefill_math = true);
+                         bool prefill_math = true,
+                         const std::function<bool()>& should_abort = {});
 
     WarmPrefillResult prefill_warm(std::span<const std::int32_t> tokens,
                                    Gemma4PrefixPool& pool,
@@ -427,6 +433,8 @@ private:
     std::uint64_t verify_command_buffers_ = 0;
     bool last_h_in_verify_ = false;
     std::uint32_t last_verify_rows_ = 0;
+
+    mutable PrefillCommandBufferBudget prefill_cmd_budget_;
 };
 
 } // namespace m1infer::core

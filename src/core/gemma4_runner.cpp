@@ -603,7 +603,8 @@ Gemma4Runner::Gemma4Runner(const Gemma4Config& cfg,
     , shader_runtime_(opts.shared_shader_runtime ? *opts.shared_shader_runtime
                                                  : *owned_shader_runtime_)
     , kernels_(device_.handle(), shader_runtime_)
-    , paged_attn_(device_.handle(), shader_runtime_) {
+    , paged_attn_(device_.handle(), shader_runtime_)
+    , prefill_cmd_budget_(opts.prefill_cmd_buf_budget_ms, opts.prefill_max_layers_per_cmd) {
     if (cfg_.is_moe) {
         throw std::runtime_error(
             "Gemma4Runner: gemma4 MoE (Gemma-4-26B-A4B) requires the Expert-Streamed "
@@ -741,7 +742,8 @@ void Gemma4Runner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
 PrefillStats Gemma4Runner::prefill(std::span<const std::int32_t> tokens,
                                    ActivePrefixState& state,
                                    std::uint32_t start_pos,
-                                   bool prefill_math) {
+                                   bool prefill_math,
+                                   const std::function<bool()>& should_abort) {
     if (tokens.empty()) return {};
     if (start_pos + tokens.size() > state.max_seq_len()) {
         throw std::runtime_error("Gemma4Runner::prefill: sequence exceeds capacity");
@@ -749,6 +751,8 @@ PrefillStats Gemma4Runner::prefill(std::span<const std::int32_t> tokens,
     const auto t0 = std::chrono::steady_clock::now();
     std::uint32_t offset = 0;
     const std::uint32_t total = static_cast<std::uint32_t>(tokens.size());
+    std::uint64_t cmd_buffers_submitted = 0;
+    bool aborted = false;
     StageProfiler& prof = StageProfiler::instance();
     prof.start();
     while (offset < total) {
@@ -773,6 +777,7 @@ PrefillStats Gemma4Runner::prefill(std::span<const std::int32_t> tokens,
             // the lap so the next stage starts clean. Inert unless profiling.
             kernels_.end_compute_encoder(enc);
             kernels_.commit_and_wait(cmd);
+            ++cmd_buffers_submitted;
             prof.lap("prefill.embed");
             cmd = kernels_.new_command_buffer();
             enc = kernels_.begin_compute_encoder(cmd);
@@ -786,12 +791,16 @@ PrefillStats Gemma4Runner::prefill(std::span<const std::int32_t> tokens,
         // scratch out to a host-visible buffer before reading it. Off by
         // default; results are unchanged.
         const bool dump_hidden = prof.wants_dump("hidden");
+        std::uint32_t batch_limit = prefill_cmd_budget_.next_layer_batch(cfg_.n_layers, chunk_n);
+        std::uint32_t layers_in_batch = 0;
         for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
             act = prefill_runner_->run_layer_stage(enc, act, layers_[l], state)
                       .updated_activations;
+            ++layers_in_batch;
             if (prof.diagnosing()) {
                 kernels_.end_compute_encoder(enc);
                 const double gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
+                ++cmd_buffers_submitted;
                 if (prof.enabled()) {
                     prof.lap_gpu("prefill.L" + std::to_string(l) +
                                      (cfg_.is_swa(l) ? ".attn_swa" : ".attn"),
@@ -809,16 +818,41 @@ PrefillStats Gemma4Runner::prefill(std::span<const std::int32_t> tokens,
                 }
                 cmd = kernels_.new_command_buffer();
                 enc = kernels_.begin_compute_encoder(cmd);
+                layers_in_batch = 0;
+            } else if (layers_in_batch >= batch_limit) {
+                kernels_.end_compute_encoder(enc);
+                const double gpu_ms = kernels_.commit_and_wait_gpu_ms(cmd);
+                ++cmd_buffers_submitted;
+                prefill_cmd_budget_.record_batch(layers_in_batch, chunk_n, gpu_ms);
+                cmd = nullptr;
+                enc = nullptr;
+                layers_in_batch = 0;
+                if (l + 1 < cfg_.n_layers) {
+                    if (should_abort && should_abort()) {
+                        aborted = true;
+                        break;
+                    }
+                    batch_limit = prefill_cmd_budget_.next_layer_batch(
+                        cfg_.n_layers - (l + 1), chunk_n);
+                    cmd = kernels_.new_command_buffer();
+                    enc = kernels_.begin_compute_encoder(cmd);
+                }
             }
         }
-        kernels_.end_compute_encoder(enc);
-        kernels_.commit_and_wait(cmd);
+        if (cmd != nullptr) {
+            kernels_.end_compute_encoder(enc);
+            kernels_.commit_and_wait(cmd);
+            ++cmd_buffers_submitted;
+        }
+        if (aborted) {
+            break;
+        }
         offset += chunk_n;
     }
-    state.current_seq_len = start_pos + total;
+    state.current_seq_len = start_pos + offset;
     const auto t1 = std::chrono::steady_clock::now();
     const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    return PrefillStats{total, ms};
+    return PrefillStats{offset, ms, cmd_buffers_submitted, aborted};
 }
 
 std::span<const metal::TopKCandidate> Gemma4Runner::decode_step(

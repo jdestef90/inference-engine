@@ -85,15 +85,20 @@ std::uint32_t chunk_limit(Runner& r) {
 }
 
 template <typename Runner>
-void prefill_chunk(Runner& r,
+bool prefill_chunk(Runner& r,
                    std::span<const std::int32_t> tokens,
                    ActivePrefixState& state,
                    std::uint32_t start_pos,
-                   bool prefill_math = true) {
-    if constexpr (requires { r.prefill(tokens, state, start_pos, prefill_math); }) {
+                   bool prefill_math = true,
+                   const std::function<bool()>& should_abort = {}) {
+    if constexpr (requires { r.prefill(tokens, state, start_pos, prefill_math, should_abort); }) {
+        return r.prefill(tokens, state, start_pos, prefill_math, should_abort).aborted;
+    } else if constexpr (requires { r.prefill(tokens, state, start_pos, prefill_math); }) {
         r.prefill(tokens, state, start_pos, prefill_math);
+        return false;
     } else {
         r.prefill(tokens, state, start_pos);
+        return false;
     }
 }
 
@@ -184,49 +189,74 @@ WarmTurnOutcome run_warm_turn_core(State& state,
     const std::uint32_t periodic = cache.config().periodic_checkpoint_interval;
     std::uint32_t pos = cache_n;
 
-    while (pos < total) {
-        if (opts.should_abort && opts.should_abort()) {
-            if (policy.abort_policy == WarmAbortPolicy::AbortCheckpointOnly) {
-                std::optional<PrefixCheckpointData> abort_cp;
-                if (pos - cache_n >= cache.config().abort_checkpoint_min_new_tokens) {
-                    abort_cp = pool.capture_checkpoint(state, CheckpointKind::AbortBoundary,
-                                                       pos, opts.branch_id);
-                }
-                cache.abort_branch_write(plan.pin_handle, tokens.subspan(0, pos), plan,
-                                         opts.branch_id, std::move(abort_cp));
-                ops.set_position(state, pos);
-                out.prompt_n = pos - cache_n;
-                out.checkpoints_captured = static_cast<std::uint32_t>(captured.size());
-                out.aborted = true;
-                out.prompt_ms = out.ttft_ms = elapsed_ms();
-                return out;
+    const auto settle_abort = [&](bool capture_abort_cp) {
+        if (policy.abort_policy == WarmAbortPolicy::AbortCheckpointOnly) {
+            std::optional<PrefixCheckpointData> abort_cp;
+            if (capture_abort_cp &&
+                pos - cache_n >= cache.config().abort_checkpoint_min_new_tokens) {
+                abort_cp = pool.capture_checkpoint(state, CheckpointKind::AbortBoundary,
+                                                   pos, opts.branch_id);
             }
-            const std::uint32_t last_cp_pos =
-                captured.empty() ? cache_n : captured.back().token_pos;
-            std::vector<PrefixCheckpointData> commit_cps = captured;
-            if (pos - last_cp_pos >= cache.config().abort_checkpoint_min_new_tokens) {
-                commit_cps.push_back(pool.capture_checkpoint(
-                    state, CheckpointKind::AbortBoundary, pos, opts.branch_id));
-            }
-            out.checkpoints_captured = static_cast<std::uint32_t>(commit_cps.size());
-            if (pos > cache_n) {
-                cache.commit_branch_write(plan.pin_handle, tokens.subspan(0, pos), plan,
-                                          opts.branch_id, std::move(commit_cps));
-            } else {
-                cache.abort_branch_write(plan.pin_handle, tokens.subspan(0, pos), plan,
-                                         opts.branch_id, std::nullopt);
-            }
+            cache.abort_branch_write(plan.pin_handle, tokens.subspan(0, pos), plan,
+                                     opts.branch_id, std::move(abort_cp));
             ops.set_position(state, pos);
             out.prompt_n = pos - cache_n;
+            out.checkpoints_captured = static_cast<std::uint32_t>(captured.size());
             out.aborted = true;
             out.prompt_ms = out.ttft_ms = elapsed_ms();
             return out;
         }
+        const std::uint32_t last_cp_pos =
+            captured.empty() ? cache_n : captured.back().token_pos;
+        std::vector<PrefixCheckpointData> commit_cps = captured;
+        if (capture_abort_cp &&
+            pos - last_cp_pos >= cache.config().abort_checkpoint_min_new_tokens) {
+            commit_cps.push_back(pool.capture_checkpoint(
+                state, CheckpointKind::AbortBoundary, pos, opts.branch_id));
+        }
+        out.checkpoints_captured = static_cast<std::uint32_t>(commit_cps.size());
+        if (pos > cache_n) {
+            cache.commit_branch_write(plan.pin_handle, tokens.subspan(0, pos), plan,
+                                      opts.branch_id, std::move(commit_cps));
+        } else {
+            cache.abort_branch_write(plan.pin_handle, tokens.subspan(0, pos), plan,
+                                     opts.branch_id, std::nullopt);
+        }
+        ops.set_position(state, pos);
+        out.prompt_n = pos - cache_n;
+        out.aborted = true;
+        out.prompt_ms = out.ttft_ms = elapsed_ms();
+        return out;
+    };
+
+    while (pos < total) {
+        if (opts.should_abort && opts.should_abort()) {
+            return settle_abort(/*capture_abort_cp=*/true);
+        }
 
         const std::uint32_t next_stop = warm_detail::scheduled_chunk(
             tokens, pos, ops.max_chunk_tokens(), opts, periodic);
-        auto logits = ops.evaluate(state, tokens.subspan(pos, next_stop - pos), pos,
-                                   /*prefill_math=*/true);
+        bool chunk_aborted = false;
+        std::vector<float> logits;
+        if constexpr (requires {
+                          ops.evaluate(state, tokens.subspan(pos, next_stop - pos), pos,
+                                       /*prefill_math=*/true, opts.should_abort, chunk_aborted);
+                      }) {
+            logits = ops.evaluate(state, tokens.subspan(pos, next_stop - pos), pos,
+                                  /*prefill_math=*/true, opts.should_abort, chunk_aborted);
+        } else {
+            logits = ops.evaluate(state, tokens.subspan(pos, next_stop - pos), pos,
+                                  /*prefill_math=*/true);
+        }
+        if (chunk_aborted) {
+            // On a mid-chunk abort, PreserveCaptured (hybrid SSM) models may
+            // have partially mutated in-place recurrent state, so we must not
+            // capture a torn AbortBoundary Prefix Checkpoint at `pos`. Gemma4's
+            // SWA checkpoint only reads untouched KV pages strictly before `pos`.
+            const bool allow_abort_cp =
+                (policy.abort_policy == WarmAbortPolicy::AbortCheckpointOnly);
+            return settle_abort(allow_abort_cp);
+        }
         if (!logits.empty()) {
             out.logits = std::move(logits);
         }
@@ -313,8 +343,10 @@ struct ActiveTurnOps {
     std::vector<float> evaluate(ActivePrefixState& state,
                                 std::span<const std::int32_t> tokens,
                                 std::uint32_t pos,
-                                bool prefill_math) {
-        warm_detail::prefill_chunk(r, tokens, state, pos, prefill_math);
+                                bool prefill_math,
+                                const std::function<bool()>& should_abort,
+                                bool& aborted) {
+        aborted = warm_detail::prefill_chunk(r, tokens, state, pos, prefill_math, should_abort);
         return {};
     }
     void set_position(ActivePrefixState& state, std::uint32_t pos) {

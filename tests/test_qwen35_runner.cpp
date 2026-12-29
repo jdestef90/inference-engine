@@ -587,6 +587,9 @@ TEST_CASE("Slice 6 (Ticket 24): warm prefill abort at chunk boundary commits pag
         auto model_pool = RamResidentModelPool::load(gguf, ledger);
         Qwen35RunnerOptions opts;
         opts.max_chunk_tokens = 64;
+        // Disable intra-chunk CB splitting so the poll counter below fires at
+        // the chunk boundary (1024 tokens) rather than mid-chunk (#335).
+        opts.prefill_cmd_buf_budget_ms = 0.0;
         Qwen35Runner runner(gguf, model_pool, opts);
         std::vector<std::int32_t> tokens(1500);
         for (std::size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<std::int32_t>((i * 7 + 3) % 256);
@@ -667,6 +670,9 @@ TEST_CASE("Slice 6c (Ticket 24): abort preserves Periodic checkpoint captured in
         auto model_pool = RamResidentModelPool::load(gguf, ledger);
         Qwen35RunnerOptions opts;
         opts.max_chunk_tokens = 64;
+        // Disable intra-chunk CB splitting so the poll counter below fires at
+        // the chunk boundary (1024 tokens) rather than mid-chunk (#335).
+        opts.prefill_cmd_buf_budget_ms = 0.0;
         Qwen35Runner runner(gguf, model_pool, opts);
         std::vector<std::int32_t> turn1(3500);
         for (std::size_t i = 0; i < turn1.size(); ++i) turn1[i] = static_cast<std::int32_t>((i * 7 + 3) % 256);
@@ -1507,6 +1513,143 @@ TEST_CASE("Ticket 276: pre_think_prefix_len reuses multi-turn <think> prefixes i
 
         prefix_pool.release();
         model_pool.unload();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("PrefillCommandBufferBudget keeps submissions bounded at <= 2 s") {
+    using m1infer::core::PrefillCommandBufferBudget;
+
+    // Cold start is conservative (1 layer) before observing GPU time.
+    PrefillCommandBufferBudget budget(2000.0);
+    CHECK(budget.next_layer_batch(32, 2048) == 1);
+
+    // Qwen3.5-4B (~469 ms/layer at 2048 tokens) -> 3 layers (~1407 ms < 2000 ms).
+    budget.record_batch(1, 2048, 469.0);
+    CHECK(budget.next_layer_batch(31, 2048) == 3);
+    CHECK(budget.next_layer_batch(2, 2048) == 2);
+
+    // Gemma-4-12b (~917 ms/layer at 2048 tokens) -> 1 layer (~917 ms < 2000 ms).
+    PrefillCommandBufferBudget gemma_budget(2000.0);
+    gemma_budget.record_batch(1, 2048, 917.0);
+    CHECK(gemma_budget.next_layer_batch(48, 2048) == 1);
+
+    // Slowdown shrinks the next batch.
+    budget.record_batch(3, 2048, 3000.0); // 1000 ms/layer
+    CHECK(budget.next_layer_batch(20, 2048) == 1);
+
+    // Override cap is respected.
+    PrefillCommandBufferBudget fixed(2000.0, /*max_layers_override=*/2);
+    CHECK(fixed.next_layer_batch(8, 2048) == 2);
+    CHECK(fixed.next_layer_batch(1, 2048) == 1);
+
+    // Non-positive budget with no override disables splitting (single CB).
+    PrefillCommandBufferBudget disabled(0.0, /*max_layers_override=*/0);
+    CHECK(disabled.next_layer_batch(32, 2048) == 32);
+}
+
+TEST_CASE("Qwen35Runner multi-submission prefill equivalence and mid-chunk abort (#335)") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_cb_split.gguf"};
+    write_synthetic_qwen35_gguf(tmp.path);
+
+    auto gguf = GgufFile::open(tmp.path);
+    MemoryLedger ledger(13.5);
+    {
+        auto pool = RamResidentModelPool::load(gguf, ledger);
+        std::vector<std::int32_t> prompt(64);
+        for (std::size_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = static_cast<std::int32_t>((i * 11 + 5) % 256);
+        }
+
+        Qwen35RunnerOptions single_opts;
+        single_opts.prefill_cmd_buf_budget_ms = 0.0;
+        single_opts.prefill_max_layers_per_cmd = 0;
+        Qwen35Runner single_runner(gguf, pool, single_opts);
+
+        Qwen35RunnerOptions split_opts;
+        split_opts.prefill_max_layers_per_cmd = 1;
+        Qwen35Runner split_runner(gguf, pool, split_opts);
+
+        auto st_single = single_runner.create_prefix_state(512, KvQuantType::F16);
+        auto st_split = split_runner.create_prefix_state(512, KvQuantType::F16);
+
+        const auto single_stats = single_runner.prefill(prompt, st_single, 0);
+        const auto split_stats = split_runner.prefill(prompt, st_split, 0);
+        CHECK_FALSE(single_stats.aborted);
+        CHECK_FALSE(split_stats.aborted);
+        CHECK(single_stats.command_buffers_submitted == 1);
+        CHECK(split_stats.command_buffers_submitted == split_runner.config().n_layers);
+
+        auto argmax = [](const std::vector<float>& v) {
+            return static_cast<std::size_t>(
+                std::max_element(v.begin(), v.end()) - v.begin());
+        };
+        auto st_logits_single = single_runner.create_prefix_state(512, KvQuantType::F16);
+        auto st_logits_split = split_runner.create_prefix_state(512, KvQuantType::F16);
+        const auto logits_single = single_runner.eval_logits_f32(prompt, st_logits_single, 0);
+        const auto logits_split = split_runner.eval_logits_f32(prompt, st_logits_split, 0);
+        CHECK(cosine_similarity(logits_single, logits_split) >= 0.99999);
+        CHECK(argmax(logits_single) == argmax(logits_split));
+
+        // Direct mid-chunk abort stops between submissions without advancing seq_len.
+        auto st_abort = split_runner.create_prefix_state(512, KvQuantType::F16);
+        int polls = 0;
+        const auto abort_stats = split_runner.prefill(
+            prompt, st_abort, 0, /*prefill_math=*/true, [&]() { return ++polls >= 1; });
+        CHECK(abort_stats.aborted);
+        CHECK(abort_stats.tokens_processed == 0);
+        CHECK(st_abort.current_seq_len == 0);
+        CHECK(abort_stats.command_buffers_submitted == 1);
+        CHECK(abort_stats.command_buffers_submitted < split_runner.config().n_layers);
+
+        // Warm mid-chunk abort preserves prior clean checkpoints without
+        // capturing a torn AbortBoundary Prefix Checkpoint at `pos`.
+        m1infer::core::Qwen35PrefixPool prefix_pool(
+            split_runner.config(), ledger, /*max_pool_pages=*/16, /*max_ram_bytes=*/0,
+            KvQuantType::F16);
+        auto st_warm = prefix_pool.create_active_state(512);
+        std::vector<std::int32_t> long_prompt(300);
+        for (std::size_t i = 0; i < long_prompt.size(); ++i) {
+            long_prompt[i] = static_cast<std::int32_t>((i * 13 + 7) % 256);
+        }
+        int warm_polls = 0;
+        m1infer::core::WarmPrefillOptions wopts;
+        wopts.branch_id = 1;
+        wopts.system_prefix_len = 128; // Chunk 1 ends cleanly at 128 -> SystemBoundary.
+        const int target_poll = static_cast<int>(split_runner.config().n_layers) + 2;
+        wopts.should_abort = [&]() {
+            // Chunk 1: 1 top-of-loop poll + (n_layers - 1) intra-chunk polls.
+            // Chunk 2: 1 top-of-loop poll + 1 intra-chunk poll -> aborts mid-chunk 2.
+            return ++warm_polls >= target_poll;
+        };
+        const auto wres = split_runner.prefill_warm(long_prompt, prefix_pool, st_warm, wopts);
+        CHECK(wres.aborted);
+        CHECK(wres.prompt_n == 128);
+        CHECK(st_warm.current_seq_len == 128);
+        // Only the clean SystemBoundary checkpoint at 128 should be preserved.
+        CHECK(wres.checkpoints_captured == 1);
+        const auto lookup = prefix_pool.cache().lookup(long_prompt);
+        CHECK(lookup.cache_n == 128);
+        CHECK(lookup.checkpoint != nullptr);
+        CHECK(lookup.checkpoint->kind == m1infer::core::CheckpointKind::SystemBoundary);
+        CHECK(lookup.checkpoint->token_pos == 128);
+
+        // Retry completes cleanly and matches cold logits.
+        auto st_cold = single_runner.create_prefix_state(512, KvQuantType::F16);
+        const auto cold_logits = single_runner.eval_logits_f32(long_prompt, st_cold, 0);
+        m1infer::core::WarmPrefillOptions wretry;
+        wretry.branch_id = 1;
+        wretry.system_prefix_len = 128;
+        m1infer::core::WarmPrefillResult rres;
+        const auto retry_logits =
+            split_runner.eval_logits_f32_warm(long_prompt, prefix_pool, st_warm, wretry, &rres);
+        CHECK_FALSE(rres.aborted);
+        CHECK(rres.cache_n == 128);
+        CHECK(cosine_similarity(cold_logits, retry_logits) >= 0.9999);
+        CHECK(argmax(cold_logits) == argmax(retry_logits));
+
+        prefix_pool.release();
+        pool.unload();
     }
     CHECK(ledger.reserved_bytes() == 0);
 }

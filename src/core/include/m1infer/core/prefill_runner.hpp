@@ -5,6 +5,8 @@
 #include <m1infer/metal/paged_attention.hpp>
 #include <m1infer/metal/zero_copy_buffer.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -14,6 +16,77 @@ namespace m1infer::core {
 inline constexpr std::uint32_t kDefaultPrefillChunkTokens = 2048;
 inline constexpr std::uint32_t kDefaultRamResidentPrefillChunkTokens = 2048;
 inline constexpr std::uint32_t kDefaultExpertStreamedPrefillChunkTokens = 4096;
+inline constexpr double kDefaultPrefillCmdBufBudgetMs = 2000.0;
+
+// Bounds how many layers are encoded into one Metal command buffer during
+// unprofiled RAM-Resident prefill so no single GPU submission risks a macOS
+// GPU watchdog timeout (MTLCommandBufferErrorTimeout, ~2 s cap).
+class PrefillCommandBufferBudget {
+public:
+    explicit PrefillCommandBufferBudget(
+        double budget_ms = kDefaultPrefillCmdBufBudgetMs,
+        std::uint32_t max_layers_override = 0,
+        double safety_factor = 0.85)
+        : budget_ms_(budget_ms),
+          target_ms_(budget_ms * safety_factor),
+          max_layers_override_(max_layers_override) {}
+
+    // Returns the maximum number of layers to encode in the next command
+    // buffer given `remaining_layers` and the current chunk token count.
+    std::uint32_t next_layer_batch(std::uint32_t remaining_layers,
+                                   std::uint32_t chunk_tokens) const {
+        if (remaining_layers == 0) return 0;
+        if (max_layers_override_ > 0) {
+            return std::min(remaining_layers, max_layers_override_);
+        }
+        if (budget_ms_ <= 0.0) {
+            return remaining_layers;
+        }
+        if (est_ms_per_layer_ <= 0.0 || last_chunk_tokens_ == 0) {
+            // Conservative cold start before observing GPU time per layer:
+            // encode 1 layer so a large unprofiled chunk (e.g. 2048 tokens on
+            // Gemma-4-12b at ~0.92 s/layer) cannot exceed the watchdog.
+            return 1;
+        }
+        const double scale =
+            static_cast<double>(chunk_tokens) / static_cast<double>(last_chunk_tokens_);
+        const double scaled_ms_per_layer = est_ms_per_layer_ * std::max(0.25, scale);
+        if (scaled_ms_per_layer <= 0.0) {
+            return remaining_layers;
+        }
+        const auto count = static_cast<std::uint32_t>(
+            std::floor(target_ms_ / scaled_ms_per_layer));
+        return std::clamp<std::uint32_t>(count, 1u, remaining_layers);
+    }
+
+    // Records the observed GPU execution time for a completed layer batch.
+    void record_batch(std::uint32_t layers_executed,
+                      std::uint32_t chunk_tokens,
+                      double gpu_ms) {
+        if (layers_executed == 0 || chunk_tokens == 0 || gpu_ms <= 0.0) return;
+        const double sample = gpu_ms / static_cast<double>(layers_executed);
+        if (est_ms_per_layer_ <= 0.0 || last_chunk_tokens_ != chunk_tokens) {
+            est_ms_per_layer_ = sample;
+        } else {
+            // Track the slower of the EWMA and latest sample so growing
+            // attention context or WindowServer contention shrinks batches.
+            const double ewma = 0.7 * est_ms_per_layer_ + 0.3 * sample;
+            est_ms_per_layer_ = std::max(ewma, sample * 0.9);
+        }
+        last_chunk_tokens_ = chunk_tokens;
+    }
+
+    double budget_ms() const { return budget_ms_; }
+    double estimated_ms_per_layer() const { return est_ms_per_layer_; }
+    std::uint32_t max_layers_override() const { return max_layers_override_; }
+
+private:
+    double budget_ms_ = kDefaultPrefillCmdBufBudgetMs;
+    double target_ms_ = kDefaultPrefillCmdBufBudgetMs * 0.85;
+    std::uint32_t max_layers_override_ = 0;
+    double est_ms_per_layer_ = 0.0;
+    std::uint32_t last_chunk_tokens_ = 0;
+};
 
 enum class ResidencyMode {
     RamResident,
