@@ -192,7 +192,7 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
 
     const ExpertStreamedBudget budget = compute_expert_streamed_budget(
         ledger, cursor, slot_stride, pack.expert_count(), opts.scratch_bytes,
-        opts.prefix_state_cap_bytes);
+        opts.prefix_state_cap_bytes, opts.elastic_staging);
     const std::uint64_t capacity_bytes =
         opts.expert_cache_capacity_bytes_override > 0
             ? opts.expert_cache_capacity_bytes_override
@@ -240,8 +240,10 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
         // experts stream in.
         pool.cache_buffer_ =
             metal::ZeroCopyBuffer(static_cast<std::size_t>(capacity_slots * slot_stride));
-        pool.ring_buffer_ =
-            metal::ZeroCopyBuffer(static_cast<std::size_t>(budget.staging_ring_bytes));
+        if (!budget.elastic_staging && budget.staging_ring_bytes > 0) {
+            pool.ring_buffer_ =
+                metal::ZeroCopyBuffer(static_cast<std::size_t>(budget.staging_ring_bytes));
+        }
 
         const int raw_fd = ::open(pack.path().c_str(), O_RDONLY);
         if (raw_fd < 0) {

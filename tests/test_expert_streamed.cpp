@@ -1399,4 +1399,40 @@ TEST_CASE("elastic shared staging pool borrows/returns unpinned slots without du
     CHECK(ledger.reserved_bytes() == 0);
 }
 
+TEST_CASE("ExpertStreamedModelPool elastic_staging shares cache_buffer with zero duplicate reservation (#340)") {
+    const std::filesystem::path tmp_path =
+        std::filesystem::temp_directory_path() / "m1infer_elastic_pool_test.gguf";
+    write_multi_expert_moe_gguf(tmp_path, /*layers=*/2, /*experts_per_layer=*/4);
+    const auto pack = m1infer::weights::WeightPack::open(tmp_path);
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.scratch_bytes = 1ULL * MiB;
+    lopts.prefix_state_cap_bytes = 1ULL * MiB;
+    lopts.elastic_staging = true;
+    lopts.io_workers = 4;
+
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+    CHECK(pool.elastic_staging());
+    CHECK(pool.budget().staging_ring_bytes == 0);
+    // Zero separate staging reservation in Scratch.
+    CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0);
+    // staging_ring_buffer() aliases expert_cache_buffer() (single zero-copy backing pool).
+    CHECK(pool.staging_ring_buffer().native_buffer() ==
+          pool.expert_cache_buffer().native_buffer());
+    CHECK(pool.staging_ring_buffer().size() == pool.expert_cache_buffer().size());
+
+    // Borrow & return staging slots directly from the shared pool.
+    const auto borrowed = pool.expert_cache().borrow_staging_slots(2);
+    CHECK(borrowed.size() == 2);
+    CHECK(pool.expert_cache().borrowed_slot_count() == 2);
+    pool.expert_cache().return_staging_slots(borrowed);
+    CHECK(pool.expert_cache().borrowed_slot_count() == 0);
+
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+}
+
 } // namespace

@@ -44,6 +44,10 @@ struct ExpertStreamedLoadOptions {
     // Test/synthetic override: cap the allocated Expert Cache pool at this
     // many bytes instead of the full budget remainder (0 = full budget).
     std::uint64_t expert_cache_capacity_bytes_override = 0;
+    // Elastic shared pool (#340, ADR-0006 amendment): do not reserve a separate
+    // Prefill Staging Ring; grant that capacity to the Expert Cache and share
+    // `cache_buffer_` for borrowed Mode-A staging slots.
+    bool elastic_staging = false;
     // Optional filter for dense tensors that must stay out of the pinned
     // dense pool (e.g. the NVMe-streamed PLE table, which the runner reads
     // directly from storage). Returning true skips the tensor: it is neither
@@ -88,7 +92,10 @@ public:
     const weights::WeightPack& weight_pack() const { return pack_; }
     const metal::ZeroCopyBuffer& dense_buffer() const { return dense_buffer_; }
     const metal::ZeroCopyBuffer& expert_cache_buffer() const { return cache_buffer_; }
-    const metal::ZeroCopyBuffer& staging_ring_buffer() const { return ring_buffer_; }
+    const metal::ZeroCopyBuffer& staging_ring_buffer() const {
+        return budget_.elastic_staging ? cache_buffer_ : ring_buffer_;
+    }
+    bool elastic_staging() const { return budget_.elastic_staging; }
     // The cache/streamer are mutated by the runner during generation even
     // through a const pool handle (unique_ptr pointee mutability).
     ExpertCache& expert_cache() const { return *cache_; }
