@@ -42,22 +42,27 @@ inline constexpr std::uint32_t kModeBMaxTokens = 256;
 struct ExpertStreamedBudget {
     std::uint64_t ceiling_bytes = 0;
     std::uint64_t pinned_bytes = 0;              // page-aligned non-expert weights
-    std::uint64_t staging_ring_bytes = 0;         // double-buffered Prefill Staging Ring
+    std::uint64_t staging_ring_bytes = 0;         // double-buffered Prefill Staging Ring (0 when elastic)
     std::uint32_t staging_slots_per_side = 0;
     std::uint64_t scratch_bytes = 0;              // page-aligned activation scratch allowance
     std::uint64_t prefix_state_cap_bytes = 0;     // fixed lazy Prefix State cap
     std::uint64_t expert_cache_capacity_bytes = 0; // remaining budget for the Expert Cache
     std::uint64_t slot_bytes = 0;                  // per-expert slot stride
+    bool elastic_staging = false;                  // #340: staging slots borrowed from Expert Cache
 };
 
 // Computes the fixed Expert-Streamed load-time partition (ADR-0006): pinned
 // non-experts + permanently reserved double-buffered Prefill Staging Ring +
-// ~0.35 GiB scratch + fixed 1.75 GiB lazy Prefix State cap + Expert Cache
-// from the remaining budget. Throws std::bad_alloc when it cannot fit.
+// ~0.80 GiB scratch + fixed 1.75 GiB lazy Prefix State cap + Expert Cache
+// from the remaining budget. When `elastic_staging` is true (#340), no
+// separate staging ring is reserved and that capacity is granted directly to
+// the Expert Cache (Mode-A prefill borrows cold unpinned slots via
+// ExpertCache::borrow_staging_slots). Throws std::bad_alloc when it cannot fit.
 ExpertStreamedBudget compute_expert_streamed_budget(
     const MemoryLedger& ledger, std::uint64_t pinned_bytes, std::uint64_t slot_bytes,
     std::uint32_t expert_count, std::uint64_t scratch_bytes = kExpertStreamedScratchBytes,
-    std::uint64_t prefix_state_cap_bytes = kExpertStreamedPrefixCapBytes);
+    std::uint64_t prefix_state_cap_bytes = kExpertStreamedPrefixCapBytes,
+    bool elastic_staging = false);
 
 // ---------------------------------------------------------------------------
 // Expert keys and the SLRU/TinyLFU Expert Cache (ADR-0003/0006)
@@ -141,8 +146,23 @@ public:
     // evicted, because an in-flight dispatch still reads them.
     std::uint64_t trim_bytes(std::uint64_t bytes);
     // Evicts every unpinned entry; pinned slots stay resident until their
-    // dispatch completes.
+    // dispatch completes. Borrowed staging slots (#340) are untouched.
     void clear();
+
+    // Elastic shared staging pool (#340, ADR-0006 amendment):
+    // Mode-A prefill borrows up to `count` cold unpinned slots from this cache
+    // (free slots first, then probation LRU, then protected LRU; pinned slots
+    // are strictly skipped). Borrowed slots are invisible to lookup(), insert(),
+    // trim_bytes(), and clear() until returned via return_staging_slots().
+    std::vector<std::uint32_t> borrow_staging_slots(std::uint32_t count);
+    void return_staging_slots(std::span<const std::uint32_t> slots);
+    std::uint32_t borrowed_slot_count() const {
+        return static_cast<std::uint32_t>(borrowed_slots_.size());
+    }
+    std::uint32_t effective_cache_capacity_slots() const {
+        return capacity_slots_ > borrowed_slot_count() ? capacity_slots_ - borrowed_slot_count()
+                                                       : 0u;
+    }
 
     // Dispatch pinning (#163): while a GPU dispatch that reads cache slots is
     // in flight, the host admission policy must not evict those slots. Open a
@@ -226,6 +246,8 @@ private:
     std::uint32_t protected_cap_slots_ = 0;
     std::vector<Entry> entries_;
     std::vector<std::uint32_t> free_slots_;
+    std::vector<std::uint32_t> borrowed_slots_;
+    std::vector<bool> is_borrowed_;
     std::unordered_map<std::uint64_t, std::uint32_t> index_;
     std::unordered_map<std::uint64_t, std::uint32_t> freq_sketch_;
     std::list<std::uint32_t> probation_lru_; // front = coldest

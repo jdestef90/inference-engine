@@ -34,7 +34,8 @@ ExpertStreamedBudget compute_expert_streamed_budget(const MemoryLedger& ledger,
                                                     std::uint64_t slot_bytes,
                                                     std::uint32_t expert_count,
                                                     std::uint64_t scratch_bytes,
-                                                    std::uint64_t prefix_state_cap_bytes) {
+                                                    std::uint64_t prefix_state_cap_bytes,
+                                                    bool elastic_staging) {
     if (slot_bytes == 0 || expert_count == 0) {
         throw std::invalid_argument("compute_expert_streamed_budget: zero slot/expert count");
     }
@@ -44,6 +45,7 @@ ExpertStreamedBudget compute_expert_streamed_budget(const MemoryLedger& ledger,
     b.scratch_bytes = page_align(scratch_bytes);
     b.prefix_state_cap_bytes = page_align(prefix_state_cap_bytes);
     b.slot_bytes = slot_bytes;
+    b.elastic_staging = elastic_staging;
 
     const std::uint64_t full_ring = 2ULL * expert_count * slot_bytes;
     std::uint64_t slots_per_side = 0;
@@ -56,7 +58,7 @@ ExpertStreamedBudget compute_expert_streamed_budget(const MemoryLedger& ledger,
         throw std::bad_alloc();
     }
     b.staging_slots_per_side = static_cast<std::uint32_t>(slots_per_side);
-    b.staging_ring_bytes = page_align(2ULL * slots_per_side * slot_bytes);
+    b.staging_ring_bytes = elastic_staging ? 0u : page_align(2ULL * slots_per_side * slot_bytes);
 
     const std::uint64_t fixed = b.pinned_bytes + b.staging_ring_bytes + b.scratch_bytes +
                                 b.prefix_state_cap_bytes;
@@ -86,6 +88,7 @@ ExpertCache::ExpertCache(std::uint64_t capacity_bytes, std::uint64_t slot_bytes)
                                ? capacity_slots_ - probation_cap_slots_
                                : 0;
     entries_.resize(capacity_slots_);
+    is_borrowed_.assign(capacity_slots_, false);
     for (std::uint32_t i = capacity_slots_; i-- > 0;) {
         free_slots_.push_back(i);
     }
@@ -150,6 +153,44 @@ void ExpertCache::evict_slot(std::uint32_t slot) {
         release_hook_();
     }
     free_slots_.push_back(slot);
+}
+
+std::vector<std::uint32_t> ExpertCache::borrow_staging_slots(std::uint32_t count) {
+    std::vector<std::uint32_t> out;
+    out.reserve(count);
+    while (out.size() < count) {
+        if (!free_slots_.empty()) {
+            const std::uint32_t slot = free_slots_.back();
+            free_slots_.pop_back();
+            is_borrowed_[slot] = true;
+            borrowed_slots_.push_back(slot);
+            out.push_back(slot);
+            continue;
+        }
+        const auto victim = pick_victim();
+        if (!victim.has_value()) {
+            break; // all remaining slots are dispatch-pinned or already borrowed
+        }
+        evict_slot(*victim);
+        const std::uint32_t slot = free_slots_.back();
+        free_slots_.pop_back();
+        is_borrowed_[slot] = true;
+        borrowed_slots_.push_back(slot);
+        out.push_back(slot);
+    }
+    return out;
+}
+
+void ExpertCache::return_staging_slots(std::span<const std::uint32_t> slots) {
+    for (const std::uint32_t slot : slots) {
+        if (slot >= capacity_slots_ || !is_borrowed_[slot]) {
+            throw std::invalid_argument(
+                "ExpertCache::return_staging_slots: slot was not borrowed");
+        }
+        is_borrowed_[slot] = false;
+        std::erase(borrowed_slots_, slot);
+        free_slots_.push_back(slot);
+    }
 }
 
 std::uint64_t ExpertCache::add_slot_change_hook(SlotChangeHook hook) {

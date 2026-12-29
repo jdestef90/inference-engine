@@ -1324,4 +1324,79 @@ TEST_SUITE("ExpertStreamedModelPool warm restore") {
     }
 }
 
+TEST_CASE("elastic shared staging pool borrows/returns unpinned slots without duplicate reservation (#340)") {
+    MemoryLedger ledger(13.5);
+    const std::uint64_t pinned = 2ULL * (1ULL << 30);
+    const std::uint64_t slot_bytes = 2ULL * MiB;
+    const std::uint32_t n_experts = 256;
+
+    const auto fixed_budget = compute_expert_streamed_budget(
+        ledger, pinned, slot_bytes, n_experts,
+        kExpertStreamedScratchBytes, kExpertStreamedPrefixCapBytes, /*elastic_staging=*/false);
+    const auto elastic_budget = compute_expert_streamed_budget(
+        ledger, pinned, slot_bytes, n_experts,
+        kExpertStreamedScratchBytes, kExpertStreamedPrefixCapBytes, /*elastic_staging=*/true);
+
+    CHECK_FALSE(fixed_budget.elastic_staging);
+    CHECK(elastic_budget.elastic_staging);
+    CHECK(fixed_budget.staging_ring_bytes > 0);
+    CHECK(elastic_budget.staging_ring_bytes == 0);
+    CHECK(elastic_budget.staging_slots_per_side == fixed_budget.staging_slots_per_side);
+    // Elastic pool hands the entire staging ring back to the Expert Cache inside the same ceiling.
+    CHECK(elastic_budget.expert_cache_capacity_bytes ==
+          fixed_budget.expert_cache_capacity_bytes + fixed_budget.staging_ring_bytes);
+
+    // Borrow/return lifecycle with dispatch pinning and ledger hooks.
+    ExpertCache cache(6ULL * slot_bytes, slot_bytes);
+    std::uint64_t live_slots = 0;
+    cache.set_ledger_hooks(
+        [&]() { ++live_slots; return true; },
+        [&]() { --live_slots; });
+
+    // Fill cache completely (6 experts).
+    for (std::uint32_t e = 0; e < 6; ++e) {
+        REQUIRE(cache.insert(expert_key(0, e)).has_value());
+    }
+    CHECK(live_slots == 6);
+    CHECK(cache.borrowed_slot_count() == 0);
+    CHECK(cache.effective_cache_capacity_slots() == 6);
+
+    // Pin 2 experts inside an active dispatch scope.
+    {
+        ExpertCache::DispatchScope scope(cache);
+        CHECK(cache.lookup(expert_key(0, 4)).has_value());
+        CHECK(cache.lookup(expert_key(0, 5)).has_value());
+
+        // Request 5 staging slots: only 4 are unpinned, so pinned {4,5} stay intact.
+        const auto borrowed = cache.borrow_staging_slots(5);
+        CHECK(borrowed.size() == 4);
+        CHECK(cache.borrowed_slot_count() == 4);
+        CHECK(cache.effective_cache_capacity_slots() == 2);
+        CHECK(cache.contains(expert_key(0, 4)));
+        CHECK(cache.contains(expert_key(0, 5)));
+        CHECK(live_slots == 2);
+
+        // trim_bytes and clear never disturb borrowed slots.
+        (void)cache.trim_bytes(6ULL * slot_bytes);
+        cache.clear();
+        CHECK(cache.borrowed_slot_count() == 4);
+        CHECK(cache.effective_cache_capacity_slots() == 2);
+
+        // Return borrowed slots immediately restores full decode residency.
+        cache.return_staging_slots(borrowed);
+        CHECK(cache.borrowed_slot_count() == 0);
+        CHECK(cache.effective_cache_capacity_slots() == 6);
+
+        // Returning an unborrowed slot throws.
+        const std::uint32_t bad = borrowed.front();
+        CHECK_THROWS_AS(cache.return_staging_slots(std::span<const std::uint32_t>(&bad, 1)),
+                        std::invalid_argument);
+    }
+
+    cache.clear();
+    CHECK(live_slots == 0);
+    CHECK(cache.resident_count() == 0);
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
 } // namespace
