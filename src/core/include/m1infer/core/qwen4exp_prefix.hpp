@@ -37,6 +37,8 @@ struct Qwen4ExpPrefixPoolConfig {
     // Back the KV Pages with Metal shared buffers (PagedAttention layout) so
     // the Expert-Streamed runner can address them directly.
     bool metal_backed = false;
+    // KV Page quantization mode (#346); defaults to Q8_0.
+    metal::KvQuantType kv_type = metal::KvQuantType::Q8_0;
 };
 
 // Prefix State lifecycle for Qwen4: KV Pages on the full-attention layers,

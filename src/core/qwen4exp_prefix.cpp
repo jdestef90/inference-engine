@@ -69,8 +69,11 @@ std::uint32_t q4_attn_layers(const Qwen4ExpConfig& cfg) {
 
 std::uint64_t q4_page_bytes(const Qwen4ExpConfig& cfg,
                             const Qwen4ExpPrefixPoolConfig& pool_cfg) {
-    return static_cast<std::uint64_t>(q4_page_tokens(pool_cfg)) *
-           q8_0_row_bytes(cfg.n_kv_heads * cfg.d_head);
+    const std::uint64_t dim = static_cast<std::uint64_t>(cfg.n_kv_heads) * cfg.d_head;
+    const std::uint64_t row_bytes = (pool_cfg.kv_type == metal::KvQuantType::Q4_0)
+                                        ? ((dim / 32ULL) * 18ULL)
+                                        : q8_0_row_bytes(dim);
+    return static_cast<std::uint64_t>(q4_page_tokens(pool_cfg)) * row_bytes;
 }
 
 std::uint64_t q4_indexer_page_bytes(const Qwen4ExpConfig& cfg,
@@ -136,7 +139,7 @@ Qwen4ExpPrefixPool::Qwen4ExpPrefixPool(const Qwen4ExpConfig& cfg,
                                        PrefixSpillCallback spill_cb)
     : PrefixPool(ledger,
                  pool_cfg.max_pool_pages,
-                 metal::KvQuantType::Q8_0,
+                 pool_cfg.kv_type,
                  q4_page_bytes(cfg, pool_cfg),
                  q4_kv_ledger_bytes(cfg, pool_cfg),
                  pool_cfg.max_ram_bytes,

@@ -179,6 +179,7 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     pcfg.max_kv_bytes = opts.prefix_max_ram_bytes / 2;
     pcfg.periodic_checkpoint_interval = opts.prefix_periodic_checkpoint_interval;
     pcfg.abort_checkpoint_min_new_tokens = opts.prefix_abort_checkpoint_min_new_tokens;
+    pcfg.kv_type = opts.kv_type;
     // The sparse indexer K cache is needed on both F16 and Q8_0 KV Pages.
     pcfg.indexer_k_pages = supports_sparse_indexer_kv(kv_type_);
     pcfg.metal_backed = true;
