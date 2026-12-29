@@ -1203,6 +1203,20 @@ void Qwen4ExpMetalRunner::ensure_decode_pages(Qwen4ExpMetalState& state,
             "Qwen4ExpMetalRunner::ensure_decode_pages: tokens exceed the state capacity");
     }
     const std::uint32_t last_page = last_pos / state.prefix.page_tokens;
+    if (decode_plan_.page_table.size() <= last_page) {
+        const std::uint32_t extra =
+            static_cast<std::uint32_t>((last_page + 1u) - decode_plan_.page_table.size());
+        auto& cache = prefix_pool_->cache();
+        prefix_pool_->ensure_capacity(cache.stats().active_physical_pages + extra);
+        if (state.prefix.max_pages < prefix_pool_->max_pool_pages()) {
+            state.prefix.max_pages = prefix_pool_->max_pool_pages();
+            auto new_pt = metal::ZeroCopyBuffer(
+                static_cast<std::size_t>(state.prefix.max_pages) * sizeof(std::uint32_t));
+            std::memcpy(new_pt.contents(), state.prefix.page_table_buf.contents(),
+                        decode_plan_.page_table.size() * sizeof(std::uint32_t));
+            state.prefix.page_table_buf = std::move(new_pt);
+        }
+    }
     auto* table = static_cast<std::uint32_t*>(state.prefix.page_table_buf.contents());
     while (decode_plan_.page_table.size() <= last_page) {
         prefix_pool_->cache().allocate_decode_page(decode_plan_.pin_handle, decode_plan_);
@@ -1224,6 +1238,16 @@ std::vector<float> Qwen4ExpMetalRunner::decode_step(std::int32_t token,
     }
     const std::uint32_t page = pos / state.prefix.page_tokens;
     if (page >= decode_plan_.page_table.size()) {
+        auto& cache = prefix_pool_->cache();
+        prefix_pool_->ensure_capacity(cache.stats().active_physical_pages + 1u);
+        if (state.prefix.max_pages < prefix_pool_->max_pool_pages()) {
+            state.prefix.max_pages = prefix_pool_->max_pool_pages();
+            auto new_pt = metal::ZeroCopyBuffer(
+                static_cast<std::size_t>(state.prefix.max_pages) * sizeof(std::uint32_t));
+            std::memcpy(new_pt.contents(), state.prefix.page_table_buf.contents(),
+                        decode_plan_.page_table.size() * sizeof(std::uint32_t));
+            state.prefix.page_table_buf = std::move(new_pt);
+        }
         prefix_pool_->cache().allocate_decode_page(decode_plan_.pin_handle, decode_plan_);
     }
     auto* table = static_cast<std::uint32_t*>(state.prefix.page_table_buf.contents());

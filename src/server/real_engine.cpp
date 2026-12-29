@@ -1230,6 +1230,16 @@ private:
             if (!pin_active_) return;
             const std::uint32_t needed_pages =
                 (target_seq_len + core::kDefaultKvPageTokens - 1u) / core::kDefaultKvPageTokens;
+            if (decode_plan_.page_table.size() < needed_pages &&
+                decode_plan_.page_table.size() < state_.max_pages) {
+                const std::uint32_t cap_needed =
+                    std::min(needed_pages, state_.max_pages);
+                const std::uint32_t extra =
+                    static_cast<std::uint32_t>(cap_needed - decode_plan_.page_table.size());
+                auto& cache = owner_.prefix_pool_->cache();
+                owner_.prefix_pool_->ensure_capacity(
+                    cache.stats().active_physical_pages + extra);
+            }
             while (decode_plan_.page_table.size() < needed_pages &&
                    decode_plan_.page_table.size() < state_.max_pages) {
                 const std::uint32_t idx =
