@@ -3275,6 +3275,11 @@ void Qwen4ExpHybridSpecSession::reset_stats() noexcept {
     controller_.reset();
 }
 
+void Qwen4ExpHybridSpecSession::seed_prompt(std::span<const std::int32_t> prompt_tokens) {
+    drafter_.reset();
+    drafter_.append(prompt_tokens);
+}
+
 void Qwen4ExpHybridSpecSession::prefill(std::span<const std::int32_t> prompt_tokens,
                                         std::span<const float> prompt_streams,
                                         Qwen4ExpNextnMetalState& mtp_state) {

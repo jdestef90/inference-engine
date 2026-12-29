@@ -656,6 +656,10 @@ public:
                  std::span<const float> prompt_streams,
                  Qwen4ExpNextnMetalState& mtp_state);
 
+    // Seeds only the zero-RAM SuffixDrafter from prompt tokens when full
+    // prompt_streams are not retained (e.g., Warm Prefix Turns in serve, #337).
+    void seed_prompt(std::span<const std::int32_t> prompt_tokens);
+
     GreedyVerifyOutcome step_greedy(std::int32_t pending_token,
                                     Qwen4ExpMetalState& trunk_state,
                                     Qwen4ExpNextnMetalState& mtp_state);

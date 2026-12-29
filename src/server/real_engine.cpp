@@ -1460,6 +1460,7 @@ public:
             runner_->set_hidden_state_tap(nullptr);
         }
         dflash2_runner_.reset();
+        nextn_head_.reset();
         hidden_tap_.release();
         dflash2_reservation_.release();
         dflash2_pack_.reset();
@@ -1732,6 +1733,19 @@ private:
                     *dflash2_pack_, views, &ledger_, dopts);
                 runner_->set_hidden_state_tap(&hidden_tap_);
                 dflash2_pack_.reset();
+            } else if (runner_->has_nextn_body() && runner_->nextn_enabled()) {
+                // Zero-companion fallback (#337): embedded Metal nextn MTP Head
+                // paired with zero-RAM suffix drafter for greedy requests.
+                const auto* out_tv = moe_pool_->find_tensor("output.weight");
+                const std::uint8_t* ext_out =
+                    out_tv != nullptr
+                        ? (static_cast<const std::uint8_t*>(moe_pool_->dense_buffer().contents()) +
+                           out_tv->buffer_offset)
+                        : nullptr;
+                nextn_head_ = std::make_unique<core::Qwen4ExpNextnHead>(
+                    runner_->weights(),
+                    core::Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm,
+                    ext_out);
             }
 
             if (!cfg_.prefix_store_dir.empty()) {
@@ -1810,9 +1824,63 @@ private:
         }
 
         bool run_speculative(DecodeLoop& dl) override {
-            if (!owner_.dflash2_runner_ || dl.sampling.temperature != 0.0f ||
-                dl.generated.empty()) {
+            if (dl.sampling.temperature != 0.0f || dl.generated.empty()) {
                 return false;
+            }
+            if (!owner_.dflash2_runner_) {
+                if (!owner_.nextn_head_ || !owner_.runner_->has_nextn_body() ||
+                    !owner_.runner_->nextn_enabled()) {
+                    return false;
+                }
+                ensure_decode();
+                core::Qwen4ExpHybridSpecConfig hcfg;
+                const core::AdaptiveSpecConfig k_cfg = resolve_spec_config(
+                    owner_.cfg_.spec_config, core::AdaptiveSpecConfig::dflash2_default());
+                hcfg.adaptive.enabled = k_cfg.enabled;
+                hcfg.adaptive.max_k = std::min<std::uint32_t>(k_cfg.max_k, 3u);
+                hcfg.max_draft_k = hcfg.adaptive.max_k;
+                hcfg.suffix.max_k = hcfg.adaptive.max_k;
+                core::Qwen4ExpHybridSpecSession spec(*owner_.runner_, *owner_.nextn_head_, hcfg);
+                auto mtp_state = owner_.runner_->create_nextn_state(state_.prefix.max_seq_len());
+                spec.seed_prompt(prompt_ids_);
+
+                std::int32_t next_tok = dl.generated.back();
+                core::SpecDecodeStats agg_stats;
+                SpecTurnHooks hooks;
+                hooks.current_seq_len = [this]() -> std::uint32_t {
+                    return state_.prefix.current_seq_len;
+                };
+                hooks.step_round = [&](std::uint32_t) -> std::vector<std::int32_t> {
+                    const auto outcome = spec.step_greedy(next_tok, state_, mtp_state);
+                    next_tok = outcome.bonus_token;
+                    const auto& hs = spec.stats();
+                    agg_stats.steps = hs.rounds;
+                    agg_stats.draft_rounds = hs.suffix_hit_rounds + hs.nextn_draft_rounds;
+                    agg_stats.fallback_tokens = hs.fallback_rounds;
+                    agg_stats.drafted = hs.drafted_tokens;
+                    agg_stats.accepted = hs.accepted_tokens;
+                    agg_stats.emitted = hs.emitted_tokens;
+                    agg_stats.rollbacks = hs.rollbacks;
+                    agg_stats.draft_ms = hs.draft_ms;
+                    agg_stats.verify_ms = hs.verify_ms;
+                    agg_stats.rollback_ms = hs.rollback_ms;
+                    agg_stats.final_k = spec.controller().current_k();
+                    return outcome.emitted;
+                };
+                hooks.rollback_to_index = [this](std::uint32_t) -> std::uint32_t {
+                    return state_.prefix.current_seq_len;
+                };
+                hooks.stats = [&agg_stats]() -> const core::SpecDecodeStats& {
+                    return agg_stats;
+                };
+                hooks.max_draft_k = hcfg.max_draft_k;
+                hooks.log_opts =
+                    SpecTurnLogOptions{"qwen4-nextn-spec", "M1INFER_STAGE_PROFILE", nullptr};
+
+                return drive_speculative_turn(
+                    hooks, dl.params.stop_tokens, dl.gen_cap, dl.generated, dl.callbacks,
+                    dl.result, dl.emit_token, [](std::uint32_t) {}, pos_, dl.hit_length,
+                    dl.budget_cut);
             }
             ensure_decode();
             core::AdaptiveSpecConfig k_cfg = resolve_spec_config(
@@ -1961,6 +2029,7 @@ private:
     core::DFlash2CompanionBudgetReservation dflash2_reservation_;
     core::HiddenStateTap hidden_tap_;
     std::unique_ptr<core::DFlash2Runner> dflash2_runner_;
+    std::unique_ptr<core::Qwen4ExpNextnHead> nextn_head_;
     std::unique_ptr<core::PrefixStore> prefix_store_;
     bool prefix_flushed_for_unload_ = false;
     std::uint64_t next_branch_ = 1;
