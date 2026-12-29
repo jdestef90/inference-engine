@@ -1579,6 +1579,249 @@ kernel void gemv_multi_iq4_xs(device const block_iq4_xs* W0 [[buffer(0)]],
     }
 }
 
+kernel void gemv_multi_q4_k(device const block_q4_k* W0 [[buffer(0)]],
+                            device const block_q4_k* W1 [[buffer(1)]],
+                            device const block_q4_k* W2 [[buffer(2)]],
+                            device const block_q4_k* W3 [[buffer(3)]],
+                            device const void* x [[buffer(4)]],
+                            device void* Y0 [[buffer(5)]],
+                            device void* Y1 [[buffer(6)]],
+                            device void* Y2 [[buffer(7)]],
+                            device void* Y3 [[buffer(8)]],
+                            constant GemvMultiParams& p [[buffer(9)]],
+                            uint tgpig [[threadgroup_position_in_grid]],
+                            uint tiisg [[thread_index_in_simdgroup]],
+                            uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint gr = tgpig * GEMV_BATCH_NSG + sgitg;
+    const uint proj = gemv_multi_proj(gr, p);
+    if (proj >= p.n_proj) return;
+    const uint N = p.proj_n[proj];
+    const uint row = gr - p.proj_start[proj];
+    if (row >= N) return;
+
+    device const block_q4_k* W = proj == 0u ? W0 : (proj == 1u ? W1 : (proj == 2u ? W2 : W3));
+    device void* y = proj == 0u ? Y0 : (proj == 1u ? Y1 : (proj == 2u ? Y2 : Y3));
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool y_f16 = (p.flags & 2u) != 0;
+    const uint nb = p.K / QK_K;
+
+    const uint ib_local = tiisg >> 3;
+    const uint t8 = tiisg & 7u;
+    const uint ir = t8 >> 1;
+    const uint il = (t8 & 1u) * 16u;
+    const uint sh = 16u * (ir & 1u);
+    const bool hi_ir = (ir >= 2u);
+
+    float sumf = 0.0f;
+    device const block_q4_k* w_row = W + size_t(row) * nb;
+    for (uint ib = ib_local; ib < nb; ib += 4u) {
+        const uint base_x = ib * QK_K + ir * 64u + il;
+        half4 x_lo0, x_lo1, x_lo2, x_lo3, x_hi0, x_hi1, x_hi2, x_hi3;
+        if (x_f16) {
+            device const half* xh = reinterpret_cast<device const half*>(x) + base_x;
+            const uint4 vlo0 = *reinterpret_cast<device const uint4*>(xh + 0u);
+            const uint4 vlo1 = *reinterpret_cast<device const uint4*>(xh + 8u);
+            const uint4 vhi0 = *reinterpret_cast<device const uint4*>(xh + 32u);
+            const uint4 vhi1 = *reinterpret_cast<device const uint4*>(xh + 40u);
+            x_lo0 = as_type<half4>(vlo0.xy);
+            x_lo1 = as_type<half4>(vlo0.zw);
+            x_lo2 = as_type<half4>(vlo1.xy);
+            x_lo3 = as_type<half4>(vlo1.zw);
+            x_hi0 = as_type<half4>(vhi0.xy);
+            x_hi1 = as_type<half4>(vhi0.zw);
+            x_hi2 = as_type<half4>(vhi1.xy);
+            x_hi3 = as_type<half4>(vhi1.zw);
+        } else {
+            device const float* xf = reinterpret_cast<device const float*>(x) + base_x;
+            x_lo0 = half4(*reinterpret_cast<device const float4*>(xf + 0u));
+            x_lo1 = half4(*reinterpret_cast<device const float4*>(xf + 4u));
+            x_lo2 = half4(*reinterpret_cast<device const float4*>(xf + 8u));
+            x_lo3 = half4(*reinterpret_cast<device const float4*>(xf + 12u));
+            x_hi0 = half4(*reinterpret_cast<device const float4*>(xf + 32u));
+            x_hi1 = half4(*reinterpret_cast<device const float4*>(xf + 36u));
+            x_hi2 = half4(*reinterpret_cast<device const float4*>(xf + 40u));
+            x_hi3 = half4(*reinterpret_cast<device const float4*>(xf + 44u));
+        }
+        const float4 sx_lo = float4(x_lo0) + float4(x_lo1) + float4(x_lo2) + float4(x_lo3);
+        const float4 sx_hi = float4(x_hi0) + float4(x_hi1) + float4(x_hi2) + float4(x_hi3);
+        const float sum_x_lo = sx_lo.x + sx_lo.y + sx_lo.z + sx_lo.w;
+        const float sum_x_hi = sx_hi.x + sx_hi.y + sx_hi.z + sx_hi.w;
+        device const block_q4_k* b = w_row + ib;
+        const uint4 hdr = *reinterpret_cast<device const uint4*>(b);
+        const uint4 q128 = *reinterpret_cast<device const uint4*>(b->qs + 32u * ir + il);
+        sumf += q4k_block_dot(hdr, q128, sh, hi_ir,
+                              x_lo0, x_lo1, x_lo2, x_lo3,
+                              x_hi0, x_hi1, x_hi2, x_hi3,
+                              sum_x_lo, sum_x_hi);
+    }
+    sumf = simd_sum(sumf);
+    if (tiisg == 0u) {
+        store_act_f32(y, row, sumf, y_f16);
+    }
+}
+
+kernel void gemv_multi_q5_k(device const block_q5_k* W0 [[buffer(0)]],
+                            device const block_q5_k* W1 [[buffer(1)]],
+                            device const block_q5_k* W2 [[buffer(2)]],
+                            device const block_q5_k* W3 [[buffer(3)]],
+                            device const void* x [[buffer(4)]],
+                            device void* Y0 [[buffer(5)]],
+                            device void* Y1 [[buffer(6)]],
+                            device void* Y2 [[buffer(7)]],
+                            device void* Y3 [[buffer(8)]],
+                            constant GemvMultiParams& p [[buffer(9)]],
+                            uint tgpig [[threadgroup_position_in_grid]],
+                            uint tiisg [[thread_index_in_simdgroup]],
+                            uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint gr = tgpig * GEMV_BATCH_NSG + sgitg;
+    const uint proj = gemv_multi_proj(gr, p);
+    if (proj >= p.n_proj) return;
+    const uint N = p.proj_n[proj];
+    const uint row = gr - p.proj_start[proj];
+    if (row >= N) return;
+
+    device const block_q5_k* W = proj == 0u ? W0 : (proj == 1u ? W1 : (proj == 2u ? W2 : W3));
+    device void* y = proj == 0u ? Y0 : (proj == 1u ? Y1 : (proj == 2u ? Y2 : Y3));
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool y_f16 = (p.flags & 2u) != 0;
+    const uint nb = p.K / QK_K;
+
+    const uint ib_local = tiisg >> 3;
+    const uint t8 = tiisg & 7u;
+    const uint half_idx = t8 >> 2;
+    const uint il = (t8 & 3u) * 8u;
+
+    float sumf = 0.0f;
+    device const block_q5_k* w_row = W + size_t(row) * nb;
+    for (uint ib = ib_local; ib < nb; ib += 4u) {
+        const uint base_x = ib * QK_K + half_idx * 128u + il;
+        half4 x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b;
+        load_x8_half_pair(x, base_x +  0u, x_f16, x0a, x0b);
+        load_x8_half_pair(x, base_x + 32u, x_f16, x1a, x1b);
+        load_x8_half_pair(x, base_x + 64u, x_f16, x2a, x2b);
+        load_x8_half_pair(x, base_x + 96u, x_f16, x3a, x3b);
+        const half4 s0 = x0a + x0b;
+        const half4 s1 = x1a + x1b;
+        const half4 s2 = x2a + x2b;
+        const half4 s3 = x3a + x3b;
+        const half2 h01 = half2(s0.x + s0.y, s1.x + s1.y) + half2(s0.z + s0.w, s1.z + s1.w);
+        const half2 h23 = half2(s2.x + s2.y, s3.x + s3.y) + half2(s2.z + s2.w, s3.z + s3.w);
+        const half4 xsum = half4(h01.x, h01.y, h23.x, h23.y);
+        sumf += q5k_row_dot_scaled(w_row + ib, half_idx, il,
+                                   x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b, xsum);
+    }
+    sumf = simd_sum(sumf);
+    if (tiisg == 0u) {
+        store_act_f32(y, row, sumf, y_f16);
+    }
+}
+
+kernel void gemv_multi_q6_k(device const block_q6_k* W0 [[buffer(0)]],
+                            device const block_q6_k* W1 [[buffer(1)]],
+                            device const block_q6_k* W2 [[buffer(2)]],
+                            device const block_q6_k* W3 [[buffer(3)]],
+                            device const void* x [[buffer(4)]],
+                            device void* Y0 [[buffer(5)]],
+                            device void* Y1 [[buffer(6)]],
+                            device void* Y2 [[buffer(7)]],
+                            device void* Y3 [[buffer(8)]],
+                            constant GemvMultiParams& p [[buffer(9)]],
+                            uint tgpig [[threadgroup_position_in_grid]],
+                            uint tiisg [[thread_index_in_simdgroup]],
+                            uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint gr = tgpig * GEMV_BATCH_NSG + sgitg;
+    const uint proj = gemv_multi_proj(gr, p);
+    if (proj >= p.n_proj) return;
+    const uint N = p.proj_n[proj];
+    const uint row = gr - p.proj_start[proj];
+    if (row >= N) return;
+
+    device const block_q6_k* W = proj == 0u ? W0 : (proj == 1u ? W1 : (proj == 2u ? W2 : W3));
+    device void* y = proj == 0u ? Y0 : (proj == 1u ? Y1 : (proj == 2u ? Y2 : Y3));
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool y_f16 = (p.flags & 2u) != 0;
+    const uint nb = p.K / QK_K;
+
+    const uint ib_local = tiisg >> 3;
+    const uint t8 = tiisg & 7u;
+    const uint half_idx = t8 >> 2;
+    const uint il = (t8 & 3u) * 8u;
+    const uint is = il >> 4;
+
+    float sumf = 0.0f;
+    device const block_q6_k* w_row = W + size_t(row) * nb;
+    for (uint ib = ib_local; ib < nb; ib += 4u) {
+        const uint base_x = ib * QK_K + half_idx * 128u + il;
+        half4 x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b;
+        load_x8_half_pair(x, base_x +  0u, x_f16, x0a, x0b);
+        load_x8_half_pair(x, base_x + 32u, x_f16, x1a, x1b);
+        load_x8_half_pair(x, base_x + 64u, x_f16, x2a, x2b);
+        load_x8_half_pair(x, base_x + 96u, x_f16, x3a, x3b);
+        sumf += q6k_row_dot_fast(w_row + ib, half_idx, il, is,
+                                 x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b);
+    }
+    sumf = simd_sum(sumf);
+    if (tiisg == 0u) {
+        store_act_f32(y, row, sumf, y_f16);
+    }
+}
+
+kernel void gemv_multi_iq4_nl(device const block_iq4_nl* W0 [[buffer(0)]],
+                              device const block_iq4_nl* W1 [[buffer(1)]],
+                              device const block_iq4_nl* W2 [[buffer(2)]],
+                              device const block_iq4_nl* W3 [[buffer(3)]],
+                              device const void* x [[buffer(4)]],
+                              device void* Y0 [[buffer(5)]],
+                              device void* Y1 [[buffer(6)]],
+                              device void* Y2 [[buffer(7)]],
+                              device void* Y3 [[buffer(8)]],
+                              constant GemvMultiParams& p [[buffer(9)]],
+                              uint tgpig [[threadgroup_position_in_grid]],
+                              uint tiisg [[thread_index_in_simdgroup]],
+                              uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint gr = tgpig * GEMV_BATCH_NSG + sgitg;
+    const uint proj = gemv_multi_proj(gr, p);
+    if (proj >= p.n_proj) return;
+    const uint N = p.proj_n[proj];
+    const uint row = gr - p.proj_start[proj];
+    if (row >= N) return;
+
+    device const block_iq4_nl* W = proj == 0u ? W0 : (proj == 1u ? W1 : (proj == 2u ? W2 : W3));
+    device void* y = proj == 0u ? Y0 : (proj == 1u ? Y1 : (proj == 2u ? Y2 : Y3));
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool y_f16 = (p.flags & 2u) != 0;
+    const uint nb = p.K / QK8_0;
+
+    const uint ib_step = tiisg >> 2;
+    const uint il = (tiisg & 3u) * 4u;
+
+    float sumf = 0.0f;
+    device const block_iq4_nl* w_row = W + size_t(row) * nb;
+    for (uint ib0 = 0; ib0 < nb; ib0 += 8u) {
+        const uint ib = ib0 + ib_step;
+        if (ib < nb) {
+            const uint base_x = ib * QK8_0 + il;
+            const float4 x_lo = load_act4_f32(x, base_x, x_f16);
+            const float4 x_hi = load_act4_f32(x, base_x + 16u, x_f16);
+            device const block_iq4_nl* b = w_row + ib;
+            const float d = float(b->d);
+            device const uint16_t* q16 = reinterpret_cast<device const uint16_t*>(b->qs + il);
+            const uchar4 q = as_type<uchar4>(uint32_t(q16[0]) | (uint32_t(q16[1]) << 16));
+            const float4 w_lo = float4(
+                kvalues_iq4nl_f[q.x & 0x0Fu], kvalues_iq4nl_f[q.y & 0x0Fu],
+                kvalues_iq4nl_f[q.z & 0x0Fu], kvalues_iq4nl_f[q.w & 0x0Fu]);
+            const float4 w_hi = float4(
+                kvalues_iq4nl_f[q.x >> 4], kvalues_iq4nl_f[q.y >> 4],
+                kvalues_iq4nl_f[q.z >> 4], kvalues_iq4nl_f[q.w >> 4]);
+            sumf += d * (dot(w_lo, x_lo) + dot(w_hi, x_hi));
+        }
+    }
+    sumf = simd_sum(sumf);
+    if (tiisg == 0u) {
+        store_act_f32(y, row, sumf, y_f16);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Zero-shared-memory simdgroup_matrix MMA kernels for small M (2 <= M <= 16).
 //

@@ -912,8 +912,11 @@ void DenseKernels::encode_linear_multi(void* command_buffer,
     }
     // Only the M == 1 decode path has a fused kernel; everything else keeps
     // the exact single-projection dispatch sequence.
+    const QuantType qt0 = projections[0].wtype;
     const bool fuseable_type =
-        projections[0].wtype == QuantType::Q8_0 || projections[0].wtype == QuantType::IQ4_XS;
+        qt0 == QuantType::Q8_0 || qt0 == QuantType::IQ4_XS ||
+        qt0 == QuantType::Q4_K || qt0 == QuantType::Q5_K ||
+        qt0 == QuantType::Q6_K || qt0 == QuantType::IQ4_NL;
     bool same_type = fuseable_type;
     for (std::uint32_t p = 1; p < n_projections; ++p) {
         if (projections[p].wtype != projections[0].wtype) same_type = false;

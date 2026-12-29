@@ -932,7 +932,10 @@ TEST_SUITE("DenseKernels") {
         // kernel only exists for M == 1 and Q8_0/IQ4_XS, which is the decode
         // path of the dense and MoE runners.
         TestEnv env;
-        const QuantType qtypes[] = {QuantType::Q8_0, QuantType::IQ4_XS};
+        const QuantType qtypes[] = {
+            QuantType::Q8_0, QuantType::IQ4_XS,
+            QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K, QuantType::IQ4_NL,
+        };
         struct Shape { std::uint32_t N0; std::uint32_t N1; std::uint32_t K; };
         const Shape shapes[] = {
             {64, 64, 512},       // aligned, one full projection each
@@ -979,14 +982,26 @@ TEST_SUITE("DenseKernels") {
                 const auto* s0 = static_cast<const std::uint16_t*>(y_sep0.contents());
                 const auto* s1 = static_cast<const std::uint16_t*>(y_sep1.contents());
                 float max_diff = 0.0f;
-                for (std::uint32_t i = 0; i < s.N0; ++i) {
-                    max_diff = std::max(max_diff, std::abs(f16_to_f32(f0[i]) - f16_to_f32(s0[i])));
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                auto accum = [&](const std::uint16_t* f, const std::uint16_t* s_ptr, std::uint32_t n) {
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        const float fv = f16_to_f32(f[i]);
+                        const float sv = f16_to_f32(s_ptr[i]);
+                        max_diff = std::max(max_diff, std::abs(fv - sv));
+                        dot += static_cast<double>(fv) * static_cast<double>(sv);
+                        na += static_cast<double>(fv) * static_cast<double>(fv);
+                        nb += static_cast<double>(sv) * static_cast<double>(sv);
+                    }
+                };
+                accum(f0, s0, s.N0);
+                accum(f1, s1, s.N1);
+                const double cos_sim =
+                    (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 1.0;
+                INFO("max_diff=" << max_diff << " cosine=" << cos_sim);
+                CHECK(cos_sim >= 0.999999);
+                if (qt == QuantType::Q8_0 || qt == QuantType::IQ4_XS || qt == QuantType::IQ4_NL) {
+                    CHECK(max_diff <= 2e-2f);
                 }
-                for (std::uint32_t i = 0; i < s.N1; ++i) {
-                    max_diff = std::max(max_diff, std::abs(f16_to_f32(f1[i]) - f16_to_f32(s1[i])));
-                }
-                INFO("max_diff=" << max_diff);
-                CHECK(max_diff <= 2e-2f);
             }
         }
     }
