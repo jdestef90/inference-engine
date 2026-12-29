@@ -980,9 +980,10 @@ Qwen4ExpMetalState Qwen4ExpMetalRunner::create_state(std::uint32_t max_seq_len,
 
 void Qwen4ExpMetalRunner::bind_prefix_state(Qwen4ExpMetalState& state) {
     auto& prefix = state.prefix;
-    if (prefix.kv_type != metal::KvQuantType::Q8_0) {
+    if (prefix.kv_type != metal::KvQuantType::Q8_0 &&
+        prefix.kv_type != metal::KvQuantType::Q4_0) {
         throw std::invalid_argument(
-            "Qwen4ExpMetalRunner::bind_prefix_state: Prefix State requires Q8_0 KV");
+            "Qwen4ExpMetalRunner::bind_prefix_state: Prefix State requires Q8_0 or Q4_0 KV");
     }
     if (prefix.page_tokens != prefix_pool_->kv_pages().page_tokens ||
         metal::PagedAttention::kv_page_bytes(prefix.attn_cfg) !=
