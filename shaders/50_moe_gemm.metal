@@ -239,8 +239,8 @@ kernel void moe_router_fused(device const void* w_buf [[buffer(0)]],
             }
         }
     }
-    if (p.write_slots != 0u && m == 0u) {
-        miss_flag[0] = miss;
+    if (p.write_slots != 0u) {
+        miss_flag[m] = miss;
     }
 }
 

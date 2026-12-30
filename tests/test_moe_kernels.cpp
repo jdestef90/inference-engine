@@ -1592,8 +1592,10 @@ TEST_CASE("moe_router_fused matches CPU reference across E, top_k, M, ties, and 
         ZeroCopyBuffer ids_buf(M * top_k * sizeof(std::uint32_t));
         ZeroCopyBuffer wts_buf(M * top_k * sizeof(float));
         ZeroCopyBuffer out_slots_buf(M * top_k * sizeof(MoEExpertSlot));
-        ZeroCopyBuffer miss_buf(16u);
-        std::memset(miss_buf.contents(), 0xAA, 16u);
+        const std::size_t miss_bytes =
+            std::max<std::size_t>(16u, static_cast<std::size_t>(M) * sizeof(std::uint32_t));
+        ZeroCopyBuffer miss_buf(miss_bytes);
+        std::memset(miss_buf.contents(), 0xAA, miss_bytes);
         ZeroCopyBuffer logits_buf(M * E * sizeof(float));
 
         void* cmd = env.dense.new_command_buffer();
@@ -1617,7 +1619,9 @@ TEST_CASE("moe_router_fused matches CPU reference across E, top_k, M, ties, and 
             }
         }
         // Tail pruned expert beyond active_k must NOT trigger miss_flag (#274).
-        CHECK(got_miss[0] == 0u);
+        for (std::uint32_t m = 0; m < M; ++m) {
+            CHECK(got_miss[m] == 0u);
+        }
     };
 
     for (std::uint32_t E : {128u, 256u, 512u}) {
