@@ -626,6 +626,7 @@ void DenseKernels::encode_gemv(void* command_buffer,
     const std::uint32_t threads_per_tg = use_64 ? 64u : 128u;
     [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(threads_per_tg, 1, 1)];
+    count_dispatch();
 }
 
 void DenseKernels::encode_gemm_mma_peak(void* command_buffer,
@@ -701,6 +702,7 @@ void DenseKernels::encode_gemm(void* command_buffer,
     const std::uint32_t threads = half_mma_path ? 256u : 4u * bm;
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kTileN), ceil_div(M, kTileM), 1)
         threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    count_dispatch();
 }
 
 void DenseKernels::encode_gemv_batch(void* command_buffer,
@@ -796,6 +798,7 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
         use_nsg2 ? 64u : 128u;
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kRowsPerTG), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(kThreadsPerTG, 1, 1)];
+    count_dispatch();
 }
 
 void DenseKernels::encode_mul_mv_mma(void* command_buffer,
@@ -841,6 +844,7 @@ void DenseKernels::encode_mul_mv_mma(void* command_buffer,
     constexpr std::uint32_t kThreadsPerTG = 128u;
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kRowsPerTG), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(kThreadsPerTG, 1, 1)];
+    count_dispatch();
 }
 
 void DenseKernels::encode_linear(void* command_buffer,
@@ -988,6 +992,7 @@ void DenseKernels::encode_linear_multi(void* command_buffer,
 
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(blocks_before, 4u), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    count_dispatch();
 }
 
 void DenseKernels::encode_rmsnorm(void* command_buffer,
@@ -1032,6 +1037,7 @@ void DenseKernels::encode_rmsnorm(void* command_buffer,
 
     [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    count_dispatch();
 }
 
 void DenseKernels::encode_rmsnorm_mul(void* command_buffer,
@@ -1162,6 +1168,7 @@ void DenseKernels::encode_rmsnorm_linear(void* command_buffer,
     MTLSize tg = MTLSizeMake(128, 1, 1);
     MTLSize grid = MTLSizeMake(ceil_div(N, 4u), 1, 1);
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    count_dispatch();
 }
 
 void DenseKernels::encode_rope(void* command_buffer,

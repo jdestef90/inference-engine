@@ -132,6 +132,50 @@ inline void encode_linear_multi(metal::DenseKernels& kernels,
                                 y_is_f16);
 }
 
+inline bool can_fuse_rmsnorm_linear(const TensorSlice* w,
+                                    std::uint32_t n,
+                                    std::uint32_t M,
+                                    bool force_gemm = false) {
+    if (force_gemm || M == 0u || M > 8u || n == 0u) {
+        return false;
+    }
+    for (std::uint32_t i = 0; i < n; ++i) {
+        if (!metal::DenseKernels::supports_rmsnorm_linear(w[i].qtype)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline void encode_rmsnorm_linear(metal::DenseKernels& kernels,
+                                  void* cmd_buf,
+                                  const TensorSlice& w,
+                                  const void* x_buf,
+                                  std::size_t x_offset,
+                                  const TensorSlice& norm_w,
+                                  const void* res_buf,
+                                  std::size_t res_offset,
+                                  void* y_buf,
+                                  std::size_t y_offset,
+                                  std::uint32_t M,
+                                  float eps,
+                                  float weight_offset = 0.0f,
+                                  float residual_scale = 1.0f,
+                                  bool x_is_f16 = true,
+                                  bool norm_w_is_f16 = false,
+                                  bool res_is_f16 = true,
+                                  bool y_is_f16 = true,
+                                  bool has_norm_weight = true,
+                                  bool has_residual = false) {
+    const std::uint32_t K = static_cast<std::uint32_t>(w.ne[0]);
+    const std::uint32_t N = static_cast<std::uint32_t>(w.ne[1]);
+    kernels.encode_rmsnorm_linear(cmd_buf, w.qtype, w.mtl_buffer, w.offset, x_buf, x_offset,
+                                  norm_w.mtl_buffer, norm_w.offset, res_buf, res_offset,
+                                  y_buf, y_offset, M, N, K, eps, weight_offset, residual_scale,
+                                  x_is_f16, norm_w_is_f16, res_is_f16, y_is_f16,
+                                  has_norm_weight, has_residual);
+}
+
 // Runner options all carry a shader directory and the cache toggle.
 template <typename Options>
 metal::ShaderLibraryOptions make_shader_options(const Options& opts) {
