@@ -948,4 +948,55 @@ std::vector<ExpertStreamer::Job> expert_stream_jobs(const weights::ExpertExtent&
     return jobs;
 }
 
+// ---------------------------------------------------------------------------
+// On-admission in-RAM SoA expert repacking seam (ADR-0003 amendment, #351)
+// ---------------------------------------------------------------------------
+
+void repack_iq4_nl_aos_to_soa(const std::uint8_t* src, std::uint8_t* dst,
+                              std::size_t num_blocks) {
+    if (num_blocks == 0) {
+        return;
+    }
+    const std::size_t qs_total_bytes = num_blocks * kIq4NlQsBytes;
+    std::uint8_t* dst_qs = dst;
+    std::uint8_t* dst_d = dst + qs_total_bytes;
+    for (std::size_t i = 0; i < num_blocks; ++i) {
+        const std::uint8_t* block = src + i * kIq4NlBlockBytes;
+        std::memcpy(dst_d + i * kIq4NlScaleBytes, block, kIq4NlScaleBytes);
+        std::memcpy(dst_qs + i * kIq4NlQsBytes, block + kIq4NlScaleBytes, kIq4NlQsBytes);
+    }
+}
+
+void repack_iq4_nl_soa_to_aos(const std::uint8_t* src, std::uint8_t* dst,
+                              std::size_t num_blocks) {
+    if (num_blocks == 0) {
+        return;
+    }
+    const std::size_t qs_total_bytes = num_blocks * kIq4NlQsBytes;
+    const std::uint8_t* src_qs = src;
+    const std::uint8_t* src_d = src + qs_total_bytes;
+    for (std::size_t i = 0; i < num_blocks; ++i) {
+        std::uint8_t* block = dst + i * kIq4NlBlockBytes;
+        std::memcpy(block, src_d + i * kIq4NlScaleBytes, kIq4NlScaleBytes);
+        std::memcpy(block + kIq4NlScaleBytes, src_qs + i * kIq4NlQsBytes, kIq4NlQsBytes);
+    }
+}
+
+void repack_iq4_nl_slot_matrix_in_place(std::uint8_t* data, std::size_t byte_size,
+                                        std::vector<std::uint8_t>& scratch) {
+    if (byte_size == 0) {
+        return;
+    }
+    if ((byte_size % kIq4NlBlockBytes) != 0) {
+        throw std::invalid_argument(
+            "repack_iq4_nl_slot_matrix_in_place: byte_size must be a multiple of 18");
+    }
+    if (scratch.size() < byte_size) {
+        scratch.resize(byte_size);
+    }
+    const std::size_t num_blocks = byte_size / kIq4NlBlockBytes;
+    repack_iq4_nl_aos_to_soa(data, scratch.data(), num_blocks);
+    std::memcpy(data, scratch.data(), byte_size);
+}
+
 } // namespace m1infer::core

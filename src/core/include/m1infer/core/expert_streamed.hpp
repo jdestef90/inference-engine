@@ -532,4 +532,28 @@ private:
 std::vector<ExpertStreamer::Job> expert_stream_jobs(const weights::ExpertExtent& ext,
                                                     bool is_m1pack, void* dst);
 
+// ---------------------------------------------------------------------------
+// On-admission in-RAM SoA expert repacking seam (ADR-0003 amendment, #351)
+// ---------------------------------------------------------------------------
+// On-disk .m1pack v2 Weight Packs stay 100% bit-exact AoS GGUF layouts.
+// When an IQ4_NL expert is admitted into a resident Expert Cache slot in
+// unified memory, its blocks are losslessly permuted into a GPU-coalesced
+// Structure-of-Arrays (SoA) layout with the EXACT same byte footprint:
+//   [0, num_blocks * 16)                : uint4 qs[num_blocks] (16-byte aligned)
+//   [num_blocks * 16, num_blocks * 18)  : half  d[num_blocks]  (2-byte aligned)
+// Placing qs first guarantees 16-byte alignment for vectorized uint4 loads on
+// every matrix dimension, including odd N or odd nb, with zero padding bytes.
+inline constexpr std::size_t kIq4NlBlockBytes = 18u;
+inline constexpr std::size_t kIq4NlQsBytes = 16u;
+inline constexpr std::size_t kIq4NlScaleBytes = 2u;
+
+void repack_iq4_nl_aos_to_soa(const std::uint8_t* src, std::uint8_t* dst,
+                              std::size_t num_blocks);
+void repack_iq4_nl_soa_to_aos(const std::uint8_t* src, std::uint8_t* dst,
+                              std::size_t num_blocks);
+// Repacks one IQ4_NL matrix slice in-place using `scratch` (grown if needed).
+// Throws std::invalid_argument if `byte_size` is not a multiple of 18 bytes.
+void repack_iq4_nl_slot_matrix_in_place(std::uint8_t* data, std::size_t byte_size,
+                                        std::vector<std::uint8_t>& scratch);
+
 } // namespace m1infer::core

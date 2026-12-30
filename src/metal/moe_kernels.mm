@@ -58,7 +58,8 @@ MoEParams make_moe_params(std::uint32_t num_tokens,
                           bool x_is_f16,
                           bool out_is_f16,
                           bool has_down_scale,
-                          bool has_topk_slots) {
+                          bool has_topk_slots,
+                          bool cache_is_soa = false) {
     return MoEParams{
         num_tokens,
         num_experts,
@@ -68,7 +69,7 @@ MoEParams make_moe_params(std::uint32_t num_tokens,
         static_cast<std::uint32_t>(wtype),
         static_cast<std::uint32_t>(activation),
         (x_is_f16 ? 1u : 0u) | (out_is_f16 ? 2u : 0u) | (has_down_scale ? 4u : 0u) |
-            (has_topk_slots ? 8u : 0u),
+            (has_topk_slots ? 8u : 0u) | (cache_is_soa ? 16u : 0u),
         static_cast<std::uint32_t>(slot_stride_bytes),
         static_cast<std::uint32_t>(gate_offset_in_slot),
         static_cast<std::uint32_t>(up_offset_in_slot),
@@ -139,9 +140,11 @@ void encode_down_reduce_gemv(id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:out_mtl offset:out_off atIndex:7];
     [enc setBytes:&params length:sizeof(params) atIndex:8];
     [enc setBuffer:slots_mtl offset:slots_off atIndex:9];
-    const NSUInteger tg_x = (params.down_wtype == static_cast<std::uint32_t>(QuantType::IQ4_XS))
-        ? ceil_div(params.d_model, 4u)
-        : ceil_div(params.d_model, 16u);
+    const NSUInteger tg_x =
+        (params.down_wtype == static_cast<std::uint32_t>(QuantType::IQ4_XS) ||
+         params.down_wtype == static_cast<std::uint32_t>(QuantType::IQ4_NL))
+            ? ceil_div(params.d_model, 4u)
+            : ceil_div(params.d_model, 16u);
     [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 }
@@ -234,12 +237,18 @@ struct MoEKernels::Impl {
         if (wtype == QuantType::IQ4_XS) {
             return pipeline("moe_gate_up_gemv_iq4_xs");
         }
+        if (wtype == QuantType::IQ4_NL) {
+            return pipeline("moe_gate_up_gemv_iq4_nl");
+        }
         return gemv_pipeline("moe_gate_up_gemv", static_cast<std::uint32_t>(wtype));
     }
 
     id<MTLComputePipelineState> gemv_down_pipeline(QuantType down_wtype) {
         if (down_wtype == QuantType::IQ4_XS) {
             return pipeline("moe_down_reduce_gemv_iq4_xs");
+        }
+        if (down_wtype == QuantType::IQ4_NL) {
+            return pipeline("moe_down_reduce_gemv_iq4_nl");
         }
         return gemv_pipeline("moe_down_reduce_gemv", static_cast<std::uint32_t>(down_wtype));
     }
@@ -248,12 +257,18 @@ struct MoEKernels::Impl {
         if (wtype == QuantType::IQ4_XS) {
             return pipeline("moe_gate_up_gemv_iq4_xs_small_m");
         }
+        if (wtype == QuantType::IQ4_NL) {
+            return pipeline("moe_gate_up_gemv_iq4_nl_small_m");
+        }
         return gemv_pipeline("moe_gate_up_gemv_small_m", static_cast<std::uint32_t>(wtype));
     }
 
     id<MTLComputePipelineState> gemv_down_small_m_pipeline(QuantType down_wtype) {
         if (down_wtype == QuantType::IQ4_XS) {
             return pipeline("moe_down_gemv_iq4_xs_small_m");
+        }
+        if (down_wtype == QuantType::IQ4_NL) {
+            return pipeline("moe_down_gemv_iq4_nl_small_m");
         }
         return gemv_pipeline("moe_down_gemv_small_m", static_cast<std::uint32_t>(down_wtype));
     }
@@ -467,7 +482,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
                                       bool out_is_f16,
                                       const void* topk_slots_buf,
                                       std::size_t topk_slots_offset,
-                                      bool force_prefill) {
+                                      bool force_prefill,
+                                      bool cache_is_soa) {
     if (num_tokens == 0 || num_experts == 0 || top_k == 0 || d_model == 0 || d_ff_exp == 0) {
         return;
     }
@@ -481,7 +497,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
     const MoEParams params = make_moe_params(
         num_tokens, num_experts, top_k, d_model, d_ff_exp, wtype, down_wtype, activation,
         slot_stride_bytes, gate_offset_in_slot, up_offset_in_slot, down_offset_in_slot,
-        x_is_f16, out_is_f16, down_scale_buf != nullptr, topk_slots_buf != nullptr);
+        x_is_f16, out_is_f16, down_scale_buf != nullptr, topk_slots_buf != nullptr,
+        cache_is_soa);
 
     id<MTLBuffer> cache_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(expert_cache_buf);
     id<MTLBuffer> ring_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(
@@ -679,7 +696,8 @@ void MoEKernels::encode_moe_gemv_bench(void* command_buffer,
                                        bool x_is_f16,
                                        bool out_is_f16,
                                        const void* topk_slots_buf,
-                                       std::size_t topk_slots_offset) {
+                                       std::size_t topk_slots_offset,
+                                       bool cache_is_soa) {
     if (num_experts == 0 || top_k == 0 || d_model == 0 || d_ff_exp == 0) {
         return;
     }
@@ -693,7 +711,8 @@ void MoEKernels::encode_moe_gemv_bench(void* command_buffer,
     const MoEParams params = make_moe_params(
         1u, num_experts, top_k, d_model, d_ff_exp, wtype, down_wtype, activation,
         slot_stride_bytes, gate_offset_in_slot, up_offset_in_slot, down_offset_in_slot,
-        x_is_f16, out_is_f16, down_scale_buf != nullptr, topk_slots_buf != nullptr);
+        x_is_f16, out_is_f16, down_scale_buf != nullptr, topk_slots_buf != nullptr,
+        cache_is_soa);
 
     id<MTLBuffer> cache_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(expert_cache_buf);
     id<MTLBuffer> ring_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(

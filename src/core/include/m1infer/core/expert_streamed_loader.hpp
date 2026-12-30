@@ -31,6 +31,9 @@ struct ExpertLayerLayout {
     std::uint32_t gate_offset = 0;
     std::uint32_t up_offset = 0;
     std::uint32_t down_offset = 0;
+    std::uint32_t gate_size = 0;
+    std::uint32_t up_size = 0;
+    std::uint32_t down_size = 0;
     weights::GgmlType gate_type = weights::GgmlType::F32;
     weights::GgmlType up_type = weights::GgmlType::F32;
     weights::GgmlType down_type = weights::GgmlType::F32;
@@ -48,6 +51,10 @@ struct ExpertStreamedLoadOptions {
     // Prefill Staging Ring; grant that capacity to the Expert Cache and share
     // `cache_buffer_` for borrowed Mode-A staging slots.
     bool elastic_staging = false;
+    // On-admission in-RAM SoA repacking (#351, ADR-0003 amendment): when true,
+    // IQ4_NL experts admitted into resident Expert Cache slots via warm_experts()
+    // are losslessly repacked in unified memory into coalesced SoA layout.
+    bool enable_soa_repack = false;
     // Optional filter for dense tensors that must stay out of the pinned
     // dense pool (e.g. the NVMe-streamed PLE table, which the runner reads
     // directly from storage). Returning true skips the tensor: it is neither
@@ -86,6 +93,15 @@ public:
     std::vector<ExpertRef> hot_protected_entries(
         std::size_t max_entries = kDefaultHotExpertRetainCount) const;
     std::size_t warm_experts(std::span<const ExpertRef> experts);
+
+    // On-admission in-RAM SoA repacking seam (#351, ADR-0003 amendment).
+    // Losslessly permutes IQ4_NL gate/up/down matrices in a resident Expert
+    // Cache slot between AoS and coalesced SoA layout (0 bytes overhead).
+    // Returns true if any matrix slice in `slot` was repacked.
+    bool repack_expert_slot_soa(std::uint32_t layer, std::uint32_t slot) const;
+    bool repack_expert_slot_aos(std::uint32_t layer, std::uint32_t slot) const;
+    bool soa_repack_enabled() const { return soa_repack_enabled_; }
+    bool layer_uses_iq4_nl(std::uint32_t layer) const;
 
     bool is_loaded() const { return is_loaded_; }
     const ExpertStreamedBudget& budget() const { return budget_; }
@@ -140,6 +156,7 @@ private:
     std::function<int(const void*, std::size_t)> munlock_fn_;
     bool dense_mlocked_ = false;
     std::size_t dense_mlocked_bytes_ = 0;
+    bool soa_repack_enabled_ = false;
     bool is_loaded_ = false;
 };
 
