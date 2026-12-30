@@ -2470,6 +2470,23 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
     // Always reap any deferred FFN command buffer before the CPU overwrites
     // `streams_` with this chunk's embeddings (no-op when already reaped).
     reap_deferred();
+    // Ensure elastic staging slots are borrowed before any Mode-A prefetch or
+    // staging-ring write (even when run_chunk is called directly outside
+    // eval_logits_f32, e.g. via verify_batch / decode_step).
+    const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
+    if (use_elastic) {
+        elastic_staging_ = ExpertCache::ElasticStagingScope(
+            pool_->expert_cache(),
+            mode_a ? pool_->budget().staging_slots_per_side
+                   : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
+                               pool_->budget().staging_slots_per_side}),
+            /*double_buffered=*/mode_a);
+    }
+    struct ElasticReset {
+        ExpertCache::ElasticStagingScope& s;
+        bool own;
+        ~ElasticReset() { if (own) s.release(); }
+    } elastic_reset{elastic_staging_, use_elastic};
     if (mode_a) {
         start_prefetch(0, 0);
     }
@@ -2593,7 +2610,9 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32(
     if (use_elastic) {
         elastic_staging_ = ExpertCache::ElasticStagingScope(
             pool_->expert_cache(),
-            elastic_mode_a ? pool_->budget().staging_slots_per_side : cfg_.top_k_experts,
+            elastic_mode_a ? pool_->budget().staging_slots_per_side
+                           : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
+                                       pool_->budget().staging_slots_per_side}),
             /*double_buffered=*/elastic_mode_a);
     }
     struct ElasticReset {
@@ -2676,7 +2695,9 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_and_streams_f32(
     if (use_elastic) {
         elastic_staging_ = ExpertCache::ElasticStagingScope(
             pool_->expert_cache(),
-            elastic_mode_a ? pool_->budget().staging_slots_per_side : cfg_.top_k_experts,
+            elastic_mode_a ? pool_->budget().staging_slots_per_side
+                           : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
+                                       pool_->budget().staging_slots_per_side}),
             /*double_buffered=*/elastic_mode_a);
     }
     struct ElasticReset {
@@ -2993,7 +3014,9 @@ void Qwen4ExpMetalRunner::eval_chunk_only_f32(std::span<const std::int32_t> toke
     if (use_elastic) {
         elastic_staging_ = ExpertCache::ElasticStagingScope(
             pool_->expert_cache(),
-            elastic_mode_a ? pool_->budget().staging_slots_per_side : cfg_.top_k_experts,
+            elastic_mode_a ? pool_->budget().staging_slots_per_side
+                           : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
+                                       pool_->budget().staging_slots_per_side}),
             /*double_buffered=*/elastic_mode_a);
     }
     struct ElasticReset {

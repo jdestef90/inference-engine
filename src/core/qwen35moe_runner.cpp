@@ -979,6 +979,22 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                                 bool no_admit, bool record_replay, bool capture_tap) {
     void* sb = scratch_.native_buffer();
     const bool mode_a = chunk_n >= kModeBMaxTokens;
+    // Ensure elastic staging slots are borrowed for every entry point that
+    // invokes run_chunk (decode_step, verify_batch, prefill).
+    const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
+    if (use_elastic) {
+        elastic_staging_ = ExpertCache::ElasticStagingScope(
+            pool_->expert_cache(),
+            mode_a ? pool_->budget().staging_slots_per_side
+                   : std::min({chunk_n * cfg_.top_k_experts, cfg_.n_experts,
+                               pool_->budget().staging_slots_per_side}),
+            /*double_buffered=*/mode_a);
+    }
+    struct ElasticReset {
+        ExpertCache::ElasticStagingScope& s;
+        bool own;
+        ~ElasticReset() { if (own) s.release(); }
+    } elastic_reset{elastic_staging_, use_elastic};
     pipeline_warm_cb_ = !mode_a;
     const bool prev_no_admit = std::exchange(no_admit_, no_admit);
     const bool prev_record_replay = std::exchange(record_replay_, record_replay);
@@ -1909,7 +1925,10 @@ PrefillStats Qwen35MoeRunner::prefill(std::span<const std::int32_t> tokens,
     if (use_elastic) {
         elastic_staging_ = ExpertCache::ElasticStagingScope(
             pool_->expert_cache(),
-            elastic_mode_a ? pool_->budget().staging_slots_per_side : cfg_.top_k_experts,
+            elastic_mode_a
+                ? pool_->budget().staging_slots_per_side
+                : std::min({static_cast<std::uint32_t>(tokens.size()) * cfg_.top_k_experts,
+                            cfg_.n_experts, pool_->budget().staging_slots_per_side}),
             /*double_buffered=*/elastic_mode_a);
     }
     struct ElasticReset {
