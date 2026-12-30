@@ -26,16 +26,33 @@ struct SpecTurnLogOptions {
     const char* tag = "spec";
     const char* primary_env = "M1INFER_STAGE_PROFILE";
     const char* secondary_env = nullptr; // optional extra env var (e.g. M1INFER_MTP_STATS)
+    bool always_log_summary = true;      // emit concise 1-line level=info summary per turn
 };
 
-// Emits a single-line decode attribution summary to stderr when the configured
-// environment variable(s) are set.
+// Emits a single-line decode attribution summary to stderr. Prints full
+// profiler breakdown when the configured env var(s) are set, or a concise
+// structured info line during normal serving when `always_log_summary` is true.
 inline void log_spec_turn_attribution(const SpecTurnLogOptions& opts,
                                       const core::SpecDecodeStats& s) {
-    const bool enabled =
+    const bool verbose =
         (opts.primary_env != nullptr && std::getenv(opts.primary_env) != nullptr) ||
         (opts.secondary_env != nullptr && std::getenv(opts.secondary_env) != nullptr);
-    if (!enabled) return;
+    if (!verbose) {
+        if (!opts.always_log_summary || s.steps == 0) return;
+        std::fprintf(stderr,
+                     "level=info msg=\"%s: emitted=%llu steps=%llu accept=%.1f%% "
+                     "tok/step=%.2f mean_draft_ms=%.1f mean_verify_ms=%.1f final_k=%u\"\n",
+                     opts.tag ? opts.tag : "spec",
+                     static_cast<unsigned long long>(s.emitted),
+                     static_cast<unsigned long long>(s.steps),
+                     s.accept_rate() * 100.0,
+                     s.tokens_per_step(),
+                     s.mean_draft_ms(),
+                     s.mean_verify_ms(),
+                     s.final_k);
+        std::fflush(stderr);
+        return;
+    }
 
     std::fprintf(stderr,
                  "[%s] steps=%llu draft_rounds=%llu drafted=%llu accepted=%llu "
@@ -64,6 +81,7 @@ inline void log_spec_turn_attribution(const SpecTurnLogOptions& opts,
                  s.mean_draft_ms(),
                  s.mean_verify_ms(),
                  s.final_k);
+    std::fflush(stderr);
 }
 
 // Hooks describing a single speculative backend for drive_speculative_turn().
