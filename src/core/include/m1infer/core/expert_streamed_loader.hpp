@@ -94,14 +94,15 @@ public:
         std::size_t max_entries = kDefaultHotExpertRetainCount) const;
     std::size_t warm_experts(std::span<const ExpertRef> experts);
 
-    // On-admission in-RAM SoA repacking seam (#351, ADR-0003 amendment).
-    // Losslessly permutes IQ4_NL gate/up/down matrices in a resident Expert
-    // Cache slot between AoS and coalesced SoA layout (0 bytes overhead).
+    // On-admission in-RAM SoA repacking seam (#351, #352, ADR-0003 amendment).
+    // Losslessly permutes IQ4_NL / IQ4_XS gate/up/down matrices in a resident
+    // Expert Cache slot between AoS and coalesced SoA layout (0 bytes overhead).
     // Returns true if any matrix slice in `slot` was repacked.
     bool repack_expert_slot_soa(std::uint32_t layer, std::uint32_t slot) const;
     bool repack_expert_slot_aos(std::uint32_t layer, std::uint32_t slot) const;
     bool soa_repack_enabled() const { return soa_repack_enabled_; }
     bool layer_uses_iq4_nl(std::uint32_t layer) const;
+    bool layer_uses_iq4_xs(std::uint32_t layer) const;
 
     bool is_loaded() const { return is_loaded_; }
     const ExpertStreamedBudget& budget() const { return budget_; }

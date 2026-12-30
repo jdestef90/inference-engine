@@ -518,6 +518,16 @@ bool ExpertStreamedModelPool::layer_uses_iq4_nl(std::uint32_t layer) const {
            lay.down_type == weights::GgmlType::IQ4_NL;
 }
 
+bool ExpertStreamedModelPool::layer_uses_iq4_xs(std::uint32_t layer) const {
+    if (layer >= layer_layouts_.size()) {
+        return false;
+    }
+    const auto& lay = layer_layouts_[layer];
+    return lay.gate_type == weights::GgmlType::IQ4_XS ||
+           lay.up_type == weights::GgmlType::IQ4_XS ||
+           lay.down_type == weights::GgmlType::IQ4_XS;
+}
+
 bool ExpertStreamedModelPool::repack_expert_slot_soa(std::uint32_t layer,
                                                      std::uint32_t slot) const {
     if (!is_loaded_ || !cache_ || layer >= layer_layouts_.size() ||
@@ -528,19 +538,24 @@ bool ExpertStreamedModelPool::repack_expert_slot_soa(std::uint32_t layer,
     auto* slot_ptr = static_cast<std::uint8_t*>(cache_buffer_.contents()) +
                      static_cast<std::size_t>(slot) * slot_stride_;
     std::vector<std::uint8_t> scratch;
+    auto repack_one = [&](weights::GgmlType type, std::uint32_t off, std::uint32_t sz) -> bool {
+        if (sz == 0) {
+            return false;
+        }
+        if (type == weights::GgmlType::IQ4_NL) {
+            repack_iq4_nl_slot_matrix_in_place(slot_ptr + off, sz, scratch);
+            return true;
+        }
+        if (type == weights::GgmlType::IQ4_XS) {
+            repack_iq4_xs_slot_matrix_in_place(slot_ptr + off, sz, scratch);
+            return true;
+        }
+        return false;
+    };
     bool repacked = false;
-    if (lay.gate_type == weights::GgmlType::IQ4_NL && lay.gate_size > 0) {
-        repack_iq4_nl_slot_matrix_in_place(slot_ptr + lay.gate_offset, lay.gate_size, scratch);
-        repacked = true;
-    }
-    if (lay.up_type == weights::GgmlType::IQ4_NL && lay.up_size > 0) {
-        repack_iq4_nl_slot_matrix_in_place(slot_ptr + lay.up_offset, lay.up_size, scratch);
-        repacked = true;
-    }
-    if (lay.down_type == weights::GgmlType::IQ4_NL && lay.down_size > 0) {
-        repack_iq4_nl_slot_matrix_in_place(slot_ptr + lay.down_offset, lay.down_size, scratch);
-        repacked = true;
-    }
+    repacked |= repack_one(lay.gate_type, lay.gate_offset, lay.gate_size);
+    repacked |= repack_one(lay.up_type, lay.up_offset, lay.up_size);
+    repacked |= repack_one(lay.down_type, lay.down_offset, lay.down_size);
     return repacked;
 }
 
@@ -554,30 +569,40 @@ bool ExpertStreamedModelPool::repack_expert_slot_aos(std::uint32_t layer,
     auto* slot_ptr = static_cast<std::uint8_t*>(cache_buffer_.contents()) +
                      static_cast<std::size_t>(slot) * slot_stride_;
     std::vector<std::uint8_t> scratch;
-    auto inverse_one = [&](std::uint32_t off, std::uint32_t sz) {
-        if ((sz % kIq4NlBlockBytes) != 0) {
-            throw std::invalid_argument(
-                "repack_expert_slot_aos: byte_size must be a multiple of 18");
+    auto inverse_one = [&](weights::GgmlType type, std::uint32_t off, std::uint32_t sz) -> bool {
+        if (sz == 0) {
+            return false;
         }
-        if (scratch.size() < sz) {
-            scratch.resize(sz);
+        if (type == weights::GgmlType::IQ4_NL) {
+            if ((sz % kIq4NlBlockBytes) != 0) {
+                throw std::invalid_argument(
+                    "repack_expert_slot_aos: byte_size must be a multiple of 18");
+            }
+            if (scratch.size() < sz) {
+                scratch.resize(sz);
+            }
+            repack_iq4_nl_soa_to_aos(slot_ptr + off, scratch.data(), sz / kIq4NlBlockBytes);
+            std::memcpy(slot_ptr + off, scratch.data(), sz);
+            return true;
         }
-        repack_iq4_nl_soa_to_aos(slot_ptr + off, scratch.data(), sz / kIq4NlBlockBytes);
-        std::memcpy(slot_ptr + off, scratch.data(), sz);
+        if (type == weights::GgmlType::IQ4_XS) {
+            if ((sz % kIq4XsBlockBytes) != 0) {
+                throw std::invalid_argument(
+                    "repack_expert_slot_aos: byte_size must be a multiple of 136");
+            }
+            if (scratch.size() < sz) {
+                scratch.resize(sz);
+            }
+            repack_iq4_xs_soa_to_aos(slot_ptr + off, scratch.data(), sz / kIq4XsBlockBytes);
+            std::memcpy(slot_ptr + off, scratch.data(), sz);
+            return true;
+        }
+        return false;
     };
     bool repacked = false;
-    if (lay.gate_type == weights::GgmlType::IQ4_NL && lay.gate_size > 0) {
-        inverse_one(lay.gate_offset, lay.gate_size);
-        repacked = true;
-    }
-    if (lay.up_type == weights::GgmlType::IQ4_NL && lay.up_size > 0) {
-        inverse_one(lay.up_offset, lay.up_size);
-        repacked = true;
-    }
-    if (lay.down_type == weights::GgmlType::IQ4_NL && lay.down_size > 0) {
-        inverse_one(lay.down_offset, lay.down_size);
-        repacked = true;
-    }
+    repacked |= inverse_one(lay.gate_type, lay.gate_offset, lay.gate_size);
+    repacked |= inverse_one(lay.up_type, lay.up_offset, lay.up_size);
+    repacked |= inverse_one(lay.down_type, lay.down_offset, lay.down_size);
     return repacked;
 }
 

@@ -556,4 +556,24 @@ void repack_iq4_nl_soa_to_aos(const std::uint8_t* src, std::uint8_t* dst,
 void repack_iq4_nl_slot_matrix_in_place(std::uint8_t* data, std::size_t byte_size,
                                         std::vector<std::uint8_t>& scratch);
 
+// On-admission in-RAM SoA repacking for IQ4_XS super-blocks (#352, ADR-0003).
+// Exact same byte footprint as AoS (136 B / 256-element super-block, 0 padding):
+//   [0, num_blocks * 128)                 : uint8_t qs[num_blocks][128] (128-byte aligned)
+//   [num_blocks * 128, num_blocks * 136)  : uint2   hdr[num_blocks]     (8-byte aligned)
+// Placing qs first guarantees natural 128-byte alignment for coalesced uint2/uint4
+// nibble loads on every matrix dimension, while keeping {d, scales_h, scales_l[4]}
+// packed in a single 8-byte aligned uint2 header per super-block.
+inline constexpr std::size_t kIq4XsBlockBytes = 136u;
+inline constexpr std::size_t kIq4XsHeaderBytes = 8u;
+inline constexpr std::size_t kIq4XsQsBytes = 128u;
+
+void repack_iq4_xs_aos_to_soa(const std::uint8_t* src, std::uint8_t* dst,
+                              std::size_t num_blocks);
+void repack_iq4_xs_soa_to_aos(const std::uint8_t* src, std::uint8_t* dst,
+                              std::size_t num_blocks);
+// Repacks one IQ4_XS matrix slice in-place using `scratch` (grown if needed).
+// Throws std::invalid_argument if `byte_size` is not a multiple of 136 bytes.
+void repack_iq4_xs_slot_matrix_in_place(std::uint8_t* data, std::size_t byte_size,
+                                        std::vector<std::uint8_t>& scratch);
+
 } // namespace m1infer::core
