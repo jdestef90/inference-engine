@@ -937,14 +937,53 @@ void Qwen4ExpMetalRunner::init_deferred_miss_buffers() {
 
     // Persistent GPU-readable per-layer expert slot table updated on Expert Cache
     // admission/eviction via add_slot_change_hook (#350).
+    // ADR-0006: reserve Memory Ledger budget BEFORE allocating buffers or
+    // registering hooks so a thrown reserve() never bypasses accounting or
+    // leaves a dangling hook in ExpertCache.
     const std::size_t slot_table_bytes =
         std::max<std::size_t>(256u, static_cast<std::size_t>(n_trunk_) * n_experts *
                                         sizeof(metal::MoEExpertSlot));
+    const std::uint64_t slot_table_reserve = page_align(slot_table_bytes);
+
+    std::size_t cur = 0;
+    auto take = [&](std::size_t n) {
+        const std::size_t at = cur;
+        cur = align256(cur + n);
+        return at;
+    };
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        layers_[l].deferred_topk_ids_offset =
+            take(static_cast<std::size_t>(M) * top_k * sizeof(std::uint32_t));
+        layers_[l].deferred_topk_weights_offset =
+            take(static_cast<std::size_t>(M) * top_k * sizeof(float));
+        layers_[l].deferred_topk_slots_offset =
+            take(static_cast<std::size_t>(M) * top_k * sizeof(metal::MoEExpertSlot));
+        layers_[l].deferred_miss_flag_offset =
+            take(static_cast<std::size_t>(M) * sizeof(std::uint32_t));
+    }
+    const std::size_t deferred_router_bytes = std::max<std::size_t>(cur, 256u);
+    const std::uint64_t deferred_router_reserve = page_align(deferred_router_bytes);
+
+    if (ledger_ != nullptr) {
+        slot_table_reserved_ = ledger_->reserve(slot_table_reserve, LedgerCategory::Scratch);
+        try {
+            deferred_router_reserved_ =
+                ledger_->reserve(deferred_router_reserve, LedgerCategory::Scratch);
+        } catch (...) {
+            ledger_->release(slot_table_reserved_, LedgerCategory::Scratch);
+            slot_table_reserved_ = 0;
+            throw;
+        }
+    }
+
     slot_table_gpu_ = metal::ZeroCopyBuffer(slot_table_bytes);
     auto* table = static_cast<metal::MoEExpertSlot*>(slot_table_gpu_.contents());
     for (std::uint32_t i = 0; i < n_trunk_ * n_experts; ++i) {
         table[i] = {kMoEInvalidPool, 0u};
     }
+    deferred_router_buf_ = metal::ZeroCopyBuffer(deferred_router_bytes);
+    std::memset(deferred_router_buf_.contents(), 0, deferred_router_buf_.size());
+
     {
         ExpertCache& cache = pool_->expert_cache();
         for (std::uint32_t l = 0; l < n_trunk_; ++l) {
@@ -968,34 +1007,6 @@ void Qwen4ExpMetalRunner::init_deferred_miss_buffers() {
                                  : metal::MoEExpertSlot{kMoEInvalidPool, 0u};
                 }
             });
-    }
-    if (ledger_ != nullptr) {
-        slot_table_reserved_ =
-            ledger_->reserve(page_align(slot_table_gpu_.size()), LedgerCategory::Scratch);
-    }
-
-    // Per-layer deferred router outputs (ids, weights, resolved slots, per-token miss flags).
-    std::size_t cur = 0;
-    auto take = [&](std::size_t n) {
-        const std::size_t at = cur;
-        cur = align256(cur + n);
-        return at;
-    };
-    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
-        layers_[l].deferred_topk_ids_offset =
-            take(static_cast<std::size_t>(M) * top_k * sizeof(std::uint32_t));
-        layers_[l].deferred_topk_weights_offset =
-            take(static_cast<std::size_t>(M) * top_k * sizeof(float));
-        layers_[l].deferred_topk_slots_offset =
-            take(static_cast<std::size_t>(M) * top_k * sizeof(metal::MoEExpertSlot));
-        layers_[l].deferred_miss_flag_offset =
-            take(static_cast<std::size_t>(M) * sizeof(std::uint32_t));
-    }
-    deferred_router_buf_ = metal::ZeroCopyBuffer(std::max<std::size_t>(cur, 256u));
-    std::memset(deferred_router_buf_.contents(), 0, deferred_router_buf_.size());
-    if (ledger_ != nullptr) {
-        deferred_router_reserved_ =
-            ledger_->reserve(page_align(deferred_router_buf_.size()), LedgerCategory::Scratch);
     }
 }
 
@@ -1255,7 +1266,8 @@ void Qwen4ExpMetalRunner::encode_full_attention_layer_deferred_miss(
         dr_buf, lv.deferred_topk_weights_offset,
         sb, off_moe_out_, sb, off_moe_scratch_, n_tokens,
         cfg_.n_experts, fwd_k, d, cfg_.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true,
-        dr_buf, lv.deferred_topk_slots_offset);
+        dr_buf, lv.deferred_topk_slots_offset, /*force_prefill=*/false,
+        pool_->soa_repack_enabled());
     kernels_.encode_barrier(enc);
 
     kernels_.encode_residual_add(enc, sb, off_moe_out_, sb, off_shared_out_, sb, off_moe_out_,
@@ -1398,6 +1410,7 @@ bool Qwen4ExpMetalRunner::run_chunk_deferred_miss(std::span<const std::int32_t> 
             res.slot_table = slot_buf;
             res.slot_table_offset = layers_[l].deferred_slot_table_offset;
             res.slot_stride_bytes = pool_->slot_stride_bytes();
+            res.cache_is_soa = pool_->soa_repack_enabled();
             const std::uint32_t ssm_idx = state.prefix.layer_state_index[l];
             if (verify_record_replay_ && replay_rollback_.has_record()) {
                 res.replay_undo = replay_rollback_.layer_undo_slice(ssm_idx);
@@ -2143,6 +2156,7 @@ void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tok
     res.slot_table = scratch_.native_buffer();
     res.slot_table_offset = layers_[layer].slot_table_offset;
     res.slot_stride_bytes = pool_->slot_stride_bytes();
+    res.cache_is_soa = pool_->soa_repack_enabled();
     res.prepare_experts = [this, layer, mode_a](std::span<const std::uint32_t> routed) {
         prepare_experts(layer, routed, mode_a);
     };
@@ -2227,7 +2241,9 @@ void Qwen4ExpMetalRunner::run_moe_experts(std::uint32_t layer, std::uint32_t n_t
         lv.ssm.expert_layout.gate_offset, lv.ssm.expert_layout.up_offset,
         lv.ssm.expert_layout.down_offset, nullptr, 0, sb, x_ffn_offset, sb, off_topk_ids_,
         sb, off_topk_weights_, sb, off_moe_out_, sb, off_moe_scratch_, n_tokens,
-        cfg_.n_experts, fwd_k, d, cfg_.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true);
+        cfg_.n_experts, fwd_k, d, cfg_.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true,
+        /*topk_slots_buf=*/nullptr, /*topk_slots_offset=*/0, /*force_prefill=*/false,
+        pool_->soa_repack_enabled());
     if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.experts_encode"));
     kernels_.encode_barrier(enc);
 

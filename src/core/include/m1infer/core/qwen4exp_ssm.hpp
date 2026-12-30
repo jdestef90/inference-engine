@@ -79,6 +79,8 @@ struct Qwen4ExpExpertResidency {
     // Optional per-expert down-projection scale (null when unweighted).
     const void* down_scale = nullptr;
     std::size_t down_scale_offset = 0;
+    // True when Expert Cache slots are repacked in-RAM into SoA layout (#351/#352).
+    bool cache_is_soa = false;
 
     // Expert-streaming seam. `prepare_experts` is called once the CPU routing
     // stage has produced this layer's routed expert ids (with duplicates): the

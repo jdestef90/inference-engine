@@ -488,7 +488,9 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
         weights.expert_layout.up_offset, weights.expert_layout.down_offset,
         residency.down_scale, residency.down_scale_offset, sb, s.off_x_ffn, sb,
         s.off_topk_ids, sb, s.off_topk_weights, sb, s.off_moe_out, sb, s.off_moe_scratch, M,
-        s.n_experts, layer_k, s.d, s.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true);
+        s.n_experts, layer_k, s.d, s.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true,
+        /*topk_slots_buf=*/nullptr, /*topk_slots_offset=*/0, /*force_prefill=*/false,
+        residency.cache_is_soa);
     barrier("moe");
 
     s.kernels->encode_residual_add(enc, sb, s.off_moe_out, sb, s.off_shared_out, sb,
@@ -683,7 +685,7 @@ void Qwen4ExpSsmLayer::encode_deferred_miss(void* cmd,
         topk_ids_buf, topk_ids_offset, topk_weights_buf, topk_weights_offset,
         sb, s.off_moe_out, sb, s.off_moe_scratch, M,
         s.n_experts, fwd_k, s.d, s.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true,
-        topk_slots_buf, topk_slots_offset);
+        topk_slots_buf, topk_slots_offset, /*force_prefill=*/false, residency.cache_is_soa);
     s.kernels->encode_barrier(enc);
 
     s.kernels->encode_residual_add(enc, sb, s.off_moe_out, sb, s.off_shared_out, sb,

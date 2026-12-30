@@ -783,7 +783,7 @@ void Qwen35MoeRunner::encode_layer_moe(void* cmd, const LayerView& lw, std::uint
         sb, ids_off, sb, weights_off, sb, moe_out_off, sb, off_moe_scratch_, token_count,
         cfg_.n_experts, topk, cfg_.d_model, cfg_.expert_ff, true, true,
         slots_off == kNoTopkSlots ? nullptr : sb, slots_off == kNoTopkSlots ? 0 : slots_off,
-        force_prefill);
+        force_prefill, pool_->soa_repack_enabled());
 }
 
 void Qwen35MoeRunner::encode_residual_adds(void* cmd, std::uint32_t chunk_n, bool add_moe_out,
