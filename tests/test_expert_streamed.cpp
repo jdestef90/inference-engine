@@ -1579,4 +1579,67 @@ TEST_CASE("IQ4_NL on-admission SoA repacking is lossless bit-exact and keeps Mem
     CHECK(ledger.reserved_bytes() == 0);
 }
 
+TEST_CASE("IQ4_XS on-admission SoA repacking is lossless bit-exact and keeps Memory Ledger exact (#352)") {
+    // Round-trip bit-exactness across boundary block counts (including odd and 0).
+    for (std::size_t nb : {std::size_t{0}, std::size_t{1}, std::size_t{3},
+                           std::size_t{7}, std::size_t{16}, std::size_t{37}, std::size_t{512}}) {
+        std::vector<std::uint8_t> aos(nb * kIq4XsBlockBytes);
+        for (std::size_t i = 0; i < aos.size(); ++i) {
+            aos[i] = static_cast<std::uint8_t>((i * 97u + 31u) & 0xFFu);
+        }
+        std::vector<std::uint8_t> soa(aos.size(), 0xAAu);
+        repack_iq4_xs_aos_to_soa(aos.data(), soa.data(), nb);
+
+        // Verify split layout: [0, nb*128) = qs, [nb*128, nb*136) = uint2 hdr.
+        for (std::size_t b = 0; b < nb; ++b) {
+            CHECK(std::memcmp(soa.data() + nb * kIq4XsQsBytes + b * kIq4XsHeaderBytes,
+                              aos.data() + b * kIq4XsBlockBytes, kIq4XsHeaderBytes) == 0);
+            CHECK(std::memcmp(soa.data() + b * kIq4XsQsBytes,
+                              aos.data() + b * kIq4XsBlockBytes + kIq4XsHeaderBytes,
+                              kIq4XsQsBytes) == 0);
+        }
+
+        std::vector<std::uint8_t> roundtrip(aos.size(), 0x55u);
+        repack_iq4_xs_soa_to_aos(soa.data(), roundtrip.data(), nb);
+        CHECK(roundtrip == aos);
+
+        std::vector<std::uint8_t> in_place = aos;
+        std::vector<std::uint8_t> scratch;
+        repack_iq4_xs_slot_matrix_in_place(in_place.data(), in_place.size(), scratch);
+        CHECK(in_place == soa);
+    }
+
+    // Invalid size throws std::invalid_argument.
+    std::vector<std::uint8_t> bad(135u, 0);
+    std::vector<std::uint8_t> scratch;
+    CHECK_THROWS_AS(repack_iq4_xs_slot_matrix_in_place(bad.data(), bad.size(), scratch),
+                    std::invalid_argument);
+
+    // Memory Ledger accounting: zero bytes overhead and exact 0 on unload/clear.
+    MemoryLedger ledger(1.0);
+    constexpr std::uint64_t kSlotBytes = 16384u; // 1 page
+    ExpertCache cache(4ULL * kSlotBytes, kSlotBytes);
+    cache.set_ledger_hooks(
+        [&]() {
+            try {
+                ledger.reserve(kSlotBytes, LedgerCategory::Caches);
+                return true;
+            } catch (const std::bad_alloc&) {
+                return false;
+            }
+        },
+        [&]() { ledger.release(kSlotBytes, LedgerCategory::Caches); });
+
+    const auto s0 = cache.insert(expert_key(0, 1));
+    const auto s1 = cache.insert(expert_key(0, 2));
+    REQUIRE(s0.has_value());
+    REQUIRE(s1.has_value());
+    CHECK(ledger.reserved_bytes() == 2ULL * kSlotBytes);
+    CHECK(cache.resident_bytes() == 2ULL * kSlotBytes);
+
+    cache.clear();
+    CHECK(cache.resident_bytes() == 0);
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
 } // namespace

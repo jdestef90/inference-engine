@@ -1827,3 +1827,199 @@ TEST_CASE("IQ4_NL SoA resident + AoS staging-ring parity across M in {1,2,4,8} a
         run_iq4_nl_case(M, 6u, 3u, 96u, 160u, /*cache_is_soa=*/true,  /*scale=*/false, /*f16=*/true,  35400u + M);
     }
 }
+
+TEST_CASE("IQ4_XS SoA resident + AoS staging-ring parity across M in {1,2,4,8} and boundary dims (#352)") {
+    TestEnv env;
+
+    auto aos_to_soa = [](const std::vector<std::uint8_t>& aos, std::uint32_t N, std::uint32_t K) {
+        constexpr std::size_t kBlock = 136u;
+        constexpr std::size_t kHdr = 8u;
+        constexpr std::size_t kQs = 128u;
+        const std::size_t num_blocks = static_cast<std::size_t>(N) * (K / 256u);
+        REQUIRE(aos.size() == num_blocks * kBlock);
+        std::vector<std::uint8_t> soa(aos.size());
+        std::uint8_t* dst_qs = soa.data();
+        std::uint8_t* dst_hdr = soa.data() + num_blocks * kQs;
+        for (std::size_t i = 0; i < num_blocks; ++i) {
+            std::memcpy(dst_hdr + i * kHdr, aos.data() + i * kBlock, kHdr);
+            std::memcpy(dst_qs + i * kQs, aos.data() + i * kBlock + kHdr, kQs);
+        }
+        return soa;
+    };
+
+    auto run_iq4_xs_case = [&](std::uint32_t num_tokens,
+                               std::uint32_t num_experts,
+                               std::uint32_t top_k,
+                               std::uint32_t d_model,
+                               std::uint32_t d_ff_exp,
+                               bool cache_is_soa,
+                               bool use_down_scale,
+                               bool out_f16,
+                               std::uint32_t seed) {
+        INFO("M=" << num_tokens << " d_model=" << d_model << " d_ff_exp=" << d_ff_exp
+             << " cache_is_soa=" << cache_is_soa << " out_f16=" << out_f16);
+        const QuantType wt = QuantType::IQ4_XS;
+        const std::size_t gate_bytes = static_cast<std::size_t>(d_ff_exp) * quant_row_bytes(wt, d_model);
+        const std::size_t up_bytes = gate_bytes;
+        const std::size_t down_bytes = static_cast<std::size_t>(d_model) * quant_row_bytes(wt, d_ff_exp);
+        const std::size_t gate_off = 0;
+        const std::size_t up_off = gate_bytes;
+        const std::size_t down_off = gate_bytes + up_bytes;
+        const std::size_t slot_stride = ((gate_bytes + up_bytes + down_bytes + 255u) / 256u) * 256u;
+
+        // Mixed hit (pool 0) + staging-ring (pool 1) placement.
+        const std::uint32_t cache_slots = (num_experts + 1u) / 2u;
+        const std::uint32_t ring_slots = num_experts - cache_slots;
+        std::vector<MoEExpertSlot> slot_table(num_experts);
+        for (std::uint32_t e = 0; e < num_experts; ++e) {
+            if (e % 2u == 0u) {
+                slot_table[e] = {0u, e / 2u};
+            } else {
+                slot_table[e] = {1u, e / 2u};
+            }
+        }
+
+        ZeroCopyBuffer expert_cache_buf(std::max<std::size_t>(1, cache_slots) * slot_stride);
+        ZeroCopyBuffer staging_ring_buf(std::max<std::size_t>(1, ring_slots) * slot_stride);
+        ZeroCopyBuffer slot_table_buf(num_experts * sizeof(MoEExpertSlot));
+        std::memcpy(slot_table_buf.contents(), slot_table.data(), num_experts * sizeof(MoEExpertSlot));
+
+        std::vector<std::vector<float>> w_gate_ref(num_experts);
+        std::vector<std::vector<float>> w_up_ref(num_experts);
+        std::vector<std::vector<float>> w_down_ref(num_experts);
+
+        for (std::uint32_t e = 0; e < num_experts; ++e) {
+            auto mg = make_random_quant_matrix(wt, d_ff_exp, d_model, seed + e * 3u + 0u);
+            auto mu = make_random_quant_matrix(wt, d_ff_exp, d_model, seed + e * 3u + 1u);
+            auto md = make_random_quant_matrix(wt, d_model, d_ff_exp, seed + e * 3u + 2u);
+            w_gate_ref[e] = std::move(mg.ref_f32);
+            w_up_ref[e] = std::move(mu.ref_f32);
+            w_down_ref[e] = std::move(md.ref_f32);
+
+            const bool is_resident = (slot_table[e].pool_id == 0u);
+            std::uint8_t* pool_base = is_resident
+                ? static_cast<std::uint8_t*>(expert_cache_buf.contents())
+                : static_cast<std::uint8_t*>(staging_ring_buf.contents());
+            std::uint8_t* slot_ptr = pool_base + static_cast<std::size_t>(slot_table[e].slot_index) * slot_stride;
+            if (is_resident && cache_is_soa) {
+                const auto sg = aos_to_soa(mg.bytes, d_ff_exp, d_model);
+                const auto su = aos_to_soa(mu.bytes, d_ff_exp, d_model);
+                const auto sd = aos_to_soa(md.bytes, d_model, d_ff_exp);
+                std::memcpy(slot_ptr + gate_off, sg.data(), sg.size());
+                std::memcpy(slot_ptr + up_off, su.data(), su.size());
+                std::memcpy(slot_ptr + down_off, sd.data(), sd.size());
+            } else {
+                std::memcpy(slot_ptr + gate_off, mg.bytes.data(), mg.bytes.size());
+                std::memcpy(slot_ptr + up_off, mu.bytes.data(), mu.bytes.size());
+                std::memcpy(slot_ptr + down_off, md.bytes.data(), md.bytes.size());
+            }
+        }
+
+        std::mt19937 rng(seed + 4242u);
+        std::uniform_real_distribution<float> x_dist(-0.5f, 0.5f);
+        std::uniform_real_distribution<float> scale_dist(0.5f, 1.5f);
+
+        std::vector<float> down_scale(num_experts, 1.0f);
+        if (use_down_scale) {
+            for (std::uint32_t e = 0; e < num_experts; ++e) down_scale[e] = scale_dist(rng);
+        }
+        ZeroCopyBuffer down_scale_buf(num_experts * sizeof(float));
+        std::memcpy(down_scale_buf.contents(), down_scale.data(), num_experts * sizeof(float));
+
+        std::vector<float> x_f32(static_cast<std::size_t>(num_tokens) * d_model);
+        std::vector<std::uint16_t> x_f16(x_f32.size());
+        for (std::size_t i = 0; i < x_f32.size(); ++i) {
+            x_f16[i] = f32_to_f16(x_dist(rng));
+            x_f32[i] = f16_to_f32(x_f16[i]);
+        }
+
+        std::vector<std::uint32_t> topk_ids(static_cast<std::size_t>(num_tokens) * top_k);
+        std::vector<float> topk_weights(static_cast<std::size_t>(num_tokens) * top_k);
+        for (std::uint32_t t = 0; t < num_tokens; ++t) {
+            float wsum = 0.0f;
+            for (std::uint32_t k = 0; k < top_k; ++k) {
+                const std::uint32_t eid = (t / 2u + k) % num_experts;
+                topk_ids[t * top_k + k] = eid;
+                const float w = scale_dist(rng);
+                topk_weights[t * top_k + k] = w;
+                wsum += w;
+            }
+            for (std::uint32_t k = 0; k < top_k; ++k) topk_weights[t * top_k + k] /= wsum;
+        }
+
+        std::vector<float> ref(static_cast<std::size_t>(num_tokens) * d_model, 0.0f);
+        for (std::uint32_t t = 0; t < num_tokens; ++t) {
+            for (std::uint32_t k = 0; k < top_k; ++k) {
+                const std::uint32_t e = topk_ids[t * top_k + k];
+                const float rw = topk_weights[t * top_k + k] * (use_down_scale ? down_scale[e] : 1.0f);
+                std::vector<float> h(d_ff_exp);
+                for (std::uint32_t r = 0; r < d_ff_exp; ++r) {
+                    float g = 0.0f, u = 0.0f;
+                    for (std::uint32_t c = 0; c < d_model; ++c) {
+                        const float xv = x_f32[t * d_model + c];
+                        g += w_gate_ref[e][r * d_model + c] * xv;
+                        u += w_up_ref[e][r * d_model + c] * xv;
+                    }
+                    h[r] = silu_f32(g) * u;
+                }
+                for (std::uint32_t r = 0; r < d_model; ++r) {
+                    float acc = 0.0f;
+                    for (std::uint32_t c = 0; c < d_ff_exp; ++c) {
+                        acc += w_down_ref[e][r * d_ff_exp + c] * h[c];
+                    }
+                    ref[t * d_model + r] += rw * acc;
+                }
+            }
+        }
+
+        ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+        std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+        ZeroCopyBuffer ids_buf(topk_ids.size() * sizeof(std::uint32_t));
+        std::memcpy(ids_buf.contents(), topk_ids.data(), topk_ids.size() * sizeof(std::uint32_t));
+        ZeroCopyBuffer wts_buf(topk_weights.size() * sizeof(float));
+        std::memcpy(wts_buf.contents(), topk_weights.data(), topk_weights.size() * sizeof(float));
+        ZeroCopyBuffer out_buf(static_cast<std::size_t>(num_tokens) * d_model * (out_f16 ? 2u : 4u));
+        const std::size_t scratch_sz = MoEKernels::scratch_bytes(num_tokens, num_experts, top_k, d_model, d_ff_exp);
+        ZeroCopyBuffer scratch_buf(std::max<std::size_t>(16u, scratch_sz));
+
+        void* cmd = env.dense.new_command_buffer();
+        env.moe.encode_moe_forward(
+            cmd, wt, wt, MoEActivation::SwiGLU,
+            expert_cache_buf.native_buffer(), 0,
+            staging_ring_buf.native_buffer(), 0,
+            slot_table_buf.native_buffer(), 0,
+            slot_stride, gate_off, up_off, down_off,
+            use_down_scale ? down_scale_buf.native_buffer() : nullptr, 0,
+            x_buf.native_buffer(), 0,
+            ids_buf.native_buffer(), 0,
+            wts_buf.native_buffer(), 0,
+            out_buf.native_buffer(), 0,
+            scratch_buf.native_buffer(), 0,
+            num_tokens, num_experts, top_k, d_model, d_ff_exp,
+            /*x_is_f16=*/true, out_f16, nullptr, 0, false, cache_is_soa);
+        env.dense.commit_and_wait(cmd);
+
+        double dot = 0.0, n_a = 0.0, n_b = 0.0;
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+            const float got = out_f16
+                ? f16_to_f32(static_cast<const std::uint16_t*>(out_buf.contents())[i])
+                : static_cast<const float*>(out_buf.contents())[i];
+            dot += static_cast<double>(got) * ref[i];
+            n_a += static_cast<double>(got) * got;
+            n_b += static_cast<double>(ref[i]) * ref[i];
+        }
+        const double cos_sim = (n_a > 0.0 && n_b > 0.0) ? dot / std::sqrt(n_a * n_b) : 0.0;
+        CHECK(cos_sim >= 0.9999);
+    };
+
+    // Mixed SoA (pool 0) + AoS (pool 1) across M in {1, 2, 4, 8}
+    for (std::uint32_t M : {1u, 2u, 4u, 8u}) {
+        run_iq4_xs_case(M, 8u, 4u, 512u, 256u, /*cache_is_soa=*/true,  /*scale=*/true,  /*f16=*/true,  35200u + M);
+        run_iq4_xs_case(M, 8u, 4u, 512u, 256u, /*cache_is_soa=*/false, /*scale=*/false, /*f16=*/false, 35300u + M);
+    }
+    // Boundary dimensions: small/odd super-block counts (nb = 1, 2, 3) across all M.
+    for (std::uint32_t M : {1u, 2u, 4u, 8u}) {
+        run_iq4_xs_case(M, 6u, 3u, 256u, 512u, /*cache_is_soa=*/true,  /*scale=*/true,  /*f16=*/false, 35400u + M);
+        run_iq4_xs_case(M, 6u, 3u, 768u, 256u, /*cache_is_soa=*/true,  /*scale=*/false, /*f16=*/true,  35500u + M);
+    }
+}
