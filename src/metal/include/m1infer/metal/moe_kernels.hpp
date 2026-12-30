@@ -151,7 +151,8 @@ public:
                                bool x_is_f16 = true,
                                bool out_is_f16 = true,
                                const void* topk_slots_buf = nullptr,
-                               std::size_t topk_slots_offset = 0);
+                               std::size_t topk_slots_offset = 0,
+                               bool cache_is_soa = false);
 
     // Experimental entry point (#220): encodes only the gather-GEMM dispatch
     // selected by `kernel`, against routing scratch (sorted_pairs, tile_info,
@@ -237,7 +238,8 @@ public:
                             bool out_is_f16 = true,
                             const void* topk_slots_buf = nullptr,
                             std::size_t topk_slots_offset = 0,
-                            bool force_prefill = false);
+                            bool force_prefill = false,
+                            bool cache_is_soa = false);
 
 private:
     struct Impl;

@@ -62,6 +62,7 @@ ExpertStreamedModelPool::ExpertStreamedModelPool(ExpertStreamedModelPool&& other
       munlock_fn_(std::exchange(other.munlock_fn_, {})),
       dense_mlocked_(std::exchange(other.dense_mlocked_, false)),
       dense_mlocked_bytes_(std::exchange(other.dense_mlocked_bytes_, 0)),
+      soa_repack_enabled_(std::exchange(other.soa_repack_enabled_, false)),
       is_loaded_(std::exchange(other.is_loaded_, false)) {}
 
 ExpertStreamedModelPool& ExpertStreamedModelPool::operator=(
@@ -88,6 +89,7 @@ ExpertStreamedModelPool& ExpertStreamedModelPool::operator=(
         munlock_fn_ = std::exchange(other.munlock_fn_, {});
         dense_mlocked_ = std::exchange(other.dense_mlocked_, false);
         dense_mlocked_bytes_ = std::exchange(other.dense_mlocked_bytes_, 0);
+        soa_repack_enabled_ = std::exchange(other.soa_repack_enabled_, false);
         is_loaded_ = std::exchange(other.is_loaded_, false);
     }
     return *this;
@@ -154,6 +156,9 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
         lay.gate_offset = e.gate_offset;
         lay.up_offset = e.is_fused_gate_up ? e.gate_offset + e.gate_size / 2u : e.up_offset;
         lay.down_offset = e.down_offset;
+        lay.gate_size = e.is_fused_gate_up ? e.gate_size / 2u : e.gate_size;
+        lay.up_size = e.is_fused_gate_up ? e.gate_size / 2u : e.up_size;
+        lay.down_size = e.down_size;
         lay.gate_type = e.gate_type;
         lay.up_type = e.up_type;
         lay.down_type = e.down_type;
@@ -218,6 +223,7 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
     pool.up_offset_ = layouts[first.layer].up_offset;
     pool.down_offset_ = first.down_offset;
     pool.layer_layouts_ = layouts;
+    pool.soa_repack_enabled_ = opts.enable_soa_repack;
 
     bool reserved_weights = false;
     bool reserved_staging = false;
@@ -464,6 +470,8 @@ std::size_t ExpertStreamedModelPool::warm_experts(std::span<const ExpertRef> exp
     const bool is_m1pack = pack_.is_m1pack();
     std::vector<std::uint64_t> admitted_keys;
     admitted_keys.reserve(candidates.size());
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> admitted_layer_slots;
+    admitted_layer_slots.reserve(candidates.size());
     std::vector<ExpertStreamer::Job> jobs;
     jobs.reserve(candidates.size() * (is_m1pack ? 1u : 3u));
 
@@ -477,6 +485,7 @@ std::size_t ExpertStreamedModelPool::warm_experts(std::span<const ExpertRef> exp
         auto expert_jobs = expert_stream_jobs(*it->ext, is_m1pack, dst);
         jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
         admitted_keys.push_back(it->key);
+        admitted_layer_slots.emplace_back(it->ext->layer, *slot);
     }
     if (admitted_keys.empty()) {
         return 0;
@@ -491,7 +500,85 @@ std::size_t ExpertStreamedModelPool::warm_experts(std::span<const ExpertRef> exp
         }
         return 0;
     }
+    if (soa_repack_enabled_) {
+        for (const auto& [layer, slot] : admitted_layer_slots) {
+            (void)repack_expert_slot_soa(layer, slot);
+        }
+    }
     return admitted_keys.size();
+}
+
+bool ExpertStreamedModelPool::layer_uses_iq4_nl(std::uint32_t layer) const {
+    if (layer >= layer_layouts_.size()) {
+        return false;
+    }
+    const auto& lay = layer_layouts_[layer];
+    return lay.gate_type == weights::GgmlType::IQ4_NL ||
+           lay.up_type == weights::GgmlType::IQ4_NL ||
+           lay.down_type == weights::GgmlType::IQ4_NL;
+}
+
+bool ExpertStreamedModelPool::repack_expert_slot_soa(std::uint32_t layer,
+                                                     std::uint32_t slot) const {
+    if (!is_loaded_ || !cache_ || layer >= layer_layouts_.size() ||
+        slot >= cache_->capacity_slots()) {
+        return false;
+    }
+    const auto& lay = layer_layouts_[layer];
+    auto* slot_ptr = static_cast<std::uint8_t*>(cache_buffer_.contents()) +
+                     static_cast<std::size_t>(slot) * slot_stride_;
+    std::vector<std::uint8_t> scratch;
+    bool repacked = false;
+    if (lay.gate_type == weights::GgmlType::IQ4_NL && lay.gate_size > 0) {
+        repack_iq4_nl_slot_matrix_in_place(slot_ptr + lay.gate_offset, lay.gate_size, scratch);
+        repacked = true;
+    }
+    if (lay.up_type == weights::GgmlType::IQ4_NL && lay.up_size > 0) {
+        repack_iq4_nl_slot_matrix_in_place(slot_ptr + lay.up_offset, lay.up_size, scratch);
+        repacked = true;
+    }
+    if (lay.down_type == weights::GgmlType::IQ4_NL && lay.down_size > 0) {
+        repack_iq4_nl_slot_matrix_in_place(slot_ptr + lay.down_offset, lay.down_size, scratch);
+        repacked = true;
+    }
+    return repacked;
+}
+
+bool ExpertStreamedModelPool::repack_expert_slot_aos(std::uint32_t layer,
+                                                     std::uint32_t slot) const {
+    if (!is_loaded_ || !cache_ || layer >= layer_layouts_.size() ||
+        slot >= cache_->capacity_slots()) {
+        return false;
+    }
+    const auto& lay = layer_layouts_[layer];
+    auto* slot_ptr = static_cast<std::uint8_t*>(cache_buffer_.contents()) +
+                     static_cast<std::size_t>(slot) * slot_stride_;
+    std::vector<std::uint8_t> scratch;
+    auto inverse_one = [&](std::uint32_t off, std::uint32_t sz) {
+        if ((sz % kIq4NlBlockBytes) != 0) {
+            throw std::invalid_argument(
+                "repack_expert_slot_aos: byte_size must be a multiple of 18");
+        }
+        if (scratch.size() < sz) {
+            scratch.resize(sz);
+        }
+        repack_iq4_nl_soa_to_aos(slot_ptr + off, scratch.data(), sz / kIq4NlBlockBytes);
+        std::memcpy(slot_ptr + off, scratch.data(), sz);
+    };
+    bool repacked = false;
+    if (lay.gate_type == weights::GgmlType::IQ4_NL && lay.gate_size > 0) {
+        inverse_one(lay.gate_offset, lay.gate_size);
+        repacked = true;
+    }
+    if (lay.up_type == weights::GgmlType::IQ4_NL && lay.up_size > 0) {
+        inverse_one(lay.up_offset, lay.up_size);
+        repacked = true;
+    }
+    if (lay.down_type == weights::GgmlType::IQ4_NL && lay.down_size > 0) {
+        inverse_one(lay.down_offset, lay.down_size);
+        repacked = true;
+    }
+    return repacked;
 }
 
 std::uint64_t ExpertStreamedModelPool::resident_bytes() const {
