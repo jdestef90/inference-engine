@@ -2822,12 +2822,78 @@ inline void moe_gemm_stage_a(device const void* x,
 // Runtime-format dispatch onto the dense GEMM's per-format B stage. The expert
 // weight pointer is just a device pointer into a slot, so the staging code is
 // identical to the dense path.
+inline void moe_gemm_stage_b_iq4_xs_soa(device const uint8_t* W, uint N, uint K,
+                                        uint n0, uint k0, uint tid, thread BRegs& r) {
+    if (tid >= 256u) return;
+    const uint n_local = tid >> 2;
+    const uint k_local = (tid & 3u) * 8u;
+    const bool hi_half = (k_local >= 16u);
+    const uint l_off = k_local & 15u;
+    const uint gn = n0 + n_local;
+    if (gn >= N) {
+        r.v0 = float4(0.0f);
+        r.v1 = float4(0.0f);
+        return;
+    }
+    const uint nb = K / QK_K;
+    const uint ib_sub = (k0 & 255u) >> 5;
+    const size_t total_blocks = size_t(N) * nb;
+    const size_t bidx = size_t(gn) * nb + (k0 >> 8);
+    device const uint2* hdr_base =
+        reinterpret_cast<device const uint2*>(W + total_blocks * 128u);
+    const uint2 hdr = hdr_base[bidx];
+    const float d = float(as_type<half2>(hdr.x).x);
+    const uint scales_h = hdr.x >> 16;
+    const uint scales_l = hdr.y;
+    const uint low4 = (scales_l >> (4u * ib_sub)) & 0x0Fu;
+    const uint high2 = (scales_h >> (2u * ib_sub)) & 0x03u;
+    const float dl = d * float(int(low4 | (high2 << 4)) - 32);
+    device const uint8_t* qs = W + bidx * 128u + 16u * ib_sub + l_off;
+    device const packed_uchar4* qs4 = reinterpret_cast<device const packed_uchar4*>(qs);
+    const uchar4 q0 = hi_half ? (qs4[0] >> 4) : (qs4[0] & 0x0Fu);
+    const uchar4 q1 = hi_half ? (qs4[1] >> 4) : (qs4[1] & 0x0Fu);
+    r.v0 = float4(kvalues_iq4nl[q0.x], kvalues_iq4nl[q0.y],
+                  kvalues_iq4nl[q0.z], kvalues_iq4nl[q0.w]) * dl;
+    r.v1 = float4(kvalues_iq4nl[q1.x], kvalues_iq4nl[q1.y],
+                  kvalues_iq4nl[q1.z], kvalues_iq4nl[q1.w]) * dl;
+}
+
+inline void moe_gemm_stage_b_iq4_nl_soa(device const uint8_t* W, uint N, uint K,
+                                        uint n0, uint k0, uint tid, thread BRegs& r) {
+    if (tid >= 256u) return;
+    const uint n_local = tid >> 2;
+    const uint k_local = (tid & 3u) * 8u;
+    const bool hi_half = (k_local >= 16u);
+    const uint l_off = k_local & 15u;
+    const uint gn = n0 + n_local;
+    if (gn >= N) {
+        r.v0 = float4(0.0f);
+        r.v1 = float4(0.0f);
+        return;
+    }
+    const uint nb = K / QK8_0;
+    const size_t total_blocks = size_t(N) * nb;
+    const size_t bidx = size_t(gn) * nb + (k0 >> 5);
+    device const half* d_base =
+        reinterpret_cast<device const half*>(W + total_blocks * 16u);
+    const float d = float(d_base[bidx]);
+    device const uint8_t* qs = W + bidx * 16u + l_off;
+    device const packed_uchar4* qs4 = reinterpret_cast<device const packed_uchar4*>(qs);
+    const uchar4 q0 = hi_half ? (qs4[0] >> 4) : (qs4[0] & 0x0Fu);
+    const uchar4 q1 = hi_half ? (qs4[1] >> 4) : (qs4[1] & 0x0Fu);
+    r.v0 = float4(kvalues_iq4nl[q0.x], kvalues_iq4nl[q0.y],
+                  kvalues_iq4nl[q0.z], kvalues_iq4nl[q0.w]) * d;
+    r.v1 = float4(kvalues_iq4nl[q1.x], kvalues_iq4nl[q1.y],
+                  kvalues_iq4nl[q1.z], kvalues_iq4nl[q1.w]) * d;
+}
+
 inline void moe_gemm_stage_b(uint wtype,
                              device const void* W,
                              uint N, uint K,
                              uint n0, uint k0,
                              uint tid,
-                             thread BRegs& r) {
+                             thread BRegs& r,
+                             bool is_soa = false) {
     r.v0 = float4(0.0f);
     r.v1 = float4(0.0f);
     switch (wtype) {
@@ -2837,8 +2903,14 @@ inline void moe_gemm_stage_b(uint wtype,
         case 3u: gemm_stage_b_q4_k(reinterpret_cast<device const block_q4_k*>(W), N, K, n0, k0, tid, r); break;
         case 4u: gemm_stage_b_q5_k(reinterpret_cast<device const block_q5_k*>(W), N, K, n0, k0, tid, r); break;
         case 5u: gemm_stage_b_q6_k(reinterpret_cast<device const block_q6_k*>(W), N, K, n0, k0, tid, r); break;
-        case 6u: gemm_stage_b_iq4_xs(reinterpret_cast<device const block_iq4_xs*>(W), N, K, n0, k0, tid, r); break;
-        case 7u: gemm_stage_b_iq4_nl(reinterpret_cast<device const block_iq4_nl*>(W), N, K, n0, k0, tid, r); break;
+        case 6u:
+            if (is_soa) moe_gemm_stage_b_iq4_xs_soa(reinterpret_cast<device const uint8_t*>(W), N, K, n0, k0, tid, r);
+            else        gemm_stage_b_iq4_xs(reinterpret_cast<device const block_iq4_xs*>(W), N, K, n0, k0, tid, r);
+            break;
+        case 7u:
+            if (is_soa) moe_gemm_stage_b_iq4_nl_soa(reinterpret_cast<device const uint8_t*>(W), N, K, n0, k0, tid, r);
+            else        gemm_stage_b_iq4_nl(reinterpret_cast<device const block_iq4_nl*>(W), N, K, n0, k0, tid, r);
+            break;
         case 8u: gemm_stage_b_iq3_s(reinterpret_cast<device const block_iq3_s*>(W), N, K, n0, k0, tid, r); break;
     }
 }
@@ -3130,9 +3202,11 @@ kernel void moe_count_and_bin(device const uint* topk_ids [[buffer(0)]],
     moe_gemm_stage_a(x, K, sorted_pairs, pair_start, pair_count, top_k, kk,     \
                      x_f16, tid, rr)
 #define MOE_STAGE_B_GATE(kk)                                                   \
-    moe_gemm_stage_b(p.wtype, w_gate, p.d_ff_exp, K, n0, kk, tid, br)
+    moe_gemm_stage_b(p.wtype, w_gate, p.d_ff_exp, K, n0, kk, tid, br,          \
+                     (p.flags & 16u) != 0u && slot_table[tile.expert_id].pool_id == 0u)
 #define MOE_STAGE_B_UP(kk)                                                     \
-    moe_gemm_stage_b(p.wtype, w_up, p.d_ff_exp, K, n0, kk, tid, br)
+    moe_gemm_stage_b(p.wtype, w_up, p.d_ff_exp, K, n0, kk, tid, br,            \
+                     (p.flags & 16u) != 0u && slot_table[tile.expert_id].pool_id == 0u)
 
 // Prefill Stage 1: Indirect Tiled Gather-GEMM (Gate + Up + Activation).
 // Indirect Grid: (ceil_div(d_ff_exp, 64), total_tiles, 1), Threadgroup: (256, 1, 1).
@@ -3271,7 +3345,8 @@ kernel void moe_gate_up_gemm_fused_a(device const uint8_t* expert_cache [[buffer
 #define MOE_STAGE_A_LINEAR(kk, rr)                                             \
     gemm_stage_a(a_ptr, pair_count, K, 0u, kk, false, tid, rr)
 #define MOE_STAGE_B_DOWN(kk)                                                   \
-    moe_gemm_stage_b(p.down_wtype, w_down, p.d_model, K, n0, kk, tid, br)
+    moe_gemm_stage_b(p.down_wtype, w_down, p.d_model, K, n0, kk, tid, br,      \
+                     (p.flags & 16u) != 0u && slot_table[tile.expert_id].pool_id == 0u)
 
 // Prefill Stage 2: Indirect Tiled Gather-GEMM (Down projection).
 // Indirect Grid: (ceil_div(d_model, 64), total_tiles, 1), Threadgroup: (256, 1, 1).

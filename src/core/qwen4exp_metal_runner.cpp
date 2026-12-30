@@ -2977,6 +2977,7 @@ std::size_t Qwen4ExpMetalRunner::admit_accepted_verify_experts(std::uint32_t acc
     const std::size_t count = static_cast<std::size_t>(rows) * cfg_.top_k_experts;
     std::vector<ExpertStreamer::Batch> pending;
     pending.reserve(verify_routed_ids_.size());
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> soa_pending;
     for (std::uint32_t l = 0; l < verify_routed_ids_.size(); ++l) {
         if (verify_routed_ids_[l].size() < count) {
             continue;
@@ -3001,11 +3002,26 @@ std::size_t Qwen4ExpMetalRunner::admit_accepted_verify_experts(std::uint32_t acc
             // so subsequent lookups never read stale victim weights. Submit all
             // layers before waiting so NVMe I/O overlaps across layers.
             pending.push_back(submit_expert_loads(l, items, /*ring_side=*/0u));
+            if (pool_->soa_repack_enabled()) {
+                std::vector<std::uint32_t> slots;
+                slots.reserve(items.size());
+                for (const auto& it : items) {
+                    if (it.pool_id == 0u) slots.push_back(it.slot_index);
+                }
+                if (!slots.empty()) {
+                    soa_pending.emplace_back(l, std::move(slots));
+                }
+            }
             admitted += items.size();
         }
     }
     for (auto& batch : pending) {
         batch.wait();
+    }
+    for (const auto& [l, slots] : soa_pending) {
+        for (const std::uint32_t slot : slots) {
+            (void)pool_->repack_expert_slot_soa(l, slot);
+        }
     }
     return admitted;
 }
