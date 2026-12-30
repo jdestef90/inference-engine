@@ -342,6 +342,7 @@ public:
     void commit_replay() override;
     std::int32_t decode_greedy_single(std::int32_t token, std::uint32_t pos) override;
     double expert_cache_hit_rate() const noexcept override;
+    std::span<const float> last_batch_logits() const noexcept { return batch_logits_; }
 
 private:
     Qwen4ExpMetalRunner& runner_;

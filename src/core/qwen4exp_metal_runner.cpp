@@ -153,7 +153,9 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , kv_type_(opts.kv_type)
     , rollback_snapshot_(ledger)
-    , replay_rollback_(ledger) {
+    , replay_rollback_(ledger)
+    , deferred_miss_decode_(opts.deferred_miss_decode)
+    , min_miss_free_tokens_(opts.min_miss_free_tokens) {
     if (ledger_ != nullptr) {
         hyper_connection_.set_ledger_hooks(
             [this](std::size_t bytes) {
@@ -197,6 +199,7 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
 
     load_weights();
     plan_scratch();
+    init_deferred_miss_buffers();
 
     // Construct layers backed by the shared ledger-tracked ScratchHeap arena.
     const std::size_t arena_offset =
@@ -247,6 +250,10 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
 }
 
 Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
+    if (slot_mirror_hook_id_ != 0 && pool_ != nullptr) {
+        pool_->expert_cache().remove_slot_change_hook(slot_mirror_hook_id_);
+        slot_mirror_hook_id_ = 0;
+    }
     try {
         reap_deferred();
     } catch (...) {
@@ -272,6 +279,8 @@ Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
     nextn_.eh_cat_buf.release();
     nextn_.owned_weight_buffers.clear();
     scratch_.release();
+    deferred_router_buf_.release();
+    slot_table_gpu_.release();
     streams_.release();
     ple_layer_weights_.clear();
     hc_buffers_.clear();
@@ -289,6 +298,14 @@ Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
         if (scratch_reserved_ > 0) {
             ledger_->release(scratch_reserved_, LedgerCategory::Scratch);
             scratch_reserved_ = 0;
+        }
+        if (deferred_router_reserved_ > 0) {
+            ledger_->release(deferred_router_reserved_, LedgerCategory::Scratch);
+            deferred_router_reserved_ = 0;
+        }
+        if (slot_table_reserved_ > 0) {
+            ledger_->release(slot_table_reserved_, LedgerCategory::Scratch);
+            slot_table_reserved_ = 0;
         }
         if (streams_reserved_ > 0) {
             ledger_->release(streams_reserved_, LedgerCategory::Scratch);
@@ -905,6 +922,499 @@ void Qwen4ExpMetalRunner::plan_scratch() {
     if (ledger_ != nullptr) {
         scratch_reserved_ = ledger_->reserve(page_align(scratch_.size()), LedgerCategory::Scratch);
     }
+}
+
+void Qwen4ExpMetalRunner::init_deferred_miss_buffers() {
+    constexpr std::uint32_t kMoEInvalidPool = 2u;
+    const std::uint32_t n_experts = cfg_.n_experts;
+    const std::uint32_t top_k = cfg_.top_k_experts;
+    const std::uint32_t M = kMaxDeferredM;
+
+    // Persistent GPU-readable per-layer expert slot table updated on Expert Cache
+    // admission/eviction via add_slot_change_hook (#350).
+    const std::size_t slot_table_bytes =
+        std::max<std::size_t>(256u, static_cast<std::size_t>(n_trunk_) * n_experts *
+                                        sizeof(metal::MoEExpertSlot));
+    slot_table_gpu_ = metal::ZeroCopyBuffer(slot_table_bytes);
+    auto* table = static_cast<metal::MoEExpertSlot*>(slot_table_gpu_.contents());
+    for (std::uint32_t i = 0; i < n_trunk_ * n_experts; ++i) {
+        table[i] = {kMoEInvalidPool, 0u};
+    }
+    {
+        ExpertCache& cache = pool_->expert_cache();
+        for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+            layers_[l].deferred_slot_table_offset =
+                static_cast<std::size_t>(l) * n_experts * sizeof(metal::MoEExpertSlot);
+            for (std::uint32_t e = 0; e < n_experts; ++e) {
+                if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
+                    table[static_cast<std::size_t>(l) * n_experts + e] = {0u, *slot};
+                }
+            }
+        }
+        slot_mirror_hook_id_ = cache.add_slot_change_hook(
+            [this](std::uint64_t key, std::uint32_t slot, bool resident) {
+                const auto layer = static_cast<std::uint32_t>(key >> 32);
+                const auto expert = static_cast<std::uint32_t>(key & 0xffffffffu);
+                if (layer < n_trunk_ && expert < cfg_.n_experts &&
+                    slot_table_gpu_.contents() != nullptr) {
+                    auto* dst = static_cast<metal::MoEExpertSlot*>(slot_table_gpu_.contents());
+                    dst[static_cast<std::size_t>(layer) * cfg_.n_experts + expert] =
+                        resident ? metal::MoEExpertSlot{0u, slot}
+                                 : metal::MoEExpertSlot{kMoEInvalidPool, 0u};
+                }
+            });
+    }
+    if (ledger_ != nullptr) {
+        slot_table_reserved_ =
+            ledger_->reserve(page_align(slot_table_gpu_.size()), LedgerCategory::Scratch);
+    }
+
+    // Per-layer deferred router outputs (ids, weights, resolved slots, per-token miss flags).
+    std::size_t cur = 0;
+    auto take = [&](std::size_t n) {
+        const std::size_t at = cur;
+        cur = align256(cur + n);
+        return at;
+    };
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        layers_[l].deferred_topk_ids_offset =
+            take(static_cast<std::size_t>(M) * top_k * sizeof(std::uint32_t));
+        layers_[l].deferred_topk_weights_offset =
+            take(static_cast<std::size_t>(M) * top_k * sizeof(float));
+        layers_[l].deferred_topk_slots_offset =
+            take(static_cast<std::size_t>(M) * top_k * sizeof(metal::MoEExpertSlot));
+        layers_[l].deferred_miss_flag_offset =
+            take(static_cast<std::size_t>(M) * sizeof(std::uint32_t));
+    }
+    deferred_router_buf_ = metal::ZeroCopyBuffer(std::max<std::size_t>(cur, 256u));
+    std::memset(deferred_router_buf_.contents(), 0, deferred_router_buf_.size());
+    if (ledger_ != nullptr) {
+        deferred_router_reserved_ =
+            ledger_->reserve(page_align(deferred_router_buf_.size()), LedgerCategory::Scratch);
+    }
+}
+
+bool Qwen4ExpMetalRunner::all_experts_resident() const {
+    const ExpertCache& cache = pool_->expert_cache();
+    if (static_cast<std::uint64_t>(cache.resident_count()) <
+        static_cast<std::uint64_t>(n_trunk_) * cfg_.n_experts) {
+        return false;
+    }
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
+            if (!cache.contains(expert_key(l, e))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool Qwen4ExpMetalRunner::can_use_deferred_miss(std::uint32_t n_tokens,
+                                                bool* out_provably_warm) const {
+    if (out_provably_warm != nullptr) *out_provably_warm = false;
+    if (!deferred_miss_decode_) return false;
+    if (n_tokens == 0u || n_tokens > kMaxDeferredM || n_tokens > max_chunk_tokens_) return false;
+    if (cfg_.n_experts > 512u || cfg_.top_k_experts > 16u) return false;
+    if (StageProfiler::instance().wants_dump("hidden") ||
+        StageProfiler::instance().wants_dump("router") ||
+        StageProfiler::instance().wants_dump("router_ids") ||
+        StageProfiler::instance().wants_dump("router_weights")) {
+        return false;
+    }
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        const metal::QuantType qt = layers_[l].router.qtype;
+        if (qt != metal::QuantType::F32 && qt != metal::QuantType::F16) {
+            return false;
+        }
+    }
+    const bool warm = all_experts_resident();
+    if (out_provably_warm != nullptr) *out_provably_warm = warm;
+    return warm || (miss_free_streak_ >= min_miss_free_tokens_);
+}
+
+void Qwen4ExpMetalRunner::snapshot_recurrent_state(const Qwen4ExpMetalState& state) {
+    const std::size_t n_ssm = state.prefix.ssm_states.size();
+    if (ssm_snapshots_.size() != n_ssm) {
+        ssm_snapshots_.resize(n_ssm);
+    }
+    for (std::size_t i = 0; i < n_ssm; ++i) {
+        const auto& src = state.prefix.ssm_states[i];
+        auto& dst = ssm_snapshots_[i];
+        const std::size_t c_elems = src.conv_bytes() / sizeof(float);
+        const std::size_t s_elems = src.ssm_bytes() / sizeof(float);
+        dst.conv_state.resize(c_elems);
+        dst.ssm_state.resize(s_elems);
+        if (src.conv_bytes() > 0) {
+            std::memcpy(dst.conv_state.data(), src.conv_ptr(), src.conv_bytes());
+        }
+        if (src.ssm_bytes() > 0) {
+            std::memcpy(dst.ssm_state.data(), src.ssm_ptr(), src.ssm_bytes());
+        }
+    }
+    ple_conv_snapshots_ = state.ple_conv;
+    indexer_snapshots_ = state.indexer;
+}
+
+void Qwen4ExpMetalRunner::restore_recurrent_state(Qwen4ExpMetalState& state) {
+    const std::size_t n_ssm = std::min(ssm_snapshots_.size(), state.prefix.ssm_states.size());
+    for (std::size_t i = 0; i < n_ssm; ++i) {
+        auto& dst = state.prefix.ssm_states[i];
+        const auto& src = ssm_snapshots_[i];
+        if (dst.conv_bytes() > 0 && src.conv_state.size() * sizeof(float) == dst.conv_bytes()) {
+            std::memcpy(dst.conv_ptr(), src.conv_state.data(), dst.conv_bytes());
+        }
+        if (dst.ssm_bytes() > 0 && src.ssm_state.size() * sizeof(float) == dst.ssm_bytes()) {
+            std::memcpy(dst.ssm_ptr(), src.ssm_state.data(), dst.ssm_bytes());
+        }
+    }
+    if (ple_conv_snapshots_.size() == state.ple_conv.size()) {
+        state.ple_conv = ple_conv_snapshots_;
+    }
+    if (indexer_snapshots_.size() == state.indexer.size()) {
+        state.indexer = indexer_snapshots_;
+    }
+}
+
+void Qwen4ExpMetalRunner::encode_hidden_tap_in_cmd(void* cmd,
+                                                   std::uint32_t layer_idx,
+                                                   std::uint32_t n_tokens) {
+    if (hidden_tap_ == nullptr || !hidden_tap_->configured()) {
+        return;
+    }
+    const std::int32_t tap_idx = hidden_tap_->tap_index(layer_idx);
+    if (tap_idx < 0) {
+        return;
+    }
+    const std::uint32_t keep = std::min(n_tokens, hidden_tap_->max_tokens());
+    if (keep == 0u) {
+        return;
+    }
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::size_t H = static_cast<std::size_t>(hc) * d;
+    const std::uint32_t src_row = n_tokens - keep;
+    const std::size_t src_off = static_cast<std::size_t>(src_row) * H * sizeof(std::uint16_t);
+    const std::size_t dst_off = hidden_tap_->tap_byte_offset(static_cast<std::uint32_t>(tap_idx));
+
+    metal::HyperConnectionConfig hcfg;
+    hcfg.n_streams = hc;
+    hcfg.d_model = d;
+    hcfg.low_rank = cfg_.hyper_connection_low_rank;
+    hcfg.norm_eps = cfg_.rms_norm_eps;
+
+    if (keep == 1u) {
+        hyper_connection_.mix_fused(cmd, hcfg, output_hc_, streams_.native_buffer(),
+                                    hidden_tap_->mtl_buffer(), src_off, dst_off);
+    } else {
+        hyper_connection_.mix_batch(cmd, hcfg, output_hc_, streams_.native_buffer(),
+                                    hidden_tap_->mtl_buffer(), keep, src_off, dst_off);
+    }
+}
+
+void Qwen4ExpMetalRunner::encode_full_attention_layer_deferred_miss(
+    void* cmd, std::uint32_t layer, std::uint32_t n_tokens, std::uint32_t start_pos,
+    Qwen4ExpMetalState& state, std::uint32_t active_k) {
+    const LayerView& lv = layers_[layer];
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::uint32_t top_k = cfg_.top_k_experts;
+    void* sb = scratch_.native_buffer();
+    void* slot_buf = slot_table_gpu_.native_buffer();
+    void* dr_buf = deferred_router_buf_.native_buffer();
+
+    metal::HyperConnectionConfig hcfg;
+    hcfg.n_streams = hc;
+    hcfg.d_model = d;
+    hcfg.low_rank = cfg_.hyper_connection_low_rank;
+    hcfg.norm_eps = cfg_.rms_norm_eps;
+
+    // Phase 1: HC mix -> attention (with optional sparse indexer) -> HC update
+    // -> HC mix(ffn) -> shexp gate inp.
+    void* enc = kernels_.begin_concurrent_compute_encoder(cmd);
+    hyper_connection_.mix_batch(enc, hcfg, lv.hc_attn, streams_.native_buffer(),
+                                sb, n_tokens, 0, off_x_attn_);
+    kernels_.encode_barrier(enc);
+
+    {
+        ActivationChunk chunk{sb, off_x_attn_, n_tokens, start_pos, d};
+        const std::size_t kv_idx = state.prefix.layer_state_index[layer];
+        auto& kv = state.prefix.attn_kv[kv_idx];
+        Qwen4ExpKvPages pages;
+        pages.k_pages = kv.k_buf();
+        pages.v_pages = kv.v_buf();
+        pages.page_table = state.prefix.page_table_buf.native_buffer();
+
+        Qwen4ExpMetalState::IndexerLayerState* ix =
+            layer < state.indexer.size() ? &state.indexer[layer] : nullptr;
+        const Qwen4ExpIndexerWeights& iw = layers_[layer].indexer;
+        const bool indexer_ready =
+            ix != nullptr && kv.indexer_k_buf() != nullptr &&
+            supports_sparse_indexer_kv(kv_type_) &&
+            iw.q_proj.valid() && iw.k_proj.valid();
+
+        Qwen4ExpIndexerCache cache;
+        Qwen4ExpIndexerResult result;
+        Qwen4ExpIndexerContext ctx;
+        if (indexer_ready) {
+            cache.k_cache = kv.indexer_k_buf();
+            cache.capacity_tokens = ix->capacity_tokens;
+            ctx.kernel = &sparse_indexer_;
+            ctx.weights = &iw;
+            ctx.cache = &cache;
+            ctx.result = &result;
+            attn_layer_->run(enc, chunk, attn_views_[layer], pages, ctx);
+            ix->used_sparse = result.used_sparse;
+            ix->n_blocks = result.n_blocks;
+            ix->selected = result.selected;
+        } else {
+            attn_layer_->run(enc, chunk, attn_views_[layer], pages);
+        }
+    }
+    kernels_.encode_barrier(enc);
+
+    if (n_tokens <= metal::HyperConnection::kMaxBatchTile) {
+        hyper_connection_.update_from_mix(
+            enc, hcfg, lv.hc_attn, streams_.native_buffer(), sb, 0, off_x_attn_, n_tokens);
+    } else {
+        hyper_connection_.update_batch(
+            enc, hcfg, lv.hc_attn, streams_.native_buffer(), sb, n_tokens, 0, off_x_attn_);
+    }
+    kernels_.encode_barrier(enc);
+
+    hyper_connection_.mix_batch(enc, hcfg, lv.hc_ffn, streams_.native_buffer(),
+                                sb, n_tokens, 0, off_x_ffn_);
+    kernels_.encode_barrier(enc);
+
+    encode_linear(kernels_, enc, lv.shexp_gate_inp, sb, off_x_ffn_, sb, off_shexp_scalar_,
+                  n_tokens, /*x_is_f16=*/true, /*y_is_f16=*/false);
+    kernels_.end_compute_encoder(enc);
+
+    // Fused GPU router: resolves topk_slots against persistent GPU slot table
+    // and writes per-token miss flags [0..n_tokens-1].
+    moe_kernels_.encode_router_fused(
+        cmd, lv.router.mtl_buffer, lv.router.offset, sb, off_x_ffn_,
+        slot_buf, lv.deferred_slot_table_offset,
+        dr_buf, lv.deferred_topk_ids_offset,
+        dr_buf, lv.deferred_topk_weights_offset,
+        dr_buf, lv.deferred_topk_slots_offset,
+        dr_buf, lv.deferred_miss_flag_offset,
+        /*out_logits_buf=*/nullptr, 0,
+        n_tokens, cfg_.n_experts, d, top_k, /*renormalize=*/true, active_k,
+        /*x_is_f16=*/true,
+        /*w_is_f16=*/lv.router.qtype == metal::QuantType::F16, /*logit_scale=*/1.0f);
+
+    // Phase 2: shared expert + routed MoE (via GPU-resolved topk_slots) -> HC update(ffn).
+    enc = kernels_.begin_concurrent_compute_encoder(cmd);
+    const TensorSlice shexp_projs[2] = {lv.shexp_gate, lv.shexp_up};
+    const std::size_t shexp_y[2] = {off_shexp_gate_, off_shexp_up_};
+    encode_linear_multi(kernels_, enc, shexp_projs, shexp_y, 2, sb, sb, off_x_ffn_, n_tokens);
+    kernels_.encode_barrier(enc);
+
+    kernels_.encode_swiglu(enc, sb, off_shexp_gate_, sb, off_shexp_up_, sb, off_shexp_gate_,
+                           n_tokens * cfg_.shared_ff, /*io_is_f16=*/true);
+    kernels_.encode_barrier(enc);
+
+    encode_linear(kernels_, enc, lv.shexp_down, sb, off_shexp_gate_, sb, off_shared_out_,
+                  n_tokens);
+    kernels_.encode_barrier(enc);
+
+    kernels_.encode_row_sigmoid_scale_mul(enc, sb, off_shared_out_, sb, off_shexp_scalar_,
+                                          sb, off_shared_out_, n_tokens, d,
+                                          /*io_is_f16=*/true);
+    kernels_.encode_barrier(enc);
+
+    moe_kernels_.encode_moe_forward(
+        enc, to_metal_quant(lv.ssm.expert_layout.gate_type),
+        to_metal_quant(lv.ssm.expert_layout.down_type), metal::MoEActivation::SwiGLU,
+        pool_->expert_cache_buffer().native_buffer(), 0,
+        pool_->staging_ring_buffer().native_buffer(), 0,
+        slot_buf, lv.deferred_slot_table_offset, pool_->slot_stride_bytes(),
+        lv.ssm.expert_layout.gate_offset, lv.ssm.expert_layout.up_offset,
+        lv.ssm.expert_layout.down_offset, nullptr, 0, sb, off_x_ffn_,
+        dr_buf, lv.deferred_topk_ids_offset,
+        dr_buf, lv.deferred_topk_weights_offset,
+        sb, off_moe_out_, sb, off_moe_scratch_, n_tokens,
+        cfg_.n_experts, top_k, d, cfg_.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true,
+        dr_buf, lv.deferred_topk_slots_offset);
+    kernels_.encode_barrier(enc);
+
+    kernels_.encode_residual_add(enc, sb, off_moe_out_, sb, off_shared_out_, sb, off_moe_out_,
+                                 n_tokens * d, 1.0f, /*io_is_f16=*/true);
+    kernels_.encode_barrier(enc);
+
+    if (n_tokens <= metal::HyperConnection::kMaxBatchTile) {
+        hyper_connection_.update_from_mix(
+            enc, hcfg, lv.hc_ffn, streams_.native_buffer(), sb, 0, off_moe_out_, n_tokens);
+    } else {
+        hyper_connection_.update_batch(
+            enc, hcfg, lv.hc_ffn, streams_.native_buffer(), sb, n_tokens, 0, off_moe_out_);
+    }
+    kernels_.end_compute_encoder(enc);
+}
+
+bool Qwen4ExpMetalRunner::run_chunk_deferred_miss(std::span<const std::int32_t> chunk,
+                                                  std::uint32_t start_pos,
+                                                  Qwen4ExpMetalState& state,
+                                                  bool provably_warm,
+                                                  std::uint32_t active_k) {
+    const std::uint32_t hc = cfg_.hyper_connection_count;
+    const std::uint32_t d = cfg_.d_model;
+    const std::uint32_t T = static_cast<std::uint32_t>(chunk.size());
+    const std::size_t H = static_cast<std::size_t>(hc) * d;
+    StageProfiler& prof = StageProfiler::instance();
+
+    reap_deferred();
+    ++deferred_miss_passes_;
+
+    if (!provably_warm) {
+        snapshot_recurrent_state(state);
+    }
+
+    auto* host = static_cast<std::uint8_t*>(scratch_.contents());
+    auto* ids = reinterpret_cast<std::uint32_t*>(host + off_token_ids_);
+    auto* stream_bits = static_cast<std::uint16_t*>(streams_.contents());
+
+    // Full sequence up to the end of this chunk, for the PLE n-gram window.
+    std::vector<std::int32_t> seq = state.tokens;
+    seq.insert(seq.end(), chunk.begin(), chunk.end());
+
+    // PLE row gather (once per chunk; no-op when ple_dim == 0).
+    const std::uint32_t ple_heads = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
+    const std::uint32_t ple_dim = ple_heads * cfg_.ple_embd_per_layer;
+    std::vector<std::vector<float>> ple_emb(T);
+    if (ple_dim > 0) {
+        if (prof.enabled()) prof.start();
+        const std::uint64_t table_rows = weights_.ple_table().table_rows;
+        if (table_rows > 0) {
+            for (std::uint32_t t = 0; t < T; ++t) {
+                const auto rows = ple_rows_for(cfg_, seq, start_pos + t);
+                std::vector<std::uint64_t> rows64(ple_heads);
+                for (std::uint32_t h = 0; h < ple_heads; ++h) {
+                    if (rows[h] >= table_rows) {
+                        throw std::out_of_range(
+                            "Qwen4ExpMetalRunner: PLE row " + std::to_string(rows[h]) +
+                            " is past the table's " + std::to_string(table_rows) + " rows");
+                    }
+                    rows64[h] = rows[h];
+                }
+                gather_ple_rows(rows64, cfg_.ple_embd_per_layer, ple_emb[t]);
+            }
+        }
+        if (prof.enabled()) prof.lap(stage_name(T, "ple_gather"));
+    }
+
+    // Token embedding replicated into every Hyper-Connection stream (F16).
+    if (prof.enabled()) prof.start();
+    for (std::uint32_t t = 0; t < T; ++t) {
+        ids[t] = static_cast<std::uint32_t>(seq[start_pos + t]);
+        const auto emb = weights_.read_rows("token_embd.weight",
+                                            static_cast<std::uint64_t>(seq[start_pos + t]), 1);
+        for (std::uint32_t s = 0; s < hc; ++s) {
+            for (std::uint32_t i = 0; i < d; ++i) {
+                stream_bits[static_cast<std::size_t>(t) * H + s * d + i] =
+                    f32_to_f16_bits(emb[i]);
+            }
+        }
+    }
+    if (prof.enabled()) prof.lap(stage_name(T, "embed"));
+
+    void* slot_buf = slot_table_gpu_.native_buffer();
+    void* dr_buf = deferred_router_buf_.native_buffer();
+    void* cmd = nullptr;
+    auto flush_cmd = [&]() {
+        if (cmd == nullptr) return;
+        kernels_.commit_async(cmd);
+        const double gpu_ms = kernels_.wait_completed_gpu_ms(cmd);
+        if (prof.enabled()) prof.lap_gpu("moe.deferred", gpu_ms);
+        cmd = nullptr;
+    };
+
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        if (layers_[l].has_ple) {
+            // PLE sublayer reads/writes streams_ on the host, so flush only at
+            // PLE boundaries; all non-PLE trunk layers stay chained in one cmd.
+            flush_cmd();
+            run_ple_sublayer(l, T, ple_emb, state.ple_conv[l]);
+        }
+        if (cmd == nullptr) {
+            cmd = kernels_.new_command_buffer();
+        }
+        if (layers_[l].is_full_attention) {
+            encode_full_attention_layer_deferred_miss(cmd, l, T, start_pos, state, active_k);
+        } else {
+            Qwen4ExpExpertResidency res;
+            res.expert_cache = pool_->expert_cache_buffer().native_buffer();
+            res.expert_cache_offset = 0;
+            res.staging_ring = pool_->staging_ring_buffer().native_buffer();
+            res.staging_ring_offset = 0;
+            res.slot_table = slot_buf;
+            res.slot_table_offset = layers_[l].deferred_slot_table_offset;
+            res.slot_stride_bytes = pool_->slot_stride_bytes();
+            const std::uint32_t ssm_idx = state.prefix.layer_state_index[l];
+            if (verify_record_replay_ && replay_rollback_.has_record()) {
+                res.replay_undo = replay_rollback_.layer_undo_slice(ssm_idx);
+                res.replay_qkv_extra = replay_rollback_.layer_qkv_extra_slice(ssm_idx);
+            }
+            auto& ssm_state = state.prefix.ssm_states[ssm_idx];
+            ssm_layer_->encode_deferred_miss(
+                cmd, layers_[l].ssm, ssm_state, streams_.native_buffer(), T, res,
+                dr_buf, layers_[l].deferred_topk_ids_offset,
+                dr_buf, layers_[l].deferred_topk_weights_offset,
+                dr_buf, layers_[l].deferred_topk_slots_offset,
+                dr_buf, layers_[l].deferred_miss_flag_offset,
+                active_k);
+        }
+        encode_hidden_tap_in_cmd(cmd, l, T);
+    }
+    flush_cmd();
+
+    const auto* dr_host = static_cast<const std::uint8_t*>(deferred_router_buf_.contents());
+    bool any_miss = false;
+    for (std::uint32_t l = 0; l < n_trunk_ && !any_miss; ++l) {
+        const auto* flags = reinterpret_cast<const std::uint32_t*>(
+            dr_host + layers_[l].deferred_miss_flag_offset);
+        for (std::uint32_t t = 0; t < T; ++t) {
+            if (flags[t] != 0u) {
+                any_miss = true;
+                break;
+            }
+        }
+    }
+
+    if (any_miss) {
+        if (!provably_warm) {
+            restore_recurrent_state(state);
+        }
+        miss_free_streak_ = 0u;
+        ++deferred_miss_fallbacks_;
+        return false;
+    }
+
+    // All-hit chained pass succeeded: promote routed experts in Expert Cache
+    // (unless verify_no_admit_ prohibits cache mutations) and record routed IDs
+    // for Replay Undo Log admission if active.
+    ++miss_free_streak_;
+    ExpertCache& cache = pool_->expert_cache();
+    const std::size_t routed_count = static_cast<std::size_t>(T) * cfg_.top_k_experts;
+    const std::uint32_t check_k =
+        (active_k > 0u && active_k < cfg_.top_k_experts) ? active_k : cfg_.top_k_experts;
+    for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        const auto* gid = reinterpret_cast<const std::uint32_t*>(
+            dr_host + layers_[l].deferred_topk_ids_offset);
+        if (verify_record_replay_ && l < verify_routed_ids_.size()) {
+            verify_routed_ids_[l].assign(gid, gid + routed_count);
+        }
+        if (!verify_no_admit_) {
+            for (std::uint32_t t = 0; t < T; ++t) {
+                for (std::uint32_t kk = 0; kk < check_k; ++kk) {
+                    (void)cache.lookup(expert_key(l, gid[static_cast<std::size_t>(t) *
+                                                             cfg_.top_k_experts + kk]));
+                }
+            }
+        }
+    }
+    return true;
 }
 
 Qwen4ExpMetalState Qwen4ExpMetalRunner::create_state(std::uint32_t max_seq_len,
@@ -1870,7 +2380,23 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32(
     std::uint32_t last_chunk = 0;
     while (offset < T) {
         const std::uint32_t chunk = std::min(max_chunk_tokens_, T - offset);
-        run_chunk(tokens.subspan(offset, chunk), start_pos + offset, state);
+        const auto span = tokens.subspan(offset, chunk);
+        bool provably_warm = false;
+        const bool try_deferred = can_use_deferred_miss(chunk, &provably_warm);
+        if (try_deferred &&
+            run_chunk_deferred_miss(span, start_pos + offset, state, provably_warm)) {
+            // Chained all-hit pass completed without per-layer host round trips.
+        } else {
+            const std::uint64_t misses_before = pool_->expert_cache().stats().misses;
+            run_chunk(span, start_pos + offset, state);
+            if (chunk <= kMaxDeferredM) {
+                if (pool_->expert_cache().stats().misses == misses_before) {
+                    ++miss_free_streak_;
+                } else {
+                    miss_free_streak_ = 0u;
+                }
+            }
+        }
         state.tokens.insert(state.tokens.end(), tokens.begin() + offset,
                             tokens.begin() + offset + chunk);
         offset += chunk;
@@ -2135,8 +2661,23 @@ void Qwen4ExpMetalRunner::eval_logits_and_streams_batch_f32(
     const std::size_t H = static_cast<std::size_t>(cfg_.hyper_connection_count) * cfg_.d_model;
     out_token_streams.resize(static_cast<std::size_t>(T) * H);
 
-    run_chunk(tokens, start_pos, state);
-    reap_deferred();
+    bool provably_warm = false;
+    const bool try_deferred = can_use_deferred_miss(T, &provably_warm);
+    if (try_deferred &&
+        run_chunk_deferred_miss(tokens, start_pos, state, provably_warm)) {
+        // Chained all-hit small-M verify completed with Replay Undo Log recorded.
+    } else {
+        const std::uint64_t misses_before = pool_->expert_cache().stats().misses;
+        run_chunk(tokens, start_pos, state);
+        reap_deferred();
+        if (T <= kMaxDeferredM) {
+            if (pool_->expert_cache().stats().misses == misses_before) {
+                ++miss_free_streak_;
+            } else {
+                miss_free_streak_ = 0u;
+            }
+        }
+    }
 
     const auto* src = static_cast<const std::uint16_t*>(streams_.contents());
     const std::size_t count = static_cast<std::size_t>(T) * H;
@@ -2239,7 +2780,23 @@ void Qwen4ExpMetalRunner::eval_chunk_only_f32(std::span<const std::int32_t> toke
     std::uint32_t last_chunk = 0;
     while (offset < T) {
         const std::uint32_t chunk = std::min(max_chunk_tokens_, T - offset);
-        run_chunk(tokens.subspan(offset, chunk), start_pos + offset, state);
+        const auto span = tokens.subspan(offset, chunk);
+        bool provably_warm = false;
+        const bool try_deferred = can_use_deferred_miss(chunk, &provably_warm);
+        if (try_deferred &&
+            run_chunk_deferred_miss(span, start_pos + offset, state, provably_warm)) {
+            // Chained all-hit pass completed without per-layer host round trips.
+        } else {
+            const std::uint64_t misses_before = pool_->expert_cache().stats().misses;
+            run_chunk(span, start_pos + offset, state);
+            if (chunk <= kMaxDeferredM) {
+                if (pool_->expert_cache().stats().misses == misses_before) {
+                    ++miss_free_streak_;
+                } else {
+                    miss_free_streak_ = 0u;
+                }
+            }
+        }
         state.tokens.insert(state.tokens.end(), tokens.begin() + offset,
                             tokens.begin() + offset + chunk);
         offset += chunk;

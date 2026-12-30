@@ -72,7 +72,8 @@ public:
     // Single-dispatch fused MoE router (#339): computes router logits
     // (W * x * logit_scale), deterministic top-k selection (ties broken by
     // smaller expert ID), softmax/renormalization, and optional slot-table
-    // resolution + miss_flag for E <= 512, top_k <= 16, M = 1..8.
+    // resolution + per-token miss_flag[0..num_tokens-1] for E <= 512,
+    // top_k <= 16, M = 1..8.
     void encode_router_fused(void* command_buffer,
                              const void* router_w_buf,
                              std::size_t router_w_offset,

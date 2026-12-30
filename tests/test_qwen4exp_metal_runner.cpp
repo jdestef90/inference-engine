@@ -1440,3 +1440,208 @@ TEST_CASE("qwen4exp Qwen4ExpDFlash2TargetAdapter disables nextn and keeps greedy
     }
     CHECK(ledger.reserved_bytes() == 0u);
 }
+
+TEST_CASE("qwen4exp deferred_miss_decode M=1 all-hit and forced miss fallback parity (#350)") {
+    auto file = write_model("m1infer_qwen4exp_deferred_miss_m1_350", make_model());
+    const auto pack = WeightPack::open(file.path);
+    const std::vector<std::int32_t> prompt = {1, 2, 3, 4};
+
+    auto run_m1 = [&](bool deferred, std::uint32_t min_streak,
+                      std::uint64_t cache_bytes_cap,
+                      std::vector<std::int32_t>& out_tokens,
+                      std::vector<std::vector<float>>& out_logits,
+                      std::uint32_t& out_passes,
+                      std::uint32_t& out_fallbacks) {
+        MemoryLedger ledger(13.5);
+        {
+            ExpertStreamedLoadOptions lopts;
+            lopts.skip_dense_tensor = [](std::string_view name) {
+                return name == "per_layer_token_embd.weight";
+            };
+            lopts.expert_cache_capacity_bytes_override = cache_bytes_cap;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+            Qwen4ExpMetalRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            ropts.max_chunk_tokens = 16;
+            ropts.deferred_miss_decode = deferred;
+            ropts.min_miss_free_tokens = min_streak;
+            Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+            CHECK(runner.slot_table_gpu_bytes() > 0u);
+            CHECK(runner.deferred_router_bytes() > 0u);
+
+            auto state = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+            auto logits = runner.eval_logits_f32(prompt, state, 0);
+            std::int32_t tok = static_cast<std::int32_t>(argmax(logits));
+            out_tokens.push_back(tok);
+            out_logits.push_back(std::move(logits));
+
+            // Record counters after cold prompt prefill so warm all-hit asserts
+            // zero fallbacks during decode steps (forced-miss runs with a tiny
+            // cache so misses fire during decode steps too).
+            const std::uint32_t p_before = runner.deferred_miss_passes();
+            const std::uint32_t f_before = runner.deferred_miss_fallbacks();
+            for (std::uint32_t step = 0; step < 6u; ++step) {
+                const std::int32_t one[1] = {tok};
+                auto l = runner.eval_logits_f32(
+                    std::span<const std::int32_t>(one, 1), state,
+                    static_cast<std::uint32_t>(prompt.size()) + step);
+                tok = static_cast<std::int32_t>(argmax(l));
+                out_tokens.push_back(tok);
+                out_logits.push_back(std::move(l));
+            }
+            out_passes = runner.deferred_miss_passes() - p_before;
+            out_fallbacks = runner.deferred_miss_fallbacks() - f_before;
+        }
+        CHECK(ledger.reserved_bytes() == 0u);
+    };
+
+    // Determine one slot stride so we can force a tiny cache that triggers real misses.
+    std::uint64_t tiny_cache_bytes = 0;
+    {
+        MemoryLedger probe_ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.skip_dense_tensor = [](std::string_view name) {
+            return name == "per_layer_token_embd.weight";
+        };
+        auto probe_pool = ExpertStreamedModelPool::load(pack, probe_ledger, lopts);
+        // Hold fewer than half the experts across layers so routing misses reliably.
+        tiny_cache_bytes = std::max<std::uint64_t>(
+            probe_pool.slot_stride_bytes() * 4u,
+            probe_pool.slot_stride_bytes() * (probe_pool.expert_count() / 2u));
+    }
+
+    // Reference: synchronous (deferred_miss_decode = false).
+    std::vector<std::int32_t> ref_toks;
+    std::vector<std::vector<float>> ref_logits;
+    std::uint32_t ref_passes = 0, ref_fallbacks = 0;
+    run_m1(false, 3u, 0u, ref_toks, ref_logits, ref_passes, ref_fallbacks);
+    CHECK(ref_passes == 0u);
+    CHECK(ref_fallbacks == 0u);
+
+    // All-hit warm deferred-miss path (default cache holds all synthetic experts).
+    std::vector<std::int32_t> def_toks;
+    std::vector<std::vector<float>> def_logits;
+    std::uint32_t def_passes = 0, def_fallbacks = 0;
+    run_m1(true, 0u, 0u, def_toks, def_logits, def_passes, def_fallbacks);
+    CHECK(def_passes > 0u);
+    CHECK(def_fallbacks == 0u);
+    REQUIRE(def_toks == ref_toks);
+    for (std::size_t i = 0; i < ref_logits.size(); ++i) {
+        CHECK(cosine(def_logits[i], ref_logits[i]) >= 0.9999f);
+    }
+
+    // Forced miss-fallback path: tiny cache with min_miss_free_tokens = 0 so
+    // optimistic passes execute and hit real cache misses.
+    std::vector<std::int32_t> miss_toks;
+    std::vector<std::vector<float>> miss_logits;
+    std::uint32_t miss_passes = 0, miss_fallbacks = 0;
+    run_m1(true, 0u, tiny_cache_bytes, miss_toks, miss_logits, miss_passes, miss_fallbacks);
+    CHECK(miss_passes > 0u);
+    CHECK(miss_fallbacks > 0u);
+    REQUIRE(miss_toks == ref_toks);
+    for (std::size_t i = 0; i < ref_logits.size(); ++i) {
+        CHECK(cosine(miss_logits[i], ref_logits[i]) >= 0.9999f);
+    }
+}
+
+TEST_CASE("qwen4exp deferred_miss_decode warm small-M verify chaining with Replay Undo Log (#350)") {
+    auto file = write_model("m1infer_qwen4exp_deferred_miss_batch_350", make_model());
+    const auto pack = WeightPack::open(file.path);
+    const std::vector<std::int32_t> prompt = {1, 2, 3, 4};
+
+    std::uint64_t tiny_cache_bytes = 0;
+    {
+        MemoryLedger probe_ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.skip_dense_tensor = [](std::string_view name) {
+            return name == "per_layer_token_embd.weight";
+        };
+        auto probe_pool = ExpertStreamedModelPool::load(pack, probe_ledger, lopts);
+        tiny_cache_bytes = std::max<std::uint64_t>(
+            probe_pool.slot_stride_bytes() * 4u,
+            probe_pool.slot_stride_bytes() * (probe_pool.expert_count() / 2u));
+    }
+
+    for (std::uint32_t M : {2u, 4u, 8u}) {
+        CAPTURE(M);
+        std::vector<std::int32_t> batch(M);
+        for (std::uint32_t i = 0; i < M; ++i) batch[i] = static_cast<std::int32_t>((i + 5) % kVocab);
+
+        auto run_verify = [&](bool deferred, std::uint64_t cache_bytes_cap,
+                              std::vector<float>& out_logits,
+                              std::vector<std::int32_t>& out_greedy,
+                              std::uint32_t& out_passes,
+                              std::uint32_t& out_fallbacks) {
+            MemoryLedger ledger(13.5);
+            {
+                ExpertStreamedLoadOptions lopts;
+                lopts.skip_dense_tensor = [](std::string_view name) {
+                    return name == "per_layer_token_embd.weight";
+                };
+                lopts.expert_cache_capacity_bytes_override = cache_bytes_cap;
+                auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+                Qwen4ExpMetalRunnerOptions ropts;
+                ropts.no_shader_cache = true;
+                ropts.max_chunk_tokens = 16;
+                ropts.deferred_miss_decode = deferred;
+                ropts.min_miss_free_tokens = 0u;
+                Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+                auto state = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+                (void)runner.eval_logits_f32(prompt, state, 0);
+
+                Qwen4ExpDFlash2TargetAdapter adapter(runner, state, /*max_verify_tokens=*/M,
+                                                     &pool.expert_cache());
+                const std::uint32_t p_before = runner.deferred_miss_passes();
+                const std::uint32_t f_before = runner.deferred_miss_fallbacks();
+                adapter.forward_verify_batch(batch, static_cast<std::uint32_t>(prompt.size()));
+                out_passes = runner.deferred_miss_passes() - p_before;
+                out_fallbacks = runner.deferred_miss_fallbacks() - f_before;
+
+                const auto ver_logits = adapter.last_batch_logits();
+                REQUIRE(ver_logits.size() == static_cast<std::size_t>(M) * kVocab);
+                out_logits.assign(ver_logits.begin(), ver_logits.end());
+                out_greedy = adapter.greedy_rows(M);
+
+                // Exercise Replay Undo Log rollback back to 1 accepted token and verify
+                // the subsequent M=1 decode token and logits match cleanly.
+                adapter.rollback_replay_to(1u);
+                const std::int32_t next_tok[1] = {out_greedy[0]};
+                const auto after_rb = runner.eval_logits_f32(
+                    std::span<const std::int32_t>(next_tok, 1), state,
+                    static_cast<std::uint32_t>(prompt.size()) + 1u);
+                out_greedy.push_back(static_cast<std::int32_t>(argmax(after_rb)));
+                out_logits.insert(out_logits.end(), after_rb.begin(), after_rb.end());
+            }
+            CHECK(ledger.reserved_bytes() == 0u);
+        };
+
+        std::vector<float> ref_logits;
+        std::vector<std::int32_t> ref_greedy;
+        std::uint32_t ref_passes = 0, ref_fallbacks = 0;
+        run_verify(false, 0u, ref_logits, ref_greedy, ref_passes, ref_fallbacks);
+        CHECK(ref_passes == 0u);
+
+        // Warm all-hit small-M verify chaining.
+        std::vector<float> def_logits;
+        std::vector<std::int32_t> def_greedy;
+        std::uint32_t def_passes = 0, def_fallbacks = 0;
+        run_verify(true, 0u, def_logits, def_greedy, def_passes, def_fallbacks);
+        CHECK(def_passes >= 1u);
+        CHECK(def_fallbacks == 0u);
+        CHECK(def_greedy == ref_greedy);
+        CHECK(cosine(def_logits, ref_logits) >= 0.9999f);
+
+        // Forced miss-fallback small-M verify path (tiny cache).
+        std::vector<float> miss_logits;
+        std::vector<std::int32_t> miss_greedy;
+        std::uint32_t miss_passes = 0, miss_fallbacks = 0;
+        run_verify(true, tiny_cache_bytes, miss_logits, miss_greedy, miss_passes, miss_fallbacks);
+        CHECK(miss_passes >= 1u);
+        CHECK(miss_fallbacks >= 1u);
+        CHECK(miss_greedy == ref_greedy);
+        CHECK(cosine(miss_logits, ref_logits) >= 0.9999f);
+    }
+}

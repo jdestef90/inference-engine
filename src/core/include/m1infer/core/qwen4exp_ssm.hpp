@@ -152,6 +152,30 @@ public:
              std::uint32_t layer = 0,
              std::uint32_t start_pos = 0);
 
+    // True when `n_tokens` and `router_qtype` satisfy the fused GPU router
+    // constraints required for single-submission deferred-miss chaining (#350).
+    bool can_fuse_router(std::uint32_t n_tokens, metal::QuantType router_qtype) const;
+
+    // Encodes this SSM layer into caller-owned command buffer `cmd` using the
+    // persistent GPU slot table (`residency.slot_table`) and fused GPU router,
+    // with no commit or host wait (#350). `miss_flag_buf` receives per-token
+    // miss flags [0..n_tokens-1] (1 when any expert k < active_k is absent).
+    void encode_deferred_miss(void* cmd,
+                              const Qwen4ExpSsmLayerWeights& weights,
+                              metal::GatedDeltaNetState& ssm_state,
+                              void* streams_f16,
+                              std::uint32_t n_tokens,
+                              const Qwen4ExpExpertResidency& residency,
+                              void* topk_ids_buf,
+                              std::size_t topk_ids_offset,
+                              void* topk_weights_buf,
+                              std::size_t topk_weights_offset,
+                              void* topk_slots_buf,
+                              std::size_t topk_slots_offset,
+                              void* miss_flag_buf,
+                              std::size_t miss_flag_offset,
+                              std::uint32_t active_k = 0u);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

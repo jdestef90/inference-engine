@@ -501,4 +501,185 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     }
 }
 
+bool Qwen4ExpSsmLayer::can_fuse_router(std::uint32_t n_tokens,
+                                       metal::QuantType router_qtype) const {
+    const Impl& s = *impl_;
+    return s.n_experts <= 512u && s.top_k <= 16u && n_tokens >= 1u && n_tokens <= 8u &&
+           (router_qtype == metal::QuantType::F32 || router_qtype == metal::QuantType::F16);
+}
+
+void Qwen4ExpSsmLayer::encode_deferred_miss(void* cmd,
+                                           const Qwen4ExpSsmLayerWeights& weights,
+                                           metal::GatedDeltaNetState& ssm_state,
+                                           void* streams_f16,
+                                           std::uint32_t n_tokens,
+                                           const Qwen4ExpExpertResidency& residency,
+                                           void* topk_ids_buf,
+                                           std::size_t topk_ids_offset,
+                                           void* topk_weights_buf,
+                                           std::size_t topk_weights_offset,
+                                           void* topk_slots_buf,
+                                           std::size_t topk_slots_offset,
+                                           void* miss_flag_buf,
+                                           std::size_t miss_flag_offset,
+                                           std::uint32_t active_k) {
+    Impl& s = *impl_;
+    if (n_tokens == 0) return;
+    if (cmd == nullptr) {
+        throw std::invalid_argument("Qwen4ExpSsmLayer::encode_deferred_miss: cmd is null");
+    }
+    if (n_tokens > s.max_chunk_tokens) {
+        throw std::invalid_argument(
+            "Qwen4ExpSsmLayer::encode_deferred_miss: chunk exceeds max_chunk_tokens");
+    }
+    if (!can_fuse_router(n_tokens, weights.router.qtype)) {
+        throw std::invalid_argument(
+            "Qwen4ExpSsmLayer::encode_deferred_miss: ineligible for fused GPU router");
+    }
+    if (streams_f16 == nullptr) {
+        throw std::invalid_argument(
+            "Qwen4ExpSsmLayer::encode_deferred_miss: streams buffer is null");
+    }
+    if (weights.expert_layout.up_type != weights.expert_layout.gate_type) {
+        throw std::runtime_error(
+            "Qwen4ExpSsmLayer::encode_deferred_miss: gate and up quant types differ");
+    }
+    if (residency.expert_cache == nullptr || residency.slot_table == nullptr ||
+        residency.slot_stride_bytes == 0) {
+        throw std::invalid_argument(
+            "Qwen4ExpSsmLayer::encode_deferred_miss: expert residency is not bound");
+    }
+
+    const std::uint32_t M = n_tokens;
+    const std::size_t f16 = sizeof(std::uint16_t);
+    void* sb = s.gpu();
+    auto* streams = static_cast<std::uint8_t*>(streams_f16);
+
+    // Phase 1: HC(attn) -> qkv_proj -> GDN -> out_proj -> HC update -> HC(ffn) -> shexp gate inp.
+    void* enc = s.kernels->begin_concurrent_compute_encoder(cmd);
+    s.hc->mix_batch(enc, s.hc_cfg, weights.hc_attn, streams, sb, M, 0, s.off_x_attn);
+    s.kernels->encode_barrier(enc);
+
+    const TensorSlice ssm_projs[4] = {weights.attn_qkv_gate, weights.attn_gate,
+                                      weights.ssm_beta_alpha, weights.ssm_alpha};
+    const std::size_t ssm_y[4] = {
+        s.off_qkv_gate,
+        s.off_qkv_gate + static_cast<std::size_t>(M) * s.qkv_dim * f16,
+        s.off_beta_alpha,
+        s.off_beta_alpha + static_cast<std::size_t>(M) * s.n_v_heads * f16};
+    encode_linear_multi(*s.kernels, enc, ssm_projs, ssm_y, 4, sb, sb, s.off_x_attn, M);
+    s.kernels->encode_barrier(enc);
+
+    if (residency.replay_undo.buffer != nullptr) {
+        s.gdn->forward_verify_record(
+            enc, s.gdn_cfg,
+            sb, s.off_qkv_gate,
+            sb, s.off_beta_alpha + static_cast<std::size_t>(M) * s.n_v_heads * f16,
+            sb, s.off_beta_alpha,
+            sb, s.off_qkv_gate + static_cast<std::size_t>(M) * s.qkv_dim * f16,
+            weights.ssm_conv1d.mtl_buffer, weights.ssm_conv1d.offset,
+            weights.ssm_a.mtl_buffer, weights.ssm_a.offset,
+            weights.ssm_dt_bias.mtl_buffer, weights.ssm_dt_bias.offset,
+            weights.ssm_norm.mtl_buffer, weights.ssm_norm.offset,
+            ssm_state, sb, s.off_gdn_out, M,
+            residency.replay_undo.buffer,
+            residency.replay_undo.k_offset,
+            residency.replay_undo.delta_offset,
+            residency.replay_undo.g_offset,
+            sb, s.off_conv_scratch, s.conv_scratch_bytes,
+            residency.replay_qkv_extra.buffer,
+            residency.replay_qkv_extra.offset);
+    } else {
+        s.gdn->forward_offset(
+            enc, s.gdn_cfg,
+            sb, s.off_qkv_gate,
+            sb, s.off_beta_alpha + static_cast<std::size_t>(M) * s.n_v_heads * f16,
+            sb, s.off_beta_alpha,
+            sb, s.off_qkv_gate + static_cast<std::size_t>(M) * s.qkv_dim * f16,
+            weights.ssm_conv1d.mtl_buffer, weights.ssm_conv1d.offset,
+            weights.ssm_a.mtl_buffer, weights.ssm_a.offset,
+            weights.ssm_dt_bias.mtl_buffer, weights.ssm_dt_bias.offset,
+            weights.ssm_norm.mtl_buffer, weights.ssm_norm.offset,
+            ssm_state, sb, s.off_gdn_out, M,
+            sb, s.off_wy_scratch, s.off_wy_scratch + s.wy_scratch_bytes,
+            sb, s.off_conv_scratch, s.off_conv_scratch + s.conv_scratch_bytes);
+    }
+    s.kernels->encode_barrier(enc);
+
+    encode_linear(*s.kernels, enc, weights.ssm_out, sb, s.off_gdn_out, sb, s.off_attn_proj, M);
+    s.kernels->encode_barrier(enc);
+
+    if (M <= metal::HyperConnection::kMaxBatchTile) {
+        s.hc->update_from_mix(enc, s.hc_cfg, weights.hc_attn, streams, sb, 0, s.off_attn_proj, M);
+    } else {
+        s.hc->update_batch(enc, s.hc_cfg, weights.hc_attn, streams, sb, M, 0, s.off_attn_proj);
+    }
+    s.kernels->encode_barrier(enc);
+
+    s.hc->mix_batch(enc, s.hc_cfg, weights.hc_ffn, streams, sb, M, 0, s.off_x_ffn);
+    s.kernels->encode_barrier(enc);
+
+    encode_linear(*s.kernels, enc, weights.shexp_gate_inp, sb, s.off_x_ffn, sb,
+                  s.off_shexp_scalar, M, /*x_is_f16=*/true, /*y_is_f16=*/false);
+    s.kernels->end_compute_encoder(enc);
+
+    // Fused GPU router: resolves topk_slots against persistent slot_table and sets miss_flag[0..M-1].
+    s.moe->encode_router_fused(
+        cmd, weights.router.mtl_buffer, weights.router.offset, sb, s.off_x_ffn,
+        residency.slot_table, residency.slot_table_offset,
+        topk_ids_buf, topk_ids_offset,
+        topk_weights_buf, topk_weights_offset,
+        topk_slots_buf, topk_slots_offset,
+        miss_flag_buf, miss_flag_offset,
+        /*out_logits_buf=*/nullptr, 0,
+        M, s.n_experts, s.d, s.top_k, /*renormalize=*/true, active_k,
+        /*x_is_f16=*/true,
+        /*w_is_f16=*/weights.router.qtype == metal::QuantType::F16,
+        /*logit_scale=*/1.0f);
+
+    // Phase 2: shared expert + routed MoE (via GPU-resolved topk_slots) -> HC update(ffn).
+    enc = s.kernels->begin_concurrent_compute_encoder(cmd);
+    const TensorSlice shexp_projs[2] = {weights.shexp_gate, weights.shexp_up};
+    const std::size_t shexp_y[2] = {s.off_shexp_gate, s.off_shexp_up};
+    encode_linear_multi(*s.kernels, enc, shexp_projs, shexp_y, 2, sb, sb, s.off_x_ffn, M);
+    s.kernels->encode_barrier(enc);
+
+    s.kernels->encode_swiglu(enc, sb, s.off_shexp_gate, sb, s.off_shexp_up, sb,
+                            s.off_shexp_gate, M * s.shared_ff, /*io_is_f16=*/true);
+    s.kernels->encode_barrier(enc);
+
+    encode_linear(*s.kernels, enc, weights.shexp_down, sb, s.off_shexp_gate, sb,
+                  s.off_shared_out, M);
+    s.kernels->encode_barrier(enc);
+
+    s.kernels->encode_row_sigmoid_scale_mul(enc, sb, s.off_shared_out, sb, s.off_shexp_scalar,
+                                           sb, s.off_shared_out, M, s.d, /*io_is_f16=*/true);
+    s.kernels->encode_barrier(enc);
+
+    s.moe->encode_moe_forward(
+        enc, to_metal_quant(weights.expert_layout.gate_type),
+        to_metal_quant(weights.expert_layout.down_type), metal::MoEActivation::SwiGLU,
+        residency.expert_cache, residency.expert_cache_offset, residency.staging_ring,
+        residency.staging_ring_offset, residency.slot_table, residency.slot_table_offset,
+        residency.slot_stride_bytes, weights.expert_layout.gate_offset,
+        weights.expert_layout.up_offset, weights.expert_layout.down_offset,
+        residency.down_scale, residency.down_scale_offset, sb, s.off_x_ffn,
+        topk_ids_buf, topk_ids_offset, topk_weights_buf, topk_weights_offset,
+        sb, s.off_moe_out, sb, s.off_moe_scratch, M,
+        s.n_experts, s.top_k, s.d, s.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true,
+        topk_slots_buf, topk_slots_offset);
+    s.kernels->encode_barrier(enc);
+
+    s.kernels->encode_residual_add(enc, sb, s.off_moe_out, sb, s.off_shared_out, sb,
+                                  s.off_moe_out, M * s.d, 1.0f, /*io_is_f16=*/true);
+    s.kernels->encode_barrier(enc);
+
+    if (M <= metal::HyperConnection::kMaxBatchTile) {
+        s.hc->update_from_mix(enc, s.hc_cfg, weights.hc_ffn, streams, sb, 0, s.off_moe_out, M);
+    } else {
+        s.hc->update_batch(enc, s.hc_cfg, weights.hc_ffn, streams, sb, M, 0, s.off_moe_out);
+    }
+    s.kernels->end_compute_encoder(enc);
+}
+
 } // namespace m1infer::core

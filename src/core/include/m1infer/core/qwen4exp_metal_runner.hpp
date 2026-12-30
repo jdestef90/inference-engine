@@ -47,6 +47,15 @@ struct Qwen4ExpMetalRunnerOptions {
     std::uint64_t prefix_max_kv_bytes = 0;
     std::uint32_t prefix_periodic_checkpoint_interval = 4096;
     std::uint32_t prefix_abort_checkpoint_min_new_tokens = 1024;
+    // Optimistic single-submission decode & warm small-M verify chaining (#350).
+    // Maintains persistent GPU-readable per-layer expert slot tables updated on
+    // Expert Cache admission/eviction so the fused MoE router resolves
+    // topk_slots and writes per-token miss flags on the GPU.
+    bool deferred_miss_decode = true;
+    // Consecutive miss-free decode steps required before attempting the
+    // optimistic single-submission path. 0 forces the attempt on every
+    // eligible step (used by forced-miss correctness tests).
+    std::uint32_t min_miss_free_tokens = 3;
 };
 
 // Mutable per-request state of the Metal Qwen4 trunk. `prefix` addresses the
@@ -141,6 +150,13 @@ public:
     std::size_t ssm_owned_scratch_bytes() const;
     std::size_t attn_owned_scratch_bytes() const;
     std::size_t gdn_owned_conv_scratch_bytes() const { return gdn_.owned_conv_scratch_bytes(); }
+    std::size_t slot_table_gpu_bytes() const { return slot_table_gpu_.size(); }
+    std::size_t deferred_router_bytes() const { return deferred_router_buf_.size(); }
+
+    // Deferred-miss chaining observability (#350).
+    std::uint32_t deferred_miss_passes() const noexcept { return deferred_miss_passes_; }
+    std::uint32_t deferred_miss_fallbacks() const noexcept { return deferred_miss_fallbacks_; }
+    bool all_experts_resident() const;
 
     // The Sparse Attention Indexer's gather-attention kernel supports F16,
     // Q8_0, and Q4_0 (inline dequantization) KV Pages.
@@ -311,10 +327,30 @@ private:
         TensorSlice shexp_up;
         TensorSlice shexp_down;
         std::size_t slot_table_offset = 0;
+        std::size_t deferred_slot_table_offset = 0;
+        std::size_t deferred_topk_ids_offset = 0;
+        std::size_t deferred_topk_weights_offset = 0;
+        std::size_t deferred_topk_slots_offset = 0;
+        std::size_t deferred_miss_flag_offset = 0;
     };
 
     void plan_scratch();
     void load_weights();
+    void init_deferred_miss_buffers();
+    bool can_use_deferred_miss(std::uint32_t n_tokens, bool* out_provably_warm) const;
+    void snapshot_recurrent_state(const Qwen4ExpMetalState& state);
+    void restore_recurrent_state(Qwen4ExpMetalState& state);
+    void encode_full_attention_layer_deferred_miss(void* cmd, std::uint32_t layer,
+                                                   std::uint32_t n_tokens,
+                                                   std::uint32_t start_pos,
+                                                   Qwen4ExpMetalState& state,
+                                                   std::uint32_t active_k = 0u);
+    void encode_hidden_tap_in_cmd(void* cmd, std::uint32_t layer_idx, std::uint32_t n_tokens);
+    bool run_chunk_deferred_miss(std::span<const std::int32_t> chunk,
+                                 std::uint32_t start_pos,
+                                 Qwen4ExpMetalState& state,
+                                 bool provably_warm,
+                                 std::uint32_t active_k = 0u);
 
     // Expert streaming through the Expert Cache / Prefill Staging Ring.
     struct ExpertLoadItem {
@@ -560,6 +596,26 @@ private:
     // Releases (and, when profiling, attributes the GPU time of) the deferred
     // command buffer. Only safe once a later wait on the same queue returned.
     void reap_deferred();
+
+    // Deferred-miss decode & warm small-M verify state (#350).
+    static constexpr std::uint32_t kMaxDeferredM = 8u;
+    bool deferred_miss_decode_ = true;
+    std::uint32_t min_miss_free_tokens_ = 3u;
+    std::uint32_t miss_free_streak_ = 0u;
+    std::uint32_t deferred_miss_passes_ = 0u;
+    std::uint32_t deferred_miss_fallbacks_ = 0u;
+    metal::ZeroCopyBuffer slot_table_gpu_;
+    std::uint64_t slot_table_reserved_ = 0u;
+    std::uint64_t slot_mirror_hook_id_ = 0u;
+    metal::ZeroCopyBuffer deferred_router_buf_;
+    std::uint64_t deferred_router_reserved_ = 0u;
+    struct SsmLayerSnapshot {
+        std::vector<float> conv_state;
+        std::vector<float> ssm_state;
+    };
+    std::vector<SsmLayerSnapshot> ssm_snapshots_;
+    std::vector<std::vector<float>> ple_conv_snapshots_;
+    std::vector<Qwen4ExpMetalState::IndexerLayerState> indexer_snapshots_;
 };
 
 // End-to-end greedy speculative decode session over Qwen4ExpMetalRunner using
