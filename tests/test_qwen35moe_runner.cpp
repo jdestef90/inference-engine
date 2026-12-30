@@ -1582,4 +1582,237 @@ TEST_CASE("Qwen35MoeRunner HiddenStateTap captures exact layer outputs with zero
     CHECK(ledger.reserved_bytes() == 0);
 }
 
+namespace {
+
+// Quantizes FP32 values to Q8_0 blocks (34 bytes per 32 elements: fp16 scale + 32 int8)
+// and also returns the dequantized FP16 values so fused Q8_0 and unfused F16 compare
+// against the exact same representable weights.
+std::pair<TensorSpec, TensorSpec> make_q8_0_and_f16_pair(std::string name,
+                                                         std::vector<std::uint64_t> dims,
+                                                         std::mt19937& rng,
+                                                         float scale) {
+    std::size_t n = 1;
+    for (auto d : dims) n *= d;
+    REQUIRE(n % 32 == 0);
+    const std::size_t n_blocks = n / 32;
+    std::uniform_real_distribution<float> dist(-scale, scale);
+
+    std::vector<std::uint8_t> q8_data(n_blocks * 34);
+    std::vector<std::uint8_t> f16_data(n * 2);
+    auto* f16_out = reinterpret_cast<std::uint16_t*>(f16_data.data());
+
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        float vals[32];
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            vals[i] = dist(rng);
+            amax = std::max(amax, std::fabs(vals[i]));
+        }
+        const float d = amax / 127.0f;
+        const std::uint16_t d_f16 = f32_to_f16(d);
+        // Decode exact fp16 scale for symmetric reference.
+        const float d_exact = [d_f16]() -> float {
+            const std::uint32_t s = (d_f16 >> 15) & 1u;
+            const std::uint32_t e = (d_f16 >> 10) & 0x1fu;
+            const std::uint32_t m = d_f16 & 0x3ffu;
+            if (e == 0) return (s ? -1.0f : 1.0f) * std::ldexp(static_cast<float>(m), -24);
+            if (e == 31) return 0.0f;
+            return (s ? -1.0f : 1.0f) * std::ldexp(static_cast<float>(1024u + m),
+                                                   static_cast<int>(e) - 25);
+        }();
+        std::uint8_t* blk = q8_data.data() + b * 34;
+        std::memcpy(blk, &d_f16, 2);
+        for (int i = 0; i < 32; ++i) {
+            const int q = d_exact > 0.0f
+                              ? std::clamp(static_cast<int>(std::lround(vals[i] / d_exact)), -127,
+                                           127)
+                              : 0;
+            blk[2 + i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+            f16_out[b * 32 + i] = f32_to_f16(static_cast<float>(q) * d_exact);
+        }
+    }
+    return {
+        {name, dims, GgmlType::Q8_0, std::move(q8_data), 0},
+        {std::move(name), std::move(dims), GgmlType::F16, std::move(f16_data), 0},
+    };
+}
+
+void write_q8_vs_f16_qwen35moe_pair(const std::filesystem::path& q8_path,
+                                    const std::filesystem::path& f16_path) {
+    constexpr std::uint32_t n_q = 4, n_kv = 2, d_head = 128;
+    constexpr std::uint32_t ssm_k = 2, ssm_v = 4, ssm_d = 128;
+    constexpr std::uint32_t ssm_inner = ssm_v * ssm_d;
+    constexpr std::uint32_t ssm_qkv = (2 * ssm_k + ssm_v) * ssm_d;
+    constexpr std::uint32_t vocab = 256;
+    std::mt19937 rng(2026);
+    std::vector<TensorSpec> q8_tensors;
+    std::vector<TensorSpec> f16_tensors;
+    auto push_both = [&](TensorSpec t) {
+        q8_tensors.push_back(t);
+        f16_tensors.push_back(std::move(t));
+    };
+    auto push_pair = [&](std::string name, std::vector<std::uint64_t> dims, float scale) {
+        auto [tq, tf] = make_q8_0_and_f16_pair(std::move(name), std::move(dims), rng, scale);
+        q8_tensors.push_back(std::move(tq));
+        f16_tensors.push_back(std::move(tf));
+    };
+
+    push_both(make_f16_tensor("token_embd.weight", {kDModel, vocab}, rng, 0.05f));
+    push_both(make_f32_tensor("output_norm.weight", {kDModel}, 1.0f));
+    push_pair("output.weight", {kDModel, vocab}, 0.05f);
+
+    for (std::uint32_t l = 0; l < 2; ++l) {
+        std::vector<TensorSpec> common;
+        add_layer_common(common, rng, l, false, false);
+        for (auto& t : common) push_both(std::move(t));
+    }
+
+    // blk.0 SSM (Q8_0 fused rmsnorm+linear projections)
+    push_pair("blk.0.attn_qkv.weight", {kDModel, ssm_qkv}, 0.04f);
+    push_pair("blk.0.attn_gate.weight", {kDModel, ssm_inner}, 0.04f);
+    push_both(make_f32_tensor("blk.0.ssm_a", {ssm_v}, -0.05f));
+    push_both(make_f32_tensor("blk.0.ssm_dt.bias", {ssm_v}, 0.1f));
+    push_pair("blk.0.ssm_alpha.weight", {kDModel, ssm_v}, 0.08f);
+    push_pair("blk.0.ssm_beta.weight", {kDModel, ssm_v}, 0.08f);
+    push_both(make_f32_tensor("blk.0.ssm_conv1d.weight", {4, ssm_qkv}, 0.25f));
+    push_both(make_f32_tensor("blk.0.ssm_norm.weight", {ssm_d}, 1.0f));
+    push_both(make_f16_tensor("blk.0.ssm_out.weight", {ssm_inner, kDModel}, rng, 0.04f));
+
+    // blk.1 full attention (Q8_0 fused rmsnorm+linear projections)
+    push_pair("blk.1.attn_q.weight", {kDModel, n_q * d_head * 2}, 0.04f);
+    push_pair("blk.1.attn_k.weight", {kDModel, n_kv * d_head}, 0.04f);
+    push_pair("blk.1.attn_v.weight", {kDModel, n_kv * d_head}, 0.04f);
+    push_both(make_f16_tensor("blk.1.attn_output.weight", {n_q * d_head, kDModel}, rng, 0.04f));
+    push_both(make_f32_tensor("blk.1.attn_q_norm.weight", {d_head}, 1.0f));
+    push_both(make_f32_tensor("blk.1.attn_k_norm.weight", {d_head}, 1.0f));
+
+    auto write_gguf = [&](const std::filesystem::path& path, std::vector<TensorSpec>& tensors) {
+        std::vector<std::uint8_t> hdr;
+        append_u32(hdr, 0x46554747u);
+        append_u32(hdr, 3u);
+        append_u64(hdr, tensors.size());
+        append_u64(hdr, 0);
+        append_kv_str(hdr, "general.architecture", "qwen35moe");
+        append_kv_u32(hdr, "qwen35moe.block_count", 3);
+        append_kv_u32(hdr, "qwen35moe.nextn_predict_layers", 1);
+        append_kv_u32(hdr, "qwen35moe.context_length", 8192);
+        append_kv_u32(hdr, "qwen35moe.embedding_length", kDModel);
+        append_kv_u32(hdr, "qwen35moe.expert_count", kExperts);
+        append_kv_u32(hdr, "qwen35moe.expert_used_count", kTopK);
+        append_kv_u32(hdr, "qwen35moe.expert_feed_forward_length", kExpertFF);
+        append_kv_u32(hdr, "qwen35moe.expert_shared_feed_forward_length", kSharedFF);
+        append_kv_u32(hdr, "qwen35moe.attention.head_count", n_q);
+        append_kv_u32(hdr, "qwen35moe.attention.head_count_kv", n_kv);
+        append_kv_u32(hdr, "qwen35moe.attention.key_length", d_head);
+        append_kv_u32(hdr, "qwen35moe.attention.value_length", d_head);
+        append_kv_f32(hdr, "qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
+        append_kv_u32(hdr, "qwen35moe.full_attention_interval", 2);
+        append_kv_f32(hdr, "qwen35moe.rope.freq_base", 10000000.0f);
+        append_kv_u32(hdr, "qwen35moe.rope.dimension_count", 64);
+        append_kv_u32(hdr, "qwen35moe.ssm.conv_kernel", 4);
+        append_kv_u32(hdr, "qwen35moe.ssm.state_size", ssm_d);
+        append_kv_u32(hdr, "qwen35moe.ssm.group_count", ssm_k);
+        append_kv_u32(hdr, "qwen35moe.ssm.time_step_rank", ssm_v);
+        append_kv_u32(hdr, "tokenizer.ggml.eos_token_id", 255);
+        const std::uint64_t kv_count = 22;
+        std::memcpy(hdr.data() + 16, &kv_count, 8);
+
+        std::uint64_t cur_off = 0;
+        for (auto& t : tensors) {
+            cur_off = (cur_off + 31ULL) & ~31ULL;
+            t.offset = cur_off;
+            cur_off += t.data.size();
+            append_str(hdr, t.name);
+            append_u32(hdr, static_cast<std::uint32_t>(t.dims.size()));
+            for (auto d : t.dims) append_u64(hdr, d);
+            append_u32(hdr, static_cast<std::uint32_t>(t.type));
+            append_u64(hdr, t.offset);
+        }
+        while (hdr.size() % 32 != 0) hdr.push_back(0);
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(hdr.data()),
+                  static_cast<std::streamsize>(hdr.size()));
+        std::vector<std::uint8_t> payload(cur_off, 0);
+        for (const auto& t : tensors) {
+            std::memcpy(payload.data() + t.offset, t.data.data(), t.data.size());
+        }
+        out.write(reinterpret_cast<const char*>(payload.data()),
+                  static_cast<std::streamsize>(payload.size()));
+    };
+
+    write_gguf(q8_path, q8_tensors);
+    write_gguf(f16_path, f16_tensors);
+}
+
+} // namespace
+
+TEST_CASE("Qwen35MoeRunner fused RMSNorm linear parity and dispatch reduction across M=1,4,8 (#353)") {
+    TempFile q8_tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_rmsnorm_q8.gguf"};
+    TempFile f16_tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_rmsnorm_f16.gguf"};
+    write_q8_vs_f16_qwen35moe_pair(q8_tmp.path, f16_tmp.path);
+
+    auto q8_pack = m1infer::weights::WeightPack::open(q8_tmp.path);
+    auto f16_pack = m1infer::weights::WeightPack::open(f16_tmp.path);
+    auto q8_cfg = Qwen35Config::from_weight_pack(q8_pack);
+    auto f16_cfg = Qwen35Config::from_weight_pack(f16_pack);
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+
+    MemoryLedger q8_ledger(13.5), f16_ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.expert_cache_capacity_bytes_override = 32ULL * slot_bytes;
+    auto q8_pool = ExpertStreamedModelPool::load(q8_pack, q8_ledger, lopts);
+    auto f16_pool = ExpertStreamedModelPool::load(f16_pack, f16_ledger, lopts);
+
+    Qwen35MoeRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 64;
+    ropts.pipeline_expert_io = false;
+    auto q8_runner = std::make_unique<Qwen35MoeRunner>(q8_pool, q8_cfg, &q8_ledger, ropts);
+    auto f16_runner = std::make_unique<Qwen35MoeRunner>(f16_pool, f16_cfg, &f16_ledger, ropts);
+
+    const std::vector<std::int32_t> prompt = {5, 13, 29, 41, 53};
+    const std::vector<std::int32_t> batch = {7, 19, 31, 47, 61, 73, 89, 97};
+    const std::uint32_t start_pos = static_cast<std::uint32_t>(prompt.size());
+
+    for (std::uint32_t m : {1u, 4u, 8u}) {
+        CAPTURE(m);
+        auto st_q8 = q8_runner->create_prefix_state(256);
+        auto st_f16 = f16_runner->create_prefix_state(256);
+        q8_runner->prefill(prompt, st_q8, 0);
+        f16_runner->prefill(prompt, st_f16, 0);
+
+        m1infer::metal::set_dispatch_counting(true);
+        m1infer::metal::reset_dispatch_counts();
+        q8_runner->forward_verify_batch(std::span<const std::int32_t>(batch.data(), m),
+                                        start_pos, st_q8);
+        const auto q8_counts = m1infer::metal::dispatch_counts();
+        m1infer::metal::reset_dispatch_counts();
+        f16_runner->forward_verify_batch(std::span<const std::int32_t>(batch.data(), m),
+                                         start_pos, st_f16);
+        const auto f16_counts = m1infer::metal::dispatch_counts();
+        m1infer::metal::set_dispatch_counting(false);
+
+        // Fused RMSNorm+linear eliminates standalone rmsnorm dispatches across layers.
+        CHECK(q8_counts.dispatches < f16_counts.dispatches);
+
+        for (std::uint32_t r = 0; r < m; ++r) {
+            q8_runner->run_lm_head_wait(r);
+            f16_runner->run_lm_head_wait(r);
+            const std::vector<float> got(q8_runner->logits_ptr(),
+                                         q8_runner->logits_ptr() + q8_cfg.vocab_size);
+            const std::vector<float> want(f16_runner->logits_ptr(),
+                                          f16_runner->logits_ptr() + f16_cfg.vocab_size);
+            CHECK(cosine(got, want) >= 0.9999);
+            CHECK(m1infer::test::argmax_of(got) == m1infer::test::argmax_of(want));
+        }
+    }
+
+    q8_runner.reset();
+    f16_runner.reset();
+    q8_pool.unload();
+    f16_pool.unload();
+    CHECK(q8_ledger.reserved_bytes() == 0);
+    CHECK(f16_ledger.reserved_bytes() == 0);
+}
+
 } // namespace

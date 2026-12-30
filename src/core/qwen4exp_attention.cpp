@@ -276,30 +276,39 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
     void* x_buf = chunk.mtl_buffer;
     const std::size_t x_off = chunk.offset;
 
-    // 1. Pre-attention RMSNorm (standalone contract only: the trunk input is
-    //    already normalized by the Hyper-Connection mixer).
-    const void* norm_buf = x_buf;
-    std::size_t norm_off = x_off;
-    if (pre_norm_) {
-        kernels_.encode_rmsnorm(cmd_buf,
-                                x_buf, x_off,
-                                weights.attn_norm.mtl_buffer, weights.attn_norm.offset,
-                                sb, off_norm_,
-                                M, cfg_.d_model, cfg_.rms_norm_eps,
-                                /*weight_offset=*/0.0f,
-                                /*x_is_f16=*/true, /*weight_is_f16=*/false,
-                                /*out_is_f16=*/true);
-        norm_buf = sb;
-        norm_off = off_norm_;
-        kernels_.encode_barrier_if_concurrent(cmd_buf);
-    }
-
-    // 2. Q(+gate) / K / V projections.
-    // Q(+gate) / K / V share the normalized input: one fused dispatch on
-    // decode, the sequential GEMVs on prefill.
+    // 1. Pre-attention RMSNorm + 2. Q(+gate) / K / V projections.
+    // The trunk input is already normalized by the Hyper-Connection mixer
+    // (pre_norm_ == false); on the standalone contract, fuse pre-norm into Q/K/V
+    // for M = 1..8 when all projections support it and no sparse indexer needs
+    // the materialized normalized input.
     const TensorSlice qkv_projs[3] = {weights.attn_q, weights.attn_k, weights.attn_v};
     const std::size_t qkv_y[3] = {off_q_gate_, off_k_, off_v_};
-    encode_linear_multi(kernels_, cmd_buf, qkv_projs, qkv_y, 3, sb, norm_buf, norm_off, M);
+    const void* norm_buf = x_buf;
+    std::size_t norm_off = x_off;
+    if (pre_norm_ && indexer == nullptr && can_fuse_rmsnorm_linear(qkv_projs, 3, M)) {
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            encode_rmsnorm_linear(kernels_, cmd_buf, qkv_projs[i], x_buf, x_off, weights.attn_norm,
+                                  nullptr, 0, sb, qkv_y[i], M, cfg_.rms_norm_eps);
+        }
+    } else {
+        if (pre_norm_) {
+            kernels_.encode_rmsnorm(cmd_buf,
+                                    x_buf, x_off,
+                                    weights.attn_norm.mtl_buffer, weights.attn_norm.offset,
+                                    sb, off_norm_,
+                                    M, cfg_.d_model, cfg_.rms_norm_eps,
+                                    /*weight_offset=*/0.0f,
+                                    /*x_is_f16=*/true, /*weight_is_f16=*/false,
+                                    /*out_is_f16=*/true);
+            norm_buf = sb;
+            norm_off = off_norm_;
+            kernels_.encode_barrier_if_concurrent(cmd_buf);
+        }
+
+        // Q(+gate) / K / V share the normalized input: one fused dispatch on
+        // decode, the sequential GEMVs on prefill.
+        encode_linear_multi(kernels_, cmd_buf, qkv_projs, qkv_y, 3, sb, norm_buf, norm_off, M);
+    }
     kernels_.encode_barrier_if_concurrent(cmd_buf);
 
     // 3. Split the interleaved per-head [q, gate] rows.

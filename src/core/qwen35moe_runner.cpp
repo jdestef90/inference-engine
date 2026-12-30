@@ -504,11 +504,17 @@ ActivePrefixState Qwen35MoeRunner::create_prefix_state(std::uint32_t max_seq_len
 void Qwen35MoeRunner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
     const std::size_t row_off =
         off_hidden_ + static_cast<std::size_t>(token_row_idx) * cfg_.d_model * sizeof(std::uint16_t);
-    kernels_.encode_rmsnorm(cmd_buf, scratch_.native_buffer(), row_off, output_norm_.mtl_buffer,
-                            output_norm_.offset, scratch_.native_buffer(), off_norm_, 1,
-                            cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false, true);
-    encode_linear(kernels_, cmd_buf, output_weight_, scratch_.native_buffer(), off_norm_,
-                  scratch_.native_buffer(), off_logits_, 1, true, false);
+    if (can_fuse_rmsnorm_linear(&output_weight_, 1, 1u)) {
+        encode_rmsnorm_linear(kernels_, cmd_buf, output_weight_, scratch_.native_buffer(), row_off,
+                              output_norm_, nullptr, 0, scratch_.native_buffer(), off_logits_, 1,
+                              cfg_.rms_norm_eps, 0.0f, 1.0f, true, false, true, false, true, false);
+    } else {
+        kernels_.encode_rmsnorm(cmd_buf, scratch_.native_buffer(), row_off, output_norm_.mtl_buffer,
+                                output_norm_.offset, scratch_.native_buffer(), off_norm_, 1,
+                                cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false, true);
+        encode_linear(kernels_, cmd_buf, output_weight_, scratch_.native_buffer(), off_norm_,
+                      scratch_.native_buffer(), off_logits_, 1, true, false);
+    }
 }
 
 void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
@@ -520,33 +526,58 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
     void* x_buf = act.mtl_buffer;
     const std::size_t x_off = act.offset;
 
-    kernels_.encode_rmsnorm(cmd_buf, x_buf, x_off, lw.attn_norm.mtl_buffer, lw.attn_norm.offset,
-                            sb, off_norm_, M, cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false,
-                            true);
-    kernels_.encode_barrier_if_concurrent(cmd_buf);
-
     if (!lw.is_full_attention) {
-        {
-            const TensorSlice ws[2] = {lw.attn_qkv, lw.attn_gate};
-            const std::size_t ys[2] = {off_qkv_, off_gate_};
-            encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, M, true, true,
-                                prefill_math);
-        }
-        if (cfg_.uses_fused_ssm_ba) {
-            // One fused linear into [M, 2*n_v], then split the per-group
-            // [b0,b1,a0,a1] layout into natural-order beta/alpha. off_attn_out_
-            // is a safe staging area: it is only written by the GDN op below.
-            encode_linear(kernels_, cmd_buf, lw.ssm_ba, sb, off_norm_, sb, off_attn_out_, M, true,
-                          true, prefill_math);
-            kernels_.encode_barrier_if_concurrent(cmd_buf);
-            const auto ssm = cfg_.ssm_config();
-            kernels_.encode_deinterleave_q_gate(cmd_buf, sb, off_attn_out_, sb, off_beta_, sb,
-                                               off_alpha_, M, ssm.n_k_heads, 2, true);
+        const TensorSlice ssm_fused_ws[3] = {lw.attn_qkv, lw.attn_gate, lw.ssm_ba};
+        const TensorSlice ssm_split_ws[4] = {lw.attn_qkv, lw.attn_gate, lw.ssm_alpha, lw.ssm_beta};
+        const bool fuse_attn_norm =
+            cfg_.uses_fused_ssm_ba
+                ? can_fuse_rmsnorm_linear(ssm_fused_ws, 3, M, prefill_math)
+                : can_fuse_rmsnorm_linear(ssm_split_ws, 4, M, prefill_math);
+        if (fuse_attn_norm) {
+            encode_rmsnorm_linear(kernels_, cmd_buf, lw.attn_qkv, x_buf, x_off, lw.attn_norm,
+                                  nullptr, 0, sb, off_qkv_, M, cfg_.rms_norm_eps);
+            encode_rmsnorm_linear(kernels_, cmd_buf, lw.attn_gate, x_buf, x_off, lw.attn_norm,
+                                  nullptr, 0, sb, off_gate_, M, cfg_.rms_norm_eps);
+            if (cfg_.uses_fused_ssm_ba) {
+                encode_rmsnorm_linear(kernels_, cmd_buf, lw.ssm_ba, x_buf, x_off, lw.attn_norm,
+                                      nullptr, 0, sb, off_attn_out_, M, cfg_.rms_norm_eps);
+                kernels_.encode_barrier_if_concurrent(cmd_buf);
+                const auto ssm = cfg_.ssm_config();
+                kernels_.encode_deinterleave_q_gate(cmd_buf, sb, off_attn_out_, sb, off_beta_, sb,
+                                                   off_alpha_, M, ssm.n_k_heads, 2, true);
+            } else {
+                encode_rmsnorm_linear(kernels_, cmd_buf, lw.ssm_alpha, x_buf, x_off, lw.attn_norm,
+                                      nullptr, 0, sb, off_alpha_, M, cfg_.rms_norm_eps);
+                encode_rmsnorm_linear(kernels_, cmd_buf, lw.ssm_beta, x_buf, x_off, lw.attn_norm,
+                                      nullptr, 0, sb, off_beta_, M, cfg_.rms_norm_eps);
+            }
         } else {
-            encode_linear(kernels_, cmd_buf, lw.ssm_alpha, sb, off_norm_, sb, off_alpha_, M, true,
-                          true, prefill_math);
-            encode_linear(kernels_, cmd_buf, lw.ssm_beta, sb, off_norm_, sb, off_beta_, M, true,
-                          true, prefill_math);
+            kernels_.encode_rmsnorm(cmd_buf, x_buf, x_off, lw.attn_norm.mtl_buffer,
+                                    lw.attn_norm.offset, sb, off_norm_, M, cfg_.d_model,
+                                    cfg_.rms_norm_eps, 0.0f, true, false, true);
+            kernels_.encode_barrier_if_concurrent(cmd_buf);
+            {
+                const TensorSlice ws[2] = {lw.attn_qkv, lw.attn_gate};
+                const std::size_t ys[2] = {off_qkv_, off_gate_};
+                encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, M, true, true,
+                                    prefill_math);
+            }
+            if (cfg_.uses_fused_ssm_ba) {
+                // One fused linear into [M, 2*n_v], then split the per-group
+                // [b0,b1,a0,a1] layout into natural-order beta/alpha. off_attn_out_
+                // is a safe staging area: it is only written by the GDN op below.
+                encode_linear(kernels_, cmd_buf, lw.ssm_ba, sb, off_norm_, sb, off_attn_out_, M,
+                              true, true, prefill_math);
+                kernels_.encode_barrier_if_concurrent(cmd_buf);
+                const auto ssm = cfg_.ssm_config();
+                kernels_.encode_deinterleave_q_gate(cmd_buf, sb, off_attn_out_, sb, off_beta_, sb,
+                                                   off_alpha_, M, ssm.n_k_heads, 2, true);
+            } else {
+                encode_linear(kernels_, cmd_buf, lw.ssm_alpha, sb, off_norm_, sb, off_alpha_, M,
+                              true, true, prefill_math);
+                encode_linear(kernels_, cmd_buf, lw.ssm_beta, sb, off_norm_, sb, off_beta_, M, true,
+                              true, prefill_math);
+            }
         }
         kernels_.encode_barrier_if_concurrent(cmd_buf);
         const std::size_t ssm_idx = state.layer_state_index[lw.layer_idx];
@@ -604,12 +635,26 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
         encode_linear_add(kernels_, cmd_buf, lw.ssm_out, sb, off_attn_out_, x_buf, x_off,
                           sb, off_norm_, M, true, true, prefill_math);
     } else {
-        encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_qkv_, M, true, true,
-                      prefill_math);
-        encode_linear(kernels_, cmd_buf, lw.attn_k, sb, off_norm_, sb, off_k_, M, true, true,
-                      prefill_math);
-        encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M, true, true,
-                      prefill_math);
+        const TensorSlice qkv_ws[3] = {lw.attn_q, lw.attn_k, lw.attn_v};
+        if (can_fuse_rmsnorm_linear(qkv_ws, 3, M, prefill_math)) {
+            encode_rmsnorm_linear(kernels_, cmd_buf, lw.attn_q, x_buf, x_off, lw.attn_norm,
+                                  nullptr, 0, sb, off_qkv_, M, cfg_.rms_norm_eps);
+            encode_rmsnorm_linear(kernels_, cmd_buf, lw.attn_k, x_buf, x_off, lw.attn_norm,
+                                  nullptr, 0, sb, off_k_, M, cfg_.rms_norm_eps);
+            encode_rmsnorm_linear(kernels_, cmd_buf, lw.attn_v, x_buf, x_off, lw.attn_norm,
+                                  nullptr, 0, sb, off_v_, M, cfg_.rms_norm_eps);
+        } else {
+            kernels_.encode_rmsnorm(cmd_buf, x_buf, x_off, lw.attn_norm.mtl_buffer,
+                                    lw.attn_norm.offset, sb, off_norm_, M, cfg_.d_model,
+                                    cfg_.rms_norm_eps, 0.0f, true, false, true);
+            kernels_.encode_barrier_if_concurrent(cmd_buf);
+            encode_linear(kernels_, cmd_buf, lw.attn_q, sb, off_norm_, sb, off_qkv_, M, true, true,
+                          prefill_math);
+            encode_linear(kernels_, cmd_buf, lw.attn_k, sb, off_norm_, sb, off_k_, M, true, true,
+                          prefill_math);
+            encode_linear(kernels_, cmd_buf, lw.attn_v, sb, off_norm_, sb, off_v_, M, true, true,
+                          prefill_math);
+        }
         kernels_.encode_barrier_if_concurrent(cmd_buf);
         kernels_.encode_deinterleave_q_gate(cmd_buf, sb, off_qkv_, sb, off_q_, sb, off_gate_, M,
                                             cfg_.n_q_heads, cfg_.d_head, true);
@@ -2285,11 +2330,17 @@ std::vector<std::int32_t> Qwen35MoeRunner::greedy_verify_rows(std::uint32_t n_ro
 
     void* cmd = kernels_.new_command_buffer();
     void* enc = kernels_.begin_compute_encoder(cmd);
-    kernels_.encode_rmsnorm(enc, sb, off_hidden_, output_norm_.mtl_buffer, output_norm_.offset,
-                            sb, off_norm_, n_rows, cfg_.d_model, cfg_.rms_norm_eps,
-                            0.0f, true, false, true);
-    encode_linear(kernels_, enc, output_weight_, sb, off_norm_, vb, off_v_logits,
-                  n_rows, true, false);
+    if (can_fuse_rmsnorm_linear(&output_weight_, 1, n_rows)) {
+        encode_rmsnorm_linear(kernels_, enc, output_weight_, sb, off_hidden_, output_norm_,
+                              nullptr, 0, vb, off_v_logits, n_rows, cfg_.rms_norm_eps,
+                              0.0f, 1.0f, true, false, true, false, true, false);
+    } else {
+        kernels_.encode_rmsnorm(enc, sb, off_hidden_, output_norm_.mtl_buffer, output_norm_.offset,
+                                sb, off_norm_, n_rows, cfg_.d_model, cfg_.rms_norm_eps,
+                                0.0f, true, false, true);
+        encode_linear(kernels_, enc, output_weight_, sb, off_norm_, vb, off_v_logits,
+                      n_rows, true, false);
+    }
     for (std::uint32_t r = 0; r < n_rows; ++r) {
         const std::size_t row_logits_off = off_v_logits + static_cast<std::size_t>(r) * vocab * sizeof(float);
         const std::size_t row_topk_off = off_v_topk + static_cast<std::size_t>(r) * sizeof(metal::TopKCandidate);
