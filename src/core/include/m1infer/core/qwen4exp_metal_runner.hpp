@@ -5,6 +5,7 @@
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/gdn_rollback.hpp>
 #include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/moe_topk_pruning.hpp>
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/qwen4exp_attention.hpp>
 #include <m1infer/core/qwen4exp_nextn.hpp>
@@ -56,6 +57,9 @@ struct Qwen4ExpMetalRunnerOptions {
     // optimistic single-submission path. 0 forces the attempt on every
     // eligible step (used by forced-miss correctness tests).
     std::uint32_t min_miss_free_tokens = 3;
+    // Opt-in decode-only MoE active-expert (top-k / top-p) pruning (#274/#355).
+    // Default keeps full k_train (lossless, zero output change).
+    MoeTopKConfig moe_topk;
 };
 
 // Mutable per-request state of the Metal Qwen4 trunk. `prefix` addresses the
@@ -157,6 +161,7 @@ public:
     std::uint32_t deferred_miss_passes() const noexcept { return deferred_miss_passes_; }
     std::uint32_t deferred_miss_fallbacks() const noexcept { return deferred_miss_fallbacks_; }
     bool all_experts_resident() const;
+    const MoeTopKConfig& moe_topk() const noexcept { return moe_topk_; }
 
     // The Sparse Attention Indexer's gather-attention kernel supports F16,
     // Q8_0, and Q4_0 (inline dequantization) KV Pages.
@@ -337,6 +342,7 @@ private:
     void plan_scratch();
     void load_weights();
     void init_deferred_miss_buffers();
+    std::uint32_t static_decode_active_k(std::uint32_t layer, std::uint32_t n_tokens) const;
     bool can_use_deferred_miss(std::uint32_t n_tokens, bool* out_provably_warm) const;
     void snapshot_recurrent_state(const Qwen4ExpMetalState& state);
     void restore_recurrent_state(Qwen4ExpMetalState& state);
@@ -393,7 +399,8 @@ private:
     void run_moe_router(std::uint32_t layer, std::uint32_t n_tokens,
                         std::size_t x_ffn_offset, void* enc);
     void run_moe_experts(std::uint32_t layer, std::uint32_t n_tokens,
-                         std::size_t x_ffn_offset, std::size_t slot_table_offset, void* enc);
+                         std::size_t x_ffn_offset, std::size_t slot_table_offset, void* enc,
+                         std::uint32_t active_k = 0u);
     void run_output_head(std::uint32_t token_row, std::vector<float>& logits);
     void run_output_head_batch(std::uint32_t n_rows, std::vector<float>& out_logits);
     void capture_hidden_tap(std::uint32_t layer_idx, std::uint32_t n_tokens);
@@ -601,6 +608,7 @@ private:
     static constexpr std::uint32_t kMaxDeferredM = 8u;
     bool deferred_miss_decode_ = true;
     std::uint32_t min_miss_free_tokens_ = 3u;
+    MoeTopKConfig moe_topk_;
     std::uint32_t miss_free_streak_ = 0u;
     std::uint32_t deferred_miss_passes_ = 0u;
     std::uint32_t deferred_miss_fallbacks_ = 0u;
