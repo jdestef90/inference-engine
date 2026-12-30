@@ -142,11 +142,13 @@ public:
     std::size_t attn_owned_scratch_bytes() const;
     std::size_t gdn_owned_conv_scratch_bytes() const { return gdn_.owned_conv_scratch_bytes(); }
 
-    // The Sparse Attention Indexer's gather-attention kernel supports both F16
-    // and Q8_0 (inline dequantization) KV Pages.
+    // The Sparse Attention Indexer's gather-attention kernel supports F16,
+    // Q8_0, and Q4_0 (inline dequantization) KV Pages.
     bool sparse_indexer_supported() const {
         return cfg_.indexer_head_count > 0 && cfg_.indexer_key_length > 0 &&
-               (kv_type_ == metal::KvQuantType::F16 || kv_type_ == metal::KvQuantType::Q8_0);
+               (kv_type_ == metal::KvQuantType::F16 ||
+                kv_type_ == metal::KvQuantType::Q8_0 ||
+                kv_type_ == metal::KvQuantType::Q4_0);
     }
 
     // Routes PLE table row reads through `cache` (the bounded, ledger-accounted

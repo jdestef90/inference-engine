@@ -109,7 +109,11 @@ PrefixPoolPolicy q4_pool_policy(const Qwen4ExpConfig& cfg,
 
     PrefixPoolPolicy policy;
     policy.page_tokens = q4_page_tokens(pool_cfg);
-    policy.store_kv_quant = PrefixKvQuant::Q8_0;
+    policy.store_kv_quant = pool_cfg.kv_type == metal::KvQuantType::F16
+                                ? PrefixKvQuant::F16
+                                : (pool_cfg.kv_type == metal::KvQuantType::Q4_0
+                                       ? PrefixKvQuant::Q4_0
+                                       : PrefixKvQuant::Q8_0);
     policy.periodic_checkpoint_interval = pool_cfg.periodic_checkpoint_interval;
     policy.abort_checkpoint_min_new_tokens = pool_cfg.abort_checkpoint_min_new_tokens;
     // Qwen4 restores into a fresh branch plan rather than reusing resident pages.
@@ -232,7 +236,7 @@ void Qwen4ExpPrefixPool::copy_kv_page(std::uint32_t src_pid,
             // PagedAttention layout is [page][kv_head][token][d_head], so a
             // partial tail page copies the first `valid_tokens` of every
             // head, not one contiguous prefix of the page.
-            const std::size_t head_row_bytes = q8_0_row_bytes(cfg_.d_head);
+            const std::size_t head_row_bytes = metal::kv_row_bytes(kv_type_, cfg_.d_head);
             const std::size_t head_page_bytes =
                 static_cast<std::size_t>(pages_.page_tokens) * head_row_bytes;
             const std::size_t valid_bytes =

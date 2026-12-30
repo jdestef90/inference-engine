@@ -382,8 +382,10 @@ PrefixPoolPolicy gemma4_pool_policy(const Gemma4Config& cfg,
     }
     policy.kv_layers = cfg.n_layers;
     policy.opaque_layers = cfg.n_swa_layers();
-    policy.store_kv_quant = kv_type == metal::KvQuantType::F16 ? PrefixKvQuant::F16
-                                                              : PrefixKvQuant::Q8_0;
+    policy.store_kv_quant = kv_type == metal::KvQuantType::F16
+                                ? PrefixKvQuant::F16
+                                : (kv_type == metal::KvQuantType::Q4_0 ? PrefixKvQuant::Q4_0
+                                                                       : PrefixKvQuant::Q8_0);
     return policy;
 }
 
@@ -430,9 +432,7 @@ void Gemma4PrefixPool::copy_kv_page(std::uint32_t src_pid,
     }
     for (std::size_t i = 0; i < k_pools_.size(); ++i) {
         const auto& acfg = layer_cfgs_[i];
-        const std::size_t row_bytes = (kv_type_ == metal::KvQuantType::Q8_0)
-            ? (static_cast<std::size_t>(acfg.d_head) / 32u) * 34u
-            : static_cast<std::size_t>(acfg.d_head) * sizeof(std::uint16_t);
+        const std::size_t row_bytes = metal::kv_row_bytes(kv_type_, acfg.d_head);
         const std::size_t head_stride =
             static_cast<std::size_t>(acfg.page_tokens) * row_bytes;
         const std::size_t copy_bytes = static_cast<std::size_t>(valid_tokens) * row_bytes;
@@ -506,9 +506,7 @@ PrefixCheckpointData Gemma4PrefixPool::capture_checkpoint(const ActivePrefixStat
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         if (!cfg_.is_swa(l)) continue;
         const auto& acfg = layer_cfgs_[l];
-        const std::size_t row_bytes = (kv_type_ == metal::KvQuantType::Q8_0)
-            ? (static_cast<std::size_t>(acfg.d_head) / 32u) * 34u
-            : static_cast<std::size_t>(acfg.d_head) * sizeof(std::uint16_t);
+        const std::size_t row_bytes = metal::kv_row_bytes(kv_type_, acfg.d_head);
         const std::size_t head_stride = static_cast<std::size_t>(acfg.page_tokens) * row_bytes;
         std::vector<std::uint8_t> blob;
         blob.reserve(static_cast<std::size_t>(n_tok) * acfg.n_kv_heads * row_bytes * 2);
@@ -547,9 +545,7 @@ void Gemma4PrefixPool::restore_checkpoint(ActivePrefixState& state,
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         if (!cfg_.is_swa(l)) continue;
         const auto& acfg = layer_cfgs_[l];
-        const std::size_t row_bytes = (kv_type_ == metal::KvQuantType::Q8_0)
-            ? (static_cast<std::size_t>(acfg.d_head) / 32u) * 34u
-            : static_cast<std::size_t>(acfg.d_head) * sizeof(std::uint16_t);
+        const std::size_t row_bytes = metal::kv_row_bytes(kv_type_, acfg.d_head);
         const std::size_t head_stride = static_cast<std::size_t>(acfg.page_tokens) * row_bytes;
         const auto& blob = cp.layer_blobs[blob_idx++];
         const std::size_t expected =

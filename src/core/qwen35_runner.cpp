@@ -970,8 +970,10 @@ PrefixPoolPolicy qwen35_pool_policy(const Qwen35Config& cfg,
     }
     policy.kv_layers = n_attn;
     policy.opaque_layers = cfg.n_layers - n_attn;
-    policy.store_kv_quant = kv_type == metal::KvQuantType::F16 ? PrefixKvQuant::F16
-                                                              : PrefixKvQuant::Q8_0;
+    policy.store_kv_quant = kv_type == metal::KvQuantType::F16
+                                ? PrefixKvQuant::F16
+                                : (kv_type == metal::KvQuantType::Q4_0 ? PrefixKvQuant::Q4_0
+                                                                       : PrefixKvQuant::Q8_0);
     return policy;
 }
 
@@ -1017,9 +1019,7 @@ void Qwen35PrefixPool::copy_kv_page(std::uint32_t src_pid,
     if (src_pid >= max_pool_pages_ || dst_pid >= max_pool_pages_) {
         throw std::out_of_range("Qwen35PrefixPool: physical page ID exceeds pool capacity");
     }
-    const std::size_t row_bytes = (kv_type_ == metal::KvQuantType::Q8_0)
-        ? (static_cast<std::size_t>(attn_cfg_.d_head) / 32u) * 34u
-        : static_cast<std::size_t>(attn_cfg_.d_head) * sizeof(std::uint16_t);
+    const std::size_t row_bytes = metal::kv_row_bytes(kv_type_, attn_cfg_.d_head);
     const std::size_t head_stride = static_cast<std::size_t>(attn_cfg_.page_tokens) * row_bytes;
     const std::size_t copy_bytes = static_cast<std::size_t>(valid_tokens) * row_bytes;
     for (std::size_t i = 0; i < k_pools_.size(); ++i) {

@@ -14,6 +14,17 @@ enum class KvQuantType {
     Q4_0,
 };
 
+// Bytes per token row for a single KV head of width `d_head`.
+inline std::size_t kv_row_bytes(KvQuantType kv_type, std::uint32_t d_head) {
+    if (kv_type == KvQuantType::Q8_0) {
+        return (static_cast<std::size_t>(d_head) / 32u) * 34u;
+    }
+    if (kv_type == KvQuantType::Q4_0) {
+        return (static_cast<std::size_t>(d_head) / 32u) * 18u;
+    }
+    return static_cast<std::size_t>(d_head) * sizeof(std::uint16_t);
+}
+
 struct PagedAttentionConfig {
     std::uint32_t n_q_heads = 16;
     std::uint32_t n_kv_heads = 4;

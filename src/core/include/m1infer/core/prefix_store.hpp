@@ -20,6 +20,7 @@ enum class PrefixKvQuant : std::uint32_t {
     Q8_0 = 1,
     F16 = 2,
     F32 = 3,
+    Q4_0 = 4,
 };
 
 struct PrefixStoreScope {

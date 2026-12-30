@@ -1619,7 +1619,8 @@ public:
             if (!st.sparse_indexer_enabled) {
                 st.sparse_indexer_reason =
                     (runner_->kv_type() != metal::KvQuantType::F16 &&
-                     runner_->kv_type() != metal::KvQuantType::Q8_0)
+                     runner_->kv_type() != metal::KvQuantType::Q8_0 &&
+                     runner_->kv_type() != metal::KvQuantType::Q4_0)
                         ? "unsupported KV quant type for sparse gather attention"
                         : "model has no sparse indexer geometry";
             }

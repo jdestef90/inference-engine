@@ -150,9 +150,7 @@ Gemma4KvTailRollback rollback_gemma4_kv_tail_bases(const Gemma4Config& cfg,
     const auto* pt = static_cast<const std::uint32_t*>(state.page_table_buf.contents());
     for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
         const std::uint32_t d_head = cfg.head_dim(l);
-        const std::size_t row_bytes = (state.kv_type == metal::KvQuantType::Q8_0)
-            ? (static_cast<std::size_t>(d_head) / 32u) * 34u
-            : static_cast<std::size_t>(d_head) * sizeof(std::uint16_t);
+        const std::size_t row_bytes = metal::kv_row_bytes(state.kv_type, d_head);
         const std::size_t head_stride = static_cast<std::size_t>(page_tokens) * row_bytes;
         auto* kbase = static_cast<std::uint8_t*>(k_bases[l]);
         auto* vbase = static_cast<std::uint8_t*>(v_bases[l]);

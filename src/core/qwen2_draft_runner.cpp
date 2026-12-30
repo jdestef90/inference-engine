@@ -31,10 +31,7 @@ void mask_qwen2_special_logits(std::span<float> logits) noexcept {
 namespace {
 
 std::size_t kv_row_bytes(const metal::PagedAttentionConfig& acfg) {
-    if (acfg.kv_type == metal::KvQuantType::Q8_0) {
-        return static_cast<std::size_t>(acfg.d_head / 32u) * 34u;
-    }
-    return static_cast<std::size_t>(acfg.d_head) * sizeof(std::uint16_t);
+    return metal::kv_row_bytes(acfg.kv_type, acfg.d_head);
 }
 
 void zero_kv_pool_range(const metal::PagedAttentionConfig& acfg,
