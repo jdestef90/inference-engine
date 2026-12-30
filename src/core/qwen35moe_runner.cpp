@@ -1763,7 +1763,20 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 // event), so this is where a leftover is reaped for errors.
                 drain_pending_io();
                 auto batch = submit_expert_loads(l, items, 0);
-                batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
+                if (pool_->soa_repack_enabled()) {
+                    std::vector<std::uint32_t> soa_slots;
+                    for (const auto& it : items) {
+                        if (it.pool_id == 0u) soa_slots.push_back(it.slot_index);
+                    }
+                    batch.set_on_complete([this, ev, l, soa_slots = std::move(soa_slots)]() {
+                        for (const std::uint32_t slot : soa_slots) {
+                            (void)pool_->repack_expert_slot_soa(l, slot);
+                        }
+                        shared_event_.signal(ev);
+                    });
+                } else {
+                    batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
+                }
 
                 // Wave 1 (immediate): shared expert + cached routed experts.
                 void* cmd1 = kernels_.new_command_buffer();
@@ -2275,6 +2288,7 @@ std::size_t Qwen35MoeRunner::admit_accepted_verify_experts(std::uint32_t accepte
     const std::size_t count = static_cast<std::size_t>(rows) * cfg_.top_k_experts;
     std::vector<ExpertStreamer::Batch> pending;
     pending.reserve(verify_routed_ids_.size());
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> soa_pending;
     for (std::uint32_t l = 0; l < verify_routed_ids_.size(); ++l) {
         if (verify_routed_ids_[l].size() < count) {
             continue;
@@ -2299,11 +2313,26 @@ std::size_t Qwen35MoeRunner::admit_accepted_verify_experts(std::uint32_t accepte
             // so subsequent lookups never read stale victim weights. Submit all
             // layers before waiting so NVMe I/O overlaps across layers.
             pending.push_back(submit_expert_loads(l, items, /*ring_side=*/0u, /*high_priority=*/true));
+            if (pool_->soa_repack_enabled()) {
+                std::vector<std::uint32_t> slots;
+                slots.reserve(items.size());
+                for (const auto& it : items) {
+                    if (it.pool_id == 0u) slots.push_back(it.slot_index);
+                }
+                if (!slots.empty()) {
+                    soa_pending.emplace_back(l, std::move(slots));
+                }
+            }
             admitted += items.size();
         }
     }
     for (auto& batch : pending) {
         batch.wait();
+    }
+    for (const auto& [l, slots] : soa_pending) {
+        for (const std::uint32_t slot : slots) {
+            (void)pool_->repack_expert_slot_soa(l, slot);
+        }
     }
     return admitted;
 }

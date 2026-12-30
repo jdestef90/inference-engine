@@ -994,6 +994,8 @@ private:
 
             core::ExpertStreamedLoadOptions lopts;
             lopts.elastic_staging = true; // ADR-0006 amendment (#340)
+            // Keep false until M>8 prefill gather-GEMM kernels also support SoA (#351/#352).
+            lopts.enable_soa_repack = false;
             lopts.prefix_state_cap_bytes = pinned.total_prefix_cap_bytes;
             moe_pool_ = std::make_unique<core::ExpertStreamedModelPool>(
                 core::ExpertStreamedModelPool::load(pack, ledger_, lopts));
@@ -1744,6 +1746,8 @@ private:
 
             core::ExpertStreamedLoadOptions lopts;
             lopts.elastic_staging = true; // ADR-0006 amendment (#340)
+            // Keep false until M>8 prefill gather-GEMM kernels also support SoA (#351/#352).
+            lopts.enable_soa_repack = false;
             lopts.prefix_state_cap_bytes = pinned.total_prefix_cap_bytes;
             // The PLE table is the second NVMe stream: it must never be pinned
             // in the dense pool, or the ~11 GiB table would blow the ledger.

@@ -575,6 +575,7 @@ private:
     bool verify_record_replay_ = false;
     std::vector<std::vector<std::uint32_t>> verify_routed_ids_;
     std::uint32_t verify_routed_tokens_ = 0;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> pending_soa_repacks_;
     std::size_t off_x_attn_ = 0;
     std::size_t off_proj_ = 0;
     std::size_t off_x_ffn_ = 0;

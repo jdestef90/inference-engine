@@ -738,6 +738,14 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
         table[e] = {p.pool_id, mapped};
     }
     pending_batch_ = submit_expert_loads(layer, loads, mode_a ? ring_side : 0u);
+    pending_soa_repacks_.clear();
+    if (pool_->soa_repack_enabled()) {
+        for (const auto& item : loads) {
+            if (item.pool_id == 0u) {
+                pending_soa_repacks_.emplace_back(layer, item.slot_index);
+            }
+        }
+    }
     pending_stream_ = true;
     if (mode_a && layer + 1 < n_trunk_) {
         start_prefetch(layer + 1, ring_side ^ 1u);
@@ -788,9 +796,16 @@ void Qwen4ExpMetalRunner::wait_experts() {
     try {
         pending_batch_.wait();
     } catch (...) {
+        pending_soa_repacks_.clear();
         pending_stream_ = false;
         throw;
     }
+    if (pool_->soa_repack_enabled()) {
+        for (const auto& [layer, slot] : pending_soa_repacks_) {
+            (void)pool_->repack_expert_slot_soa(layer, slot);
+        }
+    }
+    pending_soa_repacks_.clear();
     pending_stream_ = false;
 }
 
