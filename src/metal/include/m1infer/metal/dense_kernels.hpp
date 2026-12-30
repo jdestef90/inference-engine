@@ -476,6 +476,8 @@ public:
                         bool io_is_f16 = false);
 
     // Residual add: out[i] = a[i] + scale * b[i] (FP32 internal math).
+    // When `b_is_f32` is true with `io_is_f16` true, `b` is read as FP32 while
+    // `a` and `out` remain FP16 (single rounding when draining FP32 accumulators).
     void encode_residual_add(void* command_buffer,
                              const void* a_buf,
                              std::size_t a_offset,
@@ -485,7 +487,8 @@ public:
                              std::size_t out_offset,
                              std::uint32_t count,
                              float scale = 1.0f,
-                             bool io_is_f16 = true);
+                             bool io_is_f16 = true,
+                             bool b_is_f32 = false);
 
     // Embedding lookup: dequantizes rows `token_ids[0..n_tokens)` from `embd_buf`
     // ([vocab_size, n_embd] row-major in `wtype`) into `out_buf` ([n_tokens, n_embd]).

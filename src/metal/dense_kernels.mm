@@ -1245,7 +1245,8 @@ static void encode_elementwise(void* command_buffer,
                                std::size_t out_offset,
                                std::uint32_t count,
                                float scale,
-                               bool io_is_f16) {
+                               bool io_is_f16,
+                               bool b_is_f32 = false) {
     if (count == 0) {
         return;
     }
@@ -1260,7 +1261,8 @@ static void encode_elementwise(void* command_buffer,
     [enc setBuffer:b offset:b_offset atIndex:1];
     [enc setBuffer:out offset:out_offset atIndex:2];
 
-    ElementwiseParams params{count, scale, io_is_f16 ? 1u : 0u};
+    ElementwiseParams params{count, scale,
+                             (io_is_f16 ? 1u : 0u) | (b_is_f32 ? 2u : 0u)};
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
     constexpr std::uint32_t kThreads = 256;
@@ -1343,11 +1345,12 @@ void DenseKernels::encode_residual_add(void* command_buffer,
                                        std::size_t out_offset,
                                        std::uint32_t count,
                                        float scale,
-                                       bool io_is_f16) {
+                                       bool io_is_f16,
+                                       bool b_is_f32) {
     encode_elementwise(command_buffer,
                        impl_->pso("residual_add_op"),
                        a_buf, a_offset, b_buf, b_offset,
-                       out_buf, out_offset, count, scale, io_is_f16);
+                       out_buf, out_offset, count, scale, io_is_f16, b_is_f32);
 }
 
 std::size_t DenseKernels::topk_scratch_bytes(std::uint32_t vocab_size, std::uint32_t k) {

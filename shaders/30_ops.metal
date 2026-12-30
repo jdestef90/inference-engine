@@ -218,8 +218,9 @@ kernel void residual_add_op(device const void* a [[buffer(0)]],
         return;
     }
     const bool io_f16 = (p.flags & 1u) != 0;
+    const bool b_f32 = (p.flags & 2u) != 0;
     const float va = load_act_f32(a, gid, io_f16);
-    const float vb = load_act_f32(b, gid, io_f16);
+    const float vb = load_act_f32(b, gid, io_f16 && !b_f32);
     store_act_f32(out, gid, va + p.scale * vb, io_f16);
 }
 

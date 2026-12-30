@@ -316,7 +316,8 @@ private:
                           std::uint32_t token_count, std::uint32_t topk, std::size_t ids_off,
                           std::size_t weights_off, std::size_t moe_out_off,
                           std::uint32_t ring_side, std::size_t slot_table_off,
-                          std::size_t slots_off, bool force_prefill = false);
+                          std::size_t slots_off, bool force_prefill = false,
+                          bool out_is_f16 = true);
     void encode_residual_adds(void* cmd, std::uint32_t chunk_n, bool add_moe_out,
                               bool add_moe_out2);
     void encode_hidden_tap_copy(void* enc, std::uint32_t layer_idx, std::uint32_t chunk_n);

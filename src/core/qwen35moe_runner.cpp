@@ -340,8 +340,10 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     off_ffn_gate_ = off_qkv_;
     off_ffn_up_ = align256(off_ffn_gate_ + M * cfg_.shared_ff * f16);
     off_shared_out_ = cur; cur = align256(cur + M * cfg_.d_model * f16);
-    off_moe_out_ = cur; cur = align256(cur + M * cfg_.d_model * f16);
-    off_moe_out2_ = cur; cur = align256(cur + M * cfg_.d_model * f16);
+    // Sized for FP32 so Mode-A partial-wave accumulation avoids intermediate
+    // FP16 rounding before draining once into FP16 off_hidden_ (#305).
+    off_moe_out_ = cur; cur = align256(cur + M * cfg_.d_model * sizeof(float));
+    off_moe_out2_ = cur; cur = align256(cur + M * cfg_.d_model * sizeof(float));
     off_router_logits_ = cur; cur = align256(cur + M * cfg_.n_experts * sizeof(float));
     off_router_candidates_ = cur;
     cur = align256(cur + 256u * sizeof(metal::TopKCandidate));
@@ -769,7 +771,7 @@ void Qwen35MoeRunner::encode_layer_moe(void* cmd, const LayerView& lw, std::uint
                                        std::size_t ids_off, std::size_t weights_off,
                                        std::size_t moe_out_off, std::uint32_t ring_side,
                                        std::size_t slot_table_off, std::size_t slots_off,
-                                       bool force_prefill) {
+                                       bool force_prefill, bool out_is_f16) {
     void* sb = scratch_.native_buffer();
     moe_kernels_.encode_moe_forward(
         cmd, to_metal_quant(lw.expert_layout.gate_type),
@@ -781,7 +783,7 @@ void Qwen35MoeRunner::encode_layer_moe(void* cmd, const LayerView& lw, std::uint
         lw.expert_layout.up_offset, lw.expert_layout.down_offset, nullptr, 0, sb,
         off_norm_ + static_cast<std::size_t>(token_begin) * cfg_.d_model * sizeof(std::uint16_t),
         sb, ids_off, sb, weights_off, sb, moe_out_off, sb, off_moe_scratch_, token_count,
-        cfg_.n_experts, topk, cfg_.d_model, cfg_.expert_ff, true, true,
+        cfg_.n_experts, topk, cfg_.d_model, cfg_.expert_ff, true, out_is_f16,
         slots_off == kNoTopkSlots ? nullptr : sb, slots_off == kNoTopkSlots ? 0 : slots_off,
         force_prefill, pool_->soa_repack_enabled());
 }
@@ -1344,10 +1346,10 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     encode_layer_moe(enc2, lw, 0, chunk_n, layer_k,
                                      off_prefill_wave_ids_, layer_topk_weights_off, off_moe_out_,
                                      cur_prefetch.side, slot_off, kNoTopkSlots,
-                                     act.prefill_math);
+                                     act.prefill_math, /*out_is_f16=*/!has_tail_waves);
                     // Defer adding into FP16 off_hidden_ until all tail waves
-                    // finish accumulating into off_moe_out_, avoiding repeated
-                    // FP16 residual-stream round-trips.
+                    // finish accumulating in FP32 inside off_moe_out_, avoiding
+                    // intermediate FP16 wave-boundary rounding (#305).
                     if (!has_tail_waves) {
                         encode_residual_adds(enc2, chunk_n, true, false);
                     }
@@ -1406,16 +1408,21 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     encode_layer_moe(enc_tw, lw, 0, chunk_n, layer_k,
                                      off_prefill_wave_ids_, layer_topk_weights_off, dst_moe_off,
                                      cur_prefetch.side, slot_off, kNoTopkSlots,
-                                     act.prefill_math);
+                                     act.prefill_math, /*out_is_f16=*/false);
                     if (has_moe_out) {
                         kernels_.encode_residual_add(enc_tw, scratch_.native_buffer(), off_moe_out_,
                                                      scratch_.native_buffer(), off_moe_out2_,
                                                      scratch_.native_buffer(), off_moe_out_,
-                                                     chunk_n * cfg_.d_model, 1.0f, true);
+                                                     chunk_n * cfg_.d_model, 1.0f,
+                                                     /*io_is_f16=*/false);
                     }
                     has_moe_out = true;
                     if (is_last_tail) {
-                        encode_residual_adds(enc_tw, chunk_n, true, false);
+                        kernels_.encode_residual_add(enc_tw, scratch_.native_buffer(), off_hidden_,
+                                                     scratch_.native_buffer(), off_moe_out_,
+                                                     scratch_.native_buffer(), off_hidden_,
+                                                     chunk_n * cfg_.d_model, 1.0f,
+                                                     /*io_is_f16=*/true, /*b_is_f32=*/true);
                     }
                     kernels_.end_compute_encoder(enc_tw);
                     kernels_.commit_async(cmd_tw);
