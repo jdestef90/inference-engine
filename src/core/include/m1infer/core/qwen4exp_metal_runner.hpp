@@ -337,6 +337,14 @@ private:
         std::vector<float>& out_token_streams,
         bool no_admit = true,
         bool record_replay = true);
+    std::vector<metal::TopKCandidate> eval_topk_verify_batch(
+        std::span<const std::int32_t> tokens,
+        Qwen4ExpMetalState& state,
+        std::uint32_t start_pos,
+        std::uint32_t top_k,
+        std::vector<float>& out_token_streams,
+        bool no_admit = true,
+        bool record_replay = true);
     std::span<const float> last_verify_logits_span(std::uint32_t n_rows) const noexcept;
     void eval_chunk_only_f32(std::span<const std::int32_t> tokens,
                              Qwen4ExpMetalState& state,
@@ -446,6 +454,8 @@ private:
     std::vector<metal::TopKCandidate> run_output_head_topk(std::uint32_t token_row,
                                                            std::uint32_t top_k);
     void run_output_head_batch(std::uint32_t n_rows, std::vector<float>& out_logits);
+    std::vector<metal::TopKCandidate> run_output_head_batch_topk(std::uint32_t n_rows,
+                                                                 std::uint32_t top_k);
     std::vector<std::int32_t> run_output_head_batch_greedy(std::uint32_t n_rows);
     void capture_hidden_tap(std::uint32_t layer_idx, std::uint32_t n_tokens);
 

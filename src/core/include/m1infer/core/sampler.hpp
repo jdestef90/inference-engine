@@ -26,10 +26,40 @@ struct SampleResult {
     bool is_stop = false;
 };
 
+struct TokenProb {
+    std::uint32_t token_id = 0;
+    double prob = 0.0;
+};
+
+struct SpecSampleStepOutcome {
+    bool accepted = false;
+    std::int32_t token_id = -1;
+};
+
 // CPU final sampler operating on the GPU top-k candidate list (<= 256 candidates,
 // ARCHITECTURE.md §6). Guarantees deterministic greedy argmax at temperature <= 0.
 class Sampler {
 public:
+    // Computes the exact normalized post-penalty, post-temperature/top_k/min_p/top_p
+    // sampling distribution over `candidates`. Guarantees non-empty output summing to 1.
+    static std::vector<TokenProb> compute_distribution(
+        std::span<const metal::TopKCandidate> candidates,
+        const SamplingParams& params,
+        std::span<const std::int32_t> recent_tokens);
+
+    // Draws one token from a normalized distribution returned by compute_distribution().
+    static std::int32_t sample_from_distribution(std::span<const TokenProb> dist,
+                                                 std::mt19937_64& rng);
+
+    // Exact lossless Leviathan et al. speculative rejection sampling for one draft token.
+    // When `draft_dist` is empty (e.g. deterministic SuffixDrafter span), treats the draft
+    // as a point mass q(x) = 1[x == drafted_token] (accept prob = p(d), residual = p \ {d}).
+    static SpecSampleStepOutcome verify_speculative_step(
+        std::span<const TokenProb> target_dist,
+        std::int32_t drafted_token,
+        std::span<const TokenProb> draft_dist,
+        std::mt19937_64& rng);
+
     static SampleResult sample(std::span<const metal::TopKCandidate> candidates,
                                const SamplingParams& params,
                                std::span<const std::int32_t> recent_tokens,

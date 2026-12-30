@@ -800,7 +800,8 @@ void GdnReplayRollback::rollback_to(void* cmd_buf,
                                     ActivePrefixState& state,
                                     std::uint32_t accepted,
                                     std::span<std::vector<float>> ple_conv,
-                                    std::vector<std::int32_t>* tokens) {
+                                    std::vector<std::int32_t>* tokens,
+                                    bool keep_record) {
     restore_conv_and_trim(state, accepted, ple_conv, tokens);
     if (accepted < verify_tokens_) {
         for (std::uint32_t i = 0; i < layout_.n_ssm_layers; ++i) {
@@ -817,8 +818,12 @@ void GdnReplayRollback::rollback_to(void* cmd_buf,
                 accepted);
         }
     }
-    has_record_ = false;
-    verify_tokens_ = 0;
+    if (keep_record) {
+        verify_tokens_ = accepted;
+    } else {
+        has_record_ = false;
+        verify_tokens_ = 0;
+    }
 }
 
 } // namespace m1infer::core

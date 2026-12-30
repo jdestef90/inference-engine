@@ -2277,7 +2277,7 @@ void Qwen35MoeRunner::forward_verify_batch(std::span<const std::int32_t> tokens,
 
 void Qwen35MoeRunner::rollback_replay_to(ActivePrefixState& state, std::uint32_t accepted_tokens) {
     void* cmd = kernels_.new_command_buffer();
-    replay_rollback_.rollback_to(cmd, gdn_, state, accepted_tokens);
+    replay_rollback_.rollback_to(cmd, gdn_, state, accepted_tokens, {}, nullptr, /*keep_record=*/true);
     kernels_.commit_and_wait(cmd);
 }
 
@@ -2361,25 +2361,25 @@ void Qwen35MoeRunner::run_lm_head_wait(std::uint32_t token_row_idx) {
     kernels_.commit_and_wait(cmd);
 }
 
-std::vector<std::int32_t> Qwen35MoeRunner::greedy_verify_rows(std::uint32_t n_rows) {
+std::vector<metal::TopKCandidate> Qwen35MoeRunner::topk_verify_rows(std::uint32_t n_rows,
+                                                                    std::uint32_t top_k) {
     if (n_rows == 0u) {
         return {};
     }
     if (n_rows > allocated_max_chunk_tokens_ || n_rows > 8u) {
         throw std::invalid_argument(
-            "Qwen35MoeRunner::greedy_verify_rows: n_rows must be in [1, min(8, max_chunk_tokens)]");
+            "Qwen35MoeRunner::topk_verify_rows: n_rows must be in [1, min(8, max_chunk_tokens)]");
     }
     const std::size_t vocab = cfg_.vocab_size;
-    const std::size_t logits_bytes =
-        ((static_cast<std::size_t>(n_rows) * vocab * sizeof(float)) + 255u) & ~std::size_t(255u);
-    const std::size_t topk_out_bytes =
-        ((static_cast<std::size_t>(n_rows) * sizeof(metal::TopKCandidate)) + 255u) & ~std::size_t(255u);
-    if (verify_lm_cap_rows_ < n_rows) {
+    const std::uint32_t eff_k = std::max<std::uint32_t>(
+        1u, std::min<std::uint32_t>(top_k, std::min<std::uint32_t>(cfg_.vocab_size, 256u)));
+    if (verify_lm_cap_rows_ < n_rows || verify_lm_cap_topk_ < eff_k) {
         const std::uint32_t alloc_rows = std::max(n_rows, 8u);
+        const std::uint32_t alloc_k = std::max(eff_k, 256u);
         const std::size_t alloc_logits =
             ((static_cast<std::size_t>(alloc_rows) * vocab * sizeof(float)) + 255u) & ~std::size_t(255u);
         const std::size_t alloc_topk =
-            ((static_cast<std::size_t>(alloc_rows) * sizeof(metal::TopKCandidate)) + 255u) & ~std::size_t(255u);
+            ((static_cast<std::size_t>(alloc_rows) * alloc_k * sizeof(metal::TopKCandidate)) + 255u) & ~std::size_t(255u);
         const std::uint64_t need = page_align(alloc_logits + alloc_topk);
         verify_lm_buf_.release();
         if (ledger_ != nullptr && verify_lm_reserved_ > 0u) {
@@ -2391,6 +2391,7 @@ std::vector<std::int32_t> Qwen35MoeRunner::greedy_verify_rows(std::uint32_t n_ro
         }
         verify_lm_buf_ = metal::ZeroCopyBuffer(need);
         verify_lm_cap_rows_ = alloc_rows;
+        verify_lm_cap_topk_ = alloc_k;
     }
 
     const std::size_t off_v_logits = 0u;
@@ -2414,21 +2415,26 @@ std::vector<std::int32_t> Qwen35MoeRunner::greedy_verify_rows(std::uint32_t n_ro
     }
     for (std::uint32_t r = 0; r < n_rows; ++r) {
         const std::size_t row_logits_off = off_v_logits + static_cast<std::size_t>(r) * vocab * sizeof(float);
-        const std::size_t row_topk_off = off_v_topk + static_cast<std::size_t>(r) * sizeof(metal::TopKCandidate);
+        const std::size_t row_topk_off =
+            off_v_topk + static_cast<std::size_t>(r) * eff_k * sizeof(metal::TopKCandidate);
         kernels_.encode_topk(enc, vb, row_logits_off, vb, row_topk_off, sb, off_topk_scratch_,
-                             cfg_.vocab_size, 1u, false);
+                             cfg_.vocab_size, eff_k, false);
     }
     kernels_.end_compute_encoder(enc);
     kernels_.commit_and_wait(cmd);
 
     const auto* cands = reinterpret_cast<const metal::TopKCandidate*>(
         static_cast<const std::uint8_t*>(verify_lm_buf_.contents()) + off_v_topk);
-    std::vector<std::int32_t> out(n_rows);
-    for (std::uint32_t r = 0; r < n_rows; ++r) {
-        out[r] = static_cast<std::int32_t>(cands[r].token_id);
+    return std::vector<metal::TopKCandidate>(
+        cands, cands + static_cast<std::size_t>(n_rows) * eff_k);
+}
+
+std::vector<std::int32_t> Qwen35MoeRunner::greedy_verify_rows(std::uint32_t n_rows) {
+    const auto top = topk_verify_rows(n_rows, 1u);
+    std::vector<std::int32_t> out(top.size());
+    for (std::size_t r = 0; r < top.size(); ++r) {
+        out[r] = static_cast<std::int32_t>(top[r].token_id);
     }
-    (void)logits_bytes;
-    (void)topk_out_bytes;
     return out;
 }
 

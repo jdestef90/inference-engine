@@ -323,7 +323,8 @@ public:
                      ActivePrefixState& state,
                      std::uint32_t accepted,
                      std::span<std::vector<float>> ple_conv = {},
-                     std::vector<std::int32_t>* tokens = nullptr);
+                     std::vector<std::int32_t>* tokens = nullptr,
+                     bool keep_record = false);
 
     void commit() noexcept { has_record_ = false; verify_tokens_ = 0; }
     void discard() noexcept { has_record_ = false; verify_tokens_ = 0; }

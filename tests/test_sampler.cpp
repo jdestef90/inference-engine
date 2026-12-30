@@ -148,3 +148,58 @@ TEST_CASE("sample_logits matches an explicit top-k conversion") {
     CHECK(actual.token_id == expected.token_id);
     CHECK(actual.is_stop == expected.is_stop);
 }
+
+TEST_CASE("Sampler::verify_speculative_step preserves exact target distribution for general and point-mass drafts") {
+    using m1infer::core::TokenProb;
+    const std::vector<TokenProb> p = {
+        {10u, 0.50}, {20u, 0.25}, {30u, 0.15}, {40u, 0.10},
+    };
+    const std::vector<TokenProb> q = {
+        {10u, 0.20}, {20u, 0.45}, {30u, 0.25}, {40u, 0.10},
+    };
+
+    constexpr int kTrials = 80000;
+    std::mt19937_64 rng(20261230);
+
+    // Case A: General draft distribution q(x) -> exact Leviathan rejection sampling.
+    std::vector<int> counts_a(4, 0);
+    int accepted_a = 0;
+    for (int t = 0; t < kTrials; ++t) {
+        const std::int32_t d = Sampler::sample_from_distribution(q, rng);
+        const auto res = Sampler::verify_speculative_step(p, d, q, rng);
+        if (res.accepted) ++accepted_a;
+        const std::size_t idx = static_cast<std::size_t>(res.token_id / 10 - 1);
+        REQUIRE(idx < 4);
+        ++counts_a[idx];
+    }
+    for (std::size_t i = 0; i < 4; ++i) {
+        const double emp = static_cast<double>(counts_a[i]) / kTrials;
+        CHECK(emp == doctest::Approx(p[i].prob).epsilon(0.01));
+    }
+    // Theoretical acceptance rate = sum_x min(p(x), q(x)) = 0.20 + 0.25 + 0.15 + 0.10 = 0.70.
+    CHECK(static_cast<double>(accepted_a) / kTrials == doctest::Approx(0.70).epsilon(0.01));
+
+    // Case B: Point-mass deterministic draft (empty draft_dist, e.g. SuffixDrafter).
+    std::vector<int> counts_b(4, 0);
+    int accepted_b = 0;
+    for (int t = 0; t < kTrials; ++t) {
+        const auto res = Sampler::verify_speculative_step(p, 10, {}, rng);
+        if (res.accepted) ++accepted_b;
+        const std::size_t idx = static_cast<std::size_t>(res.token_id / 10 - 1);
+        REQUIRE(idx < 4);
+        ++counts_b[idx];
+    }
+    for (std::size_t i = 0; i < 4; ++i) {
+        const double emp = static_cast<double>(counts_b[i]) / kTrials;
+        CHECK(emp == doctest::Approx(p[i].prob).epsilon(0.01));
+    }
+    CHECK(static_cast<double>(accepted_b) / kTrials == doctest::Approx(0.50).epsilon(0.01));
+
+    // Case C: Identical p == q -> 100% acceptance.
+    for (int t = 0; t < 500; ++t) {
+        const std::int32_t d = Sampler::sample_from_distribution(p, rng);
+        const auto res = Sampler::verify_speculative_step(p, d, p, rng);
+        CHECK(res.accepted);
+        CHECK(res.token_id == d);
+    }
+}

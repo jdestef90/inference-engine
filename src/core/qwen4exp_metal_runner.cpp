@@ -3507,27 +3507,30 @@ void Qwen4ExpMetalRunner::run_output_head_batch(std::uint32_t n_rows,
     out_logits.assign(ptr, ptr + static_cast<std::size_t>(n_rows) * vocab);
 }
 
-std::vector<std::int32_t> Qwen4ExpMetalRunner::run_output_head_batch_greedy(std::uint32_t n_rows) {
+std::vector<metal::TopKCandidate> Qwen4ExpMetalRunner::run_output_head_batch_topk(
+    std::uint32_t n_rows, std::uint32_t top_k) {
     if (n_rows == 0) {
         return {};
     }
+    const std::uint32_t vocab = cfg_.vocab_size;
+    const std::uint32_t eff_k = std::max<std::uint32_t>(1u, std::min(top_k, std::min(vocab, 256u)));
     if (n_rows == 1) {
-        const auto top = run_output_head_topk(0, 1u);
-        return {static_cast<std::int32_t>(top[0].token_id)};
+        return run_output_head_topk(0, eff_k);
     }
     const std::uint32_t hc = cfg_.hyper_connection_count;
     const std::uint32_t d = cfg_.d_model;
-    const std::uint32_t vocab = cfg_.vocab_size;
     constexpr std::size_t f16 = sizeof(std::uint16_t);
     StageProfiler& prof = StageProfiler::instance();
 
-    if (spec_logits_rows_ < n_rows || !spec_topk_buf_.valid() ||
-        spec_topk_buf_.size() < static_cast<std::size_t>(n_rows) * sizeof(metal::TopKCandidate)) {
+    const std::size_t need_topk_bytes =
+        static_cast<std::size_t>(n_rows) * eff_k * sizeof(metal::TopKCandidate);
+    if (spec_logits_rows_ < n_rows) {
         spec_head_buf_ = metal::ZeroCopyBuffer(static_cast<std::size_t>(n_rows) * d * f16);
         spec_logits_buf_ = metal::ZeroCopyBuffer(static_cast<std::size_t>(n_rows) * vocab * sizeof(float));
-        spec_topk_buf_ = metal::ZeroCopyBuffer(
-            std::max<std::size_t>(256u, static_cast<std::size_t>(n_rows) * sizeof(metal::TopKCandidate)));
         spec_logits_rows_ = n_rows;
+    }
+    if (!spec_topk_buf_.valid() || spec_topk_buf_.size() < need_topk_bytes) {
+        spec_topk_buf_ = metal::ZeroCopyBuffer(std::max<std::size_t>(256u, need_topk_bytes));
     }
 
     metal::HyperConnectionConfig hcfg;
@@ -3562,10 +3565,10 @@ std::vector<std::int32_t> Qwen4ExpMetalRunner::run_output_head_batch_greedy(std:
         for (std::uint32_t r = 0; r < n_rows; ++r) {
             const std::size_t row_logits_off = static_cast<std::size_t>(r) * vocab * sizeof(float);
             const std::size_t row_topk_off =
-                static_cast<std::size_t>(r) * sizeof(metal::TopKCandidate);
+                static_cast<std::size_t>(r) * eff_k * sizeof(metal::TopKCandidate);
             kernels_.encode_topk(enc, spec_logits_buf_.native_buffer(), row_logits_off,
                                  spec_topk_buf_.native_buffer(), row_topk_off,
-                                 sb, off_topk_scratch_, vocab, 1u, /*logits_are_f16=*/false);
+                                 sb, off_topk_scratch_, vocab, eff_k, /*logits_are_f16=*/false);
             if (r + 1u < n_rows) {
                 kernels_.encode_barrier(enc);
             }
@@ -3575,9 +3578,15 @@ std::vector<std::int32_t> Qwen4ExpMetalRunner::run_output_head_batch_greedy(std:
     }
     reap_deferred();
     const auto* cands = static_cast<const metal::TopKCandidate*>(spec_topk_buf_.contents());
-    std::vector<std::int32_t> out(n_rows);
-    for (std::uint32_t r = 0; r < n_rows; ++r) {
-        out[r] = static_cast<std::int32_t>(cands[r].token_id);
+    return std::vector<metal::TopKCandidate>(
+        cands, cands + static_cast<std::size_t>(n_rows) * eff_k);
+}
+
+std::vector<std::int32_t> Qwen4ExpMetalRunner::run_output_head_batch_greedy(std::uint32_t n_rows) {
+    const auto top = run_output_head_batch_topk(n_rows, 1u);
+    std::vector<std::int32_t> out(top.size());
+    for (std::size_t r = 0; r < top.size(); ++r) {
+        out[r] = static_cast<std::int32_t>(top[r].token_id);
     }
     return out;
 }
@@ -3712,30 +3721,31 @@ void Qwen4ExpMetalRunner::eval_logits_and_streams_batch_f32(
         out_token_streams.end());
 }
 
-std::vector<std::int32_t> Qwen4ExpMetalRunner::eval_greedy_verify_batch(
+std::vector<metal::TopKCandidate> Qwen4ExpMetalRunner::eval_topk_verify_batch(
     std::span<const std::int32_t> tokens,
     Qwen4ExpMetalState& state,
     std::uint32_t start_pos,
+    std::uint32_t top_k,
     std::vector<float>& out_token_streams,
     bool no_admit,
     bool record_replay) {
     const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());
     if (T == 0) {
         throw std::invalid_argument(
-            "Qwen4ExpMetalRunner::eval_greedy_verify_batch: empty tokens");
+            "Qwen4ExpMetalRunner::eval_topk_verify_batch: empty tokens");
     }
     if (T > max_chunk_tokens_) {
         throw std::invalid_argument(
-            "Qwen4ExpMetalRunner::eval_greedy_verify_batch: batch exceeds max_chunk_tokens");
+            "Qwen4ExpMetalRunner::eval_topk_verify_batch: batch exceeds max_chunk_tokens");
     }
     if (state.prefix.current_seq_len != start_pos ||
         state.tokens.size() != static_cast<std::size_t>(start_pos)) {
         throw std::invalid_argument(
-            "Qwen4ExpMetalRunner::eval_greedy_verify_batch: start_pos mismatch");
+            "Qwen4ExpMetalRunner::eval_topk_verify_batch: start_pos mismatch");
     }
     if (start_pos + T > state.prefix.max_seq_len()) {
         throw std::invalid_argument(
-            "Qwen4ExpMetalRunner::eval_greedy_verify_batch: exceeds state capacity");
+            "Qwen4ExpMetalRunner::eval_topk_verify_batch: exceeds state capacity");
     }
 
     const bool prev_no_admit = std::exchange(verify_no_admit_, no_admit);
@@ -3808,9 +3818,9 @@ std::vector<std::int32_t> Qwen4ExpMetalRunner::eval_greedy_verify_batch(
         }
     }
 
-    // Fuse LM head + per-row GPU argmax directly into joined_cmd_/joined_enc_
-    // (one wait covers the tail layer + LM head + argmax, no 5 MiB logits copy).
-    auto greedy = run_output_head_batch_greedy(T);
+    // Fuse LM head + per-row GPU top-k directly into joined_cmd_/joined_enc_
+    // (one wait covers the tail layer + LM head + top-k, no 5 MiB logits copy).
+    auto topk = run_output_head_batch_topk(T, top_k);
 
     const std::size_t H = static_cast<std::size_t>(cfg_.hyper_connection_count) * cfg_.d_model;
     out_token_streams.resize(static_cast<std::size_t>(T) * H);
@@ -3827,6 +3837,22 @@ std::vector<std::int32_t> Qwen4ExpMetalRunner::eval_greedy_verify_batch(
     state.last_streams.assign(
         out_token_streams.end() - static_cast<std::ptrdiff_t>(H),
         out_token_streams.end());
+    return topk;
+}
+
+std::vector<std::int32_t> Qwen4ExpMetalRunner::eval_greedy_verify_batch(
+    std::span<const std::int32_t> tokens,
+    Qwen4ExpMetalState& state,
+    std::uint32_t start_pos,
+    std::vector<float>& out_token_streams,
+    bool no_admit,
+    bool record_replay) {
+    const auto top = eval_topk_verify_batch(
+        tokens, state, start_pos, /*top_k=*/1u, out_token_streams, no_admit, record_replay);
+    std::vector<std::int32_t> greedy(top.size());
+    for (std::size_t i = 0; i < top.size(); ++i) {
+        greedy[i] = static_cast<std::int32_t>(top[i].token_id);
+    }
     return greedy;
 }
 
@@ -3850,7 +3876,7 @@ void Qwen4ExpMetalRunner::rollback_replay_to(Qwen4ExpMetalState& state,
                                              std::uint32_t accepted_tokens) {
     void* cmd = kernels_.new_command_buffer();
     replay_rollback_.rollback_to(cmd, gdn_, state.prefix, accepted_tokens,
-                                 state.ple_conv, &state.tokens);
+                                 state.ple_conv, &state.tokens, /*keep_record=*/true);
     kernels_.commit_and_wait(cmd);
 }
 

@@ -498,3 +498,128 @@ TEST_CASE("DFlash2Speculator dflash2_stats accumulates K=0 fallback round") {
     CHECK(s.acceptance_rate() == doctest::Approx(0.0));
     CHECK(s.tokens_per_round() == doctest::Approx(1.0));
 }
+
+TEST_CASE("DFlash2Speculator lossless non-greedy sampling accepts, rolls back, and emits bonus") {
+    using m1infer::core::DFlash2SampledDraft;
+    using m1infer::core::SamplingParams;
+    using m1infer::core::TokenProb;
+    using m1infer::metal::TopKCandidate;
+
+    struct SampledMockTarget final : public m1infer::core::DFlash2TargetBackend {
+        std::uint32_t seq_len = 0;
+        std::uint32_t verify_k = 1;
+        std::vector<std::vector<TopKCandidate>> row_cands;
+        std::uint64_t commit_calls = 0;
+        std::uint64_t rollback_calls = 0;
+        std::uint32_t last_rollback_accepted = 0;
+
+        std::uint32_t current_seq_len() const noexcept override { return seq_len; }
+        void set_verify_top_k(std::uint32_t k) noexcept override { verify_k = k; }
+        void forward_verify_batch(std::span<const std::int32_t> tokens, std::uint32_t) override {
+            seq_len += static_cast<std::uint32_t>(tokens.size());
+        }
+        std::int32_t greedy_at_row(std::uint32_t r) override {
+            return static_cast<std::int32_t>(row_cands[r][0].token_id);
+        }
+        std::vector<TopKCandidate> topk_rows(std::uint32_t n_rows, std::uint32_t) override {
+            std::vector<TopKCandidate> flat;
+            const std::size_t width = row_cands[0].size();
+            flat.reserve(static_cast<std::size_t>(n_rows) * width);
+            for (std::uint32_t r = 0; r < n_rows; ++r) {
+                flat.insert(flat.end(), row_cands[r].begin(), row_cands[r].end());
+            }
+            return flat;
+        }
+        std::size_t admit_accepted_verify_experts(std::uint32_t, bool) override { return 0; }
+        void rollback_replay_to(std::uint32_t accepted_tokens) override {
+            ++rollback_calls;
+            last_rollback_accepted = accepted_tokens;
+        }
+        void commit_replay() override { ++commit_calls; }
+        std::int32_t decode_greedy_single(std::int32_t, std::uint32_t) override {
+            ++seq_len;
+            return 99;
+        }
+        std::vector<TopKCandidate> decode_topk_single(std::int32_t, std::uint32_t,
+                                                      std::uint32_t) override {
+            ++seq_len;
+            return {{5.0f, 77u}, {-10.0f, 78u}};
+        }
+    };
+
+    struct SampledMockDraft final : public m1infer::core::DFlash2DraftBackend {
+        DFlash2SampledDraft next;
+        std::uint64_t sampled_calls = 0;
+        std::uint32_t max_draft_tokens() const noexcept override { return 5; }
+        std::vector<std::int32_t> draft_block(std::int32_t, std::uint32_t, std::uint32_t) override {
+            return next.tokens;
+        }
+        DFlash2SampledDraft draft_block_sampled(std::int32_t, std::uint32_t, std::uint32_t,
+                                                const SamplingParams&, std::mt19937_64&,
+                                                std::span<const std::int32_t>) override {
+            ++sampled_calls;
+            return next;
+        }
+        void reset() noexcept override {}
+    };
+
+    SampledMockTarget target;
+    target.seq_len = 3;
+    // Target puts ~100% mass on token 10, 11, 12, bonus 13.
+    target.row_cands = {
+        {{20.0f, 10u}, {-20.0f, 99u}},
+        {{20.0f, 11u}, {-20.0f, 99u}},
+        {{20.0f, 12u}, {-20.0f, 99u}},
+        {{20.0f, 13u}, {-20.0f, 99u}},
+    };
+
+    SampledMockDraft draft;
+    draft.next.tokens = {10, 11, 12};
+    draft.next.slot_probs = {
+        {TokenProb{10u, 1.0}},
+        {TokenProb{11u, 1.0}},
+        {TokenProb{12u, 1.0}},
+    };
+
+    AdaptiveSpecConfig acfg = AdaptiveSpecConfig::dflash2_default();
+    acfg.initial_k = 3;
+    acfg.max_k = 3;
+    SamplingParams sparams;
+    sparams.temperature = 0.8f;
+    sparams.top_p = 0.95f;
+    std::mt19937_64 rng(42);
+
+    DFlash2Speculator spec(target, draft, acfg);
+    spec.set_sampling(&sparams, &rng);
+    CHECK(target.verify_k == m1infer::core::kDefaultTopK);
+    spec.reset(std::vector<std::int32_t>{1, 2, 3}, 4);
+
+    // Round 1: full acceptance + bonus token sampled at temp=0.8.
+    const auto r1 = spec.step(10);
+    CHECK(draft.sampled_calls == 1);
+    CHECK(r1.used_dflash2);
+    CHECK(r1.accepted == 3);
+    CHECK(r1.emitted == std::vector<std::int32_t>{10, 11, 12, 13});
+    CHECK(target.rollback_calls == 0);
+
+    // Round 2: commits previous round's deferred replay, then draft[1] is rejected -> rollback.
+    draft.next.tokens = {10, 99, 12};
+    draft.next.slot_probs = {
+        {TokenProb{10u, 1.0}},
+        {TokenProb{99u, 1.0}},
+        {TokenProb{12u, 1.0}},
+    };
+    const auto r2 = spec.step(10);
+    CHECK(target.commit_calls == 1);
+    CHECK(r2.accepted == 1);
+    CHECK(r2.rolled_back);
+    CHECK(r2.emitted == std::vector<std::int32_t>{10, 11});
+    CHECK(target.rollback_calls == 1);
+    CHECK(target.last_rollback_accepted == 2); // anchor + 1 accepted
+
+    // Mid-round stop-token tail trim right after partial rollback must sub-rollback cleanly.
+    spec.rollback_emitted_tail(0);
+    CHECK(target.rollback_calls == 2);
+    CHECK(target.last_rollback_accepted == 1);
+    CHECK(target.commit_calls == 2);
+}

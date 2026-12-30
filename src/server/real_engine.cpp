@@ -377,15 +377,16 @@ struct Qwen35Traits {
                                     core::ActivePrefixState& state,
                                     std::span<const std::int32_t> prompt_ids,
                                     const std::optional<core::AdaptiveSpecConfig>& spec_config,
-                                    const ResolvedSampling& sampling,
+                                    const ResolvedSampling&,
                                     const core::SamplingParams& params,
+                                    std::mt19937_64& rng,
                                     std::uint32_t, std::uint32_t gen_cap,
                                     std::vector<std::int32_t>& generated,
                                     const GenerationCallbacks& callbacks,
                                     GenerationResult& result,
                                     EmitFn&& emit_token, EnsurePagesFn&& ensure_pages,
                                     std::uint32_t& pos, bool& hit_length, bool& budget_cut) {
-        if (!extra.dflash2_runner || sampling.temperature != 0.0f || generated.empty()) {
+        if (!extra.dflash2_runner || generated.empty()) {
             return false;
         }
         core::AdaptiveSpecConfig k_cfg = resolve_spec_config(
@@ -404,6 +405,7 @@ struct Qwen35Traits {
         core::DFlash2RunnerAdapter draft_adapter(*extra.dflash2_runner, extra.hidden_tap);
         core::Qwen35DFlash2TargetAdapter target_adapter(runner, state, k_cfg.max_k + 1u);
         core::DFlash2Speculator spec(target_adapter, draft_adapter, k_cfg, scfg);
+        spec.set_sampling(&params, &rng);
         spec.reset(prompt_ids, generated.back());
 
         SpecTurnHooks hooks;
@@ -575,6 +577,7 @@ struct Gemma4Traits {
                                     std::span<const std::int32_t>,
                                     const std::optional<core::AdaptiveSpecConfig>&,
                                     const ResolvedSampling&, const core::SamplingParams&,
+                                    std::mt19937_64&,
                                     std::uint32_t, std::uint32_t,
                                     std::vector<std::int32_t>&,
                                     const GenerationCallbacks&, GenerationResult&,
@@ -1245,8 +1248,8 @@ private:
             if (owner_.moe_runner_) {
                 const bool ran = Traits::run_moe_speculative(
                     owner_.extra_, *owner_.moe_runner_, *owner_.prefix_pool_, state_, ids_,
-                    owner_.cfg_.spec_config, dl.sampling, dl.params, dl.prompt_len, dl.gen_cap,
-                    dl.generated, dl.callbacks, dl.result, dl.emit_token,
+                    owner_.cfg_.spec_config, dl.sampling, dl.params, dl.rng, dl.prompt_len,
+                    dl.gen_cap, dl.generated, dl.callbacks, dl.result, dl.emit_token,
                     [this](std::uint32_t target) { ensure_pages(target); }, pos_,
                     dl.hit_length, dl.budget_cut);
                 ran_mtp_ = ran;
@@ -1932,11 +1935,12 @@ private:
         }
 
         bool run_speculative(DecodeLoop& dl) override {
-            if (dl.sampling.temperature != 0.0f || dl.generated.empty()) {
+            if (dl.generated.empty()) {
                 return false;
             }
             if (!owner_.dflash2_runner_) {
-                if (!owner_.nextn_head_ || !owner_.runner_->has_nextn_body() ||
+                if (dl.sampling.temperature != 0.0f ||
+                    !owner_.nextn_head_ || !owner_.runner_->has_nextn_body() ||
                     !owner_.runner_->nextn_enabled()) {
                     return false;
                 }
@@ -2024,6 +2028,7 @@ private:
             core::Qwen4ExpDFlash2TargetAdapter target_adapter(
                 *owner_.runner_, state_, k_cfg.max_k + 1u, nullptr);
             core::DFlash2Speculator spec(target_adapter, draft_adapter, k_cfg, scfg);
+            spec.set_sampling(&dl.params, &dl.rng);
             spec.reset(prompt_ids_, dl.generated.back());
 
             SpecTurnHooks hooks;

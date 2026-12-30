@@ -120,6 +120,12 @@ private:
     std::uint64_t scratch_reserved_ = 0;
 };
 
+struct DFlash2SampledDraft {
+    std::vector<std::int32_t> tokens;
+    // Optional per-slot draft distributions q_s(x); empty means point-mass q(x) = 1[x == d_s].
+    std::vector<std::vector<TokenProb>> slot_probs;
+};
+
 // Abstract draft-side interface for DFlash2Speculator so coexistence policy and
 // rollback can be unit-tested deterministically without a 35B checkpoint.
 class DFlash2DraftBackend {
@@ -129,6 +135,17 @@ public:
     virtual std::vector<std::int32_t> draft_block(std::int32_t anchor_token,
                                                   std::uint32_t anchor_pos,
                                                   std::uint32_t draft_k) = 0;
+    // Optional sampled draft returning tokens + per-slot draft distributions q_s(x).
+    // Default falls back to deterministic draft_block() (point-mass q).
+    virtual DFlash2SampledDraft draft_block_sampled(
+        std::int32_t anchor_token,
+        std::uint32_t anchor_pos,
+        std::uint32_t draft_k,
+        const SamplingParams& /*sampling*/,
+        std::mt19937_64& /*rng*/,
+        std::span<const std::int32_t> /*recent_tokens*/) {
+        return {draft_block(anchor_token, anchor_pos, draft_k), {}};
+    }
     // Notify the draft backend how many leading rows of the latest target HiddenStateTap
     // were accepted (`accepted + 1`) so rejected draft tokens never enter the SWA KV ring.
     virtual void set_pending_tap_tokens(std::uint32_t /*tap_tokens*/) noexcept {}
@@ -141,17 +158,29 @@ class DFlash2TargetBackend {
 public:
     virtual ~DFlash2TargetBackend() = default;
     virtual std::uint32_t current_seq_len() const noexcept = 0;
+    virtual void set_verify_top_k(std::uint32_t /*top_k*/) noexcept {}
     virtual void forward_verify_batch(std::span<const std::int32_t> tokens,
                                       std::uint32_t start_pos) = 0;
     virtual std::int32_t greedy_at_row(std::uint32_t row) = 0;
     // Optional batched greedy argmax across rows [0..n_rows-1]. Returning empty
     // falls back to lazy per-row greedy_at_row().
     virtual std::vector<std::int32_t> greedy_rows(std::uint32_t /*n_rows*/) { return {}; }
+    // Optional batched top-k candidates laid out as [n_rows * top_k] for lossless
+    // non-greedy speculative rejection sampling.
+    virtual std::vector<metal::TopKCandidate> topk_rows(std::uint32_t /*n_rows*/,
+                                                        std::uint32_t /*top_k*/) {
+        return {};
+    }
     virtual std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens,
                                                       bool allow_bg_reload = true) = 0;
     virtual void rollback_replay_to(std::uint32_t accepted_tokens) = 0;
     virtual void commit_replay() = 0;
     virtual std::int32_t decode_greedy_single(std::int32_t token, std::uint32_t pos) = 0;
+    virtual std::vector<metal::TopKCandidate> decode_topk_single(std::int32_t /*token*/,
+                                                                 std::uint32_t /*pos*/,
+                                                                 std::uint32_t /*top_k*/) {
+        return {};
+    }
     virtual double expert_cache_hit_rate() const noexcept { return -1.0; }
 };
 
@@ -207,6 +236,11 @@ public:
         return cfg;
     }
 
+    // Enables lossless non-greedy speculative rejection sampling (Leviathan et al.)
+    // whenever params != nullptr && rng != nullptr && (temperature > 0 or penalties active).
+    // Pass nullptr to stay on the zero-overhead greedy argmax path.
+    void set_sampling(const SamplingParams* params, std::mt19937_64* rng) noexcept;
+
     void reset(std::span<const std::int32_t> prefilled_prefix, std::int32_t pending_token);
 
     DFlash2SpecRoundResult step(std::uint32_t max_new_tokens);
@@ -231,11 +265,14 @@ public:
 
 private:
     void rebuild_suffix_drafter_to_kept_history(std::size_t kept_len);
+    bool use_sampled_verify() const noexcept;
 
     DFlash2TargetBackend& target_;
     DFlash2DraftBackend& draft_;
     AdaptiveDraftController adaptive_k_;
     SuffixDrafter suffix_drafter_;
+    const SamplingParams* sampling_ = nullptr;
+    std::mt19937_64* rng_ = nullptr;
 
     std::uint32_t pos_ = 0;
     std::int32_t pending_token_ = 0;
@@ -258,6 +295,7 @@ private:
     // Metadata for mid-round rollback_emitted_tail().
     bool last_round_valid_ = false;
     bool last_round_used_replay_ = false;
+    bool replay_pending_commit_ = false;
     std::uint32_t last_round_start_pos_ = 0;
     std::uint32_t last_round_accepted_ = 0;
     std::size_t last_round_history_len_before_ = 0;
@@ -277,6 +315,14 @@ public:
     std::vector<std::int32_t> draft_block(std::int32_t anchor_token,
                                           std::uint32_t anchor_pos,
                                           std::uint32_t draft_k) override;
+
+    DFlash2SampledDraft draft_block_sampled(
+        std::int32_t anchor_token,
+        std::uint32_t anchor_pos,
+        std::uint32_t draft_k,
+        const SamplingParams& sampling,
+        std::mt19937_64& rng,
+        std::span<const std::int32_t> recent_tokens) override;
 
     void set_pending_tap_tokens(std::uint32_t tap_tokens) noexcept override {
         pending_tap_tokens_ = tap_tokens;
@@ -310,11 +356,16 @@ public:
                               std::uint32_t start_pos) override;
     std::int32_t greedy_at_row(std::uint32_t row) override;
     std::vector<std::int32_t> greedy_rows(std::uint32_t n_rows) override;
+    std::vector<metal::TopKCandidate> topk_rows(std::uint32_t n_rows,
+                                                std::uint32_t top_k) override;
     std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens,
                                               bool allow_bg_reload = true) override;
     void rollback_replay_to(std::uint32_t accepted_tokens) override;
     void commit_replay() override;
     std::int32_t decode_greedy_single(std::int32_t token, std::uint32_t pos) override;
+    std::vector<metal::TopKCandidate> decode_topk_single(std::int32_t token,
+                                                         std::uint32_t pos,
+                                                         std::uint32_t top_k) override;
     double expert_cache_hit_rate() const noexcept override;
 
 private:
@@ -335,15 +386,23 @@ public:
                                  const ExpertCache* expert_cache = nullptr) noexcept;
 
     std::uint32_t current_seq_len() const noexcept override;
+    void set_verify_top_k(std::uint32_t top_k) noexcept override {
+        verify_top_k_ = std::max<std::uint32_t>(1u, top_k);
+    }
     void forward_verify_batch(std::span<const std::int32_t> tokens,
                               std::uint32_t start_pos) override;
     std::int32_t greedy_at_row(std::uint32_t row) override;
     std::vector<std::int32_t> greedy_rows(std::uint32_t n_rows) override;
+    std::vector<metal::TopKCandidate> topk_rows(std::uint32_t n_rows,
+                                                std::uint32_t top_k) override;
     std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens,
                                               bool allow_bg_reload = true) override;
     void rollback_replay_to(std::uint32_t accepted_tokens) override;
     void commit_replay() override;
     std::int32_t decode_greedy_single(std::int32_t token, std::uint32_t pos) override;
+    std::vector<metal::TopKCandidate> decode_topk_single(std::int32_t token,
+                                                         std::uint32_t pos,
+                                                         std::uint32_t top_k) override;
     double expert_cache_hit_rate() const noexcept override;
     std::span<const float> last_batch_logits() const noexcept;
 
@@ -352,9 +411,12 @@ private:
     Qwen4ExpMetalState& state_;
     std::uint32_t max_verify_tokens_ = 6;
     const ExpertCache* expert_cache_ = nullptr;
+    std::uint32_t verify_top_k_ = 1;
     std::vector<float> batch_streams_;
     std::vector<float> batch_logits_;
     std::vector<std::int32_t> batch_greedy_;
+    std::vector<metal::TopKCandidate> batch_topk_;
+    std::uint32_t batch_topk_width_ = 0;
     std::uint32_t last_verify_rows_ = 0;
 };
 

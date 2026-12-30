@@ -2,6 +2,7 @@
 
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
+#include <m1infer/core/sampler.hpp>
 #include <m1infer/metal/dense_kernels.hpp>
 #include <m1infer/metal/dflash2_kernels.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
@@ -71,10 +72,11 @@ struct SharedTargetViews {
 };
 
 struct DFlash2DraftResult {
-    std::vector<std::int32_t> tokens;          // K drafted token IDs (positions anchor_pos+1 .. anchor_pos+K)
-    std::vector<float> unary_top_logits;       // Selected candidate unary logit per slot
-    double draft_gpu_ms = 0.0;                 // Single-CB GPU time for the draft pass
-    double selector_cpu_ms = 0.0;              // CPU time for 16x16 rank-R transition scoring + walk
+    std::vector<std::int32_t> tokens;                // K drafted token IDs (positions anchor_pos+1 .. anchor_pos+K)
+    std::vector<float> unary_top_logits;             // Selected candidate unary logit per slot
+    std::vector<std::vector<TokenProb>> slot_probs;  // Non-empty in sampled (temp > 0) mode: q_s(x) per slot
+    double draft_gpu_ms = 0.0;                       // Single-CB GPU time for the draft pass
+    double selector_cpu_ms = 0.0;                    // CPU time for 16x16 rank-R transition scoring + walk
 };
 
 struct DFlash2RunnerOptions {
@@ -273,11 +275,16 @@ public:
 
     // Overload allowing caller to restrict ingestion to the first `tap_tokens` accepted rows
     // (<= target_taps.captured_tokens()) so rejected draft tokens never pollute the SWA ring.
+    // When `sampling != nullptr && sampling->temperature > 0 && rng != nullptr`, samples each
+    // slot from the pairwise-adjusted draft distribution and populates `out.slot_probs`.
     DFlash2DraftResult draft_block(std::int32_t anchor_token,
                                    const HiddenStateTap& target_taps,
                                    std::uint32_t tap_tokens,
                                    std::uint32_t anchor_pos,
-                                   std::uint32_t draft_k);
+                                   std::uint32_t draft_k,
+                                   const SamplingParams* sampling = nullptr,
+                                   std::mt19937_64* rng = nullptr,
+                                   std::span<const std::int32_t> recent_tokens = {});
 
     // Overload accepting raw FP16 target taps laid out as [num_taps, tap_tokens, d_model].
     DFlash2DraftResult draft_block(std::int32_t anchor_token,
@@ -345,7 +352,10 @@ private:
                                         std::uint32_t tap_tokens,
                                         std::uint32_t tap_stride_tokens,
                                         std::uint32_t anchor_pos,
-                                        std::uint32_t draft_k);
+                                        std::uint32_t draft_k,
+                                        const SamplingParams* sampling = nullptr,
+                                        std::mt19937_64* rng = nullptr,
+                                        std::span<const std::int32_t> recent_tokens = {});
 
     DFlash2Config cfg_;
     SharedTargetViews target_views_;

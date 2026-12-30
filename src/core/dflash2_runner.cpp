@@ -839,7 +839,10 @@ DFlash2DraftResult DFlash2Runner::draft_block(std::int32_t anchor_token,
                                               const HiddenStateTap& target_taps,
                                               std::uint32_t tap_tokens,
                                               std::uint32_t anchor_pos,
-                                              std::uint32_t draft_k) {
+                                              std::uint32_t draft_k,
+                                              const SamplingParams* sampling,
+                                              std::mt19937_64* rng,
+                                              std::span<const std::int32_t> recent_tokens) {
     if (!target_taps.configured()) {
         throw std::invalid_argument("DFlash2Runner::draft_block: target_taps is not configured");
     }
@@ -850,7 +853,10 @@ DFlash2DraftResult DFlash2Runner::draft_block(std::int32_t anchor_token,
                             n,
                             target_taps.max_tokens(),
                             anchor_pos,
-                            draft_k);
+                            draft_k,
+                            sampling,
+                            rng,
+                            recent_tokens);
 }
 
 DFlash2DraftResult DFlash2Runner::draft_block(std::int32_t anchor_token,
@@ -941,7 +947,10 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
                                                    std::uint32_t tap_tokens,
                                                    std::uint32_t tap_stride_tokens,
                                                    std::uint32_t anchor_pos,
-                                                   std::uint32_t draft_k) {
+                                                   std::uint32_t draft_k,
+                                                   const SamplingParams* sampling,
+                                                   std::mt19937_64* rng,
+                                                   std::span<const std::int32_t> recent_tokens) {
     if (draft_k == 0u || draft_k > cfg_.max_draft_tokens()) {
         throw std::invalid_argument("DFlash2Runner::draft_block: draft_k out of range [1, block_size-1]");
     }
@@ -1292,9 +1301,13 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
     }
 
     // Inline FP16->F32 pairwise transition walk (touches only K * top_k rows of A/B).
+    const bool do_sample = (sampling != nullptr && sampling->temperature > 0.0f && rng != nullptr);
     DFlash2DraftResult out;
     out.tokens.resize(K);
     out.unary_top_logits.resize(K);
+    if (do_sample) {
+        out.slot_probs.resize(K);
+    }
     const bool has_pairwise = (rank > 0u &&
                                selector_a_.size() >= static_cast<std::size_t>(cfg_.vocab_size) * rank &&
                                selector_b_.size() >= static_cast<std::size_t>(cfg_.vocab_size) * rank);
@@ -1302,13 +1315,48 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
     const auto* a_f16 = reinterpret_cast<const _Float16*>(selector_a_.data());
     const auto* b_f16 = reinterpret_cast<const _Float16*>(selector_b_.data());
     std::vector<float> gated_a(has_pairwise ? rank : 0u);
+    std::vector<metal::TopKCandidate> slot_scored;
+    std::vector<std::int32_t> draft_recent;
+    if (do_sample) {
+        slot_scored.resize(top_k);
+        const std::size_t keep_recent = sampling->repeat_last_n;
+        if (keep_recent > 0 && !recent_tokens.empty()) {
+            const std::size_t start = recent_tokens.size() > keep_recent
+                                          ? (recent_tokens.size() - keep_recent)
+                                          : 0;
+            draft_recent.assign(recent_tokens.begin() + static_cast<std::ptrdiff_t>(start),
+                                recent_tokens.end());
+            draft_recent.reserve(draft_recent.size() + K);
+        }
+    }
     std::uint32_t prev_id = static_cast<std::uint32_t>(std::max<std::int32_t>(0, anchor_token));
     for (std::uint32_t slot = 0; slot < K; ++slot) {
         const metal::TopKCandidate* slot_cands = cand_span.data() + static_cast<std::size_t>(slot) * top_k;
         if (!has_pairwise || prev_id >= cfg_.vocab_size) {
-            out.tokens[slot] = static_cast<std::int32_t>(slot_cands[0].token_id);
-            out.unary_top_logits[slot] = slot_cands[0].logit;
-            prev_id = slot_cands[0].token_id;
+            if (do_sample) {
+                auto q_dist = Sampler::compute_distribution(
+                    std::span<const metal::TopKCandidate>(slot_cands, top_k),
+                    *sampling, draft_recent);
+                const std::int32_t chosen = Sampler::sample_from_distribution(q_dist, *rng);
+                out.tokens[slot] = chosen;
+                float u_logit = slot_cands[0].logit;
+                for (std::uint32_t c = 0; c < top_k; ++c) {
+                    if (static_cast<std::int32_t>(slot_cands[c].token_id) == chosen) {
+                        u_logit = slot_cands[c].logit;
+                        break;
+                    }
+                }
+                out.unary_top_logits[slot] = u_logit;
+                out.slot_probs[slot] = std::move(q_dist);
+                prev_id = static_cast<std::uint32_t>(std::max<std::int32_t>(0, chosen));
+                if (sampling->repeat_last_n > 0) {
+                    draft_recent.push_back(chosen);
+                }
+            } else {
+                out.tokens[slot] = static_cast<std::int32_t>(slot_cands[0].token_id);
+                out.unary_top_logits[slot] = slot_cands[0].logit;
+                prev_id = slot_cands[0].token_id;
+            }
             continue;
         }
         const _Float16* a_row = a_f16 + static_cast<std::size_t>(prev_id) * rank;
@@ -1322,26 +1370,56 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
                 gated_a[r] = static_cast<float>(a_row[r]);
             }
         }
-        float best_score = -std::numeric_limits<float>::infinity();
-        std::uint32_t best_idx = 0u;
-        for (std::uint32_t c = 0; c < top_k; ++c) {
-            const std::uint32_t cid = slot_cands[c].token_id;
-            float trans = 0.0f;
-            if (cid < cfg_.vocab_size) {
-                const _Float16* b_row = b_f16 + static_cast<std::size_t>(cid) * rank;
-                for (std::uint32_t r = 0; r < rank; ++r) {
-                    trans += gated_a[r] * static_cast<float>(b_row[r]);
+        if (do_sample) {
+            for (std::uint32_t c = 0; c < top_k; ++c) {
+                const std::uint32_t cid = slot_cands[c].token_id;
+                float trans = 0.0f;
+                if (cid < cfg_.vocab_size) {
+                    const _Float16* b_row = b_f16 + static_cast<std::size_t>(cid) * rank;
+                    for (std::uint32_t r = 0; r < rank; ++r) {
+                        trans += gated_a[r] * static_cast<float>(b_row[r]);
+                    }
+                }
+                slot_scored[c] = {slot_cands[c].logit + trans, cid};
+            }
+            auto q_dist = Sampler::compute_distribution(slot_scored, *sampling, draft_recent);
+            const std::int32_t chosen = Sampler::sample_from_distribution(q_dist, *rng);
+            out.tokens[slot] = chosen;
+            float u_logit = slot_cands[0].logit;
+            for (std::uint32_t c = 0; c < top_k; ++c) {
+                if (static_cast<std::int32_t>(slot_cands[c].token_id) == chosen) {
+                    u_logit = slot_cands[c].logit;
+                    break;
                 }
             }
-            const float total = slot_cands[c].logit + trans;
-            if (total > best_score || (total == best_score && cid < slot_cands[best_idx].token_id)) {
-                best_score = total;
-                best_idx = c;
+            out.unary_top_logits[slot] = u_logit;
+            out.slot_probs[slot] = std::move(q_dist);
+            prev_id = static_cast<std::uint32_t>(std::max<std::int32_t>(0, chosen));
+            if (sampling->repeat_last_n > 0) {
+                draft_recent.push_back(chosen);
             }
+        } else {
+            float best_score = -std::numeric_limits<float>::infinity();
+            std::uint32_t best_idx = 0u;
+            for (std::uint32_t c = 0; c < top_k; ++c) {
+                const std::uint32_t cid = slot_cands[c].token_id;
+                float trans = 0.0f;
+                if (cid < cfg_.vocab_size) {
+                    const _Float16* b_row = b_f16 + static_cast<std::size_t>(cid) * rank;
+                    for (std::uint32_t r = 0; r < rank; ++r) {
+                        trans += gated_a[r] * static_cast<float>(b_row[r]);
+                    }
+                }
+                const float total = slot_cands[c].logit + trans;
+                if (total > best_score || (total == best_score && cid < slot_cands[best_idx].token_id)) {
+                    best_score = total;
+                    best_idx = c;
+                }
+            }
+            out.tokens[slot] = static_cast<std::int32_t>(slot_cands[best_idx].token_id);
+            out.unary_top_logits[slot] = slot_cands[best_idx].logit;
+            prev_id = slot_cands[best_idx].token_id;
         }
-        out.tokens[slot] = static_cast<std::int32_t>(slot_cands[best_idx].token_id);
-        out.unary_top_logits[slot] = slot_cands[best_idx].logit;
-        prev_id = slot_cands[best_idx].token_id;
     }
     const auto t1 = std::chrono::steady_clock::now();
     const double sel_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();

@@ -8,12 +8,12 @@
 
 namespace m1infer::core {
 
-SampleResult Sampler::sample(std::span<const metal::TopKCandidate> candidates,
-                             const SamplingParams& params,
-                             std::span<const std::int32_t> recent_tokens,
-                             std::mt19937_64& rng) {
+std::vector<TokenProb> Sampler::compute_distribution(
+    std::span<const metal::TopKCandidate> candidates,
+    const SamplingParams& params,
+    std::span<const std::int32_t> recent_tokens) {
     if (candidates.empty()) {
-        throw std::invalid_argument("Sampler::sample: empty candidate list");
+        throw std::invalid_argument("Sampler::compute_distribution: empty candidate list");
     }
 
     // Count recent token occurrences within repeat_last_n window.
@@ -61,16 +61,8 @@ SampleResult Sampler::sample(std::span<const metal::TopKCandidate> candidates,
         return a.token_id < b.token_id;
     });
 
-    auto make_result = [&](std::uint32_t id) -> SampleResult {
-        const std::int32_t tid = static_cast<std::int32_t>(id);
-        const bool is_stop = std::find(params.stop_tokens.begin(),
-                                       params.stop_tokens.end(),
-                                       tid) != params.stop_tokens.end();
-        return SampleResult{tid, is_stop};
-    };
-
     if (params.temperature <= 0.0f || active.size() == 1 || params.top_k == 1) {
-        return make_result(active[0].token_id);
+        return {TokenProb{active[0].token_id, 1.0}};
     }
 
     if (params.top_k > 0 && params.top_k < active.size()) {
@@ -87,7 +79,7 @@ SampleResult Sampler::sample(std::span<const metal::TopKCandidate> candidates,
         sum_p += p;
     }
     if (sum_p <= 0.0 || !std::isfinite(sum_p)) {
-        return make_result(active[0].token_id);
+        return {TokenProb{active[0].token_id, 1.0}};
     }
     for (double& p : probs) {
         p /= sum_p;
@@ -121,17 +113,112 @@ SampleResult Sampler::sample(std::span<const metal::TopKCandidate> candidates,
     for (std::size_t i = 0; i < keep; ++i) {
         kept_sum += probs[i];
     }
+    if (kept_sum <= 0.0 || !std::isfinite(kept_sum)) {
+        return {TokenProb{active[0].token_id, 1.0}};
+    }
 
-    std::uniform_real_distribution<double> dist(0.0, kept_sum);
-    const double u = dist(rng);
-    double acc = 0.0;
+    std::vector<TokenProb> out;
+    out.reserve(keep);
     for (std::size_t i = 0; i < keep; ++i) {
-        acc += probs[i];
+        out.push_back({active[i].token_id, probs[i] / kept_sum});
+    }
+    return out;
+}
+
+std::int32_t Sampler::sample_from_distribution(std::span<const TokenProb> dist,
+                                               std::mt19937_64& rng) {
+    if (dist.empty()) {
+        throw std::invalid_argument("Sampler::sample_from_distribution: empty distribution");
+    }
+    if (dist.size() == 1) {
+        return static_cast<std::int32_t>(dist[0].token_id);
+    }
+    double total = 0.0;
+    for (const auto& tp : dist) {
+        total += tp.prob;
+    }
+    if (total <= 0.0 || !std::isfinite(total)) {
+        return static_cast<std::int32_t>(dist[0].token_id);
+    }
+    std::uniform_real_distribution<double> udist(0.0, total);
+    const double u = udist(rng);
+    double acc = 0.0;
+    for (const auto& tp : dist) {
+        acc += tp.prob;
         if (u <= acc) {
-            return make_result(active[i].token_id);
+            return static_cast<std::int32_t>(tp.token_id);
         }
     }
-    return make_result(active[keep - 1].token_id);
+    return static_cast<std::int32_t>(dist.back().token_id);
+}
+
+SpecSampleStepOutcome Sampler::verify_speculative_step(
+    std::span<const TokenProb> target_dist,
+    std::int32_t drafted_token,
+    std::span<const TokenProb> draft_dist,
+    std::mt19937_64& rng) {
+    if (target_dist.empty()) {
+        throw std::invalid_argument("Sampler::verify_speculative_step: empty target_dist");
+    }
+    auto find_prob = [](std::span<const TokenProb> dist, std::uint32_t tid) -> double {
+        for (const auto& tp : dist) {
+            if (tp.token_id == tid) {
+                return tp.prob;
+            }
+        }
+        return 0.0;
+    };
+
+    const std::uint32_t d_id =
+        drafted_token >= 0 ? static_cast<std::uint32_t>(drafted_token) : 0xFFFFFFFFu;
+    const double p_d = find_prob(target_dist, d_id);
+    const bool point_mass_draft = draft_dist.empty();
+    const double q_d = point_mass_draft ? 1.0 : find_prob(draft_dist, d_id);
+
+    double accept_prob = 0.0;
+    if (p_d > 0.0) {
+        accept_prob = (q_d > 0.0) ? std::min(1.0, p_d / q_d) : 1.0;
+    }
+
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    if (accept_prob >= 1.0 || u01(rng) < accept_prob) {
+        return {true, drafted_token};
+    }
+
+    // Rejected: sample replacement token from exact normalized residual max(0, p(x) - q(x)).
+    std::vector<TokenProb> residual;
+    residual.reserve(target_dist.size());
+    double res_sum = 0.0;
+    for (const auto& tp : target_dist) {
+        const double q_x = point_mass_draft
+            ? ((tp.token_id == d_id) ? 1.0 : 0.0)
+            : find_prob(draft_dist, tp.token_id);
+        const double r = tp.prob - q_x;
+        if (r > 0.0) {
+            residual.push_back({tp.token_id, r});
+            res_sum += r;
+        }
+    }
+    if (res_sum > 0.0 && !residual.empty()) {
+        return {false, sample_from_distribution(residual, rng)};
+    }
+    // Floating-point tie fallback (can only occur if p == q up to rounding).
+    return {false, sample_from_distribution(target_dist, rng)};
+}
+
+SampleResult Sampler::sample(std::span<const metal::TopKCandidate> candidates,
+                             const SamplingParams& params,
+                             std::span<const std::int32_t> recent_tokens,
+                             std::mt19937_64& rng) {
+    if (candidates.empty()) {
+        throw std::invalid_argument("Sampler::sample: empty candidate list");
+    }
+    const auto dist = compute_distribution(candidates, params, recent_tokens);
+    const std::int32_t tid = sample_from_distribution(dist, rng);
+    const bool is_stop = std::find(params.stop_tokens.begin(),
+                                   params.stop_tokens.end(),
+                                   tid) != params.stop_tokens.end();
+    return SampleResult{tid, is_stop};
 }
 
 std::vector<metal::TopKCandidate> top_k_candidates(std::span<const float> logits,

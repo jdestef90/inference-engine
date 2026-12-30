@@ -162,8 +162,10 @@ public:
     // Lifecycle hooks used by the shared Warm Prefix Turn (warm_turn.hpp).
     std::uint32_t vocab_size() const { return cfg_.vocab_size; }
     void run_lm_head_wait(std::uint32_t token_row_idx);
-    // Batched greedy LM head + GPU top-1 across hidden rows [0..n_rows-1] in a
+    // Batched LM head + GPU top-k across hidden rows [0..n_rows-1] in a
     // single command buffer (reads output.weight once instead of n_rows times).
+    std::vector<metal::TopKCandidate> topk_verify_rows(std::uint32_t n_rows,
+                                                       std::uint32_t top_k);
     std::vector<std::int32_t> greedy_verify_rows(std::uint32_t n_rows);
     const float* logits_ptr() const;
     std::uint64_t scratch_reserved_bytes() const { return scratch_reserved_; }
@@ -426,9 +428,10 @@ private:
     GdnReplayRollback replay_rollback_;
     metal::ZeroCopyBuffer wy_scratch_;
     std::uint64_t wy_scratch_reserved_ = 0;
-    // Lazily allocated scratch for batched greedy verify LM head (n_rows <= 8).
+    // Lazily allocated scratch for batched verify LM head (n_rows <= 8).
     metal::ZeroCopyBuffer verify_lm_buf_;
     std::uint32_t verify_lm_cap_rows_ = 0;
+    std::uint32_t verify_lm_cap_topk_ = 0;
     std::uint64_t verify_lm_reserved_ = 0;
     std::size_t off_hidden_ = 0, off_norm_ = 0, off_qkv_ = 0, off_q_ = 0, off_gate_ = 0,
         off_k_ = 0, off_v_ = 0, off_alpha_ = 0, off_beta_ = 0, off_attn_out_ = 0, off_logits_ = 0,
