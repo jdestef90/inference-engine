@@ -57,8 +57,13 @@ struct Qwen4ExpSsmLayer::Impl {
     std::size_t off_shexp_up = 0;
     std::size_t off_shared_out = 0;
     std::size_t off_moe_out = 0;
+    std::size_t off_moe_miss_out = 0;
     std::size_t off_topk_ids = 0;
     std::size_t off_topk_weights = 0;
+    std::size_t off_wave1_ids = 0;
+    std::size_t off_wave1_weights = 0;
+    std::size_t off_wave2_ids = 0;
+    std::size_t off_wave2_weights = 0;
     std::size_t off_moe_scratch = 0;
 
     void* gpu() { return scratch_buf; }
@@ -85,6 +90,11 @@ struct Qwen4ExpSsmLayer::Impl {
         std::size_t off_shexp_up = 0;
         std::size_t off_shared_out = 0;
         std::size_t off_moe_out = 0;
+        std::size_t off_moe_miss_out = 0;
+        std::size_t off_wave1_ids = 0;
+        std::size_t off_wave1_weights = 0;
+        std::size_t off_wave2_ids = 0;
+        std::size_t off_wave2_weights = 0;
         std::size_t off_moe_scratch = 0;
         std::size_t total_bytes = 0;
     };
@@ -137,7 +147,12 @@ struct Qwen4ExpSsmLayer::Impl {
         l.off_shexp_gate = take(p2, static_cast<std::size_t>(M) * shared_ff * f16);
         l.off_shexp_up = take(p2, static_cast<std::size_t>(M) * shared_ff * f16);
         l.off_shared_out = take(p2, static_cast<std::size_t>(M) * d * f16);
-        l.off_moe_out = take(p2, static_cast<std::size_t>(M) * d * f16);
+        l.off_moe_out = take(p2, static_cast<std::size_t>(M) * d * f32);
+        l.off_moe_miss_out = take(p2, static_cast<std::size_t>(M) * d * f32);
+        l.off_wave1_ids = take(p2, static_cast<std::size_t>(M) * top_k * sizeof(std::uint32_t));
+        l.off_wave1_weights = take(p2, static_cast<std::size_t>(M) * top_k * f32);
+        l.off_wave2_ids = take(p2, static_cast<std::size_t>(M) * top_k * sizeof(std::uint32_t));
+        l.off_wave2_weights = take(p2, static_cast<std::size_t>(M) * top_k * f32);
         l.off_moe_scratch = take(
             p2, metal::MoEKernels::scratch_bytes(M, n_experts, top_k, d, expert_ff));
 
@@ -186,6 +201,11 @@ struct Qwen4ExpSsmLayer::Impl {
         off_shexp_up = b + l.off_shexp_up;
         off_shared_out = b + l.off_shared_out;
         off_moe_out = b + l.off_moe_out;
+        off_moe_miss_out = b + l.off_moe_miss_out;
+        off_wave1_ids = b + l.off_wave1_ids;
+        off_wave1_weights = b + l.off_wave1_weights;
+        off_wave2_ids = b + l.off_wave2_ids;
+        off_wave2_weights = b + l.off_wave2_weights;
         off_moe_scratch = b + l.off_moe_scratch;
     }
 };
@@ -282,8 +302,17 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     StageProfiler& prof = StageProfiler::instance();
     const std::string mode = M == 1 ? "decode." : "prefill.";
 
-    void* cmd = s.kernels->new_command_buffer();
-    void* enc = s.kernels->begin_concurrent_compute_encoder(cmd);
+    void* cmd = nullptr;
+    void* enc = nullptr;
+    if (M <= 8 && residency.take_joined_cmd_enc) {
+        residency.take_joined_cmd_enc(cmd, enc);
+    }
+    if (cmd != nullptr && enc != nullptr) {
+        s.kernels->encode_barrier(enc);
+    } else {
+        if (cmd == nullptr) cmd = s.kernels->new_command_buffer();
+        enc = s.kernels->begin_concurrent_compute_encoder(cmd);
+    }
     auto barrier = [&](const char* stage) {
         if (prof.enabled()) prof.lap(mode + "ssm." + stage + "_encode");
         s.kernels->encode_barrier(enc);
@@ -369,19 +398,19 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     if (can_fuse_router) {
         encode_linear(*s.kernels, enc, weights.shexp_gate_inp, sb, s.off_x_ffn, sb,
                       s.off_shexp_scalar, M, /*x_is_f16=*/true, /*y_is_f16=*/false);
-        if (prof.enabled()) prof.lap(mode + "ssm.router_encode");
-        s.kernels->end_compute_encoder(enc);
         const bool want_router_dump =
             prof.wants_dump("router") || prof.wants_dump("router_ids") ||
             prof.wants_dump("router_weights");
         s.moe->encode_router_fused(
-            cmd, weights.router.mtl_buffer, weights.router.offset, sb, s.off_x_ffn,
+            enc, weights.router.mtl_buffer, weights.router.offset, sb, s.off_x_ffn,
             /*slot_table_buf=*/nullptr, 0, sb, s.off_topk_ids, sb, s.off_topk_weights,
             /*topk_slots_buf=*/nullptr, 0, /*miss_flag_buf=*/nullptr, 0,
             want_router_dump ? sb : nullptr, want_router_dump ? s.off_router : 0,
             M, s.n_experts, s.d, s.top_k, /*renormalize=*/true, /*active_k=*/0u,
             /*x_is_f16=*/true,
             /*w_is_f16=*/weights.router.qtype == metal::QuantType::F16, /*logit_scale=*/1.0f);
+        if (prof.enabled()) prof.lap(mode + "ssm.router_encode");
+        s.kernels->end_compute_encoder(enc);
     } else {
         encode_linear(*s.kernels, enc, weights.router, sb, s.off_x_ffn, sb, s.off_router, M,
                       /*x_is_f16=*/true, /*y_is_f16=*/false);
@@ -454,11 +483,149 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     }
 
     // ----- Phase 2: shared expert + routed MoE -> HC update(ffn) -----
+    const TensorSlice shexp_projs[2] = {weights.shexp_gate, weights.shexp_up};
+    const std::size_t shexp_y[2] = {s.off_shexp_gate, s.off_shexp_up};
+    const std::uint64_t io_ev =
+        (M <= 8 && residency.pending_io_event) ? residency.pending_io_event() : 0u;
+    const bool use_async_join =
+        M <= 8 && residency.set_joined_cmd_enc && residency.encode_io_wait &&
+        residency.encode_wave_signal && residency.encode_wave_wait;
+
+    if (use_async_join && io_ev != 0u) {
+        // Async NVMe I/O + background SoA repack is in flight on `io_ev`.
+        // Wave 1 (cmd1): launch shared expert + cached routed experts immediately
+        // on GPU while NVMe I/O + SoA repack run in parallel (both M==1 and M=2..8).
+        bool split_waves = false;
+        if (residency.is_expert_missed) {
+            // Both M == 1 and M = 2..8 mask skipped slots with kSkipExpert while
+            // keeping original k_idx positions so M=1 and small-M reduction order match.
+            constexpr std::uint32_t kSkipExpert = 0xFFFFFFFFu;
+            auto* w1_ids = reinterpret_cast<std::uint32_t*>(host + s.off_wave1_ids);
+            auto* w2_ids = reinterpret_cast<std::uint32_t*>(host + s.off_wave2_ids);
+            std::uint32_t n_cached = 0;
+            std::uint32_t n_missed = 0;
+            for (std::uint32_t t = 0; t < M; ++t) {
+                for (std::uint32_t k = 0; k < layer_k; ++k) {
+                    const std::size_t idx = static_cast<std::size_t>(t) * s.top_k + k;
+                    const std::size_t widx = static_cast<std::size_t>(t) * layer_k + k;
+                    const std::uint32_t eid = ids[idx];
+                    if (residency.is_expert_missed(eid)) {
+                        w1_ids[widx] = kSkipExpert;
+                        w2_ids[widx] = eid;
+                        ++n_missed;
+                    } else {
+                        w1_ids[widx] = eid;
+                        w2_ids[widx] = kSkipExpert;
+                        ++n_cached;
+                    }
+                }
+            }
+            split_waves = (n_cached > 0u && n_missed > 0u);
+        }
+
+        void* cmd1 = s.kernels->new_command_buffer();
+        enc = s.kernels->begin_concurrent_compute_encoder(cmd1);
+        encode_linear_multi(*s.kernels, enc, shexp_projs, shexp_y, 2, sb, sb, s.off_x_ffn, M);
+        barrier("shexp_gate_up");
+
+        s.kernels->encode_swiglu(enc, sb, s.off_shexp_gate, sb, s.off_shexp_up, sb,
+                                s.off_shexp_gate, M * s.shared_ff, /*io_is_f16=*/true);
+        barrier("shexp_swiglu");
+
+        encode_linear(*s.kernels, enc, weights.shexp_down, sb, s.off_shexp_gate, sb,
+                      s.off_shared_out, M);
+        barrier("shexp_down");
+
+        s.kernels->encode_row_sigmoid_scale_mul(enc, sb, s.off_shared_out, sb, s.off_shexp_scalar,
+                                               sb, s.off_shared_out, M, s.d, /*io_is_f16=*/true);
+        if (split_waves) {
+            barrier("shexp_scale");
+            s.moe->encode_moe_forward(
+                enc, to_metal_quant(weights.expert_layout.gate_type),
+                to_metal_quant(weights.expert_layout.down_type), metal::MoEActivation::SwiGLU,
+                residency.expert_cache, residency.expert_cache_offset, residency.staging_ring,
+                residency.staging_ring_offset, residency.slot_table, residency.slot_table_offset,
+                residency.slot_stride_bytes, weights.expert_layout.gate_offset,
+                weights.expert_layout.up_offset, weights.expert_layout.down_offset,
+                residency.down_scale, residency.down_scale_offset, sb, s.off_x_ffn, sb,
+                s.off_wave1_ids, sb, s.off_topk_weights,
+                sb, s.off_moe_out, sb, s.off_moe_scratch,
+                M, s.n_experts, layer_k, s.d, s.expert_ff,
+                /*x_is_f16=*/true, /*out_is_f16=*/false,
+                /*topk_slots_buf=*/nullptr, /*topk_slots_offset=*/0, /*force_prefill=*/false,
+                residency.cache_is_soa, /*skip_reduce=*/true);
+        }
+        s.kernels->end_compute_encoder(enc);
+        const std::uint64_t w1_ev = residency.encode_wave_signal(cmd1);
+        s.kernels->commit_async(cmd1);
+        if (residency.defer_ffn_commit) {
+            residency.defer_ffn_commit(cmd1, mode + "ssm.wave1_gpu");
+        } else {
+            s.kernels->release_command_buffer(cmd1);
+        }
+
+        // Wave 2 (cmd2): GPU waits on both `io_ev` (NVMe + SoA repack) and `w1_ev`
+        // (Wave 1 scratch completion), executes missed experts + residual + HC update,
+        // and stays open so layer l+1 appends its Phase 1 directly into cmd2.
+        void* cmd2 = s.kernels->new_command_buffer();
+        residency.encode_io_wait(cmd2, io_ev);
+        residency.encode_wave_wait(cmd2, w1_ev);
+        enc = s.kernels->begin_concurrent_compute_encoder(cmd2);
+        if (split_waves) {
+            s.moe->encode_moe_forward(
+                enc, to_metal_quant(weights.expert_layout.gate_type),
+                to_metal_quant(weights.expert_layout.down_type), metal::MoEActivation::SwiGLU,
+                residency.expert_cache, residency.expert_cache_offset, residency.staging_ring,
+                residency.staging_ring_offset, residency.slot_table, residency.slot_table_offset,
+                residency.slot_stride_bytes, weights.expert_layout.gate_offset,
+                weights.expert_layout.up_offset, weights.expert_layout.down_offset,
+                residency.down_scale, residency.down_scale_offset, sb, s.off_x_ffn, sb,
+                s.off_wave2_ids, sb, s.off_topk_weights,
+                sb, s.off_moe_miss_out, sb, s.off_moe_scratch, M, s.n_experts,
+                layer_k, s.d, s.expert_ff, /*x_is_f16=*/true,
+                /*out_is_f16=*/false, /*topk_slots_buf=*/nullptr, /*topk_slots_offset=*/0,
+                /*force_prefill=*/false, residency.cache_is_soa, /*skip_reduce=*/false,
+                /*reduce_ids_buf=*/sb, /*reduce_ids_offset=*/s.off_topk_ids);
+            barrier("moe_wave2");
+            // Wave 1 and Wave 2 wrote disjoint pairs into scratch y_off and Wave 2's
+            // moe_reduce_tokens reduced all pairs in the exact same order as all-hit.
+            s.kernels->encode_residual_add(enc, sb, s.off_shared_out, sb, s.off_moe_miss_out, sb,
+                                          s.off_moe_out, M * s.d, 1.0f, /*io_is_f16=*/true,
+                                          /*b_is_f32=*/true);
+            barrier("residual");
+        } else {
+            s.moe->encode_moe_forward(
+                enc, to_metal_quant(weights.expert_layout.gate_type),
+                to_metal_quant(weights.expert_layout.down_type), metal::MoEActivation::SwiGLU,
+                residency.expert_cache, residency.expert_cache_offset, residency.staging_ring,
+                residency.staging_ring_offset, residency.slot_table, residency.slot_table_offset,
+                residency.slot_stride_bytes, weights.expert_layout.gate_offset,
+                weights.expert_layout.up_offset, weights.expert_layout.down_offset,
+                residency.down_scale, residency.down_scale_offset, sb, s.off_x_ffn, sb,
+                s.off_topk_ids, sb, s.off_topk_weights, sb, s.off_moe_miss_out, sb, s.off_moe_scratch, M,
+                s.n_experts, layer_k, s.d, s.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/false,
+                /*topk_slots_buf=*/nullptr, /*topk_slots_offset=*/0, /*force_prefill=*/false,
+                residency.cache_is_soa);
+            barrier("moe");
+            s.kernels->encode_residual_add(enc, sb, s.off_shared_out, sb, s.off_moe_miss_out, sb,
+                                          s.off_moe_out, M * s.d, 1.0f, /*io_is_f16=*/true,
+                                          /*b_is_f32=*/true);
+            barrier("residual");
+        }
+
+        if (M <= metal::HyperConnection::kMaxBatchTile) {
+            s.hc->update_from_mix(enc, s.hc_cfg, weights.hc_ffn, streams, sb, 0, s.off_moe_out, M);
+        } else {
+            s.hc->update_batch(enc, s.hc_cfg, weights.hc_ffn, streams, sb, M, 0, s.off_moe_out);
+        }
+        if (prof.enabled()) prof.lap(mode + "ssm.hc_update_ffn_encode");
+        residency.set_joined_cmd_enc(cmd2, enc);
+        return;
+    }
+
     cmd = s.kernels->new_command_buffer();
     enc = s.kernels->begin_concurrent_compute_encoder(cmd);
 
-    const TensorSlice shexp_projs[2] = {weights.shexp_gate, weights.shexp_up};
-    const std::size_t shexp_y[2] = {s.off_shexp_gate, s.off_shexp_up};
     encode_linear_multi(*s.kernels, enc, shexp_projs, shexp_y, 2, sb, sb, s.off_x_ffn, M);
     barrier("shexp_gate_up");
 
@@ -474,7 +641,7 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
                                            sb, s.off_shared_out, M, s.d, /*io_is_f16=*/true);
     barrier("shexp_scale");
 
-    if (residency.wait_experts) {
+    if (!use_async_join && residency.wait_experts) {
         if (prof.enabled()) prof.start();
         residency.wait_experts();
         if (prof.enabled()) prof.lap(mode + "ssm.io_wait");
@@ -487,14 +654,15 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
         residency.slot_stride_bytes, weights.expert_layout.gate_offset,
         weights.expert_layout.up_offset, weights.expert_layout.down_offset,
         residency.down_scale, residency.down_scale_offset, sb, s.off_x_ffn, sb,
-        s.off_topk_ids, sb, s.off_topk_weights, sb, s.off_moe_out, sb, s.off_moe_scratch, M,
-        s.n_experts, layer_k, s.d, s.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true,
+        s.off_topk_ids, sb, s.off_topk_weights, sb, s.off_moe_miss_out, sb, s.off_moe_scratch, M,
+        s.n_experts, layer_k, s.d, s.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/false,
         /*topk_slots_buf=*/nullptr, /*topk_slots_offset=*/0, /*force_prefill=*/false,
         residency.cache_is_soa);
     barrier("moe");
 
-    s.kernels->encode_residual_add(enc, sb, s.off_moe_out, sb, s.off_shared_out, sb,
-                                  s.off_moe_out, M * s.d, 1.0f, /*io_is_f16=*/true);
+    s.kernels->encode_residual_add(enc, sb, s.off_shared_out, sb, s.off_moe_miss_out, sb,
+                                  s.off_moe_out, M * s.d, 1.0f, /*io_is_f16=*/true,
+                                  /*b_is_f32=*/true);
     barrier("residual");
 
     if (M <= metal::HyperConnection::kMaxBatchTile) {
@@ -503,17 +671,23 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
         s.hc->update_batch(enc, s.hc_cfg, weights.hc_ffn, streams, sb, M, 0, s.off_moe_out);
     }
     if (prof.enabled()) prof.lap(mode + "ssm.hc_update_ffn_encode");
-    s.kernels->end_compute_encoder(enc);
-    if (M <= 8 && residency.defer_ffn_commit) {
-        // Decode & small-batch speculative verify (M <= 8): commit without waiting
-        // and hand the buffer to the caller, which reaps it once a later command
-        // buffer on the same queue has completed. One CPU<->GPU round trip saved per layer.
-        s.kernels->commit_async(cmd);
-        residency.defer_ffn_commit(cmd, mode + "ssm.moe_gpu");
-    } else if (prof.enabled()) {
-        prof.lap_gpu(mode + "ssm.moe_gpu", s.kernels->commit_and_wait_gpu_ms(cmd));
+    if (use_async_join) {
+        // All-hit Phase 2: leave `cmd` and `enc` open so layer l+1 appends its Phase 1
+        // directly into the same compute encoder with a free in-encoder barrier.
+        residency.set_joined_cmd_enc(cmd, enc);
     } else {
-        s.kernels->commit_and_wait(cmd);
+        s.kernels->end_compute_encoder(enc);
+        if (M <= 8 && residency.defer_ffn_commit) {
+            // Decode & small-batch speculative verify (M <= 8): commit without waiting
+            // and hand the buffer to the caller, which reaps it once a later command
+            // buffer on the same queue has completed. One CPU<->GPU round trip saved per layer.
+            s.kernels->commit_async(cmd);
+            residency.defer_ffn_commit(cmd, mode + "ssm.moe_gpu");
+        } else if (prof.enabled()) {
+            prof.lap_gpu(mode + "ssm.moe_gpu", s.kernels->commit_and_wait_gpu_ms(cmd));
+        } else {
+            s.kernels->commit_and_wait(cmd);
+        }
     }
 }
 
@@ -538,7 +712,8 @@ void Qwen4ExpSsmLayer::encode_deferred_miss(void* cmd,
                                            std::size_t topk_slots_offset,
                                            void* miss_flag_buf,
                                            std::size_t miss_flag_offset,
-                                           std::uint32_t active_k) {
+                                           std::uint32_t active_k,
+                                           bool is_open_encoder) {
     Impl& s = *impl_;
     if (n_tokens == 0) return;
     if (cmd == nullptr) {
@@ -571,8 +746,8 @@ void Qwen4ExpSsmLayer::encode_deferred_miss(void* cmd,
     void* sb = s.gpu();
     auto* streams = static_cast<std::uint8_t*>(streams_f16);
 
-    // Phase 1: HC(attn) -> qkv_proj -> GDN -> out_proj -> HC update -> HC(ffn) -> shexp gate inp.
-    void* enc = s.kernels->begin_concurrent_compute_encoder(cmd);
+    // Single concurrent compute encoder across Phase 1, fused GPU router, and Phase 2.
+    void* enc = is_open_encoder ? cmd : s.kernels->begin_concurrent_compute_encoder(cmd);
     s.hc->mix_batch(enc, s.hc_cfg, weights.hc_attn, streams, sb, M, 0, s.off_x_attn);
     s.kernels->encode_barrier(enc);
 
@@ -637,11 +812,10 @@ void Qwen4ExpSsmLayer::encode_deferred_miss(void* cmd,
 
     encode_linear(*s.kernels, enc, weights.shexp_gate_inp, sb, s.off_x_ffn, sb,
                   s.off_shexp_scalar, M, /*x_is_f16=*/true, /*y_is_f16=*/false);
-    s.kernels->end_compute_encoder(enc);
-
-    // Fused GPU router: resolves topk_slots against persistent slot_table and sets miss_flag[0..M-1].
+    // Fused GPU router inside the same concurrent encoder: resolves topk_slots
+    // against persistent slot_table and sets miss_flag[0..M-1].
     s.moe->encode_router_fused(
-        cmd, weights.router.mtl_buffer, weights.router.offset, sb, s.off_x_ffn,
+        enc, weights.router.mtl_buffer, weights.router.offset, sb, s.off_x_ffn,
         residency.slot_table, residency.slot_table_offset,
         topk_ids_buf, topk_ids_offset,
         topk_weights_buf, topk_weights_offset,
@@ -652,9 +826,9 @@ void Qwen4ExpSsmLayer::encode_deferred_miss(void* cmd,
         /*x_is_f16=*/true,
         /*w_is_f16=*/weights.router.qtype == metal::QuantType::F16,
         /*logit_scale=*/1.0f);
+    s.kernels->encode_barrier(enc);
 
     // Phase 2: shared expert + routed MoE (via GPU-resolved topk_slots) -> HC update(ffn).
-    enc = s.kernels->begin_concurrent_compute_encoder(cmd);
     const TensorSlice shexp_projs[2] = {weights.shexp_gate, weights.shexp_up};
     const std::size_t shexp_y[2] = {s.off_shexp_gate, s.off_shexp_up};
     encode_linear_multi(*s.kernels, enc, shexp_projs, shexp_y, 2, sb, sb, s.off_x_ffn, M);
@@ -697,7 +871,9 @@ void Qwen4ExpSsmLayer::encode_deferred_miss(void* cmd,
     } else {
         s.hc->update_batch(enc, s.hc_cfg, weights.hc_ffn, streams, sb, M, 0, s.off_moe_out);
     }
-    s.kernels->end_compute_encoder(enc);
+    if (!is_open_encoder) {
+        s.kernels->end_compute_encoder(enc);
+    }
 }
 
 } // namespace m1infer::core

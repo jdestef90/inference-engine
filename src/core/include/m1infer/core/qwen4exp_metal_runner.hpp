@@ -19,6 +19,7 @@
 #include <m1infer/metal/moe_kernels.hpp>
 #include <m1infer/metal/paged_attention.hpp>
 #include <m1infer/metal/ple.hpp>
+#include <m1infer/metal/shared_event_sync.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
 #include <m1infer/metal/sparse_indexer.hpp>
 #include <m1infer/metal/zero_copy_buffer.hpp>
@@ -245,6 +246,13 @@ public:
     // Checkpoint, `abort_decode` preserves completed pages.
     void begin_decode(Qwen4ExpMetalState& state, std::uint64_t branch_id);
     std::vector<float> decode_step(std::int32_t token, Qwen4ExpMetalState& state);
+    std::vector<metal::TopKCandidate> decode_step_topk(std::int32_t token,
+                                                       Qwen4ExpMetalState& state,
+                                                       std::uint32_t top_k = 256u);
+    std::vector<metal::TopKCandidate> eval_topk_f32(std::span<const std::int32_t> tokens,
+                                                    Qwen4ExpMetalState& state,
+                                                    std::uint32_t start_pos = 0,
+                                                    std::uint32_t top_k = 256u);
     void finish_decode(Qwen4ExpMetalState& state,
                        CheckpointKind kind = CheckpointKind::TurnTip);
     void abort_decode(Qwen4ExpMetalState& state);
@@ -269,6 +277,12 @@ public:
     // to avoid duplicate draft compute and memory allocations.
     bool nextn_enabled() const noexcept { return nextn_enabled_; }
     void set_nextn_enabled(bool enabled) noexcept { nextn_enabled_ = enabled; }
+
+    // Reads a single token_embd row directly from the pinned in-RAM dense buffer
+    // (falls back to weights_.read_rows when token_embd is not pinned).
+    void read_token_embd_row_f32(std::int32_t token_id, float* dst) const {
+        read_token_embd_row(token_id, dst);
+    }
 
     // Embedded blk.<nextn> MTP Head body on Metal with paged KV reuse (#306).
     // Weights and expert staging scratch are loaded lazily on first use, so
@@ -316,11 +330,20 @@ private:
                                            std::vector<float>& out_logits,
                                            bool no_admit = false,
                                            bool record_replay = false);
+    std::vector<std::int32_t> eval_greedy_verify_batch(
+        std::span<const std::int32_t> tokens,
+        Qwen4ExpMetalState& state,
+        std::uint32_t start_pos,
+        std::vector<float>& out_token_streams,
+        bool no_admit = true,
+        bool record_replay = true);
+    std::span<const float> last_verify_logits_span(std::uint32_t n_rows) const noexcept;
     void eval_chunk_only_f32(std::span<const std::int32_t> tokens,
                              Qwen4ExpMetalState& state,
                              std::uint32_t start_pos);
     void rollback_replay_to(Qwen4ExpMetalState& state, std::uint32_t accepted_tokens);
-    std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens);
+    std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens,
+                                              bool allow_bg_reload = true);
     std::vector<float> project_lm_head_from_hidden_f32(
         std::span<const float> hidden_f32);
     void ensure_decode_pages(Qwen4ExpMetalState& state, std::uint32_t end_pos);
@@ -365,13 +388,16 @@ private:
                                                    std::uint32_t n_tokens,
                                                    std::uint32_t start_pos,
                                                    Qwen4ExpMetalState& state,
-                                                   std::uint32_t active_k = 0u);
-    void encode_hidden_tap_in_cmd(void* cmd, std::uint32_t layer_idx, std::uint32_t n_tokens);
+                                                   std::uint32_t active_k = 0u,
+                                                   bool is_open_encoder = false);
+    void encode_hidden_tap_in_cmd(void* cmd, std::uint32_t layer_idx, std::uint32_t n_tokens,
+                                  bool is_open_encoder = false);
     bool run_chunk_deferred_miss(std::span<const std::int32_t> chunk,
                                  std::uint32_t start_pos,
                                  Qwen4ExpMetalState& state,
                                  bool provably_warm,
                                  std::uint32_t active_k = 0u);
+    void read_token_embd_row(std::int32_t token_id, float* dst) const;
 
     // Expert streaming through the Expert Cache / Prefill Staging Ring.
     struct ExpertLoadItem {
@@ -417,12 +443,16 @@ private:
                          std::size_t x_ffn_offset, std::size_t slot_table_offset, void* enc,
                          std::uint32_t active_k = 0u);
     void run_output_head(std::uint32_t token_row, std::vector<float>& logits);
+    std::vector<metal::TopKCandidate> run_output_head_topk(std::uint32_t token_row,
+                                                           std::uint32_t top_k);
     void run_output_head_batch(std::uint32_t n_rows, std::vector<float>& out_logits);
+    std::vector<std::int32_t> run_output_head_batch_greedy(std::uint32_t n_rows);
     void capture_hidden_tap(std::uint32_t layer_idx, std::uint32_t n_tokens);
 
     // Lazy scratch for batched speculative verify LM head (0 bytes when inactive).
     metal::ZeroCopyBuffer spec_head_buf_{16};
     metal::ZeroCopyBuffer spec_logits_buf_{16};
+    metal::ZeroCopyBuffer spec_topk_buf_{16};
     std::uint32_t spec_logits_rows_ = 0;
 
     // Lazy Metal bindings & scratch for the embedded blk.<nextn> MTP body (#306).
@@ -465,7 +495,8 @@ private:
         Qwen4ExpNextnInputFormula formula,
         bool run_lm_head,
         std::vector<float>* out_streams,
-        std::vector<float>* out_logits);
+        std::vector<float>* out_logits,
+        std::int32_t* out_top1 = nullptr);
 
     // Host-side PLE helpers. Rows come through the attached PleTableCache when
     // present, otherwise straight from the model file; the table is never
@@ -502,6 +533,8 @@ private:
     metal::HyperConnection hyper_connection_;
     metal::SparseIndexer sparse_indexer_;
     metal::Ple ple_;
+    metal::SharedEventSync shared_event_;
+    metal::SharedEventSync wave_sync_event_;
 
     std::unique_ptr<Qwen4ExpSsmLayer> ssm_layer_;
     std::unique_ptr<Qwen4ExpFullAttentionLayer> attn_layer_;
@@ -550,6 +583,12 @@ private:
     std::uint64_t streams_reserved_ = 0;
     metal::HyperConnectionWeights output_hc_;
     TensorSlice output_weight_;
+    // Direct in-RAM view of token_embd.weight inside pool_->dense_buffer() to
+    // avoid per-token file I/O (~0.58 ms/tok) during decode and verify.
+    const std::uint8_t* token_embd_host_ = nullptr;
+    weights::GgmlType token_embd_type_ = weights::GgmlType::F32;
+    std::size_t token_embd_row_bytes_ = 0;
+    std::uint64_t token_embd_vocab_ = 0;
 
     std::uint32_t n_trunk_ = 0;
     std::uint32_t max_chunk_tokens_ = 0;
@@ -580,6 +619,7 @@ private:
     std::size_t off_proj_ = 0;
     std::size_t off_x_ffn_ = 0;
     std::size_t off_moe_out_ = 0;
+    std::size_t off_moe_miss_out_ = 0;
     std::size_t off_shared_out_ = 0;
     std::size_t off_router_ = 0;
     std::size_t off_shexp_scalar_ = 0;
@@ -587,10 +627,16 @@ private:
     std::size_t off_shexp_up_ = 0;
     std::size_t off_topk_ids_ = 0;
     std::size_t off_topk_weights_ = 0;
+    std::size_t off_wave1_ids_ = 0;
+    std::size_t off_wave1_weights_ = 0;
+    std::size_t off_wave2_ids_ = 0;
+    std::size_t off_wave2_weights_ = 0;
     std::size_t off_moe_scratch_ = 0;
     std::size_t off_slot_table_ = 0;
     std::size_t off_head_ = 0;
     std::size_t off_logits_ = 0;
+    std::size_t off_topk_out_ = 0;
+    std::size_t off_topk_scratch_ = 0;
     std::size_t off_token_ids_ = 0;
     std::size_t off_ple_emb_ = 0;
     std::size_t off_ple_key_ = 0;
@@ -629,16 +675,24 @@ private:
     // In-flight expert I/O for the current layer (see prepare_experts).
     ExpertStreamer::Batch pending_batch_;
     bool pending_stream_ = false;
+    std::uint64_t pending_io_event_ = 0;
+    std::vector<std::uint32_t> last_layer_misses_;
+    // Background accepted-verify expert admission batches indexed by trunk layer
+    // (overlapped with rollback, drafter forward, and earlier layers of the next verify).
+    std::vector<std::optional<ExpertStreamer::Batch>> pending_admit_by_layer_;
+    bool has_pending_admits_ = false;
+    void drain_pending_admits_for_layer(std::uint32_t layer);
+    void drain_pending_admits();
     // Prefetch for the next layer, started while the current layer's MoE runs.
     LayerPrefetch cur_prefetch_;
 
-    // Deferred FFN command buffer (decode only). The FFN half of a layer is
-    // committed asynchronously and left in flight while the next layer's
-    // attention half is encoded and committed. Both go through the same
-    // MTLCommandQueue, so waiting on the later buffer guarantees this one
-    // completed; reaping it then costs no extra round trip. That halves the
-    // per-token CPU<->GPU waits (one per layer instead of two) without moving
-    // any math onto a different path.
+    // Uncommitted Phase-2 command buffer + open compute encoder from layer l-1
+    // awaiting layer l's Phase 1 (or output head / PLE boundary) so consecutive
+    // layers share one command buffer and one compute encoder with an in-encoder barrier.
+    void* joined_cmd_ = nullptr;
+    void* joined_enc_ = nullptr;
+    // Deferred Wave 1 command buffer (decode/small-M verify) committed ahead of
+    // `joined_cmd_` and reaped once a later wait on the same queue returns.
     void* deferred_cmd_ = nullptr;
     std::string deferred_stage_;
     // Commits `cmd` asynchronously and remembers it for reap_deferred().
@@ -653,6 +707,7 @@ private:
     std::uint32_t min_miss_free_tokens_ = 3u;
     MoeTopKConfig moe_topk_;
     std::uint32_t miss_free_streak_ = 0u;
+    bool chunk_had_miss_ = false;
     std::uint32_t deferred_miss_passes_ = 0u;
     std::uint32_t deferred_miss_fallbacks_ = 0u;
     metal::ZeroCopyBuffer slot_table_gpu_;

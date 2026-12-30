@@ -317,7 +317,7 @@ std::uint32_t PagedAttention::recommended_decode_splits(const PagedAttentionConf
     }
     const std::uint32_t eff_kv =
         (cfg.window_size > 0u) ? std::min(kv_len, cfg.window_size) : kv_len;
-    if (eff_kv < 256u) {
+    if (eff_kv < 64u) {
         return 1u;
     }
     std::uint32_t max_splits = 8u;
@@ -331,7 +331,8 @@ std::uint32_t PagedAttention::recommended_decode_splits(const PagedAttentionConf
     if (max_splits <= 1u) {
         return 1u;
     }
-    return std::min<std::uint32_t>(max_splits, 8u);
+    const std::uint32_t auto_splits = std::max<std::uint32_t>(2u, eff_kv / 32u);
+    return std::min<std::uint32_t>({max_splits, auto_splits, 8u});
 }
 
 void PagedAttention::forward_offset_split_auto(void* cmd_buf,

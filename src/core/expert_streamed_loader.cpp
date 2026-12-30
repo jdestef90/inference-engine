@@ -537,7 +537,9 @@ bool ExpertStreamedModelPool::repack_expert_slot_soa(std::uint32_t layer,
     const auto& lay = layer_layouts_[layer];
     auto* slot_ptr = static_cast<std::uint8_t*>(cache_buffer_.contents()) +
                      static_cast<std::size_t>(slot) * slot_stride_;
-    std::vector<std::uint8_t> scratch;
+    // Reuse scratch buffer per thread so every miss avoids a 1.7 MiB heap
+    // allocation + page fault + munmap round trip on macOS.
+    thread_local std::vector<std::uint8_t> scratch;
     auto repack_one = [&](weights::GgmlType type, std::uint32_t off, std::uint32_t sz) -> bool {
         if (sz == 0) {
             return false;
@@ -568,7 +570,9 @@ bool ExpertStreamedModelPool::repack_expert_slot_aos(std::uint32_t layer,
     const auto& lay = layer_layouts_[layer];
     auto* slot_ptr = static_cast<std::uint8_t*>(cache_buffer_.contents()) +
                      static_cast<std::size_t>(slot) * slot_stride_;
-    std::vector<std::uint8_t> scratch;
+    // Reuse scratch buffer per thread so every miss avoids a 1.7 MiB heap
+    // allocation + page fault + munmap round trip on macOS.
+    thread_local std::vector<std::uint8_t> scratch;
     auto inverse_one = [&](weights::GgmlType type, std::uint32_t off, std::uint32_t sz) -> bool {
         if (sz == 0) {
             return false;

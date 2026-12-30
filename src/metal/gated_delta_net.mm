@@ -258,8 +258,8 @@ void GatedDeltaNet::forward_offset(void* cmd_buf,
         se.barrier_if_concurrent();
     }
 
-    if (n_tokens <= 4u) {
-        // Decode & small-batch speculative verify (M = 1..4): transposed coalesced
+    if (n_tokens <= 8u) {
+        // Decode & small-batch speculative verify (M = 1..8): transposed coalesced
         // zero-barrier recurrence keeps ls[4] in registers across all tokens and
         // fuses state read -> update -> writeback into a single pass.
         const std::size_t o_bytes = static_cast<std::size_t>(n_tokens) * inner_size * sizeof(float);

@@ -240,7 +240,10 @@ public:
                             const void* topk_slots_buf = nullptr,
                             std::size_t topk_slots_offset = 0,
                             bool force_prefill = false,
-                            bool cache_is_soa = false);
+                            bool cache_is_soa = false,
+                            bool skip_reduce = false,
+                            const void* reduce_ids_buf = nullptr,
+                            std::size_t reduce_ids_offset = 0);
 
 private:
     struct Impl;

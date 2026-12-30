@@ -75,7 +75,27 @@ struct AdaptiveSpecConfig {
         cfg.enabled = true;
         cfg.initial_k = 3;
         cfg.min_k = 0;
-        cfg.max_k = 3; // Empirically optimal M <= 4 Pareto peak for DFlash 2 on M1 (#345)
+        // Calibrated post-#349/#356 K-sweep: stay tight (K=2..3) on moderate-acceptance
+        // coding/reasoning and ramp up to K=5 on high-acceptance repetitive edits.
+        cfg.max_k = 5;
+        cfg.ema_alpha = 0.25;
+        cfg.min_accept_for_k2 = 0.35;
+        cfg.min_accept_for_k1 = 0.35;
+        cfg.high_accept_threshold = 0.72;
+        cfg.warmup_steps = 3;
+        cfg.probe_interval = 32;
+        cfg.step_by_one = true;
+        return cfg;
+    }
+
+    static AdaptiveSpecConfig nextn_default() noexcept {
+        AdaptiveSpecConfig cfg;
+        cfg.mode = AdaptiveKMode::ThresholdGated;
+        cfg.enabled = true;
+        cfg.initial_k = 3;
+        cfg.min_k = 0;
+        // Serial nextn MTP drafting peaks at K=2..3 and regresses at K>=4 (#356).
+        cfg.max_k = 3;
         cfg.ema_alpha = 0.25;
         cfg.min_accept_for_k2 = 0.35;
         cfg.min_accept_for_k1 = 0.35;

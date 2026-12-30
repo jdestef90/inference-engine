@@ -1140,4 +1140,61 @@ TEST_CASE("PLE rejects structurally invalid configs") {
     });
 }
 
+TEST_CASE("PLE matvec_small_m (M=2..8) is bitwise identical to M=1 across F32/F16/BF16") {
+    TestEnv env;
+    struct Shape { std::uint32_t n_in; std::uint32_t n_out; };
+    const Shape shapes[] = {
+        {256u, 37u}, // 128-aligned tiled threadgroup sX fast path + tail rows
+        {36u, 19u},  // 4-aligned fallback
+        {13u, 9u},   // scalar fallback
+    };
+    for (const Shape& s : shapes) {
+        const auto w = random_f32(static_cast<std::size_t>(s.n_out) * s.n_in, 8100u + s.n_in, 0.5f);
+        std::vector<std::uint16_t> w_f16(w.size()), w_bf16(w.size());
+        for (std::size_t i = 0; i < w.size(); ++i) {
+            w_f16[i] = f32_to_f16(w[i]);
+            w_bf16[i] = f32_to_bf16_bits(w[i]);
+        }
+        auto w_f32_buf = make_buffer(w);
+        auto w_f16_buf = make_buffer(w_f16);
+        auto w_bf16_buf = make_buffer(w_bf16);
+
+        for (std::uint32_t M : {2u, 4u, 5u, 6u, 8u}) {
+            const auto x = random_f32(static_cast<std::size_t>(s.n_in) * M, 8200u + M, 0.5f);
+            auto x_buf = make_buffer(x);
+            ZeroCopyBuffer y_batch(static_cast<std::size_t>(s.n_out) * M * sizeof(float));
+            ZeroCopyBuffer x_col(static_cast<std::size_t>(s.n_in) * sizeof(float));
+            ZeroCopyBuffer y_col(static_cast<std::size_t>(s.n_out) * sizeof(float));
+
+            for (PleWeightType wt : {PleWeightType::F32, PleWeightType::F16, PleWeightType::BF16}) {
+                const void* wptr = (wt == PleWeightType::F32) ? w_f32_buf.native_buffer()
+                                 : (wt == PleWeightType::F16) ? w_f16_buf.native_buffer()
+                                                              : w_bf16_buf.native_buffer();
+                env.run([&](void* cb) {
+                    env.ple.encode_matvec(cb, wt, wptr, 0, x_buf.native_buffer(), 0,
+                                          y_batch.native_buffer(), 0, s.n_in, s.n_out, M);
+                });
+                const auto got = read_f32(y_batch, static_cast<std::size_t>(s.n_out) * M);
+                std::size_t diffs = 0;
+                for (std::uint32_t t = 0; t < M; ++t) {
+                    auto* xc = static_cast<float*>(x_col.contents());
+                    for (std::uint32_t i = 0; i < s.n_in; ++i) {
+                        xc[i] = x[static_cast<std::size_t>(i) * M + t];
+                    }
+                    env.run([&](void* cb) {
+                        env.ple.encode_matvec(cb, wt, wptr, 0, x_col.native_buffer(), 0,
+                                              y_col.native_buffer(), 0, s.n_in, s.n_out, 1u);
+                    });
+                    const auto ref = read_f32(y_col, s.n_out);
+                    for (std::uint32_t o = 0; o < s.n_out; ++o) {
+                        if (got[static_cast<std::size_t>(o) * M + t] != ref[o]) ++diffs;
+                    }
+                }
+                INFO("n_in=" << s.n_in << " M=" << M << " wt=" << static_cast<int>(wt));
+                CHECK(diffs == 0);
+            }
+        }
+    }
+}
+
 } // namespace

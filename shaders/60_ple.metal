@@ -159,35 +159,175 @@ kernel void ple_gather_iq4_nl(device const block_iq4_nl* table [[buffer(0)]],
         float(b->d) * float(kvalues_iq4nl[q]);
 }
 
-// y[o, t] = sum_i w[o, i] * x[i, t]; one threadgroup per (o, t).
+inline float4 ple_load_weight4(device const void* w, size_t base, uint type) {
+    if (type == 0u) {
+        return *reinterpret_cast<device const float4*>(
+            reinterpret_cast<device const float*>(w) + base);
+    }
+    if (type == 1u) {
+        return float4(*reinterpret_cast<device const half4*>(
+            reinterpret_cast<device const half*>(w) + base));
+    }
+    const ushort4 raw = *reinterpret_cast<device const ushort4*>(
+        reinterpret_cast<device const ushort*>(w) + base);
+    return float4(as_type<float>(uint(raw.x) << 16),
+                  as_type<float>(uint(raw.y) << 16),
+                  as_type<float>(uint(raw.z) << 16),
+                  as_type<float>(uint(raw.w) << 16));
+}
+
+// y[o, t] = sum_i w[o, i] * x[i, t]; 1 simdgroup (32 lanes) per row, 4 rows
+// per 128-thread TG. Grid: (ceil_div(n_out, 4), n_tokens, 1), TG: (128, 1, 1).
+// Vectorized 4-wide loads with fp contraction off so M=1 matches
+// ple_matvec_small_m (M=2..8) bit-for-bit with zero threadgroup barriers.
 kernel void ple_matvec(device const void* w [[buffer(0)]],
                        device const float* x [[buffer(1)]],
                        device float* y [[buffer(2)]],
                        constant PleMatvecParams& p [[buffer(3)]],
-                       uint tg [[threadgroup_position_in_grid]],
-                       uint tid [[thread_index_in_threadgroup]],
+                       uint2 tgid [[threadgroup_position_in_grid]],
                        uint tiisg [[thread_index_in_simdgroup]],
                        uint sgitg [[simdgroup_index_in_threadgroup]]) {
-    const uint o = tg % p.n_out;
-    const uint t = tg / p.n_out;
-    const uint wbase = o * p.n_in;
+#pragma clang fp contract(off)
+    const uint o = tgid.x * 4u + sgitg;
+    const uint t = tgid.y;
+    if (o >= p.n_out || t >= p.n_tokens) return;
+    const size_t wbase = size_t(o) * p.n_in;
 
     float acc = 0.0f;
-    for (uint i = tid; i < p.n_in; i += 256u) {
-        acc += ple_load_weight(w, wbase + i, p.weight_type) * x[size_t(i) * p.n_tokens + t];
+    if ((p.n_in & 3u) == 0u) {
+        const uint n_in4 = p.n_in >> 2;
+        for (uint i4 = tiisg; i4 < n_in4; i4 += 32u) {
+            const uint i = i4 << 2;
+            const float4 wv = ple_load_weight4(w, wbase + i, p.weight_type);
+            const float x0 = x[size_t(i + 0u) * p.n_tokens + t];
+            const float x1 = x[size_t(i + 1u) * p.n_tokens + t];
+            const float x2 = x[size_t(i + 2u) * p.n_tokens + t];
+            const float x3 = x[size_t(i + 3u) * p.n_tokens + t];
+            acc += (wv.x * x0 + wv.y * x1) + (wv.z * x2 + wv.w * x3);
+        }
+    } else {
+        for (uint i = tiisg; i < p.n_in; i += 32u) {
+            acc += ple_load_weight(w, uint(wbase + i), p.weight_type) * x[size_t(i) * p.n_tokens + t];
+        }
     }
     acc = simd_sum(acc);
-    threadgroup float s_sg[8];
     if (tiisg == 0u) {
-        s_sg[sgitg] = acc;
+        y[size_t(o) * p.n_tokens + t] = acc;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float total = 0.0f;
-        for (uint g = 0u; g < 8u; ++g) {
-            total += s_sg[g];
+}
+
+// Small-M (2..8) exact matvec: 1 simdgroup (32 lanes) per row, 4 rows per
+// 128-thread TG. When n_in % 128 == 0, stages 128 input channels x M tokens
+// into 4 KiB threadgroup memory cooperatively (eliminating uncoalesced strided
+// device reads of x across M), then evaluates each row with the exact same
+// per-lane accumulation & simd_sum reduction order as M=1 `ple_matvec`.
+// Grid: (ceil_div(n_out, 4), 1, 1), Threadgroup: (128, 1, 1).
+kernel void ple_matvec_small_m(device const void* w [[buffer(0)]],
+                               device const float* x [[buffer(1)]],
+                               device float* y [[buffer(2)]],
+                               constant PleMatvecParams& p [[buffer(3)]],
+                               uint tgid [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint tiisg [[thread_index_in_simdgroup]],
+                               uint sgitg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    const uint o = tgid * 4u + sgitg;
+    const uint M = min(p.n_tokens, 8u);
+    const bool row_ok = (o < p.n_out);
+    const size_t wbase = size_t(o) * p.n_in;
+
+    float4 a_lo = 0.0f;
+    float4 a_hi = 0.0f;
+    if ((p.n_in & 127u) == 0u) {
+        threadgroup float sX[8][128];
+        for (uint k0 = 0u; k0 < p.n_in; k0 += 128u) {
+            device const float* xc = x + size_t(k0 + tid) * p.n_tokens;
+            sX[0][tid] = xc[0];
+            if (M > 1u) sX[1][tid] = xc[1];
+            if (M > 2u) sX[2][tid] = xc[2];
+            if (M > 3u) sX[3][tid] = xc[3];
+            if (M > 4u) sX[4][tid] = xc[4];
+            if (M > 5u) sX[5][tid] = xc[5];
+            if (M > 6u) sX[6][tid] = xc[6];
+            if (M > 7u) sX[7][tid] = xc[7];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (row_ok) {
+                const uint lane4 = tiisg << 2;
+                const float4 wv = ple_load_weight4(w, wbase + k0 + lane4, p.weight_type);
+#define PLE_SM_TILE(T, ACC, COMP) \
+                if (M > (T)) { \
+                    const float x0 = sX[T][lane4 + 0u]; \
+                    const float x1 = sX[T][lane4 + 1u]; \
+                    const float x2 = sX[T][lane4 + 2u]; \
+                    const float x3 = sX[T][lane4 + 3u]; \
+                    (ACC).COMP += (wv.x * x0 + wv.y * x1) + (wv.z * x2 + wv.w * x3); \
+                }
+                PLE_SM_TILE(0u, a_lo, x);
+                PLE_SM_TILE(1u, a_lo, y);
+                PLE_SM_TILE(2u, a_lo, z);
+                PLE_SM_TILE(3u, a_lo, w);
+                PLE_SM_TILE(4u, a_hi, x);
+                PLE_SM_TILE(5u, a_hi, y);
+                PLE_SM_TILE(6u, a_hi, z);
+                PLE_SM_TILE(7u, a_hi, w);
+#undef PLE_SM_TILE
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        y[size_t(o) * p.n_tokens + t] = total;
+    } else if (row_ok && (p.n_in & 3u) == 0u) {
+        const uint n_in4 = p.n_in >> 2;
+        for (uint i4 = tiisg; i4 < n_in4; i4 += 32u) {
+            const uint i = i4 << 2;
+            const float4 wv = ple_load_weight4(w, wbase + i, p.weight_type);
+            device const float* x0p = x + size_t(i + 0u) * p.n_tokens;
+            device const float* x1p = x + size_t(i + 1u) * p.n_tokens;
+            device const float* x2p = x + size_t(i + 2u) * p.n_tokens;
+            device const float* x3p = x + size_t(i + 3u) * p.n_tokens;
+#define PLE_SM_ACC(T, ACC, COMP) \
+            if (M > (T)) { \
+                (ACC).COMP += (wv.x * x0p[T] + wv.y * x1p[T]) + (wv.z * x2p[T] + wv.w * x3p[T]); \
+            }
+            PLE_SM_ACC(0u, a_lo, x);
+            PLE_SM_ACC(1u, a_lo, y);
+            PLE_SM_ACC(2u, a_lo, z);
+            PLE_SM_ACC(3u, a_lo, w);
+            PLE_SM_ACC(4u, a_hi, x);
+            PLE_SM_ACC(5u, a_hi, y);
+            PLE_SM_ACC(6u, a_hi, z);
+            PLE_SM_ACC(7u, a_hi, w);
+#undef PLE_SM_ACC
+        }
+    } else if (row_ok) {
+        for (uint i = tiisg; i < p.n_in; i += 32u) {
+            const float wv = ple_load_weight(w, uint(wbase + i), p.weight_type);
+            device const float* xi = x + size_t(i) * p.n_tokens;
+            if (M > 0u) a_lo.x += wv * xi[0];
+            if (M > 1u) a_lo.y += wv * xi[1];
+            if (M > 2u) a_lo.z += wv * xi[2];
+            if (M > 3u) a_lo.w += wv * xi[3];
+            if (M > 4u) a_hi.x += wv * xi[4];
+            if (M > 5u) a_hi.y += wv * xi[5];
+            if (M > 6u) a_hi.z += wv * xi[6];
+            if (M > 7u) a_hi.w += wv * xi[7];
+        }
+    }
+    if (!row_ok) return;
+    a_lo = simd_sum(a_lo);
+    if (M > 4u) {
+        a_hi = simd_sum(a_hi);
+    }
+    if (tiisg == 0u) {
+        device float* yp = y + size_t(o) * p.n_tokens;
+        yp[0] = a_lo.x;
+        if (M > 1u) yp[1] = a_lo.y;
+        if (M > 2u) yp[2] = a_lo.z;
+        if (M > 3u) yp[3] = a_lo.w;
+        if (M > 4u) {
+            yp[4] = a_hi.x;
+            if (M > 5u) yp[5] = a_hi.y;
+            if (M > 6u) yp[6] = a_hi.z;
+            if (M > 7u) yp[7] = a_hi.w;
+        }
     }
 }
 

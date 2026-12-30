@@ -118,6 +118,18 @@ kernel void fa_append_kv_f16(
     v_pages[out_offset] = v_in[in_offset];
 }
 
+// Power-of-2 quantum split size (>= 32) so M=1 and M=2..8 partition [0, kv_len)
+// at identical split boundaries (e.g. 32 for kv<=256, 64 for <=512, 128 for <=1024),
+// keeping split-K softmax reduction bit-identical between base decode and verify.
+inline uint fa_aligned_split_per(uint span, uint n_splits) {
+    const uint raw = (span + n_splits - 1u) / n_splits;
+    uint per = 32u;
+    while (per < raw && per < (1u << 20)) {
+        per <<= 1u;
+    }
+    return per;
+}
+
 kernel void fa_paged_q8_0(
     device const half* q_in [[buffer(0)]],
     device const uchar* k_pages [[buffer(1)]],
@@ -166,7 +178,9 @@ kernel void fa_paged_q8_0(
     const uint split = tgid.z;
     if (p.n_splits > 1) {
         const uint span = k_end_full - k_begin;
-        const uint per = (span + p.n_splits - 1) / p.n_splits;
+        const uint per = (p.window_size == 0u)
+                             ? fa_aligned_split_per(span, p.n_splits)
+                             : ((span + p.n_splits - 1u) / p.n_splits);
         const uint lo = min(span, split * per);
         k_begin = k_begin + lo;
         k_end = k_begin + min(span - lo, per);
@@ -384,7 +398,9 @@ kernel void fa_paged_q8_0_multi_q(
     const uint split = tgid.z;
     if (p.n_splits > 1 && u_begin < u_end) {
         const uint span = u_end - u_begin;
-        const uint per = (span + p.n_splits - 1u) / p.n_splits;
+        const uint per = (p.window_size == 0u)
+                             ? fa_aligned_split_per(span, p.n_splits)
+                             : ((span + p.n_splits - 1u) / p.n_splits);
         const uint lo = min(span, split * per);
         u_begin = u_begin + lo;
         u_end = u_begin + min(span - lo, per);
@@ -605,7 +621,9 @@ kernel void fa_paged_q4_0(
     const uint split = tgid.z;
     if (p.n_splits > 1) {
         const uint span = k_end_full - k_begin;
-        const uint per = (span + p.n_splits - 1) / p.n_splits;
+        const uint per = (p.window_size == 0u)
+                             ? fa_aligned_split_per(span, p.n_splits)
+                             : ((span + p.n_splits - 1u) / p.n_splits);
         const uint lo = min(span, split * per);
         k_begin = k_begin + lo;
         k_end = k_begin + min(span - lo, per);
@@ -723,7 +741,9 @@ kernel void fa_paged_q4_0_multi_q(
     const uint split = tgid.z;
     if (p.n_splits > 1 && u_begin < u_end) {
         const uint span = u_end - u_begin;
-        const uint per = (span + p.n_splits - 1u) / p.n_splits;
+        const uint per = (p.window_size == 0u)
+                             ? fa_aligned_split_per(span, p.n_splits)
+                             : ((span + p.n_splits - 1u) / p.n_splits);
         const uint lo = min(span, split * per);
         u_begin = u_begin + lo;
         u_end = u_begin + min(span - lo, per);

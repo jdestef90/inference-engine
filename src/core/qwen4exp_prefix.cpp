@@ -283,30 +283,10 @@ std::uint64_t Qwen4ExpPrefixPool::kv_page_bytes_per_layer() const {
 }
 
 bool Qwen4ExpPrefixPool::grow(std::uint32_t new_max_pool_pages) {
-    ensure_capacity(new_max_pool_pages);
-    return true;
-}
-
-std::uint32_t Qwen4ExpPrefixPool::cap_pages() const {
-    const std::uint64_t kv_cap = max_kv_bytes_ > 0 ? max_kv_bytes_ : max_ram_bytes_;
-    if (kv_cap == 0) return 0;
-    const std::uint64_t n_attn = kv_layer_ids_.size();
-    const std::uint64_t per_page =
-        2ULL * pages_.page_bytes() + pages_.indexer_page_bytes();
-    const std::uint64_t bytes_per_pool_page = n_attn * per_page;
-    if (bytes_per_pool_page == 0) return 0;
-    return static_cast<std::uint32_t>(kv_cap / bytes_per_pool_page);
-}
-
-void Qwen4ExpPrefixPool::ensure_capacity(std::uint32_t required_pages) {
-    if (required_pages <= max_pool_pages_) return;
+    if (new_max_pool_pages <= max_pool_pages_) return true;
     const std::uint32_t cap = cap_pages();
-    if (cap > 0 && required_pages > cap) {
-        throw std::bad_alloc();
-    }
-    std::uint32_t new_max = std::max(required_pages, max_pool_pages_ * 2u);
-    if (cap > 0 && new_max > cap) {
-        new_max = cap;
+    if (cap > 0 && new_max_pool_pages > cap) {
+        return false;
     }
     const std::uint32_t n_attn = static_cast<std::uint32_t>(kv_layer_ids_.size());
     const std::uint64_t page_bytes = pages_.page_bytes();
@@ -315,20 +295,28 @@ void Qwen4ExpPrefixPool::ensure_capacity(std::uint32_t required_pages) {
     const std::uint64_t old_total =
         static_cast<std::uint64_t>(n_attn) * per_page * max_pool_pages_;
     const std::uint64_t new_total =
-        static_cast<std::uint64_t>(n_attn) * per_page * new_max;
+        static_cast<std::uint64_t>(n_attn) * per_page * new_max_pool_pages;
 
     std::uint64_t extra_reserved = 0;
     if (ledger_ != nullptr && new_total > old_total) {
-        extra_reserved = ledger_->reserve(new_total - old_total, LedgerCategory::PrefixState);
+        const std::uint64_t delta = new_total - old_total;
+        if (ledger_->available_bytes() < page_align(delta)) {
+            return false;
+        }
+        try {
+            extra_reserved = ledger_->reserve(delta, LedgerCategory::PrefixState);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
     }
 
     const std::size_t old_bytes =
         static_cast<std::size_t>(max_pool_pages_) * page_bytes;
-    const std::size_t new_bytes = static_cast<std::size_t>(new_max) * page_bytes;
+    const std::size_t new_bytes = static_cast<std::size_t>(new_max_pool_pages) * page_bytes;
     const std::size_t old_indexer_bytes =
         static_cast<std::size_t>(max_pool_pages_) * indexer_page_bytes;
     const std::size_t new_indexer_bytes =
-        static_cast<std::size_t>(new_max) * indexer_page_bytes;
+        static_cast<std::size_t>(new_max_pool_pages) * indexer_page_bytes;
     try {
         if (metal_backed_) {
             std::vector<metal::ZeroCopyBuffer> new_k(n_trunk_);
@@ -375,18 +363,49 @@ void Qwen4ExpPrefixPool::ensure_capacity(std::uint32_t required_pages) {
         if (ledger_ != nullptr && extra_reserved > 0) {
             ledger_->release(extra_reserved, LedgerCategory::PrefixState);
         }
-        throw;
+        return false;
     }
 
     if (extra_reserved > 0) {
         reserved_bytes_ += extra_reserved;
         reserved_chunks_.push_back(extra_reserved);
     }
-    max_pool_pages_ = new_max;
+    max_pool_pages_ = new_max_pool_pages;
     const std::uint64_t headroom = 512ULL * kMiB;
     const std::uint64_t new_ram_cap =
         max_ram_bytes_ > 0 ? max_ram_bytes_ : (new_total + headroom);
-    cache_->expand_physical_pages(new_max, new_ram_cap);
+    cache_->expand_physical_pages(new_max_pool_pages, new_ram_cap);
+    return true;
+}
+
+std::uint32_t Qwen4ExpPrefixPool::cap_pages() const {
+    const std::uint64_t kv_cap = max_kv_bytes_ > 0 ? max_kv_bytes_ : max_ram_bytes_;
+    if (kv_cap == 0) return 0;
+    const std::uint64_t n_attn = kv_layer_ids_.size();
+    const std::uint64_t per_page =
+        2ULL * pages_.page_bytes() + pages_.indexer_page_bytes();
+    const std::uint64_t bytes_per_pool_page = n_attn * per_page;
+    if (bytes_per_pool_page == 0) return 0;
+    return static_cast<std::uint32_t>(kv_cap / bytes_per_pool_page);
+}
+
+void Qwen4ExpPrefixPool::ensure_capacity(std::uint32_t required_pages) {
+    if (required_pages <= max_pool_pages_) return;
+    const std::uint32_t cap = cap_pages();
+    if (cap > 0 && required_pages > cap) {
+        throw std::bad_alloc();
+    }
+    std::uint32_t doubled = std::max(required_pages, max_pool_pages_ * 2u);
+    if (cap > 0 && doubled > cap) {
+        doubled = cap;
+    }
+    if (grow(doubled)) {
+        return;
+    }
+    if (doubled > required_pages && grow(required_pages)) {
+        return;
+    }
+    throw std::bad_alloc();
 }
 
 PrefixCheckpointData Qwen4ExpPrefixPool::capture_checkpoint(

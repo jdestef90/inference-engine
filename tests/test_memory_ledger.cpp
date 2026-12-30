@@ -9,6 +9,8 @@
 #include <m1infer/core/memory_ledger.hpp>
 
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 using namespace m1infer::core;
 
@@ -165,4 +167,27 @@ TEST_CASE("MemoryLedger proactive soft ceiling clamps and persists (#336)") {
     }
 
     std::filesystem::remove(tmp, ec);
+}
+
+TEST_CASE("MemoryLedger reserve and release are thread-safe under concurrent Caches contention") {
+    MemoryLedger ledger(2.0);
+    constexpr int kThreads = 4;
+    constexpr int kIters = 2000;
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&ledger, t]() {
+            const std::uint64_t sz = (t % 2 == 0) ? 16384ULL : 65536ULL;
+            for (int i = 0; i < kIters; ++i) {
+                const auto reserved = ledger.reserve(sz, LedgerCategory::Caches);
+                ledger.release(reserved, LedgerCategory::Caches);
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+    CHECK(ledger.reserved_bytes() == 0);
+    CHECK(ledger.usage(LedgerCategory::Caches).reserved_bytes == 0);
+    CHECK(ledger.usage(LedgerCategory::Caches).reservation_count == 0);
 }

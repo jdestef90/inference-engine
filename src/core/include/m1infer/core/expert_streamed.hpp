@@ -235,6 +235,9 @@ public:
     // and pins release when the outermost scope closes.
     void begin_dispatch();
     void end_dispatch();
+    // Pin an already-resident slot (e.g. from peek()) for the active dispatch
+    // scope without touching SLRU recency or stats.
+    void pin_dispatch_slot(std::uint32_t slot) { note_dispatch_use(slot); }
 
     // RAII form of begin_dispatch()/end_dispatch().
     class DispatchScope {

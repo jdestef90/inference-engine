@@ -33,6 +33,7 @@ kernel void hc_norm_streams(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint n_sg [[simdgroups_per_threadgroup]]) {
+#pragma clang fp contract(off)
     threadgroup float partial[32];
     const device half* src = streams + ulong(s) * p.d_model;
     float ss = 0.0f;
@@ -87,8 +88,33 @@ kernel void hc_down(
     }
 }
 
-// Q8_0 variant of hc_down. Each row is a whole number of 32-value blocks, so
-// the dequantized value d * q is exactly what the host produces.
+// Vectorized, coalesced Q8_0 dot over a single row of `down`.
+// 32 lanes cooperate: 8 blocks in flight (ib_local = lane >> 2), 8 elems/lane
+// (il = (lane & 3) * 8), matching gemv_q8_0's coalesced memory access pattern.
+// Shared identically by hc_down_q8_0 and hc_update_fused_q8_0 so fused update
+// stays bitwise identical to standalone update.
+inline float hc_down_row_q8_0(device const block_q8_0* row, device const float* xn,
+                             uint n, uint lane) {
+    const uint nb = n / QK8_0;
+    const uint ib_local = lane >> 2;
+    const uint il = (lane & 3u) * 8u;
+    float acc = 0.0f;
+    for (uint b = ib_local; b < nb; b += 8u) {
+        device const block_q8_0* blk = row + b;
+        const float d = float(blk->d);
+        device const uint16_t* q16 = reinterpret_cast<device const uint16_t*>(blk->qs + il);
+        const uint32_t u0 = uint32_t(q16[0]) | (uint32_t(q16[1]) << 16);
+        const uint32_t u1 = uint32_t(q16[2]) | (uint32_t(q16[3]) << 16);
+        device const float* xf = xn + b * QK8_0 + il;
+        const float4 xv0 = *reinterpret_cast<device const float4*>(xf + 0u);
+        const float4 xv1 = *reinterpret_cast<device const float4*>(xf + 4u);
+        acc += d * (dot(float4(as_type<char4>(u0)), xv0) + dot(float4(as_type<char4>(u1)), xv1));
+    }
+    return simd_sum(acc);
+}
+
+// Q8_0 variant of hc_down: calls hc_down_row_q8_0 so standalone and fused
+// update share identical coalesced vectorized math (bitwise identical).
 kernel void hc_down_q8_0(
     device const float* xn [[buffer(0)]],
     device const block_q8_0* down [[buffer(1)]],
@@ -98,23 +124,12 @@ kernel void hc_down_q8_0(
     const uint rows = p.low_rank + p.n_streams;
     const uint n = p.n_streams * p.d_model;
     const uint nb = n / QK8_0;
-    // One SIMD group per row, split over whole 32-value blocks.
     const uint row_idx = tid >> 5;
     const uint lane = tid & 31u;
     if (row_idx >= rows) {
         return;
     }
-    const uint per_lane = nb >> 5;
-    device const block_q8_0* row = down + ulong(row_idx) * nb + lane * per_lane;
-    float acc = 0.0f;
-    for (uint b = 0; b < per_lane; ++b) {
-        const float d = float(row[b].d);
-        const uint base = (lane * per_lane + b) * QK8_0;
-        for (uint i = 0; i < QK8_0; ++i) {
-            acc += (d * float(row[b].qs[i])) * xn[base + i];
-        }
-    }
-    acc = simd_sum(acc);
+    const float acc = hc_down_row_q8_0(down + ulong(row_idx) * nb, xn, n, lane);
     if (lane == 0u) {
         lo_inject[row_idx] = acc;
     }
@@ -150,14 +165,15 @@ kernel void hc_up(
     gate[tid] = acc;
 }
 
-// Q8_0 variant of hc_up: same values and accumulation order as the FP32
-// kernel, reading each row as blocks of 32 quantized weights.
+// Q8_0 variant of hc_up: vectorized uint16/char4 dot matching hc_up_row_q8_0
+// so standalone mix and mix_fused remain bitwise identical.
 kernel void hc_up_q8_0(
     device const float* lo [[buffer(0)]],
     device const block_q8_0* up [[buffer(1)]],
     device float* gate [[buffer(2)]],
     constant hc_Params& p [[buffer(3)]],
     uint tid [[thread_position_in_grid]]) {
+#pragma clang fp contract(off)
     const uint total = p.n_streams * p.d_model;
     if (tid >= total) {
         return;
@@ -166,10 +182,18 @@ kernel void hc_up_q8_0(
     device const block_q8_0* row = up + ulong(tid) * nb;
     float acc = 0.0f;
     for (uint b = 0; b < nb; ++b) {
-        const float d = float(row[b].d);
-        for (uint i = 0; i < QK8_0; ++i) {
-            acc += (d * float(row[b].qs[i])) * lo[b * QK8_0 + i];
+        device const block_q8_0* blk = row + b;
+        const float d = float(blk->d);
+        device const uint16_t* q16 = reinterpret_cast<device const uint16_t*>(blk->qs);
+        device const float* lf = lo + b * QK8_0;
+        float bsum = 0.0f;
+        for (uint g = 0; g < 8u; ++g) {
+            const uint32_t u = uint32_t(q16[g * 2u]) | (uint32_t(q16[g * 2u + 1u]) << 16);
+            const float4 lv = float4(lf[g * 4u + 0u], lf[g * 4u + 1u],
+                                     lf[g * 4u + 2u], lf[g * 4u + 3u]);
+            bsum += dot(float4(as_type<char4>(u)), lv);
         }
+        acc += d * bsum;
     }
     gate[tid] = acc;
 }
@@ -181,6 +205,7 @@ kernel void hc_mix(
     device half* out [[buffer(2)]],
     constant hc_Params& p [[buffer(3)]],
     uint tid [[thread_position_in_grid]]) {
+#pragma clang fp contract(off)
     if (tid >= p.d_model) {
         return;
     }
@@ -199,6 +224,7 @@ kernel void hc_update(
     device const float* lo_inject [[buffer(2)]],
     constant hc_Params& p [[buffer(3)]],
     uint tid [[thread_position_in_grid]]) {
+#pragma clang fp contract(off)
     const uint total = p.n_streams * p.d_model;
     if (tid >= total) {
         return;
@@ -242,6 +268,7 @@ inline void hc_fused_norm(device const half* streams,
                           constant hc_Params& p,
                           uint tid,
                           threadgroup float* partial) {
+#pragma clang fp contract(off)
     const uint s = tid / HC_NORM_SLICE;
     const uint t = tid % HC_NORM_SLICE;
     const uint lane = tid & 31u;
@@ -290,21 +317,8 @@ inline float hc_down_row_f32(device const float* row, device const float* xn,
     return simd_sum(acc);
 }
 
-inline float hc_down_row_q8_0(device const block_q8_0* row, device const float* xn,
-                             uint n, uint lane) {
-    const uint nb = n / QK8_0;
-    const uint per_lane = nb >> 5;
-    device const block_q8_0* w = row + ulong(lane) * per_lane;
-    float acc = 0.0f;
-    for (uint b = 0; b < per_lane; ++b) {
-        const float d = float(w[b].d);
-        const uint base = (lane * per_lane + b) * QK8_0;
-        for (uint i = 0; i < QK8_0; ++i) {
-            acc += (d * float(w[b].qs[i])) * xn[base + i];
-        }
-    }
-    return simd_sum(acc);
-}
+// hc_down_row_q8_0 is defined above hc_down_q8_0 so both standalone and fused
+// update share it identically.
 
 inline float hc_up_row_f32(device const float* row, threadgroup const float* lo,
                            uint low_rank) {
@@ -317,13 +331,22 @@ inline float hc_up_row_f32(device const float* row, threadgroup const float* lo,
 
 inline float hc_up_row_q8_0(device const block_q8_0* row, threadgroup const float* lo,
                             uint low_rank) {
+#pragma clang fp contract(off)
     const uint nb = low_rank / QK8_0;
     float acc = 0.0f;
     for (uint b = 0; b < nb; ++b) {
-        const float d = float(row[b].d);
-        for (uint i = 0; i < QK8_0; ++i) {
-            acc += (d * float(row[b].qs[i])) * lo[b * QK8_0 + i];
+        device const block_q8_0* blk = row + b;
+        const float d = float(blk->d);
+        device const uint16_t* q16 = reinterpret_cast<device const uint16_t*>(blk->qs);
+        threadgroup const float* lf = lo + b * QK8_0;
+        float bsum = 0.0f;
+        for (uint g = 0; g < 8u; ++g) {
+            const uint32_t u = uint32_t(q16[g * 2u]) | (uint32_t(q16[g * 2u + 1u]) << 16);
+            const float4 lv = float4(lf[g * 4u + 0u], lf[g * 4u + 1u],
+                                     lf[g * 4u + 2u], lf[g * 4u + 3u]);
+            bsum += dot(float4(as_type<char4>(u)), lv);
         }
+        acc += d * bsum;
     }
     return acc;
 }
@@ -385,6 +408,7 @@ kernel void hc_up_mix_q8_0(
     constant hc_Params& p [[buffer(4)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgid [[threadgroup_position_in_grid]]) {
+#pragma clang fp contract(off)
     threadgroup float lo[HC_MAX_LOW_RANK];
     threadgroup float gate[HC_MAX_STREAMS * HC_UP_MIX_CHANNELS];
     for (uint k = tid; k < p.low_rank; k += HC_FUSED_THREADS) {
@@ -462,6 +486,7 @@ kernel void hc_update_fused_q8_0(
     device float* lo_inject [[buffer(5)]],
     constant hc_Params& p [[buffer(6)]],
     uint tid [[thread_position_in_threadgroup]]) {
+#pragma clang fp contract(off)
     threadgroup float partial[HC_MAX_STREAMS * 8];
 
     hc_fused_norm(streams, norm_weight, xn, p, tid, partial);
@@ -518,6 +543,7 @@ kernel void hc_norm_streams_batch(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint n_sg [[simdgroups_per_threadgroup]]) {
+#pragma clang fp contract(off)
     const uint s = tgpig.x;
     const uint t = tgpig.y;
     if (s >= p.n_streams || t >= p.n_tokens) {
@@ -567,6 +593,52 @@ kernel void hc_silu_scale_batch(
     lo_packed[tid] = hc_silu(lo_inject[ulong(t) * stride + k] / float(p.n_streams));
 }
 
+// Batched Q8_0 up projection for M = 2..8: 1 thread per output row (0..H-1).
+// Reads each Q8_0 block once across all M tokens with the exact same per-block
+// accumulation order as M=1 hc_up_row_q8_0 / hc_up_q8_0 (bitwise identical to M=1
+// and avoids gemv_batch_q8_0's 50% lane idle penalty when low_rank == 128).
+kernel void hc_up_batch_q8_0(
+    device const float* lo_packed [[buffer(0)]],
+    device const block_q8_0* up [[buffer(1)]],
+    device float* gate [[buffer(2)]],
+    constant hc_BatchParams& p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]) {
+#pragma clang fp contract(off)
+    const uint H = p.n_streams * p.d_model;
+    if (tid >= H) {
+        return;
+    }
+    const uint M = min(p.n_tokens, 8u);
+    const uint R = p.low_rank;
+    const uint nb = R / QK8_0;
+    device const block_q8_0* row = up + ulong(tid) * nb;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint b = 0u; b < nb; ++b) {
+        device const block_q8_0* blk = row + b;
+        const float d = float(blk->d);
+        device const uint16_t* q16 = reinterpret_cast<device const uint16_t*>(blk->qs);
+        float4 w[8];
+        for (uint g = 0u; g < 8u; ++g) {
+            const uint32_t u = uint32_t(q16[g * 2u]) | (uint32_t(q16[g * 2u + 1u]) << 16);
+            w[g] = float4(as_type<char4>(u));
+        }
+        const uint k_base = b * QK8_0;
+        for (uint m = 0u; m < M; ++m) {
+            device const float* lf = lo_packed + ulong(m) * R + k_base;
+            float bsum = 0.0f;
+            for (uint g = 0u; g < 8u; ++g) {
+                const float4 lv = float4(lf[g * 4u + 0u], lf[g * 4u + 1u],
+                                         lf[g * 4u + 2u], lf[g * 4u + 3u]);
+                bsum += dot(w[g], lv);
+            }
+            acc[m] += d * bsum;
+        }
+    }
+    for (uint m = 0u; m < M; ++m) {
+        gate[ulong(m) * H + tid] = acc[m];
+    }
+}
+
 // out[t][d] = mean_s xn[t][s][d] * sigmoid(gate[t][s][d]).
 kernel void hc_mix_batch(
     device const float* xn [[buffer(0)]],
@@ -574,6 +646,7 @@ kernel void hc_mix_batch(
     device half* out [[buffer(2)]],
     constant hc_BatchParams& p [[buffer(3)]],
     uint tid [[thread_position_in_grid]]) {
+#pragma clang fp contract(off)
     const uint total = p.n_tokens * p.d_model;
     if (tid >= total) {
         return;
@@ -596,6 +669,7 @@ kernel void hc_update_batch(
     device const float* lo_inject [[buffer(2)]],
     constant hc_BatchParams& p [[buffer(3)]],
     uint tid [[thread_position_in_grid]]) {
+#pragma clang fp contract(off)
     const uint H = p.n_streams * p.d_model;
     const ulong total = ulong(p.n_tokens) * ulong(H);
     if (ulong(tid) >= total) {

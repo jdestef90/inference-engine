@@ -340,6 +340,18 @@ TEST_CASE("Qwen4ExpPrefixPool grows lazily from 64 pages within its RAM cap and 
         CHECK_THROWS_AS(pool.ensure_capacity(81), std::bad_alloc);
         CHECK(pool.max_pool_pages() == 80);
         CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == reserved_before);
+
+        // Soft grow() returns false cleanly when MemoryLedger headroom is exhausted,
+        // allowing ensure_turn_capacity() to keep the pool and evict LRU turns.
+        const std::uint64_t filler = ledger.available_bytes();
+        if (filler > 0) {
+            ledger.reserve(filler, LedgerCategory::Caches);
+        }
+        CHECK_FALSE(pool.grow(81));
+        CHECK(pool.ensure_turn_capacity(16, 0, pool.cap_pages()) == 80);
+        if (filler > 0) {
+            ledger.release(filler, LedgerCategory::Caches);
+        }
     }
     CHECK(ledger.reserved_bytes() == 0);
 }

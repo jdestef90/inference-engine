@@ -64,7 +64,8 @@ public:
         return 999;
     }
 
-    std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens) override {
+    std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens,
+                                              bool /*allow_bg_reload*/ = true) override {
         last_admitted = accepted_tokens;
         return accepted_tokens;
     }
@@ -97,14 +98,20 @@ public:
 
 } // namespace
 
-TEST_CASE("DFlash2Speculator defaults to max_k = 3 (M <= 4 M1 Pareto peak)") {
+TEST_CASE("DFlash2Speculator defaults to initial_k = 3, max_k = 5 (calibrated #356)") {
     const auto cfg = AdaptiveSpecConfig::dflash2_default();
     CHECK(cfg.enabled);
     CHECK(cfg.mode == AdaptiveKMode::ThresholdGated);
     CHECK(cfg.initial_k == 3);
     CHECK(cfg.min_k == 0);
-    CHECK(cfg.max_k == 3);
+    CHECK(cfg.max_k == 5);
+    CHECK(cfg.high_accept_threshold == doctest::Approx(0.72));
     CHECK(DFlash2Speculator::default_suffix_config().max_k == 5);
+
+    const auto ncfg = AdaptiveSpecConfig::nextn_default();
+    CHECK(ncfg.enabled);
+    CHECK(ncfg.initial_k == 3);
+    CHECK(ncfg.max_k == 3);
 }
 
 TEST_CASE("DFlash2Speculator suffix hit skips DFlash 2 draft call") {

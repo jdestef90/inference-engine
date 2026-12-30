@@ -989,7 +989,9 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
     //      into `off_taps_concat_` (FP16) and inject them as K/V into every draft layer's attention
     //      (per DFlash arXiv:2602.06036). Never add into `off_x_`.
     //    - On legacy/synthetic packs: add projected taps into `off_x_`.
-    const std::uint32_t src_m = std::min(tap_tokens, M);
+    const std::uint32_t src_m = is_hf_dflash2
+        ? std::min(tap_tokens, cfg_.block_size)
+        : std::min(tap_tokens, M);
     const std::size_t off_target_h = off_taps_concat_;
     if (fc_weight_.buf != nullptr && num_taps > 0u) {
         df_kernels_->encode_concat_taps_f16(enc, taps_buf, taps_offset,

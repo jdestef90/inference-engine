@@ -460,6 +460,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             const auto t_load0 = std::chrono::steady_clock::now();
             m1infer::core::MemoryLedger ledger(globals.max_memory_gib);
             m1infer::core::ExpertStreamedLoadOptions lopts;
+            lopts.elastic_staging = true;
+            lopts.enable_soa_repack = true;
             // The PLE table is the second NVMe stream: never pin it dense.
             lopts.skip_dense_tensor = [](std::string_view name) {
                 return name == "per_layer_token_embd.weight";
@@ -1080,7 +1082,10 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     m1infer::core::Qwen2DraftRunner::load(draft_gguf, ledger, dopts);
                 draft_ledger_bytes = draft_runner->ledger_usage().total_bytes();
             }
-            auto moe_pool = m1infer::core::ExpertStreamedModelPool::load(bench_pack, ledger);
+            m1infer::core::ExpertStreamedLoadOptions q36_lopts;
+            q36_lopts.elastic_staging = true;
+            q36_lopts.enable_soa_repack = true;
+            auto moe_pool = m1infer::core::ExpertStreamedModelPool::load(bench_pack, ledger, q36_lopts);
             const double load_ms = std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - t_load0)
                                        .count();
@@ -1544,7 +1549,10 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 }
                 const auto t_load0 = std::chrono::steady_clock::now();
                 m1infer::core::MemoryLedger ledger(globals.max_memory_gib);
-                auto moe_pool = m1infer::core::ExpertStreamedModelPool::load(bench_pack, ledger);
+                m1infer::core::ExpertStreamedLoadOptions q36_lopts;
+            q36_lopts.elastic_staging = true;
+            q36_lopts.enable_soa_repack = true;
+            auto moe_pool = m1infer::core::ExpertStreamedModelPool::load(bench_pack, ledger, q36_lopts);
                 const double load_ms = std::chrono::duration<double, std::milli>(
                                            std::chrono::steady_clock::now() - t_load0)
                                            .count();

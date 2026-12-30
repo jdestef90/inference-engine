@@ -270,7 +270,11 @@ DFlash2SpecRoundResult DFlash2Speculator::step(std::uint32_t max_new_tokens) {
     result.used_suffix = used_suffix;
     result.used_dflash2 = used_dflash2;
 
-    target_.admit_accepted_verify_experts(accepted + 1u);
+    // Only reload accepted draft-token misses from NVMe in the background when
+    // DFlash 2 drafted (giving ~22-28 ms of idle SSD overlap); skip duplicate
+    // NVMe reloads on fast SuffixDrafter hits (~0.5 ms) so the next verify's
+    // PLE gather and Layer 0..39 reads are never stalled.
+    target_.admit_accepted_verify_experts(accepted + 1u, /*allow_bg_reload=*/!used_suffix);
     draft_.set_pending_tap_tokens(accepted + 1u);
 
     double rollback_ms = 0.0;
@@ -401,7 +405,7 @@ std::vector<std::int32_t> Qwen35DFlash2TargetAdapter::greedy_rows(std::uint32_t 
 }
 
 std::size_t Qwen35DFlash2TargetAdapter::admit_accepted_verify_experts(
-    std::uint32_t accepted_tokens) {
+    std::uint32_t accepted_tokens, bool /*allow_bg_reload*/) {
     return runner_.admit_accepted_verify_experts(accepted_tokens);
 }
 
@@ -458,12 +462,24 @@ void Qwen4ExpDFlash2TargetAdapter::forward_verify_batch(std::span<const std::int
             "Qwen4ExpDFlash2TargetAdapter::forward_verify_batch: batch exceeds max_verify_tokens");
     }
     runner_.ensure_decode_pages(state_, start_pos + n);
-    runner_.eval_logits_and_streams_batch_f32(
-        tokens, state_, start_pos, batch_streams_, batch_logits_,
+    batch_logits_.clear();
+    last_verify_rows_ = n;
+    batch_greedy_ = runner_.eval_greedy_verify_batch(
+        tokens, state_, start_pos, batch_streams_,
         /*no_admit=*/true, /*record_replay=*/true);
 }
 
+std::span<const float> Qwen4ExpDFlash2TargetAdapter::last_batch_logits() const noexcept {
+    if (!batch_logits_.empty()) {
+        return batch_logits_;
+    }
+    return runner_.last_verify_logits_span(last_verify_rows_);
+}
+
 std::int32_t Qwen4ExpDFlash2TargetAdapter::greedy_at_row(std::uint32_t row) {
+    if (row < batch_greedy_.size()) {
+        return batch_greedy_[row];
+    }
     const std::size_t vocab = runner_.config().vocab_size;
     const std::size_t off = static_cast<std::size_t>(row) * vocab;
     if (off + vocab > batch_logits_.size()) {
@@ -473,6 +489,10 @@ std::int32_t Qwen4ExpDFlash2TargetAdapter::greedy_at_row(std::uint32_t row) {
 }
 
 std::vector<std::int32_t> Qwen4ExpDFlash2TargetAdapter::greedy_rows(std::uint32_t n_rows) {
+    if (batch_greedy_.size() >= n_rows) {
+        return std::vector<std::int32_t>(batch_greedy_.begin(),
+                                         batch_greedy_.begin() + static_cast<std::ptrdiff_t>(n_rows));
+    }
     const std::size_t vocab = runner_.config().vocab_size;
     std::vector<std::int32_t> out(n_rows);
     for (std::uint32_t r = 0; r < n_rows; ++r) {
@@ -486,8 +506,8 @@ std::vector<std::int32_t> Qwen4ExpDFlash2TargetAdapter::greedy_rows(std::uint32_
 }
 
 std::size_t Qwen4ExpDFlash2TargetAdapter::admit_accepted_verify_experts(
-    std::uint32_t accepted_tokens) {
-    return runner_.admit_accepted_verify_experts(accepted_tokens);
+    std::uint32_t accepted_tokens, bool allow_bg_reload) {
+    return runner_.admit_accepted_verify_experts(accepted_tokens, allow_bg_reload);
 }
 
 void Qwen4ExpDFlash2TargetAdapter::rollback_replay_to(std::uint32_t accepted_tokens) {
@@ -512,8 +532,11 @@ std::int32_t Qwen4ExpDFlash2TargetAdapter::decode_greedy_single(std::int32_t tok
                                                                   std::uint32_t pos) {
     runner_.ensure_decode_pages(state_, pos + 1u);
     const std::int32_t one[1] = {token};
-    const auto logits = runner_.eval_logits_f32(std::span<const std::int32_t>(one, 1), state_, pos);
-    return spec_argmax(logits);
+    const auto top = runner_.eval_topk_f32(std::span<const std::int32_t>(one, 1), state_, pos, 1u);
+    if (top.empty()) {
+        throw std::runtime_error("Qwen4ExpDFlash2TargetAdapter: eval_topk_f32 returned empty");
+    }
+    return static_cast<std::int32_t>(top[0].token_id);
 }
 
 double Qwen4ExpDFlash2TargetAdapter::expert_cache_hit_rate() const noexcept {

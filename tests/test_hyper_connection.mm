@@ -1042,3 +1042,80 @@ TEST_CASE("Hyper-Connection fused stage timing [perf]") {
                     100.0 * (un / um - 1.0));
     }
 }
+
+TEST_CASE("Hyper-Connection Q8_0 small-M (2..8) mix_batch and update_from_mix match M=1 bitwise") {
+    MetalEnv env;
+    HyperConnection hc((__bridge void*)env.device, *env.runtime);
+
+    HyperConnectionConfig cfg;
+    cfg.n_streams = 4;
+    cfg.d_model = 256;
+    cfg.low_rank = 128;
+    cfg.norm_eps = 1e-6f;
+
+    std::mt19937 rng(9101u);
+    HcFixture f = HcFixture::make_random(cfg, rng);
+    std::vector<std::uint8_t> q_down, q_up;
+    std::vector<float> deq_down, deq_up;
+    quantize_q8(f.host.down_inject, cfg.low_rank + cfg.n_streams, cfg.stream_elems(), q_down, deq_down);
+    quantize_q8(f.host.up, cfg.stream_elems(), cfg.low_rank, q_up, deq_up);
+    ZeroCopyBuffer down_buf(q_down.size());
+    ZeroCopyBuffer up_buf(q_up.size());
+    std::memcpy(down_buf.contents(), q_down.data(), q_down.size());
+    std::memcpy(up_buf.contents(), q_up.data(), q_up.size());
+
+    HyperConnectionWeights wq8 = f.weights;
+    wq8.down_inject_weight = down_buf.native_buffer();
+    wq8.up_weight = up_buf.native_buffer();
+    wq8.weight_type = HyperConnectionWeightType::Q8_0;
+
+    const std::size_t H = cfg.stream_elems();
+    const std::size_t D = cfg.d_model;
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    for (std::uint32_t M : {2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
+        std::vector<std::uint16_t> s_init(M * H), sub_out(M * D);
+        for (auto& v : s_init) v = f32_to_f16_bits(dist(rng));
+        for (auto& v : sub_out) v = f32_to_f16_bits(dist(rng));
+
+        ZeroCopyBuffer s_batch(M * H * sizeof(std::uint16_t));
+        ZeroCopyBuffer s_ref(M * H * sizeof(std::uint16_t));
+        ZeroCopyBuffer sub_buf(M * D * sizeof(std::uint16_t));
+        ZeroCopyBuffer mix_batch_out(M * D * sizeof(std::uint16_t));
+        ZeroCopyBuffer mix_ref_out(M * D * sizeof(std::uint16_t));
+        std::memcpy(s_batch.contents(), s_init.data(), s_batch.size());
+        std::memcpy(s_ref.contents(), s_init.data(), s_ref.size());
+        std::memcpy(sub_buf.contents(), sub_out.data(), sub_buf.size());
+
+        id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+        hc.mix_batch((__bridge void*)cb, cfg, wq8, s_batch.native_buffer(),
+                     mix_batch_out.native_buffer(), M);
+        hc.update_from_mix((__bridge void*)cb, cfg, wq8, s_batch.native_buffer(),
+                           sub_buf.native_buffer(), 0, 0, M);
+        for (std::uint32_t t = 0; t < M; ++t) {
+            const std::size_t s_off = static_cast<std::size_t>(t) * H * sizeof(std::uint16_t);
+            const std::size_t d_off = static_cast<std::size_t>(t) * D * sizeof(std::uint16_t);
+            hc.mix_fused((__bridge void*)cb, cfg, wq8, s_ref.native_buffer(),
+                         mix_ref_out.native_buffer(), s_off, d_off);
+            hc.update_fused((__bridge void*)cb, cfg, wq8, s_ref.native_buffer(),
+                            sub_buf.native_buffer(), s_off, d_off);
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        const auto* mb = static_cast<const std::uint16_t*>(mix_batch_out.contents());
+        const auto* mr = static_cast<const std::uint16_t*>(mix_ref_out.contents());
+        const auto* sb = static_cast<const std::uint16_t*>(s_batch.contents());
+        const auto* sr = static_cast<const std::uint16_t*>(s_ref.contents());
+        std::size_t mix_diffs = 0, upd_diffs = 0;
+        for (std::size_t i = 0; i < M * D; ++i) {
+            if (mb[i] != mr[i]) ++mix_diffs;
+        }
+        for (std::size_t i = 0; i < M * H; ++i) {
+            if (sb[i] != sr[i]) ++upd_diffs;
+        }
+        INFO("M=" << M << " mix_diffs=" << mix_diffs << " upd_diffs=" << upd_diffs);
+        CHECK(mix_diffs == 0);
+        CHECK(upd_diffs == 0);
+    }
+}

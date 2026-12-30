@@ -54,6 +54,7 @@ kernel void gdn_conv1d_silu(
     constant gdn_Params& p [[buffer(4)]],
     uint tid [[thread_position_in_grid]])
 {
+#pragma clang fp contract(off)
     const uint c = tid;
     if (c >= p.qkv_dim) {
         return;
@@ -252,6 +253,7 @@ kernel void gdn_decode_coalesced(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint sgs_per_tg [[simdgroups_per_threadgroup]])
 {
+#pragma clang fp contract(off)
     const uint vh = tgid.x;
     const uint j = tgid.y * sgs_per_tg + sg;
     if (j >= p.d_head) {
@@ -376,6 +378,7 @@ kernel void gdn_decode_coalesced_record(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint sgs_per_tg [[simdgroups_per_threadgroup]])
 {
+#pragma clang fp contract(off)
     const uint vh = tgid.x;
     const uint j = tgid.y * sgs_per_tg + sg;
     if (j >= p.d_head) {
@@ -1256,6 +1259,7 @@ kernel void gdn_rmsnorm_gate(
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
+#pragma clang fp contract(off)
     const uint t = tgid.x * 4u + (tid >> 5);
     const uint vh = tgid.y;
     if (t >= p.n_tokens) {

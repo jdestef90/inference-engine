@@ -1746,6 +1746,7 @@ private:
             core::ExpertStreamedLoadOptions lopts;
             lopts.elastic_staging = true; // ADR-0006 amendment (#340)
             lopts.enable_soa_repack = true; // ADR-0003 amendment (#351/#352)
+            lopts.scratch_bytes = core::kExpertStreamedScratchBytes + meta_ple_cache_bytes_;
             lopts.prefix_state_cap_bytes = pinned.total_prefix_cap_bytes;
             // The PLE table is the second NVMe stream: it must never be pinned
             // in the dense pool, or the ~11 GiB table would blow the ledger.
@@ -1925,9 +1926,9 @@ private:
 
         std::vector<metal::TopKCandidate> decode_step(std::int32_t token) override {
             ensure_decode();
-            const auto logits = owner_.runner_->decode_step(token, state_);
+            auto top = owner_.runner_->decode_step_topk(token, state_, 256u);
             ++pos_;
-            return topk_from_full_logits(logits);
+            return top;
         }
 
         bool run_speculative(DecodeLoop& dl) override {
@@ -1939,12 +1940,23 @@ private:
                     !owner_.runner_->nextn_enabled()) {
                     return false;
                 }
+                const core::AdaptiveSpecConfig k_cfg = resolve_spec_config(
+                    owner_.cfg_.spec_config, core::AdaptiveSpecConfig::nextn_default());
+                if (k_cfg.max_k == 0u || (!k_cfg.enabled && k_cfg.initial_k == 0u)) {
+                    return false;
+                }
                 ensure_decode();
                 core::Qwen4ExpHybridSpecConfig hcfg;
-                const core::AdaptiveSpecConfig k_cfg = resolve_spec_config(
-                    owner_.cfg_.spec_config, core::AdaptiveSpecConfig::dflash2_default());
-                hcfg.adaptive.enabled = k_cfg.enabled;
-                hcfg.adaptive.max_k = std::min<std::uint32_t>(k_cfg.max_k, 3u);
+                hcfg.adaptive = k_cfg;
+                const std::uint32_t eff_max_k =
+                    (!k_cfg.enabled && k_cfg.initial_k != core::kAdaptiveSpecInitialKUnset)
+                        ? k_cfg.initial_k
+                        : k_cfg.max_k;
+                hcfg.adaptive.max_k = std::min<std::uint32_t>(eff_max_k, 7u);
+                if (hcfg.adaptive.initial_k != core::kAdaptiveSpecInitialKUnset &&
+                    hcfg.adaptive.initial_k > hcfg.adaptive.max_k) {
+                    hcfg.adaptive.initial_k = hcfg.adaptive.max_k;
+                }
                 hcfg.max_draft_k = hcfg.adaptive.max_k;
                 hcfg.suffix.max_k = hcfg.adaptive.max_k;
                 core::Qwen4ExpHybridSpecSession spec(*owner_.runner_, *owner_.nextn_head_, hcfg);

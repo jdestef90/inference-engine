@@ -117,6 +117,13 @@ struct HyperConnection::Impl {
     id<MTLComputePipelineState> silu_scale_batch = nil;
     id<MTLComputePipelineState> mix_batch = nil;
     id<MTLComputePipelineState> update_batch = nil;
+    id<MTLComputePipelineState> gemv_batch_q8_0 = nil;
+    id<MTLComputePipelineState> gemv_batch_q8_0_m1 = nil;
+    id<MTLComputePipelineState> gemv_batch_q8_0_m4 = nil;
+    id<MTLComputePipelineState> gemv_batch_q8_0_m5 = nil;
+    id<MTLComputePipelineState> gemv_batch_q8_0_m6 = nil;
+    id<MTLComputePipelineState> gemv_batch_f32 = nil;
+    id<MTLComputePipelineState> up_batch_q8_0 = nil;
     std::unordered_map<HcGemmPsoKey, id<MTLComputePipelineState>, HcGemmPsoKeyHash> gemm_pso;
 
     // Limits shared with the fused kernels in shaders/hyper_connection.metal.
@@ -172,8 +179,7 @@ struct HyperConnection::Impl {
         const std::size_t lo_packed_off =
             align_up(lo_off + t * (static_cast<std::size_t>(low_rank) + n_streams) * sizeof(float), 16);
         const std::size_t needed =
-            t > 1 ? (lo_packed_off + t * static_cast<std::size_t>(low_rank) * sizeof(float))
-                  : lo_packed_off;
+            lo_packed_off + t * static_cast<std::size_t>(low_rank) * sizeof(float);
         if (needed > scratch_bytes) {
             if (on_reserve) {
                 on_reserve(needed);
@@ -218,6 +224,33 @@ struct HyperConnection::Impl {
                             const void* a_buf, std::size_t a_offset,
                             void* c_buf, std::size_t c_offset,
                             std::uint32_t M, std::uint32_t N, std::uint32_t K) {
+        if (M <= 8u) {
+            // Small-M speculative verify (M = 2..8): use the coalesced small-M
+            // batch GEMV instead of 64x64 tiled GEMM (8x faster on M1).
+            id<MTLComputePipelineState> pso = nil;
+            if (q8_0) {
+                pso = (M == 1u) ? gemv_batch_q8_0_m1
+                    : (M <= 4u) ? gemv_batch_q8_0_m4
+                    : (M == 5u) ? gemv_batch_q8_0_m5
+                    : (M == 6u) ? gemv_batch_q8_0_m6
+                                : gemv_batch_q8_0;
+            } else {
+                pso = gemv_batch_f32;
+            }
+            detail::ScopedComputeEncoder se(cmd);
+            id<MTLComputeCommandEncoder> enc = se.enc;
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(w_buf) offset:w_offset atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(a_buf) offset:a_offset atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)c_buf offset:c_offset atIndex:2];
+            const HcGemmParams params{M, N, K, /*flags=*/0u};
+            [enc setBytes:&params length:sizeof(params) atIndex:3];
+            const std::uint32_t rows_per_tg = q8_0 ? 16u : 4u;
+            count_dispatch();
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div_u32(N, rows_per_tg), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         const std::uint32_t bm = (M <= 64u) ? 64u : 128u;
         id<MTLComputePipelineState> pso = get_gemm_pso(q8_0, K, N, bm);
         detail::ScopedComputeEncoder se(cmd);
@@ -467,6 +500,20 @@ HyperConnection::HyperConnection(void* device, ShaderRuntime& runtime)
         (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_mix_batch");
     impl_->update_batch =
         (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_update_batch");
+    impl_->gemv_batch_q8_0 =
+        (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gemv_batch_q8_0");
+    impl_->gemv_batch_q8_0_m1 =
+        (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gemv_batch_q8_0_m1");
+    impl_->gemv_batch_q8_0_m4 =
+        (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gemv_batch_q8_0_m4");
+    impl_->gemv_batch_q8_0_m5 =
+        (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gemv_batch_q8_0_m5");
+    impl_->gemv_batch_q8_0_m6 =
+        (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gemv_batch_q8_0_m6");
+    impl_->gemv_batch_f32 =
+        (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("gemv_batch_f32");
+    impl_->up_batch_q8_0 =
+        (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("hc_up_batch_q8_0");
 }
 
 HyperConnection::~HyperConnection() = default;
@@ -670,14 +717,29 @@ void HyperConnection::mix_batch(void* cmd_buf,
         }
 
         // 4. gate [tn, H] = lo_packed [tn, R] * up^T [H, R]
-        impl_->encode_gemm_f32_io(cmd_buf, q8, weights.up_weight,
-                                  weights.up_weight_offset,
-                                  impl_->scratch.native_buffer(), impl_->lo_packed_offset,
-                                  impl_->scratch.native_buffer(), impl_->gate_offset,
-                                  tn, H, R);
-        {
+        if (q8 && tn <= 8u) {
             detail::ScopedComputeEncoder se(cmd_buf);
+            id<MTLComputeCommandEncoder> enc = se.enc;
+            [enc setComputePipelineState:impl_->up_batch_q8_0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)impl_->scratch.native_buffer() offset:impl_->lo_packed_offset atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(weights.up_weight) offset:weights.up_weight_offset atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)impl_->scratch.native_buffer() offset:impl_->gate_offset atIndex:2];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:3];
+            const NSUInteger tg = 256;
+            count_dispatch();
+            [enc dispatchThreadgroups:MTLSizeMake((H + tg - 1) / tg, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
             se.barrier_if_concurrent();
+        } else {
+            impl_->encode_gemm_f32_io(cmd_buf, q8, weights.up_weight,
+                                      weights.up_weight_offset,
+                                      impl_->scratch.native_buffer(), impl_->lo_packed_offset,
+                                      impl_->scratch.native_buffer(), impl_->gate_offset,
+                                      tn, H, R);
+            {
+                detail::ScopedComputeEncoder se(cmd_buf);
+                se.barrier_if_concurrent();
+            }
         }
 
         // 5. sublayer_input [tn, D] = mean_s xn * sigmoid(gate)

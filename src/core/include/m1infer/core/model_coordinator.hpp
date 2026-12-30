@@ -236,7 +236,7 @@ private:
 
     MemoryLedger* ledger_ = nullptr;
     std::filesystem::path headroom_margin_path_;
-    std::uint64_t min_host_headroom_bytes_ = 1ULL << 30; // 1 GiB default headroom floor
+    std::uint64_t min_host_headroom_bytes_ = 512ULL << 20; // 512 MiB default headroom floor
     bool swap_baseline_set_ = false;
     std::uint64_t baseline_swap_used_bytes_ = 0;
     std::atomic<std::uint64_t> proactive_trim_count_{0};

@@ -433,6 +433,7 @@ Qwen35MoeRunner::~Qwen35MoeRunner() {
     // the staging ring: it must finish before the scratch/event go away.
     try {
         drain_pending_io();
+        drain_pending_admits();
     } catch (...) {
     }
     rollback_snapshot_.release();
@@ -977,6 +978,7 @@ Qwen35MoeRunner::ModeAPrefetch Qwen35MoeRunner::maybe_prefetch(std::uint32_t lay
 void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                                 ActivePrefixState& state, bool flush_tail, bool prefill_math,
                                 bool no_admit, bool record_replay, bool capture_tap) {
+    drain_pending_admits();
     void* sb = scratch_.native_buffer();
     const bool mode_a = chunk_n >= kModeBMaxTokens;
     // Ensure elastic staging slots are borrowed for every entry point that
@@ -1978,6 +1980,7 @@ PrefillStats Qwen35MoeRunner::prefill(std::span<const std::int32_t> tokens,
 std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step_deferred_miss(
     std::int32_t token_id, std::uint32_t pos, ActivePrefixState& state, std::uint32_t top_k,
     bool provably_warm) {
+    drain_pending_admits();
     void* sb = scratch_.native_buffer();
     const std::uint32_t slot = decode_slot_ & 1u;
     decode_slot_ ^= 1u;
@@ -2278,7 +2281,25 @@ void Qwen35MoeRunner::rollback_replay_to(ActivePrefixState& state, std::uint32_t
     kernels_.commit_and_wait(cmd);
 }
 
+void Qwen35MoeRunner::drain_pending_admits() {
+    if (pending_admit_batches_.empty()) return;
+    auto batches = std::move(pending_admit_batches_);
+    pending_admit_batches_.clear();
+    std::exception_ptr first_err;
+    for (auto& batch : batches) {
+        try {
+            batch.wait();
+        } catch (...) {
+            if (!first_err) first_err = std::current_exception();
+        }
+    }
+    if (first_err) {
+        std::rethrow_exception(first_err);
+    }
+}
+
 std::size_t Qwen35MoeRunner::admit_accepted_verify_experts(std::uint32_t accepted_tokens) {
+    drain_pending_admits();
     const std::uint32_t rows = std::min(accepted_tokens, verify_routed_tokens_);
     if (rows == 0 || verify_routed_ids_.empty()) {
         return 0;
@@ -2286,9 +2307,7 @@ std::size_t Qwen35MoeRunner::admit_accepted_verify_experts(std::uint32_t accepte
     std::size_t admitted = 0;
     auto& cache = pool_->expert_cache();
     const std::size_t count = static_cast<std::size_t>(rows) * cfg_.top_k_experts;
-    std::vector<ExpertStreamer::Batch> pending;
-    pending.reserve(verify_routed_ids_.size());
-    std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> soa_pending;
+    pending_admit_batches_.reserve(verify_routed_ids_.size());
     for (std::uint32_t l = 0; l < verify_routed_ids_.size(); ++l) {
         if (verify_routed_ids_[l].size() < count) {
             continue;
@@ -2309,10 +2328,10 @@ std::size_t Qwen35MoeRunner::admit_accepted_verify_experts(std::uint32_t accepte
             }
         }
         if (!items.empty()) {
-            // Stream real expert weights into every newly assigned cache slot
-            // so subsequent lookups never read stale victim weights. Submit all
-            // layers before waiting so NVMe I/O overlaps across layers.
-            pending.push_back(submit_expert_loads(l, items, /*ring_side=*/0u, /*high_priority=*/true));
+            // Stream real expert weights + background SoA repack asynchronously
+            // so I/O overlaps with rollback and the next draft round; drained
+            // before the next target verify/decode reads ExpertCache.
+            auto batch = submit_expert_loads(l, items, /*ring_side=*/0u, /*high_priority=*/true);
             if (pool_->soa_repack_enabled()) {
                 std::vector<std::uint32_t> slots;
                 slots.reserve(items.size());
@@ -2320,18 +2339,15 @@ std::size_t Qwen35MoeRunner::admit_accepted_verify_experts(std::uint32_t accepte
                     if (it.pool_id == 0u) slots.push_back(it.slot_index);
                 }
                 if (!slots.empty()) {
-                    soa_pending.emplace_back(l, std::move(slots));
+                    batch.set_on_complete([this, l, slots = std::move(slots)]() {
+                        for (const std::uint32_t slot : slots) {
+                            (void)pool_->repack_expert_slot_soa(l, slot);
+                        }
+                    });
                 }
             }
+            pending_admit_batches_.push_back(std::move(batch));
             admitted += items.size();
-        }
-    }
-    for (auto& batch : pending) {
-        batch.wait();
-    }
-    for (const auto& [l, slots] : soa_pending) {
-        for (const std::uint32_t slot : slots) {
-            (void)pool_->repack_expert_slot_soa(l, slot);
         }
     }
     return admitted;

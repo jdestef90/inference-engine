@@ -306,21 +306,34 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
         }
 
         // Q(+gate) / K / V share the normalized input: one fused dispatch on
-        // decode, the sequential GEMVs on prefill.
+        // decode, the sequential GEMVs on prefill. When the sparse indexer is
+        // active, overlap its K-projection pipeline (reading norm_buf and
+        // writing disjoint off_idx_bf16_ / off_idx_k_ / k_cache) across the
+        // existing attention barriers to eliminate 4 serial GPU barriers/layer.
         encode_linear_multi(kernels_, cmd_buf, qkv_projs, qkv_y, 3, sb, norm_buf, norm_off, M);
+    }
+    if (have_indexer) {
+        indexer->kernel->encode_f16_to_bf16(cmd_buf, norm_buf, norm_off, sb, off_idx_bf16_,
+                                            M * cfg_.d_model);
     }
     kernels_.encode_barrier_if_concurrent(cmd_buf);
 
-    // 3. Split the interleaved per-head [q, gate] rows.
+    // 3. Split the interleaved per-head [q, gate] rows (overlapped with indexer k_proj).
     kernels_.encode_deinterleave_q_gate(cmd_buf,
                                        sb, off_q_gate_,
                                        sb, off_q_,
                                        sb, off_gate_,
                                        M, cfg_.n_q_heads, cfg_.d_head,
                                        /*io_is_f16=*/true);
+    if (have_indexer) {
+        indexer->kernel->encode_matmul_bf16_nt(cmd_buf, sb, off_idx_bf16_,
+                                               indexer->weights->k_proj.mtl_buffer,
+                                               indexer->weights->k_proj.offset,
+                                               sb, off_idx_k_, M, idx_k_dim, cfg_.d_model);
+    }
     kernels_.encode_barrier_if_concurrent(cmd_buf);
 
-    // 4. Per-head Q and K RMSNorm (disjoint buffers; overlap concurrently).
+    // 4. Per-head Q and K RMSNorm (overlapped with indexer k_norm).
     kernels_.encode_rmsnorm(cmd_buf,
                             sb, off_q_,
                             weights.attn_q_norm.mtl_buffer, weights.attn_q_norm.offset,
@@ -337,9 +350,20 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
                             /*weight_offset=*/0.0f,
                             /*x_is_f16=*/true, /*weight_is_f16=*/false,
                             /*out_is_f16=*/true);
+    if (have_indexer) {
+        kernels_.encode_rmsnorm(cmd_buf,
+                                sb, off_idx_k_,
+                                indexer->weights->k_norm.mtl_buffer,
+                                indexer->weights->k_norm.offset,
+                                sb, off_idx_k_,
+                                M, D, cfg_.rms_norm_eps,
+                                /*weight_offset=*/0.0f,
+                                /*x_is_f16=*/false, /*weight_is_f16=*/false,
+                                /*out_is_f16=*/false);
+    }
     kernels_.encode_barrier_if_concurrent(cmd_buf);
 
-    // 5. Partial NeoX RoPE (disjoint buffers; overlap concurrently).
+    // 5. Partial NeoX RoPE (overlapped with indexer k_cache F16 store).
     kernels_.encode_rope(cmd_buf,
                          sb, off_q_, sb, off_q_,
                          nullptr, 0,
@@ -352,6 +376,13 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
                          M, cfg_.n_kv_heads, cfg_.d_head, cfg_.rope_rot_dim,
                          chunk.start_pos, cfg_.rope_freq_base, 1.0f,
                          /*is_neox=*/true, /*io_is_f16=*/true);
+    if (have_indexer) {
+        indexer->kernel->encode_f32_to_f16(
+            cmd_buf, sb, off_idx_k_,
+            indexer->cache->k_cache,
+            static_cast<std::size_t>(chunk.start_pos) * idx_k_dim * sizeof(std::uint16_t),
+            M * idx_k_dim);
+    }
     kernels_.encode_barrier_if_concurrent(cmd_buf);
 
     // 6. KV append.
@@ -362,36 +393,12 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
                                 chunk.start_pos, M);
     kernels_.encode_barrier_if_concurrent(cmd_buf);
 
-    // 7. Indexer K projection + cache append (every chunk: a later chunk that
-    // crosses the top-k threshold still needs the full history), then selection
-    // and sparse attention when the KV length exceeds the selection size.
+    // 7. Sparse selection and gather attention when KV exceeds indexer top-k.
+    // (Indexer K cache append already completed in steps 2-5 above.)
     bool used_sparse = false;
     if (have_indexer) {
         metal::SparseIndexer& ix = *indexer->kernel;
         const Qwen4ExpIndexerWeights& iw = *indexer->weights;
-
-        ix.encode_f16_to_bf16(cmd_buf, norm_buf, norm_off, sb, off_idx_bf16_,
-                              M * cfg_.d_model);
-        kernels_.encode_barrier_if_concurrent(cmd_buf);
-        ix.encode_matmul_bf16_nt(cmd_buf, sb, off_idx_bf16_,
-                                iw.k_proj.mtl_buffer, iw.k_proj.offset,
-                                sb, off_idx_k_, M, idx_k_dim, cfg_.d_model);
-        kernels_.encode_barrier_if_concurrent(cmd_buf);
-        kernels_.encode_rmsnorm(cmd_buf,
-                                sb, off_idx_k_,
-                                iw.k_norm.mtl_buffer, iw.k_norm.offset,
-                                sb, off_idx_k_,
-                                M, D, cfg_.rms_norm_eps,
-                                /*weight_offset=*/0.0f,
-                                /*x_is_f16=*/false, /*weight_is_f16=*/false,
-                                /*out_is_f16=*/false);
-        kernels_.encode_barrier_if_concurrent(cmd_buf);
-        ix.encode_f32_to_f16(cmd_buf, sb, off_idx_k_,
-                            indexer->cache->k_cache,
-                            static_cast<std::size_t>(chunk.start_pos) * idx_k_dim *
-                                sizeof(std::uint16_t),
-                            M * idx_k_dim);
-        kernels_.encode_barrier_if_concurrent(cmd_buf);
 
         if (n_blocks > top_k) {
             const std::size_t scores_bytes =
@@ -509,14 +516,12 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
         if (const char* e = std::getenv("M1INFER_Q4_ATTN_SPLITS")) {
             max_splits = static_cast<std::uint32_t>(std::max(1, std::atoi(e)));
         }
-        std::uint32_t n_splits = 1;
-        if (M == 1 && kv_len >= 256 && max_splits > 1) {
-            // Measured at the real geometry: 8 splits is fastest from kv_len
-            // 256 (0.37 ms) through 2048, and more than 8 stops helping. The
-            // per-split range is then as small as 32 tokens at kv_len 256.
-            n_splits = std::min<std::uint32_t>(max_splits, 8u);
-            const std::size_t need = static_cast<std::size_t>(n_splits) *
-                                    cfg_.n_q_heads * (cfg_.d_head + 2u) * sizeof(float);
+        std::uint32_t n_splits =
+            paged_attn_.recommended_decode_splits(attn_cfg_, M, kv_len, /*force_tiled=*/false);
+        n_splits = std::min(n_splits, max_splits);
+        if (n_splits > 1u) {
+            const std::size_t need = static_cast<std::size_t>(M) * n_splits *
+                                     cfg_.n_q_heads * (cfg_.d_head + 2u) * sizeof(float);
             if (!split_partials_.valid() || split_partials_.size() < need) {
                 split_partials_ = metal::ZeroCopyBuffer(need);
             }
@@ -545,17 +550,10 @@ std::vector<std::uint32_t> Qwen4ExpFullAttentionLayer::run_impl(
         encode_linear_add(kernels_, cmd_buf, weights.attn_output,
                           sb, off_attn_out_, x_buf, x_off, sb, off_proj_, M);
     } else {
+        // off_attn_out_ is disjoint from x_buf, so write the output projection
+        // directly into x_buf without an extra copy dispatch or barrier.
         encode_linear(kernels_, cmd_buf, weights.attn_output,
-                      sb, off_attn_out_, sb, off_proj_, M);
-        kernels_.encode_barrier_if_concurrent(cmd_buf);
-        // Sublayer contract: hand back the projection alone. residual_add_op
-        // with a = b = src and scale 0 is an exact F16 copy.
-        kernels_.encode_residual_add(cmd_buf,
-                                     sb, off_proj_,
-                                     sb, off_proj_,
-                                     x_buf, x_off,
-                                     M * cfg_.d_model, 0.0f,
-                                     /*io_is_f16=*/true);
+                      sb, off_attn_out_, x_buf, x_off, M);
     }
 
     if (indexer != nullptr && indexer->result != nullptr) {

@@ -217,8 +217,17 @@ SmallMScratchLayout compute_small_m_layout(std::uint32_t num_tokens,
 } // namespace
 
 struct MoEKernels::Impl {
+    id<MTLDevice> device = nil;
     ShaderRuntime& runtime;
-    explicit Impl(ShaderRuntime& rt) : runtime(rt) {}
+    id<MTLBuffer> router_logits_scratch = nil;
+    explicit Impl(void* dev, ShaderRuntime& rt)
+        : device((__bridge id<MTLDevice>)dev), runtime(rt) {
+        if (device != nil) {
+            router_logits_scratch =
+                [device newBufferWithLength:8u * 512u * sizeof(float)
+                                    options:MTLResourceStorageModePrivate];
+        }
+    }
 
     id<MTLComputePipelineState> pipeline(const char* name) {
         return (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline(name);
@@ -283,8 +292,8 @@ struct MoEKernels::Impl {
     }
 };
 
-MoEKernels::MoEKernels(void* /*device*/, ShaderRuntime& runtime)
-    : impl_(std::make_unique<Impl>(runtime)) {}
+MoEKernels::MoEKernels(void* device, ShaderRuntime& runtime)
+    : impl_(std::make_unique<Impl>(device, runtime)) {}
 
 MoEKernels::~MoEKernels() = default;
 
@@ -294,7 +303,10 @@ std::size_t MoEKernels::scratch_bytes(std::uint32_t num_tokens,
                                       std::uint32_t d_model,
                                       std::uint32_t d_ff_exp) {
     if (num_tokens <= 1u) {
-        return static_cast<std::size_t>(top_k) * d_ff_exp * sizeof(float);
+        const std::size_t m1_h = static_cast<std::size_t>(top_k) * d_ff_exp * sizeof(float);
+        const std::size_t small_m_bytes =
+            compute_small_m_layout(1u, top_k, d_model, d_ff_exp).total_bytes;
+        return small_m_bytes > m1_h ? small_m_bytes : m1_h;
     }
     const std::size_t prefill_bytes =
         compute_prefill_layout(num_tokens, num_experts, top_k, d_model, d_ff_exp).total_bytes;
@@ -400,7 +412,8 @@ void MoEKernels::encode_router_fused(void* command_buffer,
         throw std::invalid_argument(
             "MoEKernels::encode_router_fused: requires E <= 512, top_k <= 16, M <= 8");
     }
-    id<MTLComputePipelineState> pso = impl_->pipeline("moe_router_fused");
+    id<MTLComputePipelineState> gemv_pso = impl_->pipeline("moe_router_gemv");
+    id<MTLComputePipelineState> sel_pso = impl_->pipeline("moe_router_select");
     detail::ScopedComputeEncoder se(command_buffer);
     id<MTLComputeCommandEncoder> enc = se.enc;
     if (enc == nil) {
@@ -422,29 +435,42 @@ void MoEKernels::encode_router_fused(void* command_buffer,
         write_logits ? 1u : 0u,
         logit_scale,
     };
-    [enc setComputePipelineState:pso];
+    id<MTLBuffer> logits_buf = write_logits
+                                   ? (__bridge id<MTLBuffer>)out_logits_buf
+                                   : impl_->router_logits_scratch;
+    const NSUInteger logits_off = write_logits ? out_logits_offset : 0u;
+
+    // Stage 1: parallel coalesced router GEMV across all GPU cores.
+    [enc setComputePipelineState:gemv_pso];
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(router_w_buf)
             offset:router_w_offset atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(x_buf)
             offset:x_offset atIndex:1];
+    [enc setBuffer:logits_buf offset:logits_off atIndex:2];
+    [enc setBytes:&params length:sizeof(params) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(num_experts, 4u), num_tokens, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+
+    se.barrier_if_concurrent();
+
+    // Stage 2: deterministic top-k + softmax/renorm + optional slot lookup.
+    [enc setComputePipelineState:sel_pso];
+    [enc setBuffer:logits_buf offset:logits_off atIndex:0];
     [enc setBuffer:write_slots
                        ? (__bridge id<MTLBuffer>)const_cast<void*>(slot_table_buf)
                        : (__bridge id<MTLBuffer>)topk_ids_buf
-            offset:write_slots ? slot_table_offset : topk_ids_offset atIndex:2];
-    [enc setBuffer:(__bridge id<MTLBuffer>)topk_ids_buf offset:topk_ids_offset atIndex:3];
-    [enc setBuffer:(__bridge id<MTLBuffer>)topk_weights_buf offset:topk_weights_offset atIndex:4];
+            offset:write_slots ? slot_table_offset : topk_ids_offset atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)topk_ids_buf offset:topk_ids_offset atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)topk_weights_buf offset:topk_weights_offset atIndex:3];
     [enc setBuffer:write_slots ? (__bridge id<MTLBuffer>)topk_slots_buf
                                : (__bridge id<MTLBuffer>)topk_ids_buf
-            offset:write_slots ? topk_slots_offset : topk_ids_offset atIndex:5];
+            offset:write_slots ? topk_slots_offset : topk_ids_offset atIndex:4];
     [enc setBuffer:write_slots ? (__bridge id<MTLBuffer>)miss_flag_buf
                                : (__bridge id<MTLBuffer>)topk_ids_buf
-            offset:write_slots ? miss_flag_offset : topk_ids_offset atIndex:6];
-    [enc setBuffer:write_logits ? (__bridge id<MTLBuffer>)out_logits_buf
-                                : (__bridge id<MTLBuffer>)topk_ids_buf
-            offset:write_logits ? out_logits_offset : topk_ids_offset atIndex:7];
-    [enc setBytes:&params length:sizeof(params) atIndex:8];
+            offset:write_slots ? miss_flag_offset : topk_ids_offset atIndex:5];
+    [enc setBytes:&params length:sizeof(params) atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(num_tokens, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
 void MoEKernels::encode_moe_forward(void* command_buffer,
@@ -483,7 +509,10 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
                                       const void* topk_slots_buf,
                                       std::size_t topk_slots_offset,
                                       bool force_prefill,
-                                      bool cache_is_soa) {
+                                      bool cache_is_soa,
+                                      bool skip_reduce,
+                                      const void* reduce_ids_buf,
+                                      std::size_t reduce_ids_offset) {
     if (num_tokens == 0 || num_experts == 0 || top_k == 0 || d_model == 0 || d_ff_exp == 0) {
         return;
     }
@@ -518,25 +547,69 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
     id<MTLBuffer> slots_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(
         topk_slots_buf != nullptr ? topk_slots_buf : topk_ids_buf);
 
-    if (num_tokens == 1u && !force_prefill) {
-        // Single-token decode fast path (#227).
+    const bool m1_direct_split =
+        num_tokens == 1u && !force_prefill && top_k <= 16u &&
+        (down_wtype == QuantType::IQ4_NL || down_wtype == QuantType::IQ4_XS);
+    if (num_tokens == 1u && !force_prefill &&
+        ((!skip_reduce && reduce_ids_buf == nullptr) || m1_direct_split)) {
+        // Single-token decode fast path (#227). For IQ4_NL/IQ4_XS split-wave
+        // decode (skip_reduce or reduce_ids_buf != nullptr), run direct-dispatch
+        // M=1 kernels writing per-k outputs to lay.y_off (zero dedup/indirect
+        // overhead) followed by moe_reduce_tokens on Wave 2 for exact k-order parity.
         id<MTLComputePipelineState> gate_up_pso = impl_->gemv_gate_up_pipeline(wtype);
         id<MTLComputePipelineState> down_pso = impl_->gemv_down_pipeline(down_wtype);
 
-        encode_gate_up_gemv(
-            enc, gate_up_pso,
-            cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
-            x_mtl, x_offset, ids_mtl, topk_ids_offset, scratch_mtl, scratch_offset,
-            params, slots_mtl, topk_slots_buf != nullptr ? topk_slots_offset : topk_ids_offset);
+        if (!skip_reduce && reduce_ids_buf == nullptr) {
+            encode_gate_up_gemv(
+                enc, gate_up_pso,
+                cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
+                x_mtl, x_offset, ids_mtl, topk_ids_offset, scratch_mtl, scratch_offset,
+                params, slots_mtl, topk_slots_buf != nullptr ? topk_slots_offset : topk_ids_offset);
 
-        se.barrier_if_concurrent();
+            se.barrier_if_concurrent();
 
-        encode_down_reduce_gemv(
-            enc, down_pso,
-            cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
-            scale_mtl, scale_off, scratch_mtl, scratch_offset, ids_mtl, topk_ids_offset,
-            w_mtl, topk_weights_offset, out_mtl, out_offset, params, slots_mtl,
-            topk_slots_buf != nullptr ? topk_slots_offset : topk_ids_offset);
+            encode_down_reduce_gemv(
+                enc, down_pso,
+                cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
+                scale_mtl, scale_off, scratch_mtl, scratch_offset, ids_mtl, topk_ids_offset,
+                w_mtl, topk_weights_offset, out_mtl, out_offset, params, slots_mtl,
+                topk_slots_buf != nullptr ? topk_slots_offset : topk_ids_offset);
+        } else {
+            const auto lay = compute_small_m_layout(1u, top_k, d_model, d_ff_exp);
+            MoEParams split_params = params;
+            split_params.flags |= 32u; // write per-k scaled outputs into lay.y_off
+
+            encode_gate_up_gemv(
+                enc, gate_up_pso,
+                cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
+                x_mtl, x_offset, ids_mtl, topk_ids_offset, scratch_mtl, scratch_offset + lay.h_off,
+                params, slots_mtl, topk_slots_buf != nullptr ? topk_slots_offset : topk_ids_offset);
+
+            se.barrier_if_concurrent();
+
+            encode_down_reduce_gemv(
+                enc, down_pso,
+                cache_mtl, expert_cache_offset, ring_mtl, ring_off, slot_mtl, slot_table_offset,
+                scale_mtl, scale_off, scratch_mtl, scratch_offset + lay.h_off, ids_mtl, topk_ids_offset,
+                w_mtl, topk_weights_offset, scratch_mtl, scratch_offset + lay.y_off, split_params,
+                slots_mtl, topk_slots_buf != nullptr ? topk_slots_offset : topk_ids_offset);
+
+            if (!skip_reduce) {
+                se.barrier_if_concurrent();
+                id<MTLBuffer> red_ids_mtl = reduce_ids_buf != nullptr
+                    ? (__bridge id<MTLBuffer>)const_cast<void*>(reduce_ids_buf)
+                    : ids_mtl;
+                const NSUInteger red_ids_off =
+                    reduce_ids_buf != nullptr ? reduce_ids_offset : topk_ids_offset;
+                [enc setComputePipelineState:impl_->pipeline("moe_reduce_tokens")];
+                [enc setBuffer:scratch_mtl offset:scratch_offset + lay.y_off atIndex:0];
+                [enc setBuffer:out_mtl offset:out_offset atIndex:1];
+                [enc setBytes:&params length:sizeof(params) atIndex:2];
+                [enc setBuffer:red_ids_mtl offset:red_ids_off atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_model, 256u), 1u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
     } else if (num_tokens <= kMaxSmallM && !force_prefill) {
         // Small-M speculative verify (M = 2..8, #301, #319, #330): deduplicate shared
         // experts across batch rows on the GPU so each unique expert's gate,
@@ -585,16 +658,23 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
                                indirectBufferOffset:scratch_offset + lay.indirect_down_off
                               threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 
-        se.barrier_if_concurrent();
+        if (!skip_reduce) {
+            se.barrier_if_concurrent();
 
-        // 4. Deterministic FP32 top-k weighted reduction
-        [enc setComputePipelineState:impl_->pipeline("moe_reduce_tokens")];
-        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.y_off atIndex:0];
-        [enc setBuffer:out_mtl offset:out_offset atIndex:1];
-        [enc setBytes:&params length:sizeof(params) atIndex:2];
-        [enc setBuffer:ids_mtl offset:topk_ids_offset atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_model, 256u), num_tokens, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            // 4. Deterministic FP32 top-k weighted reduction
+            id<MTLBuffer> red_ids_mtl = reduce_ids_buf != nullptr
+                ? (__bridge id<MTLBuffer>)const_cast<void*>(reduce_ids_buf)
+                : ids_mtl;
+            const NSUInteger red_ids_off =
+                reduce_ids_buf != nullptr ? reduce_ids_offset : topk_ids_offset;
+            [enc setComputePipelineState:impl_->pipeline("moe_reduce_tokens")];
+            [enc setBuffer:scratch_mtl offset:scratch_offset + lay.y_off atIndex:0];
+            [enc setBuffer:out_mtl offset:out_offset atIndex:1];
+            [enc setBytes:&params length:sizeof(params) atIndex:2];
+            [enc setBuffer:red_ids_mtl offset:red_ids_off atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_model, 256u), num_tokens, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
     } else {
         const auto lay = compute_prefill_layout(num_tokens, num_experts, top_k, d_model, d_ff_exp);
 
@@ -649,16 +729,23 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
                                indirectBufferOffset:scratch_offset + lay.indirect_down_off
                               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        se.barrier_if_concurrent();
+        if (!skip_reduce) {
+            se.barrier_if_concurrent();
 
-        // 4. Deterministic FP32 top-k weighted reduction
-        [enc setComputePipelineState:impl_->pipeline("moe_reduce_tokens")];
-        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.y_off atIndex:0];
-        [enc setBuffer:out_mtl offset:out_offset atIndex:1];
-        [enc setBytes:&params length:sizeof(params) atIndex:2];
-        [enc setBuffer:ids_mtl offset:topk_ids_offset atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_model, 256u), num_tokens, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            // 4. Deterministic FP32 top-k weighted reduction
+            id<MTLBuffer> red_ids_mtl = reduce_ids_buf != nullptr
+                ? (__bridge id<MTLBuffer>)const_cast<void*>(reduce_ids_buf)
+                : ids_mtl;
+            const NSUInteger red_ids_off =
+                reduce_ids_buf != nullptr ? reduce_ids_offset : topk_ids_offset;
+            [enc setComputePipelineState:impl_->pipeline("moe_reduce_tokens")];
+            [enc setBuffer:scratch_mtl offset:scratch_offset + lay.y_off atIndex:0];
+            [enc setBuffer:out_mtl offset:out_offset atIndex:1];
+            [enc setBytes:&params length:sizeof(params) atIndex:2];
+            [enc setBuffer:red_ids_mtl offset:red_ids_off atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_model, 256u), num_tokens, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
     }
 }
 

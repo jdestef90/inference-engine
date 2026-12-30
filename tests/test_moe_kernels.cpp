@@ -2027,3 +2027,259 @@ TEST_CASE("IQ4_XS SoA resident + AoS staging-ring parity across M in {1,2,4,8} a
         run_iq4_xs_case(M, 6u, 3u, 768u, 256u, /*cache_is_soa=*/true,  /*scale=*/false, /*f16=*/true,  35500u + M);
     }
 }
+
+TEST_CASE("MoE Small-M IQ4_NL SoA Qwen4 shape microbenchmark [perf]") {
+    TestEnv env;
+    const std::uint32_t M = 4u;
+    const std::uint32_t num_experts = 256u;
+    const std::uint32_t top_k = 8u;
+    const std::uint32_t d_model = 2048u;
+    const std::uint32_t d_ff_exp = 512u;
+    const QuantType wt = QuantType::IQ4_NL;
+
+    const std::size_t gu_row_bytes = quant_row_bytes(wt, d_model);
+    const std::size_t dn_row_bytes = quant_row_bytes(wt, d_ff_exp);
+    const std::size_t gate_bytes = static_cast<std::size_t>(d_ff_exp) * gu_row_bytes;
+    const std::size_t down_bytes = static_cast<std::size_t>(d_model) * dn_row_bytes;
+    auto align_up_sz = [](std::size_t v, std::size_t a) { return (v + a - 1u) & ~(a - 1u); };
+    const std::size_t gate_off = 0u;
+    const std::size_t up_off = align_up_sz(gate_off + gate_bytes, 64u);
+    const std::size_t down_off = align_up_sz(up_off + gate_bytes, 64u);
+    const std::size_t slot_stride = align_up_sz(down_off + down_bytes, 256u);
+
+    const std::uint32_t n_slots = 32u;
+    ZeroCopyBuffer cache_buf(static_cast<std::size_t>(n_slots) * slot_stride);
+    std::memset(cache_buf.contents(), 0x33, cache_buf.size());
+    ZeroCopyBuffer ring_buf(slot_stride);
+    ZeroCopyBuffer slot_table(num_experts * sizeof(MoEExpertSlot));
+    auto* st = static_cast<MoEExpertSlot*>(slot_table.contents());
+    for (std::uint32_t e = 0; e < num_experts; ++e) {
+        st[e] = {0u, e % n_slots};
+    }
+
+    // Realistic Qwen4 Wave 1 at M=4: ~14 unique cached experts out of 32 slots (mix of 1-tok and 2..4-tok experts).
+    std::vector<std::uint32_t> topk_ids = {
+        0, 1, 2, 3, 4, 5, 6, 7,
+        0, 1, 2, 8, 9, 10, 0xFFFFFFFFu, 0xFFFFFFFFu,
+        0, 1, 3, 8, 11, 12, 0xFFFFFFFFu, 0xFFFFFFFFu,
+        0, 2, 4, 9, 11, 13, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    };
+    std::vector<float> topk_weights(M * top_k, 0.125f);
+    ZeroCopyBuffer x_buf(M * d_model * sizeof(std::uint16_t));
+    std::memset(x_buf.contents(), 0x3C, x_buf.size());
+    ZeroCopyBuffer ids_buf(topk_ids.size() * sizeof(std::uint32_t));
+    std::memcpy(ids_buf.contents(), topk_ids.data(), ids_buf.size());
+    ZeroCopyBuffer wts_buf(topk_weights.size() * sizeof(float));
+    std::memcpy(wts_buf.contents(), topk_weights.data(), wts_buf.size());
+    ZeroCopyBuffer out_buf(M * d_model * sizeof(float));
+    ZeroCopyBuffer scratch_buf(MoEKernels::scratch_bytes(M, num_experts, top_k, d_model, d_ff_exp));
+
+    auto run_iters = [&](int iters, bool is_soa) {
+        void* cmd = env.dense.new_command_buffer();
+        void* enc = env.dense.begin_concurrent_compute_encoder(cmd);
+        for (int i = 0; i < iters; ++i) {
+            if (i > 0) env.dense.encode_barrier(enc);
+            env.moe.encode_moe_forward(
+                enc, wt, wt, MoEActivation::SwiGLU,
+                cache_buf.native_buffer(), 0, ring_buf.native_buffer(), 0,
+                slot_table.native_buffer(), 0, slot_stride, gate_off, up_off, down_off,
+                nullptr, 0, x_buf.native_buffer(), 0, ids_buf.native_buffer(), 0,
+                wts_buf.native_buffer(), 0, out_buf.native_buffer(), 0,
+                scratch_buf.native_buffer(), 0, M, num_experts, top_k, d_model, d_ff_exp,
+                /*x_is_f16=*/true, /*out_is_f16=*/false, nullptr, 0, false, is_soa);
+        }
+        env.dense.end_compute_encoder(enc);
+        return env.dense.commit_and_wait_gpu_ms(cmd) / iters;
+    };
+
+    const double unique_bytes = 14.0 * static_cast<double>(2u * gate_bytes + down_bytes);
+    (void)run_iters(2, true);
+    const double ms_soa = run_iters(16, true);
+    (void)run_iters(2, false);
+    const double ms_aos = run_iters(16, false);
+    std::cout << "[MOE SMALL-M ISO] M=4 unique=14 IQ4_NL SoA: " << ms_soa << " ms  ("
+              << unique_bytes / 1e6 << " MB -> " << unique_bytes / (ms_soa * 1e6) << " GB/s)\n";
+    std::cout << "[MOE SMALL-M ISO] M=4 unique=14 IQ4_NL AoS: " << ms_aos << " ms  ("
+              << unique_bytes / 1e6 << " MB -> " << unique_bytes / (ms_aos * 1e6) << " GB/s)\n";
+    CHECK(ms_soa > 0.0);
+    CHECK(ms_aos > 0.0);
+}
+
+TEST_CASE("MoE IQ4_NL and IQ4_XS M=1 vs small-M (2..8) and split-wave bitwise parity") {
+    TestEnv env;
+    const std::uint32_t d_model = 256u;
+    const std::uint32_t d_ff_exp = 256u;
+    const std::uint32_t num_experts = 16u;
+    const std::uint32_t top_k = 8u;
+    auto align_up_sz = [](std::size_t v, std::size_t a) { return (v + a - 1u) & ~(a - 1u); };
+
+    for (QuantType wt : {QuantType::IQ4_NL, QuantType::IQ4_XS}) {
+        const std::size_t bs = (wt == QuantType::IQ4_NL) ? 18u : 136u;
+        const std::size_t qk = (wt == QuantType::IQ4_NL) ? 32u : 256u;
+        const std::size_t gate_bytes = static_cast<std::size_t>(d_ff_exp) * (d_model / qk) * bs;
+        const std::size_t down_bytes = static_cast<std::size_t>(d_model) * (d_ff_exp / qk) * bs;
+        const std::size_t gate_off = 0u;
+        const std::size_t up_off = align_up_sz(gate_bytes, 256u);
+        const std::size_t down_off = align_up_sz(up_off + gate_bytes, 256u);
+        const std::size_t slot_stride = align_up_sz(down_off + down_bytes, 4096u);
+
+        ZeroCopyBuffer cache_buf(static_cast<std::size_t>(num_experts) * slot_stride);
+        ZeroCopyBuffer ring_buf(static_cast<std::size_t>(num_experts) * slot_stride);
+        std::mt19937 rng(wt == QuantType::IQ4_NL ? 7101u : 7102u);
+        std::uniform_int_distribution<int> byte_dist(0, 255);
+        auto fill_quant_buf = [&](ZeroCopyBuffer& buf) {
+            auto* dst = static_cast<std::uint8_t*>(buf.contents());
+            for (std::size_t i = 0; i < buf.size(); ++i) {
+                dst[i] = static_cast<std::uint8_t>(byte_dist(rng));
+            }
+            // Clamp all FP16 block scales to small finite values so activations stay well-scaled.
+            for (std::uint32_t e = 0; e < num_experts; ++e) {
+                std::uint8_t* base = dst + static_cast<std::size_t>(e) * slot_stride;
+                auto clamp_scales = [&](std::size_t off, std::uint32_t rows, std::uint32_t cols) {
+                    const std::size_t bs = (wt == QuantType::IQ4_NL) ? 18u : 136u;
+                    const std::size_t qk = (wt == QuantType::IQ4_NL) ? 32u : 256u;
+                    const std::size_t nblk = static_cast<std::size_t>(rows) * (cols / qk);
+                    for (std::size_t b = 0; b < nblk; ++b) {
+                        const std::uint16_t h = f32_to_f16(0.02f * (static_cast<float>(b % 5u) - 2.0f));
+                        std::memcpy(base + off + b * bs, &h, sizeof(h));
+                    }
+                };
+                clamp_scales(gate_off, d_ff_exp, d_model);
+                clamp_scales(up_off, d_ff_exp, d_model);
+                clamp_scales(down_off, d_model, d_ff_exp);
+            }
+        };
+        fill_quant_buf(cache_buf);
+        std::memcpy(ring_buf.contents(), cache_buf.contents(), cache_buf.size());
+
+        ZeroCopyBuffer slot_table(num_experts * sizeof(MoEExpertSlot));
+        auto* st = static_cast<MoEExpertSlot*>(slot_table.contents());
+        for (std::uint32_t e = 0; e < num_experts; ++e) {
+            st[e] = {0u, e};
+        }
+
+        const std::uint32_t max_m = 8u;
+        std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+        std::vector<std::uint16_t> x_f16(static_cast<std::size_t>(max_m) * d_model);
+        for (auto& v : x_f16) v = f32_to_f16(xdist(rng));
+        ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+        std::memcpy(x_buf.contents(), x_f16.data(), x_buf.size());
+
+        std::vector<std::uint32_t> topk_ids(max_m * top_k);
+        std::vector<float> topk_wts(max_m * top_k);
+        for (std::uint32_t t = 0; t < max_m; ++t) {
+            for (std::uint32_t k = 0; k < top_k; ++k) {
+                topk_ids[t * top_k + k] = (t * 3u + k) % num_experts;
+                topk_wts[t * top_k + k] = 0.05f + 0.02f * static_cast<float>(k);
+            }
+        }
+        ZeroCopyBuffer ids_buf(topk_ids.size() * sizeof(std::uint32_t));
+        std::memcpy(ids_buf.contents(), topk_ids.data(), ids_buf.size());
+        ZeroCopyBuffer wts_buf(topk_wts.size() * sizeof(float));
+        std::memcpy(wts_buf.contents(), topk_wts.data(), wts_buf.size());
+
+        ZeroCopyBuffer scratch(MoEKernels::scratch_bytes(max_m, num_experts, top_k, d_model, d_ff_exp));
+        ZeroCopyBuffer out_ref(static_cast<std::size_t>(max_m) * d_model * sizeof(float));
+        ZeroCopyBuffer out_batch(static_cast<std::size_t>(max_m) * d_model * sizeof(float));
+
+        // 1. Reference: M independent M=1 calls (all-hit).
+        {
+            void* cmd = env.dense.new_command_buffer();
+            for (std::uint32_t t = 0; t < max_m; ++t) {
+                env.moe.encode_moe_forward(
+                    cmd, wt, wt, MoEActivation::SwiGLU,
+                    cache_buf.native_buffer(), 0, ring_buf.native_buffer(), 0,
+                    slot_table.native_buffer(), 0, slot_stride, gate_off, up_off, down_off,
+                    nullptr, 0,
+                    x_buf.native_buffer(), static_cast<std::size_t>(t) * d_model * sizeof(std::uint16_t),
+                    ids_buf.native_buffer(), static_cast<std::size_t>(t) * top_k * sizeof(std::uint32_t),
+                    wts_buf.native_buffer(), static_cast<std::size_t>(t) * top_k * sizeof(float),
+                    out_ref.native_buffer(), static_cast<std::size_t>(t) * d_model * sizeof(float),
+                    scratch.native_buffer(), 0, 1u, num_experts, top_k, d_model, d_ff_exp,
+                    /*x_is_f16=*/true, /*out_is_f16=*/false, nullptr, 0, false, /*cache_is_soa=*/false);
+            }
+            env.dense.commit_and_wait(cmd);
+        }
+
+        // 2. Small-M (M = 2, 4, 5, 6, 8) must match M=1 row-for-row bit-identically.
+        for (std::uint32_t M : {2u, 4u, 5u, 6u, 8u}) {
+            std::memset(out_batch.contents(), 0, out_batch.size());
+            void* cmd = env.dense.new_command_buffer();
+            env.moe.encode_moe_forward(
+                cmd, wt, wt, MoEActivation::SwiGLU,
+                cache_buf.native_buffer(), 0, ring_buf.native_buffer(), 0,
+                slot_table.native_buffer(), 0, slot_stride, gate_off, up_off, down_off,
+                nullptr, 0,
+                x_buf.native_buffer(), 0, ids_buf.native_buffer(), 0, wts_buf.native_buffer(), 0,
+                out_batch.native_buffer(), 0, scratch.native_buffer(), 0,
+                M, num_experts, top_k, d_model, d_ff_exp,
+                /*x_is_f16=*/true, /*out_is_f16=*/false, nullptr, 0, false, /*cache_is_soa=*/false);
+            env.dense.commit_and_wait(cmd);
+
+            const auto* ref = static_cast<const float*>(out_ref.contents());
+            const auto* got = static_cast<const float*>(out_batch.contents());
+            std::size_t diffs = 0;
+            for (std::size_t i = 0; i < static_cast<std::size_t>(M) * d_model; ++i) {
+                if (ref[i] != got[i]) ++diffs;
+            }
+            INFO("wt=" << static_cast<int>(wt) << " M=" << M << " diffs=" << diffs);
+            CHECK(diffs == 0);
+        }
+
+        // 3. Split-wave (skip_reduce Wave 1 + reduce_ids_buf Wave 2) at M=1 and M=4
+        //    must match all-hit bit-identically.
+        for (std::uint32_t M : {1u, 4u}) {
+            constexpr std::uint32_t kSkip = 0xFFFFFFFFu;
+            std::vector<std::uint32_t> w1_ids(M * top_k, kSkip);
+            std::vector<std::uint32_t> w2_ids(M * top_k, kSkip);
+            for (std::uint32_t t = 0; t < M; ++t) {
+                for (std::uint32_t k = 0; k < top_k; ++k) {
+                    const std::uint32_t eid = topk_ids[t * top_k + k];
+                    if ((eid & 1u) == 0u) {
+                        w1_ids[t * top_k + k] = eid;
+                    } else {
+                        w2_ids[t * top_k + k] = eid;
+                    }
+                }
+            }
+            ZeroCopyBuffer w1_buf(w1_ids.size() * sizeof(std::uint32_t));
+            ZeroCopyBuffer w2_buf(w2_ids.size() * sizeof(std::uint32_t));
+            std::memcpy(w1_buf.contents(), w1_ids.data(), w1_buf.size());
+            std::memcpy(w2_buf.contents(), w2_ids.data(), w2_buf.size());
+            std::memset(out_batch.contents(), 0, out_batch.size());
+
+            void* cmd = env.dense.new_command_buffer();
+            env.moe.encode_moe_forward(
+                cmd, wt, wt, MoEActivation::SwiGLU,
+                cache_buf.native_buffer(), 0, ring_buf.native_buffer(), 0,
+                slot_table.native_buffer(), 0, slot_stride, gate_off, up_off, down_off,
+                nullptr, 0,
+                x_buf.native_buffer(), 0, w1_buf.native_buffer(), 0, wts_buf.native_buffer(), 0,
+                out_batch.native_buffer(), 0, scratch.native_buffer(), 0,
+                M, num_experts, top_k, d_model, d_ff_exp,
+                /*x_is_f16=*/true, /*out_is_f16=*/false, nullptr, 0, false,
+                /*cache_is_soa=*/false, /*skip_reduce=*/true);
+            env.moe.encode_moe_forward(
+                cmd, wt, wt, MoEActivation::SwiGLU,
+                cache_buf.native_buffer(), 0, ring_buf.native_buffer(), 0,
+                slot_table.native_buffer(), 0, slot_stride, gate_off, up_off, down_off,
+                nullptr, 0,
+                x_buf.native_buffer(), 0, w2_buf.native_buffer(), 0, wts_buf.native_buffer(), 0,
+                out_batch.native_buffer(), 0, scratch.native_buffer(), 0,
+                M, num_experts, top_k, d_model, d_ff_exp,
+                /*x_is_f16=*/true, /*out_is_f16=*/false, nullptr, 0, false,
+                /*cache_is_soa=*/false, /*skip_reduce=*/false,
+                /*reduce_ids_buf=*/ids_buf.native_buffer(), /*reduce_ids_offset=*/0);
+            env.dense.commit_and_wait(cmd);
+
+            const auto* ref = static_cast<const float*>(out_ref.contents());
+            const auto* got = static_cast<const float*>(out_batch.contents());
+            std::size_t diffs = 0;
+            for (std::size_t i = 0; i < static_cast<std::size_t>(M) * d_model; ++i) {
+                if (ref[i] != got[i]) ++diffs;
+            }
+            INFO("split_wave wt=" << static_cast<int>(wt) << " M=" << M << " diffs=" << diffs);
+            CHECK(diffs == 0);
+        }
+    }
+}

@@ -381,21 +381,26 @@ TEST_CASE("PagedAttention recommended_decode_splits selects split-K only for eli
     cfg.page_tokens = 256;
     cfg.kv_type = KvQuantType::Q8_0;
 
-    // Default env (unset or > 1) picks 8 splits for kv_len >= 256.
-    CHECK(PagedAttention::recommended_decode_splits(cfg, 1u, 255u, false) == 1u);
+    // Default env (unset or > 1) enables split-K for eff_kv >= 64 (min(eff_kv / 32, 8)).
+    CHECK(PagedAttention::recommended_decode_splits(cfg, 1u, 63u, false) == 1u);
+    CHECK(PagedAttention::recommended_decode_splits(cfg, 1u, 64u, false) == 2u);
+    CHECK(PagedAttention::recommended_decode_splits(cfg, 1u, 255u, false) == 7u);
     CHECK(PagedAttention::recommended_decode_splits(cfg, 1u, 256u, false) == 8u);
     CHECK(PagedAttention::recommended_decode_splits(cfg, 1u, 4608u, false) == 8u);
-    // Multi-token, force_tiled, and F16 KV stay single-pass.
+    // Multi-token (M <= 8) splits; M > 8, force_tiled, and F16 KV stay single-pass.
     CHECK(PagedAttention::recommended_decode_splits(cfg, 2u, 4608u, false) == 8u);
     CHECK(PagedAttention::recommended_decode_splits(cfg, 9u, 4608u, false) == 1u);
     CHECK(PagedAttention::recommended_decode_splits(cfg, 1u, 4608u, true) == 1u);
     PagedAttentionConfig f16_cfg = cfg;
     f16_cfg.kv_type = KvQuantType::F16;
     CHECK(PagedAttention::recommended_decode_splits(f16_cfg, 1u, 4608u, false) == 1u);
-    // Sliding window smaller than threshold stays single-pass; large window splits.
+    // Sliding window smaller than threshold stays single-pass; medium/large windows split.
     PagedAttentionConfig small_swa = cfg;
-    small_swa.window_size = 128;
+    small_swa.window_size = 32;
     CHECK(PagedAttention::recommended_decode_splits(small_swa, 1u, 1024u, false) == 1u);
+    PagedAttentionConfig med_swa = cfg;
+    med_swa.window_size = 128;
+    CHECK(PagedAttention::recommended_decode_splits(med_swa, 1u, 1024u, false) == 4u);
     PagedAttentionConfig large_swa = cfg;
     large_swa.window_size = 1024;
     CHECK(PagedAttention::recommended_decode_splits(large_swa, 1u, 1024u, false) == 8u);
@@ -558,7 +563,7 @@ TEST_CASE("PagedAttention multi-token Q8_0 KV reuse and split-K match M=1 sequen
         CAPTURE(win);
         for (const std::uint32_t m : {2u, 4u, 5u, 6u, 8u}) {
             CAPTURE(m);
-            const std::uint32_t expected_splits = (win == 0u) ? 8u : 1u;
+            const std::uint32_t expected_splits = (win == 0u) ? 8u : 4u;
             CHECK(PagedAttention::recommended_decode_splits(wcfg, m, kv_len, false) == expected_splits);
             const std::size_t row_elems = std::size_t(wcfg.n_q_heads) * wcfg.d_head;
             const std::size_t row_bytes = row_elems * sizeof(std::uint16_t);

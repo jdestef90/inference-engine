@@ -122,6 +122,7 @@ struct Ple::Impl {
     id<MTLComputePipelineState> gather_f16_pso = nil;
     id<MTLComputePipelineState> gather_iq4_nl_pso = nil;
     id<MTLComputePipelineState> matvec_pso = nil;
+    id<MTLComputePipelineState> matvec_small_m_pso = nil;
     id<MTLComputePipelineState> gemm_pso = nil;
     id<MTLComputePipelineState> gate_pso = nil;
     id<MTLComputePipelineState> gated_norm_pso = nil;
@@ -147,6 +148,8 @@ Ple::Ple(void* device, ShaderRuntime& runtime) : impl_(std::make_unique<Impl>())
     impl_->gather_iq4_nl_pso =
         (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("ple_gather_iq4_nl");
     impl_->matvec_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("ple_matvec");
+    impl_->matvec_small_m_pso =
+        (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("ple_matvec_small_m");
     impl_->gemm_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("ple_gemm");
     impl_->gate_pso = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("ple_gate");
     impl_->gated_norm_pso =
@@ -269,7 +272,7 @@ void Ple::encode_matvec(void* cmd_buf,
     PleMatvecParams params{n_tokens, n_in, n_out, static_cast<std::uint32_t>(weight_type)};
     detail::ScopedComputeEncoder se(cmd_buf);
     id<MTLComputeCommandEncoder> enc = se.enc;
-    if (n_tokens > 1u) {
+    if (n_tokens > 8u) {
         [enc setComputePipelineState:impl_->gemm_pso];
         [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(w) offset:w_offset atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(x) offset:x_offset atIndex:1];
@@ -279,14 +282,24 @@ void Ple::encode_matvec(void* cmd_buf,
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         return;
     }
+    if (n_tokens > 1u) {
+        [enc setComputePipelineState:impl_->matvec_small_m_pso];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(w) offset:w_offset atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(x) offset:x_offset atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)y offset:y_offset atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(n_out, 4u), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
     [enc setComputePipelineState:impl_->matvec_pso];
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(w) offset:w_offset atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(x) offset:x_offset atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)y offset:y_offset atIndex:2];
     [enc setBytes:&params length:sizeof(params) atIndex:3];
 
-    [enc dispatchThreadgroups:MTLSizeMake(n_out * n_tokens, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(n_out, 4u), n_tokens, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 void Ple::encode_gate(void* cmd_buf,

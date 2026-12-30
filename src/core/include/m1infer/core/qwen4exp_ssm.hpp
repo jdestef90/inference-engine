@@ -110,6 +110,27 @@ struct Qwen4ExpExpertResidency {
     // When null or disabled, all k_train experts run (lossless default).
     const MoeTopKConfig* moe_topk = nullptr;
     std::uint32_t n_layers = 0u;
+
+    // Optional async GPU-event I/O overlap and inter-layer command-buffer
+    // joining seams (decode & small-M verify M <= 8). When provided:
+    //   - `take_joined_cmd()` hands back any uncommitted Phase-2 command buffer
+    //     from layer l-1 so layer l's Phase 1 appends into the same CB.
+    //   - `set_joined_cmd(cmd)` stores layer l's uncommitted Phase-2 CB so
+    //     layer l+1's Phase 1 can append into it.
+    //   - `pending_io_event()` returns 0 when all routed experts hit in cache,
+    //     or the MTLSharedEvent value signaled by the I/O worker after NVMe
+    //     pread + background SoA repacking completes.
+    //   - `encode_io_wait(cmd, ev)` encodes a GPU-side wait on `ev` without
+    //     blocking the CPU.
+    //   - `is_expert_missed(eid)` returns true iff `eid` is being streamed in
+    //     the current layer's async I/O batch (enabling Wave 1 hit overlap on M=1).
+    std::function<void(void*&, void*&)> take_joined_cmd_enc;
+    std::function<void(void*, void*)> set_joined_cmd_enc;
+    std::function<std::uint64_t()> pending_io_event;
+    std::function<void(void*, std::uint64_t)> encode_io_wait;
+    std::function<std::uint64_t(void*)> encode_wave_signal;
+    std::function<void(void*, std::uint64_t)> encode_wave_wait;
+    std::function<bool(std::uint32_t)> is_expert_missed;
 };
 
 // Executes one qwen4exp SSM layer on Metal, reusing the existing kernels:
@@ -182,7 +203,8 @@ public:
                               std::size_t topk_slots_offset,
                               void* miss_flag_buf,
                               std::size_t miss_flag_offset,
-                              std::uint32_t active_k = 0u);
+                              std::uint32_t active_k = 0u,
+                              bool is_open_encoder = false);
 
 private:
     struct Impl;

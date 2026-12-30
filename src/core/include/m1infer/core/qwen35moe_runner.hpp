@@ -388,6 +388,8 @@ private:
     std::uint64_t io_blocking_drains_ = 0;
     bool pipeline_expert_io_ = true;
     void drain_pending_io();
+    std::vector<ExpertStreamer::Batch> pending_admit_batches_;
+    void drain_pending_admits();
     std::uint32_t map_staging_slot(std::uint32_t ring_side, std::uint32_t local_slot) const {
         return elastic_staging_.active()
                    ? elastic_staging_.physical_slot(ring_side, local_slot)

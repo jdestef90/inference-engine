@@ -754,6 +754,12 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
         pso = (M == 1u) ? impl_->pso("gemv_batch_q6_k_m1")
             : (M <= 5u) ? impl_->pso("gemv_batch_q6_k_m5")
                         : impl_->gemv_batch(wtype);
+    } else if (wtype == QuantType::Q8_0) {
+        pso = (M == 1u) ? impl_->pso("gemv_batch_q8_0_m1")
+            : (M <= 4u) ? impl_->pso("gemv_batch_q8_0_m4")
+            : (M == 5u) ? impl_->pso("gemv_batch_q8_0_m5")
+            : (M == 6u) ? impl_->pso("gemv_batch_q8_0_m6")
+                        : impl_->gemv_batch(wtype);
     } else {
         pso = impl_->gemv_batch(wtype);
     }
@@ -785,15 +791,16 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
     // shader and this dispatch cannot share a constant across languages.
     const bool r4 = (M == 1u && wtype == QuantType::IQ4_XS) ||
         ((M == 1u || M > 5u) && wtype == QuantType::Q4_K) ||
-        (M == 1u && (wtype == QuantType::Q5_K || wtype == QuantType::Q6_K ||
-                     wtype == QuantType::Q8_0));
+        (M == 1u && (wtype == QuantType::Q5_K || wtype == QuantType::Q6_K)) ||
+        (wtype == QuantType::Q8_0);
+    const bool r2 = false;
     // M=1 K-quant kernels and M=1 IQ4_XS run two simdgroups (8 rows, 64 threads);
-    // the others run four simdgroups (16 rows for R=4, 4 rows otherwise).
+    // the others run four simdgroups (16 rows for R=4, 8 rows for R=2, 4 rows otherwise).
     const bool use_nsg2 = (M == 1u && (wtype == QuantType::IQ4_XS ||
         wtype == QuantType::Q4_K || wtype == QuantType::Q5_K ||
         wtype == QuantType::Q6_K));
     const std::uint32_t kRowsPerTG =
-        use_nsg2 ? 8u : (r4 ? 16u : 4u);
+        use_nsg2 ? 8u : (r4 ? 16u : (r2 ? 8u : 4u));
     const std::uint32_t kThreadsPerTG =
         use_nsg2 ? 64u : 128u;
     [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N, kRowsPerTG), 1, 1)
@@ -1165,8 +1172,13 @@ void DenseKernels::encode_rmsnorm_linear(void* command_buffer,
             (y_is_f16 ? 8u : 0u) | (has_norm_weight ? 16u : 0u) | (has_residual ? 32u : 0u),
     };
     [enc setBytes:&params length:sizeof(params) atIndex:5];
-    MTLSize tg = MTLSizeMake(128, 1, 1);
-    MTLSize grid = MTLSizeMake(ceil_div(N, 4u), 1, 1);
+    const bool m1_fast = (M == 1u && K <= 4096u);
+    const bool use_nsg2 = m1_fast && (wtype == QuantType::Q4_K || wtype == QuantType::Q5_K ||
+                                      wtype == QuantType::Q6_K || wtype == QuantType::IQ4_XS);
+    const std::uint32_t rows_per_tg = m1_fast ? (use_nsg2 ? 8u : 16u) : 4u;
+    const std::uint32_t threads_per_tg = use_nsg2 ? 64u : 128u;
+    MTLSize tg = MTLSizeMake(threads_per_tg, 1, 1);
+    MTLSize grid = MTLSizeMake(ceil_div(N, rows_per_tg), 1, 1);
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     count_dispatch();
 }

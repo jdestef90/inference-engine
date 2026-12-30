@@ -96,6 +96,172 @@ struct MoERouterFusedParams {
     float logit_scale;
 };
 
+// Parallel coalesced router projection: one simdgroup (32 lanes) per (token, expert)
+// row across all GPU cores. Grid: (ceil_div(num_experts, 4), num_tokens, 1),
+// Threadgroup: (32, 4, 1). Writes scaled logits[m, e] into out_logits.
+kernel void moe_router_gemv(device const void* w_buf [[buffer(0)]],
+                            device const void* x_buf [[buffer(1)]],
+                            device float* out_logits [[buffer(2)]],
+                            constant MoERouterFusedParams& p [[buffer(3)]],
+                            uint2 tgpig [[threadgroup_position_in_grid]],
+                            uint tiisg [[thread_index_in_simdgroup]],
+                            uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint e = tgpig.x * 4u + sgitg;
+    const uint m = tgpig.y;
+    if (e >= p.num_experts || m >= p.num_tokens) {
+        return;
+    }
+    const bool x_f16 = (p.x_is_f16 != 0u);
+    const bool w_f16 = (p.w_is_f16 != 0u);
+    const size_t x_row_base = size_t(m) * size_t(p.d_model);
+    const size_t w_row_base = size_t(e) * size_t(p.d_model);
+    float acc = 0.0f;
+    const uint d4_end = p.d_model & ~3u;
+    if (x_f16 && !w_f16) {
+        device const half* x = reinterpret_cast<device const half*>(x_buf) + x_row_base;
+        device const float* w = reinterpret_cast<device const float*>(w_buf) + w_row_base;
+        for (uint d = tiisg * 4u; d < d4_end; d += 128u) {
+            const float4 xv = float4(*reinterpret_cast<device const half4*>(x + d));
+            const float4 wv = *reinterpret_cast<device const float4*>(w + d);
+            acc += dot(wv, xv);
+        }
+        for (uint d = d4_end + tiisg; d < p.d_model; d += 32u) {
+            acc = fma(w[d], float(x[d]), acc);
+        }
+    } else if (x_f16 && w_f16) {
+        device const half* x = reinterpret_cast<device const half*>(x_buf) + x_row_base;
+        device const half* w = reinterpret_cast<device const half*>(w_buf) + w_row_base;
+        for (uint d = tiisg * 4u; d < d4_end; d += 128u) {
+            const float4 xv = float4(*reinterpret_cast<device const half4*>(x + d));
+            const float4 wv = float4(*reinterpret_cast<device const half4*>(w + d));
+            acc += dot(wv, xv);
+        }
+        for (uint d = d4_end + tiisg; d < p.d_model; d += 32u) {
+            acc = fma(float(w[d]), float(x[d]), acc);
+        }
+    } else if (!x_f16 && !w_f16) {
+        device const float* x = reinterpret_cast<device const float*>(x_buf) + x_row_base;
+        device const float* w = reinterpret_cast<device const float*>(w_buf) + w_row_base;
+        for (uint d = tiisg * 4u; d < d4_end; d += 128u) {
+            const float4 xv = *reinterpret_cast<device const float4*>(x + d);
+            const float4 wv = *reinterpret_cast<device const float4*>(w + d);
+            acc += dot(wv, xv);
+        }
+        for (uint d = d4_end + tiisg; d < p.d_model; d += 32u) {
+            acc = fma(w[d], x[d], acc);
+        }
+    } else {
+        device const float* x = reinterpret_cast<device const float*>(x_buf) + x_row_base;
+        device const half* w = reinterpret_cast<device const half*>(w_buf) + w_row_base;
+        for (uint d = tiisg * 4u; d < d4_end; d += 128u) {
+            const float4 xv = *reinterpret_cast<device const float4*>(x + d);
+            const float4 wv = float4(*reinterpret_cast<device const half4*>(w + d));
+            acc += dot(wv, xv);
+        }
+        for (uint d = d4_end + tiisg; d < p.d_model; d += 32u) {
+            acc = fma(float(w[d]), x[d], acc);
+        }
+    }
+    acc = simd_sum(acc);
+    if (tiisg == 0u) {
+        out_logits[size_t(m) * size_t(p.num_experts) + e] = acc * p.logit_scale;
+    }
+}
+
+// Parallel deterministic top-k selection + softmax/renorm + optional slot
+// resolution over precomputed router logits across all 32 lanes of a simdgroup.
+// Grid: (num_tokens, 1, 1), Threadgroup: (32, 1, 1).
+kernel void moe_router_select(device const float* in_logits [[buffer(0)]],
+                              device const MoEExpertSlot* slot_table [[buffer(1)]],
+                              device uint* topk_ids [[buffer(2)]],
+                              device float* topk_weights [[buffer(3)]],
+                              device MoEExpertSlot* topk_slots [[buffer(4)]],
+                              device uint* miss_flag [[buffer(5)]],
+                              constant MoERouterFusedParams& p [[buffer(6)]],
+                              uint m [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    if (m >= p.num_tokens || p.num_experts == 0u || p.num_experts > 512u || p.top_k == 0u) {
+        return;
+    }
+
+    device const float* row_logits = in_logits + size_t(m) * size_t(p.num_experts);
+    const uint k_count = min(p.top_k, min(p.num_experts, 16u));
+
+    // Each of the 32 lanes owns up to 16 strided experts (E <= 512).
+    float vals[16];
+    uint n_local = 0u;
+    for (uint e = lane; e < p.num_experts; e += 32u) {
+        vals[n_local++] = row_logits[e];
+    }
+
+    float best_val[16];
+    uint best_id[16];
+    for (uint k = 0u; k < k_count; ++k) {
+        float lmax = -INFINITY;
+        uint lid = 0xFFFFFFFFu;
+        uint lpos = 0xFFFFFFFFu;
+        for (uint i = 0u; i < n_local; ++i) {
+            const float v = vals[i];
+            const uint e = lane + i * 32u;
+            if (v > lmax || (v == lmax && e < lid)) {
+                lmax = v;
+                lid = e;
+                lpos = i;
+            }
+        }
+        const float gmax = simd_max(lmax);
+        const uint cand_id = (lmax == gmax) ? lid : 0xFFFFFFFFu;
+        const uint gid = simd_min(cand_id);
+        best_val[k] = gmax;
+        best_id[k] = gid;
+        if (lid == gid && lpos < n_local) {
+            vals[lpos] = -INFINITY;
+        }
+    }
+
+    float max_logit = best_val[0];
+    float sum = 0.0f;
+    if (p.renormalize != 0u) {
+        if (lane == 0u) {
+            for (uint k = 0u; k < k_count; ++k) {
+                sum += exp(best_val[k] - max_logit);
+            }
+        }
+    } else {
+        float lmax_all = -INFINITY;
+        for (uint e = lane; e < p.num_experts; e += 32u) {
+            lmax_all = max(lmax_all, row_logits[e]);
+        }
+        max_logit = max(max_logit, simd_max(lmax_all));
+        float lsum = 0.0f;
+        for (uint e = lane; e < p.num_experts; e += 32u) {
+            lsum += exp(row_logits[e] - max_logit);
+        }
+        sum = simd_sum(lsum);
+    }
+
+    if (lane != 0u) return;
+
+    const size_t out_base = size_t(m) * size_t(p.top_k);
+    const uint check_k = (p.active_k > 0u && p.active_k < k_count) ? p.active_k : k_count;
+    uint miss = 0u;
+    for (uint k = 0u; k < k_count; ++k) {
+        const uint expert_id = best_id[k];
+        topk_ids[out_base + k] = expert_id;
+        topk_weights[out_base + k] = exp(best_val[k] - max_logit) / sum;
+        if (p.write_slots != 0u) {
+            const MoEExpertSlot slot = slot_table[expert_id];
+            topk_slots[out_base + k] = slot;
+            if (k < check_k && slot.pool_id > 1u) {
+                miss = 1u;
+            }
+        }
+    }
+    if (p.write_slots != 0u) {
+        miss_flag[m] = miss;
+    }
+}
+
 kernel void moe_router_fused(device const void* w_buf [[buffer(0)]],
                              device const void* x_buf [[buffer(1)]],
                              device const MoEExpertSlot* slot_table [[buffer(2)]],
@@ -822,6 +988,23 @@ inline void moe_gemv_4rows(device const uint8_t* W,
     moe_gemv_4rows_impl<false>(W, nullptr, row0, N, K, wtype, x, x_offset_elems, x_f16, tiisg, sumf, unused);
 }
 
+// IQ4_NL / IQ4_XS lookup table helpers.
+// Register-resident 16-entry LUT via simd_shuffle: zero threadgroup memory,
+// zero barriers, and zero bank conflicts across all 32 simdgroup lanes.
+inline half4 moe_iq4nl_shuf_lo4_h(uchar4 q, half lut_h) {
+    return half4(simd_shuffle(lut_h, ushort(q.x & 0x0Fu)),
+                 simd_shuffle(lut_h, ushort(q.y & 0x0Fu)),
+                 simd_shuffle(lut_h, ushort(q.z & 0x0Fu)),
+                 simd_shuffle(lut_h, ushort(q.w & 0x0Fu)));
+}
+
+inline half4 moe_iq4nl_shuf_hi4_h(uchar4 q, half lut_h) {
+    return half4(simd_shuffle(lut_h, ushort(q.x >> 4)),
+                 simd_shuffle(lut_h, ushort(q.y >> 4)),
+                 simd_shuffle(lut_h, ushort(q.z >> 4)),
+                 simd_shuffle(lut_h, ushort(q.w >> 4)));
+}
+
 // IQ4_XS lookup table helpers backed by threadgroup memory (32 bytes for all
 // 16 exact integer kvalues_iq4nl entries in [-127, 113], exact in IEEE-754 half).
 inline half4 moe_iq4nl_tg_lo4_h(uchar4 q, threadgroup const half* lut) {
@@ -836,7 +1019,7 @@ inline half4 moe_iq4nl_tg_hi4_h(uchar4 q, threadgroup const half* lut) {
 
 // Paired half4 dequantization & dot product for one IQ4_XS block slice (16 elems:
 // 8 low-nibble + 8 high-nibble). Dequantizes weights as half4 pairs from the
-// threadgroup half LUT (exact integers in [-127, 113]) and accumulates dots in
+// simdgroup register LUT (exact integers in [-127, 113]) and accumulates dots in
 // FP32 to avoid FP16 dot rounding errors and overflow on large intermediate h.
 inline float moe_iq4xs_block_dot_tg_h4(uint2 hdr,
                                        uint2 q64,
@@ -860,6 +1043,33 @@ inline float moe_iq4xs_block_dot_tg_h4(uint2 hdr,
     const half4 w_lo1 = moe_iq4nl_tg_lo4_h(q1, lut);
     const half4 w_hi0 = moe_iq4nl_tg_hi4_h(q0, lut);
     const half4 w_hi1 = moe_iq4nl_tg_hi4_h(q1, lut);
+
+    return dl * (dot(float4(w_lo0), x_lo0) + dot(float4(w_lo1), x_lo1)
+               + dot(float4(w_hi0), x_hi0) + dot(float4(w_hi1), x_hi1));
+}
+
+inline float moe_iq4xs_block_dot_shuf_h4(uint2 hdr,
+                                         uint2 q64,
+                                         uint ib_sub,
+                                         float4 x_lo0,
+                                         float4 x_lo1,
+                                         float4 x_hi0,
+                                         float4 x_hi1,
+                                         half lut_h) {
+    const float d = float(as_type<half2>(hdr.x).x);
+    const uint scales_h = hdr.x >> 16;
+    const uint scales_l = hdr.y;
+    const uint low4 = (scales_l >> (4u * ib_sub)) & 0x0Fu;
+    const uint high2 = (scales_h >> (2u * ib_sub)) & 0x03u;
+    const float dl = d * float(int(low4 | (high2 << 4)) - 32);
+
+    const uchar4 q0 = as_type<uchar4>(q64.x);
+    const uchar4 q1 = as_type<uchar4>(q64.y);
+
+    const half4 w_lo0 = moe_iq4nl_shuf_lo4_h(q0, lut_h);
+    const half4 w_lo1 = moe_iq4nl_shuf_lo4_h(q1, lut_h);
+    const half4 w_hi0 = moe_iq4nl_shuf_hi4_h(q0, lut_h);
+    const half4 w_hi1 = moe_iq4nl_shuf_hi4_h(q1, lut_h);
 
     return dl * (dot(float4(w_lo0), x_lo0) + dot(float4(w_lo1), x_lo1)
                + dot(float4(w_hi0), x_hi0) + dot(float4(w_hi1), x_hi1));
@@ -933,12 +1143,6 @@ inline void moe_gemv_iq4_xs_4rows(device const uint8_t* W,
 }
 
 // 4-row IQ4_XS SoA GEMV (#352, ADR-0003 amendment).
-// SoA layout for an [N, K] IQ4_XS matrix (nb = K / 256, exact same 136 B/block):
-//   [0, N * nb * 128)              : uint2 qs[N * nb * 16] (128-byte aligned)
-//   [N * nb * 128, N * nb * 136)   : uint2 hdr[N * nb]     (8-byte aligned)
-// Uses 16 threads/block (2 blocks/iter): adjacent lanes t16 = 0..15 read
-// contiguous uint2 qs[bidx * 16 + t16] (128-byte coalesced load) and broadcast
-// the single 8-byte aligned header uint2 hdr[bidx].
 inline void moe_gemv_iq4_xs_soa_4rows(device const uint8_t* W,
                                       uint row0,
                                       uint N,
@@ -1007,7 +1211,6 @@ inline void moe_gemv_iq4_xs_soa_4rows(device const uint8_t* W,
 // Decode Stage 1 (IQ4_XS specialized): Fused Gate + Up + Activation.
 // Supports SoA resident cache (pool_id=0 with flags & 16) + AoS staging ring (pool_id=1).
 // Grid: (ceil_div(d_ff_exp, 16), top_k, 1), Threadgroup: (32, 4, 1).
-// Shared memory: 32 bytes (threadgroup half iq4_lut[16]).
 kernel void moe_gate_up_gemv_iq4_xs(device const uint8_t* expert_cache [[buffer(0)]],
                                     device const uint8_t* staging_ring [[buffer(1)]],
                                     device const MoEExpertSlot* slot_table [[buffer(2)]],
@@ -1032,7 +1235,27 @@ kernel void moe_gate_up_gemv_iq4_xs(device const uint8_t* expert_cache [[buffer(
     const uint k_idx = tgpig.y;
     const bool x_f16 = (p.flags & 1u) != 0;
 
+    if ((p.flags & 8u) == 0u && topk_ids[k_idx] >= p.num_experts) {
+        if (tiisg == 0u) {
+            for (uint r = 0u; r < 4u; ++r) {
+                if ((row0 + r) < p.d_ff_exp) {
+                    h_out[size_t(k_idx) * p.d_ff_exp + row0 + r] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
     const MoEExpertSlot slot = moe_routed_slot(slot_table, topk_slots, topk_ids, k_idx, p.flags);
+    if (slot.pool_id > 1u) {
+        if (tiisg == 0u) {
+            for (uint r = 0u; r < 4u; ++r) {
+                if ((row0 + r) < p.d_ff_exp) {
+                    h_out[size_t(k_idx) * p.d_ff_exp + row0 + r] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
     const bool is_soa = (p.flags & 16u) != 0u && (slot.pool_id == 0u);
     device const uint8_t* pool = (slot.pool_id == 0u) ? expert_cache : staging_ring;
     device const uint8_t* w_gate = pool + size_t(slot.slot_index) * size_t(p.slot_stride_bytes) + size_t(p.gate_offset_in_slot);
@@ -1059,8 +1282,6 @@ kernel void moe_gate_up_gemv_iq4_xs(device const uint8_t* expert_cache [[buffer(
 
 // Decode Stage 2 (IQ4_XS specialized): Parallel top_k Down + Weighted Reduction.
 // Grid: (ceil_div(d_model, 4), 1, 1), Threadgroup: (32, 4, 1).
-// Each of the 4 simdgroups processes a disjoint stride of top_k experts in
-// parallel and reduces in threadgroup memory (96 bytes total).
 kernel void moe_down_reduce_gemv_iq4_xs(device const uint8_t* expert_cache [[buffer(0)]],
                                         device const uint8_t* staging_ring [[buffer(1)]],
                                         device const MoEExpertSlot* slot_table [[buffer(2)]],
@@ -1074,26 +1295,33 @@ kernel void moe_down_reduce_gemv_iq4_xs(device const uint8_t* expert_cache [[buf
                                         uint tgpig [[threadgroup_position_in_grid]],
                                         uint tiisg [[thread_index_in_simdgroup]],
                                         uint sgitg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
     constexpr uint kNumSG = 4u;
-    threadgroup half iq4_lut[16];     // 32 bytes
-    threadgroup float red[kNumSG][4]; // 64 bytes
+    constexpr uint kMaxTopK = 16u;
+    threadgroup half iq4_lut[16];        // 32 bytes
+    threadgroup float red[kMaxTopK][4];  // 256 bytes (exact sequential k=0..top_k-1 sum order)
 
     const uint tid = sgitg * 32u + tiisg;
     if (tid < 16u) {
         iq4_lut[tid] = half(kvalues_iq4nl[tid]);
+    }
+    if (tid < kMaxTopK * 4u) {
+        red[tid >> 2][tid & 3u] = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint row0 = tgpig * 4u;
     const bool out_f16 = (p.flags & 2u) != 0;
     const bool has_scale = (p.flags & 4u) != 0;
+    const bool skip_reduce = (p.flags & 32u) != 0;
 
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (row0 < p.d_model) {
         for (uint k_idx = sgitg; k_idx < p.top_k; k_idx += kNumSG) {
             const uint expert_id = topk_ids[k_idx];
+            if (expert_id >= p.num_experts) continue;
             const float rw = topk_weights[k_idx] * (has_scale ? down_scale[expert_id] : 1.0f);
             const MoEExpertSlot slot = moe_routed_slot(slot_table, topk_slots, topk_ids, k_idx, p.flags);
+            if (slot.pool_id > 1u) continue;
             const bool is_soa = (p.flags & 16u) != 0u && (slot.pool_id == 0u);
             device const uint8_t* pool = (slot.pool_id == 0u) ? expert_cache : staging_ring;
             device const uint8_t* w_down = pool + size_t(slot.slot_index) * size_t(p.slot_stride_bytes) + size_t(p.down_offset_in_slot);
@@ -1106,22 +1334,34 @@ kernel void moe_down_reduce_gemv_iq4_xs(device const uint8_t* expert_cache [[buf
                 moe_gemv_iq4_xs_4rows(w_down, row0, p.d_model, p.d_ff_exp,
                                       h_in, k_idx * p.d_ff_exp, false, tiisg, iq4_lut, partial);
             }
+            // Reduce per expert before scaling by rw so M=1 matches small-M (M=2..8) bit-for-bit.
             for (uint r = 0; r < 4u; ++r) {
-                acc[r] += rw * partial[r];
+                const float v = simd_sum(partial[r]);
+                if (tiisg == 0u) {
+                    const float scaled = rw * v;
+                    if (skip_reduce) {
+                        if (row0 + r < p.d_model) {
+                            reinterpret_cast<device float*>(out)[size_t(k_idx) * p.d_model + row0 + r] = scaled;
+                        }
+                    } else if (k_idx < kMaxTopK) {
+                        red[k_idx][r] = scaled;
+                    }
+                }
             }
         }
     }
-
-    for (uint r = 0; r < 4u; ++r) {
-        const float val = simd_sum(acc[r]);
-        if (tiisg == 0u) {
-            red[sgitg][r] = val;
-        }
+    if (skip_reduce) {
+        return;
     }
+
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sgitg == 0u && tiisg < 4u && (row0 + tiisg) < p.d_model) {
-        const float total = red[0][tiisg] + red[1][tiisg] + red[2][tiisg] + red[3][tiisg];
+        float total = 0.0f;
+        const uint k_lim = min(p.top_k, kMaxTopK);
+        for (uint k = 0u; k < k_lim; ++k) {
+            total += red[k][tiisg];
+        }
         store_act_f32(out, row0 + tiisg, total, out_f16);
     }
 }
@@ -1200,6 +1440,7 @@ inline void moe_gemv_iq4_nl_soa_4rows(device const uint8_t* W,
                                       uint tiisg,
                                       threadgroup const half* lut,
                                       thread float sumf[4]) {
+#pragma clang fp contract(off)
     const uint nb = K / QK8_0;
     device const uint2* W_qs2 = reinterpret_cast<device const uint2*>(W);
     device const half* W_d = reinterpret_cast<device const half*>(W + size_t(N) * size_t(nb) * 16u);
@@ -1209,9 +1450,6 @@ inline void moe_gemv_iq4_nl_soa_4rows(device const uint8_t* W,
         min(row0 + 2u, N - 1u),
         min(row0 + 3u, N - 1u)
     };
-    // 2 threads/block (16 blocks/iter): 8-byte aligned uint2 qs loads,
-    // coalesced f16 scales, half the x register footprint, and full 32-lane
-    // utilization at K=512 (nb=16, Qwen4-35B-A3B down projection).
     const uint ib_step = tiisg >> 1;
     const uint half_blk = tiisg & 1u;
     const uint il = half_blk * 8u;
@@ -1256,6 +1494,7 @@ inline void moe_gemv_iq4_nl_aos_4rows(device const uint8_t* W,
                                       uint tiisg,
                                       threadgroup const half* lut,
                                       thread float sumf[4]) {
+#pragma clang fp contract(off)
     device const block_iq4_nl* Wq = reinterpret_cast<device const block_iq4_nl*>(W);
     const uint nb = K / QK8_0;
     const uint rows[4] = {
@@ -1322,7 +1561,27 @@ kernel void moe_gate_up_gemv_iq4_nl(device const uint8_t* expert_cache [[buffer(
 
     const uint k_idx = tgpig.y;
     const bool x_f16 = (p.flags & 1u) != 0;
+    if ((p.flags & 8u) == 0u && topk_ids[k_idx] >= p.num_experts) {
+        if (tiisg == 0u) {
+            for (uint r = 0u; r < 4u; ++r) {
+                if ((row0 + r) < p.d_ff_exp) {
+                    h_out[size_t(k_idx) * p.d_ff_exp + row0 + r] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
     const MoEExpertSlot slot = moe_routed_slot(slot_table, topk_slots, topk_ids, k_idx, p.flags);
+    if (slot.pool_id > 1u) {
+        if (tiisg == 0u) {
+            for (uint r = 0u; r < 4u; ++r) {
+                if ((row0 + r) < p.d_ff_exp) {
+                    h_out[size_t(k_idx) * p.d_ff_exp + row0 + r] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
     const bool is_soa = (p.flags & 16u) != 0u && (slot.pool_id == 0u);
     device const uint8_t* pool = (slot.pool_id == 0u) ? expert_cache : staging_ring;
     device const uint8_t* w_gate = pool + size_t(slot.slot_index) * size_t(p.slot_stride_bytes) + size_t(p.gate_offset_in_slot);
@@ -1362,26 +1621,33 @@ kernel void moe_down_reduce_gemv_iq4_nl(device const uint8_t* expert_cache [[buf
                                         uint tgpig [[threadgroup_position_in_grid]],
                                         uint tiisg [[thread_index_in_simdgroup]],
                                         uint sgitg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
     constexpr uint kNumSG = 4u;
-    threadgroup half iq4_lut[16];     // 32 bytes
-    threadgroup float red[kNumSG][4]; // 64 bytes
+    constexpr uint kMaxTopK = 16u;
+    threadgroup half iq4_lut[16];        // 32 bytes
+    threadgroup float red[kMaxTopK][4];  // 256 bytes (exact sequential k=0..top_k-1 sum order)
 
     const uint tid = sgitg * 32u + tiisg;
     if (tid < 16u) {
         iq4_lut[tid] = half(kvalues_iq4nl[tid]);
+    }
+    if (tid < kMaxTopK * 4u) {
+        red[tid >> 2][tid & 3u] = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint row0 = tgpig * 4u;
     const bool out_f16 = (p.flags & 2u) != 0;
     const bool has_scale = (p.flags & 4u) != 0;
+    const bool skip_reduce = (p.flags & 32u) != 0;
 
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (row0 < p.d_model) {
         for (uint k_idx = sgitg; k_idx < p.top_k; k_idx += kNumSG) {
             const uint expert_id = topk_ids[k_idx];
+            if (expert_id >= p.num_experts) continue;
             const float rw = topk_weights[k_idx] * (has_scale ? down_scale[expert_id] : 1.0f);
             const MoEExpertSlot slot = moe_routed_slot(slot_table, topk_slots, topk_ids, k_idx, p.flags);
+            if (slot.pool_id > 1u) continue;
             const bool is_soa = (p.flags & 16u) != 0u && (slot.pool_id == 0u);
             device const uint8_t* pool = (slot.pool_id == 0u) ? expert_cache : staging_ring;
             device const uint8_t* w_down = pool + size_t(slot.slot_index) * size_t(p.slot_stride_bytes) + size_t(p.down_offset_in_slot);
@@ -1394,22 +1660,34 @@ kernel void moe_down_reduce_gemv_iq4_nl(device const uint8_t* expert_cache [[buf
                 moe_gemv_iq4_nl_aos_4rows(w_down, row0, p.d_model, p.d_ff_exp,
                                           h_in, k_idx * p.d_ff_exp, false, tiisg, iq4_lut, partial);
             }
+            // Reduce per expert before scaling by rw so M=1 matches small-M (M=2..8) bit-for-bit.
             for (uint r = 0u; r < 4u; ++r) {
-                acc[r] += rw * partial[r];
+                const float v = simd_sum(partial[r]);
+                if (tiisg == 0u) {
+                    const float scaled = rw * v;
+                    if (skip_reduce) {
+                        if (row0 + r < p.d_model) {
+                            reinterpret_cast<device float*>(out)[size_t(k_idx) * p.d_model + row0 + r] = scaled;
+                        }
+                    } else if (k_idx < kMaxTopK) {
+                        red[k_idx][r] = scaled;
+                    }
+                }
             }
         }
     }
-
-    for (uint r = 0u; r < 4u; ++r) {
-        const float val = simd_sum(acc[r]);
-        if (tiisg == 0u) {
-            red[sgitg][r] = val;
-        }
+    if (skip_reduce) {
+        return;
     }
+
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sgitg == 0u && tiisg < 4u && (row0 + tiisg) < p.d_model) {
-        const float total = red[0][tiisg] + red[1][tiisg] + red[2][tiisg] + red[3][tiisg];
+        float total = 0.0f;
+        const uint k_lim = min(p.top_k, kMaxTopK);
+        for (uint k = 0u; k < k_lim; ++k) {
+            total += red[k][tiisg];
+        }
         store_act_f32(out, row0 + tiisg, total, out_f16);
     }
 }
@@ -1432,6 +1710,17 @@ kernel void moe_gate_up_gemv(device const uint8_t* expert_cache [[buffer(0)]],
 
     const uint k_idx = tgpig.y;
     const bool x_f16 = (p.flags & 1u) != 0;
+
+    if ((p.flags & 8u) == 0u && topk_ids[k_idx] >= p.num_experts) {
+        if (tiisg == 0u) {
+            for (uint r = 0u; r < 4u; ++r) {
+                if ((row0 + r) < p.d_ff_exp) {
+                    h_out[size_t(k_idx) * p.d_ff_exp + row0 + r] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
 
     device const uint8_t* w_gate = moe_routed_ptr(
         expert_cache, staging_ring, slot_table, topk_slots, topk_ids, k_idx, p.flags,
@@ -1485,6 +1774,7 @@ kernel void moe_down_reduce_gemv(device const uint8_t* expert_cache [[buffer(0)]
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (uint k_idx = 0; k_idx < p.top_k; ++k_idx) {
         const uint expert_id = topk_ids[k_idx];
+        if (expert_id >= p.num_experts) continue;
         const float rw = topk_weights[k_idx] * (has_scale ? down_scale[expert_id] : 1.0f);
         device const uint8_t* w_down = moe_routed_ptr(
             expert_cache, staging_ring, slot_table, topk_slots, topk_ids, k_idx, p.flags,
@@ -1994,7 +2284,98 @@ inline void moe_gemv_4rows_small_m(device const uint8_t* W,
     }
 }
 
-// Small-M Stage 1 (IQ4_XS specialized): deduplicated fused Gate + Up + Activation.
+// Register-only 1-row/simdgroup IQ4_XS small-M GEMV (M = 2..8):
+// Uses float4 sum_a/sum_b and uint4 x_off_a/b with compile-time-constant lanes
+// so Metal keeps every accumulator in registers (zero thread-local stack spills).
+inline float moe_iq4_dot4_act(float4 w_lo0, float4 w_lo1, float4 w_hi0, float4 w_hi1,
+                              float scale, device const void* x, uint bx, bool x_f16) {
+    float4 x_lo0, x_lo1, x_hi0, x_hi1;
+    if (x_f16) {
+        device const half* xh = reinterpret_cast<device const half*>(x) + bx;
+        const uint4 vlo = *reinterpret_cast<device const uint4*>(xh + 0u);
+        const uint4 vhi = *reinterpret_cast<device const uint4*>(xh + 16u);
+        x_lo0 = float4(as_type<half4>(vlo.xy));
+        x_lo1 = float4(as_type<half4>(vlo.zw));
+        x_hi0 = float4(as_type<half4>(vhi.xy));
+        x_hi1 = float4(as_type<half4>(vhi.zw));
+    } else {
+        device const float* xf = reinterpret_cast<device const float*>(x) + bx;
+        x_lo0 = *reinterpret_cast<device const float4*>(xf + 0u);
+        x_lo1 = *reinterpret_cast<device const float4*>(xf + 4u);
+        x_hi0 = *reinterpret_cast<device const float4*>(xf + 16u);
+        x_hi1 = *reinterpret_cast<device const float4*>(xf + 20u);
+    }
+    return scale * (dot(w_lo0, x_lo0) + dot(w_lo1, x_lo1)
+                  + dot(w_hi0, x_hi0) + dot(w_hi1, x_hi1));
+}
+
+inline void moe_gemv_iq4_xs_1row_small_m(device const uint8_t* W,
+                                         uint row,
+                                         uint N,
+                                         uint K,
+                                         bool is_soa,
+                                         device const void* x,
+                                         uint4 x_off_a,
+                                         uint4 x_off_b,
+                                         uint token_mask,
+                                         bool x_f16,
+                                         uint tiisg,
+                                         threadgroup const half* lut,
+                                         thread float4& sum_a,
+                                         thread float4& sum_b) {
+    const uint nb = K / QK_K;
+    const uint ib_local = tiisg >> 4;
+    const uint t16 = tiisg & 15u;
+    const uint ib_sub = t16 >> 1;
+    const uint il = (t16 & 1u) * 8u;
+    device const block_iq4_xs* Wq = reinterpret_cast<device const block_iq4_xs*>(W);
+    device const uint2* W_qs2 = reinterpret_cast<device const uint2*>(W);
+    device const uint2* W_hdr = reinterpret_cast<device const uint2*>(W + size_t(N) * size_t(nb) * 128u);
+
+    for (uint ib = ib_local; ib < nb; ib += 2u) {
+        const size_t bidx = size_t(row) * nb + ib;
+        uint2 hdr;
+        uint2 q64;
+        if (is_soa) {
+            hdr = W_hdr[bidx];
+            q64 = W_qs2[bidx * 16u + t16];
+        } else {
+            device const block_iq4_xs* b = Wq + bidx;
+            hdr = *reinterpret_cast<device const uint2*>(b);
+            q64 = *reinterpret_cast<device const uint2*>(b->qs + 16u * ib_sub + il);
+        }
+        const float d = float(as_type<half2>(hdr.x).x);
+        const uint scales_h = hdr.x >> 16;
+        const uint scales_l = hdr.y;
+        const uint low4 = (scales_l >> (4u * ib_sub)) & 0x0Fu;
+        const uint high2 = (scales_h >> (2u * ib_sub)) & 0x03u;
+        const float dl = d * float(int(low4 | (high2 << 4)) - 32);
+        const uchar4 q0 = as_type<uchar4>(q64.x);
+        const uchar4 q1 = as_type<uchar4>(q64.y);
+        const half4 w_lo0 = moe_iq4nl_tg_lo4_h(q0, lut);
+        const half4 w_lo1 = moe_iq4nl_tg_lo4_h(q1, lut);
+        const half4 w_hi0 = moe_iq4nl_tg_hi4_h(q0, lut);
+        const half4 w_hi1 = moe_iq4nl_tg_hi4_h(q1, lut);
+
+        const uint rel_bx = ib * QK_K + ib_sub * 32u + il;
+        if ((token_mask & 1u) != 0u) sum_a.x += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), dl, x, x_off_a.x + rel_bx, x_f16);
+        if ((token_mask & 2u) != 0u) sum_a.y += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), dl, x, x_off_a.y + rel_bx, x_f16);
+        if ((token_mask & 4u) != 0u) sum_a.z += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), dl, x, x_off_a.z + rel_bx, x_f16);
+        if ((token_mask & 8u) != 0u) sum_a.w += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), dl, x, x_off_a.w + rel_bx, x_f16);
+        if ((token_mask & 0xF0u) != 0u) {
+            if ((token_mask & 16u) != 0u)  sum_b.x += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), dl, x, x_off_b.x + rel_bx, x_f16);
+            if ((token_mask & 32u) != 0u)  sum_b.y += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), dl, x, x_off_b.y + rel_bx, x_f16);
+            if ((token_mask & 64u) != 0u)  sum_b.z += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), dl, x, x_off_b.z + rel_bx, x_f16);
+            if ((token_mask & 128u) != 0u) sum_b.w += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), dl, x, x_off_b.w + rel_bx, x_f16);
+        }
+    }
+}
+
+// Small-M Stage 1 (IQ4_XS specialized, 4 rows/simdgroup = 16 rows/TG):
+// Small-M Stage 1 (IQ4_XS specialized, 4 rows/simdgroup = 16 rows/TG):
+// Loops active tokens over the M=1 4-row/SG kernel so register footprint stays
+// identical to M=1 (~24 regs, full M1 occupancy) while shared expert weights stay
+// hot in L1/L2 cache across active tokens and math stays bit-identical to M=1.
 // Grid: indirect (ceil_div(d_ff_exp, 16), num_unique, 1), Threadgroup: (32, 4, 1).
 kernel void moe_gate_up_gemv_iq4_xs_small_m(device const uint8_t* expert_cache [[buffer(0)]],
                                             device const uint8_t* staging_ring [[buffer(1)]],
@@ -2006,7 +2387,6 @@ kernel void moe_gate_up_gemv_iq4_xs_small_m(device const uint8_t* expert_cache [
                                             uint tiisg [[thread_index_in_simdgroup]],
                                             uint sgitg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half iq4_lut[16];
-    threadgroup float g_tg[4][8][4];
     const uint tid = sgitg * 32u + tiisg;
     if (tid < 16u) {
         iq4_lut[tid] = half(kvalues_iq4nl[tid]);
@@ -2016,100 +2396,43 @@ kernel void moe_gate_up_gemv_iq4_xs_small_m(device const uint8_t* expert_cache [
     const uint row0 = (tgpig.x * 4u + sgitg) * 4u;
     if (row0 >= p.d_ff_exp) return;
 
-    const MoESmallMUnique u = unique_list[tgpig.y];
+    device const MoESmallMUnique* up = unique_list + tgpig.y;
+    const MoEExpertSlot slot = up->slot;
+    uint active_mask = up->token_mask & ((1u << moe_small_m_tokens(p.num_tokens)) - 1u);
+    if (active_mask == 0u) return;
+
     const bool x_f16 = (p.flags & 1u) != 0;
-    const bool is_soa = (p.flags & 16u) != 0u && (u.slot.pool_id == 0u);
-    device const uint8_t* w_gate = moe_slot_ptr(expert_cache, staging_ring, u.slot,
+    const bool is_soa = (p.flags & 16u) != 0u && (slot.pool_id == 0u);
+    device const uint8_t* w_gate = moe_slot_ptr(expert_cache, staging_ring, slot,
                                                 p.slot_stride_bytes, p.gate_offset_in_slot);
-    device const uint8_t* w_up = moe_slot_ptr(expert_cache, staging_ring, u.slot,
+    device const uint8_t* w_up = moe_slot_ptr(expert_cache, staging_ring, slot,
                                               p.slot_stride_bytes, p.up_offset_in_slot);
 
-    const uint x_offsets[8] = {
-        0u, p.d_model, 2u * p.d_model, 3u * p.d_model,
-        4u * p.d_model, 5u * p.d_model, 6u * p.d_model, 7u * p.d_model
-    };
-    const uint mask_lo = u.token_mask & 0xFu;
-    const uint mask_hi = (u.token_mask >> 4u) & 0xFu;
-    const uint n_lo = min(p.num_tokens, 4u);
-    const uint n_hi = moe_small_m_hi_tokens(p.num_tokens);
-
-    // Reduce gate into threadgroup memory before running up so only one pair of
-    // 4-token accumulator tiles (32 floats) is live at a time.
-    {
-        float sum_g_lo[4][4] = {};
-        float sum_g_hi[4][4] = {};
+    while (active_mask != 0u) {
+        const uint t = ctz(active_mask);
+        active_mask &= active_mask - 1u;
+        const uint x_off = t * p.d_model;
+        float sum_g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float sum_u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (is_soa) {
-            moe_gemv_iq4_xs_soa_4rows_small_m(w_gate, row0, p.d_ff_exp, p.d_model, x, x_offsets,
-                                              u.token_mask, p.num_tokens, x_f16, tiisg, iq4_lut,
-                                              sum_g_lo, sum_g_hi);
+            moe_gemv_iq4_xs_soa_4rows(w_gate, row0, p.d_ff_exp, p.d_model, x, x_off, x_f16, tiisg, iq4_lut, sum_g);
+            moe_gemv_iq4_xs_soa_4rows(w_up,   row0, p.d_ff_exp, p.d_model, x, x_off, x_f16, tiisg, iq4_lut, sum_u);
         } else {
-            moe_gemv_iq4_xs_4rows_small_m(w_gate, row0, p.d_ff_exp, p.d_model, x, x_offsets,
-                                          u.token_mask, p.num_tokens, x_f16, tiisg, iq4_lut,
-                                          sum_g_lo, sum_g_hi);
+            moe_gemv_iq4_xs_4rows(w_gate, row0, p.d_ff_exp, p.d_model, x, x_off, x_f16, tiisg, iq4_lut, sum_g);
+            moe_gemv_iq4_xs_4rows(w_up,   row0, p.d_ff_exp, p.d_model, x, x_off, x_f16, tiisg, iq4_lut, sum_u);
         }
-        if (mask_lo != 0u) {
-            for (uint t = 0u; t < n_lo; ++t) {
-                if ((mask_lo & (1u << t)) == 0u) continue;
-                for (uint r = 0u; r < 4u; ++r) {
-                    const float g = simd_sum(sum_g_lo[t][r]);
-                    if (tiisg == 0u) g_tg[sgitg][t][r] = g;
-                }
-            }
-        }
-        if (mask_hi != 0u) {
-            for (uint t = 0u; t < n_hi; ++t) {
-                if ((mask_hi & (1u << t)) == 0u) continue;
-                for (uint r = 0u; r < 4u; ++r) {
-                    const float g = simd_sum(sum_g_hi[t][r]);
-                    if (tiisg == 0u) g_tg[sgitg][4u + t][r] = g;
-                }
-            }
-        }
-    }
-
-    {
-        float sum_u_lo[4][4] = {};
-        float sum_u_hi[4][4] = {};
-        if (is_soa) {
-            moe_gemv_iq4_xs_soa_4rows_small_m(w_up, row0, p.d_ff_exp, p.d_model, x, x_offsets,
-                                              u.token_mask, p.num_tokens, x_f16, tiisg, iq4_lut,
-                                              sum_u_lo, sum_u_hi);
-        } else {
-            moe_gemv_iq4_xs_4rows_small_m(w_up, row0, p.d_ff_exp, p.d_model, x, x_offsets,
-                                          u.token_mask, p.num_tokens, x_f16, tiisg, iq4_lut,
-                                          sum_u_lo, sum_u_hi);
-        }
-        if (mask_lo != 0u) {
-            for (uint t = 0u; t < n_lo; ++t) {
-                if ((mask_lo & (1u << t)) == 0u) continue;
-                const size_t pair_idx = size_t(t) * p.top_k + u.k_idx[t];
-                for (uint r = 0u; r < 4u; ++r) {
-                    const float uv = simd_sum(sum_u_lo[t][r]);
-                    if (tiisg == 0u && (row0 + r) < p.d_ff_exp) {
-                        h_out[pair_idx * p.d_ff_exp + row0 + r] =
-                            moe_apply_act(g_tg[sgitg][t][r], uv, p.activation);
-                    }
-                }
-            }
-        }
-        if (mask_hi != 0u) {
-            for (uint t = 0u; t < n_hi; ++t) {
-                if ((mask_hi & (1u << t)) == 0u) continue;
-                const uint tok = 4u + t;
-                const size_t pair_idx = size_t(tok) * p.top_k + u.k_idx[tok];
-                for (uint r = 0u; r < 4u; ++r) {
-                    const float uv = simd_sum(sum_u_hi[t][r]);
-                    if (tiisg == 0u && (row0 + r) < p.d_ff_exp) {
-                        h_out[pair_idx * p.d_ff_exp + row0 + r] =
-                            moe_apply_act(g_tg[sgitg][tok][r], uv, p.activation);
-                    }
-                }
+        const size_t pair_idx = size_t(t) * p.top_k + up->k_idx[t];
+        for (uint r = 0u; r < 4u; ++r) {
+            const float g = simd_sum(sum_g[r]);
+            const float uv = simd_sum(sum_u[r]);
+            if (tiisg == 0u && (row0 + r) < p.d_ff_exp) {
+                h_out[pair_idx * p.d_ff_exp + row0 + r] = moe_apply_act(g, uv, p.activation);
             }
         }
     }
 }
 
-// Small-M Stage 2 (IQ4_XS specialized): deduplicated weighted Down projection.
+// Small-M Stage 2 (IQ4_XS specialized, 4 rows/simdgroup = 16 rows/TG):
 // Grid: indirect (ceil_div(d_model, 16), num_unique, 1), Threadgroup: (32, 4, 1).
 kernel void moe_down_gemv_iq4_xs_small_m(device const uint8_t* expert_cache [[buffer(0)]],
                                          device const uint8_t* staging_ring [[buffer(1)]],
@@ -2132,61 +2455,34 @@ kernel void moe_down_gemv_iq4_xs_small_m(device const uint8_t* expert_cache [[bu
     const uint row0 = (tgpig.x * 4u + sgitg) * 4u;
     if (row0 >= p.d_model) return;
 
-    const MoESmallMUnique u = unique_list[tgpig.y];
+    device const MoESmallMUnique* up = unique_list + tgpig.y;
+    const MoEExpertSlot slot = up->slot;
+    uint active_mask = up->token_mask & ((1u << moe_small_m_tokens(p.num_tokens)) - 1u);
+    if (active_mask == 0u) return;
+
     const bool has_scale = (p.flags & 4u) != 0;
-    const bool is_soa = (p.flags & 16u) != 0u && (u.slot.pool_id == 0u);
-    const float es = has_scale ? down_scale[u.expert_id] : 1.0f;
-    device const uint8_t* w_down = moe_slot_ptr(expert_cache, staging_ring, u.slot,
+    const bool is_soa = (p.flags & 16u) != 0u && (slot.pool_id == 0u);
+    const float es = has_scale ? down_scale[up->expert_id] : 1.0f;
+    device const uint8_t* w_down = moe_slot_ptr(expert_cache, staging_ring, slot,
                                                 p.slot_stride_bytes, p.down_offset_in_slot);
 
-    uint x_offsets[8] = {};
-    for (uint t = 0u; t < moe_small_m_tokens(p.num_tokens); ++t) {
-        if ((u.token_mask & (1u << t)) != 0u) {
-            x_offsets[t] = (t * p.top_k + u.k_idx[t]) * p.d_ff_exp;
+    while (active_mask != 0u) {
+        const uint t = ctz(active_mask);
+        active_mask &= active_mask - 1u;
+        const size_t pair_idx = size_t(t) * p.top_k + up->k_idx[t];
+        float sum_d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (is_soa) {
+            moe_gemv_iq4_xs_soa_4rows(w_down, row0, p.d_model, p.d_ff_exp, h_in,
+                                      uint(pair_idx) * p.d_ff_exp, false, tiisg, iq4_lut, sum_d);
+        } else {
+            moe_gemv_iq4_xs_4rows(w_down, row0, p.d_model, p.d_ff_exp, h_in,
+                                  uint(pair_idx) * p.d_ff_exp, false, tiisg, iq4_lut, sum_d);
         }
-    }
-
-    float sum_d_lo[4][4] = {};
-    float sum_d_hi[4][4] = {};
-    if (is_soa) {
-        moe_gemv_iq4_xs_soa_4rows_small_m(w_down, row0, p.d_model, p.d_ff_exp, h_in, x_offsets,
-                                          u.token_mask, p.num_tokens, false, tiisg, iq4_lut,
-                                          sum_d_lo, sum_d_hi);
-    } else {
-        moe_gemv_iq4_xs_4rows_small_m(w_down, row0, p.d_model, p.d_ff_exp, h_in, x_offsets,
-                                      u.token_mask, p.num_tokens, false, tiisg, iq4_lut,
-                                      sum_d_lo, sum_d_hi);
-    }
-
-    const uint mask_lo = u.token_mask & 0xFu;
-    const uint mask_hi = (u.token_mask >> 4u) & 0xFu;
-    const uint n_lo = min(p.num_tokens, 4u);
-    const uint n_hi = moe_small_m_hi_tokens(p.num_tokens);
-
-    if (mask_lo != 0u) {
-        for (uint t = 0u; t < n_lo; ++t) {
-            if ((mask_lo & (1u << t)) == 0u) continue;
-            const size_t pair_idx = size_t(t) * p.top_k + u.k_idx[t];
-            const float rw = topk_weights[pair_idx] * es;
-            for (uint r = 0u; r < 4u; ++r) {
-                const float v = simd_sum(sum_d_lo[t][r]);
-                if (tiisg == 0u && (row0 + r) < p.d_model) {
-                    y_out[pair_idx * p.d_model + row0 + r] = rw * v;
-                }
-            }
-        }
-    }
-    if (mask_hi != 0u) {
-        for (uint t = 0u; t < n_hi; ++t) {
-            if ((mask_hi & (1u << t)) == 0u) continue;
-            const uint tok = 4u + t;
-            const size_t pair_idx = size_t(tok) * p.top_k + u.k_idx[tok];
-            const float rw = topk_weights[pair_idx] * es;
-            for (uint r = 0u; r < 4u; ++r) {
-                const float v = simd_sum(sum_d_hi[t][r]);
-                if (tiisg == 0u && (row0 + r) < p.d_model) {
-                    y_out[pair_idx * p.d_model + row0 + r] = rw * v;
-                }
+        const float rw = topk_weights[pair_idx] * es;
+        for (uint r = 0u; r < 4u; ++r) {
+            const float v = simd_sum(sum_d[r]);
+            if (tiisg == 0u && (row0 + r) < p.d_model) {
+                y_out[pair_idx * p.d_model + row0 + r] = rw * v;
             }
         }
     }
@@ -2366,7 +2662,71 @@ inline void moe_gemv_iq4_nl_aos_4rows_small_m(device const uint8_t* W,
     }
 }
 
-// Small-M Stage 1 (IQ4_NL specialized: SoA resident cache + AoS staging ring).
+// Register-only 1-row/simdgroup IQ4_NL small-M GEMV (M = 2..8):
+// Uses 2 lanes per 32-elem block (ib_step = tiisg >> 1, half_blk = tiisg & 1)
+// so all 32 lanes stay 100% active on both K = 2048 (gate/up) and K = 512 (down),
+// with float4 sum_a/sum_b in pure registers (zero thread-local stack spills).
+inline void moe_gemv_iq4_nl_1row_small_m(device const uint8_t* W,
+                                         uint row,
+                                         uint N,
+                                         uint K,
+                                         bool is_soa,
+                                         device const void* x,
+                                         uint4 x_off_a,
+                                         uint4 x_off_b,
+                                         uint token_mask,
+                                         bool x_f16,
+                                         uint tiisg,
+                                         threadgroup const half* lut,
+                                         thread float4& sum_a,
+                                         thread float4& sum_b) {
+    const uint nb = K / QK8_0;
+    const uint ib_step = tiisg >> 1;
+    const uint half_blk = tiisg & 1u;
+    const uint il = half_blk * 8u;
+    device const block_iq4_nl* Wq = reinterpret_cast<device const block_iq4_nl*>(W);
+    device const uint2* W_qs2 = reinterpret_cast<device const uint2*>(W);
+    device const half* W_d = reinterpret_cast<device const half*>(W + size_t(N) * size_t(nb) * 16u);
+
+    for (uint ib = ib_step; ib < nb; ib += 16u) {
+        const size_t bidx = size_t(row) * nb + ib;
+        float d;
+        uchar4 qa, qb;
+        if (is_soa) {
+            const uint2 q64 = W_qs2[bidx * 2u + half_blk];
+            d = float(W_d[bidx]);
+            qa = as_type<uchar4>(q64.x);
+            qb = as_type<uchar4>(q64.y);
+        } else {
+            device const block_iq4_nl* b = Wq + bidx;
+            d = float(b->d);
+            const ushort4 u = ushort4(*reinterpret_cast<device const packed_ushort4*>(b->qs + il));
+            qa = as_type<uchar4>(uint(u.x) | (uint(u.y) << 16));
+            qb = as_type<uchar4>(uint(u.z) | (uint(u.w) << 16));
+        }
+        const half4 w_lo0 = moe_iq4nl_tg_lo4_h(qa, lut);
+        const half4 w_lo1 = moe_iq4nl_tg_lo4_h(qb, lut);
+        const half4 w_hi0 = moe_iq4nl_tg_hi4_h(qa, lut);
+        const half4 w_hi1 = moe_iq4nl_tg_hi4_h(qb, lut);
+
+        const uint rel_bx = ib * QK8_0 + il;
+        if ((token_mask & 1u) != 0u) sum_a.x += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), d, x, x_off_a.x + rel_bx, x_f16);
+        if ((token_mask & 2u) != 0u) sum_a.y += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), d, x, x_off_a.y + rel_bx, x_f16);
+        if ((token_mask & 4u) != 0u) sum_a.z += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), d, x, x_off_a.z + rel_bx, x_f16);
+        if ((token_mask & 8u) != 0u) sum_a.w += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), d, x, x_off_a.w + rel_bx, x_f16);
+        if ((token_mask & 0xF0u) != 0u) {
+            if ((token_mask & 16u) != 0u)  sum_b.x += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), d, x, x_off_b.x + rel_bx, x_f16);
+            if ((token_mask & 32u) != 0u)  sum_b.y += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), d, x, x_off_b.y + rel_bx, x_f16);
+            if ((token_mask & 64u) != 0u)  sum_b.z += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), d, x, x_off_b.z + rel_bx, x_f16);
+            if ((token_mask & 128u) != 0u) sum_b.w += moe_iq4_dot4_act(float4(w_lo0), float4(w_lo1), float4(w_hi0), float4(w_hi1), d, x, x_off_b.w + rel_bx, x_f16);
+        }
+    }
+}
+
+// Small-M Stage 1 (IQ4_NL specialized, 4 rows/simdgroup = 16 rows/TG) for M = 1..8:
+// Loops active tokens over the M=1 4-row/SG kernel so register footprint stays
+// identical to M=1 (~24 regs, full M1 occupancy) while shared expert weights stay
+// hot in L1/L2 cache across active tokens and math stays bit-identical to M=1.
 // Grid: indirect (ceil_div(d_ff_exp, 16), num_unique, 1), Threadgroup: (32, 4, 1).
 kernel void moe_gate_up_gemv_iq4_nl_small_m(device const uint8_t* expert_cache [[buffer(0)]],
                                             device const uint8_t* staging_ring [[buffer(1)]],
@@ -2378,7 +2738,6 @@ kernel void moe_gate_up_gemv_iq4_nl_small_m(device const uint8_t* expert_cache [
                                             uint tiisg [[thread_index_in_simdgroup]],
                                             uint sgitg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half iq4_lut[16];
-    threadgroup float g_tg[4][8][4];
     const uint tid = sgitg * 32u + tiisg;
     if (tid < 16u) {
         iq4_lut[tid] = half(kvalues_iq4nl[tid]);
@@ -2388,98 +2747,43 @@ kernel void moe_gate_up_gemv_iq4_nl_small_m(device const uint8_t* expert_cache [
     const uint row0 = (tgpig.x * 4u + sgitg) * 4u;
     if (row0 >= p.d_ff_exp) return;
 
-    const MoESmallMUnique u = unique_list[tgpig.y];
+    device const MoESmallMUnique* up = unique_list + tgpig.y;
+    const MoEExpertSlot slot = up->slot;
+    uint active_mask = up->token_mask & ((1u << moe_small_m_tokens(p.num_tokens)) - 1u);
+    if (active_mask == 0u) return;
+
     const bool x_f16 = (p.flags & 1u) != 0;
-    const bool is_soa = (p.flags & 16u) != 0u && (u.slot.pool_id == 0u);
-    device const uint8_t* w_gate = moe_slot_ptr(expert_cache, staging_ring, u.slot,
+    const bool is_soa = (p.flags & 16u) != 0u && (slot.pool_id == 0u);
+    device const uint8_t* w_gate = moe_slot_ptr(expert_cache, staging_ring, slot,
                                                 p.slot_stride_bytes, p.gate_offset_in_slot);
-    device const uint8_t* w_up = moe_slot_ptr(expert_cache, staging_ring, u.slot,
+    device const uint8_t* w_up = moe_slot_ptr(expert_cache, staging_ring, slot,
                                               p.slot_stride_bytes, p.up_offset_in_slot);
 
-    const uint x_offsets[8] = {
-        0u, p.d_model, 2u * p.d_model, 3u * p.d_model,
-        4u * p.d_model, 5u * p.d_model, 6u * p.d_model, 7u * p.d_model
-    };
-    const uint mask_lo = u.token_mask & 0xFu;
-    const uint mask_hi = (u.token_mask >> 4u) & 0xFu;
-    const uint n_lo = min(p.num_tokens, 4u);
-    const uint n_hi = moe_small_m_hi_tokens(p.num_tokens);
-
-    {
-        float sum_g_lo[4][4] = {};
-        float sum_g_hi[4][4] = {};
+    while (active_mask != 0u) {
+        const uint t = ctz(active_mask);
+        active_mask &= active_mask - 1u;
+        const uint x_off = t * p.d_model;
+        float sum_g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float sum_u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (is_soa) {
-            moe_gemv_iq4_nl_soa_4rows_small_m(w_gate, row0, p.d_ff_exp, p.d_model, x, x_offsets,
-                                              u.token_mask, p.num_tokens, x_f16, tiisg, iq4_lut,
-                                              sum_g_lo, sum_g_hi);
+            moe_gemv_iq4_nl_soa_4rows(w_gate, row0, p.d_ff_exp, p.d_model, x, x_off, x_f16, tiisg, iq4_lut, sum_g);
+            moe_gemv_iq4_nl_soa_4rows(w_up,   row0, p.d_ff_exp, p.d_model, x, x_off, x_f16, tiisg, iq4_lut, sum_u);
         } else {
-            moe_gemv_iq4_nl_aos_4rows_small_m(w_gate, row0, p.d_ff_exp, p.d_model, x, x_offsets,
-                                              u.token_mask, p.num_tokens, x_f16, tiisg, iq4_lut,
-                                              sum_g_lo, sum_g_hi);
+            moe_gemv_iq4_nl_aos_4rows(w_gate, row0, p.d_ff_exp, p.d_model, x, x_off, x_f16, tiisg, iq4_lut, sum_g);
+            moe_gemv_iq4_nl_aos_4rows(w_up,   row0, p.d_ff_exp, p.d_model, x, x_off, x_f16, tiisg, iq4_lut, sum_u);
         }
-        if (mask_lo != 0u) {
-            for (uint t = 0u; t < n_lo; ++t) {
-                if ((mask_lo & (1u << t)) == 0u) continue;
-                for (uint r = 0u; r < 4u; ++r) {
-                    const float g = simd_sum(sum_g_lo[t][r]);
-                    if (tiisg == 0u) g_tg[sgitg][t][r] = g;
-                }
-            }
-        }
-        if (mask_hi != 0u) {
-            for (uint t = 0u; t < n_hi; ++t) {
-                if ((mask_hi & (1u << t)) == 0u) continue;
-                for (uint r = 0u; r < 4u; ++r) {
-                    const float g = simd_sum(sum_g_hi[t][r]);
-                    if (tiisg == 0u) g_tg[sgitg][4u + t][r] = g;
-                }
-            }
-        }
-    }
-
-    {
-        float sum_u_lo[4][4] = {};
-        float sum_u_hi[4][4] = {};
-        if (is_soa) {
-            moe_gemv_iq4_nl_soa_4rows_small_m(w_up, row0, p.d_ff_exp, p.d_model, x, x_offsets,
-                                              u.token_mask, p.num_tokens, x_f16, tiisg, iq4_lut,
-                                              sum_u_lo, sum_u_hi);
-        } else {
-            moe_gemv_iq4_nl_aos_4rows_small_m(w_up, row0, p.d_ff_exp, p.d_model, x, x_offsets,
-                                              u.token_mask, p.num_tokens, x_f16, tiisg, iq4_lut,
-                                              sum_u_lo, sum_u_hi);
-        }
-        if (mask_lo != 0u) {
-            for (uint t = 0u; t < n_lo; ++t) {
-                if ((mask_lo & (1u << t)) == 0u) continue;
-                const size_t pair_idx = size_t(t) * p.top_k + u.k_idx[t];
-                for (uint r = 0u; r < 4u; ++r) {
-                    const float uv = simd_sum(sum_u_lo[t][r]);
-                    if (tiisg == 0u && (row0 + r) < p.d_ff_exp) {
-                        h_out[pair_idx * p.d_ff_exp + row0 + r] =
-                            moe_apply_act(g_tg[sgitg][t][r], uv, p.activation);
-                    }
-                }
-            }
-        }
-        if (mask_hi != 0u) {
-            for (uint t = 0u; t < n_hi; ++t) {
-                if ((mask_hi & (1u << t)) == 0u) continue;
-                const uint tok = 4u + t;
-                const size_t pair_idx = size_t(tok) * p.top_k + u.k_idx[tok];
-                for (uint r = 0u; r < 4u; ++r) {
-                    const float uv = simd_sum(sum_u_hi[t][r]);
-                    if (tiisg == 0u && (row0 + r) < p.d_ff_exp) {
-                        h_out[pair_idx * p.d_ff_exp + row0 + r] =
-                            moe_apply_act(g_tg[sgitg][tok][r], uv, p.activation);
-                    }
-                }
+        const size_t pair_idx = size_t(t) * p.top_k + up->k_idx[t];
+        for (uint r = 0u; r < 4u; ++r) {
+            const float g = simd_sum(sum_g[r]);
+            const float uv = simd_sum(sum_u[r]);
+            if (tiisg == 0u && (row0 + r) < p.d_ff_exp) {
+                h_out[pair_idx * p.d_ff_exp + row0 + r] = moe_apply_act(g, uv, p.activation);
             }
         }
     }
 }
 
-// Small-M Stage 2 (IQ4_NL specialized: SoA resident cache + AoS staging ring).
+// Small-M Stage 2 (IQ4_NL specialized, 4 rows/simdgroup = 16 rows/TG) for M = 1..8.
 // Grid: indirect (ceil_div(d_model, 16), num_unique, 1), Threadgroup: (32, 4, 1).
 kernel void moe_down_gemv_iq4_nl_small_m(device const uint8_t* expert_cache [[buffer(0)]],
                                          device const uint8_t* staging_ring [[buffer(1)]],
@@ -2502,61 +2806,34 @@ kernel void moe_down_gemv_iq4_nl_small_m(device const uint8_t* expert_cache [[bu
     const uint row0 = (tgpig.x * 4u + sgitg) * 4u;
     if (row0 >= p.d_model) return;
 
-    const MoESmallMUnique u = unique_list[tgpig.y];
+    device const MoESmallMUnique* up = unique_list + tgpig.y;
+    const MoEExpertSlot slot = up->slot;
+    uint active_mask = up->token_mask & ((1u << moe_small_m_tokens(p.num_tokens)) - 1u);
+    if (active_mask == 0u) return;
+
     const bool has_scale = (p.flags & 4u) != 0;
-    const bool is_soa = (p.flags & 16u) != 0u && (u.slot.pool_id == 0u);
-    const float es = has_scale ? down_scale[u.expert_id] : 1.0f;
-    device const uint8_t* w_down = moe_slot_ptr(expert_cache, staging_ring, u.slot,
+    const bool is_soa = (p.flags & 16u) != 0u && (slot.pool_id == 0u);
+    const float es = has_scale ? down_scale[up->expert_id] : 1.0f;
+    device const uint8_t* w_down = moe_slot_ptr(expert_cache, staging_ring, slot,
                                                 p.slot_stride_bytes, p.down_offset_in_slot);
 
-    uint x_offsets[8] = {};
-    for (uint t = 0u; t < moe_small_m_tokens(p.num_tokens); ++t) {
-        if ((u.token_mask & (1u << t)) != 0u) {
-            x_offsets[t] = (t * p.top_k + u.k_idx[t]) * p.d_ff_exp;
+    while (active_mask != 0u) {
+        const uint t = ctz(active_mask);
+        active_mask &= active_mask - 1u;
+        const size_t pair_idx = size_t(t) * p.top_k + up->k_idx[t];
+        float sum_d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (is_soa) {
+            moe_gemv_iq4_nl_soa_4rows(w_down, row0, p.d_model, p.d_ff_exp, h_in,
+                                      uint(pair_idx) * p.d_ff_exp, false, tiisg, iq4_lut, sum_d);
+        } else {
+            moe_gemv_iq4_nl_aos_4rows(w_down, row0, p.d_model, p.d_ff_exp, h_in,
+                                      uint(pair_idx) * p.d_ff_exp, false, tiisg, iq4_lut, sum_d);
         }
-    }
-
-    float sum_d_lo[4][4] = {};
-    float sum_d_hi[4][4] = {};
-    if (is_soa) {
-        moe_gemv_iq4_nl_soa_4rows_small_m(w_down, row0, p.d_model, p.d_ff_exp, h_in, x_offsets,
-                                          u.token_mask, p.num_tokens, false, tiisg, iq4_lut,
-                                          sum_d_lo, sum_d_hi);
-    } else {
-        moe_gemv_iq4_nl_aos_4rows_small_m(w_down, row0, p.d_model, p.d_ff_exp, h_in, x_offsets,
-                                          u.token_mask, p.num_tokens, false, tiisg, iq4_lut,
-                                          sum_d_lo, sum_d_hi);
-    }
-
-    const uint mask_lo = u.token_mask & 0xFu;
-    const uint mask_hi = (u.token_mask >> 4u) & 0xFu;
-    const uint n_lo = min(p.num_tokens, 4u);
-    const uint n_hi = moe_small_m_hi_tokens(p.num_tokens);
-
-    if (mask_lo != 0u) {
-        for (uint t = 0u; t < n_lo; ++t) {
-            if ((mask_lo & (1u << t)) == 0u) continue;
-            const size_t pair_idx = size_t(t) * p.top_k + u.k_idx[t];
-            const float rw = topk_weights[pair_idx] * es;
-            for (uint r = 0u; r < 4u; ++r) {
-                const float v = simd_sum(sum_d_lo[t][r]);
-                if (tiisg == 0u && (row0 + r) < p.d_model) {
-                    y_out[pair_idx * p.d_model + row0 + r] = rw * v;
-                }
-            }
-        }
-    }
-    if (mask_hi != 0u) {
-        for (uint t = 0u; t < n_hi; ++t) {
-            if ((mask_hi & (1u << t)) == 0u) continue;
-            const uint tok = 4u + t;
-            const size_t pair_idx = size_t(tok) * p.top_k + u.k_idx[tok];
-            const float rw = topk_weights[pair_idx] * es;
-            for (uint r = 0u; r < 4u; ++r) {
-                const float v = simd_sum(sum_d_hi[t][r]);
-                if (tiisg == 0u && (row0 + r) < p.d_model) {
-                    y_out[pair_idx * p.d_model + row0 + r] = rw * v;
-                }
+        const float rw = topk_weights[pair_idx] * es;
+        for (uint r = 0u; r < 4u; ++r) {
+            const float v = simd_sum(sum_d[r]);
+            if (tiisg == 0u && (row0 + r) < p.d_model) {
+                y_out[pair_idx * p.d_model + row0 + r] = rw * v;
             }
         }
     }

@@ -147,7 +147,8 @@ public:
     // Optional batched greedy argmax across rows [0..n_rows-1]. Returning empty
     // falls back to lazy per-row greedy_at_row().
     virtual std::vector<std::int32_t> greedy_rows(std::uint32_t /*n_rows*/) { return {}; }
-    virtual std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens) = 0;
+    virtual std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens,
+                                                      bool allow_bg_reload = true) = 0;
     virtual void rollback_replay_to(std::uint32_t accepted_tokens) = 0;
     virtual void commit_replay() = 0;
     virtual std::int32_t decode_greedy_single(std::int32_t token, std::uint32_t pos) = 0;
@@ -309,7 +310,8 @@ public:
                               std::uint32_t start_pos) override;
     std::int32_t greedy_at_row(std::uint32_t row) override;
     std::vector<std::int32_t> greedy_rows(std::uint32_t n_rows) override;
-    std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens) override;
+    std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens,
+                                              bool allow_bg_reload = true) override;
     void rollback_replay_to(std::uint32_t accepted_tokens) override;
     void commit_replay() override;
     std::int32_t decode_greedy_single(std::int32_t token, std::uint32_t pos) override;
@@ -337,12 +339,13 @@ public:
                               std::uint32_t start_pos) override;
     std::int32_t greedy_at_row(std::uint32_t row) override;
     std::vector<std::int32_t> greedy_rows(std::uint32_t n_rows) override;
-    std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens) override;
+    std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens,
+                                              bool allow_bg_reload = true) override;
     void rollback_replay_to(std::uint32_t accepted_tokens) override;
     void commit_replay() override;
     std::int32_t decode_greedy_single(std::int32_t token, std::uint32_t pos) override;
     double expert_cache_hit_rate() const noexcept override;
-    std::span<const float> last_batch_logits() const noexcept { return batch_logits_; }
+    std::span<const float> last_batch_logits() const noexcept;
 
 private:
     Qwen4ExpMetalRunner& runner_;
@@ -351,6 +354,8 @@ private:
     const ExpertCache* expert_cache_ = nullptr;
     std::vector<float> batch_streams_;
     std::vector<float> batch_logits_;
+    std::vector<std::int32_t> batch_greedy_;
+    std::uint32_t last_verify_rows_ = 0;
 };
 
 } // namespace m1infer::core

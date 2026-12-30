@@ -140,7 +140,16 @@ inline bool can_fuse_rmsnorm_linear(const TensorSlice* w,
         return false;
     }
     for (std::uint32_t i = 0; i < n; ++i) {
-        if (!metal::DenseKernels::supports_rmsnorm_linear(w[i].qtype)) {
+        // Measured on M1: fused RMSNorm+GEMV only matches/beats unfused
+        // encode_rmsnorm + encode_linear when the projection is Q8_0, fits
+        // in the threadgroup SRAM staging buffer (M * K <= 4096), and is not
+        // a huge vocab head (N <= 32768). K-quants (Q6_K/Q4_K/Q5_K/IQ4_XS)
+        // and wide/multi-token projections stay on the faster 55-60 GB/s
+        // unfused path.
+        if (w[i].qtype != metal::QuantType::Q8_0) {
+            return false;
+        }
+        if (w[i].ne[1] > 32768u || static_cast<std::uint64_t>(M) * w[i].ne[0] > 4096ULL) {
             return false;
         }
     }
