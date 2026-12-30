@@ -1707,10 +1707,8 @@ private:
         if (!Qwen4ExpTraits::supports_arch(meta_arch_)) {
             throw std::runtime_error(Qwen4ExpTraits::kUnsupportedMsg);
         }
-        if (cfg_.moe_topk.enabled()) {
-            throw std::runtime_error(
-                "--moe-top-k/--moe-top-p is currently only supported on "
-                "Qwen3.5/3.6/Qwen3Next MoE runners");
+        if (const auto err = core::validate_moe_topk_config(cfg_.moe_topk)) {
+            throw std::invalid_argument(*err);
         }
         if (on_keepalive) on_keepalive();
         const auto t0 = std::chrono::steady_clock::now();
@@ -1776,6 +1774,7 @@ private:
             ropts.prefix_pool_pages = std::min<std::uint32_t>(64u, cap_pages);
             ropts.prefix_max_kv_bytes = pinned.kv_bytes;
             ropts.prefix_max_ram_bytes = pinned.total_prefix_cap_bytes;
+            ropts.moe_topk = cfg_.moe_topk;
             runner_ = make_runner_with_chunk_fallback<core::Qwen4ExpMetalRunner>(
                 ropts, [this](const core::Qwen4ExpMetalRunnerOptions& opts) {
                     return std::make_unique<core::Qwen4ExpMetalRunner>(*moe_pool_, &ledger_, opts);

@@ -1758,3 +1758,118 @@ TEST_CASE("qwen4exp Metal async PLE gather is bit-identical to sync across decod
         }
     }
 }
+
+TEST_CASE("qwen4exp Metal supports opt-in decode-only Decoupled Renormalization (#355)") {
+    auto file = write_model("m1infer_qwen4exp_metal_moe_topk", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    const std::vector<std::int32_t> prompt = {1, 2, 3};
+    const std::vector<std::int32_t> decode_tok = {4};
+
+    auto run_with = [&](const MoeTopKConfig& moe_cfg, bool deferred,
+                        std::vector<float>& out_prefill, std::vector<float>& out_decode,
+                        std::uint32_t& out_decode_passes) {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.skip_dense_tensor = [](std::string_view name) {
+            return name == "per_layer_token_embd.weight";
+        };
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+        Qwen4ExpMetalRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 16;
+        ropts.deferred_miss_decode = deferred;
+        ropts.min_miss_free_tokens = 0u;
+        ropts.moe_topk = moe_cfg;
+        Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+        auto state = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+        out_prefill = runner.eval_logits_f32(prompt, state, 0);
+        const std::uint32_t p_before = runner.deferred_miss_passes();
+        out_decode = runner.eval_logits_f32(decode_tok, state,
+                                            static_cast<std::uint32_t>(prompt.size()));
+        out_decode_passes = runner.deferred_miss_passes() - p_before;
+    };
+
+    // Mutual exclusion is enforced loudly at runner construction.
+    {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.skip_dense_tensor = [](std::string_view name) {
+            return name == "per_layer_token_embd.weight";
+        };
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        Qwen4ExpMetalRunnerOptions bad_opts;
+        bad_opts.no_shader_cache = true;
+        bad_opts.moe_topk.top_k = 1;
+        bad_opts.moe_topk.top_p = 0.5f;
+        CHECK_THROWS_AS(Qwen4ExpMetalRunner(pool, &ledger, bad_opts), std::invalid_argument);
+    }
+
+    // Baseline: default (lossless k_train = 2) on sync path.
+    std::vector<float> base_prefill, base_decode;
+    std::uint32_t base_passes = 0;
+    run_with(MoeTopKConfig{}, /*deferred=*/false, base_prefill, base_decode, base_passes);
+    CHECK(base_passes == 0u);
+
+    // Default edge-layer protection (protect_edge_layers = 2) keeps all 2 layers
+    // at full k_train even when top_k = 1 is requested.
+    MoeTopKConfig edge_cfg;
+    edge_cfg.top_k = 1;
+    edge_cfg.protect_edge_layers = 2;
+    std::vector<float> edge_sync_prefill, edge_sync_decode;
+    std::uint32_t edge_sync_passes = 0;
+    run_with(edge_cfg, /*deferred=*/false, edge_sync_prefill, edge_sync_decode, edge_sync_passes);
+    CHECK(edge_sync_passes == 0u);
+    CHECK(edge_sync_prefill == base_prefill);
+    CHECK(edge_sync_decode == base_decode);
+
+    std::vector<float> edge_prefill, edge_decode;
+    std::uint32_t edge_passes = 0;
+    run_with(edge_cfg, /*deferred=*/true, edge_prefill, edge_decode, edge_passes);
+    CHECK(edge_passes >= 1u);
+    CHECK(cosine(edge_prefill, base_prefill) >= 0.99999f);
+    CHECK(cosine(edge_decode, base_decode) >= 0.9999f);
+
+    // Active-k pruning (protect_edge_layers = 0, top_k = 1):
+    // - prefill (M = 3) stays lossless at full k_train;
+    // - decode (M = 1) prunes the tail expert via Decoupled Renormalization;
+    // - deferred-miss decode matches sync decode closely.
+    MoeTopKConfig prune_cfg;
+    prune_cfg.top_k = 1;
+    prune_cfg.protect_edge_layers = 0;
+    std::vector<float> sync_prefill, sync_decode;
+    std::uint32_t sync_passes = 0;
+    run_with(prune_cfg, /*deferred=*/false, sync_prefill, sync_decode, sync_passes);
+    CHECK(sync_passes == 0u);
+    CHECK(sync_prefill == base_prefill);
+
+    float max_decode_diff = 0.0f;
+    for (std::size_t i = 0; i < base_decode.size(); ++i) {
+        max_decode_diff = std::max(max_decode_diff, std::fabs(sync_decode[i] - base_decode[i]));
+    }
+    // Same sync path as base_decode; any nonzero delta comes strictly from
+    // dropping the tail expert under Decoupled Renormalization (synthetic
+    // weights yield small logits, ~3.5e-5 max delta).
+    CHECK(max_decode_diff > 1e-6f);
+
+    std::vector<float> def_prefill, def_decode;
+    std::uint32_t def_passes = 0;
+    run_with(prune_cfg, /*deferred=*/true, def_prefill, def_decode, def_passes);
+    CHECK(def_passes >= 1u);
+    CHECK(cosine(def_prefill, base_prefill) >= 0.99999f);
+    CHECK(cosine(def_decode, sync_decode) >= 0.9999f);
+
+    // Dynamic --moe-top-p bypasses deferred-miss on single-token decode and keeps
+    // prefill lossless.
+    MoeTopKConfig topp_cfg;
+    topp_cfg.top_p = 0.5f;
+    topp_cfg.k_min = 1;
+    topp_cfg.protect_edge_layers = 0;
+    std::vector<float> topp_prefill, topp_decode;
+    std::uint32_t topp_passes = 0;
+    run_with(topp_cfg, /*deferred=*/true, topp_prefill, topp_decode, topp_passes);
+    CHECK(topp_passes == 0u);
+    CHECK(cosine(topp_prefill, base_prefill) >= 0.99999f);
+}

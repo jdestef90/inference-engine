@@ -652,3 +652,48 @@ TEST_CASE("qwen4exp reasoning-budget cut injects the close tag into the decode s
         CHECK(run1[static_cast<std::size_t>(kBudget) + i] == run2[i]);
     }
 }
+
+TEST_CASE("qwen4exp server accepts opt-in --moe-top-k / --moe-top-p and enforces mutual exclusion (#355)") {
+    auto file = write_model("m1infer_qwen4exp_srv_moe_topk");
+    const auto entry = make_entry(file.path);
+
+    m1infer::server::ResolvedSampling greedy;
+    greedy.temperature = 0.0f;
+    m1infer::server::GenerationCallbacks cbs;
+
+    // Mutual exclusion is rejected loudly.
+    {
+        m1infer::server::RealEngineConfig cfg;
+        cfg.no_shader_cache = true;
+        cfg.max_memory_gib = 3.0;
+        cfg.moe_topk.top_k = 1;
+        cfg.moe_topk.top_p = 0.5f;
+        auto engine = m1infer::server::make_unified_engine(cfg);
+        CHECK_THROWS_AS(engine->generate(entry, "hello", greedy, /*max_tokens=*/1, 0, cbs),
+                        std::invalid_argument);
+    }
+
+    // Opt-in --moe-top-k is accepted on Qwen4-35B-A3B.
+    {
+        m1infer::server::RealEngineConfig cfg;
+        cfg.no_shader_cache = true;
+        cfg.max_memory_gib = 3.0;
+        cfg.moe_topk.top_k = 1;
+        auto engine = m1infer::server::make_unified_engine(cfg);
+        const auto r = engine->generate(entry, "hello", greedy, /*max_tokens=*/2, 0, cbs);
+        CHECK(r.timings.predicted_n == 2);
+        engine->unload();
+    }
+
+    // Opt-in --moe-top-p is accepted on Qwen4-35B-A3B.
+    {
+        m1infer::server::RealEngineConfig cfg;
+        cfg.no_shader_cache = true;
+        cfg.max_memory_gib = 3.0;
+        cfg.moe_topk.top_p = 0.8f;
+        auto engine = m1infer::server::make_unified_engine(cfg);
+        const auto r = engine->generate(entry, "hello", greedy, /*max_tokens=*/2, 0, cbs);
+        CHECK(r.timings.predicted_n == 2);
+        engine->unload();
+    }
+}

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <m1infer/core/gdn_rollback.hpp>
+#include <m1infer/core/moe_topk_pruning.hpp>
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/metal/dense_kernels.hpp>
@@ -102,6 +103,11 @@ struct Qwen4ExpExpertResidency {
     // `GatedDeltaNet::forward_verify_record` instead of `forward_offset`.
     GdnUndoLogSlice replay_undo;
     GdnQkvExtraSlice replay_qkv_extra;
+
+    // Optional decode-only MoE active-expert pruning (#274/#355).
+    // When null or disabled, all k_train experts run (lossless default).
+    const MoeTopKConfig* moe_topk = nullptr;
+    std::uint32_t n_layers = 0u;
 };
 
 // Executes one qwen4exp SSM layer on Metal, reusing the existing kernels:

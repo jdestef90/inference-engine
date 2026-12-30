@@ -156,6 +156,10 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     , replay_rollback_(ledger)
     , deferred_miss_decode_(opts.deferred_miss_decode)
     , min_miss_free_tokens_(opts.min_miss_free_tokens) {
+    if (const auto err = validate_moe_topk_config(opts.moe_topk)) {
+        throw std::invalid_argument("Qwen4ExpMetalRunner: " + *err);
+    }
+    moe_topk_ = opts.moe_topk;
     if (ledger_ != nullptr) {
         hyper_connection_.set_ledger_hooks(
             [this](std::size_t bytes) {
@@ -1011,11 +1015,23 @@ bool Qwen4ExpMetalRunner::all_experts_resident() const {
     return true;
 }
 
+std::uint32_t Qwen4ExpMetalRunner::static_decode_active_k(std::uint32_t layer,
+                                                          std::uint32_t n_tokens) const {
+    if (n_tokens != 1u || !moe_topk_.enabled() || moe_topk_.top_k == 0u ||
+        moe_topk_.top_p > 0.0f || moe_topk_.is_edge_layer(layer, n_trunk_)) {
+        return cfg_.top_k_experts;
+    }
+    return std::min(moe_topk_.top_k, cfg_.top_k_experts);
+}
+
 bool Qwen4ExpMetalRunner::can_use_deferred_miss(std::uint32_t n_tokens,
                                                 bool* out_provably_warm) const {
     if (out_provably_warm != nullptr) *out_provably_warm = false;
     if (!deferred_miss_decode_) return false;
     if (n_tokens == 0u || n_tokens > kMaxDeferredM || n_tokens > max_chunk_tokens_) return false;
+    // Dynamic --moe-top-p determines active_k from router weights at runtime,
+    // so single-token decode routes through the synchronous path (#274/#355).
+    if (n_tokens == 1u && moe_topk_.top_p > 0.0f) return false;
     if (cfg_.n_experts > 512u || cfg_.top_k_experts > 16u) return false;
     if (StageProfiler::instance().wants_dump("hidden") ||
         StageProfiler::instance().wants_dump("router") ||
@@ -1225,6 +1241,8 @@ void Qwen4ExpMetalRunner::encode_full_attention_layer_deferred_miss(
                                           /*io_is_f16=*/true);
     kernels_.encode_barrier(enc);
 
+    const std::uint32_t fwd_k =
+        (n_tokens == 1u && active_k > 0u && active_k < top_k) ? active_k : top_k;
     moe_kernels_.encode_moe_forward(
         enc, to_metal_quant(lv.ssm.expert_layout.gate_type),
         to_metal_quant(lv.ssm.expert_layout.down_type), metal::MoEActivation::SwiGLU,
@@ -1236,7 +1254,7 @@ void Qwen4ExpMetalRunner::encode_full_attention_layer_deferred_miss(
         dr_buf, lv.deferred_topk_ids_offset,
         dr_buf, lv.deferred_topk_weights_offset,
         sb, off_moe_out_, sb, off_moe_scratch_, n_tokens,
-        cfg_.n_experts, top_k, d, cfg_.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true,
+        cfg_.n_experts, fwd_k, d, cfg_.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true,
         dr_buf, lv.deferred_topk_slots_offset);
     kernels_.encode_barrier(enc);
 
@@ -1365,8 +1383,12 @@ bool Qwen4ExpMetalRunner::run_chunk_deferred_miss(std::span<const std::int32_t> 
         if (cmd == nullptr) {
             cmd = kernels_.new_command_buffer();
         }
+        const std::uint32_t layer_k =
+            (active_k > 0u && active_k < cfg_.top_k_experts)
+                ? active_k
+                : static_decode_active_k(l, T);
         if (layers_[l].is_full_attention) {
-            encode_full_attention_layer_deferred_miss(cmd, l, T, start_pos, state, active_k);
+            encode_full_attention_layer_deferred_miss(cmd, l, T, start_pos, state, layer_k);
         } else {
             Qwen4ExpExpertResidency res;
             res.expert_cache = pool_->expert_cache_buffer().native_buffer();
@@ -1388,7 +1410,7 @@ bool Qwen4ExpMetalRunner::run_chunk_deferred_miss(std::span<const std::int32_t> 
                 dr_buf, layers_[l].deferred_topk_weights_offset,
                 dr_buf, layers_[l].deferred_topk_slots_offset,
                 dr_buf, layers_[l].deferred_miss_flag_offset,
-                active_k);
+                layer_k);
         }
         encode_hidden_tap_in_cmd(cmd, l, T);
     }
@@ -1426,9 +1448,11 @@ bool Qwen4ExpMetalRunner::run_chunk_deferred_miss(std::span<const std::int32_t> 
     ++miss_free_streak_;
     ExpertCache& cache = pool_->expert_cache();
     const std::size_t routed_count = static_cast<std::size_t>(T) * cfg_.top_k_experts;
-    const std::uint32_t check_k =
-        (active_k > 0u && active_k < cfg_.top_k_experts) ? active_k : cfg_.top_k_experts;
     for (std::uint32_t l = 0; l < n_trunk_; ++l) {
+        const std::uint32_t layer_k =
+            (active_k > 0u && active_k < cfg_.top_k_experts)
+                ? active_k
+                : static_decode_active_k(l, T);
         const auto* gid = reinterpret_cast<const std::uint32_t*>(
             dr_host + layers_[l].deferred_topk_ids_offset);
         if (verify_record_replay_ && l < verify_routed_ids_.size()) {
@@ -1436,7 +1460,7 @@ bool Qwen4ExpMetalRunner::run_chunk_deferred_miss(std::span<const std::int32_t> 
         }
         if (!verify_no_admit_) {
             for (std::uint32_t t = 0; t < T; ++t) {
-                for (std::uint32_t kk = 0; kk < check_k; ++kk) {
+                for (std::uint32_t kk = 0; kk < layer_k; ++kk) {
                     (void)cache.lookup(expert_key(l, gid[static_cast<std::size_t>(t) *
                                                              cfg_.top_k_experts + kk]));
                 }
@@ -2126,6 +2150,8 @@ void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tok
     res.defer_ffn_commit = [this](void* cmd, std::string_view stage) {
         defer_command(cmd, stage);
     };
+    res.moe_topk = &moe_topk_;
+    res.n_layers = n_trunk_;
 
     const std::uint32_t ssm_idx = state.prefix.layer_state_index[layer];
     if (verify_record_replay_ && replay_rollback_.has_record()) {
@@ -2153,7 +2179,8 @@ void Qwen4ExpMetalRunner::run_moe_router(std::uint32_t layer, std::uint32_t n_to
 
 void Qwen4ExpMetalRunner::run_moe_experts(std::uint32_t layer, std::uint32_t n_tokens,
                                           std::size_t x_ffn_offset,
-                                          std::size_t slot_table_offset, void* enc) {
+                                          std::size_t slot_table_offset, void* enc,
+                                          std::uint32_t active_k) {
     const LayerView& lv = layers_[layer];
     const std::uint32_t d = cfg_.d_model;
     const std::uint32_t top_k = cfg_.top_k_experts;
@@ -2189,6 +2216,8 @@ void Qwen4ExpMetalRunner::run_moe_experts(std::uint32_t layer, std::uint32_t n_t
     // Mode A alternates ring sides per layer; Mode B keeps side 0.
     const std::uint32_t ring_side =
         n_tokens >= kModeBMaxTokens ? (layer & 1u) : 0u;
+    const std::uint32_t fwd_k =
+        (n_tokens == 1u && active_k > 0u && active_k < top_k) ? active_k : top_k;
     moe_kernels_.encode_moe_forward(
         enc, to_metal_quant(lv.ssm.expert_layout.gate_type),
         to_metal_quant(lv.ssm.expert_layout.down_type), metal::MoEActivation::SwiGLU,
@@ -2198,7 +2227,7 @@ void Qwen4ExpMetalRunner::run_moe_experts(std::uint32_t layer, std::uint32_t n_t
         lv.ssm.expert_layout.gate_offset, lv.ssm.expert_layout.up_offset,
         lv.ssm.expert_layout.down_offset, nullptr, 0, sb, x_ffn_offset, sb, off_topk_ids_,
         sb, off_topk_weights_, sb, off_moe_out_, sb, off_moe_scratch_, n_tokens,
-        cfg_.n_experts, top_k, d, cfg_.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true);
+        cfg_.n_experts, fwd_k, d, cfg_.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/true);
     if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.experts_encode"));
     kernels_.encode_barrier(enc);
 
@@ -2360,13 +2389,27 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
         }
     }
 
+    // Decode-only Decoupled Renormalization pruning (#274/#355).
+    std::uint32_t layer_k = cfg_.top_k_experts;
+    if (n_tokens == 1u && moe_topk_.enabled()) {
+        RouterTopK route;
+        route.ids.assign(ids, ids + cfg_.top_k_experts);
+        route.weights.assign(ws, ws + cfg_.top_k_experts);
+        layer_k = apply_moe_topk_pruning(route, layer, n_trunk_, cfg_.top_k_experts,
+                                         n_tokens, moe_topk_);
+        for (std::uint32_t k = 0; k < layer_k; ++k) {
+            ids[k] = route.ids[k];
+            ws[k] = route.weights[k];
+        }
+    }
+
     // Resolve the routed experts now; the NVMe loads overlap with the second
     // command buffer's encode and are waited on only before the MoE dispatch.
     if (prof.enabled()) prof.start();
     prepare_experts(
         layer,
         std::span<const std::uint32_t>(ids,
-                                       static_cast<std::size_t>(n_tokens) * cfg_.top_k_experts),
+                                       static_cast<std::size_t>(n_tokens) * layer_k),
         n_tokens >= kModeBMaxTokens);
     if (prof.enabled()) prof.lap(mode + "moe.expert_prepare");
 
@@ -2374,7 +2417,7 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     cmd = kernels_.new_command_buffer();
     enc = kernels_.begin_concurrent_compute_encoder(cmd);
 
-    run_moe_experts(layer, n_tokens, off_x_ffn_, lv.slot_table_offset, enc);
+    run_moe_experts(layer, n_tokens, off_x_ffn_, lv.slot_table_offset, enc, layer_k);
     kernels_.encode_barrier(enc);
 
     if (n_tokens <= metal::HyperConnection::kMaxBatchTile) {
