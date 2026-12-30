@@ -181,6 +181,10 @@ struct ActivePrefixState {
         void* k_pages_mtl = nullptr;
         void* v_pages_mtl = nullptr;
         void* indexer_k_pages_mtl = nullptr;
+        // True when k_pages/v_pages are owned bounded SWA ring buffers
+        // indexed via ActivePrefixState::swa_page_table_buf (pt[p] = p % ring_pages).
+        bool is_swa_ring = false;
+        std::uint32_t ring_pages = 0;
 
         void* k_buf() const { return k_pages_mtl ? k_pages_mtl : k_pages.native_buffer(); }
         void* v_buf() const { return v_pages_mtl ? v_pages_mtl : v_pages.native_buffer(); }
@@ -198,11 +202,26 @@ struct ActivePrefixState {
     metal::PagedAttentionConfig attn_cfg{};
 
     metal::ZeroCopyBuffer page_table_buf; // uint32_t[max_pages] identity map for tracer bullet
+    // Optional bounded ring page table for SWA layers: swa_pt[p] = p % ring_pages.
+    metal::ZeroCopyBuffer swa_page_table_buf;
     std::vector<AttentionLayerKv> attn_kv;
     std::vector<metal::GatedDeltaNetState> ssm_states;
     // Maps layer_idx -> index in attn_kv or ssm_states
     std::vector<std::size_t> layer_state_index;
     std::vector<bool> layer_is_full_attention;
+
+    void* page_table_for(const AttentionLayerKv& kv) const {
+        if (kv.is_swa_ring && swa_page_table_buf.native_buffer() != nullptr) {
+            return swa_page_table_buf.native_buffer();
+        }
+        return page_table_buf.native_buffer();
+    }
+    const std::uint32_t* page_table_data_for(const AttentionLayerKv& kv) const {
+        if (kv.is_swa_ring && swa_page_table_buf.contents() != nullptr) {
+            return static_cast<const std::uint32_t*>(swa_page_table_buf.contents());
+        }
+        return static_cast<const std::uint32_t*>(page_table_buf.contents());
+    }
 
     std::uint32_t max_seq_len() const { return max_pages * page_tokens; }
     std::uint64_t allocated_bytes() const;

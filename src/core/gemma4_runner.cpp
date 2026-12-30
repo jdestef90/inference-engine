@@ -313,16 +313,42 @@ PrefillStageResult Gemma4PrefillRunner::run_layer_stage(
     const auto attn_cfg = cfg_.padded_attn_config(layer, active_prefix_state.kv_type);
     const std::size_t kv_idx = active_prefix_state.layer_state_index[layer];
     auto& kv = active_prefix_state.attn_kv[kv_idx];
+    void* pt_buf = active_prefix_state.page_table_for(kv);
     const std::uint32_t kv_len = activation_chunk.start_pos + M;
-    paged_attn_.append_kv_offset(cmd_buf, attn_cfg, sb, off_k_, sb, off_v_,
-                                 kv.k_buf(), kv.v_buf(),
-                                 active_prefix_state.page_table_buf.native_buffer(),
-                                 activation_chunk.start_pos, M);
-    paged_attn_.forward_offset_split_auto(cmd_buf, attn_cfg, sb, off_q_,
-                                          kv.k_buf(), kv.v_buf(),
-                                          active_prefix_state.page_table_buf.native_buffer(),
-                                          sb, off_attn_out_,
-                                          activation_chunk.start_pos, M, kv_len, prefill_math);
+    const std::size_t q_row_bytes =
+        static_cast<std::size_t>(cfg_.n_q_heads) * d_head * sizeof(std::uint16_t);
+    const std::size_t kv_row_bytes =
+        static_cast<std::size_t>(n_kv) * d_head * sizeof(std::uint16_t);
+    if (kv.is_swa_ring) {
+        // Keep each SWA ring write inside a single logical page so a chunk
+        // crossing a page boundary never overwrites live window tokens.
+        for (std::uint32_t off = 0; off < M;) {
+            const std::uint32_t sub_start = activation_chunk.start_pos + off;
+            const std::uint32_t page_rem =
+                attn_cfg.page_tokens - (sub_start % attn_cfg.page_tokens);
+            const std::uint32_t sub_m = std::min(page_rem, M - off);
+            const std::uint32_t sub_kv_len = sub_start + sub_m;
+            paged_attn_.append_kv_offset(cmd_buf, attn_cfg,
+                                         sb, off_k_ + off * kv_row_bytes,
+                                         sb, off_v_ + off * kv_row_bytes,
+                                         kv.k_buf(), kv.v_buf(), pt_buf,
+                                         sub_start, sub_m);
+            paged_attn_.forward_offset_split_auto(cmd_buf, attn_cfg,
+                                                  sb, off_q_ + off * q_row_bytes,
+                                                  kv.k_buf(), kv.v_buf(), pt_buf,
+                                                  sb, off_attn_out_ + off * q_row_bytes,
+                                                  sub_start, sub_m, sub_kv_len, prefill_math);
+            off += sub_m;
+        }
+    } else {
+        paged_attn_.append_kv_offset(cmd_buf, attn_cfg, sb, off_k_, sb, off_v_,
+                                     kv.k_buf(), kv.v_buf(), pt_buf,
+                                     activation_chunk.start_pos, M);
+        paged_attn_.forward_offset_split_auto(cmd_buf, attn_cfg, sb, off_q_,
+                                              kv.k_buf(), kv.v_buf(), pt_buf,
+                                              sb, off_attn_out_,
+                                              activation_chunk.start_pos, M, kv_len, prefill_math);
+    }
 
     // 6. Output projection + post-attention sandwich RMSNorm + residual.
     encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M, true, true, prefill_math);
@@ -368,19 +394,23 @@ namespace {
 
 PrefixPoolPolicy gemma4_pool_policy(const Gemma4Config& cfg,
                                     metal::KvQuantType kv_type) {
-    const std::uint64_t page_bytes = cfg.uniform_page_stride_bytes(kv_type);
+    const std::uint64_t global_page_bytes = cfg.global_page_stride_bytes(kv_type);
     PrefixPoolPolicy policy;
     policy.page_tokens = kDefaultKvPageTokens;
     for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
         if (cfg.is_swa(l)) {
+            const std::uint64_t row_bytes = metal::kv_row_bytes(kv_type, cfg.head_dim(l));
+            const std::uint64_t cp_bytes =
+                static_cast<std::uint64_t>(cfg.sliding_window) * cfg.n_kv_heads(l) * row_bytes *
+                2ULL;
             policy.layers.push_back(
-                {l, LayerStateKind::SlidingWindowKV, 2ULL * page_bytes, cfg.sliding_window, 0});
+                {l, LayerStateKind::OpaqueCheckpointState, 0, cfg.sliding_window, cp_bytes});
         } else {
             policy.layers.push_back(
-                {l, LayerStateKind::PagedGlobalKV, 2ULL * page_bytes, 0, 0});
+                {l, LayerStateKind::PagedGlobalKV, 2ULL * global_page_bytes, 0, 0});
         }
     }
-    policy.kv_layers = cfg.n_layers;
+    policy.kv_layers = cfg.n_global_layers();
     policy.opaque_layers = cfg.n_swa_layers();
     policy.store_kv_quant = kv_type == metal::KvQuantType::F16
                                 ? PrefixKvQuant::F16
@@ -390,11 +420,11 @@ PrefixPoolPolicy gemma4_pool_policy(const Gemma4Config& cfg,
 }
 
 std::uint64_t gemma4_kv_ledger_bytes(const Gemma4Config& cfg,
-                                    metal::KvQuantType kv_type,
-                                    std::uint32_t max_pool_pages) {
-    return static_cast<std::uint64_t>(cfg.n_layers) * 2ULL *
+                                     metal::KvQuantType kv_type,
+                                     std::uint32_t max_pool_pages) {
+    return static_cast<std::uint64_t>(cfg.n_global_layers()) * 2ULL *
            static_cast<std::uint64_t>(std::max<std::uint32_t>(1, max_pool_pages)) *
-           cfg.uniform_page_stride_bytes(kv_type);
+           cfg.global_page_stride_bytes(kv_type);
 }
 
 } // namespace
@@ -408,17 +438,24 @@ Gemma4PrefixPool::Gemma4PrefixPool(const Gemma4Config& cfg,
     : PrefixPool(&ledger,
                  max_pool_pages,
                  kv_type,
-                 cfg.uniform_page_stride_bytes(kv_type),
+                 cfg.global_page_stride_bytes(kv_type),
                  gemma4_kv_ledger_bytes(cfg, kv_type, max_pool_pages),
                  max_ram_bytes,
                  gemma4_pool_policy(cfg, kv_type),
                  std::move(spill_cb))
     , cfg_(cfg) {
+    layer_cfgs_.reserve(cfg_.n_layers);
+    global_kv_index_.assign(cfg_.n_layers, 0);
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
-        layer_cfgs_.push_back(cfg_.padded_attn_config(l, kv_type_));
+        const auto acfg = cfg_.padded_attn_config(l, kv_type_);
+        layer_cfgs_.push_back(acfg);
+        if (!cfg_.is_swa(l)) {
+            global_kv_index_[l] = global_layer_cfgs_.size();
+            global_layer_cfgs_.push_back(acfg);
+        }
     }
     allocate_contiguous_backing(
-        cfg_.n_layers,
+        cfg_.n_global_layers(),
         static_cast<std::uint64_t>(max_pool_pages_) * page_bytes_per_layer_);
 }
 
@@ -431,7 +468,7 @@ void Gemma4PrefixPool::copy_kv_page(std::uint32_t src_pid,
         throw std::out_of_range("Gemma4PrefixPool: physical page ID exceeds pool capacity");
     }
     for (std::size_t i = 0; i < k_pools_.size(); ++i) {
-        const auto& acfg = layer_cfgs_[i];
+        const auto& acfg = global_layer_cfgs_[i];
         const std::size_t row_bytes = metal::kv_row_bytes(kv_type_, acfg.d_head);
         const std::size_t head_stride =
             static_cast<std::size_t>(acfg.page_tokens) * row_bytes;
@@ -460,14 +497,31 @@ ActivePrefixState Gemma4PrefixPool::create_active_state(std::uint32_t max_seq_le
     auto* pt = static_cast<std::uint32_t*>(st.page_table_buf.contents());
     for (std::uint32_t p = 0; p < st.max_pages; ++p) pt[p] = p;
 
+    const std::uint32_t ring_pages = cfg_.swa_ring_pages();
+    const std::uint32_t swa_stride = cfg_.swa_page_stride_bytes(kv_type_);
+    const std::size_t swa_ring_bytes = static_cast<std::size_t>(ring_pages) * swa_stride;
+    if (cfg_.n_swa_layers() > 0) {
+        st.swa_page_table_buf = metal::ZeroCopyBuffer(st.max_pages * sizeof(std::uint32_t));
+        auto* swa_pt = static_cast<std::uint32_t*>(st.swa_page_table_buf.contents());
+        for (std::uint32_t p = 0; p < st.max_pages; ++p) swa_pt[p] = p % ring_pages;
+    }
+
     st.layer_state_index.resize(cfg_.n_layers);
     st.layer_is_full_attention.assign(cfg_.n_layers, true);
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         st.layer_state_index[l] = st.attn_kv.size();
         ActivePrefixState::AttentionLayerKv kv;
         kv.layer_idx = l;
-        kv.k_pages_mtl = k_pools_[l].native_buffer();
-        kv.v_pages_mtl = v_pools_[l].native_buffer();
+        if (cfg_.is_swa(l)) {
+            kv.is_swa_ring = true;
+            kv.ring_pages = ring_pages;
+            kv.k_pages = metal::ZeroCopyBuffer(swa_ring_bytes);
+            kv.v_pages = metal::ZeroCopyBuffer(swa_ring_bytes);
+        } else {
+            const std::size_t g_idx = global_kv_index_[l];
+            kv.k_pages_mtl = k_pools_[g_idx].native_buffer();
+            kv.v_pages_mtl = v_pools_[g_idx].native_buffer();
+        }
         st.attn_kv.push_back(std::move(kv));
     }
     return st;
@@ -479,13 +533,15 @@ std::uint8_t* Gemma4PrefixPool::layer_base(const ActivePrefixState& state,
     const std::size_t idx = state.layer_state_index[layer];
     const auto& kv = state.attn_kv[idx];
     if (is_k) {
-        return kv.k_pages.size() > 0
-                   ? static_cast<std::uint8_t*>(kv.k_pages.contents())
-                   : static_cast<std::uint8_t*>(k_pools_[layer].contents());
+        if (kv.k_pages.size() > 0) {
+            return static_cast<std::uint8_t*>(kv.k_pages.contents());
+        }
+        return static_cast<std::uint8_t*>(k_pools_[global_kv_index_[layer]].contents());
     }
-    return kv.v_pages.size() > 0
-               ? static_cast<std::uint8_t*>(kv.v_pages.contents())
-               : static_cast<std::uint8_t*>(v_pools_[layer].contents());
+    if (kv.v_pages.size() > 0) {
+        return static_cast<std::uint8_t*>(kv.v_pages.contents());
+    }
+    return static_cast<std::uint8_t*>(v_pools_[global_kv_index_[layer]].contents());
 }
 
 PrefixCheckpointData Gemma4PrefixPool::capture_checkpoint(const ActivePrefixState& state,
@@ -500,12 +556,14 @@ PrefixCheckpointData Gemma4PrefixPool::capture_checkpoint(const ActivePrefixStat
     const std::uint32_t window = cfg_.sliding_window;
     const std::uint32_t begin = token_pos > window ? token_pos - window : 0;
     const std::uint32_t n_tok = token_pos - begin;
-    const auto* pt = static_cast<const std::uint32_t*>(state.page_table_buf.contents());
 
     std::uint64_t total = 0;
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         if (!cfg_.is_swa(l)) continue;
         const auto& acfg = layer_cfgs_[l];
+        const auto& kv = state.attn_kv[state.layer_state_index[l]];
+        const std::uint32_t* pt = state.page_table_data_for(kv);
+        const std::size_t layer_stride = acfg.page_stride_bytes;
         const std::size_t row_bytes = metal::kv_row_bytes(kv_type_, acfg.d_head);
         const std::size_t head_stride = static_cast<std::size_t>(acfg.page_tokens) * row_bytes;
         std::vector<std::uint8_t> blob;
@@ -516,7 +574,7 @@ PrefixCheckpointData Gemma4PrefixPool::capture_checkpoint(const ActivePrefixStat
             const std::uint32_t phys = pt[t / acfg.page_tokens];
             const std::size_t tok_off = static_cast<std::size_t>(t % acfg.page_tokens) * row_bytes;
             for (std::uint32_t h = 0; h < acfg.n_kv_heads; ++h) {
-                const std::size_t off = static_cast<std::size_t>(phys) * page_bytes_per_layer_ +
+                const std::size_t off = static_cast<std::size_t>(phys) * layer_stride +
                                         static_cast<std::size_t>(h) * head_stride + tok_off;
                 blob.insert(blob.end(), kbase + off, kbase + off + row_bytes);
                 blob.insert(blob.end(), vbase + off, vbase + off + row_bytes);
@@ -539,12 +597,14 @@ void Gemma4PrefixPool::restore_checkpoint(ActivePrefixState& state,
     const std::uint32_t window = cfg_.sliding_window;
     const std::uint32_t begin = cp.token_pos > window ? cp.token_pos - window : 0;
     const std::uint32_t n_tok = cp.token_pos - begin;
-    const auto* pt = static_cast<const std::uint32_t*>(state.page_table_buf.contents());
 
     std::size_t blob_idx = 0;
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         if (!cfg_.is_swa(l)) continue;
         const auto& acfg = layer_cfgs_[l];
+        const auto& kv = state.attn_kv[state.layer_state_index[l]];
+        const std::uint32_t* pt = state.page_table_data_for(kv);
+        const std::size_t layer_stride = acfg.page_stride_bytes;
         const std::size_t row_bytes = metal::kv_row_bytes(kv_type_, acfg.d_head);
         const std::size_t head_stride = static_cast<std::size_t>(acfg.page_tokens) * row_bytes;
         const auto& blob = cp.layer_blobs[blob_idx++];
@@ -560,7 +620,7 @@ void Gemma4PrefixPool::restore_checkpoint(ActivePrefixState& state,
             const std::uint32_t phys = pt[t / acfg.page_tokens];
             const std::size_t tok_off = static_cast<std::size_t>(t % acfg.page_tokens) * row_bytes;
             for (std::uint32_t h = 0; h < acfg.n_kv_heads; ++h) {
-                const std::size_t off = static_cast<std::size_t>(phys) * page_bytes_per_layer_ +
+                const std::size_t off = static_cast<std::size_t>(phys) * layer_stride +
                                         static_cast<std::size_t>(h) * head_stride + tok_off;
                 std::memcpy(kbase + off, src, row_bytes);
                 src += row_bytes;
@@ -685,8 +745,16 @@ ActivePrefixState Gemma4Runner::create_prefix_state(
     auto* pt = static_cast<std::uint32_t*>(st.page_table_buf.contents());
     for (std::uint32_t p = 0; p < st.max_pages; ++p) pt[p] = p;
 
-    const std::size_t page_bytes = cfg_.uniform_page_stride_bytes(kv_type);
-    const std::size_t pool_bytes = static_cast<std::size_t>(st.max_pages) * page_bytes;
+    const std::uint32_t ring_pages = cfg_.swa_ring_pages();
+    const std::size_t swa_pool_bytes =
+        static_cast<std::size_t>(ring_pages) * cfg_.swa_page_stride_bytes(kv_type);
+    const std::size_t global_pool_bytes =
+        static_cast<std::size_t>(st.max_pages) * cfg_.global_page_stride_bytes(kv_type);
+    if (cfg_.n_swa_layers() > 0) {
+        st.swa_page_table_buf = metal::ZeroCopyBuffer(st.max_pages * sizeof(std::uint32_t));
+        auto* swa_pt = static_cast<std::uint32_t*>(st.swa_page_table_buf.contents());
+        for (std::uint32_t p = 0; p < st.max_pages; ++p) swa_pt[p] = p % ring_pages;
+    }
 
     st.layer_state_index.resize(cfg_.n_layers);
     st.layer_is_full_attention.assign(cfg_.n_layers, true);
@@ -694,8 +762,15 @@ ActivePrefixState Gemma4Runner::create_prefix_state(
         st.layer_state_index[l] = st.attn_kv.size();
         ActivePrefixState::AttentionLayerKv kv;
         kv.layer_idx = l;
-        kv.k_pages = metal::ZeroCopyBuffer(pool_bytes);
-        kv.v_pages = metal::ZeroCopyBuffer(pool_bytes);
+        if (cfg_.is_swa(l)) {
+            kv.is_swa_ring = true;
+            kv.ring_pages = ring_pages;
+            kv.k_pages = metal::ZeroCopyBuffer(swa_pool_bytes);
+            kv.v_pages = metal::ZeroCopyBuffer(swa_pool_bytes);
+        } else {
+            kv.k_pages = metal::ZeroCopyBuffer(global_pool_bytes);
+            kv.v_pages = metal::ZeroCopyBuffer(global_pool_bytes);
+        }
         st.attn_kv.push_back(std::move(kv));
     }
     return st;

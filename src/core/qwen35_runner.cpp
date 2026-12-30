@@ -21,7 +21,7 @@
 namespace m1infer::core {
 
 std::uint64_t ActivePrefixState::allocated_bytes() const {
-    std::uint64_t total = page_table_buf.size();
+    std::uint64_t total = page_table_buf.size() + swa_page_table_buf.size();
     for (const auto& kv : attn_kv) {
         total += kv.k_pages.size() + kv.v_pages.size() + kv.indexer_k_pages.size();
     }
