@@ -259,6 +259,7 @@ Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
     } catch (...) {
         // A destructor must not throw; the deferred buffer is released anyway.
     }
+    shutdown_ple_worker();
     if (decode_active_ && prefix_pool_) {
         try {
             prefix_pool_->cache().abort_branch_write(
@@ -1279,29 +1280,35 @@ bool Qwen4ExpMetalRunner::run_chunk_deferred_miss(std::span<const std::int32_t> 
     std::vector<std::int32_t> seq = state.tokens;
     seq.insert(seq.end(), chunk.begin(), chunk.end());
 
-    // PLE row gather (once per chunk; no-op when ple_dim == 0).
+    // Launch PLE row gather (once per chunk; no-op when ple_dim == 0).
+    // When async gathering is enabled (#354), NVMe preads run on the dedicated
+    // background worker while token embeddings are loaded and earlier trunk
+    // layers execute on Metal; we synchronize immediately before the first PLE
+    // sublayer consumes `ple_emb`.
     const std::uint32_t ple_heads = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
     const std::uint32_t ple_dim = ple_heads * cfg_.ple_embd_per_layer;
+    const std::uint64_t ple_table_rows = weights_.ple_table().table_rows;
     std::vector<std::vector<float>> ple_emb(T);
-    if (ple_dim > 0) {
-        if (prof.enabled()) prof.start();
-        const std::uint64_t table_rows = weights_.ple_table().table_rows;
-        if (table_rows > 0) {
-            for (std::uint32_t t = 0; t < T; ++t) {
-                const auto rows = ple_rows_for(cfg_, seq, start_pos + t);
-                std::vector<std::uint64_t> rows64(ple_heads);
-                for (std::uint32_t h = 0; h < ple_heads; ++h) {
-                    if (rows[h] >= table_rows) {
-                        throw std::out_of_range(
-                            "Qwen4ExpMetalRunner: PLE row " + std::to_string(rows[h]) +
-                            " is past the table's " + std::to_string(table_rows) + " rows");
-                    }
-                    rows64[h] = rows[h];
-                }
-                gather_ple_rows(rows64, cfg_.ple_embd_per_layer, ple_emb[t]);
+    bool ple_gather_pending = false;
+    struct PleGatherGuard {
+        Qwen4ExpMetalRunner* self;
+        bool* pending;
+        ~PleGatherGuard() {
+            if (*pending) {
+                self->drain_async_ple_gather();
+                *pending = false;
             }
         }
-        if (prof.enabled()) prof.lap(stage_name(T, "ple_gather"));
+    } ple_gather_guard{this, &ple_gather_pending};
+    if (ple_dim > 0 && ple_table_rows > 0) {
+        if (async_ple_gather_) {
+            start_async_ple_gather(seq, start_pos, T, ple_emb);
+            ple_gather_pending = true;
+        } else {
+            if (prof.enabled()) prof.start();
+            gather_ple_embeddings(seq, start_pos, T, ple_emb);
+            if (prof.enabled()) prof.lap(stage_name(T, "ple_gather"));
+        }
     }
 
     // Token embedding replicated into every Hyper-Connection stream (F16).
@@ -1332,9 +1339,27 @@ bool Qwen4ExpMetalRunner::run_chunk_deferred_miss(std::span<const std::int32_t> 
 
     for (std::uint32_t l = 0; l < n_trunk_; ++l) {
         if (layers_[l].has_ple) {
-            // PLE sublayer reads/writes streams_ on the host, so flush only at
-            // PLE boundaries; all non-PLE trunk layers stay chained in one cmd.
-            flush_cmd();
+            // PLE sublayer reads/writes streams_ on the host, so commit earlier
+            // trunk layers first so GPU execution overlaps any remaining async
+            // PLE gather I/O, then synchronize both before running PLE.
+            if (cmd != nullptr) {
+                kernels_.commit_async(cmd);
+                void* in_flight = cmd;
+                cmd = nullptr;
+                if (ple_gather_pending) {
+                    if (prof.enabled()) prof.start();
+                    wait_async_ple_gather(true);
+                    if (prof.enabled()) prof.lap(stage_name(T, "ple_gather_wait"));
+                    ple_gather_pending = false;
+                }
+                const double gpu_ms = kernels_.wait_completed_gpu_ms(in_flight);
+                if (prof.enabled()) prof.lap_gpu("moe.deferred", gpu_ms);
+            } else if (ple_gather_pending) {
+                if (prof.enabled()) prof.start();
+                wait_async_ple_gather(true);
+                if (prof.enabled()) prof.lap(stage_name(T, "ple_gather_wait"));
+                ple_gather_pending = false;
+            }
             run_ple_sublayer(l, T, ple_emb, state.ple_conv[l]);
         }
         if (cmd == nullptr) {
@@ -1368,6 +1393,10 @@ bool Qwen4ExpMetalRunner::run_chunk_deferred_miss(std::span<const std::int32_t> 
         encode_hidden_tap_in_cmd(cmd, l, T);
     }
     flush_cmd();
+    if (ple_gather_pending) {
+        ple_gather_pending = false;
+        wait_async_ple_gather(true);
+    }
 
     const auto* dr_host = static_cast<const std::uint8_t*>(deferred_router_buf_.contents());
     bool any_miss = false;
@@ -1808,6 +1837,11 @@ void Qwen4ExpMetalRunner::abort_decode(Qwen4ExpMetalState& state) {
     decode_state_ = nullptr;
 }
 
+void Qwen4ExpMetalRunner::attach_ple_cache(PleTableCache* cache) {
+    drain_async_ple_gather();
+    ple_cache_ = cache;
+}
+
 void Qwen4ExpMetalRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
                                           std::uint32_t row_elems,
                                           std::vector<float>& out) const {
@@ -1858,6 +1892,123 @@ void Qwen4ExpMetalRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
         dequantize_to_f32(table.type, src,
                           out.data() + static_cast<std::ptrdiff_t>(r * row_elems),
                           row_elems);
+    }
+}
+
+void Qwen4ExpMetalRunner::gather_ple_embeddings(const std::vector<std::int32_t>& seq,
+                                                std::uint32_t start_pos,
+                                                std::uint32_t n_tokens,
+                                                std::vector<std::vector<float>>& out) const {
+    const std::uint32_t ple_heads = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
+    const std::uint32_t ple_dim = ple_heads * cfg_.ple_embd_per_layer;
+    out.resize(n_tokens);
+    if (ple_dim == 0) {
+        return;
+    }
+    const std::uint64_t table_rows = weights_.ple_table().table_rows;
+    if (table_rows == 0) {
+        return;
+    }
+    std::vector<std::uint64_t> rows64(ple_heads);
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        const auto rows = ple_rows_for(cfg_, seq, start_pos + t);
+        for (std::uint32_t h = 0; h < ple_heads; ++h) {
+            if (rows[h] >= table_rows) {
+                throw std::out_of_range(
+                    "Qwen4ExpMetalRunner: PLE row " + std::to_string(rows[h]) +
+                    " is past the table's " + std::to_string(table_rows) + " rows");
+            }
+            rows64[h] = rows[h];
+        }
+        gather_ple_rows(rows64, cfg_.ple_embd_per_layer, out[t]);
+    }
+}
+
+void Qwen4ExpMetalRunner::start_async_ple_gather(std::vector<std::int32_t> seq,
+                                                 std::uint32_t start_pos,
+                                                 std::uint32_t n_tokens,
+                                                 std::vector<std::vector<float>>& out) {
+    // Ensure at most one job is ever in flight (PleTableCache invariant).
+    drain_async_ple_gather();
+    if (!ple_worker_thread_.joinable()) {
+        ple_worker_stop_ = false;
+        ple_worker_thread_ = std::thread([this]() {
+            for (;;) {
+                std::function<void()> job;
+                {
+                    std::unique_lock<std::mutex> lock(ple_worker_mu_);
+                    ple_worker_cv_.wait(lock, [this]() {
+                        return ple_worker_stop_ || ple_worker_has_job_;
+                    });
+                    if (ple_worker_stop_ && !ple_worker_has_job_) {
+                        return;
+                    }
+                    job = std::move(ple_worker_job_);
+                    ple_worker_has_job_ = false;
+                    ple_worker_busy_ = true;
+                }
+                std::exception_ptr err;
+                try {
+                    job();
+                } catch (...) {
+                    err = std::current_exception();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(ple_worker_mu_);
+                    ple_worker_error_ = std::move(err);
+                    ple_worker_busy_ = false;
+                }
+                ple_worker_done_cv_.notify_all();
+            }
+        });
+    }
+    ++async_ple_gather_jobs_;
+    {
+        std::lock_guard<std::mutex> lock(ple_worker_mu_);
+        ple_worker_error_ = nullptr;
+        ple_worker_job_ = [this, s = std::move(seq), start_pos, n_tokens, &out]() {
+            gather_ple_embeddings(s, start_pos, n_tokens, out);
+        };
+        ple_worker_has_job_ = true;
+    }
+    ple_worker_cv_.notify_one();
+}
+
+void Qwen4ExpMetalRunner::wait_async_ple_gather(bool rethrow) {
+    std::exception_ptr err;
+    {
+        std::unique_lock<std::mutex> lock(ple_worker_mu_);
+        if (ple_worker_has_job_ || ple_worker_busy_) {
+            ++ple_gather_sync_waits_;
+        }
+        ple_worker_done_cv_.wait(lock, [this]() {
+            return !ple_worker_has_job_ && !ple_worker_busy_;
+        });
+        err = std::move(ple_worker_error_);
+        ple_worker_error_ = nullptr;
+    }
+    if (rethrow && err) {
+        std::rethrow_exception(err);
+    }
+}
+
+void Qwen4ExpMetalRunner::drain_async_ple_gather() noexcept {
+    try {
+        wait_async_ple_gather(/*rethrow=*/false);
+    } catch (...) {
+    }
+}
+
+void Qwen4ExpMetalRunner::shutdown_ple_worker() noexcept {
+    drain_async_ple_gather();
+    if (ple_worker_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(ple_worker_mu_);
+            ple_worker_stop_ = true;
+        }
+        ple_worker_cv_.notify_all();
+        ple_worker_thread_.join();
+        ple_worker_stop_ = false;
     }
 }
 
@@ -2278,29 +2429,35 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
     std::vector<std::int32_t> seq = state.tokens;
     seq.insert(seq.end(), chunk.begin(), chunk.end());
 
-    // PLE row gather (once per chunk; the table is read from storage).
+    // Launch PLE row gather (once per chunk; the table is read from storage).
+    // When async gathering is enabled (#354), NVMe preads run on the dedicated
+    // background worker while token embeddings are loaded and earlier trunk
+    // layers execute on Metal; we synchronize immediately before the first PLE
+    // sublayer consumes `ple_emb`.
     const std::uint32_t ple_heads = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
     const std::uint32_t ple_dim = ple_heads * cfg_.ple_embd_per_layer;
+    const std::uint64_t ple_table_rows = weights_.ple_table().table_rows;
     std::vector<std::vector<float>> ple_emb(T);
-    if (ple_dim > 0) {
-        if (prof.enabled()) prof.start();
-        const std::uint64_t table_rows = weights_.ple_table().table_rows;
-        if (table_rows > 0) {
-            for (std::uint32_t t = 0; t < T; ++t) {
-                const auto rows = ple_rows_for(cfg_, seq, start_pos + t);
-                std::vector<std::uint64_t> rows64(ple_heads);
-                for (std::uint32_t h = 0; h < ple_heads; ++h) {
-                    if (rows[h] >= table_rows) {
-                        throw std::out_of_range(
-                            "Qwen4ExpMetalRunner: PLE row " + std::to_string(rows[h]) +
-                            " is past the table's " + std::to_string(table_rows) + " rows");
-                    }
-                    rows64[h] = rows[h];
-                }
-                gather_ple_rows(rows64, cfg_.ple_embd_per_layer, ple_emb[t]);
+    bool ple_gather_pending = false;
+    struct PleGatherGuard {
+        Qwen4ExpMetalRunner* self;
+        bool* pending;
+        ~PleGatherGuard() {
+            if (*pending) {
+                self->drain_async_ple_gather();
+                *pending = false;
             }
         }
-        if (prof.enabled()) prof.lap(stage_name(T, "ple_gather"));
+    } ple_gather_guard{this, &ple_gather_pending};
+    if (ple_dim > 0 && ple_table_rows > 0) {
+        if (async_ple_gather_) {
+            start_async_ple_gather(seq, start_pos, T, ple_emb);
+            ple_gather_pending = true;
+        } else {
+            if (prof.enabled()) prof.start();
+            gather_ple_embeddings(seq, start_pos, T, ple_emb);
+            if (prof.enabled()) prof.lap(stage_name(T, "ple_gather"));
+        }
     }
 
     // Token embedding replicated into every Hyper-Connection stream (F16).
@@ -2320,6 +2477,12 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
 
     for (std::uint32_t l = 0; l < n_trunk_; ++l) {
         if (layers_[l].has_ple) {
+            if (ple_gather_pending) {
+                if (prof.enabled()) prof.start();
+                wait_async_ple_gather(true);
+                if (prof.enabled()) prof.lap(stage_name(T, "ple_gather_wait"));
+                ple_gather_pending = false;
+            }
             run_ple_sublayer(l, T, ple_emb, state.ple_conv[l]);
         }
         if (layers_[l].is_full_attention) {
@@ -2341,6 +2504,10 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
             prof.dump("hidden", stage_tag(T, start_pos, l), streams_.contents(),
                       static_cast<std::size_t>(T) * H, /*src_is_f16=*/true);
         }
+    }
+    if (ple_gather_pending) {
+        ple_gather_pending = false;
+        wait_async_ple_gather(true);
     }
 }
 

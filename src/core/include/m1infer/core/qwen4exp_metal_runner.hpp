@@ -22,10 +22,15 @@
 #include <m1infer/metal/sparse_indexer.hpp>
 #include <m1infer/metal/zero_copy_buffer.hpp>
 
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace m1infer::core {
@@ -171,8 +176,18 @@ public:
     // NVMe stream). When null (the default) rows are read directly from the
     // model file, which stays byte-identical to the uncached path. The cache
     // must outlive the runner and describe the same table geometry.
-    void attach_ple_cache(PleTableCache* cache) { ple_cache_ = cache; }
+    void attach_ple_cache(PleTableCache* cache);
     PleTableCache* ple_cache() const { return ple_cache_; }
+
+    // Asynchronous PLE table row gathering (#354). Enabled by default: launches
+    // PLE NVMe preads on a dedicated background worker as soon as a chunk's or
+    // verify batch's token IDs are known and waits only immediately before each
+    // PLE sublayer consumes its rows. Disable to compare against synchronous
+    // gathering.
+    void set_async_ple_gather(bool enabled) { async_ple_gather_ = enabled; }
+    bool async_ple_gather() const { return async_ple_gather_; }
+    std::uint64_t async_ple_gather_jobs() const { return async_ple_gather_jobs_; }
+    std::uint64_t ple_gather_sync_waits() const { return ple_gather_sync_waits_; }
 
     Qwen4ExpMetalState create_state(std::uint32_t max_seq_len,
                                     metal::KvQuantType kv_type = metal::KvQuantType::F16) const;
@@ -450,6 +465,17 @@ private:
     // pinned dense.
     void gather_ple_rows(std::span<const std::uint64_t> rows, std::uint32_t row_elems,
                          std::vector<float>& out) const;
+    void gather_ple_embeddings(const std::vector<std::int32_t>& seq,
+                               std::uint32_t start_pos,
+                               std::uint32_t n_tokens,
+                               std::vector<std::vector<float>>& out) const;
+    void start_async_ple_gather(std::vector<std::int32_t> seq,
+                                std::uint32_t start_pos,
+                                std::uint32_t n_tokens,
+                                std::vector<std::vector<float>>& out);
+    void wait_async_ple_gather(bool rethrow = true);
+    void drain_async_ple_gather() noexcept;
+    void shutdown_ple_worker() noexcept;
     void run_ple_sublayer(std::uint32_t layer, std::uint32_t n_tokens,
                           const std::vector<std::vector<float>>& ple_emb,
                           std::vector<float>& conv_hist);
@@ -572,6 +598,22 @@ private:
     std::unique_ptr<metal::PleConvState> ple_conv_scratch_;
 
     PleTableCache* ple_cache_ = nullptr;
+
+    // Dedicated background worker for overlapping PLE NVMe row gathers with
+    // trunk GPU execution (#354). Serializes PleTableCache access to at most
+    // one outstanding fetch at a time.
+    bool async_ple_gather_ = true;
+    std::uint64_t async_ple_gather_jobs_ = 0u;
+    std::uint64_t ple_gather_sync_waits_ = 0u;
+    std::mutex ple_worker_mu_;
+    std::condition_variable ple_worker_cv_;
+    std::condition_variable ple_worker_done_cv_;
+    std::thread ple_worker_thread_;
+    bool ple_worker_stop_ = false;
+    bool ple_worker_busy_ = false;
+    bool ple_worker_has_job_ = false;
+    std::function<void()> ple_worker_job_;
+    std::exception_ptr ple_worker_error_;
 
     // F16 stream buffer [M, hc * d_model], persistent across layers.
     metal::ZeroCopyBuffer streams_;
