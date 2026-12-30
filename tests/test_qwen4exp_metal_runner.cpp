@@ -1645,3 +1645,116 @@ TEST_CASE("qwen4exp deferred_miss_decode warm small-M verify chaining with Repla
         CHECK(cosine(miss_logits, ref_logits) >= 0.9999f);
     }
 }
+
+TEST_CASE("qwen4exp Metal async PLE gather is bit-identical to sync across decode, verify, rollback, and cache (#354)") {
+    auto file = write_model("m1infer_qwen4exp_metal_async_ple_354", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    const std::vector<std::int32_t> prompt = {1, 2, 3, 4, 5, 6};
+    const auto decode_toks = token_seq(4, 10);
+
+    const auto bound = Qwen4ExpWeights::bind(pack);
+    const auto* table = bound.find("per_layer_token_embd.weight");
+    REQUIRE(table != nullptr);
+    REQUIRE(table->n_dims >= 2);
+    REQUIRE(table->dims[1] > 0);
+    PleTableLayout layout;
+    layout.path = pack.shard_path(table->shard);
+    layout.file_offset = table->file_offset;
+    layout.table_rows = table->dims[1];
+    layout.row_bytes = table->byte_size / table->dims[1];
+    layout.rows_per_block = 8;
+
+    auto run_trace = [&](bool async_ple, bool use_cache, std::vector<float>& out_logits,
+                         std::uint64_t& out_jobs) {
+        MemoryLedger ledger(13.5);
+        {
+            ExpertStreamedLoadOptions lopts;
+            lopts.skip_dense_tensor = [](std::string_view name) {
+                return name == "per_layer_token_embd.weight";
+            };
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+            Qwen4ExpMetalRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            ropts.max_chunk_tokens = 16;
+            ropts.deferred_miss_decode = true;
+            ropts.min_miss_free_tokens = 0u;
+            Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+            runner.set_async_ple_gather(async_ple);
+            CHECK(runner.async_ple_gather() == async_ple);
+
+            const std::uint64_t capacity = layout.slot_bytes() * layout.block_count();
+            std::vector<std::uint8_t> backing(static_cast<std::size_t>(capacity), 0);
+            std::unique_ptr<PleTableCache> cache;
+            if (use_cache) {
+                cache = std::make_unique<PleTableCache>(layout, backing.data(), capacity, ledger);
+                runner.attach_ple_cache(cache.get());
+            }
+
+            // 1. Cold prefill + M=1 decode steps.
+            auto state = runner.create_state(128, m1infer::metal::KvQuantType::F16);
+            auto prefill_logits = runner.eval_logits_f32(prompt, state, 0);
+            out_logits.assign(prefill_logits.begin(), prefill_logits.end());
+
+            std::uint32_t pos = static_cast<std::uint32_t>(prompt.size());
+            for (std::int32_t tok : decode_toks) {
+                const std::int32_t one[1] = {tok};
+                auto d_logits = runner.eval_logits_f32(
+                    std::span<const std::int32_t>(one, 1), state, pos);
+                out_logits.insert(out_logits.end(), d_logits.begin(), d_logits.end());
+                ++pos;
+            }
+
+            // 2. M=2, 4, 8 speculative verify + Replay Undo Log rollback.
+            for (std::uint32_t M : {2u, 4u, 8u}) {
+                auto vstate = runner.create_state(128, m1infer::metal::KvQuantType::F16);
+                (void)runner.eval_logits_f32(prompt, vstate, 0);
+                Qwen4ExpDFlash2TargetAdapter adapter(runner, vstate, /*max_verify_tokens=*/M,
+                                                     &pool.expert_cache());
+                const auto batch = token_seq(M, 20 + M);
+                adapter.forward_verify_batch(batch, static_cast<std::uint32_t>(prompt.size()));
+                const auto vlogits = adapter.last_batch_logits();
+                REQUIRE(vlogits.size() == static_cast<std::size_t>(M) * kVocab);
+                out_logits.insert(out_logits.end(), vlogits.begin(), vlogits.end());
+
+                adapter.rollback_replay_to(1u);
+                const std::int32_t next_tok[1] = {batch[0]};
+                const auto after_rb = runner.eval_logits_f32(
+                    std::span<const std::int32_t>(next_tok, 1), vstate,
+                    static_cast<std::uint32_t>(prompt.size()) + 1u);
+                out_logits.insert(out_logits.end(), after_rb.begin(), after_rb.end());
+            }
+
+            out_jobs = runner.async_ple_gather_jobs();
+            if (use_cache) {
+                runner.attach_ple_cache(nullptr);
+                cache->trim(cache->stats().resident_bytes);
+                cache.reset();
+            }
+        }
+        CHECK(ledger.reserved_bytes(LedgerCategory::Weights) == 0u);
+        CHECK(ledger.reserved_bytes(LedgerCategory::Caches) == 0u);
+        CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0u);
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == 0u);
+        CHECK(ledger.reserved_bytes() == 0u);
+    };
+
+    for (bool use_cache : {false, true}) {
+        INFO("use_cache=" << use_cache);
+        std::vector<float> sync_logits;
+        std::uint64_t sync_jobs = 0;
+        run_trace(/*async_ple=*/false, use_cache, sync_logits, sync_jobs);
+        CHECK(sync_jobs == 0u);
+
+        std::vector<float> async_logits;
+        std::uint64_t async_jobs = 0;
+        run_trace(/*async_ple=*/true, use_cache, async_logits, async_jobs);
+        CHECK(async_jobs > 0u);
+
+        REQUIRE(async_logits.size() == sync_logits.size());
+        for (std::size_t i = 0; i < sync_logits.size(); ++i) {
+            CHECK(async_logits[i] == sync_logits[i]);
+        }
+    }
+}
