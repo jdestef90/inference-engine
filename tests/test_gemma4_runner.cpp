@@ -3,6 +3,7 @@
 
 #include "chunk_invariance.hpp"
 
+#include <m1infer/core/expert_streamed.hpp>
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_store.hpp>
@@ -379,24 +380,46 @@ TEST_CASE("Gemma4PrefixPool SlidingWindowKV checkpoint captures window tail and 
     Gemma4PrefixPool pool(cfg, ledger, 4, 0, KvQuantType::Q8_0);
     auto state = pool.create_active_state(1024);
 
-    // Dress every KV page with deterministic bytes; remember token 299/head 0 K row.
+    // Dress every layer's backing (owned SWA ring buffers + shared global pool);
+    // remember token 299/head 0 K row on SWA layer 0.
     const auto view = pool.kv_pool_view();
-    const std::size_t stride = pool.uniform_page_stride_bytes();
+    CHECK(view.k_pools.size() == 1);
+    CHECK(view.v_pools.size() == 1);
+    CHECK(pool.global_page_stride_bytes() == cfg.global_page_stride_bytes(KvQuantType::Q8_0));
+    CHECK(pool.swa_page_stride_bytes() == cfg.swa_page_stride_bytes(KvQuantType::Q8_0));
+    const std::size_t swa_stride = pool.swa_page_stride_bytes();
+    const std::size_t global_stride = pool.global_page_stride_bytes();
+    const std::uint32_t ring_pages = cfg.swa_ring_pages();
+    CHECK(ring_pages == 2u); // ceil(256/256) + 1
     std::vector<std::uint8_t> saved_row;
     for (std::size_t l = 0; l < 6; ++l) {
-        auto* kbase = static_cast<std::uint8_t*>(view.k_pools[l]);
-        auto* vbase = static_cast<std::uint8_t*>(view.v_pools[l]);
-        for (std::size_t i = 0; i < 4 * stride; ++i) {
+        const auto& kv = state.attn_kv[state.layer_state_index[l]];
+        std::uint8_t* kbase = nullptr;
+        std::uint8_t* vbase = nullptr;
+        std::size_t bytes = 0;
+        if (cfg.is_swa(static_cast<std::uint32_t>(l))) {
+            REQUIRE(kv.is_swa_ring);
+            REQUIRE(kv.ring_pages == ring_pages);
+            kbase = static_cast<std::uint8_t*>(kv.k_pages.contents());
+            vbase = static_cast<std::uint8_t*>(kv.v_pages.contents());
+            bytes = ring_pages * swa_stride;
+        } else {
+            REQUIRE(!kv.is_swa_ring);
+            kbase = static_cast<std::uint8_t*>(view.k_pools[0]);
+            vbase = static_cast<std::uint8_t*>(view.v_pools[0]);
+            bytes = 4 * global_stride;
+        }
+        for (std::size_t i = 0; i < bytes; ++i) {
             kbase[i] = static_cast<std::uint8_t>((i * 31 + l * 7) & 0xFF);
             vbase[i] = static_cast<std::uint8_t>((i * 17 + l * 11) & 0xFF);
         }
         if (l == 0) {
             const std::size_t row_bytes = 2 * 34; // d=64 Q8_0
-            const std::size_t head_stride = 256 * row_bytes;
             const std::uint32_t t = 299;
-            const std::size_t off = (t / 256) * stride + (t % 256) * row_bytes;
+            const std::uint32_t phys = state.page_table_data_for(kv)[t / 256];
+            const std::size_t off = static_cast<std::size_t>(phys) * swa_stride +
+                                    static_cast<std::size_t>(t % 256) * row_bytes;
             saved_row.assign(kbase + off, kbase + off + row_bytes);
-            (void)head_stride;
         }
     }
 
@@ -407,18 +430,150 @@ TEST_CASE("Gemma4PrefixPool SlidingWindowKV checkpoint captures window tail and 
     CHECK(cp.layer_blobs[0].size() == 256u * 2u * row_bytes * 2u);
     CHECK(cp.accounted_bytes > 0);
 
-    // Wipe pools, then restore and verify the saved row is back in place.
+    // Wipe pools and ring buffers, then restore and verify the saved row is back in place.
     for (std::size_t l = 0; l < 6; ++l) {
-        std::memset(view.k_pools[l], 0, 4 * stride);
-        std::memset(view.v_pools[l], 0, 4 * stride);
+        if (cfg.is_swa(static_cast<std::uint32_t>(l))) {
+            const auto& kv = state.attn_kv[state.layer_state_index[l]];
+            std::memset(kv.k_pages.contents(), 0, ring_pages * swa_stride);
+            std::memset(kv.v_pages.contents(), 0, ring_pages * swa_stride);
+        } else {
+            std::memset(view.k_pools[0], 0, 4 * global_stride);
+            std::memset(view.v_pools[0], 0, 4 * global_stride);
+        }
     }
     pool.restore_checkpoint(state, cp);
-    const auto* kbase0 = static_cast<const std::uint8_t*>(view.k_pools[0]);
+    const auto& kv0 = state.attn_kv[state.layer_state_index[0]];
+    const auto* kbase0 = static_cast<const std::uint8_t*>(kv0.k_pages.contents());
     const std::uint32_t t = 299;
-    const std::size_t off = (t / 256) * stride + (t % 256) * row_bytes;
+    const std::uint32_t phys = state.page_table_data_for(kv0)[t / 256];
+    const std::size_t off = static_cast<std::size_t>(phys) * swa_stride +
+                            static_cast<std::size_t>(t % 256) * row_bytes;
     CHECK(std::memcmp(kbase0 + off, saved_row.data(), saved_row.size()) == 0);
     pool.release();
     CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Gemma4 SWA ring wraparound, checkpoint restore across ring boundary, and 128K budget") {
+    // 1. SWA ring wraparound and checkpoint restore across ring boundary.
+    Gemma4Config cfg;
+    cfg.n_layers = 6;
+    cfg.d_model = 64;
+    cfg.d_ff = 128;
+    cfg.n_q_heads = 4;
+    cfg.sliding_window_pattern = {true, true, true, true, true, false};
+    cfg.n_kv_heads_per_layer = {2, 2, 2, 2, 2, 1};
+    cfg.key_length = 128;
+    cfg.key_length_swa = 64;
+    cfg.value_length = 128;
+    cfg.value_length_swa = 64;
+    cfg.sliding_window = 512; // ring_pages = ceil(512/256) + 1 = 3
+
+    const std::uint32_t ring_pages = cfg.swa_ring_pages();
+    REQUIRE(ring_pages == 3u);
+
+    MemoryLedger ledger(13.5);
+    Gemma4PrefixPool pool(cfg, ledger, 8, 0, KvQuantType::Q8_0);
+    auto state = pool.create_active_state(2048); // 8 logical pages over 3 ring slots
+    const auto& kv0 = state.attn_kv[state.layer_state_index[0]];
+    REQUIRE(kv0.is_swa_ring);
+    const auto* swa_pt = state.page_table_data_for(kv0);
+    CHECK(swa_pt[0] == 0u);
+    CHECK(swa_pt[1] == 1u);
+    CHECK(swa_pt[2] == 2u);
+    CHECK(swa_pt[3] == 0u);
+    CHECK(swa_pt[4] == 1u);
+    CHECK(swa_pt[5] == 2u);
+    CHECK(swa_pt[6] == 0u);
+
+    // Populate tokens spanning across the ring wrap boundary [1000, 1400).
+    // Window of 512 ending at 1400 is [888, 1400), covering logical pages 3, 4, 5
+    // -> ring slots 0, 1, 2 (wraps around from page 2 -> 0 -> 1 -> 2).
+    const std::size_t swa_stride = pool.swa_page_stride_bytes();
+    const std::size_t row_bytes = 2 * 34; // d=64 Q8_0
+    const std::size_t head_stride = 256u * row_bytes;
+    auto write_tok = [&](std::uint32_t t, std::uint8_t k_tag, std::uint8_t v_tag) {
+        for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+            if (!cfg.is_swa(l)) continue;
+            const auto& kv = state.attn_kv[state.layer_state_index[l]];
+            auto* kbase = static_cast<std::uint8_t*>(kv.k_pages.contents());
+            auto* vbase = static_cast<std::uint8_t*>(kv.v_pages.contents());
+            const std::uint32_t phys = state.page_table_data_for(kv)[t / 256u];
+            const std::size_t tok_off = static_cast<std::size_t>(t % 256u) * row_bytes;
+            for (std::uint32_t h = 0; h < 2u; ++h) {
+                const std::size_t off = static_cast<std::size_t>(phys) * swa_stride +
+                                        static_cast<std::size_t>(h) * head_stride + tok_off;
+                std::memset(kbase + off, static_cast<int>((k_tag + l + h) & 0xFF), row_bytes);
+                std::memset(vbase + off, static_cast<int>((v_tag + l + h) & 0xFF), row_bytes);
+            }
+        }
+    };
+    const std::uint32_t end_pos = 1400;
+    const std::uint32_t begin_pos = end_pos - cfg.sliding_window; // 888
+    for (std::uint32_t t = begin_pos; t < end_pos; ++t) {
+        write_tok(t, static_cast<std::uint8_t>(t & 0xFF),
+                  static_cast<std::uint8_t>((t * 3u) & 0xFF));
+    }
+
+    const auto cp =
+        pool.capture_checkpoint(state, m1infer::core::CheckpointKind::TurnTip, end_pos, 42);
+    REQUIRE(cp.layer_blobs.size() == cfg.n_swa_layers());
+
+    // Wipe ring buffers and restore across the ring wrap boundary.
+    for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+        if (!cfg.is_swa(l)) continue;
+        const auto& kv = state.attn_kv[state.layer_state_index[l]];
+        std::memset(kv.k_pages.contents(), 0, ring_pages * swa_stride);
+        std::memset(kv.v_pages.contents(), 0, ring_pages * swa_stride);
+    }
+    pool.restore_checkpoint(state, cp);
+
+    // Every token in [888, 1400) must match byte-for-byte in its wrapped ring slot.
+    for (std::uint32_t t : {888u, 1023u, 1024u, 1279u, 1280u, 1399u}) {
+        const auto& kv = state.attn_kv[state.layer_state_index[0]];
+        const auto* kbase = static_cast<const std::uint8_t*>(kv.k_pages.contents());
+        const auto* vbase = static_cast<const std::uint8_t*>(kv.v_pages.contents());
+        const std::uint32_t phys = state.page_table_data_for(kv)[t / 256u];
+        const std::size_t off = static_cast<std::size_t>(phys) * swa_stride +
+                                static_cast<std::size_t>(t % 256u) * row_bytes;
+        CHECK(kbase[off] == static_cast<std::uint8_t>(t & 0xFF));
+        CHECK(vbase[off] == static_cast<std::uint8_t>((t * 3u) & 0xFF));
+    }
+    pool.release();
+    CHECK(ledger.reserved_bytes() == 0);
+
+    // 2. plan_pinned_prefix_budget sizing at 128K / 196K / 262K for Gemma-4-12b & 26B-A4B geometry.
+    Gemma4Config full_cfg;
+    full_cfg.n_layers = 48;
+    full_cfg.d_model = 3840;
+    full_cfg.n_q_heads = 16;
+    full_cfg.key_length = 512;
+    full_cfg.key_length_swa = 256;
+    full_cfg.sliding_window = 1024;
+    CHECK(full_cfg.n_swa_layers() == 40u);
+    CHECK(full_cfg.n_global_layers() == 8u);
+    CHECK(full_cfg.swa_ring_pages() == 5u);
+
+    const std::uint64_t kv_per_page_q8 = full_cfg.kv_bytes_per_page(KvQuantType::Q8_0);
+    // Only 8 global layers: 8 * 2 * (1 * 512/32 * 34 * 256) = 2,228,224 bytes/page.
+    CHECK(kv_per_page_q8 == 8ULL * 2ULL * 139264ULL);
+
+    // Gemma-4-12b/26B-A4B fits 128K (512 pages -> ~1.06 GiB) and 256K (~2.125 GiB)
+    // comfortably inside a 3.0 GiB Prefix State budget.
+    const std::uint64_t prefix_budget = 3ULL * 1024 * 1024 * 1024;
+    const auto b128 = m1infer::core::plan_pinned_prefix_budget(
+        131072, /*explicit_ctx=*/true, 262144, kv_per_page_q8,
+        m1infer::core::kDefaultKvPageTokens, prefix_budget, /*kv_is_q4=*/false);
+    CHECK(b128.effective_context_tokens == 131072u);
+    CHECK(b128.kv_pages == 512u);
+    CHECK(b128.kv_bytes == 512ULL * kv_per_page_q8);
+    CHECK(b128.total_prefix_cap_bytes <= prefix_budget);
+
+    const auto b256 = m1infer::core::plan_pinned_prefix_budget(
+        262144, /*explicit_ctx=*/true, 262144, kv_per_page_q8,
+        m1infer::core::kDefaultKvPageTokens, prefix_budget, /*kv_is_q4=*/false);
+    CHECK(b256.effective_context_tokens == 262144u);
+    CHECK(b256.kv_pages == 1024u);
+    CHECK(b256.total_prefix_cap_bytes <= prefix_budget);
 }
 
 TEST_CASE("Gemma4 warm linear and branched turns match Cold Prefill logits") {
@@ -791,7 +946,8 @@ TEST_CASE("Fix Pass D: Gemma4 exact-match PrefixStore restore (res.prompt_n == 0
 
         {
             m1infer::core::PrefixStore store(
-                m1infer::core::PrefixStoreConfig{.store_dir = store_dir});
+                m1infer::core::PrefixStoreConfig{.store_dir = store_dir,
+                                                 .min_async_write_tokens = 512});
             Gemma4PrefixPool pool1(runner.config(), ledger, 8, 0, KvQuantType::F16);
             pool1.attach_prefix_store(&store, fp);
             auto st1 = pool1.create_active_state(1024);

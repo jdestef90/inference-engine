@@ -472,8 +472,7 @@ struct Gemma4Traits {
     }
     static std::uint64_t kv_bytes_per_page(const Config& cfg,
                                            metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) {
-        return static_cast<std::uint64_t>(cfg.n_layers) * 2ULL *
-               cfg.uniform_page_stride_bytes(kv_type);
+        return cfg.kv_bytes_per_page(kv_type);
     }
     static void load_extra(const RealEngineConfig& cfg,
                            const core::ModelDescriptor& entry,

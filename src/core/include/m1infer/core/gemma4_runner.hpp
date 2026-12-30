@@ -111,9 +111,48 @@ struct Gemma4Config {
         return c;
     }
 
+    // Bounded ring capacity (in 256-token pages) for SWA layers.
+    // The +1 slack page ensures a single-page-aligned write never overwrites
+    // a live token in [q_pos + 1 - sliding_window, q_pos] and speculative
+    // rollback of <= page_tokens keeps the full window intact.
+    std::uint32_t swa_ring_pages() const {
+        return std::max<std::uint32_t>(
+            1u, (sliding_window + kDefaultKvPageTokens - 1u) / kDefaultKvPageTokens + 1u);
+    }
+
+    // Tight per-kind page stride (bytes): global layers live in the shared
+    // paged KV pool and Prefix Store; SWA layers live in bounded owned ring
+    // buffers on ActivePrefixState.
+    std::uint32_t global_page_stride_bytes(metal::KvQuantType kv_type) const {
+        std::uint32_t best = 0;
+        for (std::uint32_t l = 0; l < n_layers; ++l) {
+            if (is_swa(l)) continue;
+            const auto bytes =
+                static_cast<std::uint32_t>(metal::PagedAttention::kv_page_bytes(attn_config(l, kv_type)));
+            if (bytes > best) best = bytes;
+        }
+        return best;
+    }
+
+    std::uint32_t swa_page_stride_bytes(metal::KvQuantType kv_type) const {
+        std::uint32_t best = 0;
+        for (std::uint32_t l = 0; l < n_layers; ++l) {
+            if (!is_swa(l)) continue;
+            const auto bytes =
+                static_cast<std::uint32_t>(metal::PagedAttention::kv_page_bytes(attn_config(l, kv_type)));
+            if (bytes > best) best = bytes;
+        }
+        return best;
+    }
+
+    std::uint32_t layer_page_stride_bytes(std::uint32_t layer,
+                                          metal::KvQuantType kv_type) const {
+        return is_swa(layer) ? swa_page_stride_bytes(kv_type)
+                             : global_page_stride_bytes(kv_type);
+    }
+
     // Uniform physical page stride (bytes) across layers: the max tight
-    // page size, so global layers can pad into the same Prefix Store /
-    // COW page geometry as SWA layers.
+    // page size across both SWA and global layers.
     std::uint32_t uniform_page_stride_bytes(metal::KvQuantType kv_type) const {
         std::uint32_t best = 0;
         for (std::uint32_t l = 0; l < n_layers; ++l) {
@@ -127,13 +166,15 @@ struct Gemma4Config {
     metal::PagedAttentionConfig padded_attn_config(std::uint32_t layer,
                                                    metal::KvQuantType kv_type) const {
         auto c = attn_config(layer, kv_type);
-        c.page_stride_bytes = uniform_page_stride_bytes(kv_type);
+        c.page_stride_bytes = layer_page_stride_bytes(layer, kv_type);
         return c;
     }
 
+    // Per-page KV growth for the full-context global-attention pool only;
+    // SWA-1024 layers live in fixed bounded ring buffers.
     std::uint64_t kv_bytes_per_page(metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) const {
-        return static_cast<std::uint64_t>(n_layers) * 2ULL *
-               uniform_page_stride_bytes(kv_type);
+        return static_cast<std::uint64_t>(n_global_layers()) * 2ULL *
+               global_page_stride_bytes(kv_type);
     }
 
     std::uint32_t n_swa_layers() const {
@@ -142,6 +183,10 @@ struct Gemma4Config {
             if (is_swa(l)) ++n;
         }
         return n;
+    }
+
+    std::uint32_t n_global_layers() const {
+        return n_layers - n_swa_layers();
     }
 };
 
@@ -261,15 +306,10 @@ struct Gemma4RunnerOptions {
 };
 
 // Shared ZeroCopyBuffer KV Page pool + PrefixCache for Gemma4, accounted in
-// MemoryLedger under LedgerCategory::PrefixState. SWA layers are registered
-// as SlidingWindowKV (window = cfg.sliding_window) and global layers as
-// PagedGlobalKV; all share the uniform padded page stride so copy-on-write,
-// Prefix Checkpoints, and the Prefix Store see one page geometry.
-//
-// A Gemma4 Prefix Checkpoint snapshots the sliding-window KV of every SWA
-// layer (the last `sliding_window` tokens at the anchor position, K and V
-// rows in the paged Q8_0/F16 formats) — the non-trimmable state a branched
-// Warm Prefix Turn needs beyond the shared global KV pages.
+// MemoryLedger under LedgerCategory::PrefixState. Only global-attention layers
+// occupy the full-context paged pool (tight global_page_stride_bytes);
+// SWA layers live in bounded owned ring buffers on ActivePrefixState and are
+// snapshotted in Prefix Checkpoints on warm turn anchors/branches.
 class Gemma4PrefixPool : public PrefixPool {
 public:
     Gemma4PrefixPool(const Gemma4Config& cfg,
@@ -286,6 +326,12 @@ public:
     const Gemma4Config& config() const { return cfg_; }
     std::uint32_t uniform_page_stride_bytes() const {
         return static_cast<std::uint32_t>(page_bytes_per_layer_);
+    }
+    std::uint32_t global_page_stride_bytes() const {
+        return static_cast<std::uint32_t>(page_bytes_per_layer_);
+    }
+    std::uint32_t swa_page_stride_bytes() const {
+        return cfg_.swa_page_stride_bytes(kv_type_);
     }
 
     ActivePrefixState create_active_state(std::uint32_t max_seq_len) const;
@@ -321,7 +367,9 @@ private:
                       std::uint32_t valid_tokens) override;
 
     Gemma4Config cfg_;
-    std::vector<metal::PagedAttentionConfig> layer_cfgs_; // padded
+    std::vector<metal::PagedAttentionConfig> layer_cfgs_;        // per-layer padded
+    std::vector<std::size_t> global_kv_index_;                   // layer -> k_pools_/v_pools_ idx
+    std::vector<metal::PagedAttentionConfig> global_layer_cfgs_; // global layers only
 };
 
 // End-to-end RAM-Resident Gemma-4-12b execution engine.

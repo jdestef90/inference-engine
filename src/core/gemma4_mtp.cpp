@@ -146,9 +146,10 @@ Gemma4KvTailRollback rollback_gemma4_kv_tail_bases(const Gemma4Config& cfg,
                                                          : res.first_page;
     if (res.tokens_rolled_back == 0) return res;
 
-    const std::size_t stride = cfg.uniform_page_stride_bytes(state.kv_type);
-    const auto* pt = static_cast<const std::uint32_t*>(state.page_table_buf.contents());
     for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+        const std::size_t stride = cfg.layer_page_stride_bytes(l, state.kv_type);
+        const auto& kv = state.attn_kv[state.layer_state_index[l]];
+        const auto* pt = state.page_table_data_for(kv);
         const std::uint32_t d_head = cfg.head_dim(l);
         const std::size_t row_bytes = metal::kv_row_bytes(state.kv_type, d_head);
         const std::size_t head_stride = static_cast<std::size_t>(page_tokens) * row_bytes;
@@ -405,7 +406,7 @@ std::vector<std::int32_t> Gemma4AssistantRunner::draft_chain(
             const auto& kv = target_state.attn_kv[target_state.layer_state_index[source]];
             paged_attn_.forward_offset_split_auto(enc, attn_cfg, sb, off_q_,
                                                   kv.k_buf(), kv.v_buf(),
-                                                  target_state.page_table_buf.native_buffer(),
+                                                  target_state.page_table_for(kv),
                                                   sb, off_attn_out_, draft_pos, 1u, kv_len);
             encode_linear_mtp(kernels_, enc, lw.attn_output, sb, off_attn_out_, sb, off_norm_);
             rms(enc, sb, off_norm_, lw.post_attention_norm, sb, off_norm_, 1u, cfg_.d_model);
@@ -559,11 +560,11 @@ Gemma4PrefixPool::KvTailRollback Gemma4PrefixPool::rollback_kv_tail(ActivePrefix
                                                                     std::uint32_t new_len) {
     std::vector<void*> k_bases;
     std::vector<void*> v_bases;
-    k_bases.reserve(k_pools_.size());
-    v_bases.reserve(v_pools_.size());
-    for (std::size_t i = 0; i < k_pools_.size(); ++i) {
-        k_bases.push_back(k_pools_[i].contents());
-        v_bases.push_back(v_pools_[i].contents());
+    k_bases.reserve(cfg_.n_layers);
+    v_bases.reserve(cfg_.n_layers);
+    for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
+        k_bases.push_back(layer_base(state, true, l));
+        v_bases.push_back(layer_base(state, false, l));
     }
     const auto r = rollback_gemma4_kv_tail_bases(cfg_, state, new_len, k_bases, v_bases);
     return KvTailRollback{r.old_len, r.new_len, r.tokens_rolled_back, r.first_page, r.last_page};

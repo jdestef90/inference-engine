@@ -225,16 +225,33 @@ ActivePrefixState Gemma4MoeRunner::create_prefix_state(std::uint32_t max_seq_len
     for (std::uint32_t p = 0; p < st.max_pages; ++p) {
         pt[p] = p;
     }
-    const std::size_t page_bytes = cfg_.uniform_page_stride_bytes(kv_type);
-    const std::size_t pool_bytes = static_cast<std::size_t>(st.max_pages) * page_bytes;
+    const std::uint32_t ring_pages = cfg_.swa_ring_pages();
+    const std::size_t swa_pool_bytes =
+        static_cast<std::size_t>(ring_pages) * cfg_.swa_page_stride_bytes(kv_type);
+    const std::size_t global_pool_bytes =
+        static_cast<std::size_t>(st.max_pages) * cfg_.global_page_stride_bytes(kv_type);
+    if (cfg_.n_swa_layers() > 0) {
+        st.swa_page_table_buf = metal::ZeroCopyBuffer(st.max_pages * sizeof(std::uint32_t));
+        auto* swa_pt = static_cast<std::uint32_t*>(st.swa_page_table_buf.contents());
+        for (std::uint32_t p = 0; p < st.max_pages; ++p) {
+            swa_pt[p] = p % ring_pages;
+        }
+    }
     st.layer_state_index.resize(cfg_.n_layers);
     st.layer_is_full_attention.assign(cfg_.n_layers, true);
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         st.layer_state_index[l] = st.attn_kv.size();
         ActivePrefixState::AttentionLayerKv kv;
         kv.layer_idx = l;
-        kv.k_pages = metal::ZeroCopyBuffer(pool_bytes);
-        kv.v_pages = metal::ZeroCopyBuffer(pool_bytes);
+        if (cfg_.is_swa(l)) {
+            kv.is_swa_ring = true;
+            kv.ring_pages = ring_pages;
+            kv.k_pages = metal::ZeroCopyBuffer(swa_pool_bytes);
+            kv.v_pages = metal::ZeroCopyBuffer(swa_pool_bytes);
+        } else {
+            kv.k_pages = metal::ZeroCopyBuffer(global_pool_bytes);
+            kv.v_pages = metal::ZeroCopyBuffer(global_pool_bytes);
+        }
         st.attn_kv.push_back(std::move(kv));
     }
     return st;
@@ -326,12 +343,40 @@ void Gemma4MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
     const auto attn_cfg = cfg_.padded_attn_config(layer, state.kv_type);
     const std::size_t kv_idx = state.layer_state_index[layer];
     auto& kv = state.attn_kv[kv_idx];
+    void* pt_buf = state.page_table_for(kv);
     const std::uint32_t kv_len = act.start_pos + M;
-    paged_attn_.append_kv_offset(cmd_buf, attn_cfg, sb, off_k_, sb, off_v_, kv.k_buf(), kv.v_buf(),
-                                 state.page_table_buf.native_buffer(), act.start_pos, M);
-    paged_attn_.forward_offset_split_auto(cmd_buf, attn_cfg, sb, off_q_, kv.k_buf(), kv.v_buf(),
-                                          state.page_table_buf.native_buffer(), sb, off_attn_out_,
-                                          act.start_pos, M, kv_len, prefill_math);
+    if (kv.is_swa_ring) {
+        const std::size_t q_row_bytes =
+            static_cast<std::size_t>(cfg_.n_q_heads) * d_head * sizeof(std::uint16_t);
+        const std::size_t kv_row_bytes =
+            static_cast<std::size_t>(n_kv) * d_head * sizeof(std::uint16_t);
+        // Keep each SWA ring write inside a single logical page so a chunk
+        // crossing a page boundary never overwrites live window tokens.
+        for (std::uint32_t off = 0; off < M;) {
+            const std::uint32_t sub_start = act.start_pos + off;
+            const std::uint32_t page_rem =
+                attn_cfg.page_tokens - (sub_start % attn_cfg.page_tokens);
+            const std::uint32_t sub_m = std::min(page_rem, M - off);
+            const std::uint32_t sub_kv_len = sub_start + sub_m;
+            paged_attn_.append_kv_offset(cmd_buf, attn_cfg,
+                                         sb, off_k_ + off * kv_row_bytes,
+                                         sb, off_v_ + off * kv_row_bytes,
+                                         kv.k_buf(), kv.v_buf(), pt_buf,
+                                         sub_start, sub_m);
+            paged_attn_.forward_offset_split_auto(cmd_buf, attn_cfg,
+                                                  sb, off_q_ + off * q_row_bytes,
+                                                  kv.k_buf(), kv.v_buf(), pt_buf,
+                                                  sb, off_attn_out_ + off * q_row_bytes,
+                                                  sub_start, sub_m, sub_kv_len, prefill_math);
+            off += sub_m;
+        }
+    } else {
+        paged_attn_.append_kv_offset(cmd_buf, attn_cfg, sb, off_k_, sb, off_v_, kv.k_buf(), kv.v_buf(),
+                                     pt_buf, act.start_pos, M);
+        paged_attn_.forward_offset_split_auto(cmd_buf, attn_cfg, sb, off_q_, kv.k_buf(), kv.v_buf(),
+                                              pt_buf, sb, off_attn_out_,
+                                              act.start_pos, M, kv_len, prefill_math);
+    }
 
     // 6. Output projection + post-attention sandwich RMSNorm + residual.
     encode_linear(kernels_, cmd_buf, lw.attn_output, sb, off_attn_out_, sb, off_norm_, M, true,

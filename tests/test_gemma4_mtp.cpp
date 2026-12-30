@@ -472,19 +472,31 @@ TEST_CASE("Gemma4 KV tail rollback truncates in place across a KV Page boundary"
     auto state = pool.create_active_state(1024);
 
     const auto view = pool.kv_pool_view();
-    const std::size_t stride = pool.uniform_page_stride_bytes();
+    REQUIRE(view.k_pools.size() == 1);
+    REQUIRE(view.v_pools.size() == 1);
+    const std::size_t swa_stride = pool.swa_page_stride_bytes();
+    const std::size_t global_stride = pool.global_page_stride_bytes();
     const std::size_t row_bytes_swa = 2 * 34;    // d=64 Q8_0
     const std::size_t row_bytes_global = 1 * 136; // d=128 Q8_0: (128/32)*34
+    auto base_of = [&](std::size_t l, bool is_k) -> std::uint8_t* {
+        if (l < 5) {
+            const auto& kv = state.attn_kv[state.layer_state_index[l]];
+            return static_cast<std::uint8_t*>(is_k ? kv.k_pages.contents() : kv.v_pages.contents());
+        }
+        return static_cast<std::uint8_t*>(is_k ? view.k_pools[0] : view.v_pools[0]);
+    };
     auto dress = [&](std::uint32_t token) {
-        const std::uint32_t phys = token / 256;
-        const std::uint32_t in_page = token % 256;
         for (std::size_t l = 0; l < 6; ++l) {
             const bool swa = l < 5;
+            const auto& kv = state.attn_kv[state.layer_state_index[l]];
+            const std::uint32_t phys = state.page_table_data_for(kv)[token / 256];
+            const std::uint32_t in_page = token % 256;
+            const std::size_t stride = swa ? swa_stride : global_stride;
             const std::size_t row_bytes = swa ? row_bytes_swa : row_bytes_global;
             const std::uint32_t n_heads = swa ? 2u : 1u;
             const std::size_t head_stride = 256 * row_bytes;
-            auto* kbase = static_cast<std::uint8_t*>(view.k_pools[l]);
-            auto* vbase = static_cast<std::uint8_t*>(view.v_pools[l]);
+            auto* kbase = base_of(l, true);
+            auto* vbase = base_of(l, false);
             for (std::uint32_t h = 0; h < n_heads; ++h) {
                 const std::size_t off = static_cast<std::size_t>(phys) * stride +
                                         static_cast<std::size_t>(h) * head_stride +
@@ -499,16 +511,16 @@ TEST_CASE("Gemma4 KV tail rollback truncates in place across a KV Page boundary"
 
     auto row_is = [&](std::size_t layer, bool is_k, std::uint32_t token, std::uint8_t expect) {
         const bool swa = layer < 5;
+        const auto& kv = state.attn_kv[state.layer_state_index[layer]];
+        const std::uint32_t phys = state.page_table_data_for(kv)[token / 256];
+        const std::size_t stride = swa ? swa_stride : global_stride;
         const std::size_t row_bytes = swa ? row_bytes_swa : row_bytes_global;
-        const std::size_t head_stride = 256 * row_bytes;
-        const auto* base = static_cast<const std::uint8_t*>(
-            is_k ? view.k_pools[layer] : view.v_pools[layer]);
-        const std::size_t off = static_cast<std::size_t>(token / 256) * stride +
+        const auto* base = base_of(layer, is_k);
+        const std::size_t off = static_cast<std::size_t>(phys) * stride +
                                 static_cast<std::size_t>(token % 256) * row_bytes;
         for (std::size_t i = 0; i < row_bytes; ++i) {
             if (base[off + i] != expect) return false;
         }
-        (void)head_stride;
         return true;
     };
 
