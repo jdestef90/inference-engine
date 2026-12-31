@@ -638,15 +638,15 @@ std::uint32_t compute_router_topk_into(std::span<const float> logits, std::uint3
         double denom = 0.0;
         if (renormalize) {
             for (std::uint32_t j = 0; j < k; ++j) {
-                const float e = std::exp(top_v[j] - max_logit);
+                const double e = std::exp(static_cast<double>(top_v[j] - max_logit));
                 out_ids[j] = top_i[j];
-                out_weights[j] = e;
-                denom += static_cast<double>(e);
+                out_weights[j] = static_cast<float>(e);
+                denom += e;
             }
             if (denom > 0.0) {
-                const float inv = static_cast<float>(1.0 / denom);
+                const double inv = 1.0 / denom;
                 for (std::uint32_t j = 0; j < k; ++j) {
-                    out_weights[j] *= inv;
+                    out_weights[j] = static_cast<float>(static_cast<double>(out_weights[j]) * inv);
                 }
             }
         } else {
