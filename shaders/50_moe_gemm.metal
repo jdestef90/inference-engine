@@ -471,16 +471,27 @@ inline float moe_apply_act(float g, float u, uint activation) {
     return gelu * u;
 }
 
-// Per-format specialization for M=1 decode GEMV kernels so Metal compiles a
-// minimal, branch-free pipeline per QuantType without cross-format register
-// pressure pollution.
+// Per-format specialization for M=1 decode GEMV kernels and 32h prefill GEMM
+// so Metal compiles a minimal, branch-free pipeline per QuantType without
+// cross-format register pressure pollution.
 constant uint fc_moe_wtype [[function_constant(4)]];
+// Optional layout specialization for prefill gather-GEMM (0=AoS, 1=SoA,
+// 0xFFFFFFFFu=runtime from slot_table/flags).
+constant uint fc_moe_is_soa [[function_constant(5)]];
 
 inline uint moe_effective_wtype(uint rt_wtype) {
     if (is_function_constant_defined(fc_moe_wtype) && fc_moe_wtype != 0xFFFFFFFFu) {
         return fc_moe_wtype;
     }
     return rt_wtype;
+}
+
+inline bool moe_effective_is_soa(uint flags, uint pool_id) {
+    if (is_function_constant_defined(fc_moe_is_soa) && fc_moe_is_soa != 0xFFFFFFFFu) {
+        return fc_moe_is_soa != 0u;
+    }
+    return pool_id == 0u ? ((flags & kMoEFlagCacheIsSoA) != 0u)
+                         : ((flags & kMoEFlagStagingIsSoA) != 0u);
 }
 
 // Exact FP32 lookup for kvalues_iq4nl[0..15] from constant cache (64 bytes,
@@ -3340,6 +3351,7 @@ inline void moe_h_compute_32(uint sgitg,
                              thread simdgroup_float8x8 acc[2][2]) {
     const uint sg_m = (sgitg >> 2) * 16u;
     const uint sg_n = (sgitg & 3u) * 16u;
+    #pragma unroll
     for (uint kk = 0u; kk < MOE_GEMM_BK; kk += 8u) {
         simdgroup_half8x8 ma0, ma1;
         simdgroup_half8x8 mb0, mb1;
@@ -3712,7 +3724,7 @@ kernel void moe_gate_up_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]
     const uint pair_count = tile.pair_count;
     const uint top_k = p.top_k;
     const uint wtype = moe_effective_wtype(p.wtype);
-    const bool is_soa = moe_slot_is_soa(p.flags, slot_table[tile.expert_id].pool_id);
+    const bool is_soa = moe_effective_is_soa(p.flags, slot_table[tile.expert_id].pool_id);
 
     threadgroup float smem_raw[MOE_H_DB_SMEM_FLOATS];
     threadgroup half* sa0 = reinterpret_cast<threadgroup half*>(smem_raw);
@@ -3812,7 +3824,7 @@ kernel void moe_down_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]],
     const uint pair_count = tile.pair_count;
     device const float* a_ptr = h_in + size_t(pair_start) * K;
     const uint wtype = moe_effective_wtype(p.down_wtype);
-    const bool is_soa = moe_slot_is_soa(p.flags, slot_table[tile.expert_id].pool_id);
+    const bool is_soa = moe_effective_is_soa(p.flags, slot_table[tile.expert_id].pool_id);
 
     threadgroup float smem_raw[MOE_H_DB_SMEM_FLOATS];
     threadgroup half* sa0 = reinterpret_cast<threadgroup half*>(smem_raw);

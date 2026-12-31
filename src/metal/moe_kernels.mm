@@ -288,8 +288,9 @@ struct MoEKernels::Impl {
     // K loop trip count and its tail predicate fold away. Distinct K values get
     // distinct pipeline states, cached by ShaderRuntime.
     id<MTLComputePipelineState> gemm_pipeline(const char* name, std::uint32_t k,
-                                              std::uint32_t wtype = 0xFFFFFFFFu) {
-        const FunctionConstant constants[] = {{0u, k}, {4u, wtype}};
+                                              std::uint32_t wtype = 0xFFFFFFFFu,
+                                              std::uint32_t is_soa = 0xFFFFFFFFu) {
+        const FunctionConstant constants[] = {{0u, k}, {4u, wtype}, {5u, is_soa}};
         return (__bridge id<MTLComputePipelineState>)
             runtime.compute_pipeline(name, constants);
     }
@@ -698,12 +699,15 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         se.barrier_if_concurrent();
 
         // 2. Indirect Tiled Gather-GEMM (Gate + Up + Activation, 32x64x32 half-MMA; F32 uses FP32-MMA)
+        const std::uint32_t layout_fc =
+            (cache_is_soa == staging_is_soa) ? (cache_is_soa ? 1u : 0u) : 0xFFFFFFFFu;
         const char* gate_up_name =
             (wtype != QuantType::F32) ? "moe_gate_up_gemm_32h" : "moe_gate_up_gemm_32f";
         [enc setComputePipelineState:impl_->gemm_pipeline(
                                          gate_up_name, d_model,
                                          wtype != QuantType::F32 ? static_cast<std::uint32_t>(wtype)
-                                                                 : 0xFFFFFFFFu)];
+                                                                 : 0xFFFFFFFFu,
+                                         wtype != QuantType::F32 ? layout_fc : 0xFFFFFFFFu)];
         [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
         [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
         [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
@@ -725,7 +729,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
                                          down_name, d_ff_exp,
                                          down_wtype != QuantType::F32
                                              ? static_cast<std::uint32_t>(down_wtype)
-                                             : 0xFFFFFFFFu)];
+                                             : 0xFFFFFFFFu,
+                                         down_wtype != QuantType::F32 ? layout_fc : 0xFFFFFFFFu)];
         [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
         [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
         [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
@@ -931,11 +936,14 @@ void MoEKernels::encode_moe_gemm_bench(void* command_buffer,
                 : (kernel == GemmBenchKernel::GateUpFusedAStage
                        ? "moe_gate_up_gemm_fused_a"
                        : "moe_gate_up_gemm");
+        const std::uint32_t bench_layout_fc = cache_is_soa ? 1u : 0u;
         [enc setComputePipelineState:impl_->gemm_pipeline(
                                          name, d_model,
                                          kernel == GemmBenchKernel::GateUp32h
                                              ? static_cast<std::uint32_t>(wtype)
-                                             : 0xFFFFFFFFu)];
+                                             : 0xFFFFFFFFu,
+                                         kernel == GemmBenchKernel::GateUp32h ? bench_layout_fc
+                                                                              : 0xFFFFFFFFu)];
         [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
         [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
         [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
@@ -950,13 +958,16 @@ void MoEKernels::encode_moe_gemm_bench(void* command_buffer,
         return;
     }
 
+    const std::uint32_t down_bench_layout_fc = cache_is_soa ? 1u : 0u;
     const char* down_name =
         kernel == GemmBenchKernel::Down32h ? "moe_down_gemm_32h" : "moe_down_gemm";
     [enc setComputePipelineState:impl_->gemm_pipeline(
                                      down_name, d_ff_exp,
                                      kernel == GemmBenchKernel::Down32h
                                          ? static_cast<std::uint32_t>(down_wtype)
-                                         : 0xFFFFFFFFu)];
+                                         : 0xFFFFFFFFu,
+                                     kernel == GemmBenchKernel::Down32h ? down_bench_layout_fc
+                                                                        : 0xFFFFFFFFu)];
     [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
     [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
     [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
