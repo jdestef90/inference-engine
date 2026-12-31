@@ -3308,10 +3308,12 @@ inline void moe_down_epilogue(threadgroup float* scratch,
 // (sa: 32x36 half = 2,304 B, sb: 32x68 half = 4,352 B), aliased by epilogue.
 #define MOE_H_SA_STRIDE 36u
 #define MOE_H_SB_STRIDE 68u
+#define MOE_H_SB_T_STRIDE 36u
 #define MOE_H_SA_HALFS (MOE_GEMM_BM * MOE_H_SA_STRIDE)
-#define MOE_H_SB_HALFS (MOE_GEMM_BK * MOE_H_SB_STRIDE)
+#define MOE_H_SB_HALFS (MOE_GEMM_BN * MOE_H_SB_T_STRIDE)
 #define MOE_H_SMEM_FLOATS 2048u  // 8,192 bytes (>= 6,656 B stage and >= 4,096 B epi)
-// Double-buffered 32h smem (#367): 2x(32x36 half) + 2x(32x68 half) = 13,312 B (3,328 floats).
+// Double-buffered 32h smem (#367, transposed B stage): 2x(32x36 half) + 2x(64x36 half)
+// = 13,824 B (3,456 floats, < 16 KiB so 2 TGs stay resident per M1 core).
 #define MOE_H_DB_SMEM_FLOATS ((2u * MOE_H_SA_HALFS + 2u * MOE_H_SB_HALFS) / 2u)
 
 inline void moe_h_write_a_32(threadgroup half* sa, uint tid, const thread ARegs& r) {
@@ -3324,18 +3326,12 @@ inline void moe_h_write_a_32(threadgroup half* sa, uint tid, const thread ARegs&
 
 inline void moe_h_write_b_32(threadgroup half* sb, uint tid, const thread BRegs& r) {
     if (tid >= 256u) return;
-    const uint n_local = tid >> 2;
-    const uint k_local = (tid & 3u) * 8u;
-    const half4 h0 = half4(r.v0);
-    const half4 h1 = half4(r.v1);
-    sb[(k_local + 0u) * MOE_H_SB_STRIDE + n_local] = h0.x;
-    sb[(k_local + 1u) * MOE_H_SB_STRIDE + n_local] = h0.y;
-    sb[(k_local + 2u) * MOE_H_SB_STRIDE + n_local] = h0.z;
-    sb[(k_local + 3u) * MOE_H_SB_STRIDE + n_local] = h0.w;
-    sb[(k_local + 4u) * MOE_H_SB_STRIDE + n_local] = h1.x;
-    sb[(k_local + 5u) * MOE_H_SB_STRIDE + n_local] = h1.y;
-    sb[(k_local + 6u) * MOE_H_SB_STRIDE + n_local] = h1.z;
-    sb[(k_local + 7u) * MOE_H_SB_STRIDE + n_local] = h1.w;
+    // Linear [N][K] half4 stores replace 8 scalar bank-conflicted column stores;
+    // moe_h_compute_32 uses hardware transpose_matrix=true on simdgroup_load.
+    threadgroup half4* dst =
+        reinterpret_cast<threadgroup half4*>(sb + (tid >> 2) * MOE_H_SB_T_STRIDE + (tid & 3u) * 8u);
+    dst[0] = half4(r.v0);
+    dst[1] = half4(r.v1);
 }
 
 inline void moe_h_compute_32(uint sgitg,
@@ -3349,8 +3345,8 @@ inline void moe_h_compute_32(uint sgitg,
         simdgroup_half8x8 mb0, mb1;
         simdgroup_load(ma0, sa + (sg_m + 0u) * MOE_H_SA_STRIDE + kk, MOE_H_SA_STRIDE);
         simdgroup_load(ma1, sa + (sg_m + 8u) * MOE_H_SA_STRIDE + kk, MOE_H_SA_STRIDE);
-        simdgroup_load(mb0, sb + kk * MOE_H_SB_STRIDE + (sg_n + 0u), MOE_H_SB_STRIDE);
-        simdgroup_load(mb1, sb + kk * MOE_H_SB_STRIDE + (sg_n + 8u), MOE_H_SB_STRIDE);
+        simdgroup_load(mb0, sb + (sg_n + 0u) * MOE_H_SB_T_STRIDE + kk, MOE_H_SB_T_STRIDE, ulong2(0, 0), true);
+        simdgroup_load(mb1, sb + (sg_n + 8u) * MOE_H_SB_T_STRIDE + kk, MOE_H_SB_T_STRIDE, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(acc[0][0], ma0, mb0, acc[0][0]);
         simdgroup_multiply_accumulate(acc[0][1], ma0, mb1, acc[0][1]);
         simdgroup_multiply_accumulate(acc[1][0], ma1, mb0, acc[1][0]);
@@ -3715,6 +3711,7 @@ kernel void moe_gate_up_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]
     const uint pair_start = tile.pair_start;
     const uint pair_count = tile.pair_count;
     const uint top_k = p.top_k;
+    const bool is_soa = moe_slot_is_soa(p.flags, slot_table[tile.expert_id].pool_id);
 
     threadgroup float smem_raw[MOE_H_DB_SMEM_FLOATS];
     threadgroup half* sa0 = reinterpret_cast<threadgroup half*>(smem_raw);
@@ -3740,7 +3737,7 @@ kernel void moe_gate_up_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]
         }
         {
             BRegs br;
-            MOE_STAGE_B_GATE(0u);
+            moe_gemm_stage_b(p.wtype, w_gate, p.d_ff_exp, K, n0, 0u, tid, br, is_soa);
             moe_h_write_b_32(sb0, tid, br);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3756,7 +3753,7 @@ kernel void moe_gate_up_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]
             moe_h_compute_32(sgitg, sa_cur, sb0, acc_g);
             {
                 BRegs br;
-                MOE_STAGE_B_UP(kk);
+                moe_gemm_stage_b(p.wtype, w_up, p.d_ff_exp, K, n0, kk, tid, br, is_soa);
                 moe_h_write_b_32(sb1, tid, br);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3772,7 +3769,7 @@ kernel void moe_gate_up_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]
                 }
                 {
                     BRegs br;
-                    MOE_STAGE_B_GATE(kk_next);
+                    moe_gemm_stage_b(p.wtype, w_gate, p.d_ff_exp, K, n0, kk_next, tid, br, is_soa);
                     moe_h_write_b_32(sb0, tid, br);
                 }
             }
@@ -3813,6 +3810,7 @@ kernel void moe_down_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]],
     const uint pair_start = tile.pair_start;
     const uint pair_count = tile.pair_count;
     device const float* a_ptr = h_in + size_t(pair_start) * K;
+    const bool is_soa = moe_slot_is_soa(p.flags, slot_table[tile.expert_id].pool_id);
 
     threadgroup float smem_raw[MOE_H_DB_SMEM_FLOATS];
     threadgroup half* sa0 = reinterpret_cast<threadgroup half*>(smem_raw);
@@ -3836,7 +3834,7 @@ kernel void moe_down_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]],
         }
         {
             BRegs br;
-            MOE_STAGE_B_DOWN(0u);
+            moe_gemm_stage_b(p.down_wtype, w_down, p.d_model, K, n0, 0u, tid, br, is_soa);
             moe_h_write_b_32(sb0, tid, br);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3859,7 +3857,7 @@ kernel void moe_down_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]],
                 }
                 {
                     BRegs br;
-                    MOE_STAGE_B_DOWN(kk_next);
+                    moe_gemm_stage_b(p.down_wtype, w_down, p.d_model, K, n0, kk_next, tid, br, is_soa);
                     moe_h_write_b_32(sb_nxt, tid, br);
                 }
             }
