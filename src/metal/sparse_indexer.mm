@@ -161,6 +161,8 @@ struct SparseIndexer::Impl {
     id<MTLComputePipelineState> topk = nil;
     id<MTLComputePipelineState> gather = nil;
     id<MTLComputePipelineState> gather_q8_0 = nil;
+    id<MTLComputePipelineState> gather_q8_0_gqa = nil;
+    id<MTLComputePipelineState> gather_q8_0_gqa8_d256_mma = nil;
     id<MTLComputePipelineState> gather_q4_0 = nil;
     id<MTLComputePipelineState> gather_combine = nil;
 };
@@ -180,6 +182,8 @@ SparseIndexer::SparseIndexer(void* device, ShaderRuntime& runtime)
     impl_->topk = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_topk");
     impl_->gather = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_gather_attention");
     impl_->gather_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_gather_attention_q8_0");
+    impl_->gather_q8_0_gqa = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_gather_attention_q8_0_gqa");
+    impl_->gather_q8_0_gqa8_d256_mma = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_gather_attention_q8_0_gqa8_d256_mma");
     impl_->gather_q4_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_gather_attention_q4_0");
     impl_->gather_combine = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_gather_combine");
 }
@@ -405,6 +409,52 @@ void SparseIndexer::encode_gather_attention_q8_0(void* cmd_buf,
                                                  float attn_scale,
                                                  void* split_partials,
                                                  std::uint32_t n_splits) {
+    const std::uint32_t gqa = (n_kv_heads > 0u) ? (n_q_heads / n_kv_heads) : 0u;
+    if (n_splits <= 1u && n_kv_heads > 0u && (n_q_heads % n_kv_heads) == 0u &&
+        gqa == 8u && d_head == 256u && compress_ratio > 0u && compress_ratio <= 8u &&
+        q_f16 != nullptr && k_pages != nullptr && v_pages != nullptr &&
+        page_table != nullptr && selection_u32 != nullptr && out_f16 != nullptr &&
+        n_q_tokens > 0u && kv_len > 0u && sel_count > 0u && top_k > 0u && page_tokens > 0u) {
+        const si_GatherParams params{n_q_heads, n_kv_heads, d_head, page_tokens, q_start_pos,
+                                     n_q_tokens, kv_len, sel_count, compress_ratio, top_k,
+                                     attn_scale, 1u};
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->gather_q8_0_gqa8_d256_mma];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(q_f16) offset:q_offset atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(k_pages) offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(v_pages) offset:0 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(page_table) offset:0 atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(selection_u32) offset:selection_offset atIndex:4];
+        [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:5];
+        [enc setBytes:&params length:sizeof(params) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(n_q_tokens, n_kv_heads, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        return;
+    }
+    if (n_splits <= 1u && n_kv_heads > 0u && (n_q_heads % n_kv_heads) == 0u &&
+        gqa >= 2u && gqa <= 8u && d_head > 0u && d_head <= 256u && (d_head % 32u) == 0u &&
+        compress_ratio > 0u && compress_ratio <= 16u &&
+        q_f16 != nullptr && k_pages != nullptr && v_pages != nullptr &&
+        page_table != nullptr && selection_u32 != nullptr && out_f16 != nullptr &&
+        n_q_tokens > 0u && kv_len > 0u && sel_count > 0u && top_k > 0u && page_tokens > 0u) {
+        const si_GatherParams params{n_q_heads, n_kv_heads, d_head, page_tokens, q_start_pos,
+                                     n_q_tokens, kv_len, sel_count, compress_ratio, top_k,
+                                     attn_scale, 1u};
+        detail::ScopedComputeEncoder se(cmd_buf);
+        id<MTLComputeCommandEncoder> enc = se.enc;
+        [enc setComputePipelineState:impl_->gather_q8_0_gqa];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(q_f16) offset:q_offset atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(k_pages) offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(v_pages) offset:0 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(page_table) offset:0 atIndex:3];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(selection_u32) offset:selection_offset atIndex:4];
+        [enc setBuffer:(__bridge id<MTLBuffer>)out_f16 offset:out_offset atIndex:5];
+        [enc setBytes:&params length:sizeof(params) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(n_q_tokens, n_kv_heads, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, gqa, 1)];
+        return;
+    }
     encode_gather_attention_impl("SparseIndexer::encode_gather_attention_q8_0",
                                  impl_->gather_q8_0,
                                  impl_->gather_combine,
