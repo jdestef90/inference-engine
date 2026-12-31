@@ -532,15 +532,12 @@ bool ExpertStreamedModelPool::layer_uses_iq4_xs(std::uint32_t layer) const {
            lay.down_type == weights::GgmlType::IQ4_XS;
 }
 
-bool ExpertStreamedModelPool::repack_expert_slot_soa(std::uint32_t layer,
-                                                     std::uint32_t slot) const {
-    if (!is_loaded_ || !cache_ || layer >= layer_layouts_.size() ||
-        slot >= cache_->capacity_slots()) {
+bool ExpertStreamedModelPool::repack_slot_ptr_soa(std::uint32_t layer,
+                                                  std::uint8_t* slot_ptr) const {
+    if (slot_ptr == nullptr || layer >= layer_layouts_.size()) {
         return false;
     }
     const auto& lay = layer_layouts_[layer];
-    auto* slot_ptr = static_cast<std::uint8_t*>(cache_buffer_.contents()) +
-                     static_cast<std::size_t>(slot) * slot_stride_;
     // Reuse scratch buffer per thread so every miss avoids a 1.7 MiB heap
     // allocation + page fault + munmap round trip on macOS.
     thread_local std::vector<std::uint8_t> scratch;
@@ -563,6 +560,33 @@ bool ExpertStreamedModelPool::repack_expert_slot_soa(std::uint32_t layer,
     repacked |= repack_one(lay.up_type, lay.up_offset, lay.up_size);
     repacked |= repack_one(lay.down_type, lay.down_offset, lay.down_size);
     return repacked;
+}
+
+bool ExpertStreamedModelPool::repack_expert_slot_soa(std::uint32_t layer,
+                                                     std::uint32_t slot) const {
+    if (!is_loaded_ || !cache_ || layer >= layer_layouts_.size() ||
+        slot >= cache_->capacity_slots()) {
+        return false;
+    }
+    auto* slot_ptr = static_cast<std::uint8_t*>(cache_buffer_.contents()) +
+                     static_cast<std::size_t>(slot) * slot_stride_;
+    return repack_slot_ptr_soa(layer, slot_ptr);
+}
+
+bool ExpertStreamedModelPool::repack_staging_slot_soa(std::uint32_t layer,
+                                                      std::uint32_t slot,
+                                                      std::uint64_t side_offset_bytes) const {
+    if (!is_loaded_ || layer >= layer_layouts_.size()) {
+        return false;
+    }
+    const auto& ring = staging_ring_buffer();
+    const std::uint64_t off =
+        side_offset_bytes + static_cast<std::uint64_t>(slot) * slot_stride_;
+    if (off + slot_stride_ > ring.size()) {
+        return false;
+    }
+    auto* slot_ptr = static_cast<std::uint8_t*>(ring.contents()) + off;
+    return repack_slot_ptr_soa(layer, slot_ptr);
 }
 
 bool ExpertStreamedModelPool::repack_expert_slot_aos(std::uint32_t layer,

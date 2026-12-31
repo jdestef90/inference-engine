@@ -433,6 +433,7 @@ Qwen35MoeRunner::~Qwen35MoeRunner() {
     // An in-flight expert batch holds a callback into this runner and targets
     // the staging ring: it must finish before the scratch/event go away.
     try {
+        drain_prefetch();
         drain_pending_io();
         drain_pending_admits();
     } catch (...) {
@@ -773,7 +774,8 @@ void Qwen35MoeRunner::encode_layer_moe(void* cmd, const LayerView& lw, std::uint
                                        std::size_t ids_off, std::size_t weights_off,
                                        std::size_t moe_out_off, std::uint32_t ring_side,
                                        std::size_t slot_table_off, std::size_t slots_off,
-                                       bool force_prefill, bool out_is_f16) {
+                                       bool force_prefill, bool out_is_f16,
+                                       bool staging_is_soa) {
     void* sb = scratch_.native_buffer();
     moe_kernels_.encode_moe_forward(
         cmd, to_metal_quant(lw.expert_layout.gate_type),
@@ -787,7 +789,8 @@ void Qwen35MoeRunner::encode_layer_moe(void* cmd, const LayerView& lw, std::uint
         sb, ids_off, sb, weights_off, sb, moe_out_off, sb, off_moe_scratch_, token_count,
         cfg_.n_experts, topk, cfg_.d_model, cfg_.expert_ff, true, out_is_f16,
         slots_off == kNoTopkSlots ? nullptr : sb, slots_off == kNoTopkSlots ? 0 : slots_off,
-        force_prefill, pool_->soa_repack_enabled());
+        force_prefill, pool_->soa_repack_enabled(), /*skip_reduce=*/false,
+        /*reduce_ids_buf=*/nullptr, /*reduce_ids_offset=*/0, staging_is_soa);
 }
 
 void Qwen35MoeRunner::encode_residual_adds(void* cmd, std::uint32_t chunk_n, bool add_moe_out,
@@ -936,6 +939,57 @@ ExpertStreamer::Batch Qwen35MoeRunner::submit_expert_loads(std::uint32_t layer,
     return pool_->streamer().submit(std::move(jobs), high_priority, std::move(on_complete));
 }
 
+ExpertStreamer::Batch Qwen35MoeRunner::submit_mode_a_staging_loads(
+    std::uint32_t layer, const std::vector<ExpertLoadItem>& items, std::uint32_t ring_side,
+    bool high_priority, std::uint64_t event_value) {
+    std::vector<std::uint32_t> soa_staging_slots;
+    const std::uint64_t side_off = active_ring_side_offset(ring_side);
+    if (pool_->soa_repack_enabled()) {
+        soa_staging_slots.reserve(items.size());
+        for (const auto& it : items) {
+            if (it.pool_id == 1u) {
+                soa_staging_slots.push_back(map_staging_slot(ring_side, it.slot_index));
+            }
+        }
+    }
+    // Repack staged IQ4_NL/IQ4_XS experts to coalesced SoA on the finishing
+    // I/O worker before signalling the shared event the GPU waits on (#366).
+    // On error, skip repack or capture exception, still signal so the encoded
+    // command buffer cannot hang, and rethrow so batch.wait() surfaces it.
+    return submit_expert_loads(
+        layer, items, ring_side, high_priority,
+        [this, event_value, layer, side_off,
+         slots = std::move(soa_staging_slots)](bool ok) mutable {
+            std::exception_ptr repack_error;
+            if (ok) {
+                try {
+                    for (const std::uint32_t slot : slots) {
+                        (void)pool_->repack_staging_slot_soa(layer, slot, side_off);
+                    }
+                } catch (...) {
+                    repack_error = std::current_exception();
+                }
+            }
+            shared_event_.signal(event_value);
+            if (repack_error) {
+                std::rethrow_exception(repack_error);
+            }
+        });
+}
+
+void Qwen35MoeRunner::drain_prefetch() {
+    if (!cur_prefetch_.active) {
+        return;
+    }
+    try {
+        cur_prefetch_.batch.wait();
+    } catch (...) {
+        // Guarantee background staging-ring writes/repacks finish before
+        // abort unwind or runner destruction / POST /unload (#366).
+    }
+    cur_prefetch_ = {};
+}
+
 void Qwen35MoeRunner::drain_pending_io() {
     if (!pending_io_) {
         return;
@@ -968,11 +1022,11 @@ Qwen35MoeRunner::ModeAPrefetch Qwen35MoeRunner::maybe_prefetch(std::uint32_t lay
         items.push_back({plan.experts_to_stream[i], 1u, plan.ring_slots[i]});
     }
     pf.event_value = shared_event_.next_value();
-    pf.batch = submit_expert_loads(layer, items, side);
-    // Finding #2: signal the shared event from the worker on I/O
-    // completion; the GPU wait is encoded later, while this batch may
-    // still be in flight -- never batch.wait() before encoding.
-    pf.batch.set_on_complete([this, ev = pf.event_value]() { shared_event_.signal(ev); });
+    // Finding #2 + #366: signal the shared event from the finishing I/O worker
+    // after streaming (and SoA-repacking when enabled); the GPU wait is encoded
+    // later while this batch may still be in flight.
+    pf.batch = submit_mode_a_staging_loads(layer, items, side, /*high_priority=*/false,
+                                           pf.event_value);
     pf.active = true;
     return pf;
 }
@@ -1056,6 +1110,7 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                 self.kernels_.commit_and_wait(cmd);
                 self.pending_dispatch_scope_.reset();
             }
+            self.drain_prefetch();
             self.drain_pending_io();
         }
     } guard{*this};
@@ -1161,7 +1216,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
 
     ModeAPrefetch& cur_prefetch = cur_prefetch_;
     if (cur_prefetch.active && cur_prefetch.layer != l) {
-        cur_prefetch = {};
+        drain_prefetch();
     }
     // Decode and small-M speculative verify (prefill_math == false) keep the
     // router on the GPU so top-k selection and FP32 softmax weights match
@@ -1212,6 +1267,18 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             kernels_.end_compute_encoder(enc);
         }
         ModeAPrefetch next_prefetch;
+        struct NextPrefetchGuard {
+            ModeAPrefetch& pf;
+            ~NextPrefetchGuard() {
+                if (pf.active) {
+                    try {
+                        pf.batch.wait();
+                    } catch (...) {
+                    }
+                    pf = {};
+                }
+            }
+        } next_pf_guard{next_prefetch};
         if (mode_a) {
             if (cmd_buf != nullptr) {
                 prof.lap_gpu("moe.L" + std::to_string(l - 1) + ".moe_deferred",
@@ -1325,7 +1392,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 run_shared_expert(enc2, lw, chunk_n, act.prefill_math);
                 encode_layer_moe(enc2, lw, 0, chunk_n, layer_k, layer_topk_ids_off,
                                  layer_topk_weights_off, off_moe_out_, cur_prefetch.side, slot_off,
-                                 kNoTopkSlots, act.prefill_math);
+                                 kNoTopkSlots, act.prefill_math, /*out_is_f16=*/true,
+                                 /*staging_is_soa=*/pool_->soa_repack_enabled());
                 encode_residual_adds(enc2, chunk_n, true, false);
                 kernels_.end_compute_encoder(enc2);
                 kernels_.commit_async(cmd2);
@@ -1383,7 +1451,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     encode_layer_moe(enc2, lw, 0, chunk_n, layer_k,
                                      off_prefill_wave_ids_, layer_topk_weights_off, off_moe_out_,
                                      cur_prefetch.side, slot_off, kNoTopkSlots,
-                                     act.prefill_math, /*out_is_f16=*/!has_tail_waves);
+                                     act.prefill_math, /*out_is_f16=*/!has_tail_waves,
+                                     /*staging_is_soa=*/pool_->soa_repack_enabled());
                     // Defer adding into FP16 off_hidden_ until all tail waves
                     // finish accumulating in FP32 inside off_moe_out_, avoiding
                     // intermediate FP16 wave-boundary rounding (#305).
@@ -1430,9 +1499,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                                                               tw.ring_slots[i]};
                     }
                     const std::uint64_t ev = shared_event_.next_value();
-                    auto batch = submit_expert_loads(l, items, cur_prefetch.side,
-                                                     /*high_priority=*/true);
-                    batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
+                    auto batch = submit_mode_a_staging_loads(l, items, cur_prefetch.side,
+                                                             /*high_priority=*/true, ev);
                     build_slot_table(by_expert, cur_prefetch.side);
                     auto* wave_ids_ptr = reinterpret_cast<std::uint32_t*>(
                         static_cast<std::uint8_t*>(scratch_.contents()) + off_prefill_wave_ids_);
@@ -1445,7 +1513,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     encode_layer_moe(enc_tw, lw, 0, chunk_n, layer_k,
                                      off_prefill_wave_ids_, layer_topk_weights_off, dst_moe_off,
                                      cur_prefetch.side, slot_off, kNoTopkSlots,
-                                     act.prefill_math, /*out_is_f16=*/false);
+                                     act.prefill_math, /*out_is_f16=*/false,
+                                     /*staging_is_soa=*/pool_->soa_repack_enabled());
                     if (has_moe_out) {
                         kernels_.encode_residual_add(enc_tw, scratch_.native_buffer(), off_moe_out_,
                                                      scratch_.native_buffer(), off_moe_out2_,
@@ -1521,10 +1590,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                             {plan.experts_to_stream[i], 1u, plan.ring_slots[i]});
                     }
                     const std::uint64_t ev = shared_event_.next_value();
-                    auto batch = submit_expert_loads(l, items, cur_prefetch.side,
-                                                     /*high_priority=*/true);
-                    batch.set_on_complete(
-                        [this, ev]() { shared_event_.signal(ev); });
+                    auto batch = submit_mode_a_staging_loads(l, items, cur_prefetch.side,
+                                                             /*high_priority=*/true, ev);
                     std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
                     for (const auto& p : plan.placements) {
                         by_expert[p.expert_id] = p;
@@ -1543,7 +1610,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         layer_topk_weights_off +
                             static_cast<std::size_t>(w0) * layer_k * 4,
                         off_moe_out_ + static_cast<std::size_t>(w0) * cfg_.d_model * 2,
-                        cur_prefetch.side, slot_off, kNoTopkSlots, act.prefill_math);
+                        cur_prefetch.side, slot_off, kNoTopkSlots, act.prefill_math,
+                        /*out_is_f16=*/true, /*staging_is_soa=*/pool_->soa_repack_enabled());
                     const bool last_wave = w1 == chunk_n;
                     if (last_wave) {
                         encode_residual_adds(enc2, chunk_n, true, false);

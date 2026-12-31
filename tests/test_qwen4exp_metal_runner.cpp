@@ -2285,6 +2285,72 @@ TEST_CASE("qwen4exp adaptive Mode-A (#360): elastic parity, chunk invariance, an
     }
 }
 
+// #366: Mode-A cross-layer prefetch on Qwen4 (IQ4_NL experts) repacks staged
+// experts from AoS to coalesced SoA on background I/O workers and dispatches
+// gather-GEMM with staging_is_soa=true, with zero extra Memory Ledger bytes,
+// cosine >= 0.9999 parity, exact greedy top-1, and clean drain on unload.
+TEST_CASE("qwen4exp Mode-A IQ4_NL async staging SoA repack parity and abort drain (#366)") {
+    auto file = write_model("m1infer_qwen4exp_metal_modea_soa_366", make_model(GgmlType::IQ4_NL));
+    const auto pack = WeightPack::open(file.path);
+
+    std::vector<std::int32_t> prompt(256);
+    for (std::size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<std::int32_t>(i % 12);
+    }
+
+    auto run_one = [&](bool soa_enabled, std::vector<float>& logits,
+                       std::uint64_t& reserved_after_load, std::uint64_t& stride_out) {
+        MemoryLedger ledger(13.5);
+        {
+            ExpertStreamedLoadOptions lopts;
+            lopts.skip_dense_tensor = [](std::string_view name) {
+                return name == "per_layer_token_embd.weight";
+            };
+            // Tiny cache forces uncached IQ4_NL experts through Mode-A staging ring.
+            lopts.expert_cache_capacity_bytes_override = 160u * 1024u;
+            lopts.enable_soa_repack = soa_enabled;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+            CHECK(pool.soa_repack_enabled() == soa_enabled);
+            CHECK(pool.layer_uses_iq4_nl(0));
+            stride_out = pool.slot_stride_bytes();
+            reserved_after_load = ledger.reserved_bytes();
+
+            Qwen4ExpMetalRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            ropts.max_chunk_tokens = 256; // Mode-A cross-layer prefetch
+            ropts.kv_type = m1infer::metal::KvQuantType::Q8_0;
+            ropts.prefix_pool_pages = 16;
+            Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+            auto state = runner.create_state(512, m1infer::metal::KvQuantType::Q8_0);
+
+            logits = runner.eval_logits_f32(prompt, state, 0);
+
+            // Simulate mid-prefill abort + immediate unload drain.
+            auto abort_state = runner.create_state(512, m1infer::metal::KvQuantType::Q8_0);
+            int calls = 0;
+            Qwen4ExpWarmOptions wopts;
+            wopts.branch_id = 1;
+            wopts.chunk_tokens = 256;
+            wopts.should_abort = [&]() { return ++calls >= 1; };
+            const auto res = runner.prefill_warm(prompt, abort_state, wopts);
+            CHECK(res.aborted);
+        }
+        CHECK(ledger.reserved_bytes() == 0u);
+    };
+
+    std::vector<float> aos_logits, soa_logits;
+    std::uint64_t aos_reserved = 0, soa_reserved = 0;
+    std::uint64_t aos_stride = 0, soa_stride = 0;
+    run_one(false, aos_logits, aos_reserved, aos_stride);
+    run_one(true, soa_logits, soa_reserved, soa_stride);
+
+    CHECK(soa_stride == aos_stride);
+    CHECK(soa_reserved == aos_reserved); // zero additional Memory Ledger bytes
+    REQUIRE(aos_logits.size() == soa_logits.size());
+    CHECK(argmax(soa_logits) == argmax(aos_logits));
+    CHECK(cosine(soa_logits, aos_logits) >= 0.9999);
+}
+
 // #364: extend MTLSharedEvent Wave 1/Wave 2 overlap to medium Mode-B turns
 // (T = 9 up to the adaptive Mode-A cutoff) on Qwen4-35B-A3B while preserving
 // Hyper-Connection streams, PLE state, and Prefix Checkpoint compatibility.

@@ -2065,6 +2065,81 @@ TEST_CASE("Qwen35MoeRunner Mode-B IQ4_XS background SoA repack parity vs synchro
     CHECK(aos_ledger.reserved_bytes() == 0);
 }
 
+TEST_CASE("Qwen35MoeRunner Mode-A IQ4_XS async staging SoA repack parity, abort drain, and zero ledger overhead (#366)") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_iq4xs_366.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path, false, false, -0.05f, 0.1f,
+                                   /*iq4_xs_experts=*/true);
+    auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    auto cfg = Qwen35Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 3ULL * 256ULL * 136ULL;
+
+    auto make_pool_and_runner = [&](MemoryLedger& ledger, bool soa_enabled,
+                                    ExpertStreamedModelPool& pool_out,
+                                    std::unique_ptr<Qwen35MoeRunner>& runner_out) {
+        ExpertStreamedLoadOptions lopts;
+        lopts.enable_soa_repack = soa_enabled;
+        // Force most experts through the Mode-A Prefill Staging Ring (pool_id=1).
+        lopts.expert_cache_capacity_bytes_override = 2ULL * slot_bytes;
+        pool_out = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        Qwen35MoeRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 16; // N=8, top_k=2 -> Mode-A activates at T=6 (#359)
+        runner_out = std::make_unique<Qwen35MoeRunner>(pool_out, cfg, &ledger, ropts);
+    };
+
+    // 16 tokens >= 6: Mode-A cross-layer prefetch streams IQ4_XS experts into
+    // the Prefill Staging Ring, repacks them asynchronously to SoA on I/O
+    // workers, and dispatches gather-GEMM with staging_is_soa=true.
+    const std::vector<std::int32_t> tokens = {3, 17, 29, 41, 53, 67, 71, 83,
+                                              97, 103, 113, 127, 131, 149, 157, 163};
+
+    std::vector<float> soa_logits, aos_logits;
+    std::uint64_t soa_reserved = 0, aos_reserved = 0;
+    {
+        MemoryLedger soa_ledger(13.5), aos_ledger(13.5);
+        ExpertStreamedModelPool soa_pool, aos_pool;
+        std::unique_ptr<Qwen35MoeRunner> soa_runner, aos_runner;
+        make_pool_and_runner(soa_ledger, true, soa_pool, soa_runner);
+        make_pool_and_runner(aos_ledger, false, aos_pool, aos_runner);
+
+        CHECK(soa_pool.soa_repack_enabled());
+        CHECK_FALSE(aos_pool.soa_repack_enabled());
+        CHECK(soa_pool.layer_uses_iq4_xs(0));
+        CHECK(soa_pool.slot_stride_bytes() == slot_bytes);
+        CHECK(soa_pool.slot_stride_bytes() == aos_pool.slot_stride_bytes());
+        soa_reserved = soa_ledger.reserved_bytes();
+        aos_reserved = aos_ledger.reserved_bytes();
+        CHECK(soa_reserved == aos_reserved); // zero additional Memory Ledger bytes
+
+        auto soa_state = soa_runner->create_prefix_state(1024);
+        auto aos_state = aos_runner->create_prefix_state(1024);
+        soa_logits = soa_runner->eval_logits_f32(tokens, soa_state, 0);
+        aos_logits = aos_runner->eval_logits_f32(tokens, aos_state, 0);
+        CHECK(cosine(soa_logits, aos_logits) >= 0.9999);
+        CHECK(m1infer::test::argmax_of(soa_logits) == m1infer::test::argmax_of(aos_logits));
+
+        // Mid-prefill abort followed by runner/pool teardown (POST /unload):
+        // background Mode-A prefetch/repack jobs must drain cleanly.
+        {
+            Qwen35PrefixPool prefix_pool(cfg, soa_ledger, 64u);
+            auto abort_state = soa_runner->create_prefix_state(1024);
+            std::atomic<int> poll_count{0};
+            WarmPrefillOptions wopts;
+            wopts.should_abort = [&poll_count]() { return poll_count.fetch_add(1) >= 1; };
+            const auto res =
+                soa_runner->prefill_warm(tokens, prefix_pool, abort_state, wopts);
+            (void)res;
+        }
+
+        soa_runner.reset();
+        aos_runner.reset();
+        soa_pool.unload();
+        aos_pool.unload();
+        CHECK(soa_ledger.reserved_bytes() == 0);
+        CHECK(aos_ledger.reserved_bytes() == 0);
+    }
+}
+
 TEST_CASE("Qwen35MoeRunner Mode-B split-wave overlap across T=9,16,32,48 on IQ4_XS 256x8 (#363)") {
     // Qwen3.6-35B-A3B routing geometry (N=256 experts, top_k=8) puts the
     // adaptive Mode-A cutoff at T=51 (#359), so T=9, 16, 32, and 48 all run
