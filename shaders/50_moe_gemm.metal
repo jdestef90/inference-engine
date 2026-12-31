@@ -4010,12 +4010,17 @@ inline void moe_down_epilogue_64(threadgroup float* scratch,
     const uint sg_m = (sgitg >> 2) * 32u;
     const uint sg_n = (sgitg & 3u) * 16u;
     const uint lane = tid & 31u;
-    threadgroup float* sg = scratch + sgitg * 64u;
-
+    // Batch all 8 tiles at once (8 * 8 * 64 = 4,096 <= 4,608 floats),
+    // cutting epilogue barriers from 16 to 1.
     for (uint i = 0u; i < 4u; ++i) {
         for (uint j = 0u; j < 2u; ++j) {
-            moe_store_acc(acc[i][j], sg);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            moe_store_acc(acc[i][j], scratch + ((i * 2u + j) * 8u + sgitg) * 64u);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = 0u; i < 4u; ++i) {
+        for (uint j = 0u; j < 2u; ++j) {
+            threadgroup const float* sg = scratch + ((i * 2u + j) * 8u + sgitg) * 64u;
             for (uint e = lane; e < 64u; e += 32u) {
                 const uint gm = sg_m + i * 8u + (e >> 3);
                 const uint gn = n0 + sg_n + j * 8u + (e & 7u);
@@ -4025,7 +4030,6 @@ inline void moe_down_epilogue_64(threadgroup float* scratch,
                         topk_weights[orig] * escale * sg[e];
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }
