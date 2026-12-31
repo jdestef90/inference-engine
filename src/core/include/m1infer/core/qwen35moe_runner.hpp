@@ -354,6 +354,7 @@ private:
                                                       const std::vector<ExpertLoadItem>& items,
                                                       std::uint32_t ring_side,
                                                       bool high_priority,
+                                                      metal::SharedEventSync& event,
                                                       std::uint64_t event_value);
 
     Qwen35Config cfg_;
@@ -367,6 +368,10 @@ private:
     metal::GatedDeltaNet gdn_;
     metal::MoEKernels moe_kernels_;
     metal::SharedEventSync shared_event_;
+    // Separate monotonic event for cross-layer Mode-A prefetches so a
+    // high-priority tail/fallback wave on layer l can never signal a higher
+    // value on shared_event_ and prematurely release layer l+1's prefetch wait.
+    metal::SharedEventSync prefetch_event_;
     // GPU-to-GPU ordering between Wave 1 (cmd1) and Wave 2 (cmd2) without a
     // blocking CPU wait; scratch_ is backed by an MTLHeap (untracked across
     // command buffers) (#277).

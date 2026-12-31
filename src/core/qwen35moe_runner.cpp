@@ -246,6 +246,7 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     , gdn_(device_.handle(), shader_runtime_)
     , moe_kernels_(device_.handle(), shader_runtime_)
     , shared_event_(device_.handle())
+    , prefetch_event_(device_.handle())
     , wave_sync_event_(device_.handle())
     , phase_sampler_(kernels_)
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
@@ -941,7 +942,7 @@ ExpertStreamer::Batch Qwen35MoeRunner::submit_expert_loads(std::uint32_t layer,
 
 ExpertStreamer::Batch Qwen35MoeRunner::submit_mode_a_staging_loads(
     std::uint32_t layer, const std::vector<ExpertLoadItem>& items, std::uint32_t ring_side,
-    bool high_priority, std::uint64_t event_value) {
+    bool high_priority, metal::SharedEventSync& event, std::uint64_t event_value) {
     std::vector<std::uint32_t> soa_staging_slots;
     const std::uint64_t side_off = active_ring_side_offset(ring_side);
     if (pool_->soa_repack_enabled()) {
@@ -953,12 +954,12 @@ ExpertStreamer::Batch Qwen35MoeRunner::submit_mode_a_staging_loads(
         }
     }
     // Repack staged IQ4_NL/IQ4_XS experts to coalesced SoA on the finishing
-    // I/O worker before signalling the shared event the GPU waits on (#366).
+    // I/O worker before signalling the event the GPU waits on (#366).
     // On error, skip repack or capture exception, still signal so the encoded
     // command buffer cannot hang, and rethrow so batch.wait() surfaces it.
     return submit_expert_loads(
         layer, items, ring_side, high_priority,
-        [this, event_value, layer, side_off,
+        [this, &event, event_value, layer, side_off,
          slots = std::move(soa_staging_slots)](bool ok) mutable {
             std::exception_ptr repack_error;
             if (ok) {
@@ -970,7 +971,7 @@ ExpertStreamer::Batch Qwen35MoeRunner::submit_mode_a_staging_loads(
                     repack_error = std::current_exception();
                 }
             }
-            shared_event_.signal(event_value);
+            event.signal(event_value);
             if (repack_error) {
                 std::rethrow_exception(repack_error);
             }
@@ -1021,12 +1022,13 @@ Qwen35MoeRunner::ModeAPrefetch Qwen35MoeRunner::maybe_prefetch(std::uint32_t lay
     for (std::size_t i = 0; i < plan.experts_to_stream.size(); ++i) {
         items.push_back({plan.experts_to_stream[i], 1u, plan.ring_slots[i]});
     }
-    pf.event_value = shared_event_.next_value();
-    // Finding #2 + #366: signal the shared event from the finishing I/O worker
-    // after streaming (and SoA-repacking when enabled); the GPU wait is encoded
-    // later while this batch may still be in flight.
+    pf.event_value = prefetch_event_.next_value();
+    // Finding #2 + #366: signal prefetch_event_ from the finishing I/O worker
+    // after streaming (and SoA-repacking when enabled). Kept separate from
+    // shared_event_ so a high-priority tail/fallback wave on layer l can never
+    // advance the monotonic counter past an in-flight prefetch for layer l+1.
     pf.batch = submit_mode_a_staging_loads(layer, items, side, /*high_priority=*/false,
-                                           pf.event_value);
+                                           prefetch_event_, pf.event_value);
     pf.active = true;
     return pf;
 }
@@ -1387,7 +1389,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 }
                 build_slot_table(by_expert, cur_prefetch.side);
                 void* cmd2 = kernels_.new_command_buffer();
-                shared_event_.encode_wait(cmd2, cur_prefetch.event_value);
+                prefetch_event_.encode_wait(cmd2, cur_prefetch.event_value);
                 void* enc2 = kernels_.begin_compute_encoder(cmd2);
                 run_shared_expert(enc2, lw, chunk_n, act.prefill_math);
                 encode_layer_moe(enc2, lw, 0, chunk_n, layer_k, layer_topk_ids_off,
@@ -1445,7 +1447,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     std::memcpy(wave_ids_ptr, wave_plan.ready_topk_ids.data(),
                                 n_pairs * sizeof(std::uint32_t));
                     void* cmd2 = kernels_.new_command_buffer();
-                    shared_event_.encode_wait(cmd2, cur_prefetch.event_value);
+                    prefetch_event_.encode_wait(cmd2, cur_prefetch.event_value);
                     void* enc2 = kernels_.begin_compute_encoder(cmd2);
                     run_shared_expert(enc2, lw, chunk_n, act.prefill_math);
                     encode_layer_moe(enc2, lw, 0, chunk_n, layer_k,
@@ -1500,7 +1502,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     }
                     const std::uint64_t ev = shared_event_.next_value();
                     auto batch = submit_mode_a_staging_loads(l, items, cur_prefetch.side,
-                                                             /*high_priority=*/true, ev);
+                                                             /*high_priority=*/true,
+                                                             shared_event_, ev);
                     build_slot_table(by_expert, cur_prefetch.side);
                     auto* wave_ids_ptr = reinterpret_cast<std::uint32_t*>(
                         static_cast<std::uint8_t*>(scratch_.contents()) + off_prefill_wave_ids_);
@@ -1591,7 +1594,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     }
                     const std::uint64_t ev = shared_event_.next_value();
                     auto batch = submit_mode_a_staging_loads(l, items, cur_prefetch.side,
-                                                             /*high_priority=*/true, ev);
+                                                             /*high_priority=*/true,
+                                                             shared_event_, ev);
                     std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
                     for (const auto& p : plan.placements) {
                         by_expert[p.expert_id] = p;
