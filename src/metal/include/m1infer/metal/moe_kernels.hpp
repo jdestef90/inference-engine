@@ -106,6 +106,8 @@ public:
         GateUpBaseline = 0,   // production moe_gate_up_gemm (two K loops)
         GateUpFusedAStage = 1, // moe_gate_up_gemm_fused_a (one gathered A stage)
         Down = 2,             // production moe_down_gemm
+        GateUp32h = 3,        // 32x64x32 half-MMA moe_gate_up_gemm_32h (#367)
+        Down32h = 4,          // 32x64x32 half-MMA moe_down_gemm_32h (#367)
     };
 
     // Isolation benchmark selector for the M=1 decode MoE GEMV kernels (#226).
@@ -194,7 +196,8 @@ public:
                                std::uint32_t top_k,
                                std::uint32_t d_model,
                                std::uint32_t d_ff_exp,
-                               bool x_is_f16 = true);
+                               bool x_is_f16 = true,
+                               bool cache_is_soa = false);
 
     // `wtype` is the gate/up quant; `down_wtype` is the down-projection
     // quant (they differ in e.g. Gemma-4-26B-A4B IQ3_S gate_up + IQ4_NL down).
@@ -243,7 +246,12 @@ public:
                             bool cache_is_soa = false,
                             bool skip_reduce = false,
                             const void* reduce_ids_buf = nullptr,
-                            std::size_t reduce_ids_offset = 0);
+                            std::size_t reduce_ids_offset = 0,
+                            // Prefill gather-GEMM only (#365): Prefill Staging
+                            // Ring (pool_id=1) slots are in coalesced SoA layout,
+                            // independent of `cache_is_soa` for Expert Cache
+                            // (pool_id=0) slots. Default false (AoS staging).
+                            bool staging_is_soa = false);
 
 private:
     struct Impl;

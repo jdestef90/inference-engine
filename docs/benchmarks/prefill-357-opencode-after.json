@@ -1,0 +1,449 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-31T07:01:54.242586+00:00",
+  "git_sha": "4225693",
+  "ctx_size": 131072,
+  "parity_tokens": 32,
+  "models": {
+    "qwen4": {
+      "display_name": "Qwen4-35B-A3B",
+      "model_path": "/Users/justin/models/gguf/Qwen4-35B-A3B-UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL.m1pack",
+      "draft_model": "/Users/justin/models/dflash2/Qwen4-35B-A3B-DFlash2-q8_0.m1pack",
+      "ctx_size": 131072,
+      "quiet_check": {
+        "before": {
+          "load_avg_1m": 1.39,
+          "thermal_throttled": false,
+          "contended": false
+        },
+        "after": {
+          "load_avg_1m": 1.42,
+          "thermal_throttled": false,
+          "contended": false
+        },
+        "contended": false
+      },
+      "memory_audit": {
+        "host_swap_before_mib": 97.62,
+        "host_swap_after_pass_a_mib": 89.62,
+        "host_swap_delta_pass_a_mib": 0.0,
+        "subpass_audits": {
+          "cold": {
+            "host_swap_before_mib": 97.62,
+            "host_swap_after_mib": 89.62,
+            "host_swap_delta_mib": 0.0,
+            "unload_reserved_bytes": 0
+          },
+          "warm": {
+            "host_swap_before_mib": 89.62,
+            "host_swap_after_mib": 89.62,
+            "host_swap_delta_mib": 0.0,
+            "unload_reserved_bytes": 0
+          }
+        },
+        "loaded_ledger": {
+          "ceiling_bytes": 14495514624,
+          "reserved_bytes": 4246650880,
+          "weights_bytes": 3353968640,
+          "caches_bytes": 0,
+          "scratch_bytes": 669859840,
+          "prefix_state_bytes": 222822400
+        },
+        "final_ledger": {
+          "ceiling_bytes": 14495514624,
+          "reserved_bytes": 12740657152,
+          "weights_bytes": 3353968640,
+          "caches_bytes": 8078491648,
+          "scratch_bytes": 688128000,
+          "prefix_state_bytes": 620068864
+        },
+        "peak_reserved_bytes": 12885819392,
+        "peak_phys_footprint_bytes": 12687631872,
+        "unload_reserved_bytes": 0,
+        "unload_coordinator_state": "unloaded"
+      },
+      "unprofiled_cases": {
+        "cold_64": {
+          "prompt_n": 67,
+          "cache_n": 0,
+          "prompt_ms": 5177.317,
+          "prompt_per_second": 12.941,
+          "predicted_n": 32,
+          "predicted_ms": 6680.311,
+          "predicted_per_second": 4.79,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 11879.21,
+          "finish_reason": "length",
+          "text": " The cold path is not a single event. It is a sequence of small, measurable stalls that compound.\n2. The hot path is not magic. It",
+          "parity_sha256": "5c81c6c827de4185c0f860116727a3f5be50ccbd6ddbb76053cbb6f3cb55d8a0",
+          "kind": "cold",
+          "target_t": 64
+        },
+        "cold_256": {
+          "prompt_n": 258,
+          "cache_n": 0,
+          "prompt_ms": 4672.97,
+          "prompt_per_second": 55.211,
+          "predicted_n": 32,
+          "predicted_ms": 4405.328,
+          "predicted_per_second": 7.264,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 9093.52,
+          "finish_reason": "length",
+          "text": " The benchmark is sensitive to cache residency and allocator fragmentation; keep hot arenas pinned and cold arenas compact.\n2. The benchmark is sensitive to cache residency and allocator",
+          "parity_sha256": "7dfd106724c56479f56dfba3e6897c055db99d0a38bb08a1363157f3b61ae335",
+          "kind": "cold",
+          "target_t": 256
+        },
+        "cold_1024": {
+          "prompt_n": 1025,
+          "cache_n": 0,
+          "prompt_ms": 9077.179,
+          "prompt_per_second": 112.921,
+          "predicted_n": 32,
+          "predicted_ms": 3229.166,
+          "predicted_per_second": 9.91,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 12319.79,
+          "finish_reason": "length",
+          "text": " The allocator validates each descriptor slab every 3893 cycles across 40 lanes to stabilize contention.\n2. The indexer commits each work queue every",
+          "parity_sha256": "5de08fef1a648c31e8e4f96ff1905ce7ab76c8615c1b1b1df9bdb49df61bbf2e",
+          "kind": "cold",
+          "target_t": 1024
+        },
+        "cold_4096": {
+          "prompt_n": 4050,
+          "cache_n": 0,
+          "prompt_ms": 32751.764,
+          "prompt_per_second": 123.657,
+          "predicted_n": 32,
+          "predicted_ms": 5118.522,
+          "predicted_per_second": 6.252,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 37889.48,
+          "finish_reason": "length",
+          "text": " The benchmark should report p50, p95, and p99 latency together with tail amplification, because averages hide the stalls that dominate interactive serving",
+          "parity_sha256": "279d3bde654533fea50202d6afb4c2b15ac0e97be26f195615432815501051de",
+          "kind": "cold",
+          "target_t": 4096
+        },
+        "warm_base_1024": {
+          "prompt_n": 1044,
+          "cache_n": 0,
+          "prompt_ms": 11354.131,
+          "prompt_per_second": 91.949,
+          "predicted_n": 1,
+          "predicted_ms": 0.39,
+          "predicted_per_second": 2564.372,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 11769.09,
+          "finish_reason": "length",
+          "text": "Receipt",
+          "parity_sha256": null,
+          "kind": "warm_base",
+          "target_t": 1024
+        },
+        "warm_suffix_64": {
+          "prompt_n": 68,
+          "cache_n": 1029,
+          "prompt_ms": 4573.298,
+          "prompt_per_second": 14.869,
+          "predicted_n": 32,
+          "predicted_ms": 6124.461,
+          "predicted_per_second": 5.225,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 10707.43,
+          "finish_reason": "length",
+          "text": "1. **Memory arena pinning at 1876-cycle intervals across 31 lanes** effectively stabilizes jitter in Metal compute workloads, indicating",
+          "parity_sha256": "91bd2996d75ee096ab97205e3b0d208fe786568e8809d2372939210774c8a167",
+          "kind": "warm_suffix",
+          "target_t": 64
+        },
+        "warm_suffix_256": {
+          "prompt_n": 263,
+          "cache_n": 1029,
+          "prompt_ms": 3846.13,
+          "prompt_per_second": 68.38,
+          "predicted_n": 32,
+          "predicted_ms": 4389.095,
+          "predicted_per_second": 7.291,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 8250.24,
+          "finish_reason": "length",
+          "text": "1. **Token batching is the dominant subsystem under load**, appearing in four of eight notes with widely varying cycle intervals (426\u20133464",
+          "parity_sha256": "48a9096956afabbc18706d542cec5e562a029e4ed3783dd0e2df036f3acd3f77",
+          "kind": "warm_suffix",
+          "target_t": 256
+        }
+      },
+      "profiled_cases": {},
+      "opencode": {
+        "session_id": "ses_d3516924bffehdnz3ZiwciTQeO",
+        "title": "expert_streamed.hpp kModeBMaxTokens",
+        "status": "timeout",
+        "turns": [
+          {
+            "seq": 7,
+            "input_tokens": 6248,
+            "cache_read_tokens": 0,
+            "output_tokens": 61,
+            "reasoning_tokens": 0,
+            "ttft_ms": 81046.0,
+            "gen_ms": 11165.0,
+            "prefill_tps": 77.092,
+            "decode_tps": 5.464,
+            "finish": "stop"
+          }
+        ],
+        "summary": {
+          "turn_count": 1,
+          "tool_call_turns": 0,
+          "error_turns": 0,
+          "total_input_tokens": 6248,
+          "total_cache_read_tokens": 0,
+          "total_output_tokens": 61,
+          "cache_reuse_ratio": 0.0,
+          "cold_prefill_tps": 77.092,
+          "warm_prefill_tps_median": null,
+          "decode_tps_median": 5.464,
+          "ttft_ms_p50": 81046.0,
+          "ttft_ms_max": 81046.0
+        },
+        "prompt": "Read src/core/include/m1infer/core/expert_streamed.hpp and report the value of kModeBMaxTokens and what it controls. Do not edit any files.",
+        "cwd": "/Users/justin/repos/inference-engine",
+        "timeout_s": 300,
+        "timed_out": true,
+        "exit_code": -1,
+        "wall_ms": 301621.64,
+        "host_swap_delta_mib": 0.0,
+        "unload_reserved_bytes": 0
+      }
+    },
+    "qwen36": {
+      "display_name": "Qwen3.6-35B-A3B",
+      "model_path": "/Users/justin/models/gguf/Qwen3.6-35B-A3B-IQ4_XS/Qwen_Qwen3.6-35B-A3B-IQ4_XS.m1pack",
+      "draft_model": "/Users/justin/models/dflash2/Qwen3.6-35B-A3B-DFlash2-q8_0.m1pack",
+      "ctx_size": 131072,
+      "quiet_check": {
+        "before": {
+          "load_avg_1m": 1.46,
+          "thermal_throttled": false,
+          "contended": false
+        },
+        "after": {
+          "load_avg_1m": 1.84,
+          "thermal_throttled": false,
+          "contended": false
+        },
+        "contended": false
+      },
+      "memory_audit": {
+        "host_swap_before_mib": 89.62,
+        "host_swap_after_pass_a_mib": 89.62,
+        "host_swap_delta_pass_a_mib": 0.0,
+        "subpass_audits": {
+          "cold": {
+            "host_swap_before_mib": 89.62,
+            "host_swap_after_mib": 89.62,
+            "host_swap_delta_mib": 0.0,
+            "unload_reserved_bytes": 0
+          },
+          "warm": {
+            "host_swap_before_mib": 89.62,
+            "host_swap_after_mib": 89.62,
+            "host_swap_delta_mib": 0.0,
+            "unload_reserved_bytes": 0
+          }
+        },
+        "loaded_ledger": {
+          "ceiling_bytes": 14495514624,
+          "reserved_bytes": 3261136896,
+          "weights_bytes": 2425487360,
+          "caches_bytes": 0,
+          "scratch_bytes": 644808704,
+          "prefix_state_bytes": 190840832
+        },
+        "final_ledger": {
+          "ceiling_bytes": 14495514624,
+          "reserved_bytes": 10702274560,
+          "weights_bytes": 2425487360,
+          "caches_bytes": 6972112896,
+          "scratch_bytes": 718651392,
+          "prefix_state_bytes": 586022912
+        },
+        "peak_reserved_bytes": 12848644096,
+        "peak_phys_footprint_bytes": 12795602752,
+        "unload_reserved_bytes": 0,
+        "unload_coordinator_state": "unloaded"
+      },
+      "unprofiled_cases": {
+        "cold_64": {
+          "prompt_n": 67,
+          "cache_n": 0,
+          "prompt_ms": 5163.992,
+          "prompt_per_second": 12.974,
+          "predicted_n": 32,
+          "predicted_ms": 7555.627,
+          "predicted_per_second": 4.235,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 12738.12,
+          "finish_reason": "length",
+          "text": "  **Staleness Stabilization**: The profiler stabilizes staleness by compressing each block header every 2733 cycles across 33 lanes",
+          "parity_sha256": "562df77cf1f92d610d46163ea1da24b685a7be48ebccb3dddbe7f92f0b3c9e04",
+          "kind": "cold",
+          "target_t": 64
+        },
+        "cold_256": {
+          "prompt_n": 258,
+          "cache_n": 0,
+          "prompt_ms": 3626.353,
+          "prompt_per_second": 71.146,
+          "predicted_n": 32,
+          "predicted_ms": 3571.282,
+          "predicted_per_second": 8.96,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 7217.37,
+          "finish_reason": "length",
+          "text": " The cache schedules each memory arena every 2787 cycles across 26 lanes to stabilize saturation.\n2. The allocator compresses each slot directory",
+          "parity_sha256": "8945122588ac6c9b2efd5c00d1e3d37443ce3358b98104467f541b7021d458f7",
+          "kind": "cold",
+          "target_t": 256
+        },
+        "cold_1024": {
+          "prompt_n": 1025,
+          "cache_n": 0,
+          "prompt_ms": 7030.484,
+          "prompt_per_second": 145.794,
+          "predicted_n": 32,
+          "predicted_ms": 4095.107,
+          "predicted_per_second": 7.814,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 11146.72,
+          "finish_reason": "length",
+          "text": " The system uses a hybrid approach combining speculative verification, paged context, and expert routing to manage memory and compute resources.\n2. The system employs a multi",
+          "parity_sha256": "03f2c676488e7056d64dc808cf492abaa88480bfe77f828d1c54d6c91f7a472b",
+          "kind": "cold",
+          "target_t": 1024
+        },
+        "cold_4096": {
+          "prompt_n": 4050,
+          "cache_n": 0,
+          "prompt_ms": 25761.553,
+          "prompt_per_second": 157.211,
+          "predicted_n": 32,
+          "predicted_ms": 4193.697,
+          "predicted_per_second": 7.63,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 29981.62,
+          "finish_reason": "length",
+          "text": " The system uses a multi-lane, multi-component architecture with frequent, fine-grained operations (e.g., \"resolves each page table every X cycles across",
+          "parity_sha256": "577a197d5c41bcb144a7152cb326b14085ec4c74ab4411c6c017c69ca72321f5",
+          "kind": "cold",
+          "target_t": 4096
+        },
+        "warm_base_1024": {
+          "prompt_n": 1033,
+          "cache_n": 0,
+          "prompt_ms": 9741.455,
+          "prompt_per_second": 106.042,
+          "predicted_n": 1,
+          "predicted_ms": 0.42,
+          "predicted_per_second": 2380.714,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 10045.11,
+          "finish_reason": "length",
+          "text": "Acknowled",
+          "parity_sha256": null,
+          "kind": "warm_base",
+          "target_t": 1024
+        },
+        "warm_suffix_64": {
+          "prompt_n": 70,
+          "cache_n": 1016,
+          "prompt_ms": 4429.003,
+          "prompt_per_second": 15.805,
+          "predicted_n": 32,
+          "predicted_ms": 6400.957,
+          "predicted_per_second": 4.999,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 10848.69,
+          "finish_reason": "length",
+          "text": "1. **High-Frequency Micro-Optimization**: The system employs extremely granular, cycle-precise maintenance routines (e.g., Note 7 at",
+          "parity_sha256": "92a8a476da6a0483d5b01db6895063ef648061b9b74738c36c4dc487f67721a2",
+          "kind": "warm_suffix",
+          "target_t": 64
+        },
+        "warm_suffix_256": {
+          "prompt_n": 265,
+          "cache_n": 1016,
+          "prompt_ms": 3422.651,
+          "prompt_per_second": 77.425,
+          "predicted_n": 32,
+          "predicted_ms": 3061.119,
+          "predicted_per_second": 10.454,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 6502.17,
+          "finish_reason": "length",
+          "text": "1. **High-Frequency Micro-Optimization Dominates:** The system relies on extremely frequent, low-latency maintenance cycles (e.g., Note 1",
+          "parity_sha256": "a92594e289e546a057f204b9aa16039d4113e4ff9c5f40047106d32f86f5ae30",
+          "kind": "warm_suffix",
+          "target_t": 256
+        }
+      },
+      "profiled_cases": {},
+      "opencode": {
+        "session_id": "ses_d35108f1fffeN7ZJceokUs3AX5",
+        "title": "expert_streamed.hpp kModeBMaxTokens value",
+        "status": "timeout",
+        "turns": [
+          {
+            "seq": 7,
+            "input_tokens": 6349,
+            "cache_read_tokens": 0,
+            "output_tokens": 71,
+            "reasoning_tokens": 0,
+            "ttft_ms": 144728.0,
+            "gen_ms": 10643.0,
+            "prefill_tps": 43.868,
+            "decode_tps": 6.671,
+            "finish": "tool-calls"
+          },
+          {
+            "seq": 19,
+            "input_tokens": 0,
+            "cache_read_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "ttft_ms": 105265.0,
+            "gen_ms": 37730.0,
+            "prefill_tps": null,
+            "decode_tps": null,
+            "finish": "error"
+          }
+        ],
+        "summary": {
+          "turn_count": 2,
+          "tool_call_turns": 1,
+          "error_turns": 1,
+          "total_input_tokens": 6349,
+          "total_cache_read_tokens": 0,
+          "total_output_tokens": 71,
+          "cache_reuse_ratio": 0.0,
+          "cold_prefill_tps": 43.868,
+          "warm_prefill_tps_median": null,
+          "decode_tps_median": 6.671,
+          "ttft_ms_p50": 124996.5,
+          "ttft_ms_max": 144728.0
+        },
+        "prompt": "Read src/core/include/m1infer/core/expert_streamed.hpp and report the value of kModeBMaxTokens and what it controls. Do not edit any files.",
+        "cwd": "/Users/justin/repos/inference-engine",
+        "timeout_s": 300,
+        "timed_out": true,
+        "exit_code": -1,
+        "wall_ms": 301351.12,
+        "host_swap_delta_mib": 67.94,
+        "unload_reserved_bytes": null
+      }
+    }
+  }
+}

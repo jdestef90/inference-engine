@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -80,14 +81,22 @@ std::string layer_prefix(std::uint32_t layer) {
     return "blk." + std::to_string(layer) + ".";
 }
 
-// Row indices the PLE gather reads for token `t` of the full sequence.
-std::vector<std::uint32_t> ple_rows_for(const Qwen4ExpConfig& cfg,
-                                       const std::vector<std::int32_t>& seq,
-                                       std::uint32_t t) {
+// Row indices the PLE gather reads for token `t` of the full sequence,
+// written into caller storage ([ple_heads] entries) with no heap allocation
+// (#369). The n-gram context lives in a fixed stack array.
+void ple_rows_for_token(const Qwen4ExpConfig& cfg,
+                        const std::vector<std::int32_t>& seq,
+                        std::uint32_t t,
+                        std::uint64_t* out) {
+    constexpr std::uint32_t kMaxNgram = 16;
     const std::uint32_t n_gram = cfg.ple_ngram_size;
+    if (n_gram < 2 || n_gram > kMaxNgram) {
+        throw std::runtime_error("Qwen4ExpMetalRunner: unsupported PLE n-gram size " +
+                                 std::to_string(n_gram));
+    }
     const std::uint32_t per_gram = cfg.ple_heads_per_ngram;
     const std::int32_t eos = static_cast<std::int32_t>(cfg.ple_eos_token_id);
-    std::vector<std::int32_t> ctx(n_gram);
+    std::array<std::int32_t, kMaxNgram> ctx{};
     ctx[0] = seq[t];
     bool cut = false;
     for (std::uint32_t s = 1; s < n_gram; ++s) {
@@ -99,8 +108,6 @@ std::vector<std::uint32_t> ple_rows_for(const Qwen4ExpConfig& cfg,
             ctx[s] = prev;
         }
     }
-    std::vector<std::uint32_t> rows;
-    rows.reserve((n_gram - 1) * per_gram);
     for (std::uint32_t n = 2; n <= n_gram; ++n) {
         std::uint64_t mixed = static_cast<std::uint64_t>(ctx[0]) * cfg.ple_layer_multipliers[0];
         for (std::uint32_t j = 1; j < n; ++j) {
@@ -109,11 +116,9 @@ std::vector<std::uint32_t> ple_rows_for(const Qwen4ExpConfig& cfg,
         const std::uint32_t base = (n - 2) * per_gram;
         for (std::uint32_t g = 0; g < per_gram; ++g) {
             const std::uint32_t h = base + g;
-            rows.push_back(static_cast<std::uint32_t>(
-                mixed % cfg.ple_head_vocab_sizes[h] + cfg.ple_head_offsets[h]));
+            out[h] = mixed % cfg.ple_head_vocab_sizes[h] + cfg.ple_head_offsets[h];
         }
     }
-    return rows;
 }
 
 } // namespace
@@ -156,6 +161,7 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     , kv_type_(opts.kv_type)
     , rollback_snapshot_(ledger)
     , replay_rollback_(ledger)
+    , ple_staging_(ledger)
     , deferred_miss_decode_(opts.deferred_miss_decode)
     , min_miss_free_tokens_(opts.min_miss_free_tokens) {
     if (const auto err = validate_moe_topk_config(opts.moe_topk)) {
@@ -262,11 +268,23 @@ Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
     }
     try {
         reap_deferred();
-        drain_pending_admits();
     } catch (...) {
         // A destructor must not throw; the deferred buffer is released anyway.
     }
+    try {
+        wait_experts();
+    } catch (...) {
+    }
+    try {
+        drain_prefetch();
+    } catch (...) {
+    }
+    try {
+        drain_pending_admits();
+    } catch (...) {
+    }
     shutdown_ple_worker();
+    ple_staging_.release();
     if (decode_active_ && prefix_pool_) {
         try {
             prefix_pool_->cache().abort_branch_write(
@@ -634,7 +652,7 @@ void Qwen4ExpMetalRunner::load_weights() {
 
 void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
                                           std::span<const std::uint32_t> routed,
-                                          bool mode_a) {
+                                          bool mode_a, bool staging_is_soa) {
     // Reap any previous layer's async I/O batch (whose GPU wait has already
     // completed with the just-waited Phase 1 CB) so errors propagate and the
     // staging ring is cleanly idle before reuse.
@@ -674,7 +692,7 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
         pending_stream_ = true;
         cur_prefetch_ = {};
         if (layer + 1 < n_trunk_) {
-            start_prefetch(layer + 1, ring_side ^ 1u);
+            start_prefetch(layer + 1, ring_side ^ 1u, staging_is_soa);
         }
         return;
     }
@@ -692,7 +710,7 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
         pending_io_event_ = 0;
         pending_soa_repacks_.clear();
         if (mode_a && layer + 1 < n_trunk_) {
-            start_prefetch(layer + 1, ring_side ^ 1u);
+            start_prefetch(layer + 1, ring_side ^ 1u, staging_is_soa);
         }
         return;
     }
@@ -818,33 +836,67 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
             }
         }
         const std::uint64_t ev = shared_event_.next_value();
-        pending_batch_ = submit_expert_loads(layer, loads, 0u);
-        if (!soa_slots.empty()) {
-            pending_batch_.set_on_complete([this, ev, layer, slots = std::move(soa_slots)]() {
-                for (const std::uint32_t slot : slots) {
-                    (void)pool_->repack_expert_slot_soa(layer, slot);
+        // Mode-B on-admission SoA repacking runs on the I/O worker that
+        // finishes the batch, registered at submit time so it can never fall
+        // back to the main thread (#362). The shared event is signalled only
+        // after every repack, so Wave-2 GPU work consumes repacked slots;
+        // Batch::wait() additionally blocks until this callback finishes, so
+        // wait_experts() drains can never race the repack. A repack failure
+        // still signals (the GPU must not hang) and is rethrown by wait().
+        pending_batch_ = submit_expert_loads(
+            layer, loads, 0u, [this, ev, layer, slots = std::move(soa_slots)](bool ok) mutable {
+                std::exception_ptr repack_error;
+                if (ok) {
+                    try {
+                        for (const std::uint32_t slot : slots) {
+                            (void)pool_->repack_expert_slot_soa(layer, slot);
+                        }
+                    } catch (...) {
+                        repack_error = std::current_exception();
+                    }
                 }
                 shared_event_.signal(ev);
+                if (repack_error) {
+                    std::rethrow_exception(repack_error);
+                }
             });
-        } else {
-            pending_batch_.set_on_complete([this, ev]() { shared_event_.signal(ev); });
-        }
         pending_io_event_ = ev;
         pending_stream_ = true;
     } else {
-        pending_batch_ = submit_expert_loads(layer, loads, ring_side);
+        // Mode-A fallback: repack both cache admissions (pool_id=0) and
+        // staging-ring loads (pool_id=1) on the finishing I/O worker (#366),
+        // keeping wait_experts() strictly a join point.
+        std::vector<std::uint32_t> soa_cache_slots;
+        std::vector<std::uint32_t> soa_staging_slots;
+        const std::uint64_t side_off = ring_side_offset(ring_side);
         if (pool_->soa_repack_enabled()) {
             for (const auto& item : loads) {
                 if (item.pool_id == 0u) {
-                    pending_soa_repacks_.emplace_back(layer, item.slot_index);
+                    soa_cache_slots.push_back(item.slot_index);
+                } else if (staging_is_soa) {
+                    soa_staging_slots.push_back(map_staging_slot(ring_side, item.slot_index));
                 }
             }
         }
+        pending_batch_ = submit_expert_loads(
+            layer, loads, ring_side,
+            [this, layer, side_off, cache_slots = std::move(soa_cache_slots),
+             staging_slots = std::move(soa_staging_slots)](bool ok) mutable {
+                if (!ok) {
+                    return;
+                }
+                for (const std::uint32_t slot : cache_slots) {
+                    (void)pool_->repack_expert_slot_soa(layer, slot);
+                }
+                for (const std::uint32_t slot : staging_slots) {
+                    (void)pool_->repack_staging_slot_soa(layer, slot, side_off);
+                }
+            });
         pending_io_event_ = 0;
         pending_stream_ = true;
     }
     if (mode_a && layer + 1 < n_trunk_) {
-        start_prefetch(layer + 1, ring_side ^ 1u);
+        start_prefetch(layer + 1, ring_side ^ 1u, staging_is_soa);
     }
 }
 
@@ -854,7 +906,8 @@ std::uint64_t Qwen4ExpMetalRunner::ring_side_offset(std::uint32_t side) const {
            pool_->slot_stride_bytes();
 }
 
-void Qwen4ExpMetalRunner::start_prefetch(std::uint32_t layer, std::uint32_t side) {
+void Qwen4ExpMetalRunner::start_prefetch(std::uint32_t layer, std::uint32_t side,
+                                         bool staging_is_soa) {
     drain_prefetch();
     const std::uint32_t slots_per_side = active_staging_slots_per_side();
     const auto plan = plan_layer_prefetch(pool_->expert_cache(), layer, cfg_.n_experts,
@@ -863,14 +916,35 @@ void Qwen4ExpMetalRunner::start_prefetch(std::uint32_t layer, std::uint32_t side
         return; // too many misses for one ring side: per-layer loads stay
     }
     std::vector<ExpertLoadItem> items;
+    std::vector<std::uint32_t> soa_staging_slots;
+    const std::uint64_t side_off = ring_side_offset(side);
     items.reserve(plan->experts_to_stream.size());
+    if (staging_is_soa) {
+        soa_staging_slots.reserve(plan->experts_to_stream.size());
+    }
     for (std::size_t i = 0; i < plan->experts_to_stream.size(); ++i) {
         items.push_back({plan->experts_to_stream[i], 1u, plan->ring_slots[i]});
+        if (staging_is_soa) {
+            soa_staging_slots.push_back(map_staging_slot(side, plan->ring_slots[i]));
+        }
     }
     cur_prefetch_.layer = layer;
     cur_prefetch_.side = side;
     cur_prefetch_.ring_slot_of = plan->ring_slot_of;
-    cur_prefetch_.batch = submit_expert_loads(layer, items, side);
+    // Repack prefetched IQ4_NL/IQ4_XS experts in the Prefill Staging Ring to
+    // coalesced SoA on the finishing I/O worker while the previous layer runs
+    // on Metal (#366).
+    cur_prefetch_.batch = submit_expert_loads(
+        layer, items, side,
+        [this, layer, side_off,
+         staging_slots = std::move(soa_staging_slots)](bool ok) mutable {
+            if (!ok) {
+                return;
+            }
+            for (const std::uint32_t slot : staging_slots) {
+                (void)pool_->repack_staging_slot_soa(layer, slot, side_off);
+            }
+        });
     cur_prefetch_.active = true;
 }
 
@@ -988,7 +1062,8 @@ void Qwen4ExpMetalRunner::defer_command(void* cmd, std::string_view stage) {
 }
 
 ExpertStreamer::Batch Qwen4ExpMetalRunner::submit_expert_loads(
-    std::uint32_t layer, const std::vector<ExpertLoadItem>& items, std::uint32_t ring_side) {
+    std::uint32_t layer, const std::vector<ExpertLoadItem>& items, std::uint32_t ring_side,
+    std::function<void(bool)> on_complete) {
     std::vector<ExpertStreamer::Job> jobs;
     const auto& pack = pool_->weight_pack();
     const std::uint64_t stride = pool_->slot_stride_bytes();
@@ -1012,7 +1087,7 @@ ExpertStreamer::Batch Qwen4ExpMetalRunner::submit_expert_loads(
         auto expert_jobs = expert_stream_jobs(*ext, pack.is_m1pack(), dst);
         jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
     }
-    return pool_->streamer().submit(std::move(jobs));
+    return pool_->streamer().submit(std::move(jobs), false, std::move(on_complete));
 }
 
 void Qwen4ExpMetalRunner::plan_scratch() {
@@ -1502,11 +1577,10 @@ bool Qwen4ExpMetalRunner::run_chunk_deferred_miss(std::span<const std::int32_t> 
     // When async gathering is enabled (#354), NVMe preads run on the dedicated
     // background worker while token embeddings are loaded and earlier trunk
     // layers execute on Metal; we synchronize immediately before the first PLE
-    // sublayer consumes `ple_emb`.
+    // sublayer consumes the staging rows.
     const std::uint32_t ple_heads = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
     const std::uint32_t ple_dim = ple_heads * cfg_.ple_embd_per_layer;
     const std::uint64_t ple_table_rows = weights_.ple_table().table_rows;
-    std::vector<std::vector<float>> ple_emb(T);
     bool ple_gather_pending = false;
     struct PleGatherGuard {
         Qwen4ExpMetalRunner* self;
@@ -1520,11 +1594,11 @@ bool Qwen4ExpMetalRunner::run_chunk_deferred_miss(std::span<const std::int32_t> 
     } ple_gather_guard{this, &ple_gather_pending};
     if (ple_dim > 0 && ple_table_rows > 0) {
         if (async_ple_gather_) {
-            start_async_ple_gather(seq, start_pos, T, ple_emb);
+            start_async_ple_gather(seq, start_pos, T);
             ple_gather_pending = true;
         } else {
             if (prof.enabled()) prof.start();
-            gather_ple_embeddings(seq, start_pos, T, ple_emb);
+            gather_ple_embeddings(seq, start_pos, T);
             if (prof.enabled()) prof.lap(stage_name(T, "ple_gather"));
         }
     }
@@ -1587,7 +1661,7 @@ bool Qwen4ExpMetalRunner::run_chunk_deferred_miss(std::span<const std::int32_t> 
                 if (prof.enabled()) prof.lap(stage_name(T, "ple_gather_wait"));
                 ple_gather_pending = false;
             }
-            run_ple_sublayer(l, T, ple_emb, state.ple_conv[l]);
+            run_ple_sublayer(l, T, state.ple_conv[l]);
         }
         if (cmd == nullptr) {
             cmd = kernels_.new_command_buffer();
@@ -2159,92 +2233,137 @@ void Qwen4ExpMetalRunner::attach_ple_cache(PleTableCache* cache) {
     ple_cache_ = cache;
 }
 
-void Qwen4ExpMetalRunner::gather_ple_rows(std::span<const std::uint64_t> rows,
-                                          std::uint32_t row_elems,
-                                          std::vector<float>& out) const {
-    const std::string name = "per_layer_token_embd.weight";
-    const auto& table = weights_.ple_table();
-    if (!table.valid()) {
-        throw std::runtime_error("Qwen4ExpMetalRunner: tensor not bound: " + name);
-    }
-    out.resize(rows.size() * row_elems);
-    if (ple_cache_ == nullptr) {
-        // No cache attached: read the rows straight from the shard.
-        for (std::size_t r = 0; r < rows.size(); ++r) {
-            const auto vals = weights_.read_rows(name, rows[r], 1);
-            std::copy(vals.begin(), vals.end(),
-                      out.begin() + static_cast<std::ptrdiff_t>(r * row_elems));
-        }
-        return;
-    }
-
-    // The cache is the source of truth for the table geometry; refuse a cache
-    // that describes a different table rather than indexing past its rows.
-    const PleTableLayout& layout = ple_cache_->layout();
-    if (layout.table_rows != table.table_rows || layout.row_bytes != table.row_bytes ||
-        layout.rows_per_block == 0) {
-        throw std::runtime_error(
-            "Qwen4ExpMetalRunner: the attached PLE cache does not match the "
-            "per_layer_token_embd.weight geometry");
-    }
-
-    PleFetch fetch = ple_cache_->fetch(rows);
-    fetch.wait();
-    const auto& placements = fetch.placements();
-    for (std::size_t r = 0; r < rows.size(); ++r) {
-        const std::uint64_t row = rows[r];
-        const PleBlockPlacement* placement = nullptr;
-        for (const auto& p : placements) {
-            if (row >= p.first_row && row < p.first_row + layout.rows_per_block) {
-                placement = &p;
-                break;
-            }
-        }
-        if (placement == nullptr) {
-            throw std::runtime_error(
-                "Qwen4ExpMetalRunner: PLE cache fetch did not place the requested row");
-        }
-        const auto* src =
-            static_cast<const std::uint8_t*>(ple_cache_->row_pointer(*placement, row));
-        dequantize_to_f32(table.type, src,
-                          out.data() + static_cast<std::ptrdiff_t>(r * row_elems),
-                          row_elems);
-    }
-}
-
 void Qwen4ExpMetalRunner::gather_ple_embeddings(const std::vector<std::int32_t>& seq,
                                                 std::uint32_t start_pos,
-                                                std::uint32_t n_tokens,
-                                                std::vector<std::vector<float>>& out) const {
+                                                std::uint32_t n_tokens) const {
     const std::uint32_t ple_heads = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
     const std::uint32_t ple_dim = ple_heads * cfg_.ple_embd_per_layer;
-    out.resize(n_tokens);
-    if (ple_dim == 0) {
+    const std::uint32_t row_elems = cfg_.ple_embd_per_layer;
+    if (ple_dim == 0 || n_tokens == 0) {
         return;
     }
-    const std::uint64_t table_rows = weights_.ple_table().table_rows;
-    if (table_rows == 0) {
+    const auto& table = weights_.ple_table();
+    if (table.table_rows == 0) {
         return;
     }
-    std::vector<std::uint64_t> rows64(ple_heads);
+    if (!table.valid()) {
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner: tensor not bound: per_layer_token_embd.weight");
+    }
+
+    // Size the reused staging on the calling thread; the gather workers below
+    // (async PLE worker and/or parallel token threads) only write disjoint
+    // rows into it and never reallocate.
+    const auto rows_all = ple_staging_.ensure_rows(n_tokens, ple_heads);
+    (void)ple_staging_.ensure_values(n_tokens, ple_dim);
+    std::uint16_t* values = ple_staging_.values().data();
+
     for (std::uint32_t t = 0; t < n_tokens; ++t) {
-        const auto rows = ple_rows_for(cfg_, seq, start_pos + t);
+        std::uint64_t* dst = rows_all.data() + static_cast<std::size_t>(t) * ple_heads;
+        ple_rows_for_token(cfg_, seq, start_pos + t, dst);
         for (std::uint32_t h = 0; h < ple_heads; ++h) {
-            if (rows[h] >= table_rows) {
+            if (dst[h] >= table.table_rows) {
                 throw std::out_of_range(
-                    "Qwen4ExpMetalRunner: PLE row " + std::to_string(rows[h]) +
-                    " is past the table's " + std::to_string(table_rows) + " rows");
+                    "Qwen4ExpMetalRunner: PLE row " + std::to_string(dst[h]) +
+                    " is past the table's " + std::to_string(table.table_rows) + " rows");
             }
-            rows64[h] = rows[h];
         }
-        gather_ple_rows(rows64, cfg_.ple_embd_per_layer, out[t]);
+    }
+
+    // One fetch for the whole chunk when a cache is attached (the cache
+    // dedups blocks and stays single-fetch-at-a-time); refuse a cache that
+    // describes a different table before any lookup.
+    PleFetch fetch;
+    const std::vector<PleBlockPlacement>* placements = nullptr;
+    const PleTableLayout* layout = nullptr;
+    if (ple_cache_ != nullptr) {
+        layout = &ple_cache_->layout();
+        if (layout->table_rows != table.table_rows || layout->row_bytes != table.row_bytes ||
+            layout->rows_per_block == 0) {
+            throw std::runtime_error(
+                "Qwen4ExpMetalRunner: the attached PLE cache does not match the "
+                "per_layer_token_embd.weight geometry");
+        }
+        fetch = ple_cache_->fetch(rows_all);
+        fetch.wait();
+        placements = &fetch.placements();
+    }
+
+    auto cached_src = [&](std::uint64_t row) -> const std::uint8_t* {
+        for (const auto& p : *placements) {
+            if (row >= p.first_row && row < p.first_row + layout->rows_per_block) {
+                return static_cast<const std::uint8_t*>(ple_cache_->row_pointer(p, row));
+            }
+        }
+        throw std::runtime_error(
+            "Qwen4ExpMetalRunner: PLE cache fetch did not place the requested row");
+    };
+
+    // Per-worker scratch (raw row + FP32 dequant temp) is allocated once per
+    // worker, never per token.
+    auto gather_token = [&](std::uint32_t t, std::uint8_t* raw, float* tmp) {
+        std::uint16_t* dst =
+            values + static_cast<std::size_t>(t) * ple_dim;
+        for (std::uint32_t h = 0; h < ple_heads; ++h) {
+            const std::uint64_t r =
+                rows_all[static_cast<std::size_t>(t) * ple_heads + h];
+            const std::uint8_t* src = nullptr;
+            if (placements != nullptr) {
+                src = cached_src(r);
+            } else {
+                weights_.read_ple_rows_raw(r, 1, raw);
+                src = raw;
+            }
+            dequantize_to_f32(table.type, src, tmp, row_elems);
+            std::uint16_t* row_dst = dst + static_cast<std::size_t>(h) * row_elems;
+            for (std::uint32_t i = 0; i < row_elems; ++i) {
+                row_dst[i] = f32_to_f16_bits(tmp[i]);
+            }
+        }
+    };
+
+    std::uint32_t n_workers = 1;
+    if (n_tokens >= 32) {
+        const std::uint32_t hc = std::thread::hardware_concurrency();
+        n_workers = std::min<std::uint32_t>(hc > 0 ? hc : 4u, 8u);
+        n_workers = std::min(n_workers, n_tokens);
+    }
+    if (n_workers <= 1) {
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(table.row_bytes));
+        std::vector<float> tmp(row_elems);
+        for (std::uint32_t t = 0; t < n_tokens; ++t) {
+            gather_token(t, raw.data(), tmp.data());
+        }
+        return;
+    }
+
+    std::vector<std::exception_ptr> errors(n_workers);
+    std::vector<std::thread> workers;
+    workers.reserve(n_workers);
+    for (std::uint32_t w = 0; w < n_workers; ++w) {
+        const std::uint32_t begin = n_tokens * w / n_workers;
+        const std::uint32_t end = n_tokens * (w + 1) / n_workers;
+        workers.emplace_back([&, w, begin, end]() {
+            try {
+                std::vector<std::uint8_t> raw(static_cast<std::size_t>(table.row_bytes));
+                std::vector<float> tmp(row_elems);
+                for (std::uint32_t t = begin; t < end; ++t) {
+                    gather_token(t, raw.data(), tmp.data());
+                }
+            } catch (...) {
+                errors[w] = std::current_exception();
+            }
+        });
+    }
+    for (auto& th : workers) th.join();
+    for (const auto& err : errors) {
+        if (err) std::rethrow_exception(err);
     }
 }
 
 void Qwen4ExpMetalRunner::start_async_ple_gather(std::vector<std::int32_t> seq,
                                                  std::uint32_t start_pos,
-                                                 std::uint32_t n_tokens,
-                                                 std::vector<std::vector<float>>& out) {
+                                                 std::uint32_t n_tokens) {
     // Ensure at most one job is ever in flight (PleTableCache invariant).
     drain_async_ple_gather();
     if (!ple_worker_thread_.joinable()) {
@@ -2279,12 +2398,23 @@ void Qwen4ExpMetalRunner::start_async_ple_gather(std::vector<std::int32_t> seq,
             }
         });
     }
+    // Grow the reused staging here, on the launching thread, so the worker
+    // only writes into already-sized storage and never reallocates under
+    // the trunk work that overlaps the gather.
+    {
+        const std::uint32_t ple_heads = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
+        const std::uint32_t ple_dim = ple_heads * cfg_.ple_embd_per_layer;
+        if (ple_dim > 0 && n_tokens > 0 && weights_.ple_table().table_rows > 0) {
+            (void)ple_staging_.ensure_rows(n_tokens, ple_heads);
+            (void)ple_staging_.ensure_values(n_tokens, ple_dim);
+        }
+    }
     ++async_ple_gather_jobs_;
     {
         std::lock_guard<std::mutex> lock(ple_worker_mu_);
         ple_worker_error_ = nullptr;
-        ple_worker_job_ = [this, s = std::move(seq), start_pos, n_tokens, &out]() {
-            gather_ple_embeddings(s, start_pos, n_tokens, out);
+        ple_worker_job_ = [this, s = std::move(seq), start_pos, n_tokens]() {
+            gather_ple_embeddings(s, start_pos, n_tokens);
         };
         ple_worker_has_job_ = true;
     }
@@ -2330,9 +2460,9 @@ void Qwen4ExpMetalRunner::shutdown_ple_worker() noexcept {
 }
 
 void Qwen4ExpMetalRunner::run_ple_sublayer(std::uint32_t layer, std::uint32_t n_tokens,
-                                          const std::vector<std::vector<float>>& emb,
                                           std::vector<float>& conv_hist) {
-    if (n_tokens == 0 || ple_conv_scratch_ == nullptr || emb.size() < n_tokens) {
+    const std::span<const std::uint16_t> emb = ple_staging_.values();
+    if (n_tokens == 0 || ple_conv_scratch_ == nullptr) {
         return;
     }
     // The host prep below reads the Hyper-Connection streams, which a deferred
@@ -2347,7 +2477,7 @@ void Qwen4ExpMetalRunner::run_ple_sublayer(std::uint32_t layer, std::uint32_t n_
                                            : cfg_.ple_table_rows());
     pcfg.stream_dim = d;
     const std::uint32_t ple_dim = pcfg.n_embd();
-    if (ple_dim == 0) {
+    if (ple_dim == 0 || emb.size() < static_cast<std::size_t>(n_tokens) * ple_dim) {
         return;
     }
 
@@ -2373,9 +2503,10 @@ void Qwen4ExpMetalRunner::run_ple_sublayer(std::uint32_t layer, std::uint32_t n_
 
         if (prof.enabled()) prof.start();
         for (std::uint32_t t = 0; t < b; ++t) {
-            const auto& row = emb[t0 + t];
+            const std::uint16_t* row =
+                emb.data() + static_cast<std::size_t>(t0 + t) * ple_dim;
             for (std::uint32_t i = 0; i < ple_dim; ++i) {
-                emb_dev[i * b + t] = i < row.size() ? row[i] : 0.0f;
+                emb_dev[i * b + t] = f16_bits_to_f32(row[i]);
             }
             const std::uint16_t* src = stream_bits + static_cast<std::size_t>(t0 + t) * H;
             for (std::uint32_t c = 0; c < H; ++c) {
@@ -2430,15 +2561,28 @@ void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tok
     res.expert_cache = pool_->expert_cache_buffer().native_buffer();
     res.expert_cache_offset = 0;
     res.staging_ring = pool_->staging_ring_buffer().native_buffer();
-    const bool mode_a = n_tokens >= kModeBMaxTokens;
+    // Adaptive Mode-A policy (#360): cross-layer prefetch activates once the
+    // expected distinct routed experts reach the policy density; speculative
+    // verify stays on Mode-B to preserve draft/anchor isolation.
+    const bool mode_a =
+        !verify_no_admit_ && !verify_record_replay_ &&
+        plan_adaptive_mode_a(n_tokens, cfg_.n_experts, cfg_.top_k_experts,
+                             pool_->budget().staging_slots_per_side)
+            .use_mode_a;
     // Mode A double-buffers the ring side per layer; Mode B keeps side 0.
     res.staging_ring_offset = ring_side_offset(mode_a ? (layer & 1u) : 0u);
     res.slot_table = scratch_.native_buffer();
     res.slot_table_offset = layers_[layer].slot_table_offset;
     res.slot_stride_bytes = pool_->slot_stride_bytes();
     res.cache_is_soa = pool_->soa_repack_enabled();
-    res.prepare_experts = [this, layer, mode_a](std::span<const std::uint32_t> routed) {
-        prepare_experts(layer, routed, mode_a);
+    const bool staging_soa =
+        should_repack_mode_a_staging_soa(mode_a, pool_->soa_repack_enabled(), n_tokens);
+    res.staging_is_soa = staging_soa;
+    if (mode_a) {
+        staging_soa ? ++mode_a_staging_soa_dispatches_ : ++mode_a_staging_aos_dispatches_;
+    }
+    res.prepare_experts = [this, layer, mode_a, staging_soa](std::span<const std::uint32_t> routed) {
+        prepare_experts(layer, routed, mode_a, staging_soa);
     };
     res.wait_experts = [this]() { wait_experts(); };
     res.defer_ffn_commit = [this](void* cmd, std::string_view stage) {
@@ -2473,6 +2617,7 @@ void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tok
         return std::find(last_layer_misses_.begin(), last_layer_misses_.end(), eid) !=
                last_layer_misses_.end();
     };
+    res.on_split_wave_dispatch = [this]() { ++mode_b_split_wave_dispatches_; };
     res.moe_topk = &moe_topk_;
     res.n_layers = n_trunk_;
 
@@ -2537,10 +2682,19 @@ void Qwen4ExpMetalRunner::run_moe_experts(std::uint32_t layer, std::uint32_t n_t
     wait_experts();
     if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.io_wait"));
     // Mode A alternates ring sides per layer; Mode B keeps side 0.
-    const std::uint32_t ring_side =
-        n_tokens >= kModeBMaxTokens ? (layer & 1u) : 0u;
+    const bool mode_a =
+        !verify_no_admit_ && !verify_record_replay_ &&
+        plan_adaptive_mode_a(n_tokens, cfg_.n_experts, cfg_.top_k_experts,
+                             pool_->budget().staging_slots_per_side)
+            .use_mode_a;
+    const std::uint32_t ring_side = mode_a ? (layer & 1u) : 0u;
     const std::uint32_t fwd_k =
         (n_tokens == 1u && active_k > 0u && active_k < top_k) ? active_k : top_k;
+    const bool staging_soa =
+        should_repack_mode_a_staging_soa(mode_a, pool_->soa_repack_enabled(), n_tokens);
+    if (mode_a) {
+        staging_soa ? ++mode_a_staging_soa_dispatches_ : ++mode_a_staging_aos_dispatches_;
+    }
     moe_kernels_.encode_moe_forward(
         enc, to_metal_quant(lv.ssm.expert_layout.gate_type),
         to_metal_quant(lv.ssm.expert_layout.down_type), metal::MoEActivation::SwiGLU,
@@ -2552,7 +2706,9 @@ void Qwen4ExpMetalRunner::run_moe_experts(std::uint32_t layer, std::uint32_t n_t
         sb, off_topk_weights_, sb, off_moe_miss_out_, sb, off_moe_scratch_, n_tokens,
         cfg_.n_experts, fwd_k, d, cfg_.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/false,
         /*topk_slots_buf=*/nullptr, /*topk_slots_offset=*/0, /*force_prefill=*/false,
-        pool_->soa_repack_enabled());
+        pool_->soa_repack_enabled(), /*skip_reduce=*/false, /*reduce_ids_buf=*/nullptr,
+        /*reduce_ids_offset=*/0,
+        /*staging_is_soa=*/staging_soa);
     if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.experts_encode"));
     kernels_.encode_barrier(enc);
 
@@ -2596,7 +2752,8 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
         } else {
             cmd = kernels_.new_command_buffer();
         }
-        enc = kernels_.begin_concurrent_compute_encoder(cmd);
+        enc = n_tokens > 8u ? kernels_.begin_compute_encoder(cmd)
+                            : kernels_.begin_concurrent_compute_encoder(cmd);
     }
     if (prof.enabled()) prof.start();
 
@@ -2705,14 +2862,12 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     if (!can_fuse_router) {
         if (prof.enabled()) prof.start();
         for (std::uint32_t t = 0; t < n_tokens; ++t) {
-            const auto topk = compute_router_topk(
+            compute_router_topk_into(
                 std::span<const float>(router_logits + static_cast<std::size_t>(t) * cfg_.n_experts,
                                        cfg_.n_experts),
-                cfg_.top_k_experts, /*renormalize=*/true);
-            for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
-                ids[static_cast<std::size_t>(t) * cfg_.top_k_experts + k] = topk.ids[k];
-                ws[static_cast<std::size_t>(t) * cfg_.top_k_experts + k] = topk.weights[k];
-            }
+                cfg_.top_k_experts, /*renormalize=*/true,
+                ids + static_cast<std::size_t>(t) * cfg_.top_k_experts,
+                ws + static_cast<std::size_t>(t) * cfg_.top_k_experts);
         }
         if (prof.enabled()) prof.lap(mode + "moe.router_topk");
     }
@@ -2746,22 +2901,33 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     // Resolve the routed experts now; the NVMe loads overlap with the second
     // command buffer's encode and are waited on only before the MoE dispatch.
     if (prof.enabled()) prof.start();
+    const bool mode_a =
+        !verify_no_admit_ && !verify_record_replay_ &&
+        plan_adaptive_mode_a(n_tokens, cfg_.n_experts, cfg_.top_k_experts,
+                             pool_->budget().staging_slots_per_side)
+            .use_mode_a;
+    const bool staging_soa =
+        should_repack_mode_a_staging_soa(mode_a, pool_->soa_repack_enabled(), n_tokens);
     prepare_experts(
         layer,
         std::span<const std::uint32_t>(ids,
                                        static_cast<std::size_t>(n_tokens) * layer_k),
-        n_tokens >= kModeBMaxTokens);
+        mode_a, staging_soa);
     if (prof.enabled()) prof.lap(mode + "moe.expert_prepare");
 
     // Second command buffer: shared expert + routed MoE -> HC update (FFN).
-    if (n_tokens <= 8) {
+    // Mode-B async split-wave overlap runs for both small-M (n_tokens <= 8)
+    // and medium Mode-B turns (n_tokens >= 9 below the adaptive Mode-A cutoff,
+    // where prepare_experts leaves pending_io_event_ non-zero; #364).
+    const bool can_join_ffn = (n_tokens <= 8);
+    if (pending_io_event_ != 0u) {
         const TensorSlice shexp_projs[2] = {lv.shexp_gate, lv.shexp_up};
         const std::size_t shexp_y[2] = {off_shexp_gate_, off_shexp_up_};
         const std::uint32_t fwd_k =
             (n_tokens == 1u && layer_k > 0u && layer_k < cfg_.top_k_experts)
                 ? layer_k
                 : cfg_.top_k_experts;
-        if (pending_io_event_ != 0u) {
+        {
             const std::uint64_t io_ev = pending_io_event_;
             bool split_waves = false;
             {
@@ -2809,6 +2975,7 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
                                                   sb, off_shared_out_, n_tokens, d,
                                                   /*io_is_f16=*/true);
             if (split_waves) {
+                ++mode_b_split_wave_dispatches_;
                 kernels_.encode_barrier(enc);
                 moe_kernels_.encode_moe_forward(
                     enc, to_metal_quant(lv.ssm.expert_layout.gate_type),
@@ -2882,12 +3049,23 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
                     enc, hcfg, lv.hc_ffn, streams_.native_buffer(), sb, n_tokens, 0, off_moe_out_);
             }
             if (prof.enabled()) prof.lap(mode + "ffn.hc_update_encode");
-            if (joined_cmd_ != nullptr) reap_deferred();
-            joined_cmd_ = cmd2;
-            joined_enc_ = enc;
+            if (can_join_ffn) {
+                if (joined_cmd_ != nullptr) reap_deferred();
+                joined_cmd_ = cmd2;
+                joined_enc_ = enc;
+            } else {
+                kernels_.end_compute_encoder(enc);
+                if (prof.enabled()) {
+                    prof.lap_gpu(mode + "attn.wave2_gpu", kernels_.commit_and_wait_gpu_ms(cmd2));
+                } else {
+                    kernels_.commit_and_wait(cmd2);
+                }
+            }
             return;
         }
+    }
 
+    if (can_join_ffn) {
         // All-hit Phase 2: leave cmd and enc open so layer l+1 appends its Phase 1 directly.
         cmd = kernels_.new_command_buffer();
         enc = kernels_.begin_concurrent_compute_encoder(cmd);
@@ -2908,7 +3086,10 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     }
 
     cmd = kernels_.new_command_buffer();
-    enc = kernels_.begin_concurrent_compute_encoder(cmd);
+    // Prefill MoE uses dispatchThreadgroupsWithIndirectBuffer; use a serial
+    // compute encoder so Metal orders indirect-arg writes before dispatch (#370).
+    enc = n_tokens > 8u ? kernels_.begin_compute_encoder(cmd)
+                        : kernels_.begin_concurrent_compute_encoder(cmd);
 
     run_moe_experts(layer, n_tokens, off_x_ffn_, lv.slot_table_offset, enc, layer_k);
     kernels_.encode_barrier(enc);
@@ -2938,7 +3119,12 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
     const std::size_t H = static_cast<std::size_t>(hc) * d;
     StageProfiler& prof = StageProfiler::instance();
     chunk_had_miss_ = false;
-    const bool mode_a = T >= kModeBMaxTokens;
+    // Adaptive Mode-A policy (#360): cross-layer prefetch activates once the
+    // expected distinct routed experts reach the shared policy density.
+    // Speculative verify stays on Mode-B to preserve draft/anchor isolation.
+    const auto mode_a_plan = plan_adaptive_mode_a(
+        T, cfg_.n_experts, cfg_.top_k_experts, pool_->budget().staging_slots_per_side);
+    const bool mode_a = !verify_no_admit_ && !verify_record_replay_ && mode_a_plan.use_mode_a;
     // Always reap any deferred FFN command buffer before the CPU overwrites
     // `streams_` with this chunk's embeddings (no-op when already reaped).
     reap_deferred();
@@ -2949,7 +3135,7 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
     if (use_elastic) {
         elastic_staging_ = ExpertCache::ElasticStagingScope(
             pool_->expert_cache(),
-            mode_a ? pool_->budget().staging_slots_per_side
+            mode_a ? mode_a_plan.staging_slots_per_side
                    : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
                                pool_->budget().staging_slots_per_side}),
             /*double_buffered=*/mode_a);
@@ -2960,21 +3146,30 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
     // If this call owns elastic_staging_, drain joined/deferred GPU work and
-    // async expert I/O BEFORE elastic_reset releases the staging slots.
+    // async expert I/O BEFORE elastic_reset releases the staging slots. Also
+    // drain on exception unwinding so Wave 1/Wave 2 events and pending I/O
+    // batches never leak or deadlock on abort/error (#364).
     struct JoinedDrain {
         Qwen4ExpMetalRunner* self;
         bool own;
+        int uncaught;
         ~JoinedDrain() {
-            if (own) {
+            if (own || std::uncaught_exceptions() > uncaught) {
                 try {
                     self->reap_deferred();
                 } catch (...) {
                 }
+                try {
+                    self->wait_experts();
+                } catch (...) {
+                }
             }
         }
-    } joined_drain{this, use_elastic};
+    } joined_drain{this, use_elastic, std::uncaught_exceptions()};
     if (mode_a) {
-        start_prefetch(0, 0);
+        const bool staging_soa =
+            should_repack_mode_a_staging_soa(mode_a, pool_->soa_repack_enabled(), T);
+        start_prefetch(0, 0, staging_soa);
     }
     // If the chunk unwinds with a prefetch in flight, finish its writes before
     // the ring can be reused.
@@ -2995,11 +3190,10 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
     // When async gathering is enabled (#354), NVMe preads run on the dedicated
     // background worker while token embeddings are loaded and earlier trunk
     // layers execute on Metal; we synchronize immediately before the first PLE
-    // sublayer consumes `ple_emb`.
+    // sublayer consumes the staging rows.
     const std::uint32_t ple_heads = (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram;
     const std::uint32_t ple_dim = ple_heads * cfg_.ple_embd_per_layer;
     const std::uint64_t ple_table_rows = weights_.ple_table().table_rows;
-    std::vector<std::vector<float>> ple_emb(T);
     bool ple_gather_pending = false;
     struct PleGatherGuard {
         Qwen4ExpMetalRunner* self;
@@ -3013,11 +3207,11 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
     } ple_gather_guard{this, &ple_gather_pending};
     if (ple_dim > 0 && ple_table_rows > 0) {
         if (async_ple_gather_) {
-            start_async_ple_gather(seq, start_pos, T, ple_emb);
+            start_async_ple_gather(seq, start_pos, T);
             ple_gather_pending = true;
         } else {
             if (prof.enabled()) prof.start();
-            gather_ple_embeddings(seq, start_pos, T, ple_emb);
+            gather_ple_embeddings(seq, start_pos, T);
             if (prof.enabled()) prof.lap(stage_name(T, "ple_gather"));
         }
     }
@@ -3066,7 +3260,7 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
                 if (prof.enabled()) prof.lap(stage_name(T, "ple_gather_wait"));
                 ple_gather_pending = false;
             }
-            run_ple_sublayer(l, T, ple_emb, state.ple_conv[l]);
+            run_ple_sublayer(l, T, state.ple_conv[l]);
         }
 
         if (layers_[l].is_full_attention) {
@@ -3114,14 +3308,14 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32(
     }
 
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
-    const bool elastic_mode_a = T >= kModeBMaxTokens;
     if (use_elastic) {
+        const std::uint32_t max_chunk = std::min(max_chunk_tokens_, T);
+        const auto mode_a_plan = plan_adaptive_mode_a(
+            max_chunk, cfg_.n_experts, cfg_.top_k_experts,
+            pool_->budget().staging_slots_per_side);
         elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(),
-            elastic_mode_a ? pool_->budget().staging_slots_per_side
-                           : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
-                                       pool_->budget().staging_slots_per_side}),
-            /*double_buffered=*/elastic_mode_a);
+            pool_->expert_cache(), mode_a_plan.staging_slots_per_side,
+            /*double_buffered=*/mode_a_plan.use_mode_a);
     }
     struct ElasticReset {
         ExpertCache::ElasticStagingScope& s;
@@ -3129,19 +3323,26 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32(
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
     // If this call owns elastic_staging_, drain joined/deferred GPU work and
-    // async expert I/O BEFORE elastic_reset releases the staging slots.
+    // async expert I/O BEFORE elastic_reset releases the staging slots. Also
+    // drain on exception unwinding so Wave 1/Wave 2 events and pending I/O
+    // batches never leak or deadlock on abort/error (#364).
     struct JoinedDrain {
         Qwen4ExpMetalRunner* self;
         bool own;
+        int uncaught;
         ~JoinedDrain() {
-            if (own) {
+            if (own || std::uncaught_exceptions() > uncaught) {
                 try {
                     self->reap_deferred();
                 } catch (...) {
                 }
+                try {
+                    self->wait_experts();
+                } catch (...) {
+                }
             }
         }
-    } joined_drain{this, use_elastic};
+    } joined_drain{this, use_elastic, std::uncaught_exceptions()};
 
     std::uint32_t offset = 0;
     std::uint32_t last_chunk = 0;
@@ -3206,14 +3407,14 @@ std::vector<metal::TopKCandidate> Qwen4ExpMetalRunner::eval_topk_f32(
     }
 
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
-    const bool elastic_mode_a = T >= kModeBMaxTokens;
     if (use_elastic) {
+        const std::uint32_t max_chunk = std::min(max_chunk_tokens_, T);
+        const auto mode_a_plan = plan_adaptive_mode_a(
+            max_chunk, cfg_.n_experts, cfg_.top_k_experts,
+            pool_->budget().staging_slots_per_side);
         elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(),
-            elastic_mode_a ? pool_->budget().staging_slots_per_side
-                           : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
-                                       pool_->budget().staging_slots_per_side}),
-            /*double_buffered=*/elastic_mode_a);
+            pool_->expert_cache(), mode_a_plan.staging_slots_per_side,
+            /*double_buffered=*/mode_a_plan.use_mode_a);
     }
     struct ElasticReset {
         ExpertCache::ElasticStagingScope& s;
@@ -3299,14 +3500,14 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_and_streams_f32(
     out_token_streams.resize(static_cast<std::size_t>(T) * H);
 
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
-    const bool elastic_mode_a = T >= kModeBMaxTokens;
     if (use_elastic) {
+        const std::uint32_t max_chunk = std::min(max_chunk_tokens_, T);
+        const auto mode_a_plan = plan_adaptive_mode_a(
+            max_chunk, cfg_.n_experts, cfg_.top_k_experts,
+            pool_->budget().staging_slots_per_side);
         elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(),
-            elastic_mode_a ? pool_->budget().staging_slots_per_side
-                           : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
-                                       pool_->budget().staging_slots_per_side}),
-            /*double_buffered=*/elastic_mode_a);
+            pool_->expert_cache(), mode_a_plan.staging_slots_per_side,
+            /*double_buffered=*/mode_a_plan.use_mode_a);
     }
     struct ElasticReset {
         ExpertCache::ElasticStagingScope& s;
@@ -3314,19 +3515,26 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_and_streams_f32(
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
     // If this call owns elastic_staging_, drain joined/deferred GPU work and
-    // async expert I/O BEFORE elastic_reset releases the staging slots.
+    // async expert I/O BEFORE elastic_reset releases the staging slots. Also
+    // drain on exception unwinding so Wave 1/Wave 2 events and pending I/O
+    // batches never leak or deadlock on abort/error (#364).
     struct JoinedDrain {
         Qwen4ExpMetalRunner* self;
         bool own;
+        int uncaught;
         ~JoinedDrain() {
-            if (own) {
+            if (own || std::uncaught_exceptions() > uncaught) {
                 try {
                     self->reap_deferred();
                 } catch (...) {
                 }
+                try {
+                    self->wait_experts();
+                } catch (...) {
+                }
             }
         }
-    } joined_drain{this, use_elastic};
+    } joined_drain{this, use_elastic, std::uncaught_exceptions()};
 
     std::uint32_t offset = 0;
     std::uint32_t last_chunk = 0;
@@ -3775,11 +3983,15 @@ std::vector<metal::TopKCandidate> Qwen4ExpMetalRunner::eval_topk_verify_batch(
     }
 
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
-    const bool elastic_mode_a = T >= kModeBMaxTokens;
     if (use_elastic) {
+        const auto mode_a_plan = plan_adaptive_mode_a(
+            T, cfg_.n_experts, cfg_.top_k_experts,
+            pool_->budget().staging_slots_per_side);
+        const bool elastic_mode_a =
+            !verify_no_admit_ && !verify_record_replay_ && mode_a_plan.use_mode_a;
         elastic_staging_ = ExpertCache::ElasticStagingScope(
             pool_->expert_cache(),
-            elastic_mode_a ? pool_->budget().staging_slots_per_side
+            elastic_mode_a ? mode_a_plan.staging_slots_per_side
                            : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
                                        pool_->budget().staging_slots_per_side}),
             /*double_buffered=*/elastic_mode_a);
@@ -3929,21 +4141,22 @@ std::size_t Qwen4ExpMetalRunner::admit_accepted_verify_experts(std::uint32_t acc
             // Stream real expert weights + background SoA repack asynchronously
             // so I/O overlaps with rollback and the next draft round; drained
             // before the next target verify/decode reads ExpertCache.
-            auto batch = submit_expert_loads(l, items, /*ring_side=*/0u);
+            std::vector<std::uint32_t> slots;
             if (pool_->soa_repack_enabled()) {
-                std::vector<std::uint32_t> slots;
                 slots.reserve(items.size());
                 for (const auto& it : items) {
                     if (it.pool_id == 0u) slots.push_back(it.slot_index);
                 }
-                if (!slots.empty()) {
-                    batch.set_on_complete([this, l, slots = std::move(slots)]() {
-                        for (const std::uint32_t slot : slots) {
-                            (void)pool_->repack_expert_slot_soa(l, slot);
-                        }
-                    });
-                }
             }
+            // Repack on the finishing I/O worker (#362); drain_pending_admits
+            // -> Batch::wait() blocks until the callback has finished.
+            auto batch = submit_expert_loads(
+                l, items, /*ring_side=*/0u, [this, l, slots = std::move(slots)](bool ok) mutable {
+                    if (!ok) return;
+                    for (const std::uint32_t slot : slots) {
+                        (void)pool_->repack_expert_slot_soa(l, slot);
+                    }
+                });
             pending_admit_by_layer_[l] = std::move(batch);
             has_pending_admits_ = true;
             admitted += items.size();
@@ -3967,14 +4180,14 @@ void Qwen4ExpMetalRunner::eval_chunk_only_f32(std::span<const std::int32_t> toke
             "Qwen4ExpMetalRunner::eval_chunk_only_f32: exceeds state capacity");
     }
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
-    const bool elastic_mode_a = T >= kModeBMaxTokens;
     if (use_elastic) {
+        const std::uint32_t max_chunk = std::min(max_chunk_tokens_, T);
+        const auto mode_a_plan = plan_adaptive_mode_a(
+            max_chunk, cfg_.n_experts, cfg_.top_k_experts,
+            pool_->budget().staging_slots_per_side);
         elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(),
-            elastic_mode_a ? pool_->budget().staging_slots_per_side
-                           : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
-                                       pool_->budget().staging_slots_per_side}),
-            /*double_buffered=*/elastic_mode_a);
+            pool_->expert_cache(), mode_a_plan.staging_slots_per_side,
+            /*double_buffered=*/mode_a_plan.use_mode_a);
     }
     struct ElasticReset {
         ExpertCache::ElasticStagingScope& s;
@@ -3982,19 +4195,26 @@ void Qwen4ExpMetalRunner::eval_chunk_only_f32(std::span<const std::int32_t> toke
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
     // If this call owns elastic_staging_, drain joined/deferred GPU work and
-    // async expert I/O BEFORE elastic_reset releases the staging slots.
+    // async expert I/O BEFORE elastic_reset releases the staging slots. Also
+    // drain on exception unwinding so Wave 1/Wave 2 events and pending I/O
+    // batches never leak or deadlock on abort/error (#364).
     struct JoinedDrain {
         Qwen4ExpMetalRunner* self;
         bool own;
+        int uncaught;
         ~JoinedDrain() {
-            if (own) {
+            if (own || std::uncaught_exceptions() > uncaught) {
                 try {
                     self->reap_deferred();
                 } catch (...) {
                 }
+                try {
+                    self->wait_experts();
+                } catch (...) {
+                }
             }
         }
-    } joined_drain{this, use_elastic};
+    } joined_drain{this, use_elastic, std::uncaught_exceptions()};
 
     std::uint32_t offset = 0;
     std::uint32_t last_chunk = 0;
@@ -4619,13 +4839,25 @@ void Qwen4ExpMetalRunner::run_nextn_body_metal_on_device(
                 }
             }
             if (!loads.empty()) {
-                auto batch = submit_expert_loads(nextn_.layer_idx, loads, 0u);
-                batch.wait();
+                // SoA repacking runs on the finishing I/O worker (#362);
+                // batch.wait() blocks until it completes, before the GPU
+                // dispatch below consumes the slots.
+                std::vector<std::uint32_t> soa_slots;
                 if (nextn_soa) {
+                    soa_slots.reserve(loads.size());
                     for (const auto& it : loads) {
-                        (void)pool_->repack_expert_slot_soa(nextn_.layer_idx, it.slot_index);
+                        soa_slots.push_back(it.slot_index);
                     }
                 }
+                auto batch = submit_expert_loads(
+                    nextn_.layer_idx, loads, 0u,
+                    [this, slots = std::move(soa_slots)](bool ok) mutable {
+                        if (!ok) return;
+                        for (const std::uint32_t slot : slots) {
+                            (void)pool_->repack_expert_slot_soa(nextn_.layer_idx, slot);
+                        }
+                    });
+                batch.wait();
             }
         }
     } else {

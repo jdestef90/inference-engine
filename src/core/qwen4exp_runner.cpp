@@ -892,6 +892,19 @@ std::vector<float> Qwen4ExpWeights::read_rows(std::string_view name, std::uint64
     return out;
 }
 
+void Qwen4ExpWeights::read_ple_rows_raw(std::uint64_t row0, std::uint64_t n_rows,
+                                        std::uint8_t* dst) const {
+    if (!ple_table_.valid()) {
+        throw std::runtime_error("Qwen4ExpWeights: PLE table is not bound");
+    }
+    if (n_rows == 0 || row0 + n_rows > ple_table_.table_rows) {
+        throw std::out_of_range("Qwen4ExpWeights: PLE row range out of bounds");
+    }
+    ScopedFd fd(ple_table_.path);
+    pread_exact(fd.fd, dst, static_cast<std::size_t>(n_rows * ple_table_.row_bytes),
+                ple_table_.file_offset + row0 * ple_table_.row_bytes);
+}
+
 Qwen4ExpExpertWeights Qwen4ExpWeights::read_expert(std::uint32_t layer,
                                                    std::uint32_t expert_id) const {
     const auto& lay = expert_layout(layer);

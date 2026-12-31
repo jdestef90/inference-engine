@@ -189,6 +189,17 @@ public:
     // GPU is the only waiter, so blocking drains stay at zero.
     std::uint64_t io_drains() const { return io_drains_; }
     std::uint64_t io_blocking_drains() const { return io_blocking_drains_; }
+    // Number of medium/multi-token Mode-B miss layers that overlapped Wave 1
+    // cached routed experts with Wave 2 async streaming/repacking (#363).
+    std::uint64_t mode_b_split_wave_dispatches() const { return mode_b_split_wave_dispatches_; }
+    // Number of Mode-A gather-GEMM dispatches using SoA vs AoS Prefill Staging
+    // Ring layout (#373).
+    std::uint64_t mode_a_staging_soa_dispatches() const noexcept {
+        return mode_a_staging_soa_dispatches_;
+    }
+    std::uint64_t mode_a_staging_aos_dispatches() const noexcept {
+        return mode_a_staging_aos_dispatches_;
+    }
 
     // Shared speculative-verify GDN rollback seam (#239).
     // Lazily allocated: 0 bytes and 0 decode overhead when inactive.
@@ -295,7 +306,8 @@ private:
         ExpertStreamer::Batch batch;
         std::vector<std::int32_t> ring_slot_of;
     };
-    ModeAPrefetch maybe_prefetch(std::uint32_t layer, std::uint32_t side);
+    ModeAPrefetch maybe_prefetch(std::uint32_t layer, std::uint32_t side,
+                                 bool staging_is_soa);
 
     // Per-layer router buffers. The classic path shares one set (with a
     // ping-pong slot table); deferred-miss decode gives every layer its own
@@ -319,7 +331,7 @@ private:
                           std::size_t weights_off, std::size_t moe_out_off,
                           std::uint32_t ring_side, std::size_t slot_table_off,
                           std::size_t slots_off, bool force_prefill = false,
-                          bool out_is_f16 = true);
+                          bool out_is_f16 = true, bool staging_is_soa = false);
     void encode_residual_adds(void* cmd, std::uint32_t chunk_n, bool add_moe_out,
                               bool add_moe_out2);
     void encode_hidden_tap_copy(void* enc, std::uint32_t layer_idx, std::uint32_t chunk_n);
@@ -345,7 +357,15 @@ private:
     ExpertStreamer::Batch submit_expert_loads(std::uint32_t layer,
                                               const std::vector<ExpertLoadItem>& items,
                                               std::uint32_t ring_side,
-                                              bool high_priority = false);
+                                              bool high_priority = false,
+                                              std::function<void(bool)> on_complete = {});
+    ExpertStreamer::Batch submit_mode_a_staging_loads(std::uint32_t layer,
+                                                      const std::vector<ExpertLoadItem>& items,
+                                                      std::uint32_t ring_side,
+                                                      bool high_priority,
+                                                      metal::SharedEventSync& event,
+                                                      std::uint64_t event_value,
+                                                      bool staging_is_soa);
 
     Qwen35Config cfg_;
     const ExpertStreamedModelPool* pool_ = nullptr;
@@ -358,6 +378,10 @@ private:
     metal::GatedDeltaNet gdn_;
     metal::MoEKernels moe_kernels_;
     metal::SharedEventSync shared_event_;
+    // Separate monotonic event for cross-layer Mode-A prefetches so a
+    // high-priority tail/fallback wave on layer l can never signal a higher
+    // value on shared_event_ and prematurely release layer l+1's prefetch wait.
+    metal::SharedEventSync prefetch_event_;
     // GPU-to-GPU ordering between Wave 1 (cmd1) and Wave 2 (cmd2) without a
     // blocking CPU wait; scratch_ is backed by an MTLHeap (untracked across
     // command buffers) (#277).
@@ -388,7 +412,11 @@ private:
     bool pending_io_ = false;
     std::uint64_t io_drains_ = 0;
     std::uint64_t io_blocking_drains_ = 0;
+    std::uint64_t mode_b_split_wave_dispatches_ = 0;
+    std::uint64_t mode_a_staging_soa_dispatches_ = 0;
+    std::uint64_t mode_a_staging_aos_dispatches_ = 0;
     bool pipeline_expert_io_ = true;
+    void drain_prefetch();
     void drain_pending_io();
     std::vector<ExpertStreamer::Batch> pending_admit_batches_;
     void drain_pending_admits();
@@ -439,7 +467,7 @@ private:
         off_ffn_gate_ = 0, off_ffn_up_ = 0, off_shared_out_ = 0, off_moe_out_ = 0,
         off_moe_out2_ = 0, off_moe_scratch_ = 0, off_topk_ids_ = 0, off_topk_weights_ = 0,
         off_slot_table_ = 0, off_wave2_slot_table_ = 0, off_prefill_wave_ids_ = 0,
-        off_router_candidates_ = 0,
+        off_prefill_wave2_ids_ = 0, off_router_candidates_ = 0,
         off_topk_slots_ = 0, off_miss_flag_ = 0;
     std::size_t off_wave_ids_[2] = {0, 0};
     std::size_t off_wave_weights_[2] = {0, 0};

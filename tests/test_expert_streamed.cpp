@@ -673,6 +673,206 @@ TEST_SUITE("ExpertStreamer") {
         std::filesystem::remove(path);
     }
 
+    TEST_CASE("Batch::wait blocks until the completion callback finishes (#362)") {
+        // Mode-B SoA repacking runs inside the completion callback on an I/O
+        // worker. wait_experts()/drain must not return (and let the GPU, the
+        // next layer's cache admission, or runner destruction proceed) while
+        // that repack is still running.
+        const auto path = std::filesystem::temp_directory_path() / "m1infer_streamer_wait_cb_test.bin";
+        {
+            std::ofstream out(path, std::ios::binary);
+            std::vector<std::uint8_t> data(64 * 1024, 0xCD);
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        }
+        ExpertStreamer streamer(path, 2);
+        std::vector<std::uint8_t> buf(64 * 1024, 0);
+        auto batch = streamer.submit({{0, buf.data(), buf.size()}});
+        std::atomic<bool> cb_started{false};
+        std::atomic<bool> cb_release{false};
+        std::atomic<bool> cb_done{false};
+        batch.set_on_complete([&]() {
+            cb_started.store(true);
+            while (!cb_release.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            cb_done.store(true);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!cb_started.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        REQUIRE(cb_started.load());
+        std::atomic<bool> wait_returned{false};
+        std::thread waiter([&]() {
+            batch.wait();
+            wait_returned.store(true);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        CHECK_FALSE(wait_returned.load()); // callback still running: wait must block
+        CHECK_FALSE(cb_done.load());
+        cb_release.store(true);
+        waiter.join();
+        CHECK(wait_returned.load());
+        CHECK(cb_done.load());
+        std::filesystem::remove(path);
+    }
+
+    TEST_CASE("Batch completion callback exception is captured and rethrown by wait (#362)") {
+        // A throwing repack callback must neither terminate the worker thread
+        // nor vanish: wait() is the CPU sync point and must surface it.
+        const auto path = std::filesystem::temp_directory_path() / "m1infer_streamer_cb_exc_test.bin";
+        {
+            std::ofstream out(path, std::ios::binary);
+            std::vector<std::uint8_t> data(64 * 1024, 0xEF);
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        }
+        ExpertStreamer streamer(path, 2);
+        std::vector<std::uint8_t> buf(64 * 1024, 0);
+        auto batch = streamer.submit({{0, buf.data(), buf.size()}});
+        std::atomic<int> fired{0};
+        batch.set_on_complete([&]() {
+            fired.fetch_add(1);
+            throw std::runtime_error("repack boom");
+        });
+        CHECK_THROWS_AS(batch.wait(), std::runtime_error);
+        CHECK(fired.load() == 1);
+        // The worker survived: a later batch still completes and waits cleanly.
+        auto next = streamer.submit({{0, buf.data(), buf.size()}});
+        next.wait();
+        std::filesystem::remove(path);
+    }
+
+    TEST_CASE("pre-registered submit callback fires on a worker thread exactly once (#362)") {
+        // Mode-B admissions register the repack callback at submit time so it
+        // can never fire (and repack) on the calling/main thread when a fast
+        // batch finishes before a late set_on_complete registration.
+        const auto path = std::filesystem::temp_directory_path() / "m1infer_streamer_prereg_test.bin";
+        {
+            std::ofstream out(path, std::ios::binary);
+            std::vector<std::uint8_t> data(64 * 1024, 0x99);
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        }
+        ExpertStreamer streamer(path, 2);
+        std::vector<std::uint8_t> buf(64 * 1024, 0);
+        const std::thread::id main_tid = std::this_thread::get_id();
+        std::atomic<int> fired{0};
+        std::atomic<bool> on_worker{false};
+        auto batch = streamer.submit({{0, buf.data(), buf.size()}}, false, [&](bool) {
+            on_worker.store(std::this_thread::get_id() != main_tid);
+            fired.fetch_add(1);
+        });
+        batch.wait();
+        CHECK(fired.load() == 1);
+        CHECK(on_worker.load());
+        std::filesystem::remove(path);
+    }
+
+    TEST_CASE("Batch I/O error propagates through wait and callback fires once (#362)") {
+        const auto path = std::filesystem::temp_directory_path() / "m1infer_streamer_ioerr_test.bin";
+        {
+            std::ofstream out(path, std::ios::binary);
+            std::vector<std::uint8_t> data(64 * 1024, 0x42);
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        }
+        ExpertStreamer streamer(path, 2);
+        std::vector<std::uint8_t> buf(64 * 1024, 0);
+        auto batch = streamer.submit({{8ULL * 1024 * 1024, buf.data(), buf.size()}});
+        std::atomic<int> fired{0};
+        batch.set_on_complete([&]() { fired.fetch_add(1); });
+        CHECK_THROWS_AS(batch.wait(), std::runtime_error);
+        CHECK(fired.load() == 1);
+        std::filesystem::remove(path);
+    }
+
+    TEST_CASE("submit-time completion callback always runs on a worker, wait() "
+              "joins it, and errors/throws/destruction drain cleanly (#361)") {
+        // #361 (Qwen3.6 Mode-B SoA repack): the callback registered at submit
+        // time must run on an I/O worker thread (never inline on the caller,
+        // even when the batch finishes before any late registration could
+        // happen), Batch::wait() must not return until the callback body has
+        // finished (so drains/destruction cannot free state the worker is
+        // still repacking through), a failed job must report ok=false, a
+        // throwing callback must surface through wait() without killing the
+        // worker, and destroying the streamer must drain pending callbacks.
+        const auto path = std::filesystem::temp_directory_path() / "m1infer_streamer_cb361.bin";
+        {
+            std::ofstream out(path, std::ios::binary);
+            std::vector<std::uint8_t> data(64 * 1024, 0xCD);
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        }
+        const auto main_tid = std::this_thread::get_id();
+        std::vector<std::uint8_t> buf(64 * 1024, 0);
+
+        {
+            ExpertStreamer streamer(path, 2);
+            std::atomic<bool> cb_ran{false};
+            std::atomic<bool> cb_done{false};
+            std::atomic<bool> cb_ok{false};
+            std::atomic<std::thread::id> cb_tid{};
+            auto batch = streamer.submit(
+                {{0, buf.data(), buf.size()}}, false,
+                [&](bool ok) {
+                    cb_tid.store(std::this_thread::get_id());
+                    cb_ok.store(ok);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    cb_done.store(true);
+                    cb_ran.store(true);
+                });
+            batch.wait();
+            CHECK(cb_ran.load());
+            CHECK(cb_done.load()); // wait() returned only after the callback body
+            CHECK(cb_ok.load());
+            CHECK(cb_tid.load() != main_tid);
+            CHECK(buf[0] == 0xCD);
+
+            // I/O error: callback sees ok=false, err surfaces from wait().
+            std::atomic<bool> err_ok{true};
+            auto bad = streamer.submit({{8ULL * 1024 * 1024, buf.data(), buf.size()}}, false,
+                                       [&](bool ok) { err_ok.store(ok); });
+            CHECK_THROWS(bad.wait());
+            CHECK_FALSE(err_ok.load());
+
+            // Throwing callback: captured, rethrown by wait(), worker survives.
+            auto boom = streamer.submit({{0, buf.data(), buf.size()}}, false,
+                                        [](bool) { throw std::runtime_error("cb boom"); });
+            CHECK_THROWS_WITH(boom.wait(), "cb boom");
+            std::atomic<int> after{0};
+            auto fine = streamer.submit({{0, buf.data(), buf.size()}}, false,
+                                        [&](bool ok) {
+                                            if (ok) after.fetch_add(1);
+                                        });
+            fine.wait();
+            CHECK(after.load() == 1);
+
+            // Empty batch: callback still fires exactly once, wait() joins.
+            std::atomic<int> empty_fired{0};
+            auto empty = streamer.submit({}, false,
+                                         [&](bool ok) {
+                                             if (ok) empty_fired.fetch_add(1);
+                                         });
+            empty.wait();
+            CHECK(empty_fired.load() == 1);
+        }
+
+        // Destruction without wait(): pending callbacks drain before the
+        // destructor returns (workers are joined after queued work completes).
+        std::atomic<int> drained{0};
+        {
+            ExpertStreamer streamer(path, 2);
+            auto pending = streamer.submit({{0, buf.data(), buf.size()}}, false,
+                                           [&](bool ok) {
+                                               if (ok) drained.fetch_add(1);
+                                           });
+        }
+        CHECK(drained.load() == 1);
+        std::filesystem::remove(path);
+    }
+
     TEST_CASE("expert extent translation: 1 job for .m1pack, 3 for raw GGUF offsets") {
         m1infer::weights::ExpertExtent ext;
         ext.gate_offset = 0;
@@ -1470,6 +1670,169 @@ TEST_CASE("ElasticStagingScope maps double-buffered Mode-A and single-buffered M
     CHECK(cache.borrowed_slot_count() == 0);
 }
 
+// #359: shared adaptive Mode-A threshold policy. Expected-distinct literals
+// below are the closed-form uniform-routing values
+// E(T) = N * (1 - (1 - k/N)^T) rounded up, computed independently of the
+// implementation (e.g. T=64,N=256,k=8: E=222.44 -> 223).
+TEST_CASE("plan_adaptive_mode_a: 256-expert top-8 enforces kModeBMaxTokens=256 floor (#359, #370)") {
+    const auto at = [](std::uint32_t t, std::uint32_t max_slots = 256u) {
+        return plan_adaptive_mode_a(t, 256u, 8u, max_slots);
+    };
+    // Threshold metadata is a pure function of (N, k), floored at kModeBMaxTokens
+    // on 256+/512-expert models to protect Expert Cache residency on M1.
+    CHECK(at(0).threshold_tokens == 256u);
+    CHECK(at(4096).threshold_tokens == 256u);
+
+    const auto p0 = at(0);
+    CHECK_FALSE(p0.use_mode_a);
+    CHECK(p0.expected_distinct_per_layer == 0u);
+    CHECK(p0.staging_slots_per_side == 0u);
+
+    const auto p1 = at(1);
+    CHECK_FALSE(p1.use_mode_a);
+    CHECK(p1.expected_distinct_per_layer == 8u);
+    CHECK(p1.staging_slots_per_side == 8u); // Mode-B hard bound min(T*k, N, max)
+
+    const auto p16 = at(16);
+    CHECK_FALSE(p16.use_mode_a);
+    CHECK(p16.expected_distinct_per_layer == 102u); // E=101.96
+    CHECK(p16.staging_slots_per_side == 128u);      // min(16*8, 256, 256)
+
+    const auto p48 = at(48);
+    CHECK_FALSE(p48.use_mode_a);
+    CHECK(p48.expected_distinct_per_layer == 201u); // E=200.23
+    CHECK(p48.staging_slots_per_side == 256u);      // min(48*8, 256, 256)
+
+    CHECK_FALSE(at(50).use_mode_a);
+    CHECK(at(50).expected_distinct_per_layer == 204u); // E=203.66
+
+    const auto p51 = at(51);
+    CHECK_FALSE(p51.use_mode_a);
+    CHECK(p51.expected_distinct_per_layer == 206u); // E=205.30
+    CHECK(p51.staging_slots_per_side == 256u);      // Mode-B hard bound
+
+    const auto p64 = at(64);
+    CHECK_FALSE(p64.use_mode_a);
+    CHECK(p64.expected_distinct_per_layer == 223u); // E=222.44
+    CHECK(p64.staging_slots_per_side == 256u);
+
+    CHECK_FALSE(at(128).use_mode_a);
+    CHECK(at(128).expected_distinct_per_layer == 252u); // E=251.60
+    CHECK(at(128).staging_slots_per_side == 256u);
+    CHECK(at(256).use_mode_a);
+    CHECK(at(256).expected_distinct_per_layer == 256u);
+    CHECK(at(256).staging_slots_per_side == 256u);
+    CHECK(at(4096).expected_distinct_per_layer == 256u);
+    CHECK(at(1000000u).expected_distinct_per_layer == 256u);
+    CHECK(at(1000000u).use_mode_a);
+
+    // Proportional sizing is capped by the staging budget actually available.
+    const auto capped_a = at(256, 100u);
+    CHECK(capped_a.use_mode_a);
+    CHECK(capped_a.expected_distinct_per_layer == 256u);
+    CHECK(capped_a.staging_slots_per_side == 100u);
+    const auto capped_b = at(16, 50u);
+    CHECK_FALSE(capped_b.use_mode_a);
+    CHECK(capped_b.staging_slots_per_side == 50u);
+
+    // No staging capacity: Mode-A cannot stream, so it never activates.
+    const auto no_slots = at(64, 0u);
+    CHECK_FALSE(no_slots.use_mode_a);
+    CHECK(no_slots.expected_distinct_per_layer == 223u);
+    CHECK(no_slots.staging_slots_per_side == 0u);
+    CHECK(no_slots.threshold_tokens == 256u);
+
+    // Expected distinct is monotone non-decreasing in T and bounded by N.
+    std::uint32_t prev = 0;
+    for (std::uint32_t t = 0; t <= 512u; ++t) {
+        const auto p = at(t);
+        CHECK(p.expected_distinct_per_layer >= prev);
+        CHECK(p.expected_distinct_per_layer <= 256u);
+        prev = p.expected_distinct_per_layer;
+    }
+    // Activation is monotone: once Mode-A engages it stays engaged.
+    for (std::uint32_t t = 256u; t <= 512u; ++t) {
+        CHECK(at(t).use_mode_a);
+    }
+}
+
+TEST_CASE("plan_adaptive_mode_a: scales with expert count and top_k (#359)") {
+    // Synthetic-runner geometry (N=8, k=2): threshold 6.
+    CHECK(plan_adaptive_mode_a(1u, 8u, 2u, 8u).threshold_tokens == 6u);
+    CHECK_FALSE(plan_adaptive_mode_a(5u, 8u, 2u, 8u).use_mode_a);
+    CHECK(plan_adaptive_mode_a(5u, 8u, 2u, 8u).expected_distinct_per_layer == 7u); // E=6.10
+    const auto s6 = plan_adaptive_mode_a(6u, 8u, 2u, 8u);
+    CHECK(s6.use_mode_a);
+    CHECK(s6.expected_distinct_per_layer == 7u); // E=6.58
+    CHECK(s6.staging_slots_per_side == 7u);
+    CHECK(plan_adaptive_mode_a(16u, 8u, 2u, 8u).expected_distinct_per_layer == 8u);
+    CHECK(plan_adaptive_mode_a(16u, 8u, 2u, 8u).use_mode_a);
+    CHECK(plan_adaptive_mode_a(64u, 8u, 2u, 8u).staging_slots_per_side == 8u);
+    CHECK(plan_adaptive_mode_a(256u, 8u, 2u, 8u).use_mode_a);
+
+    // Same N/k ratio as 256/8 -> same threshold, half the expected distinct.
+    CHECK(plan_adaptive_mode_a(51u, 128u, 4u, 128u).threshold_tokens == 51u);
+    CHECK_FALSE(plan_adaptive_mode_a(50u, 128u, 4u, 128u).use_mode_a);
+    CHECK(plan_adaptive_mode_a(51u, 128u, 4u, 128u).expected_distinct_per_layer == 103u); // E=102.65
+
+    // top_k=1: density accumulates slowly, threshold is 412.
+    CHECK(plan_adaptive_mode_a(64u, 256u, 1u, 256u).threshold_tokens == 412u);
+    CHECK_FALSE(plan_adaptive_mode_a(411u, 256u, 1u, 256u).use_mode_a);
+    const auto pk1 = plan_adaptive_mode_a(412u, 256u, 1u, 256u);
+    CHECK(pk1.use_mode_a);
+    CHECK(pk1.expected_distinct_per_layer == 205u); // E=204.96
+    CHECK(plan_adaptive_mode_a(64u, 256u, 1u, 256u).expected_distinct_per_layer == 57u); // E=56.73
+    CHECK(plan_adaptive_mode_a(64u, 256u, 1u, 256u).staging_slots_per_side == 64u);
+
+    // Larger layer: 512 experts top-8 -> floored at kModeBMaxTokens (256).
+    CHECK(plan_adaptive_mode_a(256u, 512u, 8u, 512u).threshold_tokens == 256u);
+    CHECK_FALSE(plan_adaptive_mode_a(255u, 512u, 8u, 512u).use_mode_a);
+    CHECK(plan_adaptive_mode_a(256u, 512u, 8u, 512u).use_mode_a);
+
+    // top_k >= N: every token routes the whole layer, Mode-A from T=1.
+    const auto full = plan_adaptive_mode_a(1u, 16u, 16u, 16u);
+    CHECK(full.use_mode_a);
+    CHECK(full.threshold_tokens == 1u);
+    CHECK(full.expected_distinct_per_layer == 16u);
+    CHECK(full.staging_slots_per_side == 16u);
+    const auto clamped = plan_adaptive_mode_a(1u, 16u, 32u, 16u);
+    CHECK(clamped.use_mode_a);
+    CHECK(clamped.expected_distinct_per_layer == 16u);
+}
+
+TEST_CASE("plan_adaptive_mode_a: degenerate inputs never activate Mode-A (#359)") {
+    // T=0 with a valid geometry still reports the geometry's threshold.
+    const auto empty = plan_adaptive_mode_a(0u, 256u, 8u, 256u);
+    CHECK_FALSE(empty.use_mode_a);
+    CHECK(empty.expected_distinct_per_layer == 0u);
+    CHECK(empty.staging_slots_per_side == 0u);
+    CHECK(empty.threshold_tokens == 256u);
+    for (const auto& p : {plan_adaptive_mode_a(64u, 0u, 8u, 256u),
+                          plan_adaptive_mode_a(64u, 256u, 0u, 256u),
+                          plan_adaptive_mode_a(0u, 0u, 0u, 0u)}) {
+        CHECK_FALSE(p.use_mode_a);
+        CHECK(p.expected_distinct_per_layer == 0u);
+        CHECK(p.staging_slots_per_side == 0u);
+        CHECK(p.threshold_tokens == 0u);
+    }
+}
+
+TEST_CASE("ElasticStagingScope returns borrowed slots on exception unwind (abort) (#359)") {
+    ExpertCache cache(8ULL * 2ULL * MiB, 2ULL * MiB);
+    bool caught = false;
+    try {
+        ExpertCache::ElasticStagingScope scope(cache, /*requested_per_side=*/3,
+                                               /*double_buffered=*/true);
+        CHECK(cache.borrowed_slot_count() == 6u);
+        throw std::runtime_error("simulated mid-prefill abort");
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(cache.borrowed_slot_count() == 0u);
+    CHECK(cache.effective_cache_capacity_slots() == 8u);
+}
+
 TEST_CASE("plan_pinned_prefix_budget sizes 128K/256K Q8_0 vs Q4_0, fails loud on explicit overflow, clamps implicit") {
     // Qwen3.6 geometry: 10 full-attn layers, 2 KV heads, d=256, 256 tok/page.
     constexpr std::uint64_t q36_q8_page = 10ULL * 2ULL * 256ULL * (512ULL / 32ULL) * 34ULL; // 2,785,280 B
@@ -1640,6 +2003,141 @@ TEST_CASE("IQ4_XS on-admission SoA repacking is lossless bit-exact and keeps Mem
     cache.clear();
     CHECK(cache.resident_bytes() == 0);
     CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("repack_staging_slot_soa bounds-checks and leaves Memory Ledger unchanged (#366)") {
+    const std::filesystem::path tmp_path =
+        std::filesystem::temp_directory_path() / "m1infer_staging_soa_test_366.gguf";
+    write_multi_expert_moe_gguf(tmp_path, /*layers=*/2, /*experts_per_layer=*/4);
+    const auto pack = m1infer::weights::WeightPack::open(tmp_path);
+
+    for (bool elastic : {false, true}) {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.scratch_bytes = 1ULL * MiB;
+        lopts.prefix_state_cap_bytes = 1ULL * MiB;
+        lopts.elastic_staging = elastic;
+        lopts.enable_soa_repack = true;
+        lopts.io_workers = 2;
+
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        const std::uint64_t reserved_before = ledger.reserved_bytes();
+        // Out-of-range layer and out-of-range offset return false safely.
+        CHECK_FALSE(pool.repack_staging_slot_soa(999u, 0u, 0u));
+        CHECK_FALSE(pool.repack_staging_slot_soa(0u, 0u, pool.staging_ring_buffer().size()));
+        CHECK_FALSE(pool.repack_staging_slot_soa(0u, 0u, 0u)); // F32/non-IQ4 mock experts
+        CHECK(ledger.reserved_bytes() == reserved_before);
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0u);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+}
+
+TEST_CASE("should_repack_mode_a_staging_soa gates staging repack on chunk size >= 512 (#373)") {
+    static_assert(kModeAStagingSoAMinTokens == 512u);
+    static_assert(!should_repack_mode_a_staging_soa(true, true, 0u));
+    static_assert(!should_repack_mode_a_staging_soa(true, true, 64u));
+    static_assert(!should_repack_mode_a_staging_soa(true, true, 256u));
+    static_assert(!should_repack_mode_a_staging_soa(true, true, 511u));
+    static_assert(should_repack_mode_a_staging_soa(true, true, 512u));
+    static_assert(should_repack_mode_a_staging_soa(true, true, 1024u));
+    static_assert(!should_repack_mode_a_staging_soa(false, true, 512u));
+    static_assert(!should_repack_mode_a_staging_soa(true, false, 1024u));
+    static_assert(!should_repack_mode_a_staging_soa(false, false, 4096u));
+
+    CHECK_FALSE(should_repack_mode_a_staging_soa(true, true, 256u));
+    CHECK_FALSE(should_repack_mode_a_staging_soa(true, true, 511u));
+    CHECK(should_repack_mode_a_staging_soa(true, true, 512u));
+    CHECK(should_repack_mode_a_staging_soa(true, true, 4096u));
+    CHECK_FALSE(should_repack_mode_a_staging_soa(false, true, 512u));
+    CHECK_FALSE(should_repack_mode_a_staging_soa(true, false, 512u));
+}
+
+TEST_CASE("compute_router_topk_into matches reference across shapes, ties, and renorm (#376)") {
+    auto ref_topk = [](std::span<const float> logits, std::uint32_t top_k, bool renormalize) {
+        const std::size_t n = logits.size();
+        const std::uint32_t k = std::min<std::uint32_t>(top_k, static_cast<std::uint32_t>(n));
+        float max_l = logits[0];
+        for (float v : logits) max_l = std::max(max_l, v);
+        std::vector<float> probs(n);
+        double sum = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            probs[i] = static_cast<float>(std::exp(static_cast<double>(logits[i] - max_l)));
+            sum += probs[i];
+        }
+        std::vector<std::uint32_t> order(n);
+        for (std::size_t i = 0; i < n; ++i) order[i] = static_cast<std::uint32_t>(i);
+        std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k), order.end(),
+                          [&](std::uint32_t a, std::uint32_t b) {
+                              return probs[a] != probs[b] ? probs[a] > probs[b] : a < b;
+                          });
+        RouterTopK out;
+        out.ids.resize(k);
+        out.weights.resize(k);
+        double topk_sum = 0.0;
+        for (std::uint32_t i = 0; i < k; ++i) {
+            out.ids[i] = order[i];
+            out.weights[i] = static_cast<float>(probs[order[i]] / sum);
+            topk_sum += out.weights[i];
+        }
+        if (renormalize && topk_sum > 0.0) {
+            for (float& w : out.weights) w = static_cast<float>(w / topk_sum);
+        }
+        return out;
+    };
+
+    // Random-like logits for n=256 and n=512 with k=8, both renormalize modes.
+    for (std::uint32_t n : {256u, 512u}) {
+        std::vector<float> logits(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            logits[i] = std::sin(static_cast<float>(i) * 1.37f) * 4.5f +
+                        std::cos(static_cast<float>(i) * 0.29f) * 2.0f;
+        }
+        for (bool renorm : {false, true}) {
+            const auto expected = ref_topk(logits, 8u, renorm);
+            std::uint32_t got_ids[8]{};
+            float got_ws[8]{};
+            const std::uint32_t written =
+                compute_router_topk_into(logits, 8u, renorm, got_ids, got_ws);
+            REQUIRE(written == 8u);
+            double wsum = 0.0;
+            for (std::uint32_t i = 0; i < 8u; ++i) {
+                CHECK(got_ids[i] == expected.ids[i]);
+                CHECK(got_ws[i] == doctest::Approx(expected.weights[i]).epsilon(1e-6));
+                wsum += got_ws[i];
+            }
+            if (renorm) {
+                CHECK(wsum == doctest::Approx(1.0).epsilon(1e-6));
+            }
+        }
+    }
+
+    // Exact ties break by smaller expert index.
+    std::vector<float> tied(32, 1.0f);
+    tied[5] = 3.0f;
+    tied[12] = 3.0f;
+    tied[20] = 3.0f;
+    tied[2] = 2.0f;
+    tied[19] = 2.0f;
+    std::uint32_t tied_ids[4]{};
+    float tied_ws[4]{};
+    REQUIRE(compute_router_topk_into(tied, 4u, true, tied_ids, tied_ws) == 4u);
+    CHECK(tied_ids[0] == 5u);
+    CHECK(tied_ids[1] == 12u);
+    CHECK(tied_ids[2] == 20u);
+    CHECK(tied_ids[3] == 2u);
+
+    // k > 16 fallback matches reference.
+    std::vector<float> wide(64);
+    for (std::uint32_t i = 0; i < 64u; ++i) wide[i] = static_cast<float>((i * 17u) % 64u) * 0.1f;
+    const auto exp_wide = ref_topk(wide, 20u, true);
+    const auto got_wide = compute_router_topk(wide, 20u, true);
+    REQUIRE(got_wide.ids == exp_wide.ids);
+    for (std::size_t i = 0; i < 20; ++i) {
+        CHECK(got_wide.weights[i] == doctest::Approx(exp_wide.weights[i]).epsilon(1e-6));
+    }
 }
 
 } // namespace

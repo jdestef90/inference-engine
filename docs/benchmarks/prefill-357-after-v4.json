@@ -1,0 +1,355 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-31T17:20:23.684671+00:00",
+  "git_sha": "b148097",
+  "ctx_size": 131072,
+  "parity_tokens": 32,
+  "models": {
+    "qwen36": {
+      "display_name": "Qwen3.6-35B-A3B",
+      "model_path": "/Users/justin/models/gguf/Qwen3.6-35B-A3B-IQ4_XS/Qwen_Qwen3.6-35B-A3B-IQ4_XS.m1pack",
+      "draft_model": "/Users/justin/models/dflash2/Qwen3.6-35B-A3B-DFlash2-q8_0.m1pack",
+      "ctx_size": 131072,
+      "quiet_check": {
+        "before": {
+          "load_avg_1m": 1.88,
+          "thermal_throttled": false,
+          "contended": false
+        },
+        "after": {
+          "load_avg_1m": 1.62,
+          "thermal_throttled": false,
+          "contended": false
+        },
+        "contended": false
+      },
+      "memory_audit": {
+        "host_swap_before_mib": 115.06,
+        "host_swap_after_pass_a_mib": 115.06,
+        "host_swap_delta_pass_a_mib": 0.0,
+        "subpass_audits": {
+          "cold": {
+            "host_swap_before_mib": 115.06,
+            "host_swap_after_mib": 115.06,
+            "host_swap_delta_mib": 0.0,
+            "unload_reserved_bytes": 0
+          },
+          "warm": {
+            "host_swap_before_mib": 115.06,
+            "host_swap_after_mib": 115.06,
+            "host_swap_delta_mib": 0.0,
+            "unload_reserved_bytes": 0
+          }
+        },
+        "loaded_ledger": {
+          "ceiling_bytes": 14495514624,
+          "reserved_bytes": 3261136896,
+          "weights_bytes": 2425487360,
+          "caches_bytes": 0,
+          "scratch_bytes": 644808704,
+          "prefix_state_bytes": 190840832
+        },
+        "final_ledger": {
+          "ceiling_bytes": 14495514624,
+          "reserved_bytes": 12553928704,
+          "weights_bytes": 2425487360,
+          "caches_bytes": 8823767040,
+          "scratch_bytes": 718651392,
+          "prefix_state_bytes": 586022912
+        },
+        "peak_reserved_bytes": 13077594112,
+        "peak_phys_footprint_bytes": 13161916928,
+        "unload_reserved_bytes": 0,
+        "unload_coordinator_state": "unloaded"
+      },
+      "unprofiled_cases": {
+        "cold_64": {
+          "prompt_n": 67,
+          "cache_n": 0,
+          "prompt_ms": 5423.843,
+          "prompt_per_second": 12.353,
+          "predicted_n": 32,
+          "predicted_ms": 4202.953,
+          "predicted_per_second": 7.614,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 9655.77,
+          "finish_reason": "length",
+          "text": " The profiler's staleness threshold is 2733 cycles, which is the maximum number of cycles a block header can remain unupdated before being compressed.",
+          "parity_sha256": "28c7ab060ad05447f22fd0d7375d22a354db4c5f2181656bac93f0b941ae39fb",
+          "kind": "cold",
+          "target_t": 64
+        },
+        "cold_256": {
+          "prompt_n": 258,
+          "cache_n": 0,
+          "prompt_ms": 2749.285,
+          "prompt_per_second": 93.843,
+          "predicted_n": 32,
+          "predicted_ms": 3493.962,
+          "predicted_per_second": 9.159,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 6265.31,
+          "finish_reason": "length",
+          "text": " The cache scheduler stabilizes saturation by scheduling each memory arena every 2787 cycles across 26 lanes.\n2. The unified memory allocator stabil",
+          "parity_sha256": "f4b6e90ec77bbd548b41666eab5a8b4ce5b2286e153fb19512a7a234b493f349",
+          "kind": "cold",
+          "target_t": 256
+        },
+        "cold_1024": {
+          "prompt_n": 1025,
+          "cache_n": 0,
+          "prompt_ms": 6561.391,
+          "prompt_per_second": 156.217,
+          "predicted_n": 32,
+          "predicted_ms": 3505.361,
+          "predicted_per_second": 9.129,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 10091.09,
+          "finish_reason": "length",
+          "text": " The system uses a hybrid approach combining speculative verification, paged context, and expert routing to optimize performance.\n2. The system uses a hybrid approach combining speculative",
+          "parity_sha256": "0bcf6ddfc49df7a2fd2cf17acbd5e9ca2aadb2a102fb88329eecbbb62a37dda8",
+          "kind": "cold",
+          "target_t": 1024
+        },
+        "cold_4096": {
+          "prompt_n": 4050,
+          "cache_n": 0,
+          "prompt_ms": 23819.908,
+          "prompt_per_second": 170.026,
+          "predicted_n": 32,
+          "predicted_ms": 4329.354,
+          "predicted_per_second": 7.391,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 28178.0,
+          "finish_reason": "length",
+          "text": " The system uses a multi-lane, multi-component architecture with frequent, fine-grained operations (e.g., \"resolves each page table every X cycles across",
+          "parity_sha256": "577a197d5c41bcb144a7152cb326b14085ec4c74ab4411c6c017c69ca72321f5",
+          "kind": "cold",
+          "target_t": 4096
+        },
+        "warm_base_1024": {
+          "prompt_n": 1033,
+          "cache_n": 0,
+          "prompt_ms": 9057.353,
+          "prompt_per_second": 114.051,
+          "predicted_n": 1,
+          "predicted_ms": 0.406,
+          "predicted_per_second": 2463.558,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 9353.07,
+          "finish_reason": "length",
+          "text": "Acknowled",
+          "parity_sha256": null,
+          "kind": "warm_base",
+          "target_t": 1024
+        },
+        "warm_suffix_64": {
+          "prompt_n": 70,
+          "cache_n": 1016,
+          "prompt_ms": 3212.395,
+          "prompt_per_second": 21.791,
+          "predicted_n": 32,
+          "predicted_ms": 3854.187,
+          "predicted_per_second": 8.303,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 7085.81,
+          "finish_reason": "length",
+          "text": "1. **High-Frequency Micro-Optimization**: The system employs extremely granular, cycle-precise maintenance routines (e.g., Note 7 at",
+          "parity_sha256": "92a8a476da6a0483d5b01db6895063ef648061b9b74738c36c4dc487f67721a2",
+          "kind": "warm_suffix",
+          "target_t": 64
+        },
+        "warm_suffix_256": {
+          "prompt_n": 265,
+          "cache_n": 1016,
+          "prompt_ms": 2707.296,
+          "prompt_per_second": 97.884,
+          "predicted_n": 32,
+          "predicted_ms": 2889.874,
+          "predicted_per_second": 11.073,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 5620.67,
+          "finish_reason": "length",
+          "text": "1. **High-Frequency Micro-Optimization Dominates:** The system relies on extremely frequent, low-latency maintenance cycles (e.g., Note 1",
+          "parity_sha256": "a92594e289e546a057f204b9aa16039d4113e4ff9c5f40047106d32f86f5ae30",
+          "kind": "warm_suffix",
+          "target_t": 256
+        }
+      },
+      "profiled_cases": {}
+    },
+    "qwen4": {
+      "display_name": "Qwen4-35B-A3B",
+      "model_path": "/Users/justin/models/gguf/Qwen4-35B-A3B-UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL.m1pack",
+      "draft_model": "/Users/justin/models/dflash2/Qwen4-35B-A3B-DFlash2-q8_0.m1pack",
+      "ctx_size": 131072,
+      "quiet_check": {
+        "before": {
+          "load_avg_1m": 1.62,
+          "thermal_throttled": false,
+          "contended": false
+        },
+        "after": {
+          "load_avg_1m": 1.75,
+          "thermal_throttled": false,
+          "contended": false
+        },
+        "contended": false
+      },
+      "memory_audit": {
+        "host_swap_before_mib": 115.06,
+        "host_swap_after_pass_a_mib": 115.06,
+        "host_swap_delta_pass_a_mib": 0.0,
+        "subpass_audits": {
+          "cold": {
+            "host_swap_before_mib": 115.06,
+            "host_swap_after_mib": 115.06,
+            "host_swap_delta_mib": 0.0,
+            "unload_reserved_bytes": 0
+          },
+          "warm": {
+            "host_swap_before_mib": 115.06,
+            "host_swap_after_mib": 115.06,
+            "host_swap_delta_mib": 0.0,
+            "unload_reserved_bytes": 0
+          }
+        },
+        "loaded_ledger": {
+          "ceiling_bytes": 14495514624,
+          "reserved_bytes": 4246650880,
+          "weights_bytes": 3353968640,
+          "caches_bytes": 0,
+          "scratch_bytes": 669859840,
+          "prefix_state_bytes": 222822400
+        },
+        "final_ledger": {
+          "ceiling_bytes": 14495514624,
+          "reserved_bytes": 12740657152,
+          "weights_bytes": 3353968640,
+          "caches_bytes": 8078491648,
+          "scratch_bytes": 688128000,
+          "prefix_state_bytes": 620068864
+        },
+        "peak_reserved_bytes": 12790792192,
+        "peak_phys_footprint_bytes": 12654847488,
+        "unload_reserved_bytes": 0,
+        "unload_coordinator_state": "unloaded"
+      },
+      "unprofiled_cases": {
+        "cold_64": {
+          "prompt_n": 67,
+          "cache_n": 0,
+          "prompt_ms": 5196.428,
+          "prompt_per_second": 12.893,
+          "predicted_n": 32,
+          "predicted_ms": 4421.641,
+          "predicted_per_second": 7.237,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 9639.0,
+          "finish_reason": "length",
+          "text": " The 357-cycle cold path is not a single bottleneck; it is the product of three independent stalls (memory, verification, and scheduling) that compound",
+          "parity_sha256": "c5fcb86f87375d78767194572eaac1d7b16302c30e42bc4f350a1c5c96e95b15",
+          "kind": "cold",
+          "target_t": 64
+        },
+        "cold_256": {
+          "prompt_n": 258,
+          "cache_n": 0,
+          "prompt_ms": 3816.638,
+          "prompt_per_second": 67.599,
+          "predicted_n": 32,
+          "predicted_ms": 4205.456,
+          "predicted_per_second": 7.609,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 8038.74,
+          "finish_reason": "length",
+          "text": " The benchmark is stable when the dominant subsystem is tuned for its own bottleneck rather than for a synthetic peak.\n2. The most useful result is the one that",
+          "parity_sha256": "a3c30bdc0b1ba643e4ef195ccb61ea2215f5ab7bc9d16a370eb349ecf4d96ba2",
+          "kind": "cold",
+          "target_t": 256
+        },
+        "cold_1024": {
+          "prompt_n": 1025,
+          "cache_n": 0,
+          "prompt_ms": 8537.172,
+          "prompt_per_second": 120.063,
+          "predicted_n": 32,
+          "predicted_ms": 3182.613,
+          "predicted_per_second": 10.055,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 11735.45,
+          "finish_reason": "length",
+          "text": " The allocator validates each descriptor slab every 3893 cycles across 40 lanes to stabilize contention.\n2. The indexer commits each work queue every",
+          "parity_sha256": "5de08fef1a648c31e8e4f96ff1905ce7ab76c8615c1b1b1df9bdb49df61bbf2e",
+          "kind": "cold",
+          "target_t": 1024
+        },
+        "cold_4096": {
+          "prompt_n": 4050,
+          "cache_n": 0,
+          "prompt_ms": 30610.118,
+          "prompt_per_second": 132.309,
+          "predicted_n": 32,
+          "predicted_ms": 4702.921,
+          "predicted_per_second": 6.804,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 35329.21,
+          "finish_reason": "length",
+          "text": " Keep the hot path boring: one owner, one queue, one invariant.\n2. Measure the stall, not just the throughput; queues hide the truth.",
+          "parity_sha256": "3c64c8eec9f3843ab33355f5abf8b14cfd9e148b2cf67c8106fc74c5d9c980bc",
+          "kind": "cold",
+          "target_t": 4096
+        },
+        "warm_base_1024": {
+          "prompt_n": 1044,
+          "cache_n": 0,
+          "prompt_ms": 10908.472,
+          "prompt_per_second": 95.705,
+          "predicted_n": 1,
+          "predicted_ms": 0.41,
+          "predicted_per_second": 2439.024,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 11326.11,
+          "finish_reason": "length",
+          "text": "Receipt",
+          "parity_sha256": null,
+          "kind": "warm_base",
+          "target_t": 1024
+        },
+        "warm_suffix_64": {
+          "prompt_n": 68,
+          "cache_n": 1029,
+          "prompt_ms": 3732.984,
+          "prompt_per_second": 18.216,
+          "predicted_n": 32,
+          "predicted_ms": 5145.901,
+          "predicted_per_second": 6.219,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 8889.7,
+          "finish_reason": "length",
+          "text": "1. **Memory arena pinning at 1876-cycle intervals across 31 lanes** (Note 0) indicates the allocator's jitter-st",
+          "parity_sha256": "cd00dad491c73a650810127edf6b9d1c89f0c7f1aca03988f79952e667093b08",
+          "kind": "warm_suffix",
+          "target_t": 64
+        },
+        "warm_suffix_256": {
+          "prompt_n": 263,
+          "cache_n": 1029,
+          "prompt_ms": 3779.804,
+          "prompt_per_second": 69.58,
+          "predicted_n": 32,
+          "predicted_ms": 4274.352,
+          "predicted_per_second": 7.487,
+          "prefix_restore_ms": 0.0,
+          "wall_ms": 8069.58,
+          "finish_reason": "length",
+          "text": "1. **Token batching is the dominant subsystem under contention.** It appears in four of the eight notes (1, 4, 5, 6)",
+          "parity_sha256": "5e66ce4d2228606c42256e78af226983c1cd6b55f7383034a7a9d00be18c8e8f",
+          "kind": "warm_suffix",
+          "target_t": 256
+        }
+      },
+      "profiled_cases": {}
+    }
+  }
+}

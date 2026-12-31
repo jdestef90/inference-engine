@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include "chunk_invariance.hpp"
+#include "quant_test_helpers.hpp"
 
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/memory_ledger.hpp>
@@ -140,14 +141,15 @@ constexpr std::uint32_t kExperts = 8;
 constexpr std::uint32_t kTopK = 2;
 
 void add_layer_common(std::vector<TensorSpec>& tensors, std::mt19937& rng, std::uint32_t l,
-                      bool mixed_expert_types = false, bool near_tied_router = false) {
+                      bool mixed_expert_types = false, bool near_tied_router = false,
+                      bool iq4_xs_experts = false, std::uint32_t n_experts = kExperts) {
     const std::string p = "blk." + std::to_string(l) + ".";
     tensors.push_back(make_f32_tensor(p + "attn_norm.weight", {kDModel}, 1.0f));
     tensors.push_back(make_f32_tensor(p + "post_attention_norm.weight", {kDModel}, 1.0f));
     tensors.push_back(near_tied_router
                           ? make_f32_near_tied_router(p + "ffn_gate_inp.weight",
-                                                     {kDModel, kExperts}, rng, 2e-3f)
-                          : make_f32_random(p + "ffn_gate_inp.weight", {kDModel, kExperts}, rng,
+                                                     {kDModel, n_experts}, rng, 2e-3f)
+                          : make_f32_random(p + "ffn_gate_inp.weight", {kDModel, n_experts}, rng,
                                             0.05f));
     tensors.push_back(make_f32_random(p + "ffn_gate_inp_shexp.weight", {kDModel}, rng, 0.02f));
     tensors.push_back(make_f16_tensor(p + "ffn_gate_shexp.weight", {kDModel, kSharedFF}, rng, 0.04f));
@@ -159,16 +161,43 @@ void add_layer_common(std::vector<TensorSpec>& tensors, std::mt19937& rng, std::
         if (mixed_expert_types && l == 1) return make_f32_random(name, dims, rng, 0.04f);
         return make_f16_tensor(name, dims, rng, 0.04f);
     };
-    tensors.push_back(make_exp(p + "ffn_gate_exps.weight", {kDModel, kExpertFF, kExperts}));
-    tensors.push_back(make_exp(p + "ffn_up_exps.weight", {kDModel, kExpertFF, kExperts}));
-    tensors.push_back(make_exp(p + "ffn_down_exps.weight", {kExpertFF, kDModel, kExperts}));
+    if (iq4_xs_experts) {
+        // #361: IQ4_XS experts (Qwen3.6-35B-A3B's on-disk format). Rows are
+        // 256-wide (one 136-byte IQ4_XS block per row), matching kDModel ==
+        // kExpertFF in this fixture. Small super-block scales keep the
+        // dequantized magnitudes in the same range as the F16 fixture.
+        m1infer::test::RandomQuantParams qp;
+        qp.d_min = 0.0005f;
+        qp.d_max = 0.002f;
+        qp.d_sub_scale = 0.25f;
+        auto make_iq4_xs = [&](const std::string& name, std::vector<std::uint64_t> dims,
+                               std::uint32_t rows, std::uint32_t cols, std::uint32_t seed) {
+            auto q = m1infer::test::make_random_quant(m1infer::metal::QuantType::IQ4_XS, rows,
+                                                      cols, seed, qp);
+            return TensorSpec{std::move(name), std::move(dims), GgmlType::IQ4_XS,
+                              std::move(q.bytes), 0};
+        };
+        tensors.push_back(make_iq4_xs(p + "ffn_gate_exps.weight", {kDModel, kExpertFF, n_experts},
+                                      kExpertFF * n_experts, kDModel, 9000u + l * 3u));
+        tensors.push_back(make_iq4_xs(p + "ffn_up_exps.weight", {kDModel, kExpertFF, n_experts},
+                                      kExpertFF * n_experts, kDModel, 9001u + l * 3u));
+        tensors.push_back(make_iq4_xs(p + "ffn_down_exps.weight", {kExpertFF, kDModel, n_experts},
+                                      kDModel * n_experts, kExpertFF, 9002u + l * 3u));
+        return;
+    }
+    tensors.push_back(make_exp(p + "ffn_gate_exps.weight", {kDModel, kExpertFF, n_experts}));
+    tensors.push_back(make_exp(p + "ffn_up_exps.weight", {kDModel, kExpertFF, n_experts}));
+    tensors.push_back(make_exp(p + "ffn_down_exps.weight", {kExpertFF, kDModel, n_experts}));
 }
 
 void write_synthetic_qwen35moe_gguf(const std::filesystem::path& path,
                                     bool mixed_expert_types = false,
                                     bool near_tied_router = false,
                                     float ssm_a_val = -0.05f,
-                                    float ssm_dt_bias_val = 0.1f) {
+                                    float ssm_dt_bias_val = 0.1f,
+                                    bool iq4_xs_experts = false,
+                                    std::uint32_t n_experts = kExperts,
+                                    std::uint32_t top_k = kTopK) {
     constexpr std::uint32_t n_q = 4, n_kv = 2, d_head = 128;
     constexpr std::uint32_t ssm_k = 2, ssm_v = 4, ssm_d = 128;
     constexpr std::uint32_t ssm_inner = ssm_v * ssm_d;
@@ -181,7 +210,8 @@ void write_synthetic_qwen35moe_gguf(const std::filesystem::path& path,
     tensors.push_back(make_f16_tensor("output.weight", {kDModel, vocab}, rng, 0.05f));
 
     // blk.0 SSM
-    add_layer_common(tensors, rng, 0, mixed_expert_types, near_tied_router);
+    add_layer_common(tensors, rng, 0, mixed_expert_types, near_tied_router, iq4_xs_experts,
+                     n_experts);
     tensors.push_back(make_f16_tensor("blk.0.attn_qkv.weight", {kDModel, ssm_qkv}, rng, 0.04f));
     tensors.push_back(make_f16_tensor("blk.0.attn_gate.weight", {kDModel, ssm_inner}, rng, 0.04f));
     tensors.push_back(make_f32_tensor("blk.0.ssm_a", {ssm_v}, ssm_a_val));
@@ -193,7 +223,8 @@ void write_synthetic_qwen35moe_gguf(const std::filesystem::path& path,
     tensors.push_back(make_f16_tensor("blk.0.ssm_out.weight", {ssm_inner, kDModel}, rng, 0.04f));
 
     // blk.1 full attention
-    add_layer_common(tensors, rng, 1, mixed_expert_types, near_tied_router);
+    add_layer_common(tensors, rng, 1, mixed_expert_types, near_tied_router, iq4_xs_experts,
+                     n_experts);
     tensors.push_back(make_f16_tensor("blk.1.attn_q.weight", {kDModel, n_q * d_head * 2}, rng, 0.04f));
     tensors.push_back(make_f16_tensor("blk.1.attn_k.weight", {kDModel, n_kv * d_head}, rng, 0.04f));
     tensors.push_back(make_f16_tensor("blk.1.attn_v.weight", {kDModel, n_kv * d_head}, rng, 0.04f));
@@ -212,8 +243,8 @@ void write_synthetic_qwen35moe_gguf(const std::filesystem::path& path,
     append_kv_u32(hdr, "qwen35moe.nextn_predict_layers", 1);
     append_kv_u32(hdr, "qwen35moe.context_length", 8192);
     append_kv_u32(hdr, "qwen35moe.embedding_length", kDModel);
-    append_kv_u32(hdr, "qwen35moe.expert_count", kExperts);
-    append_kv_u32(hdr, "qwen35moe.expert_used_count", kTopK);
+    append_kv_u32(hdr, "qwen35moe.expert_count", n_experts);
+    append_kv_u32(hdr, "qwen35moe.expert_used_count", top_k);
     append_kv_u32(hdr, "qwen35moe.expert_feed_forward_length", kExpertFF);
     append_kv_u32(hdr, "qwen35moe.expert_shared_feed_forward_length", kSharedFF);
     append_kv_u32(hdr, "qwen35moe.attention.head_count", n_q);
@@ -1813,6 +1844,451 @@ TEST_CASE("Qwen35MoeRunner fused RMSNorm linear parity and dispatch reduction ac
     f16_pool.unload();
     CHECK(q8_ledger.reserved_bytes() == 0);
     CHECK(f16_ledger.reserved_bytes() == 0);
+}
+
+// #359: the shared adaptive Mode-A policy (plan_adaptive_mode_a) wired into
+// the Qwen3.6 runner. Synthetic geometry is N=8 experts, top_k=2, so the
+// policy threshold is T=6: T=4 stays Mode-B (misses admitted to the Expert
+// Cache), while T=16/64/128/256 take Mode-A (ring-only, cache untouched).
+// Mode-A engagement is observed through Expert Cache residency, the same
+// seam the Mode-A/B parity test above uses. Elastic and fixed-ring staging
+// must produce identical logits, return every borrowed slot at each chunk
+// boundary (the abort seam: a caller that stops between prefill chunks
+// observes zero borrowed slots), and leak no Memory Ledger bytes.
+TEST_CASE("Qwen35MoeRunner adaptive Mode-A (#359): elastic parity and slot return across T") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_adaptive.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path);
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen35Config::from_weight_pack(pack);
+    REQUIRE(cfg.n_experts == kExperts);
+    REQUIRE(cfg.top_k_experts == kTopK);
+    // The synthetic threshold the residency expectations below rely on.
+    REQUIRE(plan_adaptive_mode_a(4u, cfg.n_experts, cfg.top_k_experts, cfg.n_experts)
+                .use_mode_a == false);
+    REQUIRE(plan_adaptive_mode_a(16u, cfg.n_experts, cfg.top_k_experts, cfg.n_experts)
+                .use_mode_a);
+
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+
+    struct RunResult {
+        std::vector<float> logits;
+        std::uint32_t borrowed_after = 0;
+        std::uint32_t resident_after = 0;
+    };
+    auto run_once = [&](bool elastic, std::uint32_t n_tokens, std::uint32_t max_chunk) {
+        CAPTURE(elastic);
+        CAPTURE(n_tokens);
+        CAPTURE(max_chunk);
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.elastic_staging = elastic;
+        // Elastic double-buffered Mode-A borrows up to 2 * 8 slots; keep the
+        // cache deep enough that borrowing never thins the ring.
+        lopts.expert_cache_capacity_bytes_override = elastic ? 32ULL * slot_bytes
+                                                             : 16ULL * slot_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        REQUIRE(pool.is_loaded());
+        CHECK(pool.elastic_staging() == elastic);
+        Qwen35MoeRunnerOptions ropts;
+        ropts.max_chunk_tokens = max_chunk;
+        ropts.no_shader_cache = true;
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+
+        std::vector<std::int32_t> tokens(n_tokens);
+        for (std::uint32_t i = 0; i < n_tokens; ++i) {
+            tokens[i] = static_cast<std::int32_t>(10 + (i * 7) % 200);
+        }
+        auto state = runner->create_prefix_state(4096);
+        RunResult result;
+        result.logits = runner->eval_logits_f32(tokens, state, 0);
+        result.borrowed_after = pool.expert_cache().borrowed_slot_count();
+        result.resident_after = pool.expert_cache().resident_count();
+
+        // Determinism on the same runner/pool: a fresh state reproduces the
+        // logits bitwise and still returns every borrowed slot.
+        auto state2 = runner->create_prefix_state(4096);
+        const auto logits2 = runner->eval_logits_f32(tokens, state2, 0);
+        CHECK(logits2 == result.logits);
+        CHECK(pool.expert_cache().borrowed_slot_count() == 0u);
+
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+        return result;
+    };
+
+    for (std::uint32_t t : {4u, 16u, 64u, 128u, 256u}) {
+        const RunResult ref = run_once(/*elastic=*/false, t, t);
+        const RunResult got = run_once(/*elastic=*/true, t, t);
+        CHECK(got.borrowed_after == 0u);
+        CHECK(cosine(got.logits, ref.logits) >= 0.9999);
+        CHECK(m1infer::test::argmax_of(got.logits) == m1infer::test::argmax_of(ref.logits));
+        if (t >= 16u) {
+            // Mode-A: ring-only streaming admits nothing to the Expert Cache.
+            CHECK(ref.resident_after == 0u);
+            CHECK(got.resident_after == 0u);
+        } else {
+            // Mode-B below the adaptive threshold admits misses.
+            CHECK(got.resident_after > 0u);
+        }
+    }
+
+    // Chunk-boundary abort seam (elastic): prefill in separate 16-token
+    // calls, stop after the second chunk, and observe zero borrowed slots
+    // with the runner still usable afterwards.
+    {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.elastic_staging = true;
+        lopts.expert_cache_capacity_bytes_override = 32ULL * slot_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        REQUIRE(pool.is_loaded());
+        Qwen35MoeRunnerOptions ropts;
+        ropts.max_chunk_tokens = 16;
+        ropts.no_shader_cache = true;
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+        std::vector<std::int32_t> tokens(64);
+        for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+            tokens[i] = static_cast<std::int32_t>(10 + (i * 7) % 200);
+        }
+        auto state = runner->create_prefix_state(4096);
+        runner->prefill(std::span<const std::int32_t>(tokens.data(), 16), state, 0);
+        CHECK(pool.expert_cache().borrowed_slot_count() == 0u);
+        // Simulated abort: the remaining chunks are simply never issued.
+        runner->prefill(std::span<const std::int32_t>(tokens.data() + 16, 16), state, 16);
+        CHECK(pool.expert_cache().borrowed_slot_count() == 0u);
+        CHECK(pool.expert_cache().resident_count() == 0u); // Mode-A chunks
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+    }
+
+    // Chunk invariance under the adaptive policy (elastic, hybrid bound):
+    // 16-token chunks vs one 64-token chunk, same greedy top-1.
+    {
+        const RunResult single = run_once(/*elastic=*/true, 64u, 64u);
+        const RunResult chunked = run_once(/*elastic=*/true, 64u, 16u);
+        const double cos = cosine(chunked.logits, single.logits);
+        INFO("adaptive chunk 16 vs 64: cosine=" << cos);
+        CHECK(1.0 - cos <= m1infer::test::kHybridMoeChunkInvarianceCosineTolerance);
+        CHECK(m1infer::test::argmax_of(chunked.logits) ==
+              m1infer::test::argmax_of(single.logits));
+        CHECK(chunked.borrowed_after == 0u);
+    }
+}
+
+TEST_CASE("Qwen35MoeRunner Mode-B IQ4_XS background SoA repack parity vs synchronous AoS (#361)") {
+    // #361: on Qwen3.6-35B-A3B (IQ4_XS experts), Mode-B on-admission SoA
+    // repacking runs on background I/O workers via the submit-time
+    // completion callback. The background-repacked (SoA) path must produce
+    // cosine >= 0.9999 logits parity and exact greedy top-1 against the
+    // synchronous AoS path (soa repack disabled) on the same synthetic
+    // IQ4_XS weights, both on the admitting (cold-cache) Mode-B turn and on
+    // a warm turn that re-reads the repacked slots. Runner destruction
+    // must drain callbacks and leak zero Memory Ledger bytes.
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_iq4xs_361.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path, false, false, -0.05f, 0.1f,
+                                   /*iq4_xs_experts=*/true);
+    auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    auto cfg = Qwen35Config::from_weight_pack(pack);
+
+    // IQ4_XS payload per expert: gate+up+down, 256 rows of one 136B block.
+    const std::uint64_t slot_bytes = 3ULL * 256ULL * 136ULL;
+
+    auto make_pool_and_runner = [&](MemoryLedger& ledger, bool soa_enabled, auto& pool_out,
+                                    auto& runner_out) {
+        ExpertStreamedLoadOptions lopts;
+        lopts.enable_soa_repack = soa_enabled;
+        lopts.expert_cache_capacity_bytes_override = 32ULL * slot_bytes;
+        pool_out = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        Qwen35MoeRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        // Synthetic geometry (N=8, top_k=2) enters adaptive Mode-A at T=6 (#359);
+        // cap chunks at 4 tokens so this test stays on Mode-B cold-admission path.
+        ropts.max_chunk_tokens = 4;
+        runner_out = std::make_unique<Qwen35MoeRunner>(pool_out, cfg, &ledger, ropts);
+    };
+
+    MemoryLedger soa_ledger(13.5), aos_ledger(13.5);
+    ExpertStreamedModelPool soa_pool, aos_pool;
+    std::unique_ptr<Qwen35MoeRunner> soa_runner, aos_runner;
+    make_pool_and_runner(soa_ledger, true, soa_pool, soa_runner);
+    make_pool_and_runner(aos_ledger, false, aos_pool, aos_runner);
+    REQUIRE(soa_pool.is_loaded());
+    REQUIRE(aos_pool.is_loaded());
+    CHECK(soa_pool.soa_repack_enabled());
+    CHECK_FALSE(aos_pool.soa_repack_enabled());
+    CHECK(soa_pool.layer_uses_iq4_xs(0));
+    CHECK(soa_pool.slot_stride_bytes() == slot_bytes);
+
+    // 16 tokens < kModeBMaxTokens: Mode-B prefill with cold-cache misses
+    // admitted (and background-repacked) on the SoA pool.
+    const std::vector<std::int32_t> tokens = {3, 17, 29, 41, 53, 67, 71, 83,
+                                              97, 103, 113, 127, 131, 149, 157, 163};
+    auto soa_state = soa_runner->create_prefix_state(1024);
+    auto aos_state = aos_runner->create_prefix_state(1024);
+    const auto soa_logits = soa_runner->eval_logits_f32(tokens, soa_state, 0);
+    const auto aos_logits = aos_runner->eval_logits_f32(tokens, aos_state, 0);
+    CHECK(soa_pool.expert_cache().stats().inserts > 0); // miss wave exercised
+    CHECK(aos_pool.expert_cache().stats().inserts > 0);
+    CHECK(cosine(soa_logits, aos_logits) >= 0.9999);
+    CHECK(m1infer::test::argmax_of(soa_logits) == m1infer::test::argmax_of(aos_logits));
+
+    // Warm turn: fresh state, experts now resident (SoA slots on the SoA
+    // pool). Same parity must hold when reading the repacked slots.
+    auto soa_state2 = soa_runner->create_prefix_state(1024);
+    auto aos_state2 = aos_runner->create_prefix_state(1024);
+    const auto soa_logits2 = soa_runner->eval_logits_f32(tokens, soa_state2, 0);
+    const auto aos_logits2 = aos_runner->eval_logits_f32(tokens, aos_state2, 0);
+    CHECK(cosine(soa_logits2, aos_logits2) >= 0.9999);
+    CHECK(m1infer::test::argmax_of(soa_logits2) == m1infer::test::argmax_of(aos_logits2));
+
+    // Decode steps on both paths agree on greedy top-1.
+    auto soa_state3 = soa_runner->create_prefix_state(1024);
+    auto aos_state3 = aos_runner->create_prefix_state(1024);
+    soa_runner->prefill(tokens, soa_state3, 0);
+    aos_runner->prefill(tokens, aos_state3, 0);
+    std::int32_t soa_next = -1, aos_next = -1;
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        const auto soa_cands = soa_runner->decode_step(200, 16u + i, soa_state3);
+        const auto aos_cands = aos_runner->decode_step(200, 16u + i, aos_state3);
+        soa_next = static_cast<std::int32_t>(soa_cands[0].token_id);
+        aos_next = static_cast<std::int32_t>(aos_cands[0].token_id);
+        CHECK(soa_next == aos_next);
+    }
+
+    soa_runner.reset();
+    aos_runner.reset();
+    soa_pool.unload();
+    aos_pool.unload();
+    CHECK(soa_ledger.reserved_bytes() == 0);
+    CHECK(aos_ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Qwen35MoeRunner Mode-A IQ4_XS async staging SoA repack parity, abort drain, and zero ledger overhead (#366)") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_iq4xs_366.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path, false, false, -0.05f, 0.1f,
+                                   /*iq4_xs_experts=*/true);
+    auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    auto cfg = Qwen35Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 3ULL * 256ULL * 136ULL;
+
+    auto make_pool_and_runner = [&](MemoryLedger& ledger, bool soa_enabled,
+                                    ExpertStreamedModelPool& pool_out,
+                                    std::unique_ptr<Qwen35MoeRunner>& runner_out) {
+        ExpertStreamedLoadOptions lopts;
+        lopts.enable_soa_repack = soa_enabled;
+        // Force most experts through the Mode-A Prefill Staging Ring (pool_id=1).
+        lopts.expert_cache_capacity_bytes_override = 2ULL * slot_bytes;
+        pool_out = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        Qwen35MoeRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 16; // N=8, top_k=2 -> Mode-A activates at T=6 (#359)
+        runner_out = std::make_unique<Qwen35MoeRunner>(pool_out, cfg, &ledger, ropts);
+    };
+
+    // 16 tokens >= 6: Mode-A cross-layer prefetch streams IQ4_XS experts into
+    // the Prefill Staging Ring, repacks them asynchronously to SoA on I/O
+    // workers, and dispatches gather-GEMM with staging_is_soa=true.
+    const std::vector<std::int32_t> tokens = {3, 17, 29, 41, 53, 67, 71, 83,
+                                              97, 103, 113, 127, 131, 149, 157, 163};
+
+    std::vector<float> soa_logits, aos_logits;
+    std::uint64_t soa_reserved = 0, aos_reserved = 0;
+    {
+        MemoryLedger soa_ledger(13.5), aos_ledger(13.5);
+        ExpertStreamedModelPool soa_pool, aos_pool;
+        std::unique_ptr<Qwen35MoeRunner> soa_runner, aos_runner;
+        make_pool_and_runner(soa_ledger, true, soa_pool, soa_runner);
+        make_pool_and_runner(aos_ledger, false, aos_pool, aos_runner);
+
+        CHECK(soa_pool.soa_repack_enabled());
+        CHECK_FALSE(aos_pool.soa_repack_enabled());
+        CHECK(soa_pool.layer_uses_iq4_xs(0));
+        CHECK(soa_pool.slot_stride_bytes() == slot_bytes);
+        CHECK(soa_pool.slot_stride_bytes() == aos_pool.slot_stride_bytes());
+        soa_reserved = soa_ledger.reserved_bytes();
+        aos_reserved = aos_ledger.reserved_bytes();
+        CHECK(soa_reserved == aos_reserved); // zero additional Memory Ledger bytes
+
+        auto soa_state = soa_runner->create_prefix_state(1024);
+        auto aos_state = aos_runner->create_prefix_state(1024);
+        soa_logits = soa_runner->eval_logits_f32(tokens, soa_state, 0);
+        aos_logits = aos_runner->eval_logits_f32(tokens, aos_state, 0);
+        CHECK(cosine(soa_logits, aos_logits) >= 0.9999);
+        CHECK(m1infer::test::argmax_of(soa_logits) == m1infer::test::argmax_of(aos_logits));
+
+        // Mid-prefill abort followed by runner/pool teardown (POST /unload):
+        // background Mode-A prefetch/repack jobs must drain cleanly.
+        {
+            Qwen35PrefixPool prefix_pool(cfg, soa_ledger, 64u);
+            auto abort_state = soa_runner->create_prefix_state(1024);
+            std::atomic<int> poll_count{0};
+            WarmPrefillOptions wopts;
+            wopts.should_abort = [&poll_count]() { return poll_count.fetch_add(1) >= 1; };
+            const auto res =
+                soa_runner->prefill_warm(tokens, prefix_pool, abort_state, wopts);
+            (void)res;
+        }
+
+        soa_runner.reset();
+        aos_runner.reset();
+        soa_pool.unload();
+        aos_pool.unload();
+        CHECK(soa_ledger.reserved_bytes() == 0);
+        CHECK(aos_ledger.reserved_bytes() == 0);
+    }
+}
+
+TEST_CASE("Qwen35MoeRunner Mode-B split-wave overlap across T=9,16,32,48 on IQ4_XS 256x8 (#363)") {
+    // Qwen3.6-35B-A3B routing geometry (N=256 experts, top_k=8) puts the
+    // adaptive Mode-A cutoff at T=51 (#359), so T=9, 16, 32, and 48 all run
+    // as medium Mode-B turns with IQ4_XS experts and background SoA repack.
+    constexpr std::uint32_t kBigExperts = 256;
+    constexpr std::uint32_t kBigTopK = 8;
+    const std::uint64_t slot_bytes = 3ULL * 256ULL * 136ULL; // IQ4_XS gate+up+down
+
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_splitwave_363.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path, false, false, -0.05f, 0.1f,
+                                   /*iq4_xs_experts=*/true, kBigExperts, kBigTopK);
+    auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    auto cfg = Qwen35Config::from_weight_pack(pack);
+    REQUIRE(cfg.n_experts == kBigExperts);
+    REQUIRE(cfg.top_k_experts == kBigTopK);
+    for (std::uint32_t t : {9u, 16u, 32u, 48u}) {
+        REQUIRE_FALSE(plan_adaptive_mode_a(t, kBigExperts, kBigTopK, kBigExperts).use_mode_a);
+    }
+
+    auto make_tokens = [](std::uint32_t n, std::uint32_t offset = 0) {
+        std::vector<std::int32_t> tokens(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            tokens[i] = static_cast<std::int32_t>(5 + ((i + offset) * 13) % 240);
+        }
+        return tokens;
+    };
+
+    for (std::uint32_t t : {9u, 16u, 32u, 48u}) {
+        CAPTURE(t);
+        MemoryLedger soa_ledger(13.5), ref_ledger(13.5);
+        ExpertStreamedLoadOptions soa_lopts, ref_lopts;
+        soa_lopts.enable_soa_repack = true;
+        ref_lopts.enable_soa_repack = false;
+        // Full capacity for all 2 * 256 experts so admitted experts stay
+        // resident for mixed hit/miss and all-hit follow-up turns.
+        soa_lopts.expert_cache_capacity_bytes_override = 640ULL * slot_bytes;
+        ref_lopts.expert_cache_capacity_bytes_override = 640ULL * slot_bytes;
+        auto soa_pool = ExpertStreamedModelPool::load(pack, soa_ledger, soa_lopts);
+        auto ref_pool = ExpertStreamedModelPool::load(pack, ref_ledger, ref_lopts);
+        REQUIRE(soa_pool.is_loaded());
+        REQUIRE(ref_pool.is_loaded());
+
+        Qwen35MoeRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 64;
+        auto soa_runner = std::make_unique<Qwen35MoeRunner>(soa_pool, cfg, &soa_ledger, ropts);
+        auto ref_runner = std::make_unique<Qwen35MoeRunner>(ref_pool, cfg, &ref_ledger, ropts);
+
+        // 1. All-miss cold turn: Wave 1 runs shared expert while Wave 2 loads
+        //    and repacks misses; zero split-wave dispatches (no cached hits).
+        const auto cold_tokens = make_tokens(t, 0);
+        auto soa_st_cold = soa_runner->create_prefix_state(1024);
+        auto ref_st_cold = ref_runner->create_prefix_state(1024);
+        const auto soa_cold = soa_runner->eval_logits_f32(cold_tokens, soa_st_cold, 0);
+        const auto ref_cold = ref_runner->eval_logits_f32(cold_tokens, ref_st_cold, 0);
+        CHECK(soa_runner->mode_b_split_wave_dispatches() == 0u);
+        CHECK(soa_pool.expert_cache().stats().inserts > 0u);
+        CHECK(cosine(soa_cold, ref_cold) >= 0.9999);
+        CHECK(m1infer::test::argmax_of(soa_cold) == m1infer::test::argmax_of(ref_cold));
+
+        // 2. All-hit warm turn on the same tokens: warm-hit collapse, zero
+        //    split-wave dispatches, zero new inserts.
+        const std::uint64_t inserts_before_warm = soa_pool.expert_cache().stats().inserts;
+        auto soa_st_warm = soa_runner->create_prefix_state(1024);
+        auto ref_st_warm = ref_runner->create_prefix_state(1024);
+        const auto soa_warm = soa_runner->eval_logits_f32(cold_tokens, soa_st_warm, 0);
+        const auto ref_warm = ref_runner->eval_logits_f32(cold_tokens, ref_st_warm, 0);
+        CHECK(soa_runner->mode_b_split_wave_dispatches() == 0u);
+        CHECK(soa_pool.expert_cache().stats().inserts == inserts_before_warm);
+        CHECK(cosine(soa_warm, ref_warm) >= 0.9999);
+        CHECK(m1infer::test::argmax_of(soa_warm) == m1infer::test::argmax_of(ref_warm));
+
+        // 3. Mixed hit/miss turn: different tokens so some experts hit cache
+        //    and others miss. Must take the split-wave path and match AoS
+        //    reference with cosine >= 0.9999 and exact greedy top-1.
+        const auto mixed_tokens = make_tokens(t, 37);
+        const std::uint64_t splits_before = soa_runner->mode_b_split_wave_dispatches();
+        const std::uint64_t inserts_before_mixed = soa_pool.expert_cache().stats().inserts;
+        auto soa_st_mixed = soa_runner->create_prefix_state(1024);
+        auto ref_st_mixed = ref_runner->create_prefix_state(1024);
+        const auto soa_mixed = soa_runner->eval_logits_f32(mixed_tokens, soa_st_mixed, 0);
+        const auto ref_mixed = ref_runner->eval_logits_f32(mixed_tokens, ref_st_mixed, 0);
+        CHECK(soa_pool.expert_cache().stats().inserts > inserts_before_mixed);
+        CHECK(soa_runner->mode_b_split_wave_dispatches() > splits_before);
+        CHECK(cosine(soa_mixed, ref_mixed) >= 0.9999);
+        CHECK(m1infer::test::argmax_of(soa_mixed) == m1infer::test::argmax_of(ref_mixed));
+
+        soa_runner.reset();
+        ref_runner.reset();
+        soa_pool.unload();
+        ref_pool.unload();
+        CHECK(soa_ledger.reserved_bytes() == 0u);
+        CHECK(ref_ledger.reserved_bytes() == 0u);
+    }
+}
+
+TEST_CASE("Qwen35MoeRunner gates Mode-A staging SoA repack on T >= 512 (#373)") {
+    const std::uint64_t slot_bytes = 3ULL * 256ULL * 136ULL; // IQ4_XS gate+up+down
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_gate_373.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path, false, false, -0.05f, 0.1f,
+                                   /*iq4_xs_experts=*/true);
+    auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    auto cfg = Qwen35Config::from_weight_pack(pack);
+
+    for (std::uint32_t chunk_t : {256u, 512u}) {
+        CAPTURE(chunk_t);
+        std::vector<std::int32_t> tokens(chunk_t);
+        for (std::uint32_t i = 0; i < chunk_t; ++i) {
+            tokens[i] = static_cast<std::int32_t>(3 + (i * 17u) % 240u);
+        }
+
+        auto run_one = [&](bool soa_enabled, std::vector<float>& logits,
+                           std::uint64_t& soa_dispatches, std::uint64_t& aos_dispatches) {
+            MemoryLedger ledger(13.5);
+            ExpertStreamedLoadOptions lopts;
+            lopts.enable_soa_repack = soa_enabled;
+            lopts.expert_cache_capacity_bytes_override = 2ULL * slot_bytes;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+            Qwen35MoeRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            ropts.max_chunk_tokens = chunk_t;
+            auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+            auto state = runner->create_prefix_state(chunk_t + 64u);
+            logits = runner->eval_logits_f32(tokens, state, 0);
+            soa_dispatches = runner->mode_a_staging_soa_dispatches();
+            aos_dispatches = runner->mode_a_staging_aos_dispatches();
+            runner.reset();
+            pool.unload();
+            CHECK(ledger.reserved_bytes() == 0u);
+        };
+
+        std::vector<float> soa_logits, ref_logits;
+        std::uint64_t soa_disp = 0, aos_disp = 0;
+        std::uint64_t ref_soa_disp = 0, ref_aos_disp = 0;
+        run_one(true, soa_logits, soa_disp, aos_disp);
+        run_one(false, ref_logits, ref_soa_disp, ref_aos_disp);
+
+        if (chunk_t < kModeAStagingSoAMinTokens) {
+            CHECK(soa_disp == 0u);
+            CHECK(aos_disp > 0u);
+        } else {
+            CHECK(soa_disp > 0u);
+            CHECK(aos_disp == 0u);
+        }
+        CHECK(ref_soa_disp == 0u);
+        CHECK(ref_aos_disp > 0u);
+        CHECK(cosine(soa_logits, ref_logits) >= 0.9999);
+        CHECK(m1infer::test::argmax_of(soa_logits) == m1infer::test::argmax_of(ref_logits));
+    }
 }
 
 } // namespace

@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <exception>
 #include <utility>
 
@@ -41,6 +42,28 @@ void write_error(httplib::Response& res, const ApiError& err) {
     res.status = err.status;
     if (err.retry_after) res.set_header("Retry-After", "1");
     res.set_content(err.to_json(), "application/json");
+}
+
+std::string format_request_log(std::string_view method, std::string_view path,
+                               std::string_view model_id, const GenerationResult& result,
+                               std::string_view finish_reason) {
+    char buf[512];
+    const int n = std::snprintf(
+        buf, sizeof(buf),
+        "request method=%.*s path=%.*s model=%.*s prompt_tokens=%u prompt_n=%lld "
+        "cache_n=%lld prompt_ms=%.1f prefix_restore_ms=%.1f predicted_n=%lld finish=%.*s",
+        static_cast<int>(method.size()), method.data(),
+        static_cast<int>(path.size()), path.data(),
+        static_cast<int>(model_id.size()), model_id.data(),
+        result.prompt_tokens,
+        static_cast<long long>(result.timings.prompt_n),
+        static_cast<long long>(result.timings.cache_n),
+        result.timings.prompt_ms,
+        result.timings.prefix_restore_ms,
+        static_cast<long long>(result.timings.predicted_n),
+        static_cast<int>(finish_reason.size()), finish_reason.data());
+    return n > 0 ? std::string(buf, static_cast<std::size_t>(std::min<int>(n, sizeof(buf) - 1)))
+                 : std::string("request");
 }
 
 } // namespace
@@ -223,7 +246,8 @@ void GenerationRequestHandler::serve_json(const httplib::Request& req, httplib::
     res.status = status;
     if (status == 503) res.set_header("Retry-After", "1");
     res.set_content(body, "application/json");
-    logger_.info("request method=" + req.method + " path=" + req.path + " model=" + model_id);
+    logger_.info(format_request_log(req.method, req.path, model_id, out.result,
+                                    out.finish_reason.empty() ? "error" : out.finish_reason));
 }
 
 void GenerationRequestHandler::serve_stream(
@@ -299,6 +323,10 @@ void GenerationRequestHandler::serve_stream(
                 // no finish/[DONE] chunk into the dead stream.
                 sink.done();
                 queue_.finish(ticket, prep.prompt_tokens);
+                logger_.info(format_request_log(
+                    "stream",
+                    prep.request.is_chat ? "/v1/chat/completions" : "/v1/completions",
+                    model_id, out.result, "aborted"));
                 return false;
             }
             const std::string usage = prep.request.include_usage
@@ -311,9 +339,11 @@ void GenerationRequestHandler::serve_stream(
             stream_ok = write_str(sink, sse_data("[DONE]")) && stream_ok;
             sink.done();
             queue_.finish(ticket, prep.prompt_tokens);
-            logger_.info("request method=stream path=/v1/" +
-                         std::string(prep.request.is_chat ? "chat/completions" : "completions") +
-                         " model=" + model_id);
+            logger_.info(format_request_log(
+                "stream",
+                prep.request.is_chat ? "/v1/chat/completions" : "/v1/completions",
+                model_id, out.result,
+                out.finish_reason.empty() ? "stop" : out.finish_reason));
             return stream_ok;
         });
 }

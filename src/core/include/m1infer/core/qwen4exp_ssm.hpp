@@ -81,6 +81,9 @@ struct Qwen4ExpExpertResidency {
     std::size_t down_scale_offset = 0;
     // True when Expert Cache slots are repacked in-RAM into SoA layout (#351/#352).
     bool cache_is_soa = false;
+    // True when Prefill Staging Ring (pool_id=1) slots are repacked in-RAM
+    // into coalesced SoA layout on background I/O workers (#365/#366).
+    bool staging_is_soa = false;
 
     // Expert-streaming seam. `prepare_experts` is called once the CPU routing
     // stage has produced this layer's routed expert ids (with duplicates): the
@@ -131,6 +134,7 @@ struct Qwen4ExpExpertResidency {
     std::function<std::uint64_t(void*)> encode_wave_signal;
     std::function<void(void*, std::uint64_t)> encode_wave_wait;
     std::function<bool(std::uint32_t)> is_expert_missed;
+    std::function<void()> on_split_wave_dispatch;
 };
 
 // Executes one qwen4exp SSM layer on Metal, reusing the existing kernels:

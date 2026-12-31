@@ -421,7 +421,10 @@ TEST_CASE("qwen4exp engine owns the bounded PLE cache and unload releases it") {
     m1infer::server::ResolvedSampling greedy;
     greedy.temperature = 0.0f;
     m1infer::server::GenerationCallbacks cbs;
-    (void)engine->generate(entry, "hello", greedy, /*max_tokens=*/1, /*seed=*/0, cbs);
+    // With adaptive Mode-A (#360), the synthetic 4-expert/top-2 prompt streams
+    // through the Prefill Staging Ring without admitting to the Expert Cache;
+    // generate 2 tokens so the M=1 decode step runs Mode-B and admits experts.
+    (void)engine->generate(entry, "hello", greedy, /*max_tokens=*/2, /*seed=*/0, cbs);
 
     const auto loaded = engine->status();
     REQUIRE(loaded.loaded);
@@ -696,4 +699,58 @@ TEST_CASE("qwen4exp server accepts opt-in --moe-top-k / --moe-top-p and enforces
         CHECK(r.timings.predicted_n == 2);
         engine->unload();
     }
+}
+
+TEST_CASE("qwen4exp reuses Prefix State on OpenCode-shaped multi-turn requests with interleaved title turn (#377)") {
+    auto file = write_model("m1infer_qwen4exp_srv_opencode_prefix");
+    const auto entry = make_entry(file.path);
+
+    m1infer::server::RealEngineConfig cfg;
+    cfg.no_shader_cache = true;
+    cfg.max_memory_gib = 3.0;
+    auto engine = m1infer::server::make_unified_engine(cfg);
+
+    m1infer::server::ResolvedSampling greedy;
+    greedy.temperature = 0.0f;
+    m1infer::server::GenerationCallbacks cbs;
+
+    // Shape matches live-captured OpenCode traffic:
+    // 1. Main turn 1: system+tools+user (cold).
+    const std::string main_prefix =
+        "<|im_start|>system\nYou are an AI agent running in OpenCode.\n"
+        "# Tools\nread(path)\n<|im_end|>\n"
+        "<|im_start|>user\nRead expert_streamed.hpp and report kModeBMaxTokens.<|im_end|>\n"
+        "<|im_start|>assistant\n<think>";
+    const auto r1 = engine->generate(entry, main_prefix, greedy, /*max_tokens=*/2, 0, cbs);
+    CHECK(r1.timings.cache_n == 0);
+    CHECK(r1.timings.prompt_n == static_cast<std::int64_t>(r1.prompt_tokens));
+
+    // 2. Interleaved OpenCode title-generation request (tools=0, disjoint system prompt).
+    const std::string title_prompt =
+        "<|im_start|>system\nYou name conversations so the user can find them later.<|im_end|>\n"
+        "<|im_start|>user\nHere is the first message of the conversation.<|im_end|>\n"
+        "<|im_start|>assistant\n<think>";
+    const auto rt = engine->generate(entry, title_prompt, greedy, /*max_tokens=*/2, 0, cbs);
+    CHECK(rt.timings.cache_n == 0);
+
+    // 3. Main turn 2: identical system+tools+user prefix, followed by assistant
+    //    reasoning/tool_call + tool result. Must run as a Warm Prefix Turn.
+    const std::string turn2_prompt =
+        main_prefix +
+        "checking file</think><tool_call>read(path=expert_streamed.hpp)</tool_call><|im_end|>\n"
+        "<|im_start|>user\n<tool_response>constexpr uint32_t kModeBMaxTokens = 64;</tool_response><|im_end|>\n"
+        "<|im_start|>assistant\n<think>";
+    const auto r2 = engine->generate(entry, turn2_prompt, greedy, /*max_tokens=*/2, 0, cbs);
+    CHECK(r2.timings.cache_n > 0);
+    CHECK(r2.timings.prompt_n < static_cast<std::int64_t>(r2.prompt_tokens));
+    CHECK(r2.timings.cache_n + r2.timings.prompt_n ==
+          static_cast<std::int64_t>(r2.prompt_tokens));
+
+    // Clean unload leaves zero leaked Memory Ledger bytes.
+    engine->unload();
+    const auto st = engine->status();
+    CHECK(st.ledger_weights_bytes == 0);
+    CHECK(st.ledger_caches_bytes == 0);
+    CHECK(st.ledger_scratch_bytes == 0);
+    CHECK(st.ledger_prefix_state_bytes == 0);
 }

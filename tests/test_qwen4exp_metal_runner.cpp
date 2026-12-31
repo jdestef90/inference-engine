@@ -58,7 +58,8 @@ constexpr std::uint32_t kPleEmbd = 8;
 constexpr std::uint32_t kPleDim = kPleHeads * kPleEmbd;
 constexpr std::uint32_t kVocab = 12;
 
-void write_metadata(q4test::GgufBuilder& b) {
+void write_metadata(q4test::GgufBuilder& b, std::uint32_t n_experts = kExperts,
+                    std::uint32_t top_k = 2u) {
     b.write_kv_string("general.architecture", "qwen4exp");
     b.write_kv_u32("qwen4exp.block_count", kLayers);
     b.write_kv_u32("qwen4exp.embedding_length", kD);
@@ -76,8 +77,8 @@ void write_metadata(q4test::GgufBuilder& b) {
     b.write_kv_u32("qwen4exp.ssm.group_count", 2);
     b.write_kv_u32("qwen4exp.ssm.time_step_rank", kVHeads);
     b.write_kv_u32("qwen4exp.ssm.inner_size", kInner);
-    b.write_kv_u32("qwen4exp.expert_count", kExperts);
-    b.write_kv_u32("qwen4exp.expert_used_count", 2);
+    b.write_kv_u32("qwen4exp.expert_count", n_experts);
+    b.write_kv_u32("qwen4exp.expert_used_count", top_k);
     b.write_kv_u32("qwen4exp.expert_feed_forward_length", kExpertFF);
     b.write_kv_u32("qwen4exp.expert_shared_feed_forward_length", kSharedFF);
     b.write_kv_u32("qwen4exp.hyper_connection.count", kHc);
@@ -101,13 +102,51 @@ void write_metadata(q4test::GgufBuilder& b) {
     b.write_kv_i32_array("qwen4exp.attention.compress_ratios", {0, 4});
 }
 
-std::vector<q4test::SynTensor> make_model() {
+std::vector<q4test::SynTensor> make_model(GgmlType expert_type = GgmlType::F32,
+                                          std::uint32_t n_experts = kExperts,
+                                          std::uint32_t vocab = kVocab) {
     std::vector<q4test::SynTensor> ts;
     auto add = [&](std::string name, std::vector<std::uint64_t> dims) {
         ts.push_back(q4test::make_tensor(std::move(name), std::move(dims), GgmlType::F32, 0.15f));
     };
-    add("token_embd.weight", {kD, kVocab});
-    add("output.weight", {kD, kVocab});
+    auto add_expert = [&](std::string name, std::vector<std::uint64_t> dims) {
+        if (expert_type != GgmlType::IQ4_NL) {
+            ts.push_back(q4test::make_tensor(std::move(name), std::move(dims), expert_type, 0.15f));
+            return;
+        }
+        // Valid IQ4_NL blocks: finite FP16 scale per 32-element block plus a
+        // deterministic nibble pattern. (A raw byte pattern would put
+        // Inf/NaN bit patterns into the scale halves.)
+        q4test::SynTensor t;
+        t.name = std::move(name);
+        t.dims = dims;
+        t.type = expert_type;
+        const std::uint64_t k_row = dims[0];
+        const std::uint64_t rows = dims[1];
+        const std::uint64_t n_exp = dims[2];
+        const std::uint64_t blocks_per_row = k_row / 32u;
+        t.data.resize(static_cast<std::size_t>(n_exp * rows * blocks_per_row * 18u));
+        std::uint64_t counter = 0;
+        std::size_t off = 0;
+        for (std::uint64_t e = 0; e < n_exp; ++e) {
+            for (std::uint64_t r = 0; r < rows; ++r) {
+                for (std::uint64_t b = 0; b < blocks_per_row; ++b) {
+                    const __fp16 scale =
+                        static_cast<__fp16>(0.012f + static_cast<float>(counter % 5u) * 0.004f);
+                    std::memcpy(t.data.data() + off, &scale, sizeof(scale));
+                    off += sizeof(scale);
+                    for (std::uint32_t i = 0; i < 16u; ++i) {
+                        t.data[off++] =
+                            static_cast<std::uint8_t>((counter * 37u + i * 11u + 3u) & 0xFFu);
+                    }
+                    ++counter;
+                }
+            }
+        }
+        ts.push_back(std::move(t));
+    };
+    add("token_embd.weight", {kD, vocab});
+    add("output.weight", {kD, vocab});
     add("output_hc_norm.weight", {kH});
     add("output_hc_down.weight", {kH, kLowRank});
     add("output_hc_up.weight", {kLowRank, kH});
@@ -121,11 +160,11 @@ std::vector<q4test::SynTensor> make_model() {
             add(h + "down_inject.weight", {kH, kLowRank + kHc});
             add(h + "up.weight", {kLowRank, kH});
         }
-        add(p + "ffn_gate_inp.weight", {kD, kExperts});
+        add(p + "ffn_gate_inp.weight", {kD, n_experts});
         add(p + "ffn_gate_inp_shexp.weight", {kD});
-        add(p + "ffn_gate_exps.weight", {kD, kExpertFF, kExperts});
-        add(p + "ffn_up_exps.weight", {kD, kExpertFF, kExperts});
-        add(p + "ffn_down_exps.weight", {kExpertFF, kD, kExperts});
+        add_expert(p + "ffn_gate_exps.weight", {kD, kExpertFF, n_experts});
+        add_expert(p + "ffn_up_exps.weight", {kD, kExpertFF, n_experts});
+        add_expert(p + "ffn_down_exps.weight", {kExpertFF, kD, n_experts});
         add(p + "ffn_gate_shexp.weight", {kD, kSharedFF});
         add(p + "ffn_up_shexp.weight", {kD, kSharedFF});
         add(p + "ffn_down_shexp.weight", {kSharedFF, kD});
@@ -168,11 +207,12 @@ struct ModelFile {
     }
 };
 
-ModelFile write_model(const std::string& stem, const std::vector<q4test::SynTensor>& tensors) {
+ModelFile write_model(const std::string& stem, const std::vector<q4test::SynTensor>& tensors,
+                      std::uint32_t n_experts = kExperts, std::uint32_t top_k = 2u) {
     ModelFile out;
     out.path = std::filesystem::temp_directory_path() / (stem + ".gguf");
     q4test::GgufBuilder meta;
-    write_metadata(meta);
+    write_metadata(meta, n_experts, top_k);
 
     q4test::GgufBuilder b;
     b.write_header(tensors.size(), meta.kv_count);
@@ -1463,7 +1503,10 @@ TEST_CASE("qwen4exp deferred_miss_decode M=1 all-hit and forced miss fallback pa
 
             Qwen4ExpMetalRunnerOptions ropts;
             ropts.no_shader_cache = true;
-            ropts.max_chunk_tokens = 16;
+            // Adaptive Mode-A activates at T >= 3 on this 4-expert/top-2
+            // synthetic model (#360); keep prompt prefill in Mode-B chunks
+            // so the warm all-hit decode test actually populates the cache.
+            ropts.max_chunk_tokens = 2;
             ropts.deferred_miss_decode = deferred;
             ropts.min_miss_free_tokens = min_streak;
             Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
@@ -1590,6 +1633,18 @@ TEST_CASE("qwen4exp deferred_miss_decode warm small-M verify chaining with Repla
                 Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
 
                 auto state = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+                if (cache_bytes_cap == 0u) {
+                    // Adaptive Mode-A activates at T >= 3 on this 4-expert/top-2
+                    // synthetic model (#360), so a 4-token prompt streams via
+                    // the ring without warming the cache. Pre-warm via M=1
+                    // Mode-B steps on a separate state for the warm all-hit
+                    // verify assertion.
+                    auto warm = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+                    for (std::uint32_t i = 0; i < prompt.size(); ++i) {
+                        (void)runner.eval_logits_f32(
+                            std::span<const std::int32_t>(&prompt[i], 1), warm, i);
+                    }
+                }
                 (void)runner.eval_logits_f32(prompt, state, 0);
 
                 Qwen4ExpDFlash2TargetAdapter adapter(runner, state, /*max_verify_tokens=*/M,
@@ -1643,6 +1698,153 @@ TEST_CASE("qwen4exp deferred_miss_decode warm small-M verify chaining with Repla
         CHECK(miss_fallbacks >= 1u);
         CHECK(miss_greedy == ref_greedy);
         CHECK(cosine(miss_logits, ref_logits) >= 0.9999f);
+    }
+}
+
+TEST_CASE("qwen4exp Metal PLE prefill staging is reused FP16, ledger-tracked, parallel-identical, and leak-free (#369)") {
+    auto file = write_model("m1infer_qwen4exp_metal_ple_staging_369", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    // T=64 single chunk exercises the parallel gather path (T >= 32).
+    const std::vector<std::int32_t> prompt = token_seq(64);
+
+    Qwen4ExpRunner oracle(pack);
+    auto oracle_state = oracle.create_forward_state(256);
+    const auto want = oracle.eval_logits_f32(prompt, oracle_state, 0);
+
+    const auto bound = Qwen4ExpWeights::bind(pack);
+    const auto* table = bound.find("per_layer_token_embd.weight");
+    REQUIRE(table != nullptr);
+    REQUIRE(table->n_dims >= 2);
+    REQUIRE(table->dims[1] > 0);
+    PleTableLayout layout;
+    layout.path = pack.shard_path(table->shard);
+    layout.file_offset = table->file_offset;
+    layout.table_rows = table->dims[1];
+    layout.row_bytes = table->byte_size / table->dims[1];
+    layout.rows_per_block = 8;
+
+    std::vector<float> reference;
+    for (bool use_cache : {false, true}) {
+        for (bool async_ple : {false, true}) {
+            INFO("use_cache=" << use_cache << " async_ple=" << async_ple);
+            MemoryLedger ledger(13.5);
+            {
+                ExpertStreamedLoadOptions lopts;
+                lopts.skip_dense_tensor = [](std::string_view name) {
+                    return name == "per_layer_token_embd.weight";
+                };
+                lopts.expert_cache_capacity_bytes_override = 1u << 20;
+                auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+                Qwen4ExpMetalRunnerOptions ropts;
+                ropts.no_shader_cache = true;
+                ropts.max_chunk_tokens = 64;
+                Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+                runner.set_async_ple_gather(async_ple);
+                CHECK(runner.ple_prefill_staging_reserved_bytes() == 0u);
+
+                const std::uint64_t capacity = layout.slot_bytes() * layout.block_count();
+                std::vector<std::uint8_t> backing(static_cast<std::size_t>(capacity), 0);
+                std::unique_ptr<PleTableCache> cache;
+                if (use_cache) {
+                    cache = std::make_unique<PleTableCache>(layout, backing.data(), capacity,
+                                                             ledger);
+                    runner.attach_ple_cache(cache.get());
+                }
+
+                auto state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+                const auto got = runner.eval_logits_f32(prompt, state, 0);
+
+                // The flat FP16 staging buffer + row table are allocated once,
+                // ledger-accounted in Scratch, and sized for the whole chunk.
+                const std::uint64_t want_staging =
+                    page_align(64u * kPleDim * sizeof(std::uint16_t)) +
+                    page_align(64u * kPleHeads * sizeof(std::uint64_t));
+                CHECK(runner.ple_prefill_staging_reserved_bytes() == want_staging);
+                CHECK(ledger.usage(LedgerCategory::Scratch).reserved_bytes >= want_staging);
+                const std::uint64_t allocs_after_first =
+                    runner.ple_prefill_staging_allocations();
+                CHECK(allocs_after_first > 0u);
+
+                // A second chunk over a fresh state reuses the same storage:
+                // zero new staging allocations, bitwise-identical logits.
+                auto state2 = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+                const auto got2 = runner.eval_logits_f32(prompt, state2, 0);
+                CHECK(runner.ple_prefill_staging_allocations() == allocs_after_first);
+                CHECK(runner.ple_prefill_staging_reserved_bytes() == want_staging);
+                REQUIRE(got2.size() == got.size());
+                for (std::size_t i = 0; i < got.size(); ++i) CHECK(got2[i] == got[i]);
+
+                // Tight parity vs the FP32 CPU oracle (the gathered rows now
+                // round through FP16 staging), exact greedy top-1.
+                REQUIRE(got.size() == want.size());
+                const double cos = cosine(got, want);
+                CHECK_MESSAGE(cos >= 0.9999, "cosine=" << cos);
+                CHECK(argmax(got) == argmax(want));
+
+                if (reference.empty()) {
+                    reference = got;
+                } else {
+                    // Sync/async and cached/uncached gathers are bitwise
+                    // identical: parallelism changes scheduling, not values.
+                    REQUIRE(got.size() == reference.size());
+                    for (std::size_t i = 0; i < got.size(); ++i) CHECK(got[i] == reference[i]);
+                }
+
+                if (use_cache) {
+                    runner.attach_ple_cache(nullptr);
+                    cache->trim(cache->stats().resident_bytes);
+                    cache.reset();
+                }
+            }
+            CHECK(ledger.reserved_bytes() == 0u);
+        }
+    }
+
+    // A failed gather (mismatched cache geometry) drains the async worker,
+    // leaves the staging buffer reusable, and releases everything on
+    // destruction: 0 leaked Memory Ledger bytes on abort or destruction.
+    {
+        MemoryLedger ledger(13.5);
+        {
+            ExpertStreamedLoadOptions lopts;
+            lopts.skip_dense_tensor = [](std::string_view name) {
+                return name == "per_layer_token_embd.weight";
+            };
+            lopts.expert_cache_capacity_bytes_override = 1u << 20;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+            Qwen4ExpMetalRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            ropts.max_chunk_tokens = 64;
+            Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+            runner.set_async_ple_gather(true);
+
+            PleTableLayout bad = layout;
+            bad.table_rows = layout.table_rows - 1;
+            const std::uint64_t capacity = bad.slot_bytes() * bad.block_count();
+            std::vector<std::uint8_t> backing(static_cast<std::size_t>(capacity), 0);
+            PleTableCache cache(bad, backing.data(), capacity, ledger);
+            runner.attach_ple_cache(&cache);
+
+            auto state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+            CHECK_THROWS_AS(runner.eval_logits_f32(prompt, state, 0), std::runtime_error);
+            const std::uint64_t allocs_after_throw = runner.ple_prefill_staging_allocations();
+
+            runner.attach_ple_cache(nullptr);
+            auto state2 = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+            const auto got = runner.eval_logits_f32(prompt, state2, 0);
+            CHECK(got.size() == want.size());
+            CHECK(runner.ple_prefill_staging_allocations() == allocs_after_throw);
+            REQUIRE(got.size() == reference.size());
+            for (std::size_t i = 0; i < got.size(); ++i) CHECK(got[i] == reference[i]);
+        }
+        CHECK(ledger.reserved_bytes(LedgerCategory::Weights) == 0u);
+        CHECK(ledger.reserved_bytes(LedgerCategory::Caches) == 0u);
+        CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0u);
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == 0u);
+        CHECK(ledger.reserved_bytes() == 0u);
     }
 }
 
@@ -1872,4 +2074,455 @@ TEST_CASE("qwen4exp Metal supports opt-in decode-only Decoupled Renormalization 
     run_with(topp_cfg, /*deferred=*/true, topp_prefill, topp_decode, topp_passes);
     CHECK(topp_passes == 0u);
     CHECK(cosine(topp_prefill, base_prefill) >= 0.99999f);
+}
+
+// #362: Mode-B IQ4_NL admissions complete SoA repacking on background I/O
+// workers (enable_soa_repack=true) before the GPU consumes the slot. The
+// result must match the synchronous AoS path (soa disabled) at
+// cosine >= 0.9999 with exact greedy top-1, on both the cold admission pass
+// and a warm continuation that reads the repacked slots. Destruction after
+// the run must drain every background repack and release the whole ledger.
+TEST_CASE("qwen4exp Mode-B IQ4_NL background SoA repack matches synchronous AoS path (#362)") {
+    auto file = write_model("m1infer_qwen4exp_metal_modeb_soa", make_model(GgmlType::IQ4_NL));
+    const auto pack = WeightPack::open(file.path);
+
+    Qwen4ExpRunner oracle(pack);
+    auto oracle_state = oracle.create_forward_state(256);
+    const std::vector<std::int32_t> prompt = {1, 2, 3, 4, 5};
+    const std::vector<std::int32_t> more = {6, 7, 8};
+    const auto want_cold = oracle.eval_logits_f32(prompt, oracle_state, 0);
+    const auto want_warm =
+        oracle.eval_logits_f32(more, oracle_state, static_cast<std::uint32_t>(prompt.size()));
+
+    auto run_one = [&](bool soa_enabled, std::vector<float>& cold, std::vector<float>& warm) {
+        MemoryLedger ledger(13.5);
+        {
+            ExpertStreamedLoadOptions lopts;
+            lopts.skip_dense_tensor = [](std::string_view name) {
+                return name == "per_layer_token_embd.weight";
+            };
+            lopts.expert_cache_capacity_bytes_override = 1u << 20;
+            lopts.enable_soa_repack = soa_enabled;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+            CHECK(pool.soa_repack_enabled() == soa_enabled);
+            CHECK(pool.layer_uses_iq4_nl(0));
+
+            Qwen4ExpMetalRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            // Adaptive Mode-A activates at T >= 3 on this 4-expert/top-2
+            // synthetic model (#360); cap chunks at 2 so every chunk runs
+            // Mode-B and triggers background SoA repack on admission.
+            ropts.max_chunk_tokens = 2;
+            Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+            auto state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+
+            cold = runner.eval_logits_f32(prompt, state, 0);
+            CHECK(pool.expert_cache().resident_count() > 0u); // admissions happened
+            warm = runner.eval_logits_f32(more, state, static_cast<std::uint32_t>(prompt.size()));
+        }
+        // Runner + pool destruction drained all background repacks cleanly.
+        CHECK(ledger.reserved_bytes() == 0u);
+    };
+
+    std::vector<float> aos_cold, aos_warm, soa_cold, soa_warm;
+    run_one(false, aos_cold, aos_warm); // synchronous AoS reference path
+    run_one(true, soa_cold, soa_warm);  // background I/O-worker SoA repack
+
+    REQUIRE(aos_cold.size() == soa_cold.size());
+    REQUIRE(aos_warm.size() == soa_warm.size());
+    CHECK(argmax(soa_cold) == argmax(aos_cold));
+    CHECK(argmax(soa_warm) == argmax(aos_warm));
+    CHECK(cosine(soa_cold, aos_cold) >= 0.9999);
+    CHECK(cosine(soa_warm, aos_warm) >= 0.9999);
+
+    // Both paths also track the CPU oracle on the same IQ4_NL weights.
+    CHECK(argmax(soa_cold) == argmax(want_cold));
+    CHECK(argmax(soa_warm) == argmax(want_warm));
+    CHECK(cosine(soa_cold, want_cold) >= 0.999);
+    CHECK(cosine(soa_warm, want_warm) >= 0.999);
+}
+
+// #360: wire the shared adaptive Mode-A policy (plan_adaptive_mode_a) and
+// proportional elastic Prefill Staging Ring sizing into Qwen4ExpMetalRunner.
+// Synthetic geometry is N=4 experts, top_k=2, so the policy threshold is T=3:
+// T=2 stays Mode-B (misses admitted to the Expert Cache), while T=16, 64, 128,
+// and 256 take Mode-A (ring-only, cache untouched).
+TEST_CASE("qwen4exp adaptive Mode-A (#360): elastic parity, chunk invariance, and clean release") {
+    auto file = write_model("m1infer_qwen4exp_metal_adaptive_mode_a", make_model());
+    const auto pack = WeightPack::open(file.path);
+    const auto cfg = Qwen4ExpConfig::from_weight_pack(pack);
+    REQUIRE(cfg.n_experts == kExperts);
+    REQUIRE(cfg.top_k_experts == 2u);
+    REQUIRE(plan_adaptive_mode_a(2u, cfg.n_experts, cfg.top_k_experts, cfg.n_experts)
+                .use_mode_a == false);
+    REQUIRE(plan_adaptive_mode_a(16u, cfg.n_experts, cfg.top_k_experts, cfg.n_experts)
+                .use_mode_a);
+
+    // One F32 expert slot: gate + up + down = 3 * kD * kExpertFF * 4 bytes.
+    const std::uint64_t slot_bytes = 3ULL * kD * kExpertFF * sizeof(float);
+
+    struct RunResult {
+        std::vector<float> logits;
+        std::uint32_t borrowed_after = 0;
+        std::uint32_t resident_after = 0;
+    };
+    auto run_once = [&](bool elastic, std::uint32_t n_tokens, std::uint32_t max_chunk) {
+        CAPTURE(elastic);
+        CAPTURE(n_tokens);
+        CAPTURE(max_chunk);
+        MemoryLedger ledger(13.5);
+        RunResult result;
+        {
+            ExpertStreamedLoadOptions lopts;
+            lopts.skip_dense_tensor = [](std::string_view name) {
+                return name == "per_layer_token_embd.weight";
+            };
+            lopts.elastic_staging = elastic;
+            // Elastic double-buffered Mode-A borrows up to 2 * kExperts slots;
+            // keep the cache deep enough that borrowing never thins the ring.
+            lopts.expert_cache_capacity_bytes_override =
+                elastic ? 16ULL * slot_bytes : 8ULL * slot_bytes;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+            REQUIRE(pool.is_loaded());
+            CHECK(pool.elastic_staging() == elastic);
+
+            Qwen4ExpMetalRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            ropts.max_chunk_tokens = max_chunk;
+            Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+            std::vector<std::int32_t> tokens(n_tokens);
+            for (std::uint32_t i = 0; i < n_tokens; ++i) {
+                tokens[i] = static_cast<std::int32_t>(i % kVocab);
+            }
+            auto state = runner.create_state(512, m1infer::metal::KvQuantType::F16);
+            result.logits = runner.eval_logits_f32(tokens, state, 0);
+            result.borrowed_after = pool.expert_cache().borrowed_slot_count();
+            result.resident_after = pool.expert_cache().resident_count();
+
+            // Determinism on the same runner/pool: fresh state reproduces
+            // logits and releases every borrowed slot. Above 256 total routed
+            // pairs (n_tokens * top_k > 256), moe_count_and_bin orders
+            // sorted_pairs with device atomics, so compare with cosine >= 0.999
+            // and exact top-1 rather than bitwise equality.
+            auto state2 = runner.create_state(512, m1infer::metal::KvQuantType::F16);
+            const auto logits2 = runner.eval_logits_f32(tokens, state2, 0);
+            if (n_tokens * cfg.top_k_experts <= 256u) {
+                CHECK(logits2 == result.logits);
+            } else {
+                CHECK(cosine(logits2, result.logits) >= 0.999);
+                CHECK(argmax(logits2) == argmax(result.logits));
+            }
+            CHECK(pool.expert_cache().borrowed_slot_count() == 0u);
+        }
+        CHECK(ledger.reserved_bytes() == 0u);
+        return result;
+    };
+
+    for (std::uint32_t t : {2u, 16u, 64u, 128u, 256u}) {
+        const RunResult ref = run_once(/*elastic=*/false, t, t);
+        const RunResult got = run_once(/*elastic=*/true, t, t);
+        CHECK(got.borrowed_after == 0u);
+        const double parity_tol = (t * cfg.top_k_experts <= 256u) ? 0.9999 : 0.999;
+        CHECK(cosine(got.logits, ref.logits) >= parity_tol);
+        CHECK(argmax(got.logits) == argmax(ref.logits));
+        if (t >= 16u) {
+            // Mode-A: ring-only streaming admits nothing to the Expert Cache.
+            CHECK(ref.resident_after == 0u);
+            CHECK(got.resident_after == 0u);
+        } else {
+            // Mode-B below the adaptive threshold admits misses.
+            CHECK(got.resident_after > 0u);
+        }
+    }
+
+    // Chunk-boundary invariance under the adaptive policy (elastic):
+    // 16-token chunks vs one 64/128/256-token chunk, exact top-1.
+    for (std::uint32_t t : {64u, 128u, 256u}) {
+        const RunResult single = run_once(/*elastic=*/true, t, t);
+        const RunResult chunked = run_once(/*elastic=*/true, t, 16u);
+        const double cos = cosine(chunked.logits, single.logits);
+        const double tol = (t * cfg.top_k_experts <= 256u) ? 0.9999 : 0.999;
+        INFO("adaptive chunk 16 vs " << t << ": cosine=" << cos);
+        CHECK(cos >= tol);
+        CHECK(argmax(chunked.logits) == argmax(single.logits));
+        CHECK(chunked.borrowed_after == 0u);
+    }
+
+    // Abort seam (elastic): stop mid-prefill between chunks and also trigger
+    // an invalid-start_pos exception; borrowed slots must always return to 0.
+    {
+        MemoryLedger ledger(13.5);
+        {
+            ExpertStreamedLoadOptions lopts;
+            lopts.skip_dense_tensor = [](std::string_view name) {
+                return name == "per_layer_token_embd.weight";
+            };
+            lopts.elastic_staging = true;
+            lopts.expert_cache_capacity_bytes_override = 16ULL * slot_bytes;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+            REQUIRE(pool.is_loaded());
+
+            Qwen4ExpMetalRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            ropts.max_chunk_tokens = 16;
+            Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+            std::vector<std::int32_t> tokens(64);
+            for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+                tokens[i] = static_cast<std::int32_t>(i % kVocab);
+            }
+            auto state = runner.create_state(512, m1infer::metal::KvQuantType::F16);
+            (void)runner.eval_logits_f32(
+                std::span<const std::int32_t>(tokens.data(), 16), state, 0);
+            CHECK(pool.expert_cache().borrowed_slot_count() == 0u);
+            CHECK(pool.expert_cache().resident_count() == 0u);
+
+            // Second chunk then stop (remaining chunks never issued).
+            (void)runner.eval_logits_f32(
+                std::span<const std::int32_t>(tokens.data() + 16, 16), state, 16);
+            CHECK(pool.expert_cache().borrowed_slot_count() == 0u);
+            CHECK(pool.expert_cache().resident_count() == 0u);
+
+            // Error abort path: mismatched start_pos throws cleanly.
+            CHECK_THROWS_AS(
+                (void)runner.eval_logits_f32(
+                    std::span<const std::int32_t>(tokens.data() + 32, 16), state, 0),
+                std::invalid_argument);
+            CHECK(pool.expert_cache().borrowed_slot_count() == 0u);
+        }
+        CHECK(ledger.reserved_bytes() == 0u);
+    }
+}
+
+// #366: Mode-A cross-layer prefetch on Qwen4 (IQ4_NL experts) repacks staged
+// experts from AoS to coalesced SoA on background I/O workers and dispatches
+// gather-GEMM with staging_is_soa=true, with zero extra Memory Ledger bytes,
+// cosine >= 0.9999 parity, exact greedy top-1, and clean drain on unload.
+TEST_CASE("qwen4exp Mode-A IQ4_NL async staging SoA repack parity and abort drain (#366)") {
+    auto file = write_model("m1infer_qwen4exp_metal_modea_soa_366", make_model(GgmlType::IQ4_NL));
+    const auto pack = WeightPack::open(file.path);
+
+    std::vector<std::int32_t> prompt(256);
+    for (std::size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<std::int32_t>(i % 12);
+    }
+
+    auto run_one = [&](bool soa_enabled, std::vector<float>& logits,
+                       std::uint64_t& reserved_after_load, std::uint64_t& stride_out) {
+        MemoryLedger ledger(13.5);
+        {
+            ExpertStreamedLoadOptions lopts;
+            lopts.skip_dense_tensor = [](std::string_view name) {
+                return name == "per_layer_token_embd.weight";
+            };
+            // Tiny cache forces uncached IQ4_NL experts through Mode-A staging ring.
+            lopts.expert_cache_capacity_bytes_override = 160u * 1024u;
+            lopts.enable_soa_repack = soa_enabled;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+            CHECK(pool.soa_repack_enabled() == soa_enabled);
+            CHECK(pool.layer_uses_iq4_nl(0));
+            stride_out = pool.slot_stride_bytes();
+            reserved_after_load = ledger.reserved_bytes();
+
+            Qwen4ExpMetalRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            ropts.max_chunk_tokens = 256; // Mode-A cross-layer prefetch
+            ropts.kv_type = m1infer::metal::KvQuantType::Q8_0;
+            ropts.prefix_pool_pages = 16;
+            Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+            auto state = runner.create_state(512, m1infer::metal::KvQuantType::Q8_0);
+
+            logits = runner.eval_logits_f32(prompt, state, 0);
+
+            // Simulate mid-prefill abort + immediate unload drain.
+            auto abort_state = runner.create_state(512, m1infer::metal::KvQuantType::Q8_0);
+            int calls = 0;
+            Qwen4ExpWarmOptions wopts;
+            wopts.branch_id = 1;
+            wopts.chunk_tokens = 256;
+            wopts.should_abort = [&]() { return ++calls >= 1; };
+            const auto res = runner.prefill_warm(prompt, abort_state, wopts);
+            CHECK(res.aborted);
+        }
+        CHECK(ledger.reserved_bytes() == 0u);
+    };
+
+    std::vector<float> aos_logits, soa_logits;
+    std::uint64_t aos_reserved = 0, soa_reserved = 0;
+    std::uint64_t aos_stride = 0, soa_stride = 0;
+    run_one(false, aos_logits, aos_reserved, aos_stride);
+    run_one(true, soa_logits, soa_reserved, soa_stride);
+
+    CHECK(soa_stride == aos_stride);
+    CHECK(soa_reserved == aos_reserved); // zero additional Memory Ledger bytes
+    REQUIRE(aos_logits.size() == soa_logits.size());
+    CHECK(argmax(soa_logits) == argmax(aos_logits));
+    CHECK(cosine(soa_logits, aos_logits) >= 0.9999);
+}
+
+// #364: extend MTLSharedEvent Wave 1/Wave 2 overlap to medium Mode-B turns
+// (T = 9 up to the adaptive Mode-A cutoff) on Qwen4-35B-A3B while preserving
+// Hyper-Connection streams, PLE state, and Prefix Checkpoint compatibility.
+TEST_CASE("qwen4exp medium Mode-B split-wave overlap (T=9,16,32,48) matches AoS parity (#364)") {
+    constexpr std::uint32_t kBigExperts = 256;
+    constexpr std::uint32_t kBigTopK = 8;
+    constexpr std::uint32_t kBigVocab = 64;
+
+    auto file = write_model("m1infer_qwen4exp_metal_split_wave_364",
+                            make_model(GgmlType::IQ4_NL, kBigExperts, kBigVocab),
+                            kBigExperts, kBigTopK);
+    auto pack = m1infer::weights::WeightPack::open(file.path);
+    const auto cfg = Qwen4ExpConfig::from_weight_pack(pack);
+    REQUIRE(cfg.n_experts == kBigExperts);
+    REQUIRE(cfg.top_k_experts == kBigTopK);
+    for (std::uint32_t t : {9u, 16u, 32u, 48u}) {
+        REQUIRE_FALSE(plan_adaptive_mode_a(t, kBigExperts, kBigTopK, kBigExperts).use_mode_a);
+    }
+
+    // One IQ4_NL expert slot (gate + up + down) with alignment headroom.
+    const std::uint64_t slot_bytes =
+        3ULL * ((static_cast<std::uint64_t>(kD) * kExpertFF / 32u) * 18u + 256u);
+
+    auto make_tokens = [](std::uint32_t n, std::uint32_t offset = 0) {
+        std::vector<std::int32_t> tokens(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            tokens[i] = static_cast<std::int32_t>((i * 7u + offset) % kBigVocab);
+        }
+        return tokens;
+    };
+
+    for (std::uint32_t t : {9u, 16u, 32u, 48u}) {
+        CAPTURE(t);
+        MemoryLedger soa_ledger(13.5), ref_ledger(13.5);
+        ExpertStreamedLoadOptions soa_lopts, ref_lopts;
+        soa_lopts.enable_soa_repack = true;
+        ref_lopts.enable_soa_repack = false;
+        auto skip_ple = [](std::string_view name) {
+            return name == "per_layer_token_embd.weight";
+        };
+        soa_lopts.skip_dense_tensor = skip_ple;
+        ref_lopts.skip_dense_tensor = skip_ple;
+        // Full capacity for all 2 * 256 experts so admitted experts stay
+        // resident for all-hit and mixed hit/miss follow-up turns.
+        soa_lopts.expert_cache_capacity_bytes_override = 640ULL * slot_bytes;
+        ref_lopts.expert_cache_capacity_bytes_override = 640ULL * slot_bytes;
+        auto soa_pool = ExpertStreamedModelPool::load(pack, soa_ledger, soa_lopts);
+        auto ref_pool = ExpertStreamedModelPool::load(pack, ref_ledger, ref_lopts);
+        REQUIRE(soa_pool.is_loaded());
+        REQUIRE(ref_pool.is_loaded());
+
+        Qwen4ExpMetalRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 64;
+        auto soa_runner = std::make_unique<Qwen4ExpMetalRunner>(soa_pool, &soa_ledger, ropts);
+        auto ref_runner = std::make_unique<Qwen4ExpMetalRunner>(ref_pool, &ref_ledger, ropts);
+
+        // 1. All-miss cold turn: Wave 1 runs shared expert while Wave 2 loads
+        //    and repacks misses; zero split-wave dispatches (no cached hits).
+        const auto cold_tokens = make_tokens(t, 0u);
+        auto soa_st_cold = soa_runner->create_state(512, m1infer::metal::KvQuantType::F16);
+        auto ref_st_cold = ref_runner->create_state(512, m1infer::metal::KvQuantType::F16);
+        const auto soa_cold = soa_runner->eval_logits_f32(cold_tokens, soa_st_cold, 0);
+        const auto ref_cold = ref_runner->eval_logits_f32(cold_tokens, ref_st_cold, 0);
+        CHECK(soa_runner->mode_b_split_wave_dispatches() == 0u);
+        CHECK(soa_pool.expert_cache().stats().inserts > 0u);
+        CHECK(cosine(soa_cold, ref_cold) >= 0.9999);
+        CHECK(argmax(soa_cold) == argmax(ref_cold));
+
+        // 2. All-hit warm turn on the same tokens: warm-hit collapse, zero
+        //    split-wave dispatches, zero new inserts.
+        const std::uint64_t inserts_before_warm = soa_pool.expert_cache().stats().inserts;
+        auto soa_st_warm = soa_runner->create_state(512, m1infer::metal::KvQuantType::F16);
+        auto ref_st_warm = ref_runner->create_state(512, m1infer::metal::KvQuantType::F16);
+        const auto soa_warm = soa_runner->eval_logits_f32(cold_tokens, soa_st_warm, 0);
+        const auto ref_warm = ref_runner->eval_logits_f32(cold_tokens, ref_st_warm, 0);
+        CHECK(soa_runner->mode_b_split_wave_dispatches() == 0u);
+        CHECK(soa_pool.expert_cache().stats().inserts == inserts_before_warm);
+        CHECK(cosine(soa_warm, ref_warm) >= 0.9999);
+        CHECK(argmax(soa_warm) == argmax(ref_warm));
+
+        // 3. Mixed hit/miss turn: shifted tokens so some experts hit cache and
+        //    others miss. Must overlap Wave 1/Wave 2 and match AoS reference
+        //    with cosine >= 0.9999 and exact greedy top-1.
+        const auto mixed_tokens = make_tokens(t, 19u);
+        const std::uint64_t splits_before = soa_runner->mode_b_split_wave_dispatches();
+        const std::uint64_t inserts_before_mixed = soa_pool.expert_cache().stats().inserts;
+        auto soa_st_mixed = soa_runner->create_state(512, m1infer::metal::KvQuantType::F16);
+        auto ref_st_mixed = ref_runner->create_state(512, m1infer::metal::KvQuantType::F16);
+        const auto soa_mixed = soa_runner->eval_logits_f32(mixed_tokens, soa_st_mixed, 0);
+        const auto ref_mixed = ref_runner->eval_logits_f32(mixed_tokens, ref_st_mixed, 0);
+        CHECK(soa_pool.expert_cache().stats().inserts > inserts_before_mixed);
+        CHECK(soa_runner->mode_b_split_wave_dispatches() > splits_before);
+        CHECK(cosine(soa_mixed, ref_mixed) >= 0.9999);
+        CHECK(argmax(soa_mixed) == argmax(ref_mixed));
+
+        soa_runner.reset();
+        ref_runner.reset();
+        soa_pool.unload();
+        ref_pool.unload();
+        CHECK(soa_ledger.reserved_bytes() == 0u);
+        CHECK(ref_ledger.reserved_bytes() == 0u);
+    }
+}
+
+// #373: Mode-A Prefill Staging Ring SoA repack and staging_is_soa are gated on
+// chunk size T >= 512 so medium Mode-A turns (T < 512) keep AoS staging while
+// large chunks (T >= 512) repack staged experts to coalesced SoA.
+TEST_CASE("qwen4exp gates Mode-A staging SoA repack on T >= 512 (#373)") {
+    auto file = write_model("m1infer_qwen4exp_metal_gate_373", make_model(GgmlType::IQ4_NL));
+    const auto pack = WeightPack::open(file.path);
+
+    for (std::uint32_t chunk_t : {256u, 512u}) {
+        CAPTURE(chunk_t);
+        std::vector<std::int32_t> prompt(chunk_t);
+        for (std::uint32_t i = 0; i < chunk_t; ++i) {
+            prompt[i] = static_cast<std::int32_t>(i % 12u);
+        }
+
+        auto run_one = [&](bool soa_enabled, std::vector<float>& logits,
+                           std::uint64_t& soa_dispatches, std::uint64_t& aos_dispatches) {
+            MemoryLedger ledger(13.5);
+            {
+                ExpertStreamedLoadOptions lopts;
+                lopts.skip_dense_tensor = [](std::string_view name) {
+                    return name == "per_layer_token_embd.weight";
+                };
+                lopts.expert_cache_capacity_bytes_override = 160u * 1024u;
+                lopts.enable_soa_repack = soa_enabled;
+                auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+                Qwen4ExpMetalRunnerOptions ropts;
+                ropts.no_shader_cache = true;
+                ropts.max_chunk_tokens = chunk_t;
+                ropts.kv_type = m1infer::metal::KvQuantType::Q8_0;
+                ropts.prefix_pool_pages = 16;
+                Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+                auto state = runner.create_state(chunk_t + 64u, m1infer::metal::KvQuantType::Q8_0);
+                logits = runner.eval_logits_f32(prompt, state, 0);
+                soa_dispatches = runner.mode_a_staging_soa_dispatches();
+                aos_dispatches = runner.mode_a_staging_aos_dispatches();
+            }
+            CHECK(ledger.reserved_bytes() == 0u);
+        };
+
+        std::vector<float> soa_logits, ref_logits;
+        std::uint64_t soa_disp = 0, aos_disp = 0;
+        std::uint64_t ref_soa_disp = 0, ref_aos_disp = 0;
+        run_one(true, soa_logits, soa_disp, aos_disp);
+        run_one(false, ref_logits, ref_soa_disp, ref_aos_disp);
+
+        if (chunk_t < kModeAStagingSoAMinTokens) {
+            CHECK(soa_disp == 0u);
+            CHECK(aos_disp > 0u);
+        } else {
+            CHECK(soa_disp > 0u);
+            CHECK(aos_disp == 0u);
+        }
+        CHECK(ref_soa_disp == 0u);
+        CHECK(ref_aos_disp > 0u);
+        REQUIRE(soa_logits.size() == ref_logits.size());
+        CHECK(argmax(soa_logits) == argmax(ref_logits));
+        CHECK(cosine(soa_logits, ref_logits) >= 0.9999);
+    }
 }

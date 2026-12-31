@@ -99,6 +99,8 @@ public:
     // Expert Cache slot between AoS and coalesced SoA layout (0 bytes overhead).
     // Returns true if any matrix slice in `slot` was repacked.
     bool repack_expert_slot_soa(std::uint32_t layer, std::uint32_t slot) const;
+    bool repack_staging_slot_soa(std::uint32_t layer, std::uint32_t slot,
+                                 std::uint64_t side_offset_bytes = 0) const;
     bool repack_expert_slot_aos(std::uint32_t layer, std::uint32_t slot) const;
     bool soa_repack_enabled() const { return soa_repack_enabled_; }
     bool layer_uses_iq4_nl(std::uint32_t layer) const;
@@ -135,6 +137,7 @@ public:
     std::size_t dense_mlocked_bytes() const { return dense_mlocked_bytes_; }
 
 private:
+    bool repack_slot_ptr_soa(std::uint32_t layer, std::uint8_t* slot_ptr) const;
     void unlock_dense() noexcept;
 
     MemoryLedger* ledger_ = nullptr;
