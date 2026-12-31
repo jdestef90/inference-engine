@@ -345,7 +345,8 @@ private:
     ExpertStreamer::Batch submit_expert_loads(std::uint32_t layer,
                                               const std::vector<ExpertLoadItem>& items,
                                               std::uint32_t ring_side,
-                                              bool high_priority = false);
+                                              bool high_priority = false,
+                                              std::function<void(bool)> on_complete = {});
 
     Qwen35Config cfg_;
     const ExpertStreamedModelPool* pool_ = nullptr;

@@ -66,7 +66,49 @@ PinnedPrefixBudget plan_pinned_prefix_budget(
 inline constexpr std::uint64_t kExpertStreamedMaxStagingBytes = 1280ULL * 1024 * 1024;
 inline constexpr std::uint64_t kExpertCacheTrimStepBytes = 256ULL * 1024 * 1024;
 // Small-turn / decode threshold for cached-first wave splitting (ADR-0004).
+// Legacy fixed Mode-A cutoff, still used by runners not yet migrated to the
+// adaptive policy below (#359 migrated Qwen3.6-35B-A3B; #360 migrates Qwen4).
 inline constexpr std::uint32_t kModeBMaxTokens = 256;
+
+// ---------------------------------------------------------------------------
+// Adaptive Mode-A threshold policy (#359, spec #357)
+// ---------------------------------------------------------------------------
+// Expected distinct routed experts per layer for a T-token chunk under
+// uniform routing (each token picks top_k of N experts without replacement,
+// independently across tokens): E(T) = N * (1 - (1 - k/N)^T). Mode-A
+// cross-layer double-buffered prefetch activates once E(T) reaches 80% of
+// the layer. For the 256-expert top_k=8 geometry of the 35B MoE models that
+// is T=51 -- inside the T >= 48-64 band called out in #357/#359 (measured
+// concentrated routing routes ~170-210 distinct experts per layer at T=64,
+// i.e. the majority-of-layer regime where whole-layer prefetch wins).
+inline constexpr double kModeAActivationDensity = 0.8;
+
+struct AdaptiveModeAPlan {
+    // True when this chunk should run Mode-A (cross-layer prefetch). Always
+    // false for degenerate routing inputs and when no staging slots exist.
+    bool use_mode_a = false;
+    // ceil(E(T)) clamped to [0, n_experts]; 0 for degenerate inputs.
+    std::uint32_t expected_distinct_per_layer = 0;
+    // Proportional elastic Prefill Staging Ring borrow request per side:
+    // Mode-A sizes to the expected distinct count (the partial-prefetch
+    // tail-wave fallback absorbs any overshoot above the mean), Mode-B sizes
+    // to the hard upper bound min(T*top_k, n_experts) because its miss wave
+    // has no tail fallback and must fit. Always <= max_staging_slots_per_side
+    // and <= n_experts; 0 when there is no staging capacity.
+    std::uint32_t staging_slots_per_side = 0;
+    // Smallest T >= 1 activating Mode-A for this (n_experts, top_k) geometry
+    // (a pure property of the geometry, reported even for n_tokens == 0);
+    // 0 only when n_experts == 0 or top_k == 0.
+    std::uint32_t threshold_tokens = 0;
+};
+
+// Pure shared policy (#359): no cache, ledger, or IO state is touched, so
+// every MoE runner (and unit tests) price the same geometry identically.
+// top_k is clamped to n_experts. max_staging_slots_per_side is the caller's
+// staging budget per side (e.g. ExpertStreamedBudget::staging_slots_per_side).
+AdaptiveModeAPlan plan_adaptive_mode_a(std::uint32_t n_tokens, std::uint32_t n_experts,
+                                       std::uint32_t top_k,
+                                       std::uint32_t max_staging_slots_per_side);
 
 struct ExpertStreamedBudget {
     std::uint64_t ceiling_bytes = 0;
@@ -470,8 +512,19 @@ public:
         std::uint64_t remaining = 0;
         bool finished = false;
         bool complete_notified = false;
+        // True once the completion callback (if any) has run to completion
+        // on a worker. Batch::wait() joins this, not just `finished`, so a
+        // drain can never return while a worker is still executing a
+        // callback (e.g. an on-admission SoA repack) through state the
+        // caller is about to release (#361).
+        bool callback_done = false;
         std::exception_ptr error;
         std::function<void()> on_complete;
+        // Submit-time callback (#361): registered before any job is
+        // enqueued, so it always runs on the worker that finishes the last
+        // job - never inline on the submitter. `ok` is false when any job
+        // in the batch failed (the error itself still surfaces via wait()).
+        std::function<void(bool)> on_complete_ok;
     };
 
     class Batch {
@@ -483,7 +536,11 @@ public:
         // the batch already finished). This is the shared-event seam: GPU
         // waits are encoded while I/O is in flight and signalled from here,
         // so the CPU never has to batch.wait() before encoding. wait()
-        // remains the proper CPU sync point and still surfaces I/O errors.
+        // remains the proper CPU sync point, joins the callback body, and
+        // still surfaces I/O errors. Callers that must guarantee background
+        // execution (e.g. on-admission SoA repacking, #361) should use the
+        // submit-time callback overload instead: a late registration on an
+        // already-finished batch fires inline on the registering thread.
         void set_on_complete(std::function<void()> callback);
         void wait();
         // True once every job in the batch finished (without blocking). Used
@@ -502,6 +559,17 @@ public:
     ExpertStreamer& operator=(const ExpertStreamer&) = delete;
 
     Batch submit(std::vector<Job> jobs, bool high_priority = false);
+    // Submit-time completion callback (#361): registered in the batch state
+    // before any job is enqueued, so the worker finishing the last job
+    // always runs it - the submitting thread never executes it inline, even
+    // for a batch that completes instantly. The argument is false when any
+    // job failed; the error is still rethrown by Batch::wait() (which also
+    // joins the callback body). An empty batch has no worker to own the
+    // callback, so it runs inline during submit (it carries no I/O or
+    // repack work). A throwing callback is captured into the batch error
+    // instead of killing the worker.
+    Batch submit(std::vector<Job> jobs, bool high_priority,
+                 std::function<void(bool)> on_complete);
     bool busy() const { return pending_jobs_.load(std::memory_order_acquire) > 0; }
     Stats stats() const {
         return {jobs_completed_.load(std::memory_order_relaxed),

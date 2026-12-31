@@ -17,7 +17,8 @@ struct MoEParams {
     uint wtype;
     uint activation;         // 0 = SwiGLU, 1 = GeGLU
     uint flags;              // bit 0: x_is_f16, bit 1: out_is_f16, bit 2: has_down_scale,
-                             // bit 3: has_resolved_topk_slots, bit 4: cache_is_soa (IQ4_NL / IQ4_XS)
+                             // bit 3: has_resolved_topk_slots, bit 4: cache_is_soa (IQ4_NL / IQ4_XS),
+                             // bit 5: decode skip_reduce, bit 6: staging_is_soa (prefill gather-GEMM)
     uint slot_stride_bytes;
     uint gate_offset_in_slot;
     uint up_offset_in_slot;
@@ -3473,6 +3474,10 @@ kernel void moe_count_and_bin(device const uint* topk_ids [[buffer(0)]],
     }
 }
 
+inline bool moe_slot_is_soa(uint flags, uint pool_id) {
+    return pool_id == 0u ? ((flags & 16u) != 0u) : ((flags & 64u) != 0u);
+}
+
 // Gate/Up staging macros. The weight rows come from the routed expert's slot;
 // the activation rows are gathered from x by the sorted pair list.
 #define MOE_STAGE_A_GATHER(kk, rr)                                             \
@@ -3480,10 +3485,10 @@ kernel void moe_count_and_bin(device const uint* topk_ids [[buffer(0)]],
                      x_f16, tid, rr)
 #define MOE_STAGE_B_GATE(kk)                                                   \
     moe_gemm_stage_b(p.wtype, w_gate, p.d_ff_exp, K, n0, kk, tid, br,          \
-                     (p.flags & 16u) != 0u && slot_table[tile.expert_id].pool_id == 0u)
+                     moe_slot_is_soa(p.flags, slot_table[tile.expert_id].pool_id))
 #define MOE_STAGE_B_UP(kk)                                                     \
     moe_gemm_stage_b(p.wtype, w_up, p.d_ff_exp, K, n0, kk, tid, br,            \
-                     (p.flags & 16u) != 0u && slot_table[tile.expert_id].pool_id == 0u)
+                     moe_slot_is_soa(p.flags, slot_table[tile.expert_id].pool_id))
 
 // Prefill Stage 1: Indirect Tiled Gather-GEMM (Gate + Up + Activation).
 // Indirect Grid: (ceil_div(d_ff_exp, 64), total_tiles, 1), Threadgroup: (256, 1, 1).
@@ -3623,7 +3628,7 @@ kernel void moe_gate_up_gemm_fused_a(device const uint8_t* expert_cache [[buffer
     gemm_stage_a(a_ptr, pair_count, K, 0u, kk, false, tid, rr)
 #define MOE_STAGE_B_DOWN(kk)                                                   \
     moe_gemm_stage_b(p.down_wtype, w_down, p.d_model, K, n0, kk, tid, br,      \
-                     (p.flags & 16u) != 0u && slot_table[tile.expert_id].pool_id == 0u)
+                     moe_slot_is_soa(p.flags, slot_table[tile.expert_id].pool_id))
 
 // Prefill Stage 2: Indirect Tiled Gather-GEMM (Down projection).
 // Indirect Grid: (ceil_div(d_model, 64), total_tiles, 1), Threadgroup: (256, 1, 1).
