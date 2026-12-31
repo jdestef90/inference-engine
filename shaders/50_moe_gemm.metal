@@ -3892,7 +3892,8 @@ kernel void moe_down_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]],
 #define MOE_H64_BM 64u
 #define MOE_H64_SA_HALFS (MOE_H64_BM * MOE_H_SA_STRIDE)
 #define MOE_H64_SB_HALFS (MOE_GEMM_BN * MOE_H_SB_T_STRIDE)
-#define MOE_H64_SMEM_FLOATS ((MOE_H64_SA_HALFS + 2u * MOE_H64_SB_HALFS) / 2u)
+// Double-buffered A+B (2x4,608 + 2x4,608 = 18,432 B): cuts 1 barrier/K-tile.
+#define MOE_H64_SMEM_FLOATS ((2u * MOE_H64_SA_HALFS + 2u * MOE_H64_SB_HALFS) / 2u)
 
 inline void moe_h_write_a_64(threadgroup half* sa, uint tid, const thread ARegs& r) {
     threadgroup half4* dst =
@@ -4021,8 +4022,9 @@ kernel void moe_gate_up_gemm_64h(device const uint8_t* expert_cache [[buffer(0)]
     const bool is_soa = moe_effective_is_soa(p.flags, slot_table[tile.expert_id].pool_id);
 
     threadgroup float smem_raw[MOE_H64_SMEM_FLOATS];
-    threadgroup half* sa = reinterpret_cast<threadgroup half*>(smem_raw);
-    threadgroup half* sb0 = sa + MOE_H64_SA_HALFS;
+    threadgroup half* sa0 = reinterpret_cast<threadgroup half*>(smem_raw);
+    threadgroup half* sa1 = sa0 + MOE_H64_SA_HALFS;
+    threadgroup half* sb0 = sa1 + MOE_H64_SA_HALFS;
     threadgroup half* sb1 = sb0 + MOE_H64_SB_HALFS;
 
     simdgroup_float8x8 acc_g[4][2];
@@ -4036,30 +4038,39 @@ kernel void moe_gate_up_gemm_64h(device const uint8_t* expert_cache [[buffer(0)]
 
     const uint nk = (K + MOE_GEMM_BK - 1u) / MOE_GEMM_BK;
     if (nk > 0u) {
-        ARegs ar;
-        BRegs br;
-        MOE_STAGE_A_GATHER(0u, ar);
-        moe_gemm_stage_b(wtype, w_gate, p.d_ff_exp, K, n0, 0u, tid, br, is_soa);
-        moe_h_write_a_64(sa, tid, ar);
-        moe_h_write_b_32(sb0, tid, br);
+        {
+            ARegs ar;
+            BRegs br;
+            MOE_STAGE_A_GATHER(0u, ar);
+            moe_gemm_stage_b(wtype, w_gate, p.d_ff_exp, K, n0, 0u, tid, br, is_soa);
+            moe_h_write_a_64(sa0, tid, ar);
+            moe_h_write_b_32(sb0, tid, br);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint ki = 0u; ki < nk; ++ki) {
             const uint kk = ki * MOE_GEMM_BK;
+            const bool even = (ki & 1u) == 0u;
+            threadgroup half* sa_cur = even ? sa0 : sa1;
+            threadgroup half* sa_nxt = even ? sa1 : sa0;
             const bool more = (ki + 1u) < nk;
 
-            moe_h_compute_64(sgitg, sa, sb0, acc_g);
-            moe_gemm_stage_b(wtype, w_up, p.d_ff_exp, K, n0, kk, tid, br, is_soa);
-            moe_h_write_b_32(sb1, tid, br);
+            moe_h_compute_64(sgitg, sa_cur, sb0, acc_g);
+            {
+                BRegs br;
+                moe_gemm_stage_b(wtype, w_up, p.d_ff_exp, K, n0, kk, tid, br, is_soa);
+                moe_h_write_b_32(sb1, tid, br);
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            moe_h_compute_64(sgitg, sa, sb1, acc_u);
+            moe_h_compute_64(sgitg, sa_cur, sb1, acc_u);
             if (more) {
                 const uint kk_next = kk + MOE_GEMM_BK;
+                ARegs ar;
+                BRegs br;
                 MOE_STAGE_A_GATHER(kk_next, ar);
                 moe_gemm_stage_b(wtype, w_gate, p.d_ff_exp, K, n0, kk_next, tid, br, is_soa);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                moe_h_write_a_64(sa, tid, ar);
+                moe_h_write_a_64(sa_nxt, tid, ar);
                 moe_h_write_b_32(sb0, tid, br);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4100,8 +4111,9 @@ kernel void moe_down_gemm_64h(device const uint8_t* expert_cache [[buffer(0)]],
     const bool is_soa = moe_effective_is_soa(p.flags, slot_table[tile.expert_id].pool_id);
 
     threadgroup float smem_raw[MOE_H64_SMEM_FLOATS];
-    threadgroup half* sa = reinterpret_cast<threadgroup half*>(smem_raw);
-    threadgroup half* sb0 = sa + MOE_H64_SA_HALFS;
+    threadgroup half* sa0 = reinterpret_cast<threadgroup half*>(smem_raw);
+    threadgroup half* sa1 = sa0 + MOE_H64_SA_HALFS;
+    threadgroup half* sb0 = sa1 + MOE_H64_SA_HALFS;
     threadgroup half* sb1 = sb0 + MOE_H64_SB_HALFS;
 
     simdgroup_float8x8 acc[4][2];
@@ -4113,27 +4125,32 @@ kernel void moe_down_gemm_64h(device const uint8_t* expert_cache [[buffer(0)]],
 
     const uint nk = (K + MOE_GEMM_BK - 1u) / MOE_GEMM_BK;
     if (nk > 0u) {
-        ARegs ar;
-        BRegs br;
-        MOE_STAGE_A_LINEAR(0u, ar);
-        moe_gemm_stage_b(wtype, w_down, p.d_model, K, n0, 0u, tid, br, is_soa);
-        moe_h_write_a_64(sa, tid, ar);
-        moe_h_write_b_32(sb0, tid, br);
+        {
+            ARegs ar;
+            BRegs br;
+            MOE_STAGE_A_LINEAR(0u, ar);
+            moe_gemm_stage_b(wtype, w_down, p.d_model, K, n0, 0u, tid, br, is_soa);
+            moe_h_write_a_64(sa0, tid, ar);
+            moe_h_write_b_32(sb0, tid, br);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint ki = 0u; ki < nk; ++ki) {
             const bool even = (ki & 1u) == 0u;
+            threadgroup half* sa_cur = even ? sa0 : sa1;
+            threadgroup half* sa_nxt = even ? sa1 : sa0;
             threadgroup half* sb_cur = even ? sb0 : sb1;
             threadgroup half* sb_nxt = even ? sb1 : sb0;
             const bool more = (ki + 1u) < nk;
 
-            moe_h_compute_64(sgitg, sa, sb_cur, acc);
+            moe_h_compute_64(sgitg, sa_cur, sb_cur, acc);
             if (more) {
                 const uint kk_next = (ki + 1u) * MOE_GEMM_BK;
+                ARegs ar;
+                BRegs br;
                 MOE_STAGE_A_LINEAR(kk_next, ar);
                 moe_gemm_stage_b(wtype, w_down, p.d_model, K, n0, kk_next, tid, br, is_soa);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                moe_h_write_a_64(sa, tid, ar);
+                moe_h_write_a_64(sa_nxt, tid, ar);
                 moe_h_write_b_32(sb_nxt, tid, br);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
