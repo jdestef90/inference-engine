@@ -106,6 +106,8 @@ public:
         GateUpBaseline = 0,   // production moe_gate_up_gemm (two K loops)
         GateUpFusedAStage = 1, // moe_gate_up_gemm_fused_a (one gathered A stage)
         Down = 2,             // production moe_down_gemm
+        GateUp32h = 3,        // 32x64x32 half-MMA moe_gate_up_gemm_32h (#367)
+        Down32h = 4,          // 32x64x32 half-MMA moe_down_gemm_32h (#367)
     };
 
     // Isolation benchmark selector for the M=1 decode MoE GEMV kernels (#226).
@@ -194,7 +196,8 @@ public:
                                std::uint32_t top_k,
                                std::uint32_t d_model,
                                std::uint32_t d_ff_exp,
-                               bool x_is_f16 = true);
+                               bool x_is_f16 = true,
+                               bool cache_is_soa = false);
 
     // `wtype` is the gate/up quant; `down_wtype` is the down-projection
     // quant (they differ in e.g. Gemma-4-26B-A4B IQ3_S gate_up + IQ4_NL down).
