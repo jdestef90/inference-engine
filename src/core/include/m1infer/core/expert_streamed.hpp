@@ -110,6 +110,20 @@ AdaptiveModeAPlan plan_adaptive_mode_a(std::uint32_t n_tokens, std::uint32_t n_e
                                        std::uint32_t top_k,
                                        std::uint32_t max_staging_slots_per_side);
 
+// Minimum chunk size for background Mode-A Prefill Staging Ring SoA repacking
+// (#373). Below this threshold, per-layer Metal GPU execution is too short to
+// hide the CPU repack cost on I/O workers, so staged experts stay in AoS while
+// Expert Cache slots keep their SoA layout unchanged.
+inline constexpr std::uint32_t kModeAStagingSoAMinTokens = 512u;
+
+// Pure shared policy (#373): true iff a chunk should repack Mode-A Prefill
+// Staging Ring slots to SoA on I/O workers and dispatch gather-GEMM with
+// staging_is_soa = true.
+constexpr bool should_repack_mode_a_staging_soa(bool mode_a, bool soa_repack_enabled,
+                                                  std::uint32_t n_tokens) noexcept {
+    return mode_a && soa_repack_enabled && n_tokens >= kModeAStagingSoAMinTokens;
+}
+
 struct ExpertStreamedBudget {
     std::uint64_t ceiling_bytes = 0;
     std::uint64_t pinned_bytes = 0;              // page-aligned non-expert weights

@@ -2236,4 +2236,59 @@ TEST_CASE("Qwen35MoeRunner Mode-B split-wave overlap across T=9,16,32,48 on IQ4_
     }
 }
 
+TEST_CASE("Qwen35MoeRunner gates Mode-A staging SoA repack on T >= 512 (#373)") {
+    const std::uint64_t slot_bytes = 3ULL * 256ULL * 136ULL; // IQ4_XS gate+up+down
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_gate_373.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path, false, false, -0.05f, 0.1f,
+                                   /*iq4_xs_experts=*/true);
+    auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    auto cfg = Qwen35Config::from_weight_pack(pack);
+
+    for (std::uint32_t chunk_t : {256u, 512u}) {
+        CAPTURE(chunk_t);
+        std::vector<std::int32_t> tokens(chunk_t);
+        for (std::uint32_t i = 0; i < chunk_t; ++i) {
+            tokens[i] = static_cast<std::int32_t>(3 + (i * 17u) % 240u);
+        }
+
+        auto run_one = [&](bool soa_enabled, std::vector<float>& logits,
+                           std::uint64_t& soa_dispatches, std::uint64_t& aos_dispatches) {
+            MemoryLedger ledger(13.5);
+            ExpertStreamedLoadOptions lopts;
+            lopts.enable_soa_repack = soa_enabled;
+            lopts.expert_cache_capacity_bytes_override = 2ULL * slot_bytes;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+            Qwen35MoeRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            ropts.max_chunk_tokens = chunk_t;
+            auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+            auto state = runner->create_prefix_state(chunk_t + 64u);
+            logits = runner->eval_logits_f32(tokens, state, 0);
+            soa_dispatches = runner->mode_a_staging_soa_dispatches();
+            aos_dispatches = runner->mode_a_staging_aos_dispatches();
+            runner.reset();
+            pool.unload();
+            CHECK(ledger.reserved_bytes() == 0u);
+        };
+
+        std::vector<float> soa_logits, ref_logits;
+        std::uint64_t soa_disp = 0, aos_disp = 0;
+        std::uint64_t ref_soa_disp = 0, ref_aos_disp = 0;
+        run_one(true, soa_logits, soa_disp, aos_disp);
+        run_one(false, ref_logits, ref_soa_disp, ref_aos_disp);
+
+        if (chunk_t < kModeAStagingSoAMinTokens) {
+            CHECK(soa_disp == 0u);
+            CHECK(aos_disp > 0u);
+        } else {
+            CHECK(soa_disp > 0u);
+            CHECK(aos_disp == 0u);
+        }
+        CHECK(ref_soa_disp == 0u);
+        CHECK(ref_aos_disp > 0u);
+        CHECK(cosine(soa_logits, ref_logits) >= 0.9999);
+        CHECK(m1infer::test::argmax_of(soa_logits) == m1infer::test::argmax_of(ref_logits));
+    }
+}
+
 } // namespace

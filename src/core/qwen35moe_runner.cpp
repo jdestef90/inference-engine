@@ -942,10 +942,11 @@ ExpertStreamer::Batch Qwen35MoeRunner::submit_expert_loads(std::uint32_t layer,
 
 ExpertStreamer::Batch Qwen35MoeRunner::submit_mode_a_staging_loads(
     std::uint32_t layer, const std::vector<ExpertLoadItem>& items, std::uint32_t ring_side,
-    bool high_priority, metal::SharedEventSync& event, std::uint64_t event_value) {
+    bool high_priority, metal::SharedEventSync& event, std::uint64_t event_value,
+    bool staging_is_soa) {
     std::vector<std::uint32_t> soa_staging_slots;
     const std::uint64_t side_off = active_ring_side_offset(ring_side);
-    if (pool_->soa_repack_enabled()) {
+    if (staging_is_soa) {
         soa_staging_slots.reserve(items.size());
         for (const auto& it : items) {
             if (it.pool_id == 1u) {
@@ -1007,7 +1008,8 @@ void Qwen35MoeRunner::drain_pending_io() {
 }
 
 Qwen35MoeRunner::ModeAPrefetch Qwen35MoeRunner::maybe_prefetch(std::uint32_t layer,
-                                                                 std::uint32_t side) {
+                                                                 std::uint32_t side,
+                                                                 bool staging_is_soa) {
     ModeAPrefetch pf;
     pf.layer = layer;
     pf.side = side;
@@ -1028,7 +1030,7 @@ Qwen35MoeRunner::ModeAPrefetch Qwen35MoeRunner::maybe_prefetch(std::uint32_t lay
     // shared_event_ so a high-priority tail/fallback wave on layer l can never
     // advance the monotonic counter past an in-flight prefetch for layer l+1.
     pf.batch = submit_mode_a_staging_loads(layer, items, side, /*high_priority=*/false,
-                                           prefetch_event_, pf.event_value);
+                                           prefetch_event_, pf.event_value, staging_is_soa);
     pf.active = true;
     return pf;
 }
@@ -1130,7 +1132,9 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         }
     }
     ActivationChunk act{sb, off_hidden_, chunk_n, start_pos, cfg_.d_model, prefill_math};
-    cur_prefetch_ = mode_a ? maybe_prefetch(0, 0) : ModeAPrefetch{};
+    const bool staging_soa =
+        should_repack_mode_a_staging_soa(mode_a, pool_->soa_repack_enabled(), chunk_n);
+    cur_prefetch_ = mode_a ? maybe_prefetch(0, 0, staging_soa) : ModeAPrefetch{};
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         void* pass_cmd = pending_warm_cmd_;
         pending_warm_cmd_ = nullptr;
@@ -1167,6 +1171,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
         plan_adaptive_mode_a(chunk_n, cfg_.n_experts, cfg_.top_k_experts,
                              pool_->budget().staging_slots_per_side)
             .use_mode_a;
+    const bool staging_soa =
+        should_repack_mode_a_staging_soa(mode_a, pool_->soa_repack_enabled(), chunk_n);
     StageProfiler& prof = StageProfiler::instance();
     ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = active_staging_slots_per_side();
@@ -1288,7 +1294,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             }
             kernels_.commit_async(cmd);
             if (l + 1 < cfg_.n_layers) {
-                next_prefetch = maybe_prefetch(l + 1, cur_prefetch.side ^ 1u);
+                next_prefetch = maybe_prefetch(l + 1, cur_prefetch.side ^ 1u, staging_soa);
             }
             prof.lap_gpu("moe.prefill_attn_gpu", kernels_.wait_completed_gpu_ms(cmd));
         } else {
@@ -1395,7 +1401,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 encode_layer_moe(enc2, lw, 0, chunk_n, layer_k, layer_topk_ids_off,
                                  layer_topk_weights_off, off_moe_out_, cur_prefetch.side, slot_off,
                                  kNoTopkSlots, act.prefill_math, /*out_is_f16=*/true,
-                                 /*staging_is_soa=*/pool_->soa_repack_enabled());
+                                 /*staging_is_soa=*/staging_soa);
+                staging_soa ? ++mode_a_staging_soa_dispatches_ : ++mode_a_staging_aos_dispatches_;
                 encode_residual_adds(enc2, chunk_n, true, false);
                 kernels_.end_compute_encoder(enc2);
                 kernels_.commit_async(cmd2);
@@ -1454,7 +1461,9 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                                      off_prefill_wave_ids_, layer_topk_weights_off, off_moe_out_,
                                      cur_prefetch.side, slot_off, kNoTopkSlots,
                                      act.prefill_math, /*out_is_f16=*/!has_tail_waves,
-                                     /*staging_is_soa=*/pool_->soa_repack_enabled());
+                                     /*staging_is_soa=*/staging_soa);
+                    staging_soa ? ++mode_a_staging_soa_dispatches_
+                                : ++mode_a_staging_aos_dispatches_;
                     // Defer adding into FP16 off_hidden_ until all tail waves
                     // finish accumulating in FP32 inside off_moe_out_, avoiding
                     // intermediate FP16 wave-boundary rounding (#305).
@@ -1503,7 +1512,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     const std::uint64_t ev = shared_event_.next_value();
                     auto batch = submit_mode_a_staging_loads(l, items, cur_prefetch.side,
                                                              /*high_priority=*/true,
-                                                             shared_event_, ev);
+                                                             shared_event_, ev, staging_soa);
                     build_slot_table(by_expert, cur_prefetch.side);
                     auto* wave_ids_ptr = reinterpret_cast<std::uint32_t*>(
                         static_cast<std::uint8_t*>(scratch_.contents()) + off_prefill_wave_ids_);
@@ -1517,7 +1526,9 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                                      off_prefill_wave_ids_, layer_topk_weights_off, dst_moe_off,
                                      cur_prefetch.side, slot_off, kNoTopkSlots,
                                      act.prefill_math, /*out_is_f16=*/false,
-                                     /*staging_is_soa=*/pool_->soa_repack_enabled());
+                                     /*staging_is_soa=*/staging_soa);
+                    staging_soa ? ++mode_a_staging_soa_dispatches_
+                                : ++mode_a_staging_aos_dispatches_;
                     if (has_moe_out) {
                         kernels_.encode_residual_add(enc_tw, scratch_.native_buffer(), off_moe_out_,
                                                      scratch_.native_buffer(), off_moe_out2_,
@@ -1595,7 +1606,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     const std::uint64_t ev = shared_event_.next_value();
                     auto batch = submit_mode_a_staging_loads(l, items, cur_prefetch.side,
                                                              /*high_priority=*/true,
-                                                             shared_event_, ev);
+                                                             shared_event_, ev, staging_soa);
                     std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
                     for (const auto& p : plan.placements) {
                         by_expert[p.expert_id] = p;
@@ -1615,7 +1626,9 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                             static_cast<std::size_t>(w0) * layer_k * 4,
                         off_moe_out_ + static_cast<std::size_t>(w0) * cfg_.d_model * 2,
                         cur_prefetch.side, slot_off, kNoTopkSlots, act.prefill_math,
-                        /*out_is_f16=*/true, /*staging_is_soa=*/pool_->soa_repack_enabled());
+                        /*out_is_f16=*/true, /*staging_is_soa=*/staging_soa);
+                    staging_soa ? ++mode_a_staging_soa_dispatches_
+                                : ++mode_a_staging_aos_dispatches_;
                     const bool last_wave = w1 == chunk_n;
                     if (last_wave) {
                         encode_residual_adds(enc2, chunk_n, true, false);

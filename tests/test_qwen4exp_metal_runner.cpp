@@ -2465,3 +2465,64 @@ TEST_CASE("qwen4exp medium Mode-B split-wave overlap (T=9,16,32,48) matches AoS 
         CHECK(ref_ledger.reserved_bytes() == 0u);
     }
 }
+
+// #373: Mode-A Prefill Staging Ring SoA repack and staging_is_soa are gated on
+// chunk size T >= 512 so medium Mode-A turns (T < 512) keep AoS staging while
+// large chunks (T >= 512) repack staged experts to coalesced SoA.
+TEST_CASE("qwen4exp gates Mode-A staging SoA repack on T >= 512 (#373)") {
+    auto file = write_model("m1infer_qwen4exp_metal_gate_373", make_model(GgmlType::IQ4_NL));
+    const auto pack = WeightPack::open(file.path);
+
+    for (std::uint32_t chunk_t : {256u, 512u}) {
+        CAPTURE(chunk_t);
+        std::vector<std::int32_t> prompt(chunk_t);
+        for (std::uint32_t i = 0; i < chunk_t; ++i) {
+            prompt[i] = static_cast<std::int32_t>(i % 12u);
+        }
+
+        auto run_one = [&](bool soa_enabled, std::vector<float>& logits,
+                           std::uint64_t& soa_dispatches, std::uint64_t& aos_dispatches) {
+            MemoryLedger ledger(13.5);
+            {
+                ExpertStreamedLoadOptions lopts;
+                lopts.skip_dense_tensor = [](std::string_view name) {
+                    return name == "per_layer_token_embd.weight";
+                };
+                lopts.expert_cache_capacity_bytes_override = 160u * 1024u;
+                lopts.enable_soa_repack = soa_enabled;
+                auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+                Qwen4ExpMetalRunnerOptions ropts;
+                ropts.no_shader_cache = true;
+                ropts.max_chunk_tokens = chunk_t;
+                ropts.kv_type = m1infer::metal::KvQuantType::Q8_0;
+                ropts.prefix_pool_pages = 16;
+                Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+                auto state = runner.create_state(chunk_t + 64u, m1infer::metal::KvQuantType::Q8_0);
+                logits = runner.eval_logits_f32(prompt, state, 0);
+                soa_dispatches = runner.mode_a_staging_soa_dispatches();
+                aos_dispatches = runner.mode_a_staging_aos_dispatches();
+            }
+            CHECK(ledger.reserved_bytes() == 0u);
+        };
+
+        std::vector<float> soa_logits, ref_logits;
+        std::uint64_t soa_disp = 0, aos_disp = 0;
+        std::uint64_t ref_soa_disp = 0, ref_aos_disp = 0;
+        run_one(true, soa_logits, soa_disp, aos_disp);
+        run_one(false, ref_logits, ref_soa_disp, ref_aos_disp);
+
+        if (chunk_t < kModeAStagingSoAMinTokens) {
+            CHECK(soa_disp == 0u);
+            CHECK(aos_disp > 0u);
+        } else {
+            CHECK(soa_disp > 0u);
+            CHECK(aos_disp == 0u);
+        }
+        CHECK(ref_soa_disp == 0u);
+        CHECK(ref_aos_disp > 0u);
+        REQUIRE(soa_logits.size() == ref_logits.size());
+        CHECK(argmax(soa_logits) == argmax(ref_logits));
+        CHECK(cosine(soa_logits, ref_logits) >= 0.9999);
+    }
+}

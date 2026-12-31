@@ -2032,4 +2032,24 @@ TEST_CASE("repack_staging_slot_soa bounds-checks and leaves Memory Ledger unchan
     std::filesystem::remove(tmp_path, ec);
 }
 
+TEST_CASE("should_repack_mode_a_staging_soa gates staging repack on chunk size >= 512 (#373)") {
+    static_assert(kModeAStagingSoAMinTokens == 512u);
+    static_assert(!should_repack_mode_a_staging_soa(true, true, 0u));
+    static_assert(!should_repack_mode_a_staging_soa(true, true, 64u));
+    static_assert(!should_repack_mode_a_staging_soa(true, true, 256u));
+    static_assert(!should_repack_mode_a_staging_soa(true, true, 511u));
+    static_assert(should_repack_mode_a_staging_soa(true, true, 512u));
+    static_assert(should_repack_mode_a_staging_soa(true, true, 1024u));
+    static_assert(!should_repack_mode_a_staging_soa(false, true, 512u));
+    static_assert(!should_repack_mode_a_staging_soa(true, false, 1024u));
+    static_assert(!should_repack_mode_a_staging_soa(false, false, 4096u));
+
+    CHECK_FALSE(should_repack_mode_a_staging_soa(true, true, 256u));
+    CHECK_FALSE(should_repack_mode_a_staging_soa(true, true, 511u));
+    CHECK(should_repack_mode_a_staging_soa(true, true, 512u));
+    CHECK(should_repack_mode_a_staging_soa(true, true, 4096u));
+    CHECK_FALSE(should_repack_mode_a_staging_soa(false, true, 512u));
+    CHECK_FALSE(should_repack_mode_a_staging_soa(true, false, 512u));
+}
+
 } // namespace

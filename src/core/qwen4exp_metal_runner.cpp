@@ -652,7 +652,7 @@ void Qwen4ExpMetalRunner::load_weights() {
 
 void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
                                           std::span<const std::uint32_t> routed,
-                                          bool mode_a) {
+                                          bool mode_a, bool staging_is_soa) {
     // Reap any previous layer's async I/O batch (whose GPU wait has already
     // completed with the just-waited Phase 1 CB) so errors propagate and the
     // staging ring is cleanly idle before reuse.
@@ -692,7 +692,7 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
         pending_stream_ = true;
         cur_prefetch_ = {};
         if (layer + 1 < n_trunk_) {
-            start_prefetch(layer + 1, ring_side ^ 1u);
+            start_prefetch(layer + 1, ring_side ^ 1u, staging_is_soa);
         }
         return;
     }
@@ -710,7 +710,7 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
         pending_io_event_ = 0;
         pending_soa_repacks_.clear();
         if (mode_a && layer + 1 < n_trunk_) {
-            start_prefetch(layer + 1, ring_side ^ 1u);
+            start_prefetch(layer + 1, ring_side ^ 1u, staging_is_soa);
         }
         return;
     }
@@ -873,7 +873,7 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
             for (const auto& item : loads) {
                 if (item.pool_id == 0u) {
                     soa_cache_slots.push_back(item.slot_index);
-                } else {
+                } else if (staging_is_soa) {
                     soa_staging_slots.push_back(map_staging_slot(ring_side, item.slot_index));
                 }
             }
@@ -896,7 +896,7 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
         pending_stream_ = true;
     }
     if (mode_a && layer + 1 < n_trunk_) {
-        start_prefetch(layer + 1, ring_side ^ 1u);
+        start_prefetch(layer + 1, ring_side ^ 1u, staging_is_soa);
     }
 }
 
@@ -906,7 +906,8 @@ std::uint64_t Qwen4ExpMetalRunner::ring_side_offset(std::uint32_t side) const {
            pool_->slot_stride_bytes();
 }
 
-void Qwen4ExpMetalRunner::start_prefetch(std::uint32_t layer, std::uint32_t side) {
+void Qwen4ExpMetalRunner::start_prefetch(std::uint32_t layer, std::uint32_t side,
+                                         bool staging_is_soa) {
     drain_prefetch();
     const std::uint32_t slots_per_side = active_staging_slots_per_side();
     const auto plan = plan_layer_prefetch(pool_->expert_cache(), layer, cfg_.n_experts,
@@ -918,12 +919,12 @@ void Qwen4ExpMetalRunner::start_prefetch(std::uint32_t layer, std::uint32_t side
     std::vector<std::uint32_t> soa_staging_slots;
     const std::uint64_t side_off = ring_side_offset(side);
     items.reserve(plan->experts_to_stream.size());
-    if (pool_->soa_repack_enabled()) {
+    if (staging_is_soa) {
         soa_staging_slots.reserve(plan->experts_to_stream.size());
     }
     for (std::size_t i = 0; i < plan->experts_to_stream.size(); ++i) {
         items.push_back({plan->experts_to_stream[i], 1u, plan->ring_slots[i]});
-        if (pool_->soa_repack_enabled()) {
+        if (staging_is_soa) {
             soa_staging_slots.push_back(map_staging_slot(side, plan->ring_slots[i]));
         }
     }
@@ -2574,9 +2575,14 @@ void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tok
     res.slot_table_offset = layers_[layer].slot_table_offset;
     res.slot_stride_bytes = pool_->slot_stride_bytes();
     res.cache_is_soa = pool_->soa_repack_enabled();
-    res.staging_is_soa = mode_a && pool_->soa_repack_enabled();
-    res.prepare_experts = [this, layer, mode_a](std::span<const std::uint32_t> routed) {
-        prepare_experts(layer, routed, mode_a);
+    const bool staging_soa =
+        should_repack_mode_a_staging_soa(mode_a, pool_->soa_repack_enabled(), n_tokens);
+    res.staging_is_soa = staging_soa;
+    if (mode_a) {
+        staging_soa ? ++mode_a_staging_soa_dispatches_ : ++mode_a_staging_aos_dispatches_;
+    }
+    res.prepare_experts = [this, layer, mode_a, staging_soa](std::span<const std::uint32_t> routed) {
+        prepare_experts(layer, routed, mode_a, staging_soa);
     };
     res.wait_experts = [this]() { wait_experts(); };
     res.defer_ffn_commit = [this](void* cmd, std::string_view stage) {
@@ -2684,6 +2690,11 @@ void Qwen4ExpMetalRunner::run_moe_experts(std::uint32_t layer, std::uint32_t n_t
     const std::uint32_t ring_side = mode_a ? (layer & 1u) : 0u;
     const std::uint32_t fwd_k =
         (n_tokens == 1u && active_k > 0u && active_k < top_k) ? active_k : top_k;
+    const bool staging_soa =
+        should_repack_mode_a_staging_soa(mode_a, pool_->soa_repack_enabled(), n_tokens);
+    if (mode_a) {
+        staging_soa ? ++mode_a_staging_soa_dispatches_ : ++mode_a_staging_aos_dispatches_;
+    }
     moe_kernels_.encode_moe_forward(
         enc, to_metal_quant(lv.ssm.expert_layout.gate_type),
         to_metal_quant(lv.ssm.expert_layout.down_type), metal::MoEActivation::SwiGLU,
@@ -2697,7 +2708,7 @@ void Qwen4ExpMetalRunner::run_moe_experts(std::uint32_t layer, std::uint32_t n_t
         /*topk_slots_buf=*/nullptr, /*topk_slots_offset=*/0, /*force_prefill=*/false,
         pool_->soa_repack_enabled(), /*skip_reduce=*/false, /*reduce_ids_buf=*/nullptr,
         /*reduce_ids_offset=*/0,
-        /*staging_is_soa=*/mode_a && pool_->soa_repack_enabled());
+        /*staging_is_soa=*/staging_soa);
     if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.experts_encode"));
     kernels_.encode_barrier(enc);
 
@@ -2896,11 +2907,13 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
         plan_adaptive_mode_a(n_tokens, cfg_.n_experts, cfg_.top_k_experts,
                              pool_->budget().staging_slots_per_side)
             .use_mode_a;
+    const bool staging_soa =
+        should_repack_mode_a_staging_soa(mode_a, pool_->soa_repack_enabled(), n_tokens);
     prepare_experts(
         layer,
         std::span<const std::uint32_t>(ids,
                                        static_cast<std::size_t>(n_tokens) * layer_k),
-        mode_a);
+        mode_a, staging_soa);
     if (prof.enabled()) prof.lap(mode + "moe.expert_prepare");
 
     // Second command buffer: shared expert + routed MoE -> HC update (FFN).
@@ -3152,7 +3165,9 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
         }
     } joined_drain{this, use_elastic, std::uncaught_exceptions()};
     if (mode_a) {
-        start_prefetch(0, 0);
+        const bool staging_soa =
+            should_repack_mode_a_staging_soa(mode_a, pool_->soa_repack_enabled(), T);
+        start_prefetch(0, 0, staging_soa);
     }
     // If the chunk unwinds with a prefetch in flight, finish its writes before
     // the ring can be reused.

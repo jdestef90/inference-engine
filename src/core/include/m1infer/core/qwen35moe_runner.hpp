@@ -192,6 +192,14 @@ public:
     // Number of medium/multi-token Mode-B miss layers that overlapped Wave 1
     // cached routed experts with Wave 2 async streaming/repacking (#363).
     std::uint64_t mode_b_split_wave_dispatches() const { return mode_b_split_wave_dispatches_; }
+    // Number of Mode-A gather-GEMM dispatches using SoA vs AoS Prefill Staging
+    // Ring layout (#373).
+    std::uint64_t mode_a_staging_soa_dispatches() const noexcept {
+        return mode_a_staging_soa_dispatches_;
+    }
+    std::uint64_t mode_a_staging_aos_dispatches() const noexcept {
+        return mode_a_staging_aos_dispatches_;
+    }
 
     // Shared speculative-verify GDN rollback seam (#239).
     // Lazily allocated: 0 bytes and 0 decode overhead when inactive.
@@ -298,7 +306,8 @@ private:
         ExpertStreamer::Batch batch;
         std::vector<std::int32_t> ring_slot_of;
     };
-    ModeAPrefetch maybe_prefetch(std::uint32_t layer, std::uint32_t side);
+    ModeAPrefetch maybe_prefetch(std::uint32_t layer, std::uint32_t side,
+                                 bool staging_is_soa);
 
     // Per-layer router buffers. The classic path shares one set (with a
     // ping-pong slot table); deferred-miss decode gives every layer its own
@@ -355,7 +364,8 @@ private:
                                                       std::uint32_t ring_side,
                                                       bool high_priority,
                                                       metal::SharedEventSync& event,
-                                                      std::uint64_t event_value);
+                                                      std::uint64_t event_value,
+                                                      bool staging_is_soa);
 
     Qwen35Config cfg_;
     const ExpertStreamedModelPool* pool_ = nullptr;
@@ -403,6 +413,8 @@ private:
     std::uint64_t io_drains_ = 0;
     std::uint64_t io_blocking_drains_ = 0;
     std::uint64_t mode_b_split_wave_dispatches_ = 0;
+    std::uint64_t mode_a_staging_soa_dispatches_ = 0;
+    std::uint64_t mode_a_staging_aos_dispatches_ = 0;
     bool pipeline_expert_io_ = true;
     void drain_prefetch();
     void drain_pending_io();

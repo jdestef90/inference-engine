@@ -172,6 +172,14 @@ public:
     std::uint64_t mode_b_split_wave_dispatches() const noexcept {
         return mode_b_split_wave_dispatches_;
     }
+    // Number of Mode-A gather-GEMM dispatches using SoA vs AoS Prefill Staging
+    // Ring layout (#373).
+    std::uint64_t mode_a_staging_soa_dispatches() const noexcept {
+        return mode_a_staging_soa_dispatches_;
+    }
+    std::uint64_t mode_a_staging_aos_dispatches() const noexcept {
+        return mode_a_staging_aos_dispatches_;
+    }
     bool all_experts_resident() const;
     const MoeTopKConfig& moe_topk() const noexcept { return moe_topk_; }
 
@@ -431,7 +439,7 @@ private:
     // staging ring first so a long sweep cannot evict the hot decode set;
     // otherwise misses are admitted into the Expert Cache (ring on overflow).
     void prepare_experts(std::uint32_t layer, std::span<const std::uint32_t> routed,
-                         bool mode_a);
+                         bool mode_a, bool staging_is_soa = false);
     void wait_experts();
     // Whole-layer Mode-A prefetch: layer `layer`'s non-cached experts stream into
     // one Prefill Staging Ring side while the previous layer runs on the GPU.
@@ -443,7 +451,7 @@ private:
         std::vector<std::int32_t> ring_slot_of;
         ExpertStreamer::Batch batch;
     };
-    void start_prefetch(std::uint32_t layer, std::uint32_t side);
+    void start_prefetch(std::uint32_t layer, std::uint32_t side, bool staging_is_soa);
     void drain_prefetch();
     // Byte offset of a Prefill Staging Ring side (each side holds a whole layer
     // when the ring is big enough).
@@ -741,6 +749,8 @@ private:
     bool chunk_had_miss_ = false;
     std::uint32_t deferred_miss_passes_ = 0u;
     std::uint64_t mode_b_split_wave_dispatches_ = 0u;
+    std::uint64_t mode_a_staging_soa_dispatches_ = 0u;
+    std::uint64_t mode_a_staging_aos_dispatches_ = 0u;
     std::uint32_t deferred_miss_fallbacks_ = 0u;
     metal::ZeroCopyBuffer slot_table_gpu_;
     std::uint64_t slot_table_reserved_ = 0u;
