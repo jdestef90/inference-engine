@@ -179,6 +179,38 @@ class TestPrefillQuietRun(unittest.TestCase):
             self.assertAlmostEqual(s["ttft_ms_max"], 100000.0, places=1)
             self.assertAlmostEqual(s["cache_reuse_ratio"], 7500 / 16500, places=4)
 
+    def test_parse_server_request_logs(self) -> None:
+        log = """
+level=info msg="listening host=127.0.0.1 port=10099 models=1"
+level=info msg="request method=stream path=/v1/chat/completions model=Qwen4-35B-A3B-UD-IQ4_NL prompt_tokens=6248 prompt_n=6248 cache_n=0 prompt_ms=80000.5 prefix_restore_ms=0.0 predicted_n=66 finish=tool_calls"
+level=info msg="request method=stream path=/v1/chat/completions model=Qwen4-35B-A3B-UD-IQ4_NL prompt_tokens=480 prompt_n=480 cache_n=0 prompt_ms=6100.2 prefix_restore_ms=0.0 predicted_n=8 finish=stop"
+level=info msg="request method=stream path=/v1/chat/completions model=Qwen4-35B-A3B-UD-IQ4_NL prompt_tokens=14248 prompt_n=8000 cache_n=6248 prompt_ms=95000.0 prefix_restore_ms=12.4 predicted_n=10 finish=aborted"
+"""
+        reqs, summary = pqr.parse_server_request_logs(log)
+        self.assertEqual(len(reqs), 3)
+        self.assertEqual(reqs[0]["prompt_tokens"], 6248)
+        self.assertEqual(reqs[0]["prompt_n"], 6248)
+        self.assertEqual(reqs[0]["cache_n"], 0)
+        self.assertEqual(reqs[0]["finish"], "tool_calls")
+        self.assertAlmostEqual(reqs[2]["prefix_restore_ms"], 12.4)
+        self.assertEqual(reqs[2]["cache_n"], 6248)
+        self.assertEqual(reqs[2]["finish"], "aborted")
+        self.assertEqual(summary["request_count"], 3)
+        self.assertEqual(summary["warm_request_count"], 1)
+        self.assertEqual(summary["aborted_request_count"], 1)
+        self.assertEqual(summary["total_prompt_n"], 14728)
+        self.assertEqual(summary["total_cache_n"], 6248)
+        self.assertAlmostEqual(
+            summary["cache_reuse_ratio"], 6248 / (14728 + 6248), places=4
+        )
+        self.assertEqual(summary["max_cache_n"], 6248)
+
+    def test_parse_server_request_logs_empty(self) -> None:
+        reqs, summary = pqr.parse_server_request_logs("")
+        self.assertEqual(reqs, [])
+        self.assertEqual(summary["request_count"], 0)
+        self.assertEqual(summary["cache_reuse_ratio"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

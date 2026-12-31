@@ -124,6 +124,81 @@ STAGE_TOTAL_RE = re.compile(r"\[stage\]\s+profile\s+\(total\s+([0-9.]+)\s+ms\)")
 DISPATCH_LINE_RE = re.compile(
     r"\[stage\]\s+dispatch\s+waits=(\d+)\s+encoders=(\d+)\s+tokens=(\d+)"
 )
+SERVER_REQ_LINE_RE = re.compile(
+    r"request\s+method=(\S+)\s+path=(\S+)\s+model=(\S+)\s+"
+    r"prompt_tokens=(\d+)\s+prompt_n=(\d+)\s+cache_n=(\d+)\s+"
+    r"prompt_ms=([0-9.]+)\s+prefix_restore_ms=([0-9.]+)\s+"
+    r"predicted_n=(\d+)\s+finish=([^\s\"]+)"
+)
+
+
+def parse_server_request_logs(log_text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Parse per-request Prefix State telemetry logged by ``m1infer serve``."""
+    requests: list[dict[str, Any]] = []
+    total_prompt_n = 0
+    total_cache_n = 0
+    warm_count = 0
+    aborted_count = 0
+    max_cache_n = 0
+
+    for line in log_text.splitlines():
+        m = SERVER_REQ_LINE_RE.search(line)
+        if not m:
+            continue
+        (
+            method,
+            path,
+            model,
+            prompt_tokens_s,
+            prompt_n_s,
+            cache_n_s,
+            prompt_ms_s,
+            restore_ms_s,
+            predicted_n_s,
+            finish,
+        ) = m.groups()
+        prompt_tokens = int(prompt_tokens_s)
+        prompt_n = int(prompt_n_s)
+        cache_n = int(cache_n_s)
+        prompt_ms = round(float(prompt_ms_s), 2)
+        restore_ms = round(float(restore_ms_s), 2)
+        predicted_n = int(predicted_n_s)
+
+        total_prompt_n += prompt_n
+        total_cache_n += cache_n
+        if cache_n > 0:
+            warm_count += 1
+        if cache_n > max_cache_n:
+            max_cache_n = cache_n
+        if finish == "aborted":
+            aborted_count += 1
+
+        requests.append(
+            {
+                "method": method,
+                "path": path,
+                "model": model,
+                "prompt_tokens": prompt_tokens,
+                "prompt_n": prompt_n,
+                "cache_n": cache_n,
+                "prompt_ms": prompt_ms,
+                "prefix_restore_ms": restore_ms,
+                "predicted_n": predicted_n,
+                "finish": finish,
+            }
+        )
+
+    denom = total_prompt_n + total_cache_n
+    summary = {
+        "request_count": len(requests),
+        "warm_request_count": warm_count,
+        "aborted_request_count": aborted_count,
+        "total_prompt_n": total_prompt_n,
+        "total_cache_n": total_cache_n,
+        "max_cache_n": max_cache_n,
+        "cache_reuse_ratio": round(total_cache_n / denom, 4) if denom > 0 else 0.0,
+    }
+    return requests, summary
 
 
 def parse_size_mib(text: str) -> float | None:
@@ -881,10 +956,11 @@ def run_opencode_pass(
                 stderr_tail = exc.stderr[-1500:]
     finally:
         wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
-        unload_status, _ = _unload_and_stop(base_url, handle)
+        unload_status, server_log_text = _unload_and_stop(base_url, handle)
 
     swap1 = read_host_swap_mib()
     metrics = extract_opencode_metrics(oc_db_path)
+    server_requests, server_summary = parse_server_request_logs(server_log_text)
     if timed_out:
         metrics["status"] = "timeout"
     metrics.update(
@@ -899,6 +975,8 @@ def run_opencode_pass(
             "unload_reserved_bytes": unload_status.get("memory_ledger", {}).get(
                 "reserved_bytes"
             ),
+            "server_requests": server_requests,
+            "server_summary": server_summary,
         }
     )
     if stderr_tail and (timed_out or (exit_code not in (0, None))):
@@ -1095,12 +1173,15 @@ def run_model_benchmark(
             cwd=opencode_opts["cwd"],
         )
         s = opencode_result.get("summary") or {}
+        ss = opencode_result.get("server_summary") or {}
         print(
             f"  [opencode] status={opencode_result['status']} wall_ms={opencode_result['wall_ms']:.1f} "
             f"turns={s.get('turn_count', 0)} tools={s.get('tool_call_turns', 0)} "
             f"errors={s.get('error_turns', 0)} cold_tps={s.get('cold_prefill_tps')} "
             f"warm_tps={s.get('warm_prefill_tps_median')} decode_tps={s.get('decode_tps_median')} "
-            f"cache_reuse={s.get('cache_reuse_ratio', 0.0):.2%}",
+            f"cache_reuse={s.get('cache_reuse_ratio', 0.0):.2%} "
+            f"srv_cache_reuse={ss.get('cache_reuse_ratio', 0.0):.2%} "
+            f"(srv_reqs={ss.get('request_count', 0)} srv_warm={ss.get('warm_request_count', 0)})",
             flush=True,
         )
 
