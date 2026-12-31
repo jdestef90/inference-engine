@@ -710,29 +710,52 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
 
         se.barrier_if_concurrent();
 
-        // 2. Indirect Tiled Gather-GEMM (Gate + Up + Activation, 64x64x32 or 32x64x32 half-MMA; F32 uses FP32-MMA)
+        // 2. Indirect Tiled Gather-GEMM (Gate + Up + Activation, 64/32x64x32 half-MMA; F32 uses FP32-MMA)
         const std::uint32_t layout_fc =
             (cache_is_soa == staging_is_soa) ? (cache_is_soa ? 1u : 0u) : 0xFFFFFFFFu;
-        const char* gate_up_name =
-            (wtype != QuantType::F32)
-                ? (use_tile64 ? "moe_gate_up_gemm_64h" : "moe_gate_up_gemm_32h")
-                : "moe_gate_up_gemm_32f";
-        [enc setComputePipelineState:impl_->gemm_pipeline(
-                                         gate_up_name, d_model,
-                                         wtype != QuantType::F32 ? static_cast<std::uint32_t>(wtype)
-                                                                 : 0xFFFFFFFFu,
-                                         wtype != QuantType::F32 ? layout_fc : 0xFFFFFFFFu)];
-        [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
-        [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
-        [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
-        [enc setBuffer:x_mtl offset:x_offset atIndex:3];
-        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.sorted_pairs_off atIndex:4];
-        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.tile_info_off atIndex:5];
-        [enc setBuffer:scratch_mtl offset:scratch_offset + lay.h_off atIndex:6];
-        [enc setBytes:&params length:sizeof(params) atIndex:7];
-        [enc dispatchThreadgroupsWithIndirectBuffer:scratch_mtl
-                               indirectBufferOffset:scratch_offset + lay.indirect_gate_up_off
-                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (wtype != QuantType::F32 && use_tile64) {
+            [enc setComputePipelineState:impl_->gemm_pipeline(
+                                             "moe_gate_or_up_64h", d_model,
+                                             static_cast<std::uint32_t>(wtype), layout_fc)];
+            [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
+            [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
+            [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
+            [enc setBuffer:x_mtl offset:x_offset atIndex:3];
+            [enc setBuffer:scratch_mtl offset:scratch_offset + lay.sorted_pairs_off atIndex:4];
+            [enc setBuffer:scratch_mtl offset:scratch_offset + lay.tile_info_off atIndex:5];
+            [enc setBuffer:scratch_mtl offset:scratch_offset + lay.h_off atIndex:6];
+            [enc setBytes:&params length:sizeof(params) atIndex:7];
+            std::uint32_t mode = 0u;
+            [enc setBytes:&mode length:sizeof(mode) atIndex:8];
+            [enc dispatchThreadgroupsWithIndirectBuffer:scratch_mtl
+                                   indirectBufferOffset:scratch_offset + lay.indirect_gate_up_off
+                                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            se.barrier_if_concurrent();
+            mode = 1u;
+            [enc setBytes:&mode length:sizeof(mode) atIndex:8];
+            [enc dispatchThreadgroupsWithIndirectBuffer:scratch_mtl
+                                   indirectBufferOffset:scratch_offset + lay.indirect_gate_up_off
+                                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            const char* gate_up_name =
+                (wtype != QuantType::F32) ? "moe_gate_up_gemm_32h" : "moe_gate_up_gemm_32f";
+            [enc setComputePipelineState:impl_->gemm_pipeline(
+                                             gate_up_name, d_model,
+                                             wtype != QuantType::F32 ? static_cast<std::uint32_t>(wtype)
+                                                                     : 0xFFFFFFFFu,
+                                             wtype != QuantType::F32 ? layout_fc : 0xFFFFFFFFu)];
+            [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
+            [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
+            [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
+            [enc setBuffer:x_mtl offset:x_offset atIndex:3];
+            [enc setBuffer:scratch_mtl offset:scratch_offset + lay.sorted_pairs_off atIndex:4];
+            [enc setBuffer:scratch_mtl offset:scratch_offset + lay.tile_info_off atIndex:5];
+            [enc setBuffer:scratch_mtl offset:scratch_offset + lay.h_off atIndex:6];
+            [enc setBytes:&params length:sizeof(params) atIndex:7];
+            [enc dispatchThreadgroupsWithIndirectBuffer:scratch_mtl
+                                   indirectBufferOffset:scratch_offset + lay.indirect_gate_up_off
+                                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
 
         se.barrier_if_concurrent();
 
@@ -965,6 +988,31 @@ void MoEKernels::encode_moe_gemm_bench(void* command_buffer,
                        ? "moe_gate_up_gemm_fused_a"
                        : "moe_gate_up_gemm");
         const std::uint32_t bench_layout_fc = cache_is_soa ? 1u : 0u;
+        if (kernel == GemmBenchKernel::GateUp32h && use_tile64_bench) {
+            [enc setComputePipelineState:impl_->gemm_pipeline(
+                                             "moe_gate_or_up_64h", d_model,
+                                             static_cast<std::uint32_t>(wtype), bench_layout_fc)];
+            [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
+            [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
+            [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];
+            [enc setBuffer:x_mtl offset:x_offset atIndex:3];
+            [enc setBuffer:scratch_mtl offset:scratch_offset + lay.sorted_pairs_off atIndex:4];
+            [enc setBuffer:scratch_mtl offset:scratch_offset + lay.tile_info_off atIndex:5];
+            [enc setBuffer:h_mtl offset:h_offset atIndex:6];
+            [enc setBytes:&params length:sizeof(params) atIndex:7];
+            std::uint32_t mode = 0u;
+            [enc setBytes:&mode length:sizeof(mode) atIndex:8];
+            [enc dispatchThreadgroupsWithIndirectBuffer:scratch_mtl
+                                   indirectBufferOffset:scratch_offset + lay.indirect_gate_up_off
+                                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            se.barrier_if_concurrent();
+            mode = 1u;
+            [enc setBytes:&mode length:sizeof(mode) atIndex:8];
+            [enc dispatchThreadgroupsWithIndirectBuffer:scratch_mtl
+                                   indirectBufferOffset:scratch_offset + lay.indirect_gate_up_off
+                                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
         [enc setComputePipelineState:impl_->gemm_pipeline(
                                          name, d_model,
                                          kernel == GemmBenchKernel::GateUp32h
