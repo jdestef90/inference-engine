@@ -470,8 +470,19 @@ public:
         std::uint64_t remaining = 0;
         bool finished = false;
         bool complete_notified = false;
+        // True once the completion callback (if any) has run to completion
+        // on a worker. Batch::wait() joins this, not just `finished`, so a
+        // drain can never return while a worker is still executing a
+        // callback (e.g. an on-admission SoA repack) through state the
+        // caller is about to release (#361).
+        bool callback_done = false;
         std::exception_ptr error;
         std::function<void()> on_complete;
+        // Submit-time callback (#361): registered before any job is
+        // enqueued, so it always runs on the worker that finishes the last
+        // job - never inline on the submitter. `ok` is false when any job
+        // in the batch failed (the error itself still surfaces via wait()).
+        std::function<void(bool)> on_complete_ok;
     };
 
     class Batch {
@@ -483,7 +494,11 @@ public:
         // the batch already finished). This is the shared-event seam: GPU
         // waits are encoded while I/O is in flight and signalled from here,
         // so the CPU never has to batch.wait() before encoding. wait()
-        // remains the proper CPU sync point and still surfaces I/O errors.
+        // remains the proper CPU sync point, joins the callback body, and
+        // still surfaces I/O errors. Callers that must guarantee background
+        // execution (e.g. on-admission SoA repacking, #361) should use the
+        // submit-time callback overload instead: a late registration on an
+        // already-finished batch fires inline on the registering thread.
         void set_on_complete(std::function<void()> callback);
         void wait();
         // True once every job in the batch finished (without blocking). Used
@@ -502,6 +517,17 @@ public:
     ExpertStreamer& operator=(const ExpertStreamer&) = delete;
 
     Batch submit(std::vector<Job> jobs, bool high_priority = false);
+    // Submit-time completion callback (#361): registered in the batch state
+    // before any job is enqueued, so the worker finishing the last job
+    // always runs it - the submitting thread never executes it inline, even
+    // for a batch that completes instantly. The argument is false when any
+    // job failed; the error is still rethrown by Batch::wait() (which also
+    // joins the callback body). An empty batch has no worker to own the
+    // callback, so it runs inline during submit (it carries no I/O or
+    // repack work). A throwing callback is captured into the batch error
+    // instead of killing the worker.
+    Batch submit(std::vector<Job> jobs, bool high_priority,
+                 std::function<void(bool)> on_complete);
     bool busy() const { return pending_jobs_.load(std::memory_order_acquire) > 0; }
     Stats stats() const {
         return {jobs_completed_.load(std::memory_order_relaxed),
