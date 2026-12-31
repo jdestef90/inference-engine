@@ -3711,6 +3711,7 @@ kernel void moe_gate_up_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]
     const uint pair_start = tile.pair_start;
     const uint pair_count = tile.pair_count;
     const uint top_k = p.top_k;
+    const uint wtype = moe_effective_wtype(p.wtype);
     const bool is_soa = moe_slot_is_soa(p.flags, slot_table[tile.expert_id].pool_id);
 
     threadgroup float smem_raw[MOE_H_DB_SMEM_FLOATS];
@@ -3737,7 +3738,7 @@ kernel void moe_gate_up_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]
         }
         {
             BRegs br;
-            moe_gemm_stage_b(p.wtype, w_gate, p.d_ff_exp, K, n0, 0u, tid, br, is_soa);
+            moe_gemm_stage_b(wtype, w_gate, p.d_ff_exp, K, n0, 0u, tid, br, is_soa);
             moe_h_write_b_32(sb0, tid, br);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3753,7 +3754,7 @@ kernel void moe_gate_up_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]
             moe_h_compute_32(sgitg, sa_cur, sb0, acc_g);
             {
                 BRegs br;
-                moe_gemm_stage_b(p.wtype, w_up, p.d_ff_exp, K, n0, kk, tid, br, is_soa);
+                moe_gemm_stage_b(wtype, w_up, p.d_ff_exp, K, n0, kk, tid, br, is_soa);
                 moe_h_write_b_32(sb1, tid, br);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3769,7 +3770,7 @@ kernel void moe_gate_up_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]
                 }
                 {
                     BRegs br;
-                    moe_gemm_stage_b(p.wtype, w_gate, p.d_ff_exp, K, n0, kk_next, tid, br, is_soa);
+                    moe_gemm_stage_b(wtype, w_gate, p.d_ff_exp, K, n0, kk_next, tid, br, is_soa);
                     moe_h_write_b_32(sb0, tid, br);
                 }
             }
@@ -3810,6 +3811,7 @@ kernel void moe_down_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]],
     const uint pair_start = tile.pair_start;
     const uint pair_count = tile.pair_count;
     device const float* a_ptr = h_in + size_t(pair_start) * K;
+    const uint wtype = moe_effective_wtype(p.down_wtype);
     const bool is_soa = moe_slot_is_soa(p.flags, slot_table[tile.expert_id].pool_id);
 
     threadgroup float smem_raw[MOE_H_DB_SMEM_FLOATS];
@@ -3834,7 +3836,7 @@ kernel void moe_down_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]],
         }
         {
             BRegs br;
-            moe_gemm_stage_b(p.down_wtype, w_down, p.d_model, K, n0, 0u, tid, br, is_soa);
+            moe_gemm_stage_b(wtype, w_down, p.d_model, K, n0, 0u, tid, br, is_soa);
             moe_h_write_b_32(sb0, tid, br);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3857,7 +3859,7 @@ kernel void moe_down_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]],
                 }
                 {
                     BRegs br;
-                    moe_gemm_stage_b(p.down_wtype, w_down, p.d_model, K, n0, kk_next, tid, br, is_soa);
+                    moe_gemm_stage_b(wtype, w_down, p.d_model, K, n0, kk_next, tid, br, is_soa);
                     moe_h_write_b_32(sb_nxt, tid, br);
                 }
             }
