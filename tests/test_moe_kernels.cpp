@@ -2252,6 +2252,18 @@ TEST_CASE("IQ4_NL/IQ4_XS prefill gather-GEMM staging_is_soa parity across layout
             }
         }
     }
+    // Unaligned N/K shapes for IQ4_NL (K multiple of 32) and IQ4_XS (K multiple of 256) (#367).
+    for (bool cache_soa : bools) {
+        const std::uint32_t seed_base = 36700u + (cache_soa ? 16u : 0u);
+        run_prefill_case(QuantType::IQ4_NL, 33u, 8u, 4u, 160u, 96u,
+                         cache_soa, !cache_soa, true, false, seed_base);
+        run_prefill_case(QuantType::IQ4_NL, 65u, 8u, 4u, 288u, 160u,
+                         cache_soa, cache_soa, false, true, seed_base + 1u);
+        run_prefill_case(QuantType::IQ4_XS, 33u, 8u, 4u, 256u, 256u,
+                         cache_soa, !cache_soa, true, false, seed_base + 2u);
+        run_prefill_case(QuantType::IQ4_XS, 65u, 8u, 4u, 512u, 256u,
+                         cache_soa, cache_soa, false, true, seed_base + 3u);
+    }
 }
 
 TEST_CASE("MoE Small-M IQ4_NL SoA Qwen4 shape microbenchmark [perf]") {
@@ -2507,5 +2519,167 @@ TEST_CASE("MoE IQ4_NL and IQ4_XS M=1 vs small-M (2..8) and split-wave bitwise pa
             INFO("split_wave wt=" << static_cast<int>(wt) << " M=" << M << " diffs=" << diffs);
             CHECK(diffs == 0);
         }
+    }
+}
+
+TEST_CASE("MoE 32h gather-GEMM isolation microbenchmark [perf]") {
+    // #367: isolate the production 32x64x32 half-MMA gather-GEMM kernels
+    // (moe_gate_up_gemm_32h and moe_down_gemm_32h) across M = 256..4096 with
+    // resident weights so barrier/pipelining changes resolve cleanly.
+    TestEnv env;
+    const std::uint32_t experts = 16u;
+    const std::uint32_t top_k = 8u;
+    const std::uint32_t d_model = 2048u;
+    const std::uint32_t d_ff_exp = 512u;
+    const QuantType wtype = QuantType::IQ4_XS;
+    const QuantType down_wtype = QuantType::IQ4_NL;
+    const MoEActivation act = MoEActivation::SwiGLU;
+    const int iters = 3;
+    const int trials = 5;
+
+    const std::size_t gate_bytes =
+        static_cast<std::size_t>(d_ff_exp) * quant_row_bytes(wtype, d_model);
+    const std::size_t up_bytes = gate_bytes;
+    const std::size_t down_bytes =
+        static_cast<std::size_t>(d_model) * quant_row_bytes(down_wtype, d_ff_exp);
+    const std::size_t gate_off = 0;
+    const std::size_t up_off = gate_bytes;
+    const std::size_t down_off = gate_bytes + up_bytes;
+    const std::size_t slot_stride =
+        ((gate_bytes + up_bytes + down_bytes + 255u) / 256u) * 256u;
+
+    std::vector<MoEExpertSlot> slot_table(experts);
+    for (std::uint32_t e = 0; e < experts; ++e) slot_table[e] = {0u, e};
+    ZeroCopyBuffer expert_cache_buf(static_cast<std::size_t>(experts) * slot_stride);
+    ZeroCopyBuffer slot_table_buf(experts * sizeof(MoEExpertSlot));
+    std::memcpy(slot_table_buf.contents(), slot_table.data(),
+                experts * sizeof(MoEExpertSlot));
+    for (std::uint32_t e = 0; e < experts; ++e) {
+        auto mg = make_random_quant_matrix(wtype, d_ff_exp, d_model, 36700u + e * 3u + 0u);
+        auto mu = make_random_quant_matrix(wtype, d_ff_exp, d_model, 36700u + e * 3u + 1u);
+        auto md = make_random_quant_matrix(down_wtype, d_model, d_ff_exp, 36700u + e * 3u + 2u);
+        auto* slot = static_cast<std::uint8_t*>(expert_cache_buf.contents()) +
+                     static_cast<std::size_t>(e) * slot_stride;
+        std::memcpy(slot + gate_off, mg.bytes.data(), mg.bytes.size());
+        std::memcpy(slot + up_off, mu.bytes.data(), mu.bytes.size());
+        std::memcpy(slot + down_off, md.bytes.data(), md.bytes.size());
+    }
+    ZeroCopyBuffer down_scale_buf(experts * sizeof(float));
+    {
+        std::vector<float> scales(experts, 1.0f);
+        std::memcpy(down_scale_buf.contents(), scales.data(), scales.size() * sizeof(float));
+    }
+
+    const double kQuietLoadMax = [] {
+        const char* s = std::getenv("M1INFER_QUIET_LOAD_MAX");
+        return s != nullptr ? std::atof(s) : 2.0;
+    }();
+
+    const std::uint32_t shapes[] = {256u, 512u, 1024u, 2048u, 4096u};
+    for (const std::uint32_t tokens : shapes) {
+        const std::uint64_t pairs = moe_bench::pair_count(tokens, top_k);
+        std::mt19937 rng(36799u + tokens);
+        std::uniform_real_distribution<float> x_dist(-0.5f, 0.5f);
+        std::vector<std::uint16_t> x_f16(static_cast<std::size_t>(tokens) * d_model);
+        for (std::size_t i = 0; i < x_f16.size(); ++i) x_f16[i] = f32_to_f16(x_dist(rng));
+
+        std::vector<std::uint32_t> topk_ids(pairs);
+        std::vector<float> topk_weights(pairs, 1.0f / static_cast<float>(top_k));
+        std::vector<std::uint32_t> per_expert_pairs(experts, 0u);
+        for (std::uint64_t q = 0; q < pairs; ++q) {
+            const std::uint32_t e = static_cast<std::uint32_t>(q % experts);
+            topk_ids[q] = e;
+            ++per_expert_pairs[e];
+        }
+        const std::uint32_t tiles = moe_bench::total_tile_count(per_expert_pairs, 32u);
+
+        ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+        ZeroCopyBuffer ids_buf(topk_ids.size() * sizeof(std::uint32_t));
+        ZeroCopyBuffer w_buf(topk_weights.size() * sizeof(float));
+        ZeroCopyBuffer out_buf(static_cast<std::size_t>(tokens) * d_model * sizeof(std::uint16_t));
+        ZeroCopyBuffer h_buf(pairs * d_ff_exp * sizeof(float));
+        ZeroCopyBuffer y_buf(pairs * d_model * sizeof(float));
+        const std::size_t sbytes =
+            MoEKernels::scratch_bytes(tokens, experts, top_k, d_model, d_ff_exp);
+        ZeroCopyBuffer scratch_buf(std::max<std::size_t>(sbytes, 256u));
+
+        std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+        std::memcpy(ids_buf.contents(), topk_ids.data(), topk_ids.size() * sizeof(std::uint32_t));
+        std::memcpy(w_buf.contents(), topk_weights.data(), topk_weights.size() * sizeof(float));
+
+        // Prime routing scratch.
+        {
+            void* cmd = env.dense.new_command_buffer();
+            env.moe.encode_moe_forward(
+                cmd, wtype, down_wtype, act,
+                expert_cache_buf.native_buffer(), 0, nullptr, 0,
+                slot_table_buf.native_buffer(), 0, slot_stride,
+                gate_off, up_off, down_off,
+                down_scale_buf.native_buffer(), 0,
+                x_buf.native_buffer(), 0, ids_buf.native_buffer(), 0,
+                w_buf.native_buffer(), 0, out_buf.native_buffer(), 0,
+                scratch_buf.native_buffer(), 0,
+                tokens, experts, top_k, d_model, d_ff_exp, true, true,
+                nullptr, 0, true);
+            env.dense.commit_and_wait(cmd);
+        }
+
+        auto encode_kernel = [&](MoEKernels::GemmBenchKernel kernel, int n) {
+            void* cmd = env.dense.new_command_buffer();
+            for (int i = 0; i < n; ++i) {
+                env.moe.encode_moe_gemm_bench(
+                    cmd, kernel, wtype, down_wtype, act,
+                    expert_cache_buf.native_buffer(), 0, nullptr, 0,
+                    slot_table_buf.native_buffer(), 0, slot_stride,
+                    gate_off, up_off, down_off,
+                    down_scale_buf.native_buffer(), 0,
+                    x_buf.native_buffer(), 0,
+                    w_buf.native_buffer(), 0,
+                    h_buf.native_buffer(), 0, y_buf.native_buffer(), 0,
+                    scratch_buf.native_buffer(), 0,
+                    tokens, experts, top_k, d_model, d_ff_exp, true, false);
+            }
+            return cmd;
+        };
+
+        env.dense.commit_and_wait(encode_kernel(MoEKernels::GemmBenchKernel::GateUp32h, 1));
+        env.dense.commit_and_wait(encode_kernel(MoEKernels::GemmBenchKernel::Down32h, 1));
+
+        const double gu_flops = moe_bench::gate_up_flops(pairs, d_model, d_ff_exp);
+        const double dn_flops = moe_bench::down_flops(pairs, d_model, d_ff_exp);
+
+        std::vector<double> gu_ms_v, gu_tf_v, dn_ms_v, dn_tf_v;
+        double max_load = 0.0;
+        for (int t = 0; t < trials; ++t) {
+            const double load1 = load_average_1m();
+            max_load = std::max(max_load, load1);
+            const double gu_ms = env.dense.commit_and_wait_gpu_ms(
+                encode_kernel(MoEKernels::GemmBenchKernel::GateUp32h, iters));
+            REQUIRE(gu_ms > 0.0);
+            if (load1 <= kQuietLoadMax) {
+                gu_ms_v.push_back(gu_ms / iters);
+                gu_tf_v.push_back(moe_bench::tflops(gu_flops * iters, gu_ms));
+            }
+            const double load2 = load_average_1m();
+            max_load = std::max(max_load, load2);
+            const double dn_ms = env.dense.commit_and_wait_gpu_ms(
+                encode_kernel(MoEKernels::GemmBenchKernel::Down32h, iters));
+            REQUIRE(dn_ms > 0.0);
+            if (load2 <= kQuietLoadMax) {
+                dn_ms_v.push_back(dn_ms / iters);
+                dn_tf_v.push_back(moe_bench::tflops(dn_flops * iters, dn_ms));
+            }
+        }
+        const double gu_ms_med = moe_bench::median(gu_ms_v);
+        const double gu_tf_med = moe_bench::median(gu_tf_v);
+        const double dn_ms_med = moe_bench::median(dn_ms_v);
+        const double dn_tf_med = moe_bench::median(dn_tf_v);
+        std::cout << "[MOE 32H ISO] M=" << tokens << " pairs=" << pairs << " tiles=" << tiles
+                  << " load=" << max_load << " "
+                  << (gu_ms_v.empty() ? "INVALID" : "OK") << "\n"
+                  << "       gate_up_32h  " << gu_ms_med << " ms  " << gu_tf_med << " TFLOP/s (n=" << gu_tf_v.size() << ")\n"
+                  << "       down_32h     " << dn_ms_med << " ms  " << dn_tf_med << " TFLOP/s (n=" << dn_tf_v.size() << ")\n";
+        CHECK((gu_ms_v.empty() || gu_ms_med > 0.0));
+        CHECK((dn_ms_v.empty() || dn_ms_med > 0.0));
     }
 }

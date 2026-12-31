@@ -362,6 +362,7 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
         cur = align256(cur + cfg_.top_k_experts * sizeof(float));
     }
     off_prefill_wave_ids_ = cur; cur = align256(cur + M * cfg_.top_k_experts * sizeof(std::uint32_t));
+    off_prefill_wave2_ids_ = cur; cur = align256(cur + M * cfg_.top_k_experts * sizeof(std::uint32_t));
     off_slot_table_ = cur;
     // Ping-pong: layer l+1 prepares its table while layer l's deferred MoE
     // encoder may still be reading the other one.
@@ -1874,6 +1875,10 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         }
                         shared_event_.signal(ev);
                     });
+                // Own the batch immediately so PipelineGuard / destructor
+                // drains it even if command encoding throws below (#363).
+                pending_io_batch_ = std::move(batch);
+                pending_io_ = true;
 
                 // Wave 1 (immediate): shared expert + cached routed experts.
                 void* cmd1 = kernels_.new_command_buffer();
@@ -1882,6 +1887,13 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 const bool has_cached =
                     small_decode_route ? (n_small_cached > 0) : !cached_list.empty();
                 const bool decode_wave_split = chunk_n == 1 && has_cached && !act.prefill_math;
+                // Medium Mode-B split-wave (#363): for T >= 9 up to the
+                // adaptive Mode-A cutoff, overlap Wave 1 cached routed experts
+                // with Wave 2 async streaming + SoA repack via MTLSharedEvent.
+                // T <= 8 keeps the single-wave path so small-M verify and
+                // tiny prompt prefills stay bitwise invariant across cache states.
+                const bool multi_token_wave_split =
+                    !decode_wave_split && has_cached && chunk_n >= 9u;
                 if (decode_wave_split) {
                     auto* wave_ids = reinterpret_cast<std::uint32_t*>(
                         static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_[0]);
@@ -1913,6 +1925,47 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     encode_layer_moe(enc1, lw, 0, 1, n_cached_wave, off_wave_ids_[0],
                                      off_wave_weights_[0], off_moe_out_, 0, slot_off,
                                      kNoTopkSlots, act.prefill_math);
+                } else if (multi_token_wave_split) {
+                    std::vector<std::uint8_t> is_miss(cfg_.n_experts, 0u);
+                    for (const std::uint32_t e : miss_list) {
+                        is_miss[e] = 1u;
+                    }
+                    auto* scratch_bytes = static_cast<std::uint8_t*>(scratch_.contents());
+                    const auto* all_ids =
+                        reinterpret_cast<const std::uint32_t*>(scratch_bytes + off_topk_ids_);
+                    auto* w1_ids =
+                        reinterpret_cast<std::uint32_t*>(scratch_bytes + off_prefill_wave_ids_);
+                    auto* w2_ids =
+                        reinterpret_cast<std::uint32_t*>(scratch_bytes + off_prefill_wave2_ids_);
+                    const std::size_t n_pairs =
+                        static_cast<std::size_t>(chunk_n) * cfg_.top_k_experts;
+                    for (std::size_t i = 0; i < n_pairs; ++i) {
+                        const std::uint32_t e = all_ids[i];
+                        if (is_miss[e] != 0u) {
+                            w1_ids[i] = kSkippedExpert;
+                            w2_ids[i] = e;
+                        } else {
+                            w1_ids[i] = e;
+                            w2_ids[i] = kSkippedExpert;
+                        }
+                    }
+                    for (const std::uint32_t e : cached_list) {
+                        const auto& p = by_expert[e];
+                        slot_table_ptr[e] = {p.pool_id, p.slot_index};
+                    }
+                    auto* wave2_slot_table_ptr = reinterpret_cast<metal::MoEExpertSlot*>(
+                        scratch_bytes + off_wave2_slot_table_);
+                    for (const std::uint32_t e : miss_list) {
+                        const auto& p = by_expert[e];
+                        const std::uint32_t mapped =
+                            p.pool_id == 0u ? p.slot_index : map_staging_slot(0u, p.slot_index);
+                        wave2_slot_table_ptr[e] = {p.pool_id, mapped};
+                    }
+                    encode_layer_moe(enc1, lw, 0, chunk_n, cfg_.top_k_experts,
+                                     off_prefill_wave_ids_, off_topk_weights_, off_moe_out_, 0,
+                                     slot_off, kNoTopkSlots, act.prefill_math,
+                                     /*out_is_f16=*/false);
+                    ++mode_b_split_wave_dispatches_;
                 }
                 kernels_.end_compute_encoder(enc1);
                 const std::uint64_t w1_ev = wave_sync_event_.next_value();
@@ -1963,6 +2016,27 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                                      off_wave2_slot_table_, kNoTopkSlots, act.prefill_math);
                     encode_residual_adds(enc2, chunk_n, decode_wave_split, true);
                     encode_hidden_tap_copy(enc2, l, chunk_n);
+                } else if (multi_token_wave_split) {
+                    // Wave 2 reads the disjoint wave2 IDs and slot table,
+                    // sums both FP32 wave outputs before draining once into
+                    // FP16 hidden (#305/#363), then adds the shared expert.
+                    encode_layer_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts,
+                                     off_prefill_wave2_ids_, off_topk_weights_, off_moe_out2_, 0,
+                                     off_wave2_slot_table_, kNoTopkSlots, act.prefill_math,
+                                     /*out_is_f16=*/false);
+                    void* sb = scratch_.native_buffer();
+                    const std::uint32_t count = chunk_n * cfg_.d_model;
+                    kernels_.encode_barrier_if_concurrent(enc2);
+                    kernels_.encode_residual_add(enc2, sb, off_moe_out_, sb, off_moe_out2_, sb,
+                                                 off_moe_out_, count, 1.0f, /*io_is_f16=*/false);
+                    kernels_.encode_barrier_if_concurrent(enc2);
+                    kernels_.encode_residual_add(enc2, sb, off_hidden_, sb, off_moe_out_, sb,
+                                                 off_hidden_, count, 1.0f, /*io_is_f16=*/true,
+                                                 /*b_is_f32=*/true);
+                    kernels_.encode_barrier_if_concurrent(enc2);
+                    kernels_.encode_residual_add(enc2, sb, off_hidden_, sb, off_shared_out_, sb,
+                                                 off_hidden_, count, 1.0f, /*io_is_f16=*/true);
+                    encode_hidden_tap_copy(enc2, l, chunk_n);
                 } else {
                     build_slot_table(by_expert);
                     encode_layer_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
@@ -1971,8 +2045,6 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     encode_residual_adds(enc2, chunk_n, true, false);
                     encode_hidden_tap_copy(enc2, l, chunk_n);
                 }
-                pending_io_batch_ = std::move(batch);
-                pending_io_ = true;
                 if (pipeline_warm_cb_ && pipeline_expert_io_) {
                     // cmd1 was already committed ahead of cmd2 on the same
                     // serial command queue and uses separate wave metadata

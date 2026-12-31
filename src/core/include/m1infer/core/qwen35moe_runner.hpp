@@ -189,6 +189,9 @@ public:
     // GPU is the only waiter, so blocking drains stay at zero.
     std::uint64_t io_drains() const { return io_drains_; }
     std::uint64_t io_blocking_drains() const { return io_blocking_drains_; }
+    // Number of medium/multi-token Mode-B miss layers that overlapped Wave 1
+    // cached routed experts with Wave 2 async streaming/repacking (#363).
+    std::uint64_t mode_b_split_wave_dispatches() const { return mode_b_split_wave_dispatches_; }
 
     // Shared speculative-verify GDN rollback seam (#239).
     // Lazily allocated: 0 bytes and 0 decode overhead when inactive.
@@ -394,6 +397,7 @@ private:
     bool pending_io_ = false;
     std::uint64_t io_drains_ = 0;
     std::uint64_t io_blocking_drains_ = 0;
+    std::uint64_t mode_b_split_wave_dispatches_ = 0;
     bool pipeline_expert_io_ = true;
     void drain_prefetch();
     void drain_pending_io();
@@ -446,7 +450,7 @@ private:
         off_ffn_gate_ = 0, off_ffn_up_ = 0, off_shared_out_ = 0, off_moe_out_ = 0,
         off_moe_out2_ = 0, off_moe_scratch_ = 0, off_topk_ids_ = 0, off_topk_weights_ = 0,
         off_slot_table_ = 0, off_wave2_slot_table_ = 0, off_prefill_wave_ids_ = 0,
-        off_router_candidates_ = 0,
+        off_prefill_wave2_ids_ = 0, off_router_candidates_ = 0,
         off_topk_slots_ = 0, off_miss_flag_ = 0;
     std::size_t off_wave_ids_[2] = {0, 0};
     std::size_t off_wave_weights_[2] = {0, 0};
