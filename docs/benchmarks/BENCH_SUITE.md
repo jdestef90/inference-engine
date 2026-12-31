@@ -356,3 +356,24 @@ from llama-swap's `GET /unload` + `GET /running` to m1infer's synchronous
 `POST /unload` + `GET /status` (`active_model`), and its process sampler now
 also tracks `m1infer` serve processes (`$M1INFER_BASE_URL` overrides the
 target URL).
+
+## Real-world OpenCode Quiet-Run pass (`--opencode`)
+
+To capture real agentic-session metrics (system prompt, tool schemas, multi-turn
+cache reuse, and warm-prefill behavior past `indexer_top_k`) alongside the
+synthetic Quiet-Run prefill matrix, pass `--opencode` to
+`scripts/prefill_quiet_run.py`:
+
+```bash
+python3 scripts/prefill_quiet_run.py --models qwen4 --opencode \
+    --opencode-timeout 300 --out /tmp/quiet_run_opencode.json
+```
+
+Pass C launches an isolated `m1infer serve` instance and runs
+`opencode --standalone --auto --prompt ...` using temporary `OPENCODE_CONFIG`
+and `OPENCODE_DB` files (leaving the user's real `~/.config/opencode/` and
+`~/.local/share/opencode/opencode.db` untouched). Because OpenCode configs can
+disable HTTP timeouts, `--opencode-timeout` always enforces an external wall
+timeout. The JSON report records `models.<key>.opencode` with per-turn TTFT,
+cold/warm `prefill_tps`, `decode_tps`, `cache_reuse_ratio`, tool-call/error
+counts, host swap delta, and clean `POST /unload` status.

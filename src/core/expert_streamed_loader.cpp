@@ -496,8 +496,8 @@ std::size_t ExpertStreamedModelPool::warm_experts(std::span<const ExpertRef> exp
         // blocks until the callback has finished before any slot is read.
         auto batch = streamer_->submit(
             std::move(jobs), false,
-            [this, slots = admitted_layer_slots]() mutable {
-                if (!soa_repack_enabled_) return;
+            [this, slots = admitted_layer_slots](bool ok) mutable {
+                if (!ok || !soa_repack_enabled_) return;
                 for (const auto& [layer, slot] : slots) {
                     (void)repack_expert_slot_soa(layer, slot);
                 }

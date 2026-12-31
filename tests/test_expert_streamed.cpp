@@ -760,7 +760,7 @@ TEST_SUITE("ExpertStreamer") {
         const std::thread::id main_tid = std::this_thread::get_id();
         std::atomic<int> fired{0};
         std::atomic<bool> on_worker{false};
-        auto batch = streamer.submit({{0, buf.data(), buf.size()}}, false, [&]() {
+        auto batch = streamer.submit({{0, buf.data(), buf.size()}}, false, [&](bool) {
             on_worker.store(std::this_thread::get_id() != main_tid);
             fired.fetch_add(1);
         });
@@ -785,6 +785,91 @@ TEST_SUITE("ExpertStreamer") {
         batch.set_on_complete([&]() { fired.fetch_add(1); });
         CHECK_THROWS_AS(batch.wait(), std::runtime_error);
         CHECK(fired.load() == 1);
+        std::filesystem::remove(path);
+    }
+
+    TEST_CASE("submit-time completion callback always runs on a worker, wait() "
+              "joins it, and errors/throws/destruction drain cleanly (#361)") {
+        // #361 (Qwen3.6 Mode-B SoA repack): the callback registered at submit
+        // time must run on an I/O worker thread (never inline on the caller,
+        // even when the batch finishes before any late registration could
+        // happen), Batch::wait() must not return until the callback body has
+        // finished (so drains/destruction cannot free state the worker is
+        // still repacking through), a failed job must report ok=false, a
+        // throwing callback must surface through wait() without killing the
+        // worker, and destroying the streamer must drain pending callbacks.
+        const auto path = std::filesystem::temp_directory_path() / "m1infer_streamer_cb361.bin";
+        {
+            std::ofstream out(path, std::ios::binary);
+            std::vector<std::uint8_t> data(64 * 1024, 0xCD);
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        }
+        const auto main_tid = std::this_thread::get_id();
+        std::vector<std::uint8_t> buf(64 * 1024, 0);
+
+        {
+            ExpertStreamer streamer(path, 2);
+            std::atomic<bool> cb_ran{false};
+            std::atomic<bool> cb_done{false};
+            std::atomic<bool> cb_ok{false};
+            std::atomic<std::thread::id> cb_tid{};
+            auto batch = streamer.submit(
+                {{0, buf.data(), buf.size()}}, false,
+                [&](bool ok) {
+                    cb_tid.store(std::this_thread::get_id());
+                    cb_ok.store(ok);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    cb_done.store(true);
+                    cb_ran.store(true);
+                });
+            batch.wait();
+            CHECK(cb_ran.load());
+            CHECK(cb_done.load()); // wait() returned only after the callback body
+            CHECK(cb_ok.load());
+            CHECK(cb_tid.load() != main_tid);
+            CHECK(buf[0] == 0xCD);
+
+            // I/O error: callback sees ok=false, err surfaces from wait().
+            std::atomic<bool> err_ok{true};
+            auto bad = streamer.submit({{8ULL * 1024 * 1024, buf.data(), buf.size()}}, false,
+                                       [&](bool ok) { err_ok.store(ok); });
+            CHECK_THROWS(bad.wait());
+            CHECK_FALSE(err_ok.load());
+
+            // Throwing callback: captured, rethrown by wait(), worker survives.
+            auto boom = streamer.submit({{0, buf.data(), buf.size()}}, false,
+                                        [](bool) { throw std::runtime_error("cb boom"); });
+            CHECK_THROWS_WITH(boom.wait(), "cb boom");
+            std::atomic<int> after{0};
+            auto fine = streamer.submit({{0, buf.data(), buf.size()}}, false,
+                                        [&](bool ok) {
+                                            if (ok) after.fetch_add(1);
+                                        });
+            fine.wait();
+            CHECK(after.load() == 1);
+
+            // Empty batch: callback still fires exactly once, wait() joins.
+            std::atomic<int> empty_fired{0};
+            auto empty = streamer.submit({}, false,
+                                         [&](bool ok) {
+                                             if (ok) empty_fired.fetch_add(1);
+                                         });
+            empty.wait();
+            CHECK(empty_fired.load() == 1);
+        }
+
+        // Destruction without wait(): pending callbacks drain before the
+        // destructor returns (workers are joined after queued work completes).
+        std::atomic<int> drained{0};
+        {
+            ExpertStreamer streamer(path, 2);
+            auto pending = streamer.submit({{0, buf.data(), buf.size()}}, false,
+                                           [&](bool ok) {
+                                               if (ok) drained.fetch_add(1);
+                                           });
+        }
+        CHECK(drained.load() == 1);
         std::filesystem::remove(path);
     }
 

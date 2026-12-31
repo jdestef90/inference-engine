@@ -827,22 +827,19 @@ void ExpertStreamer::enqueue(Job job, std::shared_ptr<BatchState> batch, bool hi
     queue_cv_.notify_one();
 }
 
+ExpertStreamer::Batch ExpertStreamer::submit(std::vector<Job> jobs, bool high_priority) {
+    return submit(std::move(jobs), high_priority, {});
+}
+
 ExpertStreamer::Batch ExpertStreamer::submit(std::vector<Job> jobs, bool high_priority,
-                                             std::function<void()> on_complete) {
+                                             std::function<void(bool)> on_complete) {
     auto state = std::make_shared<BatchState>();
-    if (on_complete) {
-        // Registered before enqueue (#362): the callback always runs on a
-        // worker thread, never on the submitting thread. An empty batch
-        // still gets one zero-byte job so the callback has a worker to
-        // fire from.
-        state->on_complete = std::move(on_complete);
-        if (jobs.empty()) {
-            jobs.push_back(Job{0, nullptr, 0});
-        }
-    }
     state->remaining = jobs.size();
     state->finished = jobs.empty();
-    state->callback_done = state->finished; // empty, callback-less batch is fully done
+    // Registered before enqueue (#361): the finishing worker owns the
+    // callback, so it can never fire inline on the submitter.
+    state->on_complete_ok = std::move(on_complete);
+    state->callback_done = jobs.empty() && !state->on_complete_ok;
     pending_jobs_.fetch_add(jobs.size(), std::memory_order_acq_rel);
     if (high_priority) {
         // Insert in reverse so the first job in `jobs` sits at the front.
@@ -853,6 +850,23 @@ ExpertStreamer::Batch ExpertStreamer::submit(std::vector<Job> jobs, bool high_pr
         for (auto& job : jobs) {
             enqueue(job, state, false);
         }
+    }
+    if (jobs.empty() && state->on_complete_ok) {
+        // No worker will ever own this batch; run the callback inline (it
+        // carries no I/O/repack work) and mark the join point.
+        auto cb = std::move(state->on_complete_ok);
+        state->complete_notified = true;
+        std::exception_ptr cb_error;
+        try {
+            cb(true);
+        } catch (...) {
+            cb_error = std::current_exception();
+        }
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (cb_error && !state->error) {
+            state->error = cb_error;
+        }
+        state->callback_done = true;
     }
     return Batch(std::move(state));
 }
@@ -887,35 +901,51 @@ void ExpertStreamer::worker_loop(int fd) {
 
         BatchState& state = *item.batch;
         std::function<void()> completion_callback;
+        std::function<void(bool)> completion_callback_ok;
+        bool last_job = false;
         {
             std::lock_guard<std::mutex> lock(state.mutex);
             if (error && !state.error) {
                 state.error = error;
             }
             if (--state.remaining == 0) {
+                last_job = true;
                 state.finished = true;
-                if (state.on_complete && !state.complete_notified) {
+                if (!state.complete_notified && state.on_complete_ok) {
+                    state.complete_notified = true;
+                    completion_callback_ok = std::move(state.on_complete_ok);
+                } else if (!state.complete_notified && state.on_complete) {
                     state.complete_notified = true;
                     completion_callback = std::move(state.on_complete);
-                } else {
-                    state.callback_done = true;
                 }
             }
         }
-        if (completion_callback) {
-            // A throwing callback (e.g. a failed SoA repack) must not kill
-            // the worker: capture it and let wait() surface it (#362).
+        if (last_job) {
+            // Run the callback on this worker, outside the state lock. A
+            // throwing callback is captured into the batch error (surfaced
+            // by wait()) instead of killing the worker thread (#361).
             std::exception_ptr cb_error;
             try {
-                completion_callback();
+                if (completion_callback_ok) {
+                    bool ok = false;
+                    {
+                        std::lock_guard<std::mutex> lock(state.mutex);
+                        ok = !state.error;
+                    }
+                    completion_callback_ok(ok);
+                } else if (completion_callback) {
+                    completion_callback();
+                }
             } catch (...) {
                 cb_error = std::current_exception();
             }
             {
                 std::lock_guard<std::mutex> lock(state.mutex);
-                if (cb_error && !state.callback_error) {
-                    state.callback_error = cb_error;
+                if (cb_error && !state.error) {
+                    state.error = cb_error;
                 }
+                // Join point for Batch::wait(): set only after the callback
+                // body has finished (or determined there is none) (#361).
                 state.callback_done = true;
             }
         }
@@ -931,9 +961,6 @@ void ExpertStreamer::Batch::set_on_complete(std::function<void()> callback) {
         if (state_->finished) {
             if (!state_->complete_notified) {
                 state_->complete_notified = true;
-                // Reopen the callback gate so a concurrent wait() blocks
-                // until this late callback has run (#362).
-                state_->callback_done = false;
                 fire_now = std::move(callback);
             }
         } else {
@@ -941,6 +968,9 @@ void ExpertStreamer::Batch::set_on_complete(std::function<void()> callback) {
         }
     }
     if (fire_now) {
+        // Late registration on an already-finished batch (#361): fires
+        // inline on this thread, as documented. Capture a throw into the
+        // batch error instead of propagating it into the registrant.
         std::exception_ptr cb_error;
         try {
             fire_now();
@@ -949,8 +979,8 @@ void ExpertStreamer::Batch::set_on_complete(std::function<void()> callback) {
         }
         {
             std::lock_guard<std::mutex> lock(state_->mutex);
-            if (cb_error && !state_->callback_error) {
-                state_->callback_error = cb_error;
+            if (cb_error && !state_->error) {
+                state_->error = cb_error;
             }
             state_->callback_done = true;
         }
@@ -963,22 +993,17 @@ void ExpertStreamer::Batch::wait() {
         return;
     }
     std::exception_ptr error;
-    std::exception_ptr callback_error;
     {
         std::unique_lock<std::mutex> lock(state_->mutex);
-        // Block until the completion callback has finished too (#362): a
-        // repack running inside on_complete mutates cache slots, so a wait
-        // that returned on `finished` alone would race GPU consumption,
-        // cache eviction, and runner/pool destruction.
+        // Join the callback body as well as the I/O (#361): finished alone
+        // becomes true before the finishing worker runs the callback, so
+        // returning on it would let drains/destruction race a worker that
+        // is still repacking/signalling through caller state.
         state_->cv.wait(lock, [this]() { return state_->finished && state_->callback_done; });
         error = state_->error;
-        callback_error = state_->callback_error;
     }
     if (error) {
         std::rethrow_exception(error);
-    }
-    if (callback_error) {
-        std::rethrow_exception(callback_error);
     }
 }
 
