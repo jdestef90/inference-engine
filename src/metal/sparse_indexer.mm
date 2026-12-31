@@ -62,7 +62,6 @@ struct si_GatherCombineParams {
 };
 
 constexpr NSUInteger kThreads = 256;
-constexpr NSUInteger kScoreThreads = 128;
 
 NSUInteger group_count(NSUInteger total, NSUInteger tg) {
     return (total + tg - 1) / tg;
@@ -156,7 +155,9 @@ struct SparseIndexer::Impl {
     id<MTLComputePipelineState> cvt_f16_to_bf16 = nil;
     id<MTLComputePipelineState> cvt_f32_to_f16 = nil;
     id<MTLComputePipelineState> matmul_bf16_nt = nil;
+    id<MTLComputePipelineState> matmul_bf16_nt_prefill = nil;
     id<MTLComputePipelineState> scores = nil;
+    id<MTLComputePipelineState> scores_small = nil;
     id<MTLComputePipelineState> topk = nil;
     id<MTLComputePipelineState> gather = nil;
     id<MTLComputePipelineState> gather_q8_0 = nil;
@@ -173,7 +174,9 @@ SparseIndexer::SparseIndexer(void* device, ShaderRuntime& runtime)
     impl_->cvt_f16_to_bf16 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_cvt_f16_to_bf16");
     impl_->cvt_f32_to_f16 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_cvt_f32_to_f16");
     impl_->matmul_bf16_nt = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_matmul_bf16_nt");
+    impl_->matmul_bf16_nt_prefill = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_matmul_bf16_nt_prefill");
     impl_->scores = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_scores");
+    impl_->scores_small = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_scores_small");
     impl_->topk = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_topk");
     impl_->gather = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_gather_attention");
     impl_->gather_q8_0 = (__bridge id<MTLComputePipelineState>)runtime.compute_pipeline("si_gather_attention_q8_0");
@@ -248,6 +251,16 @@ void SparseIndexer::encode_matmul_bf16_nt(void* cmd_buf,
     const si_MatmulParams params{M, N, K};
     detail::ScopedComputeEncoder se(cmd_buf);
     id<MTLComputeCommandEncoder> enc = se.enc;
+    if (M > 8u && N >= 16u) {
+        [enc setComputePipelineState:impl_->matmul_bf16_nt_prefill];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(a_bf16) offset:a_offset atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(w_bf16) offset:w_offset atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)c_f32 offset:c_offset atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(group_count(N, 64u), group_count(M, 64u), 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        return;
+    }
     [enc setComputePipelineState:impl_->matmul_bf16_nt];
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(a_bf16) offset:a_offset atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(w_bf16) offset:w_offset atIndex:1];
@@ -289,13 +302,27 @@ void SparseIndexer::encode_scores(void* cmd_buf,
                                 n_heads, d_head, q_start_pos, scale};
     detail::ScopedComputeEncoder se(cmd_buf);
     id<MTLComputeCommandEncoder> enc = se.enc;
+    if (n_q_tokens <= 8u) {
+        [enc setComputePipelineState:impl_->scores_small];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(q_f32) offset:q_offset atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(k_cache_f16) offset:k_offset atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)scores_f32 offset:scores_offset atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:3];
+        const NSUInteger block_groups = group_count(n_blocks, 4u);
+        const NSUInteger query_tiles = group_count(n_q_tokens, 8u);
+        [enc dispatchThreadgroups:MTLSizeMake(block_groups, query_tiles, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        return;
+    }
     [enc setComputePipelineState:impl_->scores];
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(q_f32) offset:q_offset atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(k_cache_f16) offset:k_offset atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)scores_f32 offset:scores_offset atIndex:2];
     [enc setBytes:&params length:sizeof(params) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(n_blocks, n_q_tokens, 1)
-        threadsPerThreadgroup:MTLSizeMake(kScoreThreads, 1, 1)];
+    const NSUInteger block_tiles = group_count(n_blocks, 64u);
+    const NSUInteger query_tiles = group_count(n_q_tokens, 64u);
+    [enc dispatchThreadgroups:MTLSizeMake(block_tiles, query_tiles, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
 }
 
 void SparseIndexer::encode_topk(void* cmd_buf,
