@@ -59,7 +59,8 @@ MoEParams make_moe_params(std::uint32_t num_tokens,
                           bool out_is_f16,
                           bool has_down_scale,
                           bool has_topk_slots,
-                          bool cache_is_soa = false) {
+                          bool cache_is_soa = false,
+                          bool staging_is_soa = false) {
     return MoEParams{
         num_tokens,
         num_experts,
@@ -69,7 +70,8 @@ MoEParams make_moe_params(std::uint32_t num_tokens,
         static_cast<std::uint32_t>(wtype),
         static_cast<std::uint32_t>(activation),
         (x_is_f16 ? 1u : 0u) | (out_is_f16 ? 2u : 0u) | (has_down_scale ? 4u : 0u) |
-            (has_topk_slots ? 8u : 0u) | (cache_is_soa ? 16u : 0u),
+            (has_topk_slots ? 8u : 0u) | (cache_is_soa ? 16u : 0u) |
+            (staging_is_soa ? 64u : 0u), // bit 5 (32u) is decode skip_reduce
         static_cast<std::uint32_t>(slot_stride_bytes),
         static_cast<std::uint32_t>(gate_offset_in_slot),
         static_cast<std::uint32_t>(up_offset_in_slot),
@@ -512,7 +514,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
                                       bool cache_is_soa,
                                       bool skip_reduce,
                                       const void* reduce_ids_buf,
-                                      std::size_t reduce_ids_offset) {
+                                      std::size_t reduce_ids_offset,
+                                      bool staging_is_soa) {
     if (num_tokens == 0 || num_experts == 0 || top_k == 0 || d_model == 0 || d_ff_exp == 0) {
         return;
     }
@@ -527,7 +530,7 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         num_tokens, num_experts, top_k, d_model, d_ff_exp, wtype, down_wtype, activation,
         slot_stride_bytes, gate_offset_in_slot, up_offset_in_slot, down_offset_in_slot,
         x_is_f16, out_is_f16, down_scale_buf != nullptr, topk_slots_buf != nullptr,
-        cache_is_soa);
+        cache_is_soa, staging_is_soa);
 
     id<MTLBuffer> cache_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(expert_cache_buf);
     id<MTLBuffer> ring_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(
