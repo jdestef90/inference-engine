@@ -492,18 +492,22 @@ std::size_t ExpertStreamedModelPool::warm_experts(std::span<const ExpertRef> exp
     }
 
     try {
-        auto batch = streamer_->submit(std::move(jobs));
+        // SoA repacking runs on the finishing I/O worker (#362); wait()
+        // blocks until the callback has finished before any slot is read.
+        auto batch = streamer_->submit(
+            std::move(jobs), false,
+            [this, slots = admitted_layer_slots]() mutable {
+                if (!soa_repack_enabled_) return;
+                for (const auto& [layer, slot] : slots) {
+                    (void)repack_expert_slot_soa(layer, slot);
+                }
+            });
         batch.wait();
     } catch (...) {
         for (const std::uint64_t key : admitted_keys) {
             (void)cache_->evict_key(key);
         }
         return 0;
-    }
-    if (soa_repack_enabled_) {
-        for (const auto& [layer, slot] : admitted_layer_slots) {
-            (void)repack_expert_slot_soa(layer, slot);
-        }
     }
     return admitted_keys.size();
 }

@@ -827,10 +827,22 @@ void ExpertStreamer::enqueue(Job job, std::shared_ptr<BatchState> batch, bool hi
     queue_cv_.notify_one();
 }
 
-ExpertStreamer::Batch ExpertStreamer::submit(std::vector<Job> jobs, bool high_priority) {
+ExpertStreamer::Batch ExpertStreamer::submit(std::vector<Job> jobs, bool high_priority,
+                                             std::function<void()> on_complete) {
     auto state = std::make_shared<BatchState>();
+    if (on_complete) {
+        // Registered before enqueue (#362): the callback always runs on a
+        // worker thread, never on the submitting thread. An empty batch
+        // still gets one zero-byte job so the callback has a worker to
+        // fire from.
+        state->on_complete = std::move(on_complete);
+        if (jobs.empty()) {
+            jobs.push_back(Job{0, nullptr, 0});
+        }
+    }
     state->remaining = jobs.size();
     state->finished = jobs.empty();
+    state->callback_done = state->finished; // empty, callback-less batch is fully done
     pending_jobs_.fetch_add(jobs.size(), std::memory_order_acq_rel);
     if (high_priority) {
         // Insert in reverse so the first job in `jobs` sits at the front.
@@ -885,10 +897,28 @@ void ExpertStreamer::worker_loop(int fd) {
                 if (state.on_complete && !state.complete_notified) {
                     state.complete_notified = true;
                     completion_callback = std::move(state.on_complete);
+                } else {
+                    state.callback_done = true;
                 }
             }
         }
-        if (completion_callback) completion_callback();
+        if (completion_callback) {
+            // A throwing callback (e.g. a failed SoA repack) must not kill
+            // the worker: capture it and let wait() surface it (#362).
+            std::exception_ptr cb_error;
+            try {
+                completion_callback();
+            } catch (...) {
+                cb_error = std::current_exception();
+            }
+            {
+                std::lock_guard<std::mutex> lock(state.mutex);
+                if (cb_error && !state.callback_error) {
+                    state.callback_error = cb_error;
+                }
+                state.callback_done = true;
+            }
+        }
         state.cv.notify_all();
     }
 }
@@ -901,13 +931,31 @@ void ExpertStreamer::Batch::set_on_complete(std::function<void()> callback) {
         if (state_->finished) {
             if (!state_->complete_notified) {
                 state_->complete_notified = true;
+                // Reopen the callback gate so a concurrent wait() blocks
+                // until this late callback has run (#362).
+                state_->callback_done = false;
                 fire_now = std::move(callback);
             }
         } else {
             state_->on_complete = std::move(callback);
         }
     }
-    if (fire_now) fire_now();
+    if (fire_now) {
+        std::exception_ptr cb_error;
+        try {
+            fire_now();
+        } catch (...) {
+            cb_error = std::current_exception();
+        }
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            if (cb_error && !state_->callback_error) {
+                state_->callback_error = cb_error;
+            }
+            state_->callback_done = true;
+        }
+        state_->cv.notify_all();
+    }
 }
 
 void ExpertStreamer::Batch::wait() {
@@ -915,13 +963,22 @@ void ExpertStreamer::Batch::wait() {
         return;
     }
     std::exception_ptr error;
+    std::exception_ptr callback_error;
     {
         std::unique_lock<std::mutex> lock(state_->mutex);
-        state_->cv.wait(lock, [this]() { return state_->finished; });
+        // Block until the completion callback has finished too (#362): a
+        // repack running inside on_complete mutates cache slots, so a wait
+        // that returned on `finished` alone would race GPU consumption,
+        // cache eviction, and runner/pool destruction.
+        state_->cv.wait(lock, [this]() { return state_->finished && state_->callback_done; });
         error = state_->error;
+        callback_error = state_->callback_error;
     }
     if (error) {
         std::rethrow_exception(error);
+    }
+    if (callback_error) {
+        std::rethrow_exception(callback_error);
     }
 }
 

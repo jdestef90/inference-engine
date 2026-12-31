@@ -470,7 +470,14 @@ public:
         std::uint64_t remaining = 0;
         bool finished = false;
         bool complete_notified = false;
+        // Set only after the completion callback (if any) has run to
+        // completion on a worker thread (#362). wait() blocks until both
+        // finished and callback_done, so CPU-side drains (wait_experts,
+        // pending-admit drains, runner destruction) can never race a
+        // background SoA repack that is still mutating a cache slot.
+        bool callback_done = false;
         std::exception_ptr error;
+        std::exception_ptr callback_error;
         std::function<void()> on_complete;
     };
 
@@ -483,7 +490,11 @@ public:
         // the batch already finished). This is the shared-event seam: GPU
         // waits are encoded while I/O is in flight and signalled from here,
         // so the CPU never has to batch.wait() before encoding. wait()
-        // remains the proper CPU sync point and still surfaces I/O errors.
+        // remains the proper CPU sync point: it blocks until the callback
+        // has also finished and surfaces I/O errors first, then callback
+        // errors (#362). Prefer the submit-time callback overload so the
+        // callback is registered before any job can complete and therefore
+        // always runs on a worker thread.
         void set_on_complete(std::function<void()> callback);
         void wait();
         // True once every job in the batch finished (without blocking). Used
@@ -501,7 +512,11 @@ public:
     ExpertStreamer(const ExpertStreamer&) = delete;
     ExpertStreamer& operator=(const ExpertStreamer&) = delete;
 
-    Batch submit(std::vector<Job> jobs, bool high_priority = false);
+    // When `on_complete` is provided it is registered before any job is
+    // enqueued, so it always fires on the worker that finishes the last job
+    // (an empty batch submits one zero-byte dummy job to preserve that).
+    Batch submit(std::vector<Job> jobs, bool high_priority = false,
+                 std::function<void()> on_complete = {});
     bool busy() const { return pending_jobs_.load(std::memory_order_acquire) > 0; }
     Stats stats() const {
         return {jobs_completed_.load(std::memory_order_relaxed),
