@@ -2002,4 +2002,34 @@ TEST_CASE("IQ4_XS on-admission SoA repacking is lossless bit-exact and keeps Mem
     CHECK(ledger.reserved_bytes() == 0);
 }
 
+TEST_CASE("repack_staging_slot_soa bounds-checks and leaves Memory Ledger unchanged (#366)") {
+    const std::filesystem::path tmp_path =
+        std::filesystem::temp_directory_path() / "m1infer_staging_soa_test_366.gguf";
+    write_multi_expert_moe_gguf(tmp_path, /*layers=*/2, /*experts_per_layer=*/4);
+    const auto pack = m1infer::weights::WeightPack::open(tmp_path);
+
+    for (bool elastic : {false, true}) {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.scratch_bytes = 1ULL * MiB;
+        lopts.prefix_state_cap_bytes = 1ULL * MiB;
+        lopts.elastic_staging = elastic;
+        lopts.enable_soa_repack = true;
+        lopts.io_workers = 2;
+
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        const std::uint64_t reserved_before = ledger.reserved_bytes();
+        // Out-of-range layer and out-of-range offset return false safely.
+        CHECK_FALSE(pool.repack_staging_slot_soa(999u, 0u, 0u));
+        CHECK_FALSE(pool.repack_staging_slot_soa(0u, 0u, pool.staging_ring_buffer().size()));
+        CHECK_FALSE(pool.repack_staging_slot_soa(0u, 0u, 0u)); // F32/non-IQ4 mock experts
+        CHECK(ledger.reserved_bytes() == reserved_before);
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0u);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+}
+
 } // namespace

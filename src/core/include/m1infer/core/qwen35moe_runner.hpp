@@ -319,7 +319,7 @@ private:
                           std::size_t weights_off, std::size_t moe_out_off,
                           std::uint32_t ring_side, std::size_t slot_table_off,
                           std::size_t slots_off, bool force_prefill = false,
-                          bool out_is_f16 = true);
+                          bool out_is_f16 = true, bool staging_is_soa = false);
     void encode_residual_adds(void* cmd, std::uint32_t chunk_n, bool add_moe_out,
                               bool add_moe_out2);
     void encode_hidden_tap_copy(void* enc, std::uint32_t layer_idx, std::uint32_t chunk_n);
@@ -347,6 +347,11 @@ private:
                                               std::uint32_t ring_side,
                                               bool high_priority = false,
                                               std::function<void(bool)> on_complete = {});
+    ExpertStreamer::Batch submit_mode_a_staging_loads(std::uint32_t layer,
+                                                      const std::vector<ExpertLoadItem>& items,
+                                                      std::uint32_t ring_side,
+                                                      bool high_priority,
+                                                      std::uint64_t event_value);
 
     Qwen35Config cfg_;
     const ExpertStreamedModelPool* pool_ = nullptr;
@@ -390,6 +395,7 @@ private:
     std::uint64_t io_drains_ = 0;
     std::uint64_t io_blocking_drains_ = 0;
     bool pipeline_expert_io_ = true;
+    void drain_prefetch();
     void drain_pending_io();
     std::vector<ExpertStreamer::Batch> pending_admit_batches_;
     void drain_pending_admits();

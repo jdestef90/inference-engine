@@ -657,7 +657,8 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
         s.off_topk_ids, sb, s.off_topk_weights, sb, s.off_moe_miss_out, sb, s.off_moe_scratch, M,
         s.n_experts, layer_k, s.d, s.expert_ff, /*x_is_f16=*/true, /*out_is_f16=*/false,
         /*topk_slots_buf=*/nullptr, /*topk_slots_offset=*/0, /*force_prefill=*/false,
-        residency.cache_is_soa);
+        residency.cache_is_soa, /*skip_reduce=*/false, /*reduce_ids_buf=*/nullptr,
+        /*reduce_ids_offset=*/0, residency.staging_is_soa);
     barrier("moe");
 
     s.kernels->encode_residual_add(enc, sb, s.off_shared_out, sb, s.off_moe_miss_out, sb,
