@@ -443,9 +443,12 @@ private:
     // Byte offset of a Prefill Staging Ring side (each side holds a whole layer
     // when the ring is big enough).
     std::uint64_t ring_side_offset(std::uint32_t side) const;
+    // `on_complete`, when provided, is registered with the streamer before
+    // any job is enqueued so it always runs on an I/O worker thread (#362).
     ExpertStreamer::Batch submit_expert_loads(std::uint32_t layer,
-                                              const std::vector<ExpertLoadItem>& items,
-                                              std::uint32_t ring_side);
+                                               const std::vector<ExpertLoadItem>& items,
+                                               std::uint32_t ring_side,
+                                               std::function<void(bool)> on_complete = {});
 
     void run_chunk(std::span<const std::int32_t> chunk, std::uint32_t start_pos,
                    Qwen4ExpMetalState& state);
