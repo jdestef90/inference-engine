@@ -528,7 +528,7 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         throw std::runtime_error("failed to create MTLComputeCommandEncoder");
     }
 
-    const MoEParams params = make_moe_params(
+    MoEParams params = make_moe_params(
         num_tokens, num_experts, top_k, d_model, d_ff_exp, wtype, down_wtype, activation,
         slot_stride_bytes, gate_offset_in_slot, up_offset_in_slot, down_offset_in_slot,
         x_is_f16, out_is_f16, down_scale_buf != nullptr, topk_slots_buf != nullptr,
@@ -682,6 +682,18 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         }
     } else {
         const auto lay = compute_prefill_layout(num_tokens, num_experts, top_k, d_model, d_ff_exp);
+        static const int tile64_env = []() {
+            const char* s = std::getenv("M1INFER_MOE_TILE64");
+            return s ? std::atoi(s) : -1;
+        }();
+        const bool use_tile64 =
+            wtype != QuantType::F32 && down_wtype != QuantType::F32 &&
+            (tile64_env >= 0 ? (tile64_env != 0)
+                             : (static_cast<std::uint64_t>(num_tokens) * top_k >=
+                                static_cast<std::uint64_t>(num_experts) * 64u));
+        if (use_tile64) {
+            params.flags |= 128u; // kMoEFlagTile64
+        }
 
         // 1. Count & bin (token, k_idx) pairs by expert_id + build indirect dispatch args
         [enc setComputePipelineState:impl_->pipeline("moe_count_and_bin")];
@@ -698,11 +710,13 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
 
         se.barrier_if_concurrent();
 
-        // 2. Indirect Tiled Gather-GEMM (Gate + Up + Activation, 32x64x32 half-MMA; F32 uses FP32-MMA)
+        // 2. Indirect Tiled Gather-GEMM (Gate + Up + Activation, 64x64x32 or 32x64x32 half-MMA; F32 uses FP32-MMA)
         const std::uint32_t layout_fc =
             (cache_is_soa == staging_is_soa) ? (cache_is_soa ? 1u : 0u) : 0xFFFFFFFFu;
         const char* gate_up_name =
-            (wtype != QuantType::F32) ? "moe_gate_up_gemm_32h" : "moe_gate_up_gemm_32f";
+            (wtype != QuantType::F32)
+                ? (use_tile64 ? "moe_gate_up_gemm_64h" : "moe_gate_up_gemm_32h")
+                : "moe_gate_up_gemm_32f";
         [enc setComputePipelineState:impl_->gemm_pipeline(
                                          gate_up_name, d_model,
                                          wtype != QuantType::F32 ? static_cast<std::uint32_t>(wtype)
@@ -722,9 +736,11 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
 
         se.barrier_if_concurrent();
 
-        // 3. Indirect Tiled Gather-GEMM (Down, 32x64x32 half-MMA; F32 uses FP32-MMA)
+        // 3. Indirect Tiled Gather-GEMM (Down, 64x64x32 or 32x64x32 half-MMA; F32 uses FP32-MMA)
         const char* down_name =
-            (down_wtype != QuantType::F32) ? "moe_down_gemm_32h" : "moe_down_gemm_32f";
+            (down_wtype != QuantType::F32)
+                ? (use_tile64 ? "moe_down_gemm_64h" : "moe_down_gemm_32h")
+                : "moe_down_gemm_32f";
         [enc setComputePipelineState:impl_->gemm_pipeline(
                                          down_name, d_ff_exp,
                                          down_wtype != QuantType::F32
@@ -811,7 +827,7 @@ void MoEKernels::encode_moe_gemv_bench(void* command_buffer,
         throw std::runtime_error("failed to create MTLComputeCommandEncoder");
     }
 
-    const MoEParams params = make_moe_params(
+    MoEParams params = make_moe_params(
         1u, num_experts, top_k, d_model, d_ff_exp, wtype, down_wtype, activation,
         slot_stride_bytes, gate_offset_in_slot, up_offset_in_slot, down_offset_in_slot,
         x_is_f16, out_is_f16, down_scale_buf != nullptr, topk_slots_buf != nullptr,
@@ -896,7 +912,7 @@ void MoEKernels::encode_moe_gemm_bench(void* command_buffer,
 
     // Same parameter block the production forward path builds; the routing
     // scratch is expected to be primed by a prior encode_moe_forward.
-    const MoEParams params{
+    MoEParams params{
         num_tokens,
         num_experts,
         top_k,
@@ -926,13 +942,25 @@ void MoEKernels::encode_moe_gemm_bench(void* command_buffer,
     id<MTLBuffer> y_mtl = (__bridge id<MTLBuffer>)y_buf;
     id<MTLBuffer> scratch_mtl = (__bridge id<MTLBuffer>)scratch_buf;
     const auto lay = compute_prefill_layout(num_tokens, num_experts, top_k, d_model, d_ff_exp);
+    static const int tile64_bench_env = []() {
+        const char* s = std::getenv("M1INFER_MOE_TILE64");
+        return s ? std::atoi(s) : -1;
+    }();
+    const bool use_tile64_bench =
+        wtype != QuantType::F32 && down_wtype != QuantType::F32 &&
+        (tile64_bench_env >= 0 ? (tile64_bench_env != 0)
+                               : (static_cast<std::uint64_t>(num_tokens) * top_k >=
+                                  static_cast<std::uint64_t>(num_experts) * 64u));
+    if (use_tile64_bench) {
+        params.flags |= 128u;
+    }
 
     if (kernel == GemmBenchKernel::GateUpBaseline ||
         kernel == GemmBenchKernel::GateUpFusedAStage ||
         kernel == GemmBenchKernel::GateUp32h) {
         const char* name =
             kernel == GemmBenchKernel::GateUp32h
-                ? "moe_gate_up_gemm_32h"
+                ? (use_tile64_bench ? "moe_gate_up_gemm_64h" : "moe_gate_up_gemm_32h")
                 : (kernel == GemmBenchKernel::GateUpFusedAStage
                        ? "moe_gate_up_gemm_fused_a"
                        : "moe_gate_up_gemm");
@@ -960,7 +988,9 @@ void MoEKernels::encode_moe_gemm_bench(void* command_buffer,
 
     const std::uint32_t down_bench_layout_fc = cache_is_soa ? 1u : 0u;
     const char* down_name =
-        kernel == GemmBenchKernel::Down32h ? "moe_down_gemm_32h" : "moe_down_gemm";
+        kernel == GemmBenchKernel::Down32h
+            ? (use_tile64_bench ? "moe_down_gemm_64h" : "moe_down_gemm_32h")
+            : "moe_down_gemm";
     [enc setComputePipelineState:impl_->gemm_pipeline(
                                      down_name, d_ff_exp,
                                      kernel == GemmBenchKernel::Down32h
