@@ -59,7 +59,8 @@ MoEParams make_moe_params(std::uint32_t num_tokens,
                           bool out_is_f16,
                           bool has_down_scale,
                           bool has_topk_slots,
-                          bool cache_is_soa = false) {
+                          bool cache_is_soa = false,
+                          bool staging_is_soa = false) {
     return MoEParams{
         num_tokens,
         num_experts,
@@ -69,7 +70,8 @@ MoEParams make_moe_params(std::uint32_t num_tokens,
         static_cast<std::uint32_t>(wtype),
         static_cast<std::uint32_t>(activation),
         (x_is_f16 ? 1u : 0u) | (out_is_f16 ? 2u : 0u) | (has_down_scale ? 4u : 0u) |
-            (has_topk_slots ? 8u : 0u) | (cache_is_soa ? 16u : 0u),
+            (has_topk_slots ? 8u : 0u) | (cache_is_soa ? 16u : 0u) |
+            (staging_is_soa ? 64u : 0u), // bit 5 (32u) is decode skip_reduce
         static_cast<std::uint32_t>(slot_stride_bytes),
         static_cast<std::uint32_t>(gate_offset_in_slot),
         static_cast<std::uint32_t>(up_offset_in_slot),
@@ -512,7 +514,8 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
                                       bool cache_is_soa,
                                       bool skip_reduce,
                                       const void* reduce_ids_buf,
-                                      std::size_t reduce_ids_offset) {
+                                      std::size_t reduce_ids_offset,
+                                      bool staging_is_soa) {
     if (num_tokens == 0 || num_experts == 0 || top_k == 0 || d_model == 0 || d_ff_exp == 0) {
         return;
     }
@@ -527,7 +530,7 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
         num_tokens, num_experts, top_k, d_model, d_ff_exp, wtype, down_wtype, activation,
         slot_stride_bytes, gate_offset_in_slot, up_offset_in_slot, down_offset_in_slot,
         x_is_f16, out_is_f16, down_scale_buf != nullptr, topk_slots_buf != nullptr,
-        cache_is_soa);
+        cache_is_soa, staging_is_soa);
 
     id<MTLBuffer> cache_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(expert_cache_buf);
     id<MTLBuffer> ring_mtl = (__bridge id<MTLBuffer>)const_cast<void*>(
@@ -866,7 +869,8 @@ void MoEKernels::encode_moe_gemm_bench(void* command_buffer,
                                        std::uint32_t top_k,
                                        std::uint32_t d_model,
                                        std::uint32_t d_ff_exp,
-                                       bool x_is_f16) {
+                                       bool x_is_f16,
+                                       bool cache_is_soa) {
     if (num_tokens == 0 || num_experts == 0 || top_k == 0 || d_model == 0 || d_ff_exp == 0) {
         return;
     }
@@ -887,7 +891,7 @@ void MoEKernels::encode_moe_gemm_bench(void* command_buffer,
         d_ff_exp,
         static_cast<std::uint32_t>(wtype),
         static_cast<std::uint32_t>(activation),
-        (x_is_f16 ? 1u : 0u) | (down_scale_buf != nullptr ? 4u : 0u),
+        (x_is_f16 ? 1u : 0u) | (down_scale_buf != nullptr ? 4u : 0u) | (cache_is_soa ? 16u : 0u),
         static_cast<std::uint32_t>(slot_stride_bytes),
         static_cast<std::uint32_t>(gate_offset_in_slot),
         static_cast<std::uint32_t>(up_offset_in_slot),
@@ -911,10 +915,14 @@ void MoEKernels::encode_moe_gemm_bench(void* command_buffer,
     const auto lay = compute_prefill_layout(num_tokens, num_experts, top_k, d_model, d_ff_exp);
 
     if (kernel == GemmBenchKernel::GateUpBaseline ||
-        kernel == GemmBenchKernel::GateUpFusedAStage) {
-        const char* name = kernel == GemmBenchKernel::GateUpFusedAStage
-            ? "moe_gate_up_gemm_fused_a"
-            : "moe_gate_up_gemm";
+        kernel == GemmBenchKernel::GateUpFusedAStage ||
+        kernel == GemmBenchKernel::GateUp32h) {
+        const char* name =
+            kernel == GemmBenchKernel::GateUp32h
+                ? "moe_gate_up_gemm_32h"
+                : (kernel == GemmBenchKernel::GateUpFusedAStage
+                       ? "moe_gate_up_gemm_fused_a"
+                       : "moe_gate_up_gemm");
         [enc setComputePipelineState:impl_->gemm_pipeline(name, d_model)];
         [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
         [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
@@ -930,7 +938,9 @@ void MoEKernels::encode_moe_gemm_bench(void* command_buffer,
         return;
     }
 
-    [enc setComputePipelineState:impl_->gemm_pipeline("moe_down_gemm", d_ff_exp)];
+    const char* down_name =
+        kernel == GemmBenchKernel::Down32h ? "moe_down_gemm_32h" : "moe_down_gemm";
+    [enc setComputePipelineState:impl_->gemm_pipeline(down_name, d_ff_exp)];
     [enc setBuffer:cache_mtl offset:expert_cache_offset atIndex:0];
     [enc setBuffer:ring_mtl offset:ring_off atIndex:1];
     [enc setBuffer:slot_mtl offset:slot_table_offset atIndex:2];

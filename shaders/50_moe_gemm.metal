@@ -17,7 +17,8 @@ struct MoEParams {
     uint wtype;
     uint activation;         // 0 = SwiGLU, 1 = GeGLU
     uint flags;              // bit 0: x_is_f16, bit 1: out_is_f16, bit 2: has_down_scale,
-                             // bit 3: has_resolved_topk_slots, bit 4: cache_is_soa (IQ4_NL / IQ4_XS)
+                             // bit 3: has_resolved_topk_slots, bit 4: cache_is_soa (IQ4_NL / IQ4_XS),
+                             // bit 5: decode skip_reduce, bit 6: staging_is_soa (prefill gather-GEMM)
     uint slot_stride_bytes;
     uint gate_offset_in_slot;
     uint up_offset_in_slot;
@@ -3304,7 +3305,11 @@ inline void moe_down_epilogue(threadgroup float* scratch,
 // (sa: 32x36 half = 2,304 B, sb: 32x68 half = 4,352 B), aliased by epilogue.
 #define MOE_H_SA_STRIDE 36u
 #define MOE_H_SB_STRIDE 68u
+#define MOE_H_SA_HALFS (MOE_GEMM_BM * MOE_H_SA_STRIDE)
+#define MOE_H_SB_HALFS (MOE_GEMM_BK * MOE_H_SB_STRIDE)
 #define MOE_H_SMEM_FLOATS 2048u  // 8,192 bytes (>= 6,656 B stage and >= 4,096 B epi)
+// Double-buffered 32h smem (#367): 2x(32x36 half) + 2x(32x68 half) = 13,312 B (3,328 floats).
+#define MOE_H_DB_SMEM_FLOATS ((2u * MOE_H_SA_HALFS + 2u * MOE_H_SB_HALFS) / 2u)
 
 inline void moe_h_write_a_32(threadgroup half* sa, uint tid, const thread ARegs& r) {
     if (tid >= 128u) return;
@@ -3473,6 +3478,10 @@ kernel void moe_count_and_bin(device const uint* topk_ids [[buffer(0)]],
     }
 }
 
+inline bool moe_slot_is_soa(uint flags, uint pool_id) {
+    return pool_id == 0u ? ((flags & 16u) != 0u) : ((flags & 64u) != 0u);
+}
+
 // Gate/Up staging macros. The weight rows come from the routed expert's slot;
 // the activation rows are gathered from x by the sorted pair list.
 #define MOE_STAGE_A_GATHER(kk, rr)                                             \
@@ -3480,10 +3489,10 @@ kernel void moe_count_and_bin(device const uint* topk_ids [[buffer(0)]],
                      x_f16, tid, rr)
 #define MOE_STAGE_B_GATE(kk)                                                   \
     moe_gemm_stage_b(p.wtype, w_gate, p.d_ff_exp, K, n0, kk, tid, br,          \
-                     (p.flags & 16u) != 0u && slot_table[tile.expert_id].pool_id == 0u)
+                     moe_slot_is_soa(p.flags, slot_table[tile.expert_id].pool_id))
 #define MOE_STAGE_B_UP(kk)                                                     \
     moe_gemm_stage_b(p.wtype, w_up, p.d_ff_exp, K, n0, kk, tid, br,            \
-                     (p.flags & 16u) != 0u && slot_table[tile.expert_id].pool_id == 0u)
+                     moe_slot_is_soa(p.flags, slot_table[tile.expert_id].pool_id))
 
 // Prefill Stage 1: Indirect Tiled Gather-GEMM (Gate + Up + Activation).
 // Indirect Grid: (ceil_div(d_ff_exp, 64), total_tiles, 1), Threadgroup: (256, 1, 1).
@@ -3623,7 +3632,7 @@ kernel void moe_gate_up_gemm_fused_a(device const uint8_t* expert_cache [[buffer
     gemm_stage_a(a_ptr, pair_count, K, 0u, kk, false, tid, rr)
 #define MOE_STAGE_B_DOWN(kk)                                                   \
     moe_gemm_stage_b(p.down_wtype, w_down, p.d_model, K, n0, kk, tid, br,      \
-                     (p.flags & 16u) != 0u && slot_table[tile.expert_id].pool_id == 0u)
+                     moe_slot_is_soa(p.flags, slot_table[tile.expert_id].pool_id))
 
 // Prefill Stage 2: Indirect Tiled Gather-GEMM (Down projection).
 // Indirect Grid: (ceil_div(d_model, 64), total_tiles, 1), Threadgroup: (256, 1, 1).
@@ -3674,8 +3683,9 @@ kernel void moe_down_gemm(device const uint8_t* expert_cache [[buffer(0)]],
                       sorted_pairs, topk_weights, escale, tid, sgitg, acc);
 }
 
-// Prefill Stage 1 (32x64x32 half-MMA, #313): matches avg pair_count=32,
-// single-loop A reuse, half8x8 operands + FP32 accumulation.
+// Prefill Stage 1 (32x64x32 half-MMA, #313, double-buffered #367):
+// matches avg pair_count=32, double-buffered A and B staging with half8x8
+// operands + FP32 accumulation, cutting barriers from 4 to 2 per K tile.
 kernel void moe_gate_up_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]],
                                  device const uint8_t* staging_ring [[buffer(1)]],
                                  device const MoEExpertSlot* slot_table [[buffer(2)]],
@@ -3702,9 +3712,11 @@ kernel void moe_gate_up_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]
     const uint pair_count = tile.pair_count;
     const uint top_k = p.top_k;
 
-    threadgroup float smem_raw[MOE_H_SMEM_FLOATS];
-    threadgroup half* sa = reinterpret_cast<threadgroup half*>(smem_raw);
-    threadgroup half* sb = sa + MOE_GEMM_BM * MOE_H_SA_STRIDE;
+    threadgroup float smem_raw[MOE_H_DB_SMEM_FLOATS];
+    threadgroup half* sa0 = reinterpret_cast<threadgroup half*>(smem_raw);
+    threadgroup half* sa1 = sa0 + MOE_H_SA_HALFS;
+    threadgroup half* sb0 = sa1 + MOE_H_SA_HALFS;
+    threadgroup half* sb1 = sb0 + MOE_H_SB_HALFS;
 
     simdgroup_float8x8 acc_g[2][2];
     simdgroup_float8x8 acc_u[2][2];
@@ -3716,32 +3728,61 @@ kernel void moe_gate_up_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]
     }
 
     const uint nk = (K + MOE_GEMM_BK - 1u) / MOE_GEMM_BK;
-    for (uint ki = 0u; ki < nk; ++ki) {
-        const uint kk = ki * MOE_GEMM_BK;
+    if (nk > 0u) {
         if (tid < 128u) {
             ARegs ar;
-            MOE_STAGE_A_GATHER(kk, ar);
-            moe_h_write_a_32(sa, tid, ar);
+            MOE_STAGE_A_GATHER(0u, ar);
+            moe_h_write_a_32(sa0, tid, ar);
         }
-        BRegs br;
-        MOE_STAGE_B_GATE(kk);
-        moe_h_write_b_32(sb, tid, br);
+        {
+            BRegs br;
+            MOE_STAGE_B_GATE(0u);
+            moe_h_write_b_32(sb0, tid, br);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        moe_h_compute_32(sgitg, sa, sb, acc_g);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        MOE_STAGE_B_UP(kk);
-        moe_h_write_b_32(sb, tid, br);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        moe_h_compute_32(sgitg, sa, sb, acc_u);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint ki = 0u; ki < nk; ++ki) {
+            const uint kk = ki * MOE_GEMM_BK;
+            const bool even = (ki & 1u) == 0u;
+            threadgroup half* sa_cur = even ? sa0 : sa1;
+            threadgroup half* sa_nxt = even ? sa1 : sa0;
+            const bool more = (ki + 1u) < nk;
+
+            // Compute gate MMA from (sa_cur, sb0) while staging up B(ki) into sb1.
+            moe_h_compute_32(sgitg, sa_cur, sb0, acc_g);
+            {
+                BRegs br;
+                MOE_STAGE_B_UP(kk);
+                moe_h_write_b_32(sb1, tid, br);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // Compute up MMA from (sa_cur, sb1) while staging next K tile into (sa_nxt, sb0).
+            moe_h_compute_32(sgitg, sa_cur, sb1, acc_u);
+            if (more) {
+                const uint kk_next = kk + MOE_GEMM_BK;
+                if (tid < 128u) {
+                    ARegs ar;
+                    MOE_STAGE_A_GATHER(kk_next, ar);
+                    moe_h_write_a_32(sa_nxt, tid, ar);
+                }
+                {
+                    BRegs br;
+                    MOE_STAGE_B_GATE(kk_next);
+                    moe_h_write_b_32(sb0, tid, br);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     moe_gate_up_epilogue_32(smem_raw, h_out, p.d_ff_exp, n0, pair_start, pair_count,
                             p.activation, tid, sgitg, acc_g, acc_u);
 }
 
-// Prefill Stage 2 (32x64x32 half-MMA, #313): matches avg pair_count=32,
-// half8x8 operands + FP32 accumulation.
+// Prefill Stage 2 (32x64x32 half-MMA, #313, pipelined #367):
+// matches avg pair_count=32, double-buffered A and B staging with half8x8
+// operands + FP32 accumulation, cutting barriers from 2 to 1 per K tile.
 kernel void moe_down_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]],
                               device const uint8_t* staging_ring [[buffer(1)]],
                               device const MoEExpertSlot* slot_table [[buffer(2)]],
@@ -3769,9 +3810,11 @@ kernel void moe_down_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]],
     const uint pair_count = tile.pair_count;
     device const float* a_ptr = h_in + size_t(pair_start) * K;
 
-    threadgroup float smem_raw[MOE_H_SMEM_FLOATS];
-    threadgroup half* sa = reinterpret_cast<threadgroup half*>(smem_raw);
-    threadgroup half* sb = sa + MOE_GEMM_BM * MOE_H_SA_STRIDE;
+    threadgroup float smem_raw[MOE_H_DB_SMEM_FLOATS];
+    threadgroup half* sa0 = reinterpret_cast<threadgroup half*>(smem_raw);
+    threadgroup half* sa1 = sa0 + MOE_H_SA_HALFS;
+    threadgroup half* sb0 = sa1 + MOE_H_SA_HALFS;
+    threadgroup half* sb1 = sb0 + MOE_H_SB_HALFS;
 
     simdgroup_float8x8 acc[2][2];
     for (int i = 0; i < 2; ++i) {
@@ -3781,19 +3824,43 @@ kernel void moe_down_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]],
     }
 
     const uint nk = (K + MOE_GEMM_BK - 1u) / MOE_GEMM_BK;
-    for (uint ki = 0u; ki < nk; ++ki) {
-        const uint kk = ki * MOE_GEMM_BK;
+    if (nk > 0u) {
         if (tid < 128u) {
             ARegs ar;
-            MOE_STAGE_A_LINEAR(kk, ar);
-            moe_h_write_a_32(sa, tid, ar);
+            MOE_STAGE_A_LINEAR(0u, ar);
+            moe_h_write_a_32(sa0, tid, ar);
         }
-        BRegs br;
-        MOE_STAGE_B_DOWN(kk);
-        moe_h_write_b_32(sb, tid, br);
+        {
+            BRegs br;
+            MOE_STAGE_B_DOWN(0u);
+            moe_h_write_b_32(sb0, tid, br);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        moe_h_compute_32(sgitg, sa, sb, acc);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint ki = 0u; ki < nk; ++ki) {
+            const bool even = (ki & 1u) == 0u;
+            threadgroup half* sa_cur = even ? sa0 : sa1;
+            threadgroup half* sb_cur = even ? sb0 : sb1;
+            threadgroup half* sa_nxt = even ? sa1 : sa0;
+            threadgroup half* sb_nxt = even ? sb1 : sb0;
+            const bool more = (ki + 1u) < nk;
+
+            moe_h_compute_32(sgitg, sa_cur, sb_cur, acc);
+            if (more) {
+                const uint kk_next = (ki + 1u) * MOE_GEMM_BK;
+                if (tid < 128u) {
+                    ARegs ar;
+                    MOE_STAGE_A_LINEAR(kk_next, ar);
+                    moe_h_write_a_32(sa_nxt, tid, ar);
+                }
+                {
+                    BRegs br;
+                    MOE_STAGE_B_DOWN(kk_next);
+                    moe_h_write_b_32(sb_nxt, tid, br);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     moe_down_epilogue_32(smem_raw, y_out, p.d_model, n0, pair_start, pair_count,
