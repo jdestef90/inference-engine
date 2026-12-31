@@ -66,7 +66,49 @@ PinnedPrefixBudget plan_pinned_prefix_budget(
 inline constexpr std::uint64_t kExpertStreamedMaxStagingBytes = 1280ULL * 1024 * 1024;
 inline constexpr std::uint64_t kExpertCacheTrimStepBytes = 256ULL * 1024 * 1024;
 // Small-turn / decode threshold for cached-first wave splitting (ADR-0004).
+// Legacy fixed Mode-A cutoff, still used by runners not yet migrated to the
+// adaptive policy below (#359 migrated Qwen3.6-35B-A3B; #360 migrates Qwen4).
 inline constexpr std::uint32_t kModeBMaxTokens = 256;
+
+// ---------------------------------------------------------------------------
+// Adaptive Mode-A threshold policy (#359, spec #357)
+// ---------------------------------------------------------------------------
+// Expected distinct routed experts per layer for a T-token chunk under
+// uniform routing (each token picks top_k of N experts without replacement,
+// independently across tokens): E(T) = N * (1 - (1 - k/N)^T). Mode-A
+// cross-layer double-buffered prefetch activates once E(T) reaches 80% of
+// the layer. For the 256-expert top_k=8 geometry of the 35B MoE models that
+// is T=51 -- inside the T >= 48-64 band called out in #357/#359 (measured
+// concentrated routing routes ~170-210 distinct experts per layer at T=64,
+// i.e. the majority-of-layer regime where whole-layer prefetch wins).
+inline constexpr double kModeAActivationDensity = 0.8;
+
+struct AdaptiveModeAPlan {
+    // True when this chunk should run Mode-A (cross-layer prefetch). Always
+    // false for degenerate routing inputs and when no staging slots exist.
+    bool use_mode_a = false;
+    // ceil(E(T)) clamped to [0, n_experts]; 0 for degenerate inputs.
+    std::uint32_t expected_distinct_per_layer = 0;
+    // Proportional elastic Prefill Staging Ring borrow request per side:
+    // Mode-A sizes to the expected distinct count (the partial-prefetch
+    // tail-wave fallback absorbs any overshoot above the mean), Mode-B sizes
+    // to the hard upper bound min(T*top_k, n_experts) because its miss wave
+    // has no tail fallback and must fit. Always <= max_staging_slots_per_side
+    // and <= n_experts; 0 when there is no staging capacity.
+    std::uint32_t staging_slots_per_side = 0;
+    // Smallest T >= 1 activating Mode-A for this (n_experts, top_k) geometry
+    // (a pure property of the geometry, reported even for n_tokens == 0);
+    // 0 only when n_experts == 0 or top_k == 0.
+    std::uint32_t threshold_tokens = 0;
+};
+
+// Pure shared policy (#359): no cache, ledger, or IO state is touched, so
+// every MoE runner (and unit tests) price the same geometry identically.
+// top_k is clamped to n_experts. max_staging_slots_per_side is the caller's
+// staging budget per side (e.g. ExpertStreamedBudget::staging_slots_per_side).
+AdaptiveModeAPlan plan_adaptive_mode_a(std::uint32_t n_tokens, std::uint32_t n_experts,
+                                       std::uint32_t top_k,
+                                       std::uint32_t max_staging_slots_per_side);
 
 struct ExpertStreamedBudget {
     std::uint64_t ceiling_bytes = 0;

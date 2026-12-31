@@ -980,14 +980,25 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                                 bool no_admit, bool record_replay, bool capture_tap) {
     drain_pending_admits();
     void* sb = scratch_.native_buffer();
-    const bool mode_a = chunk_n >= kModeBMaxTokens;
+    // Adaptive Mode-A policy (#359): prefill-math chunks cross over to
+    // cross-layer Mode-A prefetch once the expected distinct routed experts
+    // reach the policy density for this geometry (T=51 for the real
+    // 256-expert top-8 layer). Decode/verify chunks (prefill_math == false)
+    // stay on the Mode-B GPU-router path regardless of M, preserving the
+    // bitwise decode/verify parity those paths guarantee.
+    const auto mode_a_plan = plan_adaptive_mode_a(
+        chunk_n, cfg_.n_experts, cfg_.top_k_experts, pool_->budget().staging_slots_per_side);
+    const bool mode_a = prefill_math && mode_a_plan.use_mode_a;
     // Ensure elastic staging slots are borrowed for every entry point that
-    // invokes run_chunk (decode_step, verify_batch, prefill).
+    // invokes run_chunk (decode_step, verify_batch, prefill). Mode-A borrows
+    // proportionally to the expected distinct count (double-buffered);
+    // Mode-B borrows the hard upper bound min(chunk*top_k, n_experts) because
+    // its miss wave must fit the ring without a tail fallback.
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
     if (use_elastic) {
         elastic_staging_ = ExpertCache::ElasticStagingScope(
             pool_->expert_cache(),
-            mode_a ? pool_->budget().staging_slots_per_side
+            mode_a ? mode_a_plan.staging_slots_per_side
                    : std::min({chunk_n * cfg_.top_k_experts, cfg_.n_experts,
                                pool_->budget().staging_slots_per_side}),
             /*double_buffered=*/mode_a);
@@ -1090,7 +1101,13 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     const std::uint32_t chunk_n = act.n_tokens;
     const std::size_t slot_off = off_slot_table_ +
         (static_cast<std::size_t>(l) & 1u) * cfg_.n_experts * sizeof(metal::MoEExpertSlot);
-    const bool mode_a = chunk_n >= kModeBMaxTokens;
+    // Same adaptive policy as run_chunk (#359), gated on prefill math so
+    // decode/verify chunks keep the Mode-B GPU-router path.
+    const bool mode_a =
+        act.prefill_math &&
+        plan_adaptive_mode_a(chunk_n, cfg_.n_experts, cfg_.top_k_experts,
+                             pool_->budget().staging_slots_per_side)
+            .use_mode_a;
     StageProfiler& prof = StageProfiler::instance();
     ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = active_staging_slots_per_side();
@@ -1936,15 +1953,15 @@ PrefillStats Qwen35MoeRunner::prefill(std::span<const std::int32_t> tokens,
     // duration of this prefill and return them on scope exit so Mode-B decode
     // immediately reclaims the full Expert Cache capacity.
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
-    const bool elastic_mode_a = tokens.size() >= kModeBMaxTokens;
     if (use_elastic) {
+        const std::uint32_t max_chunk =
+            std::min(max_chunk_tokens_, static_cast<std::uint32_t>(tokens.size()));
+        const auto mode_a_plan = plan_adaptive_mode_a(
+            max_chunk, cfg_.n_experts, cfg_.top_k_experts,
+            pool_->budget().staging_slots_per_side);
         elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(),
-            elastic_mode_a
-                ? pool_->budget().staging_slots_per_side
-                : std::min({static_cast<std::uint32_t>(tokens.size()) * cfg_.top_k_experts,
-                            cfg_.n_experts, pool_->budget().staging_slots_per_side}),
-            /*double_buffered=*/elastic_mode_a);
+            pool_->expert_cache(), mode_a_plan.staging_slots_per_side,
+            /*double_buffered=*/mode_a_plan.use_mode_a);
     }
     struct ElasticReset {
         ExpertCache::ElasticStagingScope& s;

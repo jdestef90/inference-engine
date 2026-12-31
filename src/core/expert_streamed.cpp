@@ -70,6 +70,55 @@ ExpertStreamedBudget compute_expert_streamed_budget(const MemoryLedger& ledger,
     return b;
 }
 
+AdaptiveModeAPlan plan_adaptive_mode_a(std::uint32_t n_tokens, std::uint32_t n_experts,
+                                       std::uint32_t top_k,
+                                       std::uint32_t max_staging_slots_per_side) {
+    AdaptiveModeAPlan plan;
+    if (n_experts == 0 || top_k == 0) {
+        return plan;
+    }
+    const std::uint32_t k = std::min(top_k, n_experts);
+    // Smallest T with E(T) >= kModeAActivationDensity * N, i.e.
+    // (1 - k/N)^T <= 1 - density. k == N routes the whole layer every token.
+    if (k >= n_experts) {
+        plan.threshold_tokens = 1;
+    } else {
+        const double miss_ratio = 1.0 - static_cast<double>(k) / static_cast<double>(n_experts);
+        const double t = std::log(1.0 - kModeAActivationDensity) / std::log(miss_ratio);
+        plan.threshold_tokens =
+            static_cast<std::uint32_t>(std::ceil(t - 1e-9));
+        if (plan.threshold_tokens == 0) {
+            plan.threshold_tokens = 1;
+        }
+    }
+    // Expected distinct experts. pow() underflows gracefully to 0 for huge T,
+    // yielding the full layer. The epsilon keeps exact-integer cases (T=1
+    // gives E=k) from rounding up on floating-point noise.
+    if (n_tokens > 0) {
+        const double miss_ratio =
+            1.0 - static_cast<double>(k) / static_cast<double>(n_experts);
+        const double expected = static_cast<double>(n_experts) *
+                                (1.0 - std::pow(miss_ratio, static_cast<double>(n_tokens)));
+        const std::uint32_t distinct = static_cast<std::uint32_t>(std::ceil(expected - 1e-6));
+        plan.expected_distinct_per_layer = std::clamp(distinct, 1u, n_experts);
+    }
+
+    plan.use_mode_a = max_staging_slots_per_side > 0 && n_tokens >= plan.threshold_tokens;
+    if (max_staging_slots_per_side == 0) {
+        plan.staging_slots_per_side = 0;
+    } else if (plan.use_mode_a) {
+        plan.staging_slots_per_side =
+            std::min(plan.expected_distinct_per_layer, max_staging_slots_per_side);
+    } else {
+        const std::uint64_t hard_bound =
+            std::min({static_cast<std::uint64_t>(n_tokens) * k,
+                      static_cast<std::uint64_t>(n_experts),
+                      static_cast<std::uint64_t>(max_staging_slots_per_side)});
+        plan.staging_slots_per_side = static_cast<std::uint32_t>(hard_bound);
+    }
+    return plan;
+}
+
 PinnedPrefixBudget plan_pinned_prefix_budget(
     std::uint32_t requested_ctx_tokens,
     bool explicit_ctx,

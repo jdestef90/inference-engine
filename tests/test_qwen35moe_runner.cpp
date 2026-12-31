@@ -1815,4 +1815,135 @@ TEST_CASE("Qwen35MoeRunner fused RMSNorm linear parity and dispatch reduction ac
     CHECK(f16_ledger.reserved_bytes() == 0);
 }
 
+// #359: the shared adaptive Mode-A policy (plan_adaptive_mode_a) wired into
+// the Qwen3.6 runner. Synthetic geometry is N=8 experts, top_k=2, so the
+// policy threshold is T=6: T=4 stays Mode-B (misses admitted to the Expert
+// Cache), while T=16/64/128/256 take Mode-A (ring-only, cache untouched).
+// Mode-A engagement is observed through Expert Cache residency, the same
+// seam the Mode-A/B parity test above uses. Elastic and fixed-ring staging
+// must produce identical logits, return every borrowed slot at each chunk
+// boundary (the abort seam: a caller that stops between prefill chunks
+// observes zero borrowed slots), and leak no Memory Ledger bytes.
+TEST_CASE("Qwen35MoeRunner adaptive Mode-A (#359): elastic parity and slot return across T") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_adaptive.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path);
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Qwen35Config::from_weight_pack(pack);
+    REQUIRE(cfg.n_experts == kExperts);
+    REQUIRE(cfg.top_k_experts == kTopK);
+    // The synthetic threshold the residency expectations below rely on.
+    REQUIRE(plan_adaptive_mode_a(4u, cfg.n_experts, cfg.top_k_experts, cfg.n_experts)
+                .use_mode_a == false);
+    REQUIRE(plan_adaptive_mode_a(16u, cfg.n_experts, cfg.top_k_experts, cfg.n_experts)
+                .use_mode_a);
+
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+
+    struct RunResult {
+        std::vector<float> logits;
+        std::uint32_t borrowed_after = 0;
+        std::uint32_t resident_after = 0;
+    };
+    auto run_once = [&](bool elastic, std::uint32_t n_tokens, std::uint32_t max_chunk) {
+        CAPTURE(elastic);
+        CAPTURE(n_tokens);
+        CAPTURE(max_chunk);
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.elastic_staging = elastic;
+        // Elastic double-buffered Mode-A borrows up to 2 * 8 slots; keep the
+        // cache deep enough that borrowing never thins the ring.
+        lopts.expert_cache_capacity_bytes_override = elastic ? 32ULL * slot_bytes
+                                                             : 16ULL * slot_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        REQUIRE(pool.is_loaded());
+        CHECK(pool.elastic_staging() == elastic);
+        Qwen35MoeRunnerOptions ropts;
+        ropts.max_chunk_tokens = max_chunk;
+        ropts.no_shader_cache = true;
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+
+        std::vector<std::int32_t> tokens(n_tokens);
+        for (std::uint32_t i = 0; i < n_tokens; ++i) {
+            tokens[i] = static_cast<std::int32_t>(10 + (i * 7) % 200);
+        }
+        auto state = runner->create_prefix_state(4096);
+        RunResult result;
+        result.logits = runner->eval_logits_f32(tokens, state, 0);
+        result.borrowed_after = pool.expert_cache().borrowed_slot_count();
+        result.resident_after = pool.expert_cache().resident_count();
+
+        // Determinism on the same runner/pool: a fresh state reproduces the
+        // logits bitwise and still returns every borrowed slot.
+        auto state2 = runner->create_prefix_state(4096);
+        const auto logits2 = runner->eval_logits_f32(tokens, state2, 0);
+        CHECK(logits2 == result.logits);
+        CHECK(pool.expert_cache().borrowed_slot_count() == 0u);
+
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+        return result;
+    };
+
+    for (std::uint32_t t : {4u, 16u, 64u, 128u, 256u}) {
+        const RunResult ref = run_once(/*elastic=*/false, t, t);
+        const RunResult got = run_once(/*elastic=*/true, t, t);
+        CHECK(got.borrowed_after == 0u);
+        CHECK(cosine(got.logits, ref.logits) >= 0.9999);
+        CHECK(m1infer::test::argmax_of(got.logits) == m1infer::test::argmax_of(ref.logits));
+        if (t >= 16u) {
+            // Mode-A: ring-only streaming admits nothing to the Expert Cache.
+            CHECK(ref.resident_after == 0u);
+            CHECK(got.resident_after == 0u);
+        } else {
+            // Mode-B below the adaptive threshold admits misses.
+            CHECK(got.resident_after > 0u);
+        }
+    }
+
+    // Chunk-boundary abort seam (elastic): prefill in separate 16-token
+    // calls, stop after the second chunk, and observe zero borrowed slots
+    // with the runner still usable afterwards.
+    {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.elastic_staging = true;
+        lopts.expert_cache_capacity_bytes_override = 32ULL * slot_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        REQUIRE(pool.is_loaded());
+        Qwen35MoeRunnerOptions ropts;
+        ropts.max_chunk_tokens = 16;
+        ropts.no_shader_cache = true;
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+        std::vector<std::int32_t> tokens(64);
+        for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+            tokens[i] = static_cast<std::int32_t>(10 + (i * 7) % 200);
+        }
+        auto state = runner->create_prefix_state(4096);
+        runner->prefill(std::span<const std::int32_t>(tokens.data(), 16), state, 0);
+        CHECK(pool.expert_cache().borrowed_slot_count() == 0u);
+        // Simulated abort: the remaining chunks are simply never issued.
+        runner->prefill(std::span<const std::int32_t>(tokens.data() + 16, 16), state, 16);
+        CHECK(pool.expert_cache().borrowed_slot_count() == 0u);
+        CHECK(pool.expert_cache().resident_count() == 0u); // Mode-A chunks
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+    }
+
+    // Chunk invariance under the adaptive policy (elastic, hybrid bound):
+    // 16-token chunks vs one 64-token chunk, same greedy top-1.
+    {
+        const RunResult single = run_once(/*elastic=*/true, 64u, 64u);
+        const RunResult chunked = run_once(/*elastic=*/true, 64u, 16u);
+        const double cos = cosine(chunked.logits, single.logits);
+        INFO("adaptive chunk 16 vs 64: cosine=" << cos);
+        CHECK(1.0 - cos <= m1infer::test::kHybridMoeChunkInvarianceCosineTolerance);
+        CHECK(m1infer::test::argmax_of(chunked.logits) ==
+              m1infer::test::argmax_of(single.logits));
+        CHECK(chunked.borrowed_after == 0u);
+    }
+}
+
 } // namespace
