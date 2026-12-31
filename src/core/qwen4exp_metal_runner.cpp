@@ -2861,14 +2861,12 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     if (!can_fuse_router) {
         if (prof.enabled()) prof.start();
         for (std::uint32_t t = 0; t < n_tokens; ++t) {
-            const auto topk = compute_router_topk(
+            compute_router_topk_into(
                 std::span<const float>(router_logits + static_cast<std::size_t>(t) * cfg_.n_experts,
                                        cfg_.n_experts),
-                cfg_.top_k_experts, /*renormalize=*/true);
-            for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
-                ids[static_cast<std::size_t>(t) * cfg_.top_k_experts + k] = topk.ids[k];
-                ws[static_cast<std::size_t>(t) * cfg_.top_k_experts + k] = topk.weights[k];
-            }
+                cfg_.top_k_experts, /*renormalize=*/true,
+                ids + static_cast<std::size_t>(t) * cfg_.top_k_experts,
+                ws + static_cast<std::size_t>(t) * cfg_.top_k_experts);
         }
         if (prof.enabled()) prof.lap(mode + "moe.router_topk");
     }

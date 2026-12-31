@@ -429,14 +429,12 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     if (!can_fuse_router) {
         if (prof.enabled()) prof.start();
         for (std::uint32_t t = 0; t < M; ++t) {
-            const auto topk = compute_router_topk(
+            compute_router_topk_into(
                 std::span<const float>(router_logits + static_cast<std::size_t>(t) * s.n_experts,
                                        s.n_experts),
-                s.top_k, /*renormalize=*/true);
-            for (std::uint32_t k = 0; k < s.top_k; ++k) {
-                ids[static_cast<std::size_t>(t) * s.top_k + k] = topk.ids[k];
-                ws[static_cast<std::size_t>(t) * s.top_k + k] = topk.weights[k];
-            }
+                s.top_k, /*renormalize=*/true,
+                ids + static_cast<std::size_t>(t) * s.top_k,
+                ws + static_cast<std::size_t>(t) * s.top_k);
         }
         if (prof.enabled()) prof.lap(mode + "ssm.router_topk");
     }

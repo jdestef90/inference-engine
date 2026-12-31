@@ -600,14 +600,68 @@ void ExpertCache::clear() {
 // Router
 // ---------------------------------------------------------------------------
 
-RouterTopK compute_router_topk(std::span<const float> logits, std::uint32_t top_k,
-                               bool renormalize) {
-    RouterTopK out;
+std::uint32_t compute_router_topk_into(std::span<const float> logits, std::uint32_t top_k,
+                                       bool renormalize, std::uint32_t* out_ids,
+                                       float* out_weights) {
     if (logits.empty() || top_k == 0) {
-        return out;
+        return 0u;
     }
     const std::size_t n = logits.size();
     const std::uint32_t k = std::min<std::uint32_t>(top_k, static_cast<std::uint32_t>(n));
+
+    if (k <= 16u) {
+        // Maintain top-k winners sorted descending by (logit, -index) on the stack
+        // with zero heap allocations. Since exp() is strictly monotonic, selecting
+        // directly on raw logits avoids all non-winning exp() calls; when
+        // renormalize=true, the full-row softmax denominator cancels completely.
+        std::array<float, 16> top_v{};
+        std::array<std::uint32_t, 16> top_i{};
+        std::uint32_t filled = 0u;
+        float max_logit = logits[0];
+        for (std::size_t i = 0; i < n; ++i) {
+            const float v = logits[i];
+            if (v > max_logit) {
+                max_logit = v;
+            }
+            const auto idx = static_cast<std::uint32_t>(i);
+            if (filled < k || v > top_v[k - 1u]) {
+                std::uint32_t pos = filled < k ? filled++ : k - 1u;
+                while (pos > 0u && v > top_v[pos - 1u]) {
+                    top_v[pos] = top_v[pos - 1u];
+                    top_i[pos] = top_i[pos - 1u];
+                    --pos;
+                }
+                top_v[pos] = v;
+                top_i[pos] = idx;
+            }
+        }
+        double denom = 0.0;
+        if (renormalize) {
+            for (std::uint32_t j = 0; j < k; ++j) {
+                const float e = std::exp(top_v[j] - max_logit);
+                out_ids[j] = top_i[j];
+                out_weights[j] = e;
+                denom += static_cast<double>(e);
+            }
+            if (denom > 0.0) {
+                const float inv = static_cast<float>(1.0 / denom);
+                for (std::uint32_t j = 0; j < k; ++j) {
+                    out_weights[j] *= inv;
+                }
+            }
+        } else {
+            for (std::size_t i = 0; i < n; ++i) {
+                denom += static_cast<double>(std::exp(static_cast<double>(logits[i] - max_logit)));
+            }
+            const double inv = denom > 0.0 ? 1.0 / denom : 0.0;
+            for (std::uint32_t j = 0; j < k; ++j) {
+                out_ids[j] = top_i[j];
+                out_weights[j] =
+                    static_cast<float>(std::exp(static_cast<double>(top_v[j] - max_logit)) * inv);
+            }
+        }
+        return k;
+    }
 
     float max_logit = logits[0];
     for (float v : logits) {
@@ -616,7 +670,7 @@ RouterTopK compute_router_topk(std::span<const float> logits, std::uint32_t top_
     std::vector<float> probs(n);
     double sum = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
-        probs[i] = std::exp(static_cast<double>(logits[i] - max_logit));
+        probs[i] = static_cast<float>(std::exp(static_cast<double>(logits[i] - max_logit)));
         sum += probs[i];
     }
     std::vector<std::uint32_t> order(n);
@@ -627,19 +681,31 @@ RouterTopK compute_router_topk(std::span<const float> logits, std::uint32_t top_
                       [&](std::uint32_t a, std::uint32_t b) {
                           return probs[a] != probs[b] ? probs[a] > probs[b] : a < b;
                       });
-    out.ids.resize(k);
-    out.weights.resize(k);
     double topk_sum = 0.0;
     for (std::uint32_t i = 0; i < k; ++i) {
-        out.ids[i] = order[i];
-        out.weights[i] = static_cast<float>(probs[order[i]] / sum);
-        topk_sum += out.weights[i];
+        out_ids[i] = order[i];
+        out_weights[i] = static_cast<float>(probs[order[i]] / sum);
+        topk_sum += out_weights[i];
     }
     if (renormalize && topk_sum > 0.0) {
-        for (float& w : out.weights) {
-            w = static_cast<float>(w / topk_sum);
+        for (std::uint32_t i = 0; i < k; ++i) {
+            out_weights[i] = static_cast<float>(out_weights[i] / topk_sum);
         }
     }
+    return k;
+}
+
+RouterTopK compute_router_topk(std::span<const float> logits, std::uint32_t top_k,
+                               bool renormalize) {
+    RouterTopK out;
+    if (logits.empty() || top_k == 0) {
+        return out;
+    }
+    const std::uint32_t k =
+        std::min<std::uint32_t>(top_k, static_cast<std::uint32_t>(logits.size()));
+    out.ids.resize(k);
+    out.weights.resize(k);
+    compute_router_topk_into(logits, k, renormalize, out.ids.data(), out.weights.data());
     return out;
 }
 

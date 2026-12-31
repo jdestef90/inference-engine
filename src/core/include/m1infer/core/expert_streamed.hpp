@@ -403,6 +403,13 @@ struct RouterTopK {
 RouterTopK compute_router_topk(std::span<const float> logits, std::uint32_t top_k,
                                bool renormalize = false);
 
+// Allocation-free variant of compute_router_topk writing `min(top_k, logits.size())`
+// winners directly into `out_ids` and `out_weights`. Returns the number of entries
+// written. Both buffers must have space for at least `min(top_k, logits.size())` items.
+std::uint32_t compute_router_topk_into(std::span<const float> logits, std::uint32_t top_k,
+                                       bool renormalize, std::uint32_t* out_ids,
+                                       float* out_weights);
+
 // ---------------------------------------------------------------------------
 // Two-mode streaming plans (ADR-0004)
 // ---------------------------------------------------------------------------

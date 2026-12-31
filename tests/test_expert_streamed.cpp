@@ -2052,4 +2052,89 @@ TEST_CASE("should_repack_mode_a_staging_soa gates staging repack on chunk size >
     CHECK_FALSE(should_repack_mode_a_staging_soa(true, false, 512u));
 }
 
+TEST_CASE("compute_router_topk_into matches reference across shapes, ties, and renorm (#376)") {
+    auto ref_topk = [](std::span<const float> logits, std::uint32_t top_k, bool renormalize) {
+        const std::size_t n = logits.size();
+        const std::uint32_t k = std::min<std::uint32_t>(top_k, static_cast<std::uint32_t>(n));
+        float max_l = logits[0];
+        for (float v : logits) max_l = std::max(max_l, v);
+        std::vector<float> probs(n);
+        double sum = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            probs[i] = static_cast<float>(std::exp(static_cast<double>(logits[i] - max_l)));
+            sum += probs[i];
+        }
+        std::vector<std::uint32_t> order(n);
+        for (std::size_t i = 0; i < n; ++i) order[i] = static_cast<std::uint32_t>(i);
+        std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k), order.end(),
+                          [&](std::uint32_t a, std::uint32_t b) {
+                              return probs[a] != probs[b] ? probs[a] > probs[b] : a < b;
+                          });
+        RouterTopK out;
+        out.ids.resize(k);
+        out.weights.resize(k);
+        double topk_sum = 0.0;
+        for (std::uint32_t i = 0; i < k; ++i) {
+            out.ids[i] = order[i];
+            out.weights[i] = static_cast<float>(probs[order[i]] / sum);
+            topk_sum += out.weights[i];
+        }
+        if (renormalize && topk_sum > 0.0) {
+            for (float& w : out.weights) w = static_cast<float>(w / topk_sum);
+        }
+        return out;
+    };
+
+    // Random-like logits for n=256 and n=512 with k=8, both renormalize modes.
+    for (std::uint32_t n : {256u, 512u}) {
+        std::vector<float> logits(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            logits[i] = std::sin(static_cast<float>(i) * 1.37f) * 4.5f +
+                        std::cos(static_cast<float>(i) * 0.29f) * 2.0f;
+        }
+        for (bool renorm : {false, true}) {
+            const auto expected = ref_topk(logits, 8u, renorm);
+            std::uint32_t got_ids[8]{};
+            float got_ws[8]{};
+            const std::uint32_t written =
+                compute_router_topk_into(logits, 8u, renorm, got_ids, got_ws);
+            REQUIRE(written == 8u);
+            double wsum = 0.0;
+            for (std::uint32_t i = 0; i < 8u; ++i) {
+                CHECK(got_ids[i] == expected.ids[i]);
+                CHECK(got_ws[i] == doctest::Approx(expected.weights[i]).epsilon(1e-6));
+                wsum += got_ws[i];
+            }
+            if (renorm) {
+                CHECK(wsum == doctest::Approx(1.0).epsilon(1e-6));
+            }
+        }
+    }
+
+    // Exact ties break by smaller expert index.
+    std::vector<float> tied(32, 1.0f);
+    tied[5] = 3.0f;
+    tied[12] = 3.0f;
+    tied[20] = 3.0f;
+    tied[2] = 2.0f;
+    tied[19] = 2.0f;
+    std::uint32_t tied_ids[4]{};
+    float tied_ws[4]{};
+    REQUIRE(compute_router_topk_into(tied, 4u, true, tied_ids, tied_ws) == 4u);
+    CHECK(tied_ids[0] == 5u);
+    CHECK(tied_ids[1] == 12u);
+    CHECK(tied_ids[2] == 20u);
+    CHECK(tied_ids[3] == 2u);
+
+    // k > 16 fallback matches reference.
+    std::vector<float> wide(64);
+    for (std::uint32_t i = 0; i < 64u; ++i) wide[i] = static_cast<float>((i * 17u) % 64u) * 0.1f;
+    const auto exp_wide = ref_topk(wide, 20u, true);
+    const auto got_wide = compute_router_topk(wide, 20u, true);
+    REQUIRE(got_wide.ids == exp_wide.ids);
+    for (std::size_t i = 0; i < 20; ++i) {
+        CHECK(got_wide.weights[i] == doctest::Approx(exp_wide.weights[i]).epsilon(1e-6));
+    }
+}
+
 } // namespace
