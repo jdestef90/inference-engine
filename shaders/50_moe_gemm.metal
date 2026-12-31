@@ -3902,6 +3902,43 @@ inline void moe_h_write_a_64(threadgroup half* sa, uint tid, const thread ARegs&
     dst[1] = half4(r.v1);
 }
 
+inline void moe_h_stage_a_64_direct(device const void* x,
+                                    uint K,
+                                    device const uint* sorted_pairs,
+                                    uint pair_start,
+                                    uint pair_count,
+                                    uint top_k,
+                                    uint k0,
+                                    bool x_f16,
+                                    uint tid,
+                                    threadgroup half* sa) {
+    const uint m_local = tid >> 2;
+    const uint k_local = (tid & 3u) * 8u;
+    threadgroup half4* dst =
+        reinterpret_cast<threadgroup half4*>(sa + m_local * MOE_H_SA_STRIDE + k_local);
+    if (m_local >= pair_count) {
+        dst[0] = half4(0.0h);
+        dst[1] = half4(0.0h);
+        return;
+    }
+    const uint gk = k0 + k_local;
+    const uint token = sorted_pairs[pair_start + m_local] / top_k;
+    if (x_f16) {
+        device const half* a_ptr = reinterpret_cast<device const half*>(x);
+        const size_t base = size_t(token) * K + gk;
+        if (gk + 8u <= K && (base & 3u) == 0u) {
+            device const half4* src = reinterpret_cast<device const half4*>(a_ptr + base);
+            dst[0] = src[0];
+            dst[1] = src[1];
+            return;
+        }
+    }
+    ARegs ar;
+    moe_gemm_stage_a(x, K, sorted_pairs, pair_start, pair_count, top_k, k0, x_f16, tid, ar);
+    dst[0] = half4(ar.v0);
+    dst[1] = half4(ar.v1);
+}
+
 inline void moe_h_compute_64(uint sgitg,
                              threadgroup const half* sa,
                              threadgroup const half* sb,
@@ -4039,11 +4076,9 @@ kernel void moe_gate_up_gemm_64h(device const uint8_t* expert_cache [[buffer(0)]
     const uint nk = (K + MOE_GEMM_BK - 1u) / MOE_GEMM_BK;
     if (nk > 0u) {
         {
-            ARegs ar;
+            moe_h_stage_a_64_direct(x, K, sorted_pairs, pair_start, pair_count, top_k, 0u, x_f16, tid, sa0);
             BRegs br;
-            MOE_STAGE_A_GATHER(0u, ar);
             moe_gemm_stage_b(wtype, w_gate, p.d_ff_exp, K, n0, 0u, tid, br, is_soa);
-            moe_h_write_a_64(sa0, tid, ar);
             moe_h_write_b_32(sb0, tid, br);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4066,11 +4101,9 @@ kernel void moe_gate_up_gemm_64h(device const uint8_t* expert_cache [[buffer(0)]
             moe_h_compute_64(sgitg, sa_cur, sb1, acc_u);
             if (more) {
                 const uint kk_next = kk + MOE_GEMM_BK;
-                ARegs ar;
+                moe_h_stage_a_64_direct(x, K, sorted_pairs, pair_start, pair_count, top_k, kk_next, x_f16, tid, sa_nxt);
                 BRegs br;
-                MOE_STAGE_A_GATHER(kk_next, ar);
                 moe_gemm_stage_b(wtype, w_gate, p.d_ff_exp, K, n0, kk_next, tid, br, is_soa);
-                moe_h_write_a_64(sa_nxt, tid, ar);
                 moe_h_write_b_32(sb0, tid, br);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
