@@ -86,11 +86,13 @@ ApiError reject_error(const ModelCoordinator& coordinator) {
 GenerationRequestHandler::GenerationRequestHandler(GenerationEngine& engine,
                                                    ModelCoordinator& coordinator,
                                                    PrefixAffinityQueue& queue,
+                                                   ServerMetrics& metrics,
                                                    ServerLogger logger,
                                                    std::function<bool()> should_stop)
     : engine_(engine),
       coordinator_(coordinator),
       queue_(queue),
+      metrics_(metrics),
       logger_(std::move(logger)),
       should_stop_(std::move(should_stop)) {}
 
@@ -105,15 +107,19 @@ void GenerationRequestHandler::handle(const httplib::Request& req, httplib::Resp
     // New turns are rejected (retryable 503) while an unload is in progress
     // or the memory-pressure ladder is at its final rung.
     if (!coordinator_.accepting_turns()) {
+        metrics_.record_rejected();
         write_error(res, reject_error(coordinator_));
         return;
     }
 
     PrefixAffinityQueue::Ticket ticket;
     if (!queue_.try_enqueue(prep.prompt_tokens, ticket)) {
+        metrics_.record_rejected();
         write_error(res, queue_full_error());
         return;
     }
+
+    metrics_.on_request_queued(static_cast<std::uint64_t>(prep.prompt_tokens.size()));
 
     if (prep.request.stream) {
         serve_stream(req, res, std::move(prep), ticket, completion_id, model_id, disconnect_probe);
@@ -146,8 +152,31 @@ void GenerationRequestHandler::run_generation(
         return (should_abort && should_abort()) || coordinator_.cancel_requested();
     };
     cbs.on_keepalive = on_keepalive;
+    const auto req_start = std::chrono::steady_clock::now();
+    bool first_token_seen = false;
+    double ttft_ms = 0.0;
+    cbs.on_phase = [this](GenerationPhase phase, std::uint64_t cached_tokens) {
+        switch (phase) {
+        case GenerationPhase::PrefixRestore:
+            metrics_.set_phase(RequestPhase::PrefixRestore, cached_tokens);
+            break;
+        case GenerationPhase::Prefill:
+            metrics_.set_phase(RequestPhase::Prefill, cached_tokens);
+            break;
+        case GenerationPhase::Decode:
+            metrics_.set_phase(RequestPhase::Decode, cached_tokens);
+            break;
+        }
+    };
     bool inject_close_pending = false;
     cbs.on_token = [&](std::string_view piece) {
+        if (!first_token_seen) {
+            first_token_seen = true;
+            ttft_ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - req_start)
+                          .count();
+            metrics_.set_phase(RequestPhase::Decode);
+        }
         if (prep.request.is_chat) {
             const bool was_budget_exhausted = parser.budget_exhausted();
             ParsedDelta d = parser.push_token(piece);
@@ -172,9 +201,30 @@ void GenerationRequestHandler::run_generation(
     cbs.pretokenized_prompt = prep.prompt_tokens;
     // Coordinator turn lease: performs the zero-overlap load/swap protocol
     // before generation and reports swap timings back to the caller.
+    metrics_.set_phase(RequestPhase::Prefill);
     auto lease = coordinator_.acquire_turn(*prep.entry, on_keepalive);
     out.result = engine_.generate(*prep.entry, prep.rendered_prompt, prep.sampling, prep.max_tokens,
                                   prep.request.seed, cbs);
+    if (out.result.prompt_tokens > 0) {
+        metrics_.set_in_flight_prompt_tokens(out.result.prompt_tokens);
+    }
+    if (out.result.timings.cache_n > 0) {
+        metrics_.set_phase(RequestPhase::Decode,
+                           static_cast<std::uint64_t>(out.result.timings.cache_n));
+    }
+    if (ttft_ms <= 0.0 && out.result.timings.prompt_ms > 0.0) {
+        ttft_ms = out.result.timings.prompt_ms;
+    }
+    if (out.result.timings.prompt_n == 0) {
+        out.result.timings.prompt_n =
+            static_cast<std::int64_t>(out.result.prompt_tokens) - out.result.timings.cache_n;
+    }
+    const bool cancelled = out.result.stop == StopKind::Aborted;
+    const bool preempted = cancelled && coordinator_.cancel_requested();
+    metrics_.record_completion(out.result, ttft_ms, /*errored=*/false, cancelled,
+                               /*timed_out=*/false, preempted);
+    metrics_.update_memory_peaks(coordinator_.last_phys_footprint_bytes(),
+                                 coordinator_.last_swap_delta_bytes());
     if (lease.outcome().swapped) {
         out.result.swapped = true;
         out.result.timings.swap_ms = lease.outcome().swap_ms;
@@ -199,10 +249,6 @@ void GenerationRequestHandler::run_generation(
         out.content = out.raw_text;
         out.finish_reason = out.result.stop == StopKind::Length ? "length" : "stop";
     }
-    if (out.result.timings.prompt_n == 0) {
-        out.result.timings.prompt_n =
-            static_cast<std::int64_t>(out.result.prompt_tokens) - out.result.timings.cache_n;
-    }
 }
 
 void GenerationRequestHandler::serve_json(const httplib::Request& req, httplib::Response& res,
@@ -215,6 +261,9 @@ void GenerationRequestHandler::serve_json(const httplib::Request& req, httplib::
         return disconnect_probe() || should_stop_() || !coordinator_.accepting_turns();
     });
     if (waited != PrefixAffinityQueue::WaitResult::Chosen) {
+        metrics_.record_completion(GenerationResult{}, 0.0, /*errored=*/false,
+                                   /*cancelled=*/true, /*timed_out=*/false,
+                                   /*preempted=*/!coordinator_.accepting_turns());
         if (!coordinator_.accepting_turns() && !disconnect_probe()) {
             write_error(res, reject_error(coordinator_));
         }
@@ -236,9 +285,15 @@ void GenerationRequestHandler::serve_json(const httplib::Request& req, httplib::
                    : completion_json(completion_id, model_id, out.content, out.finish_reason,
                                      usage, timings);
     } catch (const ModelCoordinator::UnavailableError&) {
+        metrics_.record_completion(GenerationResult{}, 0.0, /*errored=*/true,
+                                   /*cancelled=*/false, /*timed_out=*/false,
+                                   /*preempted=*/true);
         status = 503;
         body = reject_error(coordinator_).to_json();
     } catch (const std::exception& e) {
+        metrics_.record_completion(GenerationResult{}, 0.0, /*errored=*/true,
+                                   /*cancelled=*/false, /*timed_out=*/false,
+                                   /*preempted=*/false);
         status = 500;
         body = internal_error(e).to_json();
     }
@@ -283,6 +338,9 @@ void GenerationRequestHandler::serve_stream(
                     continue;
                 }
                 if (waited != PrefixAffinityQueue::WaitResult::Chosen) {
+                    metrics_.record_completion(GenerationResult{}, 0.0, /*errored=*/false,
+                                               /*cancelled=*/true, /*timed_out=*/false,
+                                               /*preempted=*/!coordinator_.accepting_turns());
                     return false;
                 }
                 break;
@@ -304,6 +362,9 @@ void GenerationRequestHandler::serve_stream(
                     },
                     out);
             } catch (const ModelCoordinator::UnavailableError&) {
+                metrics_.record_completion(GenerationResult{}, 0.0, /*errored=*/true,
+                                           /*cancelled=*/false, /*timed_out=*/false,
+                                           /*preempted=*/true);
                 const ApiError e2 = reject_error(coordinator_);
                 (void)write_str(sink, sse_data(e2.to_json()));
                 (void)write_str(sink, sse_data("[DONE]"));
@@ -311,6 +372,9 @@ void GenerationRequestHandler::serve_stream(
                 queue_.finish(ticket, prep.prompt_tokens);
                 return true;
             } catch (const std::exception& e) {
+                metrics_.record_completion(GenerationResult{}, 0.0, /*errored=*/true,
+                                           /*cancelled=*/false, /*timed_out=*/false,
+                                           /*preempted=*/false);
                 const ApiError e2 = internal_error(e);
                 (void)write_str(sink, sse_data(e2.to_json()));
                 (void)write_str(sink, sse_data("[DONE]"));

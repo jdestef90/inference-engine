@@ -7,6 +7,7 @@ target_sources(m1infer_server
   PRIVATE
     server.cpp
     generation_request.cpp
+    metrics.cpp
     json_support.cpp
     chat_template.cpp
     stream_parser.cpp

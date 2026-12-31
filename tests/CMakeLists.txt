@@ -194,7 +194,7 @@ m1infer_add_test(test_qwen4exp_prefix
 # and reasoning-budget close-tag injection through the unified engine.
 m1infer_add_test(test_qwen4exp_server
   SOURCES test_qwen4exp_server.cpp
-  LIBS m1infer::server)
+  LIBS m1infer::server m1infer::httplib m1infer::nlohmann_json)
 
 # qwen4exp full-attention layer parity against a CPU reference: .mm because it
 # drives Metal directly (PagedAttention + DenseKernels).

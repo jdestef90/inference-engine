@@ -159,7 +159,11 @@ inline bool drive_speculative_turn(
     }
     pos = hooks.current_seq_len();
     if (hooks.stats) {
-        log_spec_turn_attribution(hooks.log_opts, hooks.stats());
+        const auto& s = hooks.stats();
+        result.timings.spec_drafted += s.drafted;
+        result.timings.spec_accepted += s.accepted;
+        result.timings.spec_steps += s.steps;
+        log_spec_turn_attribution(hooks.log_opts, s);
     }
     return true;
 }

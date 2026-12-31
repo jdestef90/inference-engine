@@ -7,6 +7,7 @@
 
 #include <m1infer/server/generation_engine.hpp>
 #include <m1infer/server/json_support.hpp>
+#include <m1infer/server/metrics.hpp>
 #include <m1infer/server/server.hpp>
 
 #include <httplib.h>
@@ -52,8 +53,8 @@ ApiError reject_error(const ModelCoordinator& coordinator);
 class GenerationRequestHandler {
 public:
     GenerationRequestHandler(GenerationEngine& engine, ModelCoordinator& coordinator,
-                             PrefixAffinityQueue& queue, ServerLogger logger,
-                             std::function<bool()> should_stop);
+                             PrefixAffinityQueue& queue, ServerMetrics& metrics,
+                             ServerLogger logger, std::function<bool()> should_stop);
 
     GenerationRequestHandler(const GenerationRequestHandler&) = delete;
     GenerationRequestHandler& operator=(const GenerationRequestHandler&) = delete;
@@ -87,6 +88,7 @@ private:
     GenerationEngine& engine_;
     ModelCoordinator& coordinator_;
     PrefixAffinityQueue& queue_;
+    ServerMetrics& metrics_;
     ServerLogger logger_;
     std::function<bool()> should_stop_;
 };

@@ -24,10 +24,14 @@ namespace m1infer::server {
 // on graceful shutdown (ADR-0007, ARCHITECTURE.md §9).
 inline constexpr std::uint32_t kMinShutdownFlushTokens = 512;
 
+enum class GenerationPhase { PrefixRestore, Prefill, Decode };
+
 struct GenerationCallbacks {
     std::function<void()> on_keepalive;          // prefill chunk / swap heartbeat
     std::function<bool()> should_abort;          // client disconnect / shutdown
     std::function<void(std::string_view)> on_token; // raw decoded token piece
+    // Optional: notified on coarse request lifecycle phase transitions.
+    std::function<void(GenerationPhase, std::uint64_t cached_tokens)> on_phase;
     // Optional: returns true once when reasoning_budget is exhausted and the
     // engine must inject the family closing tag into the active decode state
     // before sampling subsequent tokens.
@@ -47,6 +51,17 @@ struct Timings {
     double predicted_ms = 0.0;
     double swap_ms = 0.0;
     double prefix_restore_ms = 0.0;
+    // Coarse always-on stage timers and telemetry (no M1INFER_STAGE_PROFILE needed).
+    double prefill_attn_ms = 0.0;
+    double prefill_ssm_ms = 0.0;
+    double prefill_moe_ms = 0.0;
+    double ple_wait_ms = 0.0;
+    double sparse_gather_ms = 0.0;
+    std::uint64_t kv_len = 0;
+    bool sparse_indexer_active = false;
+    std::uint64_t spec_drafted = 0;
+    std::uint64_t spec_accepted = 0;
+    std::uint64_t spec_steps = 0;
 };
 
 struct GenerationResult {

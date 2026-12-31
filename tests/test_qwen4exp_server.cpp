@@ -3,8 +3,13 @@
 
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/server/generation_engine.hpp>
+#include <m1infer/server/metrics.hpp>
 #include <m1infer/server/model_registry.hpp>
+#include <m1infer/server/server.hpp>
 #include <m1infer/weights/gguf.hpp>
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
 
 #include <unistd.h>
 
@@ -753,4 +758,177 @@ TEST_CASE("qwen4exp reuses Prefix State on OpenCode-shaped multi-turn requests w
     CHECK(st.ledger_caches_bytes == 0);
     CHECK(st.ledger_scratch_bytes == 0);
     CHECK(st.ledger_prefix_state_bytes == 0);
+}
+
+TEST_CASE("GET /metrics reports cold + warm prefill/decode telemetry and prom format (#378)") {
+    auto file = write_model("m1infer_qwen4exp_srv_metrics");
+    const auto entry = make_entry(file.path);
+
+    m1infer::server::RealEngineConfig ecfg;
+    ecfg.no_shader_cache = true;
+    ecfg.max_memory_gib = 3.0;
+    auto engine = m1infer::server::make_unified_engine(ecfg);
+
+    m1infer::server::ServerConfig scfg;
+    scfg.host = "127.0.0.1";
+    scfg.port = 0;
+    scfg.registry.add_entry(entry);
+
+    m1infer::server::HttpServer server(std::move(scfg), std::move(engine));
+    REQUIRE(server.start());
+    httplib::Client cli("127.0.0.1", server.actual_port());
+    cli.set_read_timeout(30);
+
+    // Baseline /metrics before any request.
+    auto r0 = cli.Get("/metrics");
+    REQUIRE(r0 != nullptr);
+    CHECK(r0->status == 200);
+    const auto m0 = nlohmann::json::parse(r0->body);
+    CHECK(m0["requests_total"] == 0);
+    CHECK(m0["requests_completed"] == 0);
+    CHECK(m0["in_flight_phase"] == "idle");
+    CHECK(m0["cache_reuse_ratio"] == 0.0);
+    CHECK(m0.contains("memory_pressure"));
+    CHECK(m0["memory_pressure"].contains("rung"));
+    CHECK(m0["memory_pressure"].contains("swap_delta_bytes"));
+
+    const std::string prompt_cold =
+        "<|im_start|>system\nYou are a helpful coding assistant.<|im_end|>\n"
+        "<|im_start|>user\nFirst turn question.<|im_end|>\n"
+        "<|im_start|>assistant\n<think>";
+    const std::string body_cold = nlohmann::json{
+        {"model", entry.id},
+        {"prompt", prompt_cold},
+        {"max_tokens", 2},
+        {"temperature", 0.0},
+    }.dump();
+    auto rc1 = cli.Post("/v1/completions", body_cold, "application/json");
+    REQUIRE(rc1 != nullptr);
+    REQUIRE(rc1->status == 200);
+
+    const std::string prompt_warm =
+        prompt_cold + "ok</think>hi<|im_end|>\n"
+        "<|im_start|>user\nSecond turn follow-up.<|im_end|>\n"
+        "<|im_start|>assistant\n<think>";
+    const std::string body_warm = nlohmann::json{
+        {"model", entry.id},
+        {"prompt", prompt_warm},
+        {"max_tokens", 2},
+        {"temperature", 0.0},
+    }.dump();
+    auto rc2 = cli.Post("/v1/completions", body_warm, "application/json");
+    REQUIRE(rc2 != nullptr);
+    REQUIRE(rc2->status == 200);
+
+    auto r1 = cli.Get("/metrics");
+    REQUIRE(r1 != nullptr);
+    REQUIRE(r1->status == 200);
+    const auto m1 = nlohmann::json::parse(r1->body);
+
+    CHECK(m1["requests_total"] == 2);
+    CHECK(m1["requests_completed"] == 2);
+    CHECK(m1["requests_errored"] == 0);
+    CHECK(m1["requests_cancelled_total"] == 0);
+    CHECK(m1["in_flight_phase"] == "idle");
+    CHECK(m1["prompt_tokens_total"].get<std::uint64_t>() > 0);
+    CHECK(m1["cached_tokens_total"].get<std::uint64_t>() > 0);
+    CHECK(m1["completion_tokens_total"].get<std::uint64_t>() == 4);
+
+    const double expected_ratio =
+        static_cast<double>(m1["cached_tokens_total"].get<std::uint64_t>()) /
+        static_cast<double>(m1["prompt_tokens_total"].get<std::uint64_t>());
+    CHECK(m1["cache_reuse_ratio"].get<double>() == doctest::Approx(expected_ratio).epsilon(1e-3));
+
+    CHECK(m1["prefix_cache_misses_total"] == 1);
+    CHECK(m1["prefix_cache_hits_total"] == 1);
+    CHECK(m1["last_cached_tokens"].get<std::uint64_t>() > 0);
+    CHECK(m1["last_prompt_ms"].get<double>() > 0.0);
+    CHECK(m1["last_prefill_tps"].get<double>() > 0.0);
+    CHECK(m1["last_decode_tokens"] == 2);
+    CHECK(m1["last_ttft_ms"].get<double>() > 0.0);
+
+    CHECK(m1["sparse_indexer"]["enabled"] == true);
+    CHECK(m1["sparse_indexer_active_turns"] == 2);
+    CHECK(m1["last_kv_len"].get<std::uint64_t>() > 0);
+    CHECK(m1["max_kv_len"].get<std::uint64_t>() >= m1["last_kv_len"].get<std::uint64_t>());
+
+    CHECK(m1["prefill_tps"]["cold"]["<256"]["count"] == 1);
+    CHECK(m1["prefill_tps"]["warm"]["<256"]["count"] == 1);
+    CHECK(m1["prefill_tps_by_kv_len"]["le_8192"]["count"] == 2);
+    CHECK(m1["ttft_ms"]["samples"] == 2);
+    CHECK(m1["ttft_ms"]["p50"].get<double>() > 0.0);
+
+    auto rp = cli.Get("/metrics?format=prom");
+    REQUIRE(rp != nullptr);
+    CHECK(rp->status == 200);
+    CHECK(rp->body.find("m1infer_requests_total 2") != std::string::npos);
+    CHECK(rp->body.find("m1infer_prefix_cache_hits_total 1") != std::string::npos);
+    CHECK(rp->body.find("m1infer_prefix_cache_misses_total 1") != std::string::npos);
+
+    server.shutdown();
+}
+
+TEST_CASE("ServerMetrics tracks in-flight phases, buckets, cancellations, spec ratios, and memory peaks (#378)") {
+    m1infer::server::ServerMetrics metrics;
+
+    metrics.on_request_queued(512);
+    auto s = metrics.snapshot();
+    CHECK(s.requests_total == 1);
+    CHECK(s.in_flight_phase == m1infer::server::RequestPhase::Queued);
+    CHECK(s.in_flight_prompt_tokens == 512);
+    CHECK(s.in_flight_elapsed_ms >= 0.0);
+
+    metrics.set_phase(m1infer::server::RequestPhase::PrefixRestore, 256);
+    s = metrics.snapshot();
+    CHECK(s.in_flight_phase == m1infer::server::RequestPhase::PrefixRestore);
+    CHECK(s.in_flight_cached_tokens == 256);
+
+    m1infer::server::GenerationResult r;
+    r.prompt_tokens = 10000;
+    r.timings.prompt_n = 5000;
+    r.timings.cache_n = 5000;
+    r.timings.prompt_ms = 50.0;
+    r.timings.predicted_n = 10;
+    r.timings.predicted_ms = 100.0;
+    r.timings.kv_len = 10010;
+    r.timings.prefill_attn_ms = 10.0;
+    r.timings.prefill_ssm_ms = 15.0;
+    r.timings.prefill_moe_ms = 20.0;
+    r.timings.ple_wait_ms = 2.0;
+    r.timings.sparse_gather_ms = 3.0;
+    r.timings.prefix_restore_ms = 4.0;
+    r.timings.sparse_indexer_active = true;
+    r.timings.spec_drafted = 8;
+    r.timings.spec_accepted = 6;
+    r.timings.spec_steps = 2;
+
+    metrics.record_completion(r, /*ttft_ms=*/55.0, /*errored=*/false,
+                              /*cancelled=*/false, /*timed_out=*/false, /*preempted=*/false);
+    metrics.record_completion(m1infer::server::GenerationResult{}, 0.0,
+                              /*errored=*/false, /*cancelled=*/true,
+                              /*timed_out=*/true, /*preempted=*/true);
+    metrics.record_prefix_eviction(3);
+    metrics.update_memory_peaks(1024, 256);
+    metrics.update_memory_peaks(512, 512);
+
+    s = metrics.snapshot();
+    CHECK(s.in_flight_phase == m1infer::server::RequestPhase::Idle);
+    CHECK(s.requests_completed == 1);
+    CHECK(s.requests_cancelled_total == 1);
+    CHECK(s.requests_timed_out_total == 1);
+    CHECK(s.requests_preempted_total == 1);
+    CHECK(s.prefill_warm[3].count == 1); // >4096 bucket
+    CHECK(s.prefill_kv_gt_8192.count == 1);
+    CHECK(s.prefill_kv_gt_8192.tps() == doctest::Approx(100000.0));
+    CHECK(s.last_prefill_attn_ms == doctest::Approx(10.0));
+    CHECK(s.last_prefill_ssm_ms == doctest::Approx(15.0));
+    CHECK(s.last_prefill_moe_ms == doctest::Approx(20.0));
+    CHECK(s.last_ple_wait_ms == doctest::Approx(2.0));
+    CHECK(s.last_sparse_gather_ms == doctest::Approx(3.0));
+    CHECK(s.last_prefix_restore_ms == doctest::Approx(4.0));
+    CHECK(s.spec_accept_rate == doctest::Approx(0.75));
+    CHECK(s.spec_mean_step_len == doctest::Approx(4.0)); // (6 + 2) / 2
+    CHECK(s.prefix_evictions_total == 3);
+    CHECK(s.phys_footprint_peak_bytes == 1024);
+    CHECK(s.swap_peak_bytes == 512);
 }

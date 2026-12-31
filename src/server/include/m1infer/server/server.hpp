@@ -175,6 +175,7 @@ private:
     void handle_models(const httplib::Request& req, httplib::Response& res);
     void handle_model(const httplib::Request& req, httplib::Response& res);
     void handle_status(const httplib::Request& req, httplib::Response& res);
+    void handle_metrics(const httplib::Request& req, httplib::Response& res);
     void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
     void handle_completions(const httplib::Request& req, httplib::Response& res);
     void handle_unload(const httplib::Request& req, httplib::Response& res);

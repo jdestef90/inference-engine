@@ -3,6 +3,7 @@
 #include <m1infer/platform/memory_pressure.hpp>
 #include <m1infer/server/chat_template.hpp>
 #include <m1infer/server/json_support.hpp>
+#include <m1infer/server/metrics.hpp>
 
 #include "generation_request.hpp"
 
@@ -200,6 +201,7 @@ std::uint32_t PrefixAffinityQueue::active_count() const {
 struct HttpServer::Impl {
     httplib::Server svr;
     PrefixAffinityQueue queue;
+    ServerMetrics metrics;
     std::unique_ptr<ModelCoordinator> coordinator;
     std::thread listen_thread;
     std::thread idle_thread;
@@ -236,7 +238,7 @@ HttpServer::HttpServer(ServerConfig cfg, std::unique_ptr<GenerationEngine> engin
       impl_(std::make_unique<Impl>(cfg_.queue_max_depth, engine_.get())) {
     if (engine_) {
         impl_->generation = std::make_unique<GenerationRequestHandler>(
-            *engine_, *impl_->coordinator, impl_->queue, logger_,
+            *engine_, *impl_->coordinator, impl_->queue, impl_->metrics, logger_,
             [this] { return should_stop(); });
     }
     if (engine_ && cfg_.expert_cache_trim_callback) {
@@ -489,6 +491,36 @@ void HttpServer::handle_status(const httplib::Request& req, httplib::Response& r
     res.set_content(server_status_json(payload), "application/json");
 }
 
+void HttpServer::handle_metrics(const httplib::Request& req, httplib::Response& res) {
+    if (!require_auth(req, res)) return;
+    EngineStatus st;
+    if (engine_) {
+        try {
+            st = engine_->status();
+        } catch (const std::exception&) {
+        }
+    }
+    const std::uint64_t phys_bytes = impl_->coordinator->last_phys_footprint_bytes();
+    const std::uint64_t swap_delta = impl_->coordinator->last_swap_delta_bytes();
+    impl_->metrics.update_memory_peaks(phys_bytes, swap_delta);
+
+    MetricsContext ctx;
+    ctx.active_requests = impl_->queue.active_count();
+    ctx.queue_depth = impl_->queue.depth();
+    ctx.has_sparse_indexer = st.has_sparse_indexer;
+    ctx.sparse_indexer_enabled = st.sparse_indexer_enabled;
+    ctx.pressure_rung = impl_->coordinator->pressure_rung();
+    ctx.swap_delta_bytes = swap_delta;
+    ctx.proactive_trims_total = impl_->coordinator->proactive_trim_count();
+
+    const MetricsSnapshot snap = impl_->metrics.snapshot();
+    if (req.has_param("format") && req.get_param_value("format") == "prom") {
+        res.set_content(metrics_prometheus(snap, ctx), "text/plain; version=0.0.4; charset=utf-8");
+        return;
+    }
+    res.set_content(metrics_json(snap, ctx), "application/json");
+}
+
 void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::Response& res) {
     handle_generation(req, res, true);
 }
@@ -539,6 +571,7 @@ void HttpServer::register_routes() {
     svr.Get("/v1/models", std::bind_front(&HttpServer::handle_models, this));
     svr.Get("/v1/models/:id", std::bind_front(&HttpServer::handle_model, this));
     svr.Get("/status", std::bind_front(&HttpServer::handle_status, this));
+    svr.Get("/metrics", std::bind_front(&HttpServer::handle_metrics, this));
     svr.Post("/v1/chat/completions", std::bind_front(&HttpServer::handle_chat_completions, this));
     svr.Post("/v1/completions", std::bind_front(&HttpServer::handle_completions, this));
     svr.Post("/unload", std::bind_front(&HttpServer::handle_unload, this));

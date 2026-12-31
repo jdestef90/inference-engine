@@ -149,6 +149,13 @@ struct PrefillStats {
     std::int64_t cache_n = 0;
     std::int64_t prompt_n = 0;
     double prefix_restore_ms = 0.0;
+    double prefill_attn_ms = 0.0;
+    double prefill_ssm_ms = 0.0;
+    double prefill_moe_ms = 0.0;
+    double ple_wait_ms = 0.0;
+    double sparse_gather_ms = 0.0;
+    std::uint64_t kv_len = 0;
+    bool sparse_indexer_active = false;
     bool aborted = false;
 };
 
@@ -1912,6 +1919,9 @@ private:
             wopts.system_prefix_len = system_prefix_len;
             wopts.pre_think_prefix_len = pre_think_prefix_len;
             core::Qwen4ExpWarmResult warm;
+            if (callbacks.on_phase) {
+                callbacks.on_phase(GenerationPhase::PrefixRestore, 0);
+            }
             const auto t_prefill0 = std::chrono::steady_clock::now();
             auto logits = owner_.runner_->eval_logits_f32_warm(ids, state_, wopts, &warm);
             const auto t_prefill1 = std::chrono::steady_clock::now();
@@ -1923,7 +1933,13 @@ private:
                                  : static_cast<std::int64_t>(ids.size()) -
                                        static_cast<std::int64_t>(warm.cache_n);
             stats.prefix_restore_ms = warm.prefix_restore_ms;
+            stats.kv_len = ids.size();
+            stats.sparse_indexer_active = owner_.runner_->sparse_indexer_supported();
             stats.aborted = warm.aborted;
+            if (callbacks.on_phase) {
+                callbacks.on_phase(GenerationPhase::Decode,
+                                   static_cast<std::uint64_t>(std::max<std::int64_t>(0, warm.cache_n)));
+            }
             return logits;
         }
 
@@ -2294,6 +2310,13 @@ public:
         result.timings.cache_n = stats.cache_n;
         result.timings.prompt_n = stats.prompt_n;
         result.timings.prefix_restore_ms = stats.prefix_restore_ms;
+        result.timings.prefill_attn_ms = stats.prefill_attn_ms;
+        result.timings.prefill_ssm_ms = stats.prefill_ssm_ms;
+        result.timings.prefill_moe_ms = stats.prefill_moe_ms;
+        result.timings.ple_wait_ms = stats.ple_wait_ms;
+        result.timings.sparse_gather_ms = stats.sparse_gather_ms;
+        result.timings.kv_len = stats.kv_len > 0 ? stats.kv_len : ids.size();
+        result.timings.sparse_indexer_active = stats.sparse_indexer_active;
 
         if (stats.aborted || (callbacks.should_abort && callbacks.should_abort())) {
             result.stop = StopKind::Aborted;
