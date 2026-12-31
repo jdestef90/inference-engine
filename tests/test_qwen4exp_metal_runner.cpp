@@ -1499,7 +1499,10 @@ TEST_CASE("qwen4exp deferred_miss_decode M=1 all-hit and forced miss fallback pa
 
             Qwen4ExpMetalRunnerOptions ropts;
             ropts.no_shader_cache = true;
-            ropts.max_chunk_tokens = 16;
+            // Adaptive Mode-A activates at T >= 3 on this 4-expert/top-2
+            // synthetic model (#360); keep prompt prefill in Mode-B chunks
+            // so the warm all-hit decode test actually populates the cache.
+            ropts.max_chunk_tokens = 2;
             ropts.deferred_miss_decode = deferred;
             ropts.min_miss_free_tokens = min_streak;
             Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
@@ -1626,6 +1629,18 @@ TEST_CASE("qwen4exp deferred_miss_decode warm small-M verify chaining with Repla
                 Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
 
                 auto state = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+                if (cache_bytes_cap == 0u) {
+                    // Adaptive Mode-A activates at T >= 3 on this 4-expert/top-2
+                    // synthetic model (#360), so a 4-token prompt streams via
+                    // the ring without warming the cache. Pre-warm via M=1
+                    // Mode-B steps on a separate state for the warm all-hit
+                    // verify assertion.
+                    auto warm = runner.create_state(64, m1infer::metal::KvQuantType::F16);
+                    for (std::uint32_t i = 0; i < prompt.size(); ++i) {
+                        (void)runner.eval_logits_f32(
+                            std::span<const std::int32_t>(&prompt[i], 1), warm, i);
+                    }
+                }
                 (void)runner.eval_logits_f32(prompt, state, 0);
 
                 Qwen4ExpDFlash2TargetAdapter adapter(runner, state, /*max_verify_tokens=*/M,
@@ -2090,7 +2105,10 @@ TEST_CASE("qwen4exp Mode-B IQ4_NL background SoA repack matches synchronous AoS 
 
             Qwen4ExpMetalRunnerOptions ropts;
             ropts.no_shader_cache = true;
-            ropts.max_chunk_tokens = 8; // T < 256: every chunk is Mode-B
+            // Adaptive Mode-A activates at T >= 3 on this 4-expert/top-2
+            // synthetic model (#360); cap chunks at 2 so every chunk runs
+            // Mode-B and triggers background SoA repack on admission.
+            ropts.max_chunk_tokens = 2;
             Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
             auto state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
 
@@ -2118,4 +2136,147 @@ TEST_CASE("qwen4exp Mode-B IQ4_NL background SoA repack matches synchronous AoS 
     CHECK(argmax(soa_warm) == argmax(want_warm));
     CHECK(cosine(soa_cold, want_cold) >= 0.999);
     CHECK(cosine(soa_warm, want_warm) >= 0.999);
+}
+
+// #360: wire the shared adaptive Mode-A policy (plan_adaptive_mode_a) and
+// proportional elastic Prefill Staging Ring sizing into Qwen4ExpMetalRunner.
+// Synthetic geometry is N=4 experts, top_k=2, so the policy threshold is T=3:
+// T=2 stays Mode-B (misses admitted to the Expert Cache), while T=16, 64, 128,
+// and 256 take Mode-A (ring-only, cache untouched).
+TEST_CASE("qwen4exp adaptive Mode-A (#360): elastic parity, chunk invariance, and clean release") {
+    auto file = write_model("m1infer_qwen4exp_metal_adaptive_mode_a", make_model());
+    const auto pack = WeightPack::open(file.path);
+    const auto cfg = Qwen4ExpConfig::from_weight_pack(pack);
+    REQUIRE(cfg.n_experts == kExperts);
+    REQUIRE(cfg.top_k_experts == 2u);
+    REQUIRE(plan_adaptive_mode_a(2u, cfg.n_experts, cfg.top_k_experts, cfg.n_experts)
+                .use_mode_a == false);
+    REQUIRE(plan_adaptive_mode_a(16u, cfg.n_experts, cfg.top_k_experts, cfg.n_experts)
+                .use_mode_a);
+
+    // One F32 expert slot: gate + up + down = 3 * kD * kExpertFF * 4 bytes.
+    const std::uint64_t slot_bytes = 3ULL * kD * kExpertFF * sizeof(float);
+
+    struct RunResult {
+        std::vector<float> logits;
+        std::uint32_t borrowed_after = 0;
+        std::uint32_t resident_after = 0;
+    };
+    auto run_once = [&](bool elastic, std::uint32_t n_tokens, std::uint32_t max_chunk) {
+        CAPTURE(elastic);
+        CAPTURE(n_tokens);
+        CAPTURE(max_chunk);
+        MemoryLedger ledger(13.5);
+        RunResult result;
+        {
+            ExpertStreamedLoadOptions lopts;
+            lopts.skip_dense_tensor = [](std::string_view name) {
+                return name == "per_layer_token_embd.weight";
+            };
+            lopts.elastic_staging = elastic;
+            // Elastic double-buffered Mode-A borrows up to 2 * kExperts slots;
+            // keep the cache deep enough that borrowing never thins the ring.
+            lopts.expert_cache_capacity_bytes_override =
+                elastic ? 16ULL * slot_bytes : 8ULL * slot_bytes;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+            REQUIRE(pool.is_loaded());
+            CHECK(pool.elastic_staging() == elastic);
+
+            Qwen4ExpMetalRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            ropts.max_chunk_tokens = max_chunk;
+            Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+            std::vector<std::int32_t> tokens(n_tokens);
+            for (std::uint32_t i = 0; i < n_tokens; ++i) {
+                tokens[i] = static_cast<std::int32_t>(i % kVocab);
+            }
+            auto state = runner.create_state(512, m1infer::metal::KvQuantType::F16);
+            result.logits = runner.eval_logits_f32(tokens, state, 0);
+            result.borrowed_after = pool.expert_cache().borrowed_slot_count();
+            result.resident_after = pool.expert_cache().resident_count();
+
+            // Determinism on the same runner/pool: fresh state reproduces
+            // logits and releases every borrowed slot.
+            auto state2 = runner.create_state(512, m1infer::metal::KvQuantType::F16);
+            const auto logits2 = runner.eval_logits_f32(tokens, state2, 0);
+            CHECK(logits2 == result.logits);
+            CHECK(pool.expert_cache().borrowed_slot_count() == 0u);
+        }
+        CHECK(ledger.reserved_bytes() == 0u);
+        return result;
+    };
+
+    for (std::uint32_t t : {2u, 16u, 64u, 128u, 256u}) {
+        const RunResult ref = run_once(/*elastic=*/false, t, t);
+        const RunResult got = run_once(/*elastic=*/true, t, t);
+        CHECK(got.borrowed_after == 0u);
+        CHECK(cosine(got.logits, ref.logits) >= 0.9999);
+        CHECK(argmax(got.logits) == argmax(ref.logits));
+        if (t >= 16u) {
+            // Mode-A: ring-only streaming admits nothing to the Expert Cache.
+            CHECK(ref.resident_after == 0u);
+            CHECK(got.resident_after == 0u);
+        } else {
+            // Mode-B below the adaptive threshold admits misses.
+            CHECK(got.resident_after > 0u);
+        }
+    }
+
+    // Chunk-boundary invariance under the adaptive policy (elastic):
+    // 16-token chunks vs one 64-token chunk, cosine >= 0.9999 and exact top-1.
+    for (std::uint32_t t : {64u, 128u, 256u}) {
+        const RunResult single = run_once(/*elastic=*/true, t, t);
+        const RunResult chunked = run_once(/*elastic=*/true, t, 16u);
+        const double cos = cosine(chunked.logits, single.logits);
+        INFO("adaptive chunk 16 vs " << t << ": cosine=" << cos);
+        CHECK(cos >= 0.9999);
+        CHECK(argmax(chunked.logits) == argmax(single.logits));
+        CHECK(chunked.borrowed_after == 0u);
+    }
+
+    // Abort seam (elastic): stop mid-prefill between chunks and also trigger
+    // an invalid-start_pos exception; borrowed slots must always return to 0.
+    {
+        MemoryLedger ledger(13.5);
+        {
+            ExpertStreamedLoadOptions lopts;
+            lopts.skip_dense_tensor = [](std::string_view name) {
+                return name == "per_layer_token_embd.weight";
+            };
+            lopts.elastic_staging = true;
+            lopts.expert_cache_capacity_bytes_override = 16ULL * slot_bytes;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+            REQUIRE(pool.is_loaded());
+
+            Qwen4ExpMetalRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            ropts.max_chunk_tokens = 16;
+            Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+
+            std::vector<std::int32_t> tokens(64);
+            for (std::uint32_t i = 0; i < tokens.size(); ++i) {
+                tokens[i] = static_cast<std::int32_t>(i % kVocab);
+            }
+            auto state = runner.create_state(512, m1infer::metal::KvQuantType::F16);
+            (void)runner.eval_logits_f32(
+                std::span<const std::int32_t>(tokens.data(), 16), state, 0);
+            CHECK(pool.expert_cache().borrowed_slot_count() == 0u);
+            CHECK(pool.expert_cache().resident_count() == 0u);
+
+            // Second chunk then stop (remaining chunks never issued).
+            (void)runner.eval_logits_f32(
+                std::span<const std::int32_t>(tokens.data() + 16, 16), state, 16);
+            CHECK(pool.expert_cache().borrowed_slot_count() == 0u);
+            CHECK(pool.expert_cache().resident_count() == 0u);
+
+            // Error abort path: mismatched start_pos throws cleanly.
+            CHECK_THROWS_AS(
+                (void)runner.eval_logits_f32(
+                    std::span<const std::int32_t>(tokens.data() + 32, 16), state, 0),
+                std::invalid_argument);
+            CHECK(pool.expert_cache().borrowed_slot_count() == 0u);
+        }
+        CHECK(ledger.reserved_bytes() == 0u);
+    }
 }

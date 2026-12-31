@@ -2518,7 +2518,14 @@ void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tok
     res.expert_cache = pool_->expert_cache_buffer().native_buffer();
     res.expert_cache_offset = 0;
     res.staging_ring = pool_->staging_ring_buffer().native_buffer();
-    const bool mode_a = n_tokens >= kModeBMaxTokens;
+    // Adaptive Mode-A policy (#360): cross-layer prefetch activates once the
+    // expected distinct routed experts reach the policy density; speculative
+    // verify stays on Mode-B to preserve draft/anchor isolation.
+    const bool mode_a =
+        !verify_no_admit_ && !verify_record_replay_ &&
+        plan_adaptive_mode_a(n_tokens, cfg_.n_experts, cfg_.top_k_experts,
+                             pool_->budget().staging_slots_per_side)
+            .use_mode_a;
     // Mode A double-buffers the ring side per layer; Mode B keeps side 0.
     res.staging_ring_offset = ring_side_offset(mode_a ? (layer & 1u) : 0u);
     res.slot_table = scratch_.native_buffer();
@@ -2625,8 +2632,12 @@ void Qwen4ExpMetalRunner::run_moe_experts(std::uint32_t layer, std::uint32_t n_t
     wait_experts();
     if (prof.enabled()) prof.lap(stage_name(n_tokens, "moe.io_wait"));
     // Mode A alternates ring sides per layer; Mode B keeps side 0.
-    const std::uint32_t ring_side =
-        n_tokens >= kModeBMaxTokens ? (layer & 1u) : 0u;
+    const bool mode_a =
+        !verify_no_admit_ && !verify_record_replay_ &&
+        plan_adaptive_mode_a(n_tokens, cfg_.n_experts, cfg_.top_k_experts,
+                             pool_->budget().staging_slots_per_side)
+            .use_mode_a;
+    const std::uint32_t ring_side = mode_a ? (layer & 1u) : 0u;
     const std::uint32_t fwd_k =
         (n_tokens == 1u && active_k > 0u && active_k < top_k) ? active_k : top_k;
     moe_kernels_.encode_moe_forward(
@@ -2834,11 +2845,16 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     // Resolve the routed experts now; the NVMe loads overlap with the second
     // command buffer's encode and are waited on only before the MoE dispatch.
     if (prof.enabled()) prof.start();
+    const bool mode_a =
+        !verify_no_admit_ && !verify_record_replay_ &&
+        plan_adaptive_mode_a(n_tokens, cfg_.n_experts, cfg_.top_k_experts,
+                             pool_->budget().staging_slots_per_side)
+            .use_mode_a;
     prepare_experts(
         layer,
         std::span<const std::uint32_t>(ids,
                                        static_cast<std::size_t>(n_tokens) * layer_k),
-        n_tokens >= kModeBMaxTokens);
+        mode_a);
     if (prof.enabled()) prof.lap(mode + "moe.expert_prepare");
 
     // Second command buffer: shared expert + routed MoE -> HC update (FFN).
@@ -3026,7 +3042,12 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
     const std::size_t H = static_cast<std::size_t>(hc) * d;
     StageProfiler& prof = StageProfiler::instance();
     chunk_had_miss_ = false;
-    const bool mode_a = T >= kModeBMaxTokens;
+    // Adaptive Mode-A policy (#360): cross-layer prefetch activates once the
+    // expected distinct routed experts reach the shared policy density.
+    // Speculative verify stays on Mode-B to preserve draft/anchor isolation.
+    const auto mode_a_plan = plan_adaptive_mode_a(
+        T, cfg_.n_experts, cfg_.top_k_experts, pool_->budget().staging_slots_per_side);
+    const bool mode_a = !verify_no_admit_ && !verify_record_replay_ && mode_a_plan.use_mode_a;
     // Always reap any deferred FFN command buffer before the CPU overwrites
     // `streams_` with this chunk's embeddings (no-op when already reaped).
     reap_deferred();
@@ -3037,7 +3058,7 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
     if (use_elastic) {
         elastic_staging_ = ExpertCache::ElasticStagingScope(
             pool_->expert_cache(),
-            mode_a ? pool_->budget().staging_slots_per_side
+            mode_a ? mode_a_plan.staging_slots_per_side
                    : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
                                pool_->budget().staging_slots_per_side}),
             /*double_buffered=*/mode_a);
@@ -3201,14 +3222,14 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32(
     }
 
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
-    const bool elastic_mode_a = T >= kModeBMaxTokens;
     if (use_elastic) {
+        const std::uint32_t max_chunk = std::min(max_chunk_tokens_, T);
+        const auto mode_a_plan = plan_adaptive_mode_a(
+            max_chunk, cfg_.n_experts, cfg_.top_k_experts,
+            pool_->budget().staging_slots_per_side);
         elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(),
-            elastic_mode_a ? pool_->budget().staging_slots_per_side
-                           : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
-                                       pool_->budget().staging_slots_per_side}),
-            /*double_buffered=*/elastic_mode_a);
+            pool_->expert_cache(), mode_a_plan.staging_slots_per_side,
+            /*double_buffered=*/mode_a_plan.use_mode_a);
     }
     struct ElasticReset {
         ExpertCache::ElasticStagingScope& s;
@@ -3293,14 +3314,14 @@ std::vector<metal::TopKCandidate> Qwen4ExpMetalRunner::eval_topk_f32(
     }
 
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
-    const bool elastic_mode_a = T >= kModeBMaxTokens;
     if (use_elastic) {
+        const std::uint32_t max_chunk = std::min(max_chunk_tokens_, T);
+        const auto mode_a_plan = plan_adaptive_mode_a(
+            max_chunk, cfg_.n_experts, cfg_.top_k_experts,
+            pool_->budget().staging_slots_per_side);
         elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(),
-            elastic_mode_a ? pool_->budget().staging_slots_per_side
-                           : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
-                                       pool_->budget().staging_slots_per_side}),
-            /*double_buffered=*/elastic_mode_a);
+            pool_->expert_cache(), mode_a_plan.staging_slots_per_side,
+            /*double_buffered=*/mode_a_plan.use_mode_a);
     }
     struct ElasticReset {
         ExpertCache::ElasticStagingScope& s;
@@ -3386,14 +3407,14 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_and_streams_f32(
     out_token_streams.resize(static_cast<std::size_t>(T) * H);
 
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
-    const bool elastic_mode_a = T >= kModeBMaxTokens;
     if (use_elastic) {
+        const std::uint32_t max_chunk = std::min(max_chunk_tokens_, T);
+        const auto mode_a_plan = plan_adaptive_mode_a(
+            max_chunk, cfg_.n_experts, cfg_.top_k_experts,
+            pool_->budget().staging_slots_per_side);
         elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(),
-            elastic_mode_a ? pool_->budget().staging_slots_per_side
-                           : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
-                                       pool_->budget().staging_slots_per_side}),
-            /*double_buffered=*/elastic_mode_a);
+            pool_->expert_cache(), mode_a_plan.staging_slots_per_side,
+            /*double_buffered=*/mode_a_plan.use_mode_a);
     }
     struct ElasticReset {
         ExpertCache::ElasticStagingScope& s;
@@ -3862,11 +3883,15 @@ std::vector<metal::TopKCandidate> Qwen4ExpMetalRunner::eval_topk_verify_batch(
     }
 
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
-    const bool elastic_mode_a = T >= kModeBMaxTokens;
     if (use_elastic) {
+        const auto mode_a_plan = plan_adaptive_mode_a(
+            T, cfg_.n_experts, cfg_.top_k_experts,
+            pool_->budget().staging_slots_per_side);
+        const bool elastic_mode_a =
+            !verify_no_admit_ && !verify_record_replay_ && mode_a_plan.use_mode_a;
         elastic_staging_ = ExpertCache::ElasticStagingScope(
             pool_->expert_cache(),
-            elastic_mode_a ? pool_->budget().staging_slots_per_side
+            elastic_mode_a ? mode_a_plan.staging_slots_per_side
                            : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
                                        pool_->budget().staging_slots_per_side}),
             /*double_buffered=*/elastic_mode_a);
@@ -4055,14 +4080,14 @@ void Qwen4ExpMetalRunner::eval_chunk_only_f32(std::span<const std::int32_t> toke
             "Qwen4ExpMetalRunner::eval_chunk_only_f32: exceeds state capacity");
     }
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
-    const bool elastic_mode_a = T >= kModeBMaxTokens;
     if (use_elastic) {
+        const std::uint32_t max_chunk = std::min(max_chunk_tokens_, T);
+        const auto mode_a_plan = plan_adaptive_mode_a(
+            max_chunk, cfg_.n_experts, cfg_.top_k_experts,
+            pool_->budget().staging_slots_per_side);
         elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(),
-            elastic_mode_a ? pool_->budget().staging_slots_per_side
-                           : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
-                                       pool_->budget().staging_slots_per_side}),
-            /*double_buffered=*/elastic_mode_a);
+            pool_->expert_cache(), mode_a_plan.staging_slots_per_side,
+            /*double_buffered=*/mode_a_plan.use_mode_a);
     }
     struct ElasticReset {
         ExpertCache::ElasticStagingScope& s;

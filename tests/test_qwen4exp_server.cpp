@@ -421,7 +421,10 @@ TEST_CASE("qwen4exp engine owns the bounded PLE cache and unload releases it") {
     m1infer::server::ResolvedSampling greedy;
     greedy.temperature = 0.0f;
     m1infer::server::GenerationCallbacks cbs;
-    (void)engine->generate(entry, "hello", greedy, /*max_tokens=*/1, /*seed=*/0, cbs);
+    // With adaptive Mode-A (#360), the synthetic 4-expert/top-2 prompt streams
+    // through the Prefill Staging Ring without admitting to the Expert Cache;
+    // generate 2 tokens so the M=1 decode step runs Mode-B and admits experts.
+    (void)engine->generate(entry, "hello", greedy, /*max_tokens=*/2, /*seed=*/0, cbs);
 
     const auto loaded = engine->status();
     REQUIRE(loaded.loaded);

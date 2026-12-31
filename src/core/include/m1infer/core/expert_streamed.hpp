@@ -67,7 +67,7 @@ inline constexpr std::uint64_t kExpertStreamedMaxStagingBytes = 1280ULL * 1024 *
 inline constexpr std::uint64_t kExpertCacheTrimStepBytes = 256ULL * 1024 * 1024;
 // Small-turn / decode threshold for cached-first wave splitting (ADR-0004).
 // Legacy fixed Mode-A cutoff, still used by runners not yet migrated to the
-// adaptive policy below (#359 migrated Qwen3.6-35B-A3B; #360 migrates Qwen4).
+// adaptive policy below (#359 migrated Qwen3.6-35B-A3B; #360 migrated Qwen4).
 inline constexpr std::uint32_t kModeBMaxTokens = 256;
 
 // ---------------------------------------------------------------------------
