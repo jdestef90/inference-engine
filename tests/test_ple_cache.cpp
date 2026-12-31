@@ -3,6 +3,7 @@
 
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/ple_table_cache.hpp>
+#include <m1infer/core/qwen4exp_ple.hpp>
 #include <m1infer/weights/ple_table.hpp>
 
 #include <unistd.h>
@@ -311,6 +312,104 @@ TEST_SUITE("PleTableCache") {
         cache.clear();
         CHECK(ledger.usage(LedgerCategory::Caches).reserved_bytes == 0);
         CHECK(cache.resident_bytes() == 0);
+    }
+
+    TEST_CASE("PLE prefill staging buffer is reused, ledger-tracked, and leak-free (#369)") {
+        MemoryLedger ledger(1.0);
+        {
+            PlePrefillStagingBuffer staging(&ledger);
+            CHECK(staging.ledger_reserved_bytes() == 0u);
+            CHECK(staging.capacity_tokens() == 0u);
+            CHECK(staging.allocations() == 0u);
+
+            // First ensure allocates exactly once per buffer (values + rows).
+            const auto values = staging.ensure_values(4, 8);
+            REQUIRE(values.size() == 32u);
+            const auto rows = staging.ensure_rows(4, 4);
+            REQUIRE(rows.size() == 16u);
+            const std::uint64_t want_4 =
+                page_align(4u * 8u * sizeof(std::uint16_t)) +
+                page_align(4u * 4u * sizeof(std::uint64_t));
+            CHECK(staging.ledger_reserved_bytes() == want_4);
+            CHECK(ledger.usage(LedgerCategory::Scratch).reserved_bytes == want_4);
+            CHECK(staging.allocations() == 2u);
+            CHECK(staging.capacity_tokens() == 4u);
+            CHECK(staging.ple_dim() == 8u);
+            CHECK(staging.ple_heads() == 4u);
+
+            // Re-ensuring at or below capacity reuses the same storage: this is
+            // the zero-per-token-allocation guarantee across chunks.
+            const std::uint16_t* values_ptr = staging.values().data();
+            const std::uint64_t* rows_ptr = staging.rows().data();
+            (void)staging.ensure_values(4, 8);
+            (void)staging.ensure_values(2, 8);
+            (void)staging.ensure_rows(4, 4);
+            (void)staging.ensure_rows(1, 4);
+            CHECK(staging.values().data() == values_ptr);
+            CHECK(staging.rows().data() == rows_ptr);
+            CHECK(staging.allocations() == 2u);
+            CHECK(staging.ledger_reserved_bytes() == want_4);
+
+            // Growing reallocates once per buffer and rebalances the ledger
+            // (the old reservation is released, not leaked).
+            (void)staging.ensure_values(64, 8);
+            (void)staging.ensure_rows(64, 4);
+            const std::uint64_t want_64 =
+                page_align(64u * 8u * sizeof(std::uint16_t)) +
+                page_align(64u * 4u * sizeof(std::uint64_t));
+            CHECK(staging.allocations() == 4u);
+            CHECK(staging.ledger_reserved_bytes() == want_64);
+            CHECK(ledger.usage(LedgerCategory::Scratch).reserved_bytes == want_64);
+            CHECK(staging.capacity_tokens() == 64u);
+
+            // Disjoint per-token rows can be written from many threads at once
+            // (the parallel gather path) and read back exactly.
+            constexpr std::uint32_t kThreads = 8;
+            constexpr std::uint32_t kDim = 8;
+            std::vector<std::thread> writers;
+            for (std::uint32_t w = 0; w < kThreads; ++w) {
+                writers.emplace_back([&staging, w, kDim]() {
+                    for (std::uint32_t t = w; t < 64; t += kThreads) {
+                        auto row = staging.row(t);
+                        REQUIRE(row.size() == kDim);
+                        for (std::uint32_t i = 0; i < kDim; ++i) {
+                            row[i] = static_cast<std::uint16_t>(t * 31u + i);
+                        }
+                    }
+                });
+            }
+            for (auto& th : writers) th.join();
+            for (std::uint32_t t = 0; t < 64; ++t) {
+                const auto row = staging.row(t);
+                for (std::uint32_t i = 0; i < kDim; ++i) {
+                    CHECK(row[i] == static_cast<std::uint16_t>(t * 31u + i));
+                }
+            }
+            CHECK_THROWS_AS(staging.row(64), std::out_of_range);
+
+            // Release is idempotent and returns every byte to the ledger.
+            staging.release();
+            CHECK(staging.ledger_reserved_bytes() == 0u);
+            CHECK(ledger.usage(LedgerCategory::Scratch).reserved_bytes == 0u);
+            staging.release();
+            CHECK(ledger.reserved_bytes() == 0u);
+        }
+        // Destruction without an explicit release also leaks nothing.
+        CHECK(ledger.reserved_bytes() == 0u);
+        {
+            PlePrefillStagingBuffer staging(&ledger);
+            (void)staging.ensure_values(16, 8);
+            (void)staging.ensure_rows(16, 4);
+            CHECK(ledger.reserved_bytes() > 0u);
+        }
+        CHECK(ledger.reserved_bytes() == 0u);
+
+        // A null ledger still provides the reused storage, unaccounted.
+        PlePrefillStagingBuffer unaccounted(nullptr);
+        CHECK(unaccounted.ensure_values(4, 8).size() == 32u);
+        CHECK(unaccounted.ledger_reserved_bytes() == 0u);
+        unaccounted.release();
+        CHECK(unaccounted.capacity_tokens() == 0u);
     }
 
     TEST_CASE("rejects rows past the table and overlapping fetches") {

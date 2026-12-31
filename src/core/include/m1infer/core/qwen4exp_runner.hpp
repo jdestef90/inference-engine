@@ -195,6 +195,13 @@ public:
     // embedding and PLE tables are read a few rows at a time instead of whole.
     std::vector<float> read_rows(std::string_view name, std::uint64_t row0,
                                  std::uint64_t n_rows) const;
+    // Raw (still-quantized) bytes of `n_rows` consecutive PLE table rows
+    // starting at `row0`, written into caller storage of at least
+    // `n_rows * ple_table().row_bytes` bytes (#369: the flattened prefill
+    // gather dequantizes straight into its reused staging buffer instead of
+    // allocating a decoded vector per row). Throws std::out_of_range past
+    // the table.
+    void read_ple_rows_raw(std::uint64_t row0, std::uint64_t n_rows, std::uint8_t* dst) const;
     // One routed expert's gate/up/down slices, dequantized to FP32.
     Qwen4ExpExpertWeights read_expert(std::uint32_t layer, std::uint32_t expert_id) const;
 

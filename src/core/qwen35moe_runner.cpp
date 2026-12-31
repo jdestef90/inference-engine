@@ -905,7 +905,8 @@ void Qwen35MoeRunner::restore_ssm_state(ActivePrefixState& state) {
 ExpertStreamer::Batch Qwen35MoeRunner::submit_expert_loads(std::uint32_t layer,
                                                            const std::vector<ExpertLoadItem>& items,
                                                            std::uint32_t ring_side,
-                                                           bool high_priority) {
+                                                           bool high_priority,
+                                                           std::function<void(bool)> on_complete) {
     std::vector<ExpertStreamer::Job> jobs;
     const auto& pack = pool_->weight_pack();
     const std::uint64_t side_base = active_ring_side_offset(ring_side);
@@ -931,7 +932,7 @@ ExpertStreamer::Batch Qwen35MoeRunner::submit_expert_loads(std::uint32_t layer,
         auto expert_jobs = expert_stream_jobs(*ext, pack.is_m1pack(), dst);
         jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
     }
-    return pool_->streamer().submit(std::move(jobs), high_priority);
+    return pool_->streamer().submit(std::move(jobs), high_priority, std::move(on_complete));
 }
 
 void Qwen35MoeRunner::drain_pending_io() {
@@ -980,14 +981,25 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                                 bool no_admit, bool record_replay, bool capture_tap) {
     drain_pending_admits();
     void* sb = scratch_.native_buffer();
-    const bool mode_a = chunk_n >= kModeBMaxTokens;
+    // Adaptive Mode-A policy (#359): prefill-math chunks cross over to
+    // cross-layer Mode-A prefetch once the expected distinct routed experts
+    // reach the policy density for this geometry (T=51 for the real
+    // 256-expert top-8 layer). Decode/verify chunks (prefill_math == false)
+    // stay on the Mode-B GPU-router path regardless of M, preserving the
+    // bitwise decode/verify parity those paths guarantee.
+    const auto mode_a_plan = plan_adaptive_mode_a(
+        chunk_n, cfg_.n_experts, cfg_.top_k_experts, pool_->budget().staging_slots_per_side);
+    const bool mode_a = prefill_math && mode_a_plan.use_mode_a;
     // Ensure elastic staging slots are borrowed for every entry point that
-    // invokes run_chunk (decode_step, verify_batch, prefill).
+    // invokes run_chunk (decode_step, verify_batch, prefill). Mode-A borrows
+    // proportionally to the expected distinct count (double-buffered);
+    // Mode-B borrows the hard upper bound min(chunk*top_k, n_experts) because
+    // its miss wave must fit the ring without a tail fallback.
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
     if (use_elastic) {
         elastic_staging_ = ExpertCache::ElasticStagingScope(
             pool_->expert_cache(),
-            mode_a ? pool_->budget().staging_slots_per_side
+            mode_a ? mode_a_plan.staging_slots_per_side
                    : std::min({chunk_n * cfg_.top_k_experts, cfg_.n_experts,
                                pool_->budget().staging_slots_per_side}),
             /*double_buffered=*/mode_a);
@@ -1090,7 +1102,13 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     const std::uint32_t chunk_n = act.n_tokens;
     const std::size_t slot_off = off_slot_table_ +
         (static_cast<std::size_t>(l) & 1u) * cfg_.n_experts * sizeof(metal::MoEExpertSlot);
-    const bool mode_a = chunk_n >= kModeBMaxTokens;
+    // Same adaptive policy as run_chunk (#359), gated on prefill math so
+    // decode/verify chunks keep the Mode-B GPU-router path.
+    const bool mode_a =
+        act.prefill_math &&
+        plan_adaptive_mode_a(chunk_n, cfg_.n_experts, cfg_.top_k_experts,
+                             pool_->budget().staging_slots_per_side)
+            .use_mode_a;
     StageProfiler& prof = StageProfiler::instance();
     ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = active_staging_slots_per_side();
@@ -1764,21 +1782,30 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 // already complete (the joined command buffer consumed its
                 // event), so this is where a leftover is reaped for errors.
                 drain_pending_io();
-                auto batch = submit_expert_loads(l, items, 0);
+                // #361: register the on-admission SoA repack at submit time
+                // so an I/O worker always runs it (before signalling the
+                // shared event the GPU waits on) - never inline on this
+                // thread, even if the batch completes instantly. On I/O
+                // error the repack is skipped but the event still signals
+                // so the encoded wave-2 command cannot hang; the error is
+                // rethrown by drain_pending_io()'s wait(), which now also
+                // joins the callback body.
+                std::vector<std::uint32_t> soa_slots;
                 if (pool_->soa_repack_enabled()) {
-                    std::vector<std::uint32_t> soa_slots;
                     for (const auto& it : items) {
                         if (it.pool_id == 0u) soa_slots.push_back(it.slot_index);
                     }
-                    batch.set_on_complete([this, ev, l, soa_slots = std::move(soa_slots)]() {
-                        for (const std::uint32_t slot : soa_slots) {
-                            (void)pool_->repack_expert_slot_soa(l, slot);
+                }
+                auto batch = submit_expert_loads(
+                    l, items, 0, false,
+                    [this, ev, l, soa_slots = std::move(soa_slots)](bool ok) {
+                        if (ok) {
+                            for (const std::uint32_t slot : soa_slots) {
+                                (void)pool_->repack_expert_slot_soa(l, slot);
+                            }
                         }
                         shared_event_.signal(ev);
                     });
-                } else {
-                    batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
-                }
 
                 // Wave 1 (immediate): shared expert + cached routed experts.
                 void* cmd1 = kernels_.new_command_buffer();
@@ -1936,15 +1963,15 @@ PrefillStats Qwen35MoeRunner::prefill(std::span<const std::int32_t> tokens,
     // duration of this prefill and return them on scope exit so Mode-B decode
     // immediately reclaims the full Expert Cache capacity.
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
-    const bool elastic_mode_a = tokens.size() >= kModeBMaxTokens;
     if (use_elastic) {
+        const std::uint32_t max_chunk =
+            std::min(max_chunk_tokens_, static_cast<std::uint32_t>(tokens.size()));
+        const auto mode_a_plan = plan_adaptive_mode_a(
+            max_chunk, cfg_.n_experts, cfg_.top_k_experts,
+            pool_->budget().staging_slots_per_side);
         elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(),
-            elastic_mode_a
-                ? pool_->budget().staging_slots_per_side
-                : std::min({static_cast<std::uint32_t>(tokens.size()) * cfg_.top_k_experts,
-                            cfg_.n_experts, pool_->budget().staging_slots_per_side}),
-            /*double_buffered=*/elastic_mode_a);
+            pool_->expert_cache(), mode_a_plan.staging_slots_per_side,
+            /*double_buffered=*/mode_a_plan.use_mode_a);
     }
     struct ElasticReset {
         ExpertCache::ElasticStagingScope& s;
@@ -2331,21 +2358,26 @@ std::size_t Qwen35MoeRunner::admit_accepted_verify_experts(std::uint32_t accepte
             // Stream real expert weights + background SoA repack asynchronously
             // so I/O overlaps with rollback and the next draft round; drained
             // before the next target verify/decode reads ExpertCache.
-            auto batch = submit_expert_loads(l, items, /*ring_side=*/0u, /*high_priority=*/true);
+            // #361: submit-time callback (worker-run, joined by wait()) so
+            // the drain above can never race a still-repacking slot; on I/O
+            // error the repack is skipped and wait() rethrows.
+            std::vector<std::uint32_t> slots;
             if (pool_->soa_repack_enabled()) {
-                std::vector<std::uint32_t> slots;
                 slots.reserve(items.size());
                 for (const auto& it : items) {
                     if (it.pool_id == 0u) slots.push_back(it.slot_index);
                 }
-                if (!slots.empty()) {
-                    batch.set_on_complete([this, l, slots = std::move(slots)]() {
-                        for (const std::uint32_t slot : slots) {
-                            (void)pool_->repack_expert_slot_soa(l, slot);
-                        }
-                    });
-                }
             }
+            auto batch = submit_expert_loads(
+                l, items, /*ring_side=*/0u, /*high_priority=*/true,
+                slots.empty() ? std::function<void(bool)>{}
+                              : std::function<void(bool)>{
+                                    [this, l, slots = std::move(slots)](bool ok) {
+                                        if (!ok) return;
+                                        for (const std::uint32_t slot : slots) {
+                                            (void)pool_->repack_expert_slot_soa(l, slot);
+                                        }
+                                    }});
             pending_admit_batches_.push_back(std::move(batch));
             admitted += items.size();
         }
