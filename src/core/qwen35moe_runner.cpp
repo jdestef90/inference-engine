@@ -1868,10 +1868,15 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 auto batch = submit_expert_loads(
                     l, items, 0, false,
                     [this, ev, l, soa_slots = std::move(soa_slots)](bool ok) {
-                        if (ok) {
-                            for (const std::uint32_t slot : soa_slots) {
-                                (void)pool_->repack_expert_slot_soa(l, slot);
+                        try {
+                            if (ok) {
+                                for (const std::uint32_t slot : soa_slots) {
+                                    (void)pool_->repack_expert_slot_soa(l, slot);
+                                }
                             }
+                        } catch (...) {
+                            shared_event_.signal(ev);
+                            throw;
                         }
                         shared_event_.signal(ev);
                     });

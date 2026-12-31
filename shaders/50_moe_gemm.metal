@@ -26,6 +26,9 @@ struct MoEParams {
     uint down_wtype;
 };
 
+constant uint kMoEFlagCacheIsSoA = 16u;
+constant uint kMoEFlagStagingIsSoA = 64u;
+
 // GPU router finalize: consumes the top-k candidates the top-k shader selected
 // from the router logits, writes expert ids and softmax weights, resolves each
 // routed expert to its slot-table row offset, and reports whether any routed
@@ -3479,7 +3482,8 @@ kernel void moe_count_and_bin(device const uint* topk_ids [[buffer(0)]],
 }
 
 inline bool moe_slot_is_soa(uint flags, uint pool_id) {
-    return pool_id == 0u ? ((flags & 16u) != 0u) : ((flags & 64u) != 0u);
+    return pool_id == 0u ? ((flags & kMoEFlagCacheIsSoA) != 0u)
+                         : ((flags & kMoEFlagStagingIsSoA) != 0u);
 }
 
 // Gate/Up staging macros. The weight rows come from the routed expert's slot;

@@ -655,7 +655,7 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
                                            sb, s.off_shared_out, M, s.d, /*io_is_f16=*/true);
     barrier("shexp_scale");
 
-    if (!use_async_overlap && residency.wait_experts) {
+    if (residency.wait_experts) {
         if (prof.enabled()) prof.start();
         residency.wait_experts();
         if (prof.enabled()) prof.lap(mode + "ssm.io_wait");
