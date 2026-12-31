@@ -673,6 +673,121 @@ TEST_SUITE("ExpertStreamer") {
         std::filesystem::remove(path);
     }
 
+    TEST_CASE("Batch::wait blocks until the completion callback finishes (#362)") {
+        // Mode-B SoA repacking runs inside the completion callback on an I/O
+        // worker. wait_experts()/drain must not return (and let the GPU, the
+        // next layer's cache admission, or runner destruction proceed) while
+        // that repack is still running.
+        const auto path = std::filesystem::temp_directory_path() / "m1infer_streamer_wait_cb_test.bin";
+        {
+            std::ofstream out(path, std::ios::binary);
+            std::vector<std::uint8_t> data(64 * 1024, 0xCD);
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        }
+        ExpertStreamer streamer(path, 2);
+        std::vector<std::uint8_t> buf(64 * 1024, 0);
+        auto batch = streamer.submit({{0, buf.data(), buf.size()}});
+        std::atomic<bool> cb_started{false};
+        std::atomic<bool> cb_release{false};
+        std::atomic<bool> cb_done{false};
+        batch.set_on_complete([&]() {
+            cb_started.store(true);
+            while (!cb_release.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            cb_done.store(true);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!cb_started.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        REQUIRE(cb_started.load());
+        std::atomic<bool> wait_returned{false};
+        std::thread waiter([&]() {
+            batch.wait();
+            wait_returned.store(true);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        CHECK_FALSE(wait_returned.load()); // callback still running: wait must block
+        CHECK_FALSE(cb_done.load());
+        cb_release.store(true);
+        waiter.join();
+        CHECK(wait_returned.load());
+        CHECK(cb_done.load());
+        std::filesystem::remove(path);
+    }
+
+    TEST_CASE("Batch completion callback exception is captured and rethrown by wait (#362)") {
+        // A throwing repack callback must neither terminate the worker thread
+        // nor vanish: wait() is the CPU sync point and must surface it.
+        const auto path = std::filesystem::temp_directory_path() / "m1infer_streamer_cb_exc_test.bin";
+        {
+            std::ofstream out(path, std::ios::binary);
+            std::vector<std::uint8_t> data(64 * 1024, 0xEF);
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        }
+        ExpertStreamer streamer(path, 2);
+        std::vector<std::uint8_t> buf(64 * 1024, 0);
+        auto batch = streamer.submit({{0, buf.data(), buf.size()}});
+        std::atomic<int> fired{0};
+        batch.set_on_complete([&]() {
+            fired.fetch_add(1);
+            throw std::runtime_error("repack boom");
+        });
+        CHECK_THROWS_AS(batch.wait(), std::runtime_error);
+        CHECK(fired.load() == 1);
+        // The worker survived: a later batch still completes and waits cleanly.
+        auto next = streamer.submit({{0, buf.data(), buf.size()}});
+        next.wait();
+        std::filesystem::remove(path);
+    }
+
+    TEST_CASE("pre-registered submit callback fires on a worker thread exactly once (#362)") {
+        // Mode-B admissions register the repack callback at submit time so it
+        // can never fire (and repack) on the calling/main thread when a fast
+        // batch finishes before a late set_on_complete registration.
+        const auto path = std::filesystem::temp_directory_path() / "m1infer_streamer_prereg_test.bin";
+        {
+            std::ofstream out(path, std::ios::binary);
+            std::vector<std::uint8_t> data(64 * 1024, 0x99);
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        }
+        ExpertStreamer streamer(path, 2);
+        std::vector<std::uint8_t> buf(64 * 1024, 0);
+        const std::thread::id main_tid = std::this_thread::get_id();
+        std::atomic<int> fired{0};
+        std::atomic<bool> on_worker{false};
+        auto batch = streamer.submit({{0, buf.data(), buf.size()}}, false, [&](bool) {
+            on_worker.store(std::this_thread::get_id() != main_tid);
+            fired.fetch_add(1);
+        });
+        batch.wait();
+        CHECK(fired.load() == 1);
+        CHECK(on_worker.load());
+        std::filesystem::remove(path);
+    }
+
+    TEST_CASE("Batch I/O error propagates through wait and callback fires once (#362)") {
+        const auto path = std::filesystem::temp_directory_path() / "m1infer_streamer_ioerr_test.bin";
+        {
+            std::ofstream out(path, std::ios::binary);
+            std::vector<std::uint8_t> data(64 * 1024, 0x42);
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        }
+        ExpertStreamer streamer(path, 2);
+        std::vector<std::uint8_t> buf(64 * 1024, 0);
+        auto batch = streamer.submit({{8ULL * 1024 * 1024, buf.data(), buf.size()}});
+        std::atomic<int> fired{0};
+        batch.set_on_complete([&]() { fired.fetch_add(1); });
+        CHECK_THROWS_AS(batch.wait(), std::runtime_error);
+        CHECK(fired.load() == 1);
+        std::filesystem::remove(path);
+    }
+
     TEST_CASE("submit-time completion callback always runs on a worker, wait() "
               "joins it, and errors/throws/destruction drain cleanly (#361)") {
         // #361 (Qwen3.6 Mode-B SoA repack): the callback registered at submit

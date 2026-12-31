@@ -268,9 +268,20 @@ Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
     }
     try {
         reap_deferred();
-        drain_pending_admits();
     } catch (...) {
         // A destructor must not throw; the deferred buffer is released anyway.
+    }
+    try {
+        wait_experts();
+    } catch (...) {
+    }
+    try {
+        drain_prefetch();
+    } catch (...) {
+    }
+    try {
+        drain_pending_admits();
+    } catch (...) {
     }
     shutdown_ple_worker();
     ple_staging_.release();
@@ -825,17 +836,30 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
             }
         }
         const std::uint64_t ev = shared_event_.next_value();
-        pending_batch_ = submit_expert_loads(layer, loads, 0u);
-        if (!soa_slots.empty()) {
-            pending_batch_.set_on_complete([this, ev, layer, slots = std::move(soa_slots)]() {
-                for (const std::uint32_t slot : slots) {
-                    (void)pool_->repack_expert_slot_soa(layer, slot);
+        // Mode-B on-admission SoA repacking runs on the I/O worker that
+        // finishes the batch, registered at submit time so it can never fall
+        // back to the main thread (#362). The shared event is signalled only
+        // after every repack, so Wave-2 GPU work consumes repacked slots;
+        // Batch::wait() additionally blocks until this callback finishes, so
+        // wait_experts() drains can never race the repack. A repack failure
+        // still signals (the GPU must not hang) and is rethrown by wait().
+        pending_batch_ = submit_expert_loads(
+            layer, loads, 0u, [this, ev, layer, slots = std::move(soa_slots)](bool ok) mutable {
+                std::exception_ptr repack_error;
+                if (ok) {
+                    try {
+                        for (const std::uint32_t slot : slots) {
+                            (void)pool_->repack_expert_slot_soa(layer, slot);
+                        }
+                    } catch (...) {
+                        repack_error = std::current_exception();
+                    }
                 }
                 shared_event_.signal(ev);
+                if (repack_error) {
+                    std::rethrow_exception(repack_error);
+                }
             });
-        } else {
-            pending_batch_.set_on_complete([this, ev]() { shared_event_.signal(ev); });
-        }
         pending_io_event_ = ev;
         pending_stream_ = true;
     } else {
@@ -995,7 +1019,8 @@ void Qwen4ExpMetalRunner::defer_command(void* cmd, std::string_view stage) {
 }
 
 ExpertStreamer::Batch Qwen4ExpMetalRunner::submit_expert_loads(
-    std::uint32_t layer, const std::vector<ExpertLoadItem>& items, std::uint32_t ring_side) {
+    std::uint32_t layer, const std::vector<ExpertLoadItem>& items, std::uint32_t ring_side,
+    std::function<void(bool)> on_complete) {
     std::vector<ExpertStreamer::Job> jobs;
     const auto& pack = pool_->weight_pack();
     const std::uint64_t stride = pool_->slot_stride_bytes();
@@ -1019,7 +1044,7 @@ ExpertStreamer::Batch Qwen4ExpMetalRunner::submit_expert_loads(
         auto expert_jobs = expert_stream_jobs(*ext, pack.is_m1pack(), dst);
         jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
     }
-    return pool_->streamer().submit(std::move(jobs));
+    return pool_->streamer().submit(std::move(jobs), false, std::move(on_complete));
 }
 
 void Qwen4ExpMetalRunner::plan_scratch() {
@@ -3991,21 +4016,22 @@ std::size_t Qwen4ExpMetalRunner::admit_accepted_verify_experts(std::uint32_t acc
             // Stream real expert weights + background SoA repack asynchronously
             // so I/O overlaps with rollback and the next draft round; drained
             // before the next target verify/decode reads ExpertCache.
-            auto batch = submit_expert_loads(l, items, /*ring_side=*/0u);
+            std::vector<std::uint32_t> slots;
             if (pool_->soa_repack_enabled()) {
-                std::vector<std::uint32_t> slots;
                 slots.reserve(items.size());
                 for (const auto& it : items) {
                     if (it.pool_id == 0u) slots.push_back(it.slot_index);
                 }
-                if (!slots.empty()) {
-                    batch.set_on_complete([this, l, slots = std::move(slots)]() {
-                        for (const std::uint32_t slot : slots) {
-                            (void)pool_->repack_expert_slot_soa(l, slot);
-                        }
-                    });
-                }
             }
+            // Repack on the finishing I/O worker (#362); drain_pending_admits
+            // -> Batch::wait() blocks until the callback has finished.
+            auto batch = submit_expert_loads(
+                l, items, /*ring_side=*/0u, [this, l, slots = std::move(slots)](bool ok) mutable {
+                    if (!ok) return;
+                    for (const std::uint32_t slot : slots) {
+                        (void)pool_->repack_expert_slot_soa(l, slot);
+                    }
+                });
             pending_admit_by_layer_[l] = std::move(batch);
             has_pending_admits_ = true;
             admitted += items.size();
@@ -4681,13 +4707,25 @@ void Qwen4ExpMetalRunner::run_nextn_body_metal_on_device(
                 }
             }
             if (!loads.empty()) {
-                auto batch = submit_expert_loads(nextn_.layer_idx, loads, 0u);
-                batch.wait();
+                // SoA repacking runs on the finishing I/O worker (#362);
+                // batch.wait() blocks until it completes, before the GPU
+                // dispatch below consumes the slots.
+                std::vector<std::uint32_t> soa_slots;
                 if (nextn_soa) {
+                    soa_slots.reserve(loads.size());
                     for (const auto& it : loads) {
-                        (void)pool_->repack_expert_slot_soa(nextn_.layer_idx, it.slot_index);
+                        soa_slots.push_back(it.slot_index);
                     }
                 }
+                auto batch = submit_expert_loads(
+                    nextn_.layer_idx, loads, 0u,
+                    [this, slots = std::move(soa_slots)](bool ok) mutable {
+                        if (!ok) return;
+                        for (const std::uint32_t slot : slots) {
+                            (void)pool_->repack_expert_slot_soa(nextn_.layer_idx, slot);
+                        }
+                    });
+                batch.wait();
             }
         }
     } else {

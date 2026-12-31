@@ -1466,6 +1466,212 @@ TEST_SUITE("DenseKernels") {
         }
     }
 
+    // #368: the pipelined dense prefill GEMM (the half-MMA path encode_gemm
+    // selects for M > 64 with FP16 activations) must keep cosine >= 0.9999
+    // parity against the FP32 reference (weights half-rounded for the
+    // half-operand path, as in the half-MMA case above) across aligned and
+    // unaligned M, N, K for Q8_0, F16, IQ4_NL, and IQ4_XS. F16 additionally
+    // covers K values that are not a multiple of the 32-wide K tile, which
+    // exercises the pipeline's tail iteration; the quantized formats carry
+    // block-aligned K by construction.
+    TEST_CASE("GEMM pipelined prefill parity Q8_0/F16/IQ4_NL/IQ4_XS (#368)") {
+        TestEnv env;
+
+        struct GemmShape {
+            std::uint32_t M;
+            std::uint32_t N;
+            std::uint32_t K;
+        };
+        const QuantType qtypes[] = {
+            QuantType::Q8_0, QuantType::F16, QuantType::IQ4_NL, QuantType::IQ4_XS,
+        };
+        // K is a multiple of 256 so every format accepts the same shape.
+        const GemmShape shapes[] = {
+            {65, 33, 256},    // M unaligned, crosses one 64-row tile; N < BN
+            {67, 17, 512},    // N below one tile
+            {129, 65, 512},   // M crosses two tiles plus a ragged row block
+            {257, 131, 256},  // M crosses four tiles plus one row; N unaligned
+            {256, 192, 768},  // aligned, three K blocks
+        };
+        const GemmShape f16_k_shapes[] = {
+            {65, 33, 37},   // K not a multiple of the 32-wide K tile
+            {129, 65, 100}, // ragged K spanning four tiles
+            {257, 65, 63},  // ragged K, two tiles
+        };
+
+        auto run_case = [&](QuantType qt, const GemmShape& s, bool c_f16) {
+            INFO("QuantType=" << static_cast<int>(qt) << " M=" << s.M
+                              << " N=" << s.N << " K=" << s.K
+                              << " c_f16=" << c_f16);
+            const auto qdata = make_random_quant(
+                qt, s.N, s.K, 36800 + static_cast<int>(qt) * 131 + s.M * 7 + s.K);
+            const auto a_f32 = make_random_f32(
+                static_cast<std::size_t>(s.M) * s.K, 36900 + s.M, 0.5f);
+            std::vector<std::uint16_t> a_f16(a_f32.size());
+            std::vector<float> a_f16_f32(a_f32.size());
+            for (std::size_t i = 0; i < a_f32.size(); ++i) {
+                a_f16[i] = f32_to_f16(a_f32[i]);
+                a_f16_f32[i] = f16_to_f32(a_f16[i]);
+            }
+
+            // M > 64 dispatches the half-operand kernel, whose arithmetic
+            // rounds dequantized weights to half; mirror that in the
+            // reference (F16 weights are already exact halves).
+            std::vector<float> w_half_f32(qdata.ref_f32.size());
+            for (std::size_t i = 0; i < qdata.ref_f32.size(); ++i) {
+                w_half_f32[i] = f16_to_f32(f32_to_f16(qdata.ref_f32[i]));
+            }
+            std::vector<float> c_ref(static_cast<std::size_t>(s.M) * s.N, 0.0f);
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                        static_cast<int>(s.M), static_cast<int>(s.N),
+                        static_cast<int>(s.K), 1.0f, a_f16_f32.data(),
+                        static_cast<int>(s.K), w_half_f32.data(),
+                        static_cast<int>(s.K), 0.0f, c_ref.data(),
+                        static_cast<int>(s.N));
+
+            const std::size_t c_elem = c_f16 ? sizeof(std::uint16_t) : sizeof(float);
+            ZeroCopyBuffer w_buf(qdata.bytes.size());
+            ZeroCopyBuffer a_buf(a_f16.size() * sizeof(std::uint16_t));
+            ZeroCopyBuffer c_buf(c_ref.size() * c_elem);
+            std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+            std::memcpy(a_buf.contents(), a_f16.data(),
+                        a_f16.size() * sizeof(std::uint16_t));
+
+            void* cmd = env.kernels.new_command_buffer();
+            env.kernels.encode_gemm(cmd, qt, w_buf.native_buffer(), 0,
+                                    a_buf.native_buffer(), 0,
+                                    c_buf.native_buffer(), 0, s.M, s.N, s.K,
+                                    /*a_is_f16=*/true, c_f16);
+            env.kernels.commit_and_wait(cmd);
+
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            float max_diff = 0.0f;
+            for (std::size_t i = 0; i < c_ref.size(); ++i) {
+                const float got = c_f16
+                    ? f16_to_f32(static_cast<const std::uint16_t*>(c_buf.contents())[i])
+                    : static_cast<const float*>(c_buf.contents())[i];
+                const float tol = 3e-2f + 3e-3f * std::abs(c_ref[i]);
+                CHECK(std::abs(got - c_ref[i]) <= tol);
+                max_diff = std::max(max_diff, std::abs(got - c_ref[i]));
+                dot += static_cast<double>(got) * static_cast<double>(c_ref[i]);
+                na += static_cast<double>(got) * static_cast<double>(got);
+                nb += static_cast<double>(c_ref[i]) * static_cast<double>(c_ref[i]);
+            }
+            const double cos_sim =
+                (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 1.0;
+            INFO("cosine=" << cos_sim << " max_diff=" << max_diff);
+            CHECK(cos_sim >= 0.9999);
+        };
+
+        for (QuantType qt : qtypes) {
+            for (const auto& s : shapes) run_case(qt, s, /*c_f16=*/true);
+            // FP32 output exercises the shared epilogue's float store on the
+            // pipelined path.
+            run_case(qt, shapes[0], /*c_f16=*/false);
+        }
+        for (const auto& s : f16_k_shapes) {
+            run_case(QuantType::F16, s, /*c_f16=*/true);
+            run_case(QuantType::F16, s, /*c_f16=*/false);
+        }
+    }
+
+    // #368 microbenchmark: pipelined dense prefill GEMM throughput for the
+    // formats this ticket modifies, swept over M = 256..4096 (plus M = 8 as
+    // the small-M regression sentinel). Print-only like the other GEMM
+    // microbenchmarks: median-of-3 GPU-timestamp windows, contended trials
+    // marked instead of gated. Before/after TFLOP/s is judged from these
+    // printed rows (and recorded in docs/benchmarks/gemm-throughput.md).
+    TEST_CASE("GEMM pipelined prefill throughput M=256..4096 (#368) [perf]") {
+        TestEnv env;
+
+        struct Shape {
+            std::uint32_t M;
+            std::uint32_t N;
+            std::uint32_t K;
+            int iters;
+            const char* label;
+        };
+        const Shape shapes[] = {
+            {4096, 4096, 4096, 1, "prefill"},
+            {1024, 4096, 4096, 2, "prefill"},
+            {256, 4096, 4096, 8, "prefill"},
+            {8, 4096, 4096, 32, "small-M"},
+        };
+        const QuantType qtypes[] = {
+            QuantType::Q8_0, QuantType::F16, QuantType::IQ4_NL, QuantType::IQ4_XS,
+        };
+        constexpr int kTrials = 3;
+        constexpr double kQuietLoadMax = 2.0;
+
+        for (const Shape& s : shapes) {
+            INFO("Shape M=" << s.M << " N=" << s.N << " K=" << s.K);
+            ZeroCopyBuffer a_buf(static_cast<std::size_t>(s.M) * s.K * sizeof(std::uint16_t));
+            ZeroCopyBuffer c_buf(static_cast<std::size_t>(s.M) * s.N * sizeof(std::uint16_t));
+            std::memset(a_buf.contents(), 0, a_buf.size());
+            std::memset(c_buf.contents(), 0, c_buf.size());
+
+            auto encode_window = [&](QuantType qt, ZeroCopyBuffer& w, int n) {
+                void* cmd = env.kernels.new_command_buffer();
+                for (int it = 0; it < n; ++it) {
+                    env.kernels.encode_gemm(cmd, qt, w.native_buffer(), 0,
+                                            a_buf.native_buffer(), 0,
+                                            c_buf.native_buffer(), 0,
+                                            s.M, s.N, s.K, true, true);
+                }
+                return cmd;
+            };
+
+            for (QuantType qt : qtypes) {
+                const auto wbytes = make_bench_weight(
+                    qt, s.N, s.K, 368000 + static_cast<std::uint32_t>(qt));
+                REQUIRE(!wbytes.empty());
+                ZeroCopyBuffer w_buf(wbytes.size());
+                std::memcpy(w_buf.contents(), wbytes.data(), wbytes.size());
+
+                env.kernels.commit_and_wait(encode_window(qt, w_buf, s.iters));
+
+                std::vector<double> tflops_samples;
+                std::vector<double> bw_samples;
+                std::vector<double> load_samples;
+                int contended = 0;
+                for (int t = 0; t < kTrials; ++t) {
+                    const double load = load_average_1m();
+                    const double gpu_ms = env.kernels.commit_and_wait_gpu_ms(
+                        encode_window(qt, w_buf, s.iters));
+                    REQUIRE(gpu_ms > 0.0);
+                    load_samples.push_back(load);
+                    if (load > kQuietLoadMax) {
+                        ++contended;
+                        continue;
+                    }
+                    const double sec = gpu_ms * 1e-3;
+                    const double flops = 2.0 * s.M * s.N * s.K * s.iters;
+                    tflops_samples.push_back((flops / sec) / 1e12);
+                    bw_samples.push_back(
+                        (static_cast<double>(wbytes.size()) * s.iters / sec) / 1e9);
+                }
+
+                const auto tf = summarize_samples(tflops_samples);
+                const auto bw = summarize_samples(bw_samples);
+                const auto ld = summarize_samples(load_samples);
+                const char* status = (contended == 0)
+                    ? "OK"
+                    : (tflops_samples.empty() ? "INVALID" : "PROVISIONAL");
+                std::cout << "[GEMM #368] " << s.label
+                          << " M=" << s.M << " N=" << s.N << " K=" << s.K
+                          << " format=" << quant_type_name(qt)
+                          << " load=" << ld.max
+                          << " trials=" << tflops_samples.size() << "/" << kTrials
+                          << " " << status << "\n"
+                          << "       TFLOP/s  min=" << tf.min << " median=" << tf.median
+                          << " max=" << tf.max << " cv=" << (tf.cv * 100.0) << "%\n"
+                          << "       wGB/s    min=" << bw.min << " median=" << bw.median
+                          << " max=" << bw.max << " cv=" << (bw.cv * 100.0) << "%\n";
+                CHECK((tflops_samples.empty() || tf.median > 0.0));
+            }
+        }
+    }
+
     // Hardware-throughput microbenchmark, not a correctness gate: tagged
     // [perf] so it runs only with -DM1INFER_PERF_TESTS=ON (#79). It reports
     // TFLOP/s and effective weight bandwidth for every supported format at
