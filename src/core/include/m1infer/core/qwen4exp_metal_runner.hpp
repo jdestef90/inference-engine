@@ -3,6 +3,7 @@
 #include <m1infer/core/spec_policy.hpp>
 
 #include <m1infer/core/expert_streamed_loader.hpp>
+#include <m1infer/core/qwen4exp_ple.hpp>
 #include <m1infer/core/gdn_rollback.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/moe_topk_pruning.hpp>
@@ -190,6 +191,13 @@ public:
     // verify batch's token IDs are known and waits only immediately before each
     // PLE sublayer consumes its rows. Disable to compare against synchronous
     // gathering.
+    // Reused flat FP16 PLE prefill staging (#369): ledger reservation held by
+    // the staging buffer and its grow-allocation count (steady-state chunks
+    // allocate nothing).
+    std::size_t ple_prefill_staging_reserved_bytes() const {
+        return static_cast<std::size_t>(ple_staging_.ledger_reserved_bytes());
+    }
+    std::uint64_t ple_prefill_staging_allocations() const { return ple_staging_.allocations(); }
     void set_async_ple_gather(bool enabled) { async_ple_gather_ = enabled; }
     bool async_ple_gather() const { return async_ple_gather_; }
     std::uint64_t async_ple_gather_jobs() const { return async_ple_gather_jobs_; }
@@ -508,24 +516,24 @@ private:
         std::vector<float>* out_logits,
         std::int32_t* out_top1 = nullptr);
 
-    // Host-side PLE helpers. Rows come through the attached PleTableCache when
-    // present, otherwise straight from the model file; the table is never
-    // pinned dense.
-    void gather_ple_rows(std::span<const std::uint64_t> rows, std::uint32_t row_elems,
-                         std::vector<float>& out) const;
+    // Host-side PLE helpers (#369). Gathered rows land in the reused flat
+    // FP16 `ple_staging_` ([tokens, ple_dim] values + [tokens, ple_heads]
+    // row indices) with zero per-token heap allocations; rows come through
+    // the attached PleTableCache (one fetch for the whole chunk) when
+    // present, otherwise straight from the model file, and the table is
+    // never pinned dense. Multi-token gathers (T >= 32) dequantize rows in
+    // parallel into disjoint staging rows.
     void gather_ple_embeddings(const std::vector<std::int32_t>& seq,
                                std::uint32_t start_pos,
-                               std::uint32_t n_tokens,
-                               std::vector<std::vector<float>>& out) const;
+                               std::uint32_t n_tokens) const;
     void start_async_ple_gather(std::vector<std::int32_t> seq,
                                 std::uint32_t start_pos,
-                                std::uint32_t n_tokens,
-                                std::vector<std::vector<float>>& out);
+                                std::uint32_t n_tokens);
     void wait_async_ple_gather(bool rethrow = true);
     void drain_async_ple_gather() noexcept;
     void shutdown_ple_worker() noexcept;
+    // Consumes the gathered FP16 rows in `ple_staging_` ([n_tokens, ple_dim]).
     void run_ple_sublayer(std::uint32_t layer, std::uint32_t n_tokens,
-                          const std::vector<std::vector<float>>& ple_emb,
                           std::vector<float>& conv_hist);
 
     Qwen4ExpConfig cfg_;
@@ -620,6 +628,11 @@ private:
     std::uint64_t scratch_reserved_ = 0;
     GdnRollbackSnapshot rollback_snapshot_;
     GdnReplayRollback replay_rollback_;
+    // Reused PLE prefill staging (rows + FP16 values), ledger-accounted in
+    // Scratch; mutable because the const gather helpers fill it (including
+    // from the async PLE worker). Released in the destructor body after the
+    // worker drains, and again (idempotently) by its own destructor.
+    mutable PlePrefillStagingBuffer ple_staging_;
     bool verify_no_admit_ = false;
     bool verify_record_replay_ = false;
     std::vector<std::vector<std::uint32_t>> verify_routed_ids_;

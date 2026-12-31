@@ -1646,6 +1646,153 @@ TEST_CASE("qwen4exp deferred_miss_decode warm small-M verify chaining with Repla
     }
 }
 
+TEST_CASE("qwen4exp Metal PLE prefill staging is reused FP16, ledger-tracked, parallel-identical, and leak-free (#369)") {
+    auto file = write_model("m1infer_qwen4exp_metal_ple_staging_369", make_model());
+    const auto pack = WeightPack::open(file.path);
+
+    // T=64 single chunk exercises the parallel gather path (T >= 32).
+    const std::vector<std::int32_t> prompt = token_seq(64);
+
+    Qwen4ExpRunner oracle(pack);
+    auto oracle_state = oracle.create_forward_state(256);
+    const auto want = oracle.eval_logits_f32(prompt, oracle_state, 0);
+
+    const auto bound = Qwen4ExpWeights::bind(pack);
+    const auto* table = bound.find("per_layer_token_embd.weight");
+    REQUIRE(table != nullptr);
+    REQUIRE(table->n_dims >= 2);
+    REQUIRE(table->dims[1] > 0);
+    PleTableLayout layout;
+    layout.path = pack.shard_path(table->shard);
+    layout.file_offset = table->file_offset;
+    layout.table_rows = table->dims[1];
+    layout.row_bytes = table->byte_size / table->dims[1];
+    layout.rows_per_block = 8;
+
+    std::vector<float> reference;
+    for (bool use_cache : {false, true}) {
+        for (bool async_ple : {false, true}) {
+            INFO("use_cache=" << use_cache << " async_ple=" << async_ple);
+            MemoryLedger ledger(13.5);
+            {
+                ExpertStreamedLoadOptions lopts;
+                lopts.skip_dense_tensor = [](std::string_view name) {
+                    return name == "per_layer_token_embd.weight";
+                };
+                lopts.expert_cache_capacity_bytes_override = 1u << 20;
+                auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+                Qwen4ExpMetalRunnerOptions ropts;
+                ropts.no_shader_cache = true;
+                ropts.max_chunk_tokens = 64;
+                Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+                runner.set_async_ple_gather(async_ple);
+                CHECK(runner.ple_prefill_staging_reserved_bytes() == 0u);
+
+                const std::uint64_t capacity = layout.slot_bytes() * layout.block_count();
+                std::vector<std::uint8_t> backing(static_cast<std::size_t>(capacity), 0);
+                std::unique_ptr<PleTableCache> cache;
+                if (use_cache) {
+                    cache = std::make_unique<PleTableCache>(layout, backing.data(), capacity,
+                                                             ledger);
+                    runner.attach_ple_cache(cache.get());
+                }
+
+                auto state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+                const auto got = runner.eval_logits_f32(prompt, state, 0);
+
+                // The flat FP16 staging buffer + row table are allocated once,
+                // ledger-accounted in Scratch, and sized for the whole chunk.
+                const std::uint64_t want_staging =
+                    page_align(64u * kPleDim * sizeof(std::uint16_t)) +
+                    page_align(64u * kPleHeads * sizeof(std::uint64_t));
+                CHECK(runner.ple_prefill_staging_reserved_bytes() == want_staging);
+                CHECK(ledger.usage(LedgerCategory::Scratch).reserved_bytes >= want_staging);
+                const std::uint64_t allocs_after_first =
+                    runner.ple_prefill_staging_allocations();
+                CHECK(allocs_after_first > 0u);
+
+                // A second chunk over a fresh state reuses the same storage:
+                // zero new staging allocations, bitwise-identical logits.
+                auto state2 = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+                const auto got2 = runner.eval_logits_f32(prompt, state2, 0);
+                CHECK(runner.ple_prefill_staging_allocations() == allocs_after_first);
+                CHECK(runner.ple_prefill_staging_reserved_bytes() == want_staging);
+                REQUIRE(got2.size() == got.size());
+                for (std::size_t i = 0; i < got.size(); ++i) CHECK(got2[i] == got[i]);
+
+                // Tight parity vs the FP32 CPU oracle (the gathered rows now
+                // round through FP16 staging), exact greedy top-1.
+                REQUIRE(got.size() == want.size());
+                const double cos = cosine(got, want);
+                CHECK_MESSAGE(cos >= 0.9999, "cosine=" << cos);
+                CHECK(argmax(got) == argmax(want));
+
+                if (reference.empty()) {
+                    reference = got;
+                } else {
+                    // Sync/async and cached/uncached gathers are bitwise
+                    // identical: parallelism changes scheduling, not values.
+                    REQUIRE(got.size() == reference.size());
+                    for (std::size_t i = 0; i < got.size(); ++i) CHECK(got[i] == reference[i]);
+                }
+
+                if (use_cache) {
+                    runner.attach_ple_cache(nullptr);
+                    cache->trim(cache->stats().resident_bytes);
+                    cache.reset();
+                }
+            }
+            CHECK(ledger.reserved_bytes() == 0u);
+        }
+    }
+
+    // A failed gather (mismatched cache geometry) drains the async worker,
+    // leaves the staging buffer reusable, and releases everything on
+    // destruction: 0 leaked Memory Ledger bytes on abort or destruction.
+    {
+        MemoryLedger ledger(13.5);
+        {
+            ExpertStreamedLoadOptions lopts;
+            lopts.skip_dense_tensor = [](std::string_view name) {
+                return name == "per_layer_token_embd.weight";
+            };
+            lopts.expert_cache_capacity_bytes_override = 1u << 20;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+            Qwen4ExpMetalRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            ropts.max_chunk_tokens = 64;
+            Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
+            runner.set_async_ple_gather(true);
+
+            PleTableLayout bad = layout;
+            bad.table_rows = layout.table_rows - 1;
+            const std::uint64_t capacity = bad.slot_bytes() * bad.block_count();
+            std::vector<std::uint8_t> backing(static_cast<std::size_t>(capacity), 0);
+            PleTableCache cache(bad, backing.data(), capacity, ledger);
+            runner.attach_ple_cache(&cache);
+
+            auto state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+            CHECK_THROWS_AS(runner.eval_logits_f32(prompt, state, 0), std::runtime_error);
+            const std::uint64_t allocs_after_throw = runner.ple_prefill_staging_allocations();
+
+            runner.attach_ple_cache(nullptr);
+            auto state2 = runner.create_state(256, m1infer::metal::KvQuantType::F16);
+            const auto got = runner.eval_logits_f32(prompt, state2, 0);
+            CHECK(got.size() == want.size());
+            CHECK(runner.ple_prefill_staging_allocations() == allocs_after_throw);
+            REQUIRE(got.size() == reference.size());
+            for (std::size_t i = 0; i < got.size(); ++i) CHECK(got[i] == reference[i]);
+        }
+        CHECK(ledger.reserved_bytes(LedgerCategory::Weights) == 0u);
+        CHECK(ledger.reserved_bytes(LedgerCategory::Caches) == 0u);
+        CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) == 0u);
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == 0u);
+        CHECK(ledger.reserved_bytes() == 0u);
+    }
+}
+
 TEST_CASE("qwen4exp Metal async PLE gather is bit-identical to sync across decode, verify, rollback, and cache (#354)") {
     auto file = write_model("m1infer_qwen4exp_metal_async_ple_354", make_model());
     const auto pack = WeightPack::open(file.path);
