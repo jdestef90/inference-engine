@@ -2568,6 +2568,7 @@ void Qwen4ExpMetalRunner::run_ssm_layer(std::uint32_t layer, std::uint32_t n_tok
         return std::find(last_layer_misses_.begin(), last_layer_misses_.end(), eid) !=
                last_layer_misses_.end();
     };
+    res.on_split_wave_dispatch = [this]() { ++mode_b_split_wave_dispatches_; };
     res.moe_topk = &moe_topk_;
     res.n_layers = n_trunk_;
 
@@ -2858,14 +2859,18 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     if (prof.enabled()) prof.lap(mode + "moe.expert_prepare");
 
     // Second command buffer: shared expert + routed MoE -> HC update (FFN).
-    if (n_tokens <= 8) {
+    // Mode-B async split-wave overlap runs for both small-M (n_tokens <= 8)
+    // and medium Mode-B turns (n_tokens >= 9 below the adaptive Mode-A cutoff,
+    // where prepare_experts leaves pending_io_event_ non-zero; #364).
+    const bool can_join_ffn = (n_tokens <= 8);
+    if (pending_io_event_ != 0u) {
         const TensorSlice shexp_projs[2] = {lv.shexp_gate, lv.shexp_up};
         const std::size_t shexp_y[2] = {off_shexp_gate_, off_shexp_up_};
         const std::uint32_t fwd_k =
             (n_tokens == 1u && layer_k > 0u && layer_k < cfg_.top_k_experts)
                 ? layer_k
                 : cfg_.top_k_experts;
-        if (pending_io_event_ != 0u) {
+        {
             const std::uint64_t io_ev = pending_io_event_;
             bool split_waves = false;
             {
@@ -2913,6 +2918,7 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
                                                   sb, off_shared_out_, n_tokens, d,
                                                   /*io_is_f16=*/true);
             if (split_waves) {
+                ++mode_b_split_wave_dispatches_;
                 kernels_.encode_barrier(enc);
                 moe_kernels_.encode_moe_forward(
                     enc, to_metal_quant(lv.ssm.expert_layout.gate_type),
@@ -2986,12 +2992,23 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
                     enc, hcfg, lv.hc_ffn, streams_.native_buffer(), sb, n_tokens, 0, off_moe_out_);
             }
             if (prof.enabled()) prof.lap(mode + "ffn.hc_update_encode");
-            if (joined_cmd_ != nullptr) reap_deferred();
-            joined_cmd_ = cmd2;
-            joined_enc_ = enc;
+            if (can_join_ffn) {
+                if (joined_cmd_ != nullptr) reap_deferred();
+                joined_cmd_ = cmd2;
+                joined_enc_ = enc;
+            } else {
+                kernels_.end_compute_encoder(enc);
+                if (prof.enabled()) {
+                    prof.lap_gpu(mode + "attn.wave2_gpu", kernels_.commit_and_wait_gpu_ms(cmd2));
+                } else {
+                    kernels_.commit_and_wait(cmd2);
+                }
+            }
             return;
         }
+    }
 
+    if (can_join_ffn) {
         // All-hit Phase 2: leave cmd and enc open so layer l+1 appends its Phase 1 directly.
         cmd = kernels_.new_command_buffer();
         enc = kernels_.begin_concurrent_compute_encoder(cmd);
@@ -3069,19 +3086,26 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
     // If this call owns elastic_staging_, drain joined/deferred GPU work and
-    // async expert I/O BEFORE elastic_reset releases the staging slots.
+    // async expert I/O BEFORE elastic_reset releases the staging slots. Also
+    // drain on exception unwinding so Wave 1/Wave 2 events and pending I/O
+    // batches never leak or deadlock on abort/error (#364).
     struct JoinedDrain {
         Qwen4ExpMetalRunner* self;
         bool own;
+        int uncaught;
         ~JoinedDrain() {
-            if (own) {
+            if (own || std::uncaught_exceptions() > uncaught) {
                 try {
                     self->reap_deferred();
                 } catch (...) {
                 }
+                try {
+                    self->wait_experts();
+                } catch (...) {
+                }
             }
         }
-    } joined_drain{this, use_elastic};
+    } joined_drain{this, use_elastic, std::uncaught_exceptions()};
     if (mode_a) {
         start_prefetch(0, 0);
     }
@@ -3237,19 +3261,26 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32(
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
     // If this call owns elastic_staging_, drain joined/deferred GPU work and
-    // async expert I/O BEFORE elastic_reset releases the staging slots.
+    // async expert I/O BEFORE elastic_reset releases the staging slots. Also
+    // drain on exception unwinding so Wave 1/Wave 2 events and pending I/O
+    // batches never leak or deadlock on abort/error (#364).
     struct JoinedDrain {
         Qwen4ExpMetalRunner* self;
         bool own;
+        int uncaught;
         ~JoinedDrain() {
-            if (own) {
+            if (own || std::uncaught_exceptions() > uncaught) {
                 try {
                     self->reap_deferred();
                 } catch (...) {
                 }
+                try {
+                    self->wait_experts();
+                } catch (...) {
+                }
             }
         }
-    } joined_drain{this, use_elastic};
+    } joined_drain{this, use_elastic, std::uncaught_exceptions()};
 
     std::uint32_t offset = 0;
     std::uint32_t last_chunk = 0;
@@ -3422,19 +3453,26 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_and_streams_f32(
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
     // If this call owns elastic_staging_, drain joined/deferred GPU work and
-    // async expert I/O BEFORE elastic_reset releases the staging slots.
+    // async expert I/O BEFORE elastic_reset releases the staging slots. Also
+    // drain on exception unwinding so Wave 1/Wave 2 events and pending I/O
+    // batches never leak or deadlock on abort/error (#364).
     struct JoinedDrain {
         Qwen4ExpMetalRunner* self;
         bool own;
+        int uncaught;
         ~JoinedDrain() {
-            if (own) {
+            if (own || std::uncaught_exceptions() > uncaught) {
                 try {
                     self->reap_deferred();
                 } catch (...) {
                 }
+                try {
+                    self->wait_experts();
+                } catch (...) {
+                }
             }
         }
-    } joined_drain{this, use_elastic};
+    } joined_drain{this, use_elastic, std::uncaught_exceptions()};
 
     std::uint32_t offset = 0;
     std::uint32_t last_chunk = 0;
@@ -4095,19 +4133,26 @@ void Qwen4ExpMetalRunner::eval_chunk_only_f32(std::span<const std::int32_t> toke
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
     // If this call owns elastic_staging_, drain joined/deferred GPU work and
-    // async expert I/O BEFORE elastic_reset releases the staging slots.
+    // async expert I/O BEFORE elastic_reset releases the staging slots. Also
+    // drain on exception unwinding so Wave 1/Wave 2 events and pending I/O
+    // batches never leak or deadlock on abort/error (#364).
     struct JoinedDrain {
         Qwen4ExpMetalRunner* self;
         bool own;
+        int uncaught;
         ~JoinedDrain() {
-            if (own) {
+            if (own || std::uncaught_exceptions() > uncaught) {
                 try {
                     self->reap_deferred();
                 } catch (...) {
                 }
+                try {
+                    self->wait_experts();
+                } catch (...) {
+                }
             }
         }
-    } joined_drain{this, use_elastic};
+    } joined_drain{this, use_elastic, std::uncaught_exceptions()};
 
     std::uint32_t offset = 0;
     std::uint32_t last_chunk = 0;

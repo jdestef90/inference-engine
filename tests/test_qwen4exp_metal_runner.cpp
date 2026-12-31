@@ -58,7 +58,8 @@ constexpr std::uint32_t kPleEmbd = 8;
 constexpr std::uint32_t kPleDim = kPleHeads * kPleEmbd;
 constexpr std::uint32_t kVocab = 12;
 
-void write_metadata(q4test::GgufBuilder& b) {
+void write_metadata(q4test::GgufBuilder& b, std::uint32_t n_experts = kExperts,
+                    std::uint32_t top_k = 2u) {
     b.write_kv_string("general.architecture", "qwen4exp");
     b.write_kv_u32("qwen4exp.block_count", kLayers);
     b.write_kv_u32("qwen4exp.embedding_length", kD);
@@ -76,8 +77,8 @@ void write_metadata(q4test::GgufBuilder& b) {
     b.write_kv_u32("qwen4exp.ssm.group_count", 2);
     b.write_kv_u32("qwen4exp.ssm.time_step_rank", kVHeads);
     b.write_kv_u32("qwen4exp.ssm.inner_size", kInner);
-    b.write_kv_u32("qwen4exp.expert_count", kExperts);
-    b.write_kv_u32("qwen4exp.expert_used_count", 2);
+    b.write_kv_u32("qwen4exp.expert_count", n_experts);
+    b.write_kv_u32("qwen4exp.expert_used_count", top_k);
     b.write_kv_u32("qwen4exp.expert_feed_forward_length", kExpertFF);
     b.write_kv_u32("qwen4exp.expert_shared_feed_forward_length", kSharedFF);
     b.write_kv_u32("qwen4exp.hyper_connection.count", kHc);
@@ -101,7 +102,9 @@ void write_metadata(q4test::GgufBuilder& b) {
     b.write_kv_i32_array("qwen4exp.attention.compress_ratios", {0, 4});
 }
 
-std::vector<q4test::SynTensor> make_model(GgmlType expert_type = GgmlType::F32) {
+std::vector<q4test::SynTensor> make_model(GgmlType expert_type = GgmlType::F32,
+                                          std::uint32_t n_experts = kExperts,
+                                          std::uint32_t vocab = kVocab) {
     std::vector<q4test::SynTensor> ts;
     auto add = [&](std::string name, std::vector<std::uint64_t> dims) {
         ts.push_back(q4test::make_tensor(std::move(name), std::move(dims), GgmlType::F32, 0.15f));
@@ -142,8 +145,8 @@ std::vector<q4test::SynTensor> make_model(GgmlType expert_type = GgmlType::F32) 
         }
         ts.push_back(std::move(t));
     };
-    add("token_embd.weight", {kD, kVocab});
-    add("output.weight", {kD, kVocab});
+    add("token_embd.weight", {kD, vocab});
+    add("output.weight", {kD, vocab});
     add("output_hc_norm.weight", {kH});
     add("output_hc_down.weight", {kH, kLowRank});
     add("output_hc_up.weight", {kLowRank, kH});
@@ -157,11 +160,11 @@ std::vector<q4test::SynTensor> make_model(GgmlType expert_type = GgmlType::F32) 
             add(h + "down_inject.weight", {kH, kLowRank + kHc});
             add(h + "up.weight", {kLowRank, kH});
         }
-        add(p + "ffn_gate_inp.weight", {kD, kExperts});
+        add(p + "ffn_gate_inp.weight", {kD, n_experts});
         add(p + "ffn_gate_inp_shexp.weight", {kD});
-        add_expert(p + "ffn_gate_exps.weight", {kD, kExpertFF, kExperts});
-        add_expert(p + "ffn_up_exps.weight", {kD, kExpertFF, kExperts});
-        add_expert(p + "ffn_down_exps.weight", {kExpertFF, kD, kExperts});
+        add_expert(p + "ffn_gate_exps.weight", {kD, kExpertFF, n_experts});
+        add_expert(p + "ffn_up_exps.weight", {kD, kExpertFF, n_experts});
+        add_expert(p + "ffn_down_exps.weight", {kExpertFF, kD, n_experts});
         add(p + "ffn_gate_shexp.weight", {kD, kSharedFF});
         add(p + "ffn_up_shexp.weight", {kD, kSharedFF});
         add(p + "ffn_down_shexp.weight", {kSharedFF, kD});
@@ -204,11 +207,12 @@ struct ModelFile {
     }
 };
 
-ModelFile write_model(const std::string& stem, const std::vector<q4test::SynTensor>& tensors) {
+ModelFile write_model(const std::string& stem, const std::vector<q4test::SynTensor>& tensors,
+                      std::uint32_t n_experts = kExperts, std::uint32_t top_k = 2u) {
     ModelFile out;
     out.path = std::filesystem::temp_directory_path() / (stem + ".gguf");
     q4test::GgufBuilder meta;
-    write_metadata(meta);
+    write_metadata(meta, n_experts, top_k);
 
     q4test::GgufBuilder b;
     b.write_header(tensors.size(), meta.kv_count);
@@ -2278,5 +2282,110 @@ TEST_CASE("qwen4exp adaptive Mode-A (#360): elastic parity, chunk invariance, an
             CHECK(pool.expert_cache().borrowed_slot_count() == 0u);
         }
         CHECK(ledger.reserved_bytes() == 0u);
+    }
+}
+
+// #364: extend MTLSharedEvent Wave 1/Wave 2 overlap to medium Mode-B turns
+// (T = 9 up to the adaptive Mode-A cutoff) on Qwen4-35B-A3B while preserving
+// Hyper-Connection streams, PLE state, and Prefix Checkpoint compatibility.
+TEST_CASE("qwen4exp medium Mode-B split-wave overlap (T=9,16,32,48) matches AoS parity (#364)") {
+    constexpr std::uint32_t kBigExperts = 256;
+    constexpr std::uint32_t kBigTopK = 8;
+    constexpr std::uint32_t kBigVocab = 64;
+
+    auto file = write_model("m1infer_qwen4exp_metal_split_wave_364",
+                            make_model(GgmlType::IQ4_NL, kBigExperts, kBigVocab),
+                            kBigExperts, kBigTopK);
+    auto pack = m1infer::weights::WeightPack::open(file.path);
+    const auto cfg = Qwen4ExpConfig::from_weight_pack(pack);
+    REQUIRE(cfg.n_experts == kBigExperts);
+    REQUIRE(cfg.top_k_experts == kBigTopK);
+    for (std::uint32_t t : {9u, 16u, 32u, 48u}) {
+        REQUIRE_FALSE(plan_adaptive_mode_a(t, kBigExperts, kBigTopK, kBigExperts).use_mode_a);
+    }
+
+    // One IQ4_NL expert slot (gate + up + down) with alignment headroom.
+    const std::uint64_t slot_bytes =
+        3ULL * ((static_cast<std::uint64_t>(kD) * kExpertFF / 32u) * 18u + 256u);
+
+    auto make_tokens = [](std::uint32_t n, std::uint32_t offset = 0) {
+        std::vector<std::int32_t> tokens(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            tokens[i] = static_cast<std::int32_t>((i * 7u + offset) % kBigVocab);
+        }
+        return tokens;
+    };
+
+    for (std::uint32_t t : {9u, 16u, 32u, 48u}) {
+        CAPTURE(t);
+        MemoryLedger soa_ledger(13.5), ref_ledger(13.5);
+        ExpertStreamedLoadOptions soa_lopts, ref_lopts;
+        soa_lopts.enable_soa_repack = true;
+        ref_lopts.enable_soa_repack = false;
+        auto skip_ple = [](std::string_view name) {
+            return name == "per_layer_token_embd.weight";
+        };
+        soa_lopts.skip_dense_tensor = skip_ple;
+        ref_lopts.skip_dense_tensor = skip_ple;
+        // Full capacity for all 2 * 256 experts so admitted experts stay
+        // resident for all-hit and mixed hit/miss follow-up turns.
+        soa_lopts.expert_cache_capacity_bytes_override = 640ULL * slot_bytes;
+        ref_lopts.expert_cache_capacity_bytes_override = 640ULL * slot_bytes;
+        auto soa_pool = ExpertStreamedModelPool::load(pack, soa_ledger, soa_lopts);
+        auto ref_pool = ExpertStreamedModelPool::load(pack, ref_ledger, ref_lopts);
+        REQUIRE(soa_pool.is_loaded());
+        REQUIRE(ref_pool.is_loaded());
+
+        Qwen4ExpMetalRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 64;
+        auto soa_runner = std::make_unique<Qwen4ExpMetalRunner>(soa_pool, &soa_ledger, ropts);
+        auto ref_runner = std::make_unique<Qwen4ExpMetalRunner>(ref_pool, &ref_ledger, ropts);
+
+        // 1. All-miss cold turn: Wave 1 runs shared expert while Wave 2 loads
+        //    and repacks misses; zero split-wave dispatches (no cached hits).
+        const auto cold_tokens = make_tokens(t, 0u);
+        auto soa_st_cold = soa_runner->create_state(512, m1infer::metal::KvQuantType::F16);
+        auto ref_st_cold = ref_runner->create_state(512, m1infer::metal::KvQuantType::F16);
+        const auto soa_cold = soa_runner->eval_logits_f32(cold_tokens, soa_st_cold, 0);
+        const auto ref_cold = ref_runner->eval_logits_f32(cold_tokens, ref_st_cold, 0);
+        CHECK(soa_runner->mode_b_split_wave_dispatches() == 0u);
+        CHECK(soa_pool.expert_cache().stats().inserts > 0u);
+        CHECK(cosine(soa_cold, ref_cold) >= 0.9999);
+        CHECK(argmax(soa_cold) == argmax(ref_cold));
+
+        // 2. All-hit warm turn on the same tokens: warm-hit collapse, zero
+        //    split-wave dispatches, zero new inserts.
+        const std::uint64_t inserts_before_warm = soa_pool.expert_cache().stats().inserts;
+        auto soa_st_warm = soa_runner->create_state(512, m1infer::metal::KvQuantType::F16);
+        auto ref_st_warm = ref_runner->create_state(512, m1infer::metal::KvQuantType::F16);
+        const auto soa_warm = soa_runner->eval_logits_f32(cold_tokens, soa_st_warm, 0);
+        const auto ref_warm = ref_runner->eval_logits_f32(cold_tokens, ref_st_warm, 0);
+        CHECK(soa_runner->mode_b_split_wave_dispatches() == 0u);
+        CHECK(soa_pool.expert_cache().stats().inserts == inserts_before_warm);
+        CHECK(cosine(soa_warm, ref_warm) >= 0.9999);
+        CHECK(argmax(soa_warm) == argmax(ref_warm));
+
+        // 3. Mixed hit/miss turn: shifted tokens so some experts hit cache and
+        //    others miss. Must overlap Wave 1/Wave 2 and match AoS reference
+        //    with cosine >= 0.9999 and exact greedy top-1.
+        const auto mixed_tokens = make_tokens(t, 19u);
+        const std::uint64_t splits_before = soa_runner->mode_b_split_wave_dispatches();
+        const std::uint64_t inserts_before_mixed = soa_pool.expert_cache().stats().inserts;
+        auto soa_st_mixed = soa_runner->create_state(512, m1infer::metal::KvQuantType::F16);
+        auto ref_st_mixed = ref_runner->create_state(512, m1infer::metal::KvQuantType::F16);
+        const auto soa_mixed = soa_runner->eval_logits_f32(mixed_tokens, soa_st_mixed, 0);
+        const auto ref_mixed = ref_runner->eval_logits_f32(mixed_tokens, ref_st_mixed, 0);
+        CHECK(soa_pool.expert_cache().stats().inserts > inserts_before_mixed);
+        CHECK(soa_runner->mode_b_split_wave_dispatches() > splits_before);
+        CHECK(cosine(soa_mixed, ref_mixed) >= 0.9999);
+        CHECK(argmax(soa_mixed) == argmax(ref_mixed));
+
+        soa_runner.reset();
+        ref_runner.reset();
+        soa_pool.unload();
+        ref_pool.unload();
+        CHECK(soa_ledger.reserved_bytes() == 0u);
+        CHECK(ref_ledger.reserved_bytes() == 0u);
     }
 }

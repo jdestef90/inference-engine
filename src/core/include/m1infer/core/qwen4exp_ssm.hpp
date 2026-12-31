@@ -131,6 +131,7 @@ struct Qwen4ExpExpertResidency {
     std::function<std::uint64_t(void*)> encode_wave_signal;
     std::function<void(void*, std::uint64_t)> encode_wave_wait;
     std::function<bool(std::uint32_t)> is_expert_missed;
+    std::function<void()> on_split_wave_dispatch;
 };
 
 // Executes one qwen4exp SSM layer on Metal, reusing the existing kernels:

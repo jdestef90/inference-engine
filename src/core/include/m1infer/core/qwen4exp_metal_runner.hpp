@@ -167,6 +167,11 @@ public:
     // Deferred-miss chaining observability (#350).
     std::uint32_t deferred_miss_passes() const noexcept { return deferred_miss_passes_; }
     std::uint32_t deferred_miss_fallbacks() const noexcept { return deferred_miss_fallbacks_; }
+    // Number of Mode-B miss layers that overlapped Wave 1 cached routed experts
+    // with Wave 2 async streaming/repacking via MTLSharedEvent (#364).
+    std::uint64_t mode_b_split_wave_dispatches() const noexcept {
+        return mode_b_split_wave_dispatches_;
+    }
     bool all_experts_resident() const;
     const MoeTopKConfig& moe_topk() const noexcept { return moe_topk_; }
 
@@ -735,6 +740,7 @@ private:
     std::uint32_t miss_free_streak_ = 0u;
     bool chunk_had_miss_ = false;
     std::uint32_t deferred_miss_passes_ = 0u;
+    std::uint64_t mode_b_split_wave_dispatches_ = 0u;
     std::uint32_t deferred_miss_fallbacks_ = 0u;
     metal::ZeroCopyBuffer slot_table_gpu_;
     std::uint64_t slot_table_reserved_ = 0u;
