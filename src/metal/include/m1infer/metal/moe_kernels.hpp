@@ -243,7 +243,12 @@ public:
                             bool cache_is_soa = false,
                             bool skip_reduce = false,
                             const void* reduce_ids_buf = nullptr,
-                            std::size_t reduce_ids_offset = 0);
+                            std::size_t reduce_ids_offset = 0,
+                            // Prefill gather-GEMM only (#365): Prefill Staging
+                            // Ring (pool_id=1) slots are in coalesced SoA layout,
+                            // independent of `cache_is_soa` for Expert Cache
+                            // (pool_id=0) slots. Default false (AoS staging).
+                            bool staging_is_soa = false);
 
 private:
     struct Impl;
