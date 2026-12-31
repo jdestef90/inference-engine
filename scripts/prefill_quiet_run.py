@@ -16,6 +16,13 @@ Runs Qwen4-35B-A3B and/or Qwen3.6-35B-A3B strictly sequentially through
    - Raw [stage] lines, grouped waterfall buckets, dispatch counters, and clean
      POST /unload before SIGTERM
 
+3. Pass C (optional real-world OpenCode run, ``--opencode``):
+   - Isolated fresh ``m1infer serve`` + isolated ``OPENCODE_CONFIG`` /
+     ``OPENCODE_DB`` running ``opencode --standalone --auto --prompt ...``
+   - Extracts per-turn real-world TTFT, cold/warm prefill tok/s, decode tok/s,
+     cache reuse ratio, tool-call/error counts, and wall/timeout status
+   - Host swap delta and clean POST /unload audit
+
 Supports ``--compare-parity <baseline.json>`` for downstream gate verification
 (ticket #370).
 """
@@ -28,7 +35,10 @@ import json
 import os
 import random
 import re
+import shutil
 import signal
+import sqlite3
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -41,6 +51,12 @@ from typing import Any, TextIO
 DEFAULT_BINARY = "/Users/justin/repos/inference-engine/build/src/cli/m1infer"
 DEFAULT_PORT = 10099
 DEFAULT_CTX_SIZE = 131072
+DEFAULT_OPENCODE_BIN = os.path.expanduser("~/.opencode/bin/opencode")
+DEFAULT_OPENCODE_TIMEOUT_S = 300
+DEFAULT_OPENCODE_PROMPT = (
+    "Read src/core/include/m1infer/core/expert_streamed.hpp and report the "
+    "value of kModeBMaxTokens and what it controls. Do not edit any files."
+)
 
 MODEL_CONFIGS: dict[str, dict[str, str]] = {
     "qwen4": {
@@ -591,6 +607,305 @@ def _run_case(
     }
 
 
+def resolve_opencode_bin(explicit: str | None = None) -> str | None:
+    """Return an executable OpenCode CLI path, or None if unavailable."""
+    if explicit:
+        return explicit if os.path.isfile(explicit) and os.access(explicit, os.X_OK) else None
+    found = shutil.which("opencode")
+    if found:
+        return found
+    if os.path.isfile(DEFAULT_OPENCODE_BIN) and os.access(DEFAULT_OPENCODE_BIN, os.X_OK):
+        return DEFAULT_OPENCODE_BIN
+    return None
+
+
+def build_opencode_config(
+    base_url: str,
+    model_key: str,
+    ctx_size: int = DEFAULT_CTX_SIZE,
+) -> dict[str, Any]:
+    """Build an isolated OpenCode config pointing directly at m1infer serve."""
+    cfg = MODEL_CONFIGS[model_key]
+    return {
+        "$schema": "https://opencode.ai/config.json",
+        "model": f"local/{model_key}",
+        "permissions": [
+            {"action": "subagent", "resource": "*", "effect": "deny"},
+        ],
+        "policies": [
+            {"action": "tool.use", "resource": "subagent:*", "effect": "deny"},
+        ],
+        "providers": {
+            "local": {
+                "name": "Local m1infer (Quiet Run)",
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {
+                    "baseURL": f"{base_url.rstrip('/')}/v1",
+                    "apiKey": "local",
+                    "timeout": False,
+                    "headerTimeout": False,
+                    "chunkTimeout": False,
+                },
+                "models": {
+                    model_key: {
+                        "modelID": cfg["preload"],
+                        "name": f"{cfg['display_name']} (Quiet Run)",
+                        "limit": {
+                            "context": ctx_size,
+                            "output": 16384,
+                        },
+                        "compatibility": {
+                            "reasoningField": "reasoning_content",
+                        },
+                        "capabilities": {
+                            "tools": True,
+                            "input": ["text"],
+                            "output": ["text"],
+                            "reasoning": {"supported": True},
+                        },
+                    }
+                },
+            }
+        },
+    }
+
+
+def extract_opencode_metrics(
+    db_path: str,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """Extract per-turn TTFT, prefill/decode tok/s, and cache reuse from opencode.db."""
+    if not os.path.exists(db_path):
+        return {"session_id": session_id, "status": "missing_db", "turns": [], "summary": {}}
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        if session_id:
+            sess = conn.execute(
+                "SELECT id, title, tokens_input, tokens_output, tokens_reasoning, "
+                "tokens_cache_read, time_created, time_updated, idle_outcome "
+                "FROM session_v2 WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+        else:
+            sess = conn.execute(
+                "SELECT id, title, tokens_input, tokens_output, tokens_reasoning, "
+                "tokens_cache_read, time_created, time_updated, idle_outcome "
+                "FROM session_v2 ORDER BY time_updated DESC LIMIT 1"
+            ).fetchone()
+        if sess is None:
+            return {"session_id": session_id, "status": "no_session", "turns": [], "summary": {}}
+
+        sid = sess["id"]
+        rows = conn.execute(
+            "SELECT seq, data FROM session_message "
+            "WHERE session_id = ? AND type = 'assistant' ORDER BY seq ASC",
+            (sid,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    turns: list[dict[str, Any]] = []
+    cold_prefill_rates: list[float] = []
+    warm_prefill_rates: list[float] = []
+    decode_rates: list[float] = []
+    ttfts_ms: list[float] = []
+    total_input = 0
+    total_cache_read = 0
+    total_output = 0
+    tool_call_turns = 0
+    error_turns = 0
+
+    for row in rows:
+        data = json.loads(row["data"])
+        tinfo = data.get("time") or {}
+        t_created = tinfo.get("created")
+        t_first = tinfo.get("firstToken")
+        t_completed = tinfo.get("completed")
+        ttft_ms = (
+            float(t_first - t_created)
+            if t_created is not None and t_first is not None and t_first >= t_created
+            else None
+        )
+        gen_ms = (
+            float(t_completed - t_first)
+            if t_first is not None and t_completed is not None and t_completed >= t_first
+            else None
+        )
+        tokens = data.get("tokens") or {}
+        tok_in = int(tokens.get("input") or 0)
+        tok_out = int(tokens.get("output") or 0)
+        tok_reason = int(tokens.get("reasoning") or 0)
+        tok_cache = int((tokens.get("cache") or {}).get("read") or 0)
+        finish = data.get("finish")
+
+        prefill_tps = (
+            round(tok_in / (ttft_ms / 1000.0), 3)
+            if ttft_ms and ttft_ms > 0 and tok_in > 0
+            else None
+        )
+        decode_tps = (
+            round(tok_out / (gen_ms / 1000.0), 3)
+            if gen_ms and gen_ms > 0 and tok_out > 0
+            else None
+        )
+
+        if finish == "tool-calls":
+            tool_call_turns += 1
+        elif finish == "error":
+            error_turns += 1
+        total_input += tok_in
+        total_cache_read += tok_cache
+        total_output += tok_out
+        if ttft_ms is not None:
+            ttfts_ms.append(ttft_ms)
+        if prefill_tps is not None:
+            if tok_cache == 0:
+                cold_prefill_rates.append(prefill_tps)
+            else:
+                warm_prefill_rates.append(prefill_tps)
+        if decode_tps is not None:
+            decode_rates.append(decode_tps)
+
+        turns.append(
+            {
+                "seq": row["seq"],
+                "input_tokens": tok_in,
+                "cache_read_tokens": tok_cache,
+                "output_tokens": tok_out,
+                "reasoning_tokens": tok_reason,
+                "ttft_ms": round(ttft_ms, 2) if ttft_ms is not None else None,
+                "gen_ms": round(gen_ms, 2) if gen_ms is not None else None,
+                "prefill_tps": prefill_tps,
+                "decode_tps": decode_tps,
+                "finish": finish,
+            }
+        )
+
+    denom = total_input + total_cache_read
+    summary = {
+        "turn_count": len(turns),
+        "tool_call_turns": tool_call_turns,
+        "error_turns": error_turns,
+        "total_input_tokens": total_input,
+        "total_cache_read_tokens": total_cache_read,
+        "total_output_tokens": total_output,
+        "cache_reuse_ratio": round(total_cache_read / denom, 4) if denom > 0 else 0.0,
+        "cold_prefill_tps": cold_prefill_rates[0] if cold_prefill_rates else None,
+        "warm_prefill_tps_median": (
+            round(statistics.median(warm_prefill_rates), 3) if warm_prefill_rates else None
+        ),
+        "decode_tps_median": (
+            round(statistics.median(decode_rates), 3) if decode_rates else None
+        ),
+        "ttft_ms_p50": round(statistics.median(ttfts_ms), 2) if ttfts_ms else None,
+        "ttft_ms_max": round(max(ttfts_ms), 2) if ttfts_ms else None,
+    }
+    return {
+        "session_id": sid,
+        "title": sess["title"],
+        "status": sess["idle_outcome"] or "completed",
+        "turns": turns,
+        "summary": summary,
+    }
+
+
+def run_opencode_pass(
+    model_key: str,
+    binary: str,
+    port: int,
+    ctx_size: int,
+    tmp_dir: str,
+    opencode_bin: str,
+    timeout_s: int,
+    prompt: str,
+    cwd: str,
+) -> dict[str, Any]:
+    """Run an isolated real-world OpenCode task against m1infer serve and record metrics."""
+    cfg = MODEL_CONFIGS[model_key]
+    base_url = f"http://127.0.0.1:{port}"
+    log_path = os.path.join(tmp_dir, f"{model_key}_opencode_server.log")
+    home_dir = os.path.join(tmp_dir, f"home_{model_key}_opencode")
+    oc_cfg_path = os.path.join(tmp_dir, f"{model_key}_opencode.json")
+    oc_db_path = os.path.join(tmp_dir, f"{model_key}_opencode.db")
+
+    with open(oc_cfg_path, "w", encoding="utf-8") as f:
+        json.dump(build_opencode_config(base_url, model_key, ctx_size), f, indent=2)
+
+    swap0 = read_host_swap_mib()
+    handle = _start_server(
+        binary,
+        cfg,
+        port,
+        ctx_size,
+        stage_profile=False,
+        log_path=log_path,
+        isolated_home=home_dir,
+    )
+    timed_out = False
+    exit_code: int | None = None
+    t0 = time.monotonic()
+    unload_status: dict[str, Any] = {}
+    stderr_tail = ""
+    try:
+        _wait_ready(base_url, handle.proc)
+        env = os.environ.copy()
+        env["OPENCODE_CONFIG"] = oc_cfg_path
+        env["OPENCODE_DB"] = oc_db_path
+        cmd = [
+            opencode_bin,
+            "--standalone",
+            "--auto",
+            "--prompt",
+            prompt,
+            cwd,
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout_s,
+            )
+            exit_code = proc.returncode
+            stderr_tail = proc.stderr[-1500:]
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            exit_code = -1
+            if isinstance(exc.stderr, bytes):
+                stderr_tail = exc.stderr.decode("utf-8", errors="replace")[-1500:]
+            elif isinstance(exc.stderr, str):
+                stderr_tail = exc.stderr[-1500:]
+    finally:
+        wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        unload_status, _ = _unload_and_stop(base_url, handle)
+
+    swap1 = read_host_swap_mib()
+    metrics = extract_opencode_metrics(oc_db_path)
+    if timed_out:
+        metrics["status"] = "timeout"
+    metrics.update(
+        {
+            "prompt": prompt,
+            "cwd": cwd,
+            "timeout_s": timeout_s,
+            "timed_out": timed_out,
+            "exit_code": exit_code,
+            "wall_ms": wall_ms,
+            "host_swap_delta_mib": round(max(0.0, swap1 - swap0), 2),
+            "unload_reserved_bytes": unload_status.get("memory_ledger", {}).get(
+                "reserved_bytes"
+            ),
+        }
+    )
+    if stderr_tail and (timed_out or (exit_code not in (0, None))):
+        metrics["stderr_tail"] = stderr_tail
+    return metrics
+
+
 def run_model_benchmark(
     model_key: str,
     binary: str,
@@ -599,6 +914,7 @@ def run_model_benchmark(
     parity_tokens: int,
     skip_profile: bool,
     tmp_dir: str,
+    opencode_opts: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cfg = MODEL_CONFIGS[model_key]
     base_url = f"http://127.0.0.1:{port}"
@@ -761,7 +1077,34 @@ def run_model_benchmark(
                 flush=True,
             )
 
-    return {
+    opencode_result: dict[str, Any] | None = None
+    if opencode_opts:
+        print(
+            f"=== [{cfg['display_name']}] Pass C: Real-World OpenCode Run ===",
+            flush=True,
+        )
+        opencode_result = run_opencode_pass(
+            model_key=model_key,
+            binary=binary,
+            port=port,
+            ctx_size=ctx_size,
+            tmp_dir=tmp_dir,
+            opencode_bin=opencode_opts["bin"],
+            timeout_s=opencode_opts["timeout_s"],
+            prompt=opencode_opts["prompt"],
+            cwd=opencode_opts["cwd"],
+        )
+        s = opencode_result.get("summary") or {}
+        print(
+            f"  [opencode] status={opencode_result['status']} wall_ms={opencode_result['wall_ms']:.1f} "
+            f"turns={s.get('turn_count', 0)} tools={s.get('tool_call_turns', 0)} "
+            f"errors={s.get('error_turns', 0)} cold_tps={s.get('cold_prefill_tps')} "
+            f"warm_tps={s.get('warm_prefill_tps_median')} decode_tps={s.get('decode_tps_median')} "
+            f"cache_reuse={s.get('cache_reuse_ratio', 0.0):.2%}",
+            flush=True,
+        )
+
+    result = {
         "display_name": cfg["display_name"],
         "model_path": cfg["model_path"],
         "draft_model": draft_active,
@@ -790,6 +1133,9 @@ def run_model_benchmark(
         "unprofiled_cases": unprofiled_cases,
         "profiled_cases": profiled_cases,
     }
+    if opencode_result is not None:
+        result["opencode"] = opencode_result
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -804,6 +1150,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ctx-size", type=int, default=DEFAULT_CTX_SIZE)
     parser.add_argument("--parity-tokens", type=int, default=32)
     parser.add_argument("--skip-profile", action="store_true")
+    parser.add_argument(
+        "--opencode",
+        action="store_true",
+        help="Run Pass C: isolated real-world OpenCode benchmark against m1infer serve",
+    )
+    parser.add_argument(
+        "--opencode-bin",
+        default=None,
+        help="Path to opencode CLI binary (defaults to PATH or ~/.opencode/bin/opencode)",
+    )
+    parser.add_argument(
+        "--opencode-timeout",
+        type=int,
+        default=DEFAULT_OPENCODE_TIMEOUT_S,
+        help="External timeout in seconds for each OpenCode run (default: 300)",
+    )
+    parser.add_argument(
+        "--opencode-prompt",
+        default=DEFAULT_OPENCODE_PROMPT,
+        help="Prompt passed to OpenCode --prompt for Pass C",
+    )
+    parser.add_argument(
+        "--opencode-cwd",
+        default=os.getcwd(),
+        help="Workspace directory passed to OpenCode for Pass C (default: cwd)",
+    )
     parser.add_argument("--out", required=True, help="Output JSON path")
     parser.add_argument(
         "--compare-parity",
@@ -815,6 +1187,20 @@ def main(argv: list[str] | None = None) -> int:
     for k in model_keys:
         if k not in MODEL_CONFIGS:
             parser.error(f"Unknown model key {k!r}; choose from {sorted(MODEL_CONFIGS)}")
+
+    opencode_opts: dict[str, Any] | None = None
+    if args.opencode:
+        oc_bin = resolve_opencode_bin(args.opencode_bin)
+        if not oc_bin:
+            parser.error(
+                "OpenCode CLI not found (install opencode or pass --opencode-bin)"
+            )
+        opencode_opts = {
+            "bin": oc_bin,
+            "timeout_s": args.opencode_timeout,
+            "prompt": args.opencode_prompt,
+            "cwd": os.path.abspath(args.opencode_cwd),
+        }
 
     git_sha = subprocess.check_output(
         ["git", "rev-parse", "--short", "HEAD"], text=True
@@ -839,6 +1225,7 @@ def main(argv: list[str] | None = None) -> int:
                 parity_tokens=args.parity_tokens,
                 skip_profile=args.skip_profile,
                 tmp_dir=tmp_dir,
+                opencode_opts=opencode_opts,
             )
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

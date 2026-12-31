@@ -905,7 +905,8 @@ void Qwen35MoeRunner::restore_ssm_state(ActivePrefixState& state) {
 ExpertStreamer::Batch Qwen35MoeRunner::submit_expert_loads(std::uint32_t layer,
                                                            const std::vector<ExpertLoadItem>& items,
                                                            std::uint32_t ring_side,
-                                                           bool high_priority) {
+                                                           bool high_priority,
+                                                           std::function<void(bool)> on_complete) {
     std::vector<ExpertStreamer::Job> jobs;
     const auto& pack = pool_->weight_pack();
     const std::uint64_t side_base = active_ring_side_offset(ring_side);
@@ -931,7 +932,7 @@ ExpertStreamer::Batch Qwen35MoeRunner::submit_expert_loads(std::uint32_t layer,
         auto expert_jobs = expert_stream_jobs(*ext, pack.is_m1pack(), dst);
         jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
     }
-    return pool_->streamer().submit(std::move(jobs), high_priority);
+    return pool_->streamer().submit(std::move(jobs), high_priority, std::move(on_complete));
 }
 
 void Qwen35MoeRunner::drain_pending_io() {
@@ -1764,21 +1765,30 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 // already complete (the joined command buffer consumed its
                 // event), so this is where a leftover is reaped for errors.
                 drain_pending_io();
-                auto batch = submit_expert_loads(l, items, 0);
+                // #361: register the on-admission SoA repack at submit time
+                // so an I/O worker always runs it (before signalling the
+                // shared event the GPU waits on) - never inline on this
+                // thread, even if the batch completes instantly. On I/O
+                // error the repack is skipped but the event still signals
+                // so the encoded wave-2 command cannot hang; the error is
+                // rethrown by drain_pending_io()'s wait(), which now also
+                // joins the callback body.
+                std::vector<std::uint32_t> soa_slots;
                 if (pool_->soa_repack_enabled()) {
-                    std::vector<std::uint32_t> soa_slots;
                     for (const auto& it : items) {
                         if (it.pool_id == 0u) soa_slots.push_back(it.slot_index);
                     }
-                    batch.set_on_complete([this, ev, l, soa_slots = std::move(soa_slots)]() {
-                        for (const std::uint32_t slot : soa_slots) {
-                            (void)pool_->repack_expert_slot_soa(l, slot);
+                }
+                auto batch = submit_expert_loads(
+                    l, items, 0, false,
+                    [this, ev, l, soa_slots = std::move(soa_slots)](bool ok) {
+                        if (ok) {
+                            for (const std::uint32_t slot : soa_slots) {
+                                (void)pool_->repack_expert_slot_soa(l, slot);
+                            }
                         }
                         shared_event_.signal(ev);
                     });
-                } else {
-                    batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
-                }
 
                 // Wave 1 (immediate): shared expert + cached routed experts.
                 void* cmd1 = kernels_.new_command_buffer();
@@ -2331,21 +2341,26 @@ std::size_t Qwen35MoeRunner::admit_accepted_verify_experts(std::uint32_t accepte
             // Stream real expert weights + background SoA repack asynchronously
             // so I/O overlaps with rollback and the next draft round; drained
             // before the next target verify/decode reads ExpertCache.
-            auto batch = submit_expert_loads(l, items, /*ring_side=*/0u, /*high_priority=*/true);
+            // #361: submit-time callback (worker-run, joined by wait()) so
+            // the drain above can never race a still-repacking slot; on I/O
+            // error the repack is skipped and wait() rethrows.
+            std::vector<std::uint32_t> slots;
             if (pool_->soa_repack_enabled()) {
-                std::vector<std::uint32_t> slots;
                 slots.reserve(items.size());
                 for (const auto& it : items) {
                     if (it.pool_id == 0u) slots.push_back(it.slot_index);
                 }
-                if (!slots.empty()) {
-                    batch.set_on_complete([this, l, slots = std::move(slots)]() {
-                        for (const std::uint32_t slot : slots) {
-                            (void)pool_->repack_expert_slot_soa(l, slot);
-                        }
-                    });
-                }
             }
+            auto batch = submit_expert_loads(
+                l, items, /*ring_side=*/0u, /*high_priority=*/true,
+                slots.empty() ? std::function<void(bool)>{}
+                              : std::function<void(bool)>{
+                                    [this, l, slots = std::move(slots)](bool ok) {
+                                        if (!ok) return;
+                                        for (const std::uint32_t slot : slots) {
+                                            (void)pool_->repack_expert_slot_soa(l, slot);
+                                        }
+                                    }});
             pending_admit_batches_.push_back(std::move(batch));
             admitted += items.size();
         }
