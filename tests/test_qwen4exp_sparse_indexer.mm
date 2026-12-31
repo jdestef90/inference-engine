@@ -1486,6 +1486,8 @@ TEST_CASE("si_matmul_bf16_nt matches CPU FP32 reference across decode and prefil
         {1, 128, 2048},
         {1, 512, 2048},
         {3, 64, 129}, // non-multiple-of-32 K
+        {64, 512, 2048}, // aligned prefill tile
+        {70, 73, 129},   // unaligned prefill M, N, K
     };
 
     std::mt19937 rng(292);
@@ -1536,5 +1538,98 @@ TEST_CASE("si_matmul_bf16_nt matches CPU FP32 reference across decode and prefil
             }
         }
         CHECK(max_err <= 1e-4f);
+    }
+}
+
+TEST_CASE("si_scores prefill tiled MMA matches CPU reference across causal and tail tiles (#371)") {
+    MetalEnv env;
+    SparseIndexer indexer((__bridge void*)env.device, *env.runtime);
+
+    constexpr std::uint32_t H = 4;
+    constexpr std::uint32_t D = 128;
+    constexpr std::uint32_t qd = H * D;
+
+    struct Case {
+        std::uint32_t M;
+        std::uint32_t kv_len;
+        std::uint32_t q_start;
+        std::uint32_t cr;
+    };
+    const std::vector<Case> cases = {
+        {64, 512, 448, 4},   // aligned full + diagonal
+        {70, 527, 450, 4},   // unaligned M, kv_len tail, causal + future mask
+        {33, 265, 190, 4},   // multiple future-masked tiles + diagonal
+        {64, 256, 192, 1},   // cr == 1
+    };
+
+    std::mt19937 rng(371);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+
+    for (const auto& c : cases) {
+        CAPTURE(c.M);
+        CAPTURE(c.kv_len);
+        CAPTURE(c.q_start);
+        CAPTURE(c.cr);
+
+        const std::uint32_t n_blocks = (c.kv_len + c.cr - 1) / c.cr;
+        std::vector<float> q(static_cast<std::size_t>(c.M) * qd);
+        for (auto& v : q) v = dist(rng);
+        std::vector<float> k(static_cast<std::size_t>(c.kv_len) * D);
+        for (auto& v : k) v = round_f16(dist(rng));
+
+        ZeroCopyBuffer q_buf(q.size() * sizeof(float));
+        std::memcpy(q_buf.contents(), q.data(), q.size() * sizeof(float));
+        const auto k16 = to_f16(k);
+        ZeroCopyBuffer k_buf(k16.size() * sizeof(std::uint16_t));
+        std::memcpy(k_buf.contents(), k16.data(), k16.size() * sizeof(std::uint16_t));
+        ZeroCopyBuffer scores_buf(static_cast<std::size_t>(c.M) * n_blocks * sizeof(float));
+        std::memset(scores_buf.contents(), 0x7f, scores_buf.size());
+
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        id<MTLCommandBuffer> cb = env.command_buffer();
+        indexer.encode_scores((__bridge void*)cb,
+                              q_buf.native_buffer(), 0,
+                              k_buf.native_buffer(), 0,
+                              scores_buf.native_buffer(), 0,
+                              c.M, c.kv_len, n_blocks, c.cr, H, D, c.q_start, scale);
+        finish(cb);
+
+        // Precompute factored q_sum and verify every (m, b) cell.
+        std::vector<double> qsum(static_cast<std::size_t>(c.M) * D, 0.0);
+        for (std::uint32_t m = 0; m < c.M; ++m) {
+            for (std::uint32_t h = 0; h < H; ++h) {
+                for (std::uint32_t d = 0; d < D; ++d) {
+                    qsum[static_cast<std::size_t>(m) * D + d] +=
+                        static_cast<double>(q[(static_cast<std::size_t>(m) * H + h) * D + d]);
+                }
+            }
+        }
+        const auto* got = static_cast<const float*>(scores_buf.contents());
+        for (std::uint32_t m = 0; m < c.M; ++m) {
+            const std::uint32_t q_pos = c.q_start + m;
+            for (std::uint32_t b = 0; b < n_blocks; ++b) {
+                const std::uint32_t begin = b * c.cr;
+                const float g = got[static_cast<std::size_t>(m) * n_blocks + b];
+                if (begin > q_pos) {
+                    CHECK(std::isinf(g));
+                    CHECK(g < 0.0f);
+                } else {
+                    const std::uint32_t end =
+                        std::min((b + 1) * c.cr, std::min(c.kv_len, q_pos + 1));
+                    double acc = 0.0;
+                    for (std::uint32_t d = 0; d < D; ++d) {
+                        double ksum = 0.0;
+                        for (std::uint32_t pos = begin; pos < end; ++pos) {
+                            ksum += static_cast<double>(
+                                f16_bits_to_f32(k16[static_cast<std::size_t>(pos) * D + d]));
+                        }
+                        acc += qsum[static_cast<std::size_t>(m) * D + d] * ksum;
+                    }
+                    const float want = static_cast<float>(
+                        acc * static_cast<double>(scale) / static_cast<double>(end - begin));
+                    CHECK(std::abs(g - want) <= 1e-4f + 1e-4f * std::abs(want));
+                }
+            }
+        }
     }
 }

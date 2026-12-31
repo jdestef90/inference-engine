@@ -15,7 +15,7 @@ namespace {
 
 // Queries are scored and selected in tiles so the score matrix stays bounded
 // by tile * n_blocks instead of chunk * n_blocks.
-constexpr std::uint32_t kIndexerQueryTile = 8;
+constexpr std::uint32_t kIndexerQueryTile = 64;
 
 std::string tensor_shape(const TensorSlice& t) {
     return "[" + std::to_string(t.ne[0]) + ", " + std::to_string(t.ne[1]) + "]";
