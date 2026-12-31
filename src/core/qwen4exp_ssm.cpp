@@ -311,7 +311,8 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
         s.kernels->encode_barrier(enc);
     } else {
         if (cmd == nullptr) cmd = s.kernels->new_command_buffer();
-        enc = s.kernels->begin_concurrent_compute_encoder(cmd);
+        enc = M > 8u ? s.kernels->begin_compute_encoder(cmd)
+                     : s.kernels->begin_concurrent_compute_encoder(cmd);
     }
     auto barrier = [&](const char* stage) {
         if (prof.enabled()) prof.lap(mode + "ssm." + stage + "_encode");
@@ -636,7 +637,10 @@ void Qwen4ExpSsmLayer::run(const Qwen4ExpSsmLayerWeights& weights,
     }
 
     cmd = s.kernels->new_command_buffer();
-    enc = s.kernels->begin_concurrent_compute_encoder(cmd);
+    // Prefill MoE uses dispatchThreadgroupsWithIndirectBuffer; use a serial
+    // compute encoder so Metal orders indirect-arg writes before dispatch (#370).
+    enc = M > 8u ? s.kernels->begin_compute_encoder(cmd)
+                 : s.kernels->begin_concurrent_compute_encoder(cmd);
 
     encode_linear_multi(*s.kernels, enc, shexp_projs, shexp_y, 2, sb, sb, s.off_x_ffn, M);
     barrier("shexp_gate_up");

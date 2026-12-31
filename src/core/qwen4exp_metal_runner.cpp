@@ -2752,7 +2752,8 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
         } else {
             cmd = kernels_.new_command_buffer();
         }
-        enc = kernels_.begin_concurrent_compute_encoder(cmd);
+        enc = n_tokens > 8u ? kernels_.begin_compute_encoder(cmd)
+                            : kernels_.begin_concurrent_compute_encoder(cmd);
     }
     if (prof.enabled()) prof.start();
 
@@ -3085,7 +3086,10 @@ void Qwen4ExpMetalRunner::run_full_attention_layer(std::uint32_t layer,
     }
 
     cmd = kernels_.new_command_buffer();
-    enc = kernels_.begin_concurrent_compute_encoder(cmd);
+    // Prefill MoE uses dispatchThreadgroupsWithIndirectBuffer; use a serial
+    // compute encoder so Metal orders indirect-arg writes before dispatch (#370).
+    enc = n_tokens > 8u ? kernels_.begin_compute_encoder(cmd)
+                        : kernels_.begin_concurrent_compute_encoder(cmd);
 
     run_moe_experts(layer, n_tokens, off_x_ffn_, lv.slot_table_offset, enc, layer_k);
     kernels_.encode_barrier(enc);
