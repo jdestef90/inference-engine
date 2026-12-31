@@ -113,6 +113,72 @@ class TestPrefillQuietRun(unittest.TestCase):
         self.assertFalse(ok2)
         self.assertEqual(len(errs2), 1)
 
+    def test_build_opencode_config(self) -> None:
+        cfg = pqr.build_opencode_config("http://127.0.0.1:10099", "qwen4", 131072)
+        self.assertEqual(cfg["model"], "local/qwen4")
+        local = cfg["providers"]["local"]
+        self.assertEqual(local["settings"]["baseURL"], "http://127.0.0.1:10099/v1")
+        self.assertEqual(local["models"]["qwen4"]["modelID"], "Qwen4-35B-A3B-UD-IQ4_NL")
+        self.assertEqual(local["models"]["qwen4"]["limit"]["context"], 131072)
+
+    def test_extract_opencode_metrics(self) -> None:
+        import json
+        import sqlite3
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            conn = sqlite3.connect(f.name)
+            conn.execute(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, "
+                "tokens_input INT, tokens_output INT, tokens_reasoning INT, "
+                "tokens_cache_read INT, time_created INT, time_updated INT, idle_outcome TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE session_message (session_id TEXT, seq INT, type TEXT, data TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?)",
+                ("ses_test", "Quiet run test", 9000, 300, 0, 7500, 1000, 5000, "completed"),
+            )
+            turns = [
+                (
+                    1,
+                    {
+                        "time": {"created": 1000, "firstToken": 101000, "completed": 121000},
+                        "tokens": {"input": 7000, "output": 100, "reasoning": 0, "cache": {"read": 0}},
+                        "finish": "tool-calls",
+                    },
+                ),
+                (
+                    2,
+                    {
+                        "time": {"created": 122000, "firstToken": 222000, "completed": 262000},
+                        "tokens": {"input": 2000, "output": 200, "reasoning": 0, "cache": {"read": 7500}},
+                        "finish": "stop",
+                    },
+                ),
+            ]
+            for seq, payload in turns:
+                conn.execute(
+                    "INSERT INTO session_message VALUES (?,?,?,?)",
+                    ("ses_test", seq, "assistant", json.dumps(payload)),
+                )
+            conn.commit()
+            conn.close()
+
+            res = pqr.extract_opencode_metrics(f.name)
+            self.assertEqual(res["session_id"], "ses_test")
+            self.assertEqual(res["status"], "completed")
+            s = res["summary"]
+            self.assertEqual(s["turn_count"], 2)
+            self.assertEqual(s["tool_call_turns"], 1)
+            self.assertEqual(s["error_turns"], 0)
+            self.assertAlmostEqual(s["cold_prefill_tps"], 70.0, places=2)
+            self.assertAlmostEqual(s["warm_prefill_tps_median"], 20.0, places=2)
+            self.assertAlmostEqual(s["decode_tps_median"], 5.0, places=2)
+            self.assertAlmostEqual(s["ttft_ms_max"], 100000.0, places=1)
+            self.assertAlmostEqual(s["cache_reuse_ratio"], 7500 / 16500, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()
