@@ -3895,6 +3895,57 @@ kernel void moe_down_gemm_32h(device const uint8_t* expert_cache [[buffer(0)]],
 // Double-buffered A+B (2x4,608 + 2x4,608 = 18,432 B): cuts 1 barrier/K-tile.
 #define MOE_H64_SMEM_FLOATS ((2u * MOE_H64_SA_HALFS + 2u * MOE_H64_SB_HALFS) / 2u)
 
+inline void moe_h_stage_b_64_direct(uint wtype, device const uint8_t* W, uint N, uint K,
+                                    uint n0, uint k0, uint tid, bool is_soa,
+                                    threadgroup half* sb) {
+    if (tid >= 256u) return;
+    const uint n_local = tid >> 2;
+    const uint k_local = (tid & 3u) * 8u;
+    threadgroup half4* dst =
+        reinterpret_cast<threadgroup half4*>(sb + n_local * MOE_H_SB_T_STRIDE + k_local);
+    if (is_soa && wtype == 7u) {
+        const uint gn = n0 + n_local;
+        if (gn >= N) { dst[0] = half4(0.0h); dst[1] = half4(0.0h); return; }
+        const bool hi_half = (k_local >= 16u);
+        const uint l_off = k_local & 15u;
+        const uint nb = K / QK8_0;
+        const size_t total_blocks = size_t(N) * nb;
+        const size_t bidx = size_t(gn) * nb + (k0 >> 5);
+        const half d = reinterpret_cast<device const half*>(W + total_blocks * 16u)[bidx];
+        device const packed_uchar4* qs4 = reinterpret_cast<device const packed_uchar4*>(W + bidx * 16u + l_off);
+        const uchar4 q0 = hi_half ? (qs4[0] >> 4) : (qs4[0] & 0x0Fu);
+        const uchar4 q1 = hi_half ? (qs4[1] >> 4) : (qs4[1] & 0x0Fu);
+        dst[0] = half4(kvalues_iq4nl[q0.x], kvalues_iq4nl[q0.y], kvalues_iq4nl[q0.z], kvalues_iq4nl[q0.w]) * d;
+        dst[1] = half4(kvalues_iq4nl[q1.x], kvalues_iq4nl[q1.y], kvalues_iq4nl[q1.z], kvalues_iq4nl[q1.w]) * d;
+        return;
+    }
+    if (is_soa && wtype == 6u) {
+        const uint gn = n0 + n_local;
+        if (gn >= N) { dst[0] = half4(0.0h); dst[1] = half4(0.0h); return; }
+        const bool hi_half = (k_local >= 16u);
+        const uint l_off = k_local & 15u;
+        const uint nb = K / QK_K;
+        const uint ib_sub = (k0 & 255u) >> 5;
+        const size_t total_blocks = size_t(N) * nb;
+        const size_t bidx = size_t(gn) * nb + (k0 >> 8);
+        const uint2 hdr = reinterpret_cast<device const uint2*>(W + total_blocks * 128u)[bidx];
+        const float d = float(as_type<half2>(hdr.x).x);
+        const uint low4 = (hdr.y >> (4u * ib_sub)) & 0x0Fu;
+        const uint high2 = ((hdr.x >> 16) >> (2u * ib_sub)) & 0x03u;
+        const half dl = half(d * float(int(low4 | (high2 << 4)) - 32));
+        device const packed_uchar4* qs4 = reinterpret_cast<device const packed_uchar4*>(W + bidx * 128u + 16u * ib_sub + l_off);
+        const uchar4 q0 = hi_half ? (qs4[0] >> 4) : (qs4[0] & 0x0Fu);
+        const uchar4 q1 = hi_half ? (qs4[1] >> 4) : (qs4[1] & 0x0Fu);
+        dst[0] = half4(kvalues_iq4nl[q0.x], kvalues_iq4nl[q0.y], kvalues_iq4nl[q0.z], kvalues_iq4nl[q0.w]) * dl;
+        dst[1] = half4(kvalues_iq4nl[q1.x], kvalues_iq4nl[q1.y], kvalues_iq4nl[q1.z], kvalues_iq4nl[q1.w]) * dl;
+        return;
+    }
+    BRegs br;
+    moe_gemm_stage_b(wtype, W, N, K, n0, k0, tid, br, is_soa);
+    dst[0] = half4(br.v0);
+    dst[1] = half4(br.v1);
+}
+
 inline void moe_h_write_a_64(threadgroup half* sa, uint tid, const thread ARegs& r) {
     threadgroup half4* dst =
         reinterpret_cast<threadgroup half4*>(sa + (tid >> 2) * MOE_H_SA_STRIDE + (tid & 3u) * 8u);
@@ -4083,9 +4134,7 @@ kernel void moe_gate_or_up_64h(device const uint8_t* expert_cache [[buffer(0)]],
     if (nk > 0u) {
         {
             moe_h_stage_a_64_direct(x, K, sorted_pairs, pair_start, pair_count, top_k, 0u, x_f16, tid, sa0);
-            BRegs br;
-            moe_gemm_stage_b(wtype, w_ptr, p.d_ff_exp, K, n0, 0u, tid, br, is_soa);
-            moe_h_write_b_32(sb0, tid, br);
+            moe_h_stage_b_64_direct(wtype, w_ptr, p.d_ff_exp, K, n0, 0u, tid, is_soa, sb0);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -4101,9 +4150,7 @@ kernel void moe_gate_or_up_64h(device const uint8_t* expert_cache [[buffer(0)]],
             if (more) {
                 const uint kk_next = (ki + 1u) * MOE_GEMM_BK;
                 moe_h_stage_a_64_direct(x, K, sorted_pairs, pair_start, pair_count, top_k, kk_next, x_f16, tid, sa_nxt);
-                BRegs br;
-                moe_gemm_stage_b(wtype, w_ptr, p.d_ff_exp, K, n0, kk_next, tid, br, is_soa);
-                moe_h_write_b_32(sb_nxt, tid, br);
+                moe_h_stage_b_64_direct(wtype, w_ptr, p.d_ff_exp, K, n0, kk_next, tid, is_soa, sb_nxt);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -4270,9 +4317,8 @@ kernel void moe_down_gemm_64h(device const uint8_t* expert_cache [[buffer(0)]],
             ARegs ar;
             BRegs br;
             MOE_STAGE_A_LINEAR(0u, ar);
-            moe_gemm_stage_b(wtype, w_down, p.d_model, K, n0, 0u, tid, br, is_soa);
             moe_h_write_a_64(sa0, tid, ar);
-            moe_h_write_b_32(sb0, tid, br);
+            moe_h_stage_b_64_direct(wtype, w_down, p.d_model, K, n0, 0u, tid, is_soa, sb0);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -4288,11 +4334,9 @@ kernel void moe_down_gemm_64h(device const uint8_t* expert_cache [[buffer(0)]],
             if (more) {
                 const uint kk_next = (ki + 1u) * MOE_GEMM_BK;
                 ARegs ar;
-                BRegs br;
                 MOE_STAGE_A_LINEAR(kk_next, ar);
-                moe_gemm_stage_b(wtype, w_down, p.d_model, K, n0, kk_next, tid, br, is_soa);
                 moe_h_write_a_64(sa_nxt, tid, ar);
-                moe_h_write_b_32(sb_nxt, tid, br);
+                moe_h_stage_b_64_direct(wtype, w_down, p.d_model, K, n0, kk_next, tid, is_soa, sb_nxt);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
