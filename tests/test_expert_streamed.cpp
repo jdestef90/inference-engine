@@ -1674,13 +1674,14 @@ TEST_CASE("ElasticStagingScope maps double-buffered Mode-A and single-buffered M
 // below are the closed-form uniform-routing values
 // E(T) = N * (1 - (1 - k/N)^T) rounded up, computed independently of the
 // implementation (e.g. T=64,N=256,k=8: E=222.44 -> 223).
-TEST_CASE("plan_adaptive_mode_a: 256-expert top-8 threshold lands at T=51 (#359)") {
+TEST_CASE("plan_adaptive_mode_a: 256-expert top-8 enforces kModeBMaxTokens=256 floor (#359, #370)") {
     const auto at = [](std::uint32_t t, std::uint32_t max_slots = 256u) {
         return plan_adaptive_mode_a(t, 256u, 8u, max_slots);
     };
-    // Threshold metadata is a pure function of (N, k), independent of T/max.
-    CHECK(at(0).threshold_tokens == 51u);
-    CHECK(at(4096).threshold_tokens == 51u);
+    // Threshold metadata is a pure function of (N, k), floored at kModeBMaxTokens
+    // on 256+/512-expert models to protect Expert Cache residency on M1.
+    CHECK(at(0).threshold_tokens == 256u);
+    CHECK(at(4096).threshold_tokens == 256u);
 
     const auto p0 = at(0);
     CHECK_FALSE(p0.use_mode_a);
@@ -1706,17 +1707,19 @@ TEST_CASE("plan_adaptive_mode_a: 256-expert top-8 threshold lands at T=51 (#359)
     CHECK(at(50).expected_distinct_per_layer == 204u); // E=203.66
 
     const auto p51 = at(51);
-    CHECK(p51.use_mode_a);
+    CHECK_FALSE(p51.use_mode_a);
     CHECK(p51.expected_distinct_per_layer == 206u); // E=205.30
-    CHECK(p51.staging_slots_per_side == 206u);      // Mode-A: proportional to E
+    CHECK(p51.staging_slots_per_side == 256u);      // Mode-B hard bound
 
     const auto p64 = at(64);
-    CHECK(p64.use_mode_a);
+    CHECK_FALSE(p64.use_mode_a);
     CHECK(p64.expected_distinct_per_layer == 223u); // E=222.44
-    CHECK(p64.staging_slots_per_side == 223u);
+    CHECK(p64.staging_slots_per_side == 256u);
 
+    CHECK_FALSE(at(128).use_mode_a);
     CHECK(at(128).expected_distinct_per_layer == 252u); // E=251.60
-    CHECK(at(128).staging_slots_per_side == 252u);
+    CHECK(at(128).staging_slots_per_side == 256u);
+    CHECK(at(256).use_mode_a);
     CHECK(at(256).expected_distinct_per_layer == 256u);
     CHECK(at(256).staging_slots_per_side == 256u);
     CHECK(at(4096).expected_distinct_per_layer == 256u);
@@ -1724,9 +1727,9 @@ TEST_CASE("plan_adaptive_mode_a: 256-expert top-8 threshold lands at T=51 (#359)
     CHECK(at(1000000u).use_mode_a);
 
     // Proportional sizing is capped by the staging budget actually available.
-    const auto capped_a = at(64, 100u);
+    const auto capped_a = at(256, 100u);
     CHECK(capped_a.use_mode_a);
-    CHECK(capped_a.expected_distinct_per_layer == 223u);
+    CHECK(capped_a.expected_distinct_per_layer == 256u);
     CHECK(capped_a.staging_slots_per_side == 100u);
     const auto capped_b = at(16, 50u);
     CHECK_FALSE(capped_b.use_mode_a);
@@ -1737,7 +1740,7 @@ TEST_CASE("plan_adaptive_mode_a: 256-expert top-8 threshold lands at T=51 (#359)
     CHECK_FALSE(no_slots.use_mode_a);
     CHECK(no_slots.expected_distinct_per_layer == 223u);
     CHECK(no_slots.staging_slots_per_side == 0u);
-    CHECK(no_slots.threshold_tokens == 51u);
+    CHECK(no_slots.threshold_tokens == 256u);
 
     // Expected distinct is monotone non-decreasing in T and bounded by N.
     std::uint32_t prev = 0;
@@ -1748,7 +1751,7 @@ TEST_CASE("plan_adaptive_mode_a: 256-expert top-8 threshold lands at T=51 (#359)
         prev = p.expected_distinct_per_layer;
     }
     // Activation is monotone: once Mode-A engages it stays engaged.
-    for (std::uint32_t t = 51u; t <= 512u; ++t) {
+    for (std::uint32_t t = 256u; t <= 512u; ++t) {
         CHECK(at(t).use_mode_a);
     }
 }
@@ -1781,10 +1784,10 @@ TEST_CASE("plan_adaptive_mode_a: scales with expert count and top_k (#359)") {
     CHECK(plan_adaptive_mode_a(64u, 256u, 1u, 256u).expected_distinct_per_layer == 57u); // E=56.73
     CHECK(plan_adaptive_mode_a(64u, 256u, 1u, 256u).staging_slots_per_side == 64u);
 
-    // Larger layer: 512 experts top-8 -> threshold 103.
-    CHECK(plan_adaptive_mode_a(103u, 512u, 8u, 512u).threshold_tokens == 103u);
-    CHECK_FALSE(plan_adaptive_mode_a(102u, 512u, 8u, 512u).use_mode_a);
-    CHECK(plan_adaptive_mode_a(103u, 512u, 8u, 512u).expected_distinct_per_layer == 411u); // E=410.89
+    // Larger layer: 512 experts top-8 -> floored at kModeBMaxTokens (256).
+    CHECK(plan_adaptive_mode_a(256u, 512u, 8u, 512u).threshold_tokens == 256u);
+    CHECK_FALSE(plan_adaptive_mode_a(255u, 512u, 8u, 512u).use_mode_a);
+    CHECK(plan_adaptive_mode_a(256u, 512u, 8u, 512u).use_mode_a);
 
     // top_k >= N: every token routes the whole layer, Mode-A from T=1.
     const auto full = plan_adaptive_mode_a(1u, 16u, 16u, 16u);
@@ -1803,7 +1806,7 @@ TEST_CASE("plan_adaptive_mode_a: degenerate inputs never activate Mode-A (#359)"
     CHECK_FALSE(empty.use_mode_a);
     CHECK(empty.expected_distinct_per_layer == 0u);
     CHECK(empty.staging_slots_per_side == 0u);
-    CHECK(empty.threshold_tokens == 51u);
+    CHECK(empty.threshold_tokens == 256u);
     for (const auto& p : {plan_adaptive_mode_a(64u, 0u, 8u, 256u),
                           plan_adaptive_mode_a(64u, 256u, 0u, 256u),
                           plan_adaptive_mode_a(0u, 0u, 0u, 0u)}) {

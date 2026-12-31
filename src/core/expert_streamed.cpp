@@ -103,6 +103,13 @@ AdaptiveModeAPlan plan_adaptive_mode_a(std::uint32_t n_tokens, std::uint32_t n_e
         plan.expected_distinct_per_layer = std::clamp(distinct, 1u, n_experts);
     }
 
+    // Empirical Apple M1 (16 GiB) floor (#357/#370): on 256+/512-expert models,
+    // double-buffered Mode-A below kModeBMaxTokens (256) borrows ~446 slots from
+    // the Expert Cache, evicting hot experts and regressing cold_256 (-20%..-30%),
+    // warm_suffix_64 (-23%..-29%), and subsequent decode (-32%..-81%).
+    if (n_experts >= 256u) {
+        plan.threshold_tokens = std::max(plan.threshold_tokens, kModeBMaxTokens);
+    }
     plan.use_mode_a = max_staging_slots_per_side > 0 && n_tokens >= plan.threshold_tokens;
     if (max_staging_slots_per_side == 0) {
         plan.staging_slots_per_side = 0;
