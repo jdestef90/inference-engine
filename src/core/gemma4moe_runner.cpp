@@ -25,27 +25,6 @@ namespace {
 constexpr std::uint32_t kMoEInvalidPool = 0xFFFFFFFFu;
 constexpr std::size_t kNoTopkSlots = static_cast<std::size_t>(-1);
 
-// Gemma-4 MoE decode hot paths fuse [RMSNorm + linear] across all #338
-// quantized kernels (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL) when M == 1,
-// non-prefill, K fits in threadgroup SRAM (<= 4096), and N <= 32768.
-bool can_fuse_gemma4_rmsnorm_linear(const TensorSlice* w,
-                                    std::uint32_t n,
-                                    std::uint32_t M,
-                                    bool prefill_math) {
-    if (prefill_math || M != 1u || n == 0u) {
-        return false;
-    }
-    for (std::uint32_t i = 0; i < n; ++i) {
-        if (!metal::DenseKernels::supports_rmsnorm_linear(w[i].qtype)) {
-            return false;
-        }
-        if (w[i].ne[1] > 32768u || static_cast<std::uint64_t>(M) * w[i].ne[0] > 4096ULL) {
-            return false;
-        }
-    }
-    return true;
-}
-
 } // namespace
 
 Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemma4Config& cfg,
@@ -281,7 +260,7 @@ ActivePrefixState Gemma4MoeRunner::create_prefix_state(std::uint32_t max_seq_len
 void Gemma4MoeRunner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
     const std::size_t row_off =
         off_hidden_ + static_cast<std::size_t>(token_row_idx) * cfg_.d_model * sizeof(std::uint16_t);
-    if (can_fuse_gemma4_rmsnorm_linear(&output_weight_, 1u, 1u, /*prefill_math=*/false)) {
+    if (can_fuse_rmsnorm_linear(&output_weight_, 1u, 1u, /*force_gemm=*/false)) {
         encode_rmsnorm_linear(kernels_, cmd_buf, output_weight_, scratch_.native_buffer(), row_off,
                               output_norm_, nullptr, 0, scratch_.native_buffer(), off_logits_, 1u,
                               cfg_.rms_norm_eps, 0.0f, 1.0f, true, false, true, false, true, false);
@@ -324,7 +303,7 @@ void Gemma4MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
     const TensorSlice qkv_ws[3] = {lw.attn_q, lw.attn_k, lw.attn_v};
     const std::size_t qkv_ys[3] = {off_q_, off_k_, off_v_};
     const std::uint32_t n_qkv = lw.has_attn_v ? 3u : 2u;
-    if (can_fuse_gemma4_rmsnorm_linear(qkv_ws, n_qkv, M, prefill_math)) {
+    if (M == 1u && can_fuse_rmsnorm_linear(qkv_ws, n_qkv, M, prefill_math)) {
         for (std::uint32_t i = 0; i < n_qkv; ++i) {
             encode_rmsnorm_linear(kernels_, cmd_buf, qkv_ws[i], x_buf, x_off, lw.attn_norm,
                                   nullptr, 0, sb, qkv_ys[i], M, cfg_.rms_norm_eps);
@@ -423,7 +402,7 @@ void Gemma4MoeRunner::run_dense_branch(void* cmd_buf, const LayerView& lw, std::
     void* sb = scratch_.native_buffer();
     const TensorSlice ws[2] = {lw.ffn_gate, lw.ffn_up};
     const std::size_t ys[2] = {off_ffn_gate_, off_ffn_up_};
-    if (can_fuse_gemma4_rmsnorm_linear(ws, 2u, tokens, prefill_math)) {
+    if (tokens == 1u && can_fuse_rmsnorm_linear(ws, 2u, tokens, prefill_math)) {
         for (std::uint32_t i = 0; i < 2u; ++i) {
             encode_rmsnorm_linear(kernels_, cmd_buf, ws[i], sb, off_hidden_, lw.ffn_norm,
                                   nullptr, 0, sb, ys[i], tokens, cfg_.rms_norm_eps);
