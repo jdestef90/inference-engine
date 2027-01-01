@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -2285,4 +2286,66 @@ TEST_CASE("Gemma4MoeDFlash2TargetAdapter + DFlash2Speculator match plain greedy 
     moe_runner.reset();
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0u);
+}
+
+TEST_CASE("Gemma4MoeRunner admits only accepted verify-row experts into Expert Cache") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_gemma4moe_accept_admit.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path, /*near_tied_router=*/true);
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Gemma4Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 262144ULL;
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.expert_cache_capacity_bytes_override = 64ULL * slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Gemma4MoeRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 64;
+    ropts.deferred_miss_decode = false;
+    ropts.pipeline_expert_io = false;
+    ropts.verify_admit_cache = false;
+    Gemma4MoeRunner runner(pool, cfg, &ledger, ropts);
+
+    auto state = runner.create_prefix_state(64u, m1infer::metal::KvQuantType::F16);
+    const std::vector<std::int32_t> tokens = {1, 2, 3, 4};
+    (void)runner.verify_batch(tokens, state, 0u);
+    REQUIRE(runner.verify_routed_tokens() == 4u);
+
+    std::set<std::uint64_t> accepted_keys;
+    std::set<std::uint64_t> rejected_only_keys;
+    for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+        const auto& routed = runner.verify_routed_ids(l);
+        REQUIRE(routed.size() == 4u * cfg.top_k_experts);
+        for (std::uint32_t r = 0; r < 2u; ++r) {
+            for (std::uint32_t k = 0; k < cfg.top_k_experts; ++k) {
+                accepted_keys.insert(expert_key(l, routed[r * cfg.top_k_experts + k]));
+            }
+        }
+        for (std::uint32_t r = 2u; r < 4u; ++r) {
+            for (std::uint32_t k = 0; k < cfg.top_k_experts; ++k) {
+                const std::uint64_t key = expert_key(l, routed[r * cfg.top_k_experts + k]);
+                if (!accepted_keys.count(key)) {
+                    rejected_only_keys.insert(key);
+                }
+            }
+        }
+    }
+    REQUIRE(!accepted_keys.empty());
+
+    auto& cache = pool.expert_cache();
+    for (const std::uint64_t key : accepted_keys) {
+        CHECK(!cache.contains(key));
+    }
+
+    const std::size_t admitted = runner.admit_accepted_verify_experts(2u);
+    CHECK(admitted > 0u);
+    for (const std::uint64_t key : accepted_keys) {
+        CHECK(cache.contains(key));
+    }
+    for (const std::uint64_t key : rejected_only_keys) {
+        CHECK(!cache.contains(key));
+    }
+    CHECK(runner.admit_accepted_verify_experts(4u) == 0u);
 }

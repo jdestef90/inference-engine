@@ -494,25 +494,41 @@ std::uint32_t DFlash2Speculator::rollback_emitted_tail(std::uint32_t keep_emitte
 
 // --- DFlash2RunnerAdapter ---------------------------------------------------
 
-std::vector<std::int32_t> DFlash2RunnerAdapter::draft_block(std::int32_t anchor_token,
-                                                            std::uint32_t anchor_pos,
-                                                            std::uint32_t draft_k) {
+bool DFlash2RunnerAdapter::run_draft_common(std::int32_t anchor_token,
+                                            std::uint32_t anchor_pos,
+                                            std::uint32_t draft_k,
+                                            const SamplingParams* sampling,
+                                            std::mt19937_64* rng,
+                                            std::span<const std::int32_t> recent_tokens,
+                                            DFlash2DraftResult& out) {
     last_draft_gpu_ms_ = 0.0;
     last_selector_cpu_ms_ = 0.0;
     if (!tap_.configured() || tap_.needs_reseed() || tap_.captured_tokens() == 0u ||
         draft_k == 0u) {
-        return {};
+        return false;
     }
     const std::uint32_t k = std::min(draft_k, runner_.config().max_draft_tokens());
     if (k == 0u) {
-        return {};
+        return false;
     }
     const std::uint32_t avail = tap_.captured_tokens();
-    const std::uint32_t keep = (pending_tap_tokens_ > 0u) ? std::min(pending_tap_tokens_, avail) : avail;
-    auto res = runner_.draft_block(anchor_token, tap_, keep, anchor_pos, k);
-    last_draft_gpu_ms_ = res.draft_gpu_ms;
-    last_selector_cpu_ms_ = res.selector_cpu_ms;
+    const std::uint32_t keep =
+        (pending_tap_tokens_ > 0u) ? std::min(pending_tap_tokens_, avail) : avail;
+    out = runner_.draft_block(anchor_token, tap_, keep, anchor_pos, k,
+                              sampling, rng, recent_tokens);
+    last_draft_gpu_ms_ = out.draft_gpu_ms;
+    last_selector_cpu_ms_ = out.selector_cpu_ms;
     pending_tap_tokens_ = 0u;
+    return true;
+}
+
+std::vector<std::int32_t> DFlash2RunnerAdapter::draft_block(std::int32_t anchor_token,
+                                                            std::uint32_t anchor_pos,
+                                                            std::uint32_t draft_k) {
+    DFlash2DraftResult res;
+    if (!run_draft_common(anchor_token, anchor_pos, draft_k, nullptr, nullptr, {}, res)) {
+        return {};
+    }
     return std::move(res.tokens);
 }
 
@@ -523,23 +539,10 @@ DFlash2SampledDraft DFlash2RunnerAdapter::draft_block_sampled(
     const SamplingParams& sampling,
     std::mt19937_64& rng,
     std::span<const std::int32_t> recent_tokens) {
-    last_draft_gpu_ms_ = 0.0;
-    last_selector_cpu_ms_ = 0.0;
-    if (!tap_.configured() || tap_.needs_reseed() || tap_.captured_tokens() == 0u ||
-        draft_k == 0u) {
+    DFlash2DraftResult res;
+    if (!run_draft_common(anchor_token, anchor_pos, draft_k, &sampling, &rng, recent_tokens, res)) {
         return {};
     }
-    const std::uint32_t k = std::min(draft_k, runner_.config().max_draft_tokens());
-    if (k == 0u) {
-        return {};
-    }
-    const std::uint32_t avail = tap_.captured_tokens();
-    const std::uint32_t keep = (pending_tap_tokens_ > 0u) ? std::min(pending_tap_tokens_, avail) : avail;
-    auto res = runner_.draft_block(anchor_token, tap_, keep, anchor_pos, k,
-                                   &sampling, &rng, recent_tokens);
-    last_draft_gpu_ms_ = res.draft_gpu_ms;
-    last_selector_cpu_ms_ = res.selector_cpu_ms;
-    pending_tap_tokens_ = 0u;
     return {std::move(res.tokens), std::move(res.slot_probs)};
 }
 
@@ -824,11 +827,8 @@ std::vector<metal::TopKCandidate> Gemma4MoeDFlash2TargetAdapter::topk_rows(std::
 }
 
 std::size_t Gemma4MoeDFlash2TargetAdapter::admit_accepted_verify_experts(
-    std::uint32_t /*accepted_tokens*/, bool /*allow_bg_reload*/) {
-    // Gemma4MoeRunner streams verify misses through the staging ring with
-    // verify_admit_cache == false; accepted-only batch admission is a no-op
-    // until Gemma4MoeRunner tracks per-row routed expert IDs.
-    return 0u;
+    std::uint32_t accepted_tokens, bool /*allow_bg_reload*/) {
+    return runner_.admit_accepted_verify_experts(accepted_tokens);
 }
 
 void Gemma4MoeDFlash2TargetAdapter::rollback_replay_to(std::uint32_t accepted_tokens) {

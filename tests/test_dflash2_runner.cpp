@@ -1532,3 +1532,217 @@ TEST_CASE("DFlash2Runner Q4_0 drafts blocks with B > 8 and validates set_selecto
     }
     CHECK(ledger.reserved_bytes() == 0u);
 }
+
+TEST_CASE("DFlash2 honors sliding_window_pattern per layer and defaults empty to SWA") {
+    DFlash2Config cfg;
+    cfg.swa_window = 16u;
+    cfg.sliding_window_pattern = {true, false};
+
+    // SWA layer clamps to cfg.swa_window (16) and advances ring_start past oldest tokens.
+    const auto swa_win = compute_dflash2_layer_attn_window(cfg, 0u, 64u, 40u, 0u);
+    CHECK(swa_win.is_swa);
+    CHECK(swa_win.kv_len == 16u);
+    CHECK(swa_win.ring_start == 24u);
+
+    // Non-SWA (full) layer attends past cfg.swa_window up to ring_capacity (64).
+    const auto full_win = compute_dflash2_layer_attn_window(cfg, 1u, 64u, 40u, 0u);
+    CHECK(!full_win.is_swa);
+    CHECK(full_win.kv_len == 40u);
+    CHECK(full_win.ring_start == 0u);
+
+    // Out-of-bounds layer index safely defaults to SWA.
+    const auto oob_win = compute_dflash2_layer_attn_window(cfg, 2u, 64u, 40u, 0u);
+    CHECK(oob_win.is_swa);
+    CHECK(oob_win.kv_len == 16u);
+    CHECK(oob_win.ring_start == 24u);
+
+    // Wrap-around ring_start math.
+    const auto wrap_swa = compute_dflash2_layer_attn_window(cfg, 0u, 64u, 40u, 50u);
+    CHECK(wrap_swa.kv_len == 16u);
+    CHECK(wrap_swa.ring_start == (50u + 24u) % 64u);
+
+    // Empty sliding_window_pattern preserves uniform SWA behavior.
+    cfg.sliding_window_pattern.clear();
+    const auto empty_pat = compute_dflash2_layer_attn_window(cfg, 1u, 64u, 40u, 0u);
+    CHECK(empty_pat.is_swa);
+    CHECK(empty_pat.kv_len == 16u);
+    CHECK(empty_pat.ring_start == 24u);
+
+    // End-to-end synthetic draft_block with mixed SWA/full pattern produces valid tokens.
+    DFlash2Config run_cfg;
+    run_cfg.block_size = 4;
+    run_cfg.mask_token_id = 1;
+    run_cfg.target_layer_ids = {1, 3};
+    run_cfg.conv_kernel_size = 2;
+    run_cfg.conv_groups = 4;
+    run_cfg.selector_top_k = 8;
+    run_cfg.selector_rank = 16;
+    run_cfg.n_layers = 2;
+    run_cfg.d_model = 64;
+    run_cfg.n_q_heads = 4;
+    run_cfg.n_kv_heads = 2;
+    run_cfg.head_dim = 16;
+    run_cfg.d_ff = 128;
+    run_cfg.vocab_size = 64;
+    run_cfg.swa_window = 16u;
+    run_cfg.sliding_window_pattern = {true, false};
+    const auto syn = make_synthetic_weights(run_cfg, /*q4_0=*/false);
+    const auto embd_f16 = to_f16_vec(make_random_vec(run_cfg.vocab_size * run_cfg.d_model, 0.2f, 911u));
+    ZeroCopyBuffer target_buf(embd_f16.size() * 2u);
+    std::memcpy(target_buf.contents(), embd_f16.data(), embd_f16.size() * 2u);
+
+    SharedTargetViews views;
+    views.token_embd_buf = target_buf.native_buffer();
+    views.token_embd_type = QuantType::F16;
+    views.output_buf = target_buf.native_buffer();
+    views.output_type = QuantType::F16;
+    views.vocab_size = run_cfg.vocab_size;
+    views.d_model = run_cfg.d_model;
+
+    MemoryLedger ledger(1.0);
+    DFlash2RunnerOptions opts;
+    opts.no_shader_cache = true;
+    DFlash2Runner runner(run_cfg, syn, views, &ledger, opts);
+    const auto tap_f16 = to_f16_vec(
+        make_random_vec(run_cfg.num_taps() * run_cfg.block_size * run_cfg.d_model, 0.1f, 912u));
+    const auto res = runner.draft_block(1, tap_f16, run_cfg.block_size, 0u, run_cfg.max_draft_tokens());
+    REQUIRE(res.tokens.size() == run_cfg.max_draft_tokens());
+    for (const auto tok : res.tokens) {
+        CHECK(tok >= 0);
+        CHECK(static_cast<std::uint32_t>(tok) < run_cfg.vocab_size);
+    }
+}
+
+TEST_CASE("DFlash2Runner rejects transposed selector codebook shapes") {
+    constexpr std::uint32_t d_model = 64u;
+    constexpr std::uint32_t d_ff = 128u;
+    constexpr std::uint32_t n_layers = 1u;
+    constexpr std::uint32_t vocab_size = 32u;
+    constexpr std::uint32_t block_size = 4u;
+    constexpr std::uint32_t rank = 16u;
+
+    const auto make_transposed_fixture = [&](const std::string& target_name,
+                                             std::uint64_t ne0,
+                                             std::uint64_t ne1) {
+        struct TensorSpec {
+            std::string name;
+            std::vector<std::uint64_t> dims;
+            m1infer::weights::GgmlType type;
+            std::vector<std::uint8_t> data;
+        };
+        const std::vector<std::int32_t> target_layers = {2, 7, 12};
+        const std::uint32_t q_dim = 4u * 16u;
+        const std::uint32_t kv_dim = 2u * 16u;
+        const std::uint32_t conv_mod_out = 4u * (d_model / 16u);
+        std::vector<TensorSpec> tensors;
+        auto push_q4 = [&](const std::string& name, std::vector<std::uint64_t> dims) {
+            std::size_t n = 1;
+            for (auto d : dims) n *= static_cast<std::size_t>(d);
+            tensors.push_back({name, std::move(dims), m1infer::weights::GgmlType::Q4_0, make_q4_0_bytes(n, 0.01f)});
+        };
+        auto push_f16 = [&](const std::string& name, std::vector<std::uint64_t> dims) {
+            std::size_t n = 1;
+            for (auto d : dims) n *= static_cast<std::size_t>(d);
+            std::vector<std::uint8_t> raw(n * 2u, 0u);
+            tensors.push_back({name, std::move(dims), m1infer::weights::GgmlType::F16, std::move(raw)});
+        };
+        auto push_f32 = [&](const std::string& name, std::vector<std::uint64_t> dims) {
+            std::size_t n = 1;
+            for (auto d : dims) n *= static_cast<std::size_t>(d);
+            std::vector<std::uint8_t> raw(n * 4u, 0u);
+            tensors.push_back({name, std::move(dims), m1infer::weights::GgmlType::F32, std::move(raw)});
+        };
+        auto sel_dims = [&](const std::string& name, std::uint64_t d0, std::uint64_t d1) {
+            return (name == target_name) ? std::vector<std::uint64_t>{ne0, ne1}
+                                         : std::vector<std::uint64_t>{d0, d1};
+        };
+
+        push_f32("enc.output_norm.weight", {d_model});
+        push_q4("fc.weight", {3u * d_model, d_model});
+        push_f32("output_norm.weight", {d_model});
+        push_f16("selector_hidden.weight", sel_dims("selector_hidden.weight", d_model, rank));
+        push_f16("selector_predecessor.weight", sel_dims("selector_predecessor.weight", rank, vocab_size));
+        push_f16("selector_successor.weight", sel_dims("selector_successor.weight", rank, vocab_size));
+        push_f32("blk.0.attn_conv_base", {d_model, 2, 2});
+        push_f16("blk.0.attn_conv_proj.weight", {d_model, conv_mod_out});
+        push_q4("blk.0.attn_k.weight", {d_model, kv_dim});
+        push_f32("blk.0.attn_k_norm.weight", {16u});
+        push_f32("blk.0.attn_norm.weight", {d_model});
+        push_q4("blk.0.attn_output.weight", {q_dim, d_model});
+        push_q4("blk.0.attn_q.weight", {d_model, q_dim});
+        push_f32("blk.0.attn_q_norm.weight", {16u});
+        push_q4("blk.0.attn_v.weight", {d_model, kv_dim});
+        push_f32("blk.0.ffn_conv_base", {d_model, 2, 2});
+        push_f16("blk.0.ffn_conv_proj.weight", {d_model, conv_mod_out});
+        push_q4("blk.0.ffn_down.weight", {d_ff, d_model});
+        push_q4("blk.0.ffn_gate.weight", {d_model, d_ff});
+        push_f32("blk.0.ffn_norm.weight", {d_model});
+        push_q4("blk.0.ffn_up.weight", {d_model, d_ff});
+
+        std::vector<std::string> tokens(vocab_size, "t");
+        MiniGgufBuilder b;
+        b.write_header(tensors.size(), 18u);
+        b.write_kv_str("general.architecture", "dflash");
+        b.write_kv_u32("dflash.block_count", n_layers);
+        b.write_kv_u32("dflash.embedding_length", d_model);
+        b.write_kv_u32("dflash.feed_forward_length", d_ff);
+        b.write_kv_u32("dflash.attention.head_count", 4u);
+        b.write_kv_u32("dflash.attention.head_count_kv", 2u);
+        b.write_kv_f32("dflash.rope.freq_base", 1000000.0f);
+        b.write_kv_f32("dflash.attention.layer_norm_rms_epsilon", 1e-6f);
+        b.write_kv_u32("dflash.attention.key_length", 16u);
+        b.write_kv_u32("dflash.attention.value_length", 16u);
+        b.write_kv_u32("dflash.block_size", block_size);
+        b.write_kv_u32("dflash.conv_kernel_size", 2u);
+        b.write_kv_u32("dflash.conv_group_size", 16u);
+        b.write_kv_u32("dflash.selector_rank", rank);
+        b.write_kv_u32("dflash.selector_top_k", 8u);
+        b.write_kv_i32_array("dflash.target_layers", target_layers);
+        b.write_kv_u32("dflash.vocab_size", vocab_size);
+        b.write_kv_str_array("tokenizer.ggml.tokens", tokens);
+
+        std::uint64_t cur_off = 0;
+        for (const auto& t : tensors) {
+            b.write_tensor_info(t.name, t.dims, t.type, cur_off);
+            cur_off += t.data.size();
+            cur_off = (cur_off + 31u) / 32u * 32u;
+        }
+        b.pad_to(32u);
+        for (const auto& t : tensors) {
+            b.append_raw(t.data.data(), t.data.size());
+            while ((b.buf.size() % 32u) != 0u) b.buf.push_back(0u);
+        }
+        return b.buf;
+    };
+
+    const auto embd_f16 = to_f16_vec(make_random_vec(vocab_size * d_model, 0.1f, 920u));
+    ZeroCopyBuffer target_buf(embd_f16.size() * 2u);
+    std::memcpy(target_buf.contents(), embd_f16.data(), embd_f16.size() * 2u);
+    SharedTargetViews views;
+    views.token_embd_buf = target_buf.native_buffer();
+    views.token_embd_type = QuantType::F16;
+    views.output_buf = target_buf.native_buffer();
+    views.output_type = QuantType::F16;
+    views.vocab_size = vocab_size;
+    views.d_model = d_model;
+
+    MemoryLedger ledger(1.0);
+    DFlash2RunnerOptions opts;
+    opts.no_shader_cache = true;
+
+    // Transposed predecessor [vocab_size, rank] instead of GGML [rank, vocab_size] (same elem count).
+    {
+        TempGgufFixture tmp("m1infer_dflash2_bad_pred.gguf",
+                            make_transposed_fixture("selector_predecessor.weight", vocab_size, rank));
+        const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+        CHECK_THROWS_AS((DFlash2Runner(pack, views, &ledger, opts)), std::invalid_argument);
+    }
+    // Transposed hidden [rank, d_model] instead of GGML [d_model, rank] (same elem count).
+    {
+        TempGgufFixture tmp("m1infer_dflash2_bad_hidden.gguf",
+                            make_transposed_fixture("selector_hidden.weight", rank, d_model));
+        const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+        CHECK_THROWS_AS((DFlash2Runner(pack, views, &ledger, opts)), std::invalid_argument);
+    }
+    CHECK(ledger.reserved_bytes() == 0u);
+}

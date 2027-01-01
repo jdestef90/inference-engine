@@ -25,6 +25,11 @@ namespace {
 constexpr std::uint32_t kMoEInvalidPool = 0xFFFFFFFFu;
 constexpr std::size_t kNoTopkSlots = static_cast<std::size_t>(-1);
 
+struct TapGuard {
+    bool& flag;
+    ~TapGuard() { flag = false; }
+};
+
 } // namespace
 
 Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemma4Config& cfg,
@@ -1046,6 +1051,19 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             if (!joined) {
                 ++verify_command_buffers_; // attention + router command buffer
             }
+            if (l < verify_routed_ids_.size()) {
+                auto& dst = verify_routed_ids_[l];
+                dst.resize(static_cast<std::size_t>(chunk_n) * cfg_.top_k_experts);
+                for (std::uint32_t t = 0; t < chunk_n; ++t) {
+                    const std::size_t base = static_cast<std::size_t>(t) * cfg_.top_k_experts;
+                    const auto& ids = routes[t].ids;
+                    const std::size_t copy_n =
+                        std::min<std::size_t>(ids.size(), cfg_.top_k_experts);
+                    for (std::size_t k = 0; k < copy_n; ++k) {
+                        dst[base + k] = ids[k];
+                    }
+                }
+            }
             std::unordered_set<std::uint32_t> seen;
             for (const auto& r : routes) {
                 for (const std::uint32_t e : r.ids) {
@@ -1644,10 +1662,7 @@ PrefillStats Gemma4MoeRunner::prefill(std::span<const std::int32_t> tokens,
     const bool want_tap = hidden_tap_ != nullptr && hidden_tap_->configured();
     std::uint32_t last_chunk_start = start_pos;
     std::uint32_t last_chunk_n = 0;
-    struct TapGuard {
-        bool& flag;
-        ~TapGuard() { flag = false; }
-    } tap_guard{capture_tap_};
+    TapGuard tap_guard{capture_tap_};
     while (offset < total) {
         const std::uint32_t chunk_n = std::min(max_chunk_tokens_, total - offset);
         auto* ids = reinterpret_cast<std::uint32_t*>(
@@ -1724,10 +1739,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step_deferred_miss
         kernels_.end_compute_encoder(enc);
     }
     const bool want_tap = hidden_tap_ != nullptr && hidden_tap_->configured();
-    struct TapGuard {
-        bool& flag;
-        ~TapGuard() { flag = false; }
-    } tap_guard{capture_tap_};
+    TapGuard tap_guard{capture_tap_};
     capture_tap_ = want_tap;
     ActivationChunk act{sb, off_hidden_, 1, pos, cfg_.d_model};
     optimistic_layer_ = true;
@@ -1826,10 +1838,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
                                                  off_token_ids_);
     ids[0] = static_cast<std::uint32_t>(token_id);
     const bool want_tap = hidden_tap_ != nullptr && hidden_tap_->configured();
-    struct TapGuard {
-        bool& flag;
-        ~TapGuard() { flag = false; }
-    } tap_guard{capture_tap_};
+    TapGuard tap_guard{capture_tap_};
     capture_tap_ = want_tap;
     run_chunk(1, pos, state, /*flush_tail=*/false, /*prefill_math=*/false);
     capture_tap_ = false;
@@ -1964,6 +1973,11 @@ Gemma4VerifyResult Gemma4MoeRunner::verify_batch(std::span<const std::int32_t> t
     }
 
     verify_union_accum_ = 0;
+    verify_routed_tokens_ = m;
+    verify_routed_ids_.resize(cfg_.n_layers);
+    for (auto& layer_ids : verify_routed_ids_) {
+        layer_ids.clear();
+    }
     last_h_in_verify_ = false;
     const bool want_tap = hidden_tap_ != nullptr && hidden_tap_->configured();
     struct VerifyModeGuard {
@@ -2149,6 +2163,53 @@ void Gemma4MoeRunner::run_lm_head_wait(std::uint32_t token_row_idx) {
 const float* Gemma4MoeRunner::logits_ptr() const {
     return reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);
+}
+
+const std::vector<std::uint32_t>& Gemma4MoeRunner::verify_routed_ids(std::uint32_t layer) const {
+    static const std::vector<std::uint32_t> kEmpty;
+    if (layer >= verify_routed_ids_.size()) {
+        return kEmpty;
+    }
+    return verify_routed_ids_[layer];
+}
+
+std::size_t Gemma4MoeRunner::admit_accepted_verify_experts(std::uint32_t accepted_tokens) {
+    drain_pending_io();
+    const std::uint32_t rows = std::min(accepted_tokens, verify_routed_tokens_);
+    verify_routed_tokens_ = 0u;
+    if (rows == 0u || verify_routed_ids_.empty()) {
+        return 0u;
+    }
+    std::size_t admitted = 0u;
+    ExpertCache& cache = pool_->expert_cache();
+    const std::size_t count = static_cast<std::size_t>(rows) * cfg_.top_k_experts;
+    for (std::uint32_t l = 0; l < verify_routed_ids_.size(); ++l) {
+        const auto& routed = verify_routed_ids_[l];
+        if (routed.size() < count) {
+            continue;
+        }
+        std::vector<ExpertLoadItem> items;
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::uint32_t expert_id = routed[i];
+            if (expert_id >= cfg_.n_experts) {
+                continue;
+            }
+            const std::uint64_t key = expert_key(l, expert_id);
+            if (cache.contains(key)) {
+                (void)cache.lookup(key);
+                continue;
+            }
+            if (const auto slot = cache.insert(key); slot.has_value()) {
+                items.push_back({expert_id, 0u, *slot});
+            }
+        }
+        if (!items.empty()) {
+            auto batch = submit_expert_loads(l, items, 0u);
+            batch.wait();
+            admitted += items.size();
+        }
+    }
+    return admitted;
 }
 
 } // namespace m1infer::core

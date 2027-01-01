@@ -346,6 +346,14 @@ public:
     }
 
 private:
+    bool run_draft_common(std::int32_t anchor_token,
+                          std::uint32_t anchor_pos,
+                          std::uint32_t draft_k,
+                          const SamplingParams* sampling,
+                          std::mt19937_64* rng,
+                          std::span<const std::int32_t> recent_tokens,
+                          DFlash2DraftResult& out);
+
     DFlash2Runner& runner_;
     const HiddenStateTap& tap_;
     std::uint32_t pending_tap_tokens_ = 0;

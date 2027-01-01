@@ -15,6 +15,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace m1infer::core {
@@ -56,6 +57,53 @@ struct DFlash2Config {
     // Parses DFlash 2 metadata from a .m1pack produced by scripts/convert_dflash2_pack.py.
     static DFlash2Config from_weight_pack(const weights::WeightPack& pack);
 };
+
+// Canonical architecture check for DFlash 2 weight packs / GGUF checkpoints.
+inline bool is_dflash2_architecture(std::string_view arch) noexcept {
+    return arch == "dflash" || arch == "dflash2";
+}
+
+inline bool is_dflash2_weight_pack(const weights::WeightPack& pack) noexcept {
+    return is_dflash2_architecture(pack.architecture());
+}
+
+// 32-byte aligned dense tensor byte total matching WeightPack / DFlash2 companion budgeting.
+inline std::uint64_t dflash2_aligned_weights_bytes(const weights::WeightPack& pack) noexcept {
+    std::uint64_t total = 0;
+    for (const auto& t : pack.dense_tensors()) {
+        total = ((total + 31ULL) / 32ULL) * 32ULL + t.byte_size;
+    }
+    return total;
+}
+
+// Per-layer attention window resolved against `cfg.sliding_window_pattern`.
+struct DFlash2LayerAttnWindow {
+    std::uint32_t kv_len = 0;
+    std::uint32_t ring_start = 0;
+    bool is_swa = true;
+};
+
+inline DFlash2LayerAttnWindow compute_dflash2_layer_attn_window(
+    const DFlash2Config& cfg,
+    std::uint32_t layer_idx,
+    std::uint32_t ring_capacity,
+    std::uint32_t avail_len,
+    std::uint32_t avail_ring_start) noexcept {
+    const bool layer_is_swa =
+        cfg.sliding_window_pattern.empty() ||
+        (layer_idx < cfg.sliding_window_pattern.size()
+             ? cfg.sliding_window_pattern[layer_idx]
+             : true);
+    const std::uint32_t capped = std::min(ring_capacity, avail_len);
+    const std::uint32_t layer_kv_len =
+        layer_is_swa ? std::min(cfg.swa_window, capped) : capped;
+    const std::uint32_t drop = capped - layer_kv_len;
+    const std::uint32_t layer_ring_start =
+        (drop > 0u && ring_capacity > 0u)
+            ? ((avail_ring_start + drop) % ring_capacity)
+            : avail_ring_start;
+    return {layer_kv_len, layer_ring_start, layer_is_swa};
+}
 
 // Borrowed raw buffer views from the target model pool (zero duplicate VRAM).
 struct SharedTargetViews {
