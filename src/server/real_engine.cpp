@@ -465,7 +465,12 @@ struct Gemma4Traits {
             }
         }
 
+        std::optional<std::uint32_t> model_spec_k;
+        double baseline_expert_cache_hit_rate = -1.0;
+
         void unload() {
+            model_spec_k.reset();
+            baseline_expert_cache_hit_rate = -1.0;
             draft_runner.reset();
             release_draft_scratch();
             if (draft_pool) {
@@ -522,6 +527,7 @@ struct Gemma4Traits {
         dopts.shader_dir = cfg.shader_dir;
         dopts.no_shader_cache = cfg.no_shader_cache;
         dopts.shared_shader_runtime = shared_shader_runtime;
+        extra.model_spec_k = entry.spec_k;
         extra.draft_runner = std::make_unique<core::Gemma4AssistantRunner>(
             draft_pack, *extra.draft_pool, target_runner.target_embedding(),
             target_runner.config(), dopts, &ledger);
@@ -548,10 +554,21 @@ struct Gemma4Traits {
         // non-greedy requests explicitly fall back to plain decode rather than
         // substituting argmax. Verification accepts on exact argmax equality so
         // the emitted stream matches the non-draft greedy path token-for-token.
-        const core::AdaptiveSpecConfig k_cfg = resolve_spec_config(
-            spec_config,
-            core::AdaptiveSpecConfig::gemma4_mtp_default(core::kGemma4MtpTunedDraftCap,
-                                                         core::kGemma4MtpMaxDraftSteps));
+        const core::AdaptiveSpecConfig default_k_cfg =
+            extra.model_spec_k.has_value()
+                ? core::AdaptiveSpecConfig::gemma4_mtp_default(
+                      std::min(*extra.model_spec_k, core::kGemma4MtpMaxDraftSteps),
+                      core::kGemma4MtpMaxDraftSteps)
+                : core::AdaptiveSpecConfig::gemma4_mtp_default(
+                      core::kGemma4MtpTunedDraftCap, core::kGemma4MtpMaxDraftSteps);
+        const core::AdaptiveSpecConfig k_cfg = resolve_spec_config(spec_config, default_k_cfg);
+        std::uint64_t cache_hits_before = 0;
+        std::uint64_t cache_misses_before = 0;
+        if constexpr (requires { runner.expert_cache_stats(); }) {
+            const auto& cs = runner.expert_cache_stats();
+            cache_hits_before = cs.hits;
+            cache_misses_before = cs.misses;
+        }
         core::Gemma4MtpSpeculator spec(
             [&runner](std::span<const std::int32_t> tokens, core::ActivePrefixState& s,
                       std::uint32_t start_pos) {
@@ -583,7 +600,17 @@ struct Gemma4Traits {
             }
             return target_kv_len;
         };
-        hooks.stats = [&spec]() -> const core::SpecDecodeStats& {
+        hooks.stats = [&spec, &runner, &extra, cache_hits_before,
+                       cache_misses_before]() -> const core::SpecDecodeStats& {
+            if constexpr (requires { runner.expert_cache_stats(); }) {
+                const auto& cs = runner.expert_cache_stats();
+                const std::uint64_t dh = cs.hits - cache_hits_before;
+                const std::uint64_t dm = cs.misses - cache_misses_before;
+                if (dh + dm > 0) {
+                    const double hr = static_cast<double>(dh) / static_cast<double>(dh + dm);
+                    spec.set_expert_cache_hit_rates(hr, extra.baseline_expert_cache_hit_rate);
+                }
+            }
             return spec.stats();
         };
         hooks.max_draft_k = std::max(k_cfg.max_k, core::kGemma4MtpMaxDraftSteps);
@@ -642,6 +669,7 @@ struct Gemma4Traits {
                 ledger.reserve(draft_scratch_bytes, core::LedgerCategory::Scratch);
             extra.draft_scratch_ledger = &ledger;
         }
+        extra.model_spec_k = entry.spec_k;
         extra.draft_pack.emplace(std::move(draft_pack));
     }
     static void attach_moe_extra(const RealEngineConfig& cfg,

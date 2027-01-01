@@ -10,6 +10,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace m1infer::server {
@@ -29,6 +30,79 @@ struct SpecTurnLogOptions {
     bool always_log_summary = true;      // emit concise 1-line level=info summary per turn
 };
 
+// Formats a single-line decode attribution summary for either verbose profiler
+// output (`M1INFER_STAGE_PROFILE=1` / `M1INFER_MTP_STATS`) or concise info log.
+inline std::string format_spec_turn_attribution(const SpecTurnLogOptions& opts,
+                                                const core::SpecDecodeStats& s,
+                                                bool verbose) {
+    char buf[1024];
+    const char* tag = opts.tag ? opts.tag : "spec";
+    if (!verbose) {
+        if (!opts.always_log_summary || s.steps == 0) return {};
+        std::snprintf(buf, sizeof(buf),
+                      "level=info msg=\"%s: emitted=%llu steps=%llu accept=%.1f%% "
+                      "tok/step=%.2f mean_draft_ms=%.1f mean_verify_ms=%.1f final_k=%u\"",
+                      tag,
+                      static_cast<unsigned long long>(s.emitted),
+                      static_cast<unsigned long long>(s.steps),
+                      s.accept_rate() * 100.0,
+                      s.tokens_per_step(),
+                      s.mean_draft_ms(),
+                      s.mean_verify_ms(),
+                      s.final_k);
+        return std::string(buf);
+    }
+
+    int n = std::snprintf(
+        buf, sizeof(buf),
+        "[%s] steps=%llu draft_rounds=%llu drafted=%llu accepted=%llu "
+        "emitted=%llu bonus=%llu rollbacks=%llu rolled_back=%llu "
+        "fallback=%llu accept_rate=%.3f offered_per_step=%.3f "
+        "accepted_per_step=%.3f tok_per_step=%.3f draft_ms=%.2f "
+        "verify_ms=%.2f rollback_ms=%.2f mean_draft_ms=%.2f "
+        "mean_verify_ms=%.2f final_k=%u",
+        tag,
+        static_cast<unsigned long long>(s.steps),
+        static_cast<unsigned long long>(s.draft_rounds),
+        static_cast<unsigned long long>(s.drafted),
+        static_cast<unsigned long long>(s.accepted),
+        static_cast<unsigned long long>(s.emitted),
+        static_cast<unsigned long long>(s.bonus_tokens),
+        static_cast<unsigned long long>(s.rollbacks),
+        static_cast<unsigned long long>(s.tokens_rolled_back),
+        static_cast<unsigned long long>(s.fallback_tokens),
+        s.accept_rate(),
+        s.offered_per_step(),
+        s.accepted_per_step(),
+        s.tokens_per_step(),
+        s.draft_ms,
+        s.verify_ms,
+        s.rollback_ms,
+        s.mean_draft_ms(),
+        s.mean_verify_ms(),
+        s.final_k);
+    std::string out(buf, n > 0 ? static_cast<std::size_t>(n) : 0u);
+    if (s.verify_union_steps > 0) {
+        char extra[128];
+        std::snprintf(extra, sizeof(extra), " mean_union_unique=%.2f",
+                      s.mean_verify_union_unique());
+        out += extra;
+    }
+    if (s.expert_cache_hit_rate >= 0.0) {
+        char extra[128];
+        std::snprintf(extra, sizeof(extra), " expert_cache_hit_rate=%.4f",
+                      s.expert_cache_hit_rate);
+        out += extra;
+    }
+    if (s.has_expert_cache_hit_rate_delta()) {
+        char extra[128];
+        std::snprintf(extra, sizeof(extra), " expert_cache_hit_rate_delta=%+.4f",
+                      s.expert_cache_hit_rate_delta());
+        out += extra;
+    }
+    return out;
+}
+
 // Emits a single-line decode attribution summary to stderr. Prints full
 // profiler breakdown when the configured env var(s) are set, or a concise
 // structured info line during normal serving when `always_log_summary` is true.
@@ -37,50 +111,9 @@ inline void log_spec_turn_attribution(const SpecTurnLogOptions& opts,
     const bool verbose =
         (opts.primary_env != nullptr && std::getenv(opts.primary_env) != nullptr) ||
         (opts.secondary_env != nullptr && std::getenv(opts.secondary_env) != nullptr);
-    if (!verbose) {
-        if (!opts.always_log_summary || s.steps == 0) return;
-        std::fprintf(stderr,
-                     "level=info msg=\"%s: emitted=%llu steps=%llu accept=%.1f%% "
-                     "tok/step=%.2f mean_draft_ms=%.1f mean_verify_ms=%.1f final_k=%u\"\n",
-                     opts.tag ? opts.tag : "spec",
-                     static_cast<unsigned long long>(s.emitted),
-                     static_cast<unsigned long long>(s.steps),
-                     s.accept_rate() * 100.0,
-                     s.tokens_per_step(),
-                     s.mean_draft_ms(),
-                     s.mean_verify_ms(),
-                     s.final_k);
-        std::fflush(stderr);
-        return;
-    }
-
-    std::fprintf(stderr,
-                 "[%s] steps=%llu draft_rounds=%llu drafted=%llu accepted=%llu "
-                 "emitted=%llu bonus=%llu rollbacks=%llu rolled_back=%llu "
-                 "fallback=%llu accept_rate=%.3f offered_per_step=%.3f "
-                 "accepted_per_step=%.3f tok_per_step=%.3f draft_ms=%.2f "
-                 "verify_ms=%.2f rollback_ms=%.2f mean_draft_ms=%.2f "
-                 "mean_verify_ms=%.2f final_k=%u\n",
-                 opts.tag ? opts.tag : "spec",
-                 static_cast<unsigned long long>(s.steps),
-                 static_cast<unsigned long long>(s.draft_rounds),
-                 static_cast<unsigned long long>(s.drafted),
-                 static_cast<unsigned long long>(s.accepted),
-                 static_cast<unsigned long long>(s.emitted),
-                 static_cast<unsigned long long>(s.bonus_tokens),
-                 static_cast<unsigned long long>(s.rollbacks),
-                 static_cast<unsigned long long>(s.tokens_rolled_back),
-                 static_cast<unsigned long long>(s.fallback_tokens),
-                 s.accept_rate(),
-                 s.offered_per_step(),
-                 s.accepted_per_step(),
-                 s.tokens_per_step(),
-                 s.draft_ms,
-                 s.verify_ms,
-                 s.rollback_ms,
-                 s.mean_draft_ms(),
-                 s.mean_verify_ms(),
-                 s.final_k);
+    const std::string line = format_spec_turn_attribution(opts, s, verbose);
+    if (line.empty()) return;
+    std::fprintf(stderr, "%s\n", line.c_str());
     std::fflush(stderr);
 }
 

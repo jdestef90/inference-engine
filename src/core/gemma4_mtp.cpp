@@ -597,6 +597,9 @@ Gemma4MtpRoundResult Gemma4MtpSpeculator::step(ActivePrefixState& state,
     stats_.record_round(k, accepted, static_cast<std::uint32_t>(round.emitted.size()),
                         /*is_fallback=*/false, next_k,
                         round.draft_ms, round.verify_ms, round.rollback_ms);
+    if (verify.verify_union_unique > 0) {
+        stats_.record_verify_union(verify.verify_union_unique);
+    }
     return round;
 }
 

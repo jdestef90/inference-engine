@@ -113,3 +113,36 @@ TEST_CASE("BenchSampler samples logits and candidates identically") {
           from_candidates.from_candidates(cands, {}).token_id);
     CHECK(from_logits.from_logits(logits, {}).token_id == 1);
 }
+
+TEST_CASE("resolve_gemma4moe_spec_config applies CLI > models.json > M1 default precedence") {
+    using m1infer::cli::resolve_gemma4moe_spec_config;
+
+    // Conservative M1 default when neither CLI nor models.json sets K.
+    const auto dflt = resolve_gemma4moe_spec_config(false, 0, false, 0, false, 0, true, std::nullopt);
+    CHECK(dflt.cfg.initial_k == 3u);
+    CHECK(dflt.cfg.max_k == 3u);
+    CHECK(dflt.cfg.max_allowed_offered == 4u);
+    CHECK(dflt.cfg.enabled);
+    CHECK(dflt.fixed_k == 0u);
+
+    // models.json spec_k overrides default.
+    const auto from_cfg = resolve_gemma4moe_spec_config(false, 0, false, 0, false, 0, true, 4u);
+    CHECK(from_cfg.cfg.initial_k == 4u);
+    CHECK(from_cfg.cfg.max_k == 4u);
+    CHECK(from_cfg.fixed_k == 0u);
+
+    // Explicit CLI --spec-k and --no-adaptive-k pin K and override models.json.
+    const auto from_cli = resolve_gemma4moe_spec_config(true, 2u, false, 0, false, 0, false, 4u);
+    CHECK(from_cli.cfg.initial_k == 2u);
+    CHECK(from_cli.cfg.max_k == 2u);
+    CHECK_FALSE(from_cli.cfg.enabled);
+    CHECK(from_cli.fixed_k == 2u);
+
+    // Out-of-range K throws.
+    CHECK_THROWS_AS(
+        resolve_gemma4moe_spec_config(true, 0u, false, 0, false, 0, true, std::nullopt),
+        std::invalid_argument);
+    CHECK_THROWS_AS(
+        resolve_gemma4moe_spec_config(true, 5u, false, 0, false, 0, true, std::nullopt),
+        std::invalid_argument);
+}

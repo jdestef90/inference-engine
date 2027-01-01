@@ -289,6 +289,11 @@ public:
     Gemma4MtpRoundResult step(ActivePrefixState& state, std::uint32_t emit_limit);
 
     const SpecDecodeStats& stats() const { return stats_; }
+    void set_expert_cache_hit_rates(double hit_rate,
+                                    double baseline_hit_rate = -1.0) noexcept {
+        stats_.expert_cache_hit_rate = hit_rate;
+        stats_.baseline_expert_cache_hit_rate = baseline_hit_rate;
+    }
     std::uint32_t current_k() const { return adaptive_.current_k(); }
     // Diagnostic override: pin the draft length (0 restores the adaptive
     // controller). Used by the k-sweep harness; does not change emitted tokens.

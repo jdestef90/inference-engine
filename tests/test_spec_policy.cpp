@@ -228,3 +228,22 @@ TEST_CASE("SpecDecodeStats records draft, rollback, fallback, and zero-safe rate
     CHECK(stats.mean_verify_ms() == doctest::Approx(5.3 / 3.0));
     CHECK(stats.verify_ms_per_round() == doctest::Approx(2.65));
 }
+
+TEST_CASE("SpecDecodeStats tracks expert-union unique count and Expert Cache hit-rate delta") {
+    SpecDecodeStats stats;
+    CHECK(stats.mean_verify_union_unique() == 0.0);
+    CHECK_FALSE(stats.has_expert_cache_hit_rate_delta());
+    CHECK(stats.expert_cache_hit_rate_delta() == 0.0);
+
+    stats.record_verify_union(420);
+    stats.record_verify_union(480);
+    CHECK(stats.verify_union_steps == 2);
+    CHECK(stats.verify_union_unique == 900);
+    CHECK(stats.mean_verify_union_unique() == doctest::Approx(450.0));
+
+    stats.expert_cache_hit_rate = 0.82;
+    CHECK_FALSE(stats.has_expert_cache_hit_rate_delta());
+    stats.baseline_expert_cache_hit_rate = 0.90;
+    CHECK(stats.has_expert_cache_hit_rate_delta());
+    CHECK(stats.expert_cache_hit_rate_delta() == doctest::Approx(-0.08));
+}

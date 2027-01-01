@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -48,6 +49,9 @@ struct ModelDescriptor {
     // Optional per-model pinned context window from models.json `context_tokens`
     // (0 = use serve --ctx-size or default 131072; ADR-0006 amendment).
     std::uint32_t context_tokens = 0;
+    // Optional per-model speculative draft-step cap K from models.json `spec_k`
+    // (unset = use family default, e.g. K=3 for Gemma-4 MTP on M1).
+    std::optional<std::uint32_t> spec_k;
 
     // Weakly-canonical absolute path: aliases sharing it switch in 0 ms.
     std::filesystem::path canonical_path() const;

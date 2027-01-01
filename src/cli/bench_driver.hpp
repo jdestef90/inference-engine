@@ -8,6 +8,7 @@
 // it unit-testable with a fake family.
 
 #include <m1infer/core/sampler.hpp>
+#include <m1infer/core/spec_policy.hpp>
 #include <m1infer/metal/dense_kernels.hpp>
 
 #include <algorithm>
@@ -155,6 +156,52 @@ inline std::size_t exact_token_match(std::span<const std::int32_t> a,
         if (a[i] == b[i]) ++exact;
     }
     return exact;
+}
+
+// Resolved speculative K settings for `m1infer bench` on Gemma-4 MoE.
+// Precedence: explicit CLI flags > models.json `spec_k` > conservative M1 default (K=3, max=4).
+struct Gemma4MoeSpecResolution {
+    core::AdaptiveSpecConfig cfg;
+    std::uint32_t fixed_k = 0; // 0 = adaptive; >0 = pinned via --no-adaptive-k
+};
+
+inline Gemma4MoeSpecResolution resolve_gemma4moe_spec_config(
+    bool cli_spec_k_explicit,
+    std::uint32_t cli_spec_k,
+    bool cli_min_k_explicit,
+    std::uint32_t cli_min_k,
+    bool cli_max_k_explicit,
+    std::uint32_t cli_max_k,
+    bool adaptive_enabled,
+    std::optional<std::uint32_t> model_spec_k,
+    std::uint32_t tuned_default_k = 3,
+    std::uint32_t hard_max_k = 4) {
+    const std::uint32_t effective_max = cli_max_k_explicit
+                                            ? std::min(cli_max_k, hard_max_k)
+                                            : hard_max_k;
+    std::uint32_t initial_k = tuned_default_k;
+    if (cli_spec_k_explicit) {
+        initial_k = cli_spec_k;
+    } else if (model_spec_k.has_value()) {
+        initial_k = *model_spec_k;
+    }
+    if (initial_k == 0u || initial_k > hard_max_k) {
+        throw std::invalid_argument(
+            "gemma4moe speculative K must be in 1.." + std::to_string(hard_max_k));
+    }
+    const std::uint32_t cap = std::min(
+        cli_max_k_explicit ? effective_max : initial_k, hard_max_k);
+    core::AdaptiveSpecConfig cfg =
+        core::AdaptiveSpecConfig::gemma4_mtp_default(cap, hard_max_k);
+    cfg.initial_k = std::min(initial_k, cap);
+    if (cli_min_k_explicit) {
+        cfg.min_k = std::min(cli_min_k, cfg.max_k);
+    }
+    cfg.enabled = adaptive_enabled;
+    Gemma4MoeSpecResolution out;
+    out.cfg = cfg;
+    out.fixed_k = adaptive_enabled ? 0u : cfg.initial_k;
+    return out;
 }
 
 } // namespace m1infer::cli
