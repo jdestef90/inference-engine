@@ -1021,3 +1021,83 @@ TEST_CASE("Gemma4MoeRunner fused RMSNorm linear parity for Q5_K/Q6_K/IQ4_NL/IQ4_
         }
     }
 }
+
+TEST_CASE("Gemma4MoeRunner adaptive Mode-A cutoff geometry and parity across T=16,64,128,256 (#386)") {
+    // Verify Gemma-4-26B-A4B geometry (n_experts=128, top_k=8): below the 256+
+    // expert floor, so threshold is purely from E(T) >= 0.8 * N (T = 25).
+    constexpr std::uint32_t kGemmaExperts = 128u;
+    constexpr std::uint32_t kGemmaTopK = 8u;
+    constexpr std::uint32_t kGemmaStaging = 128u;
+    const auto plan16 = plan_adaptive_mode_a(16u, kGemmaExperts, kGemmaTopK, kGemmaStaging);
+    CHECK(plan16.threshold_tokens == 25u);
+    CHECK_FALSE(plan16.use_mode_a);
+    const auto plan24 = plan_adaptive_mode_a(24u, kGemmaExperts, kGemmaTopK, kGemmaStaging);
+    CHECK_FALSE(plan24.use_mode_a);
+    const auto plan25 = plan_adaptive_mode_a(25u, kGemmaExperts, kGemmaTopK, kGemmaStaging);
+    CHECK(plan25.use_mode_a);
+    for (const std::uint32_t t : {64u, 128u, 256u}) {
+        const auto p = plan_adaptive_mode_a(t, kGemmaExperts, kGemmaTopK, kGemmaStaging);
+        INFO("gemma4 T=" << t);
+        CHECK(p.threshold_tokens == 25u);
+        CHECK(p.use_mode_a);
+        CHECK(p.staging_slots_per_side > 0u);
+        CHECK(p.staging_slots_per_side <= kGemmaStaging);
+    }
+
+    // Verify Gemma4MoeRunner actually routes prefill chunks through adaptive Mode-A
+    // and preserves exact greedy top-1 / cosine >= 0.9999 parity across
+    // T = 16, 64, 128, 256. On the synthetic fixture (n_experts=8, top_k=2),
+    // plan_adaptive_mode_a activates Mode-A at T >= 6 (well below kModeBMaxTokens=256).
+    const auto synth_plan = plan_adaptive_mode_a(16u, kExperts, kTopK, kExperts);
+    REQUIRE(synth_plan.threshold_tokens == 6u);
+    REQUIRE(synth_plan.use_mode_a);
+
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_adaptive.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path);
+
+    MemoryLedger ledger(13.5);
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Gemma4Config::from_weight_pack(pack);
+    ExpertStreamedLoadOptions lopts;
+    const std::uint64_t payload = static_cast<std::uint64_t>(kDModel) * 2 * kExpertFF * 2 +
+                                  static_cast<std::uint64_t>(kExpertFF) * kDModel * 4;
+    lopts.expert_cache_capacity_bytes_override = 16 * ((payload + 255u) / 256u * 256u);
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+    REQUIRE(pool.is_loaded());
+
+    Gemma4MoeRunnerOptions ropts;
+    ropts.max_chunk_tokens = 256;
+    ropts.no_shader_cache = true;
+    auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+
+    for (const std::uint32_t t : {16u, 64u, 128u, 256u}) {
+        std::vector<std::int32_t> tokens(t);
+        for (std::uint32_t i = 0; i < t; ++i) {
+            tokens[i] = static_cast<std::int32_t>(10 + (i * 7) % 200);
+        }
+
+        // Single-chunk prefill at size T: must take Mode-A (zero Expert Cache inserts).
+        pool.expert_cache().clear();
+        const std::uint64_t inserts_before = pool.expert_cache().stats().inserts;
+        runner->set_max_chunk_tokens(t);
+        auto st_full = runner->create_prefix_state(4096, m1infer::metal::KvQuantType::F16);
+        const auto lg_full = runner->eval_logits_f32(tokens, st_full, 0);
+        INFO("adaptive T=" << t << " resident=" << pool.expert_cache().resident_count());
+        CHECK(pool.expert_cache().resident_count() == 0);
+        CHECK(pool.expert_cache().stats().inserts == inserts_before);
+
+        // Chunked prefill across Mode-B boundary (chunk=4 < threshold 6) must
+        // match single-chunk Mode-A logits with exact greedy top-1 and cosine >= 0.9999.
+        runner->set_max_chunk_tokens(4u);
+        auto st_split = runner->create_prefix_state(4096, m1infer::metal::KvQuantType::F16);
+        const auto lg_split = runner->eval_logits_f32(tokens, st_split, 0);
+        const double cos = cosine_similarity(lg_full, lg_split);
+        INFO("adaptive T=" << t << " cosine=" << cos);
+        CHECK(cos >= 0.9999);
+        CHECK(argmax_of(lg_full) == argmax_of(lg_split));
+    }
+
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0);
+}
