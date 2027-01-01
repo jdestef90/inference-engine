@@ -453,13 +453,26 @@ struct Gemma4Traits {
     struct ExtraState {
         std::unique_ptr<core::RamResidentModelPool> draft_pool;
         std::unique_ptr<core::Gemma4AssistantRunner> draft_runner;
+        std::optional<weights::WeightPack> draft_pack;
+        core::MemoryLedger* draft_scratch_ledger = nullptr;
+        std::uint64_t draft_scratch_reserved = 0;
+
+        void release_draft_scratch() noexcept {
+            if (draft_scratch_ledger != nullptr && draft_scratch_reserved > 0) {
+                draft_scratch_ledger->release(draft_scratch_reserved, core::LedgerCategory::Scratch);
+                draft_scratch_reserved = 0;
+                draft_scratch_ledger = nullptr;
+            }
+        }
 
         void unload() {
             draft_runner.reset();
+            release_draft_scratch();
             if (draft_pool) {
                 draft_pool->unload();
                 draft_pool.reset();
             }
+            draft_pack.reset();
         }
     };
 
@@ -496,9 +509,9 @@ struct Gemma4Traits {
             entry.draft_model.empty() ? cfg.draft_model_path
                                       : std::filesystem::path(entry.draft_model);
         if (draft_path.empty()) return;
-        const auto draft_gguf = weights::GgufFile::open(draft_path);
+        const auto draft_pack = weights::WeightPack::open(draft_path);
         extra.draft_pool = std::make_unique<core::RamResidentModelPool>(
-            core::RamResidentModelPool::load(draft_gguf, ledger, /*scratch_bytes=*/0));
+            core::RamResidentModelPool::load(draft_pack, ledger, /*scratch_bytes=*/0));
         if (!core::gemma4_mtp_within_pinned_budget(target_pool.budget().weights_bytes,
                                                    extra.draft_pool->budget().weights_bytes)) {
             throw std::runtime_error(
@@ -510,7 +523,7 @@ struct Gemma4Traits {
         dopts.no_shader_cache = cfg.no_shader_cache;
         dopts.shared_shader_runtime = shared_shader_runtime;
         extra.draft_runner = std::make_unique<core::Gemma4AssistantRunner>(
-            draft_gguf, *extra.draft_pool, target_runner.target_embedding(),
+            draft_pack, *extra.draft_pool, target_runner.target_embedding(),
             target_runner.config(), dopts, &ledger);
     }
     template <typename EmitFn, typename EnsurePagesFn>
@@ -573,11 +586,58 @@ struct Gemma4Traits {
             std::forward<EmitFn>(emit_token), std::forward<EnsurePagesFn>(ensure_pages),
             pos, hit_length, budget_cut);
     }
-    static void load_moe_extra(const RealEngineConfig&, const core::ModelDescriptor&,
-                               core::MemoryLedger&, ExtraState&, metal::ShaderRuntime*) {}
-    static void attach_moe_extra(const RealEngineConfig&, core::MemoryLedger&,
-                                 const core::ExpertStreamedModelPool&, MoeRunner&,
-                                 ExtraState&, metal::ShaderRuntime*) {}
+    static void load_moe_extra(const RealEngineConfig& cfg,
+                               const core::ModelDescriptor& entry,
+                               core::MemoryLedger& ledger,
+                               ExtraState& extra,
+                               metal::ShaderRuntime*) {
+        // Expert-Streamed Gemma-4 MoE + gemma4-assistant pairing (#395):
+        // models.json `draft_model` wins over the serve --draft-model override.
+        // Unlike the RAM-Resident 8.45 GiB pinned-budget check, the draft
+        // weights (.gguf or .m1pack Weight Pack) and assistant scratch are
+        // reserved in the shared Memory Ledger BEFORE target KV Pages and the
+        // Expert Cache are sized (gemma4-assistant shares the target's KV
+        // cache, so its own KV page reservation is 0 bytes).
+        const std::filesystem::path draft_path =
+            entry.draft_model.empty() ? cfg.draft_model_path
+                                      : std::filesystem::path(entry.draft_model);
+        if (draft_path.empty()) return;
+        auto draft_pack = weights::WeightPack::open(draft_path);
+        const auto draft_cfg = core::Gemma4AssistantConfig::from_weight_source(draft_pack);
+        const std::uint64_t draft_scratch_bytes =
+            core::gemma4_assistant_scratch_bytes(draft_cfg);
+        try {
+            extra.draft_pool = std::make_unique<core::RamResidentModelPool>(
+                core::RamResidentModelPool::load(draft_pack, ledger, /*scratch_bytes=*/0));
+        } catch (const std::bad_alloc&) {
+            throw std::bad_alloc();
+        }
+        if (draft_scratch_bytes > 0) {
+            extra.draft_scratch_reserved =
+                ledger.reserve(draft_scratch_bytes, core::LedgerCategory::Scratch);
+            extra.draft_scratch_ledger = &ledger;
+        }
+        extra.draft_pack.emplace(std::move(draft_pack));
+    }
+    static void attach_moe_extra(const RealEngineConfig& cfg,
+                                 core::MemoryLedger& ledger,
+                                 const core::ExpertStreamedModelPool&,
+                                 MoeRunner& moe_runner,
+                                 ExtraState& extra,
+                                 metal::ShaderRuntime* shared_shader_runtime) {
+        if (!extra.draft_pack.has_value() || !extra.draft_pool) return;
+        // Release the pre-reservation right before exact runner allocation so
+        // bytes are never double-counted in the Memory Ledger.
+        extra.release_draft_scratch();
+        core::Gemma4AssistantRunnerOptions dopts;
+        dopts.shader_dir = cfg.shader_dir;
+        dopts.no_shader_cache = cfg.no_shader_cache;
+        dopts.shared_shader_runtime = shared_shader_runtime;
+        extra.draft_runner = std::make_unique<core::Gemma4AssistantRunner>(
+            *extra.draft_pack, *extra.draft_pool, moe_runner.target_embedding(),
+            moe_runner.config(), dopts, &ledger);
+        extra.draft_pack.reset();
+    }
     template <typename EmitFn, typename EnsurePagesFn>
     static bool run_moe_speculative(ExtraState&, MoeRunner&, PrefixPool&,
                                     core::ActivePrefixState&,
@@ -679,9 +739,12 @@ public:
             cm.runner_scratch_estimate_bytes = 768ULL * 1024ULL * 1024ULL;
         }
         cm.draft_weights_bytes = 0;
-        if (!entry.draft_model.empty()) {
+        const std::filesystem::path draft_path =
+            entry.draft_model.empty() ? cfg_.draft_model_path
+                                      : std::filesystem::path(entry.draft_model);
+        if (!draft_path.empty()) {
             try {
-                const auto draft = weights::WeightPack::open(entry.draft_model);
+                const auto draft = weights::WeightPack::open(draft_path);
                 for (const auto& t : draft.dense_tensors()) {
                     cm.draft_weights_bytes =
                         ((cm.draft_weights_bytes + 31ULL) / 32ULL) * 32ULL + t.byte_size;
@@ -991,6 +1054,7 @@ private:
         metal::ShaderRuntime* shared_rt =
             get_shader_runtime_ ? get_shader_runtime_() : nullptr;
         if (Traits::is_moe_arch(meta_arch_, model_cfg)) {
+            try {
             moe_cfg_ = model_cfg;
             Traits::load_moe_extra(cfg_, entry, ledger_, extra_, shared_rt);
             const auto kv_t = cfg_.kv_q4 ? metal::KvQuantType::Q4_0 : metal::KvQuantType::Q8_0;
@@ -1049,6 +1113,26 @@ private:
                               std::chrono::steady_clock::now() - t0)
                               .count();
             return;
+            } catch (...) {
+                const bool failed_before_moe_pool = (moe_pool_ == nullptr);
+                const std::uint64_t reserved_before_fail = ledger_.reserved_bytes();
+                const std::uint64_t ceiling = ledger_.ceiling_bytes();
+                unload();
+                try {
+                    std::rethrow_exception(std::current_exception());
+                } catch (const std::bad_alloc&) {
+                    throw std::runtime_error(
+                        "m1infer serve: Expert-Streamed model + draft pairing does not fit "
+                        "within Memory Ledger ceiling (" +
+                        std::to_string(ceiling / (1024ULL * 1024ULL)) + " MiB ceiling; " +
+                        std::to_string(core::page_align(meta_weights_bytes_) / (1024ULL * 1024ULL)) +
+                        " MiB target dense weights, " +
+                        std::to_string(reserved_before_fail / (1024ULL * 1024ULL)) +
+                        (failed_before_moe_pool
+                             ? " MiB reserved by draft before Expert Cache sizing)"
+                             : " MiB reserved across target and draft before failure)"));
+                }
+            }
         }
 
         if (cfg_.moe_topk.enabled()) {
