@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -255,6 +256,15 @@ public:
     DFlash2Runner& operator=(const DFlash2Runner&) = delete;
 
     const DFlash2Config& config() const noexcept { return cfg_; }
+    const SharedTargetViews& target_views() const noexcept { return target_views_; }
+    void set_selector_top_k(std::uint32_t k) {
+        if (k == 0u || k > max_selector_top_k_) {
+            throw std::invalid_argument(
+                "DFlash2Runner::set_selector_top_k: k must be in [1, " +
+                std::to_string(max_selector_top_k_) + "]");
+        }
+        cfg_.selector_top_k = k;
+    }
     std::uint64_t memory_bytes() const noexcept {
         return weights_reserved_ + selector_reserved_ + kv_reserved_ + scratch_reserved_;
     }
@@ -394,6 +404,7 @@ private:
     std::vector<std::uint16_t> selector_h_; // [d_model, selector_rank] F16
 
     std::uint32_t max_conv_mod_out_ = 0; // Max mod_proj output width across loaded layers
+    std::uint32_t max_selector_top_k_ = 0; // Capacity allocated for off_topk_cand_
     // Scratch offsets inside scratch_buf_.
     std::size_t off_tokens_ = 0;      // [M] uint32
     std::size_t off_taps_stage_ = 0;  // [num_taps * M * d_model] F16 (used by span overload)

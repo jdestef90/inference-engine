@@ -533,6 +533,7 @@ void DFlash2Runner::allocate_kv_and_scratch() {
         off_up_ = take(static_cast<std::size_t>(M) * cfg_.d_ff * sizeof(float));
         off_mlp_act_ = take(static_cast<std::size_t>(M) * cfg_.d_ff * sizeof(float));
         off_logits_ = take(static_cast<std::size_t>(K) * cfg_.vocab_size * sizeof(float));
+        max_selector_top_k_ = cfg_.selector_top_k;
         off_topk_cand_ = take(static_cast<std::size_t>(K) * cfg_.selector_top_k * sizeof(metal::TopKCandidate));
         const std::size_t topk_s = metal::DenseKernels::topk_scratch_bytes(cfg_.vocab_size, cfg_.selector_top_k);
         off_topk_scratch_ = take(std::max<std::size_t>(256u, topk_s));
@@ -1117,6 +1118,11 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
                                 sb, off_tokens_,
                                 sb, off_x_,
                                 M, cfg_.d_model, /*out_is_f16=*/!use_f32_res);
+    if (cfg_.embedding_scale > 0.0f && cfg_.embedding_scale != 1.0f) {
+        dense_->encode_residual_add(enc, sb, off_x_, sb, off_x_, sb, off_x_,
+                                    M * cfg_.d_model, cfg_.embedding_scale - 1.0f,
+                                    /*io_is_f16=*/!use_f32_res);
+    }
 
     // 2. Concatenate target hidden-state taps + fc projection + RMSNorm.
     //    - On real HF DFlash 2 checkpoints (`is_hf_dflash2`): store normalized target hidden states
@@ -1371,6 +1377,10 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
                           sb, lm_in_off,
                           sb, off_logits_,
                           K, cfg_.vocab_size, cfg_.d_model, (final_norm_.buf != nullptr) || !use_f32_res, false);
+    if (cfg_.final_logit_softcapping > 0.0f) {
+        dense_->encode_softcap(enc, sb, off_logits_, K * cfg_.vocab_size,
+                               cfg_.final_logit_softcapping, /*io_is_f16=*/false);
+    }
 
     // 6. GPU unary top-k candidates per draft slot via 40_topk.metal.
     const std::uint32_t top_k = std::min(cfg_.selector_top_k, cfg_.vocab_size);

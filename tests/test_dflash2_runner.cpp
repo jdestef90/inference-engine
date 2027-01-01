@@ -616,7 +616,9 @@ TEST_CASE("DFlash2Kernels validates bounds on SWA and Q4_0 GEMV encoders") {
                     std::invalid_argument);
     CHECK_THROWS_AS(dfk.encode_swa_gqa_attn_f16(cb, b, 0, b, 0, b, 0, b, 0, 4, 4, 2, 16, 16, 3, 0, 0.25f),
                     std::invalid_argument);
-    CHECK_THROWS_AS(dfk.encode_gemv_batch_q4_0(cb, b, 0, b, 0, b, 0, 9, 32, 32, false),
+    // M > 8 is now chunked across <= 8-row dispatches (#401); K % 32 != 0 still throws.
+    CHECK_NOTHROW(dfk.encode_gemv_batch_q4_0(cb, b, 0, b, 0, b, 0, 9, 32, 32, false));
+    CHECK_THROWS_AS(dfk.encode_gemv_batch_q4_0(cb, b, 0, b, 0, b, 0, 4, 32, 16, false),
                     std::invalid_argument);
 }
 
@@ -1479,4 +1481,54 @@ TEST_CASE("DFlash2 CandidateSelector top-K extraction and greedy walk match FP32
         CHECK(got.transition_scores[1] == doctest::Approx(5.2f));
         CHECK(got.transition_scores[2] == doctest::Approx(6.1f));
     }
+}
+
+TEST_CASE("DFlash2Runner Q4_0 drafts blocks with B > 8 and validates set_selector_top_k (#401)") {
+    constexpr std::uint32_t d_model = 64u;
+    constexpr std::uint32_t d_ff = 128u;
+    constexpr std::uint32_t n_layers = 2u;
+    constexpr std::uint32_t vocab_size = 32u;
+    constexpr std::uint32_t block_size = 10u; // M = 10 > 8 exercises Q4_0 chunking!
+
+    const auto bytes = build_gemma4_dflash2_fixture(
+        d_model, d_ff, n_layers, 4u, 2u, 16u, block_size, 16u, 16u, vocab_size, "dflash");
+    TempGgufFixture tmp("m1infer_gemma4_dflash2_b10.gguf", bytes);
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = DFlash2Config::from_weight_pack(pack);
+    REQUIRE(cfg.block_size == block_size);
+    REQUIRE(cfg.embedding_scale > 0.0f);
+    REQUIRE(cfg.final_logit_softcapping > 0.0f);
+
+    const auto embd_f16 = to_f16_vec(make_random_vec(vocab_size * d_model, 0.2f, 801u));
+    ZeroCopyBuffer target_buf(embd_f16.size() * 2);
+    std::memcpy(target_buf.contents(), embd_f16.data(), embd_f16.size() * 2);
+
+    SharedTargetViews views;
+    views.token_embd_buf = target_buf.native_buffer();
+    views.token_embd_type = QuantType::F16;
+    views.output_buf = target_buf.native_buffer();
+    views.output_type = QuantType::F16;
+    views.vocab_size = vocab_size;
+    views.d_model = d_model;
+
+    MemoryLedger ledger(1.0);
+    {
+        DFlash2RunnerOptions opts;
+        opts.no_shader_cache = true;
+        DFlash2Runner runner(pack, views, &ledger, opts);
+        CHECK(runner.target_views().output_buf == target_buf.native_buffer());
+        CHECK_THROWS_AS(runner.set_selector_top_k(0u), std::invalid_argument);
+        CHECK_THROWS_AS(runner.set_selector_top_k(cfg.selector_top_k + 1u), std::invalid_argument);
+        runner.set_selector_top_k(4u);
+        CHECK(runner.config().selector_top_k == 4u);
+
+        const auto tap_f16 = to_f16_vec(make_random_vec(cfg.num_taps() * block_size * d_model, 0.25f, 802u));
+        const auto res = runner.draft_block(2, tap_f16, block_size, 0u, block_size - 1u);
+        REQUIRE(res.tokens.size() == block_size - 1u);
+        for (const auto tok : res.tokens) {
+            CHECK(tok >= 0);
+            CHECK(static_cast<std::uint32_t>(tok) < vocab_size);
+        }
+    }
+    CHECK(ledger.reserved_bytes() == 0u);
 }

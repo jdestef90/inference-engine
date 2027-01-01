@@ -1,6 +1,8 @@
 #include "bench.hpp"
 #include "bench_driver.hpp"
 
+#include <m1infer/core/dflash2_runner.hpp>
+#include <m1infer/core/dflash2_speculator.hpp>
 #include <m1infer/core/gemma4_mtp.hpp>
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/gemma4_tokenizer.hpp>
@@ -131,6 +133,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
     std::uint32_t system_tokens = 6000;
     std::string draft_model_path;
     std::string config_path;
+    std::uint32_t dflash_block_size = 0; // 0 = checkpoint default
+    std::uint32_t dflash_top_k = 0;      // 0 = checkpoint default
     bool spec_k_explicit = false;
     bool spec_min_k_explicit = false;
     bool spec_max_k_explicit = false;
@@ -211,6 +215,10 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             chunk_size_explicit = true;
         } else if (a == "--draft-model") {
             draft_model_path = need_val("--draft-model");
+        } else if (a == "--dflash-block-size") {
+            dflash_block_size = static_cast<std::uint32_t>(std::stoul(need_val("--dflash-block-size")));
+        } else if (a == "--dflash-top-k") {
+            dflash_top_k = static_cast<std::uint32_t>(std::stoul(need_val("--dflash-top-k")));
         } else if (a == "--config") {
             config_path = need_val("--config");
         } else if (a == "--spec-nextn") {
@@ -1590,25 +1598,65 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 m1infer::core::MemoryLedger ledger(globals.max_memory_gib);
                 std::optional<m1infer::weights::WeightPack> draft_pack;
                 std::unique_ptr<m1infer::core::RamResidentModelPool> draft_pool;
+                std::optional<m1infer::core::DFlash2Config> dflash_cfg;
+                m1infer::core::DFlash2CompanionBudgetReservation dflash_reservation;
+                bool is_dflash2_draft = false;
                 std::uint64_t draft_scratch_reserved = 0;
                 std::uint64_t draft_ledger_bytes = 0;
                 if (!draft_model_path.empty()) {
-                    // Reserve gemma4-assistant weights and scratch BEFORE sizing
-                    // target KV Pages and the Expert Cache (ADR-0006, #395).
+                    // Reserve draft companion weights and scratch BEFORE sizing
+                    // target KV Pages and the Expert Cache (ADR-0006, #395, #401).
                     draft_pack.emplace(m1infer::weights::WeightPack::open(draft_model_path));
-                    const auto draft_cfg =
-                        m1infer::core::Gemma4AssistantConfig::from_weight_source(*draft_pack);
-                    const std::uint64_t draft_scratch_bytes =
-                        m1infer::core::gemma4_assistant_scratch_bytes(draft_cfg);
-                    draft_pool = std::make_unique<m1infer::core::RamResidentModelPool>(
-                        m1infer::core::RamResidentModelPool::load(*draft_pack, ledger,
-                                                                  /*scratch_bytes=*/0));
-                    if (draft_scratch_bytes > 0) {
-                        draft_scratch_reserved = ledger.reserve(
-                            draft_scratch_bytes, m1infer::core::LedgerCategory::Scratch);
+                    is_dflash2_draft = draft_pack->has_kv("dflash.block_size") ||
+                                       draft_pack->has_kv("dflash2.block_size");
+                    if (is_dflash2_draft) {
+                        auto df_cfg = m1infer::core::DFlash2Config::from_weight_pack(*draft_pack);
+                        const std::uint32_t max_b = df_cfg.block_size;
+                        if (dflash_block_size > 0u) {
+                            if (dflash_block_size < 2u || dflash_block_size > max_b) {
+                                std::cerr << "m1infer bench: --dflash-block-size ("
+                                          << dflash_block_size << ") must be in [2, " << max_b
+                                          << "]\n";
+                                return 2;
+                            }
+                            if (dflash_block_size > m1infer::core::Gemma4MoeRunner::max_verify_rows()) {
+                                std::cerr << "m1infer bench: --dflash-block-size ("
+                                          << dflash_block_size << ") exceeds verify cap ("
+                                          << m1infer::core::Gemma4MoeRunner::max_verify_rows()
+                                          << ")\n";
+                                return 2;
+                            }
+                        }
+                        if (dflash_top_k > 0u && dflash_top_k > df_cfg.selector_top_k) {
+                            std::cerr << "m1infer bench: --dflash-top-k (" << dflash_top_k
+                                      << ") exceeds checkpoint selector_top_k ("
+                                      << df_cfg.selector_top_k << ")\n";
+                            return 2;
+                        }
+                        std::uint64_t df_weights_bytes = 0;
+                        for (const auto& t : draft_pack->dense_tensors()) {
+                            df_weights_bytes += t.byte_size;
+                        }
+                        const auto est = m1infer::core::estimate_dflash2_companion_bytes(
+                            df_cfg, df_weights_bytes);
+                        dflash_reservation.reserve(ledger, est);
+                        draft_ledger_bytes = est.total_bytes();
+                        dflash_cfg.emplace(std::move(df_cfg));
+                    } else {
+                        const auto draft_cfg =
+                            m1infer::core::Gemma4AssistantConfig::from_weight_source(*draft_pack);
+                        const std::uint64_t draft_scratch_bytes =
+                            m1infer::core::gemma4_assistant_scratch_bytes(draft_cfg);
+                        draft_pool = std::make_unique<m1infer::core::RamResidentModelPool>(
+                            m1infer::core::RamResidentModelPool::load(*draft_pack, ledger,
+                                                                      /*scratch_bytes=*/0));
+                        if (draft_scratch_bytes > 0) {
+                            draft_scratch_reserved = ledger.reserve(
+                                draft_scratch_bytes, m1infer::core::LedgerCategory::Scratch);
+                        }
+                        draft_ledger_bytes =
+                            draft_pool->budget().weights_bytes + draft_scratch_bytes;
                     }
-                    draft_ledger_bytes =
-                        draft_pool->budget().weights_bytes + draft_scratch_bytes;
                 }
                 m1infer::core::ExpertStreamedLoadOptions q36_lopts;
                 q36_lopts.elastic_staging = true;
@@ -1627,7 +1675,38 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 auto moe_runner = std::make_unique<m1infer::core::Gemma4MoeRunner>(
                     moe_pool, gemma_cfg, &ledger, ropts);
                 std::unique_ptr<m1infer::core::Gemma4AssistantRunner> draft_runner;
-                if (draft_pack.has_value() && draft_pool) {
+                std::unique_ptr<m1infer::core::DFlash2Runner> dflash_runner;
+                m1infer::core::HiddenStateTap dflash_tap;
+                if (is_dflash2_draft && draft_pack.has_value() && dflash_cfg.has_value()) {
+                    dflash_reservation.release();
+                    const auto& tok_embd = moe_runner->target_embedding();
+                    const auto& out_w = moe_runner->output_weight_slice();
+                    m1infer::core::SharedTargetViews views;
+                    views.token_embd_buf = tok_embd.mtl_buffer;
+                    views.token_embd_offset = tok_embd.offset;
+                    views.token_embd_type = tok_embd.qtype;
+                    views.output_buf = out_w.mtl_buffer;
+                    views.output_offset = out_w.offset;
+                    views.output_type = out_w.qtype;
+                    views.vocab_size = gemma_cfg.vocab_size;
+                    views.d_model = gemma_cfg.d_model;
+
+                    m1infer::core::DFlash2RunnerOptions dopts;
+                    dopts.shader_dir = globals.shader_dir;
+                    dopts.no_shader_cache = globals.no_shader_cache;
+                    dflash_runner = std::make_unique<m1infer::core::DFlash2Runner>(
+                        *draft_pack, views, &ledger, dopts);
+                    if (dflash_top_k > 0u) {
+                        dflash_runner->set_selector_top_k(dflash_top_k);
+                    }
+                    dflash_tap.allocate(&ledger, dflash_cfg->target_layer_ids,
+                                        std::max<std::uint32_t>(dflash_cfg->block_size,
+                                                                m1infer::core::Gemma4MoeRunner::max_verify_rows()),
+                                        gemma_cfg.d_model);
+                    moe_runner->set_hidden_state_tap(&dflash_tap);
+                    draft_ledger_bytes = dflash_runner->memory_bytes() + dflash_tap.reserved_bytes();
+                    draft_pack.reset();
+                } else if (draft_pack.has_value() && draft_pool) {
                     if (draft_scratch_reserved > 0) {
                         ledger.release(draft_scratch_reserved,
                                        m1infer::core::LedgerCategory::Scratch);
@@ -1809,6 +1888,139 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     moe_pool.unload();
                     std::cout << "ledger_reserved_after_release=" << ledger.reserved_bytes() << "\n";
                     return (ok && ledger.reserved_bytes() == 0) ? 0 : 1;
+                }
+                if (dflash_runner && sampling.temperature == 0.0f && dump_logits_path.empty()) {
+                    const std::uint32_t eff_block_size =
+                        (dflash_block_size > 0u)
+                            ? dflash_block_size
+                            : std::min(dflash_runner->config().block_size,
+                                       m1infer::core::Gemma4MoeRunner::max_verify_rows());
+                    const std::uint32_t eff_max_k = eff_block_size - 1u;
+                    const std::uint32_t seq_cap = max_seq + 256u;
+                    const std::uint32_t pool_pages = ((seq_cap + 255u) / 256u) + 16u;
+                    m1infer::core::Gemma4PrefixPool prefix_pool(gemma_cfg, ledger, pool_pages, 0, kv_type);
+                    auto spec_state = prefix_pool.create_active_state(seq_cap);
+                    auto pad_state_pages = [&](m1infer::core::ActivePrefixState& s,
+                                               std::uint32_t used_tokens) {
+                        auto* pt = static_cast<std::uint32_t*>(s.page_table_buf.contents());
+                        const std::uint32_t used_pages = (used_tokens + 255u) / 256u;
+                        for (std::uint32_t pi = used_pages; pi < s.max_pages; ++pi) {
+                            pt[pi] = pool_pages - 1u;
+                        }
+                    };
+                    m1infer::core::PrefillStats pstats{};
+                    if (prompt_ids.size() > 1) {
+                        pstats = moe_runner->prefill(
+                            std::span<const std::int32_t>(prompt_ids.data(), prompt_ids.size() - 1),
+                            spec_state, 0);
+                    }
+                    const auto cache_stats_before_decode = moe_pool.expert_cache().stats();
+                    const auto t_dec0 = std::chrono::steady_clock::now();
+                    std::vector<std::int32_t> generated;
+                    m1infer::core::DFlash2SpecStats df_stats{};
+                    if (max_tokens > 0) {
+                        const auto first_cands = moe_runner->decode_step(
+                            prompt_ids.back(),
+                            static_cast<std::uint32_t>(prompt_ids.size() - 1), spec_state);
+                        BenchSampler sampler(sampling, seed);
+                        const auto first_tok = sampler.from_candidates(first_cands, prompt_ids);
+                        generated.push_back(first_tok.token_id);
+                        auto is_stop = [&](std::int32_t tok) {
+                            return !sampling.stop_tokens.empty() &&
+                                   std::find(sampling.stop_tokens.begin(),
+                                             sampling.stop_tokens.end(), tok) !=
+                                       sampling.stop_tokens.end();
+                        };
+                        if (!is_stop(first_tok.token_id) && generated.size() < max_tokens) {
+                            pad_state_pages(spec_state,
+                                            static_cast<std::uint32_t>(prompt_ids.size()) +
+                                                eff_block_size + 1u);
+                            m1infer::core::Gemma4MoeDFlash2TargetAdapter target_adapter(
+                                *moe_runner, spec_state,
+                                [&](m1infer::core::ActivePrefixState& s, std::uint32_t new_len) {
+                                    (void)prefix_pool.rollback_kv_tail(s, new_len);
+                                },
+                                eff_block_size, &moe_pool.expert_cache());
+                            m1infer::core::DFlash2RunnerAdapter draft_adapter(
+                                *dflash_runner, dflash_tap);
+                            auto acfg = m1infer::core::AdaptiveSpecConfig::dflash2_default();
+                            acfg.initial_k = eff_max_k;
+                            acfg.max_k = eff_max_k;
+                            acfg.min_k = spec_min_k_explicit ? std::min(spec_k_cfg.min_k, eff_max_k) : eff_max_k;
+                            acfg.enabled = spec_k_cfg.enabled;
+                            m1infer::core::SuffixDrafterConfig scfg;
+                            scfg.max_k = eff_max_k;
+                            m1infer::core::DFlash2Speculator spec(
+                                target_adapter, draft_adapter, acfg, scfg);
+                            spec.reset(prompt_ids, first_tok.token_id);
+                            while (generated.size() < max_tokens) {
+                                const std::uint32_t rem =
+                                    static_cast<std::uint32_t>(max_tokens - generated.size());
+                                const auto round = spec.step(rem);
+                                bool stop_hit = false;
+                                for (const std::int32_t tok : round.emitted) {
+                                    generated.push_back(tok);
+                                    if (is_stop(tok)) {
+                                        stop_hit = true;
+                                        break;
+                                    }
+                                    if (generated.size() >= max_tokens) break;
+                                }
+                                if (stop_hit) break;
+                            }
+                            df_stats = spec.dflash2_stats();
+                        }
+                    }
+                    const double decode_ms =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_dec0)
+                            .count();
+                    const auto cache_stats_after_decode = moe_pool.expert_cache().stats();
+                    const std::uint64_t dh =
+                        cache_stats_after_decode.hits - cache_stats_before_decode.hits;
+                    const std::uint64_t dm =
+                        cache_stats_after_decode.misses - cache_stats_before_decode.misses;
+                    const double decode_hit_rate =
+                        (dh + dm) > 0 ? static_cast<double>(dh) / static_cast<double>(dh + dm) : 0.0;
+                    const double decode_tps =
+                        decode_ms > 0.0
+                            ? (static_cast<double>(generated.size()) * 1000.0 / decode_ms)
+                            : 0.0;
+                    const std::string gen_text =
+                        tokenizer.decode(generated, /*skip_special_tokens=*/false);
+                    std::cout << std::fixed << std::setprecision(2)
+                              << "model=" << model_path << " mode=spec_gemma4moe_dflash2"
+                              << " draft_model=" << draft_model_path
+                              << " draft_ledger_bytes=" << draft_ledger_bytes
+                              << " dflash_block_size=" << eff_block_size
+                              << " dflash_top_k=" << dflash_runner->config().selector_top_k
+                              << " kv_type=" << (kv_f16 ? "F16" : "Q8_0")
+                              << " prompt_n=" << prompt_ids.size()
+                              << " predicted_n=" << generated.size()
+                              << " prefill_ms=" << pstats.elapsed_ms
+                              << " decode_ms=" << decode_ms
+                              << " predicted_per_second=" << decode_tps
+                              << " load_ms=" << load_ms
+                              << " spec_rounds=" << df_stats.rounds
+                              << " spec_drafted=" << df_stats.drafted_tokens
+                              << " spec_accepted=" << df_stats.accepted_tokens
+                              << " spec_accept_rate=" << std::setprecision(4)
+                              << df_stats.acceptance_rate()
+                              << " spec_tok_per_round=" << std::setprecision(3)
+                              << df_stats.tokens_per_round()
+                              << std::setprecision(2)
+                              << " spec_draft_ms=" << df_stats.draft_ms
+                              << " spec_verify_ms=" << df_stats.verify_ms
+                              << " spec_rollback_ms=" << df_stats.rollback_ms
+                              << " expert_cache_hits=" << cache_stats_after_decode.hits
+                              << " expert_cache_misses=" << cache_stats_after_decode.misses
+                              << " expert_cache_hit_rate=" << std::setprecision(4)
+                              << decode_hit_rate
+                              << " generated_text=" << std::quoted(gen_text) << "\n";
+                    moe_runner->set_hidden_state_tap(nullptr);
+                    dflash_tap.release();
+                    dflash_runner.reset();
+                    return 0;
                 }
                 if (draft_runner && sampling.temperature == 0.0f && dump_logits_path.empty()) {
                     const std::uint32_t seq_cap = max_seq + 256u;

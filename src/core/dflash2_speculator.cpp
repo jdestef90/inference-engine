@@ -1,6 +1,7 @@
 #include <m1infer/core/dflash2_speculator.hpp>
 
 #include <m1infer/core/expert_streamed.hpp>
+#include <m1infer/core/gemma4moe_runner.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/core/qwen4exp_metal_runner.hpp>
 
@@ -734,6 +735,108 @@ std::vector<metal::TopKCandidate> Qwen4ExpDFlash2TargetAdapter::decode_topk_sing
 }
 
 double Qwen4ExpDFlash2TargetAdapter::expert_cache_hit_rate() const noexcept {
+    if (expert_cache_ == nullptr) {
+        return -1.0;
+    }
+    const auto st = expert_cache_->stats();
+    const std::uint64_t total = st.hits + st.misses;
+    return total > 0u ? st.hit_rate() : -1.0;
+}
+
+// --- Gemma4MoeDFlash2TargetAdapter (#401) -----------------------------------
+
+Gemma4MoeDFlash2TargetAdapter::Gemma4MoeDFlash2TargetAdapter(
+    Gemma4MoeRunner& runner,
+    ActivePrefixState& state,
+    RollbackKvFn rollback_kv_fn,
+    std::uint32_t max_verify_tokens,
+    const ExpertCache* expert_cache) noexcept
+    : runner_(runner),
+      state_(state),
+      rollback_kv_fn_(std::move(rollback_kv_fn)),
+      max_verify_tokens_(max_verify_tokens),
+      expert_cache_(expert_cache) {
+    // Prevent rejected draft rows from polluting the Expert Cache during verify.
+    runner_.set_verify_admit_cache(false);
+}
+
+std::uint32_t Gemma4MoeDFlash2TargetAdapter::current_seq_len() const noexcept {
+    return state_.current_seq_len;
+}
+
+void Gemma4MoeDFlash2TargetAdapter::forward_verify_batch(std::span<const std::int32_t> tokens,
+                                                         std::uint32_t start_pos) {
+    const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
+    if (max_verify_tokens_ > 0u && n > max_verify_tokens_) {
+        throw std::invalid_argument(
+            "Gemma4MoeDFlash2TargetAdapter::forward_verify_batch: batch exceeds max_verify_tokens");
+    }
+    last_verify_start_pos_ = start_pos;
+    last_verify_rows_ = n;
+    const auto res = runner_.verify_batch(tokens, state_, start_pos);
+    last_row_argmax_ = res.row_argmax;
+    last_verify_union_unique_ = res.verify_union_unique;
+}
+
+std::int32_t Gemma4MoeDFlash2TargetAdapter::greedy_at_row(std::uint32_t row) {
+    if (row >= last_row_argmax_.size()) {
+        throw std::out_of_range("Gemma4MoeDFlash2TargetAdapter::greedy_at_row: row out of range");
+    }
+    return last_row_argmax_[row];
+}
+
+std::vector<std::int32_t> Gemma4MoeDFlash2TargetAdapter::greedy_rows(std::uint32_t n_rows) {
+    if (n_rows > last_row_argmax_.size()) {
+        throw std::invalid_argument(
+            "Gemma4MoeDFlash2TargetAdapter::greedy_rows: n_rows exceeds last verify batch");
+    }
+    return std::vector<std::int32_t>(last_row_argmax_.begin(),
+                                     last_row_argmax_.begin() + static_cast<std::ptrdiff_t>(n_rows));
+}
+
+std::vector<metal::TopKCandidate> Gemma4MoeDFlash2TargetAdapter::topk_rows(std::uint32_t n_rows,
+                                                                           std::uint32_t top_k) {
+    return runner_.topk_verify_rows(n_rows, top_k);
+}
+
+std::size_t Gemma4MoeDFlash2TargetAdapter::admit_accepted_verify_experts(
+    std::uint32_t /*accepted_tokens*/, bool /*allow_bg_reload*/) {
+    // Gemma4MoeRunner streams verify misses through the staging ring with
+    // verify_admit_cache == false; accepted-only batch admission is a no-op
+    // until Gemma4MoeRunner tracks per-row routed expert IDs.
+    return 0u;
+}
+
+void Gemma4MoeDFlash2TargetAdapter::rollback_replay_to(std::uint32_t accepted_tokens) {
+    const std::uint32_t new_seq_len = last_verify_start_pos_ + accepted_tokens;
+    if (rollback_kv_fn_) {
+        rollback_kv_fn_(state_, new_seq_len);
+    }
+    state_.current_seq_len = new_seq_len;
+    runner_.rollback_hidden_taps(new_seq_len);
+}
+
+void Gemma4MoeDFlash2TargetAdapter::commit_replay() {
+    // Gemma-4 MoE has no recurrent SSM state; KV pages and taps are already
+    // positioned at the accepted prefix.
+}
+
+std::int32_t Gemma4MoeDFlash2TargetAdapter::decode_greedy_single(std::int32_t token,
+                                                                 std::uint32_t pos) {
+    const auto cands = runner_.decode_step(token, pos, state_, /*top_k=*/1u);
+    if (cands.empty()) {
+        throw std::runtime_error("Gemma4MoeDFlash2TargetAdapter: decode_step returned no candidates");
+    }
+    return static_cast<std::int32_t>(cands[0].token_id);
+}
+
+std::vector<metal::TopKCandidate> Gemma4MoeDFlash2TargetAdapter::decode_topk_single(
+    std::int32_t token, std::uint32_t pos, std::uint32_t top_k) {
+    const auto cands = runner_.decode_step(token, pos, state_, top_k);
+    return std::vector<metal::TopKCandidate>(cands.begin(), cands.end());
+}
+
+double Gemma4MoeDFlash2TargetAdapter::expert_cache_hit_rate() const noexcept {
     if (expert_cache_ == nullptr) {
         return -1.0;
     }
