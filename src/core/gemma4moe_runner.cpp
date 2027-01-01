@@ -1482,29 +1482,55 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 } else {
                 // Wave 1 (immediate): cached routed experts (shared/dense branch
                 // already ran alongside the attention phase above).
+                const metal::QuantType down_qtype = to_metal_quant(lw.expert_layout.down_type);
+                const bool decode_fp32_split =
+                    decode_wave_split && cfg_.top_k_experts <= 16u &&
+                    (down_qtype == metal::QuantType::IQ4_NL ||
+                     down_qtype == metal::QuantType::IQ4_XS);
                 void* cmd1 = nullptr;
                 if (decode_wave_split) {
                     cmd1 = kernels_.new_command_buffer();
                     if (verify_mode_) {
                         ++verify_command_buffers_;
                     }
-                    auto* wave_ids = reinterpret_cast<std::uint32_t*>(
-                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
-                    auto* wave_ws = reinterpret_cast<float*>(
-                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
-                    std::uint32_t n_cached_wave = 0;
-                    for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
-                        const std::uint32_t e = routes[0].ids[k];
-                        if (by_expert.count(e) != 0) {
-                            wave_ids[n_cached_wave] = e;
-                            wave_ws[n_cached_wave] = routes[0].weights[k];
-                            ++n_cached_wave;
-                        }
-                    }
                     build_slot_table(by_expert);
                     void* enc1 = kernels_.begin_compute_encoder(cmd1);
-                    encode_moe(enc1, lw, 0, 1, n_cached_wave, off_wave_ids_, off_wave_weights_,
-                               off_moe_out_, 0);
+                    if (decode_fp32_split) {
+                        auto* scratch_bytes = static_cast<std::uint8_t*>(scratch_.contents());
+                        auto* w1_ids = reinterpret_cast<std::uint32_t*>(
+                            scratch_bytes + off_prefill_wave_ids_);
+                        auto* w2_ids = reinterpret_cast<std::uint32_t*>(
+                            scratch_bytes + off_prefill_wave2_ids_);
+                        for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+                            const std::uint32_t e = routes[0].ids[k];
+                            if (by_expert.count(e) != 0) {
+                                w1_ids[k] = e;
+                                w2_ids[k] = kSkippedExpert;
+                            } else {
+                                w1_ids[k] = kSkippedExpert;
+                                w2_ids[k] = e;
+                            }
+                        }
+                        encode_moe(enc1, lw, 0, 1, cfg_.top_k_experts, off_prefill_wave_ids_,
+                                   off_topk_weights_, off_moe_out_, 0, kNoTopkSlots,
+                                   /*skip_reduce=*/true);
+                    } else {
+                        auto* wave_ids = reinterpret_cast<std::uint32_t*>(
+                            static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
+                        auto* wave_ws = reinterpret_cast<float*>(
+                            static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
+                        std::uint32_t n_cached_wave = 0;
+                        for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+                            const std::uint32_t e = routes[0].ids[k];
+                            if (by_expert.count(e) != 0) {
+                                wave_ids[n_cached_wave] = e;
+                                wave_ws[n_cached_wave] = routes[0].weights[k];
+                                ++n_cached_wave;
+                            }
+                        }
+                        encode_moe(enc1, lw, 0, 1, n_cached_wave, off_wave_ids_, off_wave_weights_,
+                                   off_moe_out_, 0);
+                    }
                     kernels_.end_compute_encoder(enc1);
                     kernels_.commit_async(cmd1);
                 }
@@ -1540,28 +1566,49 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     pipeline_warm_cb_ && pipeline_expert_io_ && l + 1 < cfg_.n_layers;
                 void* enc2 = phase_sampler_.begin(cmd2, JoinedPhase::Moe, sample);
                 if (chunk_n == 1 && !act.prefill_math) {
-                    // Wave-1 reads the wave/slot-table buffers being rewritten
-                    // below; it must be complete first (streaming above already
-                    // overlapped its GPU execution).
+                    // Wave-1 reads the wave/slot-table buffers (or lay.y_off on
+                    // decode_fp32_split) being rewritten/reduced below; it must
+                    // be complete first (streaming above already overlapped its
+                    // GPU execution).
                     kernels_.wait_completed(cmd1);
                     cmd1 = nullptr;
-                    auto* wave_ids = reinterpret_cast<std::uint32_t*>(
-                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
-                    auto* wave_ws = reinterpret_cast<float*>(
-                        static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
-                    std::uint32_t n_miss_wave = 0;
-                    for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
-                        const std::uint32_t e = routes[0].ids[k];
-                        if (std::find(miss_list.begin(), miss_list.end(), e) != miss_list.end()) {
-                            wave_ids[n_miss_wave] = e;
-                            wave_ws[n_miss_wave] = routes[0].weights[k];
-                            ++n_miss_wave;
+                    if (decode_fp32_split) {
+                        auto* scratch_bytes = static_cast<std::uint8_t*>(scratch_.contents());
+                        auto* wave2_slot_table_ptr = reinterpret_cast<metal::MoEExpertSlot*>(
+                            scratch_bytes + off_wave2_slot_table_);
+                        for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
+                            wave2_slot_table_ptr[e] = {kMoEInvalidPool, 0u};
                         }
+                        for (const std::uint32_t e : miss_list) {
+                            const auto& p = by_expert[e];
+                            const std::uint32_t mapped =
+                                p.pool_id == 0u ? p.slot_index : map_staging_slot(0u, p.slot_index);
+                            wave2_slot_table_ptr[e] = {p.pool_id, mapped};
+                        }
+                        encode_moe(enc2, lw, 0, 1, cfg_.top_k_experts, off_prefill_wave2_ids_,
+                                   off_topk_weights_, off_moe_out_, 0, kNoTopkSlots,
+                                   /*skip_reduce=*/false, /*reduce_ids_off=*/off_topk_ids_,
+                                   /*slot_table_override=*/off_wave2_slot_table_);
+                        finish_ffn(enc2, lw, true, false);
+                    } else {
+                        auto* wave_ids = reinterpret_cast<std::uint32_t*>(
+                            static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
+                        auto* wave_ws = reinterpret_cast<float*>(
+                            static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_weights_);
+                        std::uint32_t n_miss_wave = 0;
+                        for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
+                            const std::uint32_t e = routes[0].ids[k];
+                            if (std::find(miss_list.begin(), miss_list.end(), e) != miss_list.end()) {
+                                wave_ids[n_miss_wave] = e;
+                                wave_ws[n_miss_wave] = routes[0].weights[k];
+                                ++n_miss_wave;
+                            }
+                        }
+                        build_slot_table(by_expert);
+                        encode_moe(enc2, lw, 0, 1, n_miss_wave, off_wave_ids_, off_wave_weights_,
+                                   off_moe_out2_, 0);
+                        finish_ffn(enc2, lw, decode_wave_split, true);
                     }
-                    build_slot_table(by_expert);
-                    encode_moe(enc2, lw, 0, 1, n_miss_wave, off_wave_ids_, off_wave_weights_,
-                               off_moe_out2_, 0);
-                    finish_ffn(enc2, lw, decode_wave_split, true);
                 } else {
                     build_slot_table(by_expert);
                     encode_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
