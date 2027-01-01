@@ -21,12 +21,14 @@ using metal::quant_type_suffix;
 
 // Maps a GGUF/WeightPack tensor type to the Metal kernel QuantType across all
 // 8 v1 quant formats (Q5_0, Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS, IQ4_NL, IQ3_S) plus
-// F16 and F32. Throws std::runtime_error for unsupported types.
+// Q4_0 (for gemma4-assistant draft models), F16, and F32. Throws
+// std::runtime_error for unsupported types.
 inline metal::QuantType to_metal_quant(weights::GgmlType t,
                                        std::string_view context = {}) {
     switch (t) {
         case weights::GgmlType::F32: return metal::QuantType::F32;
         case weights::GgmlType::F16: return metal::QuantType::F16;
+        case weights::GgmlType::Q4_0: return metal::QuantType::Q4_0;
         case weights::GgmlType::Q5_0: return metal::QuantType::Q5_0;
         case weights::GgmlType::Q8_0: return metal::QuantType::Q8_0;
         case weights::GgmlType::Q6_K: return metal::QuantType::Q6_K;

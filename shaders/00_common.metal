@@ -3,8 +3,14 @@ using namespace metal;
 
 #define QK_K 256
 #define K_SCALE_SIZE 12
+#define QK4_0 32
 #define QK5_0 32
 #define QK8_0 32
+
+struct block_q4_0 {
+    half d;
+    uint8_t qs[QK4_0 / 2];
+};
 
 struct block_q5_0 {
     half d;

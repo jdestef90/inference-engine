@@ -20,12 +20,13 @@ enum class QuantType : std::uint8_t {
     IQ4_NL = 7,
     IQ3_S = 8,
     Q5_0 = 9,
+    Q4_0 = 10,
 };
 
 // Number of QuantType values. Per-format pipeline tables index by the raw
 // enum value, so size them with this instead of a literal.
-inline constexpr std::uint32_t kQuantTypeCount = 10;
-static_assert(static_cast<std::uint32_t>(QuantType::Q5_0) + 1u == kQuantTypeCount,
+inline constexpr std::uint32_t kQuantTypeCount = 11;
+static_assert(static_cast<std::uint32_t>(QuantType::Q4_0) + 1u == kQuantTypeCount,
               "kQuantTypeCount must cover every QuantType");
 
 // Single source of truth for QuantType display name, shader suffix, and block
@@ -49,6 +50,7 @@ constexpr QuantTypeInfo quant_type_info(QuantType t) {
         case QuantType::IQ4_NL: return {"IQ4_NL", "iq4_nl", 32u, 18u};
         case QuantType::IQ3_S:  return {"IQ3_S", "iq3_s", 256u, 110u};
         case QuantType::Q5_0:   return {"Q5_0", "q5_0", 32u, 22u};
+        case QuantType::Q4_0:   return {"Q4_0", "q4_0", 32u, 18u};
     }
     return {"UNKNOWN", "", 0u, 0u};
 }

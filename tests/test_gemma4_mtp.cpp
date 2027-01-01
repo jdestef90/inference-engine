@@ -5,8 +5,13 @@
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
+#include <m1infer/core/runner_common.hpp>
 #include <m1infer/server/generation_engine.hpp>
 #include <m1infer/weights/gguf.hpp>
+
+#ifdef M1INFER_EMBEDDED_SHADER_HEADER
+#include M1INFER_EMBEDDED_SHADER_HEADER
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -128,6 +133,43 @@ TensorSpec make_f16_tensor(std::string name, std::vector<std::uint64_t> dims,
     return {std::move(name), std::move(dims), GgmlType::F16, std::move(data), 0};
 }
 
+TensorSpec make_q4_0_tensor(std::string name, std::vector<std::uint64_t> dims,
+                            std::mt19937& rng, float scale) {
+    std::size_t n = 1;
+    for (auto d : dims) n *= d;
+    REQUIRE(n % 32 == 0);
+    const std::size_t nb = n / 32;
+    std::vector<std::uint8_t> data(nb * 18, 0);
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    for (std::size_t b = 0; b < nb; ++b) {
+        float vals[32];
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            vals[i] = dist(rng);
+            amax = std::max(amax, std::abs(vals[i]));
+        }
+        const float d = amax / 7.0f;
+        const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        const std::uint16_t d_bits = f32_to_f16(d);
+        auto* dst = data.data() + b * 18;
+        std::memcpy(dst, &d_bits, 2);
+        for (int i = 0; i < 16; ++i) {
+            const int q0 = std::clamp(static_cast<int>(std::lround(vals[i] * id)) + 8, 0, 15);
+            const int q1 = std::clamp(static_cast<int>(std::lround(vals[i + 16] * id)) + 8, 0, 15);
+            dst[2 + i] = static_cast<std::uint8_t>(q0 | (q1 << 4));
+        }
+    }
+    return {std::move(name), std::move(dims), GgmlType::Q4_0, std::move(data), 0};
+}
+
+TensorSpec make_draft_matrix(std::string name, std::vector<std::uint64_t> dims,
+                             std::mt19937& rng, float scale, GgmlType qtype) {
+    if (qtype == GgmlType::Q4_0) {
+        return make_q4_0_tensor(std::move(name), std::move(dims), rng, scale);
+    }
+    return make_f16_tensor(std::move(name), std::move(dims), rng, scale);
+}
+
 void write_gguf(const std::filesystem::path& path, std::vector<TensorSpec>& tensors,
                 std::vector<std::uint8_t>& kvs, std::uint64_t kv_count) {
     std::vector<std::uint8_t> hdr;
@@ -164,7 +206,8 @@ void write_gguf(const std::filesystem::path& path, std::vector<TensorSpec>& tens
 // Synthetic gemma4-assistant: 4 layers (3 SWA + 1 global shared-KV), no K/V
 // projections, nextn pre/post projections, backbone width = target d_model.
 void write_synthetic_assistant_gguf(const std::filesystem::path& path, std::uint32_t seed = 777,
-                                    std::int32_t force_predict_token = -1) {
+                                    std::int32_t force_predict_token = -1,
+                                    GgmlType mat_type = GgmlType::F16) {
     constexpr std::uint32_t d_model = 64;
     constexpr std::uint32_t backbone = 256;
     constexpr std::uint32_t d_ff = 128;
@@ -175,10 +218,12 @@ void write_synthetic_assistant_gguf(const std::filesystem::path& path, std::uint
 
     std::mt19937 rng(seed);
     std::vector<TensorSpec> tensors;
-    auto embd = make_f16_tensor("token_embd.weight", {d_model, vocab}, rng,
-                                force_predict_token >= 0 ? 0.0f : 0.05f);
-    auto pre = make_f16_tensor("nextn.pre_projection.weight", {2 * backbone, d_model}, rng, wscale);
+    auto embd = make_draft_matrix("token_embd.weight", {d_model, vocab}, rng,
+                                  force_predict_token >= 0 ? 0.0f : 0.05f, mat_type);
+    auto pre = make_draft_matrix("nextn.pre_projection.weight", {2 * backbone, d_model}, rng,
+                                 wscale, mat_type);
     if (force_predict_token >= 0) {
+        REQUIRE(mat_type == GgmlType::F16);
         auto* ep = reinterpret_cast<std::uint16_t*>(embd.data.data());
         for (std::uint32_t c = 0; c < d_model; ++c) {
             ep[static_cast<std::size_t>(force_predict_token) * d_model + c] = f32_to_f16(1.0f);
@@ -193,7 +238,8 @@ void write_synthetic_assistant_gguf(const std::filesystem::path& path, std::uint
     tensors.push_back(std::move(embd));
     tensors.push_back(make_f32_tensor("output_norm.weight", {d_model}, 1.0f));
     tensors.push_back(std::move(pre));
-    tensors.push_back(make_f16_tensor("nextn.post_projection.weight", {d_model, backbone}, rng, wscale));
+    tensors.push_back(make_draft_matrix("nextn.post_projection.weight", {d_model, backbone}, rng,
+                                        wscale, mat_type));
 
     for (std::uint32_t l = 0; l < 4; ++l) {
         const bool swa = l < 3;
@@ -203,12 +249,17 @@ void write_synthetic_assistant_gguf(const std::filesystem::path& path, std::uint
         tensors.push_back(make_f32_tensor(p + "post_attention_norm.weight", {d_model}, 1.0f));
         tensors.push_back(make_f32_tensor(p + "ffn_norm.weight", {d_model}, 1.0f));
         tensors.push_back(make_f32_tensor(p + "post_ffw_norm.weight", {d_model}, 1.0f));
-        tensors.push_back(make_f16_tensor(p + "attn_q.weight", {d_model, n_q * d_head}, rng, wscale));
+        tensors.push_back(make_draft_matrix(p + "attn_q.weight", {d_model, n_q * d_head}, rng,
+                                            wscale, mat_type));
         tensors.push_back(make_f32_tensor(p + "attn_q_norm.weight", {d_head}, 1.0f));
-        tensors.push_back(make_f16_tensor(p + "attn_output.weight", {n_q * d_head, d_model}, rng, wscale));
-        tensors.push_back(make_f16_tensor(p + "ffn_gate.weight", {d_model, d_ff}, rng, wscale));
-        tensors.push_back(make_f16_tensor(p + "ffn_up.weight", {d_model, d_ff}, rng, wscale));
-        tensors.push_back(make_f16_tensor(p + "ffn_down.weight", {d_ff, d_model}, rng, wscale));
+        tensors.push_back(make_draft_matrix(p + "attn_output.weight", {n_q * d_head, d_model}, rng,
+                                            wscale, mat_type));
+        tensors.push_back(make_draft_matrix(p + "ffn_gate.weight", {d_model, d_ff}, rng,
+                                            wscale, mat_type));
+        tensors.push_back(make_draft_matrix(p + "ffn_up.weight", {d_model, d_ff}, rng,
+                                            wscale, mat_type));
+        tensors.push_back(make_draft_matrix(p + "ffn_down.weight", {d_ff, d_model}, rng,
+                                            wscale, mat_type));
         tensors.push_back(make_f32_tensor(p + "layer_output_scale.weight", {1}, 1.0f));
     }
 
@@ -916,4 +967,137 @@ TEST_CASE("Serve-path MTP: Cold/Warm Prefix Turn parity and mid-round stop_token
         std::filesystem::remove_all(ref_cfg.prefix_store_dir, ec);
         std::filesystem::remove_all(mtp_cfg.prefix_store_dir, ec);
     }
+}
+
+TEST_CASE("Q4_0 gemma4-assistant loads, runs forward, and matches non-draft greedy") {
+    using namespace m1infer::server;
+
+    // Quant gating: Q4_0 is allowed for gemma4-assistant, rejected for other archs.
+    CHECK(m1infer::weights::is_supported_quant_for("gemma4-assistant", GgmlType::Q4_0));
+    CHECK_FALSE(m1infer::weights::is_supported_quant_for("gemma4", GgmlType::Q4_0));
+    CHECK_FALSE(m1infer::weights::is_supported_quant_for("qwen2", GgmlType::Q4_0));
+
+    // Direct Metal gemv_q4_0 & embed_lookup_q4_0 numerical parity against CPU reference.
+    {
+        constexpr std::uint32_t N = 37;
+        constexpr std::uint32_t K = 128;
+        std::mt19937 rng(42);
+        auto w = make_q4_0_tensor("w", {K, N}, rng, 0.5f);
+        std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+        std::vector<float> x_f32(K);
+        std::vector<std::uint16_t> x_f16(K);
+        for (std::uint32_t i = 0; i < K; ++i) {
+            x_f32[i] = xdist(rng);
+            x_f16[i] = f32_to_f16(x_f32[i]);
+        }
+
+        // CPU reference dequantization
+        const std::uint32_t nb = K / 32;
+        std::vector<float> w_deq(static_cast<std::size_t>(N) * K);
+        std::vector<float> ref_y(N, 0.0f);
+        for (std::uint32_t r = 0; r < N; ++r) {
+            for (std::uint32_t b = 0; b < nb; ++b) {
+                const auto* blk = w.data.data() + (static_cast<std::size_t>(r) * nb + b) * 18;
+                std::uint16_t dbits = 0;
+                std::memcpy(&dbits, blk, 2);
+                __fp16 dh = 0;
+                std::memcpy(&dh, &dbits, 2);
+                const float d = static_cast<float>(dh);
+                for (std::uint32_t i = 0; i < 16; ++i) {
+                    const std::uint8_t qbyte = blk[2 + i];
+                    const float w0 = static_cast<float>(static_cast<int>(qbyte & 0x0Fu) - 8) * d;
+                    const float w1 = static_cast<float>(static_cast<int>(qbyte >> 4u) - 8) * d;
+                    w_deq[static_cast<std::size_t>(r) * K + b * 32 + i] = w0;
+                    w_deq[static_cast<std::size_t>(r) * K + b * 32 + i + 16] = w1;
+                }
+            }
+            for (std::uint32_t c = 0; c < K; ++c) {
+                ref_y[r] += w_deq[static_cast<std::size_t>(r) * K + c] * x_f32[c];
+            }
+        }
+
+        m1infer::metal::MetalDevice dev;
+        auto sopt = m1infer::core::make_shader_options(m1infer::core::Gemma4AssistantRunnerOptions{});
+        m1infer::metal::ShaderRuntime rt(dev.handle(), sopt);
+        m1infer::metal::DenseKernels kernels(dev.handle(), rt);
+
+        m1infer::metal::ScratchHeap w_buf(w.data.size(), dev.handle());
+        std::memcpy(w_buf.contents(), w.data.data(), w.data.size());
+        m1infer::metal::ScratchHeap x_buf(x_f16.size() * 2, dev.handle());
+        std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * 2);
+        m1infer::metal::ScratchHeap y_buf(N * sizeof(float), dev.handle());
+        m1infer::metal::ScratchHeap tid_buf(sizeof(std::uint32_t), dev.handle());
+        const std::uint32_t row_id = 19u;
+        std::memcpy(tid_buf.contents(), &row_id, sizeof(row_id));
+        m1infer::metal::ScratchHeap emb_buf(K * sizeof(float), dev.handle());
+
+        void* cmd = kernels.new_command_buffer();
+        void* enc = kernels.begin_compute_encoder(cmd);
+        kernels.encode_gemv(enc, m1infer::metal::QuantType::Q4_0, w_buf.native_buffer(), 0,
+                            x_buf.native_buffer(), 0, y_buf.native_buffer(), 0,
+                            N, K, /*x_is_f16=*/true, /*y_is_f16=*/false);
+        kernels.encode_embed_lookup(enc, m1infer::metal::QuantType::Q4_0, w_buf.native_buffer(), 0,
+                                    tid_buf.native_buffer(), 0, emb_buf.native_buffer(), 0,
+                                    1u, K, /*out_is_f16=*/false);
+        kernels.end_compute_encoder(enc);
+        kernels.commit_and_wait(cmd);
+
+        const auto* y_got = static_cast<const float*>(y_buf.contents());
+        float max_gemv_err = 0.0f;
+        for (std::uint32_t r = 0; r < N; ++r) {
+            max_gemv_err = std::max(max_gemv_err, std::abs(y_got[r] - ref_y[r]));
+        }
+        CHECK(max_gemv_err < 1e-2f);
+
+        const auto* emb_got = static_cast<const float*>(emb_buf.contents());
+        float max_emb_err = 0.0f;
+        for (std::uint32_t c = 0; c < K; ++c) {
+            max_emb_err = std::max(max_emb_err,
+                                   std::abs(emb_got[c] - w_deq[static_cast<std::size_t>(row_id) * K + c]));
+        }
+        CHECK(max_emb_err < 1e-5f);
+    }
+
+    // End-to-end synthetic Q4_0 gemma4-assistant load + draft_chain + serve greedy parity.
+    TempFile tmp_t{std::filesystem::temp_directory_path() / "m1infer_q4_mtp_t.gguf"};
+    TempFile tmp_d{std::filesystem::temp_directory_path() / "m1infer_q4_mtp_d.gguf"};
+    write_synthetic_gemma4_gguf(tmp_t.path, 2026, /*structured=*/true,
+                                /*include_tokenizer=*/true, /*emit_eos_after_first=*/false);
+    write_synthetic_assistant_gguf(tmp_d.path, 777, /*force_predict_token=*/-1, GgmlType::Q4_0);
+
+    RealEngineConfig ref_cfg;
+    ref_cfg.prefix_store_dir =
+        std::filesystem::temp_directory_path() / "m1infer_q4_mtp_ref_ps";
+    RealEngineConfig mtp_cfg;
+    mtp_cfg.draft_model_path = tmp_d.path;
+    mtp_cfg.prefix_store_dir =
+        std::filesystem::temp_directory_path() / "m1infer_q4_mtp_ps";
+
+    auto ref_eng = make_unified_engine(ref_cfg);
+    auto mtp_eng = make_unified_engine(mtp_cfg);
+    ModelEntry entry;
+    entry.id = "synth-gemma4-q4";
+    entry.path = tmp_t.path;
+
+    auto run_gen = [](GenerationEngine& eng, const ModelEntry& e,
+                      std::string_view prompt, std::uint32_t max_tok) {
+        ResolvedSampling greedy;
+        greedy.temperature = 0.0f;
+        std::string text;
+        GenerationCallbacks cb;
+        cb.on_token = [&](std::string_view piece) { text.append(piece); };
+        auto res = eng.generate(e, prompt, greedy, max_tok, 0, cb);
+        return std::pair{res, text};
+    };
+
+    const auto [ref_res, ref_text] = run_gen(*ref_eng, entry, "hello world", 12);
+    const auto [mtp_res, mtp_text] = run_gen(*mtp_eng, entry, "hello world", 12);
+    CHECK(mtp_text == ref_text);
+    CHECK(mtp_res.timings.predicted_n == ref_res.timings.predicted_n);
+
+    ref_eng->unload();
+    mtp_eng->unload();
+    std::error_code ec;
+    std::filesystem::remove_all(ref_cfg.prefix_store_dir, ec);
+    std::filesystem::remove_all(mtp_cfg.prefix_store_dir, ec);
 }
