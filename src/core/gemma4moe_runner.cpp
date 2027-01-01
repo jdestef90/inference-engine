@@ -184,6 +184,17 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
     cur = align256(cur + topk_bytes);
     off_topk_out_[1] = cur;
     cur = align256(cur + topk_bytes);
+    // Verify-only scratch (ticket #394): per-row post-final-norm h rows,
+    // FP32 logits and top-k candidates (one row of 256 candidates per row).
+    off_verify_logits_ = cur;
+    cur = align256(cur + static_cast<std::size_t>(kMaxVerifyRows) * cfg_.vocab_size *
+                             sizeof(float));
+    off_verify_h_ = cur;
+    cur = align256(cur + static_cast<std::size_t>(kMaxVerifyRows) * cfg_.d_model *
+                             sizeof(std::uint16_t));
+    off_verify_topk_ = cur;
+    cur = align256(cur + static_cast<std::size_t>(kMaxVerifyRows) * 256u *
+                             sizeof(metal::TopKCandidate));
     off_token_ids_ = cur; cur = align256(cur + M * sizeof(std::uint32_t));
 
     scratch_ = metal::ScratchHeap(cur, device_.handle());
@@ -265,6 +276,8 @@ ActivePrefixState Gemma4MoeRunner::create_prefix_state(std::uint32_t max_seq_len
 }
 
 void Gemma4MoeRunner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
+    last_h_in_verify_ = false;
+    last_hidden_row_ = token_row_idx;
     const std::size_t row_off =
         off_hidden_ + static_cast<std::size_t>(token_row_idx) * cfg_.d_model * sizeof(std::uint16_t);
     if (can_fuse_rmsnorm_linear(&output_weight_, 1u, 1u, /*force_gemm=*/false)) {
@@ -282,6 +295,43 @@ void Gemma4MoeRunner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
         kernels_.encode_barrier(cmd_buf);
         kernels_.encode_softcap(cmd_buf, scratch_.native_buffer(), off_logits_, cfg_.vocab_size,
                                 cfg_.final_logit_softcapping, false);
+    }
+}
+
+// Batched verification LM head (1..5 rows): writes the post-final-norm
+// h_nextn rows into verify scratch, projects all rows to FP32 logits, applies
+// softcap, and snapshots each row's greedy top-1 candidate. The fused /
+// unfused choice mirrors run_lm_head() so each verify row's logits are
+// bit-identical to the same token decoded alone.
+void Gemma4MoeRunner::run_verify_lm_head(void* cmd_buf, std::uint32_t rows) {
+    void* sb = scratch_.native_buffer();
+    if (can_fuse_rmsnorm_linear(&output_weight_, 1u, rows, /*force_gemm=*/false)) {
+        encode_rmsnorm_linear(kernels_, cmd_buf, output_weight_, sb, off_hidden_, output_norm_,
+                              nullptr, 0, sb, off_verify_logits_, rows, cfg_.rms_norm_eps, 0.0f,
+                              1.0f, true, false, true, false, true, false);
+        // Also materialize the post-final-norm F16 rows for MTP pairing.
+        kernels_.encode_rmsnorm(cmd_buf, sb, off_hidden_, output_norm_.mtl_buffer,
+                                output_norm_.offset, sb, off_verify_h_, rows, cfg_.d_model,
+                                cfg_.rms_norm_eps, 0.0f, true, false, true, true);
+    } else {
+        kernels_.encode_rmsnorm(cmd_buf, sb, off_hidden_, output_norm_.mtl_buffer,
+                                output_norm_.offset, sb, off_verify_h_, rows, cfg_.d_model,
+                                cfg_.rms_norm_eps, 0.0f, true, false, true, true);
+        encode_linear(kernels_, cmd_buf, output_weight_, sb, off_verify_h_, sb, off_verify_logits_,
+                      rows, true, false);
+    }
+    if (cfg_.final_logit_softcapping > 0.0f) {
+        kernels_.encode_barrier(cmd_buf);
+        kernels_.encode_softcap(cmd_buf, sb, off_verify_logits_,
+                                rows * cfg_.vocab_size, cfg_.final_logit_softcapping, false);
+    }
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        const std::size_t row_logits =
+            off_verify_logits_ + static_cast<std::size_t>(r) * cfg_.vocab_size * sizeof(float);
+        const std::size_t row_topk =
+            off_verify_topk_ + static_cast<std::size_t>(r) * 256u * sizeof(metal::TopKCandidate);
+        kernels_.encode_topk(cmd_buf, sb, row_logits, sb, row_topk, sb, off_topk_scratch_,
+                             cfg_.vocab_size, 1u, false);
     }
 }
 
@@ -562,7 +612,9 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                                 ActivePrefixState& state, bool flush_tail,
                                 bool prefill_math) {
     void* sb = scratch_.native_buffer();
-    const bool mode_a = chunk_n >= kModeBMaxTokens;
+    // Verification always takes the per-layer Mode-A routed-union path below;
+    // never let it flip the regular chunk-size Mode-A heuristic.
+    const bool mode_a = !verify_mode_ && chunk_n >= kModeBMaxTokens;
     // Ensure elastic staging slots are borrowed for every entry point that
     // invokes run_chunk (decode_step, prefill).
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
@@ -579,7 +631,7 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         bool own;
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
-    pipeline_warm_cb_ = !mode_a;
+    pipeline_warm_cb_ = !mode_a && !verify_mode_;
     pending_warm_cmd_ = nullptr;
     pending_warm_enc_ = nullptr;
     phase_sampler_.forget();
@@ -618,6 +670,9 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                                      std::sqrt(static_cast<float>(cfg_.d_model)), true);
         kernels_.end_compute_encoder(enc);
         kernels_.commit_and_wait(cmd);
+        if (verify_mode_) {
+            ++verify_command_buffers_;
+        }
     }
     // A multi-token prefill chunk keeps the tiled GEMM/tiled attention path for
     // every M so its arithmetic does not depend on how the prompt was split
@@ -645,6 +700,8 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                   static_cast<const std::uint8_t*>(scratch_.contents()) + off_hidden_,
                   chunk_n * cfg_.d_model, /*src_is_f16=*/true);
     }
+    last_hidden_rows_ = chunk_n;
+    last_hidden_row_ = chunk_n > 0 ? chunk_n - 1u : 0u;
     guard.active = false;
 }
 
@@ -654,7 +711,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     void* sb = scratch_.native_buffer();
     const std::size_t slot_off = off_slot_table_ +
         (static_cast<std::size_t>(l) & 1u) * cfg_.n_experts * sizeof(metal::MoEExpertSlot);
-    const bool mode_a = chunk_n >= kModeBMaxTokens;
+    const bool mode_a = !verify_mode_ && chunk_n >= kModeBMaxTokens;
     ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = active_staging_slots_per_side();
 
@@ -790,11 +847,17 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
         cur_prefetch = {};
     }
 
-    // Decode (one token) keeps the router on the GPU; the full slot table is
-    // indexed by expert id, so the host does not need the routed ids first.
-    // A one-token *prefill* chunk takes the host router instead, so routing is
-    // the same function of the same logits for every chunk size (#180).
-    const bool gpu_router = !mode_a && chunk_n == 1 && !act.prefill_math;
+    // Decode (one token) and small-M verification keep the router on the GPU;
+    // the full slot table is indexed by expert id, so the host does not need
+    // the routed ids first. A one-token *prefill* chunk takes the host router
+    // instead, so routing is the same function of the same logits for every
+    // chunk size (#180).
+    const bool router_fusable =
+        cfg_.n_experts <= 512u && cfg_.top_k_experts <= 16u && chunk_n <= 8u &&
+        (layers_[l].router.qtype == metal::QuantType::F32 ||
+         layers_[l].router.qtype == metal::QuantType::F16);
+    const bool gpu_router = !mode_a && !act.prefill_math &&
+                            (chunk_n == 1u || (chunk_n <= 8u && router_fusable));
     if (gpu_router && !optimistic_layer_) {
         build_slot_table_from_cache();
     }
@@ -976,6 +1039,138 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
         prof.dump("router", layer_tag,
                   static_cast<const std::uint8_t*>(scratch_.contents()) + off_router_logits_,
                   chunk_n * cfg_.n_experts, /*src_is_f16=*/false);
+
+        if (verify_mode_) {
+            // Ticket #394: batched K+1-row verify over the deduplicated union
+            // of routed experts. Attention + GPU router above produced all
+            // rows' routes; stream each layer's union once through the
+            // Prefill Staging Ring (never admitting into / evicting from the
+            // Expert Cache), then run every row through one small-M MoE pass.
+            ++verify_command_buffers_; // attention + router command buffer
+            const auto router_is_cached = [&](std::uint32_t e) {
+                return cache.peek(expert_key(l, e)).has_value();
+            };
+            std::vector<std::uint32_t> full_distinct;
+            {
+                std::unordered_set<std::uint32_t> seen;
+                for (const auto& r : routes) {
+                    for (const std::uint32_t e : r.ids) {
+                        if (seen.insert(e).second) {
+                            full_distinct.push_back(e);
+                        }
+                    }
+                }
+                std::sort(full_distinct.begin(), full_distinct.end());
+            }
+            verify_union_accum_ += full_distinct.size();
+
+            auto encode_verify_wave = [&](std::uint32_t w0, std::uint32_t w1,
+                                          const std::vector<std::uint32_t>& wave_distinct,
+                                          bool last_wave) {
+                std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
+                std::vector<ExpertLoadItem> miss_items;
+                by_expert.reserve(wave_distinct.size());
+                for (const std::uint32_t e : wave_distinct) {
+                    if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
+                        by_expert[e] = {e, 0u, *slot};
+                    } else {
+                        const std::uint32_t ring_slot =
+                            static_cast<std::uint32_t>(miss_items.size());
+                        if (ring_slot >= slots_per_side) {
+                            throw std::runtime_error(
+                                "Gemma4MoeRunner::verify_batch: routed expert union exceeds "
+                                "staging ring capacity");
+                        }
+                        miss_items.push_back({e, 1u, ring_slot});
+                        by_expert[e] = {e, 1u, ring_slot};
+                    }
+                }
+                build_slot_table(by_expert, 0u);
+                void* cmd2 = kernels_.new_command_buffer();
+                ++verify_command_buffers_;
+                ExpertStreamer::Batch batch;
+                bool submitted = false;
+                if (!miss_items.empty()) {
+                    drain_pending_io();
+                    const std::uint64_t ev = shared_event_.next_value();
+                    batch = submit_expert_loads(l, miss_items, 0u);
+                    batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
+                    submitted = true;
+                    shared_event_.encode_wait(cmd2, ev);
+                }
+                try {
+                    void* enc2 = kernels_.begin_compute_encoder(cmd2);
+                    encode_moe(
+                        enc2, layers_[l], w0, w1 - w0, cfg_.top_k_experts,
+                        off_topk_ids_ +
+                            static_cast<std::size_t>(w0) * cfg_.top_k_experts * sizeof(std::uint32_t),
+                        off_topk_weights_ +
+                            static_cast<std::size_t>(w0) * cfg_.top_k_experts * sizeof(float),
+                        off_moe_out_ +
+                            static_cast<std::size_t>(w0) * cfg_.d_model * sizeof(std::uint16_t),
+                        0u, kNoTopkSlots);
+                    if (last_wave) {
+                        finish_ffn(enc2, layers_[l], true, false);
+                    }
+                    kernels_.end_compute_encoder(enc2);
+                    kernels_.commit_async(cmd2);
+                } catch (...) {
+                    if (submitted) {
+                        try {
+                            batch.wait();
+                        } catch (...) {
+                        }
+                    }
+                    throw;
+                }
+                if (submitted) {
+                    try {
+                        batch.wait();
+                    } catch (...) {
+                        kernels_.wait_completed(cmd2);
+                        throw;
+                    }
+                }
+                kernels_.wait_completed(cmd2);
+            };
+
+            // Split rows into waves only when a wave's missing-expert union
+            // would not fit the staging ring; otherwise all K+1 rows run in
+            // one batched Mode-A pass with each shared expert loaded once.
+            std::uint32_t row_begin = 0;
+            while (row_begin < chunk_n) {
+                std::uint32_t row_end = row_begin;
+                std::unordered_set<std::uint32_t> wave_seen;
+                std::unordered_set<std::uint32_t> wave_missing;
+                while (row_end < chunk_n) {
+                    auto trial_seen = wave_seen;
+                    auto trial_missing = wave_missing;
+                    for (const std::uint32_t e : routes[row_end].ids) {
+                        if (trial_seen.insert(e).second && !router_is_cached(e)) {
+                            trial_missing.insert(e);
+                        }
+                    }
+                    if (trial_missing.size() > slots_per_side) {
+                        if (row_end == row_begin) {
+                            throw std::runtime_error(
+                                "Gemma4MoeRunner::verify_batch: routed expert union exceeds "
+                                "staging ring capacity");
+                        }
+                        break;
+                    }
+                    wave_seen = std::move(trial_seen);
+                    wave_missing = std::move(trial_missing);
+                    ++row_end;
+                }
+                std::vector<std::uint32_t> wave_distinct(wave_seen.begin(), wave_seen.end());
+                std::sort(wave_distinct.begin(), wave_distinct.end());
+                encode_verify_wave(row_begin, row_end, wave_distinct, row_end == chunk_n);
+                row_begin = row_end;
+            }
+            PrefillStageResult result;
+            result.updated_activations = act;
+            return result;
+        }
 
         if (mode_a) {
             if (cur_prefetch.active) {
@@ -1693,6 +1888,149 @@ std::vector<float> Gemma4MoeRunner::eval_logits_f32_warm(std::span<const std::in
     policy.reset_on_miss = false;
     policy.reset_on_miss_eval = false;
     return run_eval_logits_warm(*this, pool, tokens, state, opts, out_result, policy);
+}
+
+Gemma4VerifyResult Gemma4MoeRunner::verify_batch(std::span<const std::int32_t> tokens,
+                                                 ActivePrefixState& state,
+                                                 std::uint32_t start_pos) {
+    const std::uint32_t m = static_cast<std::uint32_t>(tokens.size());
+    if (m == 0 || m > kMaxVerifyRows) {
+        throw std::invalid_argument(
+            "Gemma4MoeRunner::verify_batch: row count must be in [1, 5]");
+    }
+    if (m > allocated_max_chunk_tokens_) {
+        throw std::invalid_argument(
+            "Gemma4MoeRunner::verify_batch: rows exceed allocated chunk tokens");
+    }
+    if (start_pos + m > state.max_seq_len()) {
+        throw std::runtime_error(
+            "Gemma4MoeRunner::verify_batch: sequence exceeds capacity");
+    }
+    auto* ids = reinterpret_cast<std::uint32_t*>(
+        static_cast<std::uint8_t*>(scratch_.contents()) + off_token_ids_);
+    for (std::uint32_t i = 0; i < m; ++i) {
+        ids[i] = static_cast<std::uint32_t>(tokens[i]);
+    }
+
+    verify_union_accum_ = 0;
+    last_h_in_verify_ = false;
+    struct VerifyModeGuard {
+        Gemma4MoeRunner& self;
+        ~VerifyModeGuard() { self.verify_mode_ = false; }
+    } mode_guard{*this};
+    verify_mode_ = true;
+    run_chunk(m, start_pos, state, /*flush_tail=*/true, /*prefill_math=*/false);
+    verify_mode_ = false;
+    last_verify_union_unique_ = verify_union_accum_;
+
+    void* cmd = kernels_.new_command_buffer();
+    void* enc = kernels_.begin_compute_encoder(cmd);
+    run_verify_lm_head(enc, m);
+    kernels_.end_compute_encoder(enc);
+    kernels_.commit_and_wait(cmd);
+    ++verify_command_buffers_;
+
+    verify_rows_ = m;
+    last_h_in_verify_ = true;
+    state.current_seq_len = start_pos + m;
+
+    Gemma4VerifyResult res;
+    res.row_argmax.resize(m);
+    res.row_h_nextn_f16.resize(m);
+    const auto* h_ptr = reinterpret_cast<const std::uint16_t*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_verify_h_);
+    const auto* topk = reinterpret_cast<const metal::TopKCandidate*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_verify_topk_);
+    for (std::uint32_t r = 0; r < m; ++r) {
+        const auto* row_topk = topk + static_cast<std::size_t>(r) * 256u;
+        res.row_argmax[r] = static_cast<std::int32_t>(row_topk[0].token_id);
+        res.row_h_nextn_f16[r].assign(
+            h_ptr + static_cast<std::size_t>(r) * cfg_.d_model,
+            h_ptr + static_cast<std::size_t>(r + 1) * cfg_.d_model);
+    }
+    return res;
+}
+
+std::vector<metal::TopKCandidate> Gemma4MoeRunner::topk_verify_rows(std::uint32_t n_rows,
+                                                                    std::uint32_t top_k) {
+    if (n_rows == 0u) {
+        return {};
+    }
+    if (n_rows > verify_rows_ || n_rows > kMaxVerifyRows) {
+        throw std::invalid_argument(
+            "Gemma4MoeRunner::topk_verify_rows: n_rows exceeds last verify batch");
+    }
+    const std::uint32_t eff_k =
+        std::max<std::uint32_t>(1u, std::min<std::uint32_t>(top_k, 256u));
+    void* sb = scratch_.native_buffer();
+    if (eff_k > 1u) {
+        void* cmd = kernels_.new_command_buffer();
+        void* enc = kernels_.begin_compute_encoder(cmd);
+        for (std::uint32_t r = 0; r < n_rows; ++r) {
+            const std::size_t row_logits =
+                off_verify_logits_ +
+                static_cast<std::size_t>(r) * cfg_.vocab_size * sizeof(float);
+            const std::size_t row_topk =
+                off_verify_topk_ +
+                static_cast<std::size_t>(r) * 256u * sizeof(metal::TopKCandidate);
+            kernels_.encode_topk(enc, sb, row_logits, sb, row_topk, sb, off_topk_scratch_,
+                                 cfg_.vocab_size, eff_k, false);
+        }
+        kernels_.end_compute_encoder(enc);
+        kernels_.commit_and_wait(cmd);
+        ++verify_command_buffers_;
+    }
+    const auto* topk = reinterpret_cast<const metal::TopKCandidate*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_verify_topk_);
+    std::vector<metal::TopKCandidate> out;
+    out.reserve(static_cast<std::size_t>(n_rows) * eff_k);
+    for (std::uint32_t r = 0; r < n_rows; ++r) {
+        const auto* row = topk + static_cast<std::size_t>(r) * 256u;
+        out.insert(out.end(), row, row + eff_k);
+    }
+    return out;
+}
+
+std::vector<float> Gemma4MoeRunner::verify_logits_row(std::uint32_t row) const {
+    if (row >= verify_rows_ || row >= kMaxVerifyRows) {
+        throw std::out_of_range(
+            "Gemma4MoeRunner::verify_logits_row: row exceeds last verify batch");
+    }
+    const auto* ptr = reinterpret_cast<const float*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + off_verify_logits_ +
+        static_cast<std::size_t>(row) * cfg_.vocab_size * sizeof(float));
+    return std::vector<float>(ptr, ptr + cfg_.vocab_size);
+}
+
+std::vector<std::uint16_t> Gemma4MoeRunner::last_h_nextn_f16() const {
+    if (last_h_in_verify_) {
+        if (verify_rows_ == 0u) {
+            return {};
+        }
+        const auto* h_ptr = reinterpret_cast<const std::uint16_t*>(
+            static_cast<const std::uint8_t*>(scratch_.contents()) + off_verify_h_);
+        const std::uint32_t row = verify_rows_ - 1u;
+        return std::vector<std::uint16_t>(
+            h_ptr + static_cast<std::size_t>(row) * cfg_.d_model,
+            h_ptr + static_cast<std::size_t>(row + 1u) * cfg_.d_model);
+    }
+    // Non-verify path (decode/eval/prefill): materialize the post-final-norm
+    // F16 row of the last evaluated token on demand.
+    auto* self = const_cast<Gemma4MoeRunner*>(this);
+    const std::size_t row_off =
+        self->off_hidden_ +
+        static_cast<std::size_t>(self->last_hidden_row_) * cfg_.d_model * sizeof(std::uint16_t);
+    void* cmd = self->kernels_.new_command_buffer();
+    void* enc = self->kernels_.begin_compute_encoder(cmd);
+    self->kernels_.encode_rmsnorm(enc, scratch_.native_buffer(), row_off,
+                                  self->output_norm_.mtl_buffer, self->output_norm_.offset,
+                                  self->scratch_.native_buffer(), self->off_norm_, 1u,
+                                  cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false, true, true);
+    self->kernels_.end_compute_encoder(enc);
+    self->kernels_.commit_and_wait(cmd);
+    const auto* row = reinterpret_cast<const std::uint16_t*>(
+        static_cast<const std::uint8_t*>(scratch_.contents()) + self->off_norm_);
+    return std::vector<std::uint16_t>(row, row + cfg_.d_model);
 }
 
 void Gemma4MoeRunner::run_lm_head_wait(std::uint32_t token_row_idx) {

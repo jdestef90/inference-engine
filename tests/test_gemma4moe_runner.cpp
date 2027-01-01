@@ -5,6 +5,7 @@
 
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/gemma4_runner.hpp>
+#include <m1infer/core/gemma4_mtp.hpp>
 #include <m1infer/core/gemma4moe_runner.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/metal/dispatch_counters.hpp>
@@ -1129,4 +1130,244 @@ TEST_CASE("Gemma4MoeRunner medium Mode-B split-wave overlap (T = 12, 32, 63) (#3
         CHECK(split_ledger.reserved_bytes() == 0u);
         CHECK(ref_ledger.reserved_bytes() == 0u);
     }
+}
+
+// #394: the batched verify seam must reproduce sequential single-token decode
+// bit-for-bit (logits, greedy argmax, top-k, h-nextn), never pollute the
+// Expert Cache, and roll rejected tails back cleanly across page / SWA
+// boundaries.
+TEST_CASE("Gemma4MoeRunner verify_batch matches sequential decode_step bitwise (widths 1..5)") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_verify_parity.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path, /*near_tied_router=*/true);
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Gemma4Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 262144ULL;
+
+    const std::vector<std::int32_t> prompt = {11, 22, 33, 44, 55};
+    const std::vector<std::int32_t> batch = {66, 77, 88, 99, 111};
+    const std::uint32_t start_pos = static_cast<std::uint32_t>(prompt.size());
+
+    for (bool deferred_miss : {false, true}) {
+        CAPTURE(deferred_miss);
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.expert_cache_capacity_bytes_override = 32ULL * slot_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        Gemma4MoeRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 64;
+        ropts.deferred_miss_decode = deferred_miss;
+        ropts.pipeline_expert_io = false;
+        auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+
+        // No-behaviour-change guard: an ordinary prefill/decode never touches
+        // the verify counters.
+        auto state_seq = runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
+        runner->prefill(prompt, state_seq, 0);
+        CHECK(runner->verify_command_buffers() == 0u);
+        CHECK(runner->last_verify_union_unique() == 0u);
+
+        std::vector<std::vector<float>> seq_logits(batch.size());
+        std::vector<std::vector<std::uint16_t>> seq_h(batch.size());
+        std::vector<std::vector<m1infer::metal::TopKCandidate>> seq_top(batch.size());
+        for (std::uint32_t i = 0; i < batch.size(); ++i) {
+            const auto cands = runner->decode_step(batch[i], start_pos + i, state_seq, 4);
+            seq_top[i].assign(cands.begin(), cands.end());
+            const float* lp = runner->logits_ptr();
+            seq_logits[i].assign(lp, lp + cfg.vocab_size);
+            seq_h[i] = runner->last_h_nextn_f16();
+            CHECK(state_seq.current_seq_len == start_pos + i + 1u);
+            CHECK(runner->verify_command_buffers() == 0u);
+            CHECK(runner->last_verify_union_unique() == 0u);
+        }
+
+        for (std::uint32_t m : {1u, 2u, 3u, 4u, 5u}) {
+            CAPTURE(m);
+            auto state_bat = runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
+            runner->prefill(prompt, state_bat, 0);
+            const auto res = runner->verify_batch(
+                std::span<const std::int32_t>(batch.data(), m), state_bat, start_pos);
+            REQUIRE(res.row_argmax.size() == m);
+            REQUIRE(res.row_h_nextn_f16.size() == m);
+            CHECK(state_bat.current_seq_len == start_pos + m);
+            CHECK(runner->verify_command_buffers() > 0u);
+            // Distinct routed experts per layer <= min(rows * top_k, n_experts).
+            CHECK(runner->last_verify_union_unique() > 0u);
+            CHECK(runner->last_verify_union_unique() <=
+                  static_cast<std::uint64_t>(cfg.n_layers) *
+                      std::min<std::uint32_t>(m * cfg.top_k_experts, cfg.n_experts));
+
+            const auto top = runner->topk_verify_rows(m, 4);
+            REQUIRE(top.size() == static_cast<std::size_t>(m) * 4u);
+            for (std::uint32_t r = 0; r < m; ++r) {
+                const auto logits = runner->verify_logits_row(r);
+                REQUIRE(logits.size() == cfg.vocab_size);
+                std::size_t diffs = 0;
+                float max_diff = 0.0f;
+                for (std::uint32_t v = 0; v < cfg.vocab_size; ++v) {
+                    if (logits[v] != seq_logits[r][v]) {
+                        ++diffs;
+                        max_diff = std::max(max_diff, std::fabs(logits[v] - seq_logits[r][v]));
+                    }
+                }
+                CHECK_MESSAGE(diffs == 0, "m=" << m << " row=" << r
+                                               << " deferred_miss=" << deferred_miss
+                                               << " diffs=" << diffs
+                                               << " max_diff=" << max_diff);
+                CHECK(res.row_argmax[r] ==
+                      static_cast<std::int32_t>(seq_top[r][0].token_id));
+                CHECK(res.row_h_nextn_f16[r] == seq_h[r]);
+                for (std::uint32_t j = 0; j < 4; ++j) {
+                    CHECK(top[static_cast<std::size_t>(r) * 4u + j].token_id ==
+                          seq_top[r][j].token_id);
+                    CHECK(top[static_cast<std::size_t>(r) * 4u + j].logit ==
+                          seq_top[r][j].logit);
+                }
+            }
+            // last_h_nextn_f16 returns the final verified row.
+            CHECK(runner->last_h_nextn_f16() == seq_h[m - 1u]);
+        }
+        CHECK(runner->target_embedding().ne[0] == cfg.d_model);
+        CHECK(runner->target_embedding().ne[1] == cfg.vocab_size);
+
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0u);
+    }
+}
+
+TEST_CASE("Gemma4MoeRunner verify_batch streams misses without mutating the Expert Cache") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_verify_noadmit.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path, /*near_tied_router=*/true);
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Gemma4Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 262144ULL;
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    // Deliberately tiny cache: a verify batch has many routed misses.
+    lopts.expert_cache_capacity_bytes_override = 4ULL * slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+    Gemma4MoeRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 64;
+    ropts.deferred_miss_decode = false;
+    ropts.pipeline_expert_io = false;
+    auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+
+    const std::vector<std::int32_t> prompt = {11, 22, 33, 44, 55};
+    const std::vector<std::int32_t> batch = {66, 77, 88, 99};
+    auto state = runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
+    runner->prefill(prompt, state, 0);
+    runner->decode_step(60, static_cast<std::uint32_t>(prompt.size()), state, 1);
+    const std::uint32_t verify_pos = static_cast<std::uint32_t>(prompt.size()) + 1u;
+
+    const auto stats_before = pool.expert_cache().stats();
+    std::vector<std::uint64_t> resident_before;
+    for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+        for (std::uint32_t e = 0; e < cfg.n_experts; ++e) {
+            const auto key = expert_key(l, e);
+            if (pool.expert_cache().contains(key)) resident_before.push_back(key);
+        }
+    }
+    REQUIRE(!resident_before.empty());
+
+    const auto res = runner->verify_batch(batch, state, verify_pos);
+    REQUIRE(res.row_argmax.size() == batch.size());
+    const auto stats_after = pool.expert_cache().stats();
+    CHECK(stats_after.hits == stats_before.hits);
+    CHECK(stats_after.misses == stats_before.misses);
+    CHECK(stats_after.inserts == stats_before.inserts);
+    CHECK(stats_after.evictions == stats_before.evictions);
+    for (const std::uint64_t key : resident_before) {
+        CHECK(pool.expert_cache().contains(key));
+    }
+    CHECK(state.current_seq_len == verify_pos + batch.size());
+
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0u);
+}
+
+TEST_CASE("Gemma4MoeRunner verify rollback crosses SWA-1024 and global pages and resumes plain decode") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_verify_rollback.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path, /*near_tied_router=*/true);
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Gemma4Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 262144ULL;
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.expert_cache_capacity_bytes_override = 32ULL * slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+    Gemma4MoeRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 256;
+    ropts.deferred_miss_decode = false;
+    ropts.pipeline_expert_io = false;
+    auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+
+    // Start 4 tokens before the 1024-token page / SWA boundary so the rejected
+    // tail spans logical page 3 -> 4 on both SWA ring and global layers.
+    std::vector<std::int32_t> prompt(1020);
+    for (std::uint32_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<std::int32_t>((i * 7u + 13u) % 200u);
+    }
+    const std::vector<std::int32_t> drafted = {66, 77, 88, 99, 111};
+    const std::size_t accepted = 2;
+    const std::uint32_t start_pos = static_cast<std::uint32_t>(prompt.size());
+    const std::uint32_t accepted_pos = start_pos + static_cast<std::uint32_t>(accepted);
+    const std::vector<std::int32_t> continuation = {123, 145, 167, 189};
+
+    // Reference: plain sequential decode never advances past the accepted rows.
+    auto ref_state = runner->create_prefix_state(2048, m1infer::metal::KvQuantType::F16);
+    runner->prefill(prompt, ref_state, 0);
+    for (std::size_t i = 0; i < accepted; ++i) {
+        runner->decode_step(drafted[i], start_pos + static_cast<std::uint32_t>(i), ref_state, 1);
+    }
+    std::vector<std::vector<float>> ref_logits;
+    std::vector<std::int32_t> ref_argmax;
+    for (std::uint32_t i = 0; i < continuation.size(); ++i) {
+        const auto cands =
+            runner->decode_step(continuation[i], accepted_pos + i, ref_state, 1);
+        const float* lp = runner->logits_ptr();
+        ref_logits.emplace_back(lp, lp + cfg.vocab_size);
+        ref_argmax.push_back(static_cast<std::int32_t>(cands[0].token_id));
+    }
+
+    // Candidate: speculative verify over the full 5-row block, roll rejected
+    // tail back to the accepted prefix, then continue.
+    auto state = runner->create_prefix_state(2048, m1infer::metal::KvQuantType::F16);
+    runner->prefill(prompt, state, 0);
+    const auto verified = runner->verify_batch(drafted, state, start_pos);
+    REQUIRE(verified.row_argmax.size() == drafted.size());
+    CHECK(state.current_seq_len == start_pos + drafted.size());
+
+    const auto rb = rollback_gemma4_kv_tail(cfg, state, accepted_pos);
+    CHECK(rb.old_len == start_pos + drafted.size());
+    CHECK(rb.new_len == accepted_pos);
+    CHECK(rb.tokens_rolled_back == drafted.size() - accepted);
+    CHECK(state.current_seq_len == accepted_pos);
+
+    const auto cont = runner->verify_batch(continuation, state, accepted_pos);
+    REQUIRE(cont.row_argmax.size() == continuation.size());
+    CHECK(state.current_seq_len == accepted_pos + continuation.size());
+    for (std::uint32_t r = 0; r < continuation.size(); ++r) {
+        const auto logits = runner->verify_logits_row(r);
+        std::size_t diffs = 0;
+        float max_diff = 0.0f;
+        for (std::uint32_t v = 0; v < cfg.vocab_size; ++v) {
+            if (logits[v] != ref_logits[r][v]) {
+                ++diffs;
+                max_diff = std::max(max_diff, std::fabs(logits[v] - ref_logits[r][v]));
+            }
+        }
+        CHECK_MESSAGE(diffs == 0, "row=" << r << " diffs=" << diffs
+                                         << " max_diff=" << max_diff);
+        CHECK(cont.row_argmax[r] == ref_argmax[r]);
+    }
+
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0u);
 }
