@@ -172,6 +172,25 @@ TensorSpec make_f16_tensor(std::string name, std::vector<std::uint64_t> dims, st
     return {std::move(name), std::move(dims), GgmlType::F16, std::move(data), 0};
 }
 
+TensorSpec make_iq4_nl_tensor(std::string name, std::vector<std::uint64_t> dims,
+                               std::mt19937& rng, float scale) {
+    std::size_t n = 1;
+    for (auto d : dims) n *= d;
+    REQUIRE((n % 32u) == 0u);
+    const std::size_t n_blocks = n / 32u;
+    std::vector<std::uint8_t> data(n_blocks * 18u);
+    std::uniform_real_distribution<float> d_dist(0.25f * scale, scale);
+    std::uniform_int_distribution<unsigned> q_dist(0u, 255u);
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        const std::uint16_t d = f32_to_f16(d_dist(rng));
+        std::memcpy(data.data() + b * 18u, &d, 2);
+        for (std::size_t i = 0; i < 16u; ++i) {
+            data[b * 18u + 2u + i] = static_cast<std::uint8_t>(q_dist(rng));
+        }
+    }
+    return {std::move(name), std::move(dims), GgmlType::IQ4_NL, std::move(data), 0};
+}
+
 constexpr std::uint32_t kDModel = 256;
 constexpr std::uint32_t kDenseFF = 512;
 constexpr std::uint32_t kExpertFF = 128;
@@ -181,9 +200,12 @@ constexpr std::uint32_t kVocab = 256;
 
 // Synthetic 6-layer gemma4 MoE: 5 SWA (kv=2, d=64) + 1 global (kv=1, d=128,
 // no attn_v). Experts are fused ffn_gate_up_exps in F16 with ffn_down_exps in
-// F32 (mixed quant per expert, as in the real IQ3_S/IQ4_NL 26B file).
+// F32 (mixed quant per expert, as in the real IQ3_S/IQ4_NL 26B file). When
+// `iq4_nl_experts` is true, both fused gate_up and down use IQ4_NL so SoA
+// repacking transforms the expert payloads.
 void write_synthetic_gemma4moe_gguf(const std::filesystem::path& path,
-                                    bool near_tied_router = false) {
+                                    bool near_tied_router = false,
+                                    bool iq4_nl_experts = false) {
     constexpr std::uint32_t n_q = 4;
     const std::vector<std::uint32_t> kv_expected = {2, 2, 2, 2, 2, 1};
 
@@ -223,11 +245,19 @@ void write_synthetic_gemma4moe_gguf(const std::filesystem::path& path,
                               : make_f32_random(p + "ffn_gate_inp.weight",
                                                 {kDModel, kExperts}, rng, 0.05f));
         tensors.push_back(make_f32_seq(p + "ffn_gate_inp.scale", {kDModel}, 28.0f, 0.05f));
-        // Experts: fused gate_up F16, down F32, per-expert down scale != 1.
-        tensors.push_back(make_f16_tensor(p + "ffn_gate_up_exps.weight",
-                                          {kDModel, 2 * kExpertFF, kExperts}, rng, 0.04f));
-        tensors.push_back(make_f32_random(p + "ffn_down_exps.weight",
-                                          {kExpertFF, kDModel, kExperts}, rng, 0.04f));
+        // Experts: fused gate_up F16, down F32 (or IQ4_NL for SoA repack tests),
+        // per-expert down scale != 1.
+        if (iq4_nl_experts) {
+            tensors.push_back(make_iq4_nl_tensor(p + "ffn_gate_up_exps.weight",
+                                                 {kDModel, 2 * kExpertFF, kExperts}, rng, 0.01f));
+            tensors.push_back(make_iq4_nl_tensor(p + "ffn_down_exps.weight",
+                                                 {kExpertFF, kDModel, kExperts}, rng, 0.01f));
+        } else {
+            tensors.push_back(make_f16_tensor(p + "ffn_gate_up_exps.weight",
+                                              {kDModel, 2 * kExpertFF, kExperts}, rng, 0.04f));
+            tensors.push_back(make_f32_random(p + "ffn_down_exps.weight",
+                                              {kExpertFF, kDModel, kExperts}, rng, 0.04f));
+        }
         tensors.push_back(make_f32_seq(p + "ffn_down_exps.scale", {kExperts}, 0.7f, 0.11f));
         tensors.push_back(make_f32_tensor(p + "layer_output_scale.weight", {1}, l == 2 ? 0.5f : 1.0f));
     }
@@ -786,4 +816,106 @@ TEST_CASE("Gemma4MoeRunner tracks MTLHeap scratch in MemoryLedger and bounds chu
     runner.reset();
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Gemma4MoeRunner IQ4_NL SoA repack matches AoS reference on Mode-B miss/hit and Mode-A prefill (#383)") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_soa.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path, /*near_tied_router=*/false, /*iq4_nl_experts=*/true);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Gemma4Config::from_weight_pack(pack);
+    const std::uint64_t gate_up_bytes =
+        static_cast<std::uint64_t>(kDModel) * 2u * kExpertFF / 32u * 18u;
+    const std::uint64_t down_bytes =
+        static_cast<std::uint64_t>(kExpertFF) * kDModel / 32u * 18u;
+    const std::uint64_t slot_bytes = ((gate_up_bytes + down_bytes) + 255u) / 256u * 256u;
+
+    const std::vector<std::int32_t> prompt = {12, 34, 56, 78, 90, 102, 114, 126, 138, 150};
+    const std::vector<std::int32_t> decode_tokens = {17, 29, 43, 61, 73, 89, 101, 113};
+
+    struct RunResult {
+        std::vector<float> prefill_logits;
+        std::vector<std::vector<float>> decode_logits;
+        std::vector<std::uint32_t> decode_top1;
+    };
+
+    auto cosine_similarity = [](const std::vector<float>& a, const std::vector<float>& b) {
+        REQUIRE(a.size() == b.size());
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+            na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+            nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+        }
+        return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+    };
+
+    auto run_mode = [&](bool enable_soa, bool prewarm_all) -> RunResult {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.enable_soa_repack = enable_soa;
+        lopts.expert_cache_capacity_bytes_override =
+            static_cast<std::uint64_t>(cfg.n_experts) * cfg.n_layers * slot_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        CHECK(pool.soa_repack_enabled() == enable_soa);
+
+        if (prewarm_all) {
+            std::vector<ExpertRef> all_refs;
+            for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
+                for (std::uint32_t e = 0; e < cfg.n_experts; ++e) {
+                    all_refs.push_back({l, e});
+                }
+            }
+            CHECK(pool.warm_experts(all_refs) == all_refs.size());
+        }
+
+        Gemma4MoeRunnerOptions ropts;
+        ropts.max_chunk_tokens = 300;
+        ropts.no_shader_cache = true;
+        ropts.deferred_miss_decode = prewarm_all;
+        ropts.pipeline_expert_io = true;
+        auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+
+        auto state = runner->create_prefix_state(4096, m1infer::metal::KvQuantType::F16);
+        RunResult out;
+        out.prefill_logits = runner->eval_logits_f32(prompt, state);
+        std::uint32_t pos = static_cast<std::uint32_t>(prompt.size());
+        for (const std::int32_t tok : decode_tokens) {
+            // In cold Mode-B run, clear the cache on each step so every routed
+            // expert goes through the background I/O admission + repack callback.
+            if (!prewarm_all) {
+                pool.expert_cache().clear();
+            }
+            const auto cands = runner->decode_step(tok, pos, state);
+            REQUIRE(!cands.empty());
+            const float* lp = runner->logits_ptr();
+            std::vector<float> logits(lp, lp + cfg.vocab_size);
+            out.decode_top1.push_back(cands[0].token_id);
+            out.decode_logits.push_back(std::move(logits));
+            ++pos;
+        }
+
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0);
+        return out;
+    };
+
+    // 1. Cold Mode-B miss/admission path (every token misses and admits via I/O worker).
+    const auto aos_miss = run_mode(/*enable_soa=*/false, /*prewarm_all=*/false);
+    const auto soa_miss = run_mode(/*enable_soa=*/true, /*prewarm_all=*/false);
+    CHECK(cosine_similarity(aos_miss.prefill_logits, soa_miss.prefill_logits) >= 0.9999);
+    for (std::size_t i = 0; i < decode_tokens.size(); ++i) {
+        CHECK(cosine_similarity(aos_miss.decode_logits[i], soa_miss.decode_logits[i]) >= 0.9999);
+        CHECK(soa_miss.decode_top1[i] == aos_miss.decode_top1[i]);
+    }
+
+    // 2. Warm Mode-B cache-hit path (all experts prewarmed and repacked into SoA).
+    const auto aos_hit = run_mode(/*enable_soa=*/false, /*prewarm_all=*/true);
+    const auto soa_hit = run_mode(/*enable_soa=*/true, /*prewarm_all=*/true);
+    CHECK(cosine_similarity(aos_hit.prefill_logits, soa_hit.prefill_logits) >= 0.9999);
+    for (std::size_t i = 0; i < decode_tokens.size(); ++i) {
+        CHECK(cosine_similarity(aos_hit.decode_logits[i], soa_hit.decode_logits[i]) >= 0.9999);
+        CHECK(soa_hit.decode_top1[i] == aos_hit.decode_top1[i]);
+    }
 }

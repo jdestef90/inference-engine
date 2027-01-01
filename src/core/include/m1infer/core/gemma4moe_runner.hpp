@@ -16,6 +16,7 @@
 #include <m1infer/metal/zero_copy_buffer.hpp>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -181,7 +182,8 @@ private:
     };
     ExpertStreamer::Batch submit_expert_loads(std::uint32_t layer,
                                               const std::vector<ExpertLoadItem>& items,
-                                              std::uint32_t ring_side);
+                                              std::uint32_t ring_side,
+                                              std::function<void(bool)> on_complete = {});
     std::uint32_t map_staging_slot(std::uint32_t ring_side, std::uint32_t local_slot) const {
         return elastic_staging_.active()
                    ? elastic_staging_.physical_slot(ring_side, local_slot)

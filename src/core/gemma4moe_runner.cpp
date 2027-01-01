@@ -470,7 +470,8 @@ Gemma4MoeRunner::RouterBuffers Gemma4MoeRunner::deferred_router_buffers(
 
 ExpertStreamer::Batch Gemma4MoeRunner::submit_expert_loads(std::uint32_t layer,
                                                            const std::vector<ExpertLoadItem>& items,
-                                                           std::uint32_t ring_side) {
+                                                           std::uint32_t ring_side,
+                                                           std::function<void(bool)> on_complete) {
     std::vector<ExpertStreamer::Job> jobs;
     const auto& pack = pool_->weight_pack();
     const std::uint64_t side_base = active_ring_side_offset(ring_side);
@@ -492,7 +493,8 @@ ExpertStreamer::Batch Gemma4MoeRunner::submit_expert_loads(std::uint32_t layer,
         auto expert_jobs = expert_stream_jobs(*ext, pack.is_m1pack(), dst);
         jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
     }
-    return pool_->streamer().submit(std::move(jobs));
+    return pool_->streamer().submit(std::move(jobs), /*high_priority=*/false,
+                                    std::move(on_complete));
 }
 
 void Gemma4MoeRunner::drain_pending_io() {
@@ -529,11 +531,11 @@ Gemma4MoeRunner::ModeAPrefetch Gemma4MoeRunner::maybe_prefetch(std::uint32_t lay
         return pf; // too many misses: caller falls back to per-wave loads
     }
     pf.event_value = shared_event_.next_value();
-    pf.batch = submit_expert_loads(layer, items, side);
     // Finding #2: signal the shared event from the worker on I/O
     // completion; the GPU wait is encoded later, while this batch may
     // still be in flight -- never batch.wait() before encoding.
-    pf.batch.set_on_complete([this, ev = pf.event_value]() { shared_event_.signal(ev); });
+    pf.batch = submit_expert_loads(layer, items, side,
+                                   [this, ev = pf.event_value](bool) { shared_event_.signal(ev); });
     pf.active = true;
     return pf;
 }
@@ -720,7 +722,8 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             sb, ids_off, sb, weights_off, sb, moe_out_off, sb, off_moe_scratch_, token_count,
             cfg_.n_experts, topk, cfg_.d_model, cfg_.expert_ff, true, true,
             slots_off == kNoTopkSlots ? nullptr : sb,
-            slots_off == kNoTopkSlots ? 0 : slots_off, act.prefill_math);
+            slots_off == kNoTopkSlots ? 0 : slots_off, act.prefill_math,
+            pool_->soa_repack_enabled());
     };
     // Combine shared + MoE outputs: moe_out = post_ffw_norm(shared + moe),
     // hidden += moe_out, then per-layer output scale.
@@ -1033,9 +1036,9 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                             {plan.experts_to_stream[i], 1u, plan.ring_slots[i]});
                     }
                     const std::uint64_t ev = shared_event_.next_value();
-                    auto batch = submit_expert_loads(l, items, cur_prefetch.side);
-                    batch.set_on_complete(
-                        [this, ev]() { shared_event_.signal(ev); });
+                    auto batch = submit_expert_loads(
+                        l, items, cur_prefetch.side,
+                        [this, ev](bool) { shared_event_.signal(ev); });
                     std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
                     for (const auto& p : plan.placements) {
                         by_expert[p.expert_id] = p;
@@ -1169,13 +1172,40 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         ++next_ring_slot;
                     }
                 }
+                std::vector<std::uint32_t> soa_slots;
+                if (pool_->soa_repack_enabled()) {
+                    for (const auto& item : items) {
+                        if (item.pool_id == 0u) {
+                            soa_slots.push_back(item.slot_index);
+                        }
+                    }
+                }
                 const std::uint64_t ev = shared_event_.next_value();
                 // Reusing the staging-ring side: the previous layer's batch is
                 // already complete (the joined command buffer consumed its
                 // event), so this is where a leftover is reaped for errors.
                 drain_pending_io();
-                auto batch = submit_expert_loads(l, items, 0);
-                batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
+                // Mode-B on-admission SoA repacking runs on the finishing I/O
+                // worker before signaling shared_event_, so the GPU waits on
+                // repacked slots and never races the repack (#383 / #362).
+                auto batch = submit_expert_loads(
+                    l, items, 0,
+                    [this, ev, l, slots = std::move(soa_slots)](bool ok) mutable {
+                        std::exception_ptr repack_error;
+                        if (ok) {
+                            try {
+                                for (const std::uint32_t slot : slots) {
+                                    (void)pool_->repack_expert_slot_soa(l, slot);
+                                }
+                            } catch (...) {
+                                repack_error = std::current_exception();
+                            }
+                        }
+                        shared_event_.signal(ev);
+                        if (repack_error) {
+                            std::rethrow_exception(repack_error);
+                        }
+                    });
 
                 void* cmd2 = kernels_.new_command_buffer();
                 shared_event_.encode_wait(cmd2, ev);
