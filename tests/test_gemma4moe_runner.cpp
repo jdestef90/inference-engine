@@ -1,6 +1,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "quant_test_helpers.hpp"
+
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/gemma4moe_runner.hpp>
@@ -786,4 +788,235 @@ TEST_CASE("Gemma4MoeRunner tracks MTLHeap scratch in MemoryLedger and bounds chu
     runner.reset();
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0);
+}
+
+namespace {
+
+GgmlType to_ggml_type_test(m1infer::metal::QuantType qt) {
+    switch (qt) {
+        case m1infer::metal::QuantType::Q5_K: return GgmlType::Q5_K;
+        case m1infer::metal::QuantType::Q6_K: return GgmlType::Q6_K;
+        case m1infer::metal::QuantType::IQ4_NL: return GgmlType::IQ4_NL;
+        case m1infer::metal::QuantType::IQ4_XS: return GgmlType::IQ4_XS;
+        default: throw std::invalid_argument("unsupported test quant type");
+    }
+}
+
+void write_quant_vs_f16_gemma4moe_pair(const std::filesystem::path& quant_path,
+                                        const std::filesystem::path& f16_path,
+                                        m1infer::metal::QuantType qt) {
+    constexpr std::uint32_t n_q = 4;
+    const std::vector<std::uint32_t> kv_expected = {2, 2, 2, 2, 2, 1};
+    const GgmlType gt = to_ggml_type_test(qt);
+
+    std::mt19937 rng(7373 + static_cast<std::uint32_t>(qt));
+    std::uint32_t qseed = 9100 + static_cast<std::uint32_t>(qt) * 100u;
+    std::vector<TensorSpec> quant_tensors;
+    std::vector<TensorSpec> f16_tensors;
+
+    auto push_both = [&](TensorSpec t) {
+        quant_tensors.push_back(t);
+        f16_tensors.push_back(std::move(t));
+    };
+    auto push_pair = [&](std::string name, std::uint32_t K, std::uint32_t N) {
+        m1infer::test::RandomQuantParams params;
+        params.d_min = 0.0005f;
+        params.d_max = 0.002f;
+        params.d_iq4_nl_scale = 0.25f;
+        params.q6_scale_min = -4;
+        params.q6_scale_max = 4;
+        const auto q = m1infer::test::make_random_quant(qt, N, K, qseed++, params);
+        std::vector<std::uint8_t> f16_bytes(q.ref_f32.size() * 2u);
+        auto* f16_ptr = reinterpret_cast<std::uint16_t*>(f16_bytes.data());
+        for (std::size_t i = 0; i < q.ref_f32.size(); ++i) {
+            f16_ptr[i] = f32_to_f16(q.ref_f32[i]);
+        }
+        quant_tensors.push_back({name, {K, N}, gt, q.bytes, 0});
+        f16_tensors.push_back({std::move(name), {K, N}, GgmlType::F16, std::move(f16_bytes), 0});
+    };
+
+    push_both(make_f16_tensor("token_embd.weight", {kDModel, kVocab}, rng, 0.05f));
+    push_both(make_f32_tensor("output_norm.weight", {kDModel}, 1.0f));
+    push_pair("output.weight", kDModel, kVocab);
+
+    for (std::uint32_t l = 0; l < 6; ++l) {
+        const bool swa = l < 5;
+        const std::uint32_t d_head = swa ? 64u : 128u;
+        const std::uint32_t n_kv = kv_expected[l];
+        const std::string p = "blk." + std::to_string(l) + ".";
+        push_both(make_f32_tensor(p + "attn_norm.weight", {kDModel}, 1.0f));
+        push_both(make_f32_tensor(p + "post_attention_norm.weight", {kDModel}, 1.0f));
+        push_both(make_f32_tensor(p + "ffn_norm.weight", {kDModel}, 1.0f));
+        push_both(make_f32_tensor(p + "post_ffw_norm.weight", {kDModel}, 1.0f));
+        push_both(make_f32_tensor(p + "post_ffw_norm_1.weight", {kDModel}, 1.0f));
+        push_both(make_f32_tensor(p + "post_ffw_norm_2.weight", {kDModel}, 1.0f));
+        push_both(make_f32_tensor(p + "pre_ffw_norm_2.weight", {kDModel}, 1.0f));
+        push_pair(p + "attn_q.weight", kDModel, n_q * d_head);
+        push_both(make_f32_tensor(p + "attn_q_norm.weight", {d_head}, 1.0f));
+        push_pair(p + "attn_k.weight", kDModel, n_kv * d_head);
+        push_both(make_f32_tensor(p + "attn_k_norm.weight", {d_head}, 1.0f));
+        if (swa) {
+            push_pair(p + "attn_v.weight", kDModel, n_kv * d_head);
+        }
+        push_both(make_f16_tensor(p + "attn_output.weight", {n_q * d_head, kDModel}, rng, 0.04f));
+        push_pair(p + "ffn_gate.weight", kDModel, kDenseFF);
+        push_pair(p + "ffn_up.weight", kDModel, kDenseFF);
+        push_both(make_f16_tensor(p + "ffn_down.weight", {kDenseFF, kDModel}, rng, 0.04f));
+        push_both(make_f32_random(p + "ffn_gate_inp.weight", {kDModel, kExperts}, rng, 0.05f));
+        push_both(make_f32_seq(p + "ffn_gate_inp.scale", {kDModel}, 28.0f, 0.05f));
+        push_both(make_f16_tensor(p + "ffn_gate_up_exps.weight",
+                                  {kDModel, 2 * kExpertFF, kExperts}, rng, 0.04f));
+        push_both(make_f32_random(p + "ffn_down_exps.weight",
+                                  {kExpertFF, kDModel, kExperts}, rng, 0.04f));
+        push_both(make_f32_seq(p + "ffn_down_exps.scale", {kExperts}, 0.7f, 0.11f));
+        push_both(make_f32_tensor(p + "layer_output_scale.weight", {1}, l == 2 ? 0.5f : 1.0f));
+    }
+
+    auto write_file = [&](const std::filesystem::path& path, std::vector<TensorSpec>& tensors) {
+        std::vector<std::uint8_t> kvs;
+        std::uint64_t kv_count = 0;
+        auto ks = [&](std::string_view k, std::string_view v) { append_kv_str(kvs, k, v); ++kv_count; };
+        auto ku = [&](std::string_view k, std::uint32_t v) { append_kv_u32(kvs, k, v); ++kv_count; };
+        auto kf = [&](std::string_view k, float v) { append_kv_f32(kvs, k, v); ++kv_count; };
+        ks("general.architecture", "gemma4");
+        ku("gemma4.block_count", 6);
+        ku("gemma4.context_length", 8192);
+        ku("gemma4.embedding_length", kDModel);
+        ku("gemma4.feed_forward_length", kDenseFF);
+        ku("gemma4.expert_count", kExperts);
+        ku("gemma4.expert_used_count", kTopK);
+        ku("gemma4.expert_feed_forward_length", kExpertFF);
+        ku("gemma4.attention.head_count", n_q);
+        kf("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+        ku("gemma4.attention.key_length", 128);
+        ku("gemma4.attention.value_length", 128);
+        ku("gemma4.attention.key_length_swa", 64);
+        ku("gemma4.attention.value_length_swa", 64);
+        ku("gemma4.attention.sliding_window", 1024);
+        append_kv_bool_array(kvs, "gemma4.attention.sliding_window_pattern", {1, 1, 1, 1, 1, 0});
+        ++kv_count;
+        append_kv_u32_array(kvs, "gemma4.attention.head_count_kv", kv_expected);
+        ++kv_count;
+        kf("gemma4.rope.freq_base", 1000000.0f);
+        kf("gemma4.rope.freq_base_swa", 10000.0f);
+        ku("gemma4.rope.dimension_count", 128);
+        ku("gemma4.rope.dimension_count_swa", 64);
+        kf("gemma4.final_logit_softcapping", 30.0f);
+        ku("gemma4.attention.shared_kv_layers", 0);
+        ku("gemma4.embedding_length_per_layer_input", 0);
+        ku("tokenizer.ggml.eos_token_id", 106);
+
+        std::vector<std::uint8_t> hdr;
+        append_u32(hdr, 0x46554747u);
+        append_u32(hdr, 3u);
+        append_u64(hdr, tensors.size());
+        append_u64(hdr, kv_count);
+        hdr.insert(hdr.end(), kvs.begin(), kvs.end());
+
+        std::uint64_t cur_off = 0;
+        for (auto& t : tensors) {
+            cur_off = (cur_off + 31ULL) & ~31ULL;
+            t.offset = cur_off;
+            cur_off += t.data.size();
+            append_str(hdr, t.name);
+            append_u32(hdr, static_cast<std::uint32_t>(t.dims.size()));
+            for (auto d : t.dims) append_u64(hdr, d);
+            append_u32(hdr, static_cast<std::uint32_t>(t.type));
+            append_u64(hdr, t.offset);
+        }
+        while (hdr.size() % 32 != 0) hdr.push_back(0);
+
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(hdr.data()),
+                  static_cast<std::streamsize>(hdr.size()));
+        std::vector<std::uint8_t> payload(cur_off, 0);
+        for (const auto& t : tensors) {
+            std::memcpy(payload.data() + t.offset, t.data.data(), t.data.size());
+        }
+        out.write(reinterpret_cast<const char*>(payload.data()),
+                  static_cast<std::streamsize>(payload.size()));
+    };
+
+    write_file(quant_path, quant_tensors);
+    write_file(f16_path, f16_tensors);
+}
+
+} // namespace
+
+TEST_CASE("Gemma4MoeRunner fused RMSNorm linear parity for Q5_K/Q6_K/IQ4_NL/IQ4_XS (#384)") {
+    const std::vector<m1infer::metal::QuantType> qtypes = {
+        m1infer::metal::QuantType::Q5_K,
+        m1infer::metal::QuantType::Q6_K,
+        m1infer::metal::QuantType::IQ4_NL,
+        m1infer::metal::QuantType::IQ4_XS,
+    };
+    const std::vector<std::int32_t> tokens = {11, 23, 47, 89, 101, 137, 179, 211};
+
+    for (const auto qt : qtypes) {
+        const std::string tag = m1infer::metal::quant_type_name(qt);
+        INFO("qtype=" << tag);
+        TempFile q_tmp{std::filesystem::temp_directory_path() /
+                       ("m1infer_synth_gemma4moe_fused_" + tag + ".gguf")};
+        TempFile f_tmp{std::filesystem::temp_directory_path() /
+                       ("m1infer_synth_gemma4moe_ref_" + tag + ".gguf")};
+        write_quant_vs_f16_gemma4moe_pair(q_tmp.path, f_tmp.path, qt);
+
+        const std::uint64_t payload = static_cast<std::uint64_t>(kDModel) * 2 * kExpertFF * 2 +
+                                      static_cast<std::uint64_t>(kExpertFF) * kDModel * 4;
+        const std::uint64_t cap = static_cast<std::uint64_t>(kExperts) * 6u *
+                                  ((payload + 255u) / 256u * 256u);
+
+        auto run_decode_and_logits = [&](const std::filesystem::path& path,
+                                         std::uint32_t n_tokens) {
+            MemoryLedger ledger(13.5);
+            const auto pack = m1infer::weights::WeightPack::open(path);
+            const auto cfg = Gemma4Config::from_weight_pack(pack);
+            ExpertStreamedLoadOptions lopts;
+            lopts.expert_cache_capacity_bytes_override = cap;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+            Gemma4MoeRunnerOptions ropts;
+            ropts.max_chunk_tokens = 16;
+            ropts.no_shader_cache = true;
+            auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+            auto state = runner->create_prefix_state(4096, m1infer::metal::KvQuantType::F16);
+
+            std::vector<std::uint32_t> top1_ids;
+            std::vector<float> final_logits;
+            for (std::uint32_t i = 0; i < n_tokens; ++i) {
+                const auto cands = runner->decode_step(tokens[i], i, state, 8);
+                top1_ids.push_back(cands[0].token_id);
+                if (i + 1 == n_tokens) {
+                    const float* ptr = runner->logits_ptr();
+                    final_logits.assign(ptr, ptr + cfg.vocab_size);
+                }
+            }
+            runner.reset();
+            pool.unload();
+            CHECK(ledger.reserved_bytes() == 0);
+            return std::make_pair(std::move(top1_ids), std::move(final_logits));
+        };
+
+        // Single-token decode parity (no multi-step MoE router drift): fused
+        // gemv_rmsnorm_<qt> vs exact dequantized F16 unfused decode path.
+        const auto [q_t1, q_l1] = run_decode_and_logits(q_tmp.path, 1u);
+        const auto [f_t1, f_l1] = run_decode_and_logits(f_tmp.path, 1u);
+        const double cos1 = cosine_similarity(q_l1, f_l1);
+        MESSAGE("qtype=" << tag << " step1 cosine=" << cos1
+                         << " top1_q=" << q_t1[0] << " top1_f=" << f_t1[0]);
+        CHECK(cos1 >= 0.9999);
+        CHECK(q_t1 == f_t1);
+        CHECK(argmax_of(q_l1) == argmax_of(f_l1));
+
+        // Multi-token autoregressive decode (8 tokens) parity check.
+        const auto [q_top1, q_logits] =
+            run_decode_and_logits(q_tmp.path, static_cast<std::uint32_t>(tokens.size()));
+        const auto [f_top1, f_logits] =
+            run_decode_and_logits(f_tmp.path, static_cast<std::uint32_t>(tokens.size()));
+        const double cos8 = cosine_similarity(q_logits, f_logits);
+        MESSAGE("qtype=" << tag << " step8 cosine=" << cos8
+                         << " argmax_q=" << argmax_of(q_logits)
+                         << " argmax_f=" << argmax_of(f_logits));
+        CHECK(cos8 >= 0.99);
+        CHECK(argmax_of(q_logits) == argmax_of(f_logits));
+    }
 }

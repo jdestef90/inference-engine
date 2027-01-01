@@ -25,6 +25,27 @@ namespace {
 constexpr std::uint32_t kMoEInvalidPool = 0xFFFFFFFFu;
 constexpr std::size_t kNoTopkSlots = static_cast<std::size_t>(-1);
 
+// Gemma-4 MoE decode hot paths fuse [RMSNorm + linear] across all #338
+// quantized kernels (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL) when M == 1,
+// non-prefill, K fits in threadgroup SRAM (<= 4096), and N <= 32768.
+bool can_fuse_gemma4_rmsnorm_linear(const TensorSlice* w,
+                                    std::uint32_t n,
+                                    std::uint32_t M,
+                                    bool prefill_math) {
+    if (prefill_math || M != 1u || n == 0u) {
+        return false;
+    }
+    for (std::uint32_t i = 0; i < n; ++i) {
+        if (!metal::DenseKernels::supports_rmsnorm_linear(w[i].qtype)) {
+            return false;
+        }
+        if (w[i].ne[1] > 32768u || static_cast<std::uint64_t>(M) * w[i].ne[0] > 4096ULL) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemma4Config& cfg,
@@ -260,11 +281,17 @@ ActivePrefixState Gemma4MoeRunner::create_prefix_state(std::uint32_t max_seq_len
 void Gemma4MoeRunner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
     const std::size_t row_off =
         off_hidden_ + static_cast<std::size_t>(token_row_idx) * cfg_.d_model * sizeof(std::uint16_t);
-    kernels_.encode_rmsnorm(cmd_buf, scratch_.native_buffer(), row_off, output_norm_.mtl_buffer,
-                            output_norm_.offset, scratch_.native_buffer(), off_norm_, 1,
-                            cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false, true);
-    encode_linear(kernels_, cmd_buf, output_weight_, scratch_.native_buffer(), off_norm_,
-                  scratch_.native_buffer(), off_logits_, 1, true, false);
+    if (can_fuse_gemma4_rmsnorm_linear(&output_weight_, 1u, 1u, /*prefill_math=*/false)) {
+        encode_rmsnorm_linear(kernels_, cmd_buf, output_weight_, scratch_.native_buffer(), row_off,
+                              output_norm_, nullptr, 0, scratch_.native_buffer(), off_logits_, 1u,
+                              cfg_.rms_norm_eps, 0.0f, 1.0f, true, false, true, false, true, false);
+    } else {
+        kernels_.encode_rmsnorm(cmd_buf, scratch_.native_buffer(), row_off, output_norm_.mtl_buffer,
+                                output_norm_.offset, scratch_.native_buffer(), off_norm_, 1,
+                                cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false, true);
+        encode_linear(kernels_, cmd_buf, output_weight_, scratch_.native_buffer(), off_norm_,
+                      scratch_.native_buffer(), off_logits_, 1, true, false);
+    }
     if (cfg_.final_logit_softcapping > 0.0f) {
         kernels_.encode_barrier(cmd_buf);
         kernels_.encode_softcap(cmd_buf, scratch_.native_buffer(), off_logits_, cfg_.vocab_size,
@@ -291,23 +318,24 @@ void Gemma4MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
                                 cfg_.rms_norm_eps, 0.0f, true, false, true, has_weight);
     };
 
-    // 1. Pre-attention RMSNorm (Gemma sandwich: 1 + w).
-    kernels_.encode_rmsnorm(cmd_buf, x_buf, x_off, lw.attn_norm.mtl_buffer, lw.attn_norm.offset,
-                            sb, off_norm_, M, cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false,
-                            true, true);
-
-    // 2. Q/K/V projections (V = pre-norm K on global layers without attn_v).
+    // 1. Pre-attention RMSNorm (Gemma sandwich: 1 + w, GGUF-baked into norm weights)
+    // + 2. Q/K/V projections (V = pre-norm K on global layers without attn_v).
     const std::uint32_t kv_count = M * n_kv * d_head;
-    if (lw.has_attn_v) {
-        const TensorSlice ws[3] = {lw.attn_q, lw.attn_k, lw.attn_v};
-        const std::size_t ys[3] = {off_q_, off_k_, off_v_};
-        encode_linear_multi(kernels_, cmd_buf, ws, ys, 3, sb, sb, off_norm_, M, true, true,
-                            prefill_math);
+    const TensorSlice qkv_ws[3] = {lw.attn_q, lw.attn_k, lw.attn_v};
+    const std::size_t qkv_ys[3] = {off_q_, off_k_, off_v_};
+    const std::uint32_t n_qkv = lw.has_attn_v ? 3u : 2u;
+    if (can_fuse_gemma4_rmsnorm_linear(qkv_ws, n_qkv, M, prefill_math)) {
+        for (std::uint32_t i = 0; i < n_qkv; ++i) {
+            encode_rmsnorm_linear(kernels_, cmd_buf, qkv_ws[i], x_buf, x_off, lw.attn_norm,
+                                  nullptr, 0, sb, qkv_ys[i], M, cfg_.rms_norm_eps);
+        }
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
     } else {
-        const TensorSlice ws[2] = {lw.attn_q, lw.attn_k};
-        const std::size_t ys[2] = {off_q_, off_k_};
-        encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, M, true, true,
-                            prefill_math);
+        kernels_.encode_rmsnorm(cmd_buf, x_buf, x_off, lw.attn_norm.mtl_buffer, lw.attn_norm.offset,
+                                sb, off_norm_, M, cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false,
+                                true, true);
+        encode_linear_multi(kernels_, cmd_buf, qkv_ws, qkv_ys, n_qkv, sb, sb, off_norm_, M, true,
+                            true, prefill_math);
     }
     if (!lw.has_attn_v) {
         kernels_.encode_residual_add(cmd_buf, sb, off_zero_, sb, off_k_, sb, off_v_, kv_count,
@@ -393,12 +421,18 @@ void Gemma4MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
 void Gemma4MoeRunner::run_dense_branch(void* cmd_buf, const LayerView& lw, std::uint32_t tokens,
                                        bool prefill_math) {
     void* sb = scratch_.native_buffer();
-    kernels_.encode_rmsnorm(cmd_buf, sb, off_hidden_, lw.ffn_norm.mtl_buffer, lw.ffn_norm.offset,
-                            sb, off_norm_, tokens, cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true,
-                            false, true, true);
-    {
-        const TensorSlice ws[2] = {lw.ffn_gate, lw.ffn_up};
-        const std::size_t ys[2] = {off_ffn_gate_, off_ffn_up_};
+    const TensorSlice ws[2] = {lw.ffn_gate, lw.ffn_up};
+    const std::size_t ys[2] = {off_ffn_gate_, off_ffn_up_};
+    if (can_fuse_gemma4_rmsnorm_linear(ws, 2u, tokens, prefill_math)) {
+        for (std::uint32_t i = 0; i < 2u; ++i) {
+            encode_rmsnorm_linear(kernels_, cmd_buf, ws[i], sb, off_hidden_, lw.ffn_norm,
+                                  nullptr, 0, sb, ys[i], tokens, cfg_.rms_norm_eps);
+        }
+        kernels_.encode_barrier_if_concurrent(cmd_buf);
+    } else {
+        kernels_.encode_rmsnorm(cmd_buf, sb, off_hidden_, lw.ffn_norm.mtl_buffer, lw.ffn_norm.offset,
+                                sb, off_norm_, tokens, cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true,
+                                false, true, true);
         encode_linear_multi(kernels_, cmd_buf, ws, ys, 2, sb, sb, off_norm_, tokens, true, true,
                             prefill_math);
     }
