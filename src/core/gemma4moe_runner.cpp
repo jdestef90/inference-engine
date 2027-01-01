@@ -1946,7 +1946,8 @@ Gemma4VerifyResult Gemma4MoeRunner::verify_batch(std::span<const std::int32_t> t
     const std::uint32_t m = static_cast<std::uint32_t>(tokens.size());
     if (m == 0 || m > kMaxVerifyRows) {
         throw std::invalid_argument(
-            "Gemma4MoeRunner::verify_batch: row count must be in [1, 5]");
+            "Gemma4MoeRunner::verify_batch: row count must be in [1, " +
+            std::to_string(kMaxVerifyRows) + "]");
     }
     if (m > allocated_max_chunk_tokens_) {
         throw std::invalid_argument(

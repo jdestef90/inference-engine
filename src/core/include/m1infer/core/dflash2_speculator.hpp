@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iomanip>
 #include <sstream>
 #include <span>
@@ -16,6 +17,7 @@
 namespace m1infer::core {
 
 class ExpertCache;
+class Gemma4MoeRunner;
 class Qwen35MoeRunner;
 class Qwen4ExpMetalRunner;
 struct ActivePrefixState;
@@ -418,6 +420,53 @@ private:
     std::vector<metal::TopKCandidate> batch_topk_;
     std::uint32_t batch_topk_width_ = 0;
     std::uint32_t last_verify_rows_ = 0;
+};
+
+// Concrete target adapter wrapping Gemma4MoeRunner + ActivePrefixState (#401).
+// Implements the DFlash2TargetBackend seam over the Spec 1 verify_batch pipeline:
+//   - batched verify rows (with verify_admit_cache disabled during verify so
+//     rejected drafts do not pollute the Expert Cache),
+//   - lockstep KV Page truncation + HiddenStateTap rollback,
+//   - Expert Cache hit-rate reporting.
+class Gemma4MoeDFlash2TargetAdapter final : public DFlash2TargetBackend {
+public:
+    using RollbackKvFn = std::function<void(ActivePrefixState&, std::uint32_t new_seq_len)>;
+
+    Gemma4MoeDFlash2TargetAdapter(Gemma4MoeRunner& runner,
+                                  ActivePrefixState& state,
+                                  RollbackKvFn rollback_kv_fn = {},
+                                  std::uint32_t max_verify_tokens = 8,
+                                  const ExpertCache* expert_cache = nullptr) noexcept;
+
+    std::uint32_t current_seq_len() const noexcept override;
+    void forward_verify_batch(std::span<const std::int32_t> tokens,
+                              std::uint32_t start_pos) override;
+    std::int32_t greedy_at_row(std::uint32_t row) override;
+    std::vector<std::int32_t> greedy_rows(std::uint32_t n_rows) override;
+    std::vector<metal::TopKCandidate> topk_rows(std::uint32_t n_rows,
+                                                std::uint32_t top_k) override;
+    std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens,
+                                              bool allow_bg_reload = true) override;
+    void rollback_replay_to(std::uint32_t accepted_tokens) override;
+    void commit_replay() override;
+    std::int32_t decode_greedy_single(std::int32_t token, std::uint32_t pos) override;
+    std::vector<metal::TopKCandidate> decode_topk_single(std::int32_t token,
+                                                         std::uint32_t pos,
+                                                         std::uint32_t top_k) override;
+    double expert_cache_hit_rate() const noexcept override;
+
+    std::uint64_t last_verify_union_unique() const noexcept { return last_verify_union_unique_; }
+
+private:
+    Gemma4MoeRunner& runner_;
+    ActivePrefixState& state_;
+    RollbackKvFn rollback_kv_fn_;
+    std::uint32_t max_verify_tokens_ = 8;
+    const ExpertCache* expert_cache_ = nullptr;
+    std::uint32_t last_verify_start_pos_ = 0;
+    std::uint32_t last_verify_rows_ = 0;
+    std::uint64_t last_verify_union_unique_ = 0;
+    std::vector<std::int32_t> last_row_argmax_;
 };
 
 } // namespace m1infer::core

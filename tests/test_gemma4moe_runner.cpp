@@ -3,6 +3,8 @@
 
 #include "quant_test_helpers.hpp"
 
+#include <m1infer/core/dflash2_runner.hpp>
+#include <m1infer/core/dflash2_speculator.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/gemma4_mtp.hpp>
@@ -2095,6 +2097,192 @@ TEST_CASE("Gemma4MoeRunner HiddenStateTap captures exact layer outputs, rolls ba
 
     def_runner.reset();
     runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0u);
+}
+
+TEST_CASE("Gemma4MoeDFlash2TargetAdapter + DFlash2Speculator match plain greedy decode (#401)") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_df2_401.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path, /*near_tied_router=*/false);
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Gemma4Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 262144ULL;
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.expert_cache_capacity_bytes_override = 64ULL * slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Gemma4MoeRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 64;
+    ropts.deferred_miss_decode = false;
+    ropts.pipeline_expert_io = false;
+    auto moe_runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+
+    // Zero-copy shared target views: draft lm_head borrows target's resident slice.
+    const auto& tok_embd = moe_runner->target_embedding();
+    const auto& out_w = moe_runner->output_weight_slice();
+    SharedTargetViews views;
+    views.token_embd_buf = tok_embd.mtl_buffer;
+    views.token_embd_offset = tok_embd.offset;
+    views.token_embd_type = tok_embd.qtype;
+    views.output_buf = out_w.mtl_buffer;
+    views.output_offset = out_w.offset;
+    views.output_type = out_w.qtype;
+    views.vocab_size = cfg.vocab_size;
+    views.d_model = cfg.d_model;
+    CHECK(views.valid());
+    CHECK(views.output_buf == out_w.mtl_buffer);
+    CHECK(views.output_offset == out_w.offset);
+
+    // Build synthetic DFlash 2 drafter matching Gemma-4 target geometry.
+    const std::uint32_t max_b = 8u;
+    DFlash2Config df_cfg;
+    df_cfg.block_size = max_b;
+    df_cfg.mask_token_id = 0u;
+    df_cfg.target_layer_ids = {0u, 1u};
+    df_cfg.conv_kernel_size = 2u;
+    df_cfg.conv_groups = 1u;
+    df_cfg.selector_top_k = std::min<std::uint32_t>(8u, cfg.vocab_size);
+    df_cfg.selector_rank = 8u;
+    df_cfg.n_layers = 1u;
+    df_cfg.d_model = cfg.d_model;
+    df_cfg.n_q_heads = cfg.n_q_heads;
+    df_cfg.n_kv_heads = cfg.n_kv_heads(0u);
+    df_cfg.head_dim = cfg.head_dim(0u);
+    df_cfg.d_ff = cfg.d_model * 2u;
+    df_cfg.vocab_size = cfg.vocab_size;
+    df_cfg.swa_window = 16u; // Small window to exercise wrap-around boundary!
+    df_cfg.final_logit_softcapping = cfg.final_logit_softcapping;
+    df_cfg.embedding_scale = std::sqrt(static_cast<float>(cfg.d_model));
+
+    DFlash2SyntheticWeights dw;
+    const std::size_t dm = df_cfg.d_model;
+    const std::size_t ff = df_cfg.d_ff;
+    const std::size_t qd = df_cfg.q_dim();
+    const std::size_t kd = df_cfg.kv_dim();
+    dw.fc_weight.assign(dm * df_cfg.num_taps() * dm, 0.001f);
+    dw.fc_norm.assign(dm, 1.0f);
+    dw.final_norm.assign(dm, 1.0f);
+    dw.layers.resize(df_cfg.n_layers);
+    for (auto& lw : dw.layers) {
+        lw.attn_norm.assign(dm, 1.0f);
+        lw.ffn_norm.assign(dm, 1.0f);
+        lw.attn_q.assign(qd * dm, 0.001f);
+        lw.attn_k.assign(kd * dm, 0.001f);
+        lw.attn_v.assign(kd * dm, 0.001f);
+        lw.attn_o.assign(dm * qd, 0.001f);
+        lw.ffn_gate.assign(ff * dm, 0.001f);
+        lw.ffn_up.assign(ff * dm, 0.001f);
+        lw.ffn_down.assign(dm * ff, 0.001f);
+        lw.pre_attn_conv.base_kernel = {0.9f, 0.1f};
+        lw.pre_attn_conv.mod_proj.assign(2u * dm, 0.0f);
+    }
+
+    DFlash2RunnerOptions dopts;
+    dopts.no_shader_cache = true;
+    auto df_runner = std::make_unique<DFlash2Runner>(df_cfg, dw, views, &ledger, dopts);
+    CHECK(df_runner->target_views().output_buf == out_w.mtl_buffer);
+    CHECK(df_runner->target_views().output_offset == out_w.offset);
+
+    HiddenStateTap tap;
+    tap.allocate(&ledger, df_cfg.target_layer_ids, max_b, cfg.d_model);
+    moe_runner->set_hidden_state_tap(&tap);
+
+    const auto run_plain = [&](const std::vector<std::int32_t>& prompt, std::uint32_t gen_n) {
+        moe_runner->set_hidden_state_tap(nullptr);
+        auto st = moe_runner->create_prefix_state(256u, m1infer::metal::KvQuantType::F16);
+        if (prompt.size() > 1) {
+            moe_runner->prefill(std::span<const std::int32_t>(prompt.data(), prompt.size() - 1), st, 0);
+        }
+        std::vector<std::int32_t> out;
+        std::int32_t tok = prompt.back();
+        std::uint32_t pos = static_cast<std::uint32_t>(prompt.size() - 1);
+        for (std::uint32_t i = 0; i < gen_n; ++i) {
+            const auto cands = moe_runner->decode_step(tok, pos, st, 1);
+            REQUIRE(!cands.empty());
+            tok = static_cast<std::int32_t>(cands[0].token_id);
+            out.push_back(tok);
+            ++pos;
+        }
+        moe_runner->set_hidden_state_tap(&tap);
+        return out;
+    };
+
+    const auto run_spec = [&](const std::vector<std::int32_t>& prompt, std::uint32_t gen_n,
+                              std::uint32_t block_size, bool force_invalidate_mid) {
+        const std::uint32_t max_k = block_size - 1u;
+        auto st = moe_runner->create_prefix_state(256u, m1infer::metal::KvQuantType::F16);
+        if (prompt.size() > 1) {
+            moe_runner->prefill(std::span<const std::int32_t>(prompt.data(), prompt.size() - 1), st, 0);
+        }
+        const auto first_cands = moe_runner->decode_step(
+            prompt.back(), static_cast<std::uint32_t>(prompt.size() - 1), st, 1);
+        REQUIRE(!first_cands.empty());
+        std::vector<std::int32_t> out;
+        out.push_back(static_cast<std::int32_t>(first_cands[0].token_id));
+
+        Gemma4MoeDFlash2TargetAdapter target_adapter(
+            *moe_runner, st,
+            [](ActivePrefixState& s, std::uint32_t new_len) {
+                s.current_seq_len = new_len;
+            },
+            block_size, &pool.expert_cache());
+        DFlash2RunnerAdapter draft_adapter(*df_runner, tap);
+        auto acfg = AdaptiveSpecConfig::dflash2_default();
+        acfg.initial_k = max_k;
+        acfg.max_k = max_k;
+        acfg.min_k = max_k;
+        acfg.enabled = false;
+        SuffixDrafterConfig scfg;
+        scfg.max_k = max_k;
+        DFlash2Speculator spec(target_adapter, draft_adapter, acfg, scfg);
+        spec.reset(prompt, out.back());
+
+        bool did_invalidate = false;
+        while (out.size() < gen_n) {
+            if (force_invalidate_mid && !did_invalidate && out.size() >= 6u) {
+                moe_runner->invalidate_hidden_taps();
+                CHECK(tap.needs_reseed());
+                // Reseed at the last accepted token position without advancing beyond emitted.
+                const std::uint32_t anchor_pos =
+                    static_cast<std::uint32_t>(prompt.size() + out.size() - 1u);
+                const bool reseeded = moe_runner->reseed_hidden_taps_if_needed(
+                    out.back(), anchor_pos, st, 1);
+                CHECK(reseeded);
+                CHECK(!tap.needs_reseed());
+                did_invalidate = true;
+            }
+            const std::uint32_t rem = static_cast<std::uint32_t>(gen_n - out.size());
+            const auto round = spec.step(rem);
+            for (const auto t : round.emitted) {
+                out.push_back(t);
+                if (out.size() >= gen_n) break;
+            }
+        }
+        CHECK(target_adapter.expert_cache_hit_rate() >= 0.0);
+        return out;
+    };
+
+    // 1. Short prompt at B = 4, 6, 8 (B=6 and B=8 exceed old kMaxVerifyRows=5!).
+    const std::vector<std::int32_t> short_prompt = {11, 22, 33, 44, 55, 66};
+    const auto plain_short = run_plain(short_prompt, 12u);
+    CHECK(run_spec(short_prompt, 12u, 4u, false) == plain_short);
+    CHECK(run_spec(short_prompt, 12u, 6u, false) == plain_short);
+    CHECK(run_spec(short_prompt, 12u, 8u, false) == plain_short);
+
+    // 2. Wrap-around across SWA KV ring boundary (swa_window = 16) + tap invalidate/reseed.
+    std::vector<std::int32_t> boundary_prompt;
+    for (int i = 0; i < 24; ++i) boundary_prompt.push_back(10 + (i % 50));
+    const auto plain_boundary = run_plain(boundary_prompt, 20u);
+    CHECK(run_spec(boundary_prompt, 20u, 8u, false) == plain_boundary);
+    CHECK(run_spec(boundary_prompt, 20u, 6u, true) == plain_boundary);
+
+    moe_runner->set_hidden_state_tap(nullptr);
+    tap.release();
+    df_runner.reset();
+    moe_runner.reset();
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0u);
 }
