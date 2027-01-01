@@ -44,6 +44,10 @@ struct Gemma4MoeRunnerOptions {
     // the host's batch wait to the next ring-side reuse. Disabling it restores
     // the blocking per-layer miss path (used by the bitwise A/B test).
     bool pipeline_expert_io = true;
+    // Admit speculative verify_batch misses into the Expert Cache and pipeline
+    // warm/miss command buffers through the Mode-B path. When false, verify_batch
+    // uses the read-only staging-ring wave path without mutating the cache.
+    bool verify_admit_cache = true;
 };
 
 // End-to-end Expert-Streamed Gemma-4-26B-A4B (gemma4 MoE) runner: pinned
@@ -302,6 +306,7 @@ private:
 
     std::uint32_t decode_slot_ = 0;
     bool verify_mode_ = false;
+    bool verify_admit_cache_ = true;
     std::uint64_t verify_command_buffers_ = 0;
     std::uint64_t last_verify_union_unique_ = 0;
     std::uint64_t verify_union_accum_ = 0;

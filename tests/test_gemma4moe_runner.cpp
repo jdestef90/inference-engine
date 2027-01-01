@@ -1253,6 +1253,7 @@ TEST_CASE("Gemma4MoeRunner verify_batch streams misses without mutating the Expe
     ropts.max_chunk_tokens = 64;
     ropts.deferred_miss_decode = false;
     ropts.pipeline_expert_io = false;
+    ropts.verify_admit_cache = false;
     auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
 
     const std::vector<std::int32_t> prompt = {11, 22, 33, 44, 55};
@@ -1285,6 +1286,50 @@ TEST_CASE("Gemma4MoeRunner verify_batch streams misses without mutating the Expe
         CHECK(pool.expert_cache().contains(key));
     }
     CHECK(state.current_seq_len == verify_pos + batch.size());
+
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0u);
+}
+
+TEST_CASE("Gemma4MoeRunner verify_batch admits misses into the Expert Cache by default") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_verify_admit.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path, /*near_tied_router=*/true);
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Gemma4Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 262144ULL;
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.expert_cache_capacity_bytes_override = 32ULL * slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+    Gemma4MoeRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 64;
+    ropts.deferred_miss_decode = false;
+    ropts.pipeline_expert_io = true;
+    auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+
+    const std::vector<std::int32_t> prompt = {11, 22, 33, 44, 55};
+    const std::vector<std::int32_t> batch = {66, 77, 88, 99};
+    auto state = runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
+    runner->prefill(prompt, state, 0);
+    runner->decode_step(60, static_cast<std::uint32_t>(prompt.size()), state, 1);
+    const std::uint32_t verify_pos = static_cast<std::uint32_t>(prompt.size()) + 1u;
+
+    const auto stats_before = pool.expert_cache().stats();
+    const auto res1 = runner->verify_batch(batch, state, verify_pos);
+    REQUIRE(res1.row_argmax.size() == batch.size());
+    const auto stats_after1 = pool.expert_cache().stats();
+    CHECK(res1.verify_union_unique > 0u);
+    CHECK((stats_after1.hits - stats_before.hits) + (stats_after1.misses - stats_before.misses) ==
+          res1.verify_union_unique);
+    // Repeat at the same position: previously missed experts should now be resident.
+    const auto res2 = runner->verify_batch(batch, state, verify_pos);
+    REQUIRE(res2.row_argmax == res1.row_argmax);
+    const auto stats_after2 = pool.expert_cache().stats();
+    CHECK(stats_after2.misses == stats_after1.misses);
+    CHECK(stats_after2.hits - stats_after1.hits == res2.verify_union_unique);
 
     runner.reset();
     pool.unload();

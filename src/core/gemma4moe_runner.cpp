@@ -48,6 +48,7 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
     deferred_miss_decode_ = opts.deferred_miss_decode;
     min_miss_free_tokens_ = opts.min_miss_free_tokens;
     pipeline_expert_io_ = opts.pipeline_expert_io;
+    verify_admit_cache_ = opts.verify_admit_cache;
     if (!cfg_.is_moe) {
         throw std::runtime_error("Gemma4MoeRunner: config is not gemma4 MoE");
     }
@@ -631,7 +632,7 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
         bool own;
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
-    pipeline_warm_cb_ = !mode_a && !verify_mode_;
+    pipeline_warm_cb_ = !mode_a && (!verify_mode_ || verify_admit_cache_);
     pending_warm_cmd_ = nullptr;
     pending_warm_enc_ = nullptr;
     phase_sampler_.forget();
@@ -1041,28 +1042,25 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                   chunk_n * cfg_.n_experts, /*src_is_f16=*/false);
 
         if (verify_mode_) {
-            // Ticket #394: batched K+1-row verify over the deduplicated union
-            // of routed experts. Attention + GPU router above produced all
-            // rows' routes; stream each layer's union once through the
+            if (!joined) {
+                ++verify_command_buffers_; // attention + router command buffer
+            }
+            std::unordered_set<std::uint32_t> seen;
+            for (const auto& r : routes) {
+                for (const std::uint32_t e : r.ids) {
+                    seen.insert(e);
+                }
+            }
+            verify_union_accum_ += seen.size();
+        }
+
+        if (verify_mode_ && !verify_admit_cache_) {
+            // Read-only verify path: stream each layer's union once through the
             // Prefill Staging Ring (never admitting into / evicting from the
             // Expert Cache), then run every row through one small-M MoE pass.
-            ++verify_command_buffers_; // attention + router command buffer
             const auto router_is_cached = [&](std::uint32_t e) {
                 return cache.peek(expert_key(l, e)).has_value();
             };
-            std::vector<std::uint32_t> full_distinct;
-            {
-                std::unordered_set<std::uint32_t> seen;
-                for (const auto& r : routes) {
-                    for (const std::uint32_t e : r.ids) {
-                        if (seen.insert(e).second) {
-                            full_distinct.push_back(e);
-                        }
-                    }
-                }
-                std::sort(full_distinct.begin(), full_distinct.end());
-            }
-            verify_union_accum_ += full_distinct.size();
 
             auto encode_verify_wave = [&](std::uint32_t w0, std::uint32_t w1,
                                           const std::vector<std::uint32_t>& wave_distinct,
@@ -1331,6 +1329,9 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 // layer l+1's attention+router encodes into the same command buffer.
                 build_slot_table(by_expert);
                 void* cmd1 = kernels_.new_command_buffer();
+                if (verify_mode_) {
+                    ++verify_command_buffers_;
+                }
                 const bool sample = pipeline_warm_cb_ && l + 1 < cfg_.n_layers;
                 void* enc1 = phase_sampler_.begin(cmd1, JoinedPhase::Moe, sample);
                 encode_moe(enc1, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
@@ -1481,8 +1482,12 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 } else {
                 // Wave 1 (immediate): cached routed experts (shared/dense branch
                 // already ran alongside the attention phase above).
-                void* cmd1 = kernels_.new_command_buffer();
+                void* cmd1 = nullptr;
                 if (decode_wave_split) {
+                    cmd1 = kernels_.new_command_buffer();
+                    if (verify_mode_) {
+                        ++verify_command_buffers_;
+                    }
                     auto* wave_ids = reinterpret_cast<std::uint32_t*>(
                         static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
                     auto* wave_ws = reinterpret_cast<float*>(
@@ -1501,8 +1506,8 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     encode_moe(enc1, lw, 0, 1, n_cached_wave, off_wave_ids_, off_wave_weights_,
                                off_moe_out_, 0);
                     kernels_.end_compute_encoder(enc1);
+                    kernels_.commit_async(cmd1);
                 }
-                kernels_.commit_async(cmd1);
 
                 // Stream misses in parallel with wave 1 above: admit into the
                 // Expert Cache when possible, otherwise the staging ring.
@@ -1527,6 +1532,9 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
 
                 void* cmd2 = kernels_.new_command_buffer();
+                if (verify_mode_) {
+                    ++verify_command_buffers_;
+                }
                 shared_event_.encode_wait(cmd2, ev);
                 const bool sample =
                     pipeline_warm_cb_ && pipeline_expert_io_ && l + 1 < cfg_.n_layers;
