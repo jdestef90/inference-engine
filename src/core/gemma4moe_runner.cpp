@@ -483,7 +483,8 @@ Gemma4MoeRunner::RouterBuffers Gemma4MoeRunner::deferred_router_buffers(
 
 ExpertStreamer::Batch Gemma4MoeRunner::submit_expert_loads(std::uint32_t layer,
                                                            const std::vector<ExpertLoadItem>& items,
-                                                           std::uint32_t ring_side) {
+                                                           std::uint32_t ring_side,
+                                                           std::function<void(bool)> on_complete) {
     std::vector<ExpertStreamer::Job> jobs;
     const auto& pack = pool_->weight_pack();
     const std::uint64_t side_base = active_ring_side_offset(ring_side);
@@ -505,7 +506,8 @@ ExpertStreamer::Batch Gemma4MoeRunner::submit_expert_loads(std::uint32_t layer,
         auto expert_jobs = expert_stream_jobs(*ext, pack.is_m1pack(), dst);
         jobs.insert(jobs.end(), expert_jobs.begin(), expert_jobs.end());
     }
-    return pool_->streamer().submit(std::move(jobs));
+    return pool_->streamer().submit(std::move(jobs), /*high_priority=*/false,
+                                    std::move(on_complete));
 }
 
 void Gemma4MoeRunner::drain_pending_io() {
@@ -524,7 +526,8 @@ void Gemma4MoeRunner::drain_pending_io() {
 }
 
 Gemma4MoeRunner::ModeAPrefetch Gemma4MoeRunner::maybe_prefetch(std::uint32_t layer,
-                                                                 std::uint32_t side) {
+                                                                 std::uint32_t side,
+                                                                 bool staging_is_soa) {
     ModeAPrefetch pf;
     pf.layer = layer;
     pf.side = side;
@@ -532,21 +535,45 @@ Gemma4MoeRunner::ModeAPrefetch Gemma4MoeRunner::maybe_prefetch(std::uint32_t lay
     ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = active_staging_slots_per_side();
     std::vector<ExpertLoadItem> items;
+    std::vector<std::uint32_t> soa_staging_slots;
     for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
         if (!cache.contains(expert_key(layer, e))) {
-            pf.ring_slot_of[e] = static_cast<std::int32_t>(items.size());
-            items.push_back({e, 1u, static_cast<std::uint32_t>(items.size())});
+            const std::uint32_t local_slot = static_cast<std::uint32_t>(items.size());
+            pf.ring_slot_of[e] = static_cast<std::int32_t>(local_slot);
+            items.push_back({e, 1u, local_slot});
+            if (staging_is_soa) {
+                soa_staging_slots.push_back(map_staging_slot(side, local_slot));
+            }
         }
     }
     if (items.size() > slots_per_side) {
         return pf; // too many misses: caller falls back to per-wave loads
     }
     pf.event_value = shared_event_.next_value();
-    pf.batch = submit_expert_loads(layer, items, side);
-    // Finding #2: signal the shared event from the worker on I/O
-    // completion; the GPU wait is encoded later, while this batch may
-    // still be in flight -- never batch.wait() before encoding.
-    pf.batch.set_on_complete([this, ev = pf.event_value]() { shared_event_.signal(ev); });
+    const std::uint64_t side_off = active_ring_side_offset(side);
+    // Repack staged IQ4_NL/IQ4_XS experts to coalesced SoA on the finishing
+    // I/O worker before signalling the shared event the GPU waits on (#388).
+    // Always signal so the encoded command buffer cannot hang on error, then
+    // rethrow so batch.wait() surfaces the failure.
+    pf.batch = submit_expert_loads(
+        layer, items, side,
+        [this, ev = pf.event_value, layer, side_off,
+         slots = std::move(soa_staging_slots)](bool ok) mutable {
+            std::exception_ptr repack_error;
+            if (ok) {
+                try {
+                    for (const std::uint32_t slot : slots) {
+                        (void)pool_->repack_staging_slot_soa(layer, slot, side_off);
+                    }
+                } catch (...) {
+                    repack_error = std::current_exception();
+                }
+            }
+            shared_event_.signal(ev);
+            if (repack_error) {
+                std::rethrow_exception(repack_error);
+            }
+        });
     pf.active = true;
     return pf;
 }
@@ -556,6 +583,8 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
                                 bool prefill_math) {
     void* sb = scratch_.native_buffer();
     const bool mode_a = chunk_n >= kModeBMaxTokens;
+    const bool staging_soa =
+        should_repack_mode_a_staging_soa(mode_a, pool_->soa_repack_enabled(), chunk_n);
     // Ensure elastic staging slots are borrowed for every entry point that
     // invokes run_chunk (decode_step, prefill).
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
@@ -616,7 +645,7 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     // every M so its arithmetic does not depend on how the prompt was split
     // (#108). A single token is the decode path and keeps the GEMV kernels.
     ActivationChunk act{sb, off_hidden_, chunk_n, start_pos, cfg_.d_model, prefill_math};
-    cur_prefetch_ = mode_a ? maybe_prefetch(0, 0) : ModeAPrefetch{};
+    cur_prefetch_ = mode_a ? maybe_prefetch(0, 0, staging_soa) : ModeAPrefetch{};
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         void* pass_cmd = pending_warm_cmd_;
         pending_warm_cmd_ = nullptr;
@@ -648,6 +677,8 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     const std::size_t slot_off = off_slot_table_ +
         (static_cast<std::size_t>(l) & 1u) * cfg_.n_experts * sizeof(metal::MoEExpertSlot);
     const bool mode_a = chunk_n >= kModeBMaxTokens;
+    const bool staging_soa =
+        should_repack_mode_a_staging_soa(mode_a, pool_->soa_repack_enabled(), chunk_n);
     ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = active_staging_slots_per_side();
 
@@ -718,7 +749,8 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     auto encode_moe = [&](void* cmd, const LayerView& lw, std::uint32_t token_begin,
                           std::uint32_t token_count, std::uint32_t topk, std::size_t ids_off,
                           std::size_t weights_off, std::size_t moe_out_off,
-                          std::uint32_t ring_side, std::size_t slots_off = kNoTopkSlots) {
+                          std::uint32_t ring_side, std::size_t slots_off = kNoTopkSlots,
+                          bool staging_is_soa = false) {
         moe_kernels_.encode_moe_forward(
             cmd, to_metal_quant(lw.expert_layout.gate_type),
             to_metal_quant(lw.expert_layout.down_type), metal::MoEActivation::GeGLU,
@@ -733,7 +765,10 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             sb, ids_off, sb, weights_off, sb, moe_out_off, sb, off_moe_scratch_, token_count,
             cfg_.n_experts, topk, cfg_.d_model, cfg_.expert_ff, true, true,
             slots_off == kNoTopkSlots ? nullptr : sb,
-            slots_off == kNoTopkSlots ? 0 : slots_off, act.prefill_math);
+            slots_off == kNoTopkSlots ? 0 : slots_off, act.prefill_math,
+            /*cache_is_soa=*/false, /*skip_reduce=*/false,
+            /*reduce_ids_buf=*/nullptr, /*reduce_ids_offset=*/0,
+            /*staging_is_soa=*/staging_is_soa);
     };
     // Combine shared + MoE outputs: moe_out = post_ffw_norm(shared + moe),
     // hidden += moe_out, then per-layer output scale.
@@ -903,7 +938,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             }
             kernels_.commit_async(cmd);
             if (l + 1 < cfg_.n_layers) {
-                next_prefetch = maybe_prefetch(l + 1, cur_prefetch.side ^ 1u);
+                next_prefetch = maybe_prefetch(l + 1, cur_prefetch.side ^ 1u, staging_soa);
             }
             attn_gpu_ms = kernels_.wait_completed_gpu_ms(cmd);
         } else {
@@ -983,8 +1018,10 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 void* cmd2 = kernels_.new_command_buffer();
                 shared_event_.encode_wait(cmd2, cur_prefetch.event_value);
                 void* enc2 = kernels_.begin_compute_encoder(cmd2);
+                staging_soa ? ++mode_a_staging_soa_dispatches_ : ++mode_a_staging_aos_dispatches_;
                 encode_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts, off_topk_ids_,
-                           off_topk_weights_, off_moe_out_, cur_prefetch.side);
+                           off_topk_weights_, off_moe_out_, cur_prefetch.side,
+                           kNoTopkSlots, staging_soa);
                 finish_ffn(enc2, lw, true, false);
                 kernels_.end_compute_encoder(enc2);
                 kernels_.commit_async(cmd2);
@@ -1041,14 +1078,40 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     }
                     const auto plan = plan_mode_a(cache, l, distinct, slots_per_side);
                     std::vector<ExpertLoadItem> items;
+                    std::vector<std::uint32_t> soa_staging_slots;
+                    items.reserve(plan.experts_to_stream.size());
+                    if (staging_soa) {
+                        soa_staging_slots.reserve(plan.experts_to_stream.size());
+                    }
                     for (std::size_t i = 0; i < plan.experts_to_stream.size(); ++i) {
                         items.push_back(
                             {plan.experts_to_stream[i], 1u, plan.ring_slots[i]});
+                        if (staging_soa) {
+                            soa_staging_slots.push_back(
+                                map_staging_slot(cur_prefetch.side, plan.ring_slots[i]));
+                        }
                     }
                     const std::uint64_t ev = shared_event_.next_value();
-                    auto batch = submit_expert_loads(l, items, cur_prefetch.side);
-                    batch.set_on_complete(
-                        [this, ev]() { shared_event_.signal(ev); });
+                    const std::uint64_t side_off = active_ring_side_offset(cur_prefetch.side);
+                    auto batch = submit_expert_loads(
+                        l, items, cur_prefetch.side,
+                        [this, ev, l, side_off,
+                         slots = std::move(soa_staging_slots)](bool ok) mutable {
+                            std::exception_ptr repack_error;
+                            if (ok) {
+                                try {
+                                    for (const std::uint32_t slot : slots) {
+                                        (void)pool_->repack_staging_slot_soa(l, slot, side_off);
+                                    }
+                                } catch (...) {
+                                    repack_error = std::current_exception();
+                                }
+                            }
+                            shared_event_.signal(ev);
+                            if (repack_error) {
+                                std::rethrow_exception(repack_error);
+                            }
+                        });
                     std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
                     for (const auto& p : plan.placements) {
                         by_expert[p.expert_id] = p;
@@ -1057,12 +1120,13 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     void* cmd2 = kernels_.new_command_buffer();
                     shared_event_.encode_wait(cmd2, ev);
                     void* enc2 = kernels_.begin_compute_encoder(cmd2);
+                    staging_soa ? ++mode_a_staging_soa_dispatches_ : ++mode_a_staging_aos_dispatches_;
                     encode_moe(enc2, lw, w0, w1 - w0, cfg_.top_k_experts,
                                off_topk_ids_ + static_cast<std::size_t>(w0) * cfg_.top_k_experts * 4,
                                off_topk_weights_ +
                                    static_cast<std::size_t>(w0) * cfg_.top_k_experts * 4,
                                off_moe_out_ + static_cast<std::size_t>(w0) * cfg_.d_model * 2,
-                               cur_prefetch.side);
+                               cur_prefetch.side, kNoTopkSlots, staging_soa);
                     const bool last_wave = w1 == chunk_n;
                     if (last_wave) {
                         finish_ffn(enc2, lw, true, false);

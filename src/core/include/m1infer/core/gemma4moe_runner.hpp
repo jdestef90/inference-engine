@@ -16,6 +16,7 @@
 #include <m1infer/metal/zero_copy_buffer.hpp>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -86,6 +87,13 @@ public:
     // GPU is the only waiter, so blocking drains stay at zero.
     std::uint64_t io_drains() const { return io_drains_; }
     std::uint64_t io_blocking_drains() const { return io_blocking_drains_; }
+    // Mode-A Prefill Staging Ring layout bookkeeping (#388).
+    std::uint64_t mode_a_staging_soa_dispatches() const {
+        return mode_a_staging_soa_dispatches_;
+    }
+    std::uint64_t mode_a_staging_aos_dispatches() const {
+        return mode_a_staging_aos_dispatches_;
+    }
 
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
@@ -147,7 +155,7 @@ private:
         ExpertStreamer::Batch batch;
         std::vector<std::int32_t> ring_slot_of;
     };
-    ModeAPrefetch maybe_prefetch(std::uint32_t layer, std::uint32_t side);
+    ModeAPrefetch maybe_prefetch(std::uint32_t layer, std::uint32_t side, bool staging_is_soa);
 
     // Per-layer router buffers for the deferred-miss single-command-buffer
     // pass (#123); the classic path shares one set with a ping-pong table.
@@ -181,7 +189,8 @@ private:
     };
     ExpertStreamer::Batch submit_expert_loads(std::uint32_t layer,
                                               const std::vector<ExpertLoadItem>& items,
-                                              std::uint32_t ring_side);
+                                              std::uint32_t ring_side,
+                                              std::function<void(bool)> on_complete = {});
     std::uint32_t map_staging_slot(std::uint32_t ring_side, std::uint32_t local_slot) const {
         return elastic_staging_.active()
                    ? elastic_staging_.physical_slot(ring_side, local_slot)
@@ -239,6 +248,8 @@ private:
     bool pending_io_ = false;
     std::uint64_t io_drains_ = 0;
     std::uint64_t io_blocking_drains_ = 0;
+    std::uint64_t mode_a_staging_soa_dispatches_ = 0;
+    std::uint64_t mode_a_staging_aos_dispatches_ = 0;
     bool pipeline_expert_io_ = true;
     void drain_pending_io();
 

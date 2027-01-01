@@ -185,7 +185,8 @@ constexpr std::uint32_t kVocab = 256;
 // no attn_v). Experts are fused ffn_gate_up_exps in F16 with ffn_down_exps in
 // F32 (mixed quant per expert, as in the real IQ3_S/IQ4_NL 26B file).
 void write_synthetic_gemma4moe_gguf(const std::filesystem::path& path,
-                                    bool near_tied_router = false) {
+                                    bool near_tied_router = false,
+                                    bool iq4_nl_experts = false) {
     constexpr std::uint32_t n_q = 4;
     const std::vector<std::uint32_t> kv_expected = {2, 2, 2, 2, 2, 1};
 
@@ -225,11 +226,28 @@ void write_synthetic_gemma4moe_gguf(const std::filesystem::path& path,
                               : make_f32_random(p + "ffn_gate_inp.weight",
                                                 {kDModel, kExperts}, rng, 0.05f));
         tensors.push_back(make_f32_seq(p + "ffn_gate_inp.scale", {kDModel}, 28.0f, 0.05f));
-        // Experts: fused gate_up F16, down F32, per-expert down scale != 1.
-        tensors.push_back(make_f16_tensor(p + "ffn_gate_up_exps.weight",
-                                          {kDModel, 2 * kExpertFF, kExperts}, rng, 0.04f));
-        tensors.push_back(make_f32_random(p + "ffn_down_exps.weight",
-                                          {kExpertFF, kDModel, kExperts}, rng, 0.04f));
+        if (iq4_nl_experts) {
+            m1infer::test::RandomQuantParams qparams;
+            qparams.d_min = 0.0005f;
+            qparams.d_max = 0.002f;
+            qparams.d_iq4_nl_scale = 0.25f;
+            const auto gu = m1infer::test::make_random_quant(
+                m1infer::metal::QuantType::IQ4_NL, 2 * kExpertFF * kExperts, kDModel,
+                38800u + l * 2u, qparams);
+            const auto dn = m1infer::test::make_random_quant(
+                m1infer::metal::QuantType::IQ4_NL, kDModel * kExperts, kExpertFF,
+                38801u + l * 2u, qparams);
+            tensors.push_back({p + "ffn_gate_up_exps.weight",
+                               {kDModel, 2 * kExpertFF, kExperts}, GgmlType::IQ4_NL, gu.bytes, 0});
+            tensors.push_back({p + "ffn_down_exps.weight",
+                               {kExpertFF, kDModel, kExperts}, GgmlType::IQ4_NL, dn.bytes, 0});
+        } else {
+            // Experts: fused gate_up F16, down F32, per-expert down scale != 1.
+            tensors.push_back(make_f16_tensor(p + "ffn_gate_up_exps.weight",
+                                              {kDModel, 2 * kExpertFF, kExperts}, rng, 0.04f));
+            tensors.push_back(make_f32_random(p + "ffn_down_exps.weight",
+                                              {kExpertFF, kDModel, kExperts}, rng, 0.04f));
+        }
         tensors.push_back(make_f32_seq(p + "ffn_down_exps.scale", {kExperts}, 0.7f, 0.11f));
         tensors.push_back(make_f32_tensor(p + "layer_output_scale.weight", {1}, l == 2 ? 0.5f : 1.0f));
     }
@@ -1019,5 +1037,70 @@ TEST_CASE("Gemma4MoeRunner fused RMSNorm linear parity for Q5_K/Q6_K/IQ4_NL/IQ4_
         if (qt != m1infer::metal::QuantType::Q6_K) {
             CHECK(argmax_of(q_logits) == argmax_of(f_logits));
         }
+    }
+}
+
+TEST_CASE("Gemma4MoeRunner Mode-A staging SoA repack parity and T>=512 gate (#388)") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_soa_388.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path, /*near_tied_router=*/false,
+                                   /*iq4_nl_experts=*/true);
+    auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    auto cfg = Gemma4Config::from_weight_pack(pack);
+    // IQ4_NL slot bytes: gate(256*128) + up(256*128) + down(128*256) = 3 * 256 * 128 / 32 * 18
+    const std::uint64_t slot_bytes = 3ULL * ((static_cast<std::uint64_t>(kDModel) * kExpertFF) / 32ULL) * 18ULL;
+
+    for (std::uint32_t chunk_t : {256u, 512u, 513u}) {
+        CAPTURE(chunk_t);
+        std::vector<std::int32_t> tokens(chunk_t);
+        for (std::uint32_t i = 0; i < chunk_t; ++i) {
+            tokens[i] = static_cast<std::int32_t>(3 + (i * 17u) % (kVocab - 16u));
+        }
+
+        auto run_one = [&](bool soa_enabled, std::vector<float>& logits,
+                           std::uint64_t& soa_dispatches, std::uint64_t& aos_dispatches) {
+            MemoryLedger ledger(13.5);
+            ExpertStreamedLoadOptions lopts;
+            lopts.enable_soa_repack = soa_enabled;
+            // Small cache forces experts through the Prefill Staging Ring (pool 1),
+            // matching real Gemma-4-26B-A4B cold prefill (0% cache hits at T=1024/4096).
+            lopts.expert_cache_capacity_bytes_override = 2ULL * slot_bytes;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+            Gemma4MoeRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            ropts.max_chunk_tokens = chunk_t;
+            auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+            auto state = runner->create_prefix_state(chunk_t + 64u,
+                                                     m1infer::metal::KvQuantType::F16);
+            (void)runner->prefill(tokens, state, 0);
+            runner->run_lm_head_wait(chunk_t - 1u);
+            const float* ptr = runner->logits_ptr();
+            logits.assign(ptr, ptr + cfg.vocab_size);
+            soa_dispatches = runner->mode_a_staging_soa_dispatches();
+            aos_dispatches = runner->mode_a_staging_aos_dispatches();
+            runner.reset();
+            pool.unload();
+            CHECK(ledger.reserved_bytes() == 0u);
+        };
+
+        std::vector<float> soa_logits, ref_logits;
+        std::uint64_t soa_disp = 0, aos_disp = 0;
+        std::uint64_t ref_soa_disp = 0, ref_aos_disp = 0;
+        run_one(true, soa_logits, soa_disp, aos_disp);
+        run_one(false, ref_logits, ref_soa_disp, ref_aos_disp);
+
+        if (chunk_t < kModeAStagingSoAMinTokens) {
+            CHECK(soa_disp == 0u);
+            CHECK(aos_disp > 0u);
+        } else {
+            CHECK(soa_disp > 0u);
+            CHECK(aos_disp == 0u);
+        }
+        CHECK(ref_soa_disp == 0u);
+        CHECK(ref_aos_disp > 0u);
+        const double cos = cosine_similarity(soa_logits, ref_logits);
+        MESSAGE("chunk_t=" << chunk_t << " cosine=" << cos
+                           << " soa_disp=" << soa_disp << " aos_disp=" << aos_disp);
+        CHECK(cos >= 0.9999);
+        CHECK(argmax_of(soa_logits) == argmax_of(ref_logits));
     }
 }
