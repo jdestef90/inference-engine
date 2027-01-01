@@ -1371,3 +1371,280 @@ TEST_CASE("Gemma4MoeRunner verify rollback crosses SWA-1024 and global pages and
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0u);
 }
+
+namespace {
+
+// Synthetic gemma4-assistant matching write_synthetic_gemma4moe_gguf() target
+// dimensions: backbone_dim=kDModel, n_q=4, vocab=kVocab, 3 SWA + 1 global
+// shared-KV layers (no K/V projections).
+void write_synthetic_assistant_for_moe_gguf(const std::filesystem::path& path,
+                                            std::uint32_t seed = 909) {
+    constexpr std::uint32_t d_model = 32;
+    constexpr std::uint32_t backbone = kDModel;
+    constexpr std::uint32_t d_ff = 64;
+    constexpr std::uint32_t n_q = 4;
+    const std::vector<std::uint32_t> kv_expected = {2, 2, 2, 1};
+
+    std::mt19937 rng(seed);
+    std::vector<TensorSpec> tensors;
+    tensors.push_back(make_f16_tensor("token_embd.weight", {d_model, kVocab}, rng, 0.05f));
+    tensors.push_back(make_f32_tensor("output_norm.weight", {d_model}, 1.0f));
+    tensors.push_back(make_f16_tensor("nextn.pre_projection.weight", {2 * backbone, d_model}, rng, 0.05f));
+    tensors.push_back(make_f16_tensor("nextn.post_projection.weight", {d_model, backbone}, rng, 0.05f));
+    for (std::uint32_t l = 0; l < 4; ++l) {
+        const std::uint32_t d_head = l < 3 ? 64u : 128u;
+        const std::string p = "blk." + std::to_string(l) + ".";
+        tensors.push_back(make_f32_tensor(p + "attn_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "post_attention_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "ffn_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f32_tensor(p + "post_ffw_norm.weight", {d_model}, 1.0f));
+        tensors.push_back(make_f16_tensor(p + "attn_q.weight", {d_model, n_q * d_head}, rng, 0.05f));
+        tensors.push_back(make_f32_tensor(p + "attn_q_norm.weight", {d_head}, 1.0f));
+        tensors.push_back(make_f16_tensor(p + "attn_output.weight", {n_q * d_head, d_model}, rng, 0.05f));
+        tensors.push_back(make_f16_tensor(p + "ffn_gate.weight", {d_model, d_ff}, rng, 0.05f));
+        tensors.push_back(make_f16_tensor(p + "ffn_up.weight", {d_model, d_ff}, rng, 0.05f));
+        tensors.push_back(make_f16_tensor(p + "ffn_down.weight", {d_ff, d_model}, rng, 0.05f));
+        tensors.push_back(make_f32_tensor(p + "layer_output_scale.weight", {1}, 1.0f));
+    }
+
+    std::vector<std::uint8_t> kvs;
+    std::uint64_t kv_count = 0;
+    auto ks = [&](std::string_view k, std::string_view v) { append_kv_str(kvs, k, v); ++kv_count; };
+    auto ku = [&](std::string_view k, std::uint32_t v) { append_kv_u32(kvs, k, v); ++kv_count; };
+    auto kf = [&](std::string_view k, float v) { append_kv_f32(kvs, k, v); ++kv_count; };
+    ks("general.architecture", "gemma4-assistant");
+    ku("gemma4-assistant.block_count", 4);
+    ku("gemma4-assistant.context_length", 8192);
+    ku("gemma4-assistant.embedding_length", d_model);
+    ku("gemma4-assistant.embedding_length_out", backbone);
+    ku("gemma4-assistant.feed_forward_length", d_ff);
+    ku("gemma4-assistant.attention.head_count", n_q);
+    kf("gemma4-assistant.attention.layer_norm_rms_epsilon", 1e-6f);
+    ku("gemma4-assistant.attention.key_length", 128);
+    ku("gemma4-assistant.attention.value_length", 128);
+    ku("gemma4-assistant.attention.key_length_swa", 64);
+    ku("gemma4-assistant.attention.value_length_swa", 64);
+    ku("gemma4-assistant.attention.sliding_window", 1024);
+    ku("gemma4-assistant.attention.shared_kv_layers", 4);
+    ku("gemma4-assistant.nextn_predict_layers", 4);
+    ku("gemma4-assistant.embedding_length_per_layer_input", 0);
+    append_kv_bool_array(kvs, "gemma4-assistant.attention.sliding_window_pattern", {1, 1, 1, 0});
+    ++kv_count;
+    append_kv_u32_array(kvs, "gemma4-assistant.attention.head_count_kv", kv_expected);
+    ++kv_count;
+    kf("gemma4-assistant.rope.freq_base", 1000000.0f);
+    kf("gemma4-assistant.rope.freq_base_swa", 10000.0f);
+    ku("gemma4-assistant.rope.dimension_count", 128);
+    ku("gemma4-assistant.rope.dimension_count_swa", 64);
+
+    std::vector<std::uint8_t> hdr;
+    append_u32(hdr, 0x46554747u);
+    append_u32(hdr, 3u);
+    append_u64(hdr, tensors.size());
+    append_u64(hdr, kv_count);
+    hdr.insert(hdr.end(), kvs.begin(), kvs.end());
+
+    std::uint64_t cur_off = 0;
+    for (auto& t : tensors) {
+        cur_off = (cur_off + 31ULL) & ~31ULL;
+        t.offset = cur_off;
+        cur_off += t.data.size();
+        append_str(hdr, t.name);
+        append_u32(hdr, static_cast<std::uint32_t>(t.dims.size()));
+        for (auto d : t.dims) append_u64(hdr, d);
+        append_u32(hdr, static_cast<std::uint32_t>(t.type));
+        append_u64(hdr, t.offset);
+    }
+    while (hdr.size() % 32 != 0) hdr.push_back(0);
+
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    std::vector<std::uint8_t> payload(cur_off, 0);
+    for (const auto& t : tensors) {
+        std::memcpy(payload.data() + t.offset, t.data.data(), t.data.size());
+    }
+    out.write(reinterpret_cast<const char*>(payload.data()),
+              static_cast<std::streamsize>(payload.size()));
+}
+
+} // namespace
+
+TEST_CASE("Gemma4MoeRunner exposes target_embedding without duplicating weights and last_h_nextn_f16 (#395)") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_embd_395.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Gemma4Config::from_weight_pack(pack);
+    MemoryLedger ledger(13.5);
+    auto pool = ExpertStreamedModelPool::load(pack, ledger);
+    auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger);
+
+    const auto& embd = runner->target_embedding();
+    REQUIRE(embd.mtl_buffer != nullptr);
+    CHECK(embd.mtl_buffer == pool.dense_buffer().native_buffer());
+    CHECK(embd.ne[0] == cfg.d_model);
+    CHECK(embd.ne[1] == cfg.vocab_size);
+
+    auto state = runner->create_prefix_state(64, m1infer::metal::KvQuantType::F16);
+    const std::vector<std::int32_t> prompt = {4, 5, 6};
+    runner->prefill(prompt, state, 0);
+    const auto h = runner->last_h_nextn_f16();
+    CHECK(h.size() == cfg.d_model);
+
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0u);
+}
+
+TEST_CASE("serve: Expert-Streamed Gemma-4 MoE + gemma4-assistant pairing, ledger order, oversize fail-fast, and clean swap (#395)") {
+    TempFile tmp_t{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_395_t.gguf"};
+    TempFile tmp_d_gguf{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_395_d.gguf"};
+    TempFile tmp_d_pack{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_395_d.m1pack"};
+    write_synthetic_gemma4moe_gguf(tmp_t.path);
+    write_synthetic_assistant_for_moe_gguf(tmp_d_gguf.path);
+    (void)m1infer::weights::pack_gguf_to_m1pack(tmp_d_gguf.path, tmp_d_pack.path);
+
+    const auto d_pack = m1infer::weights::WeightPack::open(tmp_d_pack.path);
+    const auto d_cfg = Gemma4AssistantConfig::from_weight_source(d_pack);
+    const std::uint64_t expected_draft_scratch = gemma4_assistant_scratch_bytes(d_cfg);
+    std::uint64_t draft_raw_weights = 0;
+    for (const auto& t : d_pack.dense_tensors()) {
+        draft_raw_weights = ((draft_raw_weights + 31ULL) / 32ULL) * 32ULL + t.byte_size;
+    }
+    const std::uint64_t expected_draft_weights = page_align(draft_raw_weights);
+
+    const auto ps_dir = std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_395_ps";
+    auto cleanup_ps = [&]() {
+        std::error_code ec;
+        std::filesystem::remove_all(ps_dir, ec);
+    };
+
+    SUBCASE("models.json draft_model (GGUF and .m1pack) reserves draft before Expert Cache and unloads to 0") {
+        auto reg = m1infer::server::ModelRegistry::from_json(
+            std::string("{\"models\": {"
+                        "\"plain\": {\"path\": \"") + tmp_t.path.string() + "\"}, "
+                        "\"paired-gguf\": {\"path\": \"" + tmp_t.path.string() +
+                        "\", \"draft_model\": \"" + tmp_d_gguf.path.string() + "\"}, "
+                        "\"paired-pack\": {\"path\": \"" + tmp_t.path.string() +
+                        "\", \"draft_model\": \"" + tmp_d_pack.path.string() + "\"}}}");
+        const auto* plain = reg.find("plain");
+        const auto* paired_gguf = reg.find("paired-gguf");
+        const auto* paired_pack = reg.find("paired-pack");
+        REQUIRE(plain != nullptr);
+        REQUIRE(paired_gguf != nullptr);
+        REQUIRE(paired_pack != nullptr);
+
+        m1infer::server::RealEngineConfig ecfg;
+        ecfg.no_shader_cache = true;
+        ecfg.max_memory_gib = 4.0; // fits target + draft + scratch + Expert Cache
+        ecfg.prefix_store_dir = ps_dir;
+        auto engine = m1infer::server::make_unified_engine(ecfg);
+
+        m1infer::server::ResolvedSampling sampling;
+        m1infer::server::GenerationCallbacks cbs;
+
+        // Baseline: plain MoE target without draft.
+        engine->generate(*plain, "aaabbb", sampling, 2, 0, cbs);
+        const auto st_plain = engine->status();
+        REQUIRE(st_plain.loaded);
+        CHECK(st_plain.residency_mode == "Expert-Streamed");
+        engine->unload();
+        CHECK(engine->status().ledger_reserved_bytes == 0u);
+
+        // Paired with GGUF gemma4-assistant via models.json draft_model.
+        engine->generate(*paired_gguf, "aaabbb", sampling, 2, 0, cbs);
+        const auto st_gguf = engine->status();
+        REQUIRE(st_gguf.loaded);
+        CHECK(st_gguf.residency_mode == "Expert-Streamed");
+        CHECK(st_gguf.ledger_weights_bytes ==
+              st_plain.ledger_weights_bytes + expected_draft_weights);
+        CHECK(st_gguf.ledger_scratch_bytes ==
+              st_plain.ledger_scratch_bytes + expected_draft_scratch);
+        CHECK(st_gguf.ledger_reserved_bytes <= st_gguf.ledger_ceiling_bytes);
+        engine->unload();
+        CHECK(engine->status().ledger_reserved_bytes == 0u);
+
+        // Paired with .m1pack Weight Pack gemma4-assistant via models.json draft_model.
+        engine->generate(*paired_pack, "aaabbb", sampling, 2, 0, cbs);
+        const auto st_pack = engine->status();
+        REQUIRE(st_pack.loaded);
+        CHECK(st_pack.residency_mode == "Expert-Streamed");
+        CHECK(st_pack.ledger_weights_bytes ==
+              st_plain.ledger_weights_bytes + expected_draft_weights);
+        CHECK(st_pack.ledger_scratch_bytes ==
+              st_plain.ledger_scratch_bytes + expected_draft_scratch);
+        CHECK(st_pack.ledger_reserved_bytes <= st_pack.ledger_ceiling_bytes);
+
+        // Repeated load/unload cycles leak zero bytes and never double-count.
+        for (int cycle = 0; cycle < 3; ++cycle) {
+            engine->unload();
+            CHECK(engine->status().ledger_reserved_bytes == 0u);
+            engine->generate(*paired_pack, "aaabbb", sampling, 2, 0, cbs);
+            const auto st_c = engine->status();
+            CHECK(st_c.ledger_weights_bytes == st_pack.ledger_weights_bytes);
+            CHECK(st_c.ledger_scratch_bytes == st_pack.ledger_scratch_bytes);
+            CHECK(st_c.ledger_reserved_bytes == st_pack.ledger_reserved_bytes);
+        }
+        engine->unload();
+        CHECK(engine->status().ledger_reserved_bytes == 0u);
+        cleanup_ps();
+    }
+
+    SUBCASE("serve --draft-model override loads gemma4-assistant and unloads cleanly") {
+        auto reg = m1infer::server::ModelRegistry::from_json(
+            std::string("{\"models\": {\"target\": {\"path\": \"") + tmp_t.path.string() + "\"}}}");
+        const auto* entry = reg.find("target");
+        REQUIRE(entry != nullptr);
+
+        m1infer::server::RealEngineConfig ecfg;
+        ecfg.no_shader_cache = true;
+        ecfg.max_memory_gib = 13.5;
+        ecfg.draft_model_path = tmp_d_gguf.path;
+        ecfg.prefix_store_dir = ps_dir;
+        auto engine = m1infer::server::make_unified_engine(ecfg);
+
+        m1infer::server::ResolvedSampling sampling;
+        m1infer::server::GenerationCallbacks cbs;
+        engine->generate(*entry, "aaabbb", sampling, 2, 0, cbs);
+        const auto st = engine->status();
+        REQUIRE(st.loaded);
+        CHECK(st.residency_mode == "Expert-Streamed");
+        CHECK(st.ledger_weights_bytes >= expected_draft_weights);
+        CHECK(st.ledger_scratch_bytes >= expected_draft_scratch);
+        CHECK(st.ledger_reserved_bytes <= st.ledger_ceiling_bytes);
+
+        engine->unload();
+        CHECK(engine->status().ledger_reserved_bytes == 0u);
+        cleanup_ps();
+    }
+
+    SUBCASE("oversize pairing fails fast reporting the fit and leaves ledger at 0") {
+        auto reg = m1infer::server::ModelRegistry::from_json(
+            std::string("{\"models\": {\"paired\": {\"path\": \"") + tmp_t.path.string() +
+            "\", \"draft_model\": \"" + tmp_d_gguf.path.string() + "\"}}}");
+        const auto* entry = reg.find("paired");
+        REQUIRE(entry != nullptr);
+
+        m1infer::server::RealEngineConfig ecfg;
+        ecfg.no_shader_cache = true;
+        ecfg.max_memory_gib = 0.001; // ~1 MiB ceiling: cannot fit target + draft
+        ecfg.prefix_store_dir = ps_dir;
+        auto engine = m1infer::server::make_unified_engine(ecfg);
+
+        m1infer::server::ResolvedSampling sampling;
+        m1infer::server::GenerationCallbacks cbs;
+        bool threw = false;
+        std::string msg;
+        try {
+            (void)engine->generate(*entry, "aaabbb", sampling, 2, 0, cbs);
+        } catch (const std::exception& ex) {
+            threw = true;
+            msg = ex.what();
+        }
+        CHECK(threw);
+        CHECK(msg.find("does not fit") != std::string::npos);
+        CHECK(engine->status().ledger_reserved_bytes == 0u);
+        CHECK_FALSE(engine->status().loaded);
+        cleanup_ps();
+    }
+}

@@ -78,6 +78,7 @@ struct Gemma4AssistantConfig {
     std::uint32_t context_length = 262144;
     float final_logit_softcapping = 0.0f;
 
+    static Gemma4AssistantConfig from_weight_source(const weights::WeightSource& source);
     static Gemma4AssistantConfig from_gguf(const weights::GgufFile& gguf);
 
     bool is_swa(std::uint32_t layer) const {
@@ -117,6 +118,13 @@ struct Gemma4AssistantConfig {
     }
 };
 
+// Page-aligned activation scratch reserved in MemoryLedger::Scratch by
+// Gemma4AssistantRunner for the given assistant config. Single source of truth
+// used both by pre-Expert-Cache ledger reservation and by the runner itself.
+// Note: gemma4-assistant has no K/V projections (it cross-attends to the
+// target's shared KV pages), so its own KV page reservation is always 0.
+std::uint64_t gemma4_assistant_scratch_bytes(const Gemma4AssistantConfig& cfg);
+
 // Outcome of an in-place KV tail rollback.
 struct Gemma4KvTailRollback {
     std::uint32_t old_len = 0;
@@ -151,7 +159,7 @@ struct Gemma4AssistantRunnerOptions {
 // target state's shared source layers at a constant RoPE position.
 class Gemma4AssistantRunner {
 public:
-    Gemma4AssistantRunner(const weights::GgufFile& draft_gguf,
+    Gemma4AssistantRunner(const weights::WeightSource& draft_source,
                           const RamResidentModelPool& draft_pool,
                           const TensorSlice& target_embedding,
                           const Gemma4Config& target_cfg,
