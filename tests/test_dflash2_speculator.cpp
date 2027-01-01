@@ -623,3 +623,119 @@ TEST_CASE("DFlash2Speculator lossless non-greedy sampling accepts, rolls back, a
     CHECK(target.last_rollback_accepted == 1);
     CHECK(target.commit_calls == 2);
 }
+
+TEST_CASE("DFlash2Speculator propagates draft/selector/union/cache telemetry and tap re-seed fallback (#402)") {
+    struct TelemetryMockTarget final : public m1infer::core::DFlash2TargetBackend {
+        std::uint32_t seq_len = 0;
+        std::uint64_t verify_union_next = 0;
+        double hit_rate_val = 0.875;
+        bool tap_needs_reseed = true;
+        std::uint64_t single_decode_calls = 0;
+        std::uint64_t verify_calls = 0;
+
+        std::uint32_t current_seq_len() const noexcept override { return seq_len; }
+        void forward_verify_batch(std::span<const std::int32_t> tokens, std::uint32_t) override {
+            ++verify_calls;
+            seq_len += static_cast<std::uint32_t>(tokens.size());
+        }
+        std::int32_t greedy_at_row(std::uint32_t row) override {
+            return static_cast<std::int32_t>(20 + row);
+        }
+        std::vector<std::int32_t> greedy_rows(std::uint32_t n_rows) override {
+            std::vector<std::int32_t> out;
+            out.reserve(n_rows);
+            for (std::uint32_t i = 0; i < n_rows; ++i) {
+                out.push_back(static_cast<std::int32_t>(20 + i));
+            }
+            return out;
+        }
+        std::size_t admit_accepted_verify_experts(std::uint32_t, bool) override { return 0; }
+        void rollback_replay_to(std::uint32_t accepted) override {
+            seq_len = seq_len - 1u; // unused in full-accept path
+            (void)accepted;
+        }
+        void commit_replay() override {}
+        std::int32_t decode_greedy_single(std::int32_t, std::uint32_t) override {
+            ++single_decode_calls;
+            ++seq_len;
+            tap_needs_reseed = false; // single-token step re-seeds anchor taps
+            return 20;
+        }
+        double expert_cache_hit_rate() const noexcept override { return hit_rate_val; }
+        std::uint64_t last_verify_union_unique() const noexcept override { return verify_union_next; }
+    };
+
+    struct TelemetryMockDraft final : public m1infer::core::DFlash2DraftBackend {
+        const bool& tap_needs_reseed;
+        double gpu_ms = 1.75;
+        double sel_ms = 0.42;
+        double last_gpu_ = 0.0;
+        double last_sel_ = 0.0;
+        std::uint64_t draft_calls = 0;
+
+        explicit TelemetryMockDraft(const bool& reseed_flag) : tap_needs_reseed(reseed_flag) {}
+        std::uint32_t max_draft_tokens() const noexcept override { return 5; }
+        std::vector<std::int32_t> draft_block(std::int32_t, std::uint32_t, std::uint32_t k) override {
+            if (tap_needs_reseed) {
+                last_gpu_ = 0.0;
+                last_sel_ = 0.0;
+                return {}; // simulate DFlash2RunnerAdapter returning empty on needs_reseed()
+            }
+            ++draft_calls;
+            last_gpu_ = gpu_ms;
+            last_sel_ = sel_ms;
+            std::vector<std::int32_t> out;
+            for (std::uint32_t i = 0; i < k; ++i) {
+                out.push_back(static_cast<std::int32_t>(20 + i));
+            }
+            return out;
+        }
+        double last_draft_gpu_ms() const noexcept override { return last_gpu_; }
+        double last_selector_cpu_ms() const noexcept override { return last_sel_; }
+        void reset() noexcept override {
+            last_gpu_ = 0.0;
+            last_sel_ = 0.0;
+        }
+    };
+
+    TelemetryMockTarget target;
+    target.seq_len = 8;
+    target.verify_union_next = 42;
+    TelemetryMockDraft draft(target.tap_needs_reseed);
+
+    AdaptiveSpecConfig acfg = AdaptiveSpecConfig::dflash2_default();
+    acfg.initial_k = 3;
+    acfg.max_k = 3;
+    acfg.min_k = 1;
+    SuffixDrafterConfig scfg;
+    scfg.max_k = 0; // force DFlash 2 path instead of suffix match
+
+    DFlash2Speculator spec(target, draft, acfg, scfg);
+    spec.reset(std::vector<std::int32_t>{1, 2, 3, 4, 5, 6, 7, 8}, 19);
+
+    // Step 1: restored/warm turn has needs_reseed=true -> runs 1 single-token fallback step.
+    const auto r1 = spec.step(16);
+    CHECK(r1.used_fallback);
+    CHECK_FALSE(r1.used_dflash2);
+    CHECK(target.single_decode_calls == 1);
+    CHECK(draft.draft_calls == 0);
+    CHECK_FALSE(target.tap_needs_reseed);
+
+    // Step 2: anchor tap is now seeded -> DFlash 2 drafting resumes immediately.
+    const auto r2 = spec.step(16);
+    CHECK(r2.used_dflash2);
+    CHECK(draft.draft_calls == 1);
+    CHECK(target.verify_calls == 1);
+    CHECK(r2.accepted == 3);
+
+    const auto& s = spec.stats();
+    CHECK(s.draft_gpu_ms == doctest::Approx(1.75));
+    CHECK(s.selector_cpu_ms == doctest::Approx(0.42));
+    CHECK(s.mean_draft_gpu_ms() == doctest::Approx(1.75));
+    CHECK(s.mean_selector_cpu_ms() == doctest::Approx(0.42));
+    CHECK(s.verify_union_steps == 1);
+    CHECK(s.mean_verify_union_unique() == doctest::Approx(42.0));
+    CHECK(s.expert_cache_hit_rate == doctest::Approx(0.875));
+    CHECK(spec.dflash2_stats().draft_gpu_ms == doctest::Approx(1.75));
+    CHECK(spec.dflash2_stats().selector_cpu_ms == doctest::Approx(0.42));
+}

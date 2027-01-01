@@ -52,6 +52,10 @@ struct ModelDescriptor {
     // Optional per-model speculative draft-step cap K from models.json `spec_k`
     // (unset = use family default, e.g. K=3 for Gemma-4 MTP on M1).
     std::optional<std::uint32_t> spec_k;
+    // Optional DFlash 2 block size B (including anchor; >= 2) and selector top-K
+    // (>= 1) from models.json. Unset = use CLI override or checkpoint default.
+    std::optional<std::uint32_t> dflash_block_size;
+    std::optional<std::uint32_t> dflash_top_k;
 
     // Weakly-canonical absolute path: aliases sharing it switch in 0 ms.
     std::filesystem::path canonical_path() const;

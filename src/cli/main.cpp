@@ -238,6 +238,10 @@ Options:
                          instead of starting unloaded (ADR-0006)
   --draft-model <path>   Optional companion draft model (DFlash 2 or MTP;
                          overridden by models.json draft_model)
+  --dflash-block-size <n> DFlash 2 block size B (including anchor; overrides
+                         models.json dflash_block_size)
+  --dflash-top-k <n>     DFlash 2 selector top-K width (overrides models.json
+                         dflash_top_k)
   --ctx-size <n>         Pinned context window in tokens (default: 131072;
                          overridden by models.json context_tokens)
   --kv-q4                Opt-in 4-bit (Q4_0) KV Pages (default: Q8_0)
@@ -266,6 +270,8 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
     std::string model_path;
     std::string preload_model;
     std::string draft_model_path;
+    std::uint32_t dflash_block_size = 0;
+    std::uint32_t dflash_top_k = 0;
     std::string prefix_store_dir = globals.prefix_store_dir;
     double prefix_store_gib = globals.prefix_store_gib;
     bool kv_q4 = false;
@@ -310,6 +316,20 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
                 preload_model = need_val("--preload");
             } else if (a == "--draft-model") {
                 draft_model_path = need_val("--draft-model");
+            } else if (a == "--dflash-block-size") {
+                const auto parsed = std::stoul(need_val("--dflash-block-size"));
+                if (parsed < 2ul) {
+                    std::cerr << "m1infer serve: --dflash-block-size must be >= 2\n";
+                    return 2;
+                }
+                dflash_block_size = static_cast<std::uint32_t>(parsed);
+            } else if (a == "--dflash-top-k") {
+                const auto parsed = std::stoul(need_val("--dflash-top-k"));
+                if (parsed == 0ul) {
+                    std::cerr << "m1infer serve: --dflash-top-k must be >= 1\n";
+                    return 2;
+                }
+                dflash_top_k = static_cast<std::uint32_t>(parsed);
             } else if (a == "--spec-k") {
                 ensure_spec_cfg().initial_k =
                     static_cast<std::uint32_t>(std::stoul(need_val("--spec-k")));
@@ -414,6 +434,8 @@ int run_serve(const GlobalOptions& globals, const std::vector<std::string>& args
     engine_cfg.shader_dir = globals.shader_dir;
     engine_cfg.no_shader_cache = globals.no_shader_cache;
     engine_cfg.draft_model_path = draft_model_path;
+    engine_cfg.dflash_block_size = dflash_block_size;
+    engine_cfg.dflash_top_k = dflash_top_k;
     engine_cfg.max_memory_gib = globals.max_memory_gib;
     engine_cfg.prefix_store_dir = prefix_store_dir;
     engine_cfg.prefix_store_gib = prefix_store_gib;

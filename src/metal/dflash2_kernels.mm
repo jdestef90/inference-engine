@@ -242,25 +242,31 @@ void DFlash2Kernels::encode_gemv_batch_q4_0(void* encoder_or_cb,
                                             std::uint32_t K,
                                             bool add_to_y) {
     if (M == 0u || N == 0u || K == 0u) return;
-    if (M > 8u) {
-        throw std::invalid_argument("dflash2_gemv_batch_q4_0: M must be <= 8");
-    }
     if (K % 32u != 0u) {
         throw std::invalid_argument("dflash2_gemv_batch_q4_0: K must be a multiple of 32");
     }
 
     bool owns = false;
     id<MTLComputeCommandEncoder> enc = acquire_encoder(encoder_or_cb, owns);
-    DFlash2GemvQ40Params p{M, N, K, add_to_y ? 1u : 0u};
     [enc setComputePipelineState:impl_->gemv_batch_q4_0];
     [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(w_buf) offset:w_offset atIndex:0];
-    [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(x_buf) offset:x_offset atIndex:1];
-    [enc setBuffer:(__bridge id<MTLBuffer>)y_buf offset:y_offset atIndex:2];
-    [enc setBytes:&p length:sizeof(p) atIndex:3];
     constexpr std::uint32_t kRowsPerTG = 16u;
     constexpr std::uint32_t kThreadsPerTG = 128u;
-    [enc dispatchThreadgroups:MTLSizeMake((N + kRowsPerTG - 1u) / kRowsPerTG, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(kThreadsPerTG, 1, 1)];
+    constexpr std::uint32_t kMaxChunkM = 8u;
+    const MTLSize grid = MTLSizeMake((N + kRowsPerTG - 1u) / kRowsPerTG, 1, 1);
+    const MTLSize tg = MTLSizeMake(kThreadsPerTG, 1, 1);
+    for (std::uint32_t m0 = 0u; m0 < M; m0 += kMaxChunkM) {
+        const std::uint32_t chunk_m = std::min(kMaxChunkM, M - m0);
+        const std::size_t chunk_x_off =
+            x_offset + static_cast<std::size_t>(m0) * K * sizeof(std::uint16_t);
+        const std::size_t chunk_y_off =
+            y_offset + static_cast<std::size_t>(m0) * N * sizeof(std::uint16_t);
+        DFlash2GemvQ40Params p{chunk_m, N, K, add_to_y ? 1u : 0u};
+        [enc setBuffer:(__bridge id<MTLBuffer>)const_cast<void*>(x_buf) offset:chunk_x_off atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)y_buf offset:chunk_y_off atIndex:2];
+        [enc setBytes:&p length:sizeof(p) atIndex:3];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    }
     finish_encoder(enc, owns);
 }
 

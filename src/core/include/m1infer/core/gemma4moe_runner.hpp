@@ -3,6 +3,7 @@
 #include <m1infer/core/expert_streamed.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/gemma4_runner.hpp>
+#include <m1infer/core/hidden_state_tap.hpp>
 #include <m1infer/core/joined_phase_sampler.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_cache.hpp>
@@ -125,8 +126,34 @@ public:
 
     // Post-final-norm hidden row (F16, d_model) of the last evaluated token.
     std::vector<std::uint16_t> last_h_nextn_f16() const;
-    // Target token embedding slice (assistant embeds tokens with it).
+    // Target token embedding slice (assistant & DFlash 2 embed tokens with it).
     const TensorSlice& target_embedding() const { return token_embd_; }
+    // Target output projection (lm_head) slice; falls back to tied token_embd_.
+    const TensorSlice& output_weight_slice() const noexcept { return output_weight_; }
+    void set_verify_admit_cache(bool admit) noexcept { verify_admit_cache_ = admit; }
+    bool verify_admit_cache() const noexcept { return verify_admit_cache_; }
+    // Admits experts routed by accepted verify rows [0, accepted_tokens) into the
+    // Expert Cache without admitting rejected draft-row experts.
+    std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens);
+    std::uint32_t verify_routed_tokens() const noexcept { return verify_routed_tokens_; }
+    const std::vector<std::uint32_t>& verify_routed_ids(std::uint32_t layer) const;
+    static constexpr std::uint32_t max_verify_rows() noexcept { return kMaxVerifyRows; }
+
+    // Optional verifier hidden-state tap buffer for DFlash 2 drafting (#399).
+    // When unset (nullptr), output is bit-identical and zero allocation or
+    // extra Metal dispatch is incurred.
+    void set_hidden_state_tap(HiddenStateTap* tap) noexcept { hidden_tap_ = tap; }
+    HiddenStateTap* hidden_state_tap() const noexcept { return hidden_tap_; }
+    // Discard unaccepted tap entries in lockstep with KV Page truncation.
+    void rollback_hidden_taps(std::uint32_t new_seq_len) noexcept;
+    // Mark tap history unavailable (e.g. after a Prefix Store restore or turn
+    // boundary). Subsequent drafting should call reseed_hidden_taps_if_needed().
+    void invalidate_hidden_taps() noexcept;
+    // If a tap is configured and its history is unavailable, run one
+    // single-token decode step at `anchor_pos` to re-seed anchor taps.
+    // Returns true if a re-seed step ran, false if taps were already valid.
+    bool reseed_hidden_taps_if_needed(std::int32_t anchor_token, std::uint32_t anchor_pos,
+                                      ActivePrefixState& state, std::uint32_t top_k = 1);
 
     std::vector<float> eval_logits_f32(std::span<const std::int32_t> tokens,
                                        ActivePrefixState& state, std::uint32_t start_pos = 0);
@@ -190,6 +217,7 @@ private:
     void run_verify_lm_head(void* cmd_buf, std::uint32_t rows);
     void run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
                         const ActivationChunk& act);
+    void encode_hidden_tap_copy(void* enc, std::uint32_t layer_idx, std::uint32_t chunk_n);
     void run_dense_branch(void* cmd_buf, const LayerView& lw, std::uint32_t tokens,
                           bool prefill_math);
     void build_slot_table_from_cache(std::uint32_t layer, std::size_t table_off);
@@ -288,12 +316,12 @@ private:
     std::size_t off_layer_slot_tables_ = 0, off_layer_topk_ids_ = 0, off_layer_topk_weights_ = 0,
                 off_layer_miss_flags_ = 0;
     std::size_t off_topk_out_[2] = {0, 0};
-    // Verify-only scratch (5 rows max): post-final-norm h rows, per-row FP32
-    // logits, and per-row top-k candidates.
+    // Verify-only scratch (up to 16 rows for DFlash 2 block sizes):
+    // post-final-norm h rows, per-row FP32 logits, and per-row top-k candidates.
     std::size_t off_verify_h_ = 0;
     std::size_t off_verify_logits_ = 0;
     std::size_t off_verify_topk_ = 0;
-    static constexpr std::uint32_t kMaxVerifyRows = 5u;
+    static constexpr std::uint32_t kMaxVerifyRows = 16u;
 
     bool deferred_miss_decode_ = true;
     std::uint32_t min_miss_free_tokens_ = 3;
@@ -311,9 +339,14 @@ private:
     std::uint64_t last_verify_union_unique_ = 0;
     std::uint64_t verify_union_accum_ = 0;
     std::uint32_t verify_rows_ = 0;
+    std::uint32_t verify_routed_tokens_ = 0;
+    std::vector<std::vector<std::uint32_t>> verify_routed_ids_;
     bool last_h_in_verify_ = false;
     std::uint32_t last_hidden_rows_ = 1;
     std::uint32_t last_hidden_row_ = 0;
+
+    HiddenStateTap* hidden_tap_ = nullptr;
+    bool capture_tap_ = false;
 };
 
 } // namespace m1infer::core

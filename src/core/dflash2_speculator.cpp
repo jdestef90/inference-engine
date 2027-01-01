@@ -1,6 +1,7 @@
 #include <m1infer/core/dflash2_speculator.hpp>
 
 #include <m1infer/core/expert_streamed.hpp>
+#include <m1infer/core/gemma4moe_runner.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/core/qwen4exp_metal_runner.hpp>
 
@@ -432,6 +433,20 @@ DFlash2SpecRoundResult DFlash2Speculator::step(std::uint32_t max_new_tokens) {
                         static_cast<std::uint32_t>(result.emitted.size()),
                         /*is_fallback=*/false, next_k,
                         draft_ms, verify_ms, rollback_ms);
+    if (used_dflash2) {
+        const double dg = draft_.last_draft_gpu_ms();
+        const double sc = draft_.last_selector_cpu_ms();
+        stats_.draft_gpu_ms += dg;
+        stats_.selector_cpu_ms += sc;
+        dflash2_stats_.draft_gpu_ms += dg;
+        dflash2_stats_.selector_cpu_ms += sc;
+    }
+    if (const std::uint64_t uniq = target_.last_verify_union_unique(); uniq > 0u) {
+        stats_.record_verify_union(uniq);
+    }
+    if (hit_rate >= 0.0) {
+        stats_.expert_cache_hit_rate = hit_rate;
+    }
 
     dflash2_stats_.rounds += 1u;
     dflash2_stats_.drafted_tokens += actual_k;
@@ -479,20 +494,41 @@ std::uint32_t DFlash2Speculator::rollback_emitted_tail(std::uint32_t keep_emitte
 
 // --- DFlash2RunnerAdapter ---------------------------------------------------
 
-std::vector<std::int32_t> DFlash2RunnerAdapter::draft_block(std::int32_t anchor_token,
-                                                            std::uint32_t anchor_pos,
-                                                            std::uint32_t draft_k) {
-    if (!tap_.configured() || tap_.captured_tokens() == 0u || draft_k == 0u) {
-        return {};
+bool DFlash2RunnerAdapter::run_draft_common(std::int32_t anchor_token,
+                                            std::uint32_t anchor_pos,
+                                            std::uint32_t draft_k,
+                                            const SamplingParams* sampling,
+                                            std::mt19937_64* rng,
+                                            std::span<const std::int32_t> recent_tokens,
+                                            DFlash2DraftResult& out) {
+    last_draft_gpu_ms_ = 0.0;
+    last_selector_cpu_ms_ = 0.0;
+    if (!tap_.configured() || tap_.needs_reseed() || tap_.captured_tokens() == 0u ||
+        draft_k == 0u) {
+        return false;
     }
     const std::uint32_t k = std::min(draft_k, runner_.config().max_draft_tokens());
     if (k == 0u) {
-        return {};
+        return false;
     }
     const std::uint32_t avail = tap_.captured_tokens();
-    const std::uint32_t keep = (pending_tap_tokens_ > 0u) ? std::min(pending_tap_tokens_, avail) : avail;
-    auto res = runner_.draft_block(anchor_token, tap_, keep, anchor_pos, k);
+    const std::uint32_t keep =
+        (pending_tap_tokens_ > 0u) ? std::min(pending_tap_tokens_, avail) : avail;
+    out = runner_.draft_block(anchor_token, tap_, keep, anchor_pos, k,
+                              sampling, rng, recent_tokens);
+    last_draft_gpu_ms_ = out.draft_gpu_ms;
+    last_selector_cpu_ms_ = out.selector_cpu_ms;
     pending_tap_tokens_ = 0u;
+    return true;
+}
+
+std::vector<std::int32_t> DFlash2RunnerAdapter::draft_block(std::int32_t anchor_token,
+                                                            std::uint32_t anchor_pos,
+                                                            std::uint32_t draft_k) {
+    DFlash2DraftResult res;
+    if (!run_draft_common(anchor_token, anchor_pos, draft_k, nullptr, nullptr, {}, res)) {
+        return {};
+    }
     return std::move(res.tokens);
 }
 
@@ -503,18 +539,10 @@ DFlash2SampledDraft DFlash2RunnerAdapter::draft_block_sampled(
     const SamplingParams& sampling,
     std::mt19937_64& rng,
     std::span<const std::int32_t> recent_tokens) {
-    if (!tap_.configured() || tap_.captured_tokens() == 0u || draft_k == 0u) {
+    DFlash2DraftResult res;
+    if (!run_draft_common(anchor_token, anchor_pos, draft_k, &sampling, &rng, recent_tokens, res)) {
         return {};
     }
-    const std::uint32_t k = std::min(draft_k, runner_.config().max_draft_tokens());
-    if (k == 0u) {
-        return {};
-    }
-    const std::uint32_t avail = tap_.captured_tokens();
-    const std::uint32_t keep = (pending_tap_tokens_ > 0u) ? std::min(pending_tap_tokens_, avail) : avail;
-    auto res = runner_.draft_block(anchor_token, tap_, keep, anchor_pos, k,
-                                   &sampling, &rng, recent_tokens);
-    pending_tap_tokens_ = 0u;
     return {std::move(res.tokens), std::move(res.slot_probs)};
 }
 
@@ -734,6 +762,105 @@ std::vector<metal::TopKCandidate> Qwen4ExpDFlash2TargetAdapter::decode_topk_sing
 }
 
 double Qwen4ExpDFlash2TargetAdapter::expert_cache_hit_rate() const noexcept {
+    if (expert_cache_ == nullptr) {
+        return -1.0;
+    }
+    const auto st = expert_cache_->stats();
+    const std::uint64_t total = st.hits + st.misses;
+    return total > 0u ? st.hit_rate() : -1.0;
+}
+
+// --- Gemma4MoeDFlash2TargetAdapter (#401) -----------------------------------
+
+Gemma4MoeDFlash2TargetAdapter::Gemma4MoeDFlash2TargetAdapter(
+    Gemma4MoeRunner& runner,
+    ActivePrefixState& state,
+    RollbackKvFn rollback_kv_fn,
+    std::uint32_t max_verify_tokens,
+    const ExpertCache* expert_cache) noexcept
+    : runner_(runner),
+      state_(state),
+      rollback_kv_fn_(std::move(rollback_kv_fn)),
+      max_verify_tokens_(max_verify_tokens),
+      expert_cache_(expert_cache) {
+    // Prevent rejected draft rows from polluting the Expert Cache during verify.
+    runner_.set_verify_admit_cache(false);
+}
+
+std::uint32_t Gemma4MoeDFlash2TargetAdapter::current_seq_len() const noexcept {
+    return state_.current_seq_len;
+}
+
+void Gemma4MoeDFlash2TargetAdapter::forward_verify_batch(std::span<const std::int32_t> tokens,
+                                                         std::uint32_t start_pos) {
+    const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
+    if (max_verify_tokens_ > 0u && n > max_verify_tokens_) {
+        throw std::invalid_argument(
+            "Gemma4MoeDFlash2TargetAdapter::forward_verify_batch: batch exceeds max_verify_tokens");
+    }
+    last_verify_start_pos_ = start_pos;
+    last_verify_rows_ = n;
+    const auto res = runner_.verify_batch(tokens, state_, start_pos);
+    last_row_argmax_ = res.row_argmax;
+    last_verify_union_unique_ = res.verify_union_unique;
+}
+
+std::int32_t Gemma4MoeDFlash2TargetAdapter::greedy_at_row(std::uint32_t row) {
+    if (row >= last_row_argmax_.size()) {
+        throw std::out_of_range("Gemma4MoeDFlash2TargetAdapter::greedy_at_row: row out of range");
+    }
+    return last_row_argmax_[row];
+}
+
+std::vector<std::int32_t> Gemma4MoeDFlash2TargetAdapter::greedy_rows(std::uint32_t n_rows) {
+    if (n_rows > last_row_argmax_.size()) {
+        throw std::invalid_argument(
+            "Gemma4MoeDFlash2TargetAdapter::greedy_rows: n_rows exceeds last verify batch");
+    }
+    return std::vector<std::int32_t>(last_row_argmax_.begin(),
+                                     last_row_argmax_.begin() + static_cast<std::ptrdiff_t>(n_rows));
+}
+
+std::vector<metal::TopKCandidate> Gemma4MoeDFlash2TargetAdapter::topk_rows(std::uint32_t n_rows,
+                                                                           std::uint32_t top_k) {
+    return runner_.topk_verify_rows(n_rows, top_k);
+}
+
+std::size_t Gemma4MoeDFlash2TargetAdapter::admit_accepted_verify_experts(
+    std::uint32_t accepted_tokens, bool /*allow_bg_reload*/) {
+    return runner_.admit_accepted_verify_experts(accepted_tokens);
+}
+
+void Gemma4MoeDFlash2TargetAdapter::rollback_replay_to(std::uint32_t accepted_tokens) {
+    const std::uint32_t new_seq_len = last_verify_start_pos_ + accepted_tokens;
+    if (rollback_kv_fn_) {
+        rollback_kv_fn_(state_, new_seq_len);
+    }
+    state_.current_seq_len = new_seq_len;
+    runner_.rollback_hidden_taps(new_seq_len);
+}
+
+void Gemma4MoeDFlash2TargetAdapter::commit_replay() {
+    // Gemma-4 MoE has no recurrent SSM state; KV pages and taps are already
+    // positioned at the accepted prefix.
+}
+
+std::int32_t Gemma4MoeDFlash2TargetAdapter::decode_greedy_single(std::int32_t token,
+                                                                 std::uint32_t pos) {
+    const auto cands = runner_.decode_step(token, pos, state_, /*top_k=*/1u);
+    if (cands.empty()) {
+        throw std::runtime_error("Gemma4MoeDFlash2TargetAdapter: decode_step returned no candidates");
+    }
+    return static_cast<std::int32_t>(cands[0].token_id);
+}
+
+std::vector<metal::TopKCandidate> Gemma4MoeDFlash2TargetAdapter::decode_topk_single(
+    std::int32_t token, std::uint32_t pos, std::uint32_t top_k) {
+    const auto cands = runner_.decode_step(token, pos, state_, top_k);
+    return std::vector<metal::TopKCandidate>(cands.begin(), cands.end());
+}
+
+double Gemma4MoeDFlash2TargetAdapter::expert_cache_hit_rate() const noexcept {
     if (expert_cache_ == nullptr) {
         return -1.0;
     }

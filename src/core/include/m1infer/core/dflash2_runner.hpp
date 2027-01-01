@@ -13,7 +13,9 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace m1infer::core {
@@ -26,6 +28,7 @@ struct DFlash2Config {
     std::vector<std::uint32_t> target_layer_ids = {1, 6, 11, 16, 22, 27, 32, 37};
     std::uint32_t conv_kernel_size = 2;  // Two-tap grouped dynamic causal conv
     std::uint32_t conv_groups = 1;       // Number of channel groups sharing conv weights (divides d_model)
+    std::uint32_t conv_group_size = 0;   // Optional group width from `dflash.conv_group_size` (0 = unset)
     std::uint32_t selector_top_k = 16;   // Unary top-k candidates per draft slot
     std::uint32_t selector_rank = 256;   // Rank of pairwise transition codebooks A, B, H
     std::uint32_t n_layers = 6;
@@ -36,9 +39,12 @@ struct DFlash2Config {
     std::uint32_t d_ff = 6144;
     std::uint32_t vocab_size = 248320;
     std::uint32_t swa_window = 512;      // Bounded SWA KV ring capacity (256..512 recommended)
+    std::vector<bool> sliding_window_pattern; // Per-layer SWA enable flags (empty = uniform SWA)
     bool is_causal = true;               // True for causal draft attn (Qwen4); false for block-bidirectional (Qwen3.6)
     float rms_norm_eps = 1e-6f;
     float rope_freq_base = 1000000.0f;
+    float embedding_scale = 0.0f;        // Optional input embedding scale (Gemma-4: sqrt(d_model); 0 = unscaled)
+    float final_logit_softcapping = 0.0f;// Optional final logit softcap (Gemma-4: 30.0; 0 = disabled)
     std::string quantization = "q8_0";
 
     std::uint32_t max_draft_tokens() const noexcept {
@@ -51,6 +57,53 @@ struct DFlash2Config {
     // Parses DFlash 2 metadata from a .m1pack produced by scripts/convert_dflash2_pack.py.
     static DFlash2Config from_weight_pack(const weights::WeightPack& pack);
 };
+
+// Canonical architecture check for DFlash 2 weight packs / GGUF checkpoints.
+inline bool is_dflash2_architecture(std::string_view arch) noexcept {
+    return arch == "dflash" || arch == "dflash2";
+}
+
+inline bool is_dflash2_weight_pack(const weights::WeightPack& pack) noexcept {
+    return is_dflash2_architecture(pack.architecture());
+}
+
+// 32-byte aligned dense tensor byte total matching WeightPack / DFlash2 companion budgeting.
+inline std::uint64_t dflash2_aligned_weights_bytes(const weights::WeightPack& pack) noexcept {
+    std::uint64_t total = 0;
+    for (const auto& t : pack.dense_tensors()) {
+        total = ((total + 31ULL) / 32ULL) * 32ULL + t.byte_size;
+    }
+    return total;
+}
+
+// Per-layer attention window resolved against `cfg.sliding_window_pattern`.
+struct DFlash2LayerAttnWindow {
+    std::uint32_t kv_len = 0;
+    std::uint32_t ring_start = 0;
+    bool is_swa = true;
+};
+
+inline DFlash2LayerAttnWindow compute_dflash2_layer_attn_window(
+    const DFlash2Config& cfg,
+    std::uint32_t layer_idx,
+    std::uint32_t ring_capacity,
+    std::uint32_t avail_len,
+    std::uint32_t avail_ring_start) noexcept {
+    const bool layer_is_swa =
+        cfg.sliding_window_pattern.empty() ||
+        (layer_idx < cfg.sliding_window_pattern.size()
+             ? cfg.sliding_window_pattern[layer_idx]
+             : true);
+    const std::uint32_t capped = std::min(ring_capacity, avail_len);
+    const std::uint32_t layer_kv_len =
+        layer_is_swa ? std::min(cfg.swa_window, capped) : capped;
+    const std::uint32_t drop = capped - layer_kv_len;
+    const std::uint32_t layer_ring_start =
+        (drop > 0u && ring_capacity > 0u)
+            ? ((avail_ring_start + drop) % ring_capacity)
+            : avail_ring_start;
+    return {layer_kv_len, layer_ring_start, layer_is_swa};
+}
 
 // Borrowed raw buffer views from the target model pool (zero duplicate VRAM).
 struct SharedTargetViews {
@@ -251,6 +304,15 @@ public:
     DFlash2Runner& operator=(const DFlash2Runner&) = delete;
 
     const DFlash2Config& config() const noexcept { return cfg_; }
+    const SharedTargetViews& target_views() const noexcept { return target_views_; }
+    void set_selector_top_k(std::uint32_t k) {
+        if (k == 0u || k > max_selector_top_k_) {
+            throw std::invalid_argument(
+                "DFlash2Runner::set_selector_top_k: k must be in [1, " +
+                std::to_string(max_selector_top_k_) + "]");
+        }
+        cfg_.selector_top_k = k;
+    }
     std::uint64_t memory_bytes() const noexcept {
         return weights_reserved_ + selector_reserved_ + kv_reserved_ + scratch_reserved_;
     }
@@ -390,6 +452,7 @@ private:
     std::vector<std::uint16_t> selector_h_; // [d_model, selector_rank] F16
 
     std::uint32_t max_conv_mod_out_ = 0; // Max mod_proj output width across loaded layers
+    std::uint32_t max_selector_top_k_ = 0; // Capacity allocated for off_topk_cand_
     // Scratch offsets inside scratch_buf_.
     std::size_t off_tokens_ = 0;      // [M] uint32
     std::size_t off_taps_stage_ = 0;  // [num_taps * M * d_model] F16 (used by span overload)
