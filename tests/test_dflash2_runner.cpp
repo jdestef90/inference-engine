@@ -16,7 +16,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace m1infer::core;
@@ -615,4 +618,368 @@ TEST_CASE("DFlash2Kernels validates bounds on SWA and Q4_0 GEMV encoders") {
                     std::invalid_argument);
     CHECK_THROWS_AS(dfk.encode_gemv_batch_q4_0(cb, b, 0, b, 0, b, 0, 9, 32, 32, false),
                     std::invalid_argument);
+}
+
+namespace {
+
+// Minimal GGUF v3 fixture builder for testing exact Gemma-4 DFlash 2 headers.
+struct MiniGgufBuilder {
+    std::vector<std::uint8_t> buf;
+
+    void append_raw(const void* p, std::size_t n) {
+        const auto* b = static_cast<const std::uint8_t*>(p);
+        buf.insert(buf.end(), b, b + n);
+    }
+    template <typename T>
+    void write_pod(T v) {
+        append_raw(&v, sizeof(T));
+    }
+    void write_str(const std::string& s) {
+        write_pod<std::uint64_t>(s.size());
+        append_raw(s.data(), s.size());
+    }
+    void write_header(std::uint64_t n_tensors, std::uint64_t n_kv) {
+        write_pod<std::uint32_t>(0x46554747u); // "GGUF"
+        write_pod<std::uint32_t>(3u);
+        write_pod<std::uint64_t>(n_tensors);
+        write_pod<std::uint64_t>(n_kv);
+    }
+    void write_kv_str(const std::string& k, const std::string& v) {
+        write_str(k);
+        write_pod<std::uint32_t>(8u);
+        write_str(v);
+    }
+    void write_kv_u32(const std::string& k, std::uint32_t v) {
+        write_str(k);
+        write_pod<std::uint32_t>(4u);
+        write_pod<std::uint32_t>(v);
+    }
+    void write_kv_f32(const std::string& k, float v) {
+        write_str(k);
+        write_pod<std::uint32_t>(6u);
+        write_pod<float>(v);
+    }
+    void write_kv_i32_array(const std::string& k, const std::vector<std::int32_t>& vals) {
+        write_str(k);
+        write_pod<std::uint32_t>(9u);
+        write_pod<std::uint32_t>(5u); // Int32
+        write_pod<std::uint64_t>(vals.size());
+        for (const auto v : vals) write_pod<std::int32_t>(v);
+    }
+    void write_kv_bool_array(const std::string& k, const std::vector<bool>& vals) {
+        write_str(k);
+        write_pod<std::uint32_t>(9u);
+        write_pod<std::uint32_t>(7u); // Bool
+        write_pod<std::uint64_t>(vals.size());
+        for (const bool v : vals) write_pod<std::uint8_t>(v ? 1u : 0u);
+    }
+    void write_kv_str_array(const std::string& k, const std::vector<std::string>& vals) {
+        write_str(k);
+        write_pod<std::uint32_t>(9u);
+        write_pod<std::uint32_t>(8u); // String
+        write_pod<std::uint64_t>(vals.size());
+        for (const auto& v : vals) write_str(v);
+    }
+    void write_tensor_info(const std::string& name,
+                           const std::vector<std::uint64_t>& dims,
+                           m1infer::weights::GgmlType type,
+                           std::uint64_t offset) {
+        write_str(name);
+        write_pod<std::uint32_t>(static_cast<std::uint32_t>(dims.size()));
+        for (const auto d : dims) write_pod<std::uint64_t>(d);
+        write_pod<std::uint32_t>(static_cast<std::uint32_t>(type));
+        write_pod<std::uint64_t>(offset);
+    }
+    void pad_to(std::size_t align) {
+        while (buf.size() % align != 0u) buf.push_back(0u);
+    }
+};
+
+struct TempGgufFixture {
+    std::filesystem::path path;
+    TempGgufFixture(const std::string& name, const std::vector<std::uint8_t>& bytes)
+        : path(std::filesystem::temp_directory_path() / name) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        out.close();
+    }
+    ~TempGgufFixture() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
+std::vector<std::uint8_t> make_q4_0_bytes(std::size_t n_elem, float val = 0.0f) {
+    REQUIRE(n_elem % 32u == 0u);
+    const std::size_t n_blocks = n_elem / 32u;
+    std::vector<std::uint8_t> out(n_blocks * 18u, 0u);
+    const std::uint16_t d = f32_to_f16(val);
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        std::memcpy(out.data() + b * 18u, &d, sizeof(d));
+    }
+    return out;
+}
+
+// Writes a compact GGUF v3 mirroring the exact metadata keys, tensor names,
+// dimension order, and GGML types of oneiron-dev/gemma-4-26B-A4B-it-dflash2-Q4_0_D2.gguf.
+std::vector<std::uint8_t> build_gemma4_dflash2_fixture(
+    std::uint32_t d_model = 64u,
+    std::uint32_t d_ff = 128u,
+    std::uint32_t n_layers = 2u,
+    std::uint32_t n_q_heads = 4u,
+    std::uint32_t n_kv_heads = 2u,
+    std::uint32_t head_dim = 16u,
+    std::uint32_t block_size = 8u,
+    std::uint32_t conv_group_size = 16u,
+    std::uint32_t selector_rank = 16u,
+    std::uint32_t vocab_size = 32u,
+    const std::string& arch = "dflash") {
+    const std::vector<std::int32_t> target_layers = {2, 7, 12};
+    const std::uint32_t num_taps = static_cast<std::uint32_t>(target_layers.size());
+    const std::uint32_t q_dim = n_q_heads * head_dim;
+    const std::uint32_t kv_dim = n_kv_heads * head_dim;
+    const std::uint32_t conv_groups = d_model / conv_group_size;
+    const std::uint32_t conv_mod_out = 4u * conv_groups;
+
+    struct TensorSpec {
+        std::string name;
+        std::vector<std::uint64_t> dims;
+        m1infer::weights::GgmlType type;
+        std::vector<std::uint8_t> data;
+    };
+    std::vector<TensorSpec> tensors;
+    auto push_q4 = [&](const std::string& name, std::vector<std::uint64_t> dims) {
+        std::size_t n = 1;
+        for (auto d : dims) n *= static_cast<std::size_t>(d);
+        tensors.push_back({name, std::move(dims), m1infer::weights::GgmlType::Q4_0, make_q4_0_bytes(n, 0.01f)});
+    };
+    auto push_f16 = [&](const std::string& name, std::vector<std::uint64_t> dims, float fill = 0.01f) {
+        std::size_t n = 1;
+        for (auto d : dims) n *= static_cast<std::size_t>(d);
+        std::vector<std::uint16_t> h(n, f32_to_f16(fill));
+        std::vector<std::uint8_t> raw(n * 2u);
+        std::memcpy(raw.data(), h.data(), raw.size());
+        tensors.push_back({name, std::move(dims), m1infer::weights::GgmlType::F16, std::move(raw)});
+    };
+    auto push_f32 = [&](const std::string& name, std::vector<std::uint64_t> dims, float fill = 1.0f) {
+        std::size_t n = 1;
+        for (auto d : dims) n *= static_cast<std::size_t>(d);
+        std::vector<float> f(n, fill);
+        std::vector<std::uint8_t> raw(n * 4u);
+        std::memcpy(raw.data(), f.data(), raw.size());
+        tensors.push_back({name, std::move(dims), m1infer::weights::GgmlType::F32, std::move(raw)});
+    };
+
+    // Global tensors (exact names & dim order from reference header).
+    push_f32("enc.output_norm.weight", {d_model}, 1.0f);
+    push_q4("fc.weight", {static_cast<std::uint64_t>(num_taps) * d_model, d_model});
+    push_f32("output_norm.weight", {d_model}, 1.0f);
+    push_f16("selector_hidden.weight", {d_model, selector_rank}, 0.01f);
+    push_f16("selector_predecessor.weight", {selector_rank, vocab_size}, 0.01f);
+    push_f16("selector_successor.weight", {selector_rank, vocab_size}, 0.01f);
+
+    for (std::uint32_t l = 0; l < n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        push_f32(p + "attn_conv_base", {d_model, 2, 2}, 0.5f);
+        push_f16(p + "attn_conv_proj.weight", {d_model, conv_mod_out}, 0.01f);
+        push_q4(p + "attn_k.weight", {d_model, kv_dim});
+        push_f32(p + "attn_k_norm.weight", {head_dim}, 1.0f);
+        push_f32(p + "attn_norm.weight", {d_model}, 1.0f);
+        push_q4(p + "attn_output.weight", {q_dim, d_model});
+        push_q4(p + "attn_q.weight", {d_model, q_dim});
+        push_f32(p + "attn_q_norm.weight", {head_dim}, 1.0f);
+        push_q4(p + "attn_v.weight", {d_model, kv_dim});
+        push_f32(p + "ffn_conv_base", {d_model, 2, 2}, 0.5f);
+        push_f16(p + "ffn_conv_proj.weight", {d_model, conv_mod_out}, 0.01f);
+        push_q4(p + "ffn_down.weight", {d_ff, d_model});
+        push_q4(p + "ffn_gate.weight", {d_model, d_ff});
+        push_f32(p + "ffn_norm.weight", {d_model}, 1.0f);
+        push_q4(p + "ffn_up.weight", {d_model, d_ff});
+    }
+
+    std::vector<std::string> tokens(vocab_size);
+    for (std::uint32_t i = 0; i < vocab_size; ++i) tokens[i] = "t" + std::to_string(i);
+    std::vector<bool> swa_pattern(n_layers, true);
+    if (n_layers > 0u) swa_pattern.back() = false;
+
+    MiniGgufBuilder b;
+    b.write_header(tensors.size(), 21u);
+    b.write_kv_str("general.architecture", arch);
+    b.write_kv_u32("dflash.block_count", n_layers);
+    b.write_kv_u32("dflash.embedding_length", d_model);
+    b.write_kv_u32("dflash.feed_forward_length", d_ff);
+    b.write_kv_u32("dflash.attention.head_count", n_q_heads);
+    b.write_kv_u32("dflash.attention.head_count_kv", n_kv_heads);
+    b.write_kv_f32("dflash.rope.freq_base", 1000000.0f);
+    b.write_kv_f32("dflash.attention.layer_norm_rms_epsilon", 1e-6f);
+    b.write_kv_u32("dflash.attention.key_length", head_dim);
+    b.write_kv_u32("dflash.attention.value_length", head_dim);
+    b.write_kv_u32("dflash.block_size", block_size);
+    b.write_kv_u32("dflash.conv_kernel_size", 2u);
+    b.write_kv_u32("dflash.conv_group_size", conv_group_size);
+    b.write_kv_u32("dflash.selector_rank", selector_rank);
+    b.write_kv_u32("dflash.selector_top_k", 8u);
+    b.write_kv_f32("dflash.final_logit_softcapping", 30.0f);
+    b.write_kv_f32("dflash.embedding_scale", std::sqrt(static_cast<float>(d_model)));
+    b.write_kv_i32_array("dflash.target_layers", target_layers);
+    b.write_kv_u32("dflash.attention.sliding_window", 2048u);
+    b.write_kv_bool_array("dflash.attention.sliding_window_pattern", swa_pattern);
+    b.write_kv_u32("tokenizer.ggml.mask_token_id", 4u);
+    // Note: header kv count is 22 with tokenizer.ggml.tokens!
+    // Patch kv_count at offset 16.
+    const std::uint64_t kv_count = 22u;
+    std::memcpy(b.buf.data() + 16, &kv_count, sizeof(kv_count));
+    b.write_kv_str_array("tokenizer.ggml.tokens", tokens);
+
+    std::uint64_t cur_off = 0;
+    for (const auto& t : tensors) {
+        b.write_tensor_info(t.name, t.dims, t.type, cur_off);
+        cur_off += t.data.size();
+        cur_off = (cur_off + 31u) / 32u * 32u;
+    }
+    b.pad_to(32u);
+    for (const auto& t : tensors) {
+        b.append_raw(t.data.data(), t.data.size());
+        while ((b.buf.size() % 32u) != 0u) b.buf.push_back(0u);
+    }
+    return b.buf;
+}
+
+} // namespace
+
+TEST_CASE("DFlash2Config and DFlash2Runner load Gemma-4 dflash GGUF header (Q4_0_D2)") {
+    constexpr std::uint32_t d_model = 64u;
+    constexpr std::uint32_t d_ff = 128u;
+    constexpr std::uint32_t n_layers = 2u;
+    constexpr std::uint32_t vocab_size = 32u;
+    constexpr std::uint32_t block_size = 8u;
+
+    const auto bytes = build_gemma4_dflash2_fixture(
+        d_model, d_ff, n_layers, 4u, 2u, 16u, block_size, 16u, 16u, vocab_size, "dflash");
+    TempGgufFixture tmp("m1infer_gemma4_dflash2_fixture.gguf", bytes);
+
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = DFlash2Config::from_weight_pack(pack);
+
+    CHECK(cfg.n_layers == n_layers);
+    CHECK(cfg.d_model == d_model);
+    CHECK(cfg.d_ff == d_ff);
+    CHECK(cfg.n_q_heads == 4u);
+    CHECK(cfg.n_kv_heads == 2u);
+    CHECK(cfg.head_dim == 16u);
+    CHECK(cfg.block_size == block_size);
+    CHECK(cfg.mask_token_id == 4u);
+    CHECK(cfg.conv_kernel_size == 2u);
+    CHECK(cfg.conv_group_size == 16u);
+    CHECK(cfg.conv_groups == d_model / 16u);
+    CHECK(cfg.selector_rank == 16u);
+    CHECK(cfg.selector_top_k == 8u);
+    CHECK(cfg.vocab_size == vocab_size);
+    CHECK(cfg.target_layer_ids == std::vector<std::uint32_t>{2u, 7u, 12u});
+    CHECK(cfg.swa_window == 2048u);
+    CHECK(cfg.final_logit_softcapping == doctest::Approx(30.0f));
+    CHECK(cfg.embedding_scale == doctest::Approx(std::sqrt(static_cast<float>(d_model))));
+    CHECK(cfg.sliding_window_pattern == std::vector<bool>{true, false});
+
+    const auto embd_f16 = to_f16_vec(make_random_vec(vocab_size * d_model, 0.2f, 700u));
+    ZeroCopyBuffer target_buf(embd_f16.size() * 2);
+    std::memcpy(target_buf.contents(), embd_f16.data(), embd_f16.size() * 2);
+
+    SharedTargetViews views;
+    views.token_embd_buf = target_buf.native_buffer();
+    views.token_embd_type = QuantType::F16;
+    views.output_buf = target_buf.native_buffer();
+    views.output_type = QuantType::F16;
+    views.vocab_size = vocab_size;
+    views.d_model = d_model;
+
+    MemoryLedger ledger(1.0);
+    {
+        DFlash2RunnerOptions opts;
+        opts.no_shader_cache = true;
+        DFlash2Runner runner(pack, views, &ledger, opts);
+        CHECK(runner.weights_bytes() > 0u);
+        CHECK(ledger.reserved_bytes(LedgerCategory::Weights) == runner.weights_bytes());
+
+        const auto tap_f16 = to_f16_vec(make_random_vec(cfg.num_taps() * 4u * d_model, 0.25f, 701u));
+        const auto res = runner.draft_block(2, tap_f16, 4u, 0u, 4u);
+        REQUIRE(res.tokens.size() == 4u);
+        for (const auto tok : res.tokens) {
+            CHECK(tok >= 0);
+            CHECK(static_cast<std::uint32_t>(tok) < vocab_size);
+        }
+    }
+    CHECK(ledger.reserved_bytes() == 0u);
+}
+
+TEST_CASE("DFlash2 loader rejects wrong architecture, vocab mismatch, d_model mismatch, and bad conv_group_size") {
+    // 1. Wrong architecture (gemma4-assistant checkpoint instead of dflash drafter).
+    {
+        const auto bytes = build_gemma4_dflash2_fixture(
+            64u, 128u, 1u, 4u, 2u, 16u, 8u, 16u, 16u, 32u, "gemma4-assistant");
+        TempGgufFixture tmp("m1infer_dflash2_wrong_arch.gguf", bytes);
+        const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+        CHECK_THROWS_WITH_AS(DFlash2Config::from_weight_pack(pack),
+                             doctest::Contains("gemma4-assistant"),
+                             std::invalid_argument);
+    }
+
+    // 2. Vocabulary mismatch against SharedTargetViews.
+    {
+        const auto bytes = build_gemma4_dflash2_fixture(
+            64u, 128u, 1u, 4u, 2u, 16u, 8u, 16u, 16u, 32u, "dflash");
+        TempGgufFixture tmp("m1infer_dflash2_bad_vocab.gguf", bytes);
+        const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+        ZeroCopyBuffer target_buf(32u * 64u * 2u);
+        SharedTargetViews views;
+        views.token_embd_buf = target_buf.native_buffer();
+        views.output_buf = target_buf.native_buffer();
+        views.vocab_size = 64u; // mismatch vs 32
+        views.d_model = 64u;
+        MemoryLedger ledger(1.0);
+        DFlash2RunnerOptions opts;
+        opts.no_shader_cache = true;
+        CHECK_THROWS_WITH_AS(DFlash2Runner(pack, views, &ledger, opts),
+                             doctest::Contains("vocab_size"),
+                             std::invalid_argument);
+        CHECK(ledger.reserved_bytes() == 0u);
+    }
+
+    // 3. d_model mismatch against SharedTargetViews.
+    {
+        const auto bytes = build_gemma4_dflash2_fixture(
+            64u, 128u, 1u, 4u, 2u, 16u, 8u, 16u, 16u, 32u, "dflash");
+        TempGgufFixture tmp("m1infer_dflash2_bad_dmodel.gguf", bytes);
+        const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+        ZeroCopyBuffer target_buf(32u * 128u * 2u);
+        SharedTargetViews views;
+        views.token_embd_buf = target_buf.native_buffer();
+        views.output_buf = target_buf.native_buffer();
+        views.vocab_size = 32u;
+        views.d_model = 128u; // mismatch vs 64
+        MemoryLedger ledger(1.0);
+        DFlash2RunnerOptions opts;
+        opts.no_shader_cache = true;
+        CHECK_THROWS_WITH_AS(DFlash2Runner(pack, views, &ledger, opts),
+                             doctest::Contains("d_model"),
+                             std::invalid_argument);
+        CHECK(ledger.reserved_bytes() == 0u);
+    }
+
+    // 4. conv_group_size not dividing d_model.
+    {
+        MiniGgufBuilder b;
+        b.write_header(0u, 3u);
+        b.write_kv_str("general.architecture", "dflash");
+        b.write_kv_u32("dflash.embedding_length", 64u);
+        b.write_kv_u32("dflash.conv_group_size", 12u);
+        b.pad_to(32u);
+        TempGgufFixture bad_tmp("m1infer_dflash2_bad_conv_gs2.gguf", b.buf);
+        const auto pack = m1infer::weights::WeightPack::open(bad_tmp.path);
+        CHECK_THROWS_WITH_AS(DFlash2Config::from_weight_pack(pack),
+                             doctest::Contains("conv_group_size"),
+                             std::invalid_argument);
+    }
 }

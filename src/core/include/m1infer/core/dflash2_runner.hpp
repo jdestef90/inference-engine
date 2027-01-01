@@ -26,6 +26,7 @@ struct DFlash2Config {
     std::vector<std::uint32_t> target_layer_ids = {1, 6, 11, 16, 22, 27, 32, 37};
     std::uint32_t conv_kernel_size = 2;  // Two-tap grouped dynamic causal conv
     std::uint32_t conv_groups = 1;       // Number of channel groups sharing conv weights (divides d_model)
+    std::uint32_t conv_group_size = 0;   // Optional group width from `dflash.conv_group_size` (0 = unset)
     std::uint32_t selector_top_k = 16;   // Unary top-k candidates per draft slot
     std::uint32_t selector_rank = 256;   // Rank of pairwise transition codebooks A, B, H
     std::uint32_t n_layers = 6;
@@ -36,9 +37,12 @@ struct DFlash2Config {
     std::uint32_t d_ff = 6144;
     std::uint32_t vocab_size = 248320;
     std::uint32_t swa_window = 512;      // Bounded SWA KV ring capacity (256..512 recommended)
+    std::vector<bool> sliding_window_pattern; // Per-layer SWA enable flags (empty = uniform SWA)
     bool is_causal = true;               // True for causal draft attn (Qwen4); false for block-bidirectional (Qwen3.6)
     float rms_norm_eps = 1e-6f;
     float rope_freq_base = 1000000.0f;
+    float embedding_scale = 0.0f;        // Optional input embedding scale (Gemma-4: sqrt(d_model); 0 = unscaled)
+    float final_logit_softcapping = 0.0f;// Optional final logit softcap (Gemma-4: 30.0; 0 = disabled)
     std::string quantization = "q8_0";
 
     std::uint32_t max_draft_tokens() const noexcept {
