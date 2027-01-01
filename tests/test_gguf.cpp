@@ -360,3 +360,28 @@ TEST_CASE("GgufFile aggregates split GGUF shards from the first shard") {
     CHECK(c->file_offset == shard1_data);
     CHECK(gguf.shard_path(1).filename() == "m1infer_split-00002-of-00002.gguf");
 }
+
+TEST_CASE("GgufFile accepts dflash architecture with Q4_0 tensors") {
+    GgufBuilder b;
+    b.write_header(3, 3, 2);
+    b.write_kv_string("general.architecture", "dflash");
+    b.write_kv_u32("dflash.block_count", 5);
+    b.write_tensor_info("fc.weight", {32, 4}, GgmlType::Q4_0, 0);
+    b.write_tensor_info("selector_predecessor.weight", {16, 8}, GgmlType::F16, 4 * 18);
+    b.write_tensor_info("enc.output_norm.weight", {32}, GgmlType::F32, 4 * 18 + 16 * 8 * 2);
+    b.pad_to(32);
+    b.append_zero_bytes(4 * 18 + 16 * 8 * 2 + 32 * 4);
+
+    TempFile tmp("m1infer_dflash_q4_0.gguf", b.buf);
+    GgufFile gguf = GgufFile::open(tmp.path);
+
+    CHECK(gguf.architecture() == "dflash");
+    CHECK(gguf.get_u32("dflash.block_count") == 5);
+    REQUIRE(gguf.find_tensor("fc.weight") != nullptr);
+    CHECK(gguf.find_tensor("fc.weight")->type == GgmlType::Q4_0);
+    CHECK(gguf.find_tensor("fc.weight")->byte_size == 4 * 18);
+    REQUIRE(gguf.find_tensor("selector_predecessor.weight") != nullptr);
+    CHECK(gguf.find_tensor("selector_predecessor.weight")->type == GgmlType::F16);
+    REQUIRE(gguf.find_tensor("enc.output_norm.weight") != nullptr);
+    CHECK(gguf.find_tensor("enc.output_norm.weight")->type == GgmlType::F32);
+}
