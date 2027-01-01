@@ -165,47 +165,121 @@ std::vector<std::uint8_t> read_dense_tensor_bytes(const weights::WeightPack& pac
 // ---------------------------------------------------------------------------
 
 DFlash2Config DFlash2Config::from_weight_pack(const weights::WeightPack& pack) {
+    const std::string& arch = pack.architecture();
+    if (!arch.empty() && arch != "dflash" && arch != "dflash2") {
+        throw std::invalid_argument(
+            "DFlash2Config::from_weight_pack: expected architecture 'dflash' or 'dflash2', got '" +
+            arch + "'");
+    }
+
+    auto get_u32_any = [&](std::initializer_list<std::string_view> keys, std::uint32_t& out) {
+        for (const auto k : keys) {
+            if (pack.has_kv(k)) {
+                out = pack.get_u32(k);
+                return true;
+            }
+        }
+        return false;
+    };
+    auto get_f32_any = [&](std::initializer_list<std::string_view> keys, float& out) {
+        for (const auto k : keys) {
+            if (pack.has_kv(k)) {
+                out = pack.get_f32(k);
+                return true;
+            }
+        }
+        return false;
+    };
+
     DFlash2Config cfg;
-    if (pack.has_kv("dflash2.block_size")) cfg.block_size = pack.get_u32("dflash2.block_size");
-    if (pack.has_kv("dflash2.mask_token_id")) cfg.mask_token_id = pack.get_u32("dflash2.mask_token_id");
-    if (pack.has_kv("dflash2.conv_kernel_size")) cfg.conv_kernel_size = pack.get_u32("dflash2.conv_kernel_size");
-    if (pack.has_kv("dflash2.conv_groups")) cfg.conv_groups = pack.get_u32("dflash2.conv_groups");
-    if (pack.has_kv("dflash2.selector_top_k")) cfg.selector_top_k = pack.get_u32("dflash2.selector_top_k");
-    if (pack.has_kv("dflash2.selector_rank")) cfg.selector_rank = pack.get_u32("dflash2.selector_rank");
-    if (pack.has_kv("dflash2.block_count")) cfg.n_layers = pack.get_u32("dflash2.block_count");
-    if (pack.has_kv("dflash2.embedding_length")) cfg.d_model = pack.get_u32("dflash2.embedding_length");
-    if (pack.has_kv("dflash2.attention.head_count")) cfg.n_q_heads = pack.get_u32("dflash2.attention.head_count");
-    if (pack.has_kv("dflash2.attention.head_count_kv")) cfg.n_kv_heads = pack.get_u32("dflash2.attention.head_count_kv");
-    if (pack.has_kv("dflash2.attention.key_length")) {
-        cfg.head_dim = pack.get_u32("dflash2.attention.key_length");
-    } else if (cfg.n_q_heads > 0) {
+    get_u32_any({"dflash2.block_size", "dflash.block_size"}, cfg.block_size);
+    get_u32_any({"dflash2.mask_token_id", "dflash.mask_token_id", "tokenizer.ggml.mask_token_id"},
+                cfg.mask_token_id);
+    get_u32_any({"dflash2.conv_kernel_size", "dflash.conv_kernel_size"}, cfg.conv_kernel_size);
+    get_u32_any({"dflash2.selector_top_k", "dflash.selector_top_k"}, cfg.selector_top_k);
+    get_u32_any({"dflash2.selector_rank", "dflash.selector_rank"}, cfg.selector_rank);
+    get_u32_any({"dflash2.block_count", "dflash.block_count"}, cfg.n_layers);
+    get_u32_any({"dflash2.embedding_length", "dflash.embedding_length"}, cfg.d_model);
+    get_u32_any({"dflash2.attention.head_count", "dflash.attention.head_count"}, cfg.n_q_heads);
+    get_u32_any({"dflash2.attention.head_count_kv", "dflash.attention.head_count_kv"}, cfg.n_kv_heads);
+    if (!get_u32_any({"dflash2.attention.key_length", "dflash.attention.key_length"}, cfg.head_dim) &&
+        cfg.n_q_heads > 0u) {
         cfg.head_dim = cfg.d_model / cfg.n_q_heads;
     }
-    if (pack.has_kv("dflash2.feed_forward_length")) cfg.d_ff = pack.get_u32("dflash2.feed_forward_length");
-    if (pack.has_kv("dflash2.vocab_size")) cfg.vocab_size = pack.get_u32("dflash2.vocab_size");
-    if (pack.has_kv("dflash2.sliding_window")) {
-        cfg.swa_window = std::max(256u, pack.get_u32("dflash2.sliding_window"));
+    get_u32_any({"dflash2.feed_forward_length", "dflash.feed_forward_length"}, cfg.d_ff);
+
+    // Conv groups: accept explicit group count (`dflash2.conv_groups`) or
+    // per-group channel width (`dflash.conv_group_size`, used by Gemma-4 DFlash 2 GGUF).
+    const bool has_conv_groups = get_u32_any({"dflash2.conv_groups", "dflash.conv_groups"}, cfg.conv_groups);
+    std::uint32_t conv_gs = 0u;
+    if (get_u32_any({"dflash.conv_group_size", "dflash2.conv_group_size"}, conv_gs)) {
+        if (conv_gs == 0u || (cfg.d_model % conv_gs) != 0u) {
+            throw std::invalid_argument(
+                "DFlash2Config::from_weight_pack: dflash.conv_group_size (" +
+                std::to_string(conv_gs) + ") must be > 0 and divide d_model (" +
+                std::to_string(cfg.d_model) + ")");
+        }
+        cfg.conv_group_size = conv_gs;
+        if (!has_conv_groups) {
+            cfg.conv_groups = cfg.d_model / conv_gs;
+        }
     }
-    if (pack.has_kv("dflash2.attention.layer_norm_rms_epsilon")) {
-        cfg.rms_norm_eps = pack.get_f32("dflash2.attention.layer_norm_rms_epsilon");
+
+    // Vocab size: explicit KV -> tokenizer token array length -> selector codebook dims[1].
+    if (!get_u32_any({"dflash2.vocab_size", "dflash.vocab_size"}, cfg.vocab_size)) {
+        if (const auto* tok_kv = pack.find_kv("tokenizer.ggml.tokens")) {
+            if (const auto* toks = std::get_if<std::vector<std::string>>(&tok_kv->data);
+                toks != nullptr && !toks->empty()) {
+                cfg.vocab_size = static_cast<std::uint32_t>(toks->size());
+            }
+        } else if (const auto* pred = find_first_tensor(
+                       pack, {"selector_predecessor.weight", "candidate_selector.predecessor_codebook"})) {
+            if (pred->n_dims >= 2u && pred->dims[1] > 0u) {
+                cfg.vocab_size = static_cast<std::uint32_t>(pred->dims[1]);
+            }
+        }
     }
-    if (pack.has_kv("dflash2.rope.freq_base")) {
-        cfg.rope_freq_base = pack.get_f32("dflash2.rope.freq_base");
+
+    std::uint32_t swa = 0u;
+    if (get_u32_any({"dflash2.sliding_window", "dflash.attention.sliding_window"}, swa)) {
+        cfg.swa_window = std::max(256u, swa);
     }
-    if (pack.has_kv("dflash2.is_causal")) {
-        cfg.is_causal = pack.get_u32("dflash2.is_causal") != 0u;
+    if (const auto* swp_kv = pack.find_kv("dflash.attention.sliding_window_pattern")) {
+        if (const auto* flags = std::get_if<std::vector<std::uint8_t>>(&swp_kv->data)) {
+            cfg.sliding_window_pattern.clear();
+            cfg.sliding_window_pattern.reserve(flags->size());
+            for (const auto f : *flags) {
+                cfg.sliding_window_pattern.push_back(f != 0u);
+            }
+        }
+    }
+    get_f32_any({"dflash2.attention.layer_norm_rms_epsilon", "dflash.attention.layer_norm_rms_epsilon"},
+                cfg.rms_norm_eps);
+    get_f32_any({"dflash2.rope.freq_base", "dflash.rope.freq_base"}, cfg.rope_freq_base);
+    get_f32_any({"dflash.embedding_scale", "dflash2.embedding_scale"}, cfg.embedding_scale);
+    get_f32_any({"dflash.final_logit_softcapping", "dflash2.final_logit_softcapping"},
+                cfg.final_logit_softcapping);
+
+    std::uint32_t causal_u32 = cfg.is_causal ? 1u : 0u;
+    if (get_u32_any({"dflash2.is_causal", "dflash.is_causal"}, causal_u32)) {
+        cfg.is_causal = causal_u32 != 0u;
     }
     if (pack.has_kv("dflash2.quantization")) {
         cfg.quantization = pack.get_string("dflash2.quantization");
+    } else if (pack.has_kv("dflash.quantization")) {
+        cfg.quantization = pack.get_string("dflash.quantization");
     }
-    if (const auto* kv = pack.find_kv("dflash2.target_layer_ids")) {
-        cfg.target_layer_ids.clear();
-        if (const auto* u32s = std::get_if<std::vector<std::uint32_t>>(&kv->data)) {
-            cfg.target_layer_ids = *u32s;
-        } else if (const auto* i32s = std::get_if<std::vector<std::int32_t>>(&kv->data)) {
-            for (const auto v : *i32s) {
-                cfg.target_layer_ids.push_back(static_cast<std::uint32_t>(v));
+    for (const std::string_view key : {"dflash2.target_layer_ids", "dflash.target_layers"}) {
+        if (const auto* kv = pack.find_kv(key)) {
+            cfg.target_layer_ids.clear();
+            if (const auto* u32s = std::get_if<std::vector<std::uint32_t>>(&kv->data)) {
+                cfg.target_layer_ids = *u32s;
+            } else if (const auto* i32s = std::get_if<std::vector<std::int32_t>>(&kv->data)) {
+                for (const auto v : *i32s) {
+                    cfg.target_layer_ids.push_back(static_cast<std::uint32_t>(v));
+                }
             }
+            break;
         }
     }
     return cfg;
@@ -494,6 +568,18 @@ DFlash2Runner::DFlash2Runner(const weights::WeightPack& pack,
     if (!target_views_.valid()) {
         throw std::invalid_argument("DFlash2Runner: invalid SharedTargetViews");
     }
+    if (target_views_.vocab_size != cfg_.vocab_size) {
+        throw std::invalid_argument(
+            "DFlash2Runner: vocab_size mismatch between drafter checkpoint (" +
+            std::to_string(cfg_.vocab_size) + ") and target model (" +
+            std::to_string(target_views_.vocab_size) + ")");
+    }
+    if (target_views_.d_model != cfg_.d_model) {
+        throw std::invalid_argument(
+            "DFlash2Runner: d_model mismatch between drafter checkpoint (" +
+            std::to_string(cfg_.d_model) + ") and target model (" +
+            std::to_string(target_views_.d_model) + ")");
+    }
     if (opts.swa_window_override > 0u) {
         cfg_.swa_window = opts.swa_window_override;
     } else if (cfg_.swa_window > 512u) {
@@ -548,7 +634,7 @@ DFlash2Runner::DFlash2Runner(const weights::WeightPack& pack,
 
         layers_.resize(cfg_.n_layers);
         add_tensor(find_first_tensor(pack, {"fc.weight", "model.fc.weight", "hidden_proj.weight"}), &fc_weight_);
-        add_tensor(find_first_tensor(pack, {"fc_norm.weight", "model.fc_norm.weight", "hidden_norm.weight"}), &fc_norm_, true);
+        add_tensor(find_first_tensor(pack, {"fc_norm.weight", "model.fc_norm.weight", "hidden_norm.weight", "enc.output_norm.weight"}), &fc_norm_, true);
         add_tensor(find_first_tensor(pack, {"norm.weight", "model.norm.weight", "output_norm.weight"}), &final_norm_, true);
 
         for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
@@ -568,15 +654,17 @@ DFlash2Runner::DFlash2Runner(const weights::WeightPack& pack,
             add_tensor(find_first_tensor(pack, {p_hf + "mlp.up_proj.weight", p_raw + "mlp.up_proj.weight", p_gg + "ffn_up.weight"}), &lr.ffn_up);
             add_tensor(find_first_tensor(pack, {p_hf + "mlp.down_proj.weight", p_raw + "mlp.down_proj.weight", p_gg + "ffn_down.weight"}), &lr.ffn_down);
 
-            auto bind_conv = [&](ConvRefs& c, const std::string& tag, const std::string& alt_tag, std::uint32_t site) {
+            auto bind_conv = [&](ConvRefs& c, const std::string& tag, const std::string& alt_tag, const std::string& gg_tag, std::uint32_t site) {
                 const auto* db = find_first_tensor(pack, {
                     p_hf + tag + ".base_kernel", p_raw + tag + ".base_kernel",
                     p_hf + alt_tag + ".base_kernel", p_raw + alt_tag + ".base_kernel",
-                    p_hf + tag + ".kernel", p_gg + tag + ".weight"});
+                    p_hf + tag + ".kernel", p_gg + tag + ".weight",
+                    p_gg + gg_tag + "_base"});
                 const auto* dm = find_first_tensor(pack, {
                     p_hf + tag + ".mod_proj.weight", p_raw + tag + ".mod_proj.weight",
                     p_hf + alt_tag + ".kernel_projection.weight", p_raw + alt_tag + ".kernel_projection.weight",
-                    p_hf + tag + ".proj.weight", p_gg + tag + "_proj.weight"});
+                    p_hf + tag + ".proj.weight", p_gg + tag + "_proj.weight",
+                    p_gg + gg_tag + "_proj.weight"});
                 add_tensor(db, &c.base_w);
                 add_tensor(dm, &c.mod_proj);
                 if (db && dm) {
@@ -594,19 +682,44 @@ DFlash2Runner::DFlash2Runner(const weights::WeightPack& pack,
                     }
                 }
             };
-            bind_conv(lr.pre_attn_conv, "pre_attn_conv", "attention_conv", 0u);
-            bind_conv(lr.post_attn_conv, "post_attn_conv", "attention_conv", 1u);
-            bind_conv(lr.pre_mlp_conv, "pre_mlp_conv", "mlp_conv", 0u);
-            bind_conv(lr.post_mlp_conv, "post_mlp_conv", "mlp_conv", 1u);
+            bind_conv(lr.pre_attn_conv, "pre_attn_conv", "attention_conv", "attn_conv", 0u);
+            bind_conv(lr.post_attn_conv, "post_attn_conv", "attention_conv", "attn_conv", 1u);
+            bind_conv(lr.pre_mlp_conv, "pre_mlp_conv", "mlp_conv", "ffn_conv", 0u);
+            bind_conv(lr.post_mlp_conv, "post_mlp_conv", "mlp_conv", "ffn_conv", 1u);
         }
 
         // Load optional CPU selector codebooks (A, B, H) in FP16 and account them in MemoryLedger.
         const auto* desc_a = find_first_tensor(pack, {
-            "candidate_selector.predecessor_codebook", "selector.A.weight", "selector.a", "selector_a.weight"});
+            "candidate_selector.predecessor_codebook", "selector_predecessor.weight",
+            "selector.A.weight", "selector.a", "selector_a.weight"});
         const auto* desc_b = find_first_tensor(pack, {
-            "candidate_selector.successor_codebook", "selector.B.weight", "selector.b", "selector_b.weight"});
+            "candidate_selector.successor_codebook", "selector_successor.weight",
+            "selector.B.weight", "selector.b", "selector_b.weight"});
         const auto* desc_h = find_first_tensor(pack, {
-            "candidate_selector.hidden_projection.weight", "selector.H.weight", "selector.h", "selector_h.weight"});
+            "candidate_selector.hidden_projection.weight", "selector_hidden.weight",
+            "selector.H.weight", "selector.h", "selector_h.weight"});
+        if (cfg_.selector_rank > 0u) {
+            const std::size_t expect_ab = static_cast<std::size_t>(cfg_.vocab_size) * cfg_.selector_rank;
+            const std::size_t expect_h = static_cast<std::size_t>(cfg_.d_model) * cfg_.selector_rank;
+            if (desc_a && tensor_elem_count(*desc_a) != expect_ab) {
+                throw std::invalid_argument(
+                    "DFlash2Runner: selector predecessor codebook element count mismatch (" +
+                    std::to_string(tensor_elem_count(*desc_a)) + " vs expected " +
+                    std::to_string(expect_ab) + ")");
+            }
+            if (desc_b && tensor_elem_count(*desc_b) != expect_ab) {
+                throw std::invalid_argument(
+                    "DFlash2Runner: selector successor codebook element count mismatch (" +
+                    std::to_string(tensor_elem_count(*desc_b)) + " vs expected " +
+                    std::to_string(expect_ab) + ")");
+            }
+            if (desc_h && tensor_elem_count(*desc_h) != expect_h) {
+                throw std::invalid_argument(
+                    "DFlash2Runner: selector hidden projection element count mismatch (" +
+                    std::to_string(tensor_elem_count(*desc_h)) + " vs expected " +
+                    std::to_string(expect_h) + ")");
+            }
+        }
         const std::uint64_t sel_bytes =
             ((desc_a ? tensor_elem_count(*desc_a) : 0u) +
              (desc_b ? tensor_elem_count(*desc_b) : 0u) +
@@ -653,6 +766,18 @@ DFlash2Runner::DFlash2Runner(const DFlash2Config& cfg,
       ledger_(ledger) {
     if (!target_views_.valid()) {
         throw std::invalid_argument("DFlash2Runner: invalid SharedTargetViews");
+    }
+    if (target_views_.vocab_size != cfg_.vocab_size) {
+        throw std::invalid_argument(
+            "DFlash2Runner: vocab_size mismatch between drafter checkpoint (" +
+            std::to_string(cfg_.vocab_size) + ") and target model (" +
+            std::to_string(target_views_.vocab_size) + ")");
+    }
+    if (target_views_.d_model != cfg_.d_model) {
+        throw std::invalid_argument(
+            "DFlash2Runner: d_model mismatch between drafter checkpoint (" +
+            std::to_string(cfg_.d_model) + ") and target model (" +
+            std::to_string(target_views_.d_model) + ")");
     }
     if (opts.swa_window_override > 0u) {
         cfg_.swa_window = opts.swa_window_override;

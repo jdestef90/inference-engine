@@ -342,7 +342,8 @@ bool is_supported_v1_quant(GgmlType type) {
 
 bool is_supported_architecture(std::string_view arch) {
     return arch == "qwen2" || arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp" ||
-           arch == "gemma4" || arch == "gemma4-assistant";
+           arch == "gemma4" || arch == "gemma4-assistant" ||
+           arch == "dflash" || arch == "dflash2";
 }
 
 bool is_supported_quant_for(std::string_view arch, GgmlType type) {
@@ -353,8 +354,9 @@ bool is_supported_quant_for(std::string_view arch, GgmlType type) {
     if (arch == "qwen4exp" && type == GgmlType::BF16) {
         return true;
     }
-    // gemma4-assistant draft models run single-token GEMV decode and may be Q4_0.
-    return arch == "gemma4-assistant" && type == GgmlType::Q4_0;
+    // gemma4-assistant and dflash/dflash2 draft models may store linear projections as Q4_0.
+    return (arch == "gemma4-assistant" || arch == "dflash" || arch == "dflash2") &&
+           type == GgmlType::Q4_0;
 }
 
 std::pair<std::uint64_t, std::uint64_t> ggml_type_layout(GgmlType type) {
