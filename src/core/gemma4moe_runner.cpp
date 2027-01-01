@@ -1937,6 +1937,7 @@ Gemma4VerifyResult Gemma4MoeRunner::verify_batch(std::span<const std::int32_t> t
     Gemma4VerifyResult res;
     res.row_argmax.resize(m);
     res.row_h_nextn_f16.resize(m);
+    res.verify_union_unique = last_verify_union_unique_;
     const auto* h_ptr = reinterpret_cast<const std::uint16_t*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_verify_h_);
     const auto* topk = reinterpret_cast<const metal::TopKCandidate*>(

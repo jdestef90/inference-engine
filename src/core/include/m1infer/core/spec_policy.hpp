@@ -183,6 +183,11 @@ struct SpecDecodeStats {
     double verify_ms = 0.0;
     double rollback_ms = 0.0;
     std::uint32_t final_k = 0;
+    // MoE speculative verify telemetry (ticket #397).
+    std::uint64_t verify_union_unique = 0;
+    std::uint64_t verify_union_steps = 0;
+    double expert_cache_hit_rate = -1.0;          // < 0 means unavailable
+    double baseline_expert_cache_hit_rate = -1.0; // < 0 means unavailable
 
     void record_round(std::uint32_t offered,
                       std::uint32_t accepted_in_round,
@@ -192,6 +197,25 @@ struct SpecDecodeStats {
                       double round_draft_ms = 0.0,
                       double round_verify_ms = 0.0,
                       double round_rollback_ms = 0.0) noexcept;
+
+    void record_verify_union(std::uint64_t unique_experts) noexcept {
+        verify_union_unique += unique_experts;
+        ++verify_union_steps;
+    }
+    double mean_verify_union_unique() const noexcept {
+        return verify_union_steps > 0
+                   ? static_cast<double>(verify_union_unique) /
+                         static_cast<double>(verify_union_steps)
+                   : 0.0;
+    }
+    bool has_expert_cache_hit_rate_delta() const noexcept {
+        return expert_cache_hit_rate >= 0.0 && baseline_expert_cache_hit_rate >= 0.0;
+    }
+    double expert_cache_hit_rate_delta() const noexcept {
+        return has_expert_cache_hit_rate_delta()
+                   ? (expert_cache_hit_rate - baseline_expert_cache_hit_rate)
+                   : 0.0;
+    }
 
     double accept_rate() const noexcept {
         return drafted > 0 ? static_cast<double>(accepted) / static_cast<double>(drafted) : 0.0;

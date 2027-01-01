@@ -482,6 +482,16 @@ ModelEntry parse_registry_entry(const std::string& id, const json& obj) {
     } else if (obj.contains("ctx_size") && obj["ctx_size"].is_number_unsigned()) {
         entry.context_tokens = obj["ctx_size"].get<std::uint32_t>();
     }
+    if (obj.contains("spec_k")) {
+        if (!obj["spec_k"].is_number_unsigned()) {
+            throw std::runtime_error("models.json: entry '" + id + "' field 'spec_k' must be a positive integer");
+        }
+        const auto k = obj["spec_k"].get<std::uint32_t>();
+        if (k == 0u) {
+            throw std::runtime_error("models.json: entry '" + id + "' field 'spec_k' must be >= 1");
+        }
+        entry.spec_k = k;
+    }
     entry.defaults = parse_registry_sampling(obj);
     return entry;
 }
