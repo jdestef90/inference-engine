@@ -124,6 +124,51 @@ inline float4 load_act4_f32(device const void* buf, uint idx, bool is_f16) {
         reinterpret_cast<device const float*>(buf) + idx);
 }
 
+kernel void gemv_q4_0(device const block_q4_0* W [[buffer(0)]],
+                      device const void* x [[buffer(1)]],
+                      device void* y [[buffer(2)]],
+                      constant GemvParams& p [[buffer(3)]],
+                      uint tgpig [[threadgroup_position_in_grid]],
+                      uint tiisg [[thread_index_in_simdgroup]],
+                      uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgpig * GEMV_NSG + sgitg) * GEMV_NR;
+    if (row0 >= p.N) {
+        return;
+    }
+
+    const bool x_f16 = (p.flags & 1u) != 0;
+    const bool y_f16 = (p.flags & 2u) != 0;
+    const uint nb = p.K / QK4_0;
+    const uint nr = min(uint(GEMV_NR), p.N - row0);
+
+    const uint ib_local = tiisg >> 2;
+    const uint t4 = tiisg & 3u;
+    const uint il = t4 * 4u;
+
+    float sumf[GEMV_NR] = {0.0f};
+    for (uint ib = ib_local; ib < nb; ib += 8u) {
+        const uint xk = ib * QK4_0 + il;
+        const float4 xlo = load_act4_f32(x, xk, x_f16);
+        const float4 xhi = load_act4_f32(x, xk + 16u, x_f16);
+        for (uint r = 0; r < nr; ++r) {
+            device const block_q4_0* b = W + size_t(row0 + r) * nb + ib;
+            const float d = float(b->d);
+            const uchar4 q = uchar4(b->qs[il + 0u], b->qs[il + 1u],
+                                    b->qs[il + 2u], b->qs[il + 3u]);
+            const float4 q_lo = float4(int4(q & 0x0Fu) - 8);
+            const float4 q_hi = float4(int4((q >> 4u) & 0x0Fu) - 8);
+            sumf[r] += d * (dot(q_lo, xlo) + dot(q_hi, xhi));
+        }
+    }
+
+    for (uint r = 0; r < nr; ++r) {
+        sumf[r] = simd_sum(sumf[r]);
+        if (tiisg == 0) {
+            store_act_f32(y, row0 + r, sumf[r], y_f16);
+        }
+    }
+}
+
 kernel void gemv_q5_0(device const block_q5_0* W [[buffer(0)]],
                       device const void* x [[buffer(1)]],
                       device void* y [[buffer(2)]],
