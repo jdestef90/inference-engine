@@ -134,13 +134,15 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
             throw std::runtime_error(
                 "ExpertStreamedModelPool: fused gate_up extent is not evenly splittable");
         }
+        const std::uint64_t slot_need = pack.is_m1pack() ? e.aligned_size : e.payload_size;
         if (e.layer < trunk_layers) {
-            max_payload = std::max(max_payload, e.payload_size);
+            max_payload = std::max(max_payload, slot_need);
         }
     }
     if (max_payload == 0) {
         for (const auto& e : pack.expert_extents()) {
-            max_payload = std::max(max_payload, e.payload_size);
+            const std::uint64_t slot_need = pack.is_m1pack() ? e.aligned_size : e.payload_size;
+            max_payload = std::max(max_payload, slot_need);
         }
     }
     const std::uint64_t slot_stride = align_up_u64(max_payload, kSlotAlign);
@@ -453,7 +455,7 @@ std::size_t ExpertStreamedModelPool::warm_experts(std::span<const ExpertRef> exp
             break;
         }
         const auto* ext = pack_.find_expert(ref.layer, ref.expert_id);
-        if (!ext || ext->payload_size > slot_stride_) {
+        if (!ext || (pack_.is_m1pack() ? ext->aligned_size : ext->payload_size) > slot_stride_) {
             continue;
         }
         const std::uint64_t key = expert_key(ref.layer, ref.expert_id);
