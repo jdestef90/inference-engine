@@ -316,6 +316,26 @@ kernel void embed_lookup_f16(device const half* embd [[buffer(0)]],
     store_act_f32(out, gid, float(embd[size_t(row) * p.n_embd + col]), (p.flags & 1u) != 0);
 }
 
+kernel void embed_lookup_q4_0(device const block_q4_0* embd [[buffer(0)]],
+                              device const uint* token_ids [[buffer(1)]],
+                              device void* out [[buffer(2)]],
+                              constant EmbedParams& p [[buffer(3)]],
+                              uint gid [[thread_position_in_grid]]) {
+    const uint total = p.n_tokens * p.n_embd;
+    if (gid >= total) return;
+    const uint tok = gid / p.n_embd;
+    const uint col = gid % p.n_embd;
+    const uint row = token_ids[tok];
+    const uint nb = p.n_embd / QK4_0;
+    device const block_q4_0* b = embd + size_t(row) * nb + (col / QK4_0);
+    const uint j = col % QK4_0;
+    const bool hi = j >= 16u;
+    const uint qbyte = uint(b->qs[hi ? (j - 16u) : j]);
+    const uint q4 = hi ? (qbyte >> 4u) : (qbyte & 0x0Fu);
+    const float v = float(int(q4) - 8) * float(b->d);
+    store_act_f32(out, gid, v, (p.flags & 1u) != 0);
+}
+
 kernel void embed_lookup_q5_0(device const block_q5_0* embd [[buffer(0)]],
                               device const uint* token_ids [[buffer(1)]],
                               device void* out [[buffer(2)]],

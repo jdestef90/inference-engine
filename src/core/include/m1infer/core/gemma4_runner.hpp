@@ -290,6 +290,8 @@ private:
 struct Gemma4VerifyResult {
     std::vector<std::int32_t> row_argmax;
     std::vector<std::vector<std::uint16_t>> row_h_nextn_f16;
+    // Sum of unique routed experts across all MoE layers in this verify step (0 for dense).
+    std::uint64_t verify_union_unique = 0;
 };
 
 struct Gemma4RunnerOptions {

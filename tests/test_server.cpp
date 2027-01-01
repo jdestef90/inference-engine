@@ -236,6 +236,55 @@ TEST_CASE("models.json: wrapper, bare map, aliases, and --model shorthand") {
         threw = true;
     }
     CHECK(threw); // entry without a path is malformed
+
+    auto with_spec = ModelRegistry::from_json(R"({
+      "models": {
+        "gemma4-26b": {
+          "path": "/models/gemma-4-26B-A4B.m1pack",
+          "draft_model": "/models/gemma4-assistant.gguf",
+          "spec_k": 3
+        },
+        "gemma4-default-k": {
+          "path": "/models/gemma-4-26B-A4B.m1pack"
+        }
+      }
+    })");
+    const auto* g26 = with_spec.find("gemma4-26b");
+    REQUIRE(g26 != nullptr);
+    CHECK(g26->draft_model == "/models/gemma4-assistant.gguf");
+    REQUIRE(g26->spec_k.has_value());
+    CHECK(*g26->spec_k == 3u);
+    const auto* gd = with_spec.find("gemma4-default-k");
+    REQUIRE(gd != nullptr);
+    CHECK_FALSE(gd->spec_k.has_value());
+
+    bool bad_spec_k = false;
+    try {
+        (void)ModelRegistry::from_json(R"({"m": {"path": "/tmp/m.gguf", "spec_k": 0}})");
+    } catch (const std::exception&) {
+        bad_spec_k = true;
+    }
+    CHECK(bad_spec_k);
+}
+
+TEST_CASE("format_spec_turn_attribution includes MoE union and Expert Cache hit-rate delta") {
+    m1infer::server::SpecTurnLogOptions opts;
+    opts.tag = "gemma4moe-mtp";
+    m1infer::core::SpecDecodeStats s;
+    s.record_round(3, 2, 3, /*is_fallback=*/false, /*next_k=*/3, 2.5, 18.0, 0.4);
+    s.record_verify_union(412);
+    s.expert_cache_hit_rate = 0.84;
+    s.baseline_expert_cache_hit_rate = 0.90;
+
+    const std::string line = m1infer::server::format_spec_turn_attribution(opts, s, /*verbose=*/true);
+    CHECK(line.find("[gemma4moe-mtp]") != std::string::npos);
+    CHECK(line.find("draft_ms=2.50") != std::string::npos);
+    CHECK(line.find("verify_ms=18.00") != std::string::npos);
+    CHECK(line.find("accept_rate=0.667") != std::string::npos);
+    CHECK(line.find("accepted_per_step=2.000") != std::string::npos);
+    CHECK(line.find("mean_union_unique=412.00") != std::string::npos);
+    CHECK(line.find("expert_cache_hit_rate=0.8400") != std::string::npos);
+    CHECK(line.find("expert_cache_hit_rate_delta=-0.0600") != std::string::npos);
 }
 
 TEST_CASE("sampling precedence: request > models.json > engine default") {

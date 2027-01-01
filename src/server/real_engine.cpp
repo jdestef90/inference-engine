@@ -453,13 +453,31 @@ struct Gemma4Traits {
     struct ExtraState {
         std::unique_ptr<core::RamResidentModelPool> draft_pool;
         std::unique_ptr<core::Gemma4AssistantRunner> draft_runner;
+        std::optional<weights::WeightPack> draft_pack;
+        core::MemoryLedger* draft_scratch_ledger = nullptr;
+        std::uint64_t draft_scratch_reserved = 0;
+
+        void release_draft_scratch() noexcept {
+            if (draft_scratch_ledger != nullptr && draft_scratch_reserved > 0) {
+                draft_scratch_ledger->release(draft_scratch_reserved, core::LedgerCategory::Scratch);
+                draft_scratch_reserved = 0;
+                draft_scratch_ledger = nullptr;
+            }
+        }
+
+        std::optional<std::uint32_t> model_spec_k;
+        double baseline_expert_cache_hit_rate = -1.0;
 
         void unload() {
+            model_spec_k.reset();
+            baseline_expert_cache_hit_rate = -1.0;
             draft_runner.reset();
+            release_draft_scratch();
             if (draft_pool) {
                 draft_pool->unload();
                 draft_pool.reset();
             }
+            draft_pack.reset();
         }
     };
 
@@ -496,9 +514,9 @@ struct Gemma4Traits {
             entry.draft_model.empty() ? cfg.draft_model_path
                                       : std::filesystem::path(entry.draft_model);
         if (draft_path.empty()) return;
-        const auto draft_gguf = weights::GgufFile::open(draft_path);
+        const auto draft_pack = weights::WeightPack::open(draft_path);
         extra.draft_pool = std::make_unique<core::RamResidentModelPool>(
-            core::RamResidentModelPool::load(draft_gguf, ledger, /*scratch_bytes=*/0));
+            core::RamResidentModelPool::load(draft_pack, ledger, /*scratch_bytes=*/0));
         if (!core::gemma4_mtp_within_pinned_budget(target_pool.budget().weights_bytes,
                                                    extra.draft_pool->budget().weights_bytes)) {
             throw std::runtime_error(
@@ -509,34 +527,54 @@ struct Gemma4Traits {
         dopts.shader_dir = cfg.shader_dir;
         dopts.no_shader_cache = cfg.no_shader_cache;
         dopts.shared_shader_runtime = shared_shader_runtime;
+        extra.model_spec_k = entry.spec_k;
         extra.draft_runner = std::make_unique<core::Gemma4AssistantRunner>(
-            draft_gguf, *extra.draft_pool, target_runner.target_embedding(),
+            draft_pack, *extra.draft_pool, target_runner.target_embedding(),
             target_runner.config(), dopts, &ledger);
     }
-    template <typename EmitFn, typename EnsurePagesFn>
-    static bool run_mtp_decode(ExtraState& extra, DenseRunner& runner, PrefixPool& prefix_pool,
-                               core::ActivePrefixState& state,
-                               const std::optional<core::AdaptiveSpecConfig>& spec_config,
-                               const ResolvedSampling& sampling,
-                               const core::SamplingParams& params,
-                               std::uint32_t prompt_len, std::uint32_t gen_cap,
-                               std::vector<std::int32_t>& generated,
-                               const GenerationCallbacks& callbacks,
-                               GenerationResult& result, EmitFn&& emit_token,
-                               EnsurePagesFn&& ensure_pages, std::uint32_t& pos,
-                               bool& hit_length, bool& budget_cut) {
+    template <typename TargetRunner, typename EmitFn, typename EnsurePagesFn>
+    static bool run_gemma4_mtp_turn(const char* log_tag,
+                                    ExtraState& extra,
+                                    TargetRunner& runner,
+                                    PrefixPool& prefix_pool,
+                                    core::ActivePrefixState& state,
+                                    const std::optional<core::AdaptiveSpecConfig>& spec_config,
+                                    const ResolvedSampling& sampling,
+                                    const core::SamplingParams& params,
+                                    std::uint32_t prompt_len, std::uint32_t gen_cap,
+                                    std::vector<std::int32_t>& generated,
+                                    const GenerationCallbacks& callbacks,
+                                    GenerationResult& result, EmitFn&& emit_token,
+                                    EnsurePagesFn&& ensure_pages, std::uint32_t& pos,
+                                    bool& hit_length, bool& budget_cut) {
         if (!extra.draft_runner || sampling.temperature != 0.0f || generated.empty()) {
             return false;
         }
-        // GPU-chained gemma4-assistant MTP (ticket #27): greedy only —
-        // verification accepts on exact argmax equality, so the emitted
-        // stream is bit-identical to the non-draft greedy path.
-        const core::AdaptiveSpecConfig k_cfg = resolve_spec_config(
-            spec_config,
-            core::AdaptiveSpecConfig::gemma4_mtp_default(core::kGemma4MtpTunedDraftCap,
-                                                         core::kGemma4MtpMaxDraftSteps));
+        // GPU-chained gemma4-assistant MTP (tickets #27, #396): greedy only —
+        // non-greedy requests explicitly fall back to plain decode rather than
+        // substituting argmax. Verification accepts on exact argmax equality so
+        // the emitted stream matches the non-draft greedy path token-for-token.
+        const core::AdaptiveSpecConfig default_k_cfg =
+            extra.model_spec_k.has_value()
+                ? core::AdaptiveSpecConfig::gemma4_mtp_default(
+                      std::min(*extra.model_spec_k, core::kGemma4MtpMaxDraftSteps),
+                      core::kGemma4MtpMaxDraftSteps)
+                : core::AdaptiveSpecConfig::gemma4_mtp_default(
+                      core::kGemma4MtpTunedDraftCap, core::kGemma4MtpMaxDraftSteps);
+        const core::AdaptiveSpecConfig k_cfg = resolve_spec_config(spec_config, default_k_cfg);
+        std::uint64_t cache_hits_before = 0;
+        std::uint64_t cache_misses_before = 0;
+        if constexpr (requires { runner.expert_cache_stats(); }) {
+            const auto& cs = runner.expert_cache_stats();
+            cache_hits_before = cs.hits;
+            cache_misses_before = cs.misses;
+        }
         core::Gemma4MtpSpeculator spec(
-            runner, *extra.draft_runner,
+            [&runner](std::span<const std::int32_t> tokens, core::ActivePrefixState& s,
+                      std::uint32_t start_pos) {
+                return runner.verify_batch(tokens, s, start_pos);
+            },
+            *extra.draft_runner,
             [&prefix_pool](core::ActivePrefixState& s, std::uint32_t new_len) {
                 (void)prefix_pool.rollback_kv_tail(s, new_len);
             },
@@ -562,34 +600,115 @@ struct Gemma4Traits {
             }
             return target_kv_len;
         };
-        hooks.stats = [&spec]() -> const core::SpecDecodeStats& {
+        hooks.stats = [&]() -> const core::SpecDecodeStats& {
+            if constexpr (requires { runner.expert_cache_stats(); }) {
+                const auto& cs = runner.expert_cache_stats();
+                const std::uint64_t dh = cs.hits - cache_hits_before;
+                const std::uint64_t dm = cs.misses - cache_misses_before;
+                if (dh + dm > 0) {
+                    const double hr = static_cast<double>(dh) / static_cast<double>(dh + dm);
+                    spec.set_expert_cache_hit_rates(hr, extra.baseline_expert_cache_hit_rate);
+                }
+            }
             return spec.stats();
         };
         hooks.max_draft_k = std::max(k_cfg.max_k, core::kGemma4MtpMaxDraftSteps);
-        hooks.log_opts = SpecTurnLogOptions{"mtp", "M1INFER_MTP_STATS", "M1INFER_STAGE_PROFILE"};
+        hooks.log_opts = SpecTurnLogOptions{log_tag, "M1INFER_MTP_STATS", "M1INFER_STAGE_PROFILE"};
 
         return drive_speculative_turn(
             hooks, params.stop_tokens, gen_cap, generated, callbacks, result,
             std::forward<EmitFn>(emit_token), std::forward<EnsurePagesFn>(ensure_pages),
             pos, hit_length, budget_cut);
     }
-    static void load_moe_extra(const RealEngineConfig&, const core::ModelDescriptor&,
-                               core::MemoryLedger&, ExtraState&, metal::ShaderRuntime*) {}
-    static void attach_moe_extra(const RealEngineConfig&, core::MemoryLedger&,
-                                 const core::ExpertStreamedModelPool&, MoeRunner&,
-                                 ExtraState&, metal::ShaderRuntime*) {}
     template <typename EmitFn, typename EnsurePagesFn>
-    static bool run_moe_speculative(ExtraState&, MoeRunner&, PrefixPool&,
-                                    core::ActivePrefixState&,
+    static bool run_mtp_decode(ExtraState& extra, DenseRunner& runner, PrefixPool& prefix_pool,
+                               core::ActivePrefixState& state,
+                               const std::optional<core::AdaptiveSpecConfig>& spec_config,
+                               const ResolvedSampling& sampling,
+                               const core::SamplingParams& params,
+                               std::uint32_t prompt_len, std::uint32_t gen_cap,
+                               std::vector<std::int32_t>& generated,
+                               const GenerationCallbacks& callbacks,
+                               GenerationResult& result, EmitFn&& emit_token,
+                               EnsurePagesFn&& ensure_pages, std::uint32_t& pos,
+                               bool& hit_length, bool& budget_cut) {
+        return run_gemma4_mtp_turn(
+            "mtp", extra, runner, prefix_pool, state, spec_config, sampling, params, prompt_len,
+            gen_cap, generated, callbacks, result, std::forward<EmitFn>(emit_token),
+            std::forward<EnsurePagesFn>(ensure_pages), pos, hit_length, budget_cut);
+    }
+    static void load_moe_extra(const RealEngineConfig& cfg,
+                               const core::ModelDescriptor& entry,
+                               core::MemoryLedger& ledger,
+                               ExtraState& extra,
+                               metal::ShaderRuntime*) {
+        // Expert-Streamed Gemma-4 MoE + gemma4-assistant pairing (#395):
+        // serve --draft-model overrides models.json `draft_model` when non-empty
+        // (matching `m1infer bench`).
+        // Unlike the RAM-Resident 8.45 GiB pinned-budget check, the draft
+        // weights (.gguf or .m1pack Weight Pack) and assistant scratch are
+        // reserved in the shared Memory Ledger BEFORE target KV Pages and the
+        // Expert Cache are sized (gemma4-assistant shares the target's KV
+        // cache, so its own KV page reservation is 0 bytes).
+        const std::filesystem::path draft_path =
+            !cfg.draft_model_path.empty() ? cfg.draft_model_path
+                                          : std::filesystem::path(entry.draft_model);
+        if (draft_path.empty()) return;
+        auto draft_pack = weights::WeightPack::open(draft_path);
+        const auto draft_cfg = core::Gemma4AssistantConfig::from_weight_source(draft_pack);
+        const std::uint64_t draft_scratch_bytes =
+            core::gemma4_assistant_scratch_bytes(draft_cfg);
+        try {
+            extra.draft_pool = std::make_unique<core::RamResidentModelPool>(
+                core::RamResidentModelPool::load(draft_pack, ledger, /*scratch_bytes=*/0));
+        } catch (const std::bad_alloc&) {
+            throw std::bad_alloc();
+        }
+        if (draft_scratch_bytes > 0) {
+            extra.draft_scratch_reserved =
+                ledger.reserve(draft_scratch_bytes, core::LedgerCategory::Scratch);
+            extra.draft_scratch_ledger = &ledger;
+        }
+        extra.model_spec_k = entry.spec_k;
+        extra.draft_pack.emplace(std::move(draft_pack));
+    }
+    static void attach_moe_extra(const RealEngineConfig& cfg,
+                                 core::MemoryLedger& ledger,
+                                 const core::ExpertStreamedModelPool&,
+                                 MoeRunner& moe_runner,
+                                 ExtraState& extra,
+                                 metal::ShaderRuntime* shared_shader_runtime) {
+        if (!extra.draft_pack.has_value() || !extra.draft_pool) return;
+        // Release the pre-reservation right before exact runner allocation so
+        // bytes are never double-counted in the Memory Ledger.
+        extra.release_draft_scratch();
+        core::Gemma4AssistantRunnerOptions dopts;
+        dopts.shader_dir = cfg.shader_dir;
+        dopts.no_shader_cache = cfg.no_shader_cache;
+        dopts.shared_shader_runtime = shared_shader_runtime;
+        extra.draft_runner = std::make_unique<core::Gemma4AssistantRunner>(
+            *extra.draft_pack, *extra.draft_pool, moe_runner.target_embedding(),
+            moe_runner.config(), dopts, &ledger);
+        extra.draft_pack.reset();
+    }
+    template <typename EmitFn, typename EnsurePagesFn>
+    static bool run_moe_speculative(ExtraState& extra, MoeRunner& runner, PrefixPool& prefix_pool,
+                                    core::ActivePrefixState& state,
                                     std::span<const std::int32_t>,
-                                    const std::optional<core::AdaptiveSpecConfig>&,
-                                    const ResolvedSampling&, const core::SamplingParams&,
+                                    const std::optional<core::AdaptiveSpecConfig>& spec_config,
+                                    const ResolvedSampling& sampling,
+                                    const core::SamplingParams& params,
                                     std::mt19937_64&,
-                                    std::uint32_t, std::uint32_t,
-                                    std::vector<std::int32_t>&,
-                                    const GenerationCallbacks&, GenerationResult&,
-                                    EmitFn&&, EnsurePagesFn&&, std::uint32_t&, bool&, bool&) {
-        return false;
+                                    std::uint32_t prompt_len, std::uint32_t gen_cap,
+                                    std::vector<std::int32_t>& generated,
+                                    const GenerationCallbacks& callbacks,
+                                    GenerationResult& result,
+                                    EmitFn&& emit_token, EnsurePagesFn&& ensure_pages,
+                                    std::uint32_t& pos, bool& hit_length, bool& budget_cut) {
+        return run_gemma4_mtp_turn(
+            "gemma4moe-mtp", extra, runner, prefix_pool, state, spec_config, sampling, params,
+            prompt_len, gen_cap, generated, callbacks, result, std::forward<EmitFn>(emit_token),
+            std::forward<EnsurePagesFn>(ensure_pages), pos, hit_length, budget_cut);
     }
 };
 
@@ -679,9 +798,12 @@ public:
             cm.runner_scratch_estimate_bytes = 768ULL * 1024ULL * 1024ULL;
         }
         cm.draft_weights_bytes = 0;
-        if (!entry.draft_model.empty()) {
+        const std::filesystem::path draft_path =
+            !cfg_.draft_model_path.empty() ? cfg_.draft_model_path
+                                           : std::filesystem::path(entry.draft_model);
+        if (!draft_path.empty()) {
             try {
-                const auto draft = weights::WeightPack::open(entry.draft_model);
+                const auto draft = weights::WeightPack::open(draft_path);
                 for (const auto& t : draft.dense_tensors()) {
                     cm.draft_weights_bytes =
                         ((cm.draft_weights_bytes + 31ULL) / 32ULL) * 32ULL + t.byte_size;
@@ -991,6 +1113,7 @@ private:
         metal::ShaderRuntime* shared_rt =
             get_shader_runtime_ ? get_shader_runtime_() : nullptr;
         if (Traits::is_moe_arch(meta_arch_, model_cfg)) {
+            try {
             moe_cfg_ = model_cfg;
             Traits::load_moe_extra(cfg_, entry, ledger_, extra_, shared_rt);
             const auto kv_t = cfg_.kv_q4 ? metal::KvQuantType::Q4_0 : metal::KvQuantType::Q8_0;
@@ -1049,6 +1172,26 @@ private:
                               std::chrono::steady_clock::now() - t0)
                               .count();
             return;
+            } catch (...) {
+                const bool failed_before_moe_pool = (moe_pool_ == nullptr);
+                const std::uint64_t reserved_before_fail = ledger_.reserved_bytes();
+                const std::uint64_t ceiling = ledger_.ceiling_bytes();
+                unload();
+                try {
+                    std::rethrow_exception(std::current_exception());
+                } catch (const std::bad_alloc&) {
+                    throw std::runtime_error(
+                        "m1infer serve: Expert-Streamed model + draft pairing does not fit "
+                        "within Memory Ledger ceiling (" +
+                        std::to_string(ceiling / (1024ULL * 1024ULL)) + " MiB ceiling; " +
+                        std::to_string(core::page_align(meta_weights_bytes_) / (1024ULL * 1024ULL)) +
+                        " MiB target dense weights, " +
+                        std::to_string(reserved_before_fail / (1024ULL * 1024ULL)) +
+                        (failed_before_moe_pool
+                             ? " MiB reserved by draft before Expert Cache sizing)"
+                             : " MiB reserved across target and draft before failure)"));
+                }
+            }
         }
 
         if (cfg_.moe_topk.enabled()) {
@@ -1255,6 +1398,17 @@ private:
                     [this](std::uint32_t target) { ensure_pages(target); }, pos_,
                     dl.hit_length, dl.budget_cut);
                 ran_mtp_ = ran;
+                if (!ran) {
+                    if constexpr (requires {
+                                      owner_.extra_.baseline_expert_cache_hit_rate;
+                                      owner_.moe_runner_->expert_cache_stats();
+                                  }) {
+                        const auto& cs = owner_.moe_runner_->expert_cache_stats();
+                        cache_hits_at_plain_begin_ = cs.hits;
+                        cache_misses_at_plain_begin_ = cs.misses;
+                        tracking_plain_moe_decode_ = true;
+                    }
+                }
                 return ran;
             }
             if (!owner_.runner_) return false;
@@ -1269,6 +1423,20 @@ private:
         }
 
         void finish(bool aborted, std::span<const std::int32_t> recent_tokens) override {
+            if (!aborted && tracking_plain_moe_decode_ && !ran_mtp_ && owner_.moe_runner_) {
+                if constexpr (requires {
+                                  owner_.extra_.baseline_expert_cache_hit_rate;
+                                  owner_.moe_runner_->expert_cache_stats();
+                              }) {
+                    const auto& cs = owner_.moe_runner_->expert_cache_stats();
+                    const std::uint64_t dh = cs.hits - cache_hits_at_plain_begin_;
+                    const std::uint64_t dm = cs.misses - cache_misses_at_plain_begin_;
+                    if (dh + dm > 0) {
+                        owner_.extra_.baseline_expert_cache_hit_rate =
+                            static_cast<double>(dh) / static_cast<double>(dh + dm);
+                    }
+                }
+            }
             if (!pin_guard_.active()) return;
             const std::uint32_t kv = kv_len();
             if (aborted) {
@@ -1334,6 +1502,9 @@ private:
         std::uint32_t prompt_len_ = 0;
         std::uint32_t pos_ = 0;
         bool ran_mtp_ = false;
+        bool tracking_plain_moe_decode_ = false;
+        std::uint64_t cache_hits_at_plain_begin_ = 0;
+        std::uint64_t cache_misses_at_plain_begin_ = 0;
         StreamingBusyGuard busy_guard_;
     };
 

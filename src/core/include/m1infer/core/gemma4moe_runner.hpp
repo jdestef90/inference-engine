@@ -44,6 +44,10 @@ struct Gemma4MoeRunnerOptions {
     // the host's batch wait to the next ring-side reuse. Disabling it restores
     // the blocking per-layer miss path (used by the bitwise A/B test).
     bool pipeline_expert_io = true;
+    // Admit speculative verify_batch misses into the Expert Cache and pipeline
+    // warm/miss command buffers through the Mode-B path. When false, verify_batch
+    // uses the read-only staging-ring wave path without mutating the cache.
+    bool verify_admit_cache = true;
 };
 
 // End-to-end Expert-Streamed Gemma-4-26B-A4B (gemma4 MoE) runner: pinned
@@ -104,6 +108,26 @@ public:
                                                       ActivePrefixState& state,
                                                       std::uint32_t top_k = 256);
 
+    // Batched K+1-row verification seam (ticket #394). Forwards 1..5 rows in
+    // one pass, streaming the deduplicated union of routed experts per layer
+    // once through the staging ring (no Expert Cache pollution) and returning
+    // per-row greedy predictions plus the post-final-norm h_nextn rows.
+    // Per-row logits stay resident for topk_verify_rows() / verify_logits_row().
+    Gemma4VerifyResult verify_batch(std::span<const std::int32_t> tokens,
+                                    ActivePrefixState& state,
+                                    std::uint32_t start_pos);
+    std::vector<metal::TopKCandidate> topk_verify_rows(std::uint32_t n_rows,
+                                                       std::uint32_t top_k = 1);
+    std::vector<float> verify_logits_row(std::uint32_t row) const;
+    std::uint64_t verify_command_buffers() const { return verify_command_buffers_; }
+    // Sum across layers of distinct routed experts in the last verify step.
+    std::uint64_t last_verify_union_unique() const { return last_verify_union_unique_; }
+
+    // Post-final-norm hidden row (F16, d_model) of the last evaluated token.
+    std::vector<std::uint16_t> last_h_nextn_f16() const;
+    // Target token embedding slice (assistant embeds tokens with it).
+    const TensorSlice& target_embedding() const { return token_embd_; }
+
     std::vector<float> eval_logits_f32(std::span<const std::int32_t> tokens,
                                        ActivePrefixState& state, std::uint32_t start_pos = 0);
 
@@ -163,6 +187,7 @@ private:
     };
 
     void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
+    void run_verify_lm_head(void* cmd_buf, std::uint32_t rows);
     void run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
                         const ActivationChunk& act);
     void run_dense_branch(void* cmd_buf, const LayerView& lw, std::uint32_t tokens,
@@ -263,6 +288,12 @@ private:
     std::size_t off_layer_slot_tables_ = 0, off_layer_topk_ids_ = 0, off_layer_topk_weights_ = 0,
                 off_layer_miss_flags_ = 0;
     std::size_t off_topk_out_[2] = {0, 0};
+    // Verify-only scratch (5 rows max): post-final-norm h rows, per-row FP32
+    // logits, and per-row top-k candidates.
+    std::size_t off_verify_h_ = 0;
+    std::size_t off_verify_logits_ = 0;
+    std::size_t off_verify_topk_ = 0;
+    static constexpr std::uint32_t kMaxVerifyRows = 5u;
 
     bool deferred_miss_decode_ = true;
     std::uint32_t min_miss_free_tokens_ = 3;
@@ -274,6 +305,15 @@ private:
     std::uint32_t deferred_miss_fallbacks_ = 0;
 
     std::uint32_t decode_slot_ = 0;
+    bool verify_mode_ = false;
+    bool verify_admit_cache_ = true;
+    std::uint64_t verify_command_buffers_ = 0;
+    std::uint64_t last_verify_union_unique_ = 0;
+    std::uint64_t verify_union_accum_ = 0;
+    std::uint32_t verify_rows_ = 0;
+    bool last_h_in_verify_ = false;
+    std::uint32_t last_hidden_rows_ = 1;
+    std::uint32_t last_hidden_row_ = 0;
 };
 
 } // namespace m1infer::core

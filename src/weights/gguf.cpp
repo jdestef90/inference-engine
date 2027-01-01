@@ -350,7 +350,11 @@ bool is_supported_quant_for(std::string_view arch, GgmlType type) {
         return true;
     }
     // qwen4exp's Sparse Attention Indexer and PLE projections are BF16.
-    return arch == "qwen4exp" && type == GgmlType::BF16;
+    if (arch == "qwen4exp" && type == GgmlType::BF16) {
+        return true;
+    }
+    // gemma4-assistant draft models run single-token GEMV decode and may be Q4_0.
+    return arch == "gemma4-assistant" && type == GgmlType::Q4_0;
 }
 
 std::pair<std::uint64_t, std::uint64_t> ggml_type_layout(GgmlType type) {

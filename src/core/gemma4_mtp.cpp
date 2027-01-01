@@ -42,82 +42,87 @@ std::uint32_t gemma4_last_global_layer(const Gemma4Config& target_cfg) {
     return std::numeric_limits<std::uint32_t>::max();
 }
 
-Gemma4AssistantConfig Gemma4AssistantConfig::from_gguf(const weights::GgufFile& gguf) {
-    if (gguf.architecture() != "gemma4-assistant") {
+Gemma4AssistantConfig Gemma4AssistantConfig::from_weight_source(
+    const weights::WeightSource& source) {
+    if (source.architecture() != "gemma4-assistant") {
         throw std::runtime_error("Gemma4AssistantConfig: expected architecture "
                                  "'gemma4-assistant', got '" +
-                                 gguf.architecture() + "'");
+                                 source.architecture() + "'");
     }
     constexpr const char* kP = "gemma4-assistant.";
     Gemma4AssistantConfig cfg;
-    cfg.n_layers = gguf.get_u32(std::string(kP) + "block_count");
-    cfg.context_length = gguf.get_u32(std::string(kP) + "context_length");
-    cfg.d_model = gguf.get_u32(std::string(kP) + "embedding_length");
-    cfg.backbone_dim = gguf.get_u32(std::string(kP) + "embedding_length_out");
-    cfg.d_ff = gguf.get_u32(std::string(kP) + "feed_forward_length");
-    cfg.n_q_heads = gguf.get_u32(std::string(kP) + "attention.head_count");
-    cfg.rms_norm_eps = gguf.get_f32(std::string(kP) + "attention.layer_norm_rms_epsilon");
-    cfg.key_length = gguf.get_u32(std::string(kP) + "attention.key_length");
-    cfg.value_length = gguf.has_kv(std::string(kP) + "attention.value_length")
-                           ? gguf.get_u32(std::string(kP) + "attention.value_length")
+    cfg.n_layers = source.get_u32(std::string(kP) + "block_count");
+    cfg.context_length = source.get_u32(std::string(kP) + "context_length");
+    cfg.d_model = source.get_u32(std::string(kP) + "embedding_length");
+    cfg.backbone_dim = source.get_u32(std::string(kP) + "embedding_length_out");
+    cfg.d_ff = source.get_u32(std::string(kP) + "feed_forward_length");
+    cfg.n_q_heads = source.get_u32(std::string(kP) + "attention.head_count");
+    cfg.rms_norm_eps = source.get_f32(std::string(kP) + "attention.layer_norm_rms_epsilon");
+    cfg.key_length = source.get_u32(std::string(kP) + "attention.key_length");
+    cfg.value_length = source.has_kv(std::string(kP) + "attention.value_length")
+                           ? source.get_u32(std::string(kP) + "attention.value_length")
                            : cfg.key_length;
-    cfg.key_length_swa = gguf.has_kv(std::string(kP) + "attention.key_length_swa")
-                             ? gguf.get_u32(std::string(kP) + "attention.key_length_swa")
+    cfg.key_length_swa = source.has_kv(std::string(kP) + "attention.key_length_swa")
+                             ? source.get_u32(std::string(kP) + "attention.key_length_swa")
                              : 256;
-    cfg.value_length_swa = gguf.has_kv(std::string(kP) + "attention.value_length_swa")
-                               ? gguf.get_u32(std::string(kP) + "attention.value_length_swa")
+    cfg.value_length_swa = source.has_kv(std::string(kP) + "attention.value_length_swa")
+                               ? source.get_u32(std::string(kP) + "attention.value_length_swa")
                                : cfg.key_length_swa;
-    cfg.sliding_window = gguf.has_kv(std::string(kP) + "attention.sliding_window")
-                             ? gguf.get_u32(std::string(kP) + "attention.sliding_window")
+    cfg.sliding_window = source.has_kv(std::string(kP) + "attention.sliding_window")
+                             ? source.get_u32(std::string(kP) + "attention.sliding_window")
                              : 1024;
-    cfg.rope_freq_base = gguf.has_kv(std::string(kP) + "rope.freq_base")
-                             ? gguf.get_f32(std::string(kP) + "rope.freq_base")
+    cfg.rope_freq_base = source.has_kv(std::string(kP) + "rope.freq_base")
+                             ? source.get_f32(std::string(kP) + "rope.freq_base")
                              : 1000000.0f;
-    cfg.rope_freq_base_swa = gguf.has_kv(std::string(kP) + "rope.freq_base_swa")
-                                 ? gguf.get_f32(std::string(kP) + "rope.freq_base_swa")
+    cfg.rope_freq_base_swa = source.has_kv(std::string(kP) + "rope.freq_base_swa")
+                                 ? source.get_f32(std::string(kP) + "rope.freq_base_swa")
                                  : 10000.0f;
-    cfg.rope_dim = gguf.has_kv(std::string(kP) + "rope.dimension_count")
-                       ? gguf.get_u32(std::string(kP) + "rope.dimension_count")
+    cfg.rope_dim = source.has_kv(std::string(kP) + "rope.dimension_count")
+                       ? source.get_u32(std::string(kP) + "rope.dimension_count")
                        : cfg.key_length;
-    cfg.rope_dim_swa = gguf.has_kv(std::string(kP) + "rope.dimension_count_swa")
-                           ? gguf.get_u32(std::string(kP) + "rope.dimension_count_swa")
+    cfg.rope_dim_swa = source.has_kv(std::string(kP) + "rope.dimension_count_swa")
+                           ? source.get_u32(std::string(kP) + "rope.dimension_count_swa")
                            : cfg.key_length_swa;
     cfg.global_rope_rot_dim = cfg.rope_dim;
-    cfg.final_logit_softcapping = gguf.has_kv(std::string(kP) + "final_logit_softcapping")
-                                      ? gguf.get_f32(std::string(kP) + "final_logit_softcapping")
+    cfg.final_logit_softcapping = source.has_kv(std::string(kP) + "final_logit_softcapping")
+                                      ? source.get_f32(std::string(kP) + "final_logit_softcapping")
                                       : 0.0f;
-    cfg.shared_kv_layers = gguf.has_kv(std::string(kP) + "attention.shared_kv_layers")
-                               ? gguf.get_u32(std::string(kP) + "attention.shared_kv_layers")
+    cfg.shared_kv_layers = source.has_kv(std::string(kP) + "attention.shared_kv_layers")
+                               ? source.get_u32(std::string(kP) + "attention.shared_kv_layers")
                                : cfg.n_layers;
-    cfg.nextn_predict_layers = gguf.has_kv(std::string(kP) + "nextn_predict_layers")
-                                   ? gguf.get_u32(std::string(kP) + "nextn_predict_layers")
+    cfg.nextn_predict_layers = source.has_kv(std::string(kP) + "nextn_predict_layers")
+                                   ? source.get_u32(std::string(kP) + "nextn_predict_layers")
                                    : cfg.n_layers;
-    if (gguf.has_kv(std::string(kP) + "embedding_length_per_layer_input") &&
-        gguf.get_u32(std::string(kP) + "embedding_length_per_layer_input") != 0) {
+    if (source.has_kv(std::string(kP) + "embedding_length_per_layer_input") &&
+        source.get_u32(std::string(kP) + "embedding_length_per_layer_input") != 0) {
         throw std::runtime_error(
             "Gemma4AssistantConfig: per-layer embeddings are not supported");
     }
     const std::string kv_key = std::string(kP) + "attention.head_count_kv";
-    if (const auto* kv = gguf.find_kv(kv_key)) {
+    if (const auto* kv = source.find_kv(kv_key)) {
         if (std::holds_alternative<std::vector<std::uint32_t>>(kv->data)) {
-            cfg.n_kv_heads_per_layer = gguf.get_u32_array(kv_key);
+            cfg.n_kv_heads_per_layer = source.get_u32_array(kv_key);
         } else if (std::holds_alternative<std::vector<std::int32_t>>(kv->data)) {
-            for (std::int32_t v : gguf.get_i32_array(kv_key)) {
+            for (std::int32_t v : source.get_i32_array(kv_key)) {
                 cfg.n_kv_heads_per_layer.push_back(static_cast<std::uint32_t>(v));
             }
         } else {
-            cfg.n_kv_heads_per_layer.assign(cfg.n_layers, gguf.get_u32(kv_key));
+            cfg.n_kv_heads_per_layer.assign(cfg.n_layers, source.get_u32(kv_key));
         }
     }
     const std::string pat_key = std::string(kP) + "attention.sliding_window_pattern";
-    if (gguf.has_kv(pat_key)) {
-        const auto& pat = gguf.get_bool_array(pat_key);
+    if (source.has_kv(pat_key)) {
+        const auto& pat = source.get_bool_array(pat_key);
         cfg.sliding_window_pattern.assign(pat.begin(), pat.end());
     }
-    if (const auto* embd = gguf.find_tensor("token_embd.weight")) {
+    if (const auto* embd = source.find_dense_tensor("token_embd.weight")) {
         cfg.vocab_size = static_cast<std::uint32_t>(embd->dims[1]);
     }
     return cfg;
+}
+
+Gemma4AssistantConfig Gemma4AssistantConfig::from_gguf(const weights::GgufFile& gguf) {
+    return from_weight_source(gguf);
 }
 
 Gemma4KvTailRollback rollback_gemma4_kv_tail_bases(const Gemma4Config& cfg,
@@ -207,13 +212,35 @@ void encode_linear_mtp(metal::DenseKernels& kernels,
 
 } // namespace
 
-Gemma4AssistantRunner::Gemma4AssistantRunner(const weights::GgufFile& draft_gguf,
+std::uint64_t gemma4_assistant_scratch_bytes(const Gemma4AssistantConfig& cfg) {
+    const std::size_t f16 = sizeof(std::uint16_t);
+    const std::size_t q_cols = static_cast<std::size_t>(cfg.n_q_heads) *
+                               std::max(cfg.key_length, cfg.key_length_swa);
+    const std::size_t zero_cols = std::max<std::size_t>(cfg.backbone_dim, cfg.d_model);
+    std::size_t cur = 0;
+    cur = align256(cur + 2 * static_cast<std::size_t>(cfg.backbone_dim) * f16);
+    cur = align256(cur + cfg.d_model * f16);
+    cur = align256(cur + cfg.d_model * f16);
+    cur = align256(cur + zero_cols * f16);
+    cur = align256(cur + q_cols * f16);
+    cur = align256(cur + q_cols * f16);
+    cur = align256(cur + cfg.d_ff * f16);
+    cur = align256(cur + cfg.d_ff * f16);
+    cur = align256(cur + static_cast<std::size_t>(cfg.vocab_size) * sizeof(float));
+    cur = align256(cur + std::max<std::size_t>(
+        metal::DenseKernels::topk_scratch_bytes(cfg.vocab_size, 1), 256));
+    cur = align256(cur + sizeof(metal::TopKCandidate));
+    cur = align256(cur + 64 * sizeof(std::uint32_t));
+    return page_align(static_cast<std::uint64_t>(cur));
+}
+
+Gemma4AssistantRunner::Gemma4AssistantRunner(const weights::WeightSource& draft_source,
                                              const RamResidentModelPool& draft_pool,
                                              const TensorSlice& target_embedding,
                                              const Gemma4Config& target_cfg,
                                              const Gemma4AssistantRunnerOptions& opts,
                                              MemoryLedger* ledger)
-    : cfg_(Gemma4AssistantConfig::from_gguf(draft_gguf))
+    : cfg_(Gemma4AssistantConfig::from_weight_source(draft_source))
     , target_cfg_(target_cfg)
     , target_embedding_(target_embedding)
     , owned_shader_runtime_(opts.shared_shader_runtime
@@ -467,7 +494,24 @@ Gemma4MtpSpeculator::Gemma4MtpSpeculator(Gemma4Runner& target,
                                          Gemma4AssistantRunner& draft,
                                          RollbackFn rollback_fn,
                                          const AdaptiveSpecConfig& k_cfg)
-    : target_(target), draft_(draft), rollback_fn_(std::move(rollback_fn)), adaptive_(k_cfg) {
+    : Gemma4MtpSpeculator(
+          [&target](std::span<const std::int32_t> tokens, ActivePrefixState& state,
+                    std::uint32_t start_pos) {
+              return target.verify_batch(tokens, state, start_pos);
+          },
+          draft, std::move(rollback_fn), k_cfg) {}
+
+Gemma4MtpSpeculator::Gemma4MtpSpeculator(VerifyFn verify_fn,
+                                         Gemma4AssistantRunner& draft,
+                                         RollbackFn rollback_fn,
+                                         const AdaptiveSpecConfig& k_cfg)
+    : verify_fn_(std::move(verify_fn))
+    , draft_(draft)
+    , rollback_fn_(std::move(rollback_fn))
+    , adaptive_(k_cfg) {
+    if (!verify_fn_) {
+        throw std::invalid_argument("Gemma4MtpSpeculator: verify functor is required");
+    }
     if (!rollback_fn_) {
         throw std::invalid_argument("Gemma4MtpSpeculator: rollback functor is required");
     }
@@ -522,7 +566,7 @@ Gemma4MtpRoundResult Gemma4MtpSpeculator::step(ActivePrefixState& state,
     verify_tokens.push_back(last_token_);
     verify_tokens.insert(verify_tokens.end(), drafts.begin(), drafts.end());
     const auto t_verify = Clock::now();
-    const auto verify = target_.verify_batch(verify_tokens, state, seq_len_);
+    const auto verify = verify_fn_(verify_tokens, state, seq_len_);
     round.verify_ms = ms_since(t_verify);
 
     auto outcome = verify_greedy_speculative_tokens(drafts, verify.row_argmax);
@@ -538,6 +582,7 @@ Gemma4MtpRoundResult Gemma4MtpSpeculator::step(ActivePrefixState& state,
     const std::uint32_t new_len = seq_len_ + accepted + 1;
     StageProfiler& prof = StageProfiler::instance();
     if (round.rolled_back > 0) {
+        prof.start();
         const auto t_rb = Clock::now();
         rollback_fn_(state, new_len);
         round.rollback_ms = ms_since(t_rb);
@@ -553,6 +598,9 @@ Gemma4MtpRoundResult Gemma4MtpSpeculator::step(ActivePrefixState& state,
     stats_.record_round(k, accepted, static_cast<std::uint32_t>(round.emitted.size()),
                         /*is_fallback=*/false, next_k,
                         round.draft_ms, round.verify_ms, round.rollback_ms);
+    if (verify.verify_union_unique > 0) {
+        stats_.record_verify_union(verify.verify_union_unique);
+    }
     return round;
 }
 

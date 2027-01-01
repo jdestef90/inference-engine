@@ -78,6 +78,7 @@ struct Gemma4AssistantConfig {
     std::uint32_t context_length = 262144;
     float final_logit_softcapping = 0.0f;
 
+    static Gemma4AssistantConfig from_weight_source(const weights::WeightSource& source);
     static Gemma4AssistantConfig from_gguf(const weights::GgufFile& gguf);
 
     bool is_swa(std::uint32_t layer) const {
@@ -117,6 +118,13 @@ struct Gemma4AssistantConfig {
     }
 };
 
+// Page-aligned activation scratch reserved in MemoryLedger::Scratch by
+// Gemma4AssistantRunner for the given assistant config. Single source of truth
+// used both by pre-Expert-Cache ledger reservation and by the runner itself.
+// Note: gemma4-assistant has no K/V projections (it cross-attends to the
+// target's shared KV pages), so its own KV page reservation is always 0.
+std::uint64_t gemma4_assistant_scratch_bytes(const Gemma4AssistantConfig& cfg);
+
 // Outcome of an in-place KV tail rollback.
 struct Gemma4KvTailRollback {
     std::uint32_t old_len = 0;
@@ -151,7 +159,7 @@ struct Gemma4AssistantRunnerOptions {
 // target state's shared source layers at a constant RoPE position.
 class Gemma4AssistantRunner {
 public:
-    Gemma4AssistantRunner(const weights::GgufFile& draft_gguf,
+    Gemma4AssistantRunner(const weights::WeightSource& draft_source,
                           const RamResidentModelPool& draft_pool,
                           const TensorSlice& target_embedding,
                           const Gemma4Config& target_cfg,
@@ -251,9 +259,21 @@ struct Gemma4MtpRoundResult {
 // target h_nextn row at position L-1.
 class Gemma4MtpSpeculator {
 public:
+    using VerifyFn = std::function<Gemma4VerifyResult(std::span<const std::int32_t>,
+                                                      ActivePrefixState&,
+                                                      std::uint32_t)>;
     using RollbackFn = std::function<void(ActivePrefixState&, std::uint32_t)>;
 
     Gemma4MtpSpeculator(Gemma4Runner& target,
+                        Gemma4AssistantRunner& draft,
+                        RollbackFn rollback_fn,
+                        const AdaptiveSpecConfig& k_cfg =
+                            AdaptiveSpecConfig::gemma4_mtp_default(kGemma4MtpTunedDraftCap,
+                                                                   kGemma4MtpMaxDraftSteps));
+
+    // Shared verify-seam constructor used by both RAM-Resident Gemma4Runner and
+    // Expert-Streamed Gemma4MoeRunner targets.
+    Gemma4MtpSpeculator(VerifyFn verify_fn,
                         Gemma4AssistantRunner& draft,
                         RollbackFn rollback_fn,
                         const AdaptiveSpecConfig& k_cfg =
@@ -269,6 +289,11 @@ public:
     Gemma4MtpRoundResult step(ActivePrefixState& state, std::uint32_t emit_limit);
 
     const SpecDecodeStats& stats() const { return stats_; }
+    void set_expert_cache_hit_rates(double hit_rate,
+                                    double baseline_hit_rate = -1.0) noexcept {
+        stats_.expert_cache_hit_rate = hit_rate;
+        stats_.baseline_expert_cache_hit_rate = baseline_hit_rate;
+    }
     std::uint32_t current_k() const { return adaptive_.current_k(); }
     // Diagnostic override: pin the draft length (0 restores the adaptive
     // controller). Used by the k-sweep harness; does not change emitted tokens.
@@ -277,7 +302,7 @@ public:
     std::int32_t last_token() const { return last_token_; }
 
 private:
-    Gemma4Runner& target_;
+    VerifyFn verify_fn_;
     Gemma4AssistantRunner& draft_;
     RollbackFn rollback_fn_;
     AdaptiveDraftController adaptive_;
