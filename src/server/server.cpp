@@ -178,6 +178,20 @@ void PrefixAffinityQueue::finish(const Ticket& ticket,
     cv_.notify_all();
 }
 
+void PrefixAffinityQueue::cancel(const Ticket& ticket) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    erase_waiter_locked(ticket.id);
+    if (chosen_id_.has_value() && *chosen_id_ == ticket.id) {
+        chosen_id_.reset();
+        pick_next_locked();
+    }
+    if (active_id_.has_value() && *active_id_ == ticket.id) {
+        active_id_.reset();
+        pick_next_locked();
+    }
+    cv_.notify_all();
+}
+
 void PrefixAffinityQueue::shutdown() {
     std::lock_guard<std::mutex> lock(mutex_);
     shutting_down_ = true;

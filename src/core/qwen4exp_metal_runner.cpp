@@ -2047,15 +2047,15 @@ void Qwen4ExpMetalRunner::begin_decode(Qwen4ExpMetalState& state,
         throw std::runtime_error(
             "Qwen4ExpMetalRunner::begin_decode: the prefix tip is not committed");
     }
-    auto plan = cache.begin_branch_write(state.tokens, match);
-    if (plan.page_table.size() > prefix_pool_->max_pool_pages()) {
-        cache.abort_branch_write(plan.pin_handle, {}, plan, branch_id, std::nullopt);
+    PinnedBranchGuard pin_guard(cache, cache.begin_branch_write(state.tokens, match));
+    if (pin_guard.plan().page_table.size() > prefix_pool_->max_pool_pages()) {
+        pin_guard.abort({}, branch_id, std::nullopt);
         throw std::runtime_error(
             "Qwen4ExpMetalRunner::begin_decode: page table exceeds the KV page pool");
     }
     bind_prefix_state(state);
-    upload_page_table(state, plan.page_table);
-    decode_plan_ = std::move(plan);
+    upload_page_table(state, pin_guard.plan().page_table);
+    decode_plan_ = pin_guard.release();
     decode_branch_id_ = branch_id;
     decode_start_pos_ = state.prefix.current_seq_len;
     decode_state_ = &state;
@@ -2203,11 +2203,13 @@ void Qwen4ExpMetalRunner::finish_decode(Qwen4ExpMetalState& state,
         cps.push_back(prefix_pool_->capture_checkpoint(
             state, kind, state.prefix.current_seq_len, decode_branch_id_));
     }
-    prefix_pool_->cache().commit_branch_write(
-        decode_plan_.pin_handle, state.tokens, decode_plan_, decode_branch_id_,
-        std::move(cps));
+    const std::uint64_t handle = decode_plan_.pin_handle;
     decode_active_ = false;
     decode_state_ = nullptr;
+    decode_plan_.pin_handle = 0;
+    prefix_pool_->cache().commit_branch_write(
+        handle, state.tokens, decode_plan_, decode_branch_id_,
+        std::move(cps));
 }
 
 void Qwen4ExpMetalRunner::abort_decode(Qwen4ExpMetalState& state) {
@@ -2221,11 +2223,13 @@ void Qwen4ExpMetalRunner::abort_decode(Qwen4ExpMetalState& state) {
             state, CheckpointKind::AbortBoundary, state.prefix.current_seq_len,
             decode_branch_id_);
     }
-    prefix_pool_->cache().abort_branch_write(
-        decode_plan_.pin_handle, state.tokens, decode_plan_, decode_branch_id_,
-        std::move(cp));
+    const std::uint64_t handle = decode_plan_.pin_handle;
     decode_active_ = false;
     decode_state_ = nullptr;
+    decode_plan_.pin_handle = 0;
+    prefix_pool_->cache().abort_branch_write(
+        handle, state.tokens, decode_plan_, decode_branch_id_,
+        std::move(cp));
 }
 
 void Qwen4ExpMetalRunner::attach_ple_cache(PleTableCache* cache) {

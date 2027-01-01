@@ -8,6 +8,10 @@
 
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -942,4 +946,161 @@ TEST_CASE("PrefixCache skips optional checkpoint when ledger remains full after 
     REQUIRE_NOTHROW(cache.commit_branch_write(plan.pin_handle, tok, plan, 1, std::move(cps)));
     CHECK(ledger.reserved_bytes() <= ledger.ceiling_bytes());
     ledger.release(held, LedgerCategory::Weights);
+}
+
+TEST_CASE("RAII PinnedBranchGuard symmetry on commit, exception, abort, and double-unpin") {
+    PrefixCacheConfig cfg = make_pure_kv_config();
+    cfg.page_tokens = 64;
+    cfg.max_physical_pages = 8;
+    PrefixCache cache(std::move(cfg));
+
+    // 1. Normal completion returns pinned_pages == 0 and active_requests == 0.
+    {
+        auto tok = make_tokens(128, 100);
+        auto match = cache.lookup(tok);
+        PinnedBranchGuard guard(cache, cache.begin_branch_write(tok, match));
+        CHECK(guard.active());
+        CHECK(cache.pool_snapshot().active_requests == 1);
+        CHECK(cache.pinned_page_count() == 2);
+        guard.commit(tok, /*branch_id=*/1);
+        CHECK(!guard.active());
+        // Double-commit / double-abort must be harmless no-ops.
+        guard.commit(tok, /*branch_id=*/1);
+        guard.abort();
+    }
+    CHECK(cache.pool_snapshot().active_requests == 0);
+    CHECK(cache.pinned_page_count() == 0);
+
+    // 2. Thrown exception mid-request unwinds guard and leaves pinned_pages == 0.
+    auto tok_hit = make_tokens(160, 100); // matches first 128 tokens, allocates 1 new page
+    bool caught = false;
+    try {
+        auto match = cache.lookup(tok_hit);
+        PinnedBranchGuard guard(cache, cache.begin_branch_write(tok_hit, match));
+        CHECK(cache.pool_snapshot().active_requests == 1);
+        CHECK(cache.pinned_page_count() > 0);
+        throw std::runtime_error("simulated mid-request failure");
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(cache.pool_snapshot().active_requests == 0);
+    CHECK(cache.pinned_page_count() == 0);
+
+    // 3. Simulated mid-stream abort leaves pinned_pages == 0.
+    {
+        auto tok_abort = make_tokens(192, 5000);
+        auto match = cache.lookup(tok_abort);
+        PinnedBranchGuard guard(cache, cache.begin_branch_write(tok_abort, match));
+        CHECK(cache.pool_snapshot().active_requests == 1);
+        CHECK(cache.pinned_page_count() == 3);
+        guard.abort();
+        CHECK(!guard.active());
+    }
+    CHECK(cache.pool_snapshot().active_requests == 0);
+    CHECK(cache.pinned_page_count() == 0);
+
+    // 4. run_warm_turn_core exception mid-evaluate unwinds PinnedBranchGuard.
+    struct FakePool {
+        PrefixCache& c;
+        PrefixCache& cache() { return c; }
+        bool try_restore_from_prefix_store(std::span<const std::int32_t>, std::uint64_t, double*) {
+            return false;
+        }
+        void restore_checkpoint(int&, const PrefixCheckpointData&) {}
+        PrefixCheckpointData capture_checkpoint(int&, CheckpointKind, std::uint32_t, std::uint64_t) {
+            return {};
+        }
+    } fake_pool{cache};
+    struct ThrowingOps {
+        void validate(int&, std::span<const std::int32_t>) {}
+        std::uint32_t max_chunk_tokens() { return 64; }
+        bool plan_fits(int&, const PrefixCache::BranchWritePlan&) { return true; }
+        void bind_plan(int&, const PrefixCache::BranchWritePlan&, std::span<const std::int32_t>, std::uint32_t) {}
+        void reset(int&) {}
+        std::vector<float> evaluate(int&, std::span<const std::int32_t>, std::uint32_t, bool) {
+            throw std::runtime_error("simulated prefill exception");
+        }
+        void set_position(int&, std::uint32_t) {}
+    } throwing_ops;
+    int fake_state = 0;
+    struct FakeOpts {
+        std::uint64_t branch_id = 7;
+        std::uint32_t system_prefix_len = 0;
+        std::uint32_t pre_think_prefix_len = 0;
+        bool capture_turn_tip = false;
+        std::function<bool()> should_abort;
+    } fake_opts;
+    auto tok_warm = make_tokens(128, 9000);
+    CHECK_THROWS_AS(run_warm_turn_core(fake_state, fake_pool, tok_warm, fake_opts, throwing_ops, WarmTurnPolicy{}),
+                    std::runtime_error);
+    CHECK(cache.pool_snapshot().active_requests == 0);
+    CHECK(cache.pinned_page_count() == 0);
+}
+
+TEST_CASE("Admission gate rejects oversized prompt before pinning and logs all diagnostic fields") {
+    PrefixCacheConfig cfg = make_pure_kv_config();
+    cfg.page_tokens = 64;
+    cfg.max_physical_pages = 4; // 256 tokens max physical capacity
+    PrefixCache cache(std::move(cfg));
+
+    // Seed 2 evictable pages (128 tokens) so snapshot distinguishes evictable vs pinned.
+    auto seed = make_tokens(128, 100);
+    {
+        auto m = cache.lookup(seed);
+        PinnedBranchGuard guard(cache, cache.begin_branch_write(seed, m));
+        guard.commit(seed, /*branch_id=*/1);
+    }
+    const auto snap_before = cache.pool_snapshot();
+    CHECK(snap_before.active_requests == 0);
+    CHECK(snap_before.total_pages == 4);
+    CHECK(snap_before.free_pages == 2);
+    CHECK(snap_before.pinned_pages == 0);
+    CHECK(snap_before.evictable_pages == 2);
+
+    // Oversized prompt: 320 tokens = 5 pages > 4 total physical pages.
+    auto huge = make_tokens(320, 8000);
+    auto m_huge = cache.lookup(huge);
+    const auto adm = cache.check_admission(huge, m_huge, /*gen_headroom_tokens=*/0);
+    CHECK(!adm.admitted);
+    CHECK(adm.requested_tokens == 320);
+    CHECK(adm.needed_pages == 5);
+
+    // Capture stderr to verify all 7 diagnostic fields are emitted.
+    std::fflush(stderr);
+    const int saved_fd = dup(fileno(stderr));
+    int pipe_fds[2] = {-1, -1};
+    REQUIRE(pipe(pipe_fds) == 0);
+    dup2(pipe_fds[1], fileno(stderr));
+    close(pipe_fds[1]);
+
+    bool threw = false;
+    try {
+        (void)cache.begin_branch_write(huge, m_huge);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+
+    std::fflush(stderr);
+    dup2(saved_fd, fileno(stderr));
+    close(saved_fd);
+
+    std::string log_output;
+    char buf[1024];
+    ssize_t n = 0;
+    while ((n = read(pipe_fds[0], buf, sizeof(buf))) > 0) {
+        log_output.append(buf, static_cast<std::size_t>(n));
+    }
+    close(pipe_fds[0]);
+
+    CHECK(threw);
+    CHECK(cache.pool_snapshot().active_requests == 0);
+    CHECK(cache.pinned_page_count() == 0);
+    CHECK(log_output.find("active_requests=0") != std::string::npos);
+    CHECK(log_output.find("total_pages=4") != std::string::npos);
+    CHECK(log_output.find("free_pages=2") != std::string::npos);
+    CHECK(log_output.find("pinned_pages=0") != std::string::npos);
+    CHECK(log_output.find("evictable_pages=2") != std::string::npos);
+    CHECK(log_output.find("requested_tokens=320") != std::string::npos);
+    CHECK(log_output.find("needed_pages=5") != std::string::npos);
 }

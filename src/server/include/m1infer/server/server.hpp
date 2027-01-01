@@ -79,6 +79,7 @@ public:
     WaitResult wait_turn_for(const Ticket& ticket, std::chrono::milliseconds poll,
                              const std::function<bool()>& should_abort = {});
     void finish(const Ticket& ticket, std::vector<std::int32_t> completed_tokens);
+    void cancel(const Ticket& ticket);
     void shutdown();
 
     std::uint32_t depth() const; // waiting (not active)

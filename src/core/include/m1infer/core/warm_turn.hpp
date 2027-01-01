@@ -171,9 +171,10 @@ WarmTurnOutcome run_warm_turn_core(State& state,
     }
     ops.validate(state, tokens);
 
-    auto plan = cache.begin_branch_write(tokens, match);
+    PinnedBranchGuard pin_guard(cache, cache.begin_branch_write(tokens, match));
+    auto& plan = pin_guard.plan();
     if (!ops.plan_fits(state, plan)) {
-        cache.abort_branch_write(plan.pin_handle, {}, plan, opts.branch_id, std::nullopt);
+        pin_guard.abort({}, opts.branch_id, std::nullopt);
         throw std::runtime_error("prefill_warm: page table exceeds capacity");
     }
     ops.bind_plan(state, plan, tokens, cache_n);
@@ -197,8 +198,7 @@ WarmTurnOutcome run_warm_turn_core(State& state,
                 abort_cp = pool.capture_checkpoint(state, CheckpointKind::AbortBoundary,
                                                    pos, opts.branch_id);
             }
-            cache.abort_branch_write(plan.pin_handle, tokens.subspan(0, pos), plan,
-                                     opts.branch_id, std::move(abort_cp));
+            pin_guard.abort(tokens.subspan(0, pos), opts.branch_id, std::move(abort_cp));
             ops.set_position(state, pos);
             out.prompt_n = pos - cache_n;
             out.checkpoints_captured = static_cast<std::uint32_t>(captured.size());
@@ -216,11 +216,9 @@ WarmTurnOutcome run_warm_turn_core(State& state,
         }
         out.checkpoints_captured = static_cast<std::uint32_t>(commit_cps.size());
         if (pos > cache_n) {
-            cache.commit_branch_write(plan.pin_handle, tokens.subspan(0, pos), plan,
-                                      opts.branch_id, std::move(commit_cps));
+            pin_guard.commit(tokens.subspan(0, pos), opts.branch_id, std::move(commit_cps));
         } else {
-            cache.abort_branch_write(plan.pin_handle, tokens.subspan(0, pos), plan,
-                                     opts.branch_id, std::nullopt);
+            pin_guard.abort(tokens.subspan(0, pos), opts.branch_id, std::nullopt);
         }
         ops.set_position(state, pos);
         out.prompt_n = pos - cache_n;
@@ -293,8 +291,7 @@ WarmTurnOutcome run_warm_turn_core(State& state,
             extra_store_cps.push_back(cp);
         }
     }
-    cache.commit_branch_write(plan.pin_handle, tokens, plan, opts.branch_id,
-                              std::move(captured));
+    pin_guard.commit(tokens, opts.branch_id, std::move(captured));
     ops.set_position(state, total);
 
     if constexpr (requires {

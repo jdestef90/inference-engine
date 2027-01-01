@@ -218,12 +218,35 @@ bool PrefixPool::try_restore_from_prefix_store(std::span<const std::int32_t> tok
             break;
         }
         prefix_store_->pin_segment(m.segment_id);
+        struct SegmentUnpinGuard {
+            PrefixStore* store = nullptr;
+            std::uint64_t seg_id = 0;
+            bool armed = true;
+            ~SegmentUnpinGuard() noexcept {
+                if (armed && store) {
+                    try {
+                        store->unpin_segment(seg_id);
+                    } catch (...) {
+                    }
+                }
+            }
+            void release() noexcept {
+                if (armed && store) {
+                    armed = false;
+                    store->unpin_segment(seg_id);
+                }
+            }
+        } seg_guard{prefix_store_, m.segment_id, true};
+
         const auto stats0 = cache_->stats();
         // Reuse the pages already resident for this prefix so the restore only
         // reads the missing tail from NVMe instead of the whole segment.
-        auto plan = cache_->begin_branch_write(
-            tokens.subspan(0, m.token_count),
-            policy_.restore_reuses_resident_pages ? ram_match : PrefixLookupResult{});
+        PinnedBranchGuard pin_guard(
+            *cache_,
+            cache_->begin_branch_write(
+                tokens.subspan(0, m.token_count),
+                policy_.restore_reuses_resident_pages ? ram_match : PrefixLookupResult{}));
+        auto& plan = pin_guard.plan();
         const auto t_bind = std::chrono::steady_clock::now();
         if (trace) {
             const auto stats1 = cache_->stats();
@@ -247,10 +270,10 @@ bool PrefixPool::try_restore_from_prefix_store(std::span<const std::int32_t> tok
         auto rr =
             prefix_store_->restore_segment(m.segment_id, plan.page_table, view, skip_pages);
         const auto t_read = std::chrono::steady_clock::now();
-        prefix_store_->unpin_segment(m.segment_id);
+        seg_guard.release();
 
         if (!rr.ok) {
-            cache_->abort_branch_write(plan.pin_handle, {}, plan, branch_id, std::nullopt);
+            pin_guard.abort({}, branch_id, std::nullopt);
             if (rr.corrupted) {
                 continue;
             }
@@ -262,8 +285,7 @@ bool PrefixPool::try_restore_from_prefix_store(std::span<const std::int32_t> tok
             rr.checkpoint->branch_id = branch_id;
             cps.push_back(std::move(*rr.checkpoint));
         }
-        cache_->commit_branch_write(plan.pin_handle, rr.tokens, plan, branch_id,
-                                    std::move(cps));
+        pin_guard.commit(rr.tokens, branch_id, std::move(cps));
         const auto t_commit = std::chrono::steady_clock::now();
         if (trace) {
             std::uint32_t runs = 0;

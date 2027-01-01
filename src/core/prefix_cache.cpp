@@ -2,6 +2,8 @@
 
 
 #include <algorithm>
+#include <cassert>
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
@@ -104,13 +106,16 @@ struct PrefixCache::Impl {
         stats = PrefixCacheStats{};
     }
 
-    std::uint32_t allocate_page() {
+    std::uint32_t allocate_page(std::uint32_t requested_tokens = 0,
+                                std::uint32_t needed_pages = 0) {
         evict_if_needed(bytes_per_kv_page, /*check_ledger=*/true);
         if (cfg.max_physical_pages > 0 &&
             free_page_ids.empty() &&
             page_ref_counts.size() >= cfg.max_physical_pages) {
             while (free_page_ids.empty()) {
                 if (!evict_one_lru_leaf()) {
+                    const auto snap = compute_pool_snapshot();
+                    log_exhausted(requested_tokens, needed_pages, snap);
                     throw std::runtime_error(
                         "PrefixCache: physical page pool exhausted (all pages pinned)");
                 }
@@ -173,6 +178,41 @@ struct PrefixCache::Impl {
         return nullptr;
     }
 
+    void unpin_node_checked(RadixNode* n, const char* context) {
+        if (!n) return;
+        if (n->pin_count == 0) {
+            std::fprintf(stderr,
+                         "level=warn msg=\"PrefixCache: pin_count underflow prevented "
+                         "node=%llu page_id=%u ctx=%s\"\n",
+                         static_cast<unsigned long long>(n->id), n->page_id, context);
+            std::fflush(stderr);
+            assert(false && "PrefixCache: pin_count underflow");
+            return;
+        }
+        n->pin_count -= 1;
+    }
+
+    struct ScopedNodePins {
+        Impl* self = nullptr;
+        std::vector<RadixNode*> nodes;
+        const char* context = "";
+
+        ScopedNodePins(Impl& impl, const char* ctx) : self(&impl), context(ctx) {}
+        ~ScopedNodePins() noexcept {
+            for (RadixNode* n : nodes) {
+                self->unpin_node_checked(n, context);
+            }
+        }
+        ScopedNodePins(const ScopedNodePins&) = delete;
+        ScopedNodePins& operator=(const ScopedNodePins&) = delete;
+
+        void pin(RadixNode* n) {
+            if (!n) return;
+            n->pin_count += 1;
+            nodes.push_back(n);
+        }
+    };
+
     void pin_path(RadixNode* leaf, ActivePin& pin) {
         for (RadixNode* cur = leaf; cur != nullptr && cur != root.get(); cur = cur->parent) {
             cur->pin_count += 1;
@@ -181,22 +221,123 @@ struct PrefixCache::Impl {
         }
     }
 
+    void rollback_active_pin(ActivePin& pin) noexcept {
+        for (std::uint64_t nid : pin.node_ids) {
+            if (RadixNode* n = find_node_by_id(root.get(), nid)) {
+                unpin_node_checked(n, "rollback_active_pin");
+            }
+        }
+        for (std::uint32_t pid : pin.allocated_pages) {
+            release_page(pid);
+        }
+        pin.node_ids.clear();
+        pin.allocated_pages.clear();
+    }
+
     void unpin_handle(std::uint64_t pin_handle) {
         auto it = active_pins.find(pin_handle);
         if (it == active_pins.end()) {
+            if (pin_handle != 0) {
+                std::fprintf(stderr,
+                             "level=warn msg=\"PrefixCache: double-unpin or unknown "
+                             "pin_handle=%llu ignored\"\n",
+                             static_cast<unsigned long long>(pin_handle));
+                std::fflush(stderr);
+            }
             return;
         }
         for (std::uint64_t nid : it->second.node_ids) {
             if (RadixNode* n = find_node_by_id(root.get(), nid)) {
-                if (n->pin_count > 0) {
-                    n->pin_count -= 1;
-                }
+                unpin_node_checked(n, "unpin_handle");
             }
         }
         for (std::uint32_t pid : it->second.allocated_pages) {
             release_page(pid);
         }
         active_pins.erase(it);
+    }
+
+    void collect_pinned_and_evictable(const RadixNode* cur,
+                                      bool ancestor_pinned,
+                                      std::unordered_set<std::uint32_t>& pinned_pages,
+                                      std::unordered_map<std::uint32_t, std::uint32_t>& evictable_refs,
+                                      bool& subtree_has_pin) const {
+        if (!cur) {
+            subtree_has_pin = false;
+            return;
+        }
+        const bool is_root = (cur == root.get());
+        const bool self_pinned = !is_root && (cur->pin_count > 0);
+        if (self_pinned && cur->page_id != kInvalidKvPageId) {
+            pinned_pages.insert(cur->page_id);
+        }
+        bool child_has_pin = false;
+        for (const auto& ch : cur->children) {
+            bool ch_pin = false;
+            collect_pinned_and_evictable(ch.get(), ancestor_pinned || self_pinned,
+                                         pinned_pages, evictable_refs, ch_pin);
+            child_has_pin = child_has_pin || ch_pin;
+        }
+        subtree_has_pin = self_pinned || child_has_pin;
+        if (!is_root && !subtree_has_pin && cur->page_id != kInvalidKvPageId) {
+            evictable_refs[cur->page_id] += 1;
+        }
+    }
+
+    PrefixPoolSnapshot compute_pool_snapshot() const {
+        PrefixPoolSnapshot snap;
+        snap.active_requests = static_cast<std::uint32_t>(active_pins.size());
+        snap.total_pages = cfg.max_physical_pages;
+
+        const std::uint32_t unallocated =
+            (cfg.max_physical_pages > 0 && cfg.max_physical_pages > page_ref_counts.size())
+                ? static_cast<std::uint32_t>(cfg.max_physical_pages - page_ref_counts.size())
+                : 0u;
+        snap.free_pages = static_cast<std::uint32_t>(free_page_ids.size()) + unallocated;
+
+        std::unordered_set<std::uint32_t> pinned_pages;
+        for (const auto& [_, pin] : active_pins) {
+            for (std::uint32_t pid : pin.allocated_pages) {
+                if (pid != kInvalidKvPageId) {
+                    pinned_pages.insert(pid);
+                }
+            }
+        }
+        std::unordered_map<std::uint32_t, std::uint32_t> evictable_refs;
+        bool root_has_pin = false;
+        collect_pinned_and_evictable(root.get(), /*ancestor_pinned=*/false,
+                                     pinned_pages, evictable_refs, root_has_pin);
+        snap.pinned_pages = static_cast<std::uint32_t>(pinned_pages.size());
+
+        std::uint32_t reclaimable = 0;
+        for (const auto& [pid, dropped_refs] : evictable_refs) {
+            if (pid < page_ref_counts.size() &&
+                page_ref_counts[pid] > 0 &&
+                dropped_refs >= page_ref_counts[pid] &&
+                pinned_pages.count(pid) == 0) {
+                reclaimable += 1;
+            }
+        }
+        snap.evictable_pages = reclaimable;
+        return snap;
+    }
+
+    void log_exhausted(std::uint32_t requested_tokens,
+                       std::uint32_t needed_pages,
+                       const PrefixPoolSnapshot& snap) const {
+        std::fprintf(stderr,
+                     "level=error msg=\"PrefixCache: physical page pool exhausted "
+                     "active_requests=%u total_pages=%u free_pages=%u "
+                     "pinned_pages=%u evictable_pages=%u requested_tokens=%u "
+                     "needed_pages=%u\"\n",
+                     snap.active_requests,
+                     snap.total_pages,
+                     snap.free_pages,
+                     snap.pinned_pages,
+                     snap.evictable_pages,
+                     requested_tokens,
+                     needed_pages);
+        std::fflush(stderr);
     }
 
     // Splits `node` at `offset` (0 < offset < node->tokens.size()), creating a
@@ -513,8 +654,9 @@ struct PrefixCache::Impl {
         const bool is_tip = (cp_data.kind == CheckpointKind::TurnTip);
 
         // Protect `node` and its ancestors from eviction while making room for `bytes`.
+        ScopedNodePins guard(*this, "attach_checkpoint_to_node");
         for (RadixNode* cur = node; cur != nullptr && cur != root.get(); cur = cur->parent) {
-            cur->pin_count += 1;
+            guard.pin(cur);
         }
 
         if (is_tip) {
@@ -522,12 +664,6 @@ struct PrefixCache::Impl {
         }
 
         evict_if_needed(bytes, /*check_ledger=*/true);
-
-        for (RadixNode* cur = node; cur != nullptr && cur != root.get(); cur = cur->parent) {
-            if (cur->pin_count > 0) {
-                cur->pin_count -= 1;
-            }
-        }
 
         for (auto it = node->checkpoints.begin(); it != node->checkpoints.end(); ++it) {
             if (it->data->token_pos == cp_data.token_pos) {
@@ -686,12 +822,91 @@ PrefixLookupResult PrefixCache::lookup(std::span<const std::int32_t> tokens) {
     return res;
 }
 
+PrefixAdmissionResult PrefixCache::check_admission(
+    std::span<const std::int32_t> tokens,
+    const PrefixLookupResult& match,
+    std::uint32_t gen_headroom_tokens) const {
+    PrefixAdmissionResult res;
+    const std::uint32_t page_tokens = impl_->cfg.page_tokens;
+    const std::uint64_t total_tokens =
+        static_cast<std::uint64_t>(tokens.size()) + static_cast<std::uint64_t>(gen_headroom_tokens);
+    res.requested_tokens = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(total_tokens, std::numeric_limits<std::uint32_t>::max()));
+    res.snapshot = impl_->compute_pool_snapshot();
+
+    if (impl_->bytes_per_kv_page == 0 || page_tokens == 0 || total_tokens == 0) {
+        res.admitted = true;
+        return res;
+    }
+
+    const std::uint32_t total_pages_needed = static_cast<std::uint32_t>(
+        (total_tokens + page_tokens - 1u) / page_tokens);
+    const std::uint32_t first_new_page =
+        (match.cache_n + page_tokens - 1u) / page_tokens;
+    const bool needs_cow_page =
+        ((match.cache_n % page_tokens) != 0u) &&
+        match.tail_needs_cow &&
+        !match.page_table.empty();
+    const std::uint32_t new_pages =
+        (total_pages_needed > first_new_page ? (total_pages_needed - first_new_page) : 0u) +
+        (needs_cow_page ? 1u : 0u);
+    res.reusable_pages = first_new_page > (needs_cow_page ? 1u : 0u)
+                             ? (first_new_page - (needs_cow_page ? 1u : 0u))
+                             : 0u;
+    res.needed_pages = new_pages;
+
+    if (impl_->cfg.max_physical_pages > 0) {
+        const std::uint64_t recoverable =
+            static_cast<std::uint64_t>(res.snapshot.free_pages) +
+            static_cast<std::uint64_t>(res.snapshot.evictable_pages);
+        if (static_cast<std::uint64_t>(new_pages) > recoverable) {
+            res.admitted = false;
+        }
+    }
+    return res;
+}
+
+PrefixPoolSnapshot PrefixCache::pool_snapshot() const {
+    return impl_->compute_pool_snapshot();
+}
+
+std::uint32_t PrefixCache::pinned_page_count() const {
+    return impl_->compute_pool_snapshot().pinned_pages;
+}
+
+void PrefixCache::log_pool_exhausted(std::uint32_t requested_tokens,
+                                     std::uint32_t needed_pages,
+                                     const PrefixPoolSnapshot& snap) const {
+    impl_->log_exhausted(requested_tokens, needed_pages, snap);
+}
+
 PrefixCache::BranchWritePlan PrefixCache::begin_branch_write(
     std::span<const std::int32_t> tokens, const PrefixLookupResult& match) {
+    // Pre-pin admission check: reject upfront with zero partial pins if the
+    // request cannot fit even after evicting all unpinned LRU leaves.
+    const auto admission = check_admission(tokens, match, /*gen_headroom_tokens=*/0);
+    if (!admission.admitted) {
+        impl_->log_exhausted(admission.requested_tokens, admission.needed_pages,
+                             admission.snapshot);
+        throw std::runtime_error(
+            "PrefixCache: physical page pool exhausted (request exceeds recoverable pool capacity)");
+    }
+
     BranchWritePlan plan;
     plan.start_pos = match.cache_n;
 
     ActivePin pin;
+    struct ActivePinRollback {
+        Impl* self = nullptr;
+        ActivePin* pin = nullptr;
+        bool armed = true;
+        ~ActivePinRollback() noexcept {
+            if (armed && self && pin) {
+                self->rollback_active_pin(*pin);
+            }
+        }
+    } rollback{impl_.get(), &pin, true};
+
     if (match.matched_node_id != 0) {
         if (RadixNode* matched = impl_->find_node_by_id(impl_->root.get(), match.matched_node_id)) {
             impl_->pin_path(matched, pin);
@@ -714,7 +929,8 @@ PrefixCache::BranchWritePlan PrefixCache::begin_branch_write(
         if (tail_rem != 0 && match.tail_needs_cow && !match.page_table.empty()) {
             const std::uint32_t tail_idx = match.cache_n / impl_->cfg.page_tokens;
             const std::uint32_t src_pid = match.page_table[tail_idx];
-            const std::uint32_t dst_pid = impl_->allocate_page();
+            const std::uint32_t dst_pid =
+                impl_->allocate_page(admission.requested_tokens, admission.needed_pages);
             pin.allocated_pages.push_back(dst_pid);
             if (impl_->cfg.cow_page_copy) {
                 impl_->cfg.cow_page_copy(src_pid, dst_pid, tail_rem);
@@ -726,7 +942,8 @@ PrefixCache::BranchWritePlan PrefixCache::begin_branch_write(
         const std::uint32_t first_new_page =
             (match.cache_n + impl_->cfg.page_tokens - 1u) / impl_->cfg.page_tokens;
         for (std::uint32_t p = first_new_page; p < pt_size; ++p) {
-            const std::uint32_t pid = impl_->allocate_page();
+            const std::uint32_t pid =
+                impl_->allocate_page(admission.requested_tokens, admission.needed_pages);
             pin.allocated_pages.push_back(pid);
             plan.page_table[p] = pid;
         }
@@ -738,6 +955,7 @@ PrefixCache::BranchWritePlan PrefixCache::begin_branch_write(
 
     plan.pin_handle = impl_->next_pin_handle++;
     impl_->active_pins.emplace(plan.pin_handle, std::move(pin));
+    rollback.armed = false;
     return plan;
 }
 
@@ -750,7 +968,9 @@ std::uint32_t PrefixCache::allocate_decode_page(std::uint64_t pin_handle,
     if (impl_->bytes_per_kv_page == 0) {
         return kInvalidKvPageId;
     }
-    const std::uint32_t pid = impl_->allocate_page();
+    const std::uint32_t req_tokens =
+        static_cast<std::uint32_t>((plan.page_table.size() + 1u) * impl_->cfg.page_tokens);
+    const std::uint32_t pid = impl_->allocate_page(req_tokens, 1u);
     it->second.allocated_pages.push_back(pid);
     plan.page_table.push_back(pid);
     return pid;
@@ -834,8 +1054,17 @@ void PrefixCache::commit_branch_write(std::uint64_t pin_handle,
         cur = node_ptr;
     }
 
+    struct HandleUnpinGuard {
+        Impl* self = nullptr;
+        std::uint64_t handle = 0;
+        ~HandleUnpinGuard() noexcept {
+            if (self) self->unpin_handle(handle);
+        }
+    } handle_guard{impl_.get(), pin_handle};
+
+    Impl::ScopedNodePins path_guard(*impl_, "commit_branch_write");
     for (RadixNode* n : path_nodes) {
-        n->pin_count += 1;
+        path_guard.pin(n);
     }
 
     for (auto& cp : checkpoints) {
@@ -853,14 +1082,6 @@ void PrefixCache::commit_branch_write(std::uint64_t pin_handle,
             }
         }
     }
-
-    for (RadixNode* n : path_nodes) {
-        if (n->pin_count > 0) {
-            n->pin_count -= 1;
-        }
-    }
-
-    impl_->unpin_handle(pin_handle);
 }
 
 void PrefixCache::abort_branch_write(std::uint64_t pin_handle,

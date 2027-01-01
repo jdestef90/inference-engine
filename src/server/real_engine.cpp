@@ -1173,12 +1173,7 @@ private:
             }
         }
 
-        ~Session() override {
-            if (pin_active_) {
-                owner_.prefix_pool_->cache().abort_branch_write(
-                    decode_plan_.pin_handle, {}, decode_plan_, branch_id_, std::nullopt);
-            }
-        }
+        ~Session() override = default;
 
         std::vector<float> prefill(std::span<const std::int32_t> ids,
                                   std::uint32_t system_prefix_len,
@@ -1231,12 +1226,12 @@ private:
             // aliasing onto a single shared page or clobbering sibling branches).
             auto& cache = owner_.prefix_pool_->cache();
             const auto decode_match = cache.lookup(ids_);
-            decode_plan_ = cache.begin_branch_write(ids_, decode_match);
-            pin_active_ = true;
+            pin_guard_ = core::PinnedBranchGuard(
+                cache, cache.begin_branch_write(ids_, decode_match));
             page_table_ = static_cast<std::uint32_t*>(state_.page_table_buf.contents());
-            for (std::size_t i = 0; i < decode_plan_.page_table.size() && i < state_.max_pages;
-                 ++i) {
-                page_table_[i] = decode_plan_.page_table[i];
+            const auto& pt = pin_guard_.plan().page_table;
+            for (std::size_t i = 0; i < pt.size() && i < state_.max_pages; ++i) {
+                page_table_[i] = pt[i];
             }
             return logits;
         }
@@ -1274,15 +1269,12 @@ private:
         }
 
         void finish(bool aborted, std::span<const std::int32_t> recent_tokens) override {
-            if (!pin_active_) return;
-            auto& cache = owner_.prefix_pool_->cache();
+            if (!pin_guard_.active()) return;
             const std::uint32_t kv = kv_len();
             if (aborted) {
                 // ADR-0007: discard incomplete assistant tail while preserving
                 // 100% of prompt Prefix State.
-                cache.abort_branch_write(decode_plan_.pin_handle, {}, decode_plan_, branch_id_,
-                                         std::nullopt);
-                pin_active_ = false;
+                pin_guard_.abort({}, branch_id_, std::nullopt);
             } else if (kv > prompt_len_) {
                 if (kv > recent_tokens.size()) {
                     throw std::logic_error(
@@ -1294,16 +1286,13 @@ private:
                 const auto committed =
                     std::span<const std::int32_t>(recent_tokens.data(), kv);
                 const auto async_cp = cps.back();
-                cache.commit_branch_write(decode_plan_.pin_handle, committed, decode_plan_,
-                                          branch_id_, std::move(cps));
-                pin_active_ = false;
+                const auto pt_copy = pin_guard_.plan().page_table;
+                pin_guard_.commit(committed, branch_id_, std::move(cps));
                 owner_.prefix_pool_->maybe_enqueue_async_write_behind(
-                    committed, decode_plan_.page_table, &async_cp,
+                    committed, pt_copy, &async_cp,
                     /*is_branch_tip=*/true, kv - prompt_len_);
             } else {
-                cache.abort_branch_write(decode_plan_.pin_handle, {}, decode_plan_, branch_id_,
-                                         std::nullopt);
-                pin_active_ = false;
+                pin_guard_.abort({}, branch_id_, std::nullopt);
             }
         }
 
@@ -1313,35 +1302,35 @@ private:
 
     private:
         void ensure_pages(std::uint32_t target_seq_len) {
-            if (!pin_active_) return;
+            if (!pin_guard_.active()) return;
+            auto& plan = pin_guard_.plan();
             const std::uint32_t needed_pages =
                 (target_seq_len + core::kDefaultKvPageTokens - 1u) / core::kDefaultKvPageTokens;
-            if (decode_plan_.page_table.size() < needed_pages &&
-                decode_plan_.page_table.size() < state_.max_pages) {
+            if (plan.page_table.size() < needed_pages &&
+                plan.page_table.size() < state_.max_pages) {
                 const std::uint32_t cap_needed =
                     std::min(needed_pages, state_.max_pages);
                 const std::uint32_t extra =
-                    static_cast<std::uint32_t>(cap_needed - decode_plan_.page_table.size());
+                    static_cast<std::uint32_t>(cap_needed - plan.page_table.size());
                 auto& cache = owner_.prefix_pool_->cache();
                 owner_.prefix_pool_->ensure_capacity(
                     cache.stats().active_physical_pages + extra);
             }
-            while (decode_plan_.page_table.size() < needed_pages &&
-                   decode_plan_.page_table.size() < state_.max_pages) {
+            while (plan.page_table.size() < needed_pages &&
+                   plan.page_table.size() < state_.max_pages) {
                 const std::uint32_t idx =
-                    static_cast<std::uint32_t>(decode_plan_.page_table.size());
+                    static_cast<std::uint32_t>(plan.page_table.size());
                 page_table_[idx] = owner_.prefix_pool_->cache().allocate_decode_page(
-                    decode_plan_.pin_handle, decode_plan_);
+                    plan.pin_handle, plan);
             }
         }
 
         PagedFamilyStrategy& owner_;
         core::ActivePrefixState state_;
         std::vector<std::int32_t> ids_;
-        core::PrefixCache::BranchWritePlan decode_plan_;
+        core::PinnedBranchGuard pin_guard_;
         std::uint64_t branch_id_ = 1;
         std::uint32_t* page_table_ = nullptr;
-        bool pin_active_ = false;
         std::uint32_t prompt_len_ = 0;
         std::uint32_t pos_ = 0;
         bool ran_mtp_ = false;
@@ -1898,6 +1887,16 @@ private:
                                             : metal::KvQuantType::Q8_0)),
               prompt_ids_(ids.begin(), ids.end()),
               pos_(static_cast<std::uint32_t>(ids.size())) {}
+
+        ~Session() override {
+            if (decode_started_ && owner_.runner_) {
+                try {
+                    owner_.runner_->abort_decode(state_);
+                } catch (...) {
+                }
+                decode_started_ = false;
+            }
+        }
 
         std::vector<float> prefill(std::span<const std::int32_t> ids,
                                   std::uint32_t system_prefix_len,

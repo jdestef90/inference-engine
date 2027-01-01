@@ -122,6 +122,24 @@ struct PrefixCacheStats {
     std::uint64_t page_evictions = 0;
 };
 
+struct PrefixPoolSnapshot {
+    std::uint32_t active_requests = 0;
+    std::uint32_t total_pages = 0;
+    std::uint32_t free_pages = 0;
+    std::uint32_t pinned_pages = 0;
+    std::uint32_t evictable_pages = 0;
+};
+
+struct PrefixAdmissionResult {
+    bool admitted = true;
+    std::uint32_t requested_tokens = 0;
+    std::uint32_t needed_pages = 0;
+    std::uint32_t reusable_pages = 0;
+    PrefixPoolSnapshot snapshot;
+};
+
+class PinnedBranchGuard;
+
 // In-memory Paged Block Radix Tree & two-tier Prefix Checkpoint manager
 // (GLOSSARY: Prefix State, KV Page, Prefix Checkpoint; ADR-0002).
 class PrefixCache {
@@ -180,6 +198,24 @@ public:
                             std::uint64_t branch_id,
                             std::optional<PrefixCheckpointData> abort_checkpoint = std::nullopt);
 
+    // Pre-pin admission check: computes `needed_pages` (accounting for reusable
+    // prefix pages and optional generation headroom) against
+    // `free_pages + evictable_pages`.
+    PrefixAdmissionResult check_admission(std::span<const std::int32_t> tokens,
+                                          const PrefixLookupResult& match,
+                                          std::uint32_t gen_headroom_tokens = 0) const;
+
+    // Live snapshot of pool capacity and pin/eviction state.
+    PrefixPoolSnapshot pool_snapshot() const;
+
+    // Number of distinct physical pages currently pinned.
+    std::uint32_t pinned_page_count() const;
+
+    // Emits the structured exhaustion/admission-failure diagnostic log line.
+    void log_pool_exhausted(std::uint32_t requested_tokens,
+                            std::uint32_t needed_pages,
+                            const PrefixPoolSnapshot& snap) const;
+
     // Attaches a checkpoint to an already-committed prefix (e.g. end of turn).
     void add_checkpoint(std::span<const std::int32_t> tokens,
                         PrefixCheckpointData checkpoint);
@@ -202,6 +238,91 @@ private:
     bool has_opaque_state_ = false;
     std::uint64_t bytes_per_kv_page_ = 0;
     std::unique_ptr<Impl> impl_;
+};
+
+// Move-only RAII guard for a PrefixCache::BranchWritePlan pin handle.
+// Unconditionally aborts/unpins any held branch write on destruction (normal
+// scope exit, early return, thrown exception, or stream disconnect).
+class PinnedBranchGuard {
+public:
+    PinnedBranchGuard() = default;
+    PinnedBranchGuard(PrefixCache& cache, PrefixCache::BranchWritePlan plan) noexcept
+        : cache_(&cache), plan_(std::move(plan)), active_(plan_.pin_handle != 0) {}
+
+    ~PinnedBranchGuard() noexcept {
+        reset();
+    }
+
+    PinnedBranchGuard(const PinnedBranchGuard&) = delete;
+    PinnedBranchGuard& operator=(const PinnedBranchGuard&) = delete;
+
+    PinnedBranchGuard(PinnedBranchGuard&& other) noexcept
+        : cache_(other.cache_), plan_(std::move(other.plan_)), active_(other.active_) {
+        other.cache_ = nullptr;
+        other.plan_.pin_handle = 0;
+        other.active_ = false;
+    }
+
+    PinnedBranchGuard& operator=(PinnedBranchGuard&& other) noexcept {
+        if (this != &other) {
+            reset();
+            cache_ = other.cache_;
+            plan_ = std::move(other.plan_);
+            active_ = other.active_;
+            other.cache_ = nullptr;
+            other.plan_.pin_handle = 0;
+            other.active_ = false;
+        }
+        return *this;
+    }
+
+    void commit(std::span<const std::int32_t> tokens,
+                std::uint64_t branch_id,
+                std::vector<PrefixCheckpointData> checkpoints = {}) {
+        if (!active_ || cache_ == nullptr) return;
+        PrefixCache* c = cache_;
+        const std::uint64_t handle = plan_.pin_handle;
+        active_ = false;
+        cache_ = nullptr;
+        plan_.pin_handle = 0;
+        c->commit_branch_write(handle, tokens, plan_, branch_id, std::move(checkpoints));
+    }
+
+    void abort(std::span<const std::int32_t> completed_tokens = {},
+               std::uint64_t branch_id = 0,
+               std::optional<PrefixCheckpointData> abort_checkpoint = std::nullopt) noexcept {
+        if (!active_ || cache_ == nullptr) return;
+        PrefixCache* c = cache_;
+        const std::uint64_t handle = plan_.pin_handle;
+        active_ = false;
+        cache_ = nullptr;
+        plan_.pin_handle = 0;
+        try {
+            c->abort_branch_write(handle, completed_tokens, plan_, branch_id,
+                                  std::move(abort_checkpoint));
+        } catch (...) {
+        }
+    }
+
+    void reset() noexcept {
+        abort();
+    }
+
+    PrefixCache::BranchWritePlan release() noexcept {
+        active_ = false;
+        cache_ = nullptr;
+        return std::move(plan_);
+    }
+
+    bool active() const noexcept { return active_; }
+    explicit operator bool() const noexcept { return active_; }
+    PrefixCache::BranchWritePlan& plan() noexcept { return plan_; }
+    const PrefixCache::BranchWritePlan& plan() const noexcept { return plan_; }
+
+private:
+    PrefixCache* cache_ = nullptr;
+    PrefixCache::BranchWritePlan plan_{};
+    bool active_ = false;
 };
 
 } // namespace m1infer::core

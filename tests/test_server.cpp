@@ -1992,4 +1992,48 @@ TEST_CASE("JSON response serializers replace invalid UTF-8 bytes instead of thro
     CHECK(chunk.find("\xEF\xBF\xBD") != std::string::npos);
 }
 
+TEST_CASE("Overlapping requests serialize cleanly with concurrency 1 and queued cancel releases slot") {
+    auto engine = std::make_unique<FakeEngine>();
+    engine->token_delay_ms = 20;
+    engine->pieces = {"a", "b", "c"};
+    TestServer ts(std::move(engine));
+
+    std::atomic<int> ok_count{0};
+    auto worker = [&](const char* prompt) {
+        auto cli = ts.client();
+        const std::string body =
+            std::string(R"({"model":"fake-model","messages":[{"role":"user","content":")") +
+            prompt + R"("}]})";
+        auto res = cli.Post("/v1/chat/completions", body, "application/json");
+        if (res && res->status == 200) {
+            ok_count.fetch_add(1);
+        }
+    };
+    std::thread t1(worker, "first");
+    std::thread t2(worker, "second");
+    t1.join();
+    t2.join();
+    CHECK(ok_count.load() == 2);
+    CHECK(ts.server.queue_depth() == 0);
+
+    // Direct queue cancel test: cancelling a queued ticket (or chosen ticket)
+    // must never block the subsequent waiter.
+    PrefixAffinityQueue q(4);
+    PrefixAffinityQueue::Ticket tk1, tk2, tk3;
+    REQUIRE(q.try_enqueue({1, 2, 3}, tk1));
+    REQUIRE(q.try_enqueue({1, 2, 4}, tk2));
+    REQUIRE(q.try_enqueue({1, 2, 5}, tk3));
+    REQUIRE(q.wait_turn_for(tk1, std::chrono::milliseconds(100)) ==
+            PrefixAffinityQueue::WaitResult::Chosen);
+    // tk2 disconnects while queued.
+    q.cancel(tk2);
+    CHECK(q.depth() == 1);
+    q.finish(tk1, {1, 2, 3});
+    REQUIRE(q.wait_turn_for(tk3, std::chrono::milliseconds(200)) ==
+            PrefixAffinityQueue::WaitResult::Chosen);
+    q.finish(tk3, {1, 2, 5});
+    CHECK(q.active_count() == 0);
+    CHECK(q.depth() == 0);
+}
+
 } // namespace

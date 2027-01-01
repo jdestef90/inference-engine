@@ -251,16 +251,47 @@ void GenerationRequestHandler::run_generation(
     }
 }
 
+class QueueTicketGuard {
+public:
+    QueueTicketGuard(PrefixAffinityQueue& queue, PrefixAffinityQueue::Ticket ticket) noexcept
+        : queue_(&queue), ticket_(ticket), active_(ticket.id != 0) {}
+    ~QueueTicketGuard() noexcept {
+        if (active_ && queue_) {
+            queue_->cancel(ticket_);
+        }
+    }
+    QueueTicketGuard(const QueueTicketGuard&) = delete;
+    QueueTicketGuard& operator=(const QueueTicketGuard&) = delete;
+
+    void finish(std::vector<std::int32_t> completed_tokens) {
+        if (!active_ || !queue_) return;
+        active_ = false;
+        queue_->finish(ticket_, std::move(completed_tokens));
+    }
+    void cancel() noexcept {
+        if (!active_ || !queue_) return;
+        active_ = false;
+        queue_->cancel(ticket_);
+    }
+
+private:
+    PrefixAffinityQueue* queue_ = nullptr;
+    PrefixAffinityQueue::Ticket ticket_{};
+    bool active_ = false;
+};
+
 void GenerationRequestHandler::serve_json(const httplib::Request& req, httplib::Response& res,
                                           const PreparedGeneration& prep,
                                           const PrefixAffinityQueue::Ticket& ticket,
                                           const std::string& completion_id,
                                           const std::string& model_id,
                                           const DisconnectProbe& disconnect_probe) {
+    QueueTicketGuard ticket_guard(queue_, ticket);
     auto waited = queue_.wait_turn(ticket, [&] {
         return disconnect_probe() || should_stop_() || !coordinator_.accepting_turns();
     });
     if (waited != PrefixAffinityQueue::WaitResult::Chosen) {
+        ticket_guard.cancel();
         metrics_.record_completion(GenerationResult{}, 0.0, /*errored=*/false,
                                    /*cancelled=*/true, /*timed_out=*/false,
                                    /*preempted=*/!coordinator_.accepting_turns());
@@ -297,7 +328,7 @@ void GenerationRequestHandler::serve_json(const httplib::Request& req, httplib::
         status = 500;
         body = internal_error(e).to_json();
     }
-    queue_.finish(ticket, prep.prompt_tokens);
+    ticket_guard.finish(prep.prompt_tokens);
     res.status = status;
     if (status == 503) res.set_header("Retry-After", "1");
     res.set_content(body, "application/json");
@@ -314,6 +345,7 @@ void GenerationRequestHandler::serve_stream(
         "text/event-stream",
         [this, prep = std::move(prep), ticket, completion_id, model_id, disconnect_probe](
             std::size_t, httplib::DataSink& sink) {
+            QueueTicketGuard ticket_guard(queue_, ticket);
             auto emit_chunk = [&](const std::string& reasoning, const std::string& content,
                                   const std::vector<ToolCallDelta>& tcs,
                                   const std::string& finish, const std::string& usage,
@@ -369,7 +401,7 @@ void GenerationRequestHandler::serve_stream(
                 (void)write_str(sink, sse_data(e2.to_json()));
                 (void)write_str(sink, sse_data("[DONE]"));
                 sink.done();
-                queue_.finish(ticket, prep.prompt_tokens);
+                ticket_guard.finish(prep.prompt_tokens);
                 return true;
             } catch (const std::exception& e) {
                 metrics_.record_completion(GenerationResult{}, 0.0, /*errored=*/true,
@@ -379,14 +411,14 @@ void GenerationRequestHandler::serve_stream(
                 (void)write_str(sink, sse_data(e2.to_json()));
                 (void)write_str(sink, sse_data("[DONE]"));
                 sink.done();
-                queue_.finish(ticket, prep.prompt_tokens);
+                ticket_guard.finish(prep.prompt_tokens);
                 return true;
             }
             if (out.result.stop == StopKind::Aborted) {
                 // Client disconnected (or shutdown): discard the tail, emit
                 // no finish/[DONE] chunk into the dead stream.
                 sink.done();
-                queue_.finish(ticket, prep.prompt_tokens);
+                ticket_guard.finish(prep.prompt_tokens);
                 logger_.info(format_request_log(
                     "stream",
                     prep.request.is_chat ? "/v1/chat/completions" : "/v1/completions",
@@ -402,7 +434,7 @@ void GenerationRequestHandler::serve_stream(
             stream_ok = emit_chunk("", "", {}, out.finish_reason, usage, timings) && stream_ok;
             stream_ok = write_str(sink, sse_data("[DONE]")) && stream_ok;
             sink.done();
-            queue_.finish(ticket, prep.prompt_tokens);
+            ticket_guard.finish(prep.prompt_tokens);
             logger_.info(format_request_log(
                 "stream",
                 prep.request.is_chat ? "/v1/chat/completions" : "/v1/completions",
