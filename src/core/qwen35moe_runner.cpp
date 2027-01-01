@@ -41,6 +41,8 @@ HiddenStateTap::HiddenStateTap(HiddenStateTap&& other) noexcept
     , max_tokens_(other.max_tokens_)
     , d_model_(other.d_model_)
     , captured_tokens_(other.captured_tokens_)
+    , base_pos_(other.base_pos_)
+    , needs_reseed_(other.needs_reseed_)
     , layer_ids_(std::move(other.layer_ids_))
     , layer_to_tap_(std::move(other.layer_to_tap_)) {
     other.ledger_ = nullptr;
@@ -51,6 +53,8 @@ HiddenStateTap::HiddenStateTap(HiddenStateTap&& other) noexcept
     other.max_tokens_ = 0;
     other.d_model_ = 0;
     other.captured_tokens_ = 0;
+    other.base_pos_ = 0;
+    other.needs_reseed_ = false;
 }
 
 HiddenStateTap& HiddenStateTap::operator=(HiddenStateTap&& other) noexcept {
@@ -65,6 +69,8 @@ HiddenStateTap& HiddenStateTap::operator=(HiddenStateTap&& other) noexcept {
         max_tokens_ = other.max_tokens_;
         d_model_ = other.d_model_;
         captured_tokens_ = other.captured_tokens_;
+        base_pos_ = other.base_pos_;
+        needs_reseed_ = other.needs_reseed_;
         layer_ids_ = std::move(other.layer_ids_);
         layer_to_tap_ = std::move(other.layer_to_tap_);
         other.ledger_ = nullptr;
@@ -75,6 +81,8 @@ HiddenStateTap& HiddenStateTap::operator=(HiddenStateTap&& other) noexcept {
         other.max_tokens_ = 0;
         other.d_model_ = 0;
         other.captured_tokens_ = 0;
+        other.base_pos_ = 0;
+        other.needs_reseed_ = false;
     }
     return *this;
 }
@@ -137,6 +145,8 @@ void HiddenStateTap::allocate(MemoryLedger* ledger,
     max_tokens_ = max_tokens;
     d_model_ = d_model;
     captured_tokens_ = 0;
+    base_pos_ = 0;
+    needs_reseed_ = false;
 }
 
 void HiddenStateTap::attach_external(std::span<const std::uint32_t> target_layer_ids,
@@ -164,6 +174,8 @@ void HiddenStateTap::attach_external(std::span<const std::uint32_t> target_layer
     max_tokens_ = max_tokens;
     d_model_ = d_model;
     captured_tokens_ = 0;
+    base_pos_ = 0;
+    needs_reseed_ = false;
 }
 
 void HiddenStateTap::release() {
@@ -179,6 +191,8 @@ void HiddenStateTap::release() {
     max_tokens_ = 0;
     d_model_ = 0;
     captured_tokens_ = 0;
+    base_pos_ = 0;
+    needs_reseed_ = false;
     layer_ids_.clear();
     layer_to_tap_.clear();
 }

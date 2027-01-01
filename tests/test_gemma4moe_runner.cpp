@@ -1872,3 +1872,229 @@ TEST_CASE("serve: Gemma-4 MoE + gemma4-assistant speculative loop matches plain 
     CHECK(spec_eng->status().ledger_reserved_bytes == 0u);
     cleanup();
 }
+
+TEST_CASE("Gemma4MoeRunner HiddenStateTap captures exact layer outputs, rolls back, and reseeds (#399)") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_tap_399.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path, /*near_tied_router=*/false);
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Gemma4Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 262144ULL;
+
+    MemoryLedger ledger(13.5);
+    ExpertStreamedLoadOptions lopts;
+    lopts.expert_cache_capacity_bytes_override = 64ULL * slot_bytes;
+    auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+    Gemma4MoeRunnerOptions ropts;
+    ropts.no_shader_cache = true;
+    ropts.max_chunk_tokens = 64;
+    ropts.deferred_miss_decode = false;
+    ropts.pipeline_expert_io = false;
+    auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+
+    const std::vector<std::int32_t> prompt = {11, 22, 33, 44, 55, 66};
+    const std::vector<std::int32_t> batch = {77, 88, 99, 111};
+    const std::uint32_t verify_pos = static_cast<std::uint32_t>(prompt.size());
+    const std::vector<std::uint32_t> target_layers = {0u, 1u};
+    constexpr std::uint32_t kMaxTapTokens = 4u;
+
+    // 1. Baseline (tap unset): warm up cache, record verify logits & dispatch counts.
+    CHECK(runner->hidden_state_tap() == nullptr);
+    {
+        auto state_warm = runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
+        runner->prefill(prompt, state_warm, 0);
+        (void)runner->verify_batch(batch, state_warm, verify_pos);
+    }
+    const std::uint64_t ledger_unset = ledger.reserved_bytes();
+    auto state_unset = runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
+    runner->prefill(prompt, state_unset, 0);
+    m1infer::metal::set_dispatch_counting(true);
+    m1infer::metal::reset_dispatch_counts();
+    const auto unset_res = runner->verify_batch(batch, state_unset, verify_pos);
+    const auto unset_counts = m1infer::metal::dispatch_counts();
+    m1infer::metal::set_dispatch_counting(false);
+    std::vector<float> unset_logits;
+    for (std::uint32_t r = 0; r < batch.size(); ++r) {
+        const auto row = runner->verify_logits_row(r);
+        unset_logits.insert(unset_logits.end(), row.begin(), row.end());
+    }
+    CHECK(ledger.reserved_bytes() == ledger_unset);
+
+    // 2. Ledger-tracked HiddenStateTap + prefill tail capture (prompt len 6 > kMaxTapTokens 4).
+    HiddenStateTap tap;
+    tap.allocate(&ledger, target_layers, kMaxTapTokens, cfg.d_model);
+    CHECK(tap.configured());
+    CHECK(tap.needs_reseed());
+    CHECK(tap.num_taps() == 2u);
+    CHECK(tap.max_tokens() == kMaxTapTokens);
+    CHECK(tap.d_model() == cfg.d_model);
+    CHECK(tap.total_bytes() == 2u * kMaxTapTokens * cfg.d_model * sizeof(std::uint16_t));
+    CHECK(tap.reserved_bytes() >= tap.total_bytes());
+    CHECK(tap.tap_index(0u) == 0);
+    CHECK(tap.tap_index(1u) == 1);
+    CHECK(tap.tap_index(2u) == -1);
+    CHECK(ledger.reserved_bytes() == ledger_unset + tap.reserved_bytes());
+
+    runner->set_hidden_state_tap(&tap);
+    CHECK(runner->hidden_state_tap() == &tap);
+
+    auto state_tap = runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
+    runner->prefill(prompt, state_tap, 0);
+    CHECK(!tap.needs_reseed());
+    CHECK(tap.captured_tokens() == kMaxTapTokens);
+    CHECK(tap.base_pos() == static_cast<std::uint32_t>(prompt.size()) - kMaxTapTokens);
+    CHECK(tap.end_pos() == static_cast<std::uint32_t>(prompt.size()));
+    const auto l0_prefill_last = tap.row_f32(0, kMaxTapTokens - 1);
+    const auto l1_prefill_last = tap.row_f32(1, kMaxTapTokens - 1);
+    bool layers_differ = false;
+    for (std::uint32_t d = 0; d < cfg.d_model; ++d) {
+        CHECK(std::isfinite(l0_prefill_last[d]));
+        CHECK(std::isfinite(l1_prefill_last[d]));
+        if (l0_prefill_last[d] != l1_prefill_last[d]) {
+            layers_differ = true;
+        }
+    }
+    CHECK(layers_differ);
+
+    // 3. verify_batch captures all 4 rows, leaves logits bit-identical to baseline,
+    // and matches sequential decode_step bitwise at both tap layers.
+    const auto tap_res = runner->verify_batch(batch, state_tap, verify_pos);
+    CHECK(tap_res.row_argmax == unset_res.row_argmax);
+    CHECK(tap.captured_tokens() == batch.size());
+    CHECK(tap.base_pos() == verify_pos);
+    CHECK(tap.end_pos() == verify_pos + static_cast<std::uint32_t>(batch.size()));
+
+    std::vector<float> tap_logits;
+    for (std::uint32_t r = 0; r < batch.size(); ++r) {
+        const auto row = runner->verify_logits_row(r);
+        tap_logits.insert(tap_logits.end(), row.begin(), row.end());
+    }
+    CHECK(tap_logits == unset_logits);
+
+    std::vector<std::vector<std::uint16_t>> verify_l0(batch.size());
+    std::vector<std::vector<std::uint16_t>> verify_l1(batch.size());
+    for (std::uint32_t r = 0; r < batch.size(); ++r) {
+        const auto s0 = tap.row_f16(0, r);
+        const auto s1 = tap.row_f16(1, r);
+        verify_l0[r].assign(s0.begin(), s0.end());
+        verify_l1[r].assign(s1.begin(), s1.end());
+    }
+
+    auto state_seq = runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
+    runner->prefill(prompt, state_seq, 0);
+    for (std::uint32_t r = 0; r < batch.size(); ++r) {
+        runner->decode_step(batch[r], verify_pos + r, state_seq, 1);
+        CHECK(!tap.needs_reseed());
+        CHECK(tap.captured_tokens() == 1u);
+        CHECK(tap.base_pos() == verify_pos + r);
+        CHECK(tap.end_pos() == verify_pos + r + 1u);
+        const auto s0 = tap.row_f16(0, 0);
+        const auto s1 = tap.row_f16(1, 0);
+        CHECK(std::equal(s0.begin(), s0.end(), verify_l0[r].begin(), verify_l0[r].end()));
+        CHECK(std::equal(s1.begin(), s1.end(), verify_l1[r].begin(), verify_l1[r].end()));
+    }
+
+    // 4. Rollback in lockstep with KV Page truncation discards unaccepted entries.
+    runner->verify_batch(batch, state_tap, verify_pos);
+    CHECK(tap.captured_tokens() == batch.size());
+    // Suppose 2 tokens were accepted -> truncate to verify_pos + 2.
+    runner->rollback_hidden_taps(verify_pos + 2u);
+    CHECK(!tap.needs_reseed());
+    CHECK(tap.captured_tokens() == 2u);
+    CHECK(tap.base_pos() == verify_pos);
+    CHECK(tap.end_pos() == verify_pos + 2u);
+    const auto kept_r0 = tap.row_f16(0, 0);
+    const auto kept_r1 = tap.row_f16(0, 1);
+    CHECK(std::equal(kept_r0.begin(), kept_r0.end(), verify_l0[0].begin(), verify_l0[0].end()));
+    CHECK(std::equal(kept_r1.begin(), kept_r1.end(), verify_l0[1].begin(), verify_l0[1].end()));
+    CHECK_THROWS_AS(tap.row_f16(0, 2), std::out_of_range);
+
+    // Rolling back to or before base_pos invalidates the ring and requires re-seed.
+    runner->rollback_hidden_taps(verify_pos);
+    CHECK(tap.needs_reseed());
+    CHECK(tap.captured_tokens() == 0u);
+
+    // 5. Re-seed fallback after Prefix Store restore / turn boundary.
+    const bool did_reseed =
+        runner->reseed_hidden_taps_if_needed(batch[0], verify_pos, state_tap, 1);
+    CHECK(did_reseed);
+    CHECK(!tap.needs_reseed());
+    CHECK(tap.captured_tokens() == 1u);
+    CHECK(tap.base_pos() == verify_pos);
+    const auto reseed_l0 = tap.row_f16(0, 0);
+    const auto reseed_l1 = tap.row_f16(1, 0);
+    CHECK(std::equal(reseed_l0.begin(), reseed_l0.end(), verify_l0[0].begin(), verify_l0[0].end()));
+    CHECK(std::equal(reseed_l1.begin(), reseed_l1.end(), verify_l1[0].begin(), verify_l1[0].end()));
+
+    // Calling reseed when already valid is a no-op with zero extra dispatches.
+    m1infer::metal::set_dispatch_counting(true);
+    m1infer::metal::reset_dispatch_counts();
+    CHECK_FALSE(runner->reseed_hidden_taps_if_needed(batch[0], verify_pos, state_tap, 1));
+    const auto noop_counts = m1infer::metal::dispatch_counts();
+    m1infer::metal::set_dispatch_counting(false);
+    CHECK(noop_counts.dispatches == 0u);
+
+    // Explicit invalidate_hidden_taps() triggers re-seed again.
+    runner->invalidate_hidden_taps();
+    CHECK(tap.needs_reseed());
+    CHECK(runner->reseed_hidden_taps_if_needed(batch[0], verify_pos, state_tap, 1));
+    CHECK(!tap.needs_reseed());
+
+    // 6. External buffer via attach_external() reserves zero ledger bytes.
+    tap.release();
+    CHECK(ledger.reserved_bytes() == ledger_unset);
+    m1infer::metal::ZeroCopyBuffer ext_buf(
+        HiddenStateTap::required_bytes(target_layers.size(), kMaxTapTokens, cfg.d_model));
+    HiddenStateTap ext_tap;
+    ext_tap.attach_external(target_layers, kMaxTapTokens, cfg.d_model,
+                            ext_buf.native_buffer(),
+                            static_cast<std::uint16_t*>(ext_buf.contents()),
+                            0, ext_buf.size());
+    CHECK(ext_tap.configured());
+    CHECK(ext_tap.reserved_bytes() == 0u);
+    runner->set_hidden_state_tap(&ext_tap);
+    auto state_ext = runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
+    runner->prefill(prompt, state_ext, 0);
+    runner->verify_batch(batch, state_ext, verify_pos);
+    CHECK(ext_tap.captured_tokens() == batch.size());
+    for (std::uint32_t r = 0; r < batch.size(); ++r) {
+        const auto s0 = ext_tap.row_f16(0, r);
+        const auto s1 = ext_tap.row_f16(1, r);
+        CHECK(std::equal(s0.begin(), s0.end(), verify_l0[r].begin(), verify_l0[r].end()));
+        CHECK(std::equal(s1.begin(), s1.end(), verify_l1[r].begin(), verify_l1[r].end()));
+    }
+
+    // 7. Detaching restores exact baseline dispatch/encoder/wait counts.
+    runner->set_hidden_state_tap(nullptr);
+    auto state_detach = runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
+    runner->prefill(prompt, state_detach, 0);
+    m1infer::metal::set_dispatch_counting(true);
+    m1infer::metal::reset_dispatch_counts();
+    (void)runner->verify_batch(batch, state_detach, verify_pos);
+    const auto detach_counts = m1infer::metal::dispatch_counts();
+    m1infer::metal::set_dispatch_counting(false);
+    CHECK(detach_counts.dispatches == unset_counts.dispatches);
+    CHECK(detach_counts.encoders == unset_counts.encoders);
+    CHECK(detach_counts.waits == unset_counts.waits);
+
+    // 8. Deferred-miss decode path captures identical taps.
+    ropts.deferred_miss_decode = true;
+    auto def_runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+    def_runner->set_hidden_state_tap(&ext_tap);
+    auto state_def = def_runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
+    def_runner->prefill(prompt, state_def, 0);
+    for (std::uint32_t r = 0; r < batch.size(); ++r) {
+        def_runner->decode_step(batch[r], verify_pos + r, state_def, 1);
+        CHECK(!ext_tap.needs_reseed());
+        CHECK(ext_tap.captured_tokens() == 1u);
+        const auto s0 = ext_tap.row_f16(0, 0);
+        const auto s1 = ext_tap.row_f16(1, 0);
+        CHECK(std::equal(s0.begin(), s0.end(), verify_l0[r].begin(), verify_l0[r].end()));
+        CHECK(std::equal(s1.begin(), s1.end(), verify_l1[r].begin(), verify_l1[r].end()));
+    }
+
+    def_runner.reset();
+    runner.reset();
+    pool.unload();
+    CHECK(ledger.reserved_bytes() == 0u);
+}

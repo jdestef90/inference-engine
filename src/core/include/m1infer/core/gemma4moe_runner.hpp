@@ -3,6 +3,7 @@
 #include <m1infer/core/expert_streamed.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/gemma4_runner.hpp>
+#include <m1infer/core/hidden_state_tap.hpp>
 #include <m1infer/core/joined_phase_sampler.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_cache.hpp>
@@ -128,6 +129,22 @@ public:
     // Target token embedding slice (assistant embeds tokens with it).
     const TensorSlice& target_embedding() const { return token_embd_; }
 
+    // Optional verifier hidden-state tap buffer for DFlash 2 drafting (#399).
+    // When unset (nullptr), output is bit-identical and zero allocation or
+    // extra Metal dispatch is incurred.
+    void set_hidden_state_tap(HiddenStateTap* tap) noexcept { hidden_tap_ = tap; }
+    HiddenStateTap* hidden_state_tap() const noexcept { return hidden_tap_; }
+    // Discard unaccepted tap entries in lockstep with KV Page truncation.
+    void rollback_hidden_taps(std::uint32_t new_seq_len) noexcept;
+    // Mark tap history unavailable (e.g. after a Prefix Store restore or turn
+    // boundary). Subsequent drafting should call reseed_hidden_taps_if_needed().
+    void invalidate_hidden_taps() noexcept;
+    // If a tap is configured and its history is unavailable, run one
+    // single-token decode step at `anchor_pos` to re-seed anchor taps.
+    // Returns true if a re-seed step ran, false if taps were already valid.
+    bool reseed_hidden_taps_if_needed(std::int32_t anchor_token, std::uint32_t anchor_pos,
+                                      ActivePrefixState& state, std::uint32_t top_k = 1);
+
     std::vector<float> eval_logits_f32(std::span<const std::int32_t> tokens,
                                        ActivePrefixState& state, std::uint32_t start_pos = 0);
 
@@ -190,6 +207,7 @@ private:
     void run_verify_lm_head(void* cmd_buf, std::uint32_t rows);
     void run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
                         const ActivationChunk& act);
+    void encode_hidden_tap_copy(void* enc, std::uint32_t layer_idx, std::uint32_t chunk_n);
     void run_dense_branch(void* cmd_buf, const LayerView& lw, std::uint32_t tokens,
                           bool prefill_math);
     void build_slot_table_from_cache(std::uint32_t layer, std::size_t table_off);
@@ -314,6 +332,9 @@ private:
     bool last_h_in_verify_ = false;
     std::uint32_t last_hidden_rows_ = 1;
     std::uint32_t last_hidden_row_ = 0;
+
+    HiddenStateTap* hidden_tap_ = nullptr;
+    bool capture_tap_ = false;
 };
 
 } // namespace m1infer::core
