@@ -1016,7 +1016,7 @@ TEST_CASE("Gemma4MoeRunner fused RMSNorm linear parity for Q5_K/Q6_K/IQ4_NL/IQ4_
                          << " argmax_q=" << argmax_of(q_logits)
                          << " argmax_f=" << argmax_of(f_logits));
         CHECK(cos8 >= 0.99);
-        if (qtype != m1infer::metal::QuantType::Q6_K) {
+        if (qt != m1infer::metal::QuantType::Q6_K) {
             CHECK(argmax_of(q_logits) == argmax_of(f_logits));
         }
     }
