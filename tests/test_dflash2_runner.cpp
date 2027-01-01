@@ -983,3 +983,500 @@ TEST_CASE("DFlash2 loader rejects wrong architecture, vocab mismatch, d_model mi
                              std::invalid_argument);
     }
 }
+
+namespace {
+
+// Independent FP32 reference for Gemma-4 / HF two-tap grouped dynamic causal conv:
+//   base_w:    [2_sites, 2_taps, dim]  (GGUF dims [dim, 2, 2])
+//   mod_delta: [M, 2_sites, 2_taps, groups] (GGUF proj output [M, 4 * groups])
+//   y[m, d] = k0 * x[m, d] + k1 * (m > 0 ? x[m - 1, d] : 0)
+// Strictly clamped at m = 0 (never reads negative row indices).
+std::vector<float> ref_gemma4_conv2_f32(
+    const std::vector<float>& x,
+    const std::vector<float>& base_w,
+    const std::vector<float>& mod_delta,
+    std::uint32_t M,
+    std::uint32_t dim,
+    std::uint32_t groups,
+    std::uint32_t site) {
+    REQUIRE(groups > 0u);
+    REQUIRE(dim % groups == 0u);
+    const std::uint32_t group_size = dim / groups;
+    std::vector<float> out(static_cast<std::size_t>(M) * dim, 0.0f);
+    for (std::uint32_t m = 0u; m < M; ++m) {
+        const std::size_t mod_row = (static_cast<std::size_t>(m) * 4u + static_cast<std::size_t>(site) * 2u) * groups;
+        const std::size_t base_site = static_cast<std::size_t>(site) * 2u * dim;
+        for (std::uint32_t d = 0u; d < dim; ++d) {
+            const std::uint32_t g = d / group_size;
+            const float k0 = base_w[base_site + d] + mod_delta[mod_row + g];
+            const float k1 = base_w[base_site + dim + d] + mod_delta[mod_row + groups + g];
+            const float x_curr = x[static_cast<std::size_t>(m) * dim + d];
+            const float x_prev = (m > 0u) ? x[static_cast<std::size_t>(m - 1u) * dim + d] : 0.0f;
+            out[static_cast<std::size_t>(m) * dim + d] = k0 * x_curr + k1 * x_prev;
+        }
+    }
+    return out;
+}
+
+// Independent FP32 reference for Gemma-4 CandidateSelector:
+//   gate_t[r] = sum_d h_t[d] * H[r, d]
+//   S_t(a, b) = U_t(b) + sum_r (A[a, r] * gate_t[r]) * B[b, r]
+struct RefSelectorWalk {
+    std::vector<std::int32_t> tokens;
+    std::vector<float> unary_logits;
+    std::vector<float> scores;
+};
+
+RefSelectorWalk ref_selector_walk_f32(
+    std::int32_t anchor_token,
+    const std::vector<TopKCandidate>& cands,
+    const std::vector<float>& selector_a,
+    const std::vector<float>& selector_b,
+    const std::vector<float>& h_states,
+    const std::vector<float>& selector_h,
+    std::uint32_t K,
+    std::uint32_t top_k,
+    std::uint32_t d_model,
+    std::uint32_t rank,
+    std::uint32_t vocab_size) {
+    RefSelectorWalk out;
+    out.tokens.resize(K);
+    out.unary_logits.resize(K);
+    out.scores.resize(K);
+
+    std::uint32_t prev_id = static_cast<std::uint32_t>(std::max<std::int32_t>(0, anchor_token));
+    std::vector<float> gate(rank, 1.0f);
+
+    for (std::uint32_t s = 0u; s < K; ++s) {
+        if (!selector_h.empty() && !h_states.empty()) {
+            const std::size_t h_off = static_cast<std::size_t>(s) * d_model;
+            for (std::uint32_t r = 0u; r < rank; ++r) {
+                double acc = 0.0;
+                const std::size_t w_off = static_cast<std::size_t>(r) * d_model;
+                for (std::uint32_t d = 0u; d < d_model; ++d) {
+                    acc += static_cast<double>(h_states[h_off + d]) *
+                           static_cast<double>(selector_h[w_off + d]);
+                }
+                gate[r] = static_cast<float>(acc);
+            }
+        } else {
+            std::fill(gate.begin(), gate.end(), 1.0f);
+        }
+
+        double best_score = -std::numeric_limits<double>::infinity();
+        std::uint32_t best_idx = 0u;
+        const std::size_t cand_off = static_cast<std::size_t>(s) * top_k;
+        const std::size_t a_off = static_cast<std::size_t>(prev_id) * rank;
+        for (std::uint32_t c = 0u; c < top_k; ++c) {
+            const std::uint32_t cid = cands[cand_off + c].token_id;
+            double trans = 0.0;
+            if (prev_id < vocab_size && cid < vocab_size) {
+                const std::size_t b_off = static_cast<std::size_t>(cid) * rank;
+                for (std::uint32_t r = 0u; r < rank; ++r) {
+                    const double ga = static_cast<double>(selector_a[a_off + r]) *
+                                      static_cast<double>(gate[r]);
+                    trans += ga * static_cast<double>(selector_b[b_off + r]);
+                }
+            }
+            const double total = static_cast<double>(cands[cand_off + c].logit) + trans;
+            if (total > best_score ||
+                (total == best_score && cid < cands[cand_off + best_idx].token_id)) {
+                best_score = total;
+                best_idx = c;
+            }
+        }
+
+        out.tokens[s] = static_cast<std::int32_t>(cands[cand_off + best_idx].token_id);
+        out.unary_logits[s] = cands[cand_off + best_idx].logit;
+        out.scores[s] = static_cast<float>(best_score);
+        prev_id = cands[cand_off + best_idx].token_id;
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("DFlashGroupedConv numerical parity at Gemma-4 geometry (d_model=2816, group_size=16)") {
+    // Exact Gemma-4 DFlash 2 drafter conv geometry from #398.
+    constexpr std::uint32_t dim = 2816u;
+    constexpr std::uint32_t group_size = 16u;
+    constexpr std::uint32_t groups = dim / group_size; // 176
+    constexpr std::uint32_t mod_out = 4u * groups;     // 704
+
+    MetalDevice dev;
+    ShaderLibraryOptions s_opts;
+    s_opts.no_shader_cache = true;
+#ifdef M1INFER_EMBEDDED_SHADER_HEADER
+    s_opts.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
+    s_opts.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
+#endif
+    ShaderRuntime rt(dev.handle(), s_opts);
+    DenseKernels dense(dev.handle(), rt);
+    DFlash2Kernels dfk(dev.handle(), rt);
+
+    const auto base_w_f32 = make_random_vec(4u * dim, 0.75f, 4001u);
+    const auto base_w_f16 = to_f16_vec(base_w_f32);
+    ZeroCopyBuffer base_buf(base_w_f16.size() * sizeof(std::uint16_t));
+    std::memcpy(base_buf.contents(), base_w_f16.data(), base_w_f16.size() * sizeof(std::uint16_t));
+
+    // Reference also computed from FP16-rounded inputs to isolate kernel accumulation precision.
+    std::vector<float> base_w_q(base_w_f32.size());
+    for (std::size_t i = 0; i < base_w_q.size(); ++i) base_w_q[i] = f16_to_f32(base_w_f16[i]);
+
+    for (const std::uint32_t M : {4u, 6u, 8u, 16u}) {
+        const auto x_f32 = make_random_vec(static_cast<std::size_t>(M) * dim, 1.0f, 4100u + M);
+        const auto mod_f32 = make_random_vec(static_cast<std::size_t>(M) * mod_out, 0.35f, 4200u + M);
+        const auto x_f16 = to_f16_vec(x_f32);
+        const auto mod_f16 = to_f16_vec(mod_f32);
+
+        std::vector<float> x_q(x_f32.size());
+        std::vector<float> mod_q(mod_f32.size());
+        for (std::size_t i = 0; i < x_q.size(); ++i) x_q[i] = f16_to_f32(x_f16[i]);
+        for (std::size_t i = 0; i < mod_q.size(); ++i) mod_q[i] = f16_to_f32(mod_f16[i]);
+
+        ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+        ZeroCopyBuffer mod_buf(mod_f16.size() * sizeof(std::uint16_t));
+        ZeroCopyBuffer out_buf(static_cast<std::size_t>(M) * dim * sizeof(std::uint16_t));
+        std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+        std::memcpy(mod_buf.contents(), mod_f16.data(), mod_f16.size() * sizeof(std::uint16_t));
+
+        // 1. Both input (site=0) and output (site=1) dynamic conv corrections.
+        for (const std::uint32_t site : {0u, 1u}) {
+            const auto ref_f32 = ref_gemma4_conv2_f32(x_f32, base_w_f32, mod_f32, M, dim, groups, site);
+            const auto ref_q = ref_gemma4_conv2_f32(x_q, base_w_q, mod_q, M, dim, groups, site);
+
+            void* cb = dense.new_command_buffer();
+            dfk.encode_dynamic_causal_conv2_f16(
+                cb,
+                x_buf.native_buffer(), 0u,
+                base_buf.native_buffer(), 0u,
+                mod_buf.native_buffer(), 0u,
+                out_buf.native_buffer(), 0u,
+                M, dim, groups, /*base_per_channel=*/true, site);
+            dense.commit_and_wait(cb);
+
+            const auto* got_f16 = reinterpret_cast<const std::uint16_t*>(out_buf.contents());
+            float max_err_f32 = 0.0f;
+            float max_err_q = 0.0f;
+            for (std::size_t i = 0; i < ref_f32.size(); ++i) {
+                const float g = f16_to_f32(got_f16[i]);
+                max_err_f32 = std::max(max_err_f32, std::fabs(g - ref_f32[i]));
+                max_err_q = std::max(max_err_q, std::fabs(g - ref_q[i]));
+            }
+            CAPTURE(M);
+            CAPTURE(site);
+            CHECK(max_err_q < 2.5e-3f);
+            CHECK(max_err_f32 < 6e-3f);
+        }
+
+        // 2. Fused output-side conv (site=1) + FP32 residual add.
+        const auto residual_init = make_random_vec(static_cast<std::size_t>(M) * dim, 2.0f, 4300u + M);
+        const auto ref_conv_q = ref_gemma4_conv2_f32(x_q, base_w_q, mod_q, M, dim, groups, 1u);
+        const auto ref_conv_f32 = ref_gemma4_conv2_f32(x_f32, base_w_f32, mod_f32, M, dim, groups, 1u);
+
+        ZeroCopyBuffer dst_buf(residual_init.size() * sizeof(float));
+        std::memcpy(dst_buf.contents(), residual_init.data(), residual_init.size() * sizeof(float));
+
+        void* cb = dense.new_command_buffer();
+        dfk.encode_conv2_finish_add_f32(
+            cb,
+            x_buf.native_buffer(), 0u,
+            base_buf.native_buffer(), 0u,
+            mod_buf.native_buffer(), 0u,
+            dst_buf.native_buffer(), 0u,
+            M, dim, groups, /*site=*/1u);
+        dense.commit_and_wait(cb);
+
+        const auto* got_f32 = reinterpret_cast<const float*>(dst_buf.contents());
+        float max_err_q = 0.0f;
+        float max_err_f32 = 0.0f;
+        for (std::size_t i = 0; i < residual_init.size(); ++i) {
+            max_err_q = std::max(max_err_q, std::fabs(got_f32[i] - (residual_init[i] + ref_conv_q[i])));
+            max_err_f32 = std::max(max_err_f32, std::fabs(got_f32[i] - (residual_init[i] + ref_conv_f32[i])));
+        }
+        CAPTURE(M);
+        CHECK(max_err_q < 1e-5f);
+        CHECK(max_err_f32 < 6e-3f);
+    }
+}
+
+TEST_CASE("DFlashGroupedConv strictly clamps block boundary at t = 0 with non-zero prior block") {
+    constexpr std::uint32_t dim = 2816u;
+    constexpr std::uint32_t group_size = 16u;
+    constexpr std::uint32_t groups = dim / group_size; // 176
+    constexpr std::uint32_t M = 16u;
+    constexpr std::uint32_t mod_out = 4u * groups;
+
+    MetalDevice dev;
+    ShaderLibraryOptions s_opts;
+    s_opts.no_shader_cache = true;
+#ifdef M1INFER_EMBEDDED_SHADER_HEADER
+    s_opts.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
+    s_opts.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
+#endif
+    ShaderRuntime rt(dev.handle(), s_opts);
+    DenseKernels dense(dev.handle(), rt);
+    DFlash2Kernels dfk(dev.handle(), rt);
+
+    // Two contiguous blocks in one buffer: block 0 has huge non-zero sentinel values
+    // immediately preceding block 1's byte offset.
+    std::vector<float> two_blocks_x(static_cast<std::size_t>(2u * M) * dim, 0.0f);
+    for (std::uint32_t m = 0u; m < M; ++m) {
+        for (std::uint32_t d = 0u; d < dim; ++d) {
+            two_blocks_x[static_cast<std::size_t>(m) * dim + d] = (d % 2u == 0u) ? 123.5f : -97.25f;
+        }
+    }
+    const auto blk1_x_f32 = make_random_vec(static_cast<std::size_t>(M) * dim, 0.8f, 4401u);
+    std::copy(blk1_x_f32.begin(), blk1_x_f32.end(),
+              two_blocks_x.begin() + static_cast<std::ptrdiff_t>(M * dim));
+
+    // Deliberately make tap-1 (k1) large so any leakage from block 0 is unmistakable.
+    std::vector<float> base_w_f32(4u * dim, 0.0f);
+    for (std::uint32_t site = 0u; site < 2u; ++site) {
+        const std::size_t base_site = static_cast<std::size_t>(site) * 2u * dim;
+        for (std::uint32_t d = 0u; d < dim; ++d) {
+            base_w_f32[base_site + d] = 0.5f;         // k0
+            base_w_f32[base_site + dim + d] = 1.5f;   // k1 (large)
+        }
+    }
+    std::vector<float> two_blocks_mod(static_cast<std::size_t>(2u * M) * mod_out, 50.0f);
+    const auto blk1_mod_f32 = make_random_vec(static_cast<std::size_t>(M) * mod_out, 0.25f, 4402u);
+    std::copy(blk1_mod_f32.begin(), blk1_mod_f32.end(),
+              two_blocks_mod.begin() + static_cast<std::ptrdiff_t>(M * mod_out));
+
+    const auto x_f16 = to_f16_vec(two_blocks_x);
+    const auto base_f16 = to_f16_vec(base_w_f32);
+    const auto mod_f16 = to_f16_vec(two_blocks_mod);
+
+    const std::size_t x_blk1_off = static_cast<std::size_t>(M) * dim * sizeof(std::uint16_t);
+    const std::size_t mod_blk1_off = static_cast<std::size_t>(M) * mod_out * sizeof(std::uint16_t);
+    const std::size_t out_blk1_off = static_cast<std::size_t>(M) * dim * sizeof(std::uint16_t);
+
+    ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+    ZeroCopyBuffer base_buf(base_f16.size() * sizeof(std::uint16_t));
+    ZeroCopyBuffer mod_buf(mod_f16.size() * sizeof(std::uint16_t));
+    ZeroCopyBuffer out_buf(static_cast<std::size_t>(2u * M) * dim * sizeof(std::uint16_t));
+    std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+    std::memcpy(base_buf.contents(), base_f16.data(), base_f16.size() * sizeof(std::uint16_t));
+    std::memcpy(mod_buf.contents(), mod_f16.data(), mod_f16.size() * sizeof(std::uint16_t));
+
+    // Sentinel fill in out_buf for canary check on block 0.
+    constexpr std::uint16_t kCanary = 0x3C00u; // 1.0h
+    std::vector<std::uint16_t> out_init(static_cast<std::size_t>(2u * M) * dim, kCanary);
+    std::memcpy(out_buf.contents(), out_init.data(), out_init.size() * sizeof(std::uint16_t));
+
+    // 1. Dynamic conv2 f16 (both sites).
+    for (const std::uint32_t site : {0u, 1u}) {
+        void* cb = dense.new_command_buffer();
+        dfk.encode_dynamic_causal_conv2_f16(
+            cb,
+            x_buf.native_buffer(), x_blk1_off,
+            base_buf.native_buffer(), 0u,
+            mod_buf.native_buffer(), mod_blk1_off,
+            out_buf.native_buffer(), out_blk1_off,
+            M, dim, groups, /*base_per_channel=*/true, site);
+        dense.commit_and_wait(cb);
+
+        const auto* out_ptr = reinterpret_cast<const std::uint16_t*>(out_buf.contents());
+        // Block 0 untouched.
+        for (std::size_t i = 0; i < static_cast<std::size_t>(M) * dim; ++i) {
+            REQUIRE(out_ptr[i] == kCanary);
+        }
+
+        // Row m = 0 strictly equals k0 * x[0, d] (zero leakage from block 0's +/-123.5 sentinel).
+        const auto* got_blk1 = out_ptr + static_cast<std::size_t>(M) * dim;
+        const std::size_t mod_row0 = static_cast<std::size_t>(site) * 2u * groups;
+        float max_t0_err = 0.0f;
+        float max_tap1_effect = 0.0f;
+        for (std::uint32_t d = 0u; d < dim; ++d) {
+            const std::uint32_t g = d / group_size;
+            const float k0 = f16_to_f32(base_f16[static_cast<std::size_t>(site) * 2u * dim + d]) +
+                             f16_to_f32(mod_f16[static_cast<std::size_t>(M) * mod_out + mod_row0 + g]);
+            const float x0 = f16_to_f32(x_f16[static_cast<std::size_t>(M) * dim + d]);
+            max_t0_err = std::max(max_t0_err, std::fabs(f16_to_f32(got_blk1[d]) - (k0 * x0)));
+
+            // Sanity: row m = 1 MUST use x[0, d] (tap-1 active).
+            const std::size_t mod_row1 = static_cast<std::size_t>(M) * mod_out + (4u + site * 2u) * groups;
+            const float k0_1 = f16_to_f32(base_f16[static_cast<std::size_t>(site) * 2u * dim + d]) +
+                               f16_to_f32(mod_f16[mod_row1 + g]);
+            const float x1 = f16_to_f32(x_f16[static_cast<std::size_t>(M + 1u) * dim + d]);
+            max_tap1_effect = std::max(max_tap1_effect, std::fabs(f16_to_f32(got_blk1[dim + d]) - (k0_1 * x1)));
+        }
+        CAPTURE(site);
+        CHECK(max_t0_err < 1e-3f);
+        CHECK(max_tap1_effect > 0.5f);
+    }
+
+    // 2. Fused conv2_finish_add_f32 (site=1) at block 1 offset.
+    std::vector<float> dst_two_blocks(static_cast<std::size_t>(2u * M) * dim, -7.0f);
+    for (std::size_t i = static_cast<std::size_t>(M) * dim; i < dst_two_blocks.size(); ++i) {
+        dst_two_blocks[i] = 1.25f;
+    }
+    ZeroCopyBuffer dst_buf(dst_two_blocks.size() * sizeof(float));
+    std::memcpy(dst_buf.contents(), dst_two_blocks.data(), dst_two_blocks.size() * sizeof(float));
+    const std::size_t dst_blk1_off = static_cast<std::size_t>(M) * dim * sizeof(float);
+
+    void* cb = dense.new_command_buffer();
+    dfk.encode_conv2_finish_add_f32(
+        cb,
+        x_buf.native_buffer(), x_blk1_off,
+        base_buf.native_buffer(), 0u,
+        mod_buf.native_buffer(), mod_blk1_off,
+        dst_buf.native_buffer(), dst_blk1_off,
+        M, dim, groups, /*site=*/1u);
+    dense.commit_and_wait(cb);
+
+    const auto* got_dst = reinterpret_cast<const float*>(dst_buf.contents());
+    for (std::size_t i = 0; i < static_cast<std::size_t>(M) * dim; ++i) {
+        REQUIRE(got_dst[i] == -7.0f);
+    }
+    const float* got_dst_blk1 = got_dst + static_cast<std::size_t>(M) * dim;
+    float max_t0_err = 0.0f;
+    const std::size_t mod_row0_s1 = 2u * groups;
+    for (std::uint32_t d = 0u; d < dim; ++d) {
+        const std::uint32_t g = d / group_size;
+        const float k0 = f16_to_f32(base_f16[2u * dim + d]) +
+                         f16_to_f32(mod_f16[static_cast<std::size_t>(M) * mod_out + mod_row0_s1 + g]);
+        const float x0 = f16_to_f32(x_f16[static_cast<std::size_t>(M) * dim + d]);
+        max_t0_err = std::max(max_t0_err, std::fabs(got_dst_blk1[d] - (1.25f + k0 * x0)));
+    }
+    CHECK(max_t0_err < 1e-5f);
+}
+
+TEST_CASE("DFlash2 CandidateSelector top-K extraction and greedy walk match FP32 reference at Gemma-4 geometry") {
+    constexpr std::uint32_t d_model = 2816u;
+    constexpr std::uint32_t rank = 256u;
+    constexpr std::uint32_t top_k = 16u;
+    constexpr std::uint32_t vocab_size = 256u; // Small synthetic vocab with full Gemma-4 rank/d_model/top_k.
+
+    MetalDevice dev;
+    ShaderLibraryOptions s_opts;
+    s_opts.no_shader_cache = true;
+#ifdef M1INFER_EMBEDDED_SHADER_HEADER
+    s_opts.embedded_shaders = m1infer::metal::shaders::kEmbeddedShaders;
+    s_opts.embedded_fingerprint = m1infer::metal::shaders::kShaderFingerprint;
+#endif
+    ShaderRuntime rt(dev.handle(), s_opts);
+    DenseKernels dense(dev.handle(), rt);
+
+    const auto sel_a = make_random_vec(static_cast<std::size_t>(vocab_size) * rank, 0.25f, 4501u);
+    const auto sel_b = make_random_vec(static_cast<std::size_t>(vocab_size) * rank, 0.25f, 4502u);
+    const auto sel_h = make_random_vec(static_cast<std::size_t>(rank) * d_model, 0.04f, 4503u);
+
+    for (const std::uint32_t block_size : {4u, 6u, 8u, 16u}) {
+        const std::uint32_t K = block_size - 1u;
+        const auto logits = make_random_vec(static_cast<std::size_t>(K) * vocab_size, 5.0f, 4600u + block_size);
+        const auto h_states = make_random_vec(static_cast<std::size_t>(K) * d_model, 0.3f, 4700u + block_size);
+
+        // 1. GPU top-K candidate extraction per slot matches exact FP32 sort.
+        ZeroCopyBuffer logit_buf(logits.size() * sizeof(float));
+        ZeroCopyBuffer cand_buf(static_cast<std::size_t>(K) * top_k * sizeof(TopKCandidate));
+        const std::size_t scratch_bytes = DenseKernels::topk_scratch_bytes(vocab_size, top_k);
+        ZeroCopyBuffer topk_scratch(std::max<std::size_t>(256u, scratch_bytes));
+        std::memcpy(logit_buf.contents(), logits.data(), logits.size() * sizeof(float));
+
+        void* cb = dense.new_command_buffer();
+        void* enc = dense.begin_compute_encoder(cb);
+        for (std::uint32_t s = 0u; s < K; ++s) {
+            dense.encode_topk(enc,
+                              logit_buf.native_buffer(), static_cast<std::size_t>(s) * vocab_size * sizeof(float),
+                              cand_buf.native_buffer(), static_cast<std::size_t>(s) * top_k * sizeof(TopKCandidate),
+                              topk_scratch.native_buffer(), 0u,
+                              vocab_size, top_k, false);
+        }
+        dense.end_compute_encoder(enc);
+        dense.commit_and_wait(cb);
+
+        const auto* got_cands_ptr = reinterpret_cast<const TopKCandidate*>(cand_buf.contents());
+        std::vector<TopKCandidate> got_cands(got_cands_ptr, got_cands_ptr + static_cast<std::size_t>(K) * top_k);
+
+        for (std::uint32_t s = 0u; s < K; ++s) {
+            std::vector<TopKCandidate> ref_row(vocab_size);
+            for (std::uint32_t v = 0u; v < vocab_size; ++v) {
+                ref_row[v] = TopKCandidate{logits[static_cast<std::size_t>(s) * vocab_size + v], v};
+            }
+            std::partial_sort(ref_row.begin(), ref_row.begin() + top_k, ref_row.end(),
+                              [](const TopKCandidate& a, const TopKCandidate& b) {
+                                  return (a.logit > b.logit) || (a.logit == b.logit && a.token_id < b.token_id);
+                              });
+            for (std::uint32_t c = 0u; c < top_k; ++c) {
+                const auto& g = got_cands[static_cast<std::size_t>(s) * top_k + c];
+                CAPTURE(block_size);
+                CAPTURE(s);
+                CAPTURE(c);
+                CHECK(g.token_id == ref_row[c].token_id);
+                CHECK(g.logit == doctest::Approx(ref_row[c].logit).epsilon(1e-6f));
+            }
+        }
+
+        // 2. Context gate projection H(h_t) + self-conditioned greedy walk matches independent FP32 reference.
+        std::vector<float> ctx_gates(static_cast<std::size_t>(K) * rank, 0.0f);
+        for (std::uint32_t s = 0u; s < K; ++s) {
+            for (std::uint32_t r = 0u; r < rank; ++r) {
+                double acc = 0.0;
+                for (std::uint32_t d = 0u; d < d_model; ++d) {
+                    acc += static_cast<double>(h_states[static_cast<std::size_t>(s) * d_model + d]) *
+                           static_cast<double>(sel_h[static_cast<std::size_t>(r) * d_model + d]);
+                }
+                ctx_gates[static_cast<std::size_t>(s) * rank + r] = static_cast<float>(acc);
+            }
+        }
+
+        const std::int32_t anchor = static_cast<std::int32_t>(block_size + 3u);
+        const auto ref = ref_selector_walk_f32(
+            anchor, got_cands, sel_a, sel_b, h_states, sel_h,
+            K, top_k, d_model, rank, vocab_size);
+        const auto got = dflash2_select_path_cpu(
+            anchor, got_cands, K, top_k, rank, sel_a, sel_b, ctx_gates, vocab_size);
+
+        CAPTURE(block_size);
+        REQUIRE(got.tokens == ref.tokens);
+        REQUIRE(got.unary_logits.size() == ref.unary_logits.size());
+        REQUIRE(got.transition_scores.size() == ref.scores.size());
+        for (std::uint32_t s = 0u; s < K; ++s) {
+            CHECK(got.unary_logits[s] == doctest::Approx(ref.unary_logits[s]).epsilon(1e-6f));
+            CHECK(got.transition_scores[s] == doctest::Approx(ref.scores[s]).epsilon(1e-4f));
+        }
+    }
+
+    // 3. Multi-slot self-conditioning cascade: slot 0 override must flip slot 1, which flips slot 2.
+    {
+        constexpr std::uint32_t K = 3u;
+        std::vector<float> a(static_cast<std::size_t>(vocab_size) * rank, 0.0f);
+        std::vector<float> b(static_cast<std::size_t>(vocab_size) * rank, 0.0f);
+        std::vector<float> gates(static_cast<std::size_t>(K) * rank, 1.0f);
+
+        // Anchor 0 -> 2 (+4.0) beats unary top-1 token 1 (logit 1.0 vs 0.5).
+        a[0u * rank + 0u] = 2.0f;
+        b[2u * rank + 0u] = 2.0f;
+        // Under wrong predecessor 1, slot 1 token 10 wins; under true predecessor 2, token 11 (+5.0) wins.
+        a[1u * rank + 1u] = 2.0f;
+        b[10u * rank + 1u] = 2.0f;
+        a[2u * rank + 2u] = 2.5f;
+        b[11u * rank + 2u] = 2.0f;
+        // Under wrong predecessor 10, slot 2 token 20 wins; under true predecessor 11, token 21 (+6.0) wins.
+        a[10u * rank + 3u] = 2.0f;
+        b[20u * rank + 3u] = 2.0f;
+        a[11u * rank + 4u] = 3.0f;
+        b[21u * rank + 4u] = 2.0f;
+
+        std::vector<TopKCandidate> cands(K * top_k, TopKCandidate{-50.0f, 99u});
+        cands[0u * top_k + 0u] = TopKCandidate{1.0f, 1u};
+        cands[0u * top_k + 1u] = TopKCandidate{0.5f, 2u};
+        cands[1u * top_k + 0u] = TopKCandidate{1.0f, 10u};
+        cands[1u * top_k + 1u] = TopKCandidate{0.2f, 11u};
+        cands[2u * top_k + 0u] = TopKCandidate{1.0f, 20u};
+        cands[2u * top_k + 1u] = TopKCandidate{0.1f, 21u};
+
+        const auto ref = ref_selector_walk_f32(
+            0, cands, a, b, {}, {}, K, top_k, d_model, rank, vocab_size);
+        const auto got = dflash2_select_path_cpu(
+            0, cands, K, top_k, rank, a, b, gates, vocab_size);
+
+        REQUIRE(got.tokens == std::vector<std::int32_t>{2, 11, 21});
+        REQUIRE(got.tokens == ref.tokens);
+        CHECK(got.transition_scores[0] == doctest::Approx(4.5f));
+        CHECK(got.transition_scores[1] == doctest::Approx(5.2f));
+        CHECK(got.transition_scores[2] == doctest::Approx(6.1f));
+    }
+}
