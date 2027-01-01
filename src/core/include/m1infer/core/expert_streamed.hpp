@@ -206,6 +206,15 @@ public:
     // Slot for `key` if resident, without touching frequency/LRU state: used
     // to build a full expert->slot table for GPU-side router resolution.
     std::optional<std::uint32_t> peek(std::uint64_t key) const;
+    // Records a read-only cache probe hit/miss without touching frequency,
+    // LRU recency, or pinning (used by speculative verify_batch).
+    void record_probe(bool hit) {
+        if (hit) {
+            ++stats_.hits;
+        } else {
+            ++stats_.misses;
+        }
+    }
     bool contains(std::uint64_t key) const;
 
     // Admits `key` into a (possibly evicted) slot. Returns nullopt when the

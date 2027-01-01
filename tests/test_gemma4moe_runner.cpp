@@ -1275,8 +1275,10 @@ TEST_CASE("Gemma4MoeRunner verify_batch streams misses without mutating the Expe
     const auto res = runner->verify_batch(batch, state, verify_pos);
     REQUIRE(res.row_argmax.size() == batch.size());
     const auto stats_after = pool.expert_cache().stats();
-    CHECK(stats_after.hits == stats_before.hits);
-    CHECK(stats_after.misses == stats_before.misses);
+    const std::uint64_t hits_delta = stats_after.hits - stats_before.hits;
+    const std::uint64_t misses_delta = stats_after.misses - stats_before.misses;
+    CHECK(res.verify_union_unique > 0u);
+    CHECK(hits_delta + misses_delta == res.verify_union_unique);
     CHECK(stats_after.inserts == stats_before.inserts);
     CHECK(stats_after.evictions == stats_before.evictions);
     for (const std::uint64_t key : resident_before) {
@@ -1592,9 +1594,13 @@ TEST_CASE("serve: Expert-Streamed Gemma-4 MoE + gemma4-assistant pairing, ledger
 
     SUBCASE("serve --draft-model override loads gemma4-assistant and unloads cleanly") {
         auto reg = m1infer::server::ModelRegistry::from_json(
-            std::string("{\"models\": {\"target\": {\"path\": \"") + tmp_t.path.string() + "\"}}}");
+            std::string("{\"models\": {\"target\": {\"path\": \"") + tmp_t.path.string() +
+            "\"}, \"target-with-entry-draft\": {\"path\": \"" + tmp_t.path.string() +
+            "\", \"draft_model\": \"/nonexistent/entry-draft.gguf\"}}}");
         const auto* entry = reg.find("target");
+        const auto* entry_with_draft = reg.find("target-with-entry-draft");
         REQUIRE(entry != nullptr);
+        REQUIRE(entry_with_draft != nullptr);
 
         m1infer::server::RealEngineConfig ecfg;
         ecfg.no_shader_cache = true;
@@ -1612,6 +1618,16 @@ TEST_CASE("serve: Expert-Streamed Gemma-4 MoE + gemma4-assistant pairing, ledger
         CHECK(st.ledger_weights_bytes >= expected_draft_weights);
         CHECK(st.ledger_scratch_bytes >= expected_draft_scratch);
         CHECK(st.ledger_reserved_bytes <= st.ledger_ceiling_bytes);
+
+        engine->unload();
+        CHECK(engine->status().ledger_reserved_bytes == 0u);
+
+        // When both are set, cfg.draft_model_path overrides entry.draft_model.
+        engine->generate(*entry_with_draft, "aaabbb", sampling, 2, 0, cbs);
+        const auto st_override = engine->status();
+        REQUIRE(st_override.loaded);
+        CHECK(st_override.ledger_weights_bytes == st.ledger_weights_bytes);
+        CHECK(st_override.ledger_scratch_bytes == st.ledger_scratch_bytes);
 
         engine->unload();
         CHECK(engine->status().ledger_reserved_bytes == 0u);

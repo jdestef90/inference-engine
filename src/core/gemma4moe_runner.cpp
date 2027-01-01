@@ -1072,8 +1072,10 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 by_expert.reserve(wave_distinct.size());
                 for (const std::uint32_t e : wave_distinct) {
                     if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
+                        cache.record_probe(true);
                         by_expert[e] = {e, 0u, *slot};
                     } else {
+                        cache.record_probe(false);
                         const std::uint32_t ring_slot =
                             static_cast<std::uint32_t>(miss_items.size());
                         if (ring_slot >= slots_per_side) {

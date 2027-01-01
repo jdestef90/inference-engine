@@ -600,8 +600,7 @@ struct Gemma4Traits {
             }
             return target_kv_len;
         };
-        hooks.stats = [&spec, &runner, &extra, cache_hits_before,
-                       cache_misses_before]() -> const core::SpecDecodeStats& {
+        hooks.stats = [&]() -> const core::SpecDecodeStats& {
             if constexpr (requires { runner.expert_cache_stats(); }) {
                 const auto& cs = runner.expert_cache_stats();
                 const std::uint64_t dh = cs.hits - cache_hits_before;
@@ -644,15 +643,16 @@ struct Gemma4Traits {
                                ExtraState& extra,
                                metal::ShaderRuntime*) {
         // Expert-Streamed Gemma-4 MoE + gemma4-assistant pairing (#395):
-        // models.json `draft_model` wins over the serve --draft-model override.
+        // serve --draft-model overrides models.json `draft_model` when non-empty
+        // (matching `m1infer bench`).
         // Unlike the RAM-Resident 8.45 GiB pinned-budget check, the draft
         // weights (.gguf or .m1pack Weight Pack) and assistant scratch are
         // reserved in the shared Memory Ledger BEFORE target KV Pages and the
         // Expert Cache are sized (gemma4-assistant shares the target's KV
         // cache, so its own KV page reservation is 0 bytes).
         const std::filesystem::path draft_path =
-            entry.draft_model.empty() ? cfg.draft_model_path
-                                      : std::filesystem::path(entry.draft_model);
+            !cfg.draft_model_path.empty() ? cfg.draft_model_path
+                                          : std::filesystem::path(entry.draft_model);
         if (draft_path.empty()) return;
         auto draft_pack = weights::WeightPack::open(draft_path);
         const auto draft_cfg = core::Gemma4AssistantConfig::from_weight_source(draft_pack);
@@ -799,8 +799,8 @@ public:
         }
         cm.draft_weights_bytes = 0;
         const std::filesystem::path draft_path =
-            entry.draft_model.empty() ? cfg_.draft_model_path
-                                      : std::filesystem::path(entry.draft_model);
+            !cfg_.draft_model_path.empty() ? cfg_.draft_model_path
+                                           : std::filesystem::path(entry.draft_model);
         if (!draft_path.empty()) {
             try {
                 const auto draft = weights::WeightPack::open(draft_path);
@@ -1398,6 +1398,17 @@ private:
                     [this](std::uint32_t target) { ensure_pages(target); }, pos_,
                     dl.hit_length, dl.budget_cut);
                 ran_mtp_ = ran;
+                if (!ran) {
+                    if constexpr (requires {
+                                      owner_.extra_.baseline_expert_cache_hit_rate;
+                                      owner_.moe_runner_->expert_cache_stats();
+                                  }) {
+                        const auto& cs = owner_.moe_runner_->expert_cache_stats();
+                        cache_hits_at_plain_begin_ = cs.hits;
+                        cache_misses_at_plain_begin_ = cs.misses;
+                        tracking_plain_moe_decode_ = true;
+                    }
+                }
                 return ran;
             }
             if (!owner_.runner_) return false;
@@ -1412,6 +1423,20 @@ private:
         }
 
         void finish(bool aborted, std::span<const std::int32_t> recent_tokens) override {
+            if (!aborted && tracking_plain_moe_decode_ && !ran_mtp_ && owner_.moe_runner_) {
+                if constexpr (requires {
+                                  owner_.extra_.baseline_expert_cache_hit_rate;
+                                  owner_.moe_runner_->expert_cache_stats();
+                              }) {
+                    const auto& cs = owner_.moe_runner_->expert_cache_stats();
+                    const std::uint64_t dh = cs.hits - cache_hits_at_plain_begin_;
+                    const std::uint64_t dm = cs.misses - cache_misses_at_plain_begin_;
+                    if (dh + dm > 0) {
+                        owner_.extra_.baseline_expert_cache_hit_rate =
+                            static_cast<double>(dh) / static_cast<double>(dh + dm);
+                    }
+                }
+            }
             if (!pin_guard_.active()) return;
             const std::uint32_t kv = kv_len();
             if (aborted) {
@@ -1477,6 +1502,9 @@ private:
         std::uint32_t prompt_len_ = 0;
         std::uint32_t pos_ = 0;
         bool ran_mtp_ = false;
+        bool tracking_plain_moe_decode_ = false;
+        std::uint64_t cache_hits_at_plain_begin_ = 0;
+        std::uint64_t cache_misses_at_plain_begin_ = 0;
         StreamingBusyGuard busy_guard_;
     };
 
