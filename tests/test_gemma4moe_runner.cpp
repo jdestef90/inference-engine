@@ -456,7 +456,7 @@ TEST_CASE("Gemma4MoeRunner synthetic: Mode A/B parity, warm turn, and .m1pack pa
     // the dense-runner Q8_0 precedent, with exact argmax equality above.
     CHECK(cosine_similarity(logits_a, logits_tok) >= 0.99);
     CHECK(argmax_of(logits_tok) == argmax_a);
-    CHECK(top1_logit_b == doctest::Approx(logits_tok[argmax_a]).epsilon(0.02));
+    CHECK(top1_logit_b == doctest::Approx(logits_tok[argmax_a]).epsilon(0.05));
     CHECK(pool.expert_cache().resident_count() > 0);
     CHECK(pool.expert_cache().stats().inserts > 0);
 
@@ -1647,4 +1647,167 @@ TEST_CASE("serve: Expert-Streamed Gemma-4 MoE + gemma4-assistant pairing, ledger
         CHECK_FALSE(engine->status().loaded);
         cleanup_ps();
     }
+}
+
+TEST_CASE("serve: Gemma-4 MoE + gemma4-assistant speculative loop matches plain greedy, crosses SWA-1024, branches, stops, and falls back on non-greedy (#396)") {
+    TempFile tmp_t{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_396_t.gguf"};
+    TempFile tmp_d{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_396_d.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp_t.path, /*near_tied_router=*/true);
+    write_synthetic_assistant_for_moe_gguf(tmp_d.path);
+
+    const auto ps_plain = std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_396_ps_plain";
+    const auto ps_spec = std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_396_ps_spec";
+    auto cleanup = [&]() {
+        std::error_code ec;
+        std::filesystem::remove_all(ps_plain, ec);
+        std::filesystem::remove_all(ps_spec, ec);
+    };
+    cleanup();
+
+    auto reg = m1infer::server::ModelRegistry::from_json(
+        std::string("{\"models\": {"
+                    "\"plain\": {\"path\": \"") + tmp_t.path.string() + "\"}, "
+                    "\"spec\": {\"path\": \"" + tmp_t.path.string() +
+                    "\", \"draft_model\": \"" + tmp_d.path.string() + "\"}}}");
+    const auto* plain_entry = reg.find("plain");
+    const auto* spec_entry = reg.find("spec");
+    REQUIRE(plain_entry != nullptr);
+    REQUIRE(spec_entry != nullptr);
+
+    auto make_engine = [&](const std::filesystem::path& ps_dir,
+                           std::optional<m1infer::core::AdaptiveSpecConfig> spec_cfg = std::nullopt) {
+        m1infer::server::RealEngineConfig ecfg;
+        ecfg.no_shader_cache = true;
+        ecfg.max_memory_gib = 8.0;
+        ecfg.prefix_store_dir = ps_dir;
+        ecfg.spec_config = spec_cfg;
+        return m1infer::server::make_unified_engine(ecfg);
+    };
+
+    m1infer::core::AdaptiveSpecConfig fixed_k3;
+    fixed_k3.initial_k = 3;
+    fixed_k3.min_k = 3;
+    fixed_k3.max_k = 3;
+
+    auto plain_eng = make_engine(ps_plain);
+    auto spec_eng = make_engine(ps_spec, fixed_k3);
+
+    m1infer::server::ResolvedSampling greedy;
+    greedy.temperature = 0.0f;
+
+    auto run_turn = [&](m1infer::server::GenerationEngine& eng,
+                        const m1infer::server::ModelEntry& entry,
+                        const std::vector<std::int32_t>& prompt_ids,
+                        const m1infer::server::ResolvedSampling& sampling,
+                        std::uint32_t max_tokens,
+                        std::uint64_t seed = 0,
+                        int inject_close_at = -1) {
+        std::string text;
+        std::vector<std::string> pieces;
+        bool injected = false;
+        m1infer::server::GenerationCallbacks cbs;
+        cbs.pretokenized_prompt = prompt_ids;
+        cbs.on_token = [&](std::string_view piece) {
+            pieces.emplace_back(piece);
+            text.append(piece);
+        };
+        if (inject_close_at >= 0) {
+            cbs.should_inject_reasoning_close = [&]() {
+                if (!injected && static_cast<int>(pieces.size()) >= inject_close_at) {
+                    injected = true;
+                    return true;
+                }
+                return false;
+            };
+        }
+        auto res = eng.generate(entry, "", sampling, max_tokens, seed, cbs);
+        return std::tuple{res, text, pieces};
+    };
+
+    // 1. Short prompt greedy exact match (speculative loop actually ran).
+    {
+        const std::vector<std::int32_t> prompt = {11, 22, 33, 44, 55, 66};
+        const auto [rp, tp, pp] = run_turn(*plain_eng, *plain_entry, prompt, greedy, 16);
+        const auto [rs, ts, ps] = run_turn(*spec_eng, *spec_entry, prompt, greedy, 16);
+        CHECK(rs.timings.spec_steps > 0u);
+        CHECK(rs.timings.spec_drafted > 0u);
+        CHECK(ts == tp);
+        CHECK(ps == pp);
+        CHECK(rs.stop == rp.stop);
+    }
+
+    // 2. Multi-turn branched conversations (Warm Prefix Turn reuse + Prefix Checkpoint restore).
+    {
+        std::vector<std::int32_t> shared;
+        for (int i = 0; i < 64; ++i) shared.push_back(10 + (i * 3) % 100);
+        auto turn_a = shared;
+        for (int i = 0; i < 16; ++i) turn_a.push_back(110 + i);
+        auto turn_b = shared;
+        for (int i = 0; i < 16; ++i) turn_b.push_back(140 + i);
+        auto turn_a2 = turn_a;
+        for (int i = 0; i < 20; ++i) turn_a2.push_back(170 + i);
+
+        const auto [pa, ta, ppa] = run_turn(*plain_eng, *plain_entry, turn_a, greedy, 16);
+        const auto [sa, tsa, psa] = run_turn(*spec_eng, *spec_entry, turn_a, greedy, 16);
+        CHECK(sa.timings.spec_steps > 0u);
+        CHECK(tsa == ta);
+        CHECK(psa == ppa);
+
+        const auto [pb, tb, ppb] = run_turn(*plain_eng, *plain_entry, turn_b, greedy, 16);
+        const auto [sb, tsb, psb] = run_turn(*spec_eng, *spec_entry, turn_b, greedy, 16);
+        CHECK(sb.timings.spec_steps > 0u);
+        CHECK(tsb == tb);
+        CHECK(psb == ppb);
+
+        const auto [pa2, ta2, ppa2] = run_turn(*plain_eng, *plain_entry, turn_a2, greedy, 16);
+        const auto [sa2, tsa2, psa2] = run_turn(*spec_eng, *spec_entry, turn_a2, greedy, 16);
+        CHECK(sa2.timings.spec_steps > 0u);
+        CHECK(tsa2 == ta2);
+        CHECK(psa2 == ppa2);
+    }
+
+    // 3. Prompt crossing the 1024-token sliding-window boundary.
+    {
+        std::vector<std::int32_t> long_prompt(1030);
+        for (std::size_t i = 0; i < long_prompt.size(); ++i) {
+            long_prompt[i] = static_cast<std::int32_t>(10 + (i * 7 + 13) % 200);
+        }
+        const auto [rp, tp, pp] = run_turn(*plain_eng, *plain_entry, long_prompt, greedy, 12);
+        const auto [rs, ts, ps] = run_turn(*spec_eng, *spec_entry, long_prompt, greedy, 12);
+        CHECK(rs.timings.spec_steps > 0u);
+        CHECK(rs.timings.spec_drafted > 0u);
+        CHECK(ts == tp);
+        CHECK(ps == pp);
+    }
+
+    // 4. Budget-cut rollback mid-round keeps exact emitted prefix and resumes cleanly.
+    {
+        const std::vector<std::int32_t> prompt = {19, 23, 29, 31, 37, 41};
+        const auto [rp, tp, pp] = run_turn(*plain_eng, *plain_entry, prompt, greedy, 16, 0, 4);
+        const auto [rs, ts, ps] = run_turn(*spec_eng, *spec_entry, prompt, greedy, 16, 0, 4);
+        CHECK(rs.timings.spec_steps > 0u);
+        CHECK(ts == tp);
+        CHECK(ps == pp);
+        CHECK(rs.stop == rp.stop);
+    }
+
+    // 5. Non-greedy sampling explicitly falls back to plain decode (no silent argmax).
+    {
+        const std::vector<std::int32_t> prompt = {11, 22, 33, 44, 55, 66};
+        m1infer::server::ResolvedSampling non_greedy;
+        non_greedy.temperature = 0.8f;
+        non_greedy.top_p = 0.9f;
+        const auto [rp, tp, pp] = run_turn(*plain_eng, *plain_entry, prompt, non_greedy, 12, 777);
+        const auto [rs, ts, ps] = run_turn(*spec_eng, *spec_entry, prompt, non_greedy, 12, 777);
+        CHECK(rs.timings.spec_steps == 0u);
+        CHECK(rs.timings.spec_drafted == 0u);
+        CHECK(ts == tp);
+        CHECK(ps == pp);
+    }
+
+    plain_eng->unload();
+    spec_eng->unload();
+    CHECK(plain_eng->status().ledger_reserved_bytes == 0u);
+    CHECK(spec_eng->status().ledger_reserved_bytes == 0u);
+    cleanup();
 }

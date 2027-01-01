@@ -1800,14 +1800,18 @@ kernel void moe_down_reduce_gemv(device const uint8_t* expert_cache [[buffer(0)]
         moe_gemv_4rows(w_down, row0, p.d_model, p.d_ff_exp, down_wtype,
                        h_in, k_idx * p.d_ff_exp, false, tiisg, partial);
         for (uint r = 0; r < 4u; ++r) {
-            acc[r] += rw * partial[r];
+            const float v = simd_sum(partial[r]);
+            if (tiisg == 0u) {
+                acc[r] += rw * v;
+            }
         }
     }
 
-    for (uint r = 0; r < 4u; ++r) {
-        const float val = simd_sum(acc[r]);
-        if (tiisg == 0u && (row0 + r) < p.d_model) {
-            store_act_f32(out, row0 + r, val, out_f16);
+    if (tiisg == 0u) {
+        for (uint r = 0; r < 4u; ++r) {
+            if ((row0 + r) < p.d_model) {
+                store_act_f32(out, row0 + r, acc[r], out_f16);
+            }
         }
     }
 }

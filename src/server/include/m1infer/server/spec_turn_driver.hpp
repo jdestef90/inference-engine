@@ -124,6 +124,15 @@ inline bool drive_speculative_turn(
     std::uint32_t& pos,
     bool& hit_length,
     bool& budget_cut) {
+    auto flush_stats = [&]() {
+        if (hooks.stats) {
+            const auto& s = hooks.stats();
+            result.timings.spec_drafted += s.drafted;
+            result.timings.spec_accepted += s.accepted;
+            result.timings.spec_steps += s.steps;
+            log_spec_turn_attribution(hooks.log_opts, s);
+        }
+    };
     bool stop_hit = false;
     while (!hit_length && generated.size() < gen_cap && !stop_hit) {
         if (callbacks.should_abort && callbacks.should_abort()) {
@@ -153,18 +162,13 @@ inline bool drive_speculative_turn(
                     hooks.rollback_to_index(static_cast<std::uint32_t>(i));
                 pos = rollback_len;
                 budget_cut = true;
+                flush_stats();
                 return false;
             }
         }
     }
     pos = hooks.current_seq_len();
-    if (hooks.stats) {
-        const auto& s = hooks.stats();
-        result.timings.spec_drafted += s.drafted;
-        result.timings.spec_accepted += s.accepted;
-        result.timings.spec_steps += s.steps;
-        log_spec_turn_attribution(hooks.log_opts, s);
-    }
+    flush_stats();
     return true;
 }
 
