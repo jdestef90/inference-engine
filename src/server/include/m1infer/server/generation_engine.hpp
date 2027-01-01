@@ -258,9 +258,12 @@ inline std::uint32_t pre_think_prefix_token_len(std::string_view rendered,
 struct RealEngineConfig {
     std::string shader_dir;
     bool no_shader_cache = false;
-    // Optional gemma4-assistant MTP draft override (serve --draft-model);
-    // per-model models.json `draft_model` takes precedence (ticket #27).
+    // Optional gemma4-assistant MTP or DFlash 2 draft override (serve --draft-model).
     std::filesystem::path draft_model_path;
+    // Optional DFlash 2 block size B and selector top-K overrides (0 = unset).
+    // Precedence: CLI > models.json > checkpoint default.
+    std::uint32_t dflash_block_size = 0;
+    std::uint32_t dflash_top_k = 0;
     double max_memory_gib = 13.5;
     std::filesystem::path prefix_store_dir; // empty = default
     double prefix_store_gib = 16.0;

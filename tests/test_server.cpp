@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <m1infer/core/dflash2_speculator.hpp>
 #include <m1infer/server/chat_template.hpp>
 #include <m1infer/server/json_support.hpp>
 #include <m1infer/server/model_registry.hpp>
@@ -2083,6 +2084,127 @@ TEST_CASE("Overlapping requests serialize cleanly with concurrency 1 and queued 
     q.finish(tk3, {1, 2, 5});
     CHECK(q.active_count() == 0);
     CHECK(q.depth() == 0);
+}
+
+TEST_CASE("models.json parses and validates dflash_block_size and dflash_top_k (#402)") {
+    const char* json_ok = R"({
+        "models": {
+            "gemma4-26b": {
+                "path": "/tmp/gemma4.gguf",
+                "draft_model": "/tmp/dflash2.gguf",
+                "dflash_block_size": 6,
+                "dflash_top_k": 12
+            }
+        }
+    })";
+    auto reg = ModelRegistry::from_json(json_ok);
+    const auto* e = reg.find("gemma4-26b");
+    REQUIRE(e != nullptr);
+    CHECK(e->draft_model == "/tmp/dflash2.gguf");
+    REQUIRE(e->dflash_block_size.has_value());
+    CHECK(*e->dflash_block_size == 6u);
+    REQUIRE(e->dflash_top_k.has_value());
+    CHECK(*e->dflash_top_k == 12u);
+
+    // Invalid dflash_block_size (< 2 or non-integer)
+    CHECK_THROWS_AS(ModelRegistry::from_json(R"({"models":{"m":{"path":"/tmp/m.gguf","dflash_block_size":1}}})"),
+                    std::runtime_error);
+    CHECK_THROWS_AS(ModelRegistry::from_json(R"({"models":{"m":{"path":"/tmp/m.gguf","dflash_block_size":"4"}}})"),
+                    std::runtime_error);
+    // Invalid dflash_top_k (0 or non-integer)
+    CHECK_THROWS_AS(ModelRegistry::from_json(R"({"models":{"m":{"path":"/tmp/m.gguf","dflash_top_k":0}}})"),
+                    std::runtime_error);
+    CHECK_THROWS_AS(ModelRegistry::from_json(R"({"models":{"m":{"path":"/tmp/m.gguf","dflash_top_k":-1}}})"),
+                    std::runtime_error);
+
+    // Runtime resolution & validation helper (CLI > models.json > checkpoint max,
+    // capped by Gemma4MoeRunner::max_verify_rows()).
+    const auto def = resolve_dflash2_runtime_config(
+        /*cli_block_size=*/0, /*entry_block_size=*/std::nullopt,
+        /*ckpt_max_block_size=*/8, /*runner_max_verify_rows=*/8,
+        /*cli_top_k=*/0, /*entry_top_k=*/std::nullopt, /*ckpt_max_top_k=*/16);
+    CHECK(def.block_size == 8u);
+    CHECK(def.top_k == 16u);
+
+    const auto from_entry = resolve_dflash2_runtime_config(
+        0, 6u, 8, 8, 0, 10u, 16);
+    CHECK(from_entry.block_size == 6u);
+    CHECK(from_entry.top_k == 10u);
+
+    const auto cli_wins = resolve_dflash2_runtime_config(
+        4, 6u, 8, 8, 8, 10u, 16);
+    CHECK(cli_wins.block_size == 4u);
+    CHECK(cli_wins.top_k == 8u);
+
+    // Default block_size clamps cleanly to runner verify cap if checkpoint is wider.
+    const auto clamped = resolve_dflash2_runtime_config(
+        0, std::nullopt, 12, 8, 0, std::nullopt, 16);
+    CHECK(clamped.block_size == 8u);
+
+    // Explicit values exceeding checkpoint max or runner cap throw.
+    CHECK_THROWS_AS(resolve_dflash2_runtime_config(9, std::nullopt, 8, 8, 0, std::nullopt, 16),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(resolve_dflash2_runtime_config(9, std::nullopt, 12, 8, 0, std::nullopt, 16),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(resolve_dflash2_runtime_config(1, std::nullopt, 8, 8, 0, std::nullopt, 16),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(resolve_dflash2_runtime_config(0, std::nullopt, 8, 8, 17, std::nullopt, 16),
+                    std::invalid_argument);
+}
+
+TEST_CASE("format_spec_turn_attribution reports DFlash 2 stage profiling fields (#402)") {
+    m1infer::core::SpecDecodeStats s;
+    s.record_round(/*offered=*/4, /*accepted_in_round=*/3, /*emitted_in_round=*/4,
+                   /*is_fallback=*/false, /*next_k=*/4,
+                   /*round_draft_ms=*/2.5, /*round_verify_ms=*/12.0, /*round_rollback_ms=*/0.2);
+    s.draft_gpu_ms = 1.9;
+    s.selector_cpu_ms = 0.6;
+    s.record_verify_union(51);
+    s.expert_cache_hit_rate = 0.9125;
+
+    SpecTurnLogOptions opts{"gemma4moe-dflash2", "M1INFER_STAGE_PROFILE", nullptr};
+    const std::string line = format_spec_turn_attribution(opts, s, /*verbose=*/true);
+    CHECK(line.find("gemma4moe-dflash2") != std::string::npos);
+    CHECK(line.find("draft_gpu_ms=1.90") != std::string::npos);
+    CHECK(line.find("selector_cpu_ms=0.60") != std::string::npos);
+    CHECK(line.find("verify_ms=12.00") != std::string::npos);
+    CHECK(line.find("mean_union_unique=51.00") != std::string::npos);
+    CHECK(line.find("accepted_per_step=3.000") != std::string::npos);
+    CHECK(line.find("expert_cache_hit_rate=0.9125") != std::string::npos);
+}
+
+TEST_CASE("DFlash2 companion budget reservation carves out and releases cleanly to 0 (#402)") {
+    m1infer::core::MemoryLedger ledger(13.5);
+    REQUIRE(ledger.reserved_bytes() == 0);
+
+    m1infer::core::DFlash2Config cfg;
+    cfg.block_size = 6;
+    cfg.d_model = 2816;
+    cfg.n_layers = 5;
+    cfg.n_kv_heads = 2;
+    cfg.head_dim = 256;
+    cfg.swa_window = 512;
+    cfg.target_layer_ids = {1, 8, 15, 22, 28};
+
+    constexpr std::uint64_t kWeightsBytes = 568ULL * 1024ULL * 1024ULL;
+    const auto est = m1infer::core::estimate_dflash2_companion_bytes(cfg, kWeightsBytes);
+    CHECK(est.weights_bytes >= kWeightsBytes);
+    CHECK(est.swa_kv_ring_bytes > 0);
+    CHECK(est.tap_bytes > 0);
+    CHECK(est.scratch_bytes > 0);
+    CHECK(est.total_bytes() < ledger.ceiling_bytes());
+
+    {
+        m1infer::core::DFlash2CompanionBudgetReservation res;
+        res.reserve(ledger, est);
+        CHECK(res.active());
+        CHECK(ledger.reserved_bytes() == res.total_reserved_bytes());
+        CHECK(ledger.reserved_bytes() == est.total_bytes());
+        CHECK(ledger.available_bytes() == ledger.ceiling_bytes() - est.total_bytes());
+    }
+    // Unload / RAII drop releases the full companion reservation to exactly 0 bytes.
+    CHECK(ledger.reserved_bytes() == 0);
+    CHECK(ledger.available_bytes() == ledger.ceiling_bytes());
 }
 
 } // namespace

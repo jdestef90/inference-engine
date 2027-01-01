@@ -492,6 +492,30 @@ ModelEntry parse_registry_entry(const std::string& id, const json& obj) {
         }
         entry.spec_k = k;
     }
+    if (obj.contains("dflash_block_size")) {
+        if (!obj["dflash_block_size"].is_number_unsigned()) {
+            throw std::runtime_error("models.json: entry '" + id +
+                                     "' field 'dflash_block_size' must be an integer >= 2");
+        }
+        const auto b = obj["dflash_block_size"].get<std::uint32_t>();
+        if (b < 2u) {
+            throw std::runtime_error("models.json: entry '" + id +
+                                     "' field 'dflash_block_size' must be >= 2");
+        }
+        entry.dflash_block_size = b;
+    }
+    if (obj.contains("dflash_top_k")) {
+        if (!obj["dflash_top_k"].is_number_unsigned()) {
+            throw std::runtime_error("models.json: entry '" + id +
+                                     "' field 'dflash_top_k' must be a positive integer");
+        }
+        const auto tk = obj["dflash_top_k"].get<std::uint32_t>();
+        if (tk == 0u) {
+            throw std::runtime_error("models.json: entry '" + id +
+                                     "' field 'dflash_top_k' must be >= 1");
+        }
+        entry.dflash_top_k = tk;
+    }
     entry.defaults = parse_registry_sampling(obj);
     return entry;
 }

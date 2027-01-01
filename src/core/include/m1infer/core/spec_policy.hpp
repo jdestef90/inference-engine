@@ -180,6 +180,8 @@ struct SpecDecodeStats {
     std::uint64_t rollbacks = 0;          // rounds requiring rollback
     std::uint64_t tokens_rolled_back = 0; // total rejected draft tokens rolled back
     double draft_ms = 0.0;
+    double draft_gpu_ms = 0.0;
+    double selector_cpu_ms = 0.0;
     double verify_ms = 0.0;
     double rollback_ms = 0.0;
     std::uint32_t final_k = 0;
@@ -231,6 +233,12 @@ struct SpecDecodeStats {
     }
     double mean_draft_ms() const noexcept {
         return draft_rounds > 0 ? draft_ms / static_cast<double>(draft_rounds) : 0.0;
+    }
+    double mean_draft_gpu_ms() const noexcept {
+        return draft_rounds > 0 ? draft_gpu_ms / static_cast<double>(draft_rounds) : 0.0;
+    }
+    double mean_selector_cpu_ms() const noexcept {
+        return draft_rounds > 0 ? selector_cpu_ms / static_cast<double>(draft_rounds) : 0.0;
     }
     double mean_verify_ms() const noexcept {
         return steps > 0 ? verify_ms / static_cast<double>(steps) : 0.0;

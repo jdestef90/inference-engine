@@ -433,6 +433,20 @@ DFlash2SpecRoundResult DFlash2Speculator::step(std::uint32_t max_new_tokens) {
                         static_cast<std::uint32_t>(result.emitted.size()),
                         /*is_fallback=*/false, next_k,
                         draft_ms, verify_ms, rollback_ms);
+    if (used_dflash2) {
+        const double dg = draft_.last_draft_gpu_ms();
+        const double sc = draft_.last_selector_cpu_ms();
+        stats_.draft_gpu_ms += dg;
+        stats_.selector_cpu_ms += sc;
+        dflash2_stats_.draft_gpu_ms += dg;
+        dflash2_stats_.selector_cpu_ms += sc;
+    }
+    if (const std::uint64_t uniq = target_.last_verify_union_unique(); uniq > 0u) {
+        stats_.record_verify_union(uniq);
+    }
+    if (hit_rate >= 0.0) {
+        stats_.expert_cache_hit_rate = hit_rate;
+    }
 
     dflash2_stats_.rounds += 1u;
     dflash2_stats_.drafted_tokens += actual_k;
@@ -483,7 +497,10 @@ std::uint32_t DFlash2Speculator::rollback_emitted_tail(std::uint32_t keep_emitte
 std::vector<std::int32_t> DFlash2RunnerAdapter::draft_block(std::int32_t anchor_token,
                                                             std::uint32_t anchor_pos,
                                                             std::uint32_t draft_k) {
-    if (!tap_.configured() || tap_.captured_tokens() == 0u || draft_k == 0u) {
+    last_draft_gpu_ms_ = 0.0;
+    last_selector_cpu_ms_ = 0.0;
+    if (!tap_.configured() || tap_.needs_reseed() || tap_.captured_tokens() == 0u ||
+        draft_k == 0u) {
         return {};
     }
     const std::uint32_t k = std::min(draft_k, runner_.config().max_draft_tokens());
@@ -493,6 +510,8 @@ std::vector<std::int32_t> DFlash2RunnerAdapter::draft_block(std::int32_t anchor_
     const std::uint32_t avail = tap_.captured_tokens();
     const std::uint32_t keep = (pending_tap_tokens_ > 0u) ? std::min(pending_tap_tokens_, avail) : avail;
     auto res = runner_.draft_block(anchor_token, tap_, keep, anchor_pos, k);
+    last_draft_gpu_ms_ = res.draft_gpu_ms;
+    last_selector_cpu_ms_ = res.selector_cpu_ms;
     pending_tap_tokens_ = 0u;
     return std::move(res.tokens);
 }
@@ -504,7 +523,10 @@ DFlash2SampledDraft DFlash2RunnerAdapter::draft_block_sampled(
     const SamplingParams& sampling,
     std::mt19937_64& rng,
     std::span<const std::int32_t> recent_tokens) {
-    if (!tap_.configured() || tap_.captured_tokens() == 0u || draft_k == 0u) {
+    last_draft_gpu_ms_ = 0.0;
+    last_selector_cpu_ms_ = 0.0;
+    if (!tap_.configured() || tap_.needs_reseed() || tap_.captured_tokens() == 0u ||
+        draft_k == 0u) {
         return {};
     }
     const std::uint32_t k = std::min(draft_k, runner_.config().max_draft_tokens());
@@ -515,6 +537,8 @@ DFlash2SampledDraft DFlash2RunnerAdapter::draft_block_sampled(
     const std::uint32_t keep = (pending_tap_tokens_ > 0u) ? std::min(pending_tap_tokens_, avail) : avail;
     auto res = runner_.draft_block(anchor_token, tap_, keep, anchor_pos, k,
                                    &sampling, &rng, recent_tokens);
+    last_draft_gpu_ms_ = res.draft_gpu_ms;
+    last_selector_cpu_ms_ = res.selector_cpu_ms;
     pending_tap_tokens_ = 0u;
     return {std::move(res.tokens), std::move(res.slot_probs)};
 }
