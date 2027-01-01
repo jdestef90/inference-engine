@@ -526,30 +526,38 @@ struct Gemma4Traits {
             draft_pack, *extra.draft_pool, target_runner.target_embedding(),
             target_runner.config(), dopts, &ledger);
     }
-    template <typename EmitFn, typename EnsurePagesFn>
-    static bool run_mtp_decode(ExtraState& extra, DenseRunner& runner, PrefixPool& prefix_pool,
-                               core::ActivePrefixState& state,
-                               const std::optional<core::AdaptiveSpecConfig>& spec_config,
-                               const ResolvedSampling& sampling,
-                               const core::SamplingParams& params,
-                               std::uint32_t prompt_len, std::uint32_t gen_cap,
-                               std::vector<std::int32_t>& generated,
-                               const GenerationCallbacks& callbacks,
-                               GenerationResult& result, EmitFn&& emit_token,
-                               EnsurePagesFn&& ensure_pages, std::uint32_t& pos,
-                               bool& hit_length, bool& budget_cut) {
+    template <typename TargetRunner, typename EmitFn, typename EnsurePagesFn>
+    static bool run_gemma4_mtp_turn(const char* log_tag,
+                                    ExtraState& extra,
+                                    TargetRunner& runner,
+                                    PrefixPool& prefix_pool,
+                                    core::ActivePrefixState& state,
+                                    const std::optional<core::AdaptiveSpecConfig>& spec_config,
+                                    const ResolvedSampling& sampling,
+                                    const core::SamplingParams& params,
+                                    std::uint32_t prompt_len, std::uint32_t gen_cap,
+                                    std::vector<std::int32_t>& generated,
+                                    const GenerationCallbacks& callbacks,
+                                    GenerationResult& result, EmitFn&& emit_token,
+                                    EnsurePagesFn&& ensure_pages, std::uint32_t& pos,
+                                    bool& hit_length, bool& budget_cut) {
         if (!extra.draft_runner || sampling.temperature != 0.0f || generated.empty()) {
             return false;
         }
-        // GPU-chained gemma4-assistant MTP (ticket #27): greedy only —
-        // verification accepts on exact argmax equality, so the emitted
-        // stream is bit-identical to the non-draft greedy path.
+        // GPU-chained gemma4-assistant MTP (tickets #27, #396): greedy only —
+        // non-greedy requests explicitly fall back to plain decode rather than
+        // substituting argmax. Verification accepts on exact argmax equality so
+        // the emitted stream matches the non-draft greedy path token-for-token.
         const core::AdaptiveSpecConfig k_cfg = resolve_spec_config(
             spec_config,
             core::AdaptiveSpecConfig::gemma4_mtp_default(core::kGemma4MtpTunedDraftCap,
                                                          core::kGemma4MtpMaxDraftSteps));
         core::Gemma4MtpSpeculator spec(
-            runner, *extra.draft_runner,
+            [&runner](std::span<const std::int32_t> tokens, core::ActivePrefixState& s,
+                      std::uint32_t start_pos) {
+                return runner.verify_batch(tokens, s, start_pos);
+            },
+            *extra.draft_runner,
             [&prefix_pool](core::ActivePrefixState& s, std::uint32_t new_len) {
                 (void)prefix_pool.rollback_kv_tail(s, new_len);
             },
@@ -579,12 +587,29 @@ struct Gemma4Traits {
             return spec.stats();
         };
         hooks.max_draft_k = std::max(k_cfg.max_k, core::kGemma4MtpMaxDraftSteps);
-        hooks.log_opts = SpecTurnLogOptions{"mtp", "M1INFER_MTP_STATS", "M1INFER_STAGE_PROFILE"};
+        hooks.log_opts = SpecTurnLogOptions{log_tag, "M1INFER_MTP_STATS", "M1INFER_STAGE_PROFILE"};
 
         return drive_speculative_turn(
             hooks, params.stop_tokens, gen_cap, generated, callbacks, result,
             std::forward<EmitFn>(emit_token), std::forward<EnsurePagesFn>(ensure_pages),
             pos, hit_length, budget_cut);
+    }
+    template <typename EmitFn, typename EnsurePagesFn>
+    static bool run_mtp_decode(ExtraState& extra, DenseRunner& runner, PrefixPool& prefix_pool,
+                               core::ActivePrefixState& state,
+                               const std::optional<core::AdaptiveSpecConfig>& spec_config,
+                               const ResolvedSampling& sampling,
+                               const core::SamplingParams& params,
+                               std::uint32_t prompt_len, std::uint32_t gen_cap,
+                               std::vector<std::int32_t>& generated,
+                               const GenerationCallbacks& callbacks,
+                               GenerationResult& result, EmitFn&& emit_token,
+                               EnsurePagesFn&& ensure_pages, std::uint32_t& pos,
+                               bool& hit_length, bool& budget_cut) {
+        return run_gemma4_mtp_turn(
+            "mtp", extra, runner, prefix_pool, state, spec_config, sampling, params, prompt_len,
+            gen_cap, generated, callbacks, result, std::forward<EmitFn>(emit_token),
+            std::forward<EnsurePagesFn>(ensure_pages), pos, hit_length, budget_cut);
     }
     static void load_moe_extra(const RealEngineConfig& cfg,
                                const core::ModelDescriptor& entry,
@@ -639,17 +664,23 @@ struct Gemma4Traits {
         extra.draft_pack.reset();
     }
     template <typename EmitFn, typename EnsurePagesFn>
-    static bool run_moe_speculative(ExtraState&, MoeRunner&, PrefixPool&,
-                                    core::ActivePrefixState&,
+    static bool run_moe_speculative(ExtraState& extra, MoeRunner& runner, PrefixPool& prefix_pool,
+                                    core::ActivePrefixState& state,
                                     std::span<const std::int32_t>,
-                                    const std::optional<core::AdaptiveSpecConfig>&,
-                                    const ResolvedSampling&, const core::SamplingParams&,
+                                    const std::optional<core::AdaptiveSpecConfig>& spec_config,
+                                    const ResolvedSampling& sampling,
+                                    const core::SamplingParams& params,
                                     std::mt19937_64&,
-                                    std::uint32_t, std::uint32_t,
-                                    std::vector<std::int32_t>&,
-                                    const GenerationCallbacks&, GenerationResult&,
-                                    EmitFn&&, EnsurePagesFn&&, std::uint32_t&, bool&, bool&) {
-        return false;
+                                    std::uint32_t prompt_len, std::uint32_t gen_cap,
+                                    std::vector<std::int32_t>& generated,
+                                    const GenerationCallbacks& callbacks,
+                                    GenerationResult& result,
+                                    EmitFn&& emit_token, EnsurePagesFn&& ensure_pages,
+                                    std::uint32_t& pos, bool& hit_length, bool& budget_cut) {
+        return run_gemma4_mtp_turn(
+            "gemma4moe-mtp", extra, runner, prefix_pool, state, spec_config, sampling, params,
+            prompt_len, gen_cap, generated, callbacks, result, std::forward<EmitFn>(emit_token),
+            std::forward<EnsurePagesFn>(ensure_pages), pos, hit_length, budget_cut);
     }
 };
 

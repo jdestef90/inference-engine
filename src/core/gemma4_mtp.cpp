@@ -494,7 +494,24 @@ Gemma4MtpSpeculator::Gemma4MtpSpeculator(Gemma4Runner& target,
                                          Gemma4AssistantRunner& draft,
                                          RollbackFn rollback_fn,
                                          const AdaptiveSpecConfig& k_cfg)
-    : target_(target), draft_(draft), rollback_fn_(std::move(rollback_fn)), adaptive_(k_cfg) {
+    : Gemma4MtpSpeculator(
+          [&target](std::span<const std::int32_t> tokens, ActivePrefixState& state,
+                    std::uint32_t start_pos) {
+              return target.verify_batch(tokens, state, start_pos);
+          },
+          draft, std::move(rollback_fn), k_cfg) {}
+
+Gemma4MtpSpeculator::Gemma4MtpSpeculator(VerifyFn verify_fn,
+                                         Gemma4AssistantRunner& draft,
+                                         RollbackFn rollback_fn,
+                                         const AdaptiveSpecConfig& k_cfg)
+    : verify_fn_(std::move(verify_fn))
+    , draft_(draft)
+    , rollback_fn_(std::move(rollback_fn))
+    , adaptive_(k_cfg) {
+    if (!verify_fn_) {
+        throw std::invalid_argument("Gemma4MtpSpeculator: verify functor is required");
+    }
     if (!rollback_fn_) {
         throw std::invalid_argument("Gemma4MtpSpeculator: rollback functor is required");
     }
@@ -549,7 +566,7 @@ Gemma4MtpRoundResult Gemma4MtpSpeculator::step(ActivePrefixState& state,
     verify_tokens.push_back(last_token_);
     verify_tokens.insert(verify_tokens.end(), drafts.begin(), drafts.end());
     const auto t_verify = Clock::now();
-    const auto verify = target_.verify_batch(verify_tokens, state, seq_len_);
+    const auto verify = verify_fn_(verify_tokens, state, seq_len_);
     round.verify_ms = ms_since(t_verify);
 
     auto outcome = verify_greedy_speculative_tokens(drafts, verify.row_argmax);

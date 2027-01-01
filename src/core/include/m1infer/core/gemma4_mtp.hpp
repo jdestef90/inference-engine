@@ -259,9 +259,21 @@ struct Gemma4MtpRoundResult {
 // target h_nextn row at position L-1.
 class Gemma4MtpSpeculator {
 public:
+    using VerifyFn = std::function<Gemma4VerifyResult(std::span<const std::int32_t>,
+                                                      ActivePrefixState&,
+                                                      std::uint32_t)>;
     using RollbackFn = std::function<void(ActivePrefixState&, std::uint32_t)>;
 
     Gemma4MtpSpeculator(Gemma4Runner& target,
+                        Gemma4AssistantRunner& draft,
+                        RollbackFn rollback_fn,
+                        const AdaptiveSpecConfig& k_cfg =
+                            AdaptiveSpecConfig::gemma4_mtp_default(kGemma4MtpTunedDraftCap,
+                                                                   kGemma4MtpMaxDraftSteps));
+
+    // Shared verify-seam constructor used by both RAM-Resident Gemma4Runner and
+    // Expert-Streamed Gemma4MoeRunner targets.
+    Gemma4MtpSpeculator(VerifyFn verify_fn,
                         Gemma4AssistantRunner& draft,
                         RollbackFn rollback_fn,
                         const AdaptiveSpecConfig& k_cfg =
@@ -285,7 +297,7 @@ public:
     std::int32_t last_token() const { return last_token_; }
 
 private:
-    Gemma4Runner& target_;
+    VerifyFn verify_fn_;
     Gemma4AssistantRunner& draft_;
     RollbackFn rollback_fn_;
     AdaptiveDraftController adaptive_;
