@@ -319,14 +319,10 @@ struct Qwen35Traits {
                                       : std::filesystem::path(entry.draft_model);
         if (draft_path.empty()) return;
         auto pack = weights::WeightPack::open(draft_path);
-        if (!pack.has_kv("dflash2.block_size")) return;
+        if (!core::is_dflash2_weight_pack(pack)) return;
 
         core::DFlash2Config dcfg = core::DFlash2Config::from_weight_pack(pack);
-        std::uint64_t draft_weights_bytes = 0;
-        for (const auto& t : pack.dense_tensors()) {
-            draft_weights_bytes =
-                ((draft_weights_bytes + 31ULL) / 32ULL) * 32ULL + t.byte_size;
-        }
+        const std::uint64_t draft_weights_bytes = core::dflash2_aligned_weights_bytes(pack);
         const auto est = core::estimate_dflash2_companion_bytes(dcfg, draft_weights_bytes);
         extra.dflash2_reservation.reserve(ledger, est);
         extra.dflash2_estimate = est;
@@ -677,19 +673,15 @@ struct Gemma4Traits {
                                           : std::filesystem::path(entry.draft_model);
         if (draft_path.empty()) return;
         auto draft_pack = weights::WeightPack::open(draft_path);
-        const bool is_dflash2 = draft_pack.has_kv("dflash.block_size") ||
-                                draft_pack.has_kv("dflash2.block_size");
+        const bool is_dflash2 = core::is_dflash2_weight_pack(draft_pack);
         if (is_dflash2) {
             core::DFlash2Config dcfg = core::DFlash2Config::from_weight_pack(draft_pack);
             const auto resolved = resolve_dflash2_runtime_config(
                 cfg.dflash_block_size, entry.dflash_block_size, dcfg.block_size,
                 core::Gemma4MoeRunner::max_verify_rows(),
                 cfg.dflash_top_k, entry.dflash_top_k, dcfg.selector_top_k);
-            std::uint64_t draft_weights_bytes = 0;
-            for (const auto& t : draft_pack.dense_tensors()) {
-                draft_weights_bytes =
-                    ((draft_weights_bytes + 31ULL) / 32ULL) * 32ULL + t.byte_size;
-            }
+            const std::uint64_t draft_weights_bytes =
+                core::dflash2_aligned_weights_bytes(draft_pack);
             const auto est = core::estimate_dflash2_companion_bytes(dcfg, draft_weights_bytes);
             extra.dflash2_reservation.reserve(ledger, est);
             extra.dflash2_estimate = est;
@@ -2042,7 +2034,7 @@ private:
                                           : std::filesystem::path(entry.draft_model);
             if (!draft_path.empty()) {
                 auto dpack = weights::WeightPack::open(draft_path);
-                if (dpack.has_kv("dflash2.block_size")) {
+                if (core::is_dflash2_weight_pack(dpack)) {
                     auto dcfg = core::DFlash2Config::from_weight_pack(dpack);
                     if (dcfg.swa_window > 512u) dcfg.swa_window = 512u;
                     const auto est = core::estimate_dflash2_companion_bytes(dcfg, dpack.file_size());

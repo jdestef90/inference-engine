@@ -158,6 +158,40 @@ std::vector<std::uint8_t> read_dense_tensor_bytes(const weights::WeightPack& pac
     return buf;
 }
 
+void validate_target_views(const SharedTargetViews& target_views, const DFlash2Config& cfg) {
+    if (!target_views.valid()) {
+        throw std::invalid_argument("DFlash2Runner: invalid SharedTargetViews");
+    }
+    if (target_views.vocab_size != cfg.vocab_size) {
+        throw std::invalid_argument(
+            "DFlash2Runner: vocab_size mismatch between drafter checkpoint (" +
+            std::to_string(cfg.vocab_size) + ") and target model (" +
+            std::to_string(target_views.vocab_size) + ")");
+    }
+    if (target_views.d_model != cfg.d_model) {
+        throw std::invalid_argument(
+            "DFlash2Runner: d_model mismatch between drafter checkpoint (" +
+            std::to_string(cfg.d_model) + ") and target model (" +
+            std::to_string(target_views.d_model) + ")");
+    }
+}
+
+void validate_selector_shape(const weights::TensorDescriptor& desc,
+                             std::string_view label,
+                             std::uint64_t expect_ne0,
+                             std::uint64_t expect_ne1) {
+    if (desc.n_dims != 2u || desc.dims[0] != expect_ne0 || desc.dims[1] != expect_ne1) {
+        const std::string actual =
+            desc.n_dims >= 2u
+                ? ("[" + std::to_string(desc.dims[0]) + ", " + std::to_string(desc.dims[1]) + "]")
+                : (std::to_string(desc.n_dims) + "D");
+        throw std::invalid_argument(
+            "DFlash2Runner: selector " + std::string(label) + " shape mismatch (got " + actual +
+            ", expected GGML [" + std::to_string(expect_ne0) + ", " + std::to_string(expect_ne1) +
+            "])");
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -166,7 +200,7 @@ std::vector<std::uint8_t> read_dense_tensor_bytes(const weights::WeightPack& pac
 
 DFlash2Config DFlash2Config::from_weight_pack(const weights::WeightPack& pack) {
     const std::string& arch = pack.architecture();
-    if (!arch.empty() && arch != "dflash" && arch != "dflash2") {
+    if (!arch.empty() && !is_dflash2_architecture(arch)) {
         throw std::invalid_argument(
             "DFlash2Config::from_weight_pack: expected architecture 'dflash' or 'dflash2', got '" +
             arch + "'");
@@ -566,21 +600,7 @@ DFlash2Runner::DFlash2Runner(const weights::WeightPack& pack,
     : cfg_(DFlash2Config::from_weight_pack(pack)),
       target_views_(target_views),
       ledger_(ledger) {
-    if (!target_views_.valid()) {
-        throw std::invalid_argument("DFlash2Runner: invalid SharedTargetViews");
-    }
-    if (target_views_.vocab_size != cfg_.vocab_size) {
-        throw std::invalid_argument(
-            "DFlash2Runner: vocab_size mismatch between drafter checkpoint (" +
-            std::to_string(cfg_.vocab_size) + ") and target model (" +
-            std::to_string(target_views_.vocab_size) + ")");
-    }
-    if (target_views_.d_model != cfg_.d_model) {
-        throw std::invalid_argument(
-            "DFlash2Runner: d_model mismatch between drafter checkpoint (" +
-            std::to_string(cfg_.d_model) + ") and target model (" +
-            std::to_string(target_views_.d_model) + ")");
-    }
+    validate_target_views(target_views_, cfg_);
     if (opts.swa_window_override > 0u) {
         cfg_.swa_window = opts.swa_window_override;
     } else if (cfg_.swa_window > 512u) {
@@ -700,25 +720,20 @@ DFlash2Runner::DFlash2Runner(const weights::WeightPack& pack,
             "candidate_selector.hidden_projection.weight", "selector_hidden.weight",
             "selector.H.weight", "selector.h", "selector_h.weight"});
         if (cfg_.selector_rank > 0u) {
-            const std::size_t expect_ab = static_cast<std::size_t>(cfg_.vocab_size) * cfg_.selector_rank;
-            const std::size_t expect_h = static_cast<std::size_t>(cfg_.d_model) * cfg_.selector_rank;
-            if (desc_a && tensor_elem_count(*desc_a) != expect_ab) {
-                throw std::invalid_argument(
-                    "DFlash2Runner: selector predecessor codebook element count mismatch (" +
-                    std::to_string(tensor_elem_count(*desc_a)) + " vs expected " +
-                    std::to_string(expect_ab) + ")");
+            // GGML / WeightPack dims order is [ne0, ne1]:
+            //   A, B: [selector_rank, vocab_size] (row-major [vocab_size, selector_rank])
+            //   H:    [d_model, selector_rank]    (row-major [selector_rank, d_model])
+            if (desc_a) {
+                validate_selector_shape(*desc_a, "predecessor codebook",
+                                        cfg_.selector_rank, cfg_.vocab_size);
             }
-            if (desc_b && tensor_elem_count(*desc_b) != expect_ab) {
-                throw std::invalid_argument(
-                    "DFlash2Runner: selector successor codebook element count mismatch (" +
-                    std::to_string(tensor_elem_count(*desc_b)) + " vs expected " +
-                    std::to_string(expect_ab) + ")");
+            if (desc_b) {
+                validate_selector_shape(*desc_b, "successor codebook",
+                                        cfg_.selector_rank, cfg_.vocab_size);
             }
-            if (desc_h && tensor_elem_count(*desc_h) != expect_h) {
-                throw std::invalid_argument(
-                    "DFlash2Runner: selector hidden projection element count mismatch (" +
-                    std::to_string(tensor_elem_count(*desc_h)) + " vs expected " +
-                    std::to_string(expect_h) + ")");
+            if (desc_h) {
+                validate_selector_shape(*desc_h, "hidden projection",
+                                        cfg_.d_model, cfg_.selector_rank);
             }
         }
         const std::uint64_t sel_bytes =
@@ -765,21 +780,7 @@ DFlash2Runner::DFlash2Runner(const DFlash2Config& cfg,
     : cfg_(cfg),
       target_views_(target_views),
       ledger_(ledger) {
-    if (!target_views_.valid()) {
-        throw std::invalid_argument("DFlash2Runner: invalid SharedTargetViews");
-    }
-    if (target_views_.vocab_size != cfg_.vocab_size) {
-        throw std::invalid_argument(
-            "DFlash2Runner: vocab_size mismatch between drafter checkpoint (" +
-            std::to_string(cfg_.vocab_size) + ") and target model (" +
-            std::to_string(target_views_.vocab_size) + ")");
-    }
-    if (target_views_.d_model != cfg_.d_model) {
-        throw std::invalid_argument(
-            "DFlash2Runner: d_model mismatch between drafter checkpoint (" +
-            std::to_string(cfg_.d_model) + ") and target model (" +
-            std::to_string(target_views_.d_model) + ")");
-    }
+    validate_target_views(target_views_, cfg_);
     if (opts.swa_window_override > 0u) {
         cfg_.swa_window = opts.swa_window_override;
     } else if (cfg_.swa_window > 512u) {
@@ -1251,14 +1252,19 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
                             anchor_pos, cfg_.rope_freq_base, 1.0f, true, true);
 
         // Write draft block K/V (ephemeral on HF DFlash 2) + GQA attention over SWA ring.
+        // Honor per-layer `cfg_.sliding_window_pattern`: SWA layers clamp to `cfg_.swa_window`,
+        // full layers attend over the unclipped valid ring up to `kv_ring_.capacity`.
+        const auto layer_win = compute_dflash2_layer_attn_window(
+            cfg_, l, kv_ring_.capacity, attn_kv_len, attn_ring_start);
         df_kernels_->encode_swa_kv_write_f16(enc, sb, off_k_, sb, off_v_,
                                              kvb, lr.k_ring_offset, kvb, lr.v_ring_offset,
-                                             M, cfg_.kv_dim(), cfg_.swa_window, blk_write_pos);
+                                             M, cfg_.kv_dim(), kv_ring_.capacity, blk_write_pos);
         df_kernels_->encode_swa_gqa_attn_f16(enc, sb, off_q_,
                                              kvb, lr.k_ring_offset, kvb, lr.v_ring_offset,
                                              sb, off_attn_,
                                              M, cfg_.n_q_heads, cfg_.n_kv_heads, cfg_.head_dim,
-                                             cfg_.swa_window, attn_kv_len, attn_ring_start, attn_scale,
+                                             kv_ring_.capacity, layer_win.kv_len,
+                                             layer_win.ring_start, attn_scale,
                                              cfg_.is_causal);
 
         // Output projection + (`finish` reusing cached `off_conv_mod_`) + residual add.
@@ -1562,6 +1568,40 @@ DFlash2DraftResult DFlash2Runner::draft_block_impl(std::int32_t anchor_token,
     out.draft_gpu_ms = gpu_ms;
     out.selector_cpu_ms = sel_ms;
     return out;
+}
+
+void validate_target_views(const SharedTargetViews& target_views, const DFlash2Config& cfg) {
+    if (!target_views.valid()) {
+        throw std::invalid_argument("DFlash2Runner: invalid SharedTargetViews");
+    }
+    if (target_views.vocab_size != cfg.vocab_size) {
+        throw std::invalid_argument(
+            "DFlash2Runner: vocab_size mismatch between drafter checkpoint (" +
+            std::to_string(cfg.vocab_size) + ") and target model (" +
+            std::to_string(target_views.vocab_size) + ")");
+    }
+    if (target_views.d_model != cfg.d_model) {
+        throw std::invalid_argument(
+            "DFlash2Runner: d_model mismatch between drafter checkpoint (" +
+            std::to_string(cfg.d_model) + ") and target model (" +
+            std::to_string(target_views.d_model) + ")");
+    }
+}
+
+void validate_selector_shape(const weights::TensorDescriptor& desc,
+                             std::string_view label,
+                             std::uint64_t expect_ne0,
+                             std::uint64_t expect_ne1) {
+    if (desc.n_dims != 2u || desc.dims[0] != expect_ne0 || desc.dims[1] != expect_ne1) {
+        const std::string actual =
+            desc.n_dims >= 2u
+                ? ("[" + std::to_string(desc.dims[0]) + ", " + std::to_string(desc.dims[1]) + "]")
+                : (std::to_string(desc.n_dims) + "D");
+        throw std::invalid_argument(
+            "DFlash2Runner: selector " + std::string(label) + " shape mismatch (got " + actual +
+            ", expected GGML [" + std::to_string(expect_ne0) + ", " + std::to_string(expect_ne1) +
+            "])");
+    }
 }
 
 } // namespace m1infer::core

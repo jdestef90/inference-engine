@@ -1607,8 +1607,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     // Reserve draft companion weights and scratch BEFORE sizing
                     // target KV Pages and the Expert Cache (ADR-0006, #395, #401).
                     draft_pack.emplace(m1infer::weights::WeightPack::open(draft_model_path));
-                    is_dflash2_draft = draft_pack->has_kv("dflash.block_size") ||
-                                       draft_pack->has_kv("dflash2.block_size");
+                    is_dflash2_draft = m1infer::core::is_dflash2_weight_pack(*draft_pack);
                     if (is_dflash2_draft) {
                         auto df_cfg = m1infer::core::DFlash2Config::from_weight_pack(*draft_pack);
                         const std::uint32_t max_b = df_cfg.block_size;
@@ -1633,10 +1632,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                                       << df_cfg.selector_top_k << ")\n";
                             return 2;
                         }
-                        std::uint64_t df_weights_bytes = 0;
-                        for (const auto& t : draft_pack->dense_tensors()) {
-                            df_weights_bytes += t.byte_size;
-                        }
+                        const std::uint64_t df_weights_bytes =
+                            m1infer::core::dflash2_aligned_weights_bytes(*draft_pack);
                         const auto est = m1infer::core::estimate_dflash2_companion_bytes(
                             df_cfg, df_weights_bytes);
                         dflash_reservation.reserve(ledger, est);

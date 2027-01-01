@@ -132,6 +132,11 @@ public:
     const TensorSlice& output_weight_slice() const noexcept { return output_weight_; }
     void set_verify_admit_cache(bool admit) noexcept { verify_admit_cache_ = admit; }
     bool verify_admit_cache() const noexcept { return verify_admit_cache_; }
+    // Admits experts routed by accepted verify rows [0, accepted_tokens) into the
+    // Expert Cache without admitting rejected draft-row experts.
+    std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens);
+    std::uint32_t verify_routed_tokens() const noexcept { return verify_routed_tokens_; }
+    const std::vector<std::uint32_t>& verify_routed_ids(std::uint32_t layer) const;
     static constexpr std::uint32_t max_verify_rows() noexcept { return kMaxVerifyRows; }
 
     // Optional verifier hidden-state tap buffer for DFlash 2 drafting (#399).
@@ -334,6 +339,8 @@ private:
     std::uint64_t last_verify_union_unique_ = 0;
     std::uint64_t verify_union_accum_ = 0;
     std::uint32_t verify_rows_ = 0;
+    std::uint32_t verify_routed_tokens_ = 0;
+    std::vector<std::vector<std::uint32_t>> verify_routed_ids_;
     bool last_h_in_verify_ = false;
     std::uint32_t last_hidden_rows_ = 1;
     std::uint32_t last_hidden_row_ = 0;
