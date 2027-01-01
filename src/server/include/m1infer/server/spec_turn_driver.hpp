@@ -10,6 +10,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,63 @@ inline core::AdaptiveSpecConfig resolve_spec_config(
     const std::optional<core::AdaptiveSpecConfig>& override_cfg,
     const core::AdaptiveSpecConfig& family_default) noexcept {
     return override_cfg.has_value() ? *override_cfg : family_default;
+}
+
+struct DFlash2RuntimeConfig {
+    std::uint32_t block_size = 0;
+    std::uint32_t top_k = 0;
+};
+
+// Resolves and validates DFlash 2 block size B and selector top-K with
+// precedence: CLI > models.json > checkpoint default (with default B clamped
+// to `runner_max_verify_rows`). Explicit out-of-range values throw.
+inline DFlash2RuntimeConfig resolve_dflash2_runtime_config(
+    std::uint32_t cli_block_size,
+    std::optional<std::uint32_t> entry_block_size,
+    std::uint32_t ckpt_max_block_size,
+    std::uint32_t runner_max_verify_rows,
+    std::uint32_t cli_top_k,
+    std::optional<std::uint32_t> entry_top_k,
+    std::uint32_t ckpt_max_top_k) {
+    DFlash2RuntimeConfig out;
+    const std::uint32_t max_allowed_b =
+        runner_max_verify_rows > 0u
+            ? std::min(ckpt_max_block_size, runner_max_verify_rows)
+            : ckpt_max_block_size;
+    const std::uint32_t requested_b =
+        cli_block_size > 0u ? cli_block_size
+                            : (entry_block_size.has_value() ? *entry_block_size : 0u);
+    if (requested_b > 0u) {
+        if (requested_b < 2u || requested_b > ckpt_max_block_size) {
+            throw std::invalid_argument(
+                "dflash_block_size (" + std::to_string(requested_b) +
+                ") must be in [2, " + std::to_string(ckpt_max_block_size) + "]");
+        }
+        if (runner_max_verify_rows > 0u && requested_b > runner_max_verify_rows) {
+            throw std::invalid_argument(
+                "dflash_block_size (" + std::to_string(requested_b) +
+                ") exceeds verify cap (" + std::to_string(runner_max_verify_rows) + ")");
+        }
+        out.block_size = requested_b;
+    } else {
+        out.block_size = max_allowed_b;
+    }
+
+    const std::uint32_t requested_tk =
+        cli_top_k > 0u ? cli_top_k
+                       : (entry_top_k.has_value() ? *entry_top_k : 0u);
+    if (requested_tk > 0u) {
+        if (requested_tk > ckpt_max_top_k) {
+            throw std::invalid_argument(
+                "dflash_top_k (" + std::to_string(requested_tk) +
+                ") exceeds checkpoint selector_top_k (" +
+                std::to_string(ckpt_max_top_k) + ")");
+        }
+        out.top_k = requested_tk;
+    } else {
+        out.top_k = ckpt_max_top_k;
+    }
+    return out;
 }
 
 // Attribution logging options for a speculative turn.
@@ -82,6 +140,15 @@ inline std::string format_spec_turn_attribution(const SpecTurnLogOptions& opts,
         s.mean_verify_ms(),
         s.final_k);
     std::string out(buf, n > 0 ? static_cast<std::size_t>(n) : 0u);
+    if (s.draft_gpu_ms > 0.0 || s.selector_cpu_ms > 0.0) {
+        char extra[192];
+        std::snprintf(extra, sizeof(extra),
+                      " draft_gpu_ms=%.2f selector_cpu_ms=%.2f"
+                      " mean_draft_gpu_ms=%.2f mean_selector_cpu_ms=%.2f",
+                      s.draft_gpu_ms, s.selector_cpu_ms,
+                      s.mean_draft_gpu_ms(), s.mean_selector_cpu_ms());
+        out += extra;
+    }
     if (s.verify_union_steps > 0) {
         char extra[128];
         std::snprintf(extra, sizeof(extra), " mean_union_unique=%.2f",

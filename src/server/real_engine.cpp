@@ -468,9 +468,31 @@ struct Gemma4Traits {
         std::optional<std::uint32_t> model_spec_k;
         double baseline_expert_cache_hit_rate = -1.0;
 
+        // Optional DFlash 2 companion drafter (#402).
+        std::optional<weights::WeightPack> dflash2_pack;
+        core::DFlash2Config dflash2_cfg;
+        core::DFlash2BudgetEstimate dflash2_estimate;
+        core::DFlash2CompanionBudgetReservation dflash2_reservation;
+        core::HiddenStateTap hidden_tap;
+        std::unique_ptr<core::DFlash2Runner> dflash2_runner;
+        core::Gemma4MoeRunner* attached_dflash_target = nullptr;
+        std::uint32_t dflash_block_size = 0;
+        std::uint32_t dflash_top_k = 0;
+
         void unload() {
             model_spec_k.reset();
             baseline_expert_cache_hit_rate = -1.0;
+            if (attached_dflash_target != nullptr) {
+                attached_dflash_target->set_hidden_state_tap(nullptr);
+                attached_dflash_target = nullptr;
+            }
+            dflash2_runner.reset();
+            hidden_tap.release();
+            dflash2_reservation.release();
+            dflash2_pack.reset();
+            dflash2_estimate = {};
+            dflash_block_size = 0;
+            dflash_top_k = 0;
             draft_runner.reset();
             release_draft_scratch();
             if (draft_pool) {
@@ -655,6 +677,28 @@ struct Gemma4Traits {
                                           : std::filesystem::path(entry.draft_model);
         if (draft_path.empty()) return;
         auto draft_pack = weights::WeightPack::open(draft_path);
+        const bool is_dflash2 = draft_pack.has_kv("dflash.block_size") ||
+                                draft_pack.has_kv("dflash2.block_size");
+        if (is_dflash2) {
+            core::DFlash2Config dcfg = core::DFlash2Config::from_weight_pack(draft_pack);
+            const auto resolved = resolve_dflash2_runtime_config(
+                cfg.dflash_block_size, entry.dflash_block_size, dcfg.block_size,
+                core::Gemma4MoeRunner::max_verify_rows(),
+                cfg.dflash_top_k, entry.dflash_top_k, dcfg.selector_top_k);
+            std::uint64_t draft_weights_bytes = 0;
+            for (const auto& t : draft_pack.dense_tensors()) {
+                draft_weights_bytes =
+                    ((draft_weights_bytes + 31ULL) / 32ULL) * 32ULL + t.byte_size;
+            }
+            const auto est = core::estimate_dflash2_companion_bytes(dcfg, draft_weights_bytes);
+            extra.dflash2_reservation.reserve(ledger, est);
+            extra.dflash2_estimate = est;
+            extra.dflash2_cfg = std::move(dcfg);
+            extra.dflash_block_size = resolved.block_size;
+            extra.dflash_top_k = resolved.top_k;
+            extra.dflash2_pack.emplace(std::move(draft_pack));
+            return;
+        }
         const auto draft_cfg = core::Gemma4AssistantConfig::from_weight_source(draft_pack);
         const std::uint64_t draft_scratch_bytes =
             core::gemma4_assistant_scratch_bytes(draft_cfg);
@@ -678,6 +722,41 @@ struct Gemma4Traits {
                                  MoeRunner& moe_runner,
                                  ExtraState& extra,
                                  metal::ShaderRuntime* shared_shader_runtime) {
+        if (extra.dflash2_pack.has_value()) {
+            core::SharedTargetViews views;
+            const auto& embd = moe_runner.target_embedding();
+            const auto& out_w = moe_runner.output_weight_slice();
+            views.token_embd_buf = embd.mtl_buffer;
+            views.token_embd_offset = embd.offset;
+            views.token_embd_type = embd.qtype;
+            views.output_buf = out_w.mtl_buffer;
+            views.output_offset = out_w.offset;
+            views.output_type = out_w.qtype;
+            views.vocab_size = moe_runner.config().vocab_size;
+            views.d_model = moe_runner.config().d_model;
+
+            // Release pre-reservation right before exact runner + tap allocations
+            // so bytes are never double-counted in MemoryLedger.
+            extra.dflash2_reservation.release();
+            extra.hidden_tap.allocate(
+                &ledger, extra.dflash2_cfg.target_layer_ids,
+                std::max<std::uint32_t>(extra.dflash2_cfg.block_size,
+                                        core::Gemma4MoeRunner::max_verify_rows()),
+                moe_runner.config().d_model);
+            core::DFlash2RunnerOptions dopts;
+            dopts.shader_dir = cfg.shader_dir;
+            dopts.no_shader_cache = cfg.no_shader_cache;
+            dopts.shared_shader_runtime = shared_shader_runtime;
+            extra.dflash2_runner = std::make_unique<core::DFlash2Runner>(
+                *extra.dflash2_pack, views, &ledger, dopts);
+            if (extra.dflash_top_k > 0u) {
+                extra.dflash2_runner->set_selector_top_k(extra.dflash_top_k);
+            }
+            moe_runner.set_hidden_state_tap(&extra.hidden_tap);
+            extra.attached_dflash_target = &moe_runner;
+            extra.dflash2_pack.reset();
+            return;
+        }
         if (!extra.draft_pack.has_value() || !extra.draft_pool) return;
         // Release the pre-reservation right before exact runner allocation so
         // bytes are never double-counted in the Memory Ledger.
@@ -694,17 +773,83 @@ struct Gemma4Traits {
     template <typename EmitFn, typename EnsurePagesFn>
     static bool run_moe_speculative(ExtraState& extra, MoeRunner& runner, PrefixPool& prefix_pool,
                                     core::ActivePrefixState& state,
-                                    std::span<const std::int32_t>,
+                                    std::span<const std::int32_t> prompt_ids,
                                     const std::optional<core::AdaptiveSpecConfig>& spec_config,
                                     const ResolvedSampling& sampling,
                                     const core::SamplingParams& params,
-                                    std::mt19937_64&,
+                                    std::mt19937_64& rng,
                                     std::uint32_t prompt_len, std::uint32_t gen_cap,
                                     std::vector<std::int32_t>& generated,
                                     const GenerationCallbacks& callbacks,
                                     GenerationResult& result,
                                     EmitFn&& emit_token, EnsurePagesFn&& ensure_pages,
                                     std::uint32_t& pos, bool& hit_length, bool& budget_cut) {
+        if (extra.dflash2_runner && !generated.empty()) {
+            const std::uint32_t eff_block_size =
+                extra.dflash_block_size > 0u
+                    ? extra.dflash_block_size
+                    : std::min<std::uint32_t>(extra.dflash2_runner->config().block_size,
+                                              core::Gemma4MoeRunner::max_verify_rows());
+            const std::uint32_t block_max_k = eff_block_size > 0u ? (eff_block_size - 1u) : 0u;
+            const std::uint32_t max_k =
+                std::min(extra.dflash2_runner->config().max_draft_tokens(), block_max_k);
+            core::AdaptiveSpecConfig k_cfg = resolve_spec_config(
+                spec_config, core::AdaptiveSpecConfig::dflash2_default());
+            if (max_k > 0u && k_cfg.max_k > max_k) {
+                k_cfg.max_k = max_k;
+            }
+            if (k_cfg.initial_k != core::kAdaptiveSpecInitialKUnset &&
+                k_cfg.initial_k > k_cfg.max_k) {
+                k_cfg.initial_k = k_cfg.max_k;
+            }
+            core::SuffixDrafterConfig scfg = core::DFlash2Speculator::default_suffix_config();
+            scfg.max_k = k_cfg.max_k;
+
+            const auto cs_before = runner.expert_cache_stats();
+            core::DFlash2RunnerAdapter draft_adapter(*extra.dflash2_runner, extra.hidden_tap);
+            core::Gemma4MoeDFlash2TargetAdapter target_adapter(
+                runner, state,
+                [&prefix_pool](core::ActivePrefixState& s, std::uint32_t new_len) {
+                    (void)prefix_pool.rollback_kv_tail(s, new_len);
+                },
+                eff_block_size, /*expert_cache=*/nullptr);
+            core::DFlash2Speculator spec(target_adapter, draft_adapter, k_cfg, scfg);
+            spec.set_sampling(&params, &rng);
+            spec.reset(prompt_ids, generated.back());
+
+            core::SpecDecodeStats stats_snapshot;
+            SpecTurnHooks hooks;
+            hooks.current_seq_len = [&state]() -> std::uint32_t {
+                return state.current_seq_len;
+            };
+            hooks.step_round = [&spec](std::uint32_t remaining) -> std::vector<std::int32_t> {
+                return spec.step(remaining).emitted;
+            };
+            hooks.rollback_to_index = [&spec](std::uint32_t keep_emitted) -> std::uint32_t {
+                return spec.rollback_emitted_tail(keep_emitted);
+            };
+            hooks.stats = [&]() -> const core::SpecDecodeStats& {
+                stats_snapshot = spec.stats();
+                const auto cs_after = runner.expert_cache_stats();
+                const std::uint64_t dh = cs_after.hits - cs_before.hits;
+                const std::uint64_t dm = cs_after.misses - cs_before.misses;
+                if (dh + dm > 0u) {
+                    stats_snapshot.expert_cache_hit_rate =
+                        static_cast<double>(dh) / static_cast<double>(dh + dm);
+                }
+                stats_snapshot.baseline_expert_cache_hit_rate =
+                    extra.baseline_expert_cache_hit_rate;
+                return stats_snapshot;
+            };
+            hooks.max_draft_k = spec.adaptive_k().config().max_k;
+            hooks.log_opts =
+                SpecTurnLogOptions{"gemma4moe-dflash2", "M1INFER_STAGE_PROFILE", nullptr};
+
+            return drive_speculative_turn(
+                hooks, params.stop_tokens, gen_cap, generated, callbacks, result,
+                std::forward<EmitFn>(emit_token), std::forward<EnsurePagesFn>(ensure_pages),
+                pos, hit_length, budget_cut);
+        }
         return run_gemma4_mtp_turn(
             "gemma4moe-mtp", extra, runner, prefix_pool, state, spec_config, sampling, params,
             prompt_len, gen_cap, generated, callbacks, result, std::forward<EmitFn>(emit_token),
@@ -1133,7 +1278,7 @@ private:
                 core::ExpertStreamedModelPool::load(pack, ledger_, lopts));
             loaded_ctx_tokens_ = pinned.effective_context_tokens;
             loaded_ctx_kv_pages_ = pinned.kv_pages;
-            if constexpr (std::is_same_v<MoeRunner, core::Qwen35MoeRunner>) {
+            if constexpr (requires { extra_.dflash2_estimate; }) {
                 if (extra_.dflash2_estimate.total_bytes() > 0) {
                     log_dflash2_companion_budget(extra_.dflash2_estimate, moe_pool_->budget());
                 }
@@ -1337,6 +1482,11 @@ private:
             };
 
             core::WarmPrefillResult wres;
+            if (owner_.moe_runner_) {
+                if constexpr (requires { owner_.moe_runner_->invalidate_hidden_taps(); }) {
+                    owner_.moe_runner_->invalidate_hidden_taps();
+                }
+            }
             const auto t_prefill0 = std::chrono::steady_clock::now();
             auto logits =
                 owner_.moe_runner_

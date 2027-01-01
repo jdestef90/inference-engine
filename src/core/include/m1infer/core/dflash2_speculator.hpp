@@ -151,6 +151,8 @@ public:
     // Notify the draft backend how many leading rows of the latest target HiddenStateTap
     // were accepted (`accepted + 1`) so rejected draft tokens never enter the SWA KV ring.
     virtual void set_pending_tap_tokens(std::uint32_t /*tap_tokens*/) noexcept {}
+    virtual double last_draft_gpu_ms() const noexcept { return 0.0; }
+    virtual double last_selector_cpu_ms() const noexcept { return 0.0; }
     virtual void reset() noexcept = 0;
 };
 
@@ -184,6 +186,7 @@ public:
         return {};
     }
     virtual double expert_cache_hit_rate() const noexcept { return -1.0; }
+    virtual std::uint64_t last_verify_union_unique() const noexcept { return 0u; }
 };
 
 struct DFlash2SpecRoundResult {
@@ -204,6 +207,8 @@ struct DFlash2SpecStats {
     std::uint64_t accepted_tokens = 0;
     std::uint64_t emitted_tokens = 0;
     double draft_ms = 0.0;
+    double draft_gpu_ms = 0.0;
+    double selector_cpu_ms = 0.0;
     double verify_ms = 0.0;
     double rollback_ms = 0.0;
 
@@ -330,8 +335,13 @@ public:
         pending_tap_tokens_ = tap_tokens;
     }
 
+    double last_draft_gpu_ms() const noexcept override { return last_draft_gpu_ms_; }
+    double last_selector_cpu_ms() const noexcept override { return last_selector_cpu_ms_; }
+
     void reset() noexcept override {
         pending_tap_tokens_ = 0;
+        last_draft_gpu_ms_ = 0.0;
+        last_selector_cpu_ms_ = 0.0;
         runner_.reset();
     }
 
@@ -339,6 +349,8 @@ private:
     DFlash2Runner& runner_;
     const HiddenStateTap& tap_;
     std::uint32_t pending_tap_tokens_ = 0;
+    double last_draft_gpu_ms_ = 0.0;
+    double last_selector_cpu_ms_ = 0.0;
 };
 
 // Concrete target adapter wrapping Qwen35MoeRunner + ActivePrefixState.
@@ -455,7 +467,9 @@ public:
                                                          std::uint32_t top_k) override;
     double expert_cache_hit_rate() const noexcept override;
 
-    std::uint64_t last_verify_union_unique() const noexcept { return last_verify_union_unique_; }
+    std::uint64_t last_verify_union_unique() const noexcept override {
+        return last_verify_union_unique_;
+    }
 
 private:
     Gemma4MoeRunner& runner_;
