@@ -582,6 +582,7 @@ Gemma4MtpRoundResult Gemma4MtpSpeculator::step(ActivePrefixState& state,
     const std::uint32_t new_len = seq_len_ + accepted + 1;
     StageProfiler& prof = StageProfiler::instance();
     if (round.rolled_back > 0) {
+        prof.start();
         const auto t_rb = Clock::now();
         rollback_fn_(state, new_len);
         round.rollback_ms = ms_since(t_rb);
