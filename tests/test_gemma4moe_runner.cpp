@@ -185,7 +185,9 @@ constexpr std::uint32_t kVocab = 256;
 // no attn_v). Experts are fused ffn_gate_up_exps in F16 with ffn_down_exps in
 // F32 (mixed quant per expert, as in the real IQ3_S/IQ4_NL 26B file).
 void write_synthetic_gemma4moe_gguf(const std::filesystem::path& path,
-                                    bool near_tied_router = false) {
+                                    bool near_tied_router = false,
+                                    std::uint32_t n_experts = kExperts,
+                                    std::uint32_t top_k = kTopK) {
     constexpr std::uint32_t n_q = 4;
     const std::vector<std::uint32_t> kv_expected = {2, 2, 2, 2, 2, 1};
 
@@ -221,16 +223,16 @@ void write_synthetic_gemma4moe_gguf(const std::filesystem::path& path,
         // Router: F32 weights, non-trivial per-dim input scale (~32 in the real file).
         tensors.push_back(near_tied_router
                               ? make_f32_near_tied_router(p + "ffn_gate_inp.weight",
-                                                         {kDModel, kExperts}, rng, 2e-4f)
+                                                         {kDModel, n_experts}, rng, 2e-4f)
                               : make_f32_random(p + "ffn_gate_inp.weight",
-                                                {kDModel, kExperts}, rng, 0.05f));
+                                                {kDModel, n_experts}, rng, 0.05f));
         tensors.push_back(make_f32_seq(p + "ffn_gate_inp.scale", {kDModel}, 28.0f, 0.05f));
         // Experts: fused gate_up F16, down F32, per-expert down scale != 1.
         tensors.push_back(make_f16_tensor(p + "ffn_gate_up_exps.weight",
-                                          {kDModel, 2 * kExpertFF, kExperts}, rng, 0.04f));
+                                          {kDModel, 2 * kExpertFF, n_experts}, rng, 0.04f));
         tensors.push_back(make_f32_random(p + "ffn_down_exps.weight",
-                                          {kExpertFF, kDModel, kExperts}, rng, 0.04f));
-        tensors.push_back(make_f32_seq(p + "ffn_down_exps.scale", {kExperts}, 0.7f, 0.11f));
+                                          {kExpertFF, kDModel, n_experts}, rng, 0.04f));
+        tensors.push_back(make_f32_seq(p + "ffn_down_exps.scale", {n_experts}, 0.7f, 0.11f));
         tensors.push_back(make_f32_tensor(p + "layer_output_scale.weight", {1}, l == 2 ? 0.5f : 1.0f));
     }
 
@@ -244,8 +246,8 @@ void write_synthetic_gemma4moe_gguf(const std::filesystem::path& path,
     ku("gemma4.context_length", 8192);
     ku("gemma4.embedding_length", kDModel);
     ku("gemma4.feed_forward_length", kDenseFF);
-    ku("gemma4.expert_count", kExperts);
-    ku("gemma4.expert_used_count", kTopK);
+    ku("gemma4.expert_count", n_experts);
+    ku("gemma4.expert_used_count", top_k);
     ku("gemma4.expert_feed_forward_length", kExpertFF);
     ku("gemma4.attention.head_count", n_q);
     kf("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
@@ -1019,5 +1021,112 @@ TEST_CASE("Gemma4MoeRunner fused RMSNorm linear parity for Q5_K/Q6_K/IQ4_NL/IQ4_
         if (qt != m1infer::metal::QuantType::Q6_K) {
             CHECK(argmax_of(q_logits) == argmax_of(f_logits));
         }
+    }
+}
+
+TEST_CASE("Gemma4MoeRunner medium Mode-B split-wave overlap (T = 12, 32, 63) (#387)") {
+    constexpr std::uint32_t kBigExperts = 64;
+    constexpr std::uint32_t kBigTopK = 4;
+    const std::uint64_t gate_up_bytes = static_cast<std::uint64_t>(kDModel) * 2 * kExpertFF * 2;
+    const std::uint64_t down_bytes = static_cast<std::uint64_t>(kExpertFF) * kDModel * 4;
+    const std::uint64_t slot_bytes = (gate_up_bytes + down_bytes + 255u) / 256u * 256u;
+
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_gemma4moe_wave387.gguf"};
+    write_synthetic_gemma4moe_gguf(tmp.path, /*near_tied_router=*/false, kBigExperts, kBigTopK);
+    const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    const auto cfg = Gemma4Config::from_weight_pack(pack);
+    REQUIRE(cfg.n_experts == kBigExperts);
+    REQUIRE(cfg.top_k_experts == kBigTopK);
+
+    auto make_tokens = [](std::uint32_t n, std::uint32_t offset = 0) {
+        std::vector<std::int32_t> tokens(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            tokens[i] = static_cast<std::int32_t>(5 + ((i + offset) * 13) % 240);
+        }
+        return tokens;
+    };
+
+    for (const std::uint32_t t : {12u, 32u, 63u}) {
+        CAPTURE(t);
+        MemoryLedger split_ledger(13.5), ref_ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        // Full capacity for all 6 * 64 = 384 experts so admitted experts stay
+        // resident across mixed hit/miss and warm all-hit turns.
+        lopts.expert_cache_capacity_bytes_override = 400ULL * slot_bytes;
+        auto split_pool = ExpertStreamedModelPool::load(pack, split_ledger, lopts);
+        auto ref_pool = ExpertStreamedModelPool::load(pack, ref_ledger, lopts);
+        REQUIRE(split_pool.is_loaded());
+        REQUIRE(ref_pool.is_loaded());
+
+        Gemma4MoeRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 64;
+        auto split_runner = std::make_unique<Gemma4MoeRunner>(split_pool, cfg, &split_ledger, ropts);
+        auto ref_runner = std::make_unique<Gemma4MoeRunner>(ref_pool, cfg, &ref_ledger, ropts);
+
+        const auto mixed_tokens = make_tokens(t, 37);
+
+        // Warm the reference runner so its eval runs the all-hit single-wave
+        // warm-hit collapse path (zero split-wave dispatches).
+        {
+            auto ref_warm_st = ref_runner->create_prefix_state(1024);
+            (void)ref_runner->eval_logits_f32(mixed_tokens, ref_warm_st, 0);
+        }
+        const std::uint64_t ref_inserts_before = ref_pool.expert_cache().stats().inserts;
+        auto ref_st = ref_runner->create_prefix_state(1024);
+        const auto ref_logits = ref_runner->eval_logits_f32(mixed_tokens, ref_st, 0);
+        CHECK(ref_pool.expert_cache().stats().inserts == ref_inserts_before);
+        CHECK(ref_runner->mode_b_split_wave_dispatches() == 0u);
+
+        // 1. Pre-seed a small subset of experts with a short cold turn (T = 6,
+        //    below the split-wave threshold) so mixed_tokens is guaranteed to
+        //    have both cached hits and NVMe misses at every T in {12, 32, 63}.
+        const auto seed_tokens = make_tokens(6u, 0);
+        {
+            auto seed_st = split_runner->create_prefix_state(1024);
+            (void)split_runner->eval_logits_f32(seed_tokens, seed_st, 0);
+        }
+        CHECK(split_runner->mode_b_split_wave_dispatches() == 0u);
+        const std::uint64_t inserts_after_seed = split_pool.expert_cache().stats().inserts;
+        CHECK(inserts_after_seed > 0u);
+
+        // 2. Mixed hit/miss turn at T = 12, 32, 63: must overlap Wave 1 cached
+        //    hits with Wave 2 NVMe misses via MTLSharedEvent, match the all-hit
+        //    single-wave reference with cosine >= 0.9999 and exact greedy top-1,
+        //    preserving Gemma-4 sandwich-norm semantics.
+        auto split_st_mixed = split_runner->create_prefix_state(1024);
+        const auto split_mixed = split_runner->eval_logits_f32(mixed_tokens, split_st_mixed, 0);
+        CHECK(split_pool.expert_cache().stats().inserts > inserts_after_seed);
+        CHECK(split_runner->mode_b_split_wave_dispatches() > 0u);
+        const double cos_mixed = cosine_similarity(split_mixed, ref_logits);
+        MESSAGE("T=" << t << " split_dispatches=" << split_runner->mode_b_split_wave_dispatches()
+                     << " cosine=" << cos_mixed
+                     << " top1_split=" << argmax_of(split_mixed)
+                     << " top1_ref=" << argmax_of(ref_logits));
+        CHECK(cos_mixed >= 0.9999);
+        CHECK(argmax_of(split_mixed) == argmax_of(ref_logits));
+
+        // 3. Warm all-hit follow-up on the same mixed_tokens: warm-hit collapse,
+        //    zero additional split-wave dispatches, zero new inserts.
+        const std::uint64_t splits_after_mixed = split_runner->mode_b_split_wave_dispatches();
+        const std::uint64_t inserts_after_mixed = split_pool.expert_cache().stats().inserts;
+        auto split_st_warm = split_runner->create_prefix_state(1024);
+        const auto split_warm = split_runner->eval_logits_f32(mixed_tokens, split_st_warm, 0);
+        CHECK(split_runner->mode_b_split_wave_dispatches() == splits_after_mixed);
+        CHECK(split_pool.expert_cache().stats().inserts == inserts_after_mixed);
+        CHECK(cosine_similarity(split_warm, ref_logits) >= 0.9999);
+        CHECK(argmax_of(split_warm) == argmax_of(ref_logits));
+
+        // 4. Abort / error cleanup: throwing on out-of-capacity start_pos must
+        //    not leak pending I/O or ledger bytes.
+        CHECK_THROWS_AS(split_runner->eval_logits_f32(mixed_tokens, split_st_warm, 1020),
+                        std::runtime_error);
+
+        split_runner.reset();
+        ref_runner.reset();
+        split_pool.unload();
+        ref_pool.unload();
+        CHECK(split_ledger.reserved_bytes() == 0u);
+        CHECK(ref_ledger.reserved_bytes() == 0u);
     }
 }

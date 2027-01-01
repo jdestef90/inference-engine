@@ -86,6 +86,9 @@ public:
     // GPU is the only waiter, so blocking drains stay at zero.
     std::uint64_t io_drains() const { return io_drains_; }
     std::uint64_t io_blocking_drains() const { return io_blocking_drains_; }
+    // Medium Mode-B split-wave dispatches (#387): layers where cached hits
+    // ran in Wave 1 while misses streamed in Wave 2 via MTLSharedEvent.
+    std::uint64_t mode_b_split_wave_dispatches() const { return mode_b_split_wave_dispatches_; }
 
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
@@ -239,6 +242,7 @@ private:
     bool pending_io_ = false;
     std::uint64_t io_drains_ = 0;
     std::uint64_t io_blocking_drains_ = 0;
+    std::uint64_t mode_b_split_wave_dispatches_ = 0;
     bool pipeline_expert_io_ = true;
     void drain_pending_io();
 
@@ -251,8 +255,10 @@ private:
         off_attn_out_ = 0, off_logits_ = 0, off_topk_scratch_ = 0, off_token_ids_ = 0,
         off_router_logits_ = 0, off_ffn_gate_ = 0, off_ffn_up_ = 0, off_shared_out_ = 0,
         off_moe_in_ = 0, off_moe_out_ = 0, off_moe_out2_ = 0, off_moe_scratch_ = 0,
-        off_topk_ids_ = 0, off_topk_weights_ = 0, off_slot_table_ = 0, off_wave_ids_ = 0,
-        off_wave_weights_ = 0, off_router_candidates_ = 0, off_topk_slots_ = 0, off_miss_flag_ = 0;
+        off_topk_ids_ = 0, off_topk_weights_ = 0, off_slot_table_ = 0, off_wave2_slot_table_ = 0,
+        off_wave_ids_ = 0, off_wave_weights_ = 0, off_prefill_wave_ids_ = 0,
+        off_prefill_wave2_ids_ = 0, off_router_candidates_ = 0, off_topk_slots_ = 0,
+        off_miss_flag_ = 0;
     // Deferred-miss decode per-layer buffers (#123).
     std::size_t off_layer_slot_tables_ = 0, off_layer_topk_ids_ = 0, off_layer_topk_weights_ = 0,
                 off_layer_miss_flags_ = 0;

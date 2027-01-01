@@ -148,10 +148,17 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
     off_miss_flag_ = cur; cur = align256(cur + 16u);
     off_wave_ids_ = cur; cur = align256(cur + cfg_.top_k_experts * sizeof(std::uint32_t));
     off_wave_weights_ = cur; cur = align256(cur + cfg_.top_k_experts * sizeof(float));
+    off_prefill_wave_ids_ = cur;
+    cur = align256(cur + M * cfg_.top_k_experts * sizeof(std::uint32_t));
+    off_prefill_wave2_ids_ = cur;
+    cur = align256(cur + M * cfg_.top_k_experts * sizeof(std::uint32_t));
     off_slot_table_ = cur;
     // Ping-pong: layer l+1 prepares its table while layer l's deferred MoE
     // encoder may still be reading the other one.
     cur = align256(cur + 2u * cfg_.n_experts * sizeof(metal::MoEExpertSlot));
+    // Disjoint Wave-2 slot table for medium Mode-B split-wave overlap (#387).
+    off_wave2_slot_table_ = cur;
+    cur = align256(cur + cfg_.n_experts * sizeof(metal::MoEExpertSlot));
     // Deferred-miss decode (#123): per-layer table, id/weight row and flag.
     off_layer_slot_tables_ = cur;
     cur = align256(cur + static_cast<std::size_t>(cfg_.n_layers) * cfg_.n_experts *
@@ -718,14 +725,18 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     auto encode_moe = [&](void* cmd, const LayerView& lw, std::uint32_t token_begin,
                           std::uint32_t token_count, std::uint32_t topk, std::size_t ids_off,
                           std::size_t weights_off, std::size_t moe_out_off,
-                          std::uint32_t ring_side, std::size_t slots_off = kNoTopkSlots) {
+                          std::uint32_t ring_side, std::size_t slots_off = kNoTopkSlots,
+                          bool skip_reduce = false, std::size_t reduce_ids_off = kNoTopkSlots,
+                          std::size_t slot_table_override = kNoTopkSlots) {
+        const std::size_t eff_slot_off =
+            slot_table_override == kNoTopkSlots ? slot_off : slot_table_override;
         moe_kernels_.encode_moe_forward(
             cmd, to_metal_quant(lw.expert_layout.gate_type),
             to_metal_quant(lw.expert_layout.down_type), metal::MoEActivation::GeGLU,
             pool_->expert_cache_buffer().native_buffer(), 0,
             pool_->staging_ring_buffer().native_buffer(),
             active_ring_side_offset(ring_side), sb,
-            slot_off, pool_->slot_stride_bytes(), lw.expert_layout.gate_offset,
+            eff_slot_off, pool_->slot_stride_bytes(), lw.expert_layout.gate_offset,
             lw.expert_layout.up_offset, lw.expert_layout.down_offset,
             lw.has_down_scale ? pool_->dense_buffer().native_buffer() : nullptr,
             lw.has_down_scale ? lw.down_scale.offset : 0, sb,
@@ -733,7 +744,10 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             sb, ids_off, sb, weights_off, sb, moe_out_off, sb, off_moe_scratch_, token_count,
             cfg_.n_experts, topk, cfg_.d_model, cfg_.expert_ff, true, true,
             slots_off == kNoTopkSlots ? nullptr : sb,
-            slots_off == kNoTopkSlots ? 0 : slots_off, act.prefill_math);
+            slots_off == kNoTopkSlots ? 0 : slots_off, act.prefill_math,
+            /*cache_is_soa=*/false, skip_reduce,
+            reduce_ids_off == kNoTopkSlots ? nullptr : sb,
+            reduce_ids_off == kNoTopkSlots ? 0 : reduce_ids_off);
     };
     // Combine shared + MoE outputs: moe_out = post_ffw_norm(shared + moe),
     // hidden += moe_out, then per-layer output scale.
@@ -1141,11 +1155,136 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     dump_ffn_out(layer_tag);
                 }
             } else {
+                const bool decode_wave_split =
+                    chunk_n == 1 && !cached_list.empty() && !act.prefill_math;
+                // Medium Mode-B split-wave (#387): for T >= 9 below the Mode-A
+                // cutoff, overlap Wave 1 cached routed experts with Wave 2 NVMe
+                // miss streaming via MTLSharedEvent. Wave 1 writes cached pairs
+                // into moe_scratch y_off with skip_reduce=true; Wave 2 writes
+                // missed pairs and reduces all pairs in exact original order via
+                // reduce_ids_buf=off_topk_ids_ so finish_ffn runs the exact
+                // Gemma-4 sandwich norm with zero extra FP16 rounding.
+                // T <= 8 keeps the single-wave path so small-M prefills stay
+                // invariant across cache states.
+                const bool multi_token_wave_split =
+                    !decode_wave_split && !cached_list.empty() && chunk_n >= 9u;
+                if (multi_token_wave_split) {
+                    // Admit misses into Expert Cache when possible, otherwise
+                    // the staging ring, and start streaming FIRST so NVMe I/O
+                    // overlaps with Wave 1 encoding and GPU execution.
+                    std::vector<ExpertLoadItem> items;
+                    std::uint32_t next_ring_slot = 0;
+                    for (const std::uint32_t e : miss_list) {
+                        if (const auto slot = cache.insert(expert_key(l, e)); slot.has_value()) {
+                            by_expert[e] = {e, 0u, *slot};
+                            items.push_back({e, 0u, *slot});
+                        } else {
+                            by_expert[e] = {e, 1u, next_ring_slot};
+                            items.push_back({e, 1u, next_ring_slot});
+                            ++next_ring_slot;
+                        }
+                    }
+                    const std::uint64_t ev = shared_event_.next_value();
+                    drain_pending_io();
+                    auto batch = submit_expert_loads(l, items, 0);
+                    batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
+                    // Own the batch immediately so PipelineGuard / destructor
+                    // drains it even if command encoding throws below (#387).
+                    pending_io_batch_ = std::move(batch);
+                    pending_io_ = true;
+
+                    std::vector<std::uint8_t> is_miss(cfg_.n_experts, 0u);
+                    for (const std::uint32_t e : miss_list) {
+                        is_miss[e] = 1u;
+                    }
+                    auto* scratch_bytes = static_cast<std::uint8_t*>(scratch_.contents());
+                    const auto* all_ids =
+                        reinterpret_cast<const std::uint32_t*>(scratch_bytes + off_topk_ids_);
+                    auto* w1_ids =
+                        reinterpret_cast<std::uint32_t*>(scratch_bytes + off_prefill_wave_ids_);
+                    auto* w2_ids =
+                        reinterpret_cast<std::uint32_t*>(scratch_bytes + off_prefill_wave2_ids_);
+                    const std::size_t n_pairs =
+                        static_cast<std::size_t>(chunk_n) * cfg_.top_k_experts;
+                    for (std::size_t i = 0; i < n_pairs; ++i) {
+                        const std::uint32_t e = all_ids[i];
+                        if (is_miss[e] != 0u) {
+                            w1_ids[i] = kSkippedExpert;
+                            w2_ids[i] = e;
+                        } else {
+                            w1_ids[i] = e;
+                            w2_ids[i] = kSkippedExpert;
+                        }
+                    }
+                    auto* wave2_slot_table_ptr = reinterpret_cast<metal::MoEExpertSlot*>(
+                        scratch_bytes + off_wave2_slot_table_);
+                    for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
+                        slot_table_ptr[e] = {kMoEInvalidPool, 0u};
+                        wave2_slot_table_ptr[e] = {kMoEInvalidPool, 0u};
+                    }
+                    for (const std::uint32_t e : cached_list) {
+                        const auto& p = by_expert[e];
+                        slot_table_ptr[e] = {p.pool_id, p.slot_index};
+                    }
+                    for (const std::uint32_t e : miss_list) {
+                        const auto& p = by_expert[e];
+                        const std::uint32_t mapped =
+                            p.pool_id == 0u ? p.slot_index : map_staging_slot(0u, p.slot_index);
+                        wave2_slot_table_ptr[e] = {p.pool_id, mapped};
+                    }
+
+                    void* cmd1 = kernels_.new_command_buffer();
+                    void* enc1 = kernels_.begin_compute_encoder(cmd1);
+                    encode_moe(enc1, lw, 0, chunk_n, cfg_.top_k_experts, off_prefill_wave_ids_,
+                               off_topk_weights_, off_moe_out_, 0, kNoTopkSlots,
+                               /*skip_reduce=*/true);
+                    kernels_.end_compute_encoder(enc1);
+                    kernels_.commit_async(cmd1);
+                    ++mode_b_split_wave_dispatches_;
+                    struct Cmd1Guard {
+                        metal::DenseKernels& k;
+                        void* cmd;
+                        ~Cmd1Guard() {
+                            if (cmd != nullptr) {
+                                k.wait_completed(cmd);
+                            }
+                        }
+                    } cmd1_guard{kernels_, cmd1};
+
+                    void* cmd2 = kernels_.new_command_buffer();
+                    shared_event_.encode_wait(cmd2, ev);
+                    const bool sample =
+                        pipeline_warm_cb_ && pipeline_expert_io_ && l + 1 < cfg_.n_layers;
+                    void* enc2 = phase_sampler_.begin(cmd2, JoinedPhase::Moe, sample);
+                    encode_moe(enc2, lw, 0, chunk_n, cfg_.top_k_experts, off_prefill_wave2_ids_,
+                               off_topk_weights_, off_moe_out_, 0, kNoTopkSlots,
+                               /*skip_reduce=*/false, /*reduce_ids_off=*/off_topk_ids_,
+                               /*slot_table_override=*/off_wave2_slot_table_);
+                    finish_ffn(enc2, lw, true, false);
+                    if (pipeline_warm_cb_ && pipeline_expert_io_) {
+                        pending_warm_cmd_ = cmd2;
+                        cmd1_guard.cmd = nullptr;
+                        phase_sampler_.close();
+                        pending_warm_enc_ = phase_sampler_.encoder();
+                        if (sample) {
+                            phase_sampler_.note_event_wait();
+                        }
+                    } else {
+                        kernels_.end_compute_encoder(enc2);
+                        phase_sampler_.forget();
+                        kernels_.commit_async(cmd2);
+                        cmd1_guard.cmd = nullptr;
+                        drain_pending_io();
+                        kernels_.wait_completed(cmd1);
+                        prof.lap_gpu("moe.L" + std::to_string(l) + ".miss",
+                                     kernels_.wait_completed_gpu_ms(cmd2));
+                    }
+                    dump_hidden(layer_tag);
+                    dump_ffn_out(layer_tag);
+                } else {
                 // Wave 1 (immediate): cached routed experts (shared/dense branch
                 // already ran alongside the attention phase above).
                 void* cmd1 = kernels_.new_command_buffer();
-                const bool decode_wave_split =
-                    chunk_n == 1 && !cached_list.empty() && !act.prefill_math;
                 if (decode_wave_split) {
                     auto* wave_ids = reinterpret_cast<std::uint32_t*>(
                         static_cast<std::uint8_t*>(scratch_.contents()) + off_wave_ids_);
@@ -1251,6 +1390,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 }
                 dump_hidden(layer_tag);
                 dump_ffn_out(layer_tag);
+                }
             }
             if (pending_warm_cmd_ != nullptr) {
                 // The deferred command buffer still reads these slots; keep
