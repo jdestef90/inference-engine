@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <concepts>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -465,7 +466,9 @@ std::vector<float> run_eval_logits_warm(Runner& r,
         last_row = last_chunk_n - 1u;
     }
 
-    if constexpr (requires { r.verify_logits_row(last_row); }) {
+    if constexpr (requires {
+                      { r.verify_logits_row(last_row) } -> std::same_as<std::span<const float>>;
+                  }) {
         const auto logits = r.verify_logits_row(last_row);
         if (policy.dump_logits) {
             StageProfiler::instance().dump("logits",
