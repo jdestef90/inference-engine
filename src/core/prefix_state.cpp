@@ -878,6 +878,12 @@ PrefixStoreScope PrefixState::store_scope() const {
     return scope;
 }
 
+std::uint64_t PrefixState::best_store_match_bytes(std::span<const std::int32_t> tokens) const {
+    if (store_ == nullptr) return 0;
+    const auto match = store_->find_best_match(store_scope(), tokens);
+    return match.has_value() ? match->total_file_size : 0;
+}
+
 KvPoolView PrefixState::kv_pool_view() const {
     if (external_pool_ != nullptr) {
         return external_pool_->kv_pool_view();

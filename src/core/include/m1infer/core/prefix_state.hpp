@@ -366,6 +366,9 @@ public:
     void set_expert_streaming_busy(bool busy);
     PrefixStore* store() const { return store_; }
     PrefixStoreScope store_scope() const;
+    // Returns the on-disk size in bytes of the best matching PrefixStore
+    // segment for `tokens`, or 0 if no store is attached or no match exists.
+    std::uint64_t best_store_match_bytes(std::span<const std::int32_t> tokens) const;
 
     // KV backing access & dynamic growth.
     KvPoolView kv_pool_view() const;

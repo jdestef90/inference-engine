@@ -1,5 +1,11 @@
 #pragma once
 
+// INTERNAL SEAM (Spec #410, Ticket #424):
+// Family-internal qwen4exp PrefixPool adapter for Qwen4ExpRunner /
+// Qwen4ExpMetalRunner inside src/core/. External callers outside src/core/
+// must coordinate Prefix State exclusively through
+// <m1infer/core/prefix_state.hpp>.
+
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/prefix_cache.hpp>
 #include <m1infer/core/prefix_pool.hpp>

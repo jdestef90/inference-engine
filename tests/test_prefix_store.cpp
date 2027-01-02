@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include <m1infer/core/prefix_store.hpp>
+#include <m1infer/weights/xxhash64.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -613,4 +614,23 @@ TEST_CASE("Slice 4b: async write-behind queue is RAM-bounded") {
     CHECK(store.stats().async_completed == 1);
     CHECK_FALSE(store.find_best_match(scope, tokens_a).has_value());
     REQUIRE(store.find_best_match(scope, tokens_b).has_value());
+}
+
+TEST_CASE("Streaming XxHash64 matches one-shot xxhash64 across sizes and split points") {
+    std::vector<std::uint8_t> data(1000);
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<std::uint8_t>((i * 37 + 13) & 0xFFu);
+    }
+    for (std::size_t len : {std::size_t{0}, std::size_t{1}, std::size_t{4}, std::size_t{31},
+                            std::size_t{32}, std::size_t{33}, std::size_t{1000}}) {
+        const std::uint64_t expected =
+            m1infer::weights::xxhash64(data.data(), len, 0x123456789ABCDEF0ULL);
+        for (std::size_t step : {std::size_t{1}, std::size_t{7}, std::size_t{32}, std::size_t{64}}) {
+            m1infer::weights::XxHash64 h(0x123456789ABCDEF0ULL);
+            for (std::size_t off = 0; off < len; off += step) {
+                h.update(data.data() + off, std::min(step, len - off));
+            }
+            CHECK(h.digest() == expected);
+        }
+    }
 }

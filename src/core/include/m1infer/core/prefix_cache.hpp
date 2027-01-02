@@ -1,5 +1,11 @@
 #pragma once
 
+// INTERNAL SEAM (Spec #410, Ticket #424):
+// Low-level paged radix tree & checkpoint manager owned by PrefixState.
+// External callers outside src/core/ must coordinate Prefix State exclusively
+// through <m1infer/core/prefix_state.hpp> rather than including this header
+// directly.
+
 #include <m1infer/core/memory_ledger.hpp>
 
 #include <cstddef>
