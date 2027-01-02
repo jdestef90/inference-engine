@@ -63,7 +63,10 @@ private:
 // for the last completed prompt or a candidate), selection is FIFO.
 class PrefixAffinityQueue {
 public:
-    explicit PrefixAffinityQueue(std::uint32_t max_depth = kDefaultQueueMaxDepth);
+    enum class Policy { PrefixAffinity, Fifo };
+
+    explicit PrefixAffinityQueue(std::uint32_t max_depth = kDefaultQueueMaxDepth,
+                                 Policy policy = Policy::PrefixAffinity);
 
     struct Ticket {
         std::uint64_t id = 0;
@@ -84,6 +87,7 @@ public:
 
     std::uint32_t depth() const; // waiting (not active)
     std::uint32_t active_count() const;
+    Policy policy() const { return policy_; }
 
     // Selection policy, exposed for tests: index into waiting token lists.
     // Token-level common prefix vs `last_completed_tokens`; FIFO when that
@@ -109,6 +113,7 @@ private:
     std::optional<std::uint64_t> chosen_id_;
     std::vector<std::int32_t> last_completed_tokens_;
     std::uint32_t max_depth_ = kDefaultQueueMaxDepth;
+    Policy policy_ = Policy::PrefixAffinity;
     std::uint64_t next_id_ = 1;
     bool shutting_down_ = false;
 };
@@ -120,6 +125,8 @@ struct ServerConfig {
     LogLevel log_level = LogLevel::Info;
     ModelRegistry registry;
     std::uint32_t queue_max_depth = kDefaultQueueMaxDepth;
+    // Queue ordering policy (PrefixAffinity per ADR-0007, or strict Fifo per #436).
+    PrefixAffinityQueue::Policy queue_policy = PrefixAffinityQueue::Policy::PrefixAffinity;
     // Registry id to load at boot; empty = boot unloaded (ADR-0006).
     std::string preload_model;
     // Pluggable Expert Cache trim callback for the memory-pressure ladder.

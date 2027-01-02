@@ -73,7 +73,8 @@ void ServerLogger::log(LogLevel level, std::string_view message) const {
 // PrefixAffinityQueue
 // ---------------------------------------------------------------------------
 
-PrefixAffinityQueue::PrefixAffinityQueue(std::uint32_t max_depth) : max_depth_(max_depth) {}
+PrefixAffinityQueue::PrefixAffinityQueue(std::uint32_t max_depth, Policy policy)
+    : max_depth_(max_depth), policy_(policy) {}
 
 std::size_t PrefixAffinityQueue::select_next_index(
     const std::vector<std::vector<std::int32_t>>& waiting_tokens,
@@ -101,15 +102,18 @@ std::size_t PrefixAffinityQueue::select_next_index(
 
 void PrefixAffinityQueue::pick_next_locked() {
     if (active_id_.has_value() || chosen_id_.has_value() || waiters_.empty()) return;
-    std::vector<std::vector<std::int32_t>> prompts;
-    std::vector<std::uint32_t> skips;
-    prompts.reserve(waiters_.size());
-    skips.reserve(waiters_.size());
-    for (const auto& w : waiters_) {
-        prompts.push_back(w.prompt_tokens);
-        skips.push_back(w.skips);
+    std::size_t idx = 0;
+    if (policy_ == Policy::PrefixAffinity) {
+        std::vector<std::vector<std::int32_t>> prompts;
+        std::vector<std::uint32_t> skips;
+        prompts.reserve(waiters_.size());
+        skips.reserve(waiters_.size());
+        for (const auto& w : waiters_) {
+            prompts.push_back(w.prompt_tokens);
+            skips.push_back(w.skips);
+        }
+        idx = select_next_index(prompts, skips, last_completed_tokens_);
     }
-    const std::size_t idx = select_next_index(prompts, skips, last_completed_tokens_);
     chosen_id_ = waiters_[idx].id;
     for (std::size_t i = 0; i < waiters_.size(); ++i) {
         if (i != idx) ++waiters_[i].skips;
@@ -223,8 +227,10 @@ struct HttpServer::Impl {
     std::atomic<int> port{0};
     std::unique_ptr<GenerationRequestHandler> generation;
 
-    Impl(std::uint32_t queue_depth, GenerationEngine* engine)
-        : queue(queue_depth), coordinator(std::make_unique<ModelCoordinator>(engine)) {}
+    Impl(std::uint32_t queue_depth, PrefixAffinityQueue::Policy queue_policy,
+         GenerationEngine* engine)
+        : queue(queue_depth, queue_policy),
+          coordinator(std::make_unique<ModelCoordinator>(engine)) {}
 };
 
 std::string_view to_string(CoordinatorState state) {
@@ -249,7 +255,7 @@ HttpServer::HttpServer(ServerConfig cfg, std::unique_ptr<GenerationEngine> engin
     : cfg_(std::move(cfg)),
       engine_(std::move(engine)),
       logger_(cfg_.log_level),
-      impl_(std::make_unique<Impl>(cfg_.queue_max_depth, engine_.get())) {
+      impl_(std::make_unique<Impl>(cfg_.queue_max_depth, cfg_.queue_policy, engine_.get())) {
     if (engine_) {
         impl_->generation = std::make_unique<GenerationRequestHandler>(
             *engine_, *impl_->coordinator, impl_->queue, impl_->metrics, logger_,

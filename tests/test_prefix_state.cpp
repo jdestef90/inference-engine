@@ -918,3 +918,67 @@ TEST_CASE("PrefixState: MemoryLedger exhaustion evicts checkpoints and skips opt
               state.metrics().cache.active_tip_checkpoints == 1);
     CHECK(state.pinned_page_count() == 0);
 }
+
+TEST_CASE("PrefixState: 3 distinct prefixes against tight KV pool auto-spill and restore warm (#436)") {
+    TempDir tmp("prefix_state_tight_spill");
+    PrefixStore store(make_store_cfg(tmp.path, /*min_sync_tokens=*/256));
+
+    constexpr std::uint32_t kPageTokens = 256;
+    constexpr std::uint64_t kPageBytes = 4096;
+
+    PrefixStateConfig cfg;
+    cfg.page_tokens = kPageTokens;
+    cfg.max_pool_pages = 2; // Tight budget: fits exactly one 512-token prefix.
+    cfg.kv_layers = 1;
+    cfg.opaque_layers = 1;
+    cfg.page_bytes_per_layer = kPageBytes;
+    cfg.store = &store;
+    cfg.model_file_fingerprint = 0x436ULL;
+    cfg.checkpoint_adapter = make_ssm_checkpoint_adapter();
+
+    PrefixState state(std::move(cfg));
+
+    const auto p1 = make_tokens(512, 1000);
+    const auto p2 = make_tokens(512, 2000);
+    const auto p3 = make_tokens(512, 3000);
+    const std::vector<std::int32_t> prefixes[3] = {p1, p2, p3};
+    const std::uint8_t k_seeds[3] = {0x11, 0x22, 0x33};
+    const std::uint8_t v_seeds[3] = {0xA1, 0xB2, 0xC3};
+
+    for (int i = 0; i < 3; ++i) {
+        auto lease = state.acquire(prefixes[i], /*branch_id=*/static_cast<std::uint64_t>(i + 1));
+        REQUIRE(lease.active());
+        REQUIRE(lease.admitted());
+        CHECK(lease.cache_n() == 0);
+        REQUIRE(lease.page_table().size() == 2);
+        for (const auto pid : lease.page_table()) {
+            fill_kv_page(state.kv_pool_view(), pid, k_seeds[i], v_seeds[i]);
+        }
+        PrefixCheckpointData cp;
+        cp.kind = CheckpointKind::TurnTip;
+        cp.token_pos = 512;
+        cp.branch_id = static_cast<std::uint64_t>(i + 1);
+        cp.accounted_bytes = 256;
+        cp.layer_blobs.emplace_back(256, static_cast<std::uint8_t>(0x50 + i));
+        lease.record_checkpoint(std::move(cp));
+        lease.commit(prefixes[i]);
+        CHECK_FALSE(lease.active());
+        CHECK(state.pinned_page_count() == 0);
+    }
+
+    // Returning to session 1 must restore warm from PrefixStore rather than Cold Prefill.
+    auto lease_return = state.acquire(p1, /*branch_id=*/1);
+    REQUIRE(lease_return.active());
+    REQUIRE(lease_return.admitted());
+    CHECK(lease_return.restored_from_store());
+    CHECK(lease_return.cache_n() == 512);
+    REQUIRE(lease_return.page_table().size() == 2);
+    for (const auto pid : lease_return.page_table()) {
+        CHECK(verify_kv_page(state.kv_pool_view(), pid, k_seeds[0], v_seeds[0]));
+    }
+    REQUIRE(lease_return.checkpoint() != nullptr);
+    REQUIRE(lease_return.checkpoint()->layer_blobs.size() == 1);
+    CHECK(lease_return.checkpoint()->layer_blobs[0][0] == 0x50);
+    lease_return.commit(p1);
+    CHECK(state.pinned_page_count() == 0);
+}
