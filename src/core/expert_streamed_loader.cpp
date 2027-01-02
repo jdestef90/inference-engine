@@ -1,3 +1,4 @@
+#include <m1infer/core/expert_residency.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/weights/file_io.hpp>
@@ -23,8 +24,6 @@ namespace {
 std::uint64_t align_up_u64(std::uint64_t v, std::uint64_t alignment) {
     return (v + alignment - 1) / alignment * alignment;
 }
-
-constexpr std::uint64_t kSlotAlign = 256;
 
 struct LedgerHookState {
     MemoryLedger* ledger = nullptr;
@@ -103,49 +102,10 @@ ExpertStreamedModelPool ExpertStreamedModelPool::load(const weights::WeightPack&
             "ExpertStreamedModelPool: weight pack has no MoE expert extents");
     }
     const auto& first = pack.expert_extents().front();
-    // Exclude trailing nextn/MTP layers (e.g. Qwen4 blk.40, Q5_K at 2.0625 MiB)
-    // from trunk slot_stride sizing so they do not inflate the trunk Expert
-    // Cache slot size. Trunk layers that differ in quant types/sizes
-    // (e.g. Gemma-4-26B-A4B last layer) are still included, and all layers are
-    // validated and recorded in layer_layouts_ below.
-    std::uint32_t trunk_layers = pack.layer_count();
-    const std::string arch = pack.get_string_or("general.architecture", "");
-    if (!arch.empty()) {
-        const std::string nextn_key = arch + ".nextn_predict_layers";
-        const std::string block_key = arch + ".block_count";
-        if (pack.has_kv(nextn_key)) {
-            const std::uint32_t nextn = pack.get_u32(nextn_key);
-            const std::uint32_t total =
-                pack.has_kv(block_key) ? pack.get_u32(block_key) : pack.layer_count();
-            if (nextn > 0 && nextn < total) {
-                trunk_layers = total - nextn;
-            }
-        }
-    }
-    std::uint64_t max_payload = 0;
-    for (const auto& e : pack.expert_extents()) {
-        if (e.gate_offset + e.gate_size > e.payload_size ||
-            e.down_offset + e.down_size > e.payload_size ||
-            (!e.is_fused_gate_up && e.up_offset + e.up_size > e.payload_size)) {
-            throw std::runtime_error(
-                "ExpertStreamedModelPool: expert extent exceeds its payload");
-        }
-        if (e.is_fused_gate_up && (e.gate_size % 2u) != 0) {
-            throw std::runtime_error(
-                "ExpertStreamedModelPool: fused gate_up extent is not evenly splittable");
-        }
-        const std::uint64_t slot_need = pack.is_m1pack() ? e.aligned_size : e.payload_size;
-        if (e.layer < trunk_layers) {
-            max_payload = std::max(max_payload, slot_need);
-        }
-    }
-    if (max_payload == 0) {
-        for (const auto& e : pack.expert_extents()) {
-            const std::uint64_t slot_need = pack.is_m1pack() ? e.aligned_size : e.payload_size;
-            max_payload = std::max(max_payload, slot_need);
-        }
-    }
-    const std::uint64_t slot_stride = align_up_u64(max_payload, kSlotAlign);
+    // Compute aligned trunk slot stride and validate all extents (including
+    // overflow checks and trailing nextn/MTP exclusion) via the single source
+    // of truth in expert_residency.hpp.
+    const std::uint64_t slot_stride = compute_expert_slot_stride(pack).slot_stride_bytes;
     // Per-layer layouts, validated uniform within each layer.
     std::vector<ExpertLayerLayout> layouts(pack.layer_count());
     std::vector<char> layout_seen(pack.layer_count(), 0);
