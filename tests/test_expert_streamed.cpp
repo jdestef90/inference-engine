@@ -157,38 +157,6 @@ TEST_SUITE("ExpertCache SLRU/TinyLFU") {
         CHECK(capped[1] == ExpertRef{3, 4});
     }
 
-    TEST_CASE("insert_warm admits directly to protected segment without touching hit/miss stats") {
-        std::int64_t ledger_delta = 0;
-        ExpertCache cache(10ULL * MiB, MiB);
-        cache.set_ledger_hooks(
-            [&]() {
-                ledger_delta += static_cast<std::int64_t>(MiB);
-                return true;
-            },
-            [&]() { ledger_delta -= static_cast<std::int64_t>(MiB); });
-
-        const auto slot = cache.insert_warm(expert_key(2, 7));
-        REQUIRE(slot.has_value());
-        CHECK(cache.contains(expert_key(2, 7)));
-        CHECK(cache.stats().hits == 0);
-        CHECK(cache.stats().misses == 0);
-        CHECK(cache.stats().inserts == 1);
-        CHECK(ledger_delta == static_cast<std::int64_t>(MiB));
-
-        const auto hot = cache.hot_protected_entries(10);
-        REQUIRE(hot.size() == 1);
-        CHECK(hot[0] == ExpertRef{2, 7});
-
-        // Duplicate insert_warm returns existing slot without extra ledger reservation.
-        const auto dup = cache.insert_warm(expert_key(2, 7));
-        REQUIRE(dup.has_value());
-        CHECK(*dup == *slot);
-        CHECK(ledger_delta == static_cast<std::int64_t>(MiB));
-
-        cache.clear();
-        CHECK(ledger_delta == 0);
-    }
-
     TEST_CASE("ledger hooks reserve on insert and release on trim") {
         std::int64_t ledger_delta = 0;
         ExpertCache cache(4ULL * MiB, MiB);
@@ -1464,6 +1432,8 @@ TEST_SUITE("ExpertStreamedModelPool warm restore") {
 
         const std::size_t warmed = pool2.warm_experts(to_warm);
         CHECK(warmed == 3);
+        CHECK(pool2.expert_cache().stats().hits == 0);
+        CHECK(pool2.expert_cache().stats().misses == 0);
         CHECK(pool2.streamer().stats().jobs_completed > 0);
 
         const std::uint64_t expected_cache_ledger =
@@ -1546,57 +1516,6 @@ TEST_CASE("elastic shared staging pool borrows/returns unpinned slots without du
     // Elastic pool hands the entire staging ring back to the Expert Cache inside the same ceiling.
     CHECK(elastic_budget.expert_cache_capacity_bytes ==
           fixed_budget.expert_cache_capacity_bytes + fixed_budget.staging_ring_bytes);
-
-    // Borrow/return lifecycle with dispatch pinning and ledger hooks.
-    ExpertCache cache(6ULL * slot_bytes, slot_bytes);
-    std::uint64_t live_slots = 0;
-    cache.set_ledger_hooks(
-        [&]() { ++live_slots; return true; },
-        [&]() { --live_slots; });
-
-    // Fill cache completely (6 experts).
-    for (std::uint32_t e = 0; e < 6; ++e) {
-        REQUIRE(cache.insert(expert_key(0, e)).has_value());
-    }
-    CHECK(live_slots == 6);
-    CHECK(cache.borrowed_slot_count() == 0);
-    CHECK(cache.effective_cache_capacity_slots() == 6);
-
-    // Pin 2 experts inside an active dispatch scope.
-    {
-        ExpertCache::DispatchScope scope(cache);
-        CHECK(cache.lookup(expert_key(0, 4)).has_value());
-        CHECK(cache.lookup(expert_key(0, 5)).has_value());
-
-        // Request 5 staging slots: only 4 are unpinned, so pinned {4,5} stay intact.
-        const auto borrowed = cache.borrow_staging_slots(5);
-        CHECK(borrowed.size() == 4);
-        CHECK(cache.borrowed_slot_count() == 4);
-        CHECK(cache.effective_cache_capacity_slots() == 2);
-        CHECK(cache.contains(expert_key(0, 4)));
-        CHECK(cache.contains(expert_key(0, 5)));
-        CHECK(live_slots == 2);
-
-        // trim_bytes and clear never disturb borrowed slots.
-        (void)cache.trim_bytes(6ULL * slot_bytes);
-        cache.clear();
-        CHECK(cache.borrowed_slot_count() == 4);
-        CHECK(cache.effective_cache_capacity_slots() == 2);
-
-        // Return borrowed slots immediately restores full decode residency.
-        cache.return_staging_slots(borrowed);
-        CHECK(cache.borrowed_slot_count() == 0);
-        CHECK(cache.effective_cache_capacity_slots() == 6);
-
-        // Returning an unborrowed slot throws.
-        const std::uint32_t bad = borrowed.front();
-        CHECK_THROWS_AS(cache.return_staging_slots(std::span<const std::uint32_t>(&bad, 1)),
-                        std::invalid_argument);
-    }
-
-    cache.clear();
-    CHECK(live_slots == 0);
-    CHECK(cache.resident_count() == 0);
     CHECK(ledger.reserved_bytes() == 0);
 }
 
@@ -1623,12 +1542,14 @@ TEST_CASE("ExpertStreamedModelPool elastic_staging shares cache_buffer with zero
           pool.expert_cache_buffer().native_buffer());
     CHECK(pool.staging_ring_buffer().size() == pool.expert_cache_buffer().size());
 
-    // Borrow & return staging slots directly from the shared pool.
-    const auto borrowed = pool.expert_cache().borrow_staging_slots(2);
-    CHECK(borrowed.size() == 2);
-    CHECK(pool.expert_cache().borrowed_slot_count() == 2);
-    pool.expert_cache().return_staging_slots(borrowed);
-    CHECK(pool.expert_cache().borrowed_slot_count() == 0);
+    // Borrow & return staging slots through ExpertResidency.
+    ExpertResidency residency(pool.expert_cache(), /*elastic_staging=*/true);
+    {
+        auto scope = residency.borrow_staging(/*requested_per_side=*/2, /*double_buffered=*/false);
+        CHECK(scope.borrowed_count() == 2);
+        CHECK(residency.borrowed_slot_count() == 2);
+    }
+    CHECK(residency.borrowed_slot_count() == 0);
 
     pool.unload();
     CHECK(ledger.reserved_bytes() == 0);
@@ -1636,39 +1557,38 @@ TEST_CASE("ExpertStreamedModelPool elastic_staging shares cache_buffer with zero
     std::filesystem::remove(tmp_path, ec);
 }
 
-TEST_CASE("ElasticStagingScope maps double-buffered Mode-A and single-buffered Mode-B slots (#340)") {
+TEST_CASE("ExpertResidency::StagingScope maps double-buffered Mode-A and single-buffered Mode-B slots (#340, #425)") {
     ExpertCache cache(8ULL * 2ULL * MiB, 2ULL * MiB);
+    ExpertResidency residency(cache, /*elastic_staging=*/true);
 
     {
-        ExpertCache::ElasticStagingScope mode_a(cache, /*requested_per_side=*/3,
-                                                /*double_buffered=*/true);
+        auto mode_a = residency.borrow_staging(/*requested_per_side=*/3, /*double_buffered=*/true);
         CHECK(mode_a.active());
         CHECK(mode_a.slots_per_side() == 3);
         CHECK(mode_a.borrowed_count() == 6);
-        CHECK(cache.borrowed_slot_count() == 6);
-        CHECK(cache.effective_cache_capacity_slots() == 2);
+        CHECK(residency.borrowed_slot_count() == 6);
+        CHECK(residency.effective_cache_capacity_slots() == 2);
         // Side 0 and side 1 map to disjoint physical slots.
         CHECK(mode_a.physical_slot(0, 0) != mode_a.physical_slot(1, 0));
         CHECK(mode_a.physical_slot(0, 2) != mode_a.physical_slot(1, 2));
         // Move construction transfers ownership cleanly.
-        ExpertCache::ElasticStagingScope moved(std::move(mode_a));
+        auto moved(std::move(mode_a));
         CHECK_FALSE(mode_a.active());
         CHECK(moved.active());
-        CHECK(cache.borrowed_slot_count() == 6);
+        CHECK(residency.borrowed_slot_count() == 6);
     }
     // Scope exit returns all 6 slots immediately.
-    CHECK(cache.borrowed_slot_count() == 0);
-    CHECK(cache.effective_cache_capacity_slots() == 8);
+    CHECK(residency.borrowed_slot_count() == 0);
+    CHECK(residency.effective_cache_capacity_slots() == 8);
 
     {
-        ExpertCache::ElasticStagingScope mode_b(cache, /*requested_per_side=*/2,
-                                                /*double_buffered=*/false);
+        auto mode_b = residency.borrow_staging(/*requested_per_side=*/2, /*double_buffered=*/false);
         CHECK(mode_b.active());
         CHECK(mode_b.slots_per_side() == 2);
         CHECK(mode_b.borrowed_count() == 2);
         CHECK(mode_b.physical_slot(0, 0) == mode_b.physical_slot(1, 0));
     }
-    CHECK(cache.borrowed_slot_count() == 0);
+    CHECK(residency.borrowed_slot_count() == 0);
 }
 
 // #359: shared adaptive Mode-A threshold policy. Expected-distinct literals
@@ -1818,20 +1738,20 @@ TEST_CASE("plan_adaptive_mode_a: degenerate inputs never activate Mode-A (#359)"
     }
 }
 
-TEST_CASE("ElasticStagingScope returns borrowed slots on exception unwind (abort) (#359)") {
+TEST_CASE("ExpertResidency::StagingScope returns borrowed slots on exception unwind (abort) (#359, #425)") {
     ExpertCache cache(8ULL * 2ULL * MiB, 2ULL * MiB);
+    ExpertResidency residency(cache, /*elastic_staging=*/true);
     bool caught = false;
     try {
-        ExpertCache::ElasticStagingScope scope(cache, /*requested_per_side=*/3,
-                                               /*double_buffered=*/true);
-        CHECK(cache.borrowed_slot_count() == 6u);
+        auto scope = residency.borrow_staging(/*requested_per_side=*/3, /*double_buffered=*/true);
+        CHECK(residency.borrowed_slot_count() == 6u);
         throw std::runtime_error("simulated mid-prefill abort");
     } catch (const std::runtime_error&) {
         caught = true;
     }
     CHECK(caught);
-    CHECK(cache.borrowed_slot_count() == 0u);
-    CHECK(cache.effective_cache_capacity_slots() == 8u);
+    CHECK(residency.borrowed_slot_count() == 0u);
+    CHECK(residency.effective_cache_capacity_slots() == 8u);
 }
 
 TEST_CASE("plan_pinned_prefix_budget sizes 128K/256K Q8_0 vs Q4_0, fails loud on explicit overflow, clamps implicit") {

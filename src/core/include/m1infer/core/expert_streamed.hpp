@@ -142,7 +142,7 @@ struct ExpertStreamedBudget {
 // from the remaining budget. When `elastic_staging` is true (#340), no
 // separate staging ring is reserved and that capacity is granted directly to
 // the Expert Cache (Mode-A prefill borrows cold unpinned slots via
-// ExpertCache::borrow_staging_slots). Throws std::bad_alloc when it cannot fit.
+// ExpertResidency::borrow_staging). Throws std::bad_alloc when it cannot fit.
 ExpertStreamedBudget compute_expert_streamed_budget(
     const MemoryLedger& ledger, std::uint64_t pinned_bytes, std::uint64_t slot_bytes,
     std::uint32_t expert_count, std::uint64_t scratch_bytes = kExpertStreamedScratchBytes,
@@ -181,6 +181,9 @@ inline constexpr std::size_t kDefaultHotExpertRetainCount = 256;
 // promote entries to the protected segment. Memory-ledger reserve/release
 // hooks fire per slot gained/lost so the ledger can track resident cache
 // bytes lazily while the underlying pool buffer is sized at load time.
+class ExpertResidency;
+class ExpertStreamedModelPool;
+
 class ExpertCache {
 public:
     struct Stats {
@@ -206,25 +209,11 @@ public:
     // Slot for `key` if resident, without touching frequency/LRU state: used
     // to build a full expert->slot table for GPU-side router resolution.
     std::optional<std::uint32_t> peek(std::uint64_t key) const;
-    // Records a read-only cache probe hit/miss without touching frequency,
-    // LRU recency, or pinning (used by speculative verify_batch).
-    void record_probe(bool hit) {
-        if (hit) {
-            ++stats_.hits;
-        } else {
-            ++stats_.misses;
-        }
-    }
     bool contains(std::uint64_t key) const;
 
     // Admits `key` into a (possibly evicted) slot. Returns nullopt when the
     // ledger hook refuses a new reservation under pressure.
     std::optional<std::uint32_t> insert(std::uint64_t key);
-
-    // Warm-restore admission (#285): admits `key` directly into the protected
-    // segment (when capacity allows) without touching hit/miss stats so a
-    // pre-warmed hot set survives cold prefill scans and subsequent swaps.
-    std::optional<std::uint32_t> insert_warm(std::uint64_t key);
 
     // Evicts `key` if resident and unpinned (used to roll back failed warm I/O).
     bool evict_key(std::uint64_t key);
@@ -243,13 +232,8 @@ public:
     // dispatch completes. Borrowed staging slots (#340) are untouched.
     void clear();
 
-    // Elastic shared staging pool (#340, ADR-0006 amendment):
-    // Mode-A prefill borrows up to `count` cold unpinned slots from this cache
-    // (free slots first, then probation LRU, then protected LRU; pinned slots
-    // are strictly skipped). Borrowed slots are invisible to lookup(), insert(),
-    // trim_bytes(), and clear() until returned via return_staging_slots().
-    std::vector<std::uint32_t> borrow_staging_slots(std::uint32_t count);
-    void return_staging_slots(std::span<const std::uint32_t> slots);
+    // Read-only elastic staging pool sizing queries (#340, ADR-0006 amendment).
+    // Slot borrowing and return are internalized behind ExpertResidency.
     std::uint32_t borrowed_slot_count() const {
         return static_cast<std::uint32_t>(borrowed_slots_.size());
     }
@@ -257,41 +241,6 @@ public:
         return capacity_slots_ > borrowed_slot_count() ? capacity_slots_ - borrowed_slot_count()
                                                        : 0u;
     }
-
-    // RAII borrow/return scope for elastic staging slots (#340).
-    // Splits borrowed slots evenly across 2 ping-pong sides for double-buffered
-    // Mode-A prefill, or uses side 0 for Mode-B decode. When inactive (fixed
-    // ring mode), all operations are no-ops.
-    class ElasticStagingScope {
-    public:
-        ElasticStagingScope() = default;
-        ElasticStagingScope(ExpertCache& cache, std::uint32_t requested_per_side,
-                            bool double_buffered = true);
-        ~ElasticStagingScope();
-        ElasticStagingScope(const ElasticStagingScope&) = delete;
-        ElasticStagingScope& operator=(const ElasticStagingScope&) = delete;
-        ElasticStagingScope(ElasticStagingScope&& other) noexcept;
-        ElasticStagingScope& operator=(ElasticStagingScope&& other) noexcept;
-
-        void release() noexcept;
-        bool active() const { return cache_ != nullptr && per_side_ > 0; }
-        std::uint32_t slots_per_side() const { return per_side_; }
-        std::uint32_t borrowed_count() const {
-            return static_cast<std::uint32_t>(slots_.size());
-        }
-        std::uint32_t physical_slot(std::uint32_t side, std::uint32_t local_slot) const {
-            if (!active()) return local_slot;
-            const std::uint32_t idx =
-                (double_buffered_ ? (side & 1u) * per_side_ : 0u) + local_slot;
-            return slots_.at(idx);
-        }
-
-    private:
-        ExpertCache* cache_ = nullptr;
-        std::vector<std::uint32_t> slots_;
-        std::uint32_t per_side_ = 0;
-        bool double_buffered_ = true;
-    };
 
     // Dispatch pinning (#163): while a GPU dispatch that reads cache slots is
     // in flight, the host admission policy must not evict those slots. Open a
@@ -355,6 +304,64 @@ public:
     void remove_slot_change_hook(std::uint64_t hook_id);
 
 private:
+    friend class ExpertResidency;
+    friend class ExpertStreamedModelPool;
+
+    // Records a read-only cache probe hit/miss without touching frequency,
+    // LRU recency, or pinning (used by ExpertResidency speculative verify_batch).
+    void record_probe(bool hit) {
+        if (hit) {
+            ++stats_.hits;
+        } else {
+            ++stats_.misses;
+        }
+    }
+
+    // Warm-restore admission (#285): admits `key` directly into the protected
+    // segment (when capacity allows) without touching hit/miss stats so a
+    // pre-warmed hot set survives cold prefill scans and subsequent swaps.
+    std::optional<std::uint32_t> insert_warm(std::uint64_t key);
+
+    // Elastic shared staging pool (#340, ADR-0006 amendment):
+    // Internalized behind ExpertResidency::borrow_staging(). Borrowed slots
+    // are invisible to lookup(), insert(), trim_bytes(), and clear() until
+    // returned via return_staging_slots().
+    std::vector<std::uint32_t> borrow_staging_slots(std::uint32_t count);
+    void return_staging_slots(std::span<const std::uint32_t> slots);
+
+    // RAII borrow/return scope for elastic staging slots (#340).
+    // Wrapped publicly by ExpertResidency::StagingScope.
+    class ElasticStagingScope {
+    public:
+        ElasticStagingScope() = default;
+        ElasticStagingScope(ExpertCache& cache, std::uint32_t requested_per_side,
+                            bool double_buffered = true);
+        ~ElasticStagingScope();
+        ElasticStagingScope(const ElasticStagingScope&) = delete;
+        ElasticStagingScope& operator=(const ElasticStagingScope&) = delete;
+        ElasticStagingScope(ElasticStagingScope&& other) noexcept;
+        ElasticStagingScope& operator=(ElasticStagingScope&& other) noexcept;
+
+        void release() noexcept;
+        bool active() const { return cache_ != nullptr && per_side_ > 0; }
+        std::uint32_t slots_per_side() const { return per_side_; }
+        std::uint32_t borrowed_count() const {
+            return static_cast<std::uint32_t>(slots_.size());
+        }
+        std::uint32_t physical_slot(std::uint32_t side, std::uint32_t local_slot) const {
+            if (!active()) return local_slot;
+            const std::uint32_t idx =
+                (double_buffered_ ? (side & 1u) * per_side_ : 0u) + local_slot;
+            return slots_.at(idx);
+        }
+
+    private:
+        ExpertCache* cache_ = nullptr;
+        std::vector<std::uint32_t> slots_;
+        std::uint32_t per_side_ = 0;
+        bool double_buffered_ = true;
+    };
+
     struct Entry {
         std::uint64_t key = 0;
         std::uint32_t freq = 0;
