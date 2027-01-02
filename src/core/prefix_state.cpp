@@ -1095,11 +1095,10 @@ PrefixState::Lease PrefixState::acquire(std::span<const std::int32_t> tokens,
         }
         spilled = true;
         spill_all(/*clear_after=*/true);
-        if (!restored) {
-            double retry_restore_ms = 0.0;
-            restored = try_restore_from_store(tokens, branch_id, &retry_restore_ms);
-            restore_ms += retry_restore_ms;
-        }
+        restored = false;
+        double retry_restore_ms = 0.0;
+        restored = try_restore_from_store(tokens, branch_id, &retry_restore_ms);
+        restore_ms += retry_restore_ms;
         match = cache->lookup(tokens);
         admission = cache->check_admission(tokens, match, gen_headroom_tokens);
         return true;
@@ -1129,12 +1128,12 @@ PrefixState::Lease PrefixState::acquire(std::span<const std::int32_t> tokens,
     try {
         plan = cache->begin_branch_write(tokens, match);
         began = true;
-    } catch (...) {
+    } catch (const std::runtime_error&) {
         if (spill_and_retry_lookup() && admission.admitted) {
             try {
                 plan = cache->begin_branch_write(tokens, match);
                 began = true;
-            } catch (...) {
+            } catch (const std::runtime_error&) {
             }
         }
     }
