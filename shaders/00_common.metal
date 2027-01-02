@@ -12,6 +12,21 @@ struct block_q4_0 {
     uint8_t qs[QK4_0 / 2];
 };
 
+inline void dequant_q4_0_8(device const block_q4_0* b, uint il,
+                           thread float4& v0, thread float4& v1) {
+    const float d = float(b->d);
+    const bool hi = il >= 16u;
+    const uint qs_base = hi ? (il - 16u) : il;
+    float vals[8];
+    for (uint i = 0u; i < 8u; ++i) {
+        const uint qbyte = uint(b->qs[qs_base + i]);
+        const uint q4 = hi ? (qbyte >> 4u) : (qbyte & 0x0Fu);
+        vals[i] = float(int(q4) - 8) * d;
+    }
+    v0 = float4(vals[0], vals[1], vals[2], vals[3]);
+    v1 = float4(vals[4], vals[5], vals[6], vals[7]);
+}
+
 struct block_q5_0 {
     half d;
     uint8_t qh[4];

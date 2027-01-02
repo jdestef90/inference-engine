@@ -904,12 +904,13 @@ TEST_SUITE("MoEKernels") {
                           37, 16, 4, 256, 256, 1111);
     }
 
-    TEST_CASE("All 9 weight formats (F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, IQ3_S) in decode & prefill") {
+    TEST_CASE("All 10 weight formats (F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, IQ3_S, Q4_0) in decode & prefill") {
         TestEnv env;
         const QuantType all_types[] = {
             QuantType::F32, QuantType::F16, QuantType::Q8_0,
             QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K,
-            QuantType::IQ4_XS, QuantType::IQ4_NL, QuantType::IQ3_S
+            QuantType::IQ4_XS, QuantType::IQ4_NL, QuantType::IQ3_S,
+            QuantType::Q4_0
         };
         for (QuantType qt : all_types) {
             run_moe_case(env, qt, MoEActivation::SwiGLU, false, 1, 8, 4, 256, 256, 700 + static_cast<std::uint32_t>(qt));
@@ -947,7 +948,8 @@ TEST_SUITE("MoEKernels") {
         // Multi-block decode (d_model=2048 -> 8 QK_K blocks / 64 QK8_0 blocks, d_ff_exp=768 -> 3 QK_K blocks / 24 QK8_0 blocks):
         const QuantType qtypes[] = {
             QuantType::Q8_0, QuantType::Q4_K, QuantType::Q5_K, QuantType::Q6_K,
-            QuantType::IQ4_XS, QuantType::IQ4_NL, QuantType::IQ3_S
+            QuantType::IQ4_XS, QuantType::IQ4_NL, QuantType::IQ3_S,
+            QuantType::Q4_0
         };
         for (QuantType qt : qtypes) {
             run_moe_case(env, qt, MoEActivation::SwiGLU, false, 1, 16, 8, 2048, 768,

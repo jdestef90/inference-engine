@@ -781,3 +781,97 @@ kernel void gemv_rmsnorm_iq4_nl(device const block_iq4_nl* W [[buffer(0)]],
     }
     GEMV_BATCH_STORE_8(y, M, p.N, row, sum_a, sum_b, y_f16);
 }
+
+kernel void gemv_rmsnorm_q4_0(device const block_q4_0* W [[buffer(0)]],
+                              device const void* x [[buffer(1)]],
+                              device const void* norm_w [[buffer(2)]],
+                              device const void* res [[buffer(3)]],
+                              device void* y [[buffer(4)]],
+                              constant RmsNormGemvParams& p [[buffer(5)]],
+                              uint tgpig [[threadgroup_position_in_grid]],
+                              uint tiisg [[thread_index_in_simdgroup]],
+                              uint sgitg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    constexpr uint NSG = 4u;
+    threadgroup float s_inv_rms[8];
+    threadgroup float s_sg[NSG];
+    threadgroup half s_x[RMSNORM_GEMV_MAX_STAGE];
+    const uint M = min(p.M, 8u);
+    const uint tid = sgitg * 32u + tiisg;
+    const bool staged = rmsnorm_gemv_prepare(x, res, norm_w, p, M, NSG, tid, tiisg, sgitg,
+                                             s_inv_rms, s_sg, s_x);
+
+    const bool x_f16 = (p.flags & 1u) != 0u;
+    const bool norm_w_f16 = (p.flags & 2u) != 0u;
+    const bool res_f16 = (p.flags & 4u) != 0u;
+    const bool y_f16 = (p.flags & 8u) != 0u;
+    const bool has_norm_w = (p.flags & 16u) != 0u;
+    const bool has_res = (p.flags & 32u) != 0u;
+    const uint K = p.K;
+    const uint nb = K / QK4_0;
+    const uint ib_step = tiisg >> 1;
+    const uint il = (tiisg & 1u) * 8u;
+
+    if (M == 1u && staged) {
+        const uint row0 = (tgpig * NSG + sgitg) * 4u;
+        if (row0 >= p.N) return;
+        const uint nr = min(4u, p.N - row0);
+        float sumf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        device const block_q4_0* w0 = W + size_t(row0) * nb;
+        for (uint ib = ib_step; ib < nb; ib += 16u) {
+            const uint bx = ib * QK4_0 + il;
+            const float4 x_lo0 = float4(*reinterpret_cast<threadgroup const half4*>(s_x + bx + 0u));
+            const float4 x_lo1 = float4(*reinterpret_cast<threadgroup const half4*>(s_x + bx + 4u));
+            const float4 x_hi0 = float4(*reinterpret_cast<threadgroup const half4*>(s_x + bx + 16u));
+            const float4 x_hi1 = float4(*reinterpret_cast<threadgroup const half4*>(s_x + bx + 20u));
+            for (uint r = 0u; r < nr; ++r) {
+                device const block_q4_0* b = w0 + size_t(r) * nb + ib;
+                const ushort4 u = ushort4(*reinterpret_cast<device const packed_ushort4*>(b->qs + il));
+                const uchar4 qa = as_type<uchar4>(uint(u.x) | (uint(u.y) << 16));
+                const uchar4 qb = as_type<uchar4>(uint(u.z) | (uint(u.w) << 16));
+                const float4 w_lo0 = float4(int4(qa & 0x0Fu) - 8);
+                const float4 w_lo1 = float4(int4(qb & 0x0Fu) - 8);
+                const float4 w_hi0 = float4(int4(qa >> 4) - 8);
+                const float4 w_hi1 = float4(int4(qb >> 4) - 8);
+                sumf[r] += float(b->d) * (dot(w_lo0, x_lo0) + dot(w_lo1, x_lo1)
+                                        + dot(w_hi0, x_hi0) + dot(w_hi1, x_hi1));
+            }
+        }
+        for (uint r = 0u; r < nr; ++r) {
+            const float v = simd_sum(sumf[r]);
+            if (tiisg == 0u) store_act_f32(y, row0 + r, v, y_f16);
+        }
+        return;
+    }
+
+    const uint row = tgpig * NSG + sgitg;
+    if (row >= p.N) return;
+    float4 sum_a = 0.0f;
+    float4 sum_b = 0.0f;
+    device const block_q4_0* w_row = W + size_t(row) * nb;
+    for (uint ib = ib_step; ib < nb; ib += 16u) {
+        device const block_q4_0* b = w_row + ib;
+        const float d = float(b->d);
+        const ushort4 u = ushort4(*reinterpret_cast<device const packed_ushort4*>(b->qs + il));
+        const uchar4 qa = as_type<uchar4>(uint(u.x) | (uint(u.y) << 16));
+        const uchar4 qb = as_type<uchar4>(uint(u.z) | (uint(u.w) << 16));
+        const float4 w_lo0 = float4(int4(qa & 0x0Fu) - 8);
+        const float4 w_lo1 = float4(int4(qb & 0x0Fu) - 8);
+        const float4 w_hi0 = float4(int4(qa >> 4) - 8);
+        const float4 w_hi1 = float4(int4(qb >> 4) - 8);
+        const uint bx = ib * QK4_0 + il;
+        for (uint m = 0u; m < M; ++m) {
+            half4 x_lo0, x_lo1, x_hi0, x_hi1;
+            rmsnorm_gemv_load8_normed_h(x, res, norm_w, s_x, staged, m, bx + 0u, K, s_inv_rms[m],
+                                        p.weight_offset, p.residual_scale, x_f16, norm_w_f16, res_f16,
+                                        has_norm_w, has_res, x_lo0, x_lo1);
+            rmsnorm_gemv_load8_normed_h(x, res, norm_w, s_x, staged, m, bx + 16u, K, s_inv_rms[m],
+                                        p.weight_offset, p.residual_scale, x_f16, norm_w_f16, res_f16,
+                                        has_norm_w, has_res, x_hi0, x_hi1);
+            const float val = d * (dot(w_lo0, float4(x_lo0)) + dot(w_lo1, float4(x_lo1))
+                                 + dot(w_hi0, float4(x_hi0)) + dot(w_hi1, float4(x_hi1)));
+            rmsnorm_gemv_accum_m(sum_a, sum_b, m, val);
+        }
+    }
+    GEMV_BATCH_STORE_8(y, M, p.N, row, sum_a, sum_b, y_f16);
+}
