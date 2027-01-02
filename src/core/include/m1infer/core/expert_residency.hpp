@@ -67,6 +67,10 @@ struct LayerPlacementRequest {
     // `allow_admission` is true, overflow misses admit into Expert Cache
     // (pool_id = 0) under a dispatch pin instead of throwing.
     bool overflow_to_cache = false;
+    // When true, read-only peek probes record hits/misses via record_probe().
+    // Callers requiring zero telemetry mutation (e.g. Qwen35 no_admit verify)
+    // set this to false.
+    bool record_stats = true;
 };
 
 struct ExpertResidencyPlacement {
@@ -169,6 +173,17 @@ public:
 
     // Promotes an already-resident expert without ever inserting a miss.
     bool touch_resident(std::uint32_t layer, std::uint32_t expert_id);
+
+    // Non-mutating residency check and cache slot-change hook forwarding.
+    bool contains(std::uint32_t layer, std::uint32_t expert_id) const {
+        return cache_.contains(expert_key(layer, expert_id));
+    }
+    std::uint64_t add_slot_change_hook(ExpertCache::SlotChangeHook hook) {
+        return cache_.add_slot_change_hook(std::move(hook));
+    }
+    void remove_slot_change_hook(std::uint64_t hook_id) {
+        cache_.remove_slot_change_hook(hook_id);
+    }
 
     // RAII Prefill Staging Ring elastic borrow/return scope. Internalizes
     // ExpertCache::ElasticStagingScope so callers never touch raw slot

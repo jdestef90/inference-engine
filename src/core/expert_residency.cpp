@@ -260,7 +260,9 @@ LayerPlacementScope ExpertResidency::place_layer(const LayerPlacementRequest& re
             push_staging_miss(expert_id, is_anchor);
         } else {
             const auto slot = cache_.peek(key);
-            cache_.record_probe(slot.has_value());
+            if (req.record_stats) {
+                cache_.record_probe(slot.has_value());
+            }
             if (slot.has_value()) {
                 cache_.pin_dispatch_slot(*slot);
                 scope.placements.push_back(
