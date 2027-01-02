@@ -1,5 +1,6 @@
 #pragma once
 
+#include <m1infer/core/expert_residency.hpp>
 #include <m1infer/core/expert_streamed.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/gdn_rollback.hpp>
@@ -163,7 +164,7 @@ private:
     std::size_t hidden_offset() const { return off_hidden_; }
     std::size_t admit_accepted_experts(std::uint32_t layer,
                                        std::span<const std::uint32_t> expert_ids) {
-        return m1infer::core::admit_accepted_experts(pool_->expert_cache(), layer, expert_ids);
+        return residency_.admit_accepted(layer, expert_ids);
     }
     struct LayerView {
         std::uint32_t layer_idx = 0;
@@ -284,6 +285,7 @@ private:
     TensorSlice token_embd_;
     TensorSlice output_norm_;
     TensorSlice output_weight_;
+    ExpertResidency residency_;
     ModeAPrefetch cur_prefetch_;
     bool pipeline_warm_cb_ = false;
     bool no_admit_ = false;
@@ -296,7 +298,7 @@ private:
     // #163: pins for the command buffer left open in pending_warm_cmd_. They
     // stay held until that buffer completes, so admission cannot recycle a slot
     // the deferred dispatch still reads.
-    std::optional<ExpertCache::DispatchScope> pending_dispatch_scope_;
+    std::optional<LayerPlacementScope> pending_dispatch_scope_;
     // Expert-I/O pipeline (#159): the miss path's load batch is submitted and
     // its completion is awaited on the GPU (MTLSharedEvent) at first use, so
     // the host keeps encoding instead of blocking per layer. The batch is
@@ -329,7 +331,7 @@ private:
                    : static_cast<std::size_t>(ring_side) *
                          pool_->budget().staging_slots_per_side * pool_->slot_stride_bytes();
     }
-    ExpertCache::ElasticStagingScope elastic_staging_;
+    ExpertResidency::StagingScope elastic_staging_;
     // When set, pending_warm_cmd_'s compute encoder is still open: the next
     // layer continues it (after a same-encoder memory barrier) instead of
     // starting a new command buffer.

@@ -262,6 +262,7 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     , shared_event_(device_.handle())
     , prefetch_event_(device_.handle())
     , wave_sync_event_(device_.handle())
+    , residency_(pool_->expert_cache(), pool_->elastic_staging())
     , phase_sampler_(kernels_)
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
@@ -419,15 +420,14 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     slot_mirror_.assign(static_cast<std::size_t>(cfg_.n_layers) * cfg_.n_experts,
                         metal::MoEExpertSlot{kMoEInvalidPool, 0u});
     {
-        ExpertCache& cache = pool_->expert_cache();
         for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
             for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-                if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
+                if (const auto slot = residency_.peek_slot(l, e); slot.has_value()) {
                     slot_mirror_[static_cast<std::size_t>(l) * cfg_.n_experts + e] = {0u, *slot};
                 }
             }
         }
-        slot_mirror_hook_id_ = cache.add_slot_change_hook(
+        slot_mirror_hook_id_ = residency_.add_slot_change_hook(
             [this](std::uint64_t key, std::uint32_t slot, bool resident) {
                 const auto layer = static_cast<std::uint32_t>(key >> 32);
                 const auto expert = static_cast<std::uint32_t>(key & 0xffffffffu);
@@ -444,7 +444,7 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
 }
 
 Qwen35MoeRunner::~Qwen35MoeRunner() {
-    pool_->expert_cache().remove_slot_change_hook(slot_mirror_hook_id_);
+    residency_.remove_slot_change_hook(slot_mirror_hook_id_);
     // An in-flight expert batch holds a callback into this runner and targets
     // the staging ring: it must finish before the scratch/event go away.
     try {
@@ -856,16 +856,15 @@ void Qwen35MoeRunner::build_slot_table_from_cache(std::uint32_t layer, std::size
 // True when every expert of every layer is resident, so an optimistic decode
 // pass cannot miss and needs neither a state snapshot nor a fallback.
 bool Qwen35MoeRunner::all_experts_resident() const {
-    const ExpertCache& cache = pool_->expert_cache();
     // Decode asks this every token: the cache cannot hold all experts unless it
     // has at least that many slots, so reject in O(1) before the full scan.
-    if (static_cast<std::uint64_t>(cache.resident_count()) <
+    if (static_cast<std::uint64_t>(residency_.resident_count()) <
         static_cast<std::uint64_t>(cfg_.n_layers) * cfg_.n_experts) {
         return false;
     }
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-            if (!cache.contains(expert_key(l, e))) {
+            if (!residency_.contains(l, e)) {
                 return false;
             }
         }
@@ -1027,10 +1026,9 @@ Qwen35MoeRunner::ModeAPrefetch Qwen35MoeRunner::maybe_prefetch(std::uint32_t lay
     ModeAPrefetch pf;
     pf.layer = layer;
     pf.side = side;
-    const ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = active_staging_slots_per_side();
     const LayerPrefetchPlan plan =
-        plan_partial_layer_prefetch(cache, layer, cfg_.n_experts, slots_per_side);
+        residency_.plan_partial_prefetch(layer, cfg_.n_experts, slots_per_side);
     pf.ring_slot_of = plan.ring_slot_of;
     pf.is_partial = plan.is_partial();
     std::vector<ExpertLoadItem> items;
@@ -1070,15 +1068,14 @@ void Qwen35MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     // its miss wave must fit the ring without a tail fallback.
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
     if (use_elastic) {
-        elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(),
+        elastic_staging_ = residency_.borrow_staging(
             mode_a ? mode_a_plan.staging_slots_per_side
                    : std::min({chunk_n * cfg_.top_k_experts, cfg_.n_experts,
                                pool_->budget().staging_slots_per_side}),
             /*double_buffered=*/mode_a);
     }
     struct ElasticReset {
-        ExpertCache::ElasticStagingScope& s;
+        ExpertResidency::StagingScope& s;
         bool own;
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
@@ -1188,7 +1185,6 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     const bool staging_soa =
         should_repack_mode_a_staging_soa(mode_a, pool_->soa_repack_enabled(), chunk_n);
     StageProfiler& prof = StageProfiler::instance();
-    ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = active_staging_slots_per_side();
 
     auto* slot_table_ptr =
@@ -1397,10 +1393,10 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 // cur_prefetch.event_value on completion (maybe_prefetch).
                 std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
                 for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-                    // Slot-table scan only: peek() keeps LRU/frequency and the
+                    // Slot-table scan only: peek_slot() keeps LRU/frequency and the
                     // hit/miss counters untouched. Nothing is dispatched yet, so
                     // there is nothing to pin (#222).
-                    if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
+                    if (const auto slot = residency_.peek_slot(l, e); slot.has_value()) {
                         by_expert[e] = {e, 0u, *slot};
                     } else {
                         by_expert[e] = {e, 1u,
@@ -1439,8 +1435,8 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     static_cast<std::size_t>(chunk_n) * layer_k;
                 const auto* routed_ptr = reinterpret_cast<const std::uint32_t*>(
                     static_cast<const std::uint8_t*>(scratch_.contents()) + layer_topk_ids_off);
-                const PartialModeAWavePlan wave_plan = plan_partial_mode_a_waves(
-                    cache, l, std::span<const std::uint32_t>(routed_ptr, n_pairs),
+                const PartialModeAWavePlan wave_plan = residency_.plan_tail_waves(
+                    l, std::span<const std::uint32_t>(routed_ptr, n_pairs),
                     cur_prefetch.ring_slot_of, slots_per_side);
                 bool has_ready = false;
                 for (const std::uint32_t id : wave_plan.ready_topk_ids) {
@@ -1454,7 +1450,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 if (has_ready) {
                     std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
                     for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-                        if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
+                        if (const auto slot = residency_.peek_slot(l, e); slot.has_value()) {
                             by_expert[e] = {e, 0u, *slot};
                         } else if (cur_prefetch.ring_slot_of[e] >= 0) {
                             by_expert[e] = {
@@ -1578,7 +1574,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 for (std::uint32_t t = 0; t < chunk_n; ++t) {
                     std::unordered_set<std::uint32_t> add;
                     for (const std::uint32_t e : routes[t].ids) {
-                        if (!cache.contains(expert_key(l, e))) {
+                        if (!residency_.contains(l, e)) {
                             add.insert(e);
                         }
                     }
@@ -1611,19 +1607,28 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         }
                         std::sort(distinct.begin(), distinct.end());
                     }
-                    const auto plan = plan_mode_a(cache, l, distinct, slots_per_side);
+                    LayerPlacementRequest req;
+                    req.layer = l;
+                    req.routed_experts = distinct;
+                    req.mode = PlacementMode::ModeAPrefill;
+                    req.ring_slots = slots_per_side;
+                    req.allow_admission = false;
+                    req.deduplicate = false;
+                    req.admit_misses_to_cache = false;
+                    const auto placement_scope = residency_.place_layer(req);
                     std::vector<ExpertLoadItem> items;
-                    for (std::size_t i = 0; i < plan.experts_to_stream.size(); ++i) {
-                        items.push_back(
-                            {plan.experts_to_stream[i], 1u, plan.ring_slots[i]});
+                    items.reserve(placement_scope.misses.size());
+                    for (const auto& m : placement_scope.misses) {
+                        items.push_back({m.expert_id, m.pool_id, m.slot_index});
                     }
                     const std::uint64_t ev = shared_event_.next_value();
                     auto batch = submit_mode_a_staging_loads(l, items, cur_prefetch.side,
                                                              /*high_priority=*/true,
                                                              shared_event_, ev, staging_soa);
                     std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
-                    for (const auto& p : plan.placements) {
-                        by_expert[p.expert_id] = p;
+                    by_expert.reserve(placement_scope.placements.size());
+                    for (const auto& p : placement_scope.placements) {
+                        by_expert[p.expert_id] = {p.expert_id, p.pool_id, p.slot_index};
                     }
                     build_slot_table(by_expert, l & 1u);
                     void* cmd2 = kernels_.new_command_buffer();
@@ -1682,8 +1687,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             // slot this layer's dispatches resolve or admit so an insert for the
             // miss wave cannot recycle a slot a still-in-flight dispatch reads.
             // The pins release when the layer's command buffers are committed.
-            ExpertCache::DispatchScope dispatch_pins(cache);
-            // Mode B: cached-first wave splitting.
+            // Mode B: cached-first wave splitting via ExpertResidency.
             prof.start();
             std::vector<std::uint32_t> distinct;
             std::vector<std::uint32_t> cached_list;
@@ -1692,8 +1696,6 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             constexpr std::uint32_t kSmallDecodeMaxTopK = 32u;
             const bool small_decode_route =
                 chunk_n == 1 && !act.prefill_math && cfg_.top_k_experts <= kSmallDecodeMaxTopK;
-            std::uint32_t small_distinct[kSmallDecodeMaxTopK];
-            std::uint32_t n_small_distinct = 0;
             std::uint32_t small_cached_ids[kSmallDecodeMaxTopK];
             float small_cached_ws[kSmallDecodeMaxTopK];
             std::uint32_t small_cached_slots[kSmallDecodeMaxTopK];
@@ -1702,50 +1704,49 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             float small_miss_ws[kSmallDecodeMaxTopK];
             std::uint32_t n_small_miss = 0;
             ExpertPlacement small_miss_placements[kSmallDecodeMaxTopK];
+            LayerPlacementScope placement_scope;
+            auto make_mode_b_request = [&](std::span<const std::uint32_t> routed_ids) {
+                LayerPlacementRequest req;
+                req.layer = l;
+                req.routed_experts = routed_ids;
+                req.mode = no_admit_ ? PlacementMode::ModeBVerify : PlacementMode::ModeBDecode;
+                req.verify_policy = no_admit_ ? VerifyAdmissionPolicy::ReadOnlyNoAdmit
+                                              : VerifyAdmissionPolicy::AdmitAll;
+                req.ring_slots = slots_per_side;
+                req.allow_admission = !no_admit_;
+                req.deduplicate = true;
+                req.admit_misses_to_cache = !no_admit_;
+                req.record_stats = !no_admit_;
+                return req;
+            };
+            auto place_mode_b_or_throw = [&](const LayerPlacementRequest& req) {
+                try {
+                    return residency_.place_layer(req);
+                } catch (const std::invalid_argument&) {
+                    throw std::runtime_error(
+                        "Qwen35MoeRunner: staging ring too small for miss wave");
+                }
+            };
             if (small_decode_route) {
-                // Fast path for M=1 decode: avoid per-miss-layer heap/hash
-                // allocations for the tiny (top_k <= 32) routed expert set (#218).
+                placement_scope = place_mode_b_or_throw(
+                    make_mode_b_request(std::span<const std::uint32_t>(routes[0].ids.data(), active_k)));
                 for (std::uint32_t k = 0; k < active_k; ++k) {
                     const std::uint32_t e = routes[0].ids[k];
                     const float w = routes[0].weights[k];
-                    bool seen = false;
-                    for (std::uint32_t i = 0; i < n_small_distinct; ++i) {
-                        if (small_distinct[i] == e) {
-                            seen = true;
-                            break;
-                        }
-                    }
-                    if (!seen) {
-                        small_distinct[n_small_distinct++] = e;
-                        const auto key = expert_key(l, e);
-                        const auto slot = no_admit_ ? cache.peek(key) : cache.lookup(key);
-                        if (slot.has_value()) {
+                    for (const auto& p : placement_scope.placements) {
+                        if (p.expert_id != e) continue;
+                        if (!p.newly_admitted && p.pool_id == 0u) {
                             small_cached_ids[n_small_cached] = e;
                             small_cached_ws[n_small_cached] = w;
-                            small_cached_slots[n_small_cached] = *slot;
+                            small_cached_slots[n_small_cached] = p.slot_index;
                             ++n_small_cached;
                         } else {
                             small_miss_ids[n_small_miss] = e;
                             small_miss_ws[n_small_miss] = w;
+                            small_miss_placements[n_small_miss] = {e, p.pool_id, p.slot_index};
                             ++n_small_miss;
                         }
-                    } else {
-                        bool is_cached = false;
-                        for (std::uint32_t i = 0; i < n_small_cached; ++i) {
-                            if (small_cached_ids[i] == e) {
-                                small_cached_ids[n_small_cached] = e;
-                                small_cached_ws[n_small_cached] = w;
-                                small_cached_slots[n_small_cached] = small_cached_slots[i];
-                                ++n_small_cached;
-                                is_cached = true;
-                                break;
-                            }
-                        }
-                        if (!is_cached) {
-                            small_miss_ids[n_small_miss] = e;
-                            small_miss_ws[n_small_miss] = w;
-                            ++n_small_miss;
-                        }
+                        break;
                     }
                 }
             } else {
@@ -1757,14 +1758,14 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         }
                     }
                 }
-                for (const std::uint32_t e : distinct) {
-                    const auto key = expert_key(l, e);
-                    const auto slot = no_admit_ ? cache.peek(key) : cache.lookup(key);
-                    if (slot.has_value()) {
-                        by_expert[e] = {e, 0u, *slot};
-                        cached_list.push_back(e);
+                placement_scope = place_mode_b_or_throw(make_mode_b_request(distinct));
+                by_expert.reserve(placement_scope.placements.size());
+                for (const auto& p : placement_scope.placements) {
+                    by_expert[p.expert_id] = {p.expert_id, p.pool_id, p.slot_index};
+                    if (!p.newly_admitted && p.pool_id == 0u) {
+                        cached_list.push_back(p.expert_id);
                     } else {
-                        miss_list.push_back(e);
+                        miss_list.push_back(p.expert_id);
                     }
                 }
             }
@@ -1824,57 +1825,15 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                                  kernels_.commit_and_wait_gpu_ms(cmd1));
                 }
             } else {
-                // Admit misses and launch async NVMe loads immediately so I/O
-                // overlaps wave-1 CPU encoding as well as wave-1 GPU execution
-                // (#218). Wave-1 cached slots are already pinned by
-                // dispatch_pins above, so insert() cannot evict them.
+                // Launch async NVMe loads for misses already placed by
+                // ExpertResidency so I/O overlaps wave-1 CPU encoding and GPU
+                // execution (#218). Wave-1 cached slots are pinned inside
+                // placement_scope.
                 prof.start();
                 std::vector<ExpertLoadItem> items;
-                std::uint32_t next_ring_slot = 0;
-                if (small_decode_route) {
-                    items.reserve(n_small_miss);
-                    for (std::uint32_t i = 0; i < n_small_miss; ++i) {
-                        const std::uint32_t e = small_miss_ids[i];
-                        bool dup = false;
-                        for (std::uint32_t j = 0; j < i; ++j) {
-                            if (small_miss_ids[j] == e) {
-                                small_miss_placements[i] = small_miss_placements[j];
-                                dup = true;
-                                break;
-                            }
-                        }
-                        if (dup) continue;
-                        const auto slot = no_admit_ ? std::nullopt : cache.insert(expert_key(l, e));
-                        if (slot.has_value()) {
-                            small_miss_placements[i] = {e, 0u, *slot};
-                            items.push_back({e, 0u, *slot});
-                        } else {
-                            if (next_ring_slot >= slots_per_side) {
-                                throw std::runtime_error(
-                                    "Qwen35MoeRunner: staging ring too small for miss wave");
-                            }
-                            small_miss_placements[i] = {e, 1u, next_ring_slot};
-                            items.push_back({e, 1u, next_ring_slot});
-                            ++next_ring_slot;
-                        }
-                    }
-                } else {
-                    items.reserve(miss_list.size());
-                    for (const std::uint32_t e : miss_list) {
-                        const auto slot = no_admit_ ? std::nullopt : cache.insert(expert_key(l, e));
-                        if (slot.has_value()) {
-                            by_expert[e] = {e, 0u, *slot};
-                            items.push_back({e, 0u, *slot});
-                        } else {
-                            if (next_ring_slot >= slots_per_side) {
-                                throw std::runtime_error(
-                                    "Qwen35MoeRunner: staging ring too small for miss wave");
-                            }
-                            by_expert[e] = {e, 1u, next_ring_slot};
-                            items.push_back({e, 1u, next_ring_slot});
-                            ++next_ring_slot;
-                        }
-                    }
+                items.reserve(placement_scope.misses.size());
+                for (const auto& m : placement_scope.misses) {
+                    items.push_back({m.expert_id, m.pool_id, m.slot_index});
                 }
                 prof.lap("moe.host_insert");
                 const std::uint64_t ev = shared_event_.next_value();
@@ -2116,7 +2075,7 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             if (pending_warm_cmd_ != nullptr) {
                 // The deferred command buffer still reads these slots; keep
                 // them pinned until it completes.
-                pending_dispatch_scope_ = std::move(dispatch_pins);
+                pending_dispatch_scope_ = std::move(placement_scope);
             }
         }
     }
@@ -2145,12 +2104,12 @@ PrefillStats Qwen35MoeRunner::prefill(std::span<const std::int32_t> tokens,
         const auto mode_a_plan = plan_adaptive_mode_a(
             max_chunk, cfg_.n_experts, cfg_.top_k_experts,
             pool_->budget().staging_slots_per_side);
-        elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(), mode_a_plan.staging_slots_per_side,
+        elastic_staging_ = residency_.borrow_staging(
+            mode_a_plan.staging_slots_per_side,
             /*double_buffered=*/mode_a_plan.use_mode_a);
     }
     struct ElasticReset {
-        ExpertCache::ElasticStagingScope& s;
+        ExpertResidency::StagingScope& s;
         bool own;
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
@@ -2305,7 +2264,6 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step_deferred_miss
         ++miss_free_streak_;
         // Replay the Expert Cache admissions the classic path would
         // have done per layer (promotions only; everything routed was resident).
-        ExpertCache& cache = pool_->expert_cache();
         for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
             const RouterBuffers rb = deferred_router_buffers(l);
             const auto* gid = reinterpret_cast<const std::uint32_t*>(
@@ -2315,9 +2273,16 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step_deferred_miss
                  !moe_topk_.is_edge_layer(l, cfg_.n_layers))
                     ? std::min(moe_topk_.top_k, cfg_.top_k_experts)
                     : cfg_.top_k_experts;
-            for (std::uint32_t kk = 0; kk < layer_k; ++kk) {
-                (void)cache.lookup(expert_key(l, gid[kk]));
-            }
+            LayerPlacementRequest req;
+            req.layer = l;
+            req.routed_experts = std::span<const std::uint32_t>(gid, layer_k);
+            req.mode = PlacementMode::ModeBDecode;
+            req.verify_policy = VerifyAdmissionPolicy::AdmitAll;
+            req.ring_slots = 0u;
+            req.allow_admission = true;
+            req.deduplicate = false;
+            req.admit_misses_to_cache = false;
+            (void)residency_.place_layer(req);
         }
     }
     if (hidden_tap_ != nullptr && hidden_tap_->configured()) {
@@ -2357,7 +2322,7 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
     if (use_deferred) {
         return decode_step_deferred_miss(token_id, pos, state, top_k, provably_warm);
     }
-    const std::uint64_t misses_before = pool_->expert_cache().stats().misses;
+    const std::uint64_t misses_before = residency_.stats().misses;
     const std::uint32_t slot = decode_slot_ & 1u;
     decode_slot_ ^= 1u;
     auto* ids = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(scratch_.contents()) +
@@ -2407,7 +2372,7 @@ std::span<const metal::TopKCandidate> Qwen35MoeRunner::decode_step(std::int32_t 
         prof.lap_gpu("moe.lm_head", kernels_.wait_completed_gpu_ms(cmd));
     }
     state.current_seq_len = pos + 1u;
-    if (pool_->expert_cache().stats().misses == misses_before) {
+    if (residency_.stats().misses == misses_before) {
         ++miss_free_streak_;
     } else {
         miss_free_streak_ = 0;
@@ -2508,27 +2473,25 @@ std::size_t Qwen35MoeRunner::admit_accepted_verify_experts(std::uint32_t accepte
         return 0;
     }
     std::size_t admitted = 0;
-    auto& cache = pool_->expert_cache();
     const std::size_t count = static_cast<std::size_t>(rows) * cfg_.top_k_experts;
     pending_admit_batches_.reserve(verify_routed_ids_.size());
+    std::vector<std::uint32_t> valid_ids;
+    valid_ids.reserve(count);
     for (std::uint32_t l = 0; l < verify_routed_ids_.size(); ++l) {
         if (verify_routed_ids_[l].size() < count) {
             continue;
         }
-        std::vector<ExpertLoadItem> items;
+        valid_ids.clear();
         for (std::size_t i = 0; i < count; ++i) {
-            const std::uint32_t expert_id = verify_routed_ids_[l][i];
-            if (expert_id >= cfg_.n_experts) {
-                continue;
+            if (verify_routed_ids_[l][i] < cfg_.n_experts) {
+                valid_ids.push_back(verify_routed_ids_[l][i]);
             }
-            const std::uint64_t key = expert_key(l, expert_id);
-            if (cache.contains(key)) {
-                (void)cache.lookup(key);
-                continue;
-            }
-            if (const auto slot = cache.insert(key); slot.has_value()) {
-                items.push_back({expert_id, 0u, *slot});
-            }
+        }
+        const auto loads = residency_.admit_accepted_with_slots(l, valid_ids);
+        std::vector<ExpertLoadItem> items;
+        items.reserve(loads.size());
+        for (const auto& m : loads) {
+            items.push_back({m.expert_id, m.pool_id, m.slot_index});
         }
         if (!items.empty()) {
             // Stream real expert weights + background SoA repack asynchronously

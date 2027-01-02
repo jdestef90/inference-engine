@@ -2,6 +2,7 @@
 
 #include <m1infer/core/spec_policy.hpp>
 
+#include <m1infer/core/expert_residency.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/qwen4exp_ple.hpp>
 #include <m1infer/core/gdn_rollback.hpp>
@@ -279,7 +280,7 @@ private:
     friend class Qwen4ExpDFlash2TargetAdapter;
 
     // Internal telemetry/accounting helpers consumed by snapshot().
-    const ExpertCache::Stats& expert_cache_stats() const { return pool_->expert_cache().stats(); }
+    const ExpertCache::Stats& expert_cache_stats() const { return residency_.stats(); }
     std::size_t ple_owned_weight_bytes() const;
     std::size_t ssm_owned_scratch_bytes() const;
     std::size_t attn_owned_scratch_bytes() const;
@@ -596,7 +597,8 @@ private:
     std::uint32_t max_chunk_tokens_ = 0;
     std::uint32_t allocated_max_chunk_tokens_ = 0;
     metal::KvQuantType kv_type_ = metal::KvQuantType::F16;
-    ExpertCache::ElasticStagingScope elastic_staging_;
+    ExpertResidency residency_;
+    ExpertResidency::StagingScope elastic_staging_;
     std::uint32_t map_staging_slot(std::uint32_t ring_side, std::uint32_t local_slot) const {
         return elastic_staging_.active()
                    ? elastic_staging_.physical_slot(ring_side, local_slot)
