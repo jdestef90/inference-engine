@@ -28,6 +28,9 @@ std::uint64_t ActivePrefixState::allocated_bytes() const {
     for (const auto& ssm : ssm_states) {
         total += ssm.conv_bytes() + ssm.ssm_bytes();
     }
+    for (const auto& conv : conv_states) {
+        total += conv.size();
+    }
     return total;
 }
 
@@ -35,6 +38,11 @@ void ActivePrefixState::reset() {
     current_seq_len = 0;
     for (auto& ssm : ssm_states) {
         ssm.zero();
+    }
+    for (auto& conv : conv_states) {
+        if (conv.contents() != nullptr && conv.size() > 0) {
+            std::memset(conv.contents(), 0, conv.size());
+        }
     }
 }
 

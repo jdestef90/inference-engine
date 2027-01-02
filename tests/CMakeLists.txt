@@ -317,6 +317,10 @@ m1infer_add_test(test_lfm2_shortconv
 set_source_files_properties(test_lfm2_shortconv.mm
   PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
+m1infer_add_test(test_lfm2moe_runner
+  SOURCES test_lfm2moe_runner.cpp
+  LIBS m1infer::core)
+
 add_executable(bench_gdn_prefill bench_gdn_prefill.mm)
 target_link_libraries(bench_gdn_prefill PRIVATE m1infer::metal)
 set_source_files_properties(bench_gdn_prefill.mm

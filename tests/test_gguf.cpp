@@ -385,3 +385,26 @@ TEST_CASE("GgufFile accepts dflash architecture with Q4_0 tensors") {
     REQUIRE(gguf.find_tensor("enc.output_norm.weight") != nullptr);
     CHECK(gguf.find_tensor("enc.output_norm.weight")->type == GgmlType::F32);
 }
+
+TEST_CASE("GgufFile accepts lfm2moe architecture with Q4_0, Q6_K, and F32 tensors") {
+    GgufBuilder b;
+    b.write_header(3, 3, 2);
+    b.write_kv_string("general.architecture", "lfm2moe");
+    b.write_kv_u32("lfm2moe.block_count", 40);
+    b.write_tensor_info("token_embd.weight", {256, 2}, GgmlType::Q6_K, 0);
+    b.write_tensor_info("token_embd_norm.weight", {256}, GgmlType::F32, 2 * 210);
+    b.write_tensor_info("blk.0.shortconv.in_proj.weight", {32, 4}, GgmlType::Q4_0,
+                        2 * 210 + 256 * 4);
+    b.pad_to(32);
+    b.append_zero_bytes(2 * 210 + 256 * 4 + 4 * 18);
+
+    TempFile tmp("m1infer_lfm2moe_q4_0.gguf", b.buf);
+    GgufFile gguf = GgufFile::open(tmp.path);
+
+    CHECK(gguf.architecture() == "lfm2moe");
+    CHECK(gguf.get_u32("lfm2moe.block_count") == 40);
+    REQUIRE(gguf.find_tensor("token_embd.weight") != nullptr);
+    CHECK(gguf.find_tensor("token_embd.weight")->type == GgmlType::Q6_K);
+    REQUIRE(gguf.find_tensor("blk.0.shortconv.in_proj.weight") != nullptr);
+    CHECK(gguf.find_tensor("blk.0.shortconv.in_proj.weight")->type == GgmlType::Q4_0);
+}
