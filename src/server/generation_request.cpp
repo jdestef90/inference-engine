@@ -425,13 +425,14 @@ void GenerationRequestHandler::serve_stream(
                     model_id, out.result, "aborted"));
                 return false;
             }
-            const std::string usage = prep.request.include_usage
-                                          ? usage_json(out.result.prompt_tokens,
-                                                       out.result.timings.cache_n,
-                                                       out.result.timings.predicted_n)
-                                          : "";
             const std::string timings = timings_json(out.result.timings);
-            stream_ok = emit_chunk("", "", {}, out.finish_reason, usage, timings) && stream_ok;
+            stream_ok = emit_chunk("", "", {}, out.finish_reason, "", timings) && stream_ok;
+            if (prep.request.include_usage) {
+                const std::string usage = usage_json(out.result.prompt_tokens,
+                                                     out.result.timings.cache_n,
+                                                     out.result.timings.predicted_n);
+                stream_ok = emit_chunk("", "", {}, "", usage, "") && stream_ok;
+            }
             stream_ok = write_str(sink, sse_data("[DONE]")) && stream_ok;
             sink.done();
             ticket_guard.finish(prep.prompt_tokens);

@@ -9,6 +9,7 @@
 #include <m1infer/server/stream_parser.hpp>
 
 #include <httplib.h>
+#include <nlohmann/json.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -1046,6 +1047,26 @@ TEST_CASE("http: api key enforcement when configured") {
     CHECK(right->status == 200);
 }
 
+std::vector<nlohmann::json> parse_sse_json_events(const std::string& body) {
+    std::vector<nlohmann::json> events;
+    std::size_t pos = 0;
+    while (pos < body.size()) {
+        const std::size_t nl = body.find('\n', pos);
+        const std::size_t end = (nl == std::string::npos) ? body.size() : nl;
+        std::string line = body.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("data: ", 0) == 0) {
+            const std::string payload = line.substr(6);
+            if (payload != "[DONE]") {
+                events.push_back(nlohmann::json::parse(payload));
+            }
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    return events;
+}
+
 TEST_CASE("http: non-streaming chat with reasoning, tool call, usage and timings") {
     auto owned = make_fake({"<think>", "thinking ", "hard</think>", "Answer.",
                             "<tool_call>\n<function=read_file>\n<parameter=path>/tmp/a.txt</parameter>\n</function>\n</tool_call>"});
@@ -1064,8 +1085,16 @@ TEST_CASE("http: non-streaming chat with reasoning, tool call, usage and timings
     CHECK(res->body.find(R"("name":"read_file")") != std::string::npos);
     CHECK(res->body.find(R"(/tmp/a.txt)") != std::string::npos);
     CHECK(res->body.find(R"("finish_reason":"tool_calls")") != std::string::npos);
-    CHECK(res->body.find(R"("cached_tokens":3)") != std::string::npos);
-    CHECK(res->body.find("\"prompt_tokens\"") != std::string::npos);
+    const auto parsed = nlohmann::json::parse(res->body);
+    REQUIRE(parsed.contains("usage"));
+    const auto& usage = parsed["usage"];
+    CHECK(usage["prompt_tokens"].is_number_integer());
+    CHECK(usage["completion_tokens"].is_number_integer());
+    CHECK(usage["total_tokens"].is_number_integer());
+    CHECK(usage["prompt_tokens"].get<std::int64_t>() == 5);
+    CHECK(usage["completion_tokens"].get<std::int64_t>() == 5);
+    CHECK(usage["total_tokens"].get<std::int64_t>() == 10);
+    CHECK(usage["prompt_tokens_details"]["cached_tokens"].get<std::int64_t>() == 3);
     for (const char* key : {"\"prompt_n\"", "\"cache_n\"", "\"prompt_ms\"", "\"predicted_n\"",
                             "\"predicted_ms\"", "\"swap_ms\"", "\"prefix_restore_ms\""}) {
         CHECK(res->body.find(key) != std::string::npos);
@@ -1089,9 +1118,100 @@ TEST_CASE("http: streaming chat emits SSE deltas, keep-alive, usage, timings, [D
     CHECK(res->body.find("\"reasoning_content\":\"thinking \"") != std::string::npos);
     CHECK(res->body.find("\"content\":\"Answer.\"") != std::string::npos);
     CHECK(res->body.find("\"finish_reason\":\"stop\"") != std::string::npos);
-    CHECK(res->body.find("\"usage\"") != std::string::npos);
     CHECK(res->body.find("\"timings\"") != std::string::npos);
-    CHECK(res->body.find("\"cached_tokens\"") != std::string::npos);
+    const auto events = parse_sse_json_events(res->body);
+    REQUIRE(events.size() >= 2);
+    const auto& usage_chunk = events.back();
+    CHECK(usage_chunk["choices"].is_array());
+    CHECK(usage_chunk["choices"].empty());
+    REQUIRE(usage_chunk.contains("usage"));
+    const auto& usage = usage_chunk["usage"];
+    CHECK(usage["prompt_tokens"].is_number_integer());
+    CHECK(usage["completion_tokens"].is_number_integer());
+    CHECK(usage["total_tokens"].is_number_integer());
+    CHECK(usage["prompt_tokens"].get<std::int64_t>() == 4);
+    CHECK(usage["completion_tokens"].get<std::int64_t>() == 5);
+    CHECK(usage["total_tokens"].get<std::int64_t>() == 9);
+    CHECK(usage["prompt_tokens_details"]["cached_tokens"].get<std::int64_t>() == 0);
+}
+
+TEST_CASE("http: usage token counts on Cold Prefill and Warm Prefix Turn") {
+    auto owned = make_fake({"one", " two", " three"});
+    FakeEngine* fake = owned.get();
+    TestServer ts(std::move(owned));
+    auto cli = ts.client();
+
+    // Cold Prefill: 8 prompt tokens, 0 cached, 3 completion tokens.
+    fake->cached_tokens = 0;
+    const std::string cold_non_stream = R"({
+      "model": "fake-model",
+      "messages": [{"role": "user", "content": "one two three four five six"}]
+    })";
+    auto r1 = cli.Post("/v1/chat/completions", cold_non_stream, "application/json");
+    REQUIRE(r1);
+    REQUIRE(r1->status == 200);
+    const auto j1 = nlohmann::json::parse(r1->body);
+    CHECK(j1["usage"]["prompt_tokens"].get<std::int64_t>() == 8);
+    CHECK(j1["usage"]["completion_tokens"].get<std::int64_t>() == 3);
+    CHECK(j1["usage"]["total_tokens"].get<std::int64_t>() == 11);
+    CHECK(j1["usage"]["prompt_tokens_details"]["cached_tokens"].get<std::int64_t>() == 0);
+
+    const std::string cold_stream = R"({
+      "model": "fake-model", "stream": true, "stream_options": {"include_usage": true},
+      "messages": [{"role": "user", "content": "one two three four five six"}]
+    })";
+    auto r2 = cli.Post("/v1/chat/completions", cold_stream, "application/json");
+    REQUIRE(r2);
+    REQUIRE(r2->status == 200);
+    const auto e2 = parse_sse_json_events(r2->body);
+    REQUIRE(e2.size() >= 2);
+    CHECK(e2.back()["choices"].empty());
+    CHECK(e2.back()["usage"]["prompt_tokens"].get<std::int64_t>() == 8);
+    CHECK(e2.back()["usage"]["completion_tokens"].get<std::int64_t>() == 3);
+    CHECK(e2.back()["usage"]["total_tokens"].get<std::int64_t>() == 11);
+    CHECK(e2.back()["usage"]["prompt_tokens_details"]["cached_tokens"].get<std::int64_t>() == 0);
+
+    // Warm Prefix Turn: 8 prompt tokens, 4 cached (only 4 suffix tokens prefilled).
+    fake->cached_tokens = 4;
+    auto r3 = cli.Post("/v1/chat/completions", cold_non_stream, "application/json");
+    REQUIRE(r3);
+    REQUIRE(r3->status == 200);
+    const auto j3 = nlohmann::json::parse(r3->body);
+    CHECK(j3["usage"]["prompt_tokens"].get<std::int64_t>() == 8);
+    CHECK(j3["usage"]["completion_tokens"].get<std::int64_t>() == 3);
+    CHECK(j3["usage"]["total_tokens"].get<std::int64_t>() == 11);
+    CHECK(j3["usage"]["prompt_tokens_details"]["cached_tokens"].get<std::int64_t>() == 4);
+    CHECK(j3["timings"]["cache_n"].get<std::int64_t>() == 4);
+    CHECK(j3["timings"]["prompt_n"].get<std::int64_t>() == 4);
+
+    auto r4 = cli.Post("/v1/chat/completions", cold_stream, "application/json");
+    REQUIRE(r4);
+    REQUIRE(r4->status == 200);
+    const auto e4 = parse_sse_json_events(r4->body);
+    REQUIRE(e4.size() >= 2);
+    CHECK(e4.back()["choices"].empty());
+    CHECK(e4.back()["usage"]["prompt_tokens"].get<std::int64_t>() == 8);
+    CHECK(e4.back()["usage"]["completion_tokens"].get<std::int64_t>() == 3);
+    CHECK(e4.back()["usage"]["total_tokens"].get<std::int64_t>() == 11);
+    CHECK(e4.back()["usage"]["prompt_tokens_details"]["cached_tokens"].get<std::int64_t>() == 4);
+    const auto& finish_chunk = e4[e4.size() - 2];
+    CHECK(finish_chunk["choices"][0]["finish_reason"].get<std::string>() == "stop");
+    CHECK(finish_chunk["timings"]["cache_n"].get<std::int64_t>() == 4);
+    CHECK(finish_chunk["timings"]["prompt_n"].get<std::int64_t>() == 4);
+    CHECK_FALSE(finish_chunk.contains("usage"));
+
+    // Without include_usage, no usage-only chunk is emitted.
+    const std::string no_usage_stream = R"({
+      "model": "fake-model", "stream": true,
+      "messages": [{"role": "user", "content": "one two three four five six"}]
+    })";
+    auto r5 = cli.Post("/v1/chat/completions", no_usage_stream, "application/json");
+    REQUIRE(r5);
+    REQUIRE(r5->status == 200);
+    const auto e5 = parse_sse_json_events(r5->body);
+    REQUIRE(!e5.empty());
+    CHECK_FALSE(e5.back().contains("usage"));
+    CHECK(e5.back()["choices"][0]["finish_reason"].get<std::string>() == "stop");
 }
 
 TEST_CASE("http: completions non-streaming and streaming") {
