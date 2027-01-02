@@ -187,4 +187,34 @@ SpeculativeTurnResult run_speculative_turn(
     const SpeculativeTurnConfig& config,
     const SpeculativeTurnCallbacks& callbacks);
 
+// Adapter seam for stateful speculators that already encapsulate draft, verify,
+// adaptive-K, and SpecDecodeStats accounting inside a single round step
+// (e.g., Gemma4MtpSpeculator, DFlash2Speculator, Qwen3NextSpeculator).
+class SpeculativeRoundAdapter {
+public:
+    virtual ~SpeculativeRoundAdapter() = default;
+
+    // Current synced target KV sequence length.
+    virtual std::uint32_t current_seq_len() const = 0;
+
+    // Execute one speculative round emitting at most `max_new_tokens`.
+    virtual std::vector<std::int32_t> step_round(std::uint32_t max_new_tokens) = 0;
+
+    // Rolls back target (and draft, if applicable) state to keep the first
+    // `keep_emitted` tokens of the most recent round. Returns resulting seq_len.
+    virtual std::uint32_t rollback_to_index(std::uint32_t keep_emitted) = 0;
+
+    // Snapshot of cumulative SpecDecodeStats maintained by the speculator.
+    virtual SpecDecodeStats stats() const = 0;
+
+    // Optional cumulative Expert Cache counter snapshot for delta tracking.
+    virtual ExpertCacheSnapshot expert_cache_snapshot() const noexcept { return {}; }
+};
+
+// Runs one speculative decode turn driven by a stateful round-stepping adapter.
+SpeculativeTurnResult run_speculative_turn(
+    SpeculativeRoundAdapter& adapter,
+    const SpeculativeTurnConfig& config,
+    const SpeculativeTurnCallbacks& callbacks);
+
 } // namespace m1infer::core
