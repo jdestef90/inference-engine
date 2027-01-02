@@ -1,5 +1,10 @@
 #pragma once
 
+// INTERNAL SEAM (Spec #410, Ticket #424):
+// Low-level KV Page backing & store adapter base owned by PrefixState / family
+// runners inside src/core/. External callers outside src/core/ must coordinate
+// Prefix State exclusively through <m1infer/core/prefix_state.hpp>.
+//
 // One Prefix Pool module over the Prefix Cache.
 //
 // A family supplies only what is genuinely family-specific through

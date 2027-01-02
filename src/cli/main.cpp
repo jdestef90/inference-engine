@@ -11,7 +11,6 @@
 #include <m1infer/core/gemma4moe_runner.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/ple_table_cache.hpp>
-#include <m1infer/core/prefix_store.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>

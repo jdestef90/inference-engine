@@ -735,3 +735,186 @@ TEST_CASE("PrefixState: wrapped PrefixPool serve bridge (open_store, pause guard
     CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == 0);
     (void)busy_hook_called;
 }
+
+TEST_CASE("PrefixState: hybrid eviction policy (40% soft cap, SystemBoundary-last #185, multi-cp leaf #58, tip-only spill #281)") {
+    auto make_cp = [](CheckpointKind kind, std::uint32_t pos, std::uint64_t bid,
+                      std::size_t bytes) {
+        PrefixCheckpointData cp;
+        cp.kind = kind;
+        cp.token_pos = pos;
+        cp.branch_id = bid;
+        cp.accounted_bytes = bytes;
+        cp.layer_blobs.emplace_back(bytes, static_cast<std::uint8_t>(pos & 0xFFu));
+        return cp;
+    };
+
+    // 1. Historical soft cap (<= 40%) spills Periodic before SystemBoundary (#185).
+    {
+        std::vector<PrefixSpillRecord> spills;
+        PrefixStateConfig cfg;
+        cfg.page_tokens = 256;
+        cfg.max_pool_pages = 32;
+        cfg.max_ram_bytes = 2000;
+        cfg.historical_checkpoint_soft_cap_ratio = 0.40; // 800-byte historical cap
+        cfg.kv_layers = 0;
+        cfg.opaque_layers = 1;
+        cfg.allocate_kv_backing = false;
+        cfg.layers.push_back({0, LayerStateKind::PagedGlobalKV, 0, 0, 0});
+        cfg.layers.push_back({1, LayerStateKind::OpaqueCheckpointState, 0, 0, 400});
+        cfg.spill_callback = [&](const PrefixSpillRecord& rec) { spills.push_back(rec); };
+        PrefixState state(std::move(cfg));
+
+        const auto tokens = make_tokens(8192, 100);
+        auto lease = state.acquire(tokens, 1);
+        REQUIRE(lease.active());
+        lease.record_checkpoint(make_cp(CheckpointKind::SystemBoundary, 2048, 1, 400));
+        lease.record_checkpoint(make_cp(CheckpointKind::Periodic, 4096, 1, 400));
+        lease.record_checkpoint(make_cp(CheckpointKind::Periodic, 6144, 1, 400));
+        lease.record_checkpoint(make_cp(CheckpointKind::TurnTip, 8192, 1, 400));
+        lease.commit(tokens);
+
+        const auto m = state.metrics();
+        CHECK(m.cache.historical_checkpoints_ram_bytes <= 800);
+        CHECK(m.cache.tip_checkpoints_ram_bytes == 400);
+        REQUIRE(!spills.empty());
+        CHECK(spills.front().checkpoint.kind == CheckpointKind::Periodic);
+        CHECK(spills.front().checkpoint.token_pos == 4096);
+    }
+
+    // 2. Evicting a leaf carrying multiple checkpoints spills every checkpoint (#58).
+    {
+        std::vector<PrefixSpillRecord> spills;
+        PrefixStateConfig cfg;
+        cfg.page_tokens = 256;
+        cfg.max_pool_pages = 4;
+        cfg.max_ram_bytes = 64ULL << 20;
+        cfg.kv_layers = 0;
+        cfg.opaque_layers = 1;
+        cfg.allocate_kv_backing = false;
+        cfg.layers.push_back({0, LayerStateKind::PagedGlobalKV, 4096, 0, 0});
+        cfg.layers.push_back({1, LayerStateKind::OpaqueCheckpointState, 0, 0, 256});
+        cfg.spill_callback = [&](const PrefixSpillRecord& rec) { spills.push_back(rec); };
+        PrefixState state(std::move(cfg));
+
+        const auto branch_a = make_tokens(512, 1000);
+        {
+            auto l = state.acquire(branch_a, 1);
+            REQUIRE(l.active());
+            l.record_checkpoint(make_cp(CheckpointKind::SystemBoundary, 300, 1, 256));
+            l.record_checkpoint(make_cp(CheckpointKind::TurnTip, 512, 1, 256));
+            l.commit(branch_a);
+        }
+        const auto branch_b = make_tokens(768, 9000);
+        {
+            auto l = state.acquire(branch_b, 2);
+            REQUIRE(l.active());
+            l.record_checkpoint(make_cp(CheckpointKind::TurnTip, 768, 2, 256));
+            l.commit(branch_b);
+        }
+
+        bool saw_300 = false;
+        bool saw_512 = false;
+        for (const auto& s : spills) {
+            if (s.has_checkpoint && s.checkpoint.token_pos == 300 && s.tokens.size() == 300) {
+                saw_300 = true;
+            }
+            if (s.has_checkpoint && s.checkpoint.token_pos == 512 && s.tokens.size() == 512) {
+                saw_512 = true;
+            }
+        }
+        CHECK(saw_300);
+        CHECK(saw_512);
+    }
+
+    // 3. spill_all(false) for hybrid models flushes only active branch tips (#281).
+    {
+        TempDir dir("m1infer_prefix_state_tip_only");
+        PrefixStateConfig cfg;
+        cfg.page_tokens = 256;
+        cfg.max_pool_pages = 32;
+        cfg.kv_layers = 1;
+        cfg.opaque_layers = 1;
+        cfg.page_bytes_per_layer = 4096;
+        cfg.layers.push_back({0, LayerStateKind::PagedGlobalKV, 4096, 0, 0});
+        cfg.layers.push_back({1, LayerStateKind::OpaqueCheckpointState, 0, 0, 512});
+        PrefixState state(std::move(cfg));
+        state.open_store(PrefixStateStoreConfig{
+            .store_dir = dir.path,
+            .max_bytes = 64ULL << 20,
+            .model_file_fingerprint = 0x281ULL,
+        });
+
+        const auto tokens = make_tokens(4096, 50);
+        {
+            auto l = state.acquire(tokens, 1);
+            REQUIRE(l.active());
+            for (const auto pid : l.page_table()) {
+                fill_kv_page(state.kv_pool_view(), pid, 0x21, 0x42);
+            }
+            l.record_checkpoint(make_cp(CheckpointKind::SystemBoundary, 1024, 1, 512));
+            l.record_checkpoint(make_cp(CheckpointKind::Periodic, 2048, 1, 512));
+            l.record_checkpoint(make_cp(CheckpointKind::TurnTip, 4096, 1, 512));
+            l.commit(tokens);
+        }
+
+        CHECK(state.spill_all(/*clear_after=*/false) == 1);
+        CHECK(state.metrics().store.segment_count == 1);
+    }
+}
+
+TEST_CASE("PrefixState: MemoryLedger exhaustion evicts checkpoints and skips optional capture (#312)") {
+    MemoryLedger ledger(1.0); // 1 GiB ceiling, filled manually below.
+    PrefixStateConfig cfg;
+    cfg.page_tokens = 256;
+    cfg.max_pool_pages = 16;
+    cfg.max_ram_bytes = 64ULL << 20;
+    cfg.kv_layers = 0;
+    cfg.opaque_layers = 1;
+    cfg.allocate_kv_backing = false;
+    cfg.ledger = &ledger;
+    cfg.layers.push_back({0, LayerStateKind::PagedGlobalKV, 4096, 0, 0});
+    cfg.layers.push_back({1, LayerStateKind::OpaqueCheckpointState, 0, 0, 32768});
+    PrefixState state(std::move(cfg));
+
+    // Leave just enough room for 1 page-aligned 32 KiB checkpoint.
+    const std::uint64_t one_cp = page_align(32768);
+    const std::uint64_t fill = ledger.available_bytes() - one_cp;
+    ledger.reserve(fill, LedgerCategory::Caches);
+
+    const auto tokens = make_tokens(512, 700);
+    {
+        auto l = state.acquire(tokens, 1);
+        REQUIRE(l.active());
+        PrefixCheckpointData cp;
+        cp.kind = CheckpointKind::TurnTip;
+        cp.token_pos = 512;
+        cp.branch_id = 1;
+        cp.accounted_bytes = 32768;
+        cp.layer_blobs.emplace_back(32768, 0x33);
+        l.record_checkpoint(std::move(cp));
+        l.commit(tokens);
+    }
+    CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == one_cp);
+
+    // Exhaust the remaining ledger bytes: optional Periodic checkpoint is skipped
+    // without throwing or breaking prefix commit.
+    ledger.reserve(ledger.available_bytes(), LedgerCategory::Caches);
+    const auto branch = make_tokens(512, 8000);
+    {
+        auto l = state.acquire(branch, 2);
+        REQUIRE(l.active());
+        PrefixCheckpointData opt_cp;
+        opt_cp.kind = CheckpointKind::Periodic;
+        opt_cp.token_pos = 512;
+        opt_cp.branch_id = 2;
+        opt_cp.accounted_bytes = 32768;
+        opt_cp.layer_blobs.emplace_back(32768, 0x44);
+        l.record_checkpoint(std::move(opt_cp));
+        l.commit(branch);
+    }
+    CHECK(ledger.available_bytes() == 0);
+    CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) <= one_cp);
+    CHECK(state.metrics().cache.active_historical_checkpoints +
+              state.metrics().cache.active_tip_checkpoints == 1);
+    CHECK(state.pinned_page_count() == 0);
+}

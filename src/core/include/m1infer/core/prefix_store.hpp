@@ -1,5 +1,11 @@
 #pragma once
 
+// INTERNAL SEAM (Spec #410, Ticket #424):
+// Low-level 16 KiB-aligned NVMe Prefix Store owned by PrefixState. External
+// callers outside src/core/ must coordinate Prefix Store lifecycle through
+// <m1infer/core/prefix_state.hpp> (direct inclusion is retained only for
+// low-level binary format & xxHash64 corruption recovery tests).
+
 #include <m1infer/core/prefix_cache.hpp>
 
 #include <cstddef>
