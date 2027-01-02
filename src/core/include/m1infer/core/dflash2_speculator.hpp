@@ -444,8 +444,8 @@ private:
 
 // Concrete target adapter wrapping Gemma4MoeRunner + ActivePrefixState (#401).
 // Implements the DFlash2TargetBackend seam over the Spec 1 verify_batch pipeline:
-//   - batched verify rows (with verify_admit_cache disabled during verify so
-//     rejected drafts do not pollute the Expert Cache),
+//   - batched verify rows (honoring runner.verify_admit_cache(), default true
+//     to match Spec 1's pipelined Mode-B path; #405),
 //   - lockstep KV Page truncation + HiddenStateTap rollback,
 //   - Expert Cache hit-rate reporting.
 class Gemma4MoeDFlash2TargetAdapter final : public DFlash2TargetBackend {

@@ -783,8 +783,10 @@ Gemma4MoeDFlash2TargetAdapter::Gemma4MoeDFlash2TargetAdapter(
       rollback_kv_fn_(std::move(rollback_kv_fn)),
       max_verify_tokens_(max_verify_tokens),
       expert_cache_(expert_cache) {
-    // Prevent rejected draft rows from polluting the Expert Cache during verify.
-    runner_.set_verify_admit_cache(false);
+    // Keep the runner's verify_admit_cache setting (default true, matching Spec 1)
+    // so verify_batch takes the pipelined Mode-B path (pipeline_warm_cb_ +
+    // shared_event_ I/O overlap) instead of synchronous per-layer waits and
+    // duplicate post-verify NVMe re-reads (#405).
 }
 
 std::uint32_t Gemma4MoeDFlash2TargetAdapter::current_seq_len() const noexcept {
@@ -828,6 +830,11 @@ std::vector<metal::TopKCandidate> Gemma4MoeDFlash2TargetAdapter::topk_rows(std::
 
 std::size_t Gemma4MoeDFlash2TargetAdapter::admit_accepted_verify_experts(
     std::uint32_t accepted_tokens, bool /*allow_bg_reload*/) {
+    if (runner_.verify_admit_cache()) {
+        // Already admitted during pipelined verify_batch; avoid redundant
+        // post-verify cache scans and synchronous NVMe re-reads (#405).
+        return 0u;
+    }
     return runner_.admit_accepted_verify_experts(accepted_tokens);
 }
 
