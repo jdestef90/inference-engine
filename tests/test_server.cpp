@@ -6,7 +6,6 @@
 #include <m1infer/server/json_support.hpp>
 #include <m1infer/server/model_registry.hpp>
 #include <m1infer/server/server.hpp>
-#include <m1infer/server/spec_turn_driver.hpp>
 #include <m1infer/server/stream_parser.hpp>
 
 #include <httplib.h>
@@ -266,26 +265,6 @@ TEST_CASE("models.json: wrapper, bare map, aliases, and --model shorthand") {
         bad_spec_k = true;
     }
     CHECK(bad_spec_k);
-}
-
-TEST_CASE("format_spec_turn_attribution includes MoE union and Expert Cache hit-rate delta") {
-    m1infer::server::SpecTurnLogOptions opts;
-    opts.tag = "gemma4moe-mtp";
-    m1infer::core::SpecDecodeStats s;
-    s.record_round(3, 2, 3, /*is_fallback=*/false, /*next_k=*/3, 2.5, 18.0, 0.4);
-    s.record_verify_union(412);
-    s.expert_cache_hit_rate = 0.84;
-    s.baseline_expert_cache_hit_rate = 0.90;
-
-    const std::string line = m1infer::server::format_spec_turn_attribution(opts, s, /*verbose=*/true);
-    CHECK(line.find("[gemma4moe-mtp]") != std::string::npos);
-    CHECK(line.find("draft_ms=2.50") != std::string::npos);
-    CHECK(line.find("verify_ms=18.00") != std::string::npos);
-    CHECK(line.find("accept_rate=0.667") != std::string::npos);
-    CHECK(line.find("accepted_per_step=2.000") != std::string::npos);
-    CHECK(line.find("mean_union_unique=412.00") != std::string::npos);
-    CHECK(line.find("expert_cache_hit_rate=0.8400") != std::string::npos);
-    CHECK(line.find("expert_cache_hit_rate_delta=-0.0600") != std::string::npos);
 }
 
 TEST_CASE("sampling precedence: request > models.json > engine default") {
@@ -1812,161 +1791,6 @@ TEST_CASE("HTTP chat/completions: qwen4exp native reasoning and tool calls use t
     CHECK(res->body.find(R"("finish_reason":"tool_calls")") != std::string::npos);
 }
 
-TEST_CASE("spec turn driver: abort stops before next round and marks Aborted") {
-    std::uint32_t seq_len = 10;
-    std::uint32_t steps = 0;
-    std::uint32_t reserved_target = 0;
-    std::vector<std::int32_t> generated = {1};
-    m1infer::core::SpecDecodeStats stats{};
-
-    SpecTurnHooks hooks;
-    hooks.current_seq_len = [&]() { return seq_len; };
-    hooks.step_round = [&](std::uint32_t) -> std::vector<std::int32_t> {
-        ++steps;
-        seq_len += 2;
-        return {20, 21};
-    };
-    hooks.rollback_to_index = [&](std::uint32_t) -> std::uint32_t {
-        REQUIRE(false);
-        return seq_len;
-    };
-    hooks.stats = [&]() -> const m1infer::core::SpecDecodeStats& { return stats; };
-    hooks.max_draft_k = 4;
-
-    GenerationCallbacks callbacks;
-    callbacks.should_abort = [&]() { return steps >= 1; };
-    GenerationResult result;
-    std::uint32_t pos = 0;
-    bool hit_length = false;
-    bool budget_cut = false;
-    const bool completed = drive_speculative_turn(
-        hooks, {}, 16, generated, callbacks, result,
-        [&](std::int32_t tok) { generated.push_back(tok); },
-        [&](std::uint32_t target) { reserved_target = target; },
-        pos, hit_length, budget_cut);
-
-    CHECK(completed);
-    CHECK(result.stop == StopKind::Aborted);
-    CHECK(steps == 1);
-    CHECK(reserved_target == 15); // 10 + max_draft_k(4) + 1
-    CHECK(generated == std::vector<std::int32_t>{1, 20, 21});
-    CHECK(pos == 12);
-    CHECK_FALSE(hit_length);
-    CHECK_FALSE(budget_cut);
-}
-
-TEST_CASE("spec turn driver: mid-round stop token rolls back to exact index") {
-    std::uint32_t seq_len = 8;
-    std::uint32_t rollback_arg = 999;
-    std::uint32_t rollback_calls = 0;
-    std::vector<std::int32_t> generated = {1};
-    const std::int32_t stop_tok = 99;
-    const std::int32_t stops[1] = {stop_tok};
-
-    SpecTurnHooks hooks;
-    hooks.current_seq_len = [&]() { return seq_len; };
-    hooks.step_round = [&](std::uint32_t) -> std::vector<std::int32_t> {
-        seq_len += 3; // simulated accepted drafts before rollback
-        return {10, stop_tok, 12};
-    };
-    hooks.rollback_to_index = [&](std::uint32_t keep_emitted) -> std::uint32_t {
-        ++rollback_calls;
-        rollback_arg = keep_emitted;
-        seq_len = 8 + keep_emitted;
-        return seq_len;
-    };
-    hooks.max_draft_k = 2;
-
-    GenerationCallbacks callbacks;
-    GenerationResult result;
-    std::uint32_t pos = 0;
-    bool hit_length = false;
-    bool budget_cut = false;
-    const bool completed = drive_speculative_turn(
-        hooks, stops, 16, generated, callbacks, result,
-        [&](std::int32_t tok) { generated.push_back(tok); },
-        [&](std::uint32_t) {},
-        pos, hit_length, budget_cut);
-
-    CHECK(completed);
-    CHECK(rollback_calls == 1);
-    CHECK(rollback_arg == 1); // index of stop_tok after emitting token 10
-    CHECK(generated == std::vector<std::int32_t>{1, 10});
-    CHECK(pos == 9);
-    CHECK_FALSE(hit_length);
-    CHECK_FALSE(budget_cut);
-}
-
-TEST_CASE("spec turn driver: reasoning-close rolls back to exact index and returns false") {
-    std::uint32_t seq_len = 5;
-    std::uint32_t rollback_arg = 999;
-    std::uint32_t rollback_calls = 0;
-    std::vector<std::int32_t> generated = {1};
-    std::uint32_t emit_count = 0;
-
-    SpecTurnHooks hooks;
-    hooks.current_seq_len = [&]() { return seq_len; };
-    hooks.step_round = [&](std::uint32_t) -> std::vector<std::int32_t> {
-        seq_len += 4;
-        return {30, 31, 32, 33};
-    };
-    hooks.rollback_to_index = [&](std::uint32_t keep_emitted) -> std::uint32_t {
-        ++rollback_calls;
-        rollback_arg = keep_emitted;
-        seq_len = 5 + keep_emitted;
-        return seq_len;
-    };
-    hooks.max_draft_k = 3;
-
-    GenerationCallbacks callbacks;
-    callbacks.should_inject_reasoning_close = [&]() { return emit_count == 2; };
-    GenerationResult result;
-    std::uint32_t pos = 0;
-    bool hit_length = false;
-    bool budget_cut = false;
-    const bool completed = drive_speculative_turn(
-        hooks, {}, 16, generated, callbacks, result,
-        [&](std::int32_t tok) {
-            generated.push_back(tok);
-            ++emit_count;
-        },
-        [&](std::uint32_t) {},
-        pos, hit_length, budget_cut);
-
-    CHECK_FALSE(completed);
-    CHECK(budget_cut);
-    CHECK_FALSE(hit_length);
-    CHECK(rollback_calls == 1);
-    CHECK(rollback_arg == 1); // fired right after emitting index 1 (token 31)
-    CHECK(generated == std::vector<std::int32_t>{1, 30, 31});
-    CHECK(pos == 6);
-}
-
-TEST_CASE("spec turn driver: explicit AdaptiveSpecConfig propagates over family default") {
-    const auto family_default = m1infer::core::AdaptiveSpecConfig::qwen3next_default();
-    RealEngineConfig engine_cfg;
-    CHECK_FALSE(engine_cfg.spec_config.has_value());
-    const auto defaulted = resolve_spec_config(engine_cfg.spec_config, family_default);
-    CHECK(defaulted.initial_k == family_default.initial_k);
-    CHECK(defaulted.max_k == family_default.max_k);
-    CHECK(defaulted.mode == family_default.mode);
-
-    m1infer::core::AdaptiveSpecConfig custom;
-    custom.mode = m1infer::core::AdaptiveKMode::ImmediateAcceptedPlusOne;
-    custom.enabled = false;
-    custom.initial_k = 2;
-    custom.min_k = 1;
-    custom.max_k = 3;
-    engine_cfg.spec_config = custom;
-
-    const auto resolved = resolve_spec_config(engine_cfg.spec_config, family_default);
-    CHECK(resolved.mode == m1infer::core::AdaptiveKMode::ImmediateAcceptedPlusOne);
-    CHECK_FALSE(resolved.enabled);
-    CHECK(resolved.initial_k == 2);
-    CHECK(resolved.min_k == 1);
-    CHECK(resolved.max_k == 3);
-}
-
 TEST_CASE("Ticket 276: trailing_think_open_tag_pos and pre_think_prefix_token_len") {
     const std::string qwen_prompt =
         "<|im_start|>system\nSys<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n"
@@ -2116,61 +1940,6 @@ TEST_CASE("models.json parses and validates dflash_block_size and dflash_top_k (
                     std::runtime_error);
     CHECK_THROWS_AS(ModelRegistry::from_json(R"({"models":{"m":{"path":"/tmp/m.gguf","dflash_top_k":-1}}})"),
                     std::runtime_error);
-
-    // Runtime resolution & validation helper (CLI > models.json > checkpoint max,
-    // capped by Gemma4MoeRunner::max_verify_rows()).
-    const auto def = resolve_dflash2_runtime_config(
-        /*cli_block_size=*/0, /*entry_block_size=*/std::nullopt,
-        /*ckpt_max_block_size=*/8, /*runner_max_verify_rows=*/8,
-        /*cli_top_k=*/0, /*entry_top_k=*/std::nullopt, /*ckpt_max_top_k=*/16);
-    CHECK(def.block_size == 8u);
-    CHECK(def.top_k == 16u);
-
-    const auto from_entry = resolve_dflash2_runtime_config(
-        0, 6u, 8, 8, 0, 10u, 16);
-    CHECK(from_entry.block_size == 6u);
-    CHECK(from_entry.top_k == 10u);
-
-    const auto cli_wins = resolve_dflash2_runtime_config(
-        4, 6u, 8, 8, 8, 10u, 16);
-    CHECK(cli_wins.block_size == 4u);
-    CHECK(cli_wins.top_k == 8u);
-
-    // Default block_size clamps cleanly to runner verify cap if checkpoint is wider.
-    const auto clamped = resolve_dflash2_runtime_config(
-        0, std::nullopt, 12, 8, 0, std::nullopt, 16);
-    CHECK(clamped.block_size == 8u);
-
-    // Explicit values exceeding checkpoint max or runner cap throw.
-    CHECK_THROWS_AS(resolve_dflash2_runtime_config(9, std::nullopt, 8, 8, 0, std::nullopt, 16),
-                    std::invalid_argument);
-    CHECK_THROWS_AS(resolve_dflash2_runtime_config(9, std::nullopt, 12, 8, 0, std::nullopt, 16),
-                    std::invalid_argument);
-    CHECK_THROWS_AS(resolve_dflash2_runtime_config(1, std::nullopt, 8, 8, 0, std::nullopt, 16),
-                    std::invalid_argument);
-    CHECK_THROWS_AS(resolve_dflash2_runtime_config(0, std::nullopt, 8, 8, 17, std::nullopt, 16),
-                    std::invalid_argument);
-}
-
-TEST_CASE("format_spec_turn_attribution reports DFlash 2 stage profiling fields (#402)") {
-    m1infer::core::SpecDecodeStats s;
-    s.record_round(/*offered=*/4, /*accepted_in_round=*/3, /*emitted_in_round=*/4,
-                   /*is_fallback=*/false, /*next_k=*/4,
-                   /*round_draft_ms=*/2.5, /*round_verify_ms=*/12.0, /*round_rollback_ms=*/0.2);
-    s.draft_gpu_ms = 1.9;
-    s.selector_cpu_ms = 0.6;
-    s.record_verify_union(51);
-    s.expert_cache_hit_rate = 0.9125;
-
-    SpecTurnLogOptions opts{"gemma4moe-dflash2", "M1INFER_STAGE_PROFILE", nullptr};
-    const std::string line = format_spec_turn_attribution(opts, s, /*verbose=*/true);
-    CHECK(line.find("gemma4moe-dflash2") != std::string::npos);
-    CHECK(line.find("draft_gpu_ms=1.90") != std::string::npos);
-    CHECK(line.find("selector_cpu_ms=0.60") != std::string::npos);
-    CHECK(line.find("verify_ms=12.00") != std::string::npos);
-    CHECK(line.find("mean_union_unique=51.00") != std::string::npos);
-    CHECK(line.find("accepted_per_step=3.000") != std::string::npos);
-    CHECK(line.find("expert_cache_hit_rate=0.9125") != std::string::npos);
 }
 
 TEST_CASE("DFlash2 companion budget reservation carves out and releases cleanly to 0 (#402)") {

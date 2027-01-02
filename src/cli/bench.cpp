@@ -25,7 +25,7 @@
 #include <m1infer/metal/paged_attention.hpp>
 #include <m1infer/metal/shader_runtime.hpp>
 #include <m1infer/server/model_registry.hpp>
-#include <m1infer/server/spec_turn_driver.hpp>
+#include <m1infer/core/speculative_turn.hpp>
 #include <m1infer/weights/ple_table.hpp>
 #include <m1infer/weights/weight_pack.hpp>
 
@@ -90,6 +90,138 @@ std::vector<float> eval_cold_matched(Runner& runner,
     (void)runner.prefill(ids.subspan(0, cache_n), state, 0);
     return runner.eval_logits_f32(ids.subspan(cache_n), state, cache_n);
 }
+
+inline m1infer::core::ExpertCacheSnapshot make_cache_snapshot(
+    const m1infer::core::ExpertCache* cache) noexcept {
+    if (cache == nullptr) return {};
+    const auto s = cache->stats();
+    return m1infer::core::ExpertCacheSnapshot{s.hits, s.misses, true};
+}
+
+class DFlash2BenchAdapter final : public m1infer::core::SpeculativeRoundAdapter {
+public:
+    DFlash2BenchAdapter(m1infer::core::DFlash2Speculator& spec,
+                        const m1infer::core::ExpertCache* cache) noexcept
+        : spec_(spec), cache_(cache) {}
+
+    std::uint32_t current_seq_len() const override { return spec_.position(); }
+    std::vector<std::int32_t> step_round(std::uint32_t max_new_tokens) override {
+        return spec_.step(max_new_tokens).emitted;
+    }
+    std::uint32_t rollback_to_index(std::uint32_t keep_emitted) override {
+        return spec_.rollback_emitted_tail(keep_emitted);
+    }
+    m1infer::core::SpecDecodeStats stats() const override { return spec_.stats(); }
+    m1infer::core::ExpertCacheSnapshot expert_cache_snapshot() const noexcept override {
+        return make_cache_snapshot(cache_);
+    }
+
+private:
+    m1infer::core::DFlash2Speculator& spec_;
+    const m1infer::core::ExpertCache* cache_ = nullptr;
+};
+
+class Gemma4MtpBenchAdapter final : public m1infer::core::SpeculativeRoundAdapter {
+public:
+    Gemma4MtpBenchAdapter(m1infer::core::Gemma4MtpSpeculator& spec,
+                          m1infer::core::ActivePrefixState& state,
+                          std::function<void(m1infer::core::ActivePrefixState&, std::uint32_t)> rollback_fn,
+                          const m1infer::core::ExpertCache* cache) noexcept
+        : spec_(spec), state_(state), rollback_fn_(std::move(rollback_fn)), cache_(cache) {}
+
+    std::uint32_t current_seq_len() const override { return state_.current_seq_len; }
+    std::vector<std::int32_t> step_round(std::uint32_t max_new_tokens) override {
+        last_round_start_pos_ = spec_.seq_len();
+        return spec_.step(state_, max_new_tokens).emitted;
+    }
+    std::uint32_t rollback_to_index(std::uint32_t keep_emitted) override {
+        const std::uint32_t target_len = last_round_start_pos_ + keep_emitted + 1u;
+        if (rollback_fn_ && target_len < state_.current_seq_len) {
+            rollback_fn_(state_, target_len);
+        }
+        return state_.current_seq_len;
+    }
+    m1infer::core::SpecDecodeStats stats() const override { return spec_.stats(); }
+    m1infer::core::ExpertCacheSnapshot expert_cache_snapshot() const noexcept override {
+        return make_cache_snapshot(cache_);
+    }
+
+private:
+    m1infer::core::Gemma4MtpSpeculator& spec_;
+    m1infer::core::ActivePrefixState& state_;
+    std::function<void(m1infer::core::ActivePrefixState&, std::uint32_t)> rollback_fn_;
+    const m1infer::core::ExpertCache* cache_ = nullptr;
+    std::uint32_t last_round_start_pos_ = 0;
+};
+
+class Qwen3NextBenchAdapter final : public m1infer::core::SpeculativeRoundAdapter {
+public:
+    Qwen3NextBenchAdapter(m1infer::core::Qwen3NextSpeculator& spec,
+                          const m1infer::core::ExpertCache* cache = nullptr) noexcept
+        : spec_(spec), cache_(cache) {}
+
+    std::uint32_t current_seq_len() const override { return spec_.position(); }
+    std::vector<std::int32_t> step_round(std::uint32_t max_new_tokens) override {
+        return spec_.step(max_new_tokens).emitted;
+    }
+    std::uint32_t rollback_to_index(std::uint32_t keep_emitted) override {
+        return spec_.rollback_emitted_tail(keep_emitted);
+    }
+    m1infer::core::SpecDecodeStats stats() const override { return spec_.stats(); }
+    m1infer::core::ExpertCacheSnapshot expert_cache_snapshot() const noexcept override {
+        return make_cache_snapshot(cache_);
+    }
+
+private:
+    m1infer::core::Qwen3NextSpeculator& spec_;
+    const m1infer::core::ExpertCache* cache_ = nullptr;
+};
+
+template <typename Session, typename TrunkState, typename MtpState>
+class Qwen4ExpBenchAdapter final : public m1infer::core::SpeculativeRoundAdapter {
+public:
+    Qwen4ExpBenchAdapter(Session& spec,
+                         TrunkState& state,
+                         MtpState& mtp_state,
+                         std::int32_t first_next_tok) noexcept
+        : spec_(spec), state_(state), mtp_state_(mtp_state), next_tok_(first_next_tok) {}
+
+    std::uint32_t current_seq_len() const override { return state_.prefix.current_seq_len; }
+    std::vector<std::int32_t> step_round(std::uint32_t /*max_new_tokens*/) override {
+        const auto outcome = spec_.step_greedy(next_tok_, state_, mtp_state_);
+        next_tok_ = outcome.bonus_token;
+        return outcome.emitted;
+    }
+    std::uint32_t rollback_to_index(std::uint32_t /*keep_emitted*/) override {
+        return state_.prefix.current_seq_len;
+    }
+    m1infer::core::SpecDecodeStats stats() const override {
+        if constexpr (requires { spec_.stats().draft_rounds; }) {
+            return spec_.stats();
+        } else {
+            const auto& hs = spec_.stats();
+            m1infer::core::SpecDecodeStats s;
+            s.steps = hs.rounds;
+            s.draft_rounds = hs.nextn_draft_rounds + hs.suffix_hit_rounds;
+            s.fallback_tokens = hs.fallback_rounds;
+            s.drafted = hs.drafted_tokens;
+            s.accepted = hs.accepted_tokens;
+            s.emitted = hs.emitted_tokens;
+            s.rollbacks = hs.rollbacks;
+            s.draft_ms = hs.draft_ms;
+            s.verify_ms = hs.verify_ms;
+            s.rollback_ms = hs.rollback_ms;
+            s.final_k = spec_.controller().current_k();
+            return s;
+        }
+    }
+
+private:
+    Session& spec_;
+    TrunkState& state_;
+    MtpState& mtp_state_;
+    std::int32_t next_tok_ = 0;
+};
 
 } // namespace
 
@@ -602,12 +734,15 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         if (max_tokens > 0) generated.push_back(next_tok);
 
                         const auto t_d0 = std::chrono::steady_clock::now();
-                        while (generated.size() < max_tokens) {
-                            const auto outcome = spec.step_greedy(next_tok, state, mtp_state);
-                            for (std::int32_t tok : outcome.emitted) {
-                                if (generated.size() < max_tokens) generated.push_back(tok);
-                            }
-                            next_tok = outcome.bonus_token;
+                        if (generated.size() < max_tokens) {
+                            Qwen4ExpBenchAdapter adapter(spec, state, mtp_state, next_tok);
+                            m1infer::core::SpeculativeTurnConfig tcfg;
+                            tcfg.gen_cap = static_cast<std::uint32_t>(max_tokens - generated.size());
+                            tcfg.max_draft_k = spec_k;
+                            tcfg.log_opts = {"qwen4-hybrid", "M1INFER_STAGE_PROFILE", nullptr, false};
+                            m1infer::core::SpeculativeTurnCallbacks tcbs;
+                            tcbs.emit_token = [&](std::int32_t tok) { generated.push_back(tok); };
+                            (void)m1infer::core::run_speculative_turn(adapter, tcfg, tcbs);
                         }
                         const auto t_d1 = std::chrono::steady_clock::now();
                         decode_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
@@ -663,12 +798,15 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         if (max_tokens > 0) generated.push_back(next_tok);
 
                         const auto t_d0 = std::chrono::steady_clock::now();
-                        while (generated.size() < max_tokens) {
-                            const auto outcome = spec.step_greedy(next_tok, state, mtp_state);
-                            for (std::int32_t tok : outcome.emitted) {
-                                if (generated.size() < max_tokens) generated.push_back(tok);
-                            }
-                            next_tok = outcome.bonus_token;
+                        if (generated.size() < max_tokens) {
+                            Qwen4ExpBenchAdapter adapter(spec, state, mtp_state, next_tok);
+                            m1infer::core::SpeculativeTurnConfig tcfg;
+                            tcfg.gen_cap = static_cast<std::uint32_t>(max_tokens - generated.size());
+                            tcfg.max_draft_k = spec_k;
+                            tcfg.log_opts = {"qwen4-nextn-metal", "M1INFER_STAGE_PROFILE", nullptr, false};
+                            m1infer::core::SpeculativeTurnCallbacks tcbs;
+                            tcbs.emit_token = [&](std::int32_t tok) { generated.push_back(tok); };
+                            (void)m1infer::core::run_speculative_turn(adapter, tcfg, tcbs);
                         }
                         const auto t_d1 = std::chrono::steady_clock::now();
                         decode_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
@@ -713,12 +851,15 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         if (max_tokens > 0) generated.push_back(next_tok);
 
                         const auto t_d0 = std::chrono::steady_clock::now();
-                        while (generated.size() < max_tokens) {
-                            const auto outcome = spec.step_greedy(next_tok, state, mtp_state);
-                            for (std::int32_t tok : outcome.emitted) {
-                                if (generated.size() < max_tokens) generated.push_back(tok);
-                            }
-                            next_tok = outcome.bonus_token;
+                        if (generated.size() < max_tokens) {
+                            Qwen4ExpBenchAdapter adapter(spec, state, mtp_state, next_tok);
+                            m1infer::core::SpeculativeTurnConfig tcfg;
+                            tcfg.gen_cap = static_cast<std::uint32_t>(max_tokens - generated.size());
+                            tcfg.max_draft_k = spec_k;
+                            tcfg.log_opts = {"qwen4-nextn-cpu", "M1INFER_STAGE_PROFILE", nullptr, false};
+                            m1infer::core::SpeculativeTurnCallbacks tcbs;
+                            tcbs.emit_token = [&](std::int32_t tok) { generated.push_back(tok); };
+                            (void)m1infer::core::run_speculative_turn(adapter, tcfg, tcbs);
                         }
                         const auto t_d1 = std::chrono::steady_clock::now();
                         decode_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
@@ -1193,18 +1334,16 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         m1infer::core::Qwen3NextSpeculator spec(*moe_runner, run_state, *draft_runner,
                                                                 warm_draft_sync, spec_k_cfg);
                         spec.reset(ctx, first.token_id);
-                        bool stop_hit = false;
-                        while (out.size() < max_tokens && !stop_hit) {
-                            const auto round = spec.step(
-                                max_tokens - static_cast<std::uint32_t>(out.size()));
-                            for (std::int32_t tok : round.emitted) {
-                                if (is_stop(tok)) {
-                                    stop_hit = true;
-                                    break;
-                                }
-                                out.push_back(tok);
-                                if (out.size() >= max_tokens) break;
-                            }
+                        if (out.size() < max_tokens) {
+                            Qwen3NextBenchAdapter adapter(spec, &moe_pool.expert_cache());
+                            m1infer::core::SpeculativeTurnConfig tcfg;
+                            tcfg.gen_cap = static_cast<std::uint32_t>(max_tokens - out.size());
+                            tcfg.stop_tokens = sampling.stop_tokens;
+                            tcfg.max_draft_k = spec_k_cfg.max_k;
+                            tcfg.log_opts = {"qwen3next-warm", "M1INFER_STAGE_PROFILE", nullptr, false};
+                            m1infer::core::SpeculativeTurnCallbacks tcbs;
+                            tcbs.emit_token = [&](std::int32_t tok) { out.push_back(tok); };
+                            (void)m1infer::core::run_speculative_turn(adapter, tcfg, tcbs);
                         }
                         return out;
                     }
@@ -1459,22 +1598,19 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         m1infer::core::Qwen3NextSpeculator spec(*moe_runner, state, *draft_runner,
                                                                 draft_sync, spec_k_cfg);
                         spec.reset(prompt_ids, first_tok);
-                        bool stop_hit = false;
-                        while (generated.size() < max_tokens && !stop_hit) {
-                            const auto round = spec.step(
-                                max_tokens - static_cast<std::uint32_t>(generated.size()));
-                            for (std::int32_t tok : round.emitted) {
-                                if (is_stop(tok)) {
-                                    stop_hit = true;
-                                    break;
-                                }
-                                generated.push_back(tok);
-                                if (generated.size() >= max_tokens) {
-                                    break;
-                                }
-                            }
+                        if (generated.size() < max_tokens) {
+                            Qwen3NextBenchAdapter adapter(spec, &moe_pool.expert_cache());
+                            m1infer::core::SpeculativeTurnConfig tcfg;
+                            tcfg.gen_cap = static_cast<std::uint32_t>(max_tokens - generated.size());
+                            tcfg.stop_tokens = sampling.stop_tokens;
+                            tcfg.max_draft_k = spec_k_cfg.max_k;
+                            tcfg.log_opts = {"qwen3next-spec", "M1INFER_STAGE_PROFILE", nullptr, false};
+                            m1infer::core::SpeculativeTurnCallbacks tcbs;
+                            tcbs.emit_token = [&](std::int32_t tok) { generated.push_back(tok); };
+                            spec_stats = m1infer::core::run_speculative_turn(adapter, tcfg, tcbs).stats;
+                        } else {
+                            spec_stats = spec.stats();
                         }
-                        spec_stats = spec.stats();
                     }
                 }
                 const auto t_dec1 = std::chrono::steady_clock::now();
@@ -1566,6 +1702,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 }
                 const auto t_load0 = std::chrono::steady_clock::now();
                 std::optional<std::uint32_t> model_spec_k;
+                std::optional<std::uint32_t> model_dflash_block_size;
+                std::optional<std::uint32_t> model_dflash_top_k;
                 if (!config_path.empty()) {
                     const auto reg = m1infer::server::ModelRegistry::from_file(config_path);
                     const auto target_canon =
@@ -1579,10 +1717,17 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                             if (entry.spec_k.has_value()) {
                                 model_spec_k = entry.spec_k;
                             }
+                            if (entry.dflash_block_size.has_value()) {
+                                model_dflash_block_size = entry.dflash_block_size;
+                            }
+                            if (entry.dflash_top_k.has_value()) {
+                                model_dflash_top_k = entry.dflash_top_k;
+                            }
                             break;
                         }
                     }
                 }
+                std::optional<m1infer::core::DFlash2RuntimeConfig> dflash_runtime_cfg;
                 const auto gemma_spec_res =
                     !draft_model_path.empty()
                         ? std::optional<Gemma4MoeSpecResolution>(resolve_gemma4moe_spec_config(
@@ -1606,26 +1751,13 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     is_dflash2_draft = m1infer::core::is_dflash2_weight_pack(*draft_pack);
                     if (is_dflash2_draft) {
                         auto df_cfg = m1infer::core::DFlash2Config::from_weight_pack(*draft_pack);
-                        const std::uint32_t max_b = df_cfg.block_size;
-                        if (dflash_block_size > 0u) {
-                            if (dflash_block_size < 2u || dflash_block_size > max_b) {
-                                std::cerr << "m1infer bench: --dflash-block-size ("
-                                          << dflash_block_size << ") must be in [2, " << max_b
-                                          << "]\n";
-                                return 2;
-                            }
-                            if (dflash_block_size > m1infer::core::Gemma4MoeRunner::max_verify_rows()) {
-                                std::cerr << "m1infer bench: --dflash-block-size ("
-                                          << dflash_block_size << ") exceeds verify cap ("
-                                          << m1infer::core::Gemma4MoeRunner::max_verify_rows()
-                                          << ")\n";
-                                return 2;
-                            }
-                        }
-                        if (dflash_top_k > 0u && dflash_top_k > df_cfg.selector_top_k) {
-                            std::cerr << "m1infer bench: --dflash-top-k (" << dflash_top_k
-                                      << ") exceeds checkpoint selector_top_k ("
-                                      << df_cfg.selector_top_k << ")\n";
+                        try {
+                            dflash_runtime_cfg = m1infer::core::resolve_dflash2_runtime_config(
+                                dflash_block_size, model_dflash_block_size,
+                                df_cfg.block_size, m1infer::core::Gemma4MoeRunner::max_verify_rows(),
+                                dflash_top_k, model_dflash_top_k, df_cfg.selector_top_k);
+                        } catch (const std::invalid_argument& e) {
+                            std::cerr << "m1infer bench: " << e.what() << "\n";
                             return 2;
                         }
                         const std::uint64_t df_weights_bytes =
@@ -1689,8 +1821,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     dopts.no_shader_cache = globals.no_shader_cache;
                     dflash_runner = std::make_unique<m1infer::core::DFlash2Runner>(
                         *draft_pack, views, &ledger, dopts);
-                    if (dflash_top_k > 0u) {
-                        dflash_runner->set_selector_top_k(dflash_top_k);
+                    if (dflash_runtime_cfg.has_value() && dflash_runtime_cfg->top_k > 0u) {
+                        dflash_runner->set_selector_top_k(dflash_runtime_cfg->top_k);
                     }
                     dflash_tap.allocate(&ledger, dflash_cfg->target_layer_ids,
                                         std::max<std::uint32_t>(dflash_cfg->block_size,
@@ -1880,8 +2012,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 }
                 if (dflash_runner && sampling.temperature == 0.0f && dump_logits_path.empty()) {
                     const std::uint32_t eff_block_size =
-                        (dflash_block_size > 0u)
-                            ? dflash_block_size
+                        dflash_runtime_cfg.has_value()
+                            ? dflash_runtime_cfg->block_size
                             : std::min(dflash_runner->config().block_size,
                                        m1infer::core::Gemma4MoeRunner::max_verify_rows());
                     const std::uint32_t eff_max_k = eff_block_size - 1u;
@@ -1932,31 +2064,29 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                                 eff_block_size, &moe_pool.expert_cache());
                             m1infer::core::DFlash2RunnerAdapter draft_adapter(
                                 *dflash_runner, dflash_tap);
-                            auto acfg = m1infer::core::AdaptiveSpecConfig::dflash2_default();
-                            acfg.initial_k = eff_max_k;
-                            acfg.max_k = eff_max_k;
-                            acfg.min_k = spec_min_k_explicit ? std::min(spec_k_cfg.min_k, eff_max_k) : eff_max_k;
-                            acfg.enabled = spec_k_cfg.enabled;
+                            auto acfg_override = m1infer::core::AdaptiveSpecConfig::dflash2_default();
+                            acfg_override.initial_k = eff_max_k;
+                            acfg_override.max_k = eff_max_k;
+                            acfg_override.min_k =
+                                spec_min_k_explicit ? std::min(spec_k_cfg.min_k, eff_max_k) : eff_max_k;
+                            acfg_override.enabled = spec_k_cfg.enabled;
+                            const auto acfg = m1infer::core::resolve_spec_config(
+                                acfg_override, m1infer::core::AdaptiveSpecConfig::dflash2_default());
                             m1infer::core::SuffixDrafterConfig scfg;
                             scfg.max_k = eff_max_k;
                             m1infer::core::DFlash2Speculator spec(
                                 target_adapter, draft_adapter, acfg, scfg);
                             spec.reset(prompt_ids, first_tok.token_id);
-                            while (generated.size() < max_tokens) {
-                                const std::uint32_t rem =
-                                    static_cast<std::uint32_t>(max_tokens - generated.size());
-                                const auto round = spec.step(rem);
-                                bool stop_hit = false;
-                                for (const std::int32_t tok : round.emitted) {
-                                    generated.push_back(tok);
-                                    if (is_stop(tok)) {
-                                        stop_hit = true;
-                                        break;
-                                    }
-                                    if (generated.size() >= max_tokens) break;
-                                }
-                                if (stop_hit) break;
-                            }
+                            DFlash2BenchAdapter round_adapter(spec, &moe_pool.expert_cache());
+                            m1infer::core::SpeculativeTurnConfig tcfg;
+                            tcfg.gen_cap = static_cast<std::uint32_t>(max_tokens - generated.size());
+                            tcfg.stop_tokens = sampling.stop_tokens;
+                            tcfg.max_draft_k = eff_max_k;
+                            tcfg.log_opts = {
+                                "gemma4moe-dflash2", "M1INFER_STAGE_PROFILE", nullptr, false};
+                            m1infer::core::SpeculativeTurnCallbacks tcbs;
+                            tcbs.emit_token = [&](std::int32_t tok) { generated.push_back(tok); };
+                            (void)m1infer::core::run_speculative_turn(round_adapter, tcfg, tcbs);
                             df_stats = spec.dflash2_stats();
                         }
                     }
@@ -2051,40 +2181,42 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                             pad_state_pages(spec_state,
                                             static_cast<std::uint32_t>(prompt_ids.size()) +
                                                 m1infer::core::kGemma4MtpMaxDraftSteps + 1u);
+                            const auto rollback_kv_fn =
+                                [&](m1infer::core::ActivePrefixState& s, std::uint32_t new_len) {
+                                    (void)prefix_pool.rollback_kv_tail(s, new_len);
+                                };
+                            const auto resolved_mtp_cfg = m1infer::core::resolve_spec_config(
+                                gemma_spec_res->cfg,
+                                m1infer::core::AdaptiveSpecConfig::gemma4_mtp_default(
+                                    m1infer::core::kGemma4MtpTunedDraftCap,
+                                    m1infer::core::kGemma4MtpMaxDraftSteps));
                             m1infer::core::Gemma4MtpSpeculator spec(
                                 [&](std::span<const std::int32_t> tokens,
                                     m1infer::core::ActivePrefixState& s,
                                     std::uint32_t start_pos) {
                                     return moe_runner->verify_batch(tokens, s, start_pos);
                                 },
-                                *draft_runner,
-                                [&](m1infer::core::ActivePrefixState& s,
-                                    std::uint32_t new_len) {
-                                    (void)prefix_pool.rollback_kv_tail(s, new_len);
-                                },
-                                gemma_spec_res->cfg);
+                                *draft_runner, rollback_kv_fn, resolved_mtp_cfg);
                             if (gemma_spec_res->fixed_k > 0) {
                                 spec.set_fixed_k(gemma_spec_res->fixed_k);
                             }
                             spec.reset(first_tok.token_id,
                                        static_cast<std::uint32_t>(prompt_ids.size()),
                                        moe_runner->last_h_nextn_f16());
-                            while (generated.size() < max_tokens) {
-                                const std::uint32_t rem =
-                                    static_cast<std::uint32_t>(max_tokens - generated.size());
-                                const auto round = spec.step(spec_state, rem);
-                                bool stop_hit = false;
-                                for (const std::int32_t tok : round.emitted) {
-                                    generated.push_back(tok);
-                                    if (is_stop(tok)) {
-                                        stop_hit = true;
-                                        break;
-                                    }
-                                    if (generated.size() >= max_tokens) break;
-                                }
-                                if (stop_hit) break;
-                            }
-                            spec_stats = spec.stats();
+                            Gemma4MtpBenchAdapter round_adapter(
+                                spec, spec_state, rollback_kv_fn, &moe_pool.expert_cache());
+                            m1infer::core::SpeculativeTurnConfig tcfg;
+                            tcfg.gen_cap = static_cast<std::uint32_t>(max_tokens - generated.size());
+                            tcfg.stop_tokens = sampling.stop_tokens;
+                            tcfg.max_draft_k = m1infer::core::kGemma4MtpMaxDraftSteps;
+                            tcfg.log_opts = {
+                                "gemma4moe-mtp", "M1INFER_STAGE_PROFILE", "M1INFER_MTP_STATS", false};
+                            tcfg.log_attribution = false;
+                            m1infer::core::SpeculativeTurnCallbacks tcbs;
+                            tcbs.emit_token = [&](std::int32_t tok) { generated.push_back(tok); };
+                            spec_stats = m1infer::core::run_speculative_turn(
+                                             round_adapter, tcfg, tcbs)
+                                             .stats;
                         }
                     }
                     const double decode_ms =
@@ -2092,13 +2224,11 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                             std::chrono::steady_clock::now() - t_dec0)
                             .count();
                     const auto cache_stats_after_decode = moe_pool.expert_cache().stats();
-                    const std::uint64_t dh =
-                        cache_stats_after_decode.hits - cache_stats_before_decode.hits;
-                    const std::uint64_t dm =
-                        cache_stats_after_decode.misses - cache_stats_before_decode.misses;
-                    if (dh + dm > 0) {
-                        spec_stats.expert_cache_hit_rate =
-                            static_cast<double>(dh) / static_cast<double>(dh + dm);
+                    const double decode_hit_rate = m1infer::core::compute_expert_cache_hit_rate(
+                        {cache_stats_before_decode.hits, cache_stats_before_decode.misses, true},
+                        {cache_stats_after_decode.hits, cache_stats_after_decode.misses, true});
+                    if (decode_hit_rate >= 0.0) {
+                        spec_stats.expert_cache_hit_rate = decode_hit_rate;
                     }
                     bool parity_ok = true;
                     if (verify_parity) {
@@ -2130,11 +2260,11 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                             },
                             [] {});
                         const auto ref_after = moe_pool.expert_cache().stats();
-                        const std::uint64_t rdh = ref_after.hits - ref_before.hits;
-                        const std::uint64_t rdm = ref_after.misses - ref_before.misses;
-                        if (rdh + rdm > 0) {
-                            spec_stats.baseline_expert_cache_hit_rate =
-                                static_cast<double>(rdh) / static_cast<double>(rdh + rdm);
+                        const double baseline_hr = m1infer::core::compute_expert_cache_hit_rate(
+                            {ref_before.hits, ref_before.misses, true},
+                            {ref_after.hits, ref_after.misses, true});
+                        if (baseline_hr >= 0.0) {
+                            spec_stats.baseline_expert_cache_hit_rate = baseline_hr;
                         }
                         const std::size_t n_cmp =
                             std::min(generated.size(), ref_decoded.generated.size());
@@ -2195,9 +2325,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     }
                     std::cout << "\n";
                     if (std::getenv("M1INFER_STAGE_PROFILE") != nullptr) {
-                        m1infer::server::SpecTurnLogOptions log_opts{
+                        m1infer::core::SpecTurnLogOptions log_opts{
                             "gemma4moe-mtp", "M1INFER_STAGE_PROFILE", "M1INFER_MTP_STATS", false};
-                        m1infer::server::log_spec_turn_attribution(log_opts, spec_stats);
+                        m1infer::core::log_spec_turn_attribution(log_opts, spec_stats);
                     }
                     print_ids_line("prompt_token_ids", prompt_ids);
                     print_ids_line("generated_token_ids", generated);
