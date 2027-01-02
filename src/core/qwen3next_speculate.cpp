@@ -93,8 +93,7 @@ void Qwen3NextTargetBackendAdapter::forward_verify_batch(
 }
 
 std::int32_t Qwen3NextTargetBackendAdapter::greedy_at_row(std::uint32_t row) {
-    runner_.run_lm_head_wait(row);
-    return spec_argmax(std::span<const float>(runner_.logits_ptr(), runner_.vocab_size()));
+    return spec_argmax(runner_.verify_logits_row(row));
 }
 
 void Qwen3NextTargetBackendAdapter::rollback_and_advance(

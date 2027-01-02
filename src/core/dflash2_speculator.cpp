@@ -561,8 +561,7 @@ void Qwen35DFlash2TargetAdapter::forward_verify_batch(std::span<const std::int32
 }
 
 std::int32_t Qwen35DFlash2TargetAdapter::greedy_at_row(std::uint32_t row) {
-    runner_.run_lm_head_wait(row);
-    return spec_argmax(std::span<const float>(runner_.logits_ptr(), runner_.vocab_size()));
+    return spec_argmax(runner_.verify_logits_row(row));
 }
 
 std::vector<std::int32_t> Qwen35DFlash2TargetAdapter::greedy_rows(std::uint32_t n_rows) {
