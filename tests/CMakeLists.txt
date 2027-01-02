@@ -157,6 +157,16 @@ m1infer_add_test(test_spec_policy
 target_include_directories(test_spec_policy
   PRIVATE ${CMAKE_SOURCE_DIR}/src/core/include)
 
+# Pure-CPU unified speculative turn module (#411, #407): zero Metal, CoreML,
+# Accelerate, or server dependencies.
+m1infer_add_test(test_speculative_turn
+  SOURCES
+    test_speculative_turn.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/spec_policy.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/speculative_turn.cpp)
+target_include_directories(test_speculative_turn
+  PRIVATE ${CMAKE_SOURCE_DIR}/src/core/include)
+
 # Zero-RAM suffix/n-gram lookup drafter (#304).
 m1infer_add_test(test_suffix_drafter
   SOURCES test_suffix_drafter.cpp

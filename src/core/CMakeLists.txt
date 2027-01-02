@@ -25,6 +25,7 @@ target_sources(m1infer_core
     dflash2_speculator.cpp
     sampler.cpp
     spec_policy.cpp
+    speculative_turn.cpp
     suffix_drafter.cpp
     stage_profiler.cpp
     joined_phase_sampler.cpp
