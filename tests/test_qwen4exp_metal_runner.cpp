@@ -1084,14 +1084,17 @@ TEST_CASE("qwen4exp shares single ledger-tracked ScratchHeap, binds HC from dens
         Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
 
         // 1. All non-concurrent scratch buffers share the runner's single ScratchHeap.
-        CHECK(runner.ssm_owned_scratch_bytes() == 0u);
-        CHECK(runner.attn_owned_scratch_bytes() == 0u);
-        CHECK(runner.gdn_owned_conv_scratch_bytes() == 16u);
+        const auto snap0 = runner.snapshot();
+        REQUIRE(snap0.qwen4exp.has_value());
+        CHECK(snap0.invariants_ok());
+        CHECK(snap0.qwen4exp->ssm_owned_scratch_bytes == 0u);
+        CHECK(snap0.qwen4exp->attn_owned_scratch_bytes == 0u);
+        CHECK(snap0.qwen4exp->gdn_owned_conv_scratch_bytes == 16u);
         CHECK(ledger.reserved_bytes(LedgerCategory::Scratch) >=
-              page_align(runner.scratch_heap_bytes()));
+              page_align(snap0.scratch_bytes));
 
         // 2. HC weights are F32 in dense_buffer_: zero duplicate HC buffer allocations.
-        CHECK(runner.hc_buffer_count() == 0u);
+        CHECK(snap0.qwen4exp->hc_buffer_count == 0u);
 
         // 3. PLE key/value converted to BF16 (half of F32), norms bound from dense_buffer_.
         const std::size_t key_elems = static_cast<std::size_t>(kPleDim) * kH;
@@ -1105,8 +1108,8 @@ TEST_CASE("qwen4exp shares single ledger-tracked ScratchHeap, binds HC from dens
             page_align(key_elems * sizeof(float)) +
             page_align(val_elems * sizeof(float)) +
             page_align(conv_elems * sizeof(float));
-        CHECK(runner.ple_owned_weight_bytes() == expected_ple_bytes);
-        CHECK(runner.ple_owned_weight_bytes() < f32_ple_bytes);
+        CHECK(snap0.qwen4exp->ple_owned_weight_bytes == expected_ple_bytes);
+        CHECK(snap0.qwen4exp->ple_owned_weight_bytes < f32_ple_bytes);
 
         // Run a full 256-token prefill: GDN conv_scratch must remain at 16 bytes (never grow).
         auto state = runner.create_state(512, m1infer::metal::KvQuantType::F16);
@@ -1116,7 +1119,10 @@ TEST_CASE("qwen4exp shares single ledger-tracked ScratchHeap, binds HC from dens
         }
         const auto got = runner.eval_logits_f32(prompt, state, 0);
         CHECK(got.size() == kVocab);
-        CHECK(runner.gdn_owned_conv_scratch_bytes() == 16u);
+        const auto snap1 = runner.snapshot();
+        REQUIRE(snap1.qwen4exp.has_value());
+        CHECK(snap1.qwen4exp->gdn_owned_conv_scratch_bytes == 16u);
+        CHECK(snap1.invariants_ok());
         CHECK(ledger.reserved_bytes() <= ledger.ceiling_bytes());
 
         // Destroy runner while pool is still live, then unload pool.
@@ -1173,10 +1179,13 @@ TEST_CASE("qwen4exp binds BF16 indexer and PLE weights directly from dense_buffe
         Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
 
         // Zero duplicate allocations for HC, indexer, and PLE key/value.
-        CHECK(runner.hc_buffer_count() == 0u);
-        CHECK(runner.indexer_buffer_count() == 0u);
+        const auto snap = runner.snapshot();
+        REQUIRE(snap.qwen4exp.has_value());
+        CHECK(snap.invariants_ok());
+        CHECK(snap.qwen4exp->hc_buffer_count == 0u);
+        CHECK(snap.qwen4exp->indexer_buffer_count == 0u);
         const std::size_t conv_elems = static_cast<std::size_t>(4u) * kH;
-        CHECK(runner.ple_owned_weight_bytes() == page_align(conv_elems * sizeof(float)));
+        CHECK(snap.qwen4exp->ple_owned_weight_bytes == page_align(conv_elems * sizeof(float)));
 
         Qwen4ExpRunner oracle(pack);
         auto oracle_state = oracle.create_forward_state(64);
@@ -1510,8 +1519,10 @@ TEST_CASE("qwen4exp deferred_miss_decode M=1 all-hit and forced miss fallback pa
             ropts.deferred_miss_decode = deferred;
             ropts.min_miss_free_tokens = min_streak;
             Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
-            CHECK(runner.slot_table_gpu_bytes() > 0u);
-            CHECK(runner.deferred_router_bytes() > 0u);
+            const auto init_snap = runner.snapshot();
+            REQUIRE(init_snap.qwen4exp.has_value());
+            CHECK(init_snap.qwen4exp->slot_table_gpu_bytes > 0u);
+            CHECK(init_snap.qwen4exp->deferred_router_bytes > 0u);
 
             auto state = runner.create_state(64, m1infer::metal::KvQuantType::F16);
             auto logits = runner.eval_logits_f32(prompt, state, 0);
@@ -1522,8 +1533,9 @@ TEST_CASE("qwen4exp deferred_miss_decode M=1 all-hit and forced miss fallback pa
             // Record counters after cold prompt prefill so warm all-hit asserts
             // zero fallbacks during decode steps (forced-miss runs with a tiny
             // cache so misses fire during decode steps too).
-            const std::uint32_t p_before = runner.deferred_miss_passes();
-            const std::uint32_t f_before = runner.deferred_miss_fallbacks();
+            const auto before_snap = runner.snapshot();
+            const std::uint32_t p_before = before_snap.deferred_miss_passes;
+            const std::uint32_t f_before = before_snap.deferred_miss_fallbacks;
             for (std::uint32_t step = 0; step < 6u; ++step) {
                 const std::int32_t one[1] = {tok};
                 auto l = runner.eval_logits_f32(
@@ -1533,8 +1545,9 @@ TEST_CASE("qwen4exp deferred_miss_decode M=1 all-hit and forced miss fallback pa
                 out_tokens.push_back(tok);
                 out_logits.push_back(std::move(l));
             }
-            out_passes = runner.deferred_miss_passes() - p_before;
-            out_fallbacks = runner.deferred_miss_fallbacks() - f_before;
+            const auto after_snap = runner.snapshot();
+            out_passes = after_snap.deferred_miss_passes - p_before;
+            out_fallbacks = after_snap.deferred_miss_fallbacks - f_before;
         }
         CHECK(ledger.reserved_bytes() == 0u);
     };
@@ -1649,11 +1662,13 @@ TEST_CASE("qwen4exp deferred_miss_decode warm small-M verify chaining with Repla
 
                 Qwen4ExpDFlash2TargetAdapter adapter(runner, state, /*max_verify_tokens=*/M,
                                                      &pool.expert_cache());
-                const std::uint32_t p_before = runner.deferred_miss_passes();
-                const std::uint32_t f_before = runner.deferred_miss_fallbacks();
+                const auto before_snap = runner.snapshot();
+                const std::uint32_t p_before = before_snap.deferred_miss_passes;
+                const std::uint32_t f_before = before_snap.deferred_miss_fallbacks;
                 adapter.forward_verify_batch(batch, static_cast<std::uint32_t>(prompt.size()));
-                out_passes = runner.deferred_miss_passes() - p_before;
-                out_fallbacks = runner.deferred_miss_fallbacks() - f_before;
+                const auto after_snap = runner.snapshot();
+                out_passes = after_snap.deferred_miss_passes - p_before;
+                out_fallbacks = after_snap.deferred_miss_fallbacks - f_before;
 
                 const auto ver_logits = adapter.last_batch_logits();
                 REQUIRE(ver_logits.size() == static_cast<std::size_t>(M) * kVocab);
@@ -1742,7 +1757,7 @@ TEST_CASE("qwen4exp Metal PLE prefill staging is reused FP16, ledger-tracked, pa
                 ropts.max_chunk_tokens = 64;
                 Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
                 runner.set_async_ple_gather(async_ple);
-                CHECK(runner.ple_prefill_staging_reserved_bytes() == 0u);
+                CHECK(runner.snapshot().qwen4exp->ple_prefill_staging_reserved_bytes == 0u);
 
                 const std::uint64_t capacity = layout.slot_bytes() * layout.block_count();
                 std::vector<std::uint8_t> backing(static_cast<std::size_t>(capacity), 0);
@@ -1761,18 +1776,22 @@ TEST_CASE("qwen4exp Metal PLE prefill staging is reused FP16, ledger-tracked, pa
                 const std::uint64_t want_staging =
                     page_align(64u * kPleDim * sizeof(std::uint16_t)) +
                     page_align(64u * kPleHeads * sizeof(std::uint64_t));
-                CHECK(runner.ple_prefill_staging_reserved_bytes() == want_staging);
+                const auto snap1 = runner.snapshot();
+                REQUIRE(snap1.qwen4exp.has_value());
+                CHECK(snap1.qwen4exp->ple_prefill_staging_reserved_bytes == want_staging);
                 CHECK(ledger.usage(LedgerCategory::Scratch).reserved_bytes >= want_staging);
                 const std::uint64_t allocs_after_first =
-                    runner.ple_prefill_staging_allocations();
+                    snap1.qwen4exp->ple_prefill_staging_allocations;
                 CHECK(allocs_after_first > 0u);
 
                 // A second chunk over a fresh state reuses the same storage:
                 // zero new staging allocations, bitwise-identical logits.
                 auto state2 = runner.create_state(256, m1infer::metal::KvQuantType::F16);
                 const auto got2 = runner.eval_logits_f32(prompt, state2, 0);
-                CHECK(runner.ple_prefill_staging_allocations() == allocs_after_first);
-                CHECK(runner.ple_prefill_staging_reserved_bytes() == want_staging);
+                const auto snap2 = runner.snapshot();
+                REQUIRE(snap2.qwen4exp.has_value());
+                CHECK(snap2.qwen4exp->ple_prefill_staging_allocations == allocs_after_first);
+                CHECK(snap2.qwen4exp->ple_prefill_staging_reserved_bytes == want_staging);
                 REQUIRE(got2.size() == got.size());
                 for (std::size_t i = 0; i < got.size(); ++i) CHECK(got2[i] == got[i]);
 
@@ -1830,13 +1849,15 @@ TEST_CASE("qwen4exp Metal PLE prefill staging is reused FP16, ledger-tracked, pa
 
             auto state = runner.create_state(256, m1infer::metal::KvQuantType::F16);
             CHECK_THROWS_AS(runner.eval_logits_f32(prompt, state, 0), std::runtime_error);
-            const std::uint64_t allocs_after_throw = runner.ple_prefill_staging_allocations();
+            const std::uint64_t allocs_after_throw =
+                runner.snapshot().qwen4exp->ple_prefill_staging_allocations;
 
             runner.attach_ple_cache(nullptr);
             auto state2 = runner.create_state(256, m1infer::metal::KvQuantType::F16);
             const auto got = runner.eval_logits_f32(prompt, state2, 0);
             CHECK(got.size() == want.size());
-            CHECK(runner.ple_prefill_staging_allocations() == allocs_after_throw);
+            CHECK(runner.snapshot().qwen4exp->ple_prefill_staging_allocations ==
+                  allocs_after_throw);
             REQUIRE(got.size() == reference.size());
             for (std::size_t i = 0; i < got.size(); ++i) CHECK(got[i] == reference[i]);
         }
@@ -1928,7 +1949,7 @@ TEST_CASE("qwen4exp Metal async PLE gather is bit-identical to sync across decod
                 out_logits.insert(out_logits.end(), after_rb.begin(), after_rb.end());
             }
 
-            out_jobs = runner.async_ple_gather_jobs();
+            out_jobs = runner.snapshot().qwen4exp->async_ple_gather_jobs;
             if (use_cache) {
                 runner.attach_ple_cache(nullptr);
                 cache->trim(cache->stats().resident_bytes);
@@ -1988,10 +2009,10 @@ TEST_CASE("qwen4exp Metal supports opt-in decode-only Decoupled Renormalization 
 
         auto state = runner.create_state(64, m1infer::metal::KvQuantType::F16);
         out_prefill = runner.eval_logits_f32(prompt, state, 0);
-        const std::uint32_t p_before = runner.deferred_miss_passes();
+        const std::uint32_t p_before = runner.snapshot().deferred_miss_passes;
         out_decode = runner.eval_logits_f32(decode_tok, state,
                                             static_cast<std::uint32_t>(prompt.size()));
-        out_decode_passes = runner.deferred_miss_passes() - p_before;
+        out_decode_passes = runner.snapshot().deferred_miss_passes - p_before;
     };
 
     // Mutual exclusion is enforced loudly at runner construction.
@@ -2425,7 +2446,7 @@ TEST_CASE("qwen4exp medium Mode-B split-wave overlap (T=9,16,32,48) matches AoS 
         auto ref_st_cold = ref_runner->create_state(512, m1infer::metal::KvQuantType::F16);
         const auto soa_cold = soa_runner->eval_logits_f32(cold_tokens, soa_st_cold, 0);
         const auto ref_cold = ref_runner->eval_logits_f32(cold_tokens, ref_st_cold, 0);
-        CHECK(soa_runner->mode_b_split_wave_dispatches() == 0u);
+        CHECK(soa_runner->snapshot().mode_b_split_wave_dispatches == 0u);
         CHECK(soa_pool.expert_cache().stats().inserts > 0u);
         CHECK(cosine(soa_cold, ref_cold) >= 0.9999);
         CHECK(argmax(soa_cold) == argmax(ref_cold));
@@ -2437,7 +2458,7 @@ TEST_CASE("qwen4exp medium Mode-B split-wave overlap (T=9,16,32,48) matches AoS 
         auto ref_st_warm = ref_runner->create_state(512, m1infer::metal::KvQuantType::F16);
         const auto soa_warm = soa_runner->eval_logits_f32(cold_tokens, soa_st_warm, 0);
         const auto ref_warm = ref_runner->eval_logits_f32(cold_tokens, ref_st_warm, 0);
-        CHECK(soa_runner->mode_b_split_wave_dispatches() == 0u);
+        CHECK(soa_runner->snapshot().mode_b_split_wave_dispatches == 0u);
         CHECK(soa_pool.expert_cache().stats().inserts == inserts_before_warm);
         CHECK(cosine(soa_warm, ref_warm) >= 0.9999);
         CHECK(argmax(soa_warm) == argmax(ref_warm));
@@ -2446,14 +2467,14 @@ TEST_CASE("qwen4exp medium Mode-B split-wave overlap (T=9,16,32,48) matches AoS 
         //    others miss. Must overlap Wave 1/Wave 2 and match AoS reference
         //    with cosine >= 0.9999 and exact greedy top-1.
         const auto mixed_tokens = make_tokens(t, 19u);
-        const std::uint64_t splits_before = soa_runner->mode_b_split_wave_dispatches();
+        const std::uint64_t splits_before = soa_runner->snapshot().mode_b_split_wave_dispatches;
         const std::uint64_t inserts_before_mixed = soa_pool.expert_cache().stats().inserts;
         auto soa_st_mixed = soa_runner->create_state(512, m1infer::metal::KvQuantType::F16);
         auto ref_st_mixed = ref_runner->create_state(512, m1infer::metal::KvQuantType::F16);
         const auto soa_mixed = soa_runner->eval_logits_f32(mixed_tokens, soa_st_mixed, 0);
         const auto ref_mixed = ref_runner->eval_logits_f32(mixed_tokens, ref_st_mixed, 0);
         CHECK(soa_pool.expert_cache().stats().inserts > inserts_before_mixed);
-        CHECK(soa_runner->mode_b_split_wave_dispatches() > splits_before);
+        CHECK(soa_runner->snapshot().mode_b_split_wave_dispatches > splits_before);
         CHECK(cosine(soa_mixed, ref_mixed) >= 0.9999);
         CHECK(argmax(soa_mixed) == argmax(ref_mixed));
 
@@ -2500,8 +2521,9 @@ TEST_CASE("qwen4exp gates Mode-A staging SoA repack on T >= 512 (#373)") {
                 Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
                 auto state = runner.create_state(chunk_t + 64u, m1infer::metal::KvQuantType::Q8_0);
                 logits = runner.eval_logits_f32(prompt, state, 0);
-                soa_dispatches = runner.mode_a_staging_soa_dispatches();
-                aos_dispatches = runner.mode_a_staging_aos_dispatches();
+                const auto snap = runner.snapshot();
+                soa_dispatches = snap.mode_a_staging_soa_dispatches;
+                aos_dispatches = snap.mode_a_staging_aos_dispatches;
             }
             CHECK(ledger.reserved_bytes() == 0u);
         };

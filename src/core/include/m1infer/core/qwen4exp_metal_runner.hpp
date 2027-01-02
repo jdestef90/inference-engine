@@ -6,6 +6,7 @@
 #include <m1infer/core/qwen4exp_ple.hpp>
 #include <m1infer/core/gdn_rollback.hpp>
 #include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/moe_runner_snapshot.hpp>
 #include <m1infer/core/moe_topk_pruning.hpp>
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/qwen4exp_attention.hpp>
@@ -149,39 +150,13 @@ public:
 
     const Qwen4ExpConfig& config() const { return cfg_; }
     const Qwen4ExpWeights& weights() const { return weights_; }
-    const ExpertCache::Stats& expert_cache_stats() const { return pool_->expert_cache().stats(); }
     std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
     metal::KvQuantType kv_type() const { return kv_type_; }
 
-    // Memory Ledger accounting introspection (#288).
-    std::size_t scratch_heap_bytes() const { return scratch_.size(); }
-    std::size_t hc_buffer_count() const { return hc_buffers_.size(); }
-    std::size_t indexer_buffer_count() const { return indexer_weight_buffers_.size(); }
-    std::size_t ple_owned_weight_bytes() const;
-    std::size_t ssm_owned_scratch_bytes() const;
-    std::size_t attn_owned_scratch_bytes() const;
-    std::size_t gdn_owned_conv_scratch_bytes() const { return gdn_.owned_conv_scratch_bytes(); }
-    std::size_t slot_table_gpu_bytes() const { return slot_table_gpu_.size(); }
-    std::size_t deferred_router_bytes() const { return deferred_router_buf_.size(); }
-
-    // Deferred-miss chaining observability (#350).
-    std::uint32_t deferred_miss_passes() const noexcept { return deferred_miss_passes_; }
-    std::uint32_t deferred_miss_fallbacks() const noexcept { return deferred_miss_fallbacks_; }
-    // Number of Mode-B miss layers that overlapped Wave 1 cached routed experts
-    // with Wave 2 async streaming/repacking via MTLSharedEvent (#364).
-    std::uint64_t mode_b_split_wave_dispatches() const noexcept {
-        return mode_b_split_wave_dispatches_;
-    }
-    // Number of Mode-A gather-GEMM dispatches using SoA vs AoS Prefill Staging
-    // Ring layout (#373).
-    std::uint64_t mode_a_staging_soa_dispatches() const noexcept {
-        return mode_a_staging_soa_dispatches_;
-    }
-    std::uint64_t mode_a_staging_aos_dispatches() const noexcept {
-        return mode_a_staging_aos_dispatches_;
-    }
-    bool all_experts_resident() const;
-    const MoeTopKConfig& moe_topk() const noexcept { return moe_topk_; }
+    // Unified telemetry and Memory Ledger snapshot (#415, #420).
+    // Replaces individual scratch, HC, indexer, PLE, slot-table, deferred-miss,
+    // and dispatch-mode getter methods.
+    MoeRunnerSnapshot snapshot() const;
 
     // The Sparse Attention Indexer's gather-attention kernel supports F16,
     // Q8_0, and Q4_0 (inline dequantization) KV Pages.
@@ -197,24 +172,14 @@ public:
     // model file, which stays byte-identical to the uncached path. The cache
     // must outlive the runner and describe the same table geometry.
     void attach_ple_cache(PleTableCache* cache);
-    PleTableCache* ple_cache() const { return ple_cache_; }
 
     // Asynchronous PLE table row gathering (#354). Enabled by default: launches
     // PLE NVMe preads on a dedicated background worker as soon as a chunk's or
     // verify batch's token IDs are known and waits only immediately before each
     // PLE sublayer consumes its rows. Disable to compare against synchronous
     // gathering.
-    // Reused flat FP16 PLE prefill staging (#369): ledger reservation held by
-    // the staging buffer and its grow-allocation count (steady-state chunks
-    // allocate nothing).
-    std::size_t ple_prefill_staging_reserved_bytes() const {
-        return static_cast<std::size_t>(ple_staging_.ledger_reserved_bytes());
-    }
-    std::uint64_t ple_prefill_staging_allocations() const { return ple_staging_.allocations(); }
     void set_async_ple_gather(bool enabled) { async_ple_gather_ = enabled; }
     bool async_ple_gather() const { return async_ple_gather_; }
-    std::uint64_t async_ple_gather_jobs() const { return async_ple_gather_jobs_; }
-    std::uint64_t ple_gather_sync_waits() const { return ple_gather_sync_waits_; }
 
     Qwen4ExpMetalState create_state(std::uint32_t max_seq_len,
                                     metal::KvQuantType kv_type = metal::KvQuantType::F16) const;
@@ -278,11 +243,6 @@ public:
                        CheckpointKind kind = CheckpointKind::TurnTip);
     void abort_decode(Qwen4ExpMetalState& state);
 
-    // Shared speculative-verify GDN + PLE rollback seam (#239).
-    // Lazily allocated: 0 bytes and 0 decode overhead when inactive.
-    GdnRollbackSnapshot& rollback_snapshot() { return rollback_snapshot_; }
-    const GdnRollbackSnapshot& rollback_snapshot() const { return rollback_snapshot_; }
-
     // Bounded ReplaySSM-style GDN rollback seam (#303/#308).
     // Lazily allocated: 0 bytes and 0 decode overhead when inactive.
     GdnReplayRollback& replay_rollback() { return replay_rollback_; }
@@ -299,24 +259,12 @@ public:
     bool nextn_enabled() const noexcept { return nextn_enabled_; }
     void set_nextn_enabled(bool enabled) noexcept { nextn_enabled_ = enabled; }
 
-    // Reads a single token_embd row directly from the pinned in-RAM dense buffer
-    // (falls back to weights_.read_rows when token_embd is not pinned).
-    void read_token_embd_row_f32(std::int32_t token_id, float* dst) const {
-        read_token_embd_row(token_id, dst);
-    }
-
     // Embedded blk.<nextn> MTP Head body on Metal with paged KV reuse (#306).
     // Weights and expert staging scratch are loaded lazily on first use, so
     // non-speculative runs allocate 0 extra bytes. All buffers are tracked
     // under the runner's MemoryLedger.
     bool has_nextn_body() const;
     Qwen4ExpNextnMetalState create_nextn_state(std::uint32_t max_seq_len) const;
-    std::vector<float> nextn_forward_streams_metal(
-        std::span<const float> h_streams,
-        std::span<const float> token_embd,
-        std::uint32_t pos,
-        Qwen4ExpNextnMetalState& state,
-        Qwen4ExpNextnInputFormula formula = Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm);
     std::vector<float> nextn_forward_logits_metal(
         std::span<const float> h_streams,
         std::span<const float> token_embd,
@@ -324,6 +272,31 @@ public:
         Qwen4ExpNextnMetalState& state,
         Qwen4ExpNextnInputFormula formula = Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm,
         std::vector<float>* out_streams = nullptr);
+
+private:
+    friend class Qwen4ExpSpeculativeSession;
+    friend class Qwen4ExpHybridSpecSession;
+    friend class Qwen4ExpDFlash2TargetAdapter;
+
+    // Internal telemetry/accounting helpers consumed by snapshot().
+    const ExpertCache::Stats& expert_cache_stats() const { return pool_->expert_cache().stats(); }
+    std::size_t ple_owned_weight_bytes() const;
+    std::size_t ssm_owned_scratch_bytes() const;
+    std::size_t attn_owned_scratch_bytes() const;
+    bool all_experts_resident() const;
+
+    // Private speculative-session / drafter seams.
+    GdnRollbackSnapshot& rollback_snapshot() { return rollback_snapshot_; }
+    const GdnRollbackSnapshot& rollback_snapshot() const { return rollback_snapshot_; }
+    void read_token_embd_row_f32(std::int32_t token_id, float* dst) const {
+        read_token_embd_row(token_id, dst);
+    }
+    std::vector<float> nextn_forward_streams_metal(
+        std::span<const float> h_streams,
+        std::span<const float> token_embd,
+        std::uint32_t pos,
+        Qwen4ExpNextnMetalState& state,
+        Qwen4ExpNextnInputFormula formula = Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm);
     std::int32_t nextn_predict_top1_metal(
         std::span<const float> h_streams,
         std::span<const float> token_embd,
@@ -332,11 +305,6 @@ public:
         Qwen4ExpNextnInputFormula formula = Qwen4ExpNextnInputFormula::PerStream_EH_GroupedNorm,
         std::vector<float>* out_streams = nullptr,
         std::vector<float>* out_logits = nullptr);
-
-private:
-    friend class Qwen4ExpSpeculativeSession;
-    friend class Qwen4ExpHybridSpecSession;
-    friend class Qwen4ExpDFlash2TargetAdapter;
 
     // Speculative-only hooks used by Qwen4ExpSpeculativeSession /
     // Qwen4ExpHybridSpecSession:
