@@ -1083,10 +1083,32 @@ PrefixState::Lease PrefixState::acquire(std::span<const std::int32_t> tokens,
     }
 
     double restore_ms = 0.0;
-    const bool restored = try_restore_from_store(tokens, branch_id, &restore_ms);
+    bool restored = try_restore_from_store(tokens, branch_id, &restore_ms);
 
-    const auto match = cache->lookup(tokens);
+    auto match = cache->lookup(tokens);
     auto admission = cache->check_admission(tokens, match, gen_headroom_tokens);
+
+    bool spilled = false;
+    auto spill_and_retry_lookup = [&]() {
+        if (spilled || store_ == nullptr || cache->pinned_page_count() != 0) {
+            return false;
+        }
+        spilled = true;
+        spill_all(/*clear_after=*/true);
+        if (!restored) {
+            double retry_restore_ms = 0.0;
+            restored = try_restore_from_store(tokens, branch_id, &retry_restore_ms);
+            restore_ms += retry_restore_ms;
+        }
+        match = cache->lookup(tokens);
+        admission = cache->check_admission(tokens, match, gen_headroom_tokens);
+        return true;
+    };
+
+    if (!admission.admitted) {
+        spill_and_retry_lookup();
+    }
+
     if (!admission.admitted) {
         cache->log_pool_exhausted(admission.requested_tokens,
                                   admission.needed_pages, admission.snapshot);
@@ -1103,9 +1125,21 @@ PrefixState::Lease PrefixState::acquire(std::span<const std::int32_t> tokens,
     }
 
     PrefixCache::BranchWritePlan plan;
+    bool began = false;
     try {
         plan = cache->begin_branch_write(tokens, match);
+        began = true;
     } catch (...) {
+        if (spill_and_retry_lookup() && admission.admitted) {
+            try {
+                plan = cache->begin_branch_write(tokens, match);
+                began = true;
+            } catch (...) {
+            }
+        }
+    }
+
+    if (!began) {
         Lease failed;
         failed.branch_id_ = branch_id;
         failed.admission_ = cache->check_admission(tokens, match, gen_headroom_tokens);
