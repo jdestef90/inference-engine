@@ -374,34 +374,42 @@ std::string stream_chunk_json(std::string_view id, std::string_view model, bool 
                               const std::vector<ToolCallDelta>& tool_calls,
                               std::string_view finish_reason, std::string_view usage_json_text,
                               std::string_view timings_json_text) {
-    json delta = json::object();
-    if (is_chat) {
-        if (finish_reason.empty() && reasoning_content.empty() && content.empty() && tool_calls.empty()) {
-            delta["role"] = "assistant";
+    const bool usage_only = finish_reason.empty() && reasoning_content.empty() &&
+                            content.empty() && tool_calls.empty() &&
+                            !usage_json_text.empty();
+    json choices = json::array();
+    if (!usage_only) {
+        json delta = json::object();
+        if (is_chat) {
+            if (finish_reason.empty() && reasoning_content.empty() && content.empty() &&
+                tool_calls.empty()) {
+                delta["role"] = "assistant";
+            }
+            if (!reasoning_content.empty()) delta["reasoning_content"] = std::string(reasoning_content);
+            if (!content.empty()) delta["content"] = std::string(content);
+            if (!tool_calls.empty()) delta["tool_calls"] = tool_calls_json(tool_calls);
+            // First chunk of a stream carries the role even when it also has text.
+            if (!delta.contains("role") && finish_reason.empty()) {
+                // role is only emitted on the leading chunk by the caller via an
+                // empty delta; keep other chunks minimal like OpenAI.
+            }
+        } else {
+            delta["text"] = std::string(content);
         }
-        if (!reasoning_content.empty()) delta["reasoning_content"] = std::string(reasoning_content);
-        if (!content.empty()) delta["content"] = std::string(content);
-        if (!tool_calls.empty()) delta["tool_calls"] = tool_calls_json(tool_calls);
-        // First chunk of a stream carries the role even when it also has text.
-        if (!delta.contains("role") && finish_reason.empty()) {
-            // role is only emitted on the leading chunk by the caller via an
-            // empty delta; keep other chunks minimal like OpenAI.
+        json choice{{"index", 0}, {"delta", delta}};
+        if (finish_reason.empty()) {
+            choice["finish_reason"] = nullptr;
+        } else {
+            choice["finish_reason"] = std::string(finish_reason);
         }
-    } else {
-        delta["text"] = std::string(content);
-    }
-    json choice{{"index", 0}, {"delta", delta}};
-    if (finish_reason.empty()) {
-        choice["finish_reason"] = nullptr;
-    } else {
-        choice["finish_reason"] = std::string(finish_reason);
+        choices.push_back(std::move(choice));
     }
     json root{{"id", std::string(id)},
               {"object", is_chat ? "chat.completion.chunk" : "text_completion.chunk"},
               {"created", static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::seconds>(
                               std::chrono::system_clock::now().time_since_epoch()).count())},
               {"model", std::string(model)},
-              {"choices", json::array({choice})}};
+              {"choices", std::move(choices)}};
     if (!usage_json_text.empty()) root["usage"] = json::parse(usage_json_text);
     if (!timings_json_text.empty()) root["timings"] = json::parse(timings_json_text);
     return dump(root);
