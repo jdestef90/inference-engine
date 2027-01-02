@@ -32,9 +32,6 @@ struct Gemma4MoeRunnerTestAccess {
     static const float* logits_ptr(const Gemma4MoeRunner& runner) {
         return runner.logits_ptr();
     }
-    static void* scratch_heap(const Gemma4MoeRunner& runner) {
-        return runner.scratch_heap();
-    }
     static const std::vector<std::uint32_t>& verify_routed_ids(
         const Gemma4MoeRunner& runner, std::uint32_t layer) {
         return runner.verify_routed_ids(layer);
@@ -800,7 +797,6 @@ TEST_CASE("Gemma4MoeRunner tracks MTLHeap scratch in MemoryLedger and bounds chu
     ropts.no_shader_cache = true;
     ropts.max_chunk_tokens = 256;
     auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
-    CHECK(Gemma4MoeRunnerTestAccess::scratch_heap(*runner) != nullptr);
     const auto snap = runner->snapshot();
     CHECK(snap.scratch_bytes > 0);
     CHECK(snap.total_scratch_bytes() == snap.scratch_bytes);

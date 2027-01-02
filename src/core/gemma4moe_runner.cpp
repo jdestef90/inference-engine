@@ -236,17 +236,7 @@ void Gemma4MoeRunner::set_max_chunk_tokens(std::uint32_t chunk_tokens) {
 MoeRunnerSnapshot Gemma4MoeRunner::snapshot() const {
     MoeRunnerSnapshot snap;
     snap.scratch_bytes = scratch_reserved_;
-    if (pool_ != nullptr) {
-        snap.budget = pool_->budget();
-        snap.expert_cache = pool_->expert_cache().stats();
-        snap.expert_streamer = pool_->streamer().stats();
-    }
-    if (ledger_ != nullptr) {
-        snap.ledger.weights = ledger_->usage(LedgerCategory::Weights);
-        snap.ledger.caches = ledger_->usage(LedgerCategory::Caches);
-        snap.ledger.scratch = ledger_->usage(LedgerCategory::Scratch);
-        snap.ledger.prefix_state = ledger_->usage(LedgerCategory::PrefixState);
-    }
+    populate_moe_snapshot_common(snap, pool_, ledger_);
     snap.io_drains = io_drains_;
     snap.io_blocking_drains = io_blocking_drains_;
     snap.deferred_miss_passes = deferred_miss_passes_;

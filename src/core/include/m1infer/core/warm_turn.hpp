@@ -466,28 +466,22 @@ std::vector<float> run_eval_logits_warm(Runner& r,
         last_row = last_chunk_n - 1u;
     }
 
+    std::span<const float> logits;
     if constexpr (requires {
                       { r.verify_logits_row(last_row) } -> std::same_as<std::span<const float>>;
                   }) {
-        const auto logits = r.verify_logits_row(last_row);
-        if (policy.dump_logits) {
-            StageProfiler::instance().dump("logits",
-                                           "warm_pos" + std::to_string(tokens.size() - 1u),
-                                           logits.data(), logits.size(), /*src_is_f16=*/false);
-        }
-        return std::vector<float>(logits.begin(), logits.end());
+        logits = r.verify_logits_row(last_row);
     } else {
         WarmLmHeadAccess::run_lm_head_wait(r, last_row);
-
-        const float* logits_ptr = WarmLmHeadAccess::logits_ptr(r);
-        const std::uint32_t vocab_size = WarmLmHeadAccess::vocab_size(r);
-        if (policy.dump_logits) {
-            StageProfiler::instance().dump("logits",
-                                           "warm_pos" + std::to_string(tokens.size() - 1u),
-                                           logits_ptr, vocab_size, /*src_is_f16=*/false);
-        }
-        return std::vector<float>(logits_ptr, logits_ptr + vocab_size);
+        logits = std::span<const float>(WarmLmHeadAccess::logits_ptr(r),
+                                        WarmLmHeadAccess::vocab_size(r));
     }
+    if (policy.dump_logits) {
+        StageProfiler::instance().dump("logits",
+                                       "warm_pos" + std::to_string(tokens.size() - 1u),
+                                       logits.data(), logits.size(), /*src_is_f16=*/false);
+    }
+    return std::vector<float>(logits.begin(), logits.end());
 }
 
 } // namespace m1infer::core

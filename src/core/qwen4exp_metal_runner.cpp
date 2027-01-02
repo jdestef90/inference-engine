@@ -365,17 +365,7 @@ std::size_t Qwen4ExpMetalRunner::attn_owned_scratch_bytes() const {
 MoeRunnerSnapshot Qwen4ExpMetalRunner::snapshot() const {
     MoeRunnerSnapshot snap;
     snap.scratch_bytes = static_cast<std::uint64_t>(scratch_.size());
-    if (pool_ != nullptr) {
-        snap.budget = pool_->budget();
-        snap.expert_cache = pool_->expert_cache().stats();
-        snap.expert_streamer = pool_->streamer().stats();
-    }
-    if (ledger_ != nullptr) {
-        snap.ledger.weights = ledger_->usage(LedgerCategory::Weights);
-        snap.ledger.caches = ledger_->usage(LedgerCategory::Caches);
-        snap.ledger.scratch = ledger_->usage(LedgerCategory::Scratch);
-        snap.ledger.prefix_state = ledger_->usage(LedgerCategory::PrefixState);
-    }
+    populate_moe_snapshot_common(snap, pool_, ledger_);
     snap.deferred_miss_passes = deferred_miss_passes_;
     snap.deferred_miss_fallbacks = deferred_miss_fallbacks_;
     snap.mode_b_split_wave_dispatches = mode_b_split_wave_dispatches_;

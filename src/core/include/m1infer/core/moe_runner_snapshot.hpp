@@ -136,4 +136,24 @@ struct MoeRunnerSnapshot {
     }
 };
 
+// Populates the Expert-Streamed pool and Memory Ledger sections shared by all
+// MoE runner snapshot() implementations. Templated on Pool so this header
+// stays pure C++20 and does not pull in Metal/loader headers.
+template <typename Pool>
+inline void populate_moe_snapshot_common(MoeRunnerSnapshot& snap,
+                                         const Pool* pool,
+                                         const MemoryLedger* ledger) {
+    if (pool != nullptr) {
+        snap.budget = pool->budget();
+        snap.expert_cache = pool->expert_cache().stats();
+        snap.expert_streamer = pool->streamer().stats();
+    }
+    if (ledger != nullptr) {
+        snap.ledger.weights = ledger->usage(LedgerCategory::Weights);
+        snap.ledger.caches = ledger->usage(LedgerCategory::Caches);
+        snap.ledger.scratch = ledger->usage(LedgerCategory::Scratch);
+        snap.ledger.prefix_state = ledger->usage(LedgerCategory::PrefixState);
+    }
+}
+
 } // namespace m1infer::core
