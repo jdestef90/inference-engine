@@ -1,5 +1,6 @@
 #pragma once
 
+#include <m1infer/core/expert_residency.hpp>
 #include <m1infer/core/expert_streamed.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/gemma4_runner.hpp>
@@ -264,13 +265,14 @@ private:
     TensorSlice output_weight_;
     // Global-layer proportional RoPE factors (rope_freqs.weight), if present.
     TensorSlice rope_freqs_;
+    ExpertResidency residency_;
     ModeAPrefetch cur_prefetch_;
-    ExpertCache::ElasticStagingScope elastic_staging_;
+    ExpertResidency::StagingScope elastic_staging_;
     bool pipeline_warm_cb_ = false;
     void* pending_warm_cmd_ = nullptr;
     // #163: pins for the command buffer left open in pending_warm_cmd_. They
     // stay held until that buffer completes.
-    std::optional<ExpertCache::DispatchScope> pending_dispatch_scope_;
+    std::optional<LayerPlacementScope> pending_dispatch_scope_;
     // When set, pending_warm_cmd_'s compute encoder is still open: the next
     // layer continues it (after a same-encoder memory barrier) instead of
     // starting a new command buffer.

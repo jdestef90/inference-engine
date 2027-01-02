@@ -47,6 +47,7 @@ Gemma4MoeRunner::Gemma4MoeRunner(const ExpertStreamedModelPool& pool, const Gemm
     , paged_attn_(device_.handle(), shader_runtime_)
     , moe_kernels_(device_.handle(), shader_runtime_)
     , shared_event_(device_.handle())
+    , residency_(pool_->expert_cache(), pool_->elastic_staging())
     , phase_sampler_(kernels_)
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens)) {
@@ -505,11 +506,10 @@ void Gemma4MoeRunner::run_dense_branch(void* cmd_buf, const LayerView& lw, std::
 }
 
 void Gemma4MoeRunner::build_slot_table_from_cache(std::uint32_t layer, std::size_t table_off) {
-    ExpertCache& cache = pool_->expert_cache();
     auto* table = reinterpret_cast<metal::MoEExpertSlot*>(
         static_cast<std::uint8_t*>(scratch_.contents()) + table_off);
     for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-        if (const auto slot = cache.peek(expert_key(layer, e)); slot.has_value()) {
+        if (const auto slot = residency_.peek_slot(layer, e); slot.has_value()) {
             table[e] = {0u, *slot};
         } else {
             table[e] = {kMoEInvalidPool, 0u};
@@ -518,16 +518,15 @@ void Gemma4MoeRunner::build_slot_table_from_cache(std::uint32_t layer, std::size
 }
 
 bool Gemma4MoeRunner::all_experts_resident() const {
-    const ExpertCache& cache = pool_->expert_cache();
     // Decode asks this every token: the cache cannot hold all experts unless it
     // has at least that many slots, so reject in O(1) before the full scan.
-    if (static_cast<std::uint64_t>(cache.resident_count()) <
+    if (static_cast<std::uint64_t>(residency_.resident_count()) <
         static_cast<std::uint64_t>(cfg_.n_layers) * cfg_.n_experts) {
         return false;
     }
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-            if (!cache.contains(expert_key(l, e))) {
+            if (!residency_.contains(l, e)) {
                 return false;
             }
         }
@@ -608,18 +607,17 @@ Gemma4MoeRunner::ModeAPrefetch Gemma4MoeRunner::maybe_prefetch(std::uint32_t lay
     ModeAPrefetch pf;
     pf.layer = layer;
     pf.side = side;
-    pf.ring_slot_of.assign(cfg_.n_experts, -1);
-    ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = active_staging_slots_per_side();
-    std::vector<ExpertLoadItem> items;
-    for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-        if (!cache.contains(expert_key(layer, e))) {
-            pf.ring_slot_of[e] = static_cast<std::int32_t>(items.size());
-            items.push_back({e, 1u, static_cast<std::uint32_t>(items.size())});
-        }
-    }
-    if (items.size() > slots_per_side) {
+    const auto plan = residency_.plan_whole_layer_prefetch(layer, cfg_.n_experts, slots_per_side);
+    if (!plan.has_value()) {
+        pf.ring_slot_of.assign(cfg_.n_experts, -1);
         return pf; // too many misses: caller falls back to per-wave loads
+    }
+    pf.ring_slot_of = plan->ring_slot_of;
+    std::vector<ExpertLoadItem> items;
+    items.reserve(plan->experts_to_stream.size());
+    for (std::size_t i = 0; i < plan->experts_to_stream.size(); ++i) {
+        items.push_back({plan->experts_to_stream[i], 1u, plan->ring_slots[i]});
     }
     pf.event_value = shared_event_.next_value();
     pf.batch = submit_expert_loads(layer, items, side);
@@ -642,15 +640,14 @@ void Gemma4MoeRunner::run_chunk(std::uint32_t chunk_n, std::uint32_t start_pos,
     // invokes run_chunk (decode_step, prefill).
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
     if (use_elastic) {
-        elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(),
+        elastic_staging_ = residency_.borrow_staging(
             mode_a ? pool_->budget().staging_slots_per_side
                    : std::min({chunk_n * cfg_.top_k_experts, cfg_.n_experts,
                                pool_->budget().staging_slots_per_side}),
             /*double_buffered=*/mode_a);
     }
     struct ElasticReset {
-        ExpertCache::ElasticStagingScope& s;
+        ExpertResidency::StagingScope& s;
         bool own;
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
@@ -735,7 +732,6 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     const std::size_t slot_off = off_slot_table_ +
         (static_cast<std::size_t>(l) & 1u) * cfg_.n_experts * sizeof(metal::MoEExpertSlot);
     const bool mode_a = !verify_mode_ && chunk_n >= kModeBMaxTokens;
-    ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t slots_per_side = active_staging_slots_per_side();
 
     StageProfiler& prof = StageProfiler::instance();
@@ -770,7 +766,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
     // their row offsets without the host knowing which experts were routed.
     auto build_slot_table_from_cache = [&]() {
         for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-            if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
+            if (const auto slot = residency_.peek_slot(l, e); slot.has_value()) {
                 slot_table_ptr[e] = {0u, *slot};
             } else {
                 slot_table_ptr[e] = {kMoEInvalidPool, 0u};
@@ -1095,31 +1091,39 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             // Prefill Staging Ring (never admitting into / evicting from the
             // Expert Cache), then run every row through one small-M MoE pass.
             const auto router_is_cached = [&](std::uint32_t e) {
-                return cache.peek(expert_key(l, e)).has_value();
+                return residency_.peek_slot(l, e).has_value();
             };
 
             auto encode_verify_wave = [&](std::uint32_t w0, std::uint32_t w1,
                                           const std::vector<std::uint32_t>& wave_distinct,
                                           bool last_wave) {
+                LayerPlacementRequest req;
+                req.layer = l;
+                req.routed_experts = wave_distinct;
+                req.mode = PlacementMode::ModeBVerify;
+                req.verify_policy = VerifyAdmissionPolicy::ReadOnlyNoAdmit;
+                req.ring_slots = slots_per_side;
+                req.allow_admission = false;
+                req.deduplicate = false;
+                req.admit_misses_to_cache = false;
+                req.record_stats = true;
+                LayerPlacementScope placement_scope;
+                try {
+                    placement_scope = residency_.place_layer(req);
+                } catch (const std::invalid_argument&) {
+                    throw std::runtime_error(
+                        "Gemma4MoeRunner::verify_batch: routed expert union exceeds "
+                        "staging ring capacity");
+                }
                 std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
+                by_expert.reserve(placement_scope.placements.size());
+                for (const auto& p : placement_scope.placements) {
+                    by_expert[p.expert_id] = {p.expert_id, p.pool_id, p.slot_index};
+                }
                 std::vector<ExpertLoadItem> miss_items;
-                by_expert.reserve(wave_distinct.size());
-                for (const std::uint32_t e : wave_distinct) {
-                    if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
-                        cache.record_probe(true);
-                        by_expert[e] = {e, 0u, *slot};
-                    } else {
-                        cache.record_probe(false);
-                        const std::uint32_t ring_slot =
-                            static_cast<std::uint32_t>(miss_items.size());
-                        if (ring_slot >= slots_per_side) {
-                            throw std::runtime_error(
-                                "Gemma4MoeRunner::verify_batch: routed expert union exceeds "
-                                "staging ring capacity");
-                        }
-                        miss_items.push_back({e, 1u, ring_slot});
-                        by_expert[e] = {e, 1u, ring_slot};
-                    }
+                miss_items.reserve(placement_scope.misses.size());
+                for (const auto& m : placement_scope.misses) {
+                    miss_items.push_back({m.expert_id, m.pool_id, m.slot_index});
                 }
                 build_slot_table(by_expert, 0u);
                 void* cmd2 = kernels_.new_command_buffer();
@@ -1214,10 +1218,10 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 // cur_prefetch.event_value on completion (maybe_prefetch).
                 std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
                 for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-                    // Slot-table scan only: peek() keeps LRU/frequency and the
+                    // Slot-table scan only: peek_slot() keeps LRU/frequency and the
                     // hit/miss counters untouched. Nothing is dispatched yet, so
                     // there is nothing to pin (#222).
-                    if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
+                    if (const auto slot = residency_.peek_slot(l, e); slot.has_value()) {
                         by_expert[e] = {e, 0u, *slot};
                     } else {
                         by_expert[e] = {e, 1u,
@@ -1252,7 +1256,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 for (std::uint32_t t = 0; t < chunk_n; ++t) {
                     std::unordered_set<std::uint32_t> add;
                     for (const std::uint32_t e : routes[t].ids) {
-                        if (!cache.contains(expert_key(l, e))) {
+                        if (!residency_.contains(l, e)) {
                             add.insert(e);
                         }
                     }
@@ -1284,19 +1288,28 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         }
                         std::sort(distinct.begin(), distinct.end());
                     }
-                    const auto plan = plan_mode_a(cache, l, distinct, slots_per_side);
+                    LayerPlacementRequest req;
+                    req.layer = l;
+                    req.routed_experts = distinct;
+                    req.mode = PlacementMode::ModeAPrefill;
+                    req.ring_slots = slots_per_side;
+                    req.allow_admission = false;
+                    req.deduplicate = false;
+                    req.admit_misses_to_cache = false;
+                    const auto placement_scope = residency_.place_layer(req);
                     std::vector<ExpertLoadItem> items;
-                    for (std::size_t i = 0; i < plan.experts_to_stream.size(); ++i) {
-                        items.push_back(
-                            {plan.experts_to_stream[i], 1u, plan.ring_slots[i]});
+                    items.reserve(placement_scope.misses.size());
+                    for (const auto& m : placement_scope.misses) {
+                        items.push_back({m.expert_id, m.pool_id, m.slot_index});
                     }
                     const std::uint64_t ev = shared_event_.next_value();
                     auto batch = submit_expert_loads(l, items, cur_prefetch.side);
                     batch.set_on_complete(
                         [this, ev]() { shared_event_.signal(ev); });
                     std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
-                    for (const auto& p : plan.placements) {
-                        by_expert[p.expert_id] = p;
+                    by_expert.reserve(placement_scope.placements.size());
+                    for (const auto& p : placement_scope.placements) {
+                        by_expert[p.expert_id] = {p.expert_id, p.pool_id, p.slot_index};
                     }
                     build_slot_table(by_expert, l & 1u);
                     void* cmd2 = kernels_.new_command_buffer();
@@ -1333,8 +1346,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             // #163: pin the slots this layer's dispatches resolve or admit so
             // admission for the miss wave cannot recycle a slot a still
             // in-flight dispatch reads.
-            ExpertCache::DispatchScope dispatch_pins(cache);
-            // Mode B: cached-first wave splitting.
+            // Mode B: cached-first wave splitting via ExpertResidency.
             std::vector<std::uint32_t> distinct;
             {
                 std::unordered_set<std::uint32_t> seen;
@@ -1346,16 +1358,32 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     }
                 }
             }
+            LayerPlacementRequest req;
+            req.layer = l;
+            req.routed_experts = distinct;
+            req.mode = verify_mode_ ? PlacementMode::ModeBVerify : PlacementMode::ModeBDecode;
+            req.verify_policy = VerifyAdmissionPolicy::AdmitAll;
+            req.ring_slots = slots_per_side;
+            req.allow_admission = true;
+            req.deduplicate = false;
+            req.admit_misses_to_cache = true;
+            LayerPlacementScope placement_scope = residency_.place_layer(req);
             std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
+            by_expert.reserve(placement_scope.placements.size());
             std::vector<std::uint32_t> cached_list;
             std::vector<std::uint32_t> miss_list;
-            for (const std::uint32_t e : distinct) {
-                if (const auto slot = cache.lookup(expert_key(l, e)); slot.has_value()) {
-                    by_expert[e] = {e, 0u, *slot};
-                    cached_list.push_back(e);
+            for (const auto& p : placement_scope.placements) {
+                by_expert[p.expert_id] = {p.expert_id, p.pool_id, p.slot_index};
+                if (!p.newly_admitted && p.pool_id == 0u) {
+                    cached_list.push_back(p.expert_id);
                 } else {
-                    miss_list.push_back(e);
+                    miss_list.push_back(p.expert_id);
                 }
+            }
+            std::vector<ExpertLoadItem> miss_items;
+            miss_items.reserve(placement_scope.misses.size());
+            for (const auto& m : placement_scope.misses) {
+                miss_items.push_back({m.expert_id, m.pool_id, m.slot_index});
             }
             if (miss_list.empty()) {
                 // Warm-hit collapse: all routed experts are in Expert Cache;
@@ -1403,24 +1431,13 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                 const bool multi_token_wave_split =
                     !decode_wave_split && !cached_list.empty() && chunk_n >= 9u;
                 if (multi_token_wave_split) {
-                    // Admit misses into Expert Cache when possible, otherwise
-                    // the staging ring, and start streaming FIRST so NVMe I/O
-                    // overlaps with Wave 1 encoding and GPU execution.
-                    std::vector<ExpertLoadItem> items;
-                    std::uint32_t next_ring_slot = 0;
-                    for (const std::uint32_t e : miss_list) {
-                        if (const auto slot = cache.insert(expert_key(l, e)); slot.has_value()) {
-                            by_expert[e] = {e, 0u, *slot};
-                            items.push_back({e, 0u, *slot});
-                        } else {
-                            by_expert[e] = {e, 1u, next_ring_slot};
-                            items.push_back({e, 1u, next_ring_slot});
-                            ++next_ring_slot;
-                        }
-                    }
+                    // Misses are already placed by ExpertResidency (admitted
+                    // into Expert Cache when possible, otherwise staging ring);
+                    // start streaming FIRST so NVMe I/O overlaps with Wave 1
+                    // encoding and GPU execution.
                     const std::uint64_t ev = shared_event_.next_value();
                     drain_pending_io();
-                    auto batch = submit_expert_loads(l, items, 0);
+                    auto batch = submit_expert_loads(l, miss_items, 0);
                     batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
                     // Own the batch immediately so PipelineGuard / destructor
                     // drains it even if command encoding throws below (#387).
@@ -1540,7 +1557,8 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                             scratch_bytes + off_prefill_wave2_ids_);
                         for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
                             const std::uint32_t e = routes[0].ids[k];
-                            if (by_expert.count(e) != 0) {
+                            if (std::find(miss_list.begin(), miss_list.end(), e) ==
+                                miss_list.end()) {
                                 w1_ids[k] = e;
                                 w2_ids[k] = kSkippedExpert;
                             } else {
@@ -1559,7 +1577,8 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                         std::uint32_t n_cached_wave = 0;
                         for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
                             const std::uint32_t e = routes[0].ids[k];
-                            if (by_expert.count(e) != 0) {
+                            if (std::find(miss_list.begin(), miss_list.end(), e) ==
+                                miss_list.end()) {
                                 wave_ids[n_cached_wave] = e;
                                 wave_ws[n_cached_wave] = routes[0].weights[k];
                                 ++n_cached_wave;
@@ -1572,26 +1591,13 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
                     kernels_.commit_async(cmd1);
                 }
 
-                // Stream misses in parallel with wave 1 above: admit into the
-                // Expert Cache when possible, otherwise the staging ring.
-                std::vector<ExpertLoadItem> items;
-                std::uint32_t next_ring_slot = 0;
-                for (const std::uint32_t e : miss_list) {
-                    if (const auto slot = cache.insert(expert_key(l, e)); slot.has_value()) {
-                        by_expert[e] = {e, 0u, *slot};
-                        items.push_back({e, 0u, *slot});
-                    } else {
-                        by_expert[e] = {e, 1u, next_ring_slot};
-                        items.push_back({e, 1u, next_ring_slot});
-                        ++next_ring_slot;
-                    }
-                }
+                // Stream misses placed by ExpertResidency in parallel with wave 1 above.
                 const std::uint64_t ev = shared_event_.next_value();
                 // Reusing the staging-ring side: the previous layer's batch is
                 // already complete (the joined command buffer consumed its
                 // event), so this is where a leftover is reaped for errors.
                 drain_pending_io();
-                auto batch = submit_expert_loads(l, items, 0);
+                auto batch = submit_expert_loads(l, miss_items, 0);
                 batch.set_on_complete([this, ev]() { shared_event_.signal(ev); });
 
                 void* cmd2 = kernels_.new_command_buffer();
@@ -1684,7 +1690,7 @@ PrefillStageResult Gemma4MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             if (pending_warm_cmd_ != nullptr) {
                 // The deferred command buffer still reads these slots; keep
                 // them pinned until it completes.
-                pending_dispatch_scope_ = std::move(dispatch_pins);
+                pending_dispatch_scope_ = std::move(placement_scope);
             }
         }
     }
@@ -1709,8 +1715,7 @@ PrefillStats Gemma4MoeRunner::prefill(std::span<const std::int32_t> tokens,
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
     const bool elastic_mode_a = tokens.size() >= kModeBMaxTokens;
     if (use_elastic) {
-        elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(),
+        elastic_staging_ = residency_.borrow_staging(
             elastic_mode_a
                 ? pool_->budget().staging_slots_per_side
                 : std::min({static_cast<std::uint32_t>(tokens.size()) * cfg_.top_k_experts,
@@ -1718,7 +1723,7 @@ PrefillStats Gemma4MoeRunner::prefill(std::span<const std::int32_t> tokens,
             /*double_buffered=*/elastic_mode_a);
     }
     struct ElasticReset {
-        ExpertCache::ElasticStagingScope& s;
+        ExpertResidency::StagingScope& s;
         bool own;
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
@@ -1857,14 +1862,20 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step_deferred_miss
         prof.lap_gpu("moe.lm_head", kernels_.wait_completed_gpu_ms(cmd2));
     } else {
         ++miss_free_streak_;
-        ExpertCache& cache = pool_->expert_cache();
         for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
             const RouterBuffers rb = deferred_router_buffers(l);
             const auto* gid = reinterpret_cast<const std::uint32_t*>(
                 static_cast<const std::uint8_t*>(scratch_.contents()) + rb.topk_ids);
-            for (std::uint32_t kk = 0; kk < cfg_.top_k_experts; ++kk) {
-                (void)cache.lookup(expert_key(l, gid[kk]));
-            }
+            LayerPlacementRequest req;
+            req.layer = l;
+            req.routed_experts = std::span<const std::uint32_t>(gid, cfg_.top_k_experts);
+            req.mode = PlacementMode::ModeBDecode;
+            req.verify_policy = VerifyAdmissionPolicy::AdmitAll;
+            req.ring_slots = 0u;
+            req.allow_admission = true;
+            req.deduplicate = false;
+            req.admit_misses_to_cache = false;
+            (void)residency_.place_layer(req);
         }
     }
     if (want_tap) {
@@ -1896,7 +1907,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
     if (use_deferred) {
         return decode_step_deferred_miss(token_id, pos, state, top_k);
     }
-    const std::uint64_t misses_before = pool_->expert_cache().stats().misses;
+    const std::uint64_t misses_before = residency_.stats().misses;
     const std::uint32_t slot = decode_slot_ & 1u;
     decode_slot_ ^= 1u;
     auto* ids = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(scratch_.contents()) +
@@ -1959,7 +1970,7 @@ std::span<const metal::TopKCandidate> Gemma4MoeRunner::decode_step(std::int32_t 
         hidden_tap_->commit_range(pos, 1u);
     }
     state.current_seq_len = pos + 1u;
-    if (pool_->expert_cache().stats().misses == misses_before) {
+    if (residency_.stats().misses == misses_before) {
         ++miss_free_streak_;
     } else {
         miss_free_streak_ = 0;
@@ -2246,29 +2257,27 @@ std::size_t Gemma4MoeRunner::admit_accepted_verify_experts(std::uint32_t accepte
         return 0u;
     }
     std::size_t admitted = 0u;
-    ExpertCache& cache = pool_->expert_cache();
     const std::size_t count = static_cast<std::size_t>(rows) * cfg_.top_k_experts;
+    std::vector<std::uint32_t> valid_ids;
+    valid_ids.reserve(count);
     for (std::uint32_t l = 0; l < verify_routed_ids_.size(); ++l) {
         const auto& routed = verify_routed_ids_[l];
         if (routed.size() < count) {
             continue;
         }
-        std::vector<ExpertLoadItem> items;
+        valid_ids.clear();
         for (std::size_t i = 0; i < count; ++i) {
-            const std::uint32_t expert_id = routed[i];
-            if (expert_id >= cfg_.n_experts) {
-                continue;
-            }
-            const std::uint64_t key = expert_key(l, expert_id);
-            if (cache.contains(key)) {
-                (void)cache.lookup(key);
-                continue;
-            }
-            if (const auto slot = cache.insert(key); slot.has_value()) {
-                items.push_back({expert_id, 0u, *slot});
+            if (routed[i] < cfg_.n_experts) {
+                valid_ids.push_back(routed[i]);
             }
         }
-        if (!items.empty()) {
+        const auto loads = residency_.admit_accepted_with_slots(l, valid_ids);
+        if (!loads.empty()) {
+            std::vector<ExpertLoadItem> items;
+            items.reserve(loads.size());
+            for (const auto& m : loads) {
+                items.push_back({m.expert_id, m.pool_id, m.slot_index});
+            }
             auto batch = submit_expert_loads(l, items, 0u);
             batch.wait();
             admitted += items.size();
