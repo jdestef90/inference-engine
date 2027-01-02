@@ -13,6 +13,7 @@ target_sources(m1infer_core
     ane_bundle.cpp
     prefix_cache.cpp
     prefix_pool.cpp
+    prefix_state.cpp
     prefix_store.cpp
     ram_resident_loader.cpp
     qwen35_tokenizer.cpp

@@ -329,8 +329,8 @@ m1infer_add_test(test_weight_pack
   SOURCES test_weight_pack.cpp
   LIBS m1infer::weights)
 
-m1infer_add_test(test_prefix_cache
-  SOURCES test_prefix_cache.cpp
+m1infer_add_test(test_prefix_state
+  SOURCES test_prefix_state.cpp
   LIBS m1infer::core)
 
 m1infer_add_test(test_prefix_store

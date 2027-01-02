@@ -9,7 +9,7 @@
 #include <m1infer/core/gemma4moe_runner.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/ple_table_cache.hpp>
-#include <m1infer/core/prefix_store.hpp>
+#include <m1infer/core/prefix_state.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
@@ -548,16 +548,15 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                               static_cast<unsigned long long>(st.misses), st.hit_rate());
                 return std::string(buf);
             };
-            // The Prefix Store must outlive the runner: the runner-owned
-            // Prefix State pool flushes to it in its destructor.
-            std::unique_ptr<m1infer::core::PrefixStore> prefix_store_holder;
+            // Store config used once the runner-owned PrefixPool is wrapped by
+            // PrefixState below (flushed & detached before runner teardown).
+            m1infer::core::PrefixStateStoreConfig q4_store_cfg;
             if (q4_prefix_mode) {
-                m1infer::core::PrefixStoreConfig ps_cfg;
-                if (!ps_dir.empty()) ps_cfg.store_dir = ps_dir;
-                ps_cfg.max_bytes =
+                if (!ps_dir.empty()) q4_store_cfg.store_dir = ps_dir;
+                q4_store_cfg.max_bytes =
                     static_cast<std::uint64_t>(ps_gib * 1024.0 * 1024.0 * 1024.0);
-                prefix_store_holder =
-                    std::make_unique<m1infer::core::PrefixStore>(ps_cfg);
+                q4_store_cfg.model_file_fingerprint =
+                    m1infer::core::PrefixState::compute_model_fingerprint(model_path);
             }
             int rc = 0;
             {
@@ -784,13 +783,17 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         load_ms, stats_line);
                 } else {
                     // Warm Prefix / PrefixStore / Sub-agent handoff (#99) over
-                    // the runner-owned Qwen4ExpPrefixPool: the same Prefix State
-                    // path serve uses (flush, restore, checkpoints, KV Pages).
+                    // the runner-owned pool wrapped by PrefixState.
                     auto& ppool = runner.prefix_pool();
-                    auto& pstore = *prefix_store_holder;
-                    ppool.attach_prefix_store(
-                        &pstore,
-                        m1infer::core::PrefixStore::compute_model_fingerprint(model_path));
+                    auto pstate = m1infer::core::PrefixState::wrap(&ppool, &ledger);
+                    pstate->open_store(q4_store_cfg);
+                    struct Q4StoreDetachGuard {
+                        m1infer::core::PrefixState* s;
+                        ~Q4StoreDetachGuard() {
+                            s->spill_all(false);
+                            s->detach_store();
+                        }
+                    } q4_store_guard{pstate.get()};
 
                     // Decode one turn through the runner's pinned decode
                     // continuation: the first decoded token pins the committed
@@ -926,22 +929,20 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
                         // 2. Spill the main prefix to the Prefix Store (timed, so
                         // the report carries spill duration next to restore).
-                        const auto stats_before = pstore.stats();
+                        const auto stats_before = pstate->metrics().store;
                         const auto spill_t0 = std::chrono::steady_clock::now();
-                        const std::size_t flushed = ppool.flush_to_prefix_store();
+                        const std::size_t flushed = pstate->spill_all(false);
                         const double prefix_spill_ms =
                             std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - spill_t0).count();
-                        const auto stats_flushed = pstore.stats();
+                        const auto stats_flushed = pstate->metrics().store;
                         const std::uint64_t spill_bytes =
                             stats_flushed.total_disk_bytes > stats_before.total_disk_bytes
                                 ? stats_flushed.total_disk_bytes - stats_before.total_disk_bytes
                                 : 0;
-                        const auto main_seg =
-                            pstore.find_best_match(ppool.prefix_store_scope(), main_prefix);
                         const std::uint64_t restore_bytes =
-                            main_seg.has_value() ? main_seg->total_file_size : 0;
-                        ppool.cache().clear();
+                            pstate->best_store_match_bytes(main_prefix);
+                        pstate->clear();
 
                         // 3. One sub-agent turn on a separate prompt.
                         m1infer::core::Qwen4ExpWarmResult sub_res;
@@ -953,7 +954,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         const double after_ttft = run_turn(
                             "handoff_main_after", main_after, 3, 0, warm_st, &after_res);
 
-                        const auto stats_after = pstore.stats();
+                        const auto stats_after = pstate->metrics().store;
                         std::cout << std::fixed << std::setprecision(2)
                                   << "subagent_handoff main_prefix_n=" << main_len
                                   << " suffix_n=" << suffix_len
@@ -1012,8 +1013,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
                         std::size_t flushed = 0;
                         if (prefix_store_restore) {
-                            flushed = ppool.flush_to_prefix_store();
-                            ppool.cache().clear(); // turn2 must restore from the store
+                            flushed = pstate->spill_all(/*clear_after=*/true); // turn2 must restore from the store
                         }
                         auto suffix = tokenizer.encode(branch_suffix, true);
                         if (!suffix.empty() &&
@@ -1034,9 +1034,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         const auto cold_gen = decode_cold(cold_st, turn2, cold_logits);
 
                         if (prefix_store_flush) {
-                            flushed = ppool.flush_to_prefix_store();
+                            flushed = pstate->spill_all(false);
                         }
-                        const auto ps_stats = pstore.stats();
+                        const auto ps_stats = pstate->metrics().store;
                         std::cout << std::fixed << std::setprecision(2)
                                   << "prefix_store restored="
                                   << (wres2.restored_from_prefix_store ? 1 : 0)
@@ -1151,22 +1151,19 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 // same PrefixPool + PrefixStore + eval_logits_f32_warm path
                 // serve uses (real_engine.cpp), with warm-vs-cold parity.
                 const bool use_store = prefix_store_flush || prefix_store_restore;
-                std::unique_ptr<m1infer::core::PrefixStore> pstore;
-                if (use_store) {
-                    m1infer::core::PrefixStoreConfig ps_cfg;
-                    if (!ps_dir.empty()) ps_cfg.store_dir = ps_dir;
-                    ps_cfg.max_bytes =
-                        static_cast<std::uint64_t>(ps_gib * 1024.0 * 1024.0 * 1024.0);
-                    pstore = std::make_unique<m1infer::core::PrefixStore>(ps_cfg);
-                }
                 const std::uint32_t seq_cap =
                     static_cast<std::uint32_t>(prompt_ids.size()) + max_tokens + 2048u;
                 const std::uint32_t pool_pages = ((seq_cap + 255u) / 256u) + 16u;
                 m1infer::core::Qwen35PrefixPool prefix_pool(moe_cfg, ledger, pool_pages, 0, kv_type);
-                if (pstore) {
-                    prefix_pool.attach_prefix_store(
-                        pstore.get(),
-                        m1infer::core::PrefixStore::compute_model_fingerprint(model_path));
+                auto pstate = m1infer::core::PrefixState::wrap(&prefix_pool, &ledger);
+                if (use_store) {
+                    m1infer::core::PrefixStateStoreConfig ps_cfg;
+                    if (!ps_dir.empty()) ps_cfg.store_dir = ps_dir;
+                    ps_cfg.max_bytes =
+                        static_cast<std::uint64_t>(ps_gib * 1024.0 * 1024.0 * 1024.0);
+                    ps_cfg.model_file_fingerprint =
+                        m1infer::core::PrefixState::compute_model_fingerprint(model_path);
+                    pstate->open_store(ps_cfg);
                 }
                 auto st = prefix_pool.create_active_state(seq_cap);
                 m1infer::core::Qwen3NextDraftSync warm_draft_sync;
@@ -1254,8 +1251,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
                 std::size_t flushed = 0;
                 if (prefix_store_restore) {
-                    flushed = prefix_pool.flush_to_prefix_store();
-                    prefix_pool.cache().clear(); // turn2 must restore from PrefixStore
+                    flushed = pstate->spill_all(/*clear_after=*/true); // turn2 must restore from PrefixStore
                 }
                 auto suffix = tokenizer.encode(branch_suffix, true);
                 if (!suffix.empty() && suffix.front() == tokenizer.bos_token_id()) {
@@ -1297,9 +1293,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                               << "); refusing to pass a silently cold run\n";
                     ok = false;
                 }
-                if (prefix_store_flush) flushed = prefix_pool.flush_to_prefix_store();
-                if (pstore) {
-                    const auto ps = pstore->stats();
+                if (prefix_store_flush) flushed = pstate->spill_all(false);
+                if (use_store) {
+                    const auto ps = pstate->metrics().store;
                     std::cout << "prefix_store cache_n=" << wres2.cache_n
                               << " flushed=" << flushed
                               << " store_segments=" << ps.segment_count
@@ -1748,22 +1744,19 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     // same PrefixPool + PrefixStore + eval_logits_f32_warm path
                     // serve uses (real_engine.cpp), with warm-vs-cold parity.
                     const bool use_store = prefix_store_flush || prefix_store_restore;
-                    std::unique_ptr<m1infer::core::PrefixStore> pstore;
-                    if (use_store) {
-                        m1infer::core::PrefixStoreConfig ps_cfg;
-                        if (!ps_dir.empty()) ps_cfg.store_dir = ps_dir;
-                        ps_cfg.max_bytes =
-                            static_cast<std::uint64_t>(ps_gib * 1024.0 * 1024.0 * 1024.0);
-                        pstore = std::make_unique<m1infer::core::PrefixStore>(ps_cfg);
-                    }
                     const std::uint32_t seq_cap =
                         static_cast<std::uint32_t>(prompt_ids.size()) + max_tokens + 2048u;
                     const std::uint32_t pool_pages = ((seq_cap + 255u) / 256u) + 16u;
                     m1infer::core::Gemma4PrefixPool prefix_pool(gemma_cfg, ledger, pool_pages, 0, kv_type);
-                    if (pstore) {
-                        prefix_pool.attach_prefix_store(
-                            pstore.get(),
-                            m1infer::core::PrefixStore::compute_model_fingerprint(model_path));
+                    auto pstate = m1infer::core::PrefixState::wrap(&prefix_pool, &ledger);
+                    if (use_store) {
+                        m1infer::core::PrefixStateStoreConfig ps_cfg;
+                        if (!ps_dir.empty()) ps_cfg.store_dir = ps_dir;
+                        ps_cfg.max_bytes =
+                            static_cast<std::uint64_t>(ps_gib * 1024.0 * 1024.0 * 1024.0);
+                        ps_cfg.model_file_fingerprint =
+                            m1infer::core::PrefixState::compute_model_fingerprint(model_path);
+                        pstate->open_store(ps_cfg);
                     }
                     auto st = prefix_pool.create_active_state(seq_cap);
                     auto gen_from = [&](const std::vector<float>& logits,
@@ -1814,8 +1807,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
                     std::size_t flushed = 0;
                     if (prefix_store_restore) {
-                        flushed = prefix_pool.flush_to_prefix_store();
-                        prefix_pool.cache().clear(); // turn2 must restore from PrefixStore
+                        flushed = pstate->spill_all(/*clear_after=*/true); // turn2 must restore from PrefixStore
                     }
                     auto suffix = tokenizer.encode(branch_suffix, true);
                     if (!suffix.empty() && suffix.front() == tokenizer.bos_token_id()) {
@@ -1857,9 +1849,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                                   << "); refusing to pass a silently cold run\n";
                         ok = false;
                     }
-                    if (prefix_store_flush) flushed = prefix_pool.flush_to_prefix_store();
-                    if (pstore) {
-                        const auto ps = pstore->stats();
+                    if (prefix_store_flush) flushed = pstate->spill_all(false);
+                    if (use_store) {
+                        const auto ps = pstate->metrics().store;
                         std::cout << "prefix_store cache_n=" << wres2.cache_n
                                   << " flushed=" << flushed
                                   << " store_segments=" << ps.segment_count
@@ -2367,21 +2359,18 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
             if (use_warm) {
                 const bool use_store = prefix_store_flush || prefix_store_restore;
-                std::unique_ptr<m1infer::core::PrefixStore> pstore;
-                if (use_store) {
-                    m1infer::core::PrefixStoreConfig ps_cfg;
-                    if (!ps_dir.empty()) ps_cfg.store_dir = ps_dir;
-                    ps_cfg.max_bytes = static_cast<std::uint64_t>(
-                        ps_gib * 1024.0 * 1024.0 * 1024.0);
-                    pstore = std::make_unique<m1infer::core::PrefixStore>(ps_cfg);
-                }
                 const std::uint32_t pool_pages = ((seq_cap + 255u) / 256u) + 16u;
                 m1infer::core::Gemma4PrefixPool prefix_pool(
                     grunner.config(), ledger, pool_pages, 0, kv_type);
-                if (pstore) {
-                    prefix_pool.attach_prefix_store(
-                        pstore.get(),
-                        m1infer::core::PrefixStore::compute_model_fingerprint(model_path));
+                auto pstate = m1infer::core::PrefixState::wrap(&prefix_pool, &ledger);
+                if (use_store) {
+                    m1infer::core::PrefixStateStoreConfig ps_cfg;
+                    if (!ps_dir.empty()) ps_cfg.store_dir = ps_dir;
+                    ps_cfg.max_bytes = static_cast<std::uint64_t>(
+                        ps_gib * 1024.0 * 1024.0 * 1024.0);
+                    ps_cfg.model_file_fingerprint =
+                        m1infer::core::PrefixState::compute_model_fingerprint(model_path);
+                    pstate->open_store(ps_cfg);
                 }
                 auto st = prefix_pool.create_active_state(seq_cap);
 
@@ -2437,9 +2426,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 ok = cos_sim >= 0.999 && exact == n_cmp;
 
                 std::size_t flushed = 0;
-                if (prefix_store_flush) flushed = prefix_pool.flush_to_prefix_store();
-                if (pstore) {
-                    const auto ps = pstore->stats();
+                if (prefix_store_flush) flushed = pstate->spill_all(false);
+                if (use_store) {
+                    const auto ps = pstate->metrics().store;
                     std::cout << "prefix_store cache_n=" << wres2.cache_n
                               << " flushed=" << flushed
                               << " store_segments=" << ps.segment_count
@@ -2522,14 +2511,13 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                              "--prefix-store-flush/--prefix-store-restore\n";
                 return 2;
             }
-            m1infer::core::PrefixStoreConfig ps_cfg;
+            m1infer::core::PrefixStateStoreConfig ps_cfg;
             if (!ps_dir.empty()) {
                 ps_cfg.store_dir = ps_dir;
             }
             ps_cfg.max_bytes = static_cast<std::uint64_t>(ps_gib * 1024.0 * 1024.0 * 1024.0);
-            m1infer::core::PrefixStore pstore(ps_cfg);
-            const std::uint64_t model_fp =
-                m1infer::core::PrefixStore::compute_model_fingerprint(model_path);
+            ps_cfg.model_file_fingerprint =
+                m1infer::core::PrefixState::compute_model_fingerprint(model_path);
 
             auto sample_from_logits = [&](const std::vector<float>& logits,
                                           std::span<const std::int32_t> ctx,
@@ -2595,7 +2583,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
                 m1infer::core::Qwen35PrefixPool prefix_pool(
                     runner.config(), ledger, pool_pages, max_ram_bytes, kv_type);
-                prefix_pool.attach_prefix_store(&pstore, model_fp);
+                auto pstate = m1infer::core::PrefixState::wrap(&prefix_pool, &ledger);
+                pstate->open_store(ps_cfg);
 
                 std::vector<std::int32_t> branch_a(branch_len);
                 for (std::uint32_t i = 0; i < branch_len; ++i) {
@@ -2607,12 +2596,11 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 }
 
                 // Populate branch_a KV pages and SSM checkpoint deterministically.
-                auto& cache = prefix_pool.cache();
-                auto m_a = cache.lookup(branch_a);
-                auto p_a = cache.begin_branch_write(branch_a, m_a);
+                auto lease_a = pstate->acquire(branch_a, /*branch_id=*/1);
+                const auto pt_a = lease_a.page_table();
                 auto kv_view = prefix_pool.kv_pool_view();
                 for (std::uint32_t pi = 0; pi < branch_pages; ++pi) {
-                    const std::uint32_t pid = p_a.page_table[pi];
+                    const std::uint32_t pid = pt_a[pi];
                     for (std::uint32_t l = 0; l < n_attn; ++l) {
                         auto* kp = static_cast<std::uint8_t*>(kv_view.k_pools[l]) +
                                    static_cast<std::size_t>(pid) * page_bytes_per_layer;
@@ -2632,24 +2620,25 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     }
                 }
                 const auto expected_cp_blobs = cp_a.layer_blobs;
-                cache.commit_branch_write(p_a.pin_handle, branch_a, p_a, /*branch_id=*/1, {std::move(cp_a)});
+                lease_a.record_checkpoint(std::move(cp_a));
+                lease_a.commit(branch_a);
 
                 // Commit competing branch_b -> evicts branch_a's active tip to PrefixStore.
-                auto m_b = cache.lookup(branch_b);
-                auto p_b = cache.begin_branch_write(branch_b, m_b);
+                auto lease_b = pstate->acquire(branch_b, /*branch_id=*/2);
                 auto cp_b = prefix_pool.capture_checkpoint(
                     st_tmp, m1infer::core::CheckpointKind::TurnTip, 512, /*branch_id=*/2);
-                cache.commit_branch_write(p_b.pin_handle, branch_b, p_b, /*branch_id=*/2, {std::move(cp_b)});
+                lease_b.record_checkpoint(std::move(cp_b));
+                lease_b.commit(branch_b);
 
-                const auto after_evict = cache.lookup(branch_a);
-                const auto cache_st = cache.stats();
+                const auto after_evict = pstate->lookup(branch_a);
+                const auto cache_st = pstate->metrics().cache;
                 std::cout << "bench64k cache_n_after_evict=" << after_evict.cache_n
                           << " tip_spills=" << cache_st.tip_spills << "\n";
 
                 double restore_ms = 0.0;
                 const bool restored = prefix_pool.try_restore_from_prefix_store(
                     branch_a, /*branch_id=*/1, &restore_ms);
-                const auto after_restore = cache.lookup(branch_a);
+                const auto after_restore = pstate->lookup(branch_a);
 
                 bool bit_exact = restored &&
                                  (after_evict.cache_n == 0) &&
@@ -2714,7 +2703,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
                 m1infer::core::Qwen35PrefixPool prefix_pool(
                     runner.config(), ledger, pool_pages, max_ram_bytes, kv_type);
-                prefix_pool.attach_prefix_store(&pstore, model_fp);
+                auto pstate = m1infer::core::PrefixState::wrap(&prefix_pool, &ledger);
+                pstate->open_store(ps_cfg);
                 auto st = prefix_pool.create_active_state(branch_len + 2048u);
 
                 std::vector<std::int32_t> branch_a(branch_len);
@@ -2741,7 +2731,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 std::vector<std::int32_t> ref_gen;
                 {
                     auto ref_st = prefix_pool.create_active_state(branch_len + 2048u);
-                    const auto a_match = prefix_pool.cache().lookup(branch_a);
+                    const auto a_match = pstate->lookup(branch_a);
                     auto* ref_pt = static_cast<std::uint32_t*>(ref_st.page_table_buf.contents());
                     for (std::uint32_t p = 0; p < a_match.page_table.size(); ++p) {
                         ref_pt[p] = a_match.page_table[p];
@@ -2760,8 +2750,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 // 3. Run competing 512-token branch_b -> forces eviction of branch_a's active tip.
                 (void)runner.prefill_warm(branch_b, prefix_pool, st, {.branch_id = 2});
 
-                const auto after_evict = prefix_pool.cache().lookup(branch_a);
-                const auto cache_st = prefix_pool.cache().stats();
+                const auto after_evict = pstate->lookup(branch_a);
+                const auto cache_st = pstate->metrics().cache;
                 std::cout << "evict_check cache_n_after_evict=" << after_evict.cache_n
                           << " tip_spills=" << cache_st.tip_spills
                           << " page_evictions=" << cache_st.page_evictions << "\n";
@@ -2817,7 +2807,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
             const std::uint32_t pool_pages = ((seq_cap + 255u) / 256u) + 8u;
             m1infer::core::Qwen35PrefixPool prefix_pool(
                 runner.config(), ledger, pool_pages, /*max_ram_bytes=*/0, kv_type);
-            prefix_pool.attach_prefix_store(&pstore, model_fp);
+            auto pstate = m1infer::core::PrefixState::wrap(&prefix_pool, &ledger);
+            pstate->open_store(ps_cfg);
             auto st = prefix_pool.create_active_state(seq_cap);
 
             m1infer::core::WarmPrefillResult wres;
@@ -2835,9 +2826,9 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
             std::size_t flushed = 0;
             if (prefix_store_flush) {
-                flushed = prefix_pool.flush_to_prefix_store();
+                flushed = pstate->spill_all(false);
             }
-            const auto ps_stats = pstore.stats();
+            const auto ps_stats = pstate->metrics().store;
             std::cout << std::fixed << std::setprecision(2)
                       << "prefix_store restored=" << (wres.restored_from_prefix_store ? 1 : 0)
                       << " cache_n=" << wres.cache_n
@@ -2908,17 +2899,16 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
                 m1infer::core::Qwen35PrefixPool prefix_pool(
                     runner.config(), ledger, pool_pages, /*max_ram_bytes=*/0, kv_type);
-                m1infer::core::PrefixStoreConfig ps_cfg;
+                auto pstate = m1infer::core::PrefixState::wrap(&prefix_pool, &ledger);
+                m1infer::core::PrefixStateStoreConfig ps_cfg;
                 if (!ps_dir.empty()) {
                     ps_cfg.store_dir = ps_dir;
                 }
                 ps_cfg.max_bytes =
                     static_cast<std::uint64_t>(ps_gib * 1024.0 * 1024.0 * 1024.0);
-                m1infer::core::PrefixStore pstore(ps_cfg);
-                prefix_pool.attach_prefix_store(
-                    &pstore,
-                    m1infer::core::PrefixStore::compute_model_fingerprint(model_path));
-                const auto scope = prefix_pool.prefix_store_scope();
+                ps_cfg.model_file_fingerprint =
+                    m1infer::core::PrefixState::compute_model_fingerprint(model_path);
+                pstate->open_store(ps_cfg);
 
                 std::vector<std::int32_t> main_prefix(main_len);
                 for (std::uint32_t i = 0; i < main_len; ++i) {
@@ -2987,21 +2977,20 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
                 // 2. Spill the main prefix to the Prefix Store (timed, so the
                 // report carries spill duration next to restore duration).
-                const auto stats_before = pstore.stats();
+                const auto stats_before = pstate->metrics().store;
                 const auto spill_t0 = std::chrono::steady_clock::now();
-                const std::size_t flushed = prefix_pool.flush_to_prefix_store();
+                const std::size_t flushed = pstate->spill_all(false);
                 const double prefix_spill_ms =
                     std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - spill_t0).count();
-                const auto stats_flushed = pstore.stats();
+                const auto stats_flushed = pstate->metrics().store;
                 const std::uint64_t spill_bytes =
                     stats_flushed.total_disk_bytes > stats_before.total_disk_bytes
                         ? stats_flushed.total_disk_bytes - stats_before.total_disk_bytes
                         : 0;
-                const auto main_seg = pstore.find_best_match(scope, main_prefix);
                 const std::uint64_t restore_bytes =
-                    main_seg.has_value() ? main_seg->total_file_size : 0;
-                prefix_pool.cache().clear();
+                    pstate->best_store_match_bytes(main_prefix);
+                pstate->clear();
 
                 // 3. One sub-agent turn on a separate prompt: cold prefill + short decode.
                 m1infer::core::WarmPrefillResult sub_res;
@@ -3013,7 +3002,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 const double after_ttft = run_turn("handoff_main_after", main_after, 3, 0,
                                                    warm_st, &after_res);
 
-                const auto stats_after = pstore.stats();
+                const auto stats_after = pstate->metrics().store;
                 std::cout << std::fixed << std::setprecision(2)
                           << "subagent_handoff main_prefix_n=" << main_len
                           << " suffix_n=" << suffix_len
