@@ -44,6 +44,19 @@
 namespace m1infer::server {
 namespace {
 
+template <typename Runner>
+core::ExpertCacheSnapshot read_expert_cache_stats(const Runner& runner) {
+    if constexpr (requires { runner.snapshot(); }) {
+        const auto cs = runner.snapshot().expert_cache;
+        return core::ExpertCacheSnapshot{cs.hits, cs.misses, true};
+    } else if constexpr (requires { runner.expert_cache_stats(); }) {
+        const auto& cs = runner.expert_cache_stats();
+        return core::ExpertCacheSnapshot{cs.hits, cs.misses, true};
+    } else {
+        return {};
+    }
+}
+
 // Logs the exact DFlash 2 companion MemoryLedger carve-out and the remaining
 // Expert Cache capacity after ExpertStreamedModelPool::load (#333). Starvation
 // of the cache is logged at warn level so --draft-model's cost is visible.
@@ -520,7 +533,7 @@ struct Qwen35Traits {
         views.output_buf = out_w.mtl_buffer;
         views.output_offset = out_w.offset;
         views.output_type = out_w.qtype;
-        views.vocab_size = moe_runner.vocab_size();
+        views.vocab_size = moe_runner.config().vocab_size;
         views.d_model = moe_runner.config().d_model;
 
         // Release pre-reservation right before exact runner + tap allocations
@@ -758,11 +771,9 @@ struct Gemma4Traits {
         spec.reset(generated.back(), prompt_len, runner.last_h_nextn_f16());
 
         std::function<core::ExpertCacheSnapshot()> cache_snapshot_fn;
-        if constexpr (requires { runner.expert_cache_stats(); }) {
-            cache_snapshot_fn = [&runner]() {
-                const auto& cs = runner.expert_cache_stats();
-                return core::ExpertCacheSnapshot{cs.hits, cs.misses, true};
-            };
+        if constexpr (requires { runner.snapshot(); } ||
+                      requires { runner.expert_cache_stats(); }) {
+            cache_snapshot_fn = [&runner]() { return read_expert_cache_stats(runner); };
         }
         Gemma4MtpTurnAdapter<PrefixPool> turn_adapter(
             spec, prefix_pool, state, prompt_len, generated, std::move(cache_snapshot_fn));
@@ -948,7 +959,7 @@ struct Gemma4Traits {
             spec.reset(prompt_ids, generated.back());
 
             DFlash2TurnAdapter turn_adapter(spec, state, [&runner]() {
-                const auto cs = runner.expert_cache_stats();
+                const auto cs = runner.snapshot().expert_cache;
                 return core::ExpertCacheSnapshot{cs.hits, cs.misses, true};
             });
             const core::SpeculativeTurnConfig turn_cfg = make_step_turn_config(
@@ -1663,14 +1674,13 @@ private:
                     dl.hit_length, dl.budget_cut);
                 ran_mtp_ = ran;
                 if (!ran) {
-                    if constexpr (requires {
-                                      owner_.extra_.baseline_expert_cache_hit_rate;
-                                      owner_.moe_runner_->expert_cache_stats();
-                                  }) {
-                        const auto& cs = owner_.moe_runner_->expert_cache_stats();
-                        cache_hits_at_plain_begin_ = cs.hits;
-                        cache_misses_at_plain_begin_ = cs.misses;
-                        tracking_plain_moe_decode_ = true;
+                    if constexpr (requires { owner_.extra_.baseline_expert_cache_hit_rate; }) {
+                        const auto cs = read_expert_cache_stats(*owner_.moe_runner_);
+                        if (cs.valid) {
+                            cache_hits_at_plain_begin_ = cs.hits;
+                            cache_misses_at_plain_begin_ = cs.misses;
+                            tracking_plain_moe_decode_ = true;
+                        }
                     }
                 }
                 return ran;
@@ -1688,16 +1698,15 @@ private:
 
         void finish(bool aborted, std::span<const std::int32_t> recent_tokens) override {
             if (!aborted && tracking_plain_moe_decode_ && !ran_mtp_ && owner_.moe_runner_) {
-                if constexpr (requires {
-                                  owner_.extra_.baseline_expert_cache_hit_rate;
-                                  owner_.moe_runner_->expert_cache_stats();
-                              }) {
-                    const auto& cs = owner_.moe_runner_->expert_cache_stats();
-                    const std::uint64_t dh = cs.hits - cache_hits_at_plain_begin_;
-                    const std::uint64_t dm = cs.misses - cache_misses_at_plain_begin_;
-                    if (dh + dm > 0) {
-                        owner_.extra_.baseline_expert_cache_hit_rate =
-                            static_cast<double>(dh) / static_cast<double>(dh + dm);
+                if constexpr (requires { owner_.extra_.baseline_expert_cache_hit_rate; }) {
+                    const auto cs = read_expert_cache_stats(*owner_.moe_runner_);
+                    if (cs.valid) {
+                        const std::uint64_t dh = cs.hits - cache_hits_at_plain_begin_;
+                        const std::uint64_t dm = cs.misses - cache_misses_at_plain_begin_;
+                        if (dh + dm > 0) {
+                            owner_.extra_.baseline_expert_cache_hit_rate =
+                                static_cast<double>(dh) / static_cast<double>(dh + dm);
+                        }
                     }
                 }
             }

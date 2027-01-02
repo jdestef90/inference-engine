@@ -6,6 +6,7 @@
 #include <m1infer/core/hidden_state_tap.hpp>
 #include <m1infer/core/joined_phase_sampler.hpp>
 #include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/moe_runner_snapshot.hpp>
 #include <m1infer/core/moe_topk_pruning.hpp>
 #include <m1infer/core/prefix_cache.hpp>
 #include <m1infer/core/prefill_runner.hpp>
@@ -71,54 +72,20 @@ public:
     Qwen35MoeRunner& operator=(const Qwen35MoeRunner&) = delete;
 
     const Qwen35Config& config() const { return cfg_; }
-    // Per-layer expert slot layout + quant types (finding #3: layers may
-    // differ; dispatch uses these, never the first layer's extents).
-    const ExpertLayerLayout& layer_expert_layout(std::uint32_t layer) const {
-        return layers_.at(layer).expert_layout;
-    }
     std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
     void set_max_chunk_tokens(std::uint32_t chunk_tokens);
-    // Lifecycle hooks used by the shared Warm Prefix Turn (warm_turn.hpp).
-    std::uint32_t vocab_size() const { return cfg_.vocab_size; }
-    void run_lm_head_wait(std::uint32_t token_row_idx);
+
+    // Unified telemetry and Memory Ledger snapshot (#415, #419).
+    MoeRunnerSnapshot snapshot() const;
+
     // Batched LM head + GPU top-k across hidden rows [0..n_rows-1] in a
     // single command buffer (reads output.weight once instead of n_rows times).
     std::vector<metal::TopKCandidate> topk_verify_rows(std::uint32_t n_rows,
                                                        std::uint32_t top_k);
     std::vector<std::int32_t> greedy_verify_rows(std::uint32_t n_rows);
-    const float* logits_ptr() const;
-    std::uint64_t scratch_reserved_bytes() const { return scratch_reserved_; }
-    void* scratch_heap() const { return scratch_.native_heap(); }
-    void* hidden_buffer() const { return scratch_.native_buffer(); }
-    std::size_t hidden_offset() const { return off_hidden_; }
-    const ExpertCache::Stats& expert_cache_stats() const { return pool_->expert_cache().stats(); }
-    // Number of decode tokens whose optimistic single-command-buffer pass was
-    // discarded because a routed expert was non-resident (#123). Zero on a
-    // fully warm decode; the fallback re-runs the token through the classic
-    // per-layer miss path.
-    std::uint32_t deferred_miss_fallbacks() const { return deferred_miss_fallbacks_; }
-    // Number of decode tokens that took the optimistic single-command-buffer
-    // pass (whether or not it later fell back). The miss-heavy steady-state
-    // test asserts this stays at zero when the cache cannot hold the working
-    // set, i.e. the deferred path is never attempted where it cannot pay.
-    std::uint32_t deferred_miss_passes() const { return deferred_miss_passes_; }
-    // Expert-I/O pipeline bookkeeping (#159): every drain of a submitted load
-    // batch, and how often that drain had to block (the batch's shared event
-    // had not been consumed by the GPU yet). In the pipelined miss path the
-    // GPU is the only waiter, so blocking drains stay at zero.
-    std::uint64_t io_drains() const { return io_drains_; }
-    std::uint64_t io_blocking_drains() const { return io_blocking_drains_; }
-    // Number of medium/multi-token Mode-B miss layers that overlapped Wave 1
-    // cached routed experts with Wave 2 async streaming/repacking (#363).
-    std::uint64_t mode_b_split_wave_dispatches() const { return mode_b_split_wave_dispatches_; }
-    // Number of Mode-A gather-GEMM dispatches using SoA vs AoS Prefill Staging
-    // Ring layout (#373).
-    std::uint64_t mode_a_staging_soa_dispatches() const noexcept {
-        return mode_a_staging_soa_dispatches_;
-    }
-    std::uint64_t mode_a_staging_aos_dispatches() const noexcept {
-        return mode_a_staging_aos_dispatches_;
-    }
+    // Runs the LM head for one hidden row and waits for completion, returning
+    // the resulting vocab logits view (valid until the next runner call).
+    std::span<const float> verify_logits_row(std::uint32_t token_row_idx);
 
     // Shared speculative-verify GDN rollback seam (#239).
     // Lazily allocated: 0 bytes and 0 decode overhead when inactive.
@@ -155,8 +122,8 @@ public:
 
     // Batched speculative verify forward (M = K + 1 <= max_chunk_tokens_) at
     // `start_pos` using Mode B decode math (prefill_math=false). Leaves hidden
-    // states [0..M-1] in scratch so callers can invoke run_lm_head_wait(row)
-    // and logits_ptr() per row with early exit on first rejection.
+    // states [0..M-1] in scratch so callers can invoke verify_logits_row(row),
+    // topk_verify_rows(...), or greedy_verify_rows(...) with early exit.
     // When `no_admit` is true (#302), expert misses stream through the Prefill
     // Staging Ring without mutating the Expert Cache (no inserts, evictions,
     // LRU/frequency updates, or hit/miss stat pollution).
@@ -175,13 +142,6 @@ public:
     // `forward_verify_batch(..., record_replay=true)` pass (#302/#304).
     std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens);
 
-    // Admits experts routed by accepted tokens into the Expert Cache using
-    // normal residency semantics after a no-admit verify pass (#302).
-    std::size_t admit_accepted_experts(std::uint32_t layer,
-                                       std::span<const std::uint32_t> expert_ids) {
-        return m1infer::core::admit_accepted_experts(pool_->expert_cache(), layer, expert_ids);
-    }
-
     std::vector<float> eval_logits_f32(std::span<const std::int32_t> tokens,
                                        ActivePrefixState& state, std::uint32_t start_pos = 0);
 
@@ -191,6 +151,20 @@ public:
                                             WarmPrefillResult* out_result = nullptr);
 
 private:
+    // Internal layout/buffer/stage helpers kept private (#419).
+    const ExpertLayerLayout& layer_expert_layout(std::uint32_t layer) const {
+        return layers_.at(layer).expert_layout;
+    }
+    std::uint32_t vocab_size() const { return cfg_.vocab_size; }
+    void run_lm_head_wait(std::uint32_t token_row_idx);
+    const float* logits_ptr() const;
+    void* scratch_heap() const { return scratch_.native_heap(); }
+    void* hidden_buffer() const { return scratch_.native_buffer(); }
+    std::size_t hidden_offset() const { return off_hidden_; }
+    std::size_t admit_accepted_experts(std::uint32_t layer,
+                                       std::span<const std::uint32_t> expert_ids) {
+        return m1infer::core::admit_accepted_experts(pool_->expert_cache(), layer, expert_ids);
+    }
     struct LayerView {
         std::uint32_t layer_idx = 0;
         TensorSlice attn_norm;

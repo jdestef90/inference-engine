@@ -2646,6 +2646,26 @@ std::vector<std::int32_t> Qwen35MoeRunner::greedy_verify_rows(std::uint32_t n_ro
     return out;
 }
 
+MoeRunnerSnapshot Qwen35MoeRunner::snapshot() const {
+    MoeRunnerSnapshot snap;
+    snap.scratch_bytes = scratch_reserved_;
+    populate_moe_snapshot_common(snap, pool_, ledger_);
+    snap.io_drains = io_drains_;
+    snap.io_blocking_drains = io_blocking_drains_;
+    snap.deferred_miss_passes = deferred_miss_passes_;
+    snap.deferred_miss_fallbacks = deferred_miss_fallbacks_;
+    snap.mode_b_split_wave_dispatches = mode_b_split_wave_dispatches_;
+    snap.mode_a_staging_soa_dispatches = mode_a_staging_soa_dispatches_;
+    snap.mode_a_staging_aos_dispatches = mode_a_staging_aos_dispatches_;
+    snap.qwen35 = Qwen35MoeDiagnostics{replay_rollback_.storage_bytes()};
+    return snap;
+}
+
+std::span<const float> Qwen35MoeRunner::verify_logits_row(std::uint32_t token_row_idx) {
+    run_lm_head_wait(token_row_idx);
+    return std::span<const float>(logits_ptr(), cfg_.vocab_size);
+}
+
 const float* Qwen35MoeRunner::logits_ptr() const {
     return reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);

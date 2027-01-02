@@ -521,7 +521,7 @@ int main(int argc, char** argv) {
             ++pos;
         }
 
-        const auto before = runner.expert_cache_stats();
+        const auto before = runner.snapshot().expert_cache;
         std::vector<double> times;
         times.reserve(static_cast<std::size_t>(n_verify));
         for (int i = 0; i < n_verify; ++i) {
@@ -534,7 +534,7 @@ int main(int argc, char** argv) {
             times.push_back(ms);
             pos += m;
         }
-        const auto after = runner.expert_cache_stats();
+        const auto after = runner.snapshot().expert_cache;
 
         VerifyRow row;
         row.m = m;

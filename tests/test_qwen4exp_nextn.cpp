@@ -660,8 +660,9 @@ TEST_CASE("Qwen4ExpMetalRunner eval_logits_and_streams_f32 matches eval_logits_f
         }
     }
 
-    const auto& stats = runner.expert_cache_stats();
-    CHECK(stats.hits + stats.misses > 0);
+    const auto snap = runner.snapshot();
+    CHECK(snap.invariants_ok());
+    CHECK(snap.expert_cache.hits + snap.expert_cache.misses > 0);
 }
 
 TEST_CASE("AdaptiveDraftController: default K=2, step-down, probe-up, and reset") {

@@ -362,6 +362,35 @@ std::size_t Qwen4ExpMetalRunner::attn_owned_scratch_bytes() const {
     return attn_layer_ ? attn_layer_->owned_scratch_bytes() : 0;
 }
 
+MoeRunnerSnapshot Qwen4ExpMetalRunner::snapshot() const {
+    MoeRunnerSnapshot snap;
+    snap.scratch_bytes = static_cast<std::uint64_t>(scratch_.size());
+    populate_moe_snapshot_common(snap, pool_, ledger_);
+    snap.deferred_miss_passes = deferred_miss_passes_;
+    snap.deferred_miss_fallbacks = deferred_miss_fallbacks_;
+    snap.mode_b_split_wave_dispatches = mode_b_split_wave_dispatches_;
+    snap.mode_a_staging_soa_dispatches = mode_a_staging_soa_dispatches_;
+    snap.mode_a_staging_aos_dispatches = mode_a_staging_aos_dispatches_;
+
+    Qwen4ExpDiagnostics q4;
+    q4.ple_owned_weight_bytes = static_cast<std::uint64_t>(ple_owned_weight_bytes());
+    q4.ssm_owned_scratch_bytes = static_cast<std::uint64_t>(ssm_owned_scratch_bytes());
+    q4.attn_owned_scratch_bytes = static_cast<std::uint64_t>(attn_owned_scratch_bytes());
+    q4.gdn_owned_conv_scratch_bytes = static_cast<std::uint64_t>(gdn_.owned_conv_scratch_bytes());
+    q4.slot_table_gpu_bytes = static_cast<std::uint64_t>(slot_table_gpu_.size());
+    q4.deferred_router_bytes = static_cast<std::uint64_t>(deferred_router_buf_.size());
+    q4.ple_prefill_staging_reserved_bytes =
+        static_cast<std::uint64_t>(ple_staging_.ledger_reserved_bytes());
+    q4.ple_prefill_staging_allocations = ple_staging_.allocations();
+    q4.async_ple_gather_jobs = async_ple_gather_jobs_;
+    q4.ple_gather_sync_waits = ple_gather_sync_waits_;
+    q4.hc_buffer_count = hc_buffers_.size();
+    q4.indexer_buffer_count = indexer_weight_buffers_.size();
+    q4.all_experts_resident = all_experts_resident();
+    snap.qwen4exp = q4;
+    return snap;
+}
+
 void Qwen4ExpMetalRunner::load_weights() {
     output_weight_ = require_tensor(*pool_, "output.weight");
     if (const auto* emb_tv = pool_->find_tensor("token_embd.weight");

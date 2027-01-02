@@ -111,7 +111,7 @@ class Qwen3NextTargetBackendAdapter final : public Qwen3NextTargetBackend {
 public:
     Qwen3NextTargetBackendAdapter(Qwen35MoeRunner& runner, ActivePrefixState& state);
 
-    std::uint32_t vocab_size() const noexcept override { return runner_.vocab_size(); }
+    std::uint32_t vocab_size() const noexcept override { return runner_.config().vocab_size; }
     std::uint32_t current_seq_len() const noexcept override { return state_.current_seq_len; }
     void snapshot_state() override;
     void forward_verify_batch(std::span<const std::int32_t> tokens,

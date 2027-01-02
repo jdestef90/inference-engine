@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <concepts>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -33,6 +34,21 @@
 #include <vector>
 
 namespace m1infer::core {
+
+struct WarmLmHeadAccess {
+    template <typename Runner>
+    static void run_lm_head_wait(Runner& r, std::uint32_t token_row_idx) {
+        r.run_lm_head_wait(token_row_idx);
+    }
+    template <typename Runner>
+    static const float* logits_ptr(const Runner& r) {
+        return r.logits_ptr();
+    }
+    template <typename Runner>
+    static std::uint32_t vocab_size(const Runner& r) {
+        return r.vocab_size();
+    }
+};
 
 // How an aborted Warm Prefix Turn settles the branch it was writing.
 enum class WarmAbortPolicy {
@@ -450,15 +466,22 @@ std::vector<float> run_eval_logits_warm(Runner& r,
         last_row = last_chunk_n - 1u;
     }
 
-    r.run_lm_head_wait(last_row);
-
-    const float* logits_ptr = r.logits_ptr();
+    std::span<const float> logits;
+    if constexpr (requires {
+                      { r.verify_logits_row(last_row) } -> std::same_as<std::span<const float>>;
+                  }) {
+        logits = r.verify_logits_row(last_row);
+    } else {
+        WarmLmHeadAccess::run_lm_head_wait(r, last_row);
+        logits = std::span<const float>(WarmLmHeadAccess::logits_ptr(r),
+                                        WarmLmHeadAccess::vocab_size(r));
+    }
     if (policy.dump_logits) {
         StageProfiler::instance().dump("logits",
                                        "warm_pos" + std::to_string(tokens.size() - 1u),
-                                       logits_ptr, r.vocab_size(), /*src_is_f16=*/false);
+                                       logits.data(), logits.size(), /*src_is_f16=*/false);
     }
-    return std::vector<float>(logits_ptr, logits_ptr + r.vocab_size());
+    return std::vector<float>(logits.begin(), logits.end());
 }
 
 } // namespace m1infer::core

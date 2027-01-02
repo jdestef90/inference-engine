@@ -27,6 +27,18 @@
 #include <string>
 #include <vector>
 
+namespace m1infer::core {
+struct Gemma4MoeRunnerTestAccess {
+    static const float* logits_ptr(const Gemma4MoeRunner& runner) {
+        return runner.logits_ptr();
+    }
+    static const std::vector<std::uint32_t>& verify_routed_ids(
+        const Gemma4MoeRunner& runner, std::uint32_t layer) {
+        return runner.verify_routed_ids(layer);
+    }
+};
+} // namespace m1infer::core
+
 namespace {
 
 using namespace m1infer::core;
@@ -678,7 +690,7 @@ TEST_CASE("Gemma4MoeRunner deferred-miss decode: warm decode waits per token") {
     }
     REQUIRE(pool.expert_cache().resident_count() == cfg.n_experts * cfg.n_layers);
 
-    const std::uint32_t fallbacks_before = runner->deferred_miss_fallbacks();
+    const std::uint32_t fallbacks_before = runner->snapshot().deferred_miss_fallbacks;
     m1infer::metal::set_dispatch_counting(true);
     m1infer::metal::reset_dispatch_counts();
     const auto cands = runner->decode_step(tokens[pos], pos, state);
@@ -688,7 +700,7 @@ TEST_CASE("Gemma4MoeRunner deferred-miss decode: warm decode waits per token") {
     CHECK(cands[0].token_id < cfg.vocab_size);
     CHECK(counts.waits >= 1);
     CHECK(counts.waits <= 8);
-    CHECK(runner->deferred_miss_fallbacks() == fallbacks_before);
+    CHECK(runner->snapshot().deferred_miss_fallbacks == fallbacks_before);
 
     runner.reset();
     pool.unload();
@@ -735,11 +747,13 @@ TEST_CASE("Gemma4MoeRunner decode I/O pipeline is bitwise identical to blocking"
             out.emplace_back(cands.begin(), cands.end());
         }
         CHECK(misses > 0);
-        CHECK(runner->io_drains() > 0);
+        const auto snap = runner->snapshot();
+        CHECK(snap.io_drains > 0);
+        CHECK(snap.invariants_ok());
         if (pipeline) {
             // The GPU is the only waiter: every drain happens after the joined
             // command buffer consumed the load event.
-            CHECK(runner->io_blocking_drains() == 0);
+            CHECK(snap.io_blocking_drains == 0);
         }
         runner.reset();
         pool.unload();
@@ -783,8 +797,12 @@ TEST_CASE("Gemma4MoeRunner tracks MTLHeap scratch in MemoryLedger and bounds chu
     ropts.no_shader_cache = true;
     ropts.max_chunk_tokens = 256;
     auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
-    CHECK(runner->scratch_heap() != nullptr);
-    CHECK(runner->scratch_reserved_bytes() > 0);
+    const auto snap = runner->snapshot();
+    CHECK(snap.scratch_bytes > 0);
+    CHECK(snap.total_scratch_bytes() == snap.scratch_bytes);
+    CHECK(snap.ledger.scratch.reserved_bytes >= snap.scratch_bytes);
+    CHECK(snap.invariants_ok());
+    CHECK(snap.gemma4.has_value());
 
     CHECK(runner->max_chunk_tokens() == 256);
     runner->set_max_chunk_tokens(128);
@@ -991,7 +1009,7 @@ TEST_CASE("Gemma4MoeRunner fused RMSNorm linear parity for Q5_K/Q6_K/IQ4_NL/IQ4_
                 const auto cands = runner->decode_step(tokens[i], i, state, 8);
                 top1_ids.push_back(cands[0].token_id);
                 if (i + 1 == n_tokens) {
-                    const float* ptr = runner->logits_ptr();
+                    const float* ptr = Gemma4MoeRunnerTestAccess::logits_ptr(*runner);
                     final_logits.assign(ptr, ptr + cfg.vocab_size);
                 }
             }
@@ -1080,7 +1098,7 @@ TEST_CASE("Gemma4MoeRunner medium Mode-B split-wave overlap (T = 12, 32, 63) (#3
         auto ref_st = ref_runner->create_prefix_state(1024);
         const auto ref_logits = ref_runner->eval_logits_f32(mixed_tokens, ref_st, 0);
         CHECK(ref_pool.expert_cache().stats().inserts == ref_inserts_before);
-        CHECK(ref_runner->mode_b_split_wave_dispatches() == 0u);
+        CHECK(ref_runner->snapshot().mode_b_split_wave_dispatches == 0u);
 
         // 1. Pre-seed a small subset of experts with a short cold turn (T = 6,
         //    below the split-wave threshold) so mixed_tokens is guaranteed to
@@ -1090,7 +1108,7 @@ TEST_CASE("Gemma4MoeRunner medium Mode-B split-wave overlap (T = 12, 32, 63) (#3
             auto seed_st = split_runner->create_prefix_state(1024);
             (void)split_runner->eval_logits_f32(seed_tokens, seed_st, 0);
         }
-        CHECK(split_runner->mode_b_split_wave_dispatches() == 0u);
+        CHECK(split_runner->snapshot().mode_b_split_wave_dispatches == 0u);
         const std::uint64_t inserts_after_seed = split_pool.expert_cache().stats().inserts;
         CHECK(inserts_after_seed > 0u);
 
@@ -1101,9 +1119,9 @@ TEST_CASE("Gemma4MoeRunner medium Mode-B split-wave overlap (T = 12, 32, 63) (#3
         auto split_st_mixed = split_runner->create_prefix_state(1024);
         const auto split_mixed = split_runner->eval_logits_f32(mixed_tokens, split_st_mixed, 0);
         CHECK(split_pool.expert_cache().stats().inserts > inserts_after_seed);
-        CHECK(split_runner->mode_b_split_wave_dispatches() > 0u);
+        CHECK(split_runner->snapshot().mode_b_split_wave_dispatches > 0u);
         const double cos_mixed = cosine_similarity(split_mixed, ref_logits);
-        MESSAGE("T=" << t << " split_dispatches=" << split_runner->mode_b_split_wave_dispatches()
+        MESSAGE("T=" << t << " split_dispatches=" << split_runner->snapshot().mode_b_split_wave_dispatches
                      << " cosine=" << cos_mixed
                      << " top1_split=" << argmax_of(split_mixed)
                      << " top1_ref=" << argmax_of(ref_logits));
@@ -1112,11 +1130,11 @@ TEST_CASE("Gemma4MoeRunner medium Mode-B split-wave overlap (T = 12, 32, 63) (#3
 
         // 3. Warm all-hit follow-up on the same mixed_tokens: warm-hit collapse,
         //    zero additional split-wave dispatches, zero new inserts.
-        const std::uint64_t splits_after_mixed = split_runner->mode_b_split_wave_dispatches();
+        const std::uint64_t splits_after_mixed = split_runner->snapshot().mode_b_split_wave_dispatches;
         const std::uint64_t inserts_after_mixed = split_pool.expert_cache().stats().inserts;
         auto split_st_warm = split_runner->create_prefix_state(1024);
         const auto split_warm = split_runner->eval_logits_f32(mixed_tokens, split_st_warm, 0);
-        CHECK(split_runner->mode_b_split_wave_dispatches() == splits_after_mixed);
+        CHECK(split_runner->snapshot().mode_b_split_wave_dispatches == splits_after_mixed);
         CHECK(split_pool.expert_cache().stats().inserts == inserts_after_mixed);
         CHECK(cosine_similarity(split_warm, ref_logits) >= 0.9999);
         CHECK(argmax_of(split_warm) == argmax_of(ref_logits));
@@ -1167,8 +1185,8 @@ TEST_CASE("Gemma4MoeRunner verify_batch matches sequential decode_step bitwise (
         // the verify counters.
         auto state_seq = runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
         runner->prefill(prompt, state_seq, 0);
-        CHECK(runner->verify_command_buffers() == 0u);
-        CHECK(runner->last_verify_union_unique() == 0u);
+        CHECK(runner->snapshot().verify_command_buffers == 0u);
+        CHECK(runner->snapshot().last_verify_union_unique == 0u);
 
         std::vector<std::vector<float>> seq_logits(batch.size());
         std::vector<std::vector<std::uint16_t>> seq_h(batch.size());
@@ -1176,12 +1194,12 @@ TEST_CASE("Gemma4MoeRunner verify_batch matches sequential decode_step bitwise (
         for (std::uint32_t i = 0; i < batch.size(); ++i) {
             const auto cands = runner->decode_step(batch[i], start_pos + i, state_seq, 4);
             seq_top[i].assign(cands.begin(), cands.end());
-            const float* lp = runner->logits_ptr();
+            const float* lp = Gemma4MoeRunnerTestAccess::logits_ptr(*runner);
             seq_logits[i].assign(lp, lp + cfg.vocab_size);
             seq_h[i] = runner->last_h_nextn_f16();
             CHECK(state_seq.current_seq_len == start_pos + i + 1u);
-            CHECK(runner->verify_command_buffers() == 0u);
-            CHECK(runner->last_verify_union_unique() == 0u);
+            CHECK(runner->snapshot().verify_command_buffers == 0u);
+            CHECK(runner->snapshot().last_verify_union_unique == 0u);
         }
 
         for (std::uint32_t m : {1u, 2u, 3u, 4u, 5u}) {
@@ -1193,10 +1211,12 @@ TEST_CASE("Gemma4MoeRunner verify_batch matches sequential decode_step bitwise (
             REQUIRE(res.row_argmax.size() == m);
             REQUIRE(res.row_h_nextn_f16.size() == m);
             CHECK(state_bat.current_seq_len == start_pos + m);
-            CHECK(runner->verify_command_buffers() > 0u);
+            const auto vsnap = runner->snapshot();
+            CHECK(vsnap.verify_command_buffers > 0u);
+            CHECK(vsnap.invariants_ok());
             // Distinct routed experts per layer <= min(rows * top_k, n_experts).
-            CHECK(runner->last_verify_union_unique() > 0u);
-            CHECK(runner->last_verify_union_unique() <=
+            CHECK(vsnap.last_verify_union_unique > 0u);
+            CHECK(vsnap.last_verify_union_unique <=
                   static_cast<std::uint64_t>(cfg.n_layers) *
                       std::min<std::uint32_t>(m * cfg.top_k_experts, cfg.n_experts));
 
@@ -1380,7 +1400,7 @@ TEST_CASE("Gemma4MoeRunner verify rollback crosses SWA-1024 and global pages and
     for (std::uint32_t i = 0; i < continuation.size(); ++i) {
         const auto cands =
             runner->decode_step(continuation[i], accepted_pos + i, ref_state, 1);
-        const float* lp = runner->logits_ptr();
+        const float* lp = Gemma4MoeRunnerTestAccess::logits_ptr(*runner);
         ref_logits.emplace_back(lp, lp + cfg.vocab_size);
         ref_argmax.push_back(static_cast<std::int32_t>(cands[0].token_id));
     }
@@ -2311,12 +2331,14 @@ TEST_CASE("Gemma4MoeRunner admits only accepted verify-row experts into Expert C
     auto state = runner.create_prefix_state(64u, m1infer::metal::KvQuantType::F16);
     const std::vector<std::int32_t> tokens = {1, 2, 3, 4};
     (void)runner.verify_batch(tokens, state, 0u);
-    REQUIRE(runner.verify_routed_tokens() == 4u);
+    const auto rsnap = runner.snapshot();
+    REQUIRE(rsnap.gemma4.has_value());
+    REQUIRE(rsnap.gemma4->verify_routed_tokens == 4u);
 
     std::set<std::uint64_t> accepted_keys;
     std::set<std::uint64_t> rejected_only_keys;
     for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
-        const auto& routed = runner.verify_routed_ids(l);
+        const auto& routed = Gemma4MoeRunnerTestAccess::verify_routed_ids(runner, l);
         REQUIRE(routed.size() == 4u * cfg.top_k_experts);
         for (std::uint32_t r = 0; r < 2u; ++r) {
             for (std::uint32_t k = 0; k < cfg.top_k_experts; ++k) {
@@ -2519,7 +2541,7 @@ TEST_CASE("Gemma4MoeRunner M=1 FP32 split-wave matches all-cached and verify_bat
             runner->prefill(prompt, st, 0);
             for (std::uint32_t i = 0; i < decode_toks.size(); ++i) {
                 (void)runner->decode_step(decode_toks[i], start_pos + i, st, 4);
-                const float* lp = runner->logits_ptr();
+                const float* lp = Gemma4MoeRunnerTestAccess::logits_ptr(*runner);
                 ref_logits[i].assign(lp, lp + cfg.vocab_size);
             }
             auto st_v = runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
@@ -2553,7 +2575,7 @@ TEST_CASE("Gemma4MoeRunner M=1 FP32 split-wave matches all-cached and verify_bat
             for (std::uint32_t i = 0; i < decode_toks.size(); ++i) {
                 CAPTURE(i);
                 (void)runner->decode_step(decode_toks[i], start_pos + i, st, 4);
-                const float* lp = runner->logits_ptr();
+                const float* lp = Gemma4MoeRunnerTestAccess::logits_ptr(*runner);
                 std::size_t diffs_ref = 0;
                 std::size_t diffs_ver = 0;
                 float max_d_ref = 0.0f;
