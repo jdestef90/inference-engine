@@ -29,6 +29,12 @@ inline float f16_to_f32(std::uint16_t bits) {
 // --- CPU Reference Quant Block Structs & Dequantizers (02-quant-and-arch-math.md) ---
 
 #pragma pack(push, 1)
+struct RefBlockQ4_0 {
+    std::uint16_t d;
+    std::uint8_t qs[16];
+};
+static_assert(sizeof(RefBlockQ4_0) == metal::quant_block_bytes(QuantType::Q4_0));
+
 struct RefBlockQ5_0 {
     std::uint16_t d;
     std::uint8_t qh[4];
@@ -221,6 +227,24 @@ inline QuantizedData make_random_quant(QuantType t,
             for (std::size_t i = 0; i < elems; ++i) {
                 dst[i] = f32_to_f16(f_dist(rng));
                 out.ref_f32[i] = f16_to_f32(dst[i]);
+            }
+            break;
+        }
+        case QuantType::Q4_0: {
+            const std::size_t nb = elems / 32;
+            out.bytes.resize(nb * sizeof(RefBlockQ4_0));
+            auto* blocks = reinterpret_cast<RefBlockQ4_0*>(out.bytes.data());
+            for (std::size_t b = 0; b < nb; ++b) {
+                blocks[b].d = f32_to_f16(d_dist(rng));
+                for (int i = 0; i < 16; ++i) blocks[b].qs[i] = static_cast<std::uint8_t>(byte_dist(rng));
+                const float d = f16_to_f32(blocks[b].d);
+                for (int l = 0; l < 16; ++l) {
+                    const std::uint8_t q = blocks[b].qs[l];
+                    const int q0 = static_cast<int>(q & 0x0Fu) - 8;
+                    const int q1 = static_cast<int>(q >> 4) - 8;
+                    out.ref_f32[b * 32 + l] = d * static_cast<float>(q0);
+                    out.ref_f32[b * 32 + 16 + l] = d * static_cast<float>(q1);
+                }
             }
             break;
         }
