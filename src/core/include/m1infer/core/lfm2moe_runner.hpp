@@ -214,6 +214,7 @@ private:
     friend struct WarmLmHeadAccess;
 
     std::uint32_t vocab_size() const { return cfg_.vocab_size; }
+    void encode_lm_head(void* enc, std::uint32_t token_row_idx);
     void run_lm_head_wait(std::uint32_t token_row_idx);
     const float* logits_ptr() const;
 
@@ -251,15 +252,17 @@ private:
         ExpertLayerLayout expert_layout;
     };
 
-    void run_chunk(std::uint32_t chunk_tokens,
-                   std::uint32_t start_pos,
-                   ActivePrefixState& state,
-                   bool prefill_math);
-    void run_layer(const LayerView& lw,
-                   std::uint32_t chunk_tokens,
-                   std::uint32_t start_pos,
-                   ActivePrefixState& state,
-                   bool prefill_math);
+    // Runs one token chunk through embed + all layers, optionally fusing the
+    // final LM head and top-k into the last open command buffer. Returns the
+    // number of command buffers committed.
+    std::uint32_t run_chunk(std::uint32_t chunk_tokens,
+                            std::uint32_t start_pos,
+                            ActivePrefixState& state,
+                            bool prefill_math,
+                            bool run_lm_head = false,
+                            std::uint32_t lm_head_row = 0,
+                            std::uint32_t top_k = 0,
+                            std::uint32_t topk_slot = 0);
     void route_sigmoid_topk_host(const LayerView& lw,
                                  std::uint32_t chunk_tokens,
                                  std::uint32_t* out_ids,

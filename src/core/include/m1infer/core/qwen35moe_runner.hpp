@@ -21,6 +21,7 @@
 #include <m1infer/metal/zero_copy_buffer.hpp>
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -106,6 +107,22 @@ public:
     // Borrowed read-only slices for zero-duplicate-VRAM companion drafters (#324).
     const TensorSlice& token_embd_slice() const noexcept { return token_embd_; }
     const TensorSlice& output_weight_slice() const noexcept { return output_weight_; }
+
+    // Optional ANE prefill bundle seam for non-full-attention (GDN) layers (#437).
+    // Uses Qwen35AneExecutor with projection-only ("gdn_proj") bundles so MoE FFN
+    // remains on Metal GPU. When no bundle/layer is attached, prefill follows the
+    // unmodified Metal path.
+    void attach_ane_layer(std::uint32_t layer_idx, std::uint32_t bucket_tokens,
+                          const std::string& model_path, bool is_proj_only = true);
+    bool load_ane_bundle(const AneBundleManifest& manifest,
+                         const std::filesystem::path& bundle_dir,
+                         std::string* error_out = nullptr);
+    bool has_ane_layer(std::uint32_t layer_idx) const;
+    std::uint32_t ane_layer_count() const;
+    std::uint64_t ane_bundle_bytes() const;
+    std::uint64_t ane_bundle_reserved_bytes() const;
+    std::uint64_t ane_surface_reserved_bytes() const;
+    void clear_ane_layers();
 
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
@@ -217,7 +234,8 @@ private:
     void run_lm_head(void* cmd_buf, std::uint32_t token_row_idx);
     void run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
                         const ActivationChunk& act, bool gpu_router, const RouterBuffers& rb,
-                        std::uint32_t check_active_k = 0u);
+                        std::uint32_t check_active_k = 0u, bool skip_gdn = false);
+    void ensure_wy_scratch(std::uint32_t n_tokens);
     void run_shared_expert(void* cmd_buf, const LayerView& lw, std::uint32_t tokens,
                            bool prefill_math = false);
     void encode_layer_moe(void* cmd, const LayerView& lw, std::uint32_t token_begin,
@@ -351,6 +369,7 @@ private:
     GdnReplayRollback replay_rollback_;
     metal::ZeroCopyBuffer wy_scratch_;
     std::uint64_t wy_scratch_reserved_ = 0;
+    std::unique_ptr<Qwen35AneExecutor> ane_executor_;
     // Lazily allocated scratch for batched verify LM head (n_rows <= 8).
     metal::ZeroCopyBuffer verify_lm_buf_;
     std::uint32_t verify_lm_cap_rows_ = 0;

@@ -231,14 +231,31 @@ ActivePrefixState Lfm2MoePrefixPool::bind_active_state(std::uint32_t max_seq_len
     st.current_seq_len = 0;
     st.kv_type = kv_type_;
     st.attn_cfg = attn_cfg_;
-    st.page_table_buf = metal::ZeroCopyBuffer(std::max<std::size_t>(st.max_pages, 1u) *
-                                              sizeof(std::uint32_t));
+
+    const std::size_t page_table_bytes =
+        std::max<std::size_t>(st.max_pages, 1u) * sizeof(std::uint32_t);
+    const std::size_t conv_bytes = cfg_.conv_state_bytes_per_layer();
+    if (ledger_ != nullptr) {
+        const std::uint64_t pt_aligned = page_align(page_table_bytes);
+        const std::uint64_t conv_aligned =
+            (conv_bytes > 0)
+                ? static_cast<std::uint64_t>(num_conv_layers_) * page_align(conv_bytes)
+                : 0ULL;
+        const std::uint64_t total_reserve = pt_aligned + conv_aligned;
+        if (total_reserve > 0) {
+            const std::uint64_t reserved =
+                ledger_->reserve(total_reserve, LedgerCategory::PrefixState);
+            st.ledger_lease =
+                ActivePrefixState::LedgerLease(ledger_, reserved, LedgerCategory::PrefixState);
+        }
+    }
+
+    st.page_table_buf = metal::ZeroCopyBuffer(page_table_bytes);
     auto* pt = static_cast<std::uint32_t*>(st.page_table_buf.contents());
     for (std::uint32_t p = 0; p < st.max_pages; ++p) pt[p] = p;
 
     st.layer_state_index.assign(cfg_.n_layers, 0);
     st.layer_is_full_attention.assign(cfg_.n_layers, false);
-    const std::size_t conv_bytes = cfg_.conv_state_bytes_per_layer();
 
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         if (cfg_.is_full_attention(l)) {
@@ -462,20 +479,41 @@ ActivePrefixState Lfm2MoeRunner::create_prefix_state(std::uint32_t max_seq_len,
     st.kv_type = kv_type;
     st.attn_cfg = cfg_.attn_config(kv_type);
 
-    st.page_table_buf = metal::ZeroCopyBuffer(std::max<std::size_t>(st.max_pages, 1u) *
-                                              sizeof(std::uint32_t));
-    auto* pt = static_cast<std::uint32_t*>(st.page_table_buf.contents());
-    for (std::uint32_t p = 0; p < st.max_pages; ++p) pt[p] = p;
-
-    st.layer_state_index.assign(cfg_.n_layers, 0);
-    st.layer_is_full_attention.assign(cfg_.n_layers, false);
-
+    const std::size_t page_table_bytes =
+        std::max<std::size_t>(st.max_pages, 1u) * sizeof(std::uint32_t);
     const std::size_t kv_bytes =
         st.attn_cfg.n_kv_heads > 0
             ? static_cast<std::size_t>(st.max_pages) *
                   metal::PagedAttention::kv_page_bytes(st.attn_cfg)
             : 0u;
     const std::size_t conv_bytes = cfg_.conv_state_bytes_per_layer();
+
+    if (ledger_ != nullptr) {
+        const std::uint64_t pt_aligned = page_align(page_table_bytes);
+        const std::uint64_t kv_aligned =
+            (kv_bytes > 0)
+                ? static_cast<std::uint64_t>(cfg_.num_full_attention_layers()) * 2ULL *
+                      page_align(kv_bytes)
+                : 0ULL;
+        const std::uint64_t conv_aligned =
+            (conv_bytes > 0)
+                ? static_cast<std::uint64_t>(cfg_.num_shortconv_layers()) * page_align(conv_bytes)
+                : 0ULL;
+        const std::uint64_t total_reserve = pt_aligned + kv_aligned + conv_aligned;
+        if (total_reserve > 0) {
+            const std::uint64_t reserved =
+                ledger_->reserve(total_reserve, LedgerCategory::PrefixState);
+            st.ledger_lease =
+                ActivePrefixState::LedgerLease(ledger_, reserved, LedgerCategory::PrefixState);
+        }
+    }
+
+    st.page_table_buf = metal::ZeroCopyBuffer(page_table_bytes);
+    auto* pt = static_cast<std::uint32_t*>(st.page_table_buf.contents());
+    for (std::uint32_t p = 0; p < st.max_pages; ++p) pt[p] = p;
+
+    st.layer_state_index.assign(cfg_.n_layers, 0);
+    st.layer_is_full_attention.assign(cfg_.n_layers, false);
 
     for (std::uint32_t l = 0; l < cfg_.n_layers; ++l) {
         if (cfg_.is_full_attention(l)) {
@@ -577,18 +615,47 @@ void Lfm2MoeRunner::submit_and_wait_expert_loads(std::uint32_t layer,
     batch.wait();
 }
 
-void Lfm2MoeRunner::run_layer(const LayerView& lw,
-                              std::uint32_t chunk_tokens,
-                              std::uint32_t start_pos,
-                              ActivePrefixState& state,
-                              bool prefill_math) {
+std::uint32_t Lfm2MoeRunner::run_chunk(std::uint32_t chunk_tokens,
+                                      std::uint32_t start_pos,
+                                      ActivePrefixState& state,
+                                      bool prefill_math,
+                                      bool run_lm_head,
+                                      std::uint32_t lm_head_row,
+                                      std::uint32_t top_k,
+                                      std::uint32_t topk_slot) {
     void* buf = scratch_.native_buffer();
     const std::uint32_t H = cfg_.d_model;
+    std::uint32_t cb_count = 0;
 
-    // 1. Attention / short-conv sub-layer.
-    {
-        void* cb = kernels_.new_command_buffer();
-        void* enc = kernels_.begin_compute_encoder(cb);
+    // Keep one command buffer open across non-host-sync work:
+    //   - Embed + leading dense layers + layer L0's attn/shortconv + router share 1 CB.
+    //   - Each MoE layer waits only after its router logits, then keeps the post-MoE
+    //     compute CB open to absorb the next layer's attn/shortconv + ffn_norm + router
+    //     (or final LM head + top-k).
+    // This reduces commit_and_wait() calls from (1 + 2*dense + 3*moe [+ lm_head [+ topk]])
+    // to exactly (moe + 1) per chunk (e.g. 119-121 -> 39 on LFM2.5-24B-A2B).
+    void* cb = kernels_.new_command_buffer();
+    void* enc = kernels_.begin_compute_encoder(cb);
+    std::optional<LayerPlacementScope> active_scope;
+
+    auto flush_cb = [&]() {
+        if (enc != nullptr) {
+            kernels_.end_compute_encoder(enc);
+            enc = nullptr;
+        }
+        kernels_.commit_and_wait(cb);
+        ++cb_count;
+        active_scope.reset();
+        cb = nullptr;
+    };
+
+    // Embed tokens into hidden_[0..chunk_tokens).
+    kernels_.encode_embed_lookup(enc, token_embd_.qtype, token_embd_.mtl_buffer,
+                                 token_embd_.offset, buf, off_token_ids_, buf, off_hidden_,
+                                 chunk_tokens, H, /*out_is_f16=*/true);
+
+    for (const auto& lw : layers_) {
+        // 1. Attention / short-conv sub-layer.
         kernels_.encode_rmsnorm(enc, buf, off_hidden_, lw.attn_norm.mtl_buffer, lw.attn_norm.offset,
                                 buf, off_norm_, chunk_tokens, H, cfg_.rms_norm_eps, 0.0f, true,
                                 false, true, true);
@@ -641,166 +708,145 @@ void Lfm2MoeRunner::run_layer(const LayerView& lw,
             encode_linear_add(kernels_, enc, lw.attn_output, buf, off_attn_out_, buf, off_hidden_,
                               buf, off_tmp_, chunk_tokens, true, true, prefill_math);
         }
-        kernels_.end_compute_encoder(enc);
-        kernels_.commit_and_wait(cb);
-    }
 
-    // 2. FFN sub-layer (dense warmup or expert-streamed MoE).
-    if (lw.is_dense_ffn) {
-        void* cb = kernels_.new_command_buffer();
-        void* enc = kernels_.begin_compute_encoder(cb);
+        // 2. FFN sub-layer (dense warmup or expert-streamed MoE).
         kernels_.encode_rmsnorm(enc, buf, off_hidden_, lw.ffn_norm.mtl_buffer, lw.ffn_norm.offset,
                                 buf, off_norm_, chunk_tokens, H, cfg_.rms_norm_eps, 0.0f, true,
                                 false, true, true);
-        encode_linear(kernels_, enc, lw.ffn_gate, buf, off_norm_, buf, off_ffn_gate_, chunk_tokens,
-                      true, true, prefill_math);
-        encode_linear(kernels_, enc, lw.ffn_up, buf, off_norm_, buf, off_ffn_up_, chunk_tokens,
-                      true, true, prefill_math);
-        kernels_.encode_swiglu(enc, buf, off_ffn_gate_, buf, off_ffn_up_, buf, off_ffn_gate_,
-                               chunk_tokens * cfg_.d_ff, /*io_is_f16=*/true);
-        encode_linear_add(kernels_, enc, lw.ffn_down, buf, off_ffn_gate_, buf, off_hidden_, buf,
-                          off_tmp_, chunk_tokens, true, true, prefill_math);
-        kernels_.end_compute_encoder(enc);
-        kernels_.commit_and_wait(cb);
-    } else {
-        // Compute norm + router logits first so we can select experts with exact sigmoid+bias.
-        {
-            void* cb = kernels_.new_command_buffer();
-            void* enc = kernels_.begin_compute_encoder(cb);
-            kernels_.encode_rmsnorm(enc, buf, off_hidden_, lw.ffn_norm.mtl_buffer,
-                                    lw.ffn_norm.offset, buf, off_norm_, chunk_tokens, H,
-                                    cfg_.rms_norm_eps, 0.0f, true, false, true, true);
+        if (lw.is_dense_ffn) {
+            encode_linear(kernels_, enc, lw.ffn_gate, buf, off_norm_, buf, off_ffn_gate_,
+                          chunk_tokens, true, true, prefill_math);
+            encode_linear(kernels_, enc, lw.ffn_up, buf, off_norm_, buf, off_ffn_up_, chunk_tokens,
+                          true, true, prefill_math);
+            kernels_.encode_swiglu(enc, buf, off_ffn_gate_, buf, off_ffn_up_, buf, off_ffn_gate_,
+                                   chunk_tokens * cfg_.d_ff, /*io_is_f16=*/true);
+            encode_linear_add(kernels_, enc, lw.ffn_down, buf, off_ffn_gate_, buf, off_hidden_, buf,
+                              off_tmp_, chunk_tokens, true, true, prefill_math);
+        } else {
+            // Router logits require host readout for exact sigmoid+bias top-k and expert placement.
             encode_linear(kernels_, enc, lw.router, buf, off_norm_, buf, off_router_logits_,
                           chunk_tokens, /*x_is_f16=*/true, /*y_is_f16=*/false,
                           /*force_gemm=*/false);
-            kernels_.end_compute_encoder(enc);
-            kernels_.commit_and_wait(cb);
-        }
+            flush_cb();
 
-        const std::uint32_t E = cfg_.n_experts;
-        const std::uint32_t K = std::min(cfg_.top_k_experts, E);
-        auto* topk_ids = reinterpret_cast<std::uint32_t*>(
-            static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_ids_);
-        auto* topk_weights = reinterpret_cast<float*>(
-            static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_weights_);
-        route_sigmoid_topk_host(lw, chunk_tokens, topk_ids, topk_weights);
+            const std::uint32_t E = cfg_.n_experts;
+            const std::uint32_t K = std::min(cfg_.top_k_experts, E);
+            auto* topk_ids = reinterpret_cast<std::uint32_t*>(
+                static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_ids_);
+            auto* topk_weights = reinterpret_cast<float*>(
+                static_cast<std::uint8_t*>(scratch_.contents()) + off_topk_weights_);
+            route_sigmoid_topk_host(lw, chunk_tokens, topk_ids, topk_weights);
 
-        // Deduplicated list of routed expert IDs for this layer/chunk.
-        std::vector<std::uint32_t> routed;
-        routed.reserve(static_cast<std::size_t>(chunk_tokens) * K);
-        for (std::size_t i = 0; i < static_cast<std::size_t>(chunk_tokens) * K; ++i) {
-            routed.push_back(topk_ids[i]);
-        }
-
-        const std::uint32_t ring_side = 0u;
-        LayerPlacementRequest req;
-        req.layer = lw.layer_idx;
-        req.routed_experts = routed;
-        req.mode = prefill_math ? PlacementMode::ModeAPrefill : PlacementMode::ModeBDecode;
-        req.verify_policy = VerifyAdmissionPolicy::AdmitAll;
-        req.ring_slots = pool_->budget().staging_slots_per_side;
-        req.allow_admission = true;
-        req.deduplicate = true;
-        req.admit_misses_to_cache = !prefill_math;
-        req.overflow_to_cache = prefill_math;
-
-        LayerPlacementScope scope = residency_.place_layer(req);
-        submit_and_wait_expert_loads(lw.layer_idx, scope.misses, ring_side);
-
-        auto* slot_table = reinterpret_cast<metal::MoEExpertSlot*>(
-            static_cast<std::uint8_t*>(scratch_.contents()) + off_slot_table_);
-        for (std::uint32_t e = 0; e < E; ++e) {
-            slot_table[e] = {kMoEInvalidPool, 0u};
-        }
-        for (const auto& p : scope.placements) {
-            if (p.expert_id < E) {
-                slot_table[p.expert_id] = {p.pool_id, p.slot_index};
+            std::vector<std::uint32_t> routed;
+            routed.reserve(static_cast<std::size_t>(chunk_tokens) * K);
+            for (std::size_t i = 0; i < static_cast<std::size_t>(chunk_tokens) * K; ++i) {
+                routed.push_back(topk_ids[i]);
             }
+
+            const std::uint32_t ring_side = 0u;
+            LayerPlacementRequest req;
+            req.layer = lw.layer_idx;
+            req.routed_experts = routed;
+            req.mode = prefill_math ? PlacementMode::ModeAPrefill : PlacementMode::ModeBDecode;
+            req.verify_policy = VerifyAdmissionPolicy::AdmitAll;
+            req.ring_slots = pool_->budget().staging_slots_per_side;
+            req.allow_admission = true;
+            req.deduplicate = true;
+            req.admit_misses_to_cache = !prefill_math;
+            req.overflow_to_cache = prefill_math;
+
+            active_scope.emplace(residency_.place_layer(req));
+            submit_and_wait_expert_loads(lw.layer_idx, active_scope->misses, ring_side);
+
+            auto* slot_table = reinterpret_cast<metal::MoEExpertSlot*>(
+                static_cast<std::uint8_t*>(scratch_.contents()) + off_slot_table_);
+            for (std::uint32_t e = 0; e < E; ++e) {
+                slot_table[e] = {kMoEInvalidPool, 0u};
+            }
+            for (const auto& p : active_scope->placements) {
+                if (p.expert_id < E) {
+                    slot_table[p.expert_id] = {p.pool_id, p.slot_index};
+                }
+            }
+
+            const std::size_t ring_side_off =
+                pool_->elastic_staging()
+                    ? 0u
+                    : static_cast<std::size_t>(ring_side) * pool_->budget().staging_slots_per_side *
+                          pool_->slot_stride_bytes();
+
+            cb = kernels_.new_command_buffer();
+            moe_kernels_.encode_moe_forward(
+                cb,
+                to_metal_quant(lw.expert_layout.gate_type, "Lfm2MoeRunner"),
+                to_metal_quant(lw.expert_layout.down_type, "Lfm2MoeRunner"),
+                metal::MoEActivation::SwiGLU,
+                pool_->expert_cache_buffer().native_buffer(),
+                0,
+                pool_->staging_ring_buffer().native_buffer(),
+                ring_side_off,
+                buf,
+                off_slot_table_,
+                pool_->slot_stride_bytes(),
+                lw.expert_layout.gate_offset,
+                lw.expert_layout.up_offset,
+                lw.expert_layout.down_offset,
+                nullptr,
+                0,
+                buf,
+                off_norm_,
+                buf,
+                off_topk_ids_,
+                buf,
+                off_topk_weights_,
+                buf,
+                off_moe_out_,
+                buf,
+                off_moe_scratch_,
+                chunk_tokens,
+                E,
+                K,
+                H,
+                cfg_.expert_ff,
+                /*x_is_f16=*/true,
+                /*out_is_f16=*/true,
+                /*topk_slots_buf=*/nullptr,
+                0,
+                /*force_prefill=*/prefill_math);
+            enc = kernels_.begin_compute_encoder(cb);
+            kernels_.encode_residual_add(enc, buf, off_hidden_, buf, off_moe_out_, buf, off_hidden_,
+                                         chunk_tokens * H, 1.0f, /*io_is_f16=*/true);
         }
-
-        const std::size_t ring_side_off =
-            pool_->elastic_staging()
-                ? 0u
-                : static_cast<std::size_t>(ring_side) * pool_->budget().staging_slots_per_side *
-                      pool_->slot_stride_bytes();
-
-        void* cb = kernels_.new_command_buffer();
-        moe_kernels_.encode_moe_forward(
-            cb,
-            to_metal_quant(lw.expert_layout.gate_type, "Lfm2MoeRunner"),
-            to_metal_quant(lw.expert_layout.down_type, "Lfm2MoeRunner"),
-            metal::MoEActivation::SwiGLU,
-            pool_->expert_cache_buffer().native_buffer(),
-            0,
-            pool_->staging_ring_buffer().native_buffer(),
-            ring_side_off,
-            buf,
-            off_slot_table_,
-            pool_->slot_stride_bytes(),
-            lw.expert_layout.gate_offset,
-            lw.expert_layout.up_offset,
-            lw.expert_layout.down_offset,
-            nullptr,
-            0,
-            buf,
-            off_norm_,
-            buf,
-            off_topk_ids_,
-            buf,
-            off_topk_weights_,
-            buf,
-            off_moe_out_,
-            buf,
-            off_moe_scratch_,
-            chunk_tokens,
-            E,
-            K,
-            H,
-            cfg_.expert_ff,
-            /*x_is_f16=*/true,
-            /*out_is_f16=*/true,
-            /*topk_slots_buf=*/nullptr,
-            0,
-            /*force_prefill=*/prefill_math);
-        void* enc = kernels_.begin_compute_encoder(cb);
-        kernels_.encode_residual_add(enc, buf, off_hidden_, buf, off_moe_out_, buf, off_hidden_,
-                                     chunk_tokens * H, 1.0f, /*io_is_f16=*/true);
-        kernels_.end_compute_encoder(enc);
-        kernels_.commit_and_wait(cb);
     }
+
+    if (run_lm_head) {
+        encode_lm_head(enc, lm_head_row);
+        if (top_k > 0) {
+            kernels_.encode_topk(enc, buf, off_logits_, buf, off_topk_out_[topk_slot], buf,
+                                 off_topk_scratch_, cfg_.vocab_size, top_k,
+                                 /*logits_are_f16=*/false);
+        }
+    }
+
+    flush_cb();
+    return cb_count;
 }
 
-void Lfm2MoeRunner::run_chunk(std::uint32_t chunk_tokens,
-                              std::uint32_t start_pos,
-                              ActivePrefixState& state,
-                              bool prefill_math) {
-    // Embed tokens into hidden_[0..chunk_tokens).
-    {
-        void* cb = kernels_.new_command_buffer();
-        void* enc = kernels_.begin_compute_encoder(cb);
-        kernels_.encode_embed_lookup(enc, token_embd_.qtype, token_embd_.mtl_buffer,
-                                     token_embd_.offset, scratch_.native_buffer(), off_token_ids_,
-                                     scratch_.native_buffer(), off_hidden_, chunk_tokens,
-                                     cfg_.d_model, /*out_is_f16=*/true);
-        kernels_.end_compute_encoder(enc);
-        kernels_.commit_and_wait(cb);
-    }
-    for (const auto& lw : layers_) {
-        run_layer(lw, chunk_tokens, start_pos, state, prefill_math);
-    }
-}
-
-void Lfm2MoeRunner::run_lm_head_wait(std::uint32_t token_row_idx) {
+void Lfm2MoeRunner::encode_lm_head(void* enc, std::uint32_t token_row_idx) {
     void* buf = scratch_.native_buffer();
     const std::size_t row_off =
         off_hidden_ + static_cast<std::size_t>(token_row_idx) * cfg_.d_model * sizeof(std::uint16_t);
-    void* cb = kernels_.new_command_buffer();
-    void* enc = kernels_.begin_compute_encoder(cb);
     kernels_.encode_rmsnorm(enc, buf, row_off, output_norm_.mtl_buffer, output_norm_.offset, buf,
                             off_norm_, 1u, cfg_.d_model, cfg_.rms_norm_eps, 0.0f, true, false, true,
                             true);
     encode_linear(kernels_, enc, output_weight_, buf, off_norm_, buf, off_logits_, 1u,
                   /*x_is_f16=*/true, /*y_is_f16=*/false, /*force_gemm=*/false);
+}
+
+void Lfm2MoeRunner::run_lm_head_wait(std::uint32_t token_row_idx) {
+    void* cb = kernels_.new_command_buffer();
+    void* enc = kernels_.begin_compute_encoder(cb);
+    encode_lm_head(enc, token_row_idx);
     kernels_.end_compute_encoder(enc);
     kernels_.commit_and_wait(cb);
 }
@@ -824,10 +870,10 @@ PrefillStats Lfm2MoeRunner::prefill(std::span<const std::int32_t> tokens,
         for (std::uint32_t i = 0; i < chunk; ++i) {
             ids[i] = static_cast<std::uint32_t>(tokens[offset + i]);
         }
-        run_chunk(chunk, start_pos + offset, state, /*prefill_math=*/true);
+        stats.command_buffers_submitted +=
+            run_chunk(chunk, start_pos + offset, state, /*prefill_math=*/true);
         offset += chunk;
         stats.tokens_processed += chunk;
-        stats.command_buffers_submitted += cfg_.n_layers + 1u;
     }
     state.current_seq_len = std::max(state.current_seq_len, start_pos + total);
     const auto t1 = std::chrono::steady_clock::now();
@@ -854,19 +900,11 @@ std::span<const metal::TopKCandidate> Lfm2MoeRunner::decode_step(std::int32_t to
         static_cast<std::uint8_t*>(scratch_.contents()) + off_token_ids_);
     ids[0] = static_cast<std::uint32_t>(token_id);
 
-    run_chunk(1u, pos, state, /*prefill_math=*/false);
-    run_lm_head_wait(0u);
-    state.current_seq_len = std::max(state.current_seq_len, pos + 1u);
-
     const std::uint32_t slot = decode_slot_ & 1u;
     ++decode_slot_;
-    void* buf = scratch_.native_buffer();
-    void* cb = kernels_.new_command_buffer();
-    void* enc = kernels_.begin_compute_encoder(cb);
-    kernels_.encode_topk(enc, buf, off_logits_, buf, off_topk_out_[slot], buf, off_topk_scratch_,
-                         cfg_.vocab_size, k, /*logits_are_f16=*/false);
-    kernels_.end_compute_encoder(enc);
-    kernels_.commit_and_wait(cb);
+    run_chunk(1u, pos, state, /*prefill_math=*/false, /*run_lm_head=*/true, /*lm_head_row=*/0u,
+              /*top_k=*/k, /*topk_slot=*/slot);
+    state.current_seq_len = std::max(state.current_seq_len, pos + 1u);
 
     const auto* out = reinterpret_cast<const metal::TopKCandidate*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_topk_out_[slot]);
@@ -879,20 +917,19 @@ std::vector<float> Lfm2MoeRunner::eval_logits_f32(std::span<const std::int32_t> 
     if (tokens.empty()) return {};
     const auto total = static_cast<std::uint32_t>(tokens.size());
     std::uint32_t offset = 0;
-    std::uint32_t last_chunk = 1;
     while (offset < total) {
         const std::uint32_t chunk = std::min(max_chunk_tokens_, total - offset);
+        const bool is_last = (offset + chunk) == total;
         auto* ids = reinterpret_cast<std::uint32_t*>(
             static_cast<std::uint8_t*>(scratch_.contents()) + off_token_ids_);
         for (std::uint32_t i = 0; i < chunk; ++i) {
             ids[i] = static_cast<std::uint32_t>(tokens[offset + i]);
         }
-        run_chunk(chunk, start_pos + offset, state, /*prefill_math=*/true);
-        last_chunk = chunk;
+        run_chunk(chunk, start_pos + offset, state, /*prefill_math=*/true,
+                  /*run_lm_head=*/is_last, /*lm_head_row=*/is_last ? (chunk - 1u) : 0u);
         offset += chunk;
     }
     state.current_seq_len = std::max(state.current_seq_len, start_pos + total);
-    run_lm_head_wait(last_chunk - 1u);
 
     const auto* logits = reinterpret_cast<const float*>(
         static_cast<const std::uint8_t*>(scratch_.contents()) + off_logits_);

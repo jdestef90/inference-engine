@@ -4,6 +4,8 @@
 #include <m1infer/core/stage_profiler.hpp>
 #include <m1infer/core/warm_turn.hpp>
 
+#include "qwen35_ane_executor.hpp"
+
 #ifdef M1INFER_EMBEDDED_SHADER_HEADER
 #include M1INFER_EMBEDDED_SHADER_HEADER
 #endif
@@ -441,9 +443,83 @@ Qwen35MoeRunner::Qwen35MoeRunner(const ExpertStreamedModelPool& pool, const Qwen
     if (ledger_ != nullptr) {
         scratch_reserved_ = ledger_->reserve(page_align(scratch_.size()), LedgerCategory::Scratch);
     }
+    ane_executor_ = std::make_unique<Qwen35AneExecutor>(cfg_, ledger_);
+}
+
+void Qwen35MoeRunner::attach_ane_layer(std::uint32_t layer_idx, std::uint32_t bucket_tokens,
+                                       const std::string& model_path, bool is_proj_only) {
+    ane_executor_->attach_layer(layer_idx, bucket_tokens, model_path, is_proj_only);
+}
+
+bool Qwen35MoeRunner::load_ane_bundle(const AneBundleManifest& manifest,
+                                      const std::filesystem::path& bundle_dir,
+                                      std::string* error_out) {
+    return ane_executor_->load_bundle(manifest, bundle_dir, error_out);
+}
+
+bool Qwen35MoeRunner::has_ane_layer(std::uint32_t layer_idx) const {
+    return ane_executor_ && ane_executor_->has_layer(layer_idx);
+}
+
+std::uint32_t Qwen35MoeRunner::ane_layer_count() const {
+    return ane_executor_ ? ane_executor_->layer_count() : 0u;
+}
+
+std::uint64_t Qwen35MoeRunner::ane_bundle_bytes() const {
+    return ane_executor_ ? ane_executor_->bundle_bytes() : 0u;
+}
+
+std::uint64_t Qwen35MoeRunner::ane_bundle_reserved_bytes() const {
+    return ane_executor_ ? ane_executor_->bundle_reserved_bytes() : 0u;
+}
+
+std::uint64_t Qwen35MoeRunner::ane_surface_reserved_bytes() const {
+    return ane_executor_ ? ane_executor_->surface_reserved_bytes() : 0u;
+}
+
+void Qwen35MoeRunner::clear_ane_layers() {
+    if (ane_executor_) {
+        ane_executor_->clear();
+    }
+}
+
+void Qwen35MoeRunner::ensure_wy_scratch(std::uint32_t n_tokens) {
+    if (n_tokens <= 1) {
+        return;
+    }
+    const auto ssm = cfg_.ssm_config();
+    const std::uint32_t n_chunks = (n_tokens + 63u) / 64u;
+    auto align_up = [](std::size_t v) { return (v + 255u) & ~std::size_t(255u); };
+    const std::size_t qk_bytes = align_up(static_cast<std::size_t>(n_tokens) * ssm.n_k_heads * ssm.d_head * sizeof(float));
+    const std::size_t uw_bytes = align_up(static_cast<std::size_t>(n_tokens) * ssm.n_v_heads * ssm.d_head * sizeof(float));
+    const std::size_t a_bytes = align_up(static_cast<std::size_t>(n_chunks) * ssm.n_v_heads * 64u * 64u * sizeof(float));
+    const std::size_t gamma_bytes = align_up(static_cast<std::size_t>(n_tokens) * ssm.n_v_heads * sizeof(float));
+    const std::size_t gamma_tot_bytes = align_up(static_cast<std::size_t>(n_chunks) * ssm.n_v_heads * sizeof(float));
+    const std::size_t wy_bytes = qk_bytes * 2 + uw_bytes * 2 + a_bytes + gamma_bytes + gamma_tot_bytes;
+    if (!wy_scratch_.valid() || wy_scratch_.size() < wy_bytes) {
+        wy_scratch_.release();
+        if (ledger_ != nullptr && wy_scratch_reserved_ > 0) {
+            ledger_->release(wy_scratch_reserved_, LedgerCategory::Scratch);
+            wy_scratch_reserved_ = 0;
+        }
+        std::uint64_t new_reserved = 0;
+        if (ledger_ != nullptr) {
+            new_reserved = ledger_->reserve(page_align(wy_bytes), LedgerCategory::Scratch);
+        }
+        try {
+            wy_scratch_ = metal::ZeroCopyBuffer(wy_bytes);
+        } catch (...) {
+            if (ledger_ != nullptr && new_reserved > 0) {
+                ledger_->release(new_reserved, LedgerCategory::Scratch);
+            }
+            throw;
+        }
+        wy_scratch_reserved_ = new_reserved;
+    }
 }
 
 Qwen35MoeRunner::~Qwen35MoeRunner() {
+    clear_ane_layers();
     residency_.remove_slot_change_hook(slot_mirror_hook_id_);
     // An in-flight expert batch holds a callback into this runner and targets
     // the staging ring: it must finish before the scratch/event go away.
@@ -539,14 +615,18 @@ void Qwen35MoeRunner::run_lm_head(void* cmd_buf, std::uint32_t token_row_idx) {
 
 void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActivePrefixState& state,
                                      const ActivationChunk& act, bool gpu_router,
-                                     const RouterBuffers& rb, std::uint32_t check_active_k) {
+                                     const RouterBuffers& rb, std::uint32_t check_active_k,
+                                     bool skip_gdn) {
     const std::uint32_t M = act.n_tokens;
     const bool prefill_math = act.prefill_math;
     void* sb = scratch_.native_buffer();
     void* x_buf = act.mtl_buffer;
     const std::size_t x_off = act.offset;
 
-    if (!lw.is_full_attention) {
+    if (skip_gdn) {
+        // ANE executor already ran pre-SSM RMSNorm, GDN projections, GDN recurrence,
+        // and ssm_out residual add; proceed straight to post_attention_norm + MoE FFN.
+    } else if (!lw.is_full_attention) {
         const TensorSlice ssm_fused_ws[3] = {lw.attn_qkv, lw.attn_gate, lw.ssm_ba};
         const TensorSlice ssm_split_ws[4] = {lw.attn_qkv, lw.attn_gate, lw.ssm_alpha, lw.ssm_beta};
         const bool fuse_attn_norm =
@@ -602,37 +682,7 @@ void Qwen35MoeRunner::run_attn_phase(void* cmd_buf, const LayerView& lw, ActiveP
         kernels_.encode_barrier_if_concurrent(cmd_buf);
         const std::size_t ssm_idx = state.layer_state_index[lw.layer_idx];
         auto& ssm_state = state.ssm_states[ssm_idx];
-        if (M > 1) {
-            const auto ssm = cfg_.ssm_config();
-            const std::uint32_t n_chunks = (M + 63u) / 64u;
-            auto align_up = [](std::size_t v) { return (v + 255u) & ~std::size_t(255u); };
-            const std::size_t qk_bytes = align_up(static_cast<std::size_t>(M) * ssm.n_k_heads * ssm.d_head * sizeof(float));
-            const std::size_t uw_bytes = align_up(static_cast<std::size_t>(M) * ssm.n_v_heads * ssm.d_head * sizeof(float));
-            const std::size_t a_bytes = align_up(static_cast<std::size_t>(n_chunks) * ssm.n_v_heads * 64u * 64u * sizeof(float));
-            const std::size_t gamma_bytes = align_up(static_cast<std::size_t>(M) * ssm.n_v_heads * sizeof(float));
-            const std::size_t gamma_tot_bytes = align_up(static_cast<std::size_t>(n_chunks) * ssm.n_v_heads * sizeof(float));
-            const std::size_t wy_bytes = qk_bytes * 2 + uw_bytes * 2 + a_bytes + gamma_bytes + gamma_tot_bytes;
-            if (!wy_scratch_.valid() || wy_scratch_.size() < wy_bytes) {
-                wy_scratch_.release();
-                if (ledger_ != nullptr && wy_scratch_reserved_ > 0) {
-                    ledger_->release(wy_scratch_reserved_, LedgerCategory::Scratch);
-                    wy_scratch_reserved_ = 0;
-                }
-                std::uint64_t new_reserved = 0;
-                if (ledger_ != nullptr) {
-                    new_reserved = ledger_->reserve(page_align(wy_bytes), LedgerCategory::Scratch);
-                }
-                try {
-                    wy_scratch_ = metal::ZeroCopyBuffer(wy_bytes);
-                } catch (...) {
-                    if (ledger_ != nullptr && new_reserved > 0) {
-                        ledger_->release(new_reserved, LedgerCategory::Scratch);
-                    }
-                    throw;
-                }
-                wy_scratch_reserved_ = new_reserved;
-            }
-        }
+        ensure_wy_scratch(M);
         if (record_replay_ && replay_rollback_.has_record()) {
             const auto undo = replay_rollback_.layer_undo_slice(static_cast<std::uint32_t>(ssm_idx));
             const auto extra = replay_rollback_.layer_qkv_extra_slice(static_cast<std::uint32_t>(ssm_idx));
@@ -1281,7 +1331,62 @@ PrefillStageResult Qwen35MoeRunner::run_layer_stage(void* cmd_buf, const Activat
             }
             cmd = kernels_.new_command_buffer();
             void* enc = kernels_.begin_compute_encoder(cmd);
-            run_attn_phase(enc, lw, state, act, gpu_router, classic_router_buffers(l));
+            bool skip_gdn = false;
+            if (mode_a && !lw.is_full_attention && ane_executor_ &&
+                ane_executor_->has_layer(l)) {
+                ane_executor_->set_sync_callbacks({
+                    [&]() {
+                        kernels_.end_compute_encoder(enc);
+                        kernels_.commit_and_wait(cmd);
+                        cmd = nullptr;
+                        enc = nullptr;
+                    },
+                    [&]() -> void* {
+                        cmd = kernels_.new_command_buffer();
+                        enc = kernels_.begin_compute_encoder(cmd);
+                        return enc;
+                    },
+                });
+                struct AneSyncReset {
+                    Qwen35AneExecutor& exec;
+                    ~AneSyncReset() { exec.set_sync_callbacks({}); }
+                } sync_reset{*ane_executor_};
+
+                LayerWeightsView lw_view;
+                lw_view.layer_idx = lw.layer_idx;
+                lw_view.is_full_attention = lw.is_full_attention;
+                lw_view.attn_norm = lw.attn_norm;
+                lw_view.ssm_conv1d = lw.ssm_conv1d;
+                lw_view.ssm_a = lw.ssm_a;
+                lw_view.ssm_dt_bias = lw.ssm_dt_bias;
+                lw_view.ssm_norm = lw.ssm_norm;
+
+                const auto ane_res = ane_executor_->try_run_layer(
+                    enc, act, lw_view, state, kernels_, gdn_,
+                    [this](std::uint32_t n) {
+                        ensure_wy_scratch(n);
+                        return std::pair<void*, std::size_t>{
+                            wy_scratch_.native_buffer(), wy_scratch_.size()};
+                    });
+                switch (ane_res) {
+                case Qwen35AneExecutor::LayerRunResult::AttnOnlyDone:
+                    skip_gdn = true;
+                    break;
+                case Qwen35AneExecutor::LayerRunResult::FullLayerDone:
+                    if (enc != nullptr) {
+                        kernels_.end_compute_encoder(enc);
+                        enc = nullptr;
+                    }
+                    throw std::runtime_error(
+                        "Qwen35MoeRunner: ANE bundle returned FullLayerDone (dense 'gdn') "
+                        "on an MoE layer; use a projection-only 'gdn_proj' ANE bundle for "
+                        "Qwen3.5 MoE");
+                case Qwen35AneExecutor::LayerRunResult::Fallback:
+                    break;
+                }
+            }
+            run_attn_phase(enc, lw, state, act, gpu_router, classic_router_buffers(l), 0u,
+                           skip_gdn);
             kernels_.end_compute_encoder(enc);
         }
         ModeAPrefetch next_prefetch;

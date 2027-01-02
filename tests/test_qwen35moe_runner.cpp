@@ -4,6 +4,7 @@
 #include "chunk_invariance.hpp"
 #include "quant_test_helpers.hpp"
 
+#include <m1infer/core/ane_bundle.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
@@ -2276,6 +2277,83 @@ TEST_CASE("Qwen35MoeRunner gates Mode-A staging SoA repack on T >= 512 (#373)") 
         CHECK(cosine(soa_logits, ref_logits) >= 0.9999);
         CHECK(m1infer::test::argmax_of(soa_logits) == m1infer::test::argmax_of(ref_logits));
     }
+}
+
+TEST_CASE("Qwen35MoeRunner exposes ANE bundle seam and falls back identically when unattached (#437)") {
+    TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35moe_ane_437.gguf"};
+    write_synthetic_qwen35moe_gguf(tmp.path, /*mixed_expert_types=*/false,
+                                   /*near_tied_router=*/false);
+    auto pack = m1infer::weights::WeightPack::open(tmp.path);
+    auto cfg = Qwen35Config::from_weight_pack(pack);
+    const std::uint64_t slot_bytes = 3ULL * kDModel * kExpertFF * 2ULL;
+
+    std::vector<std::int32_t> tokens(64);
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(1 + (i * 7u) % 200u);
+    }
+
+    auto run_eval = [&](bool probe_failed_bundle) {
+        MemoryLedger ledger(13.5);
+        ExpertStreamedLoadOptions lopts;
+        lopts.expert_cache_capacity_bytes_override = 16ULL * slot_bytes;
+        auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+
+        Qwen35MoeRunnerOptions ropts;
+        ropts.no_shader_cache = true;
+        ropts.max_chunk_tokens = 64;
+        auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
+
+        CHECK(runner->ane_layer_count() == 0u);
+        CHECK_FALSE(runner->has_ane_layer(0u));
+        CHECK(runner->ane_bundle_bytes() == 0u);
+        CHECK(runner->ane_bundle_reserved_bytes() == 0u);
+        CHECK(runner->ane_surface_reserved_bytes() == 0u);
+
+        if (probe_failed_bundle) {
+            const std::uint64_t reserved_before = ledger.reserved_bytes();
+
+            AneBundleManifest empty_manifest;
+            std::string err;
+            CHECK_FALSE(runner->load_ane_bundle(empty_manifest, tmp.path.parent_path(), &err));
+            CHECK_FALSE(err.empty());
+            CHECK(runner->ane_layer_count() == 0u);
+            CHECK(ledger.reserved_bytes() == reserved_before);
+
+            AneBundleManifest missing_manifest;
+            AneBundleLayerEntry entry;
+            entry.layer_index = 0u;
+            entry.kind = "gdn_proj";
+            entry.bucket_tokens = 64u;
+            entry.compiled = true;
+            entry.mlmodelc_path = "nonexistent_layer0_b64.mlmodelc";
+            missing_manifest.layers.push_back(entry);
+
+            err.clear();
+            CHECK_FALSE(runner->load_ane_bundle(missing_manifest, tmp.path.parent_path(), &err));
+            CHECK_FALSE(err.empty());
+            CHECK(runner->ane_layer_count() == 0u);
+            CHECK_FALSE(runner->has_ane_layer(0u));
+            CHECK(runner->ane_bundle_bytes() == 0u);
+            CHECK(runner->ane_bundle_reserved_bytes() == 0u);
+            CHECK(runner->ane_surface_reserved_bytes() == 0u);
+            CHECK(ledger.reserved_bytes() == reserved_before);
+
+            runner->clear_ane_layers();
+        }
+
+        auto state = runner->create_prefix_state(128);
+        auto logits = runner->eval_logits_f32(tokens, state, 0);
+        runner.reset();
+        pool.unload();
+        CHECK(ledger.reserved_bytes() == 0u);
+        return logits;
+    };
+
+    const auto ref_logits = run_eval(false);
+    const auto fallback_logits = run_eval(true);
+    REQUIRE(ref_logits.size() == fallback_logits.size());
+    CHECK(std::memcmp(ref_logits.data(), fallback_logits.data(),
+                      ref_logits.size() * sizeof(float)) == 0);
 }
 
 } // namespace
