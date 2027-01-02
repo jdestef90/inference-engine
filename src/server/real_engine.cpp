@@ -65,13 +65,6 @@ core::SpeculativeTurnConfig make_step_turn_config(
     const core::SpecTurnLogOptions& log_opts,
     double baseline_expert_cache_hit_rate = -1.0) {
     core::SpeculativeTurnConfig cfg;
-    // Inner speculators own adaptive K scheduling (including suffix hits and
-    // fallback probing); keep the outer turn loop strictly in step mode so
-    // adaptive controllers cannot diverge or double-count.
-    cfg.adaptive.enabled = false;
-    cfg.adaptive.min_k = 1u;
-    cfg.adaptive.max_k = std::max(1u, max_draft_k);
-    cfg.adaptive.initial_k = cfg.adaptive.max_k;
     cfg.gen_cap = gen_cap > already_generated
                       ? static_cast<std::uint32_t>(gen_cap - already_generated)
                       : 0u;
@@ -79,7 +72,7 @@ core::SpeculativeTurnConfig make_step_turn_config(
     cfg.baseline_expert_cache_hit_rate = baseline_expert_cache_hit_rate;
     cfg.max_draft_k = max_draft_k;
     cfg.log_opts = log_opts;
-    cfg.log_attribution = false;
+    cfg.log_attribution = true;
     return cfg;
 }
 
@@ -95,24 +88,14 @@ core::SpeculativeTurnCallbacks make_turn_callbacks(const GenerationCallbacks& ca
     return turn_cbs;
 }
 
-bool apply_spec_turn_result(core::SpeculativeTurnResult& turn,
-                            const core::SpeculativeTurnConfig& turn_cfg,
-                            std::uint32_t final_k,
-                            const core::ExpertCacheSnapshot& cache_before,
-                            const core::ExpertCacheSnapshot& cache_after,
+bool apply_spec_turn_result(const core::SpeculativeTurnResult& turn,
                             GenerationResult& result,
                             std::uint32_t& pos,
                             bool& hit_length,
                             bool& budget_cut) {
-    turn.stats.final_k = final_k;
-    if (cache_before.valid && cache_after.valid) {
-        turn.stats.expert_cache_hit_rate =
-            core::compute_expert_cache_hit_rate(cache_before, cache_after);
-    }
     result.timings.spec_drafted += turn.stats.drafted;
     result.timings.spec_accepted += turn.stats.accepted;
     result.timings.spec_steps += turn.stats.steps;
-    core::log_spec_turn_attribution(turn_cfg.log_opts, turn.stats);
 
     if (turn.stop == core::SpeculativeTurnStop::Aborted) {
         result.stop = StopKind::Aborted;
@@ -127,143 +110,61 @@ bool apply_spec_turn_result(core::SpeculativeTurnResult& turn,
     return true;
 }
 
-class DFlash2TurnAdapter final : public core::SpeculativeTurnAdapter {
+class DFlash2TurnAdapter final : public core::SpeculativeRoundAdapter {
 public:
     DFlash2TurnAdapter(core::DFlash2Speculator& spec,
                        const core::ActivePrefixState& state,
-                       std::uint32_t gen_cap,
-                       const std::vector<std::int32_t>& generated)
-        : spec_(spec), state_(state), gen_cap_(gen_cap), generated_(generated) {}
+                       std::function<core::ExpertCacheSnapshot()> cache_snapshot_fn = {})
+        : spec_(spec), state_(state), cache_snapshot_fn_(std::move(cache_snapshot_fn)) {}
 
     std::uint32_t current_seq_len() const override { return state_.current_seq_len; }
 
-    core::SpecDraftStep draft(std::uint32_t) override {
-        const core::SpecDecodeStats prev = spec_.stats();
-        const auto round = spec_.step(remaining());
-        const core::SpecDecodeStats& cur = spec_.stats();
-
-        const double draft_ms = cur.draft_ms - prev.draft_ms;
-        const double draft_gpu_ms = cur.draft_gpu_ms - prev.draft_gpu_ms;
-        const double selector_cpu_ms = cur.selector_cpu_ms - prev.selector_cpu_ms;
-        const double verify_ms = cur.verify_ms - prev.verify_ms;
-        const double rollback_ms = cur.rollback_ms - prev.rollback_ms;
-        std::optional<std::uint64_t> union_delta;
-        if (cur.verify_union_steps > prev.verify_union_steps) {
-            union_delta = cur.verify_union_unique - prev.verify_union_unique;
-        }
-
-        if (round.used_fallback || round.drafted == 0u) {
-            pending_fallback_ = core::SpecFallbackStep{
-                round.emitted.empty() ? 0 : round.emitted.front(),
-                verify_ms};
-            return core::SpecDraftStep{{}, draft_ms, draft_gpu_ms, selector_cpu_ms};
-        }
-        pending_verify_ = core::SpecVerifyStep{
-            round.accepted,
-            round.emitted,
-            verify_ms,
-            rollback_ms,
-            union_delta};
-        return core::SpecDraftStep{
-            std::vector<std::int32_t>(round.drafted, 0),
-            draft_ms,
-            draft_gpu_ms,
-            selector_cpu_ms};
-    }
-
-    core::SpecVerifyStep verify(std::span<const std::int32_t>) override {
-        return std::move(pending_verify_);
-    }
-
-    core::SpecFallbackStep fallback_decode() override {
-        if (pending_fallback_.has_value()) {
-            core::SpecFallbackStep fb = *pending_fallback_;
-            pending_fallback_.reset();
-            return fb;
-        }
-        const core::SpecDecodeStats prev = spec_.stats();
-        const auto round = spec_.step(remaining());
-        const core::SpecDecodeStats& cur = spec_.stats();
-        return core::SpecFallbackStep{
-            round.emitted.empty() ? 0 : round.emitted.front(),
-            cur.verify_ms - prev.verify_ms};
+    std::vector<std::int32_t> step_round(std::uint32_t max_new_tokens) override {
+        return spec_.step(max_new_tokens).emitted;
     }
 
     std::uint32_t rollback_to_index(std::uint32_t keep_emitted) override {
         return spec_.rollback_emitted_tail(keep_emitted);
     }
 
-private:
-    std::uint32_t remaining() const noexcept {
-        return gen_cap_ > generated_.size()
-                   ? static_cast<std::uint32_t>(gen_cap_ - generated_.size())
-                   : 0u;
+    core::SpecDecodeStats stats() const override {
+        core::SpecDecodeStats s = spec_.stats();
+        s.final_k = spec_.adaptive_k().current_k();
+        return s;
     }
 
+    core::ExpertCacheSnapshot expert_cache_snapshot() const noexcept override {
+        return cache_snapshot_fn_ ? cache_snapshot_fn_() : core::ExpertCacheSnapshot{};
+    }
+
+private:
     core::DFlash2Speculator& spec_;
     const core::ActivePrefixState& state_;
-    std::uint32_t gen_cap_;
-    const std::vector<std::int32_t>& generated_;
-    core::SpecVerifyStep pending_verify_{};
-    std::optional<core::SpecFallbackStep> pending_fallback_{};
+    std::function<core::ExpertCacheSnapshot()> cache_snapshot_fn_{};
 };
 
 template <typename PrefixPool>
-class Gemma4MtpTurnAdapter final : public core::SpeculativeTurnAdapter {
+class Gemma4MtpTurnAdapter final : public core::SpeculativeRoundAdapter {
 public:
     Gemma4MtpTurnAdapter(core::Gemma4MtpSpeculator& spec,
                          PrefixPool& prefix_pool,
                          core::ActivePrefixState& state,
                          std::uint32_t prompt_len,
-                         std::uint32_t gen_cap,
-                         const std::vector<std::int32_t>& generated)
+                         const std::vector<std::int32_t>& generated,
+                         std::function<core::ExpertCacheSnapshot()> cache_snapshot_fn = {})
         : spec_(spec),
           prefix_pool_(prefix_pool),
           state_(state),
           prompt_len_(prompt_len),
           round_base_len_(prompt_len),
-          gen_cap_(gen_cap),
-          generated_(generated) {}
+          generated_(generated),
+          cache_snapshot_fn_(std::move(cache_snapshot_fn)) {}
 
     std::uint32_t current_seq_len() const override { return state_.current_seq_len; }
 
-    core::SpecDraftStep draft(std::uint32_t) override {
+    std::vector<std::int32_t> step_round(std::uint32_t max_new_tokens) override {
         round_base_len_ = prompt_len_ + static_cast<std::uint32_t>(generated_.size());
-        const auto round = spec_.step(state_, remaining());
-        if (round.offered_drafts == 0u) {
-            pending_fallback_ = core::SpecFallbackStep{
-                round.emitted.empty() ? 0 : round.emitted.front(),
-                round.verify_ms};
-            return core::SpecDraftStep{{}, round.draft_ms, 0.0, 0.0};
-        }
-        pending_verify_ = core::SpecVerifyStep{
-            round.accepted_drafts,
-            round.emitted,
-            round.verify_ms,
-            round.rollback_ms,
-            std::nullopt};
-        return core::SpecDraftStep{
-            std::vector<std::int32_t>(round.offered_drafts, 0),
-            round.draft_ms,
-            0.0,
-            0.0};
-    }
-
-    core::SpecVerifyStep verify(std::span<const std::int32_t>) override {
-        return std::move(pending_verify_);
-    }
-
-    core::SpecFallbackStep fallback_decode() override {
-        if (pending_fallback_.has_value()) {
-            core::SpecFallbackStep fb = *pending_fallback_;
-            pending_fallback_.reset();
-            return fb;
-        }
-        round_base_len_ = prompt_len_ + static_cast<std::uint32_t>(generated_.size());
-        const auto round = spec_.step(state_, remaining());
-        return core::SpecFallbackStep{
-            round.emitted.empty() ? 0 : round.emitted.front(),
-            round.verify_ms};
+        return spec_.step(state_, max_new_tokens).emitted;
     }
 
     std::uint32_t rollback_to_index(std::uint32_t keep_emitted) override {
@@ -274,25 +175,23 @@ public:
         return target_kv_len;
     }
 
-private:
-    std::uint32_t remaining() const noexcept {
-        return gen_cap_ > generated_.size()
-                   ? static_cast<std::uint32_t>(gen_cap_ - generated_.size())
-                   : 0u;
+    core::SpecDecodeStats stats() const override { return spec_.stats(); }
+
+    core::ExpertCacheSnapshot expert_cache_snapshot() const noexcept override {
+        return cache_snapshot_fn_ ? cache_snapshot_fn_() : core::ExpertCacheSnapshot{};
     }
 
+private:
     core::Gemma4MtpSpeculator& spec_;
     PrefixPool& prefix_pool_;
     core::ActivePrefixState& state_;
     std::uint32_t prompt_len_;
     std::uint32_t round_base_len_;
-    std::uint32_t gen_cap_;
     const std::vector<std::int32_t>& generated_;
-    core::SpecVerifyStep pending_verify_{};
-    std::optional<core::SpecFallbackStep> pending_fallback_{};
+    std::function<core::ExpertCacheSnapshot()> cache_snapshot_fn_{};
 };
 
-class Qwen4ExpHybridTurnAdapter final : public core::SpeculativeTurnAdapter {
+class Qwen4ExpHybridTurnAdapter final : public core::SpeculativeRoundAdapter {
 public:
     Qwen4ExpHybridTurnAdapter(core::Qwen4ExpHybridSpecSession& spec,
                               core::Qwen4ExpMetalState& trunk_state,
@@ -307,62 +206,31 @@ public:
         return trunk_state_.prefix.current_seq_len;
     }
 
-    core::SpecDraftStep draft(std::uint32_t) override {
-        const auto prev = spec_.stats();
+    std::vector<std::int32_t> step_round(std::uint32_t /*max_new_tokens*/) override {
         const auto outcome = spec_.step_greedy(next_tok_, trunk_state_, mtp_state_);
         next_tok_ = outcome.bonus_token;
-        const auto& cur = spec_.stats();
-
-        const std::uint32_t offered =
-            static_cast<std::uint32_t>(cur.drafted_tokens - prev.drafted_tokens);
-        const std::uint32_t accepted =
-            static_cast<std::uint32_t>(cur.accepted_tokens - prev.accepted_tokens);
-        const double draft_ms = cur.draft_ms - prev.draft_ms;
-        const double verify_ms = cur.verify_ms - prev.verify_ms;
-        const double rollback_ms = cur.rollback_ms - prev.rollback_ms;
-        const bool is_fallback =
-            (cur.fallback_rounds > prev.fallback_rounds) || (offered == 0u);
-
-        if (is_fallback) {
-            pending_fallback_ = core::SpecFallbackStep{
-                outcome.emitted.empty() ? outcome.bonus_token : outcome.emitted.front(),
-                verify_ms};
-            return core::SpecDraftStep{{}, draft_ms, 0.0, 0.0};
-        }
-        pending_verify_ = core::SpecVerifyStep{
-            accepted,
-            outcome.emitted,
-            verify_ms,
-            rollback_ms,
-            std::nullopt};
-        return core::SpecDraftStep{
-            std::vector<std::int32_t>(offered, 0),
-            draft_ms,
-            0.0,
-            0.0};
-    }
-
-    core::SpecVerifyStep verify(std::span<const std::int32_t>) override {
-        return std::move(pending_verify_);
-    }
-
-    core::SpecFallbackStep fallback_decode() override {
-        if (pending_fallback_.has_value()) {
-            core::SpecFallbackStep fb = *pending_fallback_;
-            pending_fallback_.reset();
-            return fb;
-        }
-        const auto prev = spec_.stats();
-        const auto outcome = spec_.step_greedy(next_tok_, trunk_state_, mtp_state_);
-        next_tok_ = outcome.bonus_token;
-        const auto& cur = spec_.stats();
-        return core::SpecFallbackStep{
-            outcome.emitted.empty() ? outcome.bonus_token : outcome.emitted.front(),
-            cur.verify_ms - prev.verify_ms};
+        return outcome.emitted;
     }
 
     std::uint32_t rollback_to_index(std::uint32_t) override {
         return trunk_state_.prefix.current_seq_len;
+    }
+
+    core::SpecDecodeStats stats() const override {
+        const auto& hs = spec_.stats();
+        core::SpecDecodeStats s;
+        s.steps = hs.rounds;
+        s.draft_rounds = hs.nextn_draft_rounds + hs.suffix_hit_rounds;
+        s.fallback_tokens = hs.fallback_rounds;
+        s.drafted = hs.drafted_tokens;
+        s.accepted = hs.accepted_tokens;
+        s.emitted = hs.emitted_tokens;
+        s.rollbacks = hs.rollbacks;
+        s.draft_ms = hs.draft_ms;
+        s.verify_ms = hs.verify_ms;
+        s.rollback_ms = hs.rollback_ms;
+        s.final_k = spec_.controller().current_k();
+        return s;
     }
 
 private:
@@ -370,8 +238,6 @@ private:
     core::Qwen4ExpMetalState& trunk_state_;
     core::Qwen4ExpNextnMetalState& mtp_state_;
     std::int32_t next_tok_;
-    core::SpecVerifyStep pending_verify_{};
-    std::optional<core::SpecFallbackStep> pending_fallback_{};
 };
 
 struct ResolvedCtxRequest {
@@ -720,17 +586,15 @@ struct Qwen35Traits {
         spec.set_sampling(&params, &rng);
         spec.reset(prompt_ids, generated.back());
 
-        DFlash2TurnAdapter turn_adapter(spec, state, gen_cap, generated);
+        DFlash2TurnAdapter turn_adapter(spec, state);
         const core::SpeculativeTurnConfig turn_cfg = make_step_turn_config(
             gen_cap, generated.size(), params.stop_tokens, spec.adaptive_k().config().max_k,
             core::SpecTurnLogOptions{"dflash2-spec", "M1INFER_STAGE_PROFILE", nullptr});
-        core::SpeculativeTurnResult turn = core::run_speculative_turn(
+        const core::SpeculativeTurnResult turn = core::run_speculative_turn(
             turn_adapter, turn_cfg,
             make_turn_callbacks(callbacks, std::forward<EmitFn>(emit_token),
                                 std::forward<EnsurePagesFn>(ensure_pages)));
-        return apply_spec_turn_result(
-            turn, turn_cfg, spec.adaptive_k().current_k(), {}, {},
-            result, pos, hit_length, budget_cut);
+        return apply_spec_turn_result(turn, result, pos, hit_length, budget_cut);
     }
 };
 
@@ -881,11 +745,6 @@ struct Gemma4Traits {
                       core::kGemma4MtpTunedDraftCap, core::kGemma4MtpMaxDraftSteps);
         const core::AdaptiveSpecConfig k_cfg =
             core::resolve_spec_config(spec_config, default_k_cfg);
-        core::ExpertCacheSnapshot cache_before;
-        if constexpr (requires { runner.expert_cache_stats(); }) {
-            const auto& cs = runner.expert_cache_stats();
-            cache_before = {cs.hits, cs.misses, true};
-        }
         core::Gemma4MtpSpeculator spec(
             [&runner](std::span<const std::int32_t> tokens, core::ActivePrefixState& s,
                       std::uint32_t start_pos) {
@@ -898,25 +757,25 @@ struct Gemma4Traits {
             k_cfg);
         spec.reset(generated.back(), prompt_len, runner.last_h_nextn_f16());
 
+        std::function<core::ExpertCacheSnapshot()> cache_snapshot_fn;
+        if constexpr (requires { runner.expert_cache_stats(); }) {
+            cache_snapshot_fn = [&runner]() {
+                const auto& cs = runner.expert_cache_stats();
+                return core::ExpertCacheSnapshot{cs.hits, cs.misses, true};
+            };
+        }
         Gemma4MtpTurnAdapter<PrefixPool> turn_adapter(
-            spec, prefix_pool, state, prompt_len, gen_cap, generated);
+            spec, prefix_pool, state, prompt_len, generated, std::move(cache_snapshot_fn));
         const core::SpeculativeTurnConfig turn_cfg = make_step_turn_config(
             gen_cap, generated.size(), params.stop_tokens,
             std::max(k_cfg.max_k, core::kGemma4MtpMaxDraftSteps),
             core::SpecTurnLogOptions{log_tag, "M1INFER_MTP_STATS", "M1INFER_STAGE_PROFILE"},
             extra.baseline_expert_cache_hit_rate);
-        core::SpeculativeTurnResult turn = core::run_speculative_turn(
+        const core::SpeculativeTurnResult turn = core::run_speculative_turn(
             turn_adapter, turn_cfg,
             make_turn_callbacks(callbacks, std::forward<EmitFn>(emit_token),
                                 std::forward<EnsurePagesFn>(ensure_pages)));
-        core::ExpertCacheSnapshot cache_after;
-        if constexpr (requires { runner.expert_cache_stats(); }) {
-            const auto& cs = runner.expert_cache_stats();
-            cache_after = {cs.hits, cs.misses, true};
-        }
-        return apply_spec_turn_result(
-            turn, turn_cfg, spec.stats().final_k, cache_before, cache_after,
-            result, pos, hit_length, budget_cut);
+        return apply_spec_turn_result(turn, result, pos, hit_length, budget_cut);
     }
     template <typename EmitFn, typename EnsurePagesFn>
     static bool run_mtp_decode(ExtraState& extra, DenseRunner& runner, PrefixPool& prefix_pool,
@@ -1077,8 +936,6 @@ struct Gemma4Traits {
             core::SuffixDrafterConfig scfg = core::DFlash2Speculator::default_suffix_config();
             scfg.max_k = k_cfg.max_k;
 
-            const auto cs_before = runner.expert_cache_stats();
-            const core::ExpertCacheSnapshot cache_before{cs_before.hits, cs_before.misses, true};
             core::DFlash2RunnerAdapter draft_adapter(*extra.dflash2_runner, extra.hidden_tap);
             core::Gemma4MoeDFlash2TargetAdapter target_adapter(
                 runner, state,
@@ -1090,20 +947,19 @@ struct Gemma4Traits {
             spec.set_sampling(&params, &rng);
             spec.reset(prompt_ids, generated.back());
 
-            DFlash2TurnAdapter turn_adapter(spec, state, gen_cap, generated);
+            DFlash2TurnAdapter turn_adapter(spec, state, [&runner]() {
+                const auto cs = runner.expert_cache_stats();
+                return core::ExpertCacheSnapshot{cs.hits, cs.misses, true};
+            });
             const core::SpeculativeTurnConfig turn_cfg = make_step_turn_config(
                 gen_cap, generated.size(), params.stop_tokens, spec.adaptive_k().config().max_k,
                 core::SpecTurnLogOptions{"gemma4moe-dflash2", "M1INFER_STAGE_PROFILE", nullptr},
                 extra.baseline_expert_cache_hit_rate);
-            core::SpeculativeTurnResult turn = core::run_speculative_turn(
+            const core::SpeculativeTurnResult turn = core::run_speculative_turn(
                 turn_adapter, turn_cfg,
                 make_turn_callbacks(callbacks, std::forward<EmitFn>(emit_token),
                                     std::forward<EnsurePagesFn>(ensure_pages)));
-            const auto cs_after = runner.expert_cache_stats();
-            const core::ExpertCacheSnapshot cache_after{cs_after.hits, cs_after.misses, true};
-            return apply_spec_turn_result(
-                turn, turn_cfg, spec.adaptive_k().current_k(), cache_before, cache_after,
-                result, pos, hit_length, budget_cut);
+            return apply_spec_turn_result(turn, result, pos, hit_length, budget_cut);
         }
         return run_gemma4_mtp_turn(
             "gemma4moe-mtp", extra, runner, prefix_pool, state, spec_config, sampling, params,
@@ -2542,12 +2398,11 @@ private:
                 const core::SpeculativeTurnConfig turn_cfg = make_step_turn_config(
                     dl.gen_cap, dl.generated.size(), dl.params.stop_tokens, hcfg.max_draft_k,
                     core::SpecTurnLogOptions{"qwen4-nextn-spec", "M1INFER_STAGE_PROFILE", nullptr});
-                core::SpeculativeTurnResult turn = core::run_speculative_turn(
+                const core::SpeculativeTurnResult turn = core::run_speculative_turn(
                     turn_adapter, turn_cfg,
                     make_turn_callbacks(dl.callbacks, dl.emit_token, [](std::uint32_t) {}));
                 return apply_spec_turn_result(
-                    turn, turn_cfg, spec.controller().current_k(), {}, {},
-                    dl.result, pos_, dl.hit_length, dl.budget_cut);
+                    turn, dl.result, pos_, dl.hit_length, dl.budget_cut);
             }
             ensure_decode();
             core::AdaptiveSpecConfig k_cfg = core::resolve_spec_config(
@@ -2575,17 +2430,16 @@ private:
             spec.set_sampling(&dl.params, &dl.rng);
             spec.reset(prompt_ids_, dl.generated.back());
 
-            DFlash2TurnAdapter turn_adapter(spec, state_.prefix, dl.gen_cap, dl.generated);
+            DFlash2TurnAdapter turn_adapter(spec, state_.prefix);
             const core::SpeculativeTurnConfig turn_cfg = make_step_turn_config(
                 dl.gen_cap, dl.generated.size(), dl.params.stop_tokens,
                 spec.adaptive_k().config().max_k,
                 core::SpecTurnLogOptions{"qwen4-dflash2-spec", "M1INFER_STAGE_PROFILE", nullptr});
-            core::SpeculativeTurnResult turn = core::run_speculative_turn(
+            const core::SpeculativeTurnResult turn = core::run_speculative_turn(
                 turn_adapter, turn_cfg,
                 make_turn_callbacks(dl.callbacks, dl.emit_token, [](std::uint32_t) {}));
             return apply_spec_turn_result(
-                turn, turn_cfg, spec.adaptive_k().current_k(), {}, {},
-                dl.result, pos_, dl.hit_length, dl.budget_cut);
+                turn, dl.result, pos_, dl.hit_length, dl.budget_cut);
         }
 
         void finish(bool aborted, std::span<const std::int32_t>) override {

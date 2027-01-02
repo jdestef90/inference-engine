@@ -2324,9 +2324,11 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                                   << std::noshowpos;
                     }
                     std::cout << "\n";
-                    m1infer::core::SpecTurnLogOptions log_opts{
-                        "gemma4moe-mtp", "M1INFER_STAGE_PROFILE", "M1INFER_MTP_STATS", false};
-                    m1infer::core::log_spec_turn_attribution(log_opts, spec_stats);
+                    if (std::getenv("M1INFER_STAGE_PROFILE") != nullptr) {
+                        m1infer::core::SpecTurnLogOptions log_opts{
+                            "gemma4moe-mtp", "M1INFER_STAGE_PROFILE", "M1INFER_MTP_STATS", false};
+                        m1infer::core::log_spec_turn_attribution(log_opts, spec_stats);
+                    }
                     print_ids_line("prompt_token_ids", prompt_ids);
                     print_ids_line("generated_token_ids", generated);
                     std::cout << "generated_text=" << gen_text << "\n";

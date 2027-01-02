@@ -115,6 +115,36 @@ bool process_turn_emitted(std::span<const std::int32_t> tokens,
     return false;
 }
 
+void write_attribution_line(const std::string& line) {
+    if (line.empty()) return;
+    std::fprintf(stderr, "%s\n", line.c_str());
+    std::fflush(stderr);
+}
+
+template <typename ProcessFn>
+void run_fallback_round(SpeculativeTurnAdapter& adapter,
+                        AdaptiveDraftController& controller,
+                        const ExpertCacheSnapshot& cache_before,
+                        SpeculativeTurnResult& result,
+                        double round_draft_ms,
+                        ProcessFn&& process_emitted) {
+    const SpecFallbackStep fb = adapter.fallback_decode();
+    const double hit_rate =
+        compute_expert_cache_hit_rate(cache_before, adapter.expert_cache_snapshot());
+    const std::uint32_t next_k = controller.observe_fallback_token(hit_rate);
+    result.stats.record_round(
+        /*offered=*/0u,
+        /*accepted_in_round=*/0u,
+        /*emitted_in_round=*/1u,
+        /*is_fallback=*/true,
+        next_k,
+        round_draft_ms,
+        fb.verify_ms,
+        /*round_rollback_ms=*/0.0);
+    const std::int32_t single[1] = {fb.token};
+    process_emitted(single);
+}
+
 void finalize_turn_result(SpeculativeTurnResult& result,
                           const SpeculativeTurnConfig& config,
                           std::uint32_t current_seq_len,
@@ -134,9 +164,8 @@ void finalize_turn_result(SpeculativeTurnResult& result,
     }
     result.attribution_line = format_spec_turn_attribution(
         config.log_opts, result.stats, is_verbose_attribution_enabled(config.log_opts));
-    if (config.log_attribution && !result.attribution_line.empty()) {
-        std::fprintf(stderr, "%s\n", result.attribution_line.c_str());
-        std::fflush(stderr);
+    if (config.log_attribution) {
+        write_attribution_line(result.attribution_line);
     }
 }
 
@@ -224,11 +253,8 @@ std::string format_spec_turn_attribution(const SpecTurnLogOptions& opts,
 
 void log_spec_turn_attribution(const SpecTurnLogOptions& opts,
                                const SpecDecodeStats& s) {
-    const std::string line =
-        format_spec_turn_attribution(opts, s, is_verbose_attribution_enabled(opts));
-    if (line.empty()) return;
-    std::fprintf(stderr, "%s\n", line.c_str());
-    std::fflush(stderr);
+    write_attribution_line(
+        format_spec_turn_attribution(opts, s, is_verbose_attribution_enabled(opts)));
 }
 
 SpeculativeTurnResult run_speculative_turn(
@@ -263,42 +289,16 @@ SpeculativeTurnResult run_speculative_turn(
         const std::uint32_t current_k = controller.current_k();
 
         if (current_k == 0u) {
-            const SpecFallbackStep fb = adapter.fallback_decode();
-            const double hit_rate =
-                compute_expert_cache_hit_rate(cache_before, adapter.expert_cache_snapshot());
-            const std::uint32_t next_k = controller.observe_fallback_token(hit_rate);
-            result.stats.record_round(
-                /*offered=*/0u,
-                /*accepted_in_round=*/0u,
-                /*emitted_in_round=*/1u,
-                /*is_fallback=*/true,
-                next_k,
-                /*round_draft_ms=*/0.0,
-                fb.verify_ms,
-                /*round_rollback_ms=*/0.0);
-            const std::int32_t single[1] = {fb.token};
-            process_emitted(single);
+            run_fallback_round(adapter, controller, cache_before, result,
+                               /*round_draft_ms=*/0.0, process_emitted);
             continue;
         }
 
         const std::uint32_t draft_k = std::min(current_k, remaining);
         const SpecDraftStep drafted = adapter.draft(draft_k);
         if (drafted.tokens.empty()) {
-            const SpecFallbackStep fb = adapter.fallback_decode();
-            const double hit_rate =
-                compute_expert_cache_hit_rate(cache_before, adapter.expert_cache_snapshot());
-            const std::uint32_t next_k = controller.observe_fallback_token(hit_rate);
-            result.stats.record_round(
-                /*offered=*/0u,
-                /*accepted_in_round=*/0u,
-                /*emitted_in_round=*/1u,
-                /*is_fallback=*/true,
-                next_k,
-                drafted.draft_ms,
-                fb.verify_ms,
-                /*round_rollback_ms=*/0.0);
-            const std::int32_t single[1] = {fb.token};
-            process_emitted(single);
+            run_fallback_round(adapter, controller, cache_before, result,
+                               drafted.draft_ms, process_emitted);
             continue;
         }
 
