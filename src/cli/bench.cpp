@@ -1752,10 +1752,16 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     if (is_dflash2_draft) {
                         auto df_cfg = m1infer::core::DFlash2Config::from_weight_pack(*draft_pack);
                         try {
-                            dflash_runtime_cfg = m1infer::core::resolve_dflash2_runtime_config(
-                                dflash_block_size, model_dflash_block_size,
-                                df_cfg.block_size, m1infer::core::Gemma4MoeRunner::max_verify_rows(),
-                                dflash_top_k, model_dflash_top_k, df_cfg.selector_top_k);
+                            dflash_runtime_cfg = m1infer::core::resolve_dflash2_runtime_config({
+                                .cli_block_size = dflash_block_size,
+                                .entry_block_size = model_dflash_block_size,
+                                .ckpt_max_block_size = df_cfg.block_size,
+                                .runner_max_verify_rows =
+                                    m1infer::core::Gemma4MoeRunner::max_verify_rows(),
+                                .cli_top_k = dflash_top_k,
+                                .entry_top_k = model_dflash_top_k,
+                                .ckpt_max_top_k = df_cfg.selector_top_k,
+                            });
                         } catch (const std::invalid_argument& e) {
                             std::cerr << "m1infer bench: " << e.what() << "\n";
                             return 2;

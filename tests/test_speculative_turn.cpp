@@ -197,32 +197,70 @@ TEST_CASE("speculative_turn: resolve_spec_config prefers override over family de
 }
 
 TEST_CASE("speculative_turn: resolve_dflash2_runtime_config precedence, clamping, and validation") {
-    const auto def = resolve_dflash2_runtime_config(
-        0, std::nullopt, 8, 8, 0, std::nullopt, 16);
+    const auto def = resolve_dflash2_runtime_config({
+        .ckpt_max_block_size = 8,
+        .runner_max_verify_rows = 8,
+        .ckpt_max_top_k = 16,
+    });
     CHECK(def.block_size == 8u);
     CHECK(def.top_k == 16u);
 
-    const auto from_entry = resolve_dflash2_runtime_config(
-        0, 6u, 8, 8, 0, 10u, 16);
+    const auto from_entry = resolve_dflash2_runtime_config({
+        .entry_block_size = 6u,
+        .ckpt_max_block_size = 8,
+        .runner_max_verify_rows = 8,
+        .entry_top_k = 10u,
+        .ckpt_max_top_k = 16,
+    });
     CHECK(from_entry.block_size == 6u);
     CHECK(from_entry.top_k == 10u);
 
-    const auto cli_wins = resolve_dflash2_runtime_config(
-        4, 6u, 8, 8, 8, 10u, 16);
+    const auto cli_wins = resolve_dflash2_runtime_config({
+        .cli_block_size = 4,
+        .entry_block_size = 6u,
+        .ckpt_max_block_size = 8,
+        .runner_max_verify_rows = 8,
+        .cli_top_k = 8,
+        .entry_top_k = 10u,
+        .ckpt_max_top_k = 16,
+    });
     CHECK(cli_wins.block_size == 4u);
     CHECK(cli_wins.top_k == 8u);
 
-    const auto clamped = resolve_dflash2_runtime_config(
-        0, std::nullopt, 12, 8, 0, std::nullopt, 16);
+    const auto clamped = resolve_dflash2_runtime_config({
+        .ckpt_max_block_size = 12,
+        .runner_max_verify_rows = 8,
+        .ckpt_max_top_k = 16,
+    });
     CHECK(clamped.block_size == 8u);
 
-    CHECK_THROWS_AS(resolve_dflash2_runtime_config(9, std::nullopt, 8, 8, 0, std::nullopt, 16),
+    CHECK_THROWS_AS(resolve_dflash2_runtime_config({
+                        .cli_block_size = 9,
+                        .ckpt_max_block_size = 8,
+                        .runner_max_verify_rows = 8,
+                        .ckpt_max_top_k = 16,
+                    }),
                     std::invalid_argument);
-    CHECK_THROWS_AS(resolve_dflash2_runtime_config(9, std::nullopt, 12, 8, 0, std::nullopt, 16),
+    CHECK_THROWS_AS(resolve_dflash2_runtime_config({
+                        .cli_block_size = 9,
+                        .ckpt_max_block_size = 12,
+                        .runner_max_verify_rows = 8,
+                        .ckpt_max_top_k = 16,
+                    }),
                     std::invalid_argument);
-    CHECK_THROWS_AS(resolve_dflash2_runtime_config(1, std::nullopt, 8, 8, 0, std::nullopt, 16),
+    CHECK_THROWS_AS(resolve_dflash2_runtime_config({
+                        .cli_block_size = 1,
+                        .ckpt_max_block_size = 8,
+                        .runner_max_verify_rows = 8,
+                        .ckpt_max_top_k = 16,
+                    }),
                     std::invalid_argument);
-    CHECK_THROWS_AS(resolve_dflash2_runtime_config(0, std::nullopt, 8, 8, 17, std::nullopt, 16),
+    CHECK_THROWS_AS(resolve_dflash2_runtime_config({
+                        .ckpt_max_block_size = 8,
+                        .runner_max_verify_rows = 8,
+                        .cli_top_k = 17,
+                        .ckpt_max_top_k = 16,
+                    }),
                     std::invalid_argument);
 }
 

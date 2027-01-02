@@ -33,6 +33,16 @@ AdaptiveSpecConfig resolve_spec_config(
     const std::optional<AdaptiveSpecConfig>& override_cfg,
     const AdaptiveSpecConfig& family_default) noexcept;
 
+struct DFlash2RuntimeConfigInput {
+    std::uint32_t cli_block_size = 0;
+    std::optional<std::uint32_t> entry_block_size = std::nullopt;
+    std::uint32_t ckpt_max_block_size = 0;
+    std::uint32_t runner_max_verify_rows = 0;
+    std::uint32_t cli_top_k = 0;
+    std::optional<std::uint32_t> entry_top_k = std::nullopt;
+    std::uint32_t ckpt_max_top_k = 0;
+};
+
 struct DFlash2RuntimeConfig {
     std::uint32_t block_size = 0;
     std::uint32_t top_k = 0;
@@ -42,14 +52,7 @@ struct DFlash2RuntimeConfig {
 // precedence: CLI > models.json > checkpoint default (with default B clamped
 // to `runner_max_verify_rows`). Explicit out-of-range values throw
 // std::invalid_argument.
-DFlash2RuntimeConfig resolve_dflash2_runtime_config(
-    std::uint32_t cli_block_size,
-    std::optional<std::uint32_t> entry_block_size,
-    std::uint32_t ckpt_max_block_size,
-    std::uint32_t runner_max_verify_rows,
-    std::uint32_t cli_top_k,
-    std::optional<std::uint32_t> entry_top_k,
-    std::uint32_t ckpt_max_top_k);
+DFlash2RuntimeConfig resolve_dflash2_runtime_config(const DFlash2RuntimeConfigInput& input);
 
 // ---------------------------------------------------------------------------
 // Expert Cache delta tracking
@@ -190,6 +193,9 @@ SpeculativeTurnResult run_speculative_turn(
 // Adapter seam for stateful speculators that already encapsulate draft, verify,
 // adaptive-K, and SpecDecodeStats accounting inside a single round step
 // (e.g., Gemma4MtpSpeculator, DFlash2Speculator, Qwen3NextSpeculator).
+// Kept intentionally distinct from SpeculativeTurnAdapter (which drives
+// stateless draft/verify/fallback steps and pure-CPU synthetic tests) so
+// stateful speculators avoid double-accounting or dummy draft vectors.
 class SpeculativeRoundAdapter {
 public:
     virtual ~SpeculativeRoundAdapter() = default;

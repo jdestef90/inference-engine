@@ -225,6 +225,8 @@ public:
         return outcome.emitted;
     }
 
+    // Qwen4ExpHybridSpecSession only exposes step_greedy() and does not yet
+    // provide a mid-round rollback API; report the current committed seq_len.
     std::uint32_t rollback_to_index(std::uint32_t) override {
         return trunk_state_.prefix.current_seq_len;
     }
@@ -826,10 +828,15 @@ struct Gemma4Traits {
         const bool is_dflash2 = core::is_dflash2_weight_pack(draft_pack);
         if (is_dflash2) {
             core::DFlash2Config dcfg = core::DFlash2Config::from_weight_pack(draft_pack);
-            const auto resolved = core::resolve_dflash2_runtime_config(
-                cfg.dflash_block_size, entry.dflash_block_size, dcfg.block_size,
-                core::Gemma4MoeRunner::max_verify_rows(),
-                cfg.dflash_top_k, entry.dflash_top_k, dcfg.selector_top_k);
+            const auto resolved = core::resolve_dflash2_runtime_config({
+                .cli_block_size = cfg.dflash_block_size,
+                .entry_block_size = entry.dflash_block_size,
+                .ckpt_max_block_size = dcfg.block_size,
+                .runner_max_verify_rows = core::Gemma4MoeRunner::max_verify_rows(),
+                .cli_top_k = cfg.dflash_top_k,
+                .entry_top_k = entry.dflash_top_k,
+                .ckpt_max_top_k = dcfg.selector_top_k,
+            });
             const std::uint64_t draft_weights_bytes =
                 core::dflash2_aligned_weights_bytes(draft_pack);
             const auto est = core::estimate_dflash2_companion_bytes(dcfg, draft_weights_bytes);
