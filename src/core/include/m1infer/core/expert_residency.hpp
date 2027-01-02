@@ -12,7 +12,7 @@
 namespace m1infer::core {
 
 // Execution mode passed to ExpertResidency::place_layer().
-enum class ResidencyMode : std::uint8_t {
+enum class PlacementMode : std::uint8_t {
     // Large prefill (ADR-0004 Mode-A): cache hits stay in Expert Cache, misses
     // stream into the Prefill Staging Ring. Never admits to Expert Cache or
     // evicts protected entries.
@@ -46,7 +46,7 @@ enum class VerifyAdmissionPolicy : std::uint8_t {
 struct LayerPlacementRequest {
     std::uint32_t layer = 0;
     std::span<const std::uint32_t> routed_experts{};
-    ResidencyMode mode = ResidencyMode::ModeBDecode;
+    PlacementMode mode = PlacementMode::ModeBDecode;
     VerifyAdmissionPolicy verify_policy = VerifyAdmissionPolicy::AdmitAll;
     // Optional token-0 anchor experts (consulted when
     // mode == ModeBVerify && verify_policy == AnchorOnly).
@@ -63,6 +63,10 @@ struct LayerPlacementRequest {
     // (pool_id = 0) and appear in `misses` with pool_id = 0. When false, misses
     // are routed to the Prefill Staging Ring (pool_id = 1).
     bool admit_misses_to_cache = true;
+    // For ModeAPrefill only: when the staging ring is full and
+    // `allow_admission` is true, overflow misses admit into Expert Cache
+    // (pool_id = 0) under a dispatch pin instead of throwing.
+    bool overflow_to_cache = false;
 };
 
 struct ExpertResidencyPlacement {
@@ -96,7 +100,7 @@ public:
     bool dispatch_pinned() const noexcept { return dispatch_scope_.has_value(); }
 
     std::uint32_t layer = 0;
-    ResidencyMode mode = ResidencyMode::ModeBDecode;
+    PlacementMode mode = PlacementMode::ModeBDecode;
     std::vector<ExpertResidencyPlacement> placements;
     std::vector<ExpertMissLoad> misses;
     std::uint32_t cache_hits = 0;
@@ -152,6 +156,19 @@ public:
     std::size_t admit_accepted(std::uint32_t layer,
                                std::span<const std::uint32_t> expert_ids,
                                std::size_t max_new_admissions = 0);
+
+    // Same as admit_accepted(), returning the newly admitted {expert_id, pool_id,
+    // slot_index} loads so callers can stream weights and repack slots.
+    std::vector<ExpertMissLoad> admit_accepted_with_slots(
+        std::uint32_t layer,
+        std::span<const std::uint32_t> expert_ids,
+        std::size_t max_new_admissions = 0);
+
+    // Non-mutating lookup of an already-resident expert's Expert Cache slot.
+    std::optional<std::uint32_t> peek_slot(std::uint32_t layer, std::uint32_t expert_id) const;
+
+    // Promotes an already-resident expert without ever inserting a miss.
+    bool touch_resident(std::uint32_t layer, std::uint32_t expert_id);
 
     // RAII Prefill Staging Ring elastic borrow/return scope. Internalizes
     // ExpertCache::ElasticStagingScope so callers never touch raw slot
