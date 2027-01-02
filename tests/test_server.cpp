@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include <m1infer/core/dflash2_speculator.hpp>
+#include <m1infer/core/prefix_state.hpp>
 #include <m1infer/server/chat_template.hpp>
 #include <m1infer/server/json_support.hpp>
 #include <m1infer/server/model_registry.hpp>
@@ -9,6 +10,7 @@
 #include <m1infer/server/stream_parser.hpp>
 
 #include <httplib.h>
+#include <nlohmann/json.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -1046,6 +1048,26 @@ TEST_CASE("http: api key enforcement when configured") {
     CHECK(right->status == 200);
 }
 
+std::vector<nlohmann::json> parse_sse_json_events(const std::string& body) {
+    std::vector<nlohmann::json> events;
+    std::size_t pos = 0;
+    while (pos < body.size()) {
+        const std::size_t nl = body.find('\n', pos);
+        const std::size_t end = (nl == std::string::npos) ? body.size() : nl;
+        std::string line = body.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("data: ", 0) == 0) {
+            const std::string payload = line.substr(6);
+            if (payload != "[DONE]") {
+                events.push_back(nlohmann::json::parse(payload));
+            }
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    return events;
+}
+
 TEST_CASE("http: non-streaming chat with reasoning, tool call, usage and timings") {
     auto owned = make_fake({"<think>", "thinking ", "hard</think>", "Answer.",
                             "<tool_call>\n<function=read_file>\n<parameter=path>/tmp/a.txt</parameter>\n</function>\n</tool_call>"});
@@ -1064,8 +1086,16 @@ TEST_CASE("http: non-streaming chat with reasoning, tool call, usage and timings
     CHECK(res->body.find(R"("name":"read_file")") != std::string::npos);
     CHECK(res->body.find(R"(/tmp/a.txt)") != std::string::npos);
     CHECK(res->body.find(R"("finish_reason":"tool_calls")") != std::string::npos);
-    CHECK(res->body.find(R"("cached_tokens":3)") != std::string::npos);
-    CHECK(res->body.find("\"prompt_tokens\"") != std::string::npos);
+    const auto parsed = nlohmann::json::parse(res->body);
+    REQUIRE(parsed.contains("usage"));
+    const auto& usage = parsed["usage"];
+    CHECK(usage["prompt_tokens"].is_number_integer());
+    CHECK(usage["completion_tokens"].is_number_integer());
+    CHECK(usage["total_tokens"].is_number_integer());
+    CHECK(usage["prompt_tokens"].get<std::int64_t>() == 5);
+    CHECK(usage["completion_tokens"].get<std::int64_t>() == 5);
+    CHECK(usage["total_tokens"].get<std::int64_t>() == 10);
+    CHECK(usage["prompt_tokens_details"]["cached_tokens"].get<std::int64_t>() == 3);
     for (const char* key : {"\"prompt_n\"", "\"cache_n\"", "\"prompt_ms\"", "\"predicted_n\"",
                             "\"predicted_ms\"", "\"swap_ms\"", "\"prefix_restore_ms\""}) {
         CHECK(res->body.find(key) != std::string::npos);
@@ -1089,9 +1119,100 @@ TEST_CASE("http: streaming chat emits SSE deltas, keep-alive, usage, timings, [D
     CHECK(res->body.find("\"reasoning_content\":\"thinking \"") != std::string::npos);
     CHECK(res->body.find("\"content\":\"Answer.\"") != std::string::npos);
     CHECK(res->body.find("\"finish_reason\":\"stop\"") != std::string::npos);
-    CHECK(res->body.find("\"usage\"") != std::string::npos);
     CHECK(res->body.find("\"timings\"") != std::string::npos);
-    CHECK(res->body.find("\"cached_tokens\"") != std::string::npos);
+    const auto events = parse_sse_json_events(res->body);
+    REQUIRE(events.size() >= 2);
+    const auto& usage_chunk = events.back();
+    CHECK(usage_chunk["choices"].is_array());
+    CHECK(usage_chunk["choices"].empty());
+    REQUIRE(usage_chunk.contains("usage"));
+    const auto& usage = usage_chunk["usage"];
+    CHECK(usage["prompt_tokens"].is_number_integer());
+    CHECK(usage["completion_tokens"].is_number_integer());
+    CHECK(usage["total_tokens"].is_number_integer());
+    CHECK(usage["prompt_tokens"].get<std::int64_t>() == 4);
+    CHECK(usage["completion_tokens"].get<std::int64_t>() == 5);
+    CHECK(usage["total_tokens"].get<std::int64_t>() == 9);
+    CHECK(usage["prompt_tokens_details"]["cached_tokens"].get<std::int64_t>() == 0);
+}
+
+TEST_CASE("http: usage token counts on Cold Prefill and Warm Prefix Turn") {
+    auto owned = make_fake({"one", " two", " three"});
+    FakeEngine* fake = owned.get();
+    TestServer ts(std::move(owned));
+    auto cli = ts.client();
+
+    // Cold Prefill: 8 prompt tokens, 0 cached, 3 completion tokens.
+    fake->cached_tokens = 0;
+    const std::string cold_non_stream = R"({
+      "model": "fake-model",
+      "messages": [{"role": "user", "content": "one two three four five six"}]
+    })";
+    auto r1 = cli.Post("/v1/chat/completions", cold_non_stream, "application/json");
+    REQUIRE(r1);
+    REQUIRE(r1->status == 200);
+    const auto j1 = nlohmann::json::parse(r1->body);
+    CHECK(j1["usage"]["prompt_tokens"].get<std::int64_t>() == 8);
+    CHECK(j1["usage"]["completion_tokens"].get<std::int64_t>() == 3);
+    CHECK(j1["usage"]["total_tokens"].get<std::int64_t>() == 11);
+    CHECK(j1["usage"]["prompt_tokens_details"]["cached_tokens"].get<std::int64_t>() == 0);
+
+    const std::string cold_stream = R"({
+      "model": "fake-model", "stream": true, "stream_options": {"include_usage": true},
+      "messages": [{"role": "user", "content": "one two three four five six"}]
+    })";
+    auto r2 = cli.Post("/v1/chat/completions", cold_stream, "application/json");
+    REQUIRE(r2);
+    REQUIRE(r2->status == 200);
+    const auto e2 = parse_sse_json_events(r2->body);
+    REQUIRE(e2.size() >= 2);
+    CHECK(e2.back()["choices"].empty());
+    CHECK(e2.back()["usage"]["prompt_tokens"].get<std::int64_t>() == 8);
+    CHECK(e2.back()["usage"]["completion_tokens"].get<std::int64_t>() == 3);
+    CHECK(e2.back()["usage"]["total_tokens"].get<std::int64_t>() == 11);
+    CHECK(e2.back()["usage"]["prompt_tokens_details"]["cached_tokens"].get<std::int64_t>() == 0);
+
+    // Warm Prefix Turn: 8 prompt tokens, 4 cached (only 4 suffix tokens prefilled).
+    fake->cached_tokens = 4;
+    auto r3 = cli.Post("/v1/chat/completions", cold_non_stream, "application/json");
+    REQUIRE(r3);
+    REQUIRE(r3->status == 200);
+    const auto j3 = nlohmann::json::parse(r3->body);
+    CHECK(j3["usage"]["prompt_tokens"].get<std::int64_t>() == 8);
+    CHECK(j3["usage"]["completion_tokens"].get<std::int64_t>() == 3);
+    CHECK(j3["usage"]["total_tokens"].get<std::int64_t>() == 11);
+    CHECK(j3["usage"]["prompt_tokens_details"]["cached_tokens"].get<std::int64_t>() == 4);
+    CHECK(j3["timings"]["cache_n"].get<std::int64_t>() == 4);
+    CHECK(j3["timings"]["prompt_n"].get<std::int64_t>() == 4);
+
+    auto r4 = cli.Post("/v1/chat/completions", cold_stream, "application/json");
+    REQUIRE(r4);
+    REQUIRE(r4->status == 200);
+    const auto e4 = parse_sse_json_events(r4->body);
+    REQUIRE(e4.size() >= 2);
+    CHECK(e4.back()["choices"].empty());
+    CHECK(e4.back()["usage"]["prompt_tokens"].get<std::int64_t>() == 8);
+    CHECK(e4.back()["usage"]["completion_tokens"].get<std::int64_t>() == 3);
+    CHECK(e4.back()["usage"]["total_tokens"].get<std::int64_t>() == 11);
+    CHECK(e4.back()["usage"]["prompt_tokens_details"]["cached_tokens"].get<std::int64_t>() == 4);
+    const auto& finish_chunk = e4[e4.size() - 2];
+    CHECK(finish_chunk["choices"][0]["finish_reason"].get<std::string>() == "stop");
+    CHECK(finish_chunk["timings"]["cache_n"].get<std::int64_t>() == 4);
+    CHECK(finish_chunk["timings"]["prompt_n"].get<std::int64_t>() == 4);
+    CHECK_FALSE(finish_chunk.contains("usage"));
+
+    // Without include_usage, no usage-only chunk is emitted.
+    const std::string no_usage_stream = R"({
+      "model": "fake-model", "stream": true,
+      "messages": [{"role": "user", "content": "one two three four five six"}]
+    })";
+    auto r5 = cli.Post("/v1/chat/completions", no_usage_stream, "application/json");
+    REQUIRE(r5);
+    REQUIRE(r5->status == 200);
+    const auto e5 = parse_sse_json_events(r5->body);
+    REQUIRE(!e5.empty());
+    CHECK_FALSE(e5.back().contains("usage"));
+    CHECK(e5.back()["choices"][0]["finish_reason"].get<std::string>() == "stop");
 }
 
 TEST_CASE("http: completions non-streaming and streaming") {
@@ -1974,6 +2095,195 @@ TEST_CASE("DFlash2 companion budget reservation carves out and releases cleanly 
     // Unload / RAII drop releases the full companion reservation to exactly 0 bytes.
     CHECK(ledger.reserved_bytes() == 0);
     CHECK(ledger.available_bytes() == ledger.ceiling_bytes());
+}
+
+TEST_CASE("PrefixAffinityQueue: Fifo policy strictly preserves enqueue order even with token LCP match (#436)") {
+    using Queue = PrefixAffinityQueue;
+    Queue q(4, Queue::Policy::Fifo);
+    Queue::Ticket a, unrelated, better_lcp;
+    REQUIRE(q.try_enqueue(tok_ids("base prompt"), a));
+    REQUIRE(q.wait_turn_for(a, std::chrono::milliseconds(100)) == Queue::WaitResult::Chosen);
+    // Enqueue unrelated first, then a prompt that shares tokens with `a`.
+    REQUIRE(q.try_enqueue(tok_ids("unrelated prompt"), unrelated));
+    REQUIRE(q.try_enqueue(tok_ids("base prompt extension"), better_lcp));
+    q.finish(a, tok_ids("base prompt"));
+    // Under strict FIFO, `unrelated` must run before `better_lcp`.
+    CHECK(q.wait_turn_for(better_lcp, std::chrono::milliseconds(15)) == Queue::WaitResult::Timeout);
+    REQUIRE(q.wait_turn_for(unrelated, std::chrono::milliseconds(100)) == Queue::WaitResult::Chosen);
+    q.finish(unrelated, tok_ids("unrelated prompt"));
+    REQUIRE(q.wait_turn_for(better_lcp, std::chrono::milliseconds(100)) == Queue::WaitResult::Chosen);
+    q.finish(better_lcp, tok_ids("base prompt extension"));
+    CHECK(q.depth() == 0);
+    CHECK(q.active_count() == 0);
+}
+
+TEST_CASE("http: 3 overlapping requests execute in FIFO order and auto-spill/restore warm from PrefixStore (#436)") {
+    const std::filesystem::path store_dir =
+        std::filesystem::temp_directory_path() /
+        ("m1infer_436_http_fifo_" + std::to_string(getpid()));
+    std::filesystem::remove_all(store_dir);
+    std::filesystem::create_directories(store_dir);
+
+    {
+    m1infer::core::PrefixStoreConfig scfg;
+    scfg.store_dir = store_dir;
+    scfg.max_bytes = 64ULL << 20;
+    scfg.min_sync_flush_tokens = 256;
+    scfg.min_async_write_tokens = 2048;
+    scfg.io_threads = 1;
+    scfg.use_nocache_io = false;
+    m1infer::core::PrefixStore store(scfg);
+
+    m1infer::core::PrefixStateConfig pcfg;
+    pcfg.page_tokens = 256;
+    pcfg.max_pool_pages = 2; // Tight budget: fits exactly one 512-token prefix.
+    pcfg.kv_layers = 1;
+    pcfg.opaque_layers = 0;
+    pcfg.page_bytes_per_layer = 4096;
+    pcfg.store = &store;
+    pcfg.model_file_fingerprint = 0x4360ULL;
+    m1infer::core::PrefixState prefix_state(std::move(pcfg));
+
+    struct TurnRecord {
+        std::string prompt_tag;
+        bool restored = false;
+        std::uint32_t cache_n = 0;
+    };
+
+    class TightPoolEngine final : public GenerationEngine {
+    public:
+        explicit TightPoolEngine(m1infer::core::PrefixState& ps) : ps_(ps) {}
+
+        std::vector<std::int32_t> tokenize_prompt(const ModelEntry&, std::string_view text) override {
+            // Stable deterministic 512-token vector keyed on tag.
+            std::int32_t base = 1000;
+            if (text.find("REQ_1") != std::string::npos) base = 1000;
+            else if (text.find("REQ_2") != std::string::npos) base = 2000;
+            else if (text.find("REQ_3") != std::string::npos) base = 3000;
+            std::vector<std::int32_t> ids(512);
+            for (int i = 0; i < 512; ++i) ids[i] = base + i;
+            return ids;
+        }
+        std::string chat_template(const ModelEntry&) override { return {}; }
+        std::uint32_t max_context_tokens(const ModelEntry&) override { return 4096; }
+        std::uint32_t prompt_token_count(const ModelEntry& e, std::string_view text) override {
+            return static_cast<std::uint32_t>(tokenize_prompt(e, text).size());
+        }
+        void load_model(const m1infer::core::ModelDescriptor&,
+                        const std::function<void()>&) override {
+            loaded_ = true;
+        }
+        void unload() override { loaded_ = false; }
+        EngineStatus status() const override {
+            EngineStatus st;
+            st.loaded = loaded_;
+            st.model_id = loaded_ ? "fake-model" : "";
+            st.residency_mode = loaded_ ? "RAM-Resident" : "";
+            return st;
+        }
+        std::size_t flush_prefix_state_on_shutdown() override { return 0; }
+
+        GenerationResult generate(const ModelEntry& entry, std::string_view prompt,
+                                  const ResolvedSampling&, std::uint32_t, std::uint64_t,
+                                  const GenerationCallbacks& cbs) override {
+            std::string tag = "OTHER";
+            if (prompt.find("REQ_1") != std::string::npos) tag = "REQ_1";
+            else if (prompt.find("REQ_2") != std::string::npos) tag = "REQ_2";
+            else if (prompt.find("REQ_3") != std::string::npos) tag = "REQ_3";
+
+            const auto ids = tokenize_prompt(entry, prompt);
+            auto lease = ps_.acquire(ids, /*branch_id=*/1);
+            if (!lease.active() || !lease.admitted()) {
+                throw std::runtime_error("PrefixCache: physical page pool exhausted");
+            }
+            if (tag == "REQ_1" && !lease.restored_from_store()) {
+                // Simulate holding turn 1 active long enough for REQ_2 and REQ_3 to queue behind it.
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                records_.push_back(TurnRecord{tag, lease.restored_from_store(), lease.cache_n()});
+            }
+            GenerationResult r;
+            r.prompt_tokens = static_cast<std::uint32_t>(ids.size());
+            r.timings.cache_n = lease.cache_n();
+            r.timings.prompt_n = static_cast<std::int64_t>(ids.size()) - lease.cache_n();
+            r.timings.predicted_n = 1;
+            r.stop = StopKind::Stop;
+            if (cbs.on_token) cbs.on_token("ok");
+            lease.commit(ids);
+            return r;
+        }
+
+        std::vector<TurnRecord> records() const {
+            std::lock_guard<std::mutex> lock(mu_);
+            return records_;
+        }
+
+    private:
+        m1infer::core::PrefixState& ps_;
+        bool loaded_ = true;
+        mutable std::mutex mu_;
+        std::vector<TurnRecord> records_;
+    };
+
+    auto engine = std::make_unique<TightPoolEngine>(prefix_state);
+    auto* eng_ptr = engine.get();
+    ServerConfig cfg;
+    cfg.port = 0;
+    cfg.log_level = LogLevel::Error;
+    cfg.queue_max_depth = 8;
+    cfg.queue_policy = PrefixAffinityQueue::Policy::Fifo;
+    cfg.registry = ModelRegistry::from_json(
+        R"({"models": {"fake-model": {"path": "/tmp/fake.gguf"}}})");
+    cfg.preload_model = "fake-model";
+    HttpServer server(std::move(cfg), std::move(engine));
+    REQUIRE(server.start());
+    const int port = server.actual_port();
+
+    std::atomic<int> status[3]{0, 0, 0};
+    auto send = [&](int idx, const char* tag) {
+        httplib::Client cli("127.0.0.1", port);
+        cli.set_read_timeout(10, 0);
+        const std::string body =
+            std::string(R"({"model":"fake-model","messages":[{"role":"user","content":")") +
+            tag + R"("}]})";
+        auto res = cli.Post("/v1/chat/completions", body, "application/json");
+        status[idx].store(res ? res->status : -1);
+    };
+
+    std::thread t1(send, 0, "REQ_1");
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    std::thread t2(send, 1, "REQ_2");
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    std::thread t3(send, 2, "REQ_3");
+    t1.join();
+    t2.join();
+    t3.join();
+
+    CHECK(status[0].load() == 200);
+    CHECK(status[1].load() == 200);
+    CHECK(status[2].load() == 200);
+
+    auto recs = eng_ptr->records();
+    REQUIRE(recs.size() == 3);
+    CHECK(recs[0].prompt_tag == "REQ_1");
+    CHECK(recs[1].prompt_tag == "REQ_2");
+    CHECK(recs[2].prompt_tag == "REQ_3");
+
+    // Returning to REQ_1 restores warm from PrefixStore.
+    send(0, "REQ_1");
+    CHECK(status[0].load() == 200);
+    recs = eng_ptr->records();
+    REQUIRE(recs.size() == 4);
+    CHECK(recs[3].prompt_tag == "REQ_1");
+    CHECK(recs[3].restored);
+    CHECK(recs[3].cache_n == 512);
+
+    server.shutdown();
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(store_dir, ec);
 }
 
 } // namespace
