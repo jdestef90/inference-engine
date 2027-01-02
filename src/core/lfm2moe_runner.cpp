@@ -94,6 +94,11 @@ Lfm2MoeConfig config_from_kv(const Source& src,
     if (src.has_kv("lfm2moe.expert_gating_func")) {
         cfg.expert_gating_func = src.get_u32("lfm2moe.expert_gating_func");
     }
+    if (cfg.expert_gating_func != 2u) {
+        throw std::runtime_error(
+            "Lfm2MoeConfig: unsupported expert_gating_func=" +
+            std::to_string(cfg.expert_gating_func) + " (expected 2 = sigmoid)");
+    }
     if (src.has_kv("lfm2moe.context_length")) {
         cfg.context_length = src.get_u32("lfm2moe.context_length");
     }

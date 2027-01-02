@@ -302,18 +302,28 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
     const std::size_t x_off = activation_chunk.offset;
 
     // Stage 2b ANE GDN layer path: delegated to the owned Qwen35AneExecutor.
-    if (!lw.is_full_attention &&
-        ane_executor_->try_run_layer(
+    if (!lw.is_full_attention) {
+        const auto ane_res = ane_executor_->try_run_layer(
             cmd_buf, activation_chunk, lw, active_prefix_state,
             kernels_, gdn_,
             [this](std::uint32_t n) {
                 ensure_wy_scratch(n);
                 return std::pair<void*, std::size_t>{
                     wy_scratch_.native_buffer(), wy_scratch_.size()};
-            }) == Qwen35AneExecutor::LayerRunResult::FullLayerDone) {
-        PrefillStageResult result;
-        result.updated_activations = activation_chunk;
-        return result;
+            });
+        switch (ane_res) {
+        case Qwen35AneExecutor::LayerRunResult::FullLayerDone: {
+            PrefillStageResult result;
+            result.updated_activations = activation_chunk;
+            return result;
+        }
+        case Qwen35AneExecutor::LayerRunResult::AttnOnlyDone:
+            throw std::runtime_error(
+                "Qwen35PrefillRunner: ANE bundle returned AttnOnlyDone (gdn_proj) on a dense layer; "
+                "use a full 'gdn' ANE bundle for dense Qwen3.5");
+        case Qwen35AneExecutor::LayerRunResult::Fallback:
+            break;
+        }
     }
 
     // 1. Pre-attention / pre-SSM RMSNorm

@@ -352,7 +352,7 @@ Qwen35AneExecutor::LayerRunResult Qwen35AneExecutor::try_run_layer(
                        wy_buf, 0, wy_size);
     sync_.flush_and_wait();
 
-    // 4. post_gdn (ssm_out + residual + post_norm + SwiGLU FFN + residual) on ANE.
+    // 4. post_gdn on ANE (ssm_out + residual for gdn_proj; + post_norm + SwiGLU FFN + residual for full gdn).
     if (pad_x_bytes > 0) {
         const std::size_t gdn_dim =
             static_cast<std::size_t>(cfg_.ssm_time_step_rank) * cfg_.ssm_state_size;
