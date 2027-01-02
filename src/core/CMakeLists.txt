@@ -20,6 +20,7 @@ target_sources(m1infer_core
     gemma4_tokenizer.cpp
     gemma4_runner.cpp
     gemma4moe_runner.cpp
+    lfm2moe_runner.cpp
     gemma4_mtp.cpp
     dflash2_runner.cpp
     dflash2_speculator.cpp

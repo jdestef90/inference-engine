@@ -206,7 +206,10 @@ struct ActivePrefixState {
     metal::ZeroCopyBuffer swa_page_table_buf;
     std::vector<AttentionLayerKv> attn_kv;
     std::vector<metal::GatedDeltaNetState> ssm_states;
-    // Maps layer_idx -> index in attn_kv or ssm_states
+    // Strict FP32 rolling conv states for short-conv hybrid families (e.g. lfm2moe:
+    // (l_cache - 1) * d_model * sizeof(float) per short-conv layer, zero SSM state).
+    std::vector<metal::ZeroCopyBuffer> conv_states;
+    // Maps layer_idx -> index in attn_kv, ssm_states, or conv_states
     std::vector<std::size_t> layer_state_index;
     std::vector<bool> layer_is_full_attention;
 
