@@ -1,5 +1,6 @@
 #pragma once
 
+#include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/metal/dense_kernels.hpp>
 #include <m1infer/metal/gated_delta_net.hpp>
 #include <m1infer/metal/paged_attention.hpp>
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace m1infer::core {
@@ -212,6 +214,47 @@ struct ActivePrefixState {
     // Maps layer_idx -> index in attn_kv, ssm_states, or conv_states
     std::vector<std::size_t> layer_state_index;
     std::vector<bool> layer_is_full_attention;
+
+    // Optional RAII MemoryLedger reservation covering owned buffers (unpooled
+    // KV pages, page tables, conv states) under LedgerCategory::PrefixState.
+    struct LedgerLease {
+        MemoryLedger* ledger = nullptr;
+        std::uint64_t reserved_bytes = 0;
+        LedgerCategory category = LedgerCategory::PrefixState;
+
+        LedgerLease() = default;
+        LedgerLease(MemoryLedger* l,
+                    std::uint64_t bytes,
+                    LedgerCategory cat = LedgerCategory::PrefixState)
+            : ledger(l), reserved_bytes(bytes), category(cat) {}
+        ~LedgerLease() { release(); }
+
+        LedgerLease(const LedgerLease&) = delete;
+        LedgerLease& operator=(const LedgerLease&) = delete;
+        LedgerLease(LedgerLease&& other) noexcept
+            : ledger(std::exchange(other.ledger, nullptr)),
+              reserved_bytes(std::exchange(other.reserved_bytes, 0)),
+              category(other.category) {}
+        LedgerLease& operator=(LedgerLease&& other) noexcept {
+            if (this != &other) {
+                release();
+                ledger = std::exchange(other.ledger, nullptr);
+                reserved_bytes = std::exchange(other.reserved_bytes, 0);
+                category = other.category;
+            }
+            return *this;
+        }
+
+        void release() noexcept {
+            if (ledger != nullptr && reserved_bytes > 0) {
+                ledger->release(reserved_bytes, category);
+            }
+            ledger = nullptr;
+            reserved_bytes = 0;
+        }
+    };
+
+    LedgerLease ledger_lease;
 
     void* page_table_for(const AttentionLayerKv& kv) const {
         if (kv.is_swa_ring && swa_page_table_buf.native_buffer() != nullptr) {

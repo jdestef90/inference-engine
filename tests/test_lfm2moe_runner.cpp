@@ -355,7 +355,11 @@ TEST_CASE("Lfm2MoeRunner parses config, runs prefill/decode parity, checkpoint r
         for (float v : logits_full) CHECK(std::isfinite(v));
 
         auto state_chunk = runner.create_prefix_state(256);
-        runner.prefill(std::span<const std::int32_t>(prompt.data(), 3), state_chunk, 0);
+        const auto pstats =
+            runner.prefill(std::span<const std::int32_t>(prompt.data(), 3), state_chunk, 0);
+        // Batched CB count: exactly (n_moe_layers + 1) = 3 CBs on 4-layer (2 dense + 2 MoE).
+        CHECK(pstats.command_buffers_submitted ==
+              (cfg.n_layers - cfg.leading_dense_block_count) + 1u);
         const auto logits_chunk =
             runner.eval_logits_f32(std::span<const std::int32_t>(prompt.data() + 3, 3),
                                    state_chunk, 3);
@@ -394,5 +398,59 @@ TEST_CASE("Lfm2MoeRunner parses config, runs prefill/decode parity, checkpoint r
     }
 
     // 4. Zero leaked MemoryLedger bytes after teardown.
+    CHECK(ledger.reserved_bytes() == 0);
+}
+
+TEST_CASE("Lfm2MoeRunner accounts unpooled KV/conv state and pooled conv state in MemoryLedger") {
+    TempFile tmp("m1infer_synthetic_lfm2moe_ledger.gguf", build_synthetic_lfm2moe_gguf());
+    WeightPack pack = WeightPack::open(tmp.path);
+    const Lfm2MoeConfig cfg = Lfm2MoeConfig::from_weight_pack(pack);
+
+    MemoryLedger ledger(2.0);
+    {
+        ExpertStreamedLoadOptions lopts;
+        lopts.scratch_bytes = 64ULL << 20;
+        lopts.prefix_state_cap_bytes = 64ULL << 20;
+        ExpertStreamedModelPool pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+        Lfm2MoeRunnerOptions ropts;
+        ropts.max_chunk_tokens = 8;
+        Lfm2MoeRunner runner(pool, cfg, &ledger, ropts);
+
+        const std::uint64_t baseline_prefix = ledger.reserved_bytes(LedgerCategory::PrefixState);
+        const std::uint64_t baseline_total = ledger.reserved_bytes();
+
+        // Unpooled state: reserves page_table + k_pages/v_pages + conv_states.
+        {
+            auto st = runner.create_prefix_state(256);
+            const std::uint64_t live_prefix = ledger.reserved_bytes(LedgerCategory::PrefixState);
+            CHECK(live_prefix > baseline_prefix);
+            CHECK(st.ledger_lease.reserved_bytes == (live_prefix - baseline_prefix));
+            CHECK(st.ledger_lease.reserved_bytes >= st.allocated_bytes());
+        }
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == baseline_prefix);
+        CHECK(ledger.reserved_bytes() == baseline_total);
+
+        // Pooled state: pool reserves KV pages; bind_active_state reserves page_table + conv_states.
+        Lfm2MoePrefixPool prefix_pool(cfg, ledger, 4);
+        const std::uint64_t pool_prefix = ledger.reserved_bytes(LedgerCategory::PrefixState);
+        CHECK(pool_prefix > baseline_prefix);
+        {
+            auto st_a = prefix_pool.create_active_state(256);
+            const std::uint64_t with_a = ledger.reserved_bytes(LedgerCategory::PrefixState);
+            CHECK(with_a > pool_prefix);
+            CHECK(st_a.ledger_lease.reserved_bytes == (with_a - pool_prefix));
+            CHECK(st_a.ledger_lease.reserved_bytes >= st_a.allocated_bytes());
+
+            // Move-assign preserves single accounting with no double-release or leak.
+            ActivePrefixState st_moved = std::move(st_a);
+            CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == with_a);
+            (void)st_moved;
+        }
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == pool_prefix);
+
+        prefix_pool.release();
+        CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == baseline_prefix);
+        pool.unload();
+    }
     CHECK(ledger.reserved_bytes() == 0);
 }
