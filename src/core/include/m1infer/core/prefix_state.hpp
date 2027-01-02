@@ -349,6 +349,12 @@ public:
     // afterwards (for Model-Swap Turns and memory-pressure shedding).
     std::size_t spill_all(bool clear_after = false);
 
+    // Clears the in-memory radix tree and checkpoints without flushing to disk.
+    void clear();
+
+    // LCP lookup against the active radix tree.
+    PrefixLookupResult lookup(std::span<const std::int32_t> tokens);
+
     // Releases KV backing and MemoryLedger reservations (idempotent), spilling
     // to any attached PrefixStore first.
     void release();

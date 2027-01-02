@@ -942,7 +942,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                                 : 0;
                         const std::uint64_t restore_bytes =
                             pstate->best_store_match_bytes(main_prefix);
-                        ppool.cache().clear();
+                        pstate->clear();
 
                         // 3. One sub-agent turn on a separate prompt.
                         m1infer::core::Qwen4ExpWarmResult sub_res;
@@ -1013,8 +1013,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
                         std::size_t flushed = 0;
                         if (prefix_store_restore) {
-                            flushed = ppool.flush_to_prefix_store();
-                            ppool.cache().clear(); // turn2 must restore from the store
+                            flushed = pstate->spill_all(/*clear_after=*/true); // turn2 must restore from the store
                         }
                         auto suffix = tokenizer.encode(branch_suffix, true);
                         if (!suffix.empty() &&
@@ -1252,8 +1251,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
                 std::size_t flushed = 0;
                 if (prefix_store_restore) {
-                    flushed = prefix_pool.flush_to_prefix_store();
-                    prefix_pool.cache().clear(); // turn2 must restore from PrefixStore
+                    flushed = pstate->spill_all(/*clear_after=*/true); // turn2 must restore from PrefixStore
                 }
                 auto suffix = tokenizer.encode(branch_suffix, true);
                 if (!suffix.empty() && suffix.front() == tokenizer.bos_token_id()) {
@@ -1809,8 +1807,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
                     std::size_t flushed = 0;
                     if (prefix_store_restore) {
-                        flushed = prefix_pool.flush_to_prefix_store();
-                        prefix_pool.cache().clear(); // turn2 must restore from PrefixStore
+                        flushed = pstate->spill_all(/*clear_after=*/true); // turn2 must restore from PrefixStore
                     }
                     auto suffix = tokenizer.encode(branch_suffix, true);
                     if (!suffix.empty() && suffix.front() == tokenizer.bos_token_id()) {
@@ -2599,12 +2596,11 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 }
 
                 // Populate branch_a KV pages and SSM checkpoint deterministically.
-                auto& cache = prefix_pool.cache();
-                auto m_a = cache.lookup(branch_a);
-                auto p_a = cache.begin_branch_write(branch_a, m_a);
+                auto lease_a = pstate->acquire(branch_a, /*branch_id=*/1);
+                const auto pt_a = lease_a.page_table();
                 auto kv_view = prefix_pool.kv_pool_view();
                 for (std::uint32_t pi = 0; pi < branch_pages; ++pi) {
-                    const std::uint32_t pid = p_a.page_table[pi];
+                    const std::uint32_t pid = pt_a[pi];
                     for (std::uint32_t l = 0; l < n_attn; ++l) {
                         auto* kp = static_cast<std::uint8_t*>(kv_view.k_pools[l]) +
                                    static_cast<std::size_t>(pid) * page_bytes_per_layer;
@@ -2624,24 +2620,25 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                     }
                 }
                 const auto expected_cp_blobs = cp_a.layer_blobs;
-                cache.commit_branch_write(p_a.pin_handle, branch_a, p_a, /*branch_id=*/1, {std::move(cp_a)});
+                lease_a.record_checkpoint(std::move(cp_a));
+                lease_a.commit(branch_a);
 
                 // Commit competing branch_b -> evicts branch_a's active tip to PrefixStore.
-                auto m_b = cache.lookup(branch_b);
-                auto p_b = cache.begin_branch_write(branch_b, m_b);
+                auto lease_b = pstate->acquire(branch_b, /*branch_id=*/2);
                 auto cp_b = prefix_pool.capture_checkpoint(
                     st_tmp, m1infer::core::CheckpointKind::TurnTip, 512, /*branch_id=*/2);
-                cache.commit_branch_write(p_b.pin_handle, branch_b, p_b, /*branch_id=*/2, {std::move(cp_b)});
+                lease_b.record_checkpoint(std::move(cp_b));
+                lease_b.commit(branch_b);
 
-                const auto after_evict = cache.lookup(branch_a);
-                const auto cache_st = cache.stats();
+                const auto after_evict = pstate->lookup(branch_a);
+                const auto cache_st = pstate->metrics().cache;
                 std::cout << "bench64k cache_n_after_evict=" << after_evict.cache_n
                           << " tip_spills=" << cache_st.tip_spills << "\n";
 
                 double restore_ms = 0.0;
                 const bool restored = prefix_pool.try_restore_from_prefix_store(
                     branch_a, /*branch_id=*/1, &restore_ms);
-                const auto after_restore = cache.lookup(branch_a);
+                const auto after_restore = pstate->lookup(branch_a);
 
                 bool bit_exact = restored &&
                                  (after_evict.cache_n == 0) &&
@@ -2734,7 +2731,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 std::vector<std::int32_t> ref_gen;
                 {
                     auto ref_st = prefix_pool.create_active_state(branch_len + 2048u);
-                    const auto a_match = prefix_pool.cache().lookup(branch_a);
+                    const auto a_match = pstate->lookup(branch_a);
                     auto* ref_pt = static_cast<std::uint32_t*>(ref_st.page_table_buf.contents());
                     for (std::uint32_t p = 0; p < a_match.page_table.size(); ++p) {
                         ref_pt[p] = a_match.page_table[p];
@@ -2753,8 +2750,8 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 // 3. Run competing 512-token branch_b -> forces eviction of branch_a's active tip.
                 (void)runner.prefill_warm(branch_b, prefix_pool, st, {.branch_id = 2});
 
-                const auto after_evict = prefix_pool.cache().lookup(branch_a);
-                const auto cache_st = prefix_pool.cache().stats();
+                const auto after_evict = pstate->lookup(branch_a);
+                const auto cache_st = pstate->metrics().cache;
                 std::cout << "evict_check cache_n_after_evict=" << after_evict.cache_n
                           << " tip_spills=" << cache_st.tip_spills
                           << " page_evictions=" << cache_st.page_evictions << "\n";
@@ -2993,7 +2990,7 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                         : 0;
                 const std::uint64_t restore_bytes =
                     pstate->best_store_match_bytes(main_prefix);
-                prefix_pool.cache().clear();
+                pstate->clear();
 
                 // 3. One sub-agent turn on a separate prompt: cold prefill + short decode.
                 m1infer::core::WarmPrefillResult sub_res;

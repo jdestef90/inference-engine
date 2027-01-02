@@ -1175,6 +1175,21 @@ std::size_t PrefixState::spill_all(bool clear_after) {
     return flushed;
 }
 
+void PrefixState::clear() {
+    if (PrefixCache* cache = active_cache()) {
+        cache->clear();
+    }
+}
+
+PrefixLookupResult PrefixState::lookup(
+    std::span<const std::int32_t> tokens) {
+    PrefixCache* cache = active_cache();
+    if (cache == nullptr) {
+        return {};
+    }
+    return cache->lookup(tokens);
+}
+
 bool PrefixState::grow(std::uint32_t new_max_pool_pages) {
     if (external_pool_ != nullptr) {
         const bool ok = external_pool_->grow(new_max_pool_pages);
