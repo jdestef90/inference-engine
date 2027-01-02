@@ -758,7 +758,12 @@ struct Gemma4Traits {
         spec.reset(generated.back(), prompt_len, runner.last_h_nextn_f16());
 
         std::function<core::ExpertCacheSnapshot()> cache_snapshot_fn;
-        if constexpr (requires { runner.expert_cache_stats(); }) {
+        if constexpr (requires { runner.snapshot(); }) {
+            cache_snapshot_fn = [&runner]() {
+                const auto cs = runner.snapshot().expert_cache;
+                return core::ExpertCacheSnapshot{cs.hits, cs.misses, true};
+            };
+        } else if constexpr (requires { runner.expert_cache_stats(); }) {
             cache_snapshot_fn = [&runner]() {
                 const auto& cs = runner.expert_cache_stats();
                 return core::ExpertCacheSnapshot{cs.hits, cs.misses, true};
@@ -948,7 +953,7 @@ struct Gemma4Traits {
             spec.reset(prompt_ids, generated.back());
 
             DFlash2TurnAdapter turn_adapter(spec, state, [&runner]() {
-                const auto cs = runner.expert_cache_stats();
+                const auto cs = runner.snapshot().expert_cache;
                 return core::ExpertCacheSnapshot{cs.hits, cs.misses, true};
             });
             const core::SpeculativeTurnConfig turn_cfg = make_step_turn_config(
@@ -1665,8 +1670,16 @@ private:
                 if (!ran) {
                     if constexpr (requires {
                                       owner_.extra_.baseline_expert_cache_hit_rate;
-                                      owner_.moe_runner_->expert_cache_stats();
+                                      owner_.moe_runner_->snapshot();
                                   }) {
+                        const auto snap = owner_.moe_runner_->snapshot();
+                        cache_hits_at_plain_begin_ = snap.expert_cache.hits;
+                        cache_misses_at_plain_begin_ = snap.expert_cache.misses;
+                        tracking_plain_moe_decode_ = true;
+                    } else if constexpr (requires {
+                                             owner_.extra_.baseline_expert_cache_hit_rate;
+                                             owner_.moe_runner_->expert_cache_stats();
+                                         }) {
                         const auto& cs = owner_.moe_runner_->expert_cache_stats();
                         cache_hits_at_plain_begin_ = cs.hits;
                         cache_misses_at_plain_begin_ = cs.misses;
@@ -1690,8 +1703,19 @@ private:
             if (!aborted && tracking_plain_moe_decode_ && !ran_mtp_ && owner_.moe_runner_) {
                 if constexpr (requires {
                                   owner_.extra_.baseline_expert_cache_hit_rate;
-                                  owner_.moe_runner_->expert_cache_stats();
+                                  owner_.moe_runner_->snapshot();
                               }) {
+                    const auto snap = owner_.moe_runner_->snapshot();
+                    const std::uint64_t dh = snap.expert_cache.hits - cache_hits_at_plain_begin_;
+                    const std::uint64_t dm = snap.expert_cache.misses - cache_misses_at_plain_begin_;
+                    if (dh + dm > 0) {
+                        owner_.extra_.baseline_expert_cache_hit_rate =
+                            static_cast<double>(dh) / static_cast<double>(dh + dm);
+                    }
+                } else if constexpr (requires {
+                                         owner_.extra_.baseline_expert_cache_hit_rate;
+                                         owner_.moe_runner_->expert_cache_stats();
+                                     }) {
                     const auto& cs = owner_.moe_runner_->expert_cache_stats();
                     const std::uint64_t dh = cs.hits - cache_hits_at_plain_begin_;
                     const std::uint64_t dm = cs.misses - cache_misses_at_plain_begin_;
