@@ -516,6 +516,21 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                              "Expert-Streamed runner; drop --cpu-oracle\n";
                 return 2;
             }
+            if (!draft_model_path.empty() && cpu_oracle) {
+                std::cerr << "m1infer bench: qwen4exp --draft-model runs on the Metal "
+                             "Expert-Streamed runner; drop --cpu-oracle\n";
+                return 2;
+            }
+            if (!draft_model_path.empty() && q4_prefix_mode) {
+                std::cerr << "m1infer bench: --draft-model cannot be combined with "
+                             "qwen4exp warm/prefix modes\n";
+                return 2;
+            }
+            if (!draft_model_path.empty() && (spec_nextn || spec_hybrid)) {
+                std::cerr << "m1infer bench: --draft-model is mutually exclusive with "
+                             "--spec-nextn / --spec-hybrid on qwen4exp\n";
+                return 2;
+            }
             const auto tokenizer = m1infer::core::Qwen35Tokenizer::from_weight_pack(bench_pack);
             std::vector<std::int32_t> prompt_ids;
             if (prompt_tokens_synth > 0) {
@@ -612,6 +627,50 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
 
             const auto t_load0 = std::chrono::steady_clock::now();
             m1infer::core::MemoryLedger ledger(globals.max_memory_gib);
+            std::optional<m1infer::weights::WeightPack> draft_pack;
+            std::optional<m1infer::core::DFlash2Config> dflash_cfg;
+            std::optional<m1infer::core::DFlash2RuntimeConfig> dflash_runtime_cfg;
+            m1infer::core::DFlash2CompanionBudgetReservation dflash_reservation;
+            std::unique_ptr<m1infer::core::DFlash2Runner> dflash_runner;
+            m1infer::core::HiddenStateTap dflash_tap;
+            bool is_dflash2_draft = false;
+            std::uint64_t draft_ledger_bytes = 0;
+            if (!draft_model_path.empty()) {
+                draft_pack.emplace(m1infer::weights::WeightPack::open(draft_model_path));
+                if (!m1infer::core::is_dflash2_weight_pack(*draft_pack)) {
+                    std::cerr << "m1infer bench: qwen4exp draft model '" << draft_model_path
+                              << "' is not a DFlash2 pack (arch="
+                              << draft_pack->architecture() << ")\n";
+                    return 2;
+                }
+                is_dflash2_draft = true;
+                auto df_cfg = m1infer::core::DFlash2Config::from_weight_pack(*draft_pack);
+                if (df_cfg.swa_window > 512u) df_cfg.swa_window = 512u;
+                const std::uint32_t runner_max_rows = std::max<std::uint32_t>(
+                    df_cfg.block_size,
+                    m1infer::core::AdaptiveSpecConfig::dflash2_default().max_k + 1u);
+                try {
+                    dflash_runtime_cfg = m1infer::core::resolve_dflash2_runtime_config({
+                        .cli_block_size = dflash_block_size,
+                        .entry_block_size = std::nullopt,
+                        .ckpt_max_block_size = df_cfg.block_size,
+                        .runner_max_verify_rows = runner_max_rows,
+                        .cli_top_k = dflash_top_k,
+                        .entry_top_k = std::nullopt,
+                        .ckpt_max_top_k = df_cfg.selector_top_k,
+                    });
+                } catch (const std::invalid_argument& e) {
+                    std::cerr << "m1infer bench: " << e.what() << "\n";
+                    return 2;
+                }
+                const std::uint64_t df_weights_bytes =
+                    m1infer::core::dflash2_aligned_weights_bytes(*draft_pack);
+                const auto est = m1infer::core::estimate_dflash2_companion_bytes(
+                    df_cfg, df_weights_bytes);
+                dflash_reservation.reserve(ledger, est);
+                draft_ledger_bytes = est.total_bytes();
+                dflash_cfg.emplace(std::move(df_cfg));
+            }
             m1infer::core::ExpertStreamedLoadOptions lopts;
             lopts.elastic_staging = true;
             lopts.enable_soa_repack = true;
@@ -696,7 +755,202 @@ int run_bench(const GlobalOptions& globals, const std::vector<std::string>& args
                 // pool and PLE cache so the ledger really returns to zero.
                 m1infer::core::Qwen4ExpMetalRunner runner(pool, &ledger, ropts);
                 if (ple_cache) runner.attach_ple_cache(ple_cache.get());
-                if (!q4_prefix_mode && (spec_nextn || spec_hybrid)) {
+                if (is_dflash2_draft && draft_pack.has_value() && dflash_cfg.has_value()) {
+                    runner.set_nextn_enabled(false);
+                    const auto* emb_tv = pool.find_tensor("token_embd.weight");
+                    const auto* out_tv = pool.find_tensor("output.weight");
+                    if (emb_tv == nullptr || out_tv == nullptr) {
+                        throw std::runtime_error(
+                            "m1infer bench: qwen4exp pool missing token_embd.weight or "
+                            "output.weight for DFlash 2");
+                    }
+                    auto to_qt = [](m1infer::weights::GgmlType t) -> m1infer::metal::QuantType {
+                        switch (t) {
+                            case m1infer::weights::GgmlType::F32:
+                                return m1infer::metal::QuantType::F32;
+                            case m1infer::weights::GgmlType::F16:
+                                return m1infer::metal::QuantType::F16;
+                            case m1infer::weights::GgmlType::Q5_0:
+                                return m1infer::metal::QuantType::Q5_0;
+                            case m1infer::weights::GgmlType::Q8_0:
+                                return m1infer::metal::QuantType::Q8_0;
+                            case m1infer::weights::GgmlType::Q4_K:
+                                return m1infer::metal::QuantType::Q4_K;
+                            case m1infer::weights::GgmlType::Q5_K:
+                                return m1infer::metal::QuantType::Q5_K;
+                            case m1infer::weights::GgmlType::Q6_K:
+                                return m1infer::metal::QuantType::Q6_K;
+                            case m1infer::weights::GgmlType::IQ4_XS:
+                                return m1infer::metal::QuantType::IQ4_XS;
+                            case m1infer::weights::GgmlType::IQ4_NL:
+                                return m1infer::metal::QuantType::IQ4_NL;
+                            default:
+                                return m1infer::metal::QuantType::Q8_0;
+                        }
+                    };
+                    dflash_reservation.release();
+                    dflash_tap.allocate(&ledger, dflash_cfg->target_layer_ids,
+                                        dflash_cfg->block_size, dflash_cfg->d_model);
+                    m1infer::core::SharedTargetViews views;
+                    views.token_embd_buf = pool.dense_buffer().native_buffer();
+                    views.token_embd_offset = emb_tv->buffer_offset;
+                    views.token_embd_type = to_qt(emb_tv->descriptor.type);
+                    views.output_buf = pool.dense_buffer().native_buffer();
+                    views.output_offset = out_tv->buffer_offset;
+                    views.output_type = to_qt(out_tv->descriptor.type);
+                    views.vocab_size = dflash_cfg->vocab_size;
+                    views.d_model = dflash_cfg->d_model;
+                    m1infer::core::DFlash2RunnerOptions dopts;
+                    dopts.shader_dir = globals.shader_dir;
+                    dopts.no_shader_cache = globals.no_shader_cache;
+                    dflash_runner = std::make_unique<m1infer::core::DFlash2Runner>(
+                        *draft_pack, views, &ledger, dopts);
+                    if (dflash_runtime_cfg.has_value() && dflash_runtime_cfg->top_k > 0u) {
+                        dflash_runner->set_selector_top_k(dflash_runtime_cfg->top_k);
+                    }
+                    runner.set_hidden_state_tap(&dflash_tap);
+                    draft_ledger_bytes =
+                        dflash_runner->memory_bytes() + dflash_tap.reserved_bytes();
+                    draft_pack.reset();
+                }
+                struct Q4DraftReleaseGuard {
+                    m1infer::core::Qwen4ExpMetalRunner* runner;
+                    std::unique_ptr<m1infer::core::DFlash2Runner>* dflash_runner;
+                    m1infer::core::HiddenStateTap* dflash_tap;
+                    m1infer::core::DFlash2CompanionBudgetReservation* dflash_reservation;
+                    ~Q4DraftReleaseGuard() {
+                        if (*dflash_runner) {
+                            runner->set_hidden_state_tap(nullptr);
+                            dflash_tap->release();
+                            dflash_runner->reset();
+                        }
+                        dflash_reservation->release();
+                    }
+                } q4_draft_guard{&runner, &dflash_runner, &dflash_tap, &dflash_reservation};
+                if (!q4_prefix_mode && dflash_runner && dump_logits_path.empty()) {
+                    if (runner.config().eos_token_id >= 0) {
+                        sampling.stop_tokens.push_back(runner.config().eos_token_id);
+                    }
+                    const auto& dflt_k = m1infer::core::AdaptiveSpecConfig::dflash2_default();
+                    const std::uint32_t eff_block_size =
+                        dflash_runtime_cfg.has_value() ? dflash_runtime_cfg->block_size
+                                                       : dflash_runner->config().block_size;
+                    std::uint32_t eff_max_k = dflash_runner->config().max_draft_tokens();
+                    if (eff_block_size > 1u && eff_block_size - 1u < eff_max_k) {
+                        eff_max_k = eff_block_size - 1u;
+                    }
+                    if (spec_k_explicit && spec_k > 0u && spec_k < eff_max_k) {
+                        eff_max_k = spec_k;
+                    } else if (spec_max_k_explicit && spec_k_cfg.max_k > 0u &&
+                               spec_k_cfg.max_k < eff_max_k) {
+                        eff_max_k = spec_k_cfg.max_k;
+                    }
+                    auto acfg_override = dflt_k;
+                    acfg_override.initial_k =
+                        spec_k_explicit ? std::min(spec_k, eff_max_k) : eff_max_k;
+                    acfg_override.max_k = eff_max_k;
+                    acfg_override.min_k =
+                        spec_min_k_explicit ? std::min(spec_k_cfg.min_k, eff_max_k) : eff_max_k;
+                    acfg_override.enabled = spec_k_cfg.enabled;
+                    const auto acfg = m1infer::core::resolve_spec_config(acfg_override, dflt_k);
+                    m1infer::core::SuffixDrafterConfig scfg =
+                        m1infer::core::DFlash2Speculator::default_suffix_config();
+                    scfg.max_k = acfg.max_k;
+                    const auto is_stop = [&](std::int32_t tok) {
+                        return std::find(sampling.stop_tokens.begin(), sampling.stop_tokens.end(),
+                                         tok) != sampling.stop_tokens.end();
+                    };
+
+                    auto state = runner.create_state(max_seq, ropts.kv_type);
+                    const auto cache_stats_before_prefill = pool.expert_cache().stats();
+                    const auto t_p0 = std::chrono::steady_clock::now();
+                    const auto first_logits = runner.eval_logits_f32(prompt_ids, state, 0);
+                    const double prefill_ms =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_p0)
+                            .count();
+                    const auto cache_stats_after_prefill = pool.expert_cache().stats();
+
+                    std::vector<std::int32_t> generated;
+                    generated.reserve(max_tokens);
+                    m1infer::core::DFlash2SpecStats df_stats{};
+                    const auto t_dec0 = std::chrono::steady_clock::now();
+                    if (max_tokens > 0) {
+                        BenchSampler sampler(sampling, seed);
+                        const auto first_tok = sampler.from_logits(first_logits, prompt_ids);
+                        generated.push_back(first_tok.token_id);
+                        if (!is_stop(first_tok.token_id) && generated.size() < max_tokens) {
+                            // Do not pass cumulative ExpertCache* to AdaptiveDraftController:
+                            // cold prefill misses would clamp K=5 -> K=1 on round 1.
+                            m1infer::core::Qwen4ExpDFlash2TargetAdapter target_adapter(
+                                runner, state, acfg.max_k + 1u, nullptr);
+                            m1infer::core::DFlash2RunnerAdapter draft_adapter(
+                                *dflash_runner, dflash_tap);
+                            m1infer::core::DFlash2Speculator spec(
+                                target_adapter, draft_adapter, acfg, scfg);
+                            spec.reset(prompt_ids, first_tok.token_id);
+                            DFlash2BenchAdapter round_adapter(spec, &pool.expert_cache());
+                            m1infer::core::SpeculativeTurnConfig tcfg;
+                            tcfg.gen_cap =
+                                static_cast<std::uint32_t>(max_tokens - generated.size());
+                            tcfg.stop_tokens = sampling.stop_tokens;
+                            tcfg.max_draft_k = acfg.max_k;
+                            tcfg.log_opts = {
+                                "qwen4exp-dflash2", "M1INFER_STAGE_PROFILE", nullptr, false};
+                            m1infer::core::SpeculativeTurnCallbacks tcbs;
+                            tcbs.emit_token = [&](std::int32_t tok) { generated.push_back(tok); };
+                            (void)m1infer::core::run_speculative_turn(round_adapter, tcfg, tcbs);
+                            df_stats = spec.dflash2_stats();
+                        }
+                    }
+                    const double decode_ms =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_dec0)
+                            .count();
+                    const auto cache_stats = pool.expert_cache().stats();
+                    const double decode_tps =
+                        decode_ms > 0.0
+                            ? (static_cast<double>(generated.size()) * 1000.0 / decode_ms)
+                            : 0.0;
+                    const std::string gen_text =
+                        tokenizer.decode(generated, /*skip_special_tokens=*/false);
+                    std::cout << std::fixed << std::setprecision(2)
+                              << "model=" << model_path << " mode=spec_qwen4exp_dflash2"
+                              << " draft_model=" << draft_model_path
+                              << " draft_ledger_bytes=" << draft_ledger_bytes
+                              << " dflash_block_size=" << eff_block_size
+                              << " dflash_top_k=" << dflash_runner->config().selector_top_k
+                              << " kv_type=" << (kv_f16 ? "F16" : "Q8_0")
+                              << " prompt_n=" << prompt_ids.size()
+                              << " predicted_n=" << generated.size()
+                              << " prefill_ms=" << prefill_ms
+                              << " decode_ms=" << decode_ms
+                              << " predicted_per_second=" << decode_tps
+                              << " load_ms=" << load_ms
+                              << " spec_rounds=" << df_stats.rounds
+                              << " spec_drafted=" << df_stats.drafted_tokens
+                              << " spec_accepted=" << df_stats.accepted_tokens
+                              << " spec_accept_rate=" << std::setprecision(4)
+                              << df_stats.acceptance_rate()
+                              << " spec_tok_per_round=" << std::setprecision(3)
+                              << df_stats.tokens_per_round()
+                              << std::setprecision(2)
+                              << " spec_draft_ms=" << df_stats.draft_ms
+                              << " spec_verify_ms=" << df_stats.verify_ms
+                              << " spec_rollback_ms=" << df_stats.rollback_ms
+                              << " expert_cache_hits=" << cache_stats.hits
+                              << " expert_cache_misses=" << cache_stats.misses
+                              << " expert_cache_hit_rate=" << std::setprecision(4)
+                              << cache_stats.hit_rate()
+                              << cache_phase_stats("prefill", cache_stats_before_prefill,
+                                                   cache_stats_after_prefill)
+                              << cache_phase_stats("decode", cache_stats_after_prefill,
+                                                   cache_stats)
+                              << "\n";
+                    print_ids_line("prompt_token_ids", prompt_ids);
+                    print_ids_line("generated_token_ids", generated);
+                    std::cout << "generated_text=" << gen_text << "\n";
+                } else if (!q4_prefix_mode && (spec_nextn || spec_hybrid)) {
                     const auto* out_tv = pool.find_tensor("output.weight");
                     const std::uint8_t* ext_out =
                         out_tv != nullptr
