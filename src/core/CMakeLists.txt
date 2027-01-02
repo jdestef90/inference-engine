@@ -29,6 +29,7 @@ target_sources(m1infer_core
     suffix_drafter.cpp
     stage_profiler.cpp
     joined_phase_sampler.cpp
+    expert_residency.cpp
     expert_streamed.cpp
     expert_streamed_loader.cpp
     qwen35moe_runner.cpp

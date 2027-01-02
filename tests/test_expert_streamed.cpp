@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <m1infer/core/expert_residency.hpp>
 #include <m1infer/core/expert_streamed.hpp>
 #include <m1infer/core/expert_streamed_loader.hpp>
 #include <m1infer/core/memory_ledger.hpp>
@@ -2137,6 +2138,299 @@ TEST_CASE("compute_router_topk_into matches reference across shapes, ties, and r
     REQUIRE(got_wide.ids == exp_wide.ids);
     for (std::size_t i = 0; i < 20; ++i) {
         CHECK(got_wide.weights[i] == doctest::Approx(exp_wide.weights[i]).epsilon(1e-6));
+    }
+}
+
+TEST_SUITE("ExpertResidency") {
+    TEST_CASE("Mode-A prefill streams misses through staging ring without evicting protected entries") {
+        // 8 slots of 1 MiB. Seed 4 hot protected experts (0..3).
+        ExpertCache cache(8ULL * MiB, MiB);
+        ExpertResidency residency(cache, /*elastic_staging=*/false);
+
+        const std::vector<std::uint32_t> hot = {0, 1, 2, 3};
+        // First Mode-B pass admits them; repeated hits promote to protected segment.
+        for (int round = 0; round < 4; ++round) {
+            auto s = residency.place_layer({
+                .layer = 0,
+                .routed_experts = hot,
+                .mode = ResidencyMode::ModeBDecode,
+                .verify_policy = VerifyAdmissionPolicy::AdmitAll,
+                .ring_slots = 0,
+            });
+            CHECK(s.dispatch_pinned());
+        }
+        REQUIRE(residency.hot_protected_entries().size() == 4u);
+        const auto stats_before = residency.stats();
+        const auto resident_before = residency.resident_count();
+
+        // Large Mode-A prefill touches 2 hot experts + 12 cold experts (in two waves of 6).
+        const std::vector<std::uint32_t> wave1 = {0, 2, 10, 11, 12, 13, 14, 15};
+        const std::vector<std::uint32_t> wave2 = {1, 3, 20, 21, 22, 23, 24, 25};
+
+        auto p1 = residency.place_layer({
+            .layer = 0,
+            .routed_experts = wave1,
+            .mode = ResidencyMode::ModeAPrefill,
+            .ring_slots = 6,
+        });
+        CHECK_FALSE(p1.dispatch_pinned());
+        CHECK(p1.cache_hits == 2u);
+        CHECK(p1.staging_misses == 6u);
+        CHECK(p1.admitted_count == 0u);
+        REQUIRE(p1.misses.size() == 6u);
+        for (std::size_t i = 0; i < p1.misses.size(); ++i) {
+            CHECK(p1.misses[i].pool_id == 1u);
+            CHECK(p1.misses[i].slot_index == static_cast<std::uint32_t>(i));
+        }
+
+        auto p2 = residency.place_layer({
+            .layer = 0,
+            .routed_experts = wave2,
+            .mode = ResidencyMode::ModeAPrefill,
+            .ring_slots = 6,
+        });
+        CHECK(p2.cache_hits == 2u);
+        CHECK(p2.staging_misses == 6u);
+        CHECK(p2.admitted_count == 0u);
+
+        // No protected entry evicted, no new inserts performed.
+        CHECK(residency.resident_count() == resident_before);
+        CHECK(residency.stats().inserts == stats_before.inserts);
+        CHECK(residency.stats().evictions == stats_before.evictions);
+        for (const std::uint32_t id : hot) {
+            CHECK(cache.contains(expert_key(0, id)));
+        }
+
+        // Throws when misses exceed available staging ring slots.
+        const std::vector<std::uint32_t> overflow_route = {30, 31, 32, 33};
+        CHECK_THROWS_AS(residency.place_layer({
+                            .layer = 0,
+                            .routed_experts = overflow_route,
+                            .mode = ResidencyMode::ModeAPrefill,
+                            .ring_slots = 2,
+                        }),
+                        std::invalid_argument);
+    }
+
+    TEST_CASE("Mode-B decode and verify_batch admit consistently and track hit-rate accurately") {
+        ExpertCache cache(8ULL * MiB, MiB);
+        ExpertResidency residency(cache, /*elastic_staging=*/false);
+
+        // 1) Initial Mode-B decode: 4 misses, all admitted into Expert Cache.
+        const std::vector<std::uint32_t> decode_route = {1, 2, 3, 4, 2, 3}; // dupes deduped
+        {
+            auto s = residency.place_layer({
+                .layer = 2,
+                .routed_experts = decode_route,
+                .mode = ResidencyMode::ModeBDecode,
+                .verify_policy = VerifyAdmissionPolicy::AdmitAll,
+            });
+            CHECK(s.dispatch_pinned());
+            CHECK(s.cache_hits == 0u);
+            CHECK(s.cache_misses == 4u);
+            CHECK(s.admitted_count == 4u);
+            CHECK(s.misses.size() == 4u);
+            for (const auto& m : s.misses) {
+                CHECK(m.pool_id == 0u);
+            }
+        }
+        CHECK(residency.stats().hits == 0u);
+        CHECK(residency.stats().misses == 4u);
+        CHECK(residency.stats().inserts == 4u);
+        CHECK(residency.stats().hit_rate() == doctest::Approx(0.0));
+
+        // 2) Second Mode-B decode: 2 hits (1, 2), 2 misses (5, 6). Hit rate = 2 / 8 = 0.25.
+        {
+            const std::vector<std::uint32_t> route2 = {1, 2, 5, 6};
+            auto s = residency.place_layer({
+                .layer = 2,
+                .routed_experts = route2,
+                .mode = ResidencyMode::ModeBDecode,
+                .verify_policy = VerifyAdmissionPolicy::AdmitAll,
+            });
+            CHECK(s.cache_hits == 2u);
+            CHECK(s.cache_misses == 2u);
+            CHECK(s.admitted_count == 2u);
+        }
+        CHECK(residency.stats().hits == 2u);
+        CHECK(residency.stats().misses == 6u);
+        CHECK(residency.stats().hit_rate() == doctest::Approx(2.0 / 8.0));
+
+        // 3) ReadOnlyNoAdmit verify_batch: hits/misses recorded via probe, no inserts.
+        {
+            const std::vector<std::uint32_t> route3 = {1, 9, 10};
+            auto s = residency.place_layer({
+                .layer = 2,
+                .routed_experts = route3,
+                .mode = ResidencyMode::ModeBVerify,
+                .verify_policy = VerifyAdmissionPolicy::ReadOnlyNoAdmit,
+                .ring_slots = 4,
+            });
+            CHECK(s.dispatch_pinned());
+            CHECK(s.cache_hits == 1u);
+            CHECK(s.cache_misses == 2u);
+            CHECK(s.staging_misses == 2u);
+            CHECK(s.admitted_count == 0u);
+            CHECK_FALSE(cache.contains(expert_key(2, 9)));
+            CHECK_FALSE(cache.contains(expert_key(2, 10)));
+        }
+        CHECK(residency.stats().hits == 3u);
+        CHECK(residency.stats().misses == 8u);
+        CHECK(residency.stats().inserts == 6u);
+
+        // 4) AnchorOnly verify_batch: anchor (11) admits, draft-only (12) routes to staging.
+        {
+            const std::vector<std::uint32_t> anchors = {11};
+            const std::vector<std::uint32_t> route4 = {11, 12};
+            auto s = residency.place_layer({
+                .layer = 2,
+                .routed_experts = route4,
+                .mode = ResidencyMode::ModeBVerify,
+                .verify_policy = VerifyAdmissionPolicy::AnchorOnly,
+                .anchor_experts = anchors,
+                .ring_slots = 4,
+            });
+            CHECK(s.cache_hits == 0u);
+            CHECK(s.cache_misses == 2u);
+            CHECK(s.admitted_count == 1u);
+            CHECK(s.staging_misses == 1u);
+            CHECK(cache.contains(expert_key(2, 11)));
+            CHECK_FALSE(cache.contains(expert_key(2, 12)));
+        }
+
+        // 5) admit_accepted with max_new_admissions cap admits only 1 of 2 new experts.
+        const std::vector<std::uint32_t> accepted_ids = {12, 13};
+        const std::size_t added = residency.admit_accepted(2, accepted_ids, /*max_new_admissions=*/1);
+        CHECK(added == 1u);
+        CHECK(cache.contains(expert_key(2, 12)));
+        CHECK_FALSE(cache.contains(expert_key(2, 13)));
+    }
+
+    TEST_CASE("16 KiB-aligned Weight Pack slot stride validated across heterogeneous extents") {
+        using m1infer::weights::ExpertExtent;
+        using m1infer::weights::kWeightPackPageSize;
+
+        auto make_extent = [](std::uint32_t layer, std::uint32_t eid, std::uint64_t payload,
+                              std::uint64_t aligned, bool fused = false) {
+            ExpertExtent e;
+            e.layer = layer;
+            e.expert_id = eid;
+            e.payload_size = payload;
+            e.aligned_size = aligned;
+            e.is_fused_gate_up = fused;
+            if (fused) {
+                e.gate_offset = 0;
+                e.gate_size = static_cast<std::uint32_t>((payload / 2) & ~1ULL);
+                e.up_offset = 0;
+                e.up_size = 0;
+                e.down_offset = e.gate_size;
+                e.down_size = static_cast<std::uint32_t>(payload - e.gate_size);
+            } else {
+                const std::uint32_t third = static_cast<std::uint32_t>(payload / 3);
+                e.gate_offset = 0;
+                e.gate_size = third;
+                e.up_offset = third;
+                e.up_size = third;
+                e.down_offset = 2 * third;
+                e.down_size = static_cast<std::uint32_t>(payload - 2 * third);
+            }
+            return e;
+        };
+
+        // Heterogeneous trunk layers (layer 0 small, layer 1 larger) + trailing nextn layer 2.
+        const std::vector<ExpertExtent> extents = {
+            make_extent(0, 0, 30000, 2 * kWeightPackPageSize),
+            make_extent(1, 0, 50000, 4 * kWeightPackPageSize, /*fused=*/true),
+            make_extent(2, 0, 100000, 8 * kWeightPackPageSize), // nextn layer excluded from trunk
+        };
+
+        const auto res = compute_expert_slot_stride(extents, /*is_m1pack=*/true, /*trunk_layers=*/2);
+        CHECK(res.slot_stride_bytes == 4 * kWeightPackPageSize);
+        CHECK(res.slot_stride_bytes % kWeightPackPageSize == 0);
+        CHECK(res.max_extent_bytes == 4 * kWeightPackPageSize);
+        CHECK(res.trunk_layers == 2u);
+        CHECK(res.validated_extents == 3u);
+        // Every trunk extent fits inside slot_stride_bytes with zero pread overflow.
+        for (const auto& e : extents) {
+            if (e.layer < res.trunk_layers) {
+                CHECK(e.aligned_size <= res.slot_stride_bytes);
+                CHECK(e.payload_size <= res.slot_stride_bytes);
+            }
+        }
+
+        // Unaligned .m1pack extent rejected.
+        auto bad_align = extents;
+        bad_align[0].aligned_size = 30000;
+        CHECK_THROWS_AS(compute_expert_slot_stride(bad_align, true, 2), std::runtime_error);
+
+        // aligned_size < payload_size rejected (would overflow pread).
+        auto bad_short = extents;
+        bad_short[1].aligned_size = 2 * kWeightPackPageSize;
+        CHECK_THROWS_AS(compute_expert_slot_stride(bad_short, true, 2), std::runtime_error);
+
+        // uint32 wraparound offset+size overflow rejected via uint64 math.
+        auto bad_overflow = extents;
+        bad_overflow[0].gate_offset = 0xfffffff0u;
+        bad_overflow[0].gate_size = 0x20u;
+        CHECK_THROWS_AS(compute_expert_slot_stride(bad_overflow, true, 2), std::runtime_error);
+
+        // Odd fused gate_up slice rejected.
+        auto bad_fused = extents;
+        bad_fused[1].gate_size += 1u;
+        bad_fused[1].down_offset += 1u;
+        bad_fused[1].down_size -= 1u;
+        CHECK_THROWS_AS(compute_expert_slot_stride(bad_fused, true, 2), std::runtime_error);
+    }
+
+    TEST_CASE("trim_bytes releases unpinned memory without corrupting active dispatch or staging scopes") {
+        ExpertCache cache(10ULL * MiB, MiB);
+        ExpertResidency residency(cache, /*elastic_staging=*/true);
+
+        // Fill all 10 slots with experts 0..9.
+        const std::vector<std::uint32_t> fill_ids = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        residency.place_layer({
+            .layer = 0,
+            .routed_experts = fill_ids,
+            .mode = ResidencyMode::ModeBDecode,
+        });
+        REQUIRE(residency.resident_count() == 10u);
+
+        // Open an active dispatch scope pinning experts 0, 1, 2.
+        const std::vector<std::uint32_t> pin_ids = {0, 1, 2};
+        auto active_scope = residency.place_layer({
+            .layer = 0,
+            .routed_experts = pin_ids,
+            .mode = ResidencyMode::ModeBDecode,
+        });
+        REQUIRE(active_scope.dispatch_pinned());
+
+        // Borrow 2 elastic staging slots per side (4 total); pinned experts must stay intact.
+        auto staging = residency.borrow_staging(/*requested_per_side=*/2, /*double_buffered=*/true);
+        CHECK(staging.active());
+        CHECK(staging.borrowed_count() == 4u);
+        CHECK(residency.borrowed_slot_count() == 4u);
+        CHECK(residency.effective_cache_capacity_slots() == 6u);
+
+        // Under ADR-0009 pressure, trim everything possible: pinned experts 0, 1, 2 must survive.
+        const std::uint64_t evicted = residency.trim_bytes(10ULL * MiB);
+        CHECK(evicted == 3ULL * MiB); // 10 - 4 borrowed - 3 pinned = 3 evicted
+        CHECK(cache.contains(expert_key(0, 0)));
+        CHECK(cache.contains(expert_key(0, 1)));
+        CHECK(cache.contains(expert_key(0, 2)));
+        CHECK(residency.stats().trims == 1u);
+
+        // Releasing staging scope returns borrowed slots cleanly.
+        staging.release();
+        CHECK_FALSE(staging.active());
+        CHECK(residency.borrowed_slot_count() == 0u);
+        CHECK(residency.effective_cache_capacity_slots() == 10u);
+
+        // Releasing active dispatch scope allows remaining pinned slots to be trimmed cleanly.
+        active_scope.release();
+        CHECK_FALSE(active_scope.dispatch_pinned());
+        const std::uint64_t evicted_after = residency.trim_bytes(10ULL * MiB);
+        CHECK(evicted_after == 3ULL * MiB);
+        CHECK(residency.resident_count() == 0u);
     }
 }
 
