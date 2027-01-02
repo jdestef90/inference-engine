@@ -2153,7 +2153,7 @@ TEST_SUITE("ExpertResidency") {
             auto s = residency.place_layer({
                 .layer = 0,
                 .routed_experts = hot,
-                .mode = ResidencyMode::ModeBDecode,
+                .mode = PlacementMode::ModeBDecode,
                 .verify_policy = VerifyAdmissionPolicy::AdmitAll,
                 .ring_slots = 0,
             });
@@ -2170,7 +2170,7 @@ TEST_SUITE("ExpertResidency") {
         auto p1 = residency.place_layer({
             .layer = 0,
             .routed_experts = wave1,
-            .mode = ResidencyMode::ModeAPrefill,
+            .mode = PlacementMode::ModeAPrefill,
             .ring_slots = 6,
         });
         CHECK_FALSE(p1.dispatch_pinned());
@@ -2186,7 +2186,7 @@ TEST_SUITE("ExpertResidency") {
         auto p2 = residency.place_layer({
             .layer = 0,
             .routed_experts = wave2,
-            .mode = ResidencyMode::ModeAPrefill,
+            .mode = PlacementMode::ModeAPrefill,
             .ring_slots = 6,
         });
         CHECK(p2.cache_hits == 2u);
@@ -2206,7 +2206,7 @@ TEST_SUITE("ExpertResidency") {
         CHECK_THROWS_AS(residency.place_layer({
                             .layer = 0,
                             .routed_experts = overflow_route,
-                            .mode = ResidencyMode::ModeAPrefill,
+                            .mode = PlacementMode::ModeAPrefill,
                             .ring_slots = 2,
                         }),
                         std::invalid_argument);
@@ -2222,7 +2222,7 @@ TEST_SUITE("ExpertResidency") {
             auto s = residency.place_layer({
                 .layer = 2,
                 .routed_experts = decode_route,
-                .mode = ResidencyMode::ModeBDecode,
+                .mode = PlacementMode::ModeBDecode,
                 .verify_policy = VerifyAdmissionPolicy::AdmitAll,
             });
             CHECK(s.dispatch_pinned());
@@ -2245,7 +2245,7 @@ TEST_SUITE("ExpertResidency") {
             auto s = residency.place_layer({
                 .layer = 2,
                 .routed_experts = route2,
-                .mode = ResidencyMode::ModeBDecode,
+                .mode = PlacementMode::ModeBDecode,
                 .verify_policy = VerifyAdmissionPolicy::AdmitAll,
             });
             CHECK(s.cache_hits == 2u);
@@ -2262,7 +2262,7 @@ TEST_SUITE("ExpertResidency") {
             auto s = residency.place_layer({
                 .layer = 2,
                 .routed_experts = route3,
-                .mode = ResidencyMode::ModeBVerify,
+                .mode = PlacementMode::ModeBVerify,
                 .verify_policy = VerifyAdmissionPolicy::ReadOnlyNoAdmit,
                 .ring_slots = 4,
             });
@@ -2285,7 +2285,7 @@ TEST_SUITE("ExpertResidency") {
             auto s = residency.place_layer({
                 .layer = 2,
                 .routed_experts = route4,
-                .mode = ResidencyMode::ModeBVerify,
+                .mode = PlacementMode::ModeBVerify,
                 .verify_policy = VerifyAdmissionPolicy::AnchorOnly,
                 .anchor_experts = anchors,
                 .ring_slots = 4,
@@ -2391,7 +2391,7 @@ TEST_SUITE("ExpertResidency") {
         residency.place_layer({
             .layer = 0,
             .routed_experts = fill_ids,
-            .mode = ResidencyMode::ModeBDecode,
+            .mode = PlacementMode::ModeBDecode,
         });
         REQUIRE(residency.resident_count() == 10u);
 
@@ -2400,7 +2400,7 @@ TEST_SUITE("ExpertResidency") {
         auto active_scope = residency.place_layer({
             .layer = 0,
             .routed_experts = pin_ids,
-            .mode = ResidencyMode::ModeBDecode,
+            .mode = PlacementMode::ModeBDecode,
         });
         REQUIRE(active_scope.dispatch_pinned());
 
@@ -2431,6 +2431,64 @@ TEST_SUITE("ExpertResidency") {
         const std::uint64_t evicted_after = residency.trim_bytes(10ULL * MiB);
         CHECK(evicted_after == 3ULL * MiB);
         CHECK(residency.resident_count() == 0u);
+    }
+
+    TEST_CASE("ModeAPrefill overflow_to_cache, admit_accepted_with_slots, peek_slot, and touch_resident") {
+        ExpertCache cache(4ULL * MiB, MiB);
+        ExpertResidency residency(cache);
+
+        // Pre-warm expert 0 in cache.
+        const std::vector<std::uint32_t> seed = {0};
+        residency.place_layer({
+            .layer = 1,
+            .routed_experts = seed,
+            .mode = PlacementMode::ModeBDecode,
+        });
+        CHECK(residency.peek_slot(1, 0).has_value());
+        CHECK_FALSE(residency.peek_slot(1, 99).has_value());
+
+        // ModeAPrefill with ring_slots=1 and overflow_to_cache=true:
+        // expert 0 is a peek hit (pool 0, pinned), expert 1 goes to ring (pool 1),
+        // expert 2 overflows into Expert Cache (pool 0, newly_admitted).
+        const std::vector<std::uint32_t> routed = {0, 1, 2};
+        auto scope = residency.place_layer({
+            .layer = 1,
+            .routed_experts = routed,
+            .mode = PlacementMode::ModeAPrefill,
+            .ring_slots = 1,
+            .allow_admission = true,
+            .overflow_to_cache = true,
+        });
+        REQUIRE(scope.placements.size() == 3u);
+        CHECK(scope.dispatch_pinned());
+        CHECK(scope.cache_hits == 1u);
+        CHECK(scope.staging_misses == 1u);
+        CHECK(scope.admitted_count == 1u);
+        CHECK(scope.placements[0].expert_id == 0u);
+        CHECK(scope.placements[0].pool_id == 0u);
+        CHECK(scope.placements[1].expert_id == 1u);
+        CHECK(scope.placements[1].pool_id == 1u);
+        CHECK(scope.placements[2].expert_id == 2u);
+        CHECK(scope.placements[2].pool_id == 0u);
+        CHECK(scope.placements[2].newly_admitted);
+        CHECK(residency.peek_slot(1, 2).has_value());
+        scope.release();
+
+        // admit_accepted_with_slots returns newly admitted slot assignments and skips resident ones.
+        const std::vector<std::uint32_t> accepted = {2, 3, 4};
+        const auto loads = residency.admit_accepted_with_slots(1, accepted, /*max_new_admissions=*/1);
+        REQUIRE(loads.size() == 1u);
+        CHECK(loads[0].expert_id == 3u);
+        CHECK(loads[0].pool_id == 0u);
+        CHECK(residency.peek_slot(1, 3) == loads[0].slot_index);
+        CHECK_FALSE(residency.peek_slot(1, 4).has_value());
+
+        // touch_resident promotes resident experts and never inserts missing ones.
+        const std::uint64_t inserts_before = residency.stats().inserts;
+        CHECK(residency.touch_resident(1, 3));
+        CHECK_FALSE(residency.touch_resident(1, 4));
+        CHECK(residency.stats().inserts == inserts_before);
+        CHECK_FALSE(residency.peek_slot(1, 4).has_value());
     }
 }
 

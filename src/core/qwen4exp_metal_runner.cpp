@@ -159,6 +159,7 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
     , max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , allocated_max_chunk_tokens_(std::max<std::uint32_t>(1, opts.max_chunk_tokens))
     , kv_type_(opts.kv_type)
+    , residency_(pool.expert_cache(), pool.elastic_staging())
     , rollback_snapshot_(ledger)
     , replay_rollback_(ledger)
     , ple_staging_(ledger)
@@ -692,7 +693,6 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
     last_layer_misses_.clear();
     pending_io_event_ = 0;
 
-    ExpertCache& cache = pool_->expert_cache();
     const std::uint32_t n_experts = cfg_.n_experts;
     const std::uint32_t slots_per_side = active_staging_slots_per_side();
     // Double-buffered ring: a layer's MoE reads one side while the next layer's
@@ -709,7 +709,7 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
     // normally already satisfied.
     if (mode_a && cur_prefetch_.active && cur_prefetch_.layer == layer) {
         for (std::uint32_t e = 0; e < n_experts; ++e) {
-            if (const auto slot = cache.peek(expert_key(layer, e)); slot.has_value()) {
+            if (const auto slot = residency_.peek_slot(layer, e); slot.has_value()) {
                 table[e] = {0u, *slot};
             } else {
                 const std::uint32_t mapped = map_staging_slot(
@@ -754,103 +754,68 @@ void Qwen4ExpMetalRunner::prepare_experts(std::uint32_t layer,
     // into ExpertCache on the first NVMe read avoids double-reading them from
     // NVMe after verify while keeping rejected draft tokens strictly isolated
     // in the Prefill Staging Ring.
-    std::unordered_set<std::uint32_t> anchor_experts;
+    std::vector<std::uint32_t> anchor_experts;
     if (verify_no_admit_) {
         const std::size_t anchor_n =
             std::min<std::size_t>(routed.size(), cfg_.top_k_experts);
+        anchor_experts.reserve(anchor_n);
         for (std::size_t i = 0; i < anchor_n; ++i) {
-            if (routed[i] < n_experts) anchor_experts.insert(routed[i]);
-        }
-    }
-
-    // Pin every slot placed for this layer across the miss-insertion loop so
-    // an anchor/normal cache.insert() can never evict a slot already assigned
-    // to another hit (including peek-only draft hits) in the same layer.
-    ExpertCache::DispatchScope dispatch_scope(cache);
-
-    std::unordered_map<std::uint32_t, ExpertPlacement> by_expert;
-    std::vector<std::uint32_t> misses;
-    for (const std::uint32_t e : distinct) {
-        const std::uint64_t key = expert_key(layer, e);
-        const bool allow_touch = !verify_no_admit_ || anchor_experts.count(e) > 0;
-        const auto slot = allow_touch ? cache.lookup(key) : cache.peek(key);
-        if (slot.has_value()) {
-            if (!allow_touch) cache.pin_dispatch_slot(*slot);
-            by_expert[e] = {e, 0u, *slot};
-        } else {
-            misses.push_back(e);
+            if (routed[i] < n_experts) anchor_experts.push_back(routed[i]);
         }
     }
 
     // Admitting a miss can evict. Only allow that when the cache can hold this
     // layer's whole distinct set: admissions are MRU/protected, so the victim
     // is then never a slot this same MoE dispatch still reads.
-    // Under verify_no_admit_ (speculative draft-verify isolation), only the
-    // guaranteed-accepted anchor token (Token 0) may admit into ExpertCache;
-    // draft-only misses stream exclusively into the Prefill Staging Ring.
-    const bool cache_fits_layer = distinct.size() <= cache.capacity_slots();
+    const bool cache_fits_layer = distinct.size() <= residency_.capacity_slots();
     const bool can_admit = !verify_no_admit_ && cache_fits_layer;
     const bool can_admit_anchor = verify_no_admit_ && cache_fits_layer && !anchor_experts.empty();
-    if ((can_admit || can_admit_anchor) && !misses.empty() && has_pending_admits_) {
+    if ((can_admit || can_admit_anchor) && has_pending_admits_) {
         // Admitting into ExpertCache may evict a slot from another layer, so
         // ensure all other layers' background admissions have finished first.
         drain_pending_admits();
     }
-    std::uint32_t next_ring = 0;
-    for (const std::uint32_t e : misses) {
-        bool placed = false;
-        auto place_in_ring = [&]() {
-            if (next_ring < slots_per_side) {
-                by_expert[e] = {e, 1u, next_ring};
-                loads.push_back({e, 1u, next_ring});
-                ++next_ring;
-                placed = true;
-            }
-        };
-        auto place_in_cache = [&]() {
-            if (!cache_fits_layer) return;
-            if (const auto slot = cache.insert(expert_key(layer, e)); slot.has_value()) {
-                by_expert[e] = {e, 0u, *slot};
-                loads.push_back({e, 0u, *slot});
-                placed = true;
-            }
-        };
-        if (verify_no_admit_) {
-            // Speculative verify isolation (#302/#308): anchor token (Token 0)
-            // is guaranteed accepted and admits directly on first NVMe read;
-            // draft-only misses route to the Prefill Staging Ring so rejected
-            // drafts cannot evict hot entries.
-            if (can_admit_anchor && anchor_experts.count(e) > 0) {
-                place_in_cache();
-                if (!placed) place_in_ring();
-            } else {
-                place_in_ring();
-            }
-        } else if (mode_a) {
-            // Prefill prefers the ring so a long sweep cannot pollute the
-            // Expert Cache; only overflow is admitted.
-            place_in_ring();
-            if (!placed) place_in_cache();
-        } else {
-            place_in_cache();
-            if (!placed) place_in_ring();
-        }
-        if (!placed) {
-            throw std::runtime_error(
-                "Qwen4ExpMetalRunner: no Expert Cache or staging slot for expert " +
-                std::to_string(e) + " of layer " + std::to_string(layer));
-        }
+
+    LayerPlacementRequest req;
+    req.layer = layer;
+    req.routed_experts = distinct;
+    req.ring_slots = slots_per_side;
+    req.allow_admission = cache_fits_layer;
+    req.deduplicate = false;
+    if (verify_no_admit_) {
+        req.mode = PlacementMode::ModeBVerify;
+        req.verify_policy = anchor_experts.empty() ? VerifyAdmissionPolicy::ReadOnlyNoAdmit
+                                                   : VerifyAdmissionPolicy::AnchorOnly;
+        req.anchor_experts = anchor_experts;
+        req.admit_misses_to_cache = true;
+    } else if (mode_a) {
+        // Prefill prefers the ring so a long sweep cannot pollute the Expert
+        // Cache; only overflow is admitted under a dispatch pin.
+        req.mode = PlacementMode::ModeAPrefill;
+        req.overflow_to_cache = true;
+    } else {
+        req.mode = PlacementMode::ModeBDecode;
+        req.verify_policy = VerifyAdmissionPolicy::AdmitAll;
+        req.admit_misses_to_cache = true;
     }
 
-    for (const auto& [e, p] : by_expert) {
+    LayerPlacementScope placement = residency_.place_layer(req);
+
+    for (const auto& p : placement.placements) {
         const std::uint32_t mapped =
-            p.pool_id == 0 ? p.slot_index : map_staging_slot(mode_a ? ring_side : 0u, p.slot_index);
-        table[e] = {p.pool_id, mapped};
+            p.pool_id == 0u ? p.slot_index
+                            : map_staging_slot(mode_a ? ring_side : 0u, p.slot_index);
+        table[p.expert_id] = {p.pool_id, mapped};
     }
-    if (!misses.empty()) {
+    loads.reserve(placement.misses.size());
+    last_layer_misses_.reserve(placement.misses.size());
+    for (const auto& m : placement.misses) {
+        loads.push_back({m.expert_id, m.pool_id, m.slot_index});
+        last_layer_misses_.push_back(m.expert_id);
+    }
+    if (!last_layer_misses_.empty()) {
         chunk_had_miss_ = true;
     }
-    last_layer_misses_ = std::move(misses);
     pending_soa_repacks_.clear();
     if (loads.empty()) {
         pending_stream_ = false;
@@ -939,8 +904,8 @@ void Qwen4ExpMetalRunner::start_prefetch(std::uint32_t layer, std::uint32_t side
                                          bool staging_is_soa) {
     drain_prefetch();
     const std::uint32_t slots_per_side = active_staging_slots_per_side();
-    const auto plan = plan_layer_prefetch(pool_->expert_cache(), layer, cfg_.n_experts,
-                                         slots_per_side);
+    const auto plan =
+        residency_.plan_whole_layer_prefetch(layer, cfg_.n_experts, slots_per_side);
     if (!plan.has_value()) {
         return; // too many misses for one ring side: per-layer loads stay
     }
@@ -1271,7 +1236,7 @@ void Qwen4ExpMetalRunner::init_deferred_miss_buffers() {
             layers_[l].deferred_slot_table_offset =
                 static_cast<std::size_t>(l) * n_experts * sizeof(metal::MoEExpertSlot);
             for (std::uint32_t e = 0; e < n_experts; ++e) {
-                if (const auto slot = cache.peek(expert_key(l, e)); slot.has_value()) {
+                if (const auto slot = residency_.peek_slot(l, e); slot.has_value()) {
                     table[static_cast<std::size_t>(l) * n_experts + e] = {0u, *slot};
                 }
             }
@@ -1292,14 +1257,13 @@ void Qwen4ExpMetalRunner::init_deferred_miss_buffers() {
 }
 
 bool Qwen4ExpMetalRunner::all_experts_resident() const {
-    const ExpertCache& cache = pool_->expert_cache();
-    if (static_cast<std::uint64_t>(cache.resident_count()) <
+    if (static_cast<std::uint64_t>(residency_.resident_count()) <
         static_cast<std::uint64_t>(n_trunk_) * cfg_.n_experts) {
         return false;
     }
     for (std::uint32_t l = 0; l < n_trunk_; ++l) {
         for (std::uint32_t e = 0; e < cfg_.n_experts; ++e) {
-            if (!cache.contains(expert_key(l, e))) {
+            if (!residency_.peek_slot(l, e).has_value()) {
                 return false;
             }
         }
@@ -1763,7 +1727,6 @@ bool Qwen4ExpMetalRunner::run_chunk_deferred_miss(std::span<const std::int32_t> 
     // (unless verify_no_admit_ prohibits cache mutations) and record routed IDs
     // for Replay Undo Log admission if active.
     ++miss_free_streak_;
-    ExpertCache& cache = pool_->expert_cache();
     const std::size_t routed_count = static_cast<std::size_t>(T) * cfg_.top_k_experts;
     for (std::uint32_t l = 0; l < n_trunk_; ++l) {
         const std::uint32_t layer_k =
@@ -1778,8 +1741,8 @@ bool Qwen4ExpMetalRunner::run_chunk_deferred_miss(std::span<const std::int32_t> 
         if (!verify_no_admit_) {
             for (std::uint32_t t = 0; t < T; ++t) {
                 for (std::uint32_t kk = 0; kk < layer_k; ++kk) {
-                    (void)cache.lookup(expert_key(l, gid[static_cast<std::size_t>(t) *
-                                                             cfg_.top_k_experts + kk]));
+                    (void)residency_.touch_resident(
+                        l, gid[static_cast<std::size_t>(t) * cfg_.top_k_experts + kk]);
                 }
             }
         }
@@ -3166,15 +3129,14 @@ void Qwen4ExpMetalRunner::run_chunk(std::span<const std::int32_t> chunk,
     // eval_logits_f32, e.g. via verify_batch / decode_step).
     const bool use_elastic = pool_->elastic_staging() && !elastic_staging_.active();
     if (use_elastic) {
-        elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(),
+        elastic_staging_ = residency_.borrow_staging(
             mode_a ? mode_a_plan.staging_slots_per_side
                    : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
                                pool_->budget().staging_slots_per_side}),
             /*double_buffered=*/mode_a);
     }
     struct ElasticReset {
-        ExpertCache::ElasticStagingScope& s;
+        ExpertResidency::StagingScope& s;
         bool own;
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
@@ -3346,12 +3308,12 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_f32(
         const auto mode_a_plan = plan_adaptive_mode_a(
             max_chunk, cfg_.n_experts, cfg_.top_k_experts,
             pool_->budget().staging_slots_per_side);
-        elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(), mode_a_plan.staging_slots_per_side,
+        elastic_staging_ = residency_.borrow_staging(
+            mode_a_plan.staging_slots_per_side,
             /*double_buffered=*/mode_a_plan.use_mode_a);
     }
     struct ElasticReset {
-        ExpertCache::ElasticStagingScope& s;
+        ExpertResidency::StagingScope& s;
         bool own;
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
@@ -3445,12 +3407,12 @@ std::vector<metal::TopKCandidate> Qwen4ExpMetalRunner::eval_topk_f32(
         const auto mode_a_plan = plan_adaptive_mode_a(
             max_chunk, cfg_.n_experts, cfg_.top_k_experts,
             pool_->budget().staging_slots_per_side);
-        elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(), mode_a_plan.staging_slots_per_side,
+        elastic_staging_ = residency_.borrow_staging(
+            mode_a_plan.staging_slots_per_side,
             /*double_buffered=*/mode_a_plan.use_mode_a);
     }
     struct ElasticReset {
-        ExpertCache::ElasticStagingScope& s;
+        ExpertResidency::StagingScope& s;
         bool own;
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
@@ -3538,12 +3500,12 @@ std::vector<float> Qwen4ExpMetalRunner::eval_logits_and_streams_f32(
         const auto mode_a_plan = plan_adaptive_mode_a(
             max_chunk, cfg_.n_experts, cfg_.top_k_experts,
             pool_->budget().staging_slots_per_side);
-        elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(), mode_a_plan.staging_slots_per_side,
+        elastic_staging_ = residency_.borrow_staging(
+            mode_a_plan.staging_slots_per_side,
             /*double_buffered=*/mode_a_plan.use_mode_a);
     }
     struct ElasticReset {
-        ExpertCache::ElasticStagingScope& s;
+        ExpertResidency::StagingScope& s;
         bool own;
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
@@ -4022,15 +3984,14 @@ std::vector<metal::TopKCandidate> Qwen4ExpMetalRunner::eval_topk_verify_batch(
             pool_->budget().staging_slots_per_side);
         const bool elastic_mode_a =
             !verify_no_admit_ && !verify_record_replay_ && mode_a_plan.use_mode_a;
-        elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(),
+        elastic_staging_ = residency_.borrow_staging(
             elastic_mode_a ? mode_a_plan.staging_slots_per_side
                            : std::min({T * cfg_.top_k_experts, cfg_.n_experts,
                                        pool_->budget().staging_slots_per_side}),
             /*double_buffered=*/elastic_mode_a);
     }
     struct ElasticReset {
-        ExpertCache::ElasticStagingScope& s;
+        ExpertResidency::StagingScope& s;
         bool own;
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
@@ -4133,7 +4094,6 @@ std::size_t Qwen4ExpMetalRunner::admit_accepted_verify_experts(std::uint32_t acc
         return 0;
     }
     std::size_t admitted = 0;
-    ExpertCache& cache = pool_->expert_cache();
     const std::size_t count = static_cast<std::size_t>(rows) * cfg_.top_k_experts;
     if (pending_admit_by_layer_.size() < verify_routed_ids_.size()) {
         pending_admit_by_layer_.resize(verify_routed_ids_.size());
@@ -4154,20 +4114,27 @@ std::size_t Qwen4ExpMetalRunner::admit_accepted_verify_experts(std::uint32_t acc
             continue;
         }
         std::vector<ExpertLoadItem> items;
-        for (std::size_t i = 0; i < count; ++i) {
-            const std::uint32_t expert_id = verify_routed_ids_[l][i];
-            if (expert_id >= cfg_.n_experts) {
-                continue;
-            }
-            const std::uint64_t key = expert_key(l, expert_id);
-            if (cache.contains(key)) {
-                (void)cache.lookup(key);
-                continue;
-            }
-            if (items.size() < max_reload_per_layer) {
-                if (const auto slot = cache.insert(key); slot.has_value()) {
-                    items.push_back({expert_id, 0u, *slot});
+        if (max_reload_per_layer == 0u) {
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::uint32_t expert_id = verify_routed_ids_[l][i];
+                if (expert_id < cfg_.n_experts) {
+                    (void)residency_.touch_resident(l, expert_id);
                 }
+            }
+        } else {
+            std::vector<std::uint32_t> valid_ids;
+            valid_ids.reserve(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::uint32_t expert_id = verify_routed_ids_[l][i];
+                if (expert_id < cfg_.n_experts) {
+                    valid_ids.push_back(expert_id);
+                }
+            }
+            const auto admitted_loads =
+                residency_.admit_accepted_with_slots(l, valid_ids, max_reload_per_layer);
+            items.reserve(admitted_loads.size());
+            for (const auto& m : admitted_loads) {
+                items.push_back({m.expert_id, m.pool_id, m.slot_index});
             }
         }
         if (!items.empty()) {
@@ -4218,12 +4185,12 @@ void Qwen4ExpMetalRunner::eval_chunk_only_f32(std::span<const std::int32_t> toke
         const auto mode_a_plan = plan_adaptive_mode_a(
             max_chunk, cfg_.n_experts, cfg_.top_k_experts,
             pool_->budget().staging_slots_per_side);
-        elastic_staging_ = ExpertCache::ElasticStagingScope(
-            pool_->expert_cache(), mode_a_plan.staging_slots_per_side,
+        elastic_staging_ = residency_.borrow_staging(
+            mode_a_plan.staging_slots_per_side,
             /*double_buffered=*/mode_a_plan.use_mode_a);
     }
     struct ElasticReset {
-        ExpertCache::ElasticStagingScope& s;
+        ExpertResidency::StagingScope& s;
         bool own;
         ~ElasticReset() { if (own) s.release(); }
     } elastic_reset{elastic_staging_, use_elastic};
@@ -4834,42 +4801,52 @@ void Qwen4ExpMetalRunner::run_nextn_body_metal_on_device(
     // Reuse the shared ExpertCache (thousands of slots in RAM, zero extra Memory
     // Ledger cost) when nextn shares the trunk's slot stride; eliminates serial
     // disk preads from the tiny top_k-slot staging buffer on every draft/align step.
-    ExpertCache& cache = pool_->expert_cache();
     const bool use_shared_cache =
         (nextn_.slot_stride_bytes == pool_->slot_stride_bytes()) &&
-        (cache.capacity_slots() >= cfg_.top_k_experts);
+        (residency_.capacity_slots() >= cfg_.top_k_experts);
     const bool nextn_soa =
         use_shared_cache && pool_->soa_repack_enabled() &&
         (pool_->layer_uses_iq4_nl(nextn_.layer_idx) ||
          pool_->layer_uses_iq4_xs(nextn_.layer_idx));
 
     if (use_shared_cache) {
-        std::vector<std::uint32_t> misses;
-        misses.reserve(cfg_.top_k_experts);
+        std::vector<std::uint32_t> routed_ids;
+        routed_ids.reserve(cfg_.top_k_experts);
         for (std::uint32_t k = 0; k < cfg_.top_k_experts; ++k) {
             const std::uint32_t eid = topk.ids[k];
-            if (eid >= cfg_.n_experts || slot_table[eid].pool_id == 0u) continue;
-            const std::uint64_t key = expert_key(nextn_.layer_idx, eid);
-            if (const auto slot = cache.lookup(key); slot.has_value()) {
-                slot_table[eid].pool_id = 0u;
-                slot_table[eid].slot_index = *slot;
-            } else {
-                misses.push_back(eid);
+            if (eid < cfg_.n_experts) {
+                routed_ids.push_back(eid);
             }
         }
-        if (!misses.empty()) {
-            // Only drain async trunk admissions when nextn needs to allocate/insert
-            // cache slots (hits on nextn_.layer_idx never touch trunk layers 0..39).
-            drain_pending_admits();
+        // Only drain async trunk admissions when nextn needs to allocate/insert
+        // cache slots (hits on nextn_.layer_idx never touch trunk layers 0..39).
+        for (const std::uint32_t eid : routed_ids) {
+            if (!residency_.peek_slot(nextn_.layer_idx, eid).has_value()) {
+                drain_pending_admits();
+                break;
+            }
+        }
+        LayerPlacementScope placement = residency_.place_layer({
+            .layer = nextn_.layer_idx,
+            .routed_experts = routed_ids,
+            .mode = PlacementMode::ModeBDecode,
+            .verify_policy = VerifyAdmissionPolicy::AdmitAll,
+            .ring_slots = 0,
+            .allow_admission = true,
+            .deduplicate = true,
+            .admit_misses_to_cache = true,
+        });
+        for (const auto& p : placement.placements) {
+            if (p.pool_id == 0u) {
+                slot_table[p.expert_id].pool_id = 0u;
+                slot_table[p.expert_id].slot_index = p.slot_index;
+            }
+        }
+        if (!placement.misses.empty()) {
             std::vector<ExpertLoadItem> loads;
-            loads.reserve(misses.size());
-            for (const std::uint32_t eid : misses) {
-                if (const auto slot = cache.insert(expert_key(nextn_.layer_idx, eid));
-                    slot.has_value()) {
-                    slot_table[eid].pool_id = 0u;
-                    slot_table[eid].slot_index = *slot;
-                    loads.push_back({eid, 0u, *slot});
-                }
+            loads.reserve(placement.misses.size());
+            for (const auto& m : placement.misses) {
+                loads.push_back({m.expert_id, m.pool_id, m.slot_index});
             }
             if (!loads.empty()) {
                 // SoA repacking runs on the finishing I/O worker (#362);

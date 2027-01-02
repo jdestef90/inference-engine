@@ -174,18 +174,40 @@ LayerPlacementScope ExpertResidency::place_layer(const LayerPlacementRequest& re
         ++scope.staging_misses;
     };
 
-    if (req.mode == ResidencyMode::ModeAPrefill) {
+    if (req.mode == PlacementMode::ModeAPrefill) {
         // Mode-A Cold Prefill: peek-only so large prefills never mutate LRU,
-        // frequency sketch, or evict protected Expert Cache entries.
+        // frequency sketch, or evict protected Expert Cache entries. When
+        // `overflow_to_cache && allow_admission`, pin hits so overflow
+        // inserts can never evict an already-placed slot in this layer.
+        const bool can_overflow = req.overflow_to_cache && req.allow_admission;
+        if (can_overflow) {
+            scope.dispatch_scope_.emplace(cache_);
+        }
         for (const std::uint32_t expert_id : req.routed_experts) {
             if (req.deduplicate && !seen.insert(expert_id).second) {
                 continue;
             }
-            const auto slot = cache_.peek(expert_key(req.layer, expert_id));
+            const std::uint64_t key = expert_key(req.layer, expert_id);
+            const auto slot = cache_.peek(key);
             if (slot.has_value()) {
+                if (can_overflow) {
+                    cache_.pin_dispatch_slot(*slot);
+                }
                 scope.placements.push_back(
                     {expert_id, 0u, *slot, /*newly_admitted=*/false, /*is_anchor=*/false});
                 ++scope.cache_hits;
+            } else if (next_ring_slot < req.ring_slots) {
+                push_staging_miss(expert_id, /*is_anchor=*/false);
+            } else if (can_overflow) {
+                if (const auto inserted = cache_.insert(key); inserted.has_value()) {
+                    scope.placements.push_back(
+                        {expert_id, 0u, *inserted, /*newly_admitted=*/true, /*is_anchor=*/false});
+                    scope.misses.push_back({expert_id, 0u, *inserted});
+                    ++scope.cache_misses;
+                    ++scope.admitted_count;
+                } else {
+                    push_staging_miss(expert_id, /*is_anchor=*/false);
+                }
             } else {
                 push_staging_miss(expert_id, /*is_anchor=*/false);
             }
@@ -197,7 +219,7 @@ LayerPlacementScope ExpertResidency::place_layer(const LayerPlacementRequest& re
     scope.dispatch_scope_.emplace(cache_);
 
     std::unordered_set<std::uint32_t> anchor_set;
-    if (req.mode == ResidencyMode::ModeBVerify &&
+    if (req.mode == PlacementMode::ModeBVerify &&
         req.verify_policy == VerifyAdmissionPolicy::AnchorOnly && !req.anchor_experts.empty()) {
         anchor_set.reserve(req.anchor_experts.size());
         for (const std::uint32_t id : req.anchor_experts) {
@@ -254,24 +276,44 @@ LayerPlacementScope ExpertResidency::place_layer(const LayerPlacementRequest& re
     return scope;
 }
 
-std::size_t ExpertResidency::admit_accepted(std::uint32_t layer,
-                                            std::span<const std::uint32_t> expert_ids,
-                                            std::size_t max_new_admissions) {
-    std::size_t inserted = 0;
+std::vector<ExpertMissLoad> ExpertResidency::admit_accepted_with_slots(
+    std::uint32_t layer,
+    std::span<const std::uint32_t> expert_ids,
+    std::size_t max_new_admissions) {
+    std::vector<ExpertMissLoad> loads;
     for (const std::uint32_t expert_id : expert_ids) {
         const std::uint64_t key = expert_key(layer, expert_id);
         if (cache_.contains(key)) {
             (void)cache_.lookup(key);
             continue;
         }
-        if (max_new_admissions > 0 && inserted >= max_new_admissions) {
+        if (max_new_admissions > 0 && loads.size() >= max_new_admissions) {
             continue;
         }
-        if (cache_.insert(key).has_value()) {
-            ++inserted;
+        if (const auto slot = cache_.insert(key); slot.has_value()) {
+            loads.push_back({expert_id, 0u, *slot});
         }
     }
-    return inserted;
+    return loads;
+}
+
+std::size_t ExpertResidency::admit_accepted(std::uint32_t layer,
+                                            std::span<const std::uint32_t> expert_ids,
+                                            std::size_t max_new_admissions) {
+    return admit_accepted_with_slots(layer, expert_ids, max_new_admissions).size();
+}
+
+std::optional<std::uint32_t> ExpertResidency::peek_slot(std::uint32_t layer,
+                                                        std::uint32_t expert_id) const {
+    return cache_.peek(expert_key(layer, expert_id));
+}
+
+bool ExpertResidency::touch_resident(std::uint32_t layer, std::uint32_t expert_id) {
+    const std::uint64_t key = expert_key(layer, expert_id);
+    if (!cache_.contains(key)) {
+        return false;
+    }
+    return cache_.lookup(key).has_value();
 }
 
 ExpertResidency::StagingScope ExpertResidency::borrow_staging(std::uint32_t requested_per_side,
