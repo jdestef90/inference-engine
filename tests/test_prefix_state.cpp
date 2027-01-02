@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/prefix_pool.hpp>
 #include <m1infer/core/prefix_state.hpp>
 #include <m1infer/core/qwen4exp_prefix.hpp>
 
@@ -600,4 +601,137 @@ TEST_CASE("PrefixState: MemoryLedger residency reporting, grow, and release") {
     CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == 0);
     CHECK(ledger.available_bytes() == initial_avail);
     CHECK(state.metrics().store.sync_flushes >= 1);
+}
+
+namespace {
+
+class TestWrappedPool final : public PrefixPool {
+public:
+    TestWrappedPool(MemoryLedger* ledger,
+                    std::uint32_t max_pool_pages,
+                    std::uint64_t page_bytes_per_layer)
+        : PrefixPool(ledger,
+                     max_pool_pages,
+                     m1infer::metal::KvQuantType::Q8_0,
+                     page_bytes_per_layer,
+                     2ULL * page_bytes_per_layer * max_pool_pages,
+                     64ULL * 1024ULL * 1024ULL,
+                     make_policy(page_bytes_per_layer),
+                     {}) {
+        allocate_contiguous_backing(/*n_layers=*/1,
+                                    page_bytes_per_layer * max_pool_pages);
+    }
+
+protected:
+    void copy_kv_page(std::uint32_t src_pid,
+                      std::uint32_t dst_pid,
+                      std::uint32_t valid_tokens) override {
+        const std::uint32_t page_tokens = policy_.page_tokens;
+        const std::size_t copy_bytes =
+            valid_tokens >= page_tokens
+                ? static_cast<std::size_t>(page_bytes_per_layer_)
+                : (static_cast<std::size_t>(page_bytes_per_layer_) * valid_tokens) /
+                      page_tokens;
+        if (copy_bytes == 0 || k_pools_.empty()) return;
+        const std::size_t src_off = static_cast<std::size_t>(src_pid) * page_bytes_per_layer_;
+        const std::size_t dst_off = static_cast<std::size_t>(dst_pid) * page_bytes_per_layer_;
+        auto* k = static_cast<std::uint8_t*>(k_pools_[0].contents());
+        auto* v = static_cast<std::uint8_t*>(v_pools_[0].contents());
+        std::memcpy(k + dst_off, k + src_off, copy_bytes);
+        std::memcpy(v + dst_off, v + src_off, copy_bytes);
+    }
+
+private:
+    static PrefixPoolPolicy make_policy(std::uint64_t page_bytes_per_layer) {
+        PrefixPoolPolicy p;
+        p.page_tokens = 256;
+        p.kv_layers = 1;
+        p.opaque_layers = 0;
+        p.store_kv_quant = PrefixKvQuant::Q8_0;
+        LayerStateSpec spec;
+        spec.layer_idx = 0;
+        spec.kind = LayerStateKind::PagedGlobalKV;
+        spec.kv_page_bytes = page_bytes_per_layer;
+        p.layers.push_back(spec);
+        return p;
+    }
+};
+
+} // namespace
+
+TEST_CASE("PrefixState: wrapped PrefixPool serve bridge (open_store, pause guard, ensure_pages, spill_all)") {
+    TempDir tmp("prefix_state_wrap");
+    MemoryLedger ledger(0.0625); // 64 MiB
+    TestWrappedPool pool(&ledger, /*max_pool_pages=*/4, /*page_bytes_per_layer=*/16384);
+    auto state = PrefixState::wrap(&pool, &ledger);
+
+    bool busy_hook_called = false;
+    PrefixStateStoreConfig scfg;
+    scfg.store_dir = tmp.path;
+    scfg.max_bytes = 64ULL * 1024ULL * 1024ULL;
+    scfg.max_async_queue_bytes = 32ULL * 1024ULL * 1024ULL;
+    scfg.model_file_fingerprint = 0x5EEDBEEF12345678ULL;
+    scfg.expert_streaming_busy_hook = [&]() {
+        busy_hook_called = true;
+        return false;
+    };
+    state->open_store(scfg);
+    REQUIRE(state->store() != nullptr);
+
+    // Move-only StreamingBusyGuard toggles cleanly without manual calls.
+    {
+        auto g1 = state->pause_async_writes();
+        auto g2 = std::move(g1);
+        g2.release();
+        g2.release(); // idempotent
+    }
+
+    // Turn capacity planning grows pool when requested sequence exceeds 4 pages.
+    const auto prompt = make_tokens(512, 100);
+    const std::uint32_t cap = state->ensure_turn_capacity_for_tokens(6, prompt, 16);
+    CHECK(cap >= 6);
+    CHECK(state->max_pool_pages() >= 6);
+
+    // Acquire lease, extend via Lease::ensure_pages writing to external page table.
+    auto lease = state->acquire(prompt, 1);
+    REQUIRE(lease.active());
+    std::vector<std::uint32_t> ext_pt(16, 0xFFFFFFFFu);
+    const auto init_pt = lease.page_table();
+    for (std::size_t i = 0; i < init_pt.size(); ++i) {
+        ext_pt[i] = init_pt[i];
+        fill_kv_page(state->kv_pool_view(), init_pt[i], static_cast<std::uint8_t>(i + 1),
+                     static_cast<std::uint8_t>(i + 11));
+    }
+    lease.ensure_pages(1024, 16, ext_pt.data()); // grows from 2 pages -> 4 pages
+    CHECK(lease.page_table().size() == 4);
+    CHECK(ext_pt[2] == lease.page_table()[2]);
+    CHECK(ext_pt[3] == lease.page_table()[3]);
+
+    // Commit prompt and verify pins return to 0.
+    const auto full_1024 = make_tokens(1024, 100);
+    lease.commit(prompt);
+    CHECK(state->pinned_page_count() == 0);
+
+    // Second turn branches off the warm prefix and aborts mid-decode.
+    {
+        auto branch = state->acquire(full_1024, 2);
+        REQUIRE(branch.active());
+        CHECK(branch.cache_n() == 512);
+        branch.abort();
+    }
+    CHECK(state->pinned_page_count() == 0);
+
+    // Model-Swap Turn spill_all(false) then spill_all(true) updates store metrics.
+    CHECK(state->spill_all(/*clear_after=*/false) >= 1);
+    const auto m = state->metrics();
+    CHECK(m.has_store);
+    CHECK(m.store.sync_flushes >= 1);
+    CHECK(m.store.segment_count >= 1);
+    CHECK(state->spill_all(/*clear_after=*/true) >= 1);
+
+    // Detach & release restores ledger cleanly to zero.
+    state->detach_store();
+    state->release();
+    CHECK(ledger.reserved_bytes(LedgerCategory::PrefixState) == 0);
+    (void)busy_hook_called;
 }

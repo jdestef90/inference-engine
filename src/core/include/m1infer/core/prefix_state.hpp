@@ -30,6 +30,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -37,6 +38,8 @@
 #include <vector>
 
 namespace m1infer::core {
+
+class PrefixPool;
 
 // ---------------------------------------------------------------------------
 // Internal family checkpoint adapter seam
@@ -161,6 +164,15 @@ struct PrefixStateConfig {
     bool allocate_kv_backing = true;
 };
 
+struct PrefixStateStoreConfig {
+    std::filesystem::path store_dir;
+    std::uint64_t max_bytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    // 0 preserves PrefixStoreConfig's default async queue cap.
+    std::uint64_t max_async_queue_bytes = 0;
+    std::uint64_t model_file_fingerprint = 0;
+    std::function<bool()> expert_streaming_busy_hook;
+};
+
 struct PrefixStateMetrics {
     PrefixCacheStats cache;
     PrefixPoolSnapshot pool;
@@ -178,6 +190,27 @@ struct PrefixStateMetrics {
 
 class PrefixState {
 public:
+    // Move-only RAII guard pausing PrefixStore async write-behind while MoE
+    // expert streaming is active.
+    class StreamingBusyGuard {
+    public:
+        StreamingBusyGuard() = default;
+        ~StreamingBusyGuard() noexcept;
+
+        StreamingBusyGuard(const StreamingBusyGuard&) = delete;
+        StreamingBusyGuard& operator=(const StreamingBusyGuard&) = delete;
+
+        StreamingBusyGuard(StreamingBusyGuard&& other) noexcept;
+        StreamingBusyGuard& operator=(StreamingBusyGuard&& other) noexcept;
+
+        void release() noexcept;
+
+    private:
+        friend class PrefixState;
+        explicit StreamingBusyGuard(PrefixState* owner) noexcept : owner_(owner) {}
+        PrefixState* owner_ = nullptr;
+    };
+
     // Move-only RAII pin handle covering a full turn (prefill + optional decode).
     // Automatically aborts and unpins on scope exit, early return, or exception.
     class Lease {
@@ -212,6 +245,14 @@ public:
 
         // Dynamically allocates one physical KV page under this lease's pin.
         std::uint32_t allocate_decode_page();
+
+        // Ensures the lease's page table covers `target_seq_len` (clamped to
+        // `max_pages`), growing the backing pool and allocating new physical KV
+        // pages under this lease's pin. If `page_table_out` is non-null, writes
+        // newly allocated physical page IDs into it.
+        void ensure_pages(std::uint32_t target_seq_len,
+                          std::uint32_t max_pages,
+                          std::uint32_t* page_table_out = nullptr);
 
         // Captures a checkpoint via the configured PrefixCheckpointAdapter and
         // queues it to be committed with this branch.
@@ -272,6 +313,17 @@ public:
     explicit PrefixState(PrefixStateConfig cfg);
     ~PrefixState() = default;
 
+    // Wraps an existing family PrefixPool (non-owning) so callers coordinate
+    // turns, stores, spilling, and metrics exclusively through PrefixState
+    // while runners keep their typed PrefixPool interface.
+    static std::unique_ptr<PrefixState> wrap(
+        PrefixPool* pool,
+        MemoryLedger* ledger = nullptr,
+        std::shared_ptr<PrefixCheckpointAdapter> adapter = nullptr);
+
+    // Computes a model file fingerprint for PrefixStore scope isolation.
+    static std::uint64_t compute_model_fingerprint(const std::filesystem::path& path);
+
     PrefixState(const PrefixState&) = delete;
     PrefixState& operator=(const PrefixState&) = delete;
 
@@ -303,16 +355,31 @@ public:
 
     // Attaches or detaches a persistent PrefixStore.
     void attach_store(PrefixStore* store, std::uint64_t model_file_fingerprint);
+    // Opens and owns a persistent PrefixStore using `store_cfg`, attaching it
+    // to this PrefixState (or its wrapped PrefixPool).
+    void open_store(const PrefixStateStoreConfig& store_cfg);
+    // Detaches any attached PrefixStore without destroying it (safe to call
+    // prior to teardown after spill_all()).
+    void detach_store();
+    // Pauses async write-behind while MoE expert streaming is active.
+    StreamingBusyGuard pause_async_writes();
+    void set_expert_streaming_busy(bool busy);
     PrefixStore* store() const { return store_; }
     PrefixStoreScope store_scope() const;
 
     // KV backing access & dynamic growth.
     KvPoolView kv_pool_view() const;
-    std::uint32_t max_pool_pages() const { return max_pool_pages_; }
+    std::uint32_t max_pool_pages() const;
     bool grow(std::uint32_t new_max_pool_pages);
+    void ensure_capacity(std::uint32_t required_pages);
     std::uint32_t ensure_turn_capacity(std::uint32_t seq_pages,
                                        std::uint32_t restore_extra_pages,
                                        std::uint32_t page_cap = 0);
+    // Computes any extra pages needed for a PrefixStore restore matching
+    // `tokens` and grows the pool so resident branches stay pinned/reusable.
+    std::uint32_t ensure_turn_capacity_for_tokens(std::uint32_t seq_pages,
+                                                  std::span<const std::int32_t> tokens,
+                                                  std::uint32_t page_cap = 0);
 
     // Diagnostics & MemoryLedger residency reporting.
     PrefixStateMetrics metrics() const;
@@ -325,6 +392,15 @@ public:
     bool restore_reuses_resident_pages() const noexcept;
 
 private:
+    struct WrapTag {};
+    PrefixState(WrapTag,
+                PrefixPool* pool,
+                MemoryLedger* ledger,
+                std::shared_ptr<PrefixCheckpointAdapter> adapter);
+
+    PrefixCache* active_cache() const noexcept;
+    std::uint32_t max_pool_pages_impl() const noexcept;
+    std::uint32_t restore_extra_pages(std::span<const std::int32_t> tokens) const;
     bool try_restore_from_store(std::span<const std::int32_t> tokens,
                                 std::uint64_t branch_id,
                                 double* out_restore_ms);
@@ -339,7 +415,9 @@ private:
     void release_ledger();
 
     PrefixStateConfig cfg_;
+    PrefixPool* external_pool_ = nullptr;
     MemoryLedger* ledger_ = nullptr;
+    std::unique_ptr<PrefixStore> owned_store_;
     PrefixStore* store_ = nullptr;
     std::uint64_t model_file_fingerprint_ = 0;
     std::shared_ptr<PrefixCheckpointAdapter> adapter_;

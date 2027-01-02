@@ -415,6 +415,40 @@ std::shared_ptr<PrefixCheckpointAdapter> make_qwen4exp_checkpoint_adapter() {
 }
 
 // ---------------------------------------------------------------------------
+// PrefixState::StreamingBusyGuard
+// ---------------------------------------------------------------------------
+
+PrefixState::StreamingBusyGuard::~StreamingBusyGuard() noexcept {
+    release();
+}
+
+PrefixState::StreamingBusyGuard::StreamingBusyGuard(StreamingBusyGuard&& other) noexcept
+    : owner_(other.owner_) {
+    other.owner_ = nullptr;
+}
+
+PrefixState::StreamingBusyGuard&
+PrefixState::StreamingBusyGuard::operator=(StreamingBusyGuard&& other) noexcept {
+    if (this != &other) {
+        release();
+        owner_ = other.owner_;
+        other.owner_ = nullptr;
+    }
+    return *this;
+}
+
+void PrefixState::StreamingBusyGuard::release() noexcept {
+    if (owner_ != nullptr) {
+        PrefixState* owner = owner_;
+        owner_ = nullptr;
+        try {
+            owner->set_expert_streaming_busy(false);
+        } catch (...) {
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PrefixState::Lease
 // ---------------------------------------------------------------------------
 
@@ -485,7 +519,40 @@ std::uint32_t PrefixState::Lease::allocate_decode_page() {
     if (!active() || owner_ == nullptr) {
         throw std::runtime_error("PrefixState::Lease::allocate_decode_page: inactive lease");
     }
-    return owner_->cache_->allocate_decode_page(guard_.plan().pin_handle, guard_.plan());
+    PrefixCache* cache = owner_->active_cache();
+    if (cache == nullptr) {
+        throw std::runtime_error("PrefixState::Lease::allocate_decode_page: no active cache");
+    }
+    return cache->allocate_decode_page(guard_.plan().pin_handle, guard_.plan());
+}
+
+void PrefixState::Lease::ensure_pages(std::uint32_t target_seq_len,
+                                      std::uint32_t max_pages,
+                                      std::uint32_t* page_table_out) {
+    if (!active() || owner_ == nullptr) {
+        return;
+    }
+    PrefixCache* cache = owner_->active_cache();
+    if (cache == nullptr) {
+        return;
+    }
+    const std::uint32_t page_tokens =
+        cache->config().page_tokens == 0 ? kDefaultKvPageTokens : cache->config().page_tokens;
+    const std::uint32_t needed_pages = (target_seq_len + page_tokens - 1u) / page_tokens;
+    auto& plan = guard_.plan();
+    if (plan.page_table.size() < needed_pages && plan.page_table.size() < max_pages) {
+        const std::uint32_t cap_needed = std::min(needed_pages, max_pages);
+        const std::uint32_t extra =
+            static_cast<std::uint32_t>(cap_needed - plan.page_table.size());
+        owner_->ensure_capacity(cache->stats().active_physical_pages + extra);
+    }
+    while (plan.page_table.size() < needed_pages && plan.page_table.size() < max_pages) {
+        const std::uint32_t idx = static_cast<std::uint32_t>(plan.page_table.size());
+        const std::uint32_t pid = allocate_decode_page();
+        if (page_table_out != nullptr) {
+            page_table_out[idx] = pid;
+        }
+    }
 }
 
 void PrefixState::Lease::capture_checkpoint(CheckpointKind kind,
@@ -687,6 +754,57 @@ PrefixState::PrefixState(PrefixStateConfig cfg)
     cache_ = std::make_unique<PrefixCache>(std::move(cache_cfg));
 }
 
+PrefixState::PrefixState(WrapTag,
+                         PrefixPool* pool,
+                         MemoryLedger* ledger,
+                         std::shared_ptr<PrefixCheckpointAdapter> adapter)
+    : external_pool_(pool)
+    , ledger_(ledger)
+    , store_(pool != nullptr ? pool->prefix_store() : nullptr)
+    , adapter_(std::move(adapter)) {
+    if (external_pool_ != nullptr) {
+        cfg_.page_tokens = external_pool_->cache().config().page_tokens;
+        cfg_.abort_checkpoint_min_new_tokens =
+            external_pool_->cache().config().abort_checkpoint_min_new_tokens;
+        cfg_.periodic_checkpoint_interval =
+            external_pool_->cache().config().periodic_checkpoint_interval;
+        max_pool_pages_ = std::max<std::uint32_t>(1, external_pool_->max_pool_pages());
+    }
+}
+
+std::unique_ptr<PrefixState> PrefixState::wrap(
+    PrefixPool* pool,
+    MemoryLedger* ledger,
+    std::shared_ptr<PrefixCheckpointAdapter> adapter) {
+    if (pool == nullptr) {
+        throw std::invalid_argument("PrefixState::wrap: null PrefixPool");
+    }
+    return std::unique_ptr<PrefixState>(
+        new PrefixState(WrapTag{}, pool, ledger, std::move(adapter)));
+}
+
+std::uint64_t PrefixState::compute_model_fingerprint(const std::filesystem::path& path) {
+    return PrefixStore::compute_model_fingerprint(path);
+}
+
+PrefixCache* PrefixState::active_cache() const noexcept {
+    if (external_pool_ != nullptr) {
+        return &external_pool_->cache();
+    }
+    return cache_.get();
+}
+
+std::uint32_t PrefixState::max_pool_pages_impl() const noexcept {
+    if (external_pool_ != nullptr) {
+        return external_pool_->max_pool_pages();
+    }
+    return max_pool_pages_;
+}
+
+std::uint32_t PrefixState::max_pool_pages() const {
+    return max_pool_pages_impl();
+}
+
 WarmAbortPolicy PrefixState::abort_policy() const noexcept {
     if (adapter_) {
         return adapter_->abort_policy();
@@ -704,9 +822,51 @@ bool PrefixState::restore_reuses_resident_pages() const noexcept {
 void PrefixState::attach_store(PrefixStore* store, std::uint64_t model_file_fingerprint) {
     store_ = store;
     model_file_fingerprint_ = model_file_fingerprint;
+    if (external_pool_ != nullptr) {
+        external_pool_->attach_prefix_store(store, model_file_fingerprint);
+    }
+}
+
+void PrefixState::open_store(const PrefixStateStoreConfig& store_cfg) {
+    PrefixStoreConfig ps_cfg;
+    ps_cfg.store_dir = store_cfg.store_dir;
+    ps_cfg.max_bytes = store_cfg.max_bytes;
+    if (store_cfg.max_async_queue_bytes > 0) {
+        ps_cfg.max_async_queue_bytes = store_cfg.max_async_queue_bytes;
+    }
+    owned_store_ = std::make_unique<PrefixStore>(ps_cfg);
+    if (store_cfg.expert_streaming_busy_hook) {
+        owned_store_->set_expert_streaming_busy_hook(store_cfg.expert_streaming_busy_hook);
+    }
+    attach_store(owned_store_.get(), store_cfg.model_file_fingerprint);
+}
+
+void PrefixState::detach_store() {
+    store_ = nullptr;
+    model_file_fingerprint_ = 0;
+    if (external_pool_ != nullptr) {
+        external_pool_->attach_prefix_store(nullptr, 0);
+    }
+}
+
+PrefixState::StreamingBusyGuard PrefixState::pause_async_writes() {
+    if (store_ != nullptr) {
+        store_->set_expert_streaming_busy(true);
+        return StreamingBusyGuard(this);
+    }
+    return StreamingBusyGuard();
+}
+
+void PrefixState::set_expert_streaming_busy(bool busy) {
+    if (store_ != nullptr) {
+        store_->set_expert_streaming_busy(busy);
+    }
 }
 
 PrefixStoreScope PrefixState::store_scope() const {
+    if (external_pool_ != nullptr) {
+        return external_pool_->prefix_store_scope();
+    }
     PrefixStoreScope scope;
     scope.model_file_fingerprint = model_file_fingerprint_;
     scope.cache_format_version = kPrefixStoreFormatVersion;
@@ -719,6 +879,9 @@ PrefixStoreScope PrefixState::store_scope() const {
 }
 
 KvPoolView PrefixState::kv_pool_view() const {
+    if (external_pool_ != nullptr) {
+        return external_pool_->kv_pool_view();
+    }
     KvPoolView view;
     view.page_bytes_per_layer = cfg_.page_bytes_per_layer;
     view.k_pools.reserve(k_pools_.size());
@@ -768,6 +931,10 @@ void PrefixState::copy_kv_page_default(std::uint32_t src_pid,
 bool PrefixState::try_restore_from_store(std::span<const std::int32_t> tokens,
                                          std::uint64_t branch_id,
                                          double* out_restore_ms) {
+    if (external_pool_ != nullptr) {
+        return external_pool_->try_restore_from_prefix_store(
+            tokens, branch_id, out_restore_ms);
+    }
     if (store_ == nullptr || !cache_ || tokens.empty()) {
         return false;
     }
@@ -843,6 +1010,11 @@ void PrefixState::maybe_enqueue_async_write_behind(
     const PrefixCheckpointData* checkpoint,
     bool is_branch_tip,
     std::uint32_t newly_evaluated_tokens) {
+    if (external_pool_ != nullptr) {
+        external_pool_->maybe_enqueue_async_write_behind(
+            tokens, page_table, checkpoint, is_branch_tip, newly_evaluated_tokens);
+        return;
+    }
     if (store_ == nullptr || !cache_) {
         return;
     }
@@ -897,7 +1069,8 @@ void PrefixState::maybe_enqueue_async_write_behind(
 PrefixState::Lease PrefixState::acquire(std::span<const std::int32_t> tokens,
                                         std::uint64_t branch_id,
                                         std::uint32_t gen_headroom_tokens) {
-    if (!cache_) {
+    PrefixCache* cache = active_cache();
+    if (cache == nullptr) {
         Lease empty;
         empty.admission_.admitted = false;
         return empty;
@@ -906,11 +1079,11 @@ PrefixState::Lease PrefixState::acquire(std::span<const std::int32_t> tokens,
     double restore_ms = 0.0;
     const bool restored = try_restore_from_store(tokens, branch_id, &restore_ms);
 
-    const auto match = cache_->lookup(tokens);
-    auto admission = cache_->check_admission(tokens, match, gen_headroom_tokens);
+    const auto match = cache->lookup(tokens);
+    auto admission = cache->check_admission(tokens, match, gen_headroom_tokens);
     if (!admission.admitted) {
-        cache_->log_pool_exhausted(admission.requested_tokens,
-                                   admission.needed_pages, admission.snapshot);
+        cache->log_pool_exhausted(admission.requested_tokens,
+                                  admission.needed_pages, admission.snapshot);
         Lease rejected;
         rejected.branch_id_ = branch_id;
         rejected.admission_ = std::move(admission);
@@ -925,11 +1098,11 @@ PrefixState::Lease PrefixState::acquire(std::span<const std::int32_t> tokens,
 
     PrefixCache::BranchWritePlan plan;
     try {
-        plan = cache_->begin_branch_write(tokens, match);
+        plan = cache->begin_branch_write(tokens, match);
     } catch (...) {
         Lease failed;
         failed.branch_id_ = branch_id;
-        failed.admission_ = cache_->check_admission(tokens, match, gen_headroom_tokens);
+        failed.admission_ = cache->check_admission(tokens, match, gen_headroom_tokens);
         failed.admission_.admitted = false;
         failed.lcp_tokens_ = match.lcp_tokens;
         failed.cache_n_ = match.cache_n;
@@ -940,7 +1113,7 @@ PrefixState::Lease PrefixState::acquire(std::span<const std::int32_t> tokens,
         return failed;
     }
 
-    return Lease(this, PinnedBranchGuard(*cache_, std::move(plan)), branch_id,
+    return Lease(this, PinnedBranchGuard(*cache, std::move(plan)), branch_id,
                  std::move(admission), match.lcp_tokens, match.cache_n,
                  match.tail_needs_cow, match.checkpoint, restored, restore_ms);
 }
@@ -956,13 +1129,21 @@ void PrefixState::restore_checkpoint(void* family_state,
 
 void PrefixState::add_checkpoint(std::span<const std::int32_t> tokens,
                                  PrefixCheckpointData checkpoint) {
-    if (!cache_) {
+    PrefixCache* cache = active_cache();
+    if (cache == nullptr) {
         return;
     }
-    cache_->add_checkpoint(tokens, std::move(checkpoint));
+    cache->add_checkpoint(tokens, std::move(checkpoint));
 }
 
 std::size_t PrefixState::spill_all(bool clear_after) {
+    if (external_pool_ != nullptr) {
+        const std::size_t flushed = external_pool_->flush_to_prefix_store();
+        if (clear_after) {
+            external_pool_->cache().clear();
+        }
+        return flushed;
+    }
     std::size_t flushed = 0;
     if (store_ != nullptr && cache_) {
         store_->drain_async_writes();
@@ -989,6 +1170,11 @@ std::size_t PrefixState::spill_all(bool clear_after) {
 }
 
 bool PrefixState::grow(std::uint32_t new_max_pool_pages) {
+    if (external_pool_ != nullptr) {
+        const bool ok = external_pool_->grow(new_max_pool_pages);
+        max_pool_pages_ = external_pool_->max_pool_pages();
+        return ok;
+    }
     if (new_max_pool_pages <= max_pool_pages_) {
         return true;
     }
@@ -1056,9 +1242,49 @@ bool PrefixState::grow(std::uint32_t new_max_pool_pages) {
     return true;
 }
 
+void PrefixState::ensure_capacity(std::uint32_t required_pages) {
+    if (external_pool_ != nullptr) {
+        external_pool_->ensure_capacity(required_pages);
+        max_pool_pages_ = external_pool_->max_pool_pages();
+        return;
+    }
+    if (required_pages <= max_pool_pages_) {
+        return;
+    }
+    if (!grow(required_pages)) {
+        throw std::bad_alloc();
+    }
+}
+
+std::uint32_t PrefixState::restore_extra_pages(
+    std::span<const std::int32_t> tokens) const {
+    PrefixCache* cache = active_cache();
+    if (cache == nullptr || tokens.empty()) {
+        return 0;
+    }
+    const std::uint32_t page_tokens =
+        cache->config().page_tokens == 0 ? kDefaultKvPageTokens : cache->config().page_tokens;
+    const auto ram = cache->lookup(tokens);
+    std::uint32_t target_pages =
+        (static_cast<std::uint32_t>(tokens.size()) + page_tokens - 1u) / page_tokens;
+    if (store_ != nullptr) {
+        if (const auto match = store_->find_best_match(store_scope(), tokens)) {
+            target_pages = std::max(target_pages, match->num_pages);
+        }
+    }
+    const std::uint32_t resident_target = ram.cache_n / page_tokens;
+    return target_pages > resident_target ? target_pages - resident_target : 0u;
+}
+
 std::uint32_t PrefixState::ensure_turn_capacity(std::uint32_t seq_pages,
                                                 std::uint32_t restore_extra_pages,
                                                 std::uint32_t page_cap) {
+    if (external_pool_ != nullptr) {
+        const std::uint32_t avail =
+            external_pool_->ensure_turn_capacity(seq_pages, restore_extra_pages, page_cap);
+        max_pool_pages_ = avail;
+        return avail;
+    }
     const std::uint32_t resident = cache_ ? cache_->stats().active_physical_pages : 0;
     const std::uint32_t needed =
         planned_pool_pages(seq_pages, resident, restore_extra_pages, page_cap);
@@ -1066,6 +1292,13 @@ std::uint32_t PrefixState::ensure_turn_capacity(std::uint32_t seq_pages,
         grow(needed);
     }
     return max_pool_pages_;
+}
+
+std::uint32_t PrefixState::ensure_turn_capacity_for_tokens(
+    std::uint32_t seq_pages,
+    std::span<const std::int32_t> tokens,
+    std::uint32_t page_cap) {
+    return ensure_turn_capacity(seq_pages, restore_extra_pages(tokens), page_cap);
 }
 
 void PrefixState::release_ledger() {
@@ -1082,27 +1315,40 @@ void PrefixState::release_ledger() {
 }
 
 void PrefixState::release() {
+    if (external_pool_ != nullptr) {
+        external_pool_->release();
+        detach_store();
+        owned_store_.reset();
+        return;
+    }
     if (cache_) {
         spill_all(/*clear_after=*/true);
     }
     k_pools_.clear();
     v_pools_.clear();
     release_ledger();
+    if (owned_store_ && store_ == owned_store_.get()) {
+        store_ = nullptr;
+    }
+    owned_store_.reset();
 }
 
 PrefixStateMetrics PrefixState::metrics() const {
     PrefixStateMetrics m;
-    if (cache_) {
-        m.cache = cache_->stats();
-        m.pool = cache_->pool_snapshot();
-        m.pinned_pages = cache_->pinned_page_count();
+    const PrefixCache* cache = active_cache();
+    if (cache != nullptr) {
+        m.cache = cache->stats();
+        m.pool = cache->pool_snapshot();
+        m.pinned_pages = cache->pinned_page_count();
     }
-    m.kv_backing_ledger_bytes = reserved_kv_bytes_;
+    m.kv_backing_ledger_bytes =
+        external_pool_ != nullptr ? external_pool_->reserved_ledger_bytes()
+                                  : reserved_kv_bytes_;
     if (ledger_ != nullptr) {
         m.ledger_prefix_state_bytes = ledger_->reserved_bytes(LedgerCategory::PrefixState);
         m.ledger_available_bytes = ledger_->available_bytes();
     } else {
-        m.ledger_prefix_state_bytes = reserved_kv_bytes_ +
+        m.ledger_prefix_state_bytes = m.kv_backing_ledger_bytes +
                                       m.cache.tip_checkpoints_ram_bytes +
                                       m.cache.historical_checkpoints_ram_bytes;
     }
@@ -1114,15 +1360,18 @@ PrefixStateMetrics PrefixState::metrics() const {
 }
 
 PrefixPoolSnapshot PrefixState::pool_snapshot() const {
-    return cache_ ? cache_->pool_snapshot() : PrefixPoolSnapshot{};
+    const PrefixCache* cache = active_cache();
+    return cache != nullptr ? cache->pool_snapshot() : PrefixPoolSnapshot{};
 }
 
 std::uint32_t PrefixState::pinned_page_count() const {
-    return cache_ ? cache_->pinned_page_count() : 0;
+    const PrefixCache* cache = active_cache();
+    return cache != nullptr ? cache->pinned_page_count() : 0;
 }
 
 std::uint32_t PrefixState::page_refcount(std::uint32_t phys_page_id) const {
-    return cache_ ? cache_->page_refcount(phys_page_id) : 0;
+    const PrefixCache* cache = active_cache();
+    return cache != nullptr ? cache->page_refcount(phys_page_id) : 0;
 }
 
 } // namespace m1infer::core

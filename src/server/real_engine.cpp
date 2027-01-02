@@ -9,14 +9,13 @@
 #include <m1infer/core/gemma4moe_runner.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/ple_table_cache.hpp>
-#include <m1infer/core/prefix_store.hpp>
+#include <m1infer/core/prefix_state.hpp>
 #include <m1infer/core/qwen35_runner.hpp>
 #include <m1infer/core/qwen35_tokenizer.hpp>
 #include <m1infer/core/qwen35moe_runner.hpp>
 #include <m1infer/core/qwen2_draft_runner.hpp>
 #include <m1infer/core/qwen3next_speculate.hpp>
 #include <m1infer/core/qwen4exp_metal_runner.hpp>
-#include <m1infer/core/qwen4exp_prefix.hpp>
 #include <m1infer/core/qwen4exp_runner.hpp>
 #include <m1infer/core/ram_resident_loader.hpp>
 #include <m1infer/core/runner_common.hpp>
@@ -44,13 +43,6 @@
 
 namespace m1infer::server {
 namespace {
-
-struct StreamingBusyGuard {
-    core::PrefixStore* store = nullptr;
-    ~StreamingBusyGuard() {
-        if (store != nullptr) store->set_expert_streaming_busy(false);
-    }
-};
 
 // Logs the exact DFlash 2 companion MemoryLedger carve-out and the remaining
 // Expert Cache capacity after ExpertStreamedModelPool::load (#333). Starvation
@@ -1047,13 +1039,14 @@ public:
     }
 
     void unload() override {
-        if (prefix_pool_) {
+        if (prefix_state_) {
             if (prefix_flushed_for_unload_) {
-                prefix_pool_->attach_prefix_store(nullptr, 0);
+                prefix_state_->detach_store();
             }
-            prefix_pool_->release();
-            prefix_pool_.reset();
+            prefix_state_->release();
+            prefix_state_.reset();
         }
+        prefix_pool_.reset();
         prefix_flushed_for_unload_ = false;
         extra_.unload();
         runner_.reset();
@@ -1072,7 +1065,6 @@ public:
             pool_->unload();
             pool_.reset();
         }
-        prefix_store_.reset();
         loaded_id_.clear();
         loaded_path_.clear();
         pool_pages_ = 0;
@@ -1103,30 +1095,31 @@ public:
         st.ledger_prefix_state_bytes =
             ledger_.usage(core::LedgerCategory::PrefixState).reserved_bytes;
         st.prefill_chunk_tokens = prefill_chunk_tokens();
-        if (prefix_store_) {
-            const auto ps = prefix_store_->stats();
-            st.prefix_store_bytes = ps.total_disk_bytes;
-            st.prefix_store_segments = ps.segment_count;
-            st.prefix_store_sync_flushes = ps.sync_flushes;
-            st.prefix_store_async_enqueued = ps.async_enqueued;
-            st.prefix_store_async_completed = ps.async_completed;
-            st.prefix_store_async_dropped = ps.async_dropped;
-            st.prefix_store_async_rejected = ps.async_rejected;
+        if (prefix_state_) {
+            const auto pm = prefix_state_->metrics();
+            if (pm.has_store) {
+                st.prefix_store_bytes = pm.store.total_disk_bytes;
+                st.prefix_store_segments = pm.store.segment_count;
+                st.prefix_store_sync_flushes = pm.store.sync_flushes;
+                st.prefix_store_async_enqueued = pm.store.async_enqueued;
+                st.prefix_store_async_completed = pm.store.async_completed;
+                st.prefix_store_async_dropped = pm.store.async_dropped;
+                st.prefix_store_async_rejected = pm.store.async_rejected;
+            }
         }
         return st;
     }
 
     std::size_t flush_prefix_state_on_shutdown() override {
-        if (!prefix_pool_) return 0;
-        const std::size_t flushed = prefix_pool_->flush_to_prefix_store();
+        if (!prefix_state_) return 0;
+        const std::size_t flushed = prefix_state_->spill_all(/*clear_after=*/false);
         prefix_flushed_for_unload_ = true;
         return flushed;
     }
 
     std::size_t shed_cold_prefix_state() override {
-        if (!prefix_pool_) return 0;
-        const std::size_t flushed = prefix_pool_->flush_to_prefix_store();
-        prefix_pool_->cache().clear(); // cold Prefix State shed after flushing
+        if (!prefix_state_) return 0;
+        const std::size_t flushed = prefix_state_->spill_all(/*clear_after=*/true);
         prefix_flushed_for_unload_ = true;
         return flushed;
     }
@@ -1201,8 +1194,8 @@ private:
                ledger_.reserved_bytes(core::LedgerCategory::PrefixState);
     }
 
-    core::PrefixStoreConfig make_prefix_store_config() const {
-        core::PrefixStoreConfig ps_cfg;
+    core::PrefixStateStoreConfig make_prefix_store_config() const {
+        core::PrefixStateStoreConfig ps_cfg;
         if (!cfg_.prefix_store_dir.empty()) ps_cfg.store_dir = cfg_.prefix_store_dir;
         ps_cfg.max_bytes =
             static_cast<std::uint64_t>(cfg_.prefix_store_gib * 1024.0 * 1024.0 * 1024.0);
@@ -1299,9 +1292,9 @@ private:
                 moe_runner_->set_max_chunk_tokens(
                     std::min(desired_chunk_tokens_, ropts.max_chunk_tokens));
             }
-            prefix_store_ = std::make_unique<core::PrefixStore>(ps_cfg);
-            prefix_store_->set_expert_streaming_busy_hook(
-                [this]() { return moe_pool_ && moe_pool_->streamer().busy(); });
+            pending_store_cfg_ = ps_cfg;
+            pending_store_cfg_.expert_streaming_busy_hook =
+                [this]() { return moe_pool_ && moe_pool_->streamer().busy(); };
             loaded_path_ = canonical;
             loaded_id_ = entry.id;
             create_prefix_pool(64);
@@ -1369,7 +1362,7 @@ private:
             }
         }
 
-        prefix_store_ = std::make_unique<core::PrefixStore>(ps_cfg);
+        pending_store_cfg_ = ps_cfg;
         loaded_path_ = canonical;
         loaded_id_ = entry.id;
         create_prefix_pool(64);
@@ -1377,6 +1370,35 @@ private:
                           std::chrono::steady_clock::now() - t0)
                           .count();
     }
+
+    class PoolCheckpointAdapter final : public core::PrefixCheckpointAdapter {
+    public:
+        explicit PoolCheckpointAdapter(PrefixPool& pool) : pool_(pool) {}
+
+        core::WarmAbortPolicy abort_policy() const noexcept override {
+            if constexpr (std::is_same_v<PrefixPool, core::Gemma4PrefixPool>) {
+                return core::WarmAbortPolicy::AbortCheckpointOnly;
+            }
+            return core::WarmAbortPolicy::PreserveCaptured;
+        }
+
+        core::PrefixCheckpointData capture(const void* state,
+                                           core::CheckpointKind kind,
+                                           std::uint32_t token_pos,
+                                           std::uint64_t branch_id) const override {
+            return pool_.capture_checkpoint(
+                *static_cast<const core::ActivePrefixState*>(state),
+                kind, token_pos, branch_id);
+        }
+
+        void restore(void* state, const core::PrefixCheckpointData& cp) const override {
+            pool_.restore_checkpoint(
+                *static_cast<core::ActivePrefixState*>(state), cp);
+        }
+
+    private:
+        PrefixPool& pool_;
+    };
 
     void create_prefix_pool(std::uint32_t pages) {
         if (moe_pool_) {
@@ -1386,50 +1408,23 @@ private:
         prefix_pool_ = std::make_unique<PrefixPool>(
             active_config(), ledger_, pages, prefix_state_ram_cap_bytes(),
             kv_t);
-        if (prefix_store_) {
-            const std::uint64_t fp =
-                core::PrefixStore::compute_model_fingerprint(loaded_path_) ^
-                (cfg_.kv_q4 ? 0x51345F30ULL : 0ULL);
-            prefix_pool_->attach_prefix_store(prefix_store_.get(), fp);
-        }
+        auto adapter = std::make_shared<PoolCheckpointAdapter>(*prefix_pool_);
+        prefix_state_ = core::PrefixState::wrap(prefix_pool_.get(), &ledger_, std::move(adapter));
+        pending_store_cfg_.model_file_fingerprint =
+            core::PrefixState::compute_model_fingerprint(loaded_path_) ^
+            (cfg_.kv_q4 ? 0x51345F30ULL : 0ULL);
+        prefix_state_->open_store(pending_store_cfg_);
         pool_pages_ = pages;
-    }
-
-    // How many pages this turn allocates on top of the resident match: the
-    // Prefix Store's longest matching segment (if any) is at least as long as
-    // what the radix tree already holds, so the difference is what a restore
-    // would have to read and bind.
-    std::uint32_t restore_extra_pages(std::span<const std::int32_t> ids) const {
-        if (prefix_pool_ == nullptr || ids.empty()) return 0;
-        const std::uint32_t page_tokens = prefix_pool_->cache().config().page_tokens;
-        const auto ram = prefix_pool_->cache().lookup(ids);
-        std::uint32_t target_pages =
-            (static_cast<std::uint32_t>(ids.size()) + page_tokens - 1u) / page_tokens;
-        if (prefix_store_ != nullptr) {
-            if (const auto match =
-                    prefix_store_->find_best_match(prefix_pool_->prefix_store_scope(), ids)) {
-                target_pages = std::max(target_pages, match->num_pages);
-            }
-        }
-        const std::uint32_t resident_target = ram.cache_n / page_tokens;
-        return target_pages > resident_target ? target_pages - resident_target : 0u;
     }
 
     void ensure_pool_capacity(std::uint32_t seq_cap, std::span<const std::int32_t> ids = {}) {
         std::uint32_t needed = std::max<std::uint32_t>(64, (seq_cap + 255u) / 256u + 8u);
         const std::uint32_t cap = moe_pool_ ? moe_prefix_page_cap() : 0u;
-        if (prefix_pool_) {
+        if (prefix_state_) {
             // Keep the branches already resident while this turn writes: a
             // return to a long session must not evict (and synchronously
             // re-spill) the pages it is about to reuse.
-            needed = core::planned_pool_pages(
-                needed, static_cast<std::uint32_t>(prefix_pool_->cache().stats().active_physical_pages),
-                restore_extra_pages(ids), cap);
-            if (pool_pages_ >= needed) return;
-            // Grow in-place without destroying live cached branches mid-session.
-            if (prefix_pool_->grow(needed)) {
-                pool_pages_ = prefix_pool_->max_pool_pages();
-            }
+            pool_pages_ = prefix_state_->ensure_turn_capacity_for_tokens(needed, ids, cap);
             return;
         }
         if (cap > 0) needed = std::min(needed, cap);
@@ -1447,9 +1442,8 @@ private:
               prompt_len_(static_cast<std::uint32_t>(ids.size())),
               pos_(static_cast<std::uint32_t>(ids.size())) {
             // Pause Prefix Store async write-behind while expert streaming runs.
-            if (owner_.moe_runner_ && owner_.prefix_store_) {
-                owner_.prefix_store_->set_expert_streaming_busy(true);
-                busy_guard_.store = owner_.prefix_store_.get();
+            if (owner_.moe_runner_ && owner_.prefix_state_) {
+                busy_guard_ = owner_.prefix_state_->pause_async_writes();
             }
         }
 
@@ -1506,15 +1500,16 @@ private:
                 return logits;
             }
 
-            // Open a pinned decode write plan on PrefixCache so post-prompt decode
-            // allocates real physical KV Pages at each 256-token boundary (never
-            // aliasing onto a single shared page or clobbering sibling branches).
-            auto& cache = owner_.prefix_pool_->cache();
-            const auto decode_match = cache.lookup(ids_);
-            pin_guard_ = core::PinnedBranchGuard(
-                cache, cache.begin_branch_write(ids_, decode_match));
+            // Acquire a pinned decode Lease through PrefixState so post-prompt
+            // decode allocates real physical KV Pages at each 256-token boundary
+            // with admission and pin invariants enforced inside PrefixState.
+            lease_ = owner_.prefix_state_->acquire(ids_, branch_id_);
+            if (!lease_.active()) {
+                throw std::runtime_error(
+                    "Session::prefill: PrefixState failed to admit decode lease");
+            }
             page_table_ = static_cast<std::uint32_t*>(state_.page_table_buf.contents());
-            const auto& pt = pin_guard_.plan().page_table;
+            const auto pt = lease_.page_table();
             for (std::size_t i = 0; i < pt.size() && i < state_.max_pages; ++i) {
                 page_table_[i] = pt[i];
             }
@@ -1579,30 +1574,23 @@ private:
                     }
                 }
             }
-            if (!pin_guard_.active()) return;
+            if (!lease_.active()) return;
             const std::uint32_t kv = kv_len();
             if (aborted) {
                 // ADR-0007: discard incomplete assistant tail while preserving
                 // 100% of prompt Prefix State.
-                pin_guard_.abort({}, branch_id_, std::nullopt);
+                lease_.abort();
             } else if (kv > prompt_len_) {
                 if (kv > recent_tokens.size()) {
                     throw std::logic_error(
                         "Session::finish: kv_len exceeds recent_tokens length");
                 }
-                std::vector<core::PrefixCheckpointData> cps;
-                cps.push_back(owner_.prefix_pool_->capture_checkpoint(
-                    state_, core::CheckpointKind::TurnTip, kv, branch_id_));
+                lease_.capture_checkpoint(core::CheckpointKind::TurnTip, kv, &state_);
                 const auto committed =
                     std::span<const std::int32_t>(recent_tokens.data(), kv);
-                const auto async_cp = cps.back();
-                const auto pt_copy = pin_guard_.plan().page_table;
-                pin_guard_.commit(committed, branch_id_, std::move(cps));
-                owner_.prefix_pool_->maybe_enqueue_async_write_behind(
-                    committed, pt_copy, &async_cp,
-                    /*is_branch_tip=*/true, kv - prompt_len_);
+                lease_.commit(committed, kv - prompt_len_);
             } else {
-                pin_guard_.abort({}, branch_id_, std::nullopt);
+                lease_.abort();
             }
         }
 
@@ -1612,33 +1600,13 @@ private:
 
     private:
         void ensure_pages(std::uint32_t target_seq_len) {
-            if (!pin_guard_.active()) return;
-            auto& plan = pin_guard_.plan();
-            const std::uint32_t needed_pages =
-                (target_seq_len + core::kDefaultKvPageTokens - 1u) / core::kDefaultKvPageTokens;
-            if (plan.page_table.size() < needed_pages &&
-                plan.page_table.size() < state_.max_pages) {
-                const std::uint32_t cap_needed =
-                    std::min(needed_pages, state_.max_pages);
-                const std::uint32_t extra =
-                    static_cast<std::uint32_t>(cap_needed - plan.page_table.size());
-                auto& cache = owner_.prefix_pool_->cache();
-                owner_.prefix_pool_->ensure_capacity(
-                    cache.stats().active_physical_pages + extra);
-            }
-            while (plan.page_table.size() < needed_pages &&
-                   plan.page_table.size() < state_.max_pages) {
-                const std::uint32_t idx =
-                    static_cast<std::uint32_t>(plan.page_table.size());
-                page_table_[idx] = owner_.prefix_pool_->cache().allocate_decode_page(
-                    plan.pin_handle, plan);
-            }
+            lease_.ensure_pages(target_seq_len, state_.max_pages, page_table_);
         }
 
         PagedFamilyStrategy& owner_;
         core::ActivePrefixState state_;
         std::vector<std::int32_t> ids_;
-        core::PinnedBranchGuard pin_guard_;
+        core::PrefixState::Lease lease_;
         std::uint64_t branch_id_ = 1;
         std::uint32_t* page_table_ = nullptr;
         std::uint32_t prompt_len_ = 0;
@@ -1647,7 +1615,7 @@ private:
         bool tracking_plain_moe_decode_ = false;
         std::uint64_t cache_hits_at_plain_begin_ = 0;
         std::uint64_t cache_misses_at_plain_begin_ = 0;
-        StreamingBusyGuard busy_guard_;
+        core::PrefixState::StreamingBusyGuard busy_guard_;
     };
 
     struct CachedMetadata {
@@ -1713,7 +1681,8 @@ private:
     Config moe_cfg_{};
     typename Traits::ExtraState extra_;
     std::unique_ptr<PrefixPool> prefix_pool_;
-    std::unique_ptr<core::PrefixStore> prefix_store_;
+    std::unique_ptr<core::PrefixState> prefix_state_;
+    core::PrefixStateStoreConfig pending_store_cfg_;
     bool prefix_flushed_for_unload_ = false;
     std::filesystem::path loaded_path_;
     std::string loaded_id_;
@@ -1879,12 +1848,14 @@ public:
         dflash2_reservation_.release();
         dflash2_pack_.reset();
         dflash2_estimate_ = {};
-        if (runner_ && prefix_flushed_for_unload_) {
-            runner_->prefix_pool().attach_prefix_store(nullptr, 0);
+        if (prefix_state_) {
+            if (prefix_flushed_for_unload_) {
+                prefix_state_->detach_store();
+            }
+            prefix_state_.reset();
         }
         prefix_flushed_for_unload_ = false;
         runner_.reset();
-        prefix_store_.reset();
         if (moe_pool_) {
             if (!loaded_path_.empty()) {
                 auto hot = moe_pool_->hot_protected_entries(core::kDefaultHotExpertRetainCount);
@@ -1937,27 +1908,27 @@ public:
                         : "model has no sparse indexer geometry";
             }
         }
-        if (prefix_store_) {
-            const auto ps = prefix_store_->stats();
-            st.prefix_store_bytes = ps.total_disk_bytes;
-            st.prefix_store_segments = ps.segment_count;
-            st.prefix_store_sync_flushes = ps.sync_flushes;
+        if (prefix_state_) {
+            const auto pm = prefix_state_->metrics();
+            if (pm.has_store) {
+                st.prefix_store_bytes = pm.store.total_disk_bytes;
+                st.prefix_store_segments = pm.store.segment_count;
+                st.prefix_store_sync_flushes = pm.store.sync_flushes;
+            }
         }
         return st;
     }
 
     std::size_t flush_prefix_state_on_shutdown() override {
-        if (!runner_) return 0;
-        const std::size_t flushed = runner_->prefix_pool().flush_to_prefix_store();
+        if (!prefix_state_) return 0;
+        const std::size_t flushed = prefix_state_->spill_all(/*clear_after=*/false);
         prefix_flushed_for_unload_ = true;
         return flushed;
     }
 
     std::size_t shed_cold_prefix_state() override {
-        if (!runner_) return 0;
-        auto& pool = runner_->prefix_pool();
-        const std::size_t flushed = pool.flush_to_prefix_store();
-        pool.cache().clear(); // cold Prefix State shed after flushing
+        if (!prefix_state_) return 0;
+        const std::size_t flushed = prefix_state_->spill_all(/*clear_after=*/true);
         prefix_flushed_for_unload_ = true;
         return flushed;
     }
@@ -2162,19 +2133,19 @@ private:
                     ext_out);
             }
 
+            prefix_state_ =
+                core::PrefixState::wrap(&runner_->prefix_pool(), &ledger_);
             if (!cfg_.prefix_store_dir.empty()) {
-                core::PrefixStoreConfig ps_cfg;
+                core::PrefixStateStoreConfig ps_cfg;
                 ps_cfg.store_dir = cfg_.prefix_store_dir;
                 ps_cfg.max_bytes = static_cast<std::uint64_t>(
                     cfg_.prefix_store_gib * 1024.0 * 1024.0 * 1024.0);
-                prefix_store_ = std::make_unique<core::PrefixStore>(ps_cfg);
                 // Mix KV quant mode into fingerprint so Q4_0 and Q8_0 Prefix Store
                 // segments can never collide (#346).
-                const std::uint64_t fp =
-                    core::PrefixStore::compute_model_fingerprint(entry.path) ^
+                ps_cfg.model_file_fingerprint =
+                    core::PrefixState::compute_model_fingerprint(entry.path) ^
                     (cfg_.kv_q4 ? 0x51345F30ULL : 0ULL);
-                runner_->prefix_pool().attach_prefix_store(
-                    prefix_store_.get(), fp);
+                prefix_state_->open_store(ps_cfg);
             }
         } catch (const std::exception& e) {
             unload();
@@ -2490,7 +2461,7 @@ private:
     core::HiddenStateTap hidden_tap_;
     std::unique_ptr<core::DFlash2Runner> dflash2_runner_;
     std::unique_ptr<core::Qwen4ExpNextnHead> nextn_head_;
-    std::unique_ptr<core::PrefixStore> prefix_store_;
+    std::unique_ptr<core::PrefixState> prefix_state_;
     bool prefix_flushed_for_unload_ = false;
     std::uint64_t next_branch_ = 1;
     std::vector<std::uint8_t> ple_backing_;
