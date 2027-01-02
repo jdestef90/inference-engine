@@ -2770,11 +2770,61 @@ TEST_CASE("kernel_mul_mv_mma microbenchmark vs M=1 loop, gemv_batch, and wide GE
     }
 }
 
+TEST_CASE("Q4_0 dense GEMV, batch GEMV, GEMM, and half-MMA match CPU FP32 reference (#442)") {
+    TestEnv env;
+    const std::uint32_t N = 131u; // non-multiple of 32/64
+    const std::uint32_t K = 512u; // multiple of 32
+    const auto qdata = make_random_quant(QuantType::Q4_0, N, K, 9401);
+    ZeroCopyBuffer w_buf(qdata.bytes.size());
+    std::memcpy(w_buf.contents(), qdata.bytes.data(), qdata.bytes.size());
+
+    // M = 1 (GEMV), M = 5 (gemv_batch_q4_0), M = 12 (GEMM fallback), M = 37 (GEMM), M = 96 (half-MMA)
+    for (std::uint32_t M : {1u, 5u, 12u, 37u, 96u}) {
+        const auto x_f32 = make_random_f32(static_cast<std::size_t>(M) * K, 9500 + M, 0.5f);
+        std::vector<std::uint16_t> x_f16(x_f32.size());
+        std::vector<float> x_rounded(x_f32.size());
+        for (std::size_t i = 0; i < x_f32.size(); ++i) {
+            x_f16[i] = f32_to_f16(x_f32[i]);
+            x_rounded[i] = f16_to_f32(x_f16[i]);
+        }
+
+        std::vector<float> ref(static_cast<std::size_t>(M) * N, 0.0f);
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                    static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                    1.0f, x_rounded.data(), static_cast<int>(K),
+                    qdata.ref_f32.data(), static_cast<int>(K),
+                    0.0f, ref.data(), static_cast<int>(N));
+
+        ZeroCopyBuffer x_buf(x_f16.size() * sizeof(std::uint16_t));
+        ZeroCopyBuffer y_buf(ref.size() * sizeof(float));
+        std::memcpy(x_buf.contents(), x_f16.data(), x_f16.size() * sizeof(std::uint16_t));
+
+        void* cmd = env.kernels.new_command_buffer();
+        env.kernels.encode_linear(cmd, QuantType::Q4_0,
+                                  w_buf.native_buffer(), 0,
+                                  x_buf.native_buffer(), 0,
+                                  y_buf.native_buffer(), 0,
+                                  M, N, K, /*x_is_f16=*/true, /*y_is_f16=*/false);
+        env.kernels.commit_and_wait(cmd);
+
+        std::vector<float> got(ref.size());
+        std::memcpy(got.data(), y_buf.contents(), got.size() * sizeof(float));
+        float err = 0.0f;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            err = std::max(err, std::fabs(got[i] - ref[i]));
+        }
+        INFO("Q4_0 M=" << M << " max_abs_err=" << err);
+        const float tol = (M >= 64u) ? 5e-2f : 5e-3f;
+        CHECK(err <= tol);
+    }
+}
+
 TEST_CASE("fused RMSNorm + optional residual_add linear parity across quant types (#338)") {
     TestEnv env;
     const QuantType qtypes[] = {QuantType::Q8_0, QuantType::Q4_K,
                                 QuantType::Q5_K, QuantType::Q6_K,
-                                QuantType::IQ4_XS, QuantType::IQ4_NL};
+                                QuantType::IQ4_XS, QuantType::IQ4_NL,
+                                QuantType::Q4_0};
     const std::uint32_t N = 37;
     const std::uint32_t K = 512;
     const float eps = 1e-6f;

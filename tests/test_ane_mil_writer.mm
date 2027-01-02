@@ -662,3 +662,87 @@ TEST_CASE("native linear_u8_per_channel Qwen3.5-4B layer 0 loads on ANE and matc
     CHECK(cos_x_out >= 0.999);
     CHECK(top1_x_out == M);
 }
+
+TEST_CASE("Ticket 437: write_ane_gdn_proj_layer_mlpackage emits projection-only CoreML8 package") {
+    constexpr std::uint32_t M = 8;
+    constexpr std::uint32_t D = 16;
+    constexpr std::uint32_t Q = 32;
+    constexpr std::uint32_t G = 16;
+    constexpr std::uint32_t H = 4;
+
+    auto mk_w = [](std::uint32_t n, std::uint32_t k) {
+        std::vector<float> f32(static_cast<std::size_t>(n) * k, 0.01f);
+        return quantize_linear_u8_per_channel(f32.data(), n, k);
+    };
+
+    AneGdnProjLayerSpec spec;
+    spec.bucket_tokens = M;
+    spec.d_model = D;
+    spec.qkv_dim = Q;
+    spec.gate_dim = G;
+    spec.ssm_heads = H;
+    spec.w_qkv = mk_w(Q, D);
+    spec.w_gate = mk_w(G, D);
+    spec.w_alpha = mk_w(H, D);
+    spec.w_beta = mk_w(H, D);
+    spec.w_ssm_out = mk_w(D, G);
+
+    ScopedTempDir td("m1infer_test_ane_gdn_proj");
+    const std::filesystem::path pkg_dir = td.path / "qwen35moe_l0_m8_proj.mlpackage";
+    const AnePackageResult res = write_ane_gdn_proj_layer_mlpackage(spec, pkg_dir);
+
+    // 5 quantized matmuls (qkv, gate, alpha, beta, ssm_out) * 3 blobs each = 15 (no FFN, no post_norm).
+    CHECK(res.weight_blob_count == 15u);
+    CHECK(std::filesystem::exists(pkg_dir / "Manifest.json"));
+    CHECK(std::filesystem::exists(pkg_dir / "Data" / "com.apple.CoreML" / "model.mlmodel"));
+    CHECK(std::filesystem::exists(pkg_dir / "Data" / "com.apple.CoreML" / "weights" / "weight.bin"));
+
+    const auto model_bytes = read_file_bytes(pkg_dir / "Data" / "com.apple.CoreML" / "model.mlmodel");
+    const auto top = decode_pb(model_bytes);
+    bool saw_spec_v9 = false, saw_mlprog = false;
+    for (const auto& f : top) {
+        if (f.number == 1 && f.wire_type == 0) {
+            CHECK(f.varint == 9u);
+            saw_spec_v9 = true;
+        }
+        if (f.number == 502 && f.wire_type == 2) {
+            saw_mlprog = true;
+            const auto prog = decode_pb(f.bytes);
+            std::map<std::string, std::size_t> op_counts;
+            for (const auto& pf : prog) {
+                if (pf.number == 2 && pf.wire_type == 2) {
+                    const auto fe = decode_pb(pf.bytes);
+                    std::string fn_name;
+                    std::vector<uint8_t> fn_bytes;
+                    for (const auto& ef : fe) {
+                        if (ef.number == 1) fn_name.assign(ef.bytes.begin(), ef.bytes.end());
+                        if (ef.number == 2) fn_bytes = ef.bytes;
+                    }
+                    const auto fn = decode_pb(fn_bytes);
+                    for (const auto& xf : fn) {
+                        if (xf.number == 2) {
+                            CHECK(std::string(xf.bytes.begin(), xf.bytes.end()) == "CoreML8");
+                        }
+                        if (xf.number == 3) {
+                            const auto be = decode_pb(xf.bytes);
+                            for (const auto& bf : be) {
+                                if (bf.number == 2) {
+                                    const auto blk = decode_pb(bf.bytes);
+                                    std::size_t n_ops = 0;
+                                    for (const auto& kf : blk) {
+                                        if (kf.number == 3) ++n_ops;
+                                    }
+                                    op_counts[fn_name] = n_ops;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            CHECK(op_counts["pre_gdn"] == 16u);
+            CHECK(op_counts["post_gdn"] == 5u); // constexpr_blockwise_shift_scale + 2 bool + matmul + residual add
+        }
+    }
+    CHECK(saw_spec_v9);
+    CHECK(saw_mlprog);
+}

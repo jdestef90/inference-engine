@@ -909,6 +909,42 @@ inline void moe_gemv_4rows_impl(device const uint8_t* W0,
             }
             break;
         }
+        case 10u: { // Q4_0 (2 threads/block -> 16 blocks/iter, ushort4 wide load)
+            device const block_q4_0* Wq0 = reinterpret_cast<device const block_q4_0*>(W0);
+            device const block_q4_0* Wq1 = DUAL ? reinterpret_cast<device const block_q4_0*>(W1) : nullptr;
+            const uint nb = K / QK4_0;
+            const uint ib_step = tiisg >> 1;
+            const uint il = (tiisg & 1u) * 8u;
+            for (uint ib = ib_step; ib < nb; ib += 16u) {
+                const uint bx = x_offset_elems + ib * QK4_0 + il;
+                const float4 x_lo0 = moe_load_act4_f32(x, bx +  0u, x_f16);
+                const float4 x_lo1 = moe_load_act4_f32(x, bx +  4u, x_f16);
+                const float4 x_hi0 = moe_load_act4_f32(x, bx + 16u, x_f16);
+                const float4 x_hi1 = moe_load_act4_f32(x, bx + 20u, x_f16);
+                for (uint r = 0; r < 4u; ++r) {
+                    const size_t bidx = size_t(rows[r]) * nb + ib;
+                    device const block_q4_0* b0 = Wq0 + bidx;
+                    const ushort4 u0 = ushort4(*reinterpret_cast<device const packed_ushort4*>(b0->qs + il));
+                    const uchar4 q0a = as_type<uchar4>(uint(u0.x) | (uint(u0.y) << 16));
+                    const uchar4 q0b = as_type<uchar4>(uint(u0.z) | (uint(u0.w) << 16));
+                    sum0[r] += float(b0->d) * (dot(float4(int4(q0a & 0x0Fu) - 8), x_lo0)
+                                             + dot(float4(int4(q0b & 0x0Fu) - 8), x_lo1)
+                                             + dot(float4(int4(q0a >> 4) - 8), x_hi0)
+                                             + dot(float4(int4(q0b >> 4) - 8), x_hi1));
+                    if (DUAL) {
+                        device const block_q4_0* b1 = Wq1 + bidx;
+                        const ushort4 u1 = ushort4(*reinterpret_cast<device const packed_ushort4*>(b1->qs + il));
+                        const uchar4 q1a = as_type<uchar4>(uint(u1.x) | (uint(u1.y) << 16));
+                        const uchar4 q1b = as_type<uchar4>(uint(u1.z) | (uint(u1.w) << 16));
+                        sum1[r] += float(b1->d) * (dot(float4(int4(q1a & 0x0Fu) - 8), x_lo0)
+                                                 + dot(float4(int4(q1b & 0x0Fu) - 8), x_lo1)
+                                                 + dot(float4(int4(q1a >> 4) - 8), x_hi0)
+                                                 + dot(float4(int4(q1b >> 4) - 8), x_hi1));
+                    }
+                }
+            }
+            break;
+        }
         case 7u: { // IQ4_NL (2 threads/block -> 16 blocks/iter, ushort4 wide load, float LUT)
             device const block_iq4_nl* Wq0 = reinterpret_cast<device const block_iq4_nl*>(W0);
             device const block_iq4_nl* Wq1 = DUAL ? reinterpret_cast<device const block_iq4_nl*>(W1) : nullptr;
@@ -3221,6 +3257,7 @@ inline void moe_gemm_stage_b(uint wtype,
             else        gemm_stage_b_iq4_nl(reinterpret_cast<device const block_iq4_nl*>(W), N, K, n0, k0, tid, r);
             break;
         case 8u: gemm_stage_b_iq3_s(reinterpret_cast<device const block_iq3_s*>(W), N, K, n0, k0, tid, r); break;
+        case 10u: gemm_stage_b_q4_0(reinterpret_cast<device const block_q4_0*>(W), N, K, n0, k0, tid, r); break;
     }
 }
 

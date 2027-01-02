@@ -343,7 +343,7 @@ bool is_supported_v1_quant(GgmlType type) {
 bool is_supported_architecture(std::string_view arch) {
     return arch == "qwen2" || arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp" ||
            arch == "gemma4" || arch == "gemma4-assistant" ||
-           arch == "dflash" || arch == "dflash2";
+           arch == "dflash" || arch == "dflash2" || arch == "lfm2moe";
 }
 
 bool is_supported_quant_for(std::string_view arch, GgmlType type) {
@@ -354,8 +354,9 @@ bool is_supported_quant_for(std::string_view arch, GgmlType type) {
     if (arch == "qwen4exp" && type == GgmlType::BF16) {
         return true;
     }
-    // gemma4-assistant and dflash/dflash2 draft models may store linear projections as Q4_0.
-    return (arch == "gemma4-assistant" || arch == "dflash" || arch == "dflash2") &&
+    // lfm2moe, gemma4-assistant, and dflash/dflash2 draft models may store linear/expert tensors as Q4_0.
+    return (arch == "lfm2moe" || arch == "gemma4-assistant" || arch == "dflash" ||
+            arch == "dflash2") &&
            type == GgmlType::Q4_0;
 }
 

@@ -7,6 +7,7 @@
 #include <m1infer/core/gemma4_runner.hpp>
 #include <m1infer/core/gemma4_tokenizer.hpp>
 #include <m1infer/core/gemma4moe_runner.hpp>
+#include <m1infer/core/lfm2moe_runner.hpp>
 #include <m1infer/core/memory_ledger.hpp>
 #include <m1infer/core/ple_table_cache.hpp>
 #include <m1infer/core/prefix_state.hpp>
@@ -986,6 +987,55 @@ struct Gemma4Traits {
     }
 };
 
+// lfm2moe (LFM2.5-24B-A2B) traits contract. Reuses Qwen35Tokenizer (GPT-2 BPE
+// metadata from GGUF) and PagedFamilyStrategy over Lfm2MoePrefixPool.
+struct Lfm2MoeTraits {
+    using Tokenizer = core::Qwen35Tokenizer;
+    using Config = core::Lfm2MoeConfig;
+    using RuntimeConfig = Config;
+    using DenseRunner = core::Lfm2MoeRunner;
+    using DenseRunnerOptions = core::Lfm2MoeRunnerOptions;
+    using MoeRunner = core::Lfm2MoeRunner;
+    using MoeRunnerOptions = core::Lfm2MoeRunnerOptions;
+    using PrefixPool = core::Lfm2MoePrefixPool;
+
+    struct ExtraState {
+        void unload() {}
+    };
+
+    static constexpr const char* kSystemMarker = "<|im_start|>system";
+    static constexpr const char* kUserMarker = "<|im_start|>user";
+    static constexpr const char* kEndTurnToken = "<|im_end|>";
+    static constexpr std::string_view kReasoningCloseTag = "</think>\n";
+    static constexpr const char* kUnsupportedMsg =
+        "m1infer serve: unsupported architecture (lfm2moe runner only)";
+
+    static bool supports_arch(std::string_view arch) { return arch == "lfm2moe"; }
+    static bool is_moe_arch(std::string_view, const Config&) { return true; }
+    static std::string context_key(std::string_view) { return "lfm2moe.context_length"; }
+    static std::uint64_t kv_bytes_per_page(const Config& cfg,
+                                           metal::KvQuantType kv_type = metal::KvQuantType::Q8_0) {
+        return cfg.kv_bytes_per_page(kv_type);
+    }
+    static void load_extra(const RealEngineConfig&, const core::ModelDescriptor&,
+                           core::MemoryLedger&, const core::RamResidentModelPool&,
+                           const DenseRunner&, ExtraState&, metal::ShaderRuntime*) {}
+    static void load_moe_extra(const RealEngineConfig&, const core::ModelDescriptor&,
+                               core::MemoryLedger&, ExtraState&, metal::ShaderRuntime*) {}
+    static void attach_moe_extra(const RealEngineConfig&, core::MemoryLedger&,
+                                 const core::ExpertStreamedModelPool&, MoeRunner&, ExtraState&,
+                                 metal::ShaderRuntime*) {}
+    static void configure_moe_runner_options(const RealEngineConfig&, MoeRunnerOptions&) {}
+    template <typename... Args>
+    static bool run_mtp_decode(Args&&...) {
+        return false;
+    }
+    template <typename... Args>
+    static bool run_moe_speculative(Args&&...) {
+        return false;
+    }
+};
+
 // qwen4exp family facts shared by the engine and the HTTP layer. The native
 // format is ChatML-style with ` thinking` reasoning and XML tool calls, the same
 // shape the Qwen streaming parser understands.
@@ -1282,13 +1332,18 @@ public:
     void set_prefill_chunk_tokens(std::uint32_t tokens) override {
         chunk_override_set_ = true;
         desired_chunk_tokens_ = tokens;
-        if (runner_) runner_->prefill_runner().set_max_chunk_tokens(tokens);
+        if constexpr (requires(DenseRunner& r) { r.prefill_runner(); }) {
+            if (runner_) runner_->prefill_runner().set_max_chunk_tokens(tokens);
+        }
         if (moe_runner_) moe_runner_->set_max_chunk_tokens(tokens);
     }
 
     std::uint32_t prefill_chunk_tokens() const override {
         if (moe_runner_) return moe_runner_->max_chunk_tokens();
-        return runner_ ? runner_->prefill_runner().max_chunk_tokens() : desired_chunk_tokens_;
+        if constexpr (requires(const DenseRunner& r) { r.prefill_runner(); }) {
+            return runner_ ? runner_->prefill_runner().max_chunk_tokens() : desired_chunk_tokens_;
+        }
+        return desired_chunk_tokens_;
     }
 
     std::uint64_t tokenizer_parses() const override {
@@ -1474,21 +1529,25 @@ private:
                 "--moe-top-k/--moe-top-p is currently only supported on "
                 "Qwen3.5/3.6/Qwen3Next MoE runners");
         }
-        pool_ = std::make_unique<core::RamResidentModelPool>(
-            core::RamResidentModelPool::load(pack, ledger_, /*scratch_bytes=*/0));
-        DenseRunnerOptions ropts;
-        ropts.shader_dir = cfg_.shader_dir;
-        ropts.no_shader_cache = cfg_.no_shader_cache;
-        ropts.shared_shader_runtime = shared_rt;
-        // Always allocate scratch at the 2048 ceiling so a memory-pressure
-        // step-down can later be restored; apply the desired chunk after.
-        ropts.max_chunk_tokens =
-            core::default_prefill_chunk_tokens(core::ResidencyMode::RamResident);
-        runner_ = std::make_unique<DenseRunner>(pack, *pool_, ropts, &ledger_);
-        if (chunk_override_set_ && desired_chunk_tokens_ != ropts.max_chunk_tokens) {
-            runner_->prefill_runner().set_max_chunk_tokens(desired_chunk_tokens_);
+        if constexpr (std::is_same_v<DenseRunner, MoeRunner>) {
+            throw std::runtime_error(Traits::kUnsupportedMsg);
+        } else {
+            pool_ = std::make_unique<core::RamResidentModelPool>(
+                core::RamResidentModelPool::load(pack, ledger_, /*scratch_bytes=*/0));
+            DenseRunnerOptions ropts;
+            ropts.shader_dir = cfg_.shader_dir;
+            ropts.no_shader_cache = cfg_.no_shader_cache;
+            ropts.shared_shader_runtime = shared_rt;
+            // Always allocate scratch at the 2048 ceiling so a memory-pressure
+            // step-down can later be restored; apply the desired chunk after.
+            ropts.max_chunk_tokens =
+                core::default_prefill_chunk_tokens(core::ResidencyMode::RamResident);
+            runner_ = std::make_unique<DenseRunner>(pack, *pool_, ropts, &ledger_);
+            if (chunk_override_set_ && desired_chunk_tokens_ != ropts.max_chunk_tokens) {
+                runner_->prefill_runner().set_max_chunk_tokens(desired_chunk_tokens_);
+            }
+            Traits::load_extra(cfg_, entry, ledger_, *pool_, *runner_, extra_, shared_rt);
         }
-        Traits::load_extra(cfg_, entry, ledger_, *pool_, *runner_, extra_, shared_rt);
 
         // Validate explicit --ctx-size on RAM-Resident models against remaining
         // ledger headroom (ADR-0006 amendment: fail loudly if it cannot fit).
@@ -2919,11 +2978,12 @@ public:
     void unload() override {
         if (qwen35_) qwen35_->unload();
         if (gemma4_) gemma4_->unload();
+        if (lfm2_) lfm2_->unload();
         if (qwen4_) qwen4_->unload();
     }
 
 private:
-    enum class Family { Qwen35, Gemma4, Qwen4Exp };
+    enum class Family { Qwen35, Gemma4, Lfm2Moe, Qwen4Exp };
 
     std::string peek_architecture(const core::ModelDescriptor& entry) {
         const auto canonical = entry.canonical_path();
@@ -2960,6 +3020,13 @@ private:
                     configure(*gemma4_);
                 }
                 return *gemma4_;
+            case Family::Lfm2Moe:
+                if (!lfm2_) {
+                    lfm2_ = std::make_unique<PagedFamilyStrategy<Lfm2MoeTraits>>(
+                        cfg_, ledger_, provider);
+                    configure(*lfm2_);
+                }
+                return *lfm2_;
             case Family::Qwen4Exp:
                 if (!qwen4_) {
                     qwen4_ = std::make_unique<Qwen4ExpFamilyStrategy>(
@@ -2986,6 +3053,7 @@ private:
     FamilyStrategy& strategy_for(const core::ModelDescriptor& entry) {
         const std::string arch = peek_architecture(entry);
         if (arch == "gemma4") return make(Family::Gemma4);
+        if (arch == "lfm2moe") return make(Family::Lfm2Moe);
         if (arch == "qwen4exp") return make(Family::Qwen4Exp);
         return make(Family::Qwen35);
     }
@@ -2993,6 +3061,7 @@ private:
     void unload_others(FamilyStrategy& keep) {
         if (qwen35_ && qwen35_.get() != &keep) qwen35_->unload();
         if (gemma4_ && gemma4_.get() != &keep) gemma4_->unload();
+        if (lfm2_ && lfm2_.get() != &keep) lfm2_->unload();
         if (qwen4_ && qwen4_.get() != &keep) qwen4_->unload();
     }
 
@@ -3006,6 +3075,7 @@ private:
     std::unique_ptr<metal::ShaderRuntime> shader_runtime_;
     std::unique_ptr<PagedFamilyStrategy<Qwen35Traits>> qwen35_;
     std::unique_ptr<PagedFamilyStrategy<Gemma4Traits>> gemma4_;
+    std::unique_ptr<PagedFamilyStrategy<Lfm2MoeTraits>> lfm2_;
     std::unique_ptr<Qwen4ExpFamilyStrategy> qwen4_;
     mutable std::mutex arch_mutex_;
     mutable std::map<std::string, std::string> arch_cache_;

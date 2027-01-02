@@ -729,7 +729,7 @@ void DenseKernels::encode_gemv_batch(void* command_buffer,
     }
     if (M > 8u) {
         if (wtype != QuantType::IQ4_NL && wtype != QuantType::IQ3_S &&
-            wtype != QuantType::Q5_0) {
+            wtype != QuantType::Q5_0 && wtype != QuantType::Q4_0) {
             encode_mul_mv_mma(command_buffer, wtype, w_buf, w_offset, x_buf, x_offset,
                               y_buf, y_offset, M, N, K, x_is_f16, y_is_f16, add_to_y);
         } else {
@@ -1105,6 +1105,7 @@ bool DenseKernels::supports_rmsnorm_linear(QuantType wtype) {
         case QuantType::Q6_K:
         case QuantType::IQ4_XS:
         case QuantType::IQ4_NL:
+        case QuantType::Q4_0:
             return true;
         default:
             return false;
