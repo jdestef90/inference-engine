@@ -187,6 +187,24 @@ struct AneGdnLayerSpec {
     QuantizedU8Tensor w_ffn_down; // [d_ff, d_model]
 };
 
+// Specification for a projection-only GDN transformer layer package (used by
+// MoE architectures where FFN stays on Metal GPU) with two functions:
+// pre_gdn(x_norm) -> (qkv, gate, alpha, beta) and
+// post_gdn(gdn_out, x_in) -> (x_out) containing only ssm_out + residual add.
+struct AneGdnProjLayerSpec {
+    std::uint32_t bucket_tokens = 64;
+    std::uint32_t d_model = 2560;
+    std::uint32_t qkv_dim = 8192;
+    std::uint32_t gate_dim = 4096;
+    std::uint32_t ssm_heads = 32;
+
+    QuantizedU8Tensor w_qkv;     // [d_model, qkv_dim]
+    QuantizedU8Tensor w_gate;    // [d_model, gate_dim]
+    QuantizedU8Tensor w_alpha;   // [d_model, ssm_heads]
+    QuantizedU8Tensor w_beta;    // [d_model, ssm_heads]
+    QuantizedU8Tensor w_ssm_out; // [gate_dim, d_model]
+};
+
 struct AnePackageResult {
     std::filesystem::path pkg_dir;
     std::size_t model_bytes = 0;
@@ -206,5 +224,10 @@ void write_ane_manifest_json(const std::filesystem::path& pkg_dir,
 // for a single GDN layer using linear_u8_per_channel (constexpr_blockwise_shift_scale).
 AnePackageResult write_ane_gdn_layer_mlpackage(const AneGdnLayerSpec& spec,
                                                const std::filesystem::path& pkg_dir);
+
+// Emits a complete .mlpackage directory for a projection-only GDN layer
+// (pre_gdn + post_gdn with ssm_out residual add only, no dense SwiGLU FFN).
+AnePackageResult write_ane_gdn_proj_layer_mlpackage(const AneGdnProjLayerSpec& spec,
+                                                    const std::filesystem::path& pkg_dir);
 
 } // namespace m1infer::core

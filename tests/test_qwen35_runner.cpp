@@ -1400,6 +1400,51 @@ TEST_CASE("Ticket 283: Qwen35AneExecutor pools AneSharedSurface buffers across s
     std::filesystem::remove_all(bundle_dir, ec);
 }
 
+TEST_CASE("Ticket 437: Qwen35AneExecutor tracks gdn_proj vs gdn and returns Fallback when unattached") {
+    const std::filesystem::path bundle_dir =
+        std::filesystem::temp_directory_path() / "m1infer_ane_fixture_proj_437";
+    std::error_code ec;
+    std::filesystem::remove_all(bundle_dir, ec);
+
+    m1infer::core::AneBundleManifest manifest;
+    manifest.schema_version = m1infer::core::kAneBundleManifestSchemaVersion;
+    manifest.cache_key = "aaaabbbbccccddddeeeeffff00001111";
+    manifest.quant_scheme = std::string(m1infer::core::kAneQuantSchemeU8PerChannel);
+    manifest.bucket_shapes = {64};
+    for (std::uint32_t layer = 0; layer < 2; ++layer) {
+        m1infer::core::AneBundleLayerEntry entry;
+        entry.layer_index = layer;
+        entry.kind = (layer == 0) ? "gdn_proj" : "gdn";
+        entry.bucket_tokens = 64u;
+        entry.compiled = true;
+        entry.mlmodelc_path = "layers/blk_" + std::to_string(layer) + "_m64.mlmodelc";
+        entry.bytes = 4096u;
+        std::filesystem::create_directories(bundle_dir / entry.mlmodelc_path);
+        manifest.total_bytes += entry.bytes;
+        manifest.layers.push_back(std::move(entry));
+    }
+
+    m1infer::core::Qwen35Config cfg;
+    cfg.d_model = 2560;
+    cfg.ssm_group_count = 16;
+    cfg.ssm_time_step_rank = 32;
+    cfg.ssm_state_size = 128;
+
+    MemoryLedger ledger(13.5);
+    std::string err;
+    m1infer::core::Qwen35AneExecutor executor(
+        cfg, &ledger, [](std::uint32_t, std::uint32_t, const std::string&) {});
+    REQUIRE(executor.load_bundle(manifest, bundle_dir, &err));
+    CHECK(executor.layer_count() == 2u);
+    CHECK(executor.surface_pool_count() == 1u);
+    CHECK(executor.surface_count() == 8u);
+    CHECK(executor.is_proj_only_layer(0u, 64u));
+    CHECK_FALSE(executor.is_proj_only_layer(1u, 64u));
+    CHECK_FALSE(executor.is_proj_only_layer(99u, 64u));
+
+    std::filesystem::remove_all(bundle_dir, ec);
+}
+
 TEST_CASE("Ticket 276: pre_think_prefix_len reuses multi-turn <think> prefixes incrementally with parity") {
     TempFile tmp{std::filesystem::temp_directory_path() / "m1infer_synth_qwen35_think_pin.gguf"};
     write_synthetic_qwen35_gguf(tmp.path);

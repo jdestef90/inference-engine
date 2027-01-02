@@ -51,12 +51,14 @@ struct Qwen35AneExecutor::AneSurfaceSet {
 
 struct Qwen35AneExecutor::AneLayerState {
     std::uint32_t bucket_tokens = 0;
+    bool is_proj_only = false;
     std::optional<metal::AneLayerModel> pre_gdn;
     std::optional<metal::AneLayerModel> post_gdn;
     AneSurfaceSet* surfaces = nullptr;
 
-    AneLayerState(std::uint32_t M, const std::string& model_path)
-        : bucket_tokens(M) {
+    AneLayerState(std::uint32_t M, const std::string& model_path, bool proj_only = false)
+        : bucket_tokens(M)
+        , is_proj_only(proj_only) {
         if (!model_path.empty()) {
             pre_gdn.emplace(model_path, "pre_gdn");
             post_gdn.emplace(model_path, "post_gdn");
@@ -118,11 +120,12 @@ void Qwen35AneExecutor::insert_layer_state(std::uint32_t layer_idx,
 
 void Qwen35AneExecutor::attach_layer(std::uint32_t layer_idx,
                                      std::uint32_t bucket_tokens,
-                                     const std::string& model_path) {
+                                     const std::string& model_path,
+                                     bool is_proj_only) {
     if (bucket_tokens == 0) {
         throw std::invalid_argument("Qwen35AneExecutor::attach_layer: bucket_tokens must be > 0");
     }
-    auto state = std::make_unique<AneLayerState>(bucket_tokens, model_path);
+    auto state = std::make_unique<AneLayerState>(bucket_tokens, model_path, is_proj_only);
     insert_layer_state(layer_idx, bucket_tokens, std::move(state));
 }
 
@@ -187,15 +190,17 @@ bool Qwen35AneExecutor::load_bundle(const AneBundleManifest& manifest,
     try {
         for (const AneBundleLayerEntry* entry : compiled_entries) {
             const std::filesystem::path model_path = bundle_dir / entry->mlmodelc_path;
+            const bool is_proj_only = (entry->kind == "gdn_proj");
             if (model_loader_) {
                 model_loader_(entry->layer_index, entry->bucket_tokens, model_path.string());
                 // Reserve and track AneSharedSurface buffers even through the
                 // internal loader seam so layer_count() and Scratch ledger match reality.
                 auto state = std::make_unique<AneLayerState>(
-                    entry->bucket_tokens, std::string{});
+                    entry->bucket_tokens, std::string{}, is_proj_only);
                 insert_layer_state(entry->layer_index, entry->bucket_tokens, std::move(state));
             } else {
-                attach_layer(entry->layer_index, entry->bucket_tokens, model_path.string());
+                attach_layer(entry->layer_index, entry->bucket_tokens, model_path.string(),
+                             is_proj_only);
             }
         }
     } catch (const std::exception& e) {
@@ -211,6 +216,12 @@ bool Qwen35AneExecutor::load_bundle(const AneBundleManifest& manifest,
 
 bool Qwen35AneExecutor::has_layer(std::uint32_t layer_idx) const {
     return layer_buckets_.find(layer_idx) != layer_buckets_.end();
+}
+
+bool Qwen35AneExecutor::is_proj_only_layer(std::uint32_t layer_idx,
+                                           std::uint32_t bucket_tokens) const {
+    const auto it = layers_.find(layer_key(layer_idx, bucket_tokens));
+    return it != layers_.end() && it->second->is_proj_only;
 }
 
 std::uint32_t Qwen35AneExecutor::layer_count() const {
@@ -267,7 +278,7 @@ void Qwen35AneExecutor::clear() {
     }
 }
 
-bool Qwen35AneExecutor::try_run_layer(
+Qwen35AneExecutor::LayerRunResult Qwen35AneExecutor::try_run_layer(
     void* cmd_buf,
     const ActivationChunk& activation_chunk,
     const LayerWeightsView& lw,
@@ -277,19 +288,19 @@ bool Qwen35AneExecutor::try_run_layer(
     const std::function<std::pair<void*, std::size_t>(std::uint32_t)>& ensure_wy_scratch) {
     if (lw.is_full_attention || layers_.empty() ||
         !sync_.flush_and_wait || !sync_.reopen_encoder) {
-        return false;
+        return LayerRunResult::Fallback;
     }
 
     const std::uint32_t M = activation_chunk.n_tokens;
     const std::uint32_t bucket_m = select_bucket(lw.layer_idx, M);
     if (bucket_m == 0) {
-        return false;
+        return LayerRunResult::Fallback;
     }
 
     auto it = layers_.find(layer_key(lw.layer_idx, bucket_m));
     if (it == layers_.end() || !it->second->pre_gdn || !it->second->post_gdn ||
         it->second->surfaces == nullptr) {
-        return false;
+        return LayerRunResult::Fallback;
     }
 
     AneLayerState& ane = *it->second;
@@ -372,7 +383,7 @@ bool Qwen35AneExecutor::try_run_layer(
 
     // Re-open the caller's encoder so subsequent stages proceed cleanly.
     (void)sync_.reopen_encoder();
-    return true;
+    return ane.is_proj_only ? LayerRunResult::AttnOnlyDone : LayerRunResult::FullLayerDone;
 }
 
 } // namespace m1infer::core
