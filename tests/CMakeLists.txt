@@ -375,6 +375,15 @@ m1infer_add_test(test_expert_streamed
   SOURCES test_expert_streamed.cpp
   LIBS m1infer::core)
 
+# Pure-CPU unified MoE runner telemetry & Memory Ledger snapshot (#415, #408):
+# zero Metal, server, or CLI link dependencies.
+m1infer_add_test(test_moe_runner_snapshot
+  SOURCES test_moe_runner_snapshot.cpp)
+target_include_directories(test_moe_runner_snapshot
+  PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/core/include
+    ${CMAKE_SOURCE_DIR}/src/weights/include)
+
 # Decode-only MoE active-expert (top-k / top-p) pruning (ticket #311).
 m1infer_add_test(test_moe_topk_pruning
   SOURCES test_moe_topk_pruning.cpp
