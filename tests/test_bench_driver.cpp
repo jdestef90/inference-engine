@@ -146,3 +146,17 @@ TEST_CASE("resolve_gemma4moe_spec_config applies CLI > models.json > M1 default 
         resolve_gemma4moe_spec_config(true, 5u, false, 0, false, 0, true, std::nullopt),
         std::invalid_argument);
 }
+
+TEST_CASE("classify_bench_draft dispatches .m1pack DFlash2 without assuming GGUF") {
+    using m1infer::cli::BenchDraftFormat;
+    using m1infer::cli::classify_bench_draft;
+
+    CHECK(classify_bench_draft(/*is_m1pack=*/true, /*is_dflash2=*/true) ==
+          BenchDraftFormat::DFlash2);
+    CHECK(classify_bench_draft(/*is_m1pack=*/false, /*is_dflash2=*/true) ==
+          BenchDraftFormat::DFlash2);
+    CHECK(classify_bench_draft(/*is_m1pack=*/false, /*is_dflash2=*/false) ==
+          BenchDraftFormat::Gguf);
+    CHECK(classify_bench_draft(/*is_m1pack=*/true, /*is_dflash2=*/false) ==
+          BenchDraftFormat::UnsupportedM1Pack);
+}
