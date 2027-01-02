@@ -252,7 +252,7 @@ public:
 
     DFlash2SpecRoundResult step(std::uint32_t max_new_tokens);
 
-    // Mid-round rollback contract matching SpecTurnHooks::rollback_to_index.
+    // Mid-round rollback contract matching SpeculativeRoundAdapter::rollback_to_index.
     // Keeps the first `keep_emitted` tokens (0-based index of the stop/budget-cut
     // token in the most recent round's emitted vector) and cleanly trims/resets
     // target replay, suffix drafter history, and draft KV ring state.
