@@ -353,7 +353,20 @@ struct PrefixCache::Impl {
         if (suffix->page_id != kInvalidKvPageId) {
             retain_page(suffix->page_id);
         }
-        suffix->pin_count = node->pin_count;
+        // Propagate only active-pin ownership to the split suffix so unpin_handle
+        // releases both halves symmetrically (prevents leaked pin_count on suffix
+        // when commit_branch_write splits a pinned partial tail node).
+        suffix->pin_count = 0;
+        if (node->pin_count > 0) {
+            for (auto& [handle, pin] : active_pins) {
+                (void)handle;
+                if (std::find(pin.node_ids.begin(), pin.node_ids.end(), node->id) !=
+                    pin.node_ids.end()) {
+                    pin.node_ids.push_back(suffix->id);
+                    suffix->pin_count += 1;
+                }
+            }
+        }
         suffix->last_access_seq = node->last_access_seq;
 
         suffix->children = std::move(node->children);

@@ -333,6 +333,10 @@ m1infer_add_test(test_prefix_cache
   SOURCES test_prefix_cache.cpp
   LIBS m1infer::core)
 
+m1infer_add_test(test_prefix_state
+  SOURCES test_prefix_state.cpp
+  LIBS m1infer::core)
+
 m1infer_add_test(test_prefix_store
   SOURCES test_prefix_store.cpp
   LIBS m1infer::core)
