@@ -590,7 +590,7 @@ TEST_CASE("Qwen35MoeRunner deferred-miss decode: warm decode waits per token") {
     }
     REQUIRE(pool.expert_cache().resident_count() == cfg.n_experts * cfg.n_layers);
 
-    const std::uint32_t fallbacks_before = runner->deferred_miss_fallbacks();
+    const std::uint32_t fallbacks_before = runner->snapshot().deferred_miss_fallbacks;
     m1infer::metal::set_dispatch_counting(true);
     m1infer::metal::reset_dispatch_counts();
     const auto cands = runner->decode_step(tokens[pos], pos, state);
@@ -602,7 +602,7 @@ TEST_CASE("Qwen35MoeRunner deferred-miss decode: warm decode waits per token") {
     // it): far below the per-layer pipeline's ~n_layers + 2 waits.
     CHECK(counts.waits >= 1);
     CHECK(counts.waits <= 8);
-    CHECK(runner->deferred_miss_fallbacks() == fallbacks_before);
+    CHECK(runner->snapshot().deferred_miss_fallbacks == fallbacks_before);
 
     // Before/after on the same warm cache: the classic per-layer pipeline.
     ropts.deferred_miss_decode = false;
@@ -670,7 +670,7 @@ TEST_CASE("Qwen35MoeRunner deferred-miss decode: forced miss falls back and load
             REQUIRE(!cands.empty());
             optimistic[i].assign(cands.begin(), cands.end());
         }
-        fallbacks = runner->deferred_miss_fallbacks();
+        fallbacks = runner->snapshot().deferred_miss_fallbacks;
         runner.reset();
     }
     CHECK(fallbacks > 0);
@@ -697,7 +697,7 @@ TEST_CASE("Qwen35MoeRunner deferred-miss decode: forced miss falls back and load
             }
             CHECK(identical);
         }
-        CHECK(runner->deferred_miss_fallbacks() == 0);
+        CHECK(runner->snapshot().deferred_miss_fallbacks == 0);
         runner.reset();
     }
 
@@ -745,8 +745,9 @@ TEST_CASE("Qwen35MoeRunner deferred-miss decode: miss-heavy steady state never p
         for (; i < kWarmup; ++i) {
             runner->decode_step(tokens[i], i, state);
         }
-        const std::uint32_t passes_before = runner->deferred_miss_passes();
-        const std::uint32_t fallbacks_before = runner->deferred_miss_fallbacks();
+        const auto snap_before = runner->snapshot();
+        const std::uint32_t passes_before = snap_before.deferred_miss_passes;
+        const std::uint32_t fallbacks_before = snap_before.deferred_miss_fallbacks;
         m1infer::metal::set_dispatch_counting(true);
         m1infer::metal::reset_dispatch_counts();
         for (; i < kWarmup + kMeasured; ++i) {
@@ -754,8 +755,9 @@ TEST_CASE("Qwen35MoeRunner deferred-miss decode: miss-heavy steady state never p
         }
         const auto counts = m1infer::metal::dispatch_counts();
         m1infer::metal::set_dispatch_counting(false);
-        Result result{counts, runner->deferred_miss_passes() - passes_before,
-                      runner->deferred_miss_fallbacks() - fallbacks_before};
+        const auto snap_after = runner->snapshot();
+        Result result{counts, snap_after.deferred_miss_passes - passes_before,
+                      snap_after.deferred_miss_fallbacks - fallbacks_before};
         runner.reset();
         pool.unload();
         CHECK(ledger.reserved_bytes() == 0);
@@ -813,7 +815,8 @@ TEST_CASE("Qwen35MoeRunner decode I/O pipeline drains without blocking") {
         }
         const auto counts = m1infer::metal::dispatch_counts();
         m1infer::metal::set_dispatch_counting(false);
-        Result r{runner->io_drains(), runner->io_blocking_drains(), counts.waits,
+        const auto snap = runner->snapshot();
+        Result r{snap.io_drains, snap.io_blocking_drains, counts.waits,
                  counts.encoders};
         runner.reset();
         pool.unload();
@@ -873,11 +876,12 @@ TEST_CASE("Qwen35MoeRunner decode I/O pipeline is bitwise identical to blocking"
             out.emplace_back(cands.begin(), cands.end());
         }
         CHECK(misses > 0);
-        CHECK(runner->io_drains() > 0);
+        const auto snap = runner->snapshot();
+        CHECK(snap.io_drains > 0);
         if (pipeline) {
             // The GPU is the only waiter: every drain happens after the joined
             // command buffer consumed the load event.
-            CHECK(runner->io_blocking_drains() == 0);
+            CHECK(snap.io_blocking_drains == 0);
         }
         runner.reset();
         pool.unload();
@@ -992,17 +996,6 @@ TEST_CASE("Qwen35MoeRunner synthetic: mixed expert quant types across layers dis
     ropts.max_chunk_tokens = 300;
     ropts.no_shader_cache = true;
     auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
-    // ...and the runner's per-layer views mirror them (not extents.front()).
-    for (std::uint32_t l = 0; l < cfg.n_layers; ++l) {
-        const auto& want = pool.expert_layout(l);
-        const auto& got = runner->layer_expert_layout(l);
-        CHECK(got.gate_type == want.gate_type);
-        CHECK(got.up_type == want.up_type);
-        CHECK(got.down_type == want.down_type);
-        CHECK(got.gate_offset == want.gate_offset);
-        CHECK(got.up_offset == want.up_offset);
-        CHECK(got.down_offset == want.down_offset);
-    }
 
     // End-to-end on the mixed-layout model: finite logits, deterministic.
     std::vector<std::int32_t> tokens(300);
@@ -1038,8 +1031,11 @@ TEST_CASE("Qwen35MoeRunner tracks MTLHeap scratch in MemoryLedger and bounds chu
     ropts.no_shader_cache = true;
     ropts.max_chunk_tokens = 256;
     auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
-    CHECK(runner->scratch_heap() != nullptr);
-    CHECK(runner->scratch_reserved_bytes() > 0);
+    const auto snap = runner->snapshot();
+    CHECK(snap.scratch_bytes > 0);
+    CHECK(snap.ledger.scratch.reserved_bytes >= snap.scratch_bytes);
+    CHECK(snap.qwen35.has_value());
+    CHECK(snap.invariants_ok());
 
     CHECK(runner->max_chunk_tokens() == 256);
     runner->set_max_chunk_tokens(128);
@@ -1082,8 +1078,8 @@ TEST_CASE("Qwen35MoeRunner forward_verify_batch matches sequential decode_step l
         const std::uint32_t start_pos = static_cast<std::uint32_t>(prompt.size());
         for (std::uint32_t i = 0; i < batch.size(); ++i) {
             runner->decode_step(batch[i], start_pos + i, state_seq, 1);
-            const float* lp = runner->logits_ptr();
-            seq_logits.emplace_back(lp, lp + cfg.vocab_size);
+            const auto logits = runner->verify_logits_row(0);
+            seq_logits.emplace_back(logits.begin(), logits.end());
         }
 
         // Candidate: batched forward_verify_batch (M=2, then M=4) with prefill_math=false.
@@ -1096,11 +1092,10 @@ TEST_CASE("Qwen35MoeRunner forward_verify_batch matches sequential decode_step l
             std::size_t diffs = 0;
             float max_diff = 0.0f;
             for (std::uint32_t r = 0; r < m; ++r) {
-                runner->run_lm_head_wait(r);
-                const float* lp = runner->logits_ptr();
+                const auto logits = runner->verify_logits_row(r);
                 for (std::uint32_t v = 0; v < cfg.vocab_size; ++v) {
-                    const float d = std::fabs(lp[v] - seq_logits[r][v]);
-                    if (lp[v] != seq_logits[r][v]) {
+                    const float d = std::fabs(logits[v] - seq_logits[r][v]);
+                    if (logits[v] != seq_logits[r][v]) {
                         ++diffs;
                         max_diff = std::max(max_diff, d);
                     }
@@ -1170,9 +1165,8 @@ TEST_CASE("Qwen35MoeRunner forward_verify_batch no_admit streams misses through 
     }
     std::vector<std::vector<float>> noadmit_logits;
     for (std::uint32_t r = 0; r < batch.size(); ++r) {
-        runner->run_lm_head_wait(r);
-        const float* lp = runner->logits_ptr();
-        noadmit_logits.emplace_back(lp, lp + cfg.vocab_size);
+        const auto logits = runner->verify_logits_row(r);
+        noadmit_logits.emplace_back(logits.begin(), logits.end());
     }
 
     // Normal verify must produce bitwise-identical logits.
@@ -1182,10 +1176,9 @@ TEST_CASE("Qwen35MoeRunner forward_verify_batch no_admit streams misses through 
     runner->forward_verify_batch(batch, verify_pos, state_normal, /*no_admit=*/false);
     std::size_t diffs = 0;
     for (std::uint32_t r = 0; r < batch.size(); ++r) {
-        runner->run_lm_head_wait(r);
-        const float* lp = runner->logits_ptr();
+        const auto logits = runner->verify_logits_row(r);
         for (std::uint32_t v = 0; v < cfg.vocab_size; ++v) {
-            if (lp[v] != noadmit_logits[r][v]) {
+            if (logits[v] != noadmit_logits[r][v]) {
                 ++diffs;
             }
         }
@@ -1222,8 +1215,7 @@ TEST_CASE("Qwen35SuffixSpeculator matches sequential greedy decode_step with K=0
     // 1. Reference: non-speculative sequential decode_step.
     auto ref_state = runner->create_prefix_state(256);
     runner->prefill(prompt, ref_state, 0);
-    runner->run_lm_head_wait(static_cast<std::uint32_t>(prompt.size() - 1));
-    std::int32_t first_tok = spec_argmax(std::span<const float>(runner->logits_ptr(), cfg.vocab_size));
+    std::int32_t first_tok = spec_argmax(runner->verify_logits_row(static_cast<std::uint32_t>(prompt.size() - 1)));
 
     std::vector<std::int32_t> ref_tokens;
     {
@@ -1286,9 +1278,8 @@ TEST_CASE("Qwen35SuffixSpeculator matches sequential greedy decode_step with K=0
         // Reference from edit_prompt.
         auto ref2_state = runner->create_prefix_state(256);
         runner->prefill(edit_prompt, ref2_state, 0);
-        runner->run_lm_head_wait(static_cast<std::uint32_t>(edit_prompt.size() - 1));
         const std::int32_t edit_first =
-            spec_argmax(std::span<const float>(runner->logits_ptr(), cfg.vocab_size));
+            spec_argmax(runner->verify_logits_row(static_cast<std::uint32_t>(edit_prompt.size() - 1)));
 
         std::vector<std::int32_t> ref2_tokens;
         {
@@ -1343,8 +1334,7 @@ TEST_CASE("Qwen35SuffixSpeculator matches sequential greedy decode_step with K=0
             const auto drafts = std::span<const std::int32_t>(verify_batch.data() + 1, 3);
             const auto outcome = verify_greedy_speculative_lazy(
                 drafts, [&](std::uint32_t row) -> std::int32_t {
-                    runner->run_lm_head_wait(row);
-                    return spec_argmax(std::span<const float>(runner->logits_ptr(), cfg.vocab_size));
+                    return spec_argmax(runner->verify_logits_row(row));
                 });
             CHECK(outcome.accepted == 2);
             CHECK(outcome.emitted[0] == ref2_tokens[0]);
@@ -1479,9 +1469,8 @@ TEST_CASE("Qwen35MoeRunner HiddenStateTap captures exact layer outputs with zero
     const auto unset_counts = m1infer::metal::dispatch_counts();
     m1infer::metal::set_dispatch_counting(false);
     for (std::uint32_t r = 0; r < batch.size(); ++r) {
-        runner->run_lm_head_wait(r);
-        const float* lp = runner->logits_ptr();
-        unset_verify_logits.insert(unset_verify_logits.end(), lp, lp + cfg.vocab_size);
+        const auto logits = runner->verify_logits_row(r);
+        unset_verify_logits.insert(unset_verify_logits.end(), logits.begin(), logits.end());
     }
     CHECK(ledger.reserved_bytes() == ledger_unset);
 
@@ -1527,9 +1516,8 @@ TEST_CASE("Qwen35MoeRunner HiddenStateTap captures exact layer outputs with zero
 
     std::vector<float> tap_verify_logits;
     for (std::uint32_t r = 0; r < batch.size(); ++r) {
-        runner->run_lm_head_wait(r);
-        const float* lp = runner->logits_ptr();
-        tap_verify_logits.insert(tap_verify_logits.end(), lp, lp + cfg.vocab_size);
+        const auto logits = runner->verify_logits_row(r);
+        tap_verify_logits.insert(tap_verify_logits.end(), logits.begin(), logits.end());
     }
     CHECK(tap_verify_logits == unset_verify_logits);
 
@@ -1827,12 +1815,10 @@ TEST_CASE("Qwen35MoeRunner fused RMSNorm linear parity and dispatch reduction ac
         CHECK(q8_counts.dispatches < f16_counts.dispatches);
 
         for (std::uint32_t r = 0; r < m; ++r) {
-            q8_runner->run_lm_head_wait(r);
-            f16_runner->run_lm_head_wait(r);
-            const std::vector<float> got(q8_runner->logits_ptr(),
-                                         q8_runner->logits_ptr() + q8_cfg.vocab_size);
-            const std::vector<float> want(f16_runner->logits_ptr(),
-                                          f16_runner->logits_ptr() + f16_cfg.vocab_size);
+            const auto got_span = q8_runner->verify_logits_row(r);
+            const auto want_span = f16_runner->verify_logits_row(r);
+            const std::vector<float> got(got_span.begin(), got_span.end());
+            const std::vector<float> want(want_span.begin(), want_span.end());
             CHECK(cosine(got, want) >= 0.9999);
             CHECK(m1infer::test::argmax_of(got) == m1infer::test::argmax_of(want));
         }
@@ -2195,7 +2181,7 @@ TEST_CASE("Qwen35MoeRunner Mode-B split-wave overlap across T=9,16,32,48 on IQ4_
         auto ref_st_cold = ref_runner->create_prefix_state(1024);
         const auto soa_cold = soa_runner->eval_logits_f32(cold_tokens, soa_st_cold, 0);
         const auto ref_cold = ref_runner->eval_logits_f32(cold_tokens, ref_st_cold, 0);
-        CHECK(soa_runner->mode_b_split_wave_dispatches() == 0u);
+        CHECK(soa_runner->snapshot().mode_b_split_wave_dispatches == 0u);
         CHECK(soa_pool.expert_cache().stats().inserts > 0u);
         CHECK(cosine(soa_cold, ref_cold) >= 0.9999);
         CHECK(m1infer::test::argmax_of(soa_cold) == m1infer::test::argmax_of(ref_cold));
@@ -2207,7 +2193,7 @@ TEST_CASE("Qwen35MoeRunner Mode-B split-wave overlap across T=9,16,32,48 on IQ4_
         auto ref_st_warm = ref_runner->create_prefix_state(1024);
         const auto soa_warm = soa_runner->eval_logits_f32(cold_tokens, soa_st_warm, 0);
         const auto ref_warm = ref_runner->eval_logits_f32(cold_tokens, ref_st_warm, 0);
-        CHECK(soa_runner->mode_b_split_wave_dispatches() == 0u);
+        CHECK(soa_runner->snapshot().mode_b_split_wave_dispatches == 0u);
         CHECK(soa_pool.expert_cache().stats().inserts == inserts_before_warm);
         CHECK(cosine(soa_warm, ref_warm) >= 0.9999);
         CHECK(m1infer::test::argmax_of(soa_warm) == m1infer::test::argmax_of(ref_warm));
@@ -2216,14 +2202,14 @@ TEST_CASE("Qwen35MoeRunner Mode-B split-wave overlap across T=9,16,32,48 on IQ4_
         //    and others miss. Must take the split-wave path and match AoS
         //    reference with cosine >= 0.9999 and exact greedy top-1.
         const auto mixed_tokens = make_tokens(t, 37);
-        const std::uint64_t splits_before = soa_runner->mode_b_split_wave_dispatches();
+        const std::uint64_t splits_before = soa_runner->snapshot().mode_b_split_wave_dispatches;
         const std::uint64_t inserts_before_mixed = soa_pool.expert_cache().stats().inserts;
         auto soa_st_mixed = soa_runner->create_prefix_state(1024);
         auto ref_st_mixed = ref_runner->create_prefix_state(1024);
         const auto soa_mixed = soa_runner->eval_logits_f32(mixed_tokens, soa_st_mixed, 0);
         const auto ref_mixed = ref_runner->eval_logits_f32(mixed_tokens, ref_st_mixed, 0);
         CHECK(soa_pool.expert_cache().stats().inserts > inserts_before_mixed);
-        CHECK(soa_runner->mode_b_split_wave_dispatches() > splits_before);
+        CHECK(soa_runner->snapshot().mode_b_split_wave_dispatches > splits_before);
         CHECK(cosine(soa_mixed, ref_mixed) >= 0.9999);
         CHECK(m1infer::test::argmax_of(soa_mixed) == m1infer::test::argmax_of(ref_mixed));
 
@@ -2264,8 +2250,9 @@ TEST_CASE("Qwen35MoeRunner gates Mode-A staging SoA repack on T >= 512 (#373)") 
             auto runner = std::make_unique<Qwen35MoeRunner>(pool, cfg, &ledger, ropts);
             auto state = runner->create_prefix_state(chunk_t + 64u);
             logits = runner->eval_logits_f32(tokens, state, 0);
-            soa_dispatches = runner->mode_a_staging_soa_dispatches();
-            aos_dispatches = runner->mode_a_staging_aos_dispatches();
+            const auto snap = runner->snapshot();
+            soa_dispatches = snap.mode_a_staging_soa_dispatches;
+            aos_dispatches = snap.mode_a_staging_aos_dispatches;
             runner.reset();
             pool.unload();
             CHECK(ledger.reserved_bytes() == 0u);

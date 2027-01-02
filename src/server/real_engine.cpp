@@ -520,7 +520,7 @@ struct Qwen35Traits {
         views.output_buf = out_w.mtl_buffer;
         views.output_offset = out_w.offset;
         views.output_type = out_w.qtype;
-        views.vocab_size = moe_runner.vocab_size();
+        views.vocab_size = moe_runner.config().vocab_size;
         views.d_model = moe_runner.config().d_model;
 
         // Release pre-reservation right before exact runner + tap allocations
@@ -1665,8 +1665,16 @@ private:
                 if (!ran) {
                     if constexpr (requires {
                                       owner_.extra_.baseline_expert_cache_hit_rate;
-                                      owner_.moe_runner_->expert_cache_stats();
+                                      owner_.moe_runner_->snapshot();
                                   }) {
+                        const auto cs = owner_.moe_runner_->snapshot().expert_cache;
+                        cache_hits_at_plain_begin_ = cs.hits;
+                        cache_misses_at_plain_begin_ = cs.misses;
+                        tracking_plain_moe_decode_ = true;
+                    } else if constexpr (requires {
+                                             owner_.extra_.baseline_expert_cache_hit_rate;
+                                             owner_.moe_runner_->expert_cache_stats();
+                                         }) {
                         const auto& cs = owner_.moe_runner_->expert_cache_stats();
                         cache_hits_at_plain_begin_ = cs.hits;
                         cache_misses_at_plain_begin_ = cs.misses;
@@ -1690,8 +1698,19 @@ private:
             if (!aborted && tracking_plain_moe_decode_ && !ran_mtp_ && owner_.moe_runner_) {
                 if constexpr (requires {
                                   owner_.extra_.baseline_expert_cache_hit_rate;
-                                  owner_.moe_runner_->expert_cache_stats();
+                                  owner_.moe_runner_->snapshot();
                               }) {
+                    const auto cs = owner_.moe_runner_->snapshot().expert_cache;
+                    const std::uint64_t dh = cs.hits - cache_hits_at_plain_begin_;
+                    const std::uint64_t dm = cs.misses - cache_misses_at_plain_begin_;
+                    if (dh + dm > 0) {
+                        owner_.extra_.baseline_expert_cache_hit_rate =
+                            static_cast<double>(dh) / static_cast<double>(dh + dm);
+                    }
+                } else if constexpr (requires {
+                                         owner_.extra_.baseline_expert_cache_hit_rate;
+                                         owner_.moe_runner_->expert_cache_stats();
+                                     }) {
                     const auto& cs = owner_.moe_runner_->expert_cache_stats();
                     const std::uint64_t dh = cs.hits - cache_hits_at_plain_begin_;
                     const std::uint64_t dm = cs.misses - cache_misses_at_plain_begin_;
