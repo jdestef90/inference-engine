@@ -263,8 +263,8 @@ Qwen4ExpMetalRunner::Qwen4ExpMetalRunner(const ExpertStreamedModelPool& pool,
 }
 
 Qwen4ExpMetalRunner::~Qwen4ExpMetalRunner() {
-    if (slot_mirror_hook_id_ != 0 && pool_ != nullptr) {
-        pool_->expert_cache().remove_slot_change_hook(slot_mirror_hook_id_);
+    if (slot_mirror_hook_id_ != 0) {
+        residency_.remove_slot_change_hook(slot_mirror_hook_id_);
         slot_mirror_hook_id_ = 0;
     }
     try {
@@ -1231,7 +1231,6 @@ void Qwen4ExpMetalRunner::init_deferred_miss_buffers() {
     std::memset(deferred_router_buf_.contents(), 0, deferred_router_buf_.size());
 
     {
-        ExpertCache& cache = pool_->expert_cache();
         for (std::uint32_t l = 0; l < n_trunk_; ++l) {
             layers_[l].deferred_slot_table_offset =
                 static_cast<std::size_t>(l) * n_experts * sizeof(metal::MoEExpertSlot);
@@ -1241,7 +1240,7 @@ void Qwen4ExpMetalRunner::init_deferred_miss_buffers() {
                 }
             }
         }
-        slot_mirror_hook_id_ = cache.add_slot_change_hook(
+        slot_mirror_hook_id_ = residency_.add_slot_change_hook(
             [this](std::uint64_t key, std::uint32_t slot, bool resident) {
                 const auto layer = static_cast<std::uint32_t>(key >> 32);
                 const auto expert = static_cast<std::uint32_t>(key & 0xffffffffu);
