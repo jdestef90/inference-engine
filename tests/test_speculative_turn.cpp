@@ -540,3 +540,153 @@ TEST_CASE("speculative_turn: abort stops loop cleanly after current round") {
     CHECK(emitted == std::vector<std::int32_t>{20, 21});
     CHECK(res.final_seq_len == 12u);
 }
+
+namespace {
+
+class SyntheticRoundAdapter final : public SpeculativeRoundAdapter {
+public:
+    std::uint32_t seq_len = 0;
+    std::uint32_t base_seq_len_before_round = 0;
+    std::uint32_t rollback_calls = 0;
+    std::vector<std::uint32_t> rollback_indices;
+    std::uint32_t last_max_new_tokens = 0;
+    bool has_cache = false;
+    std::uint64_t cache_hits = 0;
+    std::uint64_t cache_misses = 0;
+    SpecDecodeStats spec_stats{};
+
+    struct Round {
+        std::vector<std::int32_t> emitted;
+        std::uint32_t offered = 0;
+        std::uint32_t accepted = 0;
+        double draft_ms = 1.0;
+        double verify_ms = 2.0;
+        std::optional<std::uint64_t> union_unique;
+        std::uint64_t cache_hits_delta = 0;
+        std::uint64_t cache_misses_delta = 0;
+    };
+    std::deque<Round> rounds;
+
+    std::uint32_t current_seq_len() const override { return seq_len; }
+
+    std::vector<std::int32_t> step_round(std::uint32_t max_new_tokens) override {
+        last_max_new_tokens = max_new_tokens;
+        base_seq_len_before_round = seq_len;
+        if (rounds.empty()) return {};
+        const Round r = std::move(rounds.front());
+        rounds.pop_front();
+        spec_stats.record_round(r.offered, r.accepted,
+                                static_cast<std::uint32_t>(r.emitted.size()),
+                                /*is_fallback=*/false, r.offered, r.draft_ms, r.verify_ms, 0.0);
+        if (r.union_unique.has_value()) {
+            spec_stats.record_verify_union(*r.union_unique);
+        }
+        cache_hits += r.cache_hits_delta;
+        cache_misses += r.cache_misses_delta;
+        seq_len += static_cast<std::uint32_t>(r.emitted.size());
+        return r.emitted;
+    }
+
+    std::uint32_t rollback_to_index(std::uint32_t keep_emitted) override {
+        ++rollback_calls;
+        rollback_indices.push_back(keep_emitted);
+        seq_len = base_seq_len_before_round + keep_emitted;
+        return seq_len;
+    }
+
+    SpecDecodeStats stats() const override { return spec_stats; }
+
+    ExpertCacheSnapshot expert_cache_snapshot() const noexcept override {
+        return ExpertCacheSnapshot{cache_hits, cache_misses, has_cache};
+    }
+};
+
+} // namespace
+
+TEST_CASE("speculative_turn: round adapter tracks stats, cache delta, and verbose attribution") {
+    ScopedEnvVar env("M1INFER_STAGE_PROFILE", "1");
+
+    SyntheticRoundAdapter adapter;
+    adapter.seq_len = 12;
+    adapter.has_cache = true;
+    adapter.cache_hits = 50;
+    adapter.cache_misses = 10;
+    adapter.rounds.push_back({
+        .emitted = {10, 11, 12},
+        .offered = 2,
+        .accepted = 2,
+        .draft_ms = 1.5,
+        .verify_ms = 4.0,
+        .union_unique = 37,
+        .cache_hits_delta = 18,
+        .cache_misses_delta = 2, // delta hit rate = 0.9000
+    });
+
+    SpeculativeTurnConfig cfg;
+    cfg.gen_cap = 3;
+    cfg.max_draft_k = 3;
+    cfg.baseline_expert_cache_hit_rate = 0.8500;
+    cfg.log_opts = SpecTurnLogOptions{"gemma4moe-dflash2", "M1INFER_STAGE_PROFILE", nullptr, false};
+    cfg.log_attribution = false;
+
+    std::vector<std::int32_t> emitted;
+    std::uint32_t max_reserved = 0;
+    SpeculativeTurnCallbacks cbs;
+    cbs.emit_token = [&](std::int32_t tok) { emitted.push_back(tok); };
+    cbs.ensure_pages = [&](std::uint32_t req) { max_reserved = std::max(max_reserved, req); };
+
+    const auto res = run_speculative_turn(adapter, cfg, cbs);
+    CHECK(res.stop == SpeculativeTurnStop::Length);
+    CHECK(emitted == std::vector<std::int32_t>{10, 11, 12});
+    CHECK(res.emitted_count == 3u);
+    CHECK(res.final_seq_len == 15u);
+    CHECK(max_reserved == 16u); // 12 + max_draft_k(3) + 1
+    CHECK(res.stats.draft_ms == doctest::Approx(1.5));
+    CHECK(res.stats.verify_ms == doctest::Approx(4.0));
+    CHECK(res.stats.mean_verify_union_unique() == doctest::Approx(37.0));
+    CHECK(res.stats.expert_cache_hit_rate == doctest::Approx(0.9));
+    CHECK(res.stats.expert_cache_hit_rate_delta() == doctest::Approx(0.05));
+    CHECK(res.attribution_line.find("[gemma4moe-dflash2]") == 0u);
+    CHECK(res.attribution_line.find("mean_union_unique=37.00") != std::string::npos);
+    CHECK(res.attribution_line.find("expert_cache_hit_rate_delta=+0.0500") != std::string::npos);
+}
+
+TEST_CASE("speculative_turn: round adapter rolls back mid-round stop token to exact index") {
+    SyntheticRoundAdapter adapter;
+    adapter.seq_len = 8;
+    adapter.rounds.push_back({
+        .emitted = {1, 99, 3},
+        .offered = 2,
+        .accepted = 2,
+    });
+
+    SpeculativeTurnConfig cfg;
+    cfg.gen_cap = 16;
+    cfg.stop_tokens = {99};
+    cfg.log_attribution = false;
+
+    std::vector<std::int32_t> emitted;
+    SpeculativeTurnCallbacks cbs;
+    cbs.emit_token = [&](std::int32_t tok) { emitted.push_back(tok); };
+
+    const auto res = run_speculative_turn(adapter, cfg, cbs);
+    CHECK(res.stop == SpeculativeTurnStop::StopToken);
+    CHECK(emitted == std::vector<std::int32_t>{1});
+    CHECK(adapter.rollback_calls == 1u);
+    CHECK(adapter.rollback_indices == std::vector<std::uint32_t>{1u});
+    CHECK(res.final_seq_len == 9u);
+}
+
+TEST_CASE("speculative_turn: round adapter preserves speculator hit rate without snapshot") {
+    SyntheticRoundAdapter adapter;
+    adapter.has_cache = false;
+    adapter.spec_stats.expert_cache_hit_rate = 0.725;
+    adapter.rounds.push_back({.emitted = {7}, .offered = 1, .accepted = 0});
+
+    SpeculativeTurnConfig cfg;
+    cfg.gen_cap = 1;
+    cfg.log_attribution = false;
+
+    const auto res = run_speculative_turn(adapter, cfg, {});
+    CHECK(res.stats.expert_cache_hit_rate == doctest::Approx(0.725));
+}

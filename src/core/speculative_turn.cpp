@@ -84,6 +84,62 @@ bool is_stop_token(std::span<const std::int32_t> stop_tokens, std::int32_t tok) 
     return std::find(stop_tokens.begin(), stop_tokens.end(), tok) != stop_tokens.end();
 }
 
+template <typename RollbackFn>
+bool process_turn_emitted(std::span<const std::int32_t> tokens,
+                          const SpeculativeTurnConfig& config,
+                          const SpeculativeTurnCallbacks& callbacks,
+                          SpeculativeTurnResult& result,
+                          RollbackFn&& rollback_to_index) {
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const std::int32_t tok = tokens[i];
+        if (is_stop_token(config.stop_tokens, tok)) {
+            result.final_seq_len = rollback_to_index(static_cast<std::uint32_t>(i));
+            result.stop = SpeculativeTurnStop::StopToken;
+            return true;
+        }
+        if (callbacks.emit_token) {
+            callbacks.emit_token(tok);
+        }
+        ++result.emitted_count;
+        if (result.emitted_count >= config.gen_cap) {
+            result.stop = SpeculativeTurnStop::Length;
+            return true;
+        }
+        if (callbacks.should_inject_reasoning_close &&
+            callbacks.should_inject_reasoning_close()) {
+            result.final_seq_len = rollback_to_index(static_cast<std::uint32_t>(i));
+            result.stop = SpeculativeTurnStop::BudgetCut;
+            return true;
+        }
+    }
+    return false;
+}
+
+void finalize_turn_result(SpeculativeTurnResult& result,
+                          const SpeculativeTurnConfig& config,
+                          std::uint32_t current_seq_len,
+                          const ExpertCacheSnapshot& cache_before,
+                          const ExpertCacheSnapshot& cache_after,
+                          bool preserve_existing_hit_rate) {
+    if (result.stop != SpeculativeTurnStop::StopToken &&
+        result.stop != SpeculativeTurnStop::BudgetCut) {
+        result.final_seq_len = current_seq_len;
+    }
+    const double cache_hr = compute_expert_cache_hit_rate(cache_before, cache_after);
+    if (!preserve_existing_hit_rate || cache_hr >= 0.0) {
+        result.stats.expert_cache_hit_rate = cache_hr;
+    }
+    if (config.baseline_expert_cache_hit_rate >= 0.0) {
+        result.stats.baseline_expert_cache_hit_rate = config.baseline_expert_cache_hit_rate;
+    }
+    result.attribution_line = format_spec_turn_attribution(
+        config.log_opts, result.stats, is_verbose_attribution_enabled(config.log_opts));
+    if (config.log_attribution && !result.attribution_line.empty()) {
+        std::fprintf(stderr, "%s\n", result.attribution_line.c_str());
+        std::fflush(stderr);
+    }
+}
+
 } // namespace
 
 std::string format_spec_turn_attribution(const SpecTurnLogOptions& opts,
@@ -189,31 +245,9 @@ SpeculativeTurnResult run_speculative_turn(
 
     bool stopped_early = false;
     auto process_emitted = [&](std::span<const std::int32_t> tokens) {
-        for (std::size_t i = 0; i < tokens.size(); ++i) {
-            const std::int32_t tok = tokens[i];
-            if (is_stop_token(config.stop_tokens, tok)) {
-                result.final_seq_len = adapter.rollback_to_index(static_cast<std::uint32_t>(i));
-                result.stop = SpeculativeTurnStop::StopToken;
-                stopped_early = true;
-                return;
-            }
-            if (callbacks.emit_token) {
-                callbacks.emit_token(tok);
-            }
-            ++result.emitted_count;
-            if (result.emitted_count >= config.gen_cap) {
-                result.stop = SpeculativeTurnStop::Length;
-                stopped_early = true;
-                return;
-            }
-            if (callbacks.should_inject_reasoning_close &&
-                callbacks.should_inject_reasoning_close()) {
-                result.final_seq_len = adapter.rollback_to_index(static_cast<std::uint32_t>(i));
-                result.stop = SpeculativeTurnStop::BudgetCut;
-                stopped_early = true;
-                return;
-            }
-        }
+        stopped_early = process_turn_emitted(
+            tokens, config, callbacks, result,
+            [&](std::uint32_t idx) { return adapter.rollback_to_index(idx); });
     };
 
     while (!stopped_early && result.emitted_count < config.gen_cap) {
@@ -293,21 +327,44 @@ SpeculativeTurnResult run_speculative_turn(
         process_emitted(verified.emitted);
     }
 
-    if (result.stop != SpeculativeTurnStop::StopToken &&
-        result.stop != SpeculativeTurnStop::BudgetCut) {
-        result.final_seq_len = adapter.current_seq_len();
-    }
     result.stats.final_k = controller.current_k();
-    result.stats.expert_cache_hit_rate =
-        compute_expert_cache_hit_rate(cache_before, adapter.expert_cache_snapshot());
+    finalize_turn_result(result, config, adapter.current_seq_len(),
+                         cache_before, adapter.expert_cache_snapshot(),
+                         /*preserve_existing_hit_rate=*/false);
+    return result;
+}
 
-    result.attribution_line = format_spec_turn_attribution(
-        config.log_opts, result.stats, is_verbose_attribution_enabled(config.log_opts));
-    if (config.log_attribution && !result.attribution_line.empty()) {
-        std::fprintf(stderr, "%s\n", result.attribution_line.c_str());
-        std::fflush(stderr);
+SpeculativeTurnResult run_speculative_turn(
+    SpeculativeRoundAdapter& adapter,
+    const SpeculativeTurnConfig& config,
+    const SpeculativeTurnCallbacks& callbacks) {
+    SpeculativeTurnResult result;
+    const std::uint32_t page_k = config.max_draft_k;
+    const ExpertCacheSnapshot cache_before = adapter.expert_cache_snapshot();
+
+    bool stopped_early = false;
+    while (!stopped_early && result.emitted_count < config.gen_cap) {
+        if (callbacks.should_abort && callbacks.should_abort()) {
+            result.stop = SpeculativeTurnStop::Aborted;
+            break;
+        }
+        if (callbacks.ensure_pages) {
+            callbacks.ensure_pages(adapter.current_seq_len() + page_k + 1u);
+        }
+        const std::uint32_t remaining = config.gen_cap - result.emitted_count;
+        const std::vector<std::int32_t> emitted = adapter.step_round(remaining);
+        if (emitted.empty()) {
+            break;
+        }
+        stopped_early = process_turn_emitted(
+            emitted, config, callbacks, result,
+            [&](std::uint32_t idx) { return adapter.rollback_to_index(idx); });
     }
 
+    result.stats = adapter.stats();
+    finalize_turn_result(result, config, adapter.current_seq_len(),
+                         cache_before, adapter.expert_cache_snapshot(),
+                         /*preserve_existing_hit_rate=*/true);
     return result;
 }
 
