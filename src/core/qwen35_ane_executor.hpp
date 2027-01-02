@@ -48,9 +48,16 @@ public:
     Qwen35AneExecutor(const Qwen35AneExecutor&) = delete;
     Qwen35AneExecutor& operator=(const Qwen35AneExecutor&) = delete;
 
+    enum class LayerRunResult {
+        Fallback,      // ANE path not used; caller runs full Metal layer.
+        AttnOnlyDone,  // pre_gdn + GDN + ssm_out + residual add done; caller runs post_norm + FFN.
+        FullLayerDone, // Full dense GDN + FFN layer done on ANE; caller skips rest of layer.
+    };
+
     void attach_layer(std::uint32_t layer_idx,
                       std::uint32_t bucket_tokens,
-                      const std::string& model_path);
+                      const std::string& model_path,
+                      bool is_proj_only = false);
 
     // Loads every `compiled: true` layer from a validated ANE Prefill Bundle
     // manifest strictly from pre-compiled `.mlmodelc` paths and accounts for
@@ -61,6 +68,7 @@ public:
                      std::string* error_out = nullptr);
 
     bool has_layer(std::uint32_t layer_idx) const;
+    bool is_proj_only_layer(std::uint32_t layer_idx, std::uint32_t bucket_tokens) const;
     std::uint32_t layer_count() const;
     std::uint32_t surface_pool_count() const;
     std::uint32_t surface_count() const;
@@ -77,8 +85,10 @@ public:
     void clear();
 
     // Runs pre_gdn -> Metal GDN -> post_gdn for a GDN layer if an eligible ANE
-    // bucket and sync callbacks are present. Returns false to fall back to Metal.
-    bool try_run_layer(
+    // bucket and sync callbacks are present. Returns Fallback to run the full
+    // Metal layer, AttnOnlyDone for projection-only MoE GDN layers ("gdn_proj"),
+    // or FullLayerDone for full dense GDN + FFN layers ("gdn").
+    LayerRunResult try_run_layer(
         void* cmd_buf,
         const ActivationChunk& activation_chunk,
         const LayerWeightsView& lw,

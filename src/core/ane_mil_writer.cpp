@@ -806,4 +806,75 @@ AnePackageResult write_ane_gdn_layer_mlpackage(const AneGdnLayerSpec& spec,
     return res;
 }
 
+AnePackageResult write_ane_gdn_proj_layer_mlpackage(const AneGdnProjLayerSpec& spec,
+                                                    const std::filesystem::path& pkg_dir) {
+    const std::uint32_t M = spec.bucket_tokens;
+    const std::uint32_t D = spec.d_model;
+    const std::uint32_t Q = spec.qkv_dim;
+    const std::uint32_t G = spec.gate_dim;
+    const std::uint32_t H = spec.ssm_heads;
+
+    if (M == 0 || D == 0 || Q == 0 || G == 0 || H == 0) {
+        throw std::invalid_argument("AneGdnProjLayerSpec: all dimensions must be non-zero");
+    }
+    validate_quantized_tensor(spec.w_qkv, D, Q, "w_qkv");
+    validate_quantized_tensor(spec.w_gate, D, G, "w_gate");
+    validate_quantized_tensor(spec.w_alpha, D, H, "w_alpha");
+    validate_quantized_tensor(spec.w_beta, D, H, "w_beta");
+    validate_quantized_tensor(spec.w_ssm_out, G, D, "w_ssm_out");
+
+    AneWeightBlobWriter blobs;
+
+    // --- Function 1: pre_gdn ---
+    AneMilFunction pre_fn;
+    pre_fn.name = "pre_gdn";
+    pre_fn.opset = "CoreML8";
+    pre_fn.inputs = {{"x_norm", MilDataType::Float16, {1, M, D}}};
+    pre_fn.outputs = {
+        {"qkv", MilDataType::Float16, {1, M, Q}},
+        {"gate", MilDataType::Float16, {1, M, G}},
+        {"alpha", MilDataType::Float16, {1, M, H}},
+        {"beta", MilDataType::Float16, {1, M, H}},
+    };
+    emit_quantized_matmul(pre_fn.operations, blobs, "qkv", "x_norm", M, spec.w_qkv);
+    emit_quantized_matmul(pre_fn.operations, blobs, "gate", "x_norm", M, spec.w_gate);
+    emit_quantized_matmul(pre_fn.operations, blobs, "alpha", "x_norm", M, spec.w_alpha);
+    emit_quantized_matmul(pre_fn.operations, blobs, "beta", "x_norm", M, spec.w_beta);
+
+    // --- Function 2: post_gdn (projection-only: ssm_out + residual add) ---
+    AneMilFunction post_fn;
+    post_fn.name = "post_gdn";
+    post_fn.opset = "CoreML8";
+    post_fn.inputs = {
+        {"gdn_out", MilDataType::Float16, {1, M, G}},
+        {"x_in", MilDataType::Float16, {1, M, D}},
+    };
+    post_fn.outputs = {{"x_out", MilDataType::Float16, {1, M, D}}};
+
+    emit_quantized_matmul(post_fn.operations, blobs, "ssm_out", "gdn_out", M, spec.w_ssm_out);
+    emit_binary_op(post_fn.operations, "add", "x_out", "x_in", "ssm_out", {1, M, D});
+
+    // --- Emit .mlpackage directory ---
+    const std::string model_bytes = encode_coreml_mlprogram_model({pre_fn, post_fn}, "pre_gdn");
+    const std::filesystem::path data_dir = pkg_dir / "Data" / "com.apple.CoreML";
+    const std::filesystem::path weights_dir = data_dir / "weights";
+    std::filesystem::create_directories(weights_dir);
+
+    write_binary_file(data_dir / "model.mlmodel", model_bytes.data(), model_bytes.size());
+    blobs.write_to_file(weights_dir / "weight.bin");
+
+    const std::string root_id = generate_uuid_v4();
+    const std::string weights_id = generate_uuid_v4();
+    write_ane_manifest_json(pkg_dir, root_id, weights_id);
+
+    AnePackageResult res;
+    res.pkg_dir = pkg_dir;
+    res.model_bytes = model_bytes.size();
+    res.weight_bin_bytes = blobs.size_bytes();
+    res.weight_blob_count = blobs.blob_count();
+    res.root_model_identifier = root_id;
+    res.weights_identifier = weights_id;
+    return res;
+}
+
 } // namespace m1infer::core

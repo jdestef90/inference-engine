@@ -354,6 +354,38 @@ AneGdnLayerSpec load_gdn_layer_spec(const weights::GgufFile& gguf,
     return spec;
 }
 
+AneGdnProjLayerSpec load_gdn_proj_layer_spec(const weights::GgufFile& gguf,
+                                             std::uint32_t layer_idx,
+                                             std::uint32_t bucket_tokens) {
+    const std::string p = "blk." + std::to_string(layer_idx) + ".";
+    std::uint64_t qkv_n = 0, qkv_k = 0;
+    std::uint64_t gate_n = 0, gate_k = 0;
+    std::uint64_t alpha_n = 0, alpha_k = 0;
+    std::uint64_t beta_n = 0, beta_k = 0;
+    std::uint64_t ssm_out_n = 0, ssm_out_k = 0;
+
+    auto w_qkv = read_and_dequant_tensor(gguf, p + "attn_qkv.weight", qkv_n, qkv_k);
+    auto w_gate = read_and_dequant_tensor(gguf, p + "attn_gate.weight", gate_n, gate_k);
+    auto w_alpha = read_and_dequant_tensor(gguf, p + "ssm_alpha.weight", alpha_n, alpha_k);
+    auto w_beta = read_and_dequant_tensor(gguf, p + "ssm_beta.weight", beta_n, beta_k);
+    auto w_ssm_out = read_and_dequant_tensor(gguf, p + "ssm_out.weight", ssm_out_n, ssm_out_k);
+
+    AneGdnProjLayerSpec spec;
+    spec.bucket_tokens = bucket_tokens;
+    spec.d_model = static_cast<std::uint32_t>(qkv_k);
+    spec.qkv_dim = static_cast<std::uint32_t>(qkv_n);
+    spec.gate_dim = static_cast<std::uint32_t>(gate_n);
+    spec.ssm_heads = static_cast<std::uint32_t>(alpha_n);
+
+    spec.w_qkv = quantize_linear_u8_per_channel(w_qkv.data(), spec.qkv_dim, spec.d_model);
+    spec.w_gate = quantize_linear_u8_per_channel(w_gate.data(), spec.gate_dim, spec.d_model);
+    spec.w_alpha = quantize_linear_u8_per_channel(w_alpha.data(), spec.ssm_heads, spec.d_model);
+    spec.w_beta = quantize_linear_u8_per_channel(w_beta.data(), spec.ssm_heads, spec.d_model);
+    spec.w_ssm_out = quantize_linear_u8_per_channel(w_ssm_out.data(), spec.d_model, spec.gate_dim);
+
+    return spec;
+}
+
 std::vector<std::uint32_t> parse_u32_csv(std::string_view csv, bool allow_zero, const char* label) {
     std::vector<std::uint32_t> out;
     std::size_t pos = 0;
@@ -625,6 +657,20 @@ std::uint64_t emit_compile_and_cleanup_gdn_layer(const AneGdnLayerSpec& spec,
     return compile_fn(staging_pkg_dir, dst_mlmodelc_dir);
 }
 
+std::uint64_t emit_compile_and_cleanup_gdn_proj_layer(const AneGdnProjLayerSpec& spec,
+                                                      const std::filesystem::path& staging_pkg_dir,
+                                                      const std::filesystem::path& dst_mlmodelc_dir,
+                                                      const AneCompileFn& compile_fn) {
+    if (!compile_fn) {
+        throw std::invalid_argument("ane pack: compile_fn must not be empty");
+    }
+    ScopedRemoveDir cleanup{staging_pkg_dir};
+    std::filesystem::create_directories(staging_pkg_dir.parent_path());
+    std::filesystem::create_directories(dst_mlmodelc_dir.parent_path());
+    (void)write_ane_gdn_proj_layer_mlpackage(spec, staging_pkg_dir);
+    return compile_fn(staging_pkg_dir, dst_mlmodelc_dir);
+}
+
 AnePackResult pack_ane_prefill_bundle(const std::filesystem::path& gguf_path,
                                       const AnePackOptions& options,
                                       const AneCompileFn& compile_fn,
@@ -760,15 +806,21 @@ AnePackResult pack_ane_prefill_bundle(const std::filesystem::path& gguf_path,
             continue;
         }
 
+        const bool has_dense_ffn = (gguf.find_tensor(prefix + "ffn_gate.weight") != nullptr);
         for (std::uint32_t m : buckets) {
-            const AneGdnLayerSpec spec = load_gdn_layer_spec(gguf, layer_idx, m, rms_norm_eps);
             const std::string stem = "blk_" + std::to_string(layer_idx) + "_m" + std::to_string(m);
             const std::filesystem::path pkg_dir = staging_dir / (stem + ".mlpackage");
             const std::string rel_modelc = "layers/" + stem + ".mlmodelc";
             const std::filesystem::path dst_modelc = bundle_dir / rel_modelc;
 
             const std::uint64_t bytes =
-                emit_compile_and_cleanup_gdn_layer(spec, pkg_dir, dst_modelc, compile_fn);
+                has_dense_ffn
+                    ? emit_compile_and_cleanup_gdn_layer(
+                          load_gdn_layer_spec(gguf, layer_idx, m, rms_norm_eps),
+                          pkg_dir, dst_modelc, compile_fn)
+                    : emit_compile_and_cleanup_gdn_proj_layer(
+                          load_gdn_proj_layer_spec(gguf, layer_idx, m),
+                          pkg_dir, dst_modelc, compile_fn);
 
             if (warmup_fn) {
                 warmup_fn(dst_modelc);
@@ -777,7 +829,7 @@ AnePackResult pack_ane_prefill_bundle(const std::filesystem::path& gguf_path,
 
             AneBundleLayerEntry entry;
             entry.layer_index = layer_idx;
-            entry.kind = "gdn";
+            entry.kind = has_dense_ffn ? "gdn" : "gdn_proj";
             entry.bucket_tokens = m;
             entry.compiled = true;
             entry.mlmodelc_path = rel_modelc;

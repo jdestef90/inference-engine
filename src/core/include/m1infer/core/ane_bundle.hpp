@@ -35,7 +35,7 @@ std::string compute_ane_cache_key(const AneCacheKeyInputs& inputs);
 
 struct AneBundleLayerEntry {
     std::uint32_t layer_index = 0;
-    std::string kind; // "gdn" or "full_attn"
+    std::string kind; // "gdn", "gdn_proj", or "full_attn"
     std::uint32_t bucket_tokens = 0;
     bool compiled = false;
     std::string mlmodelc_path; // Relative to bundle directory when compiled.
@@ -91,6 +91,12 @@ std::uint64_t emit_compile_and_cleanup_gdn_layer(const AneGdnLayerSpec& spec,
                                                  const std::filesystem::path& staging_pkg_dir,
                                                  const std::filesystem::path& dst_mlmodelc_dir,
                                                  const AneCompileFn& compile_fn);
+
+// Same as emit_compile_and_cleanup_gdn_layer(), for projection-only MoE GDN layers.
+std::uint64_t emit_compile_and_cleanup_gdn_proj_layer(const AneGdnProjLayerSpec& spec,
+                                                      const std::filesystem::path& staging_pkg_dir,
+                                                      const std::filesystem::path& dst_mlmodelc_dir,
+                                                      const AneCompileFn& compile_fn);
 
 struct AnePackOptions {
     std::vector<std::uint32_t> bucket_shapes; // Empty = AneShapeBuckets::kDefaultCapacities

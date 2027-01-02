@@ -494,3 +494,128 @@ TEST_CASE("pack_ane_prefill_bundle warms each compiled layer after cleanup and o
     CHECK(events[0] == "warmup:blk_0_m8.mlmodelc");
     CHECK(events[1] == "warmup:blk_0_m16.mlmodelc");
 }
+
+namespace {
+
+std::filesystem::path write_tiny_moe_gdn_gguf(const std::filesystem::path& dir) {
+    constexpr std::uint32_t D = 16;
+    constexpr std::uint32_t Q = 32;
+    constexpr std::uint32_t G = 16;
+    constexpr std::uint32_t H = 4;
+
+    struct TensorDef {
+        std::string name;
+        std::vector<std::uint64_t> dims;
+    };
+    const std::vector<TensorDef> tensors = {
+        // blk.0 is MoE GDN: no dense ffn_gate/ffn_up/ffn_down weights.
+        {"blk.0.attn_qkv.weight", {D, Q}},
+        {"blk.0.attn_gate.weight", {D, G}},
+        {"blk.0.ssm_alpha.weight", {D, H}},
+        {"blk.0.ssm_beta.weight", {D, H}},
+        {"blk.0.ssm_out.weight", {G, D}},
+        {"blk.0.ffn_gate_exps.weight", {D, 16, 4}},
+        // blk.1 is full_attn (no attn_qkv / ssm_out).
+        {"blk.1.attn_norm.weight", {D}},
+    };
+
+    std::vector<std::uint8_t> buf;
+    auto append = [&](const void* p, std::size_t n) {
+        const auto* b = static_cast<const std::uint8_t*>(p);
+        buf.insert(buf.end(), b, b + n);
+    };
+    auto write_u32 = [&](std::uint32_t v) { append(&v, sizeof(v)); };
+    auto write_u64 = [&](std::uint64_t v) { append(&v, sizeof(v)); };
+    auto write_str = [&](std::string_view s) {
+        write_u64(s.size());
+        append(s.data(), s.size());
+    };
+    auto write_kv_str = [&](std::string_view k, std::string_view v) {
+        write_str(k);
+        write_u32(static_cast<std::uint32_t>(m1infer::weights::GgufKvType::String));
+        write_str(v);
+    };
+    auto write_kv_u32 = [&](std::string_view k, std::uint32_t v) {
+        write_str(k);
+        write_u32(static_cast<std::uint32_t>(m1infer::weights::GgufKvType::Uint32));
+        write_u32(v);
+    };
+
+    append("GGUF", 4);
+    write_u32(3); // version
+    write_u64(tensors.size());
+    write_u64(2); // kv count
+    write_kv_str("general.architecture", "qwen35moe");
+    write_kv_u32("qwen35moe.block_count", 2);
+
+    std::uint64_t offset = 0;
+    std::uint64_t total_tensor_bytes = 0;
+    for (const auto& t : tensors) {
+        write_str(t.name);
+        write_u32(static_cast<std::uint32_t>(t.dims.size()));
+        std::uint64_t elems = 1;
+        for (std::uint64_t d : t.dims) {
+            write_u64(d);
+            elems *= d;
+        }
+        write_u32(static_cast<std::uint32_t>(m1infer::weights::GgmlType::F32));
+        write_u64(offset);
+        const std::uint64_t bytes = elems * sizeof(float);
+        offset += bytes;
+        total_tensor_bytes += bytes;
+    }
+    while (buf.size() % 32 != 0) buf.push_back(0);
+    buf.resize(buf.size() + static_cast<std::size_t>(total_tensor_bytes), 0);
+
+    const auto gguf_path = dir / "tiny_moe_gdn.gguf";
+    std::ofstream out(gguf_path, std::ios::binary | std::ios::trunc);
+    REQUIRE(out.good());
+    out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    out.close();
+    return gguf_path;
+}
+
+} // namespace
+
+TEST_CASE("Ticket 437: pack_ane_prefill_bundle emits gdn_proj for MoE GDN layers without dense FFN") {
+    ScopedTempDir td("m1infer_test_ane_moe_pack");
+    const auto gguf_path = write_tiny_moe_gdn_gguf(td.path);
+
+    AnePackOptions opts;
+    opts.bucket_shapes = {8, 16};
+    opts.cache_root = td.path / "cache";
+    opts.os_version = "test-os";
+    opts.gpu_name = "Apple M1";
+
+    auto compile_fn = [&](const std::filesystem::path& pkg,
+                          const std::filesystem::path& dst) -> std::uint64_t {
+        REQUIRE(std::filesystem::exists(pkg / "Manifest.json"));
+        std::filesystem::create_directories(dst);
+        std::ofstream f(dst / "weights.bin", std::ios::binary);
+        f << "compiled";
+        f.close();
+        return directory_size_bytes(dst);
+    };
+
+    const AnePackResult res = pack_ane_prefill_bundle(gguf_path, opts, compile_fn);
+    CHECK_FALSE(res.cache_hit);
+    CHECK(res.compiled_layer_count == 2u);
+    CHECK(res.skipped_layer_count == 2u);
+
+    const AneBundleManifest manifest = parse_ane_bundle_manifest(read_text(res.manifest_path));
+    CHECK(manifest.architecture == "qwen35moe");
+    REQUIRE(manifest.layers.size() == 4u);
+    CHECK(manifest.layers[0].layer_index == 0u);
+    CHECK(manifest.layers[0].kind == "gdn_proj");
+    CHECK(manifest.layers[0].compiled == true);
+    CHECK(manifest.layers[1].layer_index == 0u);
+    CHECK(manifest.layers[1].kind == "gdn_proj");
+    CHECK(manifest.layers[1].compiled == true);
+    CHECK(manifest.layers[2].layer_index == 1u);
+    CHECK(manifest.layers[2].kind == "full_attn");
+    CHECK(manifest.layers[2].compiled == false);
+
+    const auto loaded = load_ane_bundle_manifest(opts.cache_root, res.cache_key);
+    CHECK(loaded.found);
+    CHECK(loaded.manifest.layers[0].kind == "gdn_proj");
+}

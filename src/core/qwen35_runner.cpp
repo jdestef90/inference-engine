@@ -302,7 +302,7 @@ PrefillStageResult Qwen35PrefillRunner::run_layer_stage(void* cmd_buf,
                 ensure_wy_scratch(n);
                 return std::pair<void*, std::size_t>{
                     wy_scratch_.native_buffer(), wy_scratch_.size()};
-            })) {
+            }) == Qwen35AneExecutor::LayerRunResult::FullLayerDone) {
         PrefillStageResult result;
         result.updated_activations = activation_chunk;
         return result;
