@@ -1785,6 +1785,7 @@ kernel void moe_down_reduce_gemv(device const uint8_t* expert_cache [[buffer(0)]
 
     const bool out_f16 = (p.flags & 2u) != 0;
     const bool has_scale = (p.flags & 4u) != 0;
+    const bool skip_reduce = (p.flags & 32u) != 0;
 
     const uint down_wtype = moe_effective_wtype(p.down_wtype);
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1802,9 +1803,20 @@ kernel void moe_down_reduce_gemv(device const uint8_t* expert_cache [[buffer(0)]
         for (uint r = 0; r < 4u; ++r) {
             const float v = simd_sum(partial[r]);
             if (tiisg == 0u) {
-                acc[r] += rw * v;
+                const float scaled = rw * v;
+                if (skip_reduce) {
+                    if ((row0 + r) < p.d_model) {
+                        reinterpret_cast<device float*>(out)[size_t(k_idx) * p.d_model + row0 + r] = scaled;
+                    }
+                } else {
+                    acc[r] += scaled;
+                }
             }
         }
+    }
+
+    if (skip_reduce) {
+        return;
     }
 
     if (tiisg == 0u) {

@@ -554,10 +554,11 @@ void MoEKernels::encode_moe_forward(void* command_buffer,
 
     const bool m1_direct_split =
         num_tokens == 1u && !force_prefill && top_k <= 16u &&
-        (down_wtype == QuantType::IQ4_NL || down_wtype == QuantType::IQ4_XS);
+        (down_wtype == QuantType::IQ4_NL || down_wtype == QuantType::IQ4_XS ||
+         down_wtype == QuantType::Q8_0);
     if (num_tokens == 1u && !force_prefill &&
         ((!skip_reduce && reduce_ids_buf == nullptr) || m1_direct_split)) {
-        // Single-token decode fast path (#227). For IQ4_NL/IQ4_XS split-wave
+        // Single-token decode fast path (#227). For IQ4_NL/IQ4_XS/Q8_0 split-wave
         // decode (skip_reduce or reduce_ids_buf != nullptr), run direct-dispatch
         // M=1 kernels writing per-k outputs to lay.y_off (zero dedup/indirect
         // overhead) followed by moe_reduce_tokens on Wave 2 for exact k-order parity.

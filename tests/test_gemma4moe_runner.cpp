@@ -2349,3 +2349,233 @@ TEST_CASE("Gemma4MoeRunner admits only accepted verify-row experts into Expert C
     }
     CHECK(runner.admit_accepted_verify_experts(4u) == 0u);
 }
+
+TEST_CASE("Gemma4MoeRunner M=1 FP32 split-wave matches all-cached and verify_batch(M=1) bitwise") {
+    using m1infer::metal::QuantType;
+    struct QuantCombo {
+        QuantType gate_up;
+        QuantType down;
+        GgmlType gate_up_ggml;
+        GgmlType down_ggml;
+        const char* label;
+    };
+    const std::vector<QuantCombo> combos = {
+        {QuantType::IQ3_S, QuantType::IQ4_NL, GgmlType::IQ3_S, GgmlType::IQ4_NL, "IQ3_S_IQ4_NL"},
+        {QuantType::IQ4_NL, QuantType::IQ4_NL, GgmlType::IQ4_NL, GgmlType::IQ4_NL, "IQ4_NL_IQ4_NL"},
+        {QuantType::IQ4_XS, QuantType::IQ4_XS, GgmlType::IQ4_XS, GgmlType::IQ4_XS, "IQ4_XS_IQ4_XS"},
+        {QuantType::IQ4_NL, QuantType::Q8_0, GgmlType::IQ4_NL, GgmlType::Q8_0, "IQ4_NL_Q8_0"},
+    };
+    constexpr std::uint32_t kTestD = 256;
+    constexpr std::uint32_t kTestFF = 256;
+    constexpr std::uint32_t kTestDenseFF = 256;
+    constexpr std::uint32_t kTestExperts = 8;
+    constexpr std::uint32_t kTestTopK = 4;
+    constexpr std::uint32_t kTestVocab = 256;
+    constexpr std::uint32_t n_q = 4;
+    const std::vector<std::uint32_t> kv_expected = {2, 2, 2, 2, 2, 1};
+
+    auto make_quant_tensor = [&](std::string name, std::vector<std::uint64_t> dims,
+                                 QuantType qt, GgmlType gt, std::uint32_t seed) {
+        const auto K = static_cast<std::uint32_t>(dims[0]);
+        std::uint32_t N = 1;
+        for (std::size_t i = 1; i < dims.size(); ++i) N *= static_cast<std::uint32_t>(dims[i]);
+        m1infer::test::RandomQuantParams params;
+        params.d_min = 0.0005f;
+        params.d_max = 0.002f;
+        params.d_sub_scale = 0.05f;
+        params.d_iq4_nl_scale = 0.1f;
+        auto data = m1infer::test::make_random_quant(qt, N, K, seed, params);
+        return TensorSpec{std::move(name), std::move(dims), gt, std::move(data.bytes), 0};
+    };
+
+    for (const auto& c : combos) {
+        CAPTURE(c.label);
+        TempFile tmp{std::filesystem::temp_directory_path() /
+                     (std::string("m1infer_synth_fp32_split_") + c.label + ".gguf")};
+        {
+            std::mt19937 rng(9911);
+            std::vector<TensorSpec> tensors;
+            tensors.push_back(make_f16_tensor("token_embd.weight", {kTestD, kTestVocab}, rng, 0.05f));
+            tensors.push_back(make_f32_tensor("output_norm.weight", {kTestD}, 1.0f));
+            for (std::uint32_t l = 0; l < 6; ++l) {
+                const bool swa = (l < 5);
+                const std::uint32_t n_kv = kv_expected[l];
+                const std::uint32_t d_head = swa ? 64 : 128;
+                const std::string p = "blk." + std::to_string(l) + ".";
+                tensors.push_back(make_f32_tensor(p + "attn_norm.weight", {kTestD}, 1.0f));
+                tensors.push_back(make_f32_tensor(p + "post_attention_norm.weight", {kTestD}, 1.0f));
+                tensors.push_back(make_f32_tensor(p + "attn_q_norm.weight", {d_head}, 1.0f));
+                tensors.push_back(make_f32_tensor(p + "attn_k_norm.weight", {d_head}, 1.0f));
+                tensors.push_back(make_f32_tensor(p + "ffn_norm.weight", {kTestD}, 1.0f));
+                tensors.push_back(make_f32_tensor(p + "post_ffw_norm.weight", {kTestD}, 1.0f));
+                tensors.push_back(make_f32_tensor(p + "post_ffw_norm_1.weight", {kTestD}, 1.0f));
+                tensors.push_back(make_f32_tensor(p + "post_ffw_norm_2.weight", {kTestD}, 1.0f));
+                tensors.push_back(make_f32_tensor(p + "pre_ffw_norm_2.weight", {kTestD}, 1.0f));
+                tensors.push_back(make_f16_tensor(p + "attn_q.weight", {kTestD, n_q * d_head}, rng, 0.04f));
+                tensors.push_back(make_f16_tensor(p + "attn_k.weight", {kTestD, n_kv * d_head}, rng, 0.04f));
+                if (swa) {
+                    tensors.push_back(make_f16_tensor(p + "attn_v.weight", {kTestD, n_kv * d_head}, rng, 0.04f));
+                }
+                tensors.push_back(make_f16_tensor(p + "attn_output.weight", {n_q * d_head, kTestD}, rng, 0.04f));
+                tensors.push_back(make_f16_tensor(p + "ffn_gate.weight", {kTestD, kTestDenseFF}, rng, 0.04f));
+                tensors.push_back(make_f16_tensor(p + "ffn_up.weight", {kTestD, kTestDenseFF}, rng, 0.04f));
+                tensors.push_back(make_f16_tensor(p + "ffn_down.weight", {kTestDenseFF, kTestD}, rng, 0.04f));
+                tensors.push_back(make_f32_random(p + "ffn_gate_inp.weight", {kTestD, kTestExperts}, rng, 0.05f));
+                tensors.push_back(make_f32_seq(p + "ffn_gate_inp.scale", {kTestD}, 28.0f, 0.05f));
+                tensors.push_back(make_quant_tensor(p + "ffn_gate_up_exps.weight",
+                                                    {kTestD, 2 * kTestFF, kTestExperts},
+                                                    c.gate_up, c.gate_up_ggml, 100u + l * 2u));
+                tensors.push_back(make_quant_tensor(p + "ffn_down_exps.weight",
+                                                    {kTestFF, kTestD, kTestExperts},
+                                                    c.down, c.down_ggml, 101u + l * 2u));
+                tensors.push_back(make_f32_seq(p + "ffn_down_exps.scale", {kTestExperts}, 0.7f, 0.11f));
+                tensors.push_back(make_f32_tensor(p + "layer_output_scale.weight", {1}, l == 2 ? 0.5f : 1.0f));
+            }
+            std::vector<std::uint8_t> kvs;
+            std::uint64_t kv_count = 0;
+            auto ks = [&](std::string_view k, std::string_view v) { append_kv_str(kvs, k, v); ++kv_count; };
+            auto ku = [&](std::string_view k, std::uint32_t v) { append_kv_u32(kvs, k, v); ++kv_count; };
+            auto kf = [&](std::string_view k, float v) { append_kv_f32(kvs, k, v); ++kv_count; };
+            ks("general.architecture", "gemma4");
+            ku("gemma4.block_count", 6);
+            ku("gemma4.context_length", 8192);
+            ku("gemma4.embedding_length", kTestD);
+            ku("gemma4.feed_forward_length", kTestDenseFF);
+            ku("gemma4.expert_count", kTestExperts);
+            ku("gemma4.expert_used_count", kTestTopK);
+            ku("gemma4.expert_feed_forward_length", kTestFF);
+            ku("gemma4.attention.head_count", n_q);
+            kf("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+            ku("gemma4.attention.key_length", 128);
+            ku("gemma4.attention.value_length", 128);
+            ku("gemma4.attention.key_length_swa", 64);
+            ku("gemma4.attention.value_length_swa", 64);
+            ku("gemma4.attention.sliding_window", 1024);
+            append_kv_bool_array(kvs, "gemma4.attention.sliding_window_pattern", {1, 1, 1, 1, 1, 0});
+            ++kv_count;
+            append_kv_u32_array(kvs, "gemma4.attention.head_count_kv", kv_expected);
+            ++kv_count;
+            kf("gemma4.rope.freq_base", 1000000.0f);
+            kf("gemma4.rope.freq_base_swa", 10000.0f);
+            ku("gemma4.rope.dimension_count", 128);
+            ku("gemma4.rope.dimension_count_swa", 64);
+            kf("gemma4.final_logit_softcapping", 30.0f);
+            ku("gemma4.attention.shared_kv_layers", 0);
+            ku("gemma4.embedding_length_per_layer_input", 0);
+            ku("tokenizer.ggml.eos_token_id", 106);
+
+            std::vector<std::uint8_t> hdr;
+            append_u32(hdr, 0x46554747u);
+            append_u32(hdr, 3u);
+            append_u64(hdr, tensors.size());
+            append_u64(hdr, kv_count);
+            hdr.insert(hdr.end(), kvs.begin(), kvs.end());
+            std::uint64_t cur_off = 0;
+            for (auto& t : tensors) {
+                cur_off = (cur_off + 31ULL) & ~31ULL;
+                t.offset = cur_off;
+                cur_off += t.data.size();
+                append_str(hdr, t.name);
+                append_u32(hdr, static_cast<std::uint32_t>(t.dims.size()));
+                for (auto d : t.dims) append_u64(hdr, d);
+                append_u32(hdr, static_cast<std::uint32_t>(t.type));
+                append_u64(hdr, t.offset);
+            }
+            while (hdr.size() % 32 != 0) hdr.push_back(0);
+            std::ofstream out(tmp.path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(hdr.data()),
+                      static_cast<std::streamsize>(hdr.size()));
+            std::vector<std::uint8_t> payload(cur_off, 0);
+            for (const auto& t : tensors) {
+                std::memcpy(payload.data() + t.offset, t.data.data(), t.data.size());
+            }
+            out.write(reinterpret_cast<const char*>(payload.data()),
+                      static_cast<std::streamsize>(payload.size()));
+        }
+
+        const auto pack = m1infer::weights::WeightPack::open(tmp.path);
+        REQUIRE(pack.find_expert(0, 0) != nullptr);
+        const auto cfg = Gemma4Config::from_weight_pack(pack);
+        const std::uint64_t slot_bytes = 262144ULL;
+        const std::vector<std::int32_t> prompt = {11, 22, 33, 44};
+        const std::vector<std::int32_t> decode_toks = {55, 66, 77, 88, 99, 111};
+        const std::uint32_t start_pos = static_cast<std::uint32_t>(prompt.size());
+
+        // Reference: large cache so every expert is resident (warm-hit collapse)
+        // and verify_batch(M=1).
+        std::vector<std::vector<float>> ref_logits(decode_toks.size());
+        std::vector<std::vector<float>> ver_logits(decode_toks.size());
+        {
+            MemoryLedger ledger(13.5);
+            ExpertStreamedLoadOptions lopts;
+            lopts.expert_cache_capacity_bytes_override = 64ULL * slot_bytes;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+            Gemma4MoeRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            ropts.max_chunk_tokens = 16;
+            ropts.pipeline_expert_io = true;
+            auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+            auto st = runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
+            runner->prefill(prompt, st, 0);
+            for (std::uint32_t i = 0; i < decode_toks.size(); ++i) {
+                (void)runner->decode_step(decode_toks[i], start_pos + i, st, 4);
+                const float* lp = runner->logits_ptr();
+                ref_logits[i].assign(lp, lp + cfg.vocab_size);
+            }
+            auto st_v = runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
+            runner->prefill(prompt, st_v, 0);
+            for (std::uint32_t i = 0; i < decode_toks.size(); ++i) {
+                const std::int32_t tok = decode_toks[i];
+                (void)runner->verify_batch(std::span<const std::int32_t>(&tok, 1), st_v,
+                                           start_pos + i);
+                const auto row = runner->verify_logits_row(0);
+                ver_logits[i].assign(row.begin(), row.end());
+            }
+            runner.reset();
+            pool.unload();
+            CHECK(ledger.reserved_bytes() == 0u);
+        }
+
+        // Split-wave: small cache (12 slots across 6*8=48 experts) so decode_step
+        // continually splits Wave 1 (cached) + Wave 2 (missed) through decode_fp32_split.
+        {
+            MemoryLedger ledger(13.5);
+            ExpertStreamedLoadOptions lopts;
+            lopts.expert_cache_capacity_bytes_override = 12ULL * slot_bytes;
+            auto pool = ExpertStreamedModelPool::load(pack, ledger, lopts);
+            Gemma4MoeRunnerOptions ropts;
+            ropts.no_shader_cache = true;
+            ropts.max_chunk_tokens = 16;
+            ropts.pipeline_expert_io = true;
+            auto runner = std::make_unique<Gemma4MoeRunner>(pool, cfg, &ledger, ropts);
+            auto st = runner->create_prefix_state(256, m1infer::metal::KvQuantType::F16);
+            runner->prefill(prompt, st, 0);
+            for (std::uint32_t i = 0; i < decode_toks.size(); ++i) {
+                CAPTURE(i);
+                (void)runner->decode_step(decode_toks[i], start_pos + i, st, 4);
+                const float* lp = runner->logits_ptr();
+                std::size_t diffs_ref = 0;
+                std::size_t diffs_ver = 0;
+                float max_d_ref = 0.0f;
+                float max_d_ver = 0.0f;
+                for (std::uint32_t v = 0; v < cfg.vocab_size; ++v) {
+                    if (std::memcmp(&lp[v], &ref_logits[i][v], sizeof(float)) != 0) {
+                        ++diffs_ref;
+                        max_d_ref = std::max(max_d_ref, std::fabs(lp[v] - ref_logits[i][v]));
+                    }
+                    if (std::memcmp(&lp[v], &ver_logits[i][v], sizeof(float)) != 0) {
+                        ++diffs_ver;
+                        max_d_ver = std::max(max_d_ver, std::fabs(lp[v] - ver_logits[i][v]));
+                    }
+                }
+                CHECK_MESSAGE(diffs_ref == 0, "vs all-cached diffs=" << diffs_ref
+                                              << " max_d=" << max_d_ref);
+                CHECK_MESSAGE(diffs_ver == 0, "vs verify_batch(M=1) diffs=" << diffs_ver
+                                              << " max_d=" << max_d_ver);
+            }
+            runner.reset();
+            pool.unload();
+            CHECK(ledger.reserved_bytes() == 0u);
+        }
+    }
+}
