@@ -204,4 +204,20 @@ inline Gemma4MoeSpecResolution resolve_gemma4moe_spec_config(
     return out;
 }
 
+// Classification for `--draft-model` weight sources in `m1infer bench`.
+// Opening via WeightPack::open handles both `.gguf` and `.m1pack` containers;
+// this keeps draft dispatch unit-testable without loading model weights.
+enum class BenchDraftFormat {
+    DFlash2,
+    Gguf,
+    UnsupportedM1Pack,
+};
+
+inline BenchDraftFormat classify_bench_draft(bool is_m1pack, bool is_dflash2) noexcept {
+    if (is_dflash2) {
+        return BenchDraftFormat::DFlash2;
+    }
+    return is_m1pack ? BenchDraftFormat::UnsupportedM1Pack : BenchDraftFormat::Gguf;
+}
+
 } // namespace m1infer::cli
