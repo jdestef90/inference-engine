@@ -6,6 +6,7 @@
 #include <m1infer/core/hidden_state_tap.hpp>
 #include <m1infer/core/joined_phase_sampler.hpp>
 #include <m1infer/core/memory_ledger.hpp>
+#include <m1infer/core/moe_runner_snapshot.hpp>
 #include <m1infer/core/prefix_cache.hpp>
 #include <m1infer/core/prefill_runner.hpp>
 #include <m1infer/core/qwen35_runner.hpp> // WarmPrefillOptions / WarmPrefillResult
@@ -24,6 +25,9 @@
 #include <vector>
 
 namespace m1infer::core {
+
+struct Gemma4MoeRunnerTestAccess;
+struct WarmLmHeadAccess;
 
 struct Gemma4MoeRunnerOptions {
     std::string shader_dir;
@@ -72,28 +76,9 @@ public:
     const Gemma4Config& config() const { return cfg_; }
     std::uint32_t max_chunk_tokens() const { return max_chunk_tokens_; }
     void set_max_chunk_tokens(std::uint32_t chunk_tokens);
-    // Lifecycle hooks used by the shared Warm Prefix Turn (warm_turn.hpp).
-    std::uint32_t vocab_size() const { return cfg_.vocab_size; }
-    void run_lm_head_wait(std::uint32_t token_row_idx);
-    const float* logits_ptr() const;
-    std::uint64_t scratch_reserved_bytes() const { return scratch_reserved_; }
-    void* scratch_heap() const { return scratch_.native_heap(); }
-    void* hidden_buffer() const { return scratch_.native_buffer(); }
-    std::size_t hidden_offset() const { return off_hidden_; }
-    const ExpertCache::Stats& expert_cache_stats() const { return pool_->expert_cache().stats(); }
-    // Decode tokens discarded because a routed expert was non-resident (#123).
-    std::uint32_t deferred_miss_fallbacks() const { return deferred_miss_fallbacks_; }
-    // Decode tokens that took the optimistic single-command-buffer pass.
-    std::uint32_t deferred_miss_passes() const { return deferred_miss_passes_; }
-    // Expert-I/O pipeline bookkeeping (#159): every drain of a submitted load
-    // batch, and how often that drain had to block (the batch's shared event
-    // had not been consumed by the GPU yet). In the pipelined miss path the
-    // GPU is the only waiter, so blocking drains stay at zero.
-    std::uint64_t io_drains() const { return io_drains_; }
-    std::uint64_t io_blocking_drains() const { return io_blocking_drains_; }
-    // Medium Mode-B split-wave dispatches (#387): layers where cached hits
-    // ran in Wave 1 while misses streamed in Wave 2 via MTLSharedEvent.
-    std::uint64_t mode_b_split_wave_dispatches() const { return mode_b_split_wave_dispatches_; }
+
+    // Unified telemetry & Memory Ledger snapshot (#415, #418).
+    MoeRunnerSnapshot snapshot() const;
 
     ActivePrefixState create_prefix_state(
         std::uint32_t max_seq_len,
@@ -109,7 +94,7 @@ public:
                                                       ActivePrefixState& state,
                                                       std::uint32_t top_k = 256);
 
-    // Batched K+1-row verification seam (ticket #394). Forwards 1..5 rows in
+    // Batched K+1-row verification seam (ticket #394). Forwards 1..16 rows in
     // one pass, streaming the deduplicated union of routed experts per layer
     // once through the staging ring (no Expert Cache pollution) and returning
     // per-row greedy predictions plus the post-final-norm h_nextn rows.
@@ -120,9 +105,6 @@ public:
     std::vector<metal::TopKCandidate> topk_verify_rows(std::uint32_t n_rows,
                                                        std::uint32_t top_k = 1);
     std::vector<float> verify_logits_row(std::uint32_t row) const;
-    std::uint64_t verify_command_buffers() const { return verify_command_buffers_; }
-    // Sum across layers of distinct routed experts in the last verify step.
-    std::uint64_t last_verify_union_unique() const { return last_verify_union_unique_; }
 
     // Post-final-norm hidden row (F16, d_model) of the last evaluated token.
     std::vector<std::uint16_t> last_h_nextn_f16() const;
@@ -135,8 +117,6 @@ public:
     // Admits experts routed by accepted verify rows [0, accepted_tokens) into the
     // Expert Cache without admitting rejected draft-row experts.
     std::size_t admit_accepted_verify_experts(std::uint32_t accepted_tokens);
-    std::uint32_t verify_routed_tokens() const noexcept { return verify_routed_tokens_; }
-    const std::vector<std::uint32_t>& verify_routed_ids(std::uint32_t layer) const;
     static constexpr std::uint32_t max_verify_rows() noexcept { return kMaxVerifyRows; }
 
     // Optional verifier hidden-state tap buffer for DFlash 2 drafting (#399).
@@ -164,6 +144,18 @@ public:
                                             WarmPrefillResult* out_result = nullptr);
 
 private:
+    friend struct WarmLmHeadAccess;
+    friend struct Gemma4MoeRunnerTestAccess;
+
+    // Internal hooks previously exposed publicly (#418).
+    std::uint32_t vocab_size() const { return cfg_.vocab_size; }
+    void run_lm_head_wait(std::uint32_t token_row_idx);
+    const float* logits_ptr() const;
+    void* scratch_heap() const { return scratch_.native_heap(); }
+    void* hidden_buffer() const { return scratch_.native_buffer(); }
+    std::size_t hidden_offset() const { return off_hidden_; }
+    const std::vector<std::uint32_t>& verify_routed_ids(std::uint32_t layer) const;
+
     struct LayerView {
         std::uint32_t layer_idx = 0;
         TensorSlice attn_norm;

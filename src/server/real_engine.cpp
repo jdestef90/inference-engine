@@ -758,7 +758,12 @@ struct Gemma4Traits {
         spec.reset(generated.back(), prompt_len, runner.last_h_nextn_f16());
 
         std::function<core::ExpertCacheSnapshot()> cache_snapshot_fn;
-        if constexpr (requires { runner.expert_cache_stats(); }) {
+        if constexpr (requires { runner.snapshot(); }) {
+            cache_snapshot_fn = [&runner]() {
+                const auto cs = runner.snapshot().expert_cache;
+                return core::ExpertCacheSnapshot{cs.hits, cs.misses, true};
+            };
+        } else if constexpr (requires { runner.expert_cache_stats(); }) {
             cache_snapshot_fn = [&runner]() {
                 const auto& cs = runner.expert_cache_stats();
                 return core::ExpertCacheSnapshot{cs.hits, cs.misses, true};
@@ -948,7 +953,7 @@ struct Gemma4Traits {
             spec.reset(prompt_ids, generated.back());
 
             DFlash2TurnAdapter turn_adapter(spec, state, [&runner]() {
-                const auto cs = runner.expert_cache_stats();
+                const auto cs = runner.snapshot().expert_cache;
                 return core::ExpertCacheSnapshot{cs.hits, cs.misses, true};
             });
             const core::SpeculativeTurnConfig turn_cfg = make_step_turn_config(

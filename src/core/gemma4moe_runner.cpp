@@ -233,6 +233,33 @@ void Gemma4MoeRunner::set_max_chunk_tokens(std::uint32_t chunk_tokens) {
     max_chunk_tokens_ = chunk_tokens;
 }
 
+MoeRunnerSnapshot Gemma4MoeRunner::snapshot() const {
+    MoeRunnerSnapshot snap;
+    snap.scratch_bytes = scratch_reserved_;
+    if (pool_ != nullptr) {
+        snap.budget = pool_->budget();
+        snap.expert_cache = pool_->expert_cache().stats();
+        snap.expert_streamer = pool_->streamer().stats();
+    }
+    if (ledger_ != nullptr) {
+        snap.ledger.weights = ledger_->usage(LedgerCategory::Weights);
+        snap.ledger.caches = ledger_->usage(LedgerCategory::Caches);
+        snap.ledger.scratch = ledger_->usage(LedgerCategory::Scratch);
+        snap.ledger.prefix_state = ledger_->usage(LedgerCategory::PrefixState);
+    }
+    snap.io_drains = io_drains_;
+    snap.io_blocking_drains = io_blocking_drains_;
+    snap.deferred_miss_passes = deferred_miss_passes_;
+    snap.deferred_miss_fallbacks = deferred_miss_fallbacks_;
+    snap.mode_b_split_wave_dispatches = mode_b_split_wave_dispatches_;
+    snap.verify_command_buffers = verify_command_buffers_;
+    snap.last_verify_union_unique = last_verify_union_unique_;
+    snap.gemma4 = Gemma4MoeDiagnostics{
+        .verify_routed_tokens = verify_routed_tokens_,
+    };
+    return snap;
+}
+
 ActivePrefixState Gemma4MoeRunner::create_prefix_state(std::uint32_t max_seq_len,
                                                          metal::KvQuantType kv_type) const {
     ActivePrefixState st;
