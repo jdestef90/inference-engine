@@ -982,3 +982,69 @@ TEST_CASE("PrefixState: 3 distinct prefixes against tight KV pool auto-spill and
     lease_return.commit(p1);
     CHECK(state.pinned_page_count() == 0);
 }
+
+TEST_CASE("PrefixState: headroom spill after store restore re-restores cleanly and keeps restored_from_store accurate") {
+    TempDir tmp("prefix_state_headroom_spill");
+    PrefixStore store(make_store_cfg(tmp.path, /*min_sync_tokens=*/256));
+
+    constexpr std::uint32_t kPageTokens = 256;
+    constexpr std::uint64_t kPageBytes = 4096;
+
+    PrefixStateConfig cfg;
+    cfg.page_tokens = kPageTokens;
+    cfg.max_pool_pages = 2; // Fits p1 (512 tokens) with 0 headroom, not with +256 headroom.
+    cfg.kv_layers = 1;
+    cfg.opaque_layers = 1;
+    cfg.page_bytes_per_layer = kPageBytes;
+    cfg.store = &store;
+    cfg.model_file_fingerprint = 0x436AULL;
+    cfg.checkpoint_adapter = make_ssm_checkpoint_adapter();
+
+    PrefixState state(std::move(cfg));
+
+    const auto p1 = make_tokens(512, 4000);
+    {
+        auto lease = state.acquire(p1, /*branch_id=*/1);
+        REQUIRE(lease.active());
+        REQUIRE(lease.admitted());
+        for (const auto pid : lease.page_table()) {
+            fill_kv_page(state.kv_pool_view(), pid, 0x42, 0x99);
+        }
+        PrefixCheckpointData cp;
+        cp.kind = CheckpointKind::TurnTip;
+        cp.token_pos = 512;
+        cp.branch_id = 1;
+        cp.accounted_bytes = 256;
+        cp.layer_blobs.emplace_back(256, 0x77);
+        lease.record_checkpoint(std::move(cp));
+        lease.commit(p1);
+    }
+
+    // Spill p1 to disk and clear RAM so the next acquire restores from store.
+    REQUIRE(state.spill_all(/*clear_after=*/true) >= 1);
+
+    // try_restore_from_store admits with headroom=0, then check_admission fails for headroom=768
+    // (needs 3 new pages > 2 recoverable), triggering spill_and_retry_lookup().
+    // p1 must be re-restored rather than wiped with a stale flag.
+    auto rejected = state.acquire(p1, /*branch_id=*/1, /*gen_headroom_tokens=*/768);
+    CHECK_FALSE(rejected.admitted());
+    CHECK(rejected.restored_from_store());
+    CHECK(rejected.cache_n() == 512);
+    CHECK(state.pinned_page_count() == 0);
+
+    // Subsequent acquire with 0 headroom hits the re-restored prefix warm in RAM.
+    auto warm = state.acquire(p1, /*branch_id=*/1, /*gen_headroom_tokens=*/0);
+    REQUIRE(warm.active());
+    REQUIRE(warm.admitted());
+    CHECK(warm.cache_n() == 512);
+    CHECK_FALSE(warm.restored_from_store());
+    REQUIRE(warm.page_table().size() == 2);
+    for (const auto pid : warm.page_table()) {
+        CHECK(verify_kv_page(state.kv_pool_view(), pid, 0x42, 0x99));
+    }
+    REQUIRE(warm.checkpoint() != nullptr);
+    REQUIRE(warm.checkpoint()->layer_blobs.size() == 1);
+    CHECK(warm.checkpoint()->layer_blobs[0][0] == 0x77);
+    warm.commit(p1);
+    CHECK(state.pinned_page_count() == 0);
+}
