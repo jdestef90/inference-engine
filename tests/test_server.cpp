@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include <m1infer/core/dflash2_speculator.hpp>
+#include <m1infer/core/prefix_state.hpp>
 #include <m1infer/server/chat_template.hpp>
 #include <m1infer/server/json_support.hpp>
 #include <m1infer/server/model_registry.hpp>
@@ -2094,6 +2095,195 @@ TEST_CASE("DFlash2 companion budget reservation carves out and releases cleanly 
     // Unload / RAII drop releases the full companion reservation to exactly 0 bytes.
     CHECK(ledger.reserved_bytes() == 0);
     CHECK(ledger.available_bytes() == ledger.ceiling_bytes());
+}
+
+TEST_CASE("PrefixAffinityQueue: Fifo policy strictly preserves enqueue order even with token LCP match (#436)") {
+    using Queue = PrefixAffinityQueue;
+    Queue q(4, Queue::Policy::Fifo);
+    Queue::Ticket a, unrelated, better_lcp;
+    REQUIRE(q.try_enqueue(tok_ids("base prompt"), a));
+    REQUIRE(q.wait_turn_for(a, std::chrono::milliseconds(100)) == Queue::WaitResult::Chosen);
+    // Enqueue unrelated first, then a prompt that shares tokens with `a`.
+    REQUIRE(q.try_enqueue(tok_ids("unrelated prompt"), unrelated));
+    REQUIRE(q.try_enqueue(tok_ids("base prompt extension"), better_lcp));
+    q.finish(a, tok_ids("base prompt"));
+    // Under strict FIFO, `unrelated` must run before `better_lcp`.
+    CHECK(q.wait_turn_for(better_lcp, std::chrono::milliseconds(15)) == Queue::WaitResult::Timeout);
+    REQUIRE(q.wait_turn_for(unrelated, std::chrono::milliseconds(100)) == Queue::WaitResult::Chosen);
+    q.finish(unrelated, tok_ids("unrelated prompt"));
+    REQUIRE(q.wait_turn_for(better_lcp, std::chrono::milliseconds(100)) == Queue::WaitResult::Chosen);
+    q.finish(better_lcp, tok_ids("base prompt extension"));
+    CHECK(q.depth() == 0);
+    CHECK(q.active_count() == 0);
+}
+
+TEST_CASE("http: 3 overlapping requests execute in FIFO order and auto-spill/restore warm from PrefixStore (#436)") {
+    const std::filesystem::path store_dir =
+        std::filesystem::temp_directory_path() /
+        ("m1infer_436_http_fifo_" + std::to_string(getpid()));
+    std::filesystem::remove_all(store_dir);
+    std::filesystem::create_directories(store_dir);
+
+    {
+    m1infer::core::PrefixStoreConfig scfg;
+    scfg.store_dir = store_dir;
+    scfg.max_bytes = 64ULL << 20;
+    scfg.min_sync_flush_tokens = 256;
+    scfg.min_async_write_tokens = 2048;
+    scfg.io_threads = 1;
+    scfg.use_nocache_io = false;
+    m1infer::core::PrefixStore store(scfg);
+
+    m1infer::core::PrefixStateConfig pcfg;
+    pcfg.page_tokens = 256;
+    pcfg.max_pool_pages = 2; // Tight budget: fits exactly one 512-token prefix.
+    pcfg.kv_layers = 1;
+    pcfg.opaque_layers = 0;
+    pcfg.page_bytes_per_layer = 4096;
+    pcfg.store = &store;
+    pcfg.model_file_fingerprint = 0x4360ULL;
+    m1infer::core::PrefixState prefix_state(std::move(pcfg));
+
+    struct TurnRecord {
+        std::string prompt_tag;
+        bool restored = false;
+        std::uint32_t cache_n = 0;
+    };
+
+    class TightPoolEngine final : public GenerationEngine {
+    public:
+        explicit TightPoolEngine(m1infer::core::PrefixState& ps) : ps_(ps) {}
+
+        std::vector<std::int32_t> tokenize_prompt(const ModelEntry&, std::string_view text) override {
+            // Stable deterministic 512-token vector keyed on tag.
+            std::int32_t base = 1000;
+            if (text.find("REQ_1") != std::string::npos) base = 1000;
+            else if (text.find("REQ_2") != std::string::npos) base = 2000;
+            else if (text.find("REQ_3") != std::string::npos) base = 3000;
+            std::vector<std::int32_t> ids(512);
+            for (int i = 0; i < 512; ++i) ids[i] = base + i;
+            return ids;
+        }
+        std::string chat_template(const ModelEntry&) override { return {}; }
+        std::uint32_t max_context_tokens(const ModelEntry&) override { return 4096; }
+        std::uint32_t prompt_token_count(const ModelEntry& e, std::string_view text) override {
+            return static_cast<std::uint32_t>(tokenize_prompt(e, text).size());
+        }
+        void load_model(const m1infer::core::ModelDescriptor&,
+                        const std::function<void()>&) override {
+            loaded_ = true;
+        }
+        void unload() override { loaded_ = false; }
+        EngineStatus status() const override {
+            EngineStatus st;
+            st.loaded = loaded_;
+            st.model_id = loaded_ ? "fake-model" : "";
+            st.residency_mode = loaded_ ? "RAM-Resident" : "";
+            return st;
+        }
+        std::size_t flush_prefix_state_on_shutdown() override { return 0; }
+
+        GenerationResult generate(const ModelEntry& entry, std::string_view prompt,
+                                  const ResolvedSampling&, std::uint32_t, std::uint64_t,
+                                  const GenerationCallbacks& cbs) override {
+            std::string tag = "OTHER";
+            if (prompt.find("REQ_1") != std::string::npos) tag = "REQ_1";
+            else if (prompt.find("REQ_2") != std::string::npos) tag = "REQ_2";
+            else if (prompt.find("REQ_3") != std::string::npos) tag = "REQ_3";
+
+            const auto ids = tokenize_prompt(entry, prompt);
+            auto lease = ps_.acquire(ids, /*branch_id=*/1);
+            if (!lease.active() || !lease.admitted()) {
+                throw std::runtime_error("PrefixCache: physical page pool exhausted");
+            }
+            if (tag == "REQ_1" && !lease.restored_from_store()) {
+                // Simulate holding turn 1 active long enough for REQ_2 and REQ_3 to queue behind it.
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                records_.push_back(TurnRecord{tag, lease.restored_from_store(), lease.cache_n()});
+            }
+            GenerationResult r;
+            r.prompt_tokens = static_cast<std::uint32_t>(ids.size());
+            r.timings.cache_n = lease.cache_n();
+            r.timings.prompt_n = static_cast<std::int64_t>(ids.size()) - lease.cache_n();
+            r.timings.predicted_n = 1;
+            r.stop = StopKind::Stop;
+            if (cbs.on_token) cbs.on_token("ok");
+            lease.commit(ids);
+            return r;
+        }
+
+        std::vector<TurnRecord> records() const {
+            std::lock_guard<std::mutex> lock(mu_);
+            return records_;
+        }
+
+    private:
+        m1infer::core::PrefixState& ps_;
+        bool loaded_ = true;
+        mutable std::mutex mu_;
+        std::vector<TurnRecord> records_;
+    };
+
+    auto engine = std::make_unique<TightPoolEngine>(prefix_state);
+    auto* eng_ptr = engine.get();
+    ServerConfig cfg;
+    cfg.port = 0;
+    cfg.log_level = LogLevel::Error;
+    cfg.queue_max_depth = 8;
+    cfg.queue_policy = PrefixAffinityQueue::Policy::Fifo;
+    cfg.registry = ModelRegistry::from_json(
+        R"({"models": {"fake-model": {"path": "/tmp/fake.gguf"}}})");
+    cfg.preload_model = "fake-model";
+    HttpServer server(std::move(cfg), std::move(engine));
+    REQUIRE(server.start());
+    const int port = server.actual_port();
+
+    std::atomic<int> status[3]{0, 0, 0};
+    auto send = [&](int idx, const char* tag) {
+        httplib::Client cli("127.0.0.1", port);
+        cli.set_read_timeout(10, 0);
+        const std::string body =
+            std::string(R"({"model":"fake-model","messages":[{"role":"user","content":")") +
+            tag + R"("}]})";
+        auto res = cli.Post("/v1/chat/completions", body, "application/json");
+        status[idx].store(res ? res->status : -1);
+    };
+
+    std::thread t1(send, 0, "REQ_1");
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    std::thread t2(send, 1, "REQ_2");
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    std::thread t3(send, 2, "REQ_3");
+    t1.join();
+    t2.join();
+    t3.join();
+
+    CHECK(status[0].load() == 200);
+    CHECK(status[1].load() == 200);
+    CHECK(status[2].load() == 200);
+
+    auto recs = eng_ptr->records();
+    REQUIRE(recs.size() == 3);
+    CHECK(recs[0].prompt_tag == "REQ_1");
+    CHECK(recs[1].prompt_tag == "REQ_2");
+    CHECK(recs[2].prompt_tag == "REQ_3");
+
+    // Returning to REQ_1 restores warm from PrefixStore.
+    send(0, "REQ_1");
+    CHECK(status[0].load() == 200);
+    recs = eng_ptr->records();
+    REQUIRE(recs.size() == 4);
+    CHECK(recs[3].prompt_tag == "REQ_1");
+    CHECK(recs[3].restored);
+    CHECK(recs[3].cache_n == 512);
+
+    server.shutdown();
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(store_dir, ec);
 }
 
 } // namespace
